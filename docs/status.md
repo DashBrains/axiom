@@ -6,20 +6,20 @@ Complete. The `abi` crate now has a `no_std`, allocation-free writer and parser 
 record of ADR 0063, with typed names for item kinds and handle roles and host tests. No kernel
 path, runtime path, or program calls it yet, and the ABI version stays 1.10.
 
-`StartWriter` writes a record for a loader with any roles and any number of arguments, and
-`spawn_len` and `write_spawn` write the record for `spawn` with role 16 grants and argument bytes
-as one argument. Callers can query the encoded length first. Every failure zeroes the header prefix
-of the output buffer so no stale or half-valid record can pass parsing. `Header::parse` validates
-the 16-byte header prefix alone so a runtime can learn the block length before slicing the full
+`encoded_len` computes the exact block length from a handle count and an argument slice, so a
+creator can reserve space before handle values are known. `write` encodes handles and arguments
+into a caller-supplied buffer, fails if any write does not fit or leaves bytes behind, and zeroes
+the header prefix on any error so no stale or half-valid record can pass parsing. `block_length`
+validates a 16-byte header prefix so a runtime can learn the block length before slicing the full
 record. `StartRecord::parse` reads every multi-byte field from bytes without requiring alignment,
-checks every rule of the table before returning a record, ignores bytes past the declared length,
-and accepts unknown item kinds and unknown handle roles.
+checks every rule of the record including exact block length before returning a value, ignores
+bytes past the declared length, and accepts unknown item kinds and unknown handle roles.
 
 Changed files:
 
 - `protocols/kernel-abi/src/start.rs` is new and holds the constants, `Kind`, `Role`,
-  `HandleEntry`, `Header`, `Item`, `StartRecord` with its iterators and lookups, `StartWriter`,
-  `spawn_len`, `write_spawn`, `StartError`, and 16 host tests.
+  `HandleEntry`, `StartError`, `block_length`, `StartRecord` (`parse`, `kinds`, `handles`, `find`,
+  `arguments`), `encoded_len`, `write`, and 14 host tests.
 - `protocols/kernel-abi/src/lib.rs` exports `pub mod start;`.
 - `docs/adr/0063-delegated-process-control.md` marks the start record writer and parser built
   without callers in its part table.
@@ -35,35 +35,40 @@ Decisions:
   unknown kinds as well as known ones.
 - Unknown item kinds require a count of at least 1 and a valid aligned non-overlapping range, and
   may have byte length 0 if the next item starts at a strictly higher offset.
-- The parser accepts `header.length` at or above the end of the last item (up to 64 KiB) and does
-  not reject non-zero bytes in alignment gaps between items. The writer sets `header.length` to the
-  exact end of the last item (16 when empty) and writes 0 in gaps between items.
-- `spawn_len` and `write_spawn` emit no arguments item when `args` is empty, and one string when it
-  is non-empty.
+- The declared block length must equal the end of the last item, or 16 when there are no items.
+  The parser ignores bytes past the declared length and does not reject non-zero bytes in
+  alignment gaps between items. In the writer, header, item directory, and handle entries are all
+  multiples of 8 bytes (checked by compile-time assertions) and arguments come last, so there are
+  no gap bytes between items.
+- No `spawn`-specific wrapper sits in `abi`: `encoded_len` takes a handle count, and `spawn` maps
+  empty argument bytes to `&[]` and non-empty bytes to `&[args]`.
 - No dependency and no `unsafe` code were added.
 
 Checks on arm64 macOS:
 
-- `cargo test -p abi` passed 91 tests (16 new tests in `start`, covering a hand-written byte
-  fixture for loader and `spawn` layouts, every rule broken alone, a valid block cut at every
-  length, every field changed, unknown kinds and roles, zero bytes in arguments, empty and absent
-  arguments, 32 items and 33 items, 64 KiB and 64 KiB plus 8 bytes, offsets and counts near
-  `u32::MAX`, unaligned input, writer error invalidation, and a 20,000-round fixed-seed mutation
-  loop).
+- `cargo test -p abi` passed 89 tests (14 new tests in `start`, covering a hand-written byte
+  fixture, a 4-grant `MAX_ARGS` record, exact block length in both directions, every rule broken
+  alone including non-adjacent duplicate kinds and roles, second-entry zero handles, second-string
+  unterminated arguments, and 0-item lengths below 16, a valid block cut at every length, every
+  field changed, unknown kinds and roles, zero bytes in arguments, empty and absent arguments, 32
+  and 33 items, 64 KiB and 64 KiB plus 8 bytes, offsets and counts near `u32::MAX`, unaligned
+  input, writer error invalidation, and a 25,000-round fixed-seed mutation loop checked against an
+  independent reference oracle).
 - `cargo clippy --workspace --all-targets -- -D warnings` passed.
 - `cargo clippy --lib --target runtime/targets/x86_64-axiom-user.json -Zjson-target-spec -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -p abi -- -D warnings`
   passed.
 - `cargo fmt --all --check`, `tools/check-layout.sh`, and `git diff --check` passed.
-- 12 wrong changes were tried one at a time in a scratch copy of `protocols/kernel-abi/src/`, and
-  the `start` host tests caught all 12.
+- 22 wrong changes (12 initial plus 10 covering non-adjacent duplicates, second-entry checks,
+  exact length, and writer failures) were tried one at a time in scratch copies of
+  `protocols/kernel-abi/src/`, and the `start` host tests caught every one.
 - No kernel image, user program, QEMU case, or Miri run was executed because nothing outside `abi`
   changed.
 
 Limits:
 
 - Nothing in the kernel or runtime writes or parses a start record yet.
-- `StartRecord::find_role` and `StartRecord::find_grant` scan the handles item linearly, which can
-  hold up to 4,094 entries within the 64 KiB limit.
+- `StartRecord::find` scans the handles item linearly, which can hold up to 4,094 entries within
+  the 64 KiB limit.
 
 The next step, writing the start record from `spawn` and the kernel's own starts and parsing it in
 the runtime, has not started.

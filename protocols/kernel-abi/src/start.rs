@@ -1,14 +1,15 @@
 //! Start record passed to a newly started user program (ADR 0063).
 //!
 //! A start record is one little-endian block of bytes placed at a multiple of
-//! [`ALIGNMENT`] (8) bytes in memory. It carries a 16-byte header, up to
+//! [`ALIGNMENT`] (8) bytes in memory. It holds a 16-byte header, up to
 //! [`MAX_ITEMS`] (32) 16-byte item directory entries, and the item payloads,
-//! with total length up to [`MAX_LENGTH`] (64 KiB).
+//! with total length up to [`MAX_LENGTH`] (64 KiB) ending at the end of the
+//! last item (or [`HEADER_SIZE`] when there are no items).
 //!
-//! The parser reads every multi-byte field from bytes, so it requires no
-//! alignment on its input slice. Validation is upfront and allocation-free:
-//! [`StartRecord::parse`] checks every structural and content rule before
-//! returning a record.
+//! Every multi-byte field is read from bytes, so the parser requires no
+//! alignment on its input slice; a runtime that receives an address checks its
+//! alignment itself before reading. [`StartRecord::parse`] checks every rule of
+//! the record before returning a value.
 //!
 //! # Cost
 //!
@@ -18,11 +19,11 @@
 //! across the 32 directory slots. One item can still hold many entries: up to
 //! 4,094 handle entries (16 bytes each) or 13,100 empty argument strings (5
 //! bytes each). Parsing validates every handle entry and every argument header
-//! once in linear time in the entry count; [`StartRecord::find_role`] and
-//! [`StartRecord::find_grant`] scan the handles item linearly.
+//! once in linear time in the entry count; [`StartRecord::find`] scans the
+//! handles item linearly.
 
 use core::fmt;
-use core::iter::FusedIterator;
+use core::mem;
 
 use crate::Handle;
 use crate::process::MAX_GRANTS;
@@ -49,12 +50,15 @@ pub const MAX_ITEMS: usize = 32;
 /// First role number reserved for agreement between a creator and a program.
 pub const USER_ROLE_BASE: u32 = 0x1000;
 
-const ALIGNMENT_U32: u32 = 8;
-const HEADER_SIZE_U32: u32 = 16;
-const ITEM_SIZE_U32: u32 = 16;
-const HANDLE_ENTRY_SIZE_U32: u32 = 16;
-const MAX_LENGTH_U32: u32 = 64 * 1024;
-const MAX_ITEMS_U32: u32 = 32;
+/// Per-argument framing: 4-byte little-endian length plus 1 trailing zero byte.
+const ARGUMENT_OVERHEAD: usize = size_of::<u32>() + 1;
+
+const _: () = {
+    assert!(HEADER_SIZE.is_multiple_of(ALIGNMENT));
+    assert!(ITEM_SIZE.is_multiple_of(ALIGNMENT));
+    assert!(HANDLE_ENTRY_SIZE.is_multiple_of(ALIGNMENT));
+    assert!(HEADER_SIZE + MAX_ITEMS * ITEM_SIZE <= MAX_LENGTH);
+};
 
 /// The kind of an item in a start record.
 ///
@@ -104,11 +108,6 @@ impl Role {
     pub const fn to_raw(self) -> u32 {
         self.0
     }
-
-    /// Whether this role lies in the creator-defined range (`0x1000` and up).
-    pub const fn is_user_defined(self) -> bool {
-        self.0 >= USER_ROLE_BASE
-    }
 }
 
 /// One handle entry in the handles item of a start record.
@@ -124,9 +123,6 @@ pub struct HandleEntry {
 }
 
 impl HandleEntry {
-    /// Encoded size of one handle entry, in bytes.
-    pub const SIZE: usize = HANDLE_ENTRY_SIZE;
-
     /// Builds an entry from a current 32-bit [`Handle`].
     pub const fn new(handle: Handle, role: Role, argument: u32) -> Self {
         Self {
@@ -192,6 +188,9 @@ pub enum StartError {
     TooManyItems,
     /// The declared block length is smaller than the header plus item directory.
     LengthTooShort,
+    /// The declared block length does not match the end of the last item (or
+    /// [`HEADER_SIZE`] when there are no items).
+    LengthNotExact,
     /// An item has a count of 0.
     ZeroCount,
     /// Two items have the same kind.
@@ -230,6 +229,7 @@ impl fmt::Display for StartError {
             Self::LengthTooLarge => "start record length exceeds 64 KiB",
             Self::TooManyItems => "start record has more than 32 items",
             Self::LengthTooShort => "start record length is smaller than its header and item list",
+            Self::LengthNotExact => "start record length does not match the end of its last item",
             Self::ZeroCount => "start record item has count 0",
             Self::DuplicateKind => "start record contains a duplicate item kind",
             Self::OffsetUnaligned => "start record item offset is not a multiple of 8",
@@ -251,659 +251,289 @@ impl fmt::Display for StartError {
 
 impl core::error::Error for StartError {}
 
-/// Validated 16-byte header of a start record.
+/// Checks the first [`HEADER_SIZE`] bytes of a record and returns the length of
+/// the whole block.
 ///
-/// A new program receives only the record's address in a register. Its runtime
-/// can read the first [`HEADER_SIZE`] bytes, validate the header to learn
-/// [`Header::length`], and then pass the full slice to [`StartRecord::parse`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Header {
-    pub format: u32,
-    pub length: u32,
-    pub item_count: u32,
+/// A new program receives only the start address in a register, so its runtime
+/// checks that the address is a multiple of [`ALIGNMENT`] (8), reads the first
+/// [`HEADER_SIZE`] bytes, calls this function to learn the block length, and
+/// then forms the slice for [`StartRecord::parse`]. This function reads from
+/// bytes and cannot check the address itself.
+///
+/// # Errors
+///
+/// Returns the [`StartError`] of the first broken rule of the header.
+pub fn block_length(header: &[u8; HEADER_SIZE]) -> Result<usize, StartError> {
+    Ok(parse_header(header)?.0)
 }
 
-impl Header {
-    /// Parses and validates the 16-byte start record header from `bytes`.
-    ///
-    /// Requires no alignment on `bytes`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StartError::Truncated`] if fewer than [`HEADER_SIZE`] bytes
-    /// are given, [`StartError::UnsupportedFormat`] if `format != 1`,
-    /// [`StartError::ReservedFieldNonZero`] if the reserved word is non-zero,
-    /// [`StartError::TooManyItems`] if `item_count > 32`,
-    /// [`StartError::LengthTooLarge`] if `length > 65_536`, or
-    /// [`StartError::LengthTooShort`] if `length` cannot hold the header and
-    /// item directory.
-    pub fn parse(bytes: &[u8]) -> Result<Self, StartError> {
-        let header_bytes: &[u8; HEADER_SIZE] = bytes.first_chunk().ok_or(StartError::Truncated)?;
-        let mut reader = Reader::new(header_bytes);
-        let format = reader.word();
-        let length = reader.word();
-        let item_count = reader.word();
-        let reserved = reader.word();
+/// Length of the block and number of items.
+fn parse_header(header: &[u8; HEADER_SIZE]) -> Result<(usize, usize), StartError> {
+    let mut reader = Reader::new(header);
+    let [format, length, items, reserved] = [(); 4].map(|()| reader.word());
 
-        if format != FORMAT {
-            return Err(StartError::UnsupportedFormat);
-        }
-        if reserved != 0 {
-            return Err(StartError::ReservedFieldNonZero);
-        }
-        if item_count > MAX_ITEMS_U32 {
-            return Err(StartError::TooManyItems);
-        }
-        if length > MAX_LENGTH_U32 {
-            return Err(StartError::LengthTooLarge);
-        }
-
-        let table_end = HEADER_SIZE_U32 + item_count * ITEM_SIZE_U32;
-        if length < table_end {
-            return Err(StartError::LengthTooShort);
-        }
-
-        Ok(Self {
-            format,
-            length,
-            item_count,
-        })
+    if format != FORMAT {
+        return Err(StartError::UnsupportedFormat);
     }
-}
+    if reserved != 0 {
+        return Err(StartError::ReservedFieldNonZero);
+    }
+    let items = usize::try_from(items).map_err(|_| StartError::TooManyItems)?;
+    if items > MAX_ITEMS {
+        return Err(StartError::TooManyItems);
+    }
+    let length = usize::try_from(length).map_err(|_| StartError::LengthTooLarge)?;
+    if length > MAX_LENGTH {
+        return Err(StartError::LengthTooLarge);
+    }
+    if length < HEADER_SIZE + items * ITEM_SIZE {
+        return Err(StartError::LengthTooShort);
+    }
 
-/// One validated item in a [`StartRecord`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Item<'a> {
-    pub kind: Kind,
-    pub count: u32,
-    pub offset: u32,
-    pub bytes: &'a [u8],
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ItemSpan {
-    offset: usize,
-    length: usize,
-    count: usize,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct RawItemHeader {
-    kind: u32,
-    count: u32,
-    offset: u32,
-    length: u32,
+    Ok((length, items))
 }
 
 /// A validated start record borrowed from its byte block.
-///
-/// [`StartRecord::parse`] checks every rule before returning a value. All
-/// accessors read from the validated slice and never panic.
 #[derive(Clone, Copy, Debug)]
 pub struct StartRecord<'a> {
-    block: &'a [u8],
-    item_count: usize,
-    handles: Option<ItemSpan>,
-    arguments: Option<ItemSpan>,
+    table: &'a [[u8; ITEM_SIZE]],
+    handles: &'a [[u8; HANDLE_ENTRY_SIZE]],
+    arguments: &'a [u8],
 }
 
 impl<'a> StartRecord<'a> {
-    /// Parses and validates a start record from `bytes`.
-    ///
-    /// Takes the block length from the header and ignores any trailing bytes
-    /// after it. Unknown item kinds and unknown handle roles are accepted.
-    /// Reads all fields from bytes, so `bytes` requires no alignment.
+    /// Checks the record at the start of `bytes`. Bytes behind the length in
+    /// the header are ignored. Reads every field from bytes, so `bytes`
+    /// requires no alignment.
     ///
     /// # Errors
     ///
-    /// Returns the first [`StartError`] violated by the header, item directory,
-    /// handles item, or arguments item.
+    /// Returns the [`StartError`] of the first broken rule.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, StartError> {
-        let header = Header::parse(bytes)?;
-        let header_len = usize::try_from(header.length).map_err(|_| StartError::Truncated)?;
-        let block = bytes.get(..header_len).ok_or(StartError::Truncated)?;
-        let item_count =
-            usize::try_from(header.item_count).map_err(|_| StartError::TooManyItems)?;
-        let table_end = HEADER_SIZE_U32 + header.item_count * ITEM_SIZE_U32;
+        let header = bytes.first_chunk().ok_or(StartError::Truncated)?;
+        let (length, items) = parse_header(header)?;
+        let block = bytes.get(..length).ok_or(StartError::Truncated)?;
+        let table_end = HEADER_SIZE + items * ITEM_SIZE;
+        let (table, remainder) = block
+            .get(HEADER_SIZE..table_end)
+            .ok_or(StartError::Truncated)?
+            .as_chunks();
+        if !remainder.is_empty() {
+            return Err(StartError::Truncated);
+        }
 
-        let mut seen_kinds = [0u32; MAX_ITEMS];
-        let mut seen_count = 0usize;
-        let mut prev: Option<(u32, u32)> = None;
-        let mut handles = None;
-        let mut arguments = None;
+        let mut record = Self {
+            table,
+            handles: &[],
+            arguments: &[],
+        };
+        let mut previous = None;
+        let mut end = table_end;
 
-        for index in 0..item_count {
-            let dir_offset = HEADER_SIZE + index * ITEM_SIZE;
-            let raw = read_item_header(block, dir_offset)?;
+        for (index, item) in table.iter().enumerate() {
+            let mut reader = Reader::new(item);
+            let kind = Kind(reader.word());
+            let count = usize::try_from(reader.word()).map_err(|_| StartError::LengthMismatch)?;
+            let offset = usize::try_from(reader.word()).map_err(|_| StartError::ItemOutOfBounds)?;
+            let size = usize::try_from(reader.word()).map_err(|_| StartError::ItemOutOfBounds)?;
 
-            if raw.count == 0 {
+            if count == 0 {
                 return Err(StartError::ZeroCount);
             }
-            if seen_kinds
-                .get(..seen_count)
-                .is_some_and(|kinds| kinds.contains(&raw.kind))
-            {
+            if record.kinds().take(index).any(|earlier| earlier == kind) {
                 return Err(StartError::DuplicateKind);
             }
-            if let Some(slot) = seen_kinds.get_mut(seen_count) {
-                *slot = raw.kind;
-                seen_count += 1;
-            }
-            if !raw.offset.is_multiple_of(ALIGNMENT_U32) {
+            if !offset.is_multiple_of(ALIGNMENT) {
                 return Err(StartError::OffsetUnaligned);
             }
-            if raw.offset < table_end {
+            if offset < table_end {
                 return Err(StartError::ItemBeforeTableEnd);
             }
-            if let Some((prev_offset, prev_end)) = prev {
-                if raw.offset <= prev_offset {
-                    return Err(StartError::ItemsNotOrdered);
-                }
-                if raw.offset < prev_end {
-                    return Err(StartError::ItemsOverlap);
-                }
+            if previous.is_some_and(|previous| offset <= previous) {
+                return Err(StartError::ItemsNotOrdered);
             }
-
-            let end = raw
-                .offset
-                .checked_add(raw.length)
+            if offset < end {
+                return Err(StartError::ItemsOverlap);
+            }
+            let item_end = offset
+                .checked_add(size)
                 .ok_or(StartError::ItemOutOfBounds)?;
-            if end > header.length {
-                return Err(StartError::ItemOutOfBounds);
-            }
-            prev = Some((raw.offset, end));
+            let payload = block
+                .get(offset..item_end)
+                .ok_or(StartError::ItemOutOfBounds)?;
 
-            let start_usize =
-                usize::try_from(raw.offset).map_err(|_| StartError::ItemOutOfBounds)?;
-            let len_usize = usize::try_from(raw.length).map_err(|_| StartError::ItemOutOfBounds)?;
-            let count_usize = usize::try_from(raw.count).map_err(|_| StartError::LengthMismatch)?;
-            let span = ItemSpan {
-                offset: start_usize,
-                length: len_usize,
-                count: count_usize,
-            };
-
-            match Kind::from_raw(raw.kind) {
-                Kind::HANDLES => handles = Some(span),
-                Kind::ARGUMENTS => arguments = Some(span),
+            match kind {
+                Kind::HANDLES => record.handles = check_handles(payload, count)?,
+                Kind::ARGUMENTS => record.arguments = check_arguments(payload, count)?,
                 _ => {}
             }
+            previous = Some(offset);
+            end = item_end;
         }
 
-        if let Some(span) = handles {
-            let end = span
-                .offset
-                .checked_add(span.length)
-                .ok_or(StartError::ItemOutOfBounds)?;
-            let payload = block
-                .get(span.offset..end)
-                .ok_or(StartError::ItemOutOfBounds)?;
-            let count = u32::try_from(span.count).map_err(|_| StartError::LengthMismatch)?;
-            validate_handles(payload, count)?;
+        if end != length {
+            return Err(StartError::LengthNotExact);
         }
 
-        if let Some(span) = arguments {
-            let end = span
-                .offset
-                .checked_add(span.length)
-                .ok_or(StartError::ItemOutOfBounds)?;
-            let payload = block
-                .get(span.offset..end)
-                .ok_or(StartError::ItemOutOfBounds)?;
-            let count = u32::try_from(span.count).map_err(|_| StartError::LengthMismatch)?;
-            validate_arguments(payload, count)?;
-        }
-
-        Ok(Self {
-            block,
-            item_count,
-            handles,
-            arguments,
-        })
+        Ok(record)
     }
 
-    /// The exact validated record bytes, trimmed to the length in the header.
-    pub const fn as_bytes(&self) -> &'a [u8] {
-        self.block
+    /// The kinds of all items in order, including unknown ones.
+    pub fn kinds(&self) -> impl ExactSizeIterator<Item = Kind> + use<'a> {
+        self.table.iter().map(|item| Kind(Reader::new(item).word()))
     }
 
-    /// Number of items in the directory (at most [`MAX_ITEMS`]).
-    pub const fn item_count(&self) -> usize {
-        self.item_count
+    /// All handles in order, including those with unknown roles.
+    pub fn handles(&self) -> impl ExactSizeIterator<Item = HandleEntry> + use<'a> {
+        self.handles.iter().map(decode_handle_entry)
     }
 
-    /// Number of handle entries in the handles item, or 0 if absent.
-    pub const fn handle_count(&self) -> usize {
-        match self.handles {
-            Some(span) => span.count,
-            None => 0,
-        }
-    }
-
-    /// Number of argument strings in the arguments item, or 0 if absent.
-    pub const fn argument_count(&self) -> usize {
-        match self.arguments {
-            Some(span) => span.count,
-            None => 0,
-        }
-    }
-
-    /// Walks all items in directory order, including unknown kinds.
-    pub const fn items(&self) -> Items<'a> {
-        Items {
-            block: self.block,
-            item_count: self.item_count,
-            index: 0,
-        }
-    }
-
-    /// Walks all handle entries in order, including unknown roles.
-    pub fn handles(&self) -> Handles<'a> {
-        let Some(span) = self.handles else {
-            return Handles {
-                payload: &[],
-                cursor: 0,
-                remaining: 0,
-            };
-        };
-
-        let end = span.offset.saturating_add(span.length);
-        let payload = self.block.get(span.offset..end).unwrap_or(&[]);
-
-        Handles {
-            payload,
-            cursor: 0,
-            remaining: span.count,
-        }
-    }
-
-    /// Returns the first handle entry with `role`, if any.
-    ///
-    /// Roles 1 to 3 occur at most once. For role 16 see [`Self::find_grant`].
-    /// Linear in the number of handles.
-    pub fn find_role(&self, role: Role) -> Option<HandleEntry> {
-        self.handles().find(|entry| entry.role == role)
-    }
-
-    /// Returns the `spawn` grant (role 16) at `place` (`0..=3`), if present.
-    ///
-    /// Linear in the number of handles.
-    pub fn find_grant(&self, place: u32) -> Option<HandleEntry> {
+    /// The first handle with `role` and `argument`. Linear in the handle count.
+    pub fn find(&self, role: Role, argument: u32) -> Option<HandleEntry> {
         self.handles()
-            .find(|entry| entry.role == Role::GRANT && entry.argument == place)
+            .find(|entry| entry.role == role && entry.argument == argument)
     }
 
-    /// Walks all argument byte strings in order, without their trailing zero
-    /// bytes. An argument may be empty and may contain interior zero bytes.
-    pub fn arguments(&self) -> Arguments<'a> {
-        let Some(span) = self.arguments else {
-            return Arguments {
-                payload: &[],
-                cursor: 0,
-                remaining: 0,
-            };
-        };
-
-        let end = span.offset.saturating_add(span.length);
-        let payload = self.block.get(span.offset..end).unwrap_or(&[]);
-
-        Arguments {
-            payload,
-            cursor: 0,
-            remaining: span.count,
-        }
-    }
-}
-
-/// Iterator over all items in a [`StartRecord`], including unknown kinds.
-#[derive(Clone, Debug)]
-pub struct Items<'a> {
-    block: &'a [u8],
-    item_count: usize,
-    index: usize,
-}
-
-impl<'a> Iterator for Items<'a> {
-    type Item = Item<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.index >= self.item_count {
-            return None;
-        }
-
-        let dir_offset = HEADER_SIZE.checked_add(self.index.checked_mul(ITEM_SIZE)?)?;
-        let raw = read_item_header(self.block, dir_offset).ok()?;
-        let start = usize::try_from(raw.offset).ok()?;
-        let len = usize::try_from(raw.length).ok()?;
-        let end = start.checked_add(len)?;
-        let bytes = self.block.get(start..end)?;
-        self.index += 1;
-
-        Some(Item {
-            kind: Kind::from_raw(raw.kind),
-            count: raw.count,
-            offset: raw.offset,
-            bytes,
-        })
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.item_count.saturating_sub(self.index);
-        (remaining, Some(remaining))
-    }
-}
-
-impl ExactSizeIterator for Items<'_> {}
-impl FusedIterator for Items<'_> {}
-
-/// Iterator over handle entries in a [`StartRecord`].
-#[derive(Clone, Debug)]
-pub struct Handles<'a> {
-    payload: &'a [u8],
-    cursor: usize,
-    remaining: usize,
-}
-
-impl Iterator for Handles<'_> {
-    type Item = HandleEntry;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 {
-            return None;
-        }
-
-        let chunk: &[u8; HANDLE_ENTRY_SIZE] = self.payload.get(self.cursor..)?.first_chunk()?;
-        self.cursor = self.cursor.checked_add(HANDLE_ENTRY_SIZE)?;
-        self.remaining -= 1;
-
-        Some(decode_handle_entry(chunk))
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
-    }
-}
-
-impl ExactSizeIterator for Handles<'_> {}
-impl FusedIterator for Handles<'_> {}
-
-/// Iterator over argument byte strings in a [`StartRecord`].
-#[derive(Clone, Debug)]
-pub struct Arguments<'a> {
-    payload: &'a [u8],
-    cursor: usize,
-    remaining: usize,
-}
-
-impl<'a> Iterator for Arguments<'a> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 {
-            return None;
-        }
-
-        let str_len = read_u32(self.payload, self.cursor)?;
-        let str_len = usize::try_from(str_len).ok()?;
-        let data_start = self.cursor.checked_add(4)?;
-        let data_end = data_start.checked_add(str_len)?;
-        let bytes = self.payload.get(data_start..data_end)?;
-        self.cursor = data_end.checked_add(1)?;
-        self.remaining -= 1;
-
-        Some(bytes)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
-    }
-}
-
-impl ExactSizeIterator for Arguments<'_> {}
-impl FusedIterator for Arguments<'_> {}
-
-/// Encodes a start record for a loader (any roles, any number of arguments)
-/// into a caller-supplied buffer.
-///
-/// For the kernel's `spawn` path, see [`spawn_len`] and [`write_spawn`].
-#[derive(Clone, Copy, Debug)]
-pub struct StartWriter<'a> {
-    handles: &'a [HandleEntry],
-    arguments: &'a [&'a [u8]],
-}
-
-struct WritePlan {
-    item_count: u32,
-    handles: Option<PlannedItem>,
-    arguments: Option<PlannedItem>,
-    total_len: usize,
-}
-
-#[derive(Clone, Copy)]
-struct PlannedItem {
-    kind: Kind,
-    count: u32,
-    offset: usize,
-    length: usize,
-}
-
-impl<'a> StartWriter<'a> {
-    /// Creates a writer for `handles` and `arguments`.
-    ///
-    /// An empty `handles` slice omits the handles item. An empty `arguments`
-    /// slice omits the arguments item. To encode one empty argument, pass
-    /// `&[b""]`.
-    pub const fn new(handles: &'a [HandleEntry], arguments: &'a [&'a [u8]]) -> Self {
-        Self { handles, arguments }
-    }
-
-    /// Validates the inputs and returns the exact encoded length, in bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StartError::ZeroHandle`], [`StartError::InvalidRoleArgument`],
-    /// [`StartError::DuplicateRole`], or [`StartError::LengthTooLarge`] if the
-    /// resulting record would be refused by [`StartRecord::parse`].
-    pub fn encoded_len(&self) -> Result<usize, StartError> {
-        Ok(self.plan()?.total_len)
-    }
-
-    /// Validates the inputs and writes the start record into `out`, returning
-    /// the number of bytes written.
-    ///
-    /// Any padding bytes between items are written as 0. On any error, the
-    /// header bytes at the start of `out` (up to [`HEADER_SIZE`]) are zeroed so
-    /// no half-valid or stale record left in `out` can pass
-    /// [`StartRecord::parse`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StartError::BufferTooSmall`] if `out.len()` is less than
-    /// [`Self::encoded_len`], or the same validation error as
-    /// [`Self::encoded_len`].
-    pub fn write(&self, out: &mut [u8]) -> Result<usize, StartError> {
-        let plan = match self.plan() {
-            Ok(plan) => plan,
-            Err(error) => {
-                invalidate_header(out);
-                return Err(error);
-            }
-        };
-
-        let Some(dst) = out.get_mut(..plan.total_len) else {
-            invalidate_header(out);
-            return Err(StartError::BufferTooSmall);
-        };
-
-        // Keep format = 0 until every item and payload byte is in place.
-        invalidate_header(dst);
-
-        let mut dir_index = 0usize;
-        let mut prev_end = HEADER_SIZE + (plan.item_count as usize) * ITEM_SIZE;
-
-        if let Some(item) = plan.handles {
-            zero_gap(dst, prev_end, item.offset);
-            write_item_header(dst, HEADER_SIZE + dir_index * ITEM_SIZE, item);
-            write_handles_payload(dst, item.offset, self.handles);
-            dir_index += 1;
-            prev_end = item.offset + item.length;
-        }
-
-        if let Some(item) = plan.arguments {
-            zero_gap(dst, prev_end, item.offset);
-            write_item_header(dst, HEADER_SIZE + dir_index * ITEM_SIZE, item);
-            write_arguments_payload(dst, item.offset, self.arguments);
-        }
-
-        let total_len_u32 = u32::try_from(plan.total_len).map_err(|_| {
-            invalidate_header(dst);
-            StartError::LengthTooLarge
-        })?;
-        write_header(dst, total_len_u32, plan.item_count);
-
-        Ok(plan.total_len)
-    }
-
-    fn plan(&self) -> Result<WritePlan, StartError> {
-        let mut seen = SeenRoles::default();
-        for &entry in self.handles {
-            validate_handle_entry(entry, &mut seen)?;
-        }
-
-        let mut item_count = 0u32;
-        let handles_len = if self.handles.is_empty() {
-            None
-        } else {
-            let count =
-                u32::try_from(self.handles.len()).map_err(|_| StartError::LengthTooLarge)?;
-            let length = self
-                .handles
-                .len()
-                .checked_mul(HANDLE_ENTRY_SIZE)
-                .ok_or(StartError::LengthTooLarge)?;
-            item_count += 1;
-            Some((count, length))
-        };
-
-        let arguments_len = if self.arguments.is_empty() {
-            None
-        } else {
-            let count =
-                u32::try_from(self.arguments.len()).map_err(|_| StartError::LengthTooLarge)?;
-            let mut length = 0usize;
-            for arg in self.arguments {
-                let entry_len = arg.len().checked_add(5).ok_or(StartError::LengthTooLarge)?;
-                length = length
-                    .checked_add(entry_len)
-                    .ok_or(StartError::LengthTooLarge)?;
-                if length > MAX_LENGTH {
-                    return Err(StartError::LengthTooLarge);
-                }
-            }
-            item_count += 1;
-            Some((count, length))
-        };
-
-        let mut cursor = HEADER_SIZE + (item_count as usize) * ITEM_SIZE;
-        let handles = if let Some((count, length)) = handles_len {
-            let offset = align_up(cursor, ALIGNMENT).ok_or(StartError::LengthTooLarge)?;
-            cursor = offset
-                .checked_add(length)
-                .ok_or(StartError::LengthTooLarge)?;
-            Some(PlannedItem {
-                kind: Kind::HANDLES,
-                count,
-                offset,
-                length,
-            })
-        } else {
-            None
-        };
-
-        let arguments = if let Some((count, length)) = arguments_len {
-            let offset = align_up(cursor, ALIGNMENT).ok_or(StartError::LengthTooLarge)?;
-            cursor = offset
-                .checked_add(length)
-                .ok_or(StartError::LengthTooLarge)?;
-            Some(PlannedItem {
-                kind: Kind::ARGUMENTS,
-                count,
-                offset,
-                length,
-            })
-        } else {
-            None
-        };
-
-        if cursor > MAX_LENGTH {
-            return Err(StartError::LengthTooLarge);
-        }
-
-        Ok(WritePlan {
-            item_count,
-            handles,
-            arguments,
-            total_len: cursor,
+    /// All arguments in order, without the zero byte behind each.
+    pub fn arguments(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
+        let mut rest = self.arguments;
+        core::iter::from_fn(move || {
+            let (argument, behind) = split_argument(rest).ok()?;
+            rest = behind;
+            Some(argument)
         })
     }
 }
 
-/// Returns the exact encoded length of a `spawn` start record.
-///
-/// Each handle in `grants` is encoded with [`Role::GRANT`] and its index as its
-/// place (`0..grants.len()`). When `args` is non-empty it is encoded as one
-/// argument string; when `args` is empty no arguments item is emitted.
+/// Exact encoded length of a start record with `handles` handle entries and
+/// `arguments`.
 ///
 /// # Errors
 ///
-/// Returns [`StartError::InvalidRoleArgument`] if `grants.len()` exceeds
-/// [`MAX_GRANTS`], [`StartError::ZeroHandle`] if any handle is 0, or
-/// [`StartError::LengthTooLarge`] if the record exceeds [`MAX_LENGTH`].
-pub fn spawn_len(grants: &[Handle], args: &[u8]) -> Result<usize, StartError> {
-    let (entries, count) = spawn_handles(grants)?;
-    let handles = entries.get(..count).unwrap_or(&[]);
-    let single = [args];
-    let arguments: &[&[u8]] = if args.is_empty() { &[] } else { &single };
+/// Returns [`StartError::LengthTooLarge`] if the record exceeds [`MAX_LENGTH`].
+pub fn encoded_len(handles: usize, arguments: &[&[u8]]) -> Result<usize, StartError> {
+    let table = [handles, arguments.len()].map(|count| usize::from(count > 0) * ITEM_SIZE);
+    let handles_bytes = handles.checked_mul(HANDLE_ENTRY_SIZE);
 
-    StartWriter::new(handles, arguments).encoded_len()
+    arguments
+        .iter()
+        .map(|argument| argument.len().checked_add(ARGUMENT_OVERHEAD))
+        .chain([handles_bytes])
+        .chain(table.map(Some))
+        .try_fold(HEADER_SIZE, |sum, part| sum.checked_add(part?))
+        .filter(|&length| length <= MAX_LENGTH)
+        .ok_or(StartError::LengthTooLarge)
 }
 
-/// Writes a `spawn` start record into `out`, returning the bytes written.
+/// Writes a start record into the front of `out` and returns its length.
 ///
-/// On any error, zeroes up to [`HEADER_SIZE`] bytes at the start of `out` so no
-/// half-valid or stale record can pass [`StartRecord::parse`].
+/// Empty `handles` or empty `arguments` omit that item. To encode one empty
+/// argument, pass `&[b""]`. After any error, the first [`HEADER_SIZE`] bytes
+/// of `out` (or all of `out` if shorter) are zeroed so no half-valid or stale
+/// record remains.
 ///
 /// # Errors
 ///
-/// Returns [`StartError::BufferTooSmall`] if `out` is too short, or the same
-/// validation error as [`spawn_len`].
-pub fn write_spawn(grants: &[Handle], args: &[u8], out: &mut [u8]) -> Result<usize, StartError> {
-    let (entries, count) = match spawn_handles(grants) {
-        Ok(handles) => handles,
-        Err(error) => {
-            invalidate_header(out);
-            return Err(error);
-        }
-    };
-    let handles = entries.get(..count).unwrap_or(&[]);
-    let single = [args];
-    let arguments: &[&[u8]] = if args.is_empty() { &[] } else { &single };
+/// Returns [`StartError::BufferTooSmall`] if `out` is too short, or the
+/// [`StartError`] of the rule the inputs break.
+pub fn write(
+    handles: &[HandleEntry],
+    arguments: &[&[u8]],
+    out: &mut [u8],
+) -> Result<usize, StartError> {
+    let written = write_block(handles, arguments, out);
+    if written.is_err() {
+        out.iter_mut().take(HEADER_SIZE).for_each(|byte| *byte = 0);
+    }
 
-    StartWriter::new(handles, arguments).write(out)
+    written
 }
 
-fn spawn_handles(grants: &[Handle]) -> Result<([HandleEntry; MAX_GRANTS], usize), StartError> {
-    if grants.len() > MAX_GRANTS {
-        return Err(StartError::InvalidRoleArgument);
+fn write_block(
+    handles: &[HandleEntry],
+    arguments: &[&[u8]],
+    out: &mut [u8],
+) -> Result<usize, StartError> {
+    let length = encoded_len(handles.len(), arguments)?;
+    let items = usize::from(!handles.is_empty()) + usize::from(!arguments.is_empty());
+    let handles_at = HEADER_SIZE + items * ITEM_SIZE;
+    // Header, item list, and handle entries are all multiples of ALIGNMENT, so
+    // the arguments item starts immediately after handles with no gap bytes.
+    let handles_size = handles
+        .len()
+        .checked_mul(HANDLE_ENTRY_SIZE)
+        .ok_or(StartError::LengthTooLarge)?;
+    let arguments_at = handles_at
+        .checked_add(handles_size)
+        .ok_or(StartError::LengthTooLarge)?;
+    let mut rest = out.get_mut(..length).ok_or(StartError::BufferTooSmall)?;
+
+    put_words(&mut rest, [FORMAT, to_word(length)?, to_word(items)?, 0])?;
+    if !handles.is_empty() {
+        put_words(
+            &mut rest,
+            [
+                Kind::HANDLES.to_raw(),
+                to_word(handles.len())?,
+                to_word(handles_at)?,
+                to_word(handles_size)?,
+            ],
+        )?;
+    }
+    if !arguments.is_empty() {
+        let size = length
+            .checked_sub(arguments_at)
+            .ok_or(StartError::LengthNotExact)?;
+        put_words(
+            &mut rest,
+            [
+                Kind::ARGUMENTS.to_raw(),
+                to_word(arguments.len())?,
+                to_word(arguments_at)?,
+                to_word(size)?,
+            ],
+        )?;
     }
 
-    let mut entries = [HandleEntry::from_raw(0, Role::GRANT, 0); MAX_GRANTS];
-    for (place, (&handle, slot)) in grants.iter().zip(entries.iter_mut()).enumerate() {
-        let place = u32::try_from(place).map_err(|_| StartError::InvalidRoleArgument)?;
-        *slot = HandleEntry::grant(handle, place);
+    let mut seen = SeenRoles::default();
+    for &entry in handles {
+        validate_handle_entry(entry, &mut seen)?;
+        put(&mut rest, &encode_handle_entry(entry))?;
+    }
+    for argument in arguments {
+        put(&mut rest, &to_word(argument.len())?.to_le_bytes())?;
+        put(&mut rest, argument)?;
+        put(&mut rest, &[0])?;
+    }
+    if !rest.is_empty() {
+        return Err(StartError::LengthNotExact);
     }
 
-    Ok((entries, grants.len()))
+    Ok(length)
+}
+
+fn put_words(rest: &mut &mut [u8], words: [u32; 4]) -> Result<(), StartError> {
+    for word in words {
+        put(rest, &word.to_le_bytes())?;
+    }
+
+    Ok(())
+}
+
+/// Writes `bytes` into the front of `rest` and advances it, failing instead of
+/// silently skipping a write.
+fn put(rest: &mut &mut [u8], bytes: &[u8]) -> Result<(), StartError> {
+    let (slot, behind) = mem::take(rest)
+        .split_at_mut_checked(bytes.len())
+        .ok_or(StartError::BufferTooSmall)?;
+    slot.copy_from_slice(bytes);
+    *rest = behind;
+
+    Ok(())
+}
+
+fn to_word(value: usize) -> Result<u32, StartError> {
+    u32::try_from(value).map_err(|_| StartError::LengthTooLarge)
 }
 
 #[derive(Default)]
@@ -966,69 +596,51 @@ fn validate_handle_entry(entry: HandleEntry, seen: &mut SeenRoles) -> Result<(),
     Ok(())
 }
 
-fn validate_handles(payload: &[u8], count: u32) -> Result<(), StartError> {
-    let expected = count
-        .checked_mul(HANDLE_ENTRY_SIZE_U32)
-        .ok_or(StartError::LengthMismatch)?;
-    let expected = usize::try_from(expected).map_err(|_| StartError::LengthMismatch)?;
-    if payload.len() != expected {
-        return Err(StartError::LengthMismatch);
-    }
-
-    let (chunks, remainder) = payload.as_chunks::<HANDLE_ENTRY_SIZE>();
-    if !remainder.is_empty() {
+fn check_handles(payload: &[u8], count: usize) -> Result<&[[u8; HANDLE_ENTRY_SIZE]], StartError> {
+    let (entries, rest) = payload.as_chunks();
+    if entries.len() != count || !rest.is_empty() {
         return Err(StartError::LengthMismatch);
     }
 
     let mut seen = SeenRoles::default();
-    for chunk in chunks {
-        validate_handle_entry(decode_handle_entry(chunk), &mut seen)?;
+    for entry in entries {
+        validate_handle_entry(decode_handle_entry(entry), &mut seen)?;
     }
 
-    Ok(())
+    Ok(entries)
 }
 
-fn validate_arguments(payload: &[u8], count: u32) -> Result<(), StartError> {
-    let mut cursor = 0usize;
+/// Each argument takes at least `ARGUMENT_OVERHEAD` (5) bytes, so the payload
+/// bounds the loop even when `count` is near `u32::MAX`.
+fn check_arguments(payload: &[u8], count: usize) -> Result<&[u8], StartError> {
+    let mut rest = payload;
     for _ in 0..count {
-        let str_len = read_u32(payload, cursor).ok_or(StartError::LengthMismatch)?;
-        let str_len = usize::try_from(str_len).map_err(|_| StartError::LengthMismatch)?;
-        let data_start = cursor.checked_add(4).ok_or(StartError::LengthMismatch)?;
-        let nul_at = data_start
-            .checked_add(str_len)
-            .ok_or(StartError::LengthMismatch)?;
-        let terminator = *payload.get(nul_at).ok_or(StartError::LengthMismatch)?;
-        if terminator != 0 {
-            return Err(StartError::UnterminatedArgument);
-        }
-        cursor = nul_at.checked_add(1).ok_or(StartError::LengthMismatch)?;
+        (_, rest) = split_argument(rest)?;
     }
-
-    if cursor != payload.len() {
+    if !rest.is_empty() {
         return Err(StartError::LengthMismatch);
     }
 
-    Ok(())
+    Ok(payload)
 }
 
-fn read_u32(bytes: &[u8], at: usize) -> Option<u32> {
-    let chunk: [u8; 4] = bytes.get(at..)?.first_chunk().copied()?;
-    Some(u32::from_le_bytes(chunk))
-}
+/// Splits the first argument string and returns it with the bytes behind its
+/// trailing zero byte.
+fn split_argument(bytes: &[u8]) -> Result<(&[u8], &[u8]), StartError> {
+    let (length, rest) = bytes
+        .split_first_chunk()
+        .ok_or(StartError::LengthMismatch)?;
+    let length =
+        usize::try_from(u32::from_le_bytes(*length)).map_err(|_| StartError::LengthMismatch)?;
+    let (argument, rest) = rest
+        .split_at_checked(length)
+        .ok_or(StartError::LengthMismatch)?;
 
-fn read_item_header(bytes: &[u8], at: usize) -> Result<RawItemHeader, StartError> {
-    let chunk: &[u8; ITEM_SIZE] = bytes
-        .get(at..)
-        .and_then(<[u8]>::first_chunk)
-        .ok_or(StartError::Truncated)?;
-    let mut reader = Reader::new(chunk);
-
-    Ok(RawItemHeader {
-        kind: reader.word(),
-        count: reader.word(),
-        offset: reader.word(),
-        length: reader.word(),
-    })
+    match rest.split_first() {
+        Some((0, behind)) => Ok((argument, behind)),
+        Some(_) => Err(StartError::UnterminatedArgument),
+        None => Err(StartError::LengthMismatch),
+    }
 }
 
 fn decode_handle_entry(bytes: &[u8; HANDLE_ENTRY_SIZE]) -> HandleEntry {
@@ -1049,99 +661,12 @@ fn encode_handle_entry(entry: HandleEntry) -> [u8; HANDLE_ENTRY_SIZE] {
     writer.finish()
 }
 
-fn write_header(dst: &mut [u8], length: u32, item_count: u32) {
-    let mut writer = Writer::<HEADER_SIZE>::new();
-    writer.word(FORMAT);
-    writer.word(length);
-    writer.word(item_count);
-    writer.word(0);
-
-    if let Some(slot) = dst.first_chunk_mut::<HEADER_SIZE>() {
-        *slot = writer.finish();
-    }
-}
-
-fn write_item_header(dst: &mut [u8], at: usize, item: PlannedItem) {
-    let Ok(offset) = u32::try_from(item.offset) else {
-        return;
-    };
-    let Ok(length) = u32::try_from(item.length) else {
-        return;
-    };
-
-    let mut writer = Writer::<ITEM_SIZE>::new();
-    writer.word(item.kind.to_raw());
-    writer.word(item.count);
-    writer.word(offset);
-    writer.word(length);
-
-    if let Some(slot) = dst
-        .get_mut(at..)
-        .and_then(<[u8]>::first_chunk_mut::<ITEM_SIZE>)
-    {
-        *slot = writer.finish();
-    }
-}
-
-fn write_handles_payload(dst: &mut [u8], at: usize, handles: &[HandleEntry]) {
-    let mut cursor = at;
-    for &entry in handles {
-        if let Some(slot) = dst
-            .get_mut(cursor..)
-            .and_then(<[u8]>::first_chunk_mut::<HANDLE_ENTRY_SIZE>)
-        {
-            *slot = encode_handle_entry(entry);
-        }
-        cursor += HANDLE_ENTRY_SIZE;
-    }
-}
-
-fn write_arguments_payload(dst: &mut [u8], at: usize, arguments: &[&[u8]]) {
-    let mut cursor = at;
-    for arg in arguments {
-        let Ok(len_u32) = u32::try_from(arg.len()) else {
-            return;
-        };
-        if let Some(len_slot) = dst.get_mut(cursor..).and_then(<[u8]>::first_chunk_mut::<4>) {
-            *len_slot = len_u32.to_le_bytes();
-        }
-        cursor += 4;
-
-        if let Some(data_slot) = dst.get_mut(cursor..cursor + arg.len()) {
-            data_slot.copy_from_slice(arg);
-        }
-        cursor += arg.len();
-
-        if let Some(nul_slot) = dst.get_mut(cursor) {
-            *nul_slot = 0;
-        }
-        cursor += 1;
-    }
-}
-
-fn zero_gap(dst: &mut [u8], start: usize, end: usize) {
-    if let Some(gap) = dst.get_mut(start..end) {
-        gap.fill(0);
-    }
-}
-
-fn invalidate_header(out: &mut [u8]) {
-    let clear = out.len().min(HEADER_SIZE);
-    if let Some(prefix) = out.get_mut(..clear) {
-        prefix.fill(0);
-    }
-}
-
-const fn align_up(value: usize, align: usize) -> Option<usize> {
-    let Some(sum) = value.checked_add(align - 1) else {
-        return None;
-    };
-
-    Some(sum & !(align - 1))
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    use crate::process::MAX_ARGS;
+
     use super::*;
 
     fn put_u32(buf: &mut [u8], at: usize, value: u32) {
@@ -1152,15 +677,14 @@ mod tests {
         buf[at..at + 8].copy_from_slice(&value.to_le_bytes());
     }
 
-    /// Raw builder used in tests to assemble arbitrary item sequences (including
-    /// unknown kinds and custom item orderings) with aligned offsets and zeroed
-    /// padding between items.
-    fn build_raw_record(items: &[(u32, u32, &[u8])]) -> Vec<u8> {
-        let table_end = HEADER_SIZE + items.len() * ITEM_SIZE;
-        let mut cursor = table_end;
+    fn raw_record(items: &[(u32, u32, &[u8])]) -> Vec<u8> {
+        let mut cursor = HEADER_SIZE + items.len() * ITEM_SIZE;
         let mut offsets = Vec::with_capacity(items.len());
-        for &(_, _, payload) in items {
-            let offset = align_up(cursor, ALIGNMENT).unwrap();
+        for (i, &(_, _, payload)) in items.iter().enumerate() {
+            let mut offset = cursor.next_multiple_of(ALIGNMENT);
+            if i > 0 && offset <= offsets[i - 1] {
+                offset = offsets[i - 1] + ALIGNMENT;
+            }
             offsets.push(offset);
             cursor = offset + payload.len();
         }
@@ -1171,10 +695,8 @@ mod tests {
         put_u32(&mut buf, 8, u32::try_from(items.len()).unwrap());
         put_u32(&mut buf, 12, 0);
 
-        for (index, (&(kind, count, payload), &offset)) in
-            items.iter().zip(offsets.iter()).enumerate()
-        {
-            let dir = HEADER_SIZE + index * ITEM_SIZE;
+        for (i, (&(kind, count, payload), &offset)) in items.iter().zip(&offsets).enumerate() {
+            let dir = HEADER_SIZE + i * ITEM_SIZE;
             put_u32(&mut buf, dir, kind);
             put_u32(&mut buf, dir + 4, count);
             put_u32(&mut buf, dir + 8, u32::try_from(offset).unwrap());
@@ -1185,92 +707,169 @@ mod tests {
         buf
     }
 
-    fn sample_handles() -> Vec<HandleEntry> {
-        vec![
-            HandleEntry::control(Handle::new(0, 1)),
-            HandleEntry::directory(Handle::new(1, 1)),
-            HandleEntry::domain(Handle::new(2, 1)),
-            HandleEntry::grant(Handle::new(3, 2), 0),
-            HandleEntry::grant(Handle::new(4, 2), 3),
-            HandleEntry::new(Handle::new(5, 3), Role::from_raw(USER_ROLE_BASE), 0x42),
-        ]
+    fn pack_handles(entries: &[HandleEntry]) -> Vec<u8> {
+        entries
+            .iter()
+            .flat_map(|&e| encode_handle_entry(e))
+            .collect()
+    }
+
+    fn pack_args(args: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for arg in args {
+            out.extend_from_slice(&u32::try_from(arg.len()).unwrap().to_le_bytes());
+            out.extend_from_slice(arg);
+            out.push(0);
+        }
+        out
+    }
+
+    /// Independent reference oracle for `StartRecord::parse`.
+    fn oracle_accepts(bytes: &[u8]) -> bool {
+        if bytes.len() < 16 {
+            return false;
+        }
+        let u32_at = |s: &[u8], at: usize| u32::from_le_bytes(s[at..at + 4].try_into().unwrap());
+        let u64_at = |s: &[u8], at: usize| u64::from_le_bytes(s[at..at + 8].try_into().unwrap());
+
+        let format = u32_at(bytes, 0);
+        let length = usize::try_from(u32_at(bytes, 4)).unwrap();
+        let items = usize::try_from(u32_at(bytes, 8)).unwrap();
+        let reserved = u32_at(bytes, 12);
+        if format != 1 || reserved != 0 || items > 32 || length > 65_536 {
+            return false;
+        }
+        let table_end = 16 + items * 16;
+        if length < table_end || bytes.len() < length {
+            return false;
+        }
+
+        let block = &bytes[..length];
+        let mut kinds = BTreeSet::new();
+        let mut prev_offset: Option<usize> = None;
+        let mut prev_end = table_end;
+
+        for i in 0..items {
+            let dir = 16 + i * 16;
+            let kind = u32_at(block, dir);
+            let count = usize::try_from(u32_at(block, dir + 4)).unwrap();
+            let offset = usize::try_from(u32_at(block, dir + 8)).unwrap();
+            let size = usize::try_from(u32_at(block, dir + 12)).unwrap();
+
+            if count == 0 || !kinds.insert(kind) || !offset.is_multiple_of(8) || offset < table_end
+            {
+                return false;
+            }
+            if prev_offset.is_some_and(|p| offset <= p) || offset < prev_end {
+                return false;
+            }
+            let Some(end) = offset.checked_add(size) else {
+                return false;
+            };
+            if end > length {
+                return false;
+            }
+
+            let payload = &block[offset..end];
+            if kind == 1 {
+                if count.checked_mul(16) != Some(size) {
+                    return false;
+                }
+                let mut seen_roles = BTreeSet::new();
+                for chunk in payload.as_chunks::<16>().0 {
+                    let handle = u64_at(chunk, 0);
+                    let role = u32_at(chunk, 8);
+                    let arg = u32_at(chunk, 12);
+                    if handle == 0 {
+                        return false;
+                    }
+                    if matches!(role, 1..=3) {
+                        if arg != 0 || !seen_roles.insert((role, 0)) {
+                            return false;
+                        }
+                    } else if role == 16 && (arg >= 4 || !seen_roles.insert((16, arg))) {
+                        return false;
+                    }
+                }
+            } else if kind == 2 {
+                let mut pos = 0usize;
+                for _ in 0..count {
+                    if pos + 4 > payload.len() {
+                        return false;
+                    }
+                    let slen = usize::try_from(u32_at(payload, pos)).unwrap();
+                    pos += 4;
+                    let Some(nul) = pos.checked_add(slen) else {
+                        return false;
+                    };
+                    if nul >= payload.len() || payload[nul] != 0 {
+                        return false;
+                    }
+                    pos = nul + 1;
+                }
+                if pos != payload.len() {
+                    return false;
+                }
+            }
+
+            prev_offset = Some(offset);
+            prev_end = end;
+        }
+
+        prev_end == length
     }
 
     #[test]
     fn constants_and_names_are_fixed() {
-        assert_eq!(ALIGNMENT, 8);
-        assert_eq!(FORMAT, 1);
-        assert_eq!(HEADER_SIZE, 16);
-        assert_eq!(ITEM_SIZE, 16);
-        assert_eq!(HANDLE_ENTRY_SIZE, 16);
-        assert_eq!(MAX_LENGTH, 65_536);
-        assert_eq!(MAX_ITEMS, 32);
-        assert_eq!(USER_ROLE_BASE, 0x1000);
-
-        assert_eq!(Kind::HANDLES.to_raw(), 1);
-        assert_eq!(Kind::ARGUMENTS.to_raw(), 2);
-        assert_eq!(Role::CONTROL.to_raw(), 1);
-        assert_eq!(Role::DIRECTORY.to_raw(), 2);
-        assert_eq!(Role::DOMAIN.to_raw(), 3);
-        assert_eq!(Role::GRANT.to_raw(), 16);
-        assert!(!Role::GRANT.is_user_defined());
-        assert!(!Role::from_raw(0x0fff).is_user_defined());
-        assert!(Role::from_raw(0x1000).is_user_defined());
-        assert!(Role::from_raw(u32::MAX).is_user_defined());
+        assert_eq!(
+            (
+                ALIGNMENT,
+                FORMAT,
+                HEADER_SIZE,
+                ITEM_SIZE,
+                HANDLE_ENTRY_SIZE,
+                MAX_LENGTH,
+                MAX_ITEMS,
+                USER_ROLE_BASE
+            ),
+            (8, 1, 16, 16, 16, 65_536, 32, 0x1000)
+        );
+        assert_eq!((Kind::HANDLES.to_raw(), Kind::ARGUMENTS.to_raw()), (1, 2));
+        assert_eq!(
+            (
+                Role::CONTROL.to_raw(),
+                Role::DIRECTORY.to_raw(),
+                Role::DOMAIN.to_raw(),
+                Role::GRANT.to_raw()
+            ),
+            (1, 2, 3, 16)
+        );
     }
 
     #[test]
     fn layout_matches_hand_written_fixture_byte_by_byte() {
-        // Hand-written fixture:
-        // Header (16 bytes): format=1, length=109, item_count=2, reserved=0
-        // Item 0 (16 bytes): kind=1 (handles), count=3, offset=48, length=48
-        // Item 1 (16 bytes): kind=2 (arguments), count=2, offset=96, length=13
-        // Handles at 48 (48 bytes):
-        //   0: handle=0x0001_0000 (slot 0, gen 1), role=1 (control), arg=0
-        //   1: handle=0x0002_0005 (slot 5, gen 2), role=16 (grant), arg=2
-        //   2: handle=0x0001_0000_0003_0007 (64-bit), role=0x1000, arg=0x1122_3344
-        // Arguments at 96 (13 bytes):
-        //   0: len=3, b"a\0b", NUL  (8 bytes)
-        //   1: len=0, b"", NUL     (5 bytes)
         let fixture: [u8; 109] = [
-            // Header
-            1, 0, 0, 0, // format = 1
-            109, 0, 0, 0, // length = 109
-            2, 0, 0, 0, // item_count = 2
-            0, 0, 0, 0, // reserved = 0
-            // Item 0: handles
-            1, 0, 0, 0, // kind = 1
-            3, 0, 0, 0, // count = 3
-            48, 0, 0, 0, // offset = 48
-            48, 0, 0, 0, // length = 48
-            // Item 1: arguments
-            2, 0, 0, 0, // kind = 2
-            2, 0, 0, 0, // count = 2
-            96, 0, 0, 0, // offset = 96
-            13, 0, 0, 0, // length = 13
-            // Handle 0
-            0, 0, 1, 0, 0, 0, 0, 0, // handle = 0x0001_0000
-            1, 0, 0, 0, // role = 1 (control)
-            0, 0, 0, 0, // arg = 0
-            // Handle 1
-            5, 0, 2, 0, 0, 0, 0, 0, // handle = 0x0002_0005
-            16, 0, 0, 0, // role = 16 (grant)
-            2, 0, 0, 0, // arg = 2
-            // Handle 2
-            7, 0, 3, 0, 1, 0, 0, 0, // handle = 0x0000_0001_0003_0007
-            0, 0x10, 0, 0, // role = 0x1000
-            0x44, 0x33, 0x22, 0x11, // arg = 0x1122_3344
-            // Argument 0: "a\0b"
-            3, 0, 0, 0, b'a', 0, b'b', 0, // Argument 1: ""
-            0, 0, 0, 0, 0,
+            // Header: format=1, length=109, items=2, reserved=0
+            1, 0, 0, 0, 109, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0,
+            // Item 0: handles, count=3, offset=48, length=48
+            1, 0, 0, 0, 3, 0, 0, 0, 48, 0, 0, 0, 48, 0, 0, 0,
+            // Item 1: arguments, count=2, offset=96, length=13
+            2, 0, 0, 0, 2, 0, 0, 0, 96, 0, 0, 0, 13, 0, 0, 0,
+            // Handle 0: handle=0x0001_0000, role=1 (control), arg=0
+            0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+            // Handle 1: handle=0x0002_0005, role=16 (grant), arg=2
+            5, 0, 2, 0, 0, 0, 0, 0, 16, 0, 0, 0, 2, 0, 0, 0,
+            // Handle 2: handle=0x0000_0001_0003_0007, role=0x1000, arg=0x1122_3344
+            7, 0, 3, 0, 1, 0, 0, 0, 0, 0x10, 0, 0, 0x44, 0x33, 0x22, 0x11,
+            // Argument 0: len=3, "a\0b", NUL; Argument 1: len=0, "", NUL
+            3, 0, 0, 0, b'a', 0, b'b', 0, 0, 0, 0, 0, 0,
         ];
 
-        let parsed = StartRecord::parse(&fixture).expect("hand-written fixture is valid");
-        assert_eq!(parsed.as_bytes(), &fixture);
-        assert_eq!(parsed.item_count(), 2);
-        assert_eq!(parsed.handle_count(), 3);
-        assert_eq!(parsed.argument_count(), 2);
-
+        assert_eq!(
+            block_length(fixture.first_chunk().unwrap()),
+            Ok(fixture.len())
+        );
+        let parsed = StartRecord::parse(&fixture).unwrap();
         let handles: Vec<HandleEntry> = parsed.handles().collect();
         assert_eq!(
             handles,
@@ -1281,277 +880,249 @@ mod tests {
             ]
         );
         assert_eq!(handles[0].as_handle(), Some(Handle::new(0, 1)));
-        assert_eq!(handles[1].as_handle(), Some(Handle::new(5, 2)));
         assert_eq!(handles[2].as_handle(), None);
-
-        assert_eq!(parsed.find_role(Role::CONTROL), Some(handles[0]));
-        assert_eq!(parsed.find_role(Role::DIRECTORY), None);
-        assert_eq!(parsed.find_grant(2), Some(handles[1]));
-        assert_eq!(parsed.find_grant(0), None);
-        assert_eq!(parsed.find_role(Role::from_raw(0x1000)), Some(handles[2]));
-
-        let args: Vec<&[u8]> = parsed.arguments().collect();
-        assert_eq!(args, vec![&b"a\0b"[..], &b""[..]]);
-
-        let items: Vec<Item<'_>> = parsed.items().collect();
-        assert_eq!(items.len(), 2);
+        assert_eq!(parsed.find(Role::CONTROL, 0), Some(handles[0]));
+        assert_eq!(parsed.find(Role::GRANT, 2), Some(handles[1]));
+        assert_eq!(parsed.find(Role::GRANT, 0), None);
         assert_eq!(
-            (
-                items[0].kind,
-                items[0].count,
-                items[0].offset,
-                items[0].bytes.len()
-            ),
-            (Kind::HANDLES, 3, 48, 48)
+            parsed.find(Role::from_raw(0x1000), 0x1122_3344),
+            Some(handles[2])
         );
         assert_eq!(
-            (
-                items[1].kind,
-                items[1].count,
-                items[1].offset,
-                items[1].bytes.len()
-            ),
-            (Kind::ARGUMENTS, 2, 96, 13)
+            parsed.kinds().collect::<Vec<_>>(),
+            [Kind::HANDLES, Kind::ARGUMENTS]
+        );
+        assert_eq!(
+            parsed.arguments().collect::<Vec<_>>(),
+            [&b"a\0b"[..], &b""[..]]
         );
 
-        let writer = StartWriter::new(&handles, &[b"a\0b", b""]);
-        assert_eq!(writer.encoded_len(), Ok(fixture.len()));
+        assert_eq!(
+            encoded_len(handles.len(), &[b"a\0b", b""]),
+            Ok(fixture.len())
+        );
         let mut out = vec![0xAAu8; fixture.len()];
-        assert_eq!(writer.write(&mut out), Ok(fixture.len()));
+        assert_eq!(
+            write(&handles, &[b"a\0b", b""], &mut out),
+            Ok(fixture.len())
+        );
         assert_eq!(out, fixture);
     }
 
     #[test]
-    fn spawn_layout_matches_hand_written_fixture_byte_by_byte() {
-        let fixture: [u8; 88] = [
-            // Header: format=1, length=88, items=2, reserved=0
-            1, 0, 0, 0, 88, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0,
-            // Item 0: handles, count=2, offset=48, length=32
-            1, 0, 0, 0, 2, 0, 0, 0, 48, 0, 0, 0, 32, 0, 0, 0,
-            // Item 1: arguments, count=1, offset=80, length=8
-            2, 0, 0, 0, 1, 0, 0, 0, 80, 0, 0, 0, 8, 0, 0, 0,
-            // Grant 0: handle=0x0001_0000, role=16, place=0
-            0, 0, 1, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0,
-            // Grant 1: handle=0x0001_0001, role=16, place=1
-            1, 0, 1, 0, 0, 0, 0, 0, 16, 0, 0, 0, 1, 0, 0, 0, // Arg 0: len=3, "foo", NUL
-            3, 0, 0, 0, b'f', b'o', b'o', 0,
+    fn spawn_record_with_four_grants_and_max_args_round_trips() {
+        let grants = [
+            HandleEntry::grant(Handle::new(0, 1), 0),
+            HandleEntry::grant(Handle::new(1, 1), 1),
+            HandleEntry::grant(Handle::new(2, 1), 2),
+            HandleEntry::grant(Handle::new(3, 1), 3),
         ];
+        let mut arg = [0u8; MAX_ARGS];
+        for (i, byte) in arg.iter_mut().enumerate() {
+            *byte = u8::try_from(i % 251).unwrap();
+        }
+        arg[100] = 0; // Interior NUL inside MAX_ARGS payload.
 
-        let grants = [Handle::new(0, 1), Handle::new(1, 1)];
-        assert_eq!(spawn_len(&grants, b"foo"), Ok(fixture.len()));
-        let mut out = vec![0x55u8; fixture.len()];
-        assert_eq!(write_spawn(&grants, b"foo", &mut out), Ok(fixture.len()));
-        assert_eq!(out, fixture);
+        let args = [arg.as_slice()];
+        // Header (16) + 2 items (32) + 4 handles (64) + len (4) + 256 + NUL (1) = 373.
+        assert_eq!(encoded_len(grants.len(), &args), Ok(373));
+        let mut out = vec![0x55u8; 373];
+        assert_eq!(write(&grants, &args, &mut out), Ok(373));
 
         let parsed = StartRecord::parse(&out).unwrap();
-        assert_eq!(
-            parsed.find_grant(0).and_then(HandleEntry::as_handle),
-            Some(grants[0])
-        );
-        assert_eq!(
-            parsed.find_grant(1).and_then(HandleEntry::as_handle),
-            Some(grants[1])
-        );
-        assert_eq!(parsed.find_grant(2), None);
-        assert_eq!(parsed.arguments().collect::<Vec<_>>(), vec![&b"foo"[..]]);
+        for (place, expected) in grants.iter().enumerate() {
+            assert_eq!(
+                parsed.find(Role::GRANT, u32::try_from(place).unwrap()),
+                Some(*expected)
+            );
+        }
+        assert_eq!(parsed.arguments().collect::<Vec<_>>(), [&arg[..]]);
     }
 
     #[test]
-    fn empty_record_no_arguments_empty_argument_and_interior_nuls() {
-        // Empty record: no handles, no arguments -> 16 bytes, 0 items.
-        let writer = StartWriter::new(&[], &[]);
-        assert_eq!(writer.encoded_len(), Ok(HEADER_SIZE));
-        let mut buf = [0xFFu8; HEADER_SIZE];
-        assert_eq!(writer.write(&mut buf), Ok(HEADER_SIZE));
-        assert_eq!(buf, [1, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        let parsed = StartRecord::parse(&buf).unwrap();
-        assert_eq!(parsed.item_count(), 0);
-        assert_eq!(parsed.handle_count(), 0);
-        assert_eq!(parsed.argument_count(), 0);
-        assert_eq!(parsed.items().len(), 0);
+    fn empty_record_no_arguments_empty_argument_and_unaligned_trailing_input() {
+        // Empty record: 16 bytes, 0 items.
+        assert_eq!(encoded_len(0, &[]), Ok(HEADER_SIZE));
+        let mut empty = [0xFFu8; HEADER_SIZE];
+        assert_eq!(write(&[], &[], &mut empty), Ok(HEADER_SIZE));
+        assert_eq!(empty, [1, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let parsed = StartRecord::parse(&empty).unwrap();
+        assert_eq!(parsed.kinds().len(), 0);
         assert_eq!(parsed.handles().len(), 0);
-        assert_eq!(parsed.arguments().len(), 0);
-
-        // Spawn with empty args emits no arguments item.
-        let grants = [Handle::new(0, 1)];
-        let len = spawn_len(&grants, b"").unwrap();
-        let mut spawn_buf = vec![0u8; len];
-        assert_eq!(write_spawn(&grants, b"", &mut spawn_buf), Ok(len));
-        let parsed = StartRecord::parse(&spawn_buf).unwrap();
-        assert_eq!(parsed.item_count(), 1);
-        assert_eq!(parsed.argument_count(), 0);
         assert_eq!(parsed.arguments().next(), None);
 
-        // One empty argument -> item present with 1 string of length 0 (5 bytes).
-        let empty_arg = StartWriter::new(&[], &[b""]);
-        assert_eq!(empty_arg.encoded_len(), Ok(HEADER_SIZE + ITEM_SIZE + 5));
-        let mut arg_buf = vec![0xAAu8; HEADER_SIZE + ITEM_SIZE + 5];
-        assert_eq!(empty_arg.write(&mut arg_buf), Ok(arg_buf.len()));
-        let parsed = StartRecord::parse(&arg_buf).unwrap();
-        assert_eq!(parsed.item_count(), 1);
-        assert_eq!(parsed.argument_count(), 1);
-        assert_eq!(parsed.arguments().collect::<Vec<_>>(), vec![&b""[..]]);
-
-        // Multiple arguments with interior zero bytes and empty strings.
-        let args: &[&[u8]] = &[b"\0", b"a\0\0b", b"", b"tail\0"];
-        let writer = StartWriter::new(&[], args);
-        let len = writer.encoded_len().unwrap();
-        let mut buf = vec![0xCCu8; len];
-        assert_eq!(writer.write(&mut buf), Ok(len));
-        let parsed = StartRecord::parse(&buf).unwrap();
-        assert_eq!(parsed.arguments().collect::<Vec<_>>(), args);
-    }
-
-    #[test]
-    fn parser_accepts_trailing_bytes_unaligned_input_and_slack_inside_length() {
-        let handles = sample_handles();
-        let args: &[&[u8]] = &[b"one", b"two"];
-        let writer = StartWriter::new(&handles, args);
-        let len = writer.encoded_len().unwrap();
-
-        // Unaligned input with non-zero trailing bytes behind the header length.
-        let mut padded = vec![0xEEu8; len + 37];
-        assert_eq!(writer.write(&mut padded[3..3 + len]), Ok(len));
-
-        for shift in 0..8 {
-            let mut shifted = vec![0xDDu8; shift + len + 17];
-            shifted[shift..shift + len].copy_from_slice(&padded[3..3 + len]);
-            let parsed = StartRecord::parse(&shifted[shift..]).unwrap();
-            assert_eq!(parsed.as_bytes().len(), len);
-            assert_eq!(parsed.handles().collect::<Vec<_>>(), handles);
-            assert_eq!(parsed.arguments().collect::<Vec<_>>(), args);
+        // One empty argument vs multiple arguments with interior zero bytes.
+        let cases: &[&[&[u8]]] = &[&[b""], &[b"\0", b"a\0\0b", b"", b"tail\0"]];
+        for &args in cases {
+            let len = encoded_len(0, args).unwrap();
+            let mut buf = vec![0xCCu8; len + 19];
+            assert_eq!(write(&[], args, &mut buf[3..3 + len]), Ok(len));
+            for shift in 0..8 {
+                let mut shifted = vec![0xDDu8; shift + len + 11];
+                shifted[shift..shift + len].copy_from_slice(&buf[3..3 + len]);
+                let parsed = StartRecord::parse(&shifted[shift..]).unwrap();
+                assert_eq!(parsed.arguments().collect::<Vec<_>>(), args);
+            }
         }
 
-        // Trailing slack inside header.length (e.g. rounded up to a multiple of 8)
-        // and non-zero gap bytes between items are accepted by the parser.
-        let arg_payload = [2, 0, 0, 0, b'h', b'i', 0]; // 7 bytes, needs 1 byte gap before next item
-        let handle_payload = encode_handle_entry(HandleEntry::control(Handle::new(0, 1)));
-        let mut record = build_raw_record(&[
-            (Kind::ARGUMENTS.to_raw(), 1, &arg_payload),
-            (Kind::HANDLES.to_raw(), 1, &handle_payload),
-        ]);
-        // Byte 55 is the 1-byte alignment gap between arguments (48..55) and handles (56..72).
-        assert_eq!(record[55], 0);
-        record[55] = 0x99;
-        // Extend header.length by 8 slack bytes.
-        let new_len = record.len() + 8;
-        record.resize(new_len, 0x77);
-        put_u32(&mut record, 4, u32::try_from(new_len).unwrap());
-
-        let parsed = StartRecord::parse(&record).unwrap();
-        assert_eq!(parsed.as_bytes().len(), new_len);
-        assert_eq!(parsed.arguments().collect::<Vec<_>>(), vec![&b"hi"[..]]);
+        // Non-zero gap bytes between items are accepted by the parser.
+        let arg_bytes = pack_args(&[b"hi"]); // 7 bytes at 48..55, gap byte at 55.
+        let handle_bytes = pack_handles(&[HandleEntry::control(Handle::new(0, 1))]);
+        let mut gapped = raw_record(&[(2, 1, &arg_bytes), (1, 1, &handle_bytes)]);
+        assert_eq!(gapped[55], 0);
+        gapped[55] = 0x99;
+        let parsed = StartRecord::parse(&gapped).unwrap();
+        assert_eq!(parsed.arguments().collect::<Vec<_>>(), [&b"hi"[..]]);
         assert_eq!(
-            parsed.find_role(Role::CONTROL),
+            parsed.find(Role::CONTROL, 0),
             Some(HandleEntry::control(Handle::new(0, 1)))
         );
     }
 
     #[test]
     fn valid_block_cut_at_every_length_is_refused() {
-        let handles = encode_handle_entry(HandleEntry::control(Handle::new(0, 1)));
-        let args = [2, 0, 0, 0, b'o', b'k', 0];
-        let unknown = [0x11, 0x22, 0x33];
-        let block = build_raw_record(&[
-            (Kind::HANDLES.to_raw(), 1, &handles),
-            (Kind::ARGUMENTS.to_raw(), 1, &args),
-            (99, 1, &unknown),
-        ]);
-
+        let h = pack_handles(&[HandleEntry::control(Handle::new(0, 1))]);
+        let a = pack_args(&[b"ok"]);
+        let block = raw_record(&[(1, 1, &h), (2, 1, &a), (99, 1, &[1, 2, 3])]);
         assert!(StartRecord::parse(&block).is_ok());
+
         for cut in 0..block.len() {
             assert_eq!(
                 StartRecord::parse(&block[..cut]).unwrap_err(),
-                StartError::Truncated,
-                "cut at {cut} of {}",
-                block.len()
+                StartError::Truncated
             );
         }
     }
 
     #[test]
-    fn each_rule_broken_alone_returns_its_error() {
-        let h_bytes = encode_handle_entry(HandleEntry::control(Handle::new(0, 1)));
-        let a_bytes = [2, 0, 0, 0, b'h', b'i', 0];
-        let base = build_raw_record(&[
-            (Kind::HANDLES.to_raw(), 1, &h_bytes),
-            (Kind::ARGUMENTS.to_raw(), 1, &a_bytes),
-        ]);
-        assert!(StartRecord::parse(&base).is_ok());
-
-        // Format != 1
-        for bad in [0, 2, u32::MAX] {
-            let mut b = base.clone();
-            put_u32(&mut b, 0, bad);
+    fn exact_length_is_enforced_in_both_directions() {
+        // 0 items: 0..15 -> LengthTooShort, 16 -> Ok, 17..=65_536 -> LengthNotExact.
+        for bad_short in 0..16u32 {
+            let mut h = [0u8; HEADER_SIZE];
+            put_u32(&mut h, 0, FORMAT);
+            put_u32(&mut h, 4, bad_short);
+            assert_eq!(block_length(&h).unwrap_err(), StartError::LengthTooShort);
             assert_eq!(
-                StartRecord::parse(&b).unwrap_err(),
-                StartError::UnsupportedFormat
-            );
-        }
-
-        // Reserved != 0
-        for bad in [1, 1 << 31, u32::MAX] {
-            let mut b = base.clone();
-            put_u32(&mut b, 12, bad);
-            assert_eq!(
-                StartRecord::parse(&b).unwrap_err(),
-                StartError::ReservedFieldNonZero
-            );
-        }
-
-        // Length > 64 KiB
-        for bad in [MAX_LENGTH_U32 + 1, MAX_LENGTH_U32 + 8, u32::MAX] {
-            let mut b = base.clone();
-            put_u32(&mut b, 4, bad);
-            assert_eq!(
-                StartRecord::parse(&b).unwrap_err(),
-                StartError::LengthTooLarge
-            );
-        }
-
-        // Item count > 32
-        for bad in [MAX_ITEMS_U32 + 1, u32::MAX] {
-            let mut b = base.clone();
-            put_u32(&mut b, 8, bad);
-            assert_eq!(
-                StartRecord::parse(&b).unwrap_err(),
-                StartError::TooManyItems
-            );
-        }
-
-        // Length < table_end (header + 2 items = 48)
-        for bad in [0, 15, 16, 47] {
-            let mut b = base.clone();
-            put_u32(&mut b, 4, bad);
-            assert_eq!(
-                StartRecord::parse(&b).unwrap_err(),
+                StartRecord::parse(&h).unwrap_err(),
                 StartError::LengthTooShort
             );
         }
-
-        // Zero count: handles, arguments, and unknown kind.
-        for (kind, payload) in [(1, &h_bytes[..]), (2, &a_bytes[..]), (77, &[1, 2, 3][..])] {
-            let b = build_raw_record(&[(kind, 0, payload)]);
-            assert_eq!(StartRecord::parse(&b).unwrap_err(), StartError::ZeroCount);
+        for bad_long in [17usize, 24, MAX_LENGTH] {
+            let mut buf = vec![0u8; bad_long];
+            put_u32(&mut buf, 0, FORMAT);
+            put_u32(&mut buf, 4, u32::try_from(bad_long).unwrap());
+            assert_eq!(
+                StartRecord::parse(&buf).unwrap_err(),
+                StartError::LengthNotExact
+            );
         }
 
-        // Duplicate kinds: handles, arguments, and unknown kinds (including 0).
-        for (kind, payload) in [
-            (1, &h_bytes[..]),
-            (2, &a_bytes[..]),
-            (99, &[1][..]),
-            (0, &[2][..]),
-        ] {
-            let b = build_raw_record(&[(kind, 1, payload), (kind, 1, payload)]);
+        // With items: shorter than end -> ItemOutOfBounds, longer than end -> LengthNotExact.
+        let h = [HandleEntry::control(Handle::new(1, 2))];
+        let mut base = vec![0u8; encoded_len(1, &[b"ab"]).unwrap()];
+        write(&h, &[b"ab"], &mut base).unwrap(); // 71 bytes
+        assert_eq!(base.len(), 71);
+
+        let mut shorter = base.clone();
+        put_u32(&mut shorter, 4, 70);
+        assert_eq!(
+            StartRecord::parse(&shorter).unwrap_err(),
+            StartError::ItemOutOfBounds
+        );
+
+        for padded_len in [72usize, 80] {
+            let mut padded = base.clone();
+            padded.resize(padded_len, 0);
+            put_u32(&mut padded, 4, u32::try_from(padded_len).unwrap());
+            assert_eq!(
+                StartRecord::parse(&padded).unwrap_err(),
+                StartError::LengthNotExact
+            );
+        }
+
+        // Dropping the last item from item_count leaves unowned bytes behind -> LengthNotExact.
+        let mut dropped = base.clone();
+        put_u32(&mut dropped, 8, 1);
+        assert_eq!(
+            StartRecord::parse(&dropped).unwrap_err(),
+            StartError::LengthNotExact
+        );
+
+        // Unknown zero-length item at the end: exact length passes, +8 fails.
+        let mut zero_end = raw_record(&[(55, 1, &[])]);
+        assert_eq!(zero_end.len(), 32);
+        assert!(StartRecord::parse(&zero_end).is_ok());
+        zero_end.resize(40, 0);
+        put_u32(&mut zero_end, 4, 40);
+        assert_eq!(
+            StartRecord::parse(&zero_end).unwrap_err(),
+            StartError::LengthNotExact
+        );
+    }
+
+    #[test]
+    fn each_rule_broken_alone_returns_its_error() {
+        let h = pack_handles(&[HandleEntry::control(Handle::new(0, 1))]);
+        let a = pack_args(&[b"hi"]);
+        let base = raw_record(&[(1, 1, &h), (2, 1, &a)]);
+
+        // Header field violations: (field_offset, bad_value, expected_error).
+        let header_cases: &[(usize, u32, StartError)] = &[
+            (0, 0, StartError::UnsupportedFormat),
+            (0, 2, StartError::UnsupportedFormat),
+            (0, u32::MAX, StartError::UnsupportedFormat),
+            (12, 1, StartError::ReservedFieldNonZero),
+            (12, 1 << 31, StartError::ReservedFieldNonZero),
+            (
+                4,
+                u32::try_from(MAX_LENGTH + 1).unwrap(),
+                StartError::LengthTooLarge,
+            ),
+            (
+                4,
+                u32::try_from(MAX_LENGTH + 8).unwrap(),
+                StartError::LengthTooLarge,
+            ),
+            (4, u32::MAX, StartError::LengthTooLarge),
+            (
+                8,
+                u32::try_from(MAX_ITEMS + 1).unwrap(),
+                StartError::TooManyItems,
+            ),
+            (8, u32::MAX, StartError::TooManyItems),
+            (4, 0, StartError::LengthTooShort),
+            (4, 47, StartError::LengthTooShort),
+        ];
+        for &(at, val, err) in header_cases {
+            let mut b = base.clone();
+            put_u32(&mut b, at, val);
+            assert_eq!(StartRecord::parse(&b).unwrap_err(), err);
+        }
+
+        // Zero count and duplicate kinds (adjacent and non-adjacent, known and unknown).
+        for (kind, payload) in [(1, &h[..]), (2, &a[..]), (77, &[1, 2, 3][..])] {
+            assert_eq!(
+                StartRecord::parse(&raw_record(&[(kind, 0, payload)])).unwrap_err(),
+                StartError::ZeroCount
+            );
+        }
+        let dup_records = [
+            raw_record(&[(1, 1, &h), (1, 1, &h)]),
+            raw_record(&[(2, 1, &a), (2, 1, &a)]),
+            raw_record(&[(0, 1, &[1]), (0, 1, &[2])]),
+            raw_record(&[(1, 1, &h), (2, 1, &a), (1, 1, &h)]),
+            raw_record(&[(99, 1, &[1]), (1, 1, &h), (99, 1, &[2])]),
+        ];
+        for b in dup_records {
             assert_eq!(
                 StartRecord::parse(&b).unwrap_err(),
                 StartError::DuplicateKind
             );
         }
 
-        // Unaligned item offset.
+        // Alignment, before table_end, ordering, overlap, out of bounds.
         for delta in [1u32, 4, 7] {
-            let mut b = build_raw_record(&[(99, 1, &[0u8; 16])]);
+            let mut b = raw_record(&[(99, 1, &[0u8; 16])]);
             put_u32(&mut b, HEADER_SIZE + 8, 32 + delta);
             put_u32(&mut b, HEADER_SIZE + 12, 8);
             assert_eq!(
@@ -1559,18 +1130,14 @@ mod tests {
                 StartError::OffsetUnaligned
             );
         }
-
-        // Item offset before end of item directory (table_end = 48, offset = 32).
-        let mut b = base.clone();
-        put_u32(&mut b, HEADER_SIZE + 8, 32);
+        let mut before_table = base.clone();
+        put_u32(&mut before_table, HEADER_SIZE + 8, 32);
         assert_eq!(
-            StartRecord::parse(&b).unwrap_err(),
+            StartRecord::parse(&before_table).unwrap_err(),
             StartError::ItemBeforeTableEnd
         );
 
-        // Items not listed by rising offset (descending and equal).
-        let mut descending = build_raw_record(&[(10, 1, &[1; 8]), (11, 1, &[2; 8])]);
-        // Swap offsets 48 and 56.
+        let mut descending = raw_record(&[(10, 1, &[1; 8]), (11, 1, &[2; 8])]);
         put_u32(&mut descending, HEADER_SIZE + 8, 56);
         put_u32(&mut descending, HEADER_SIZE + ITEM_SIZE + 8, 48);
         assert_eq!(
@@ -1578,33 +1145,24 @@ mod tests {
             StartError::ItemsNotOrdered
         );
 
-        let mut equal_zero_len = build_raw_record(&[(10, 1, &[]), (11, 1, &[2; 8])]);
-        put_u32(&mut equal_zero_len, HEADER_SIZE + ITEM_SIZE + 8, 48);
+        let mut equal_off = raw_record(&[(10, 1, &[]), (11, 1, &[2; 8])]);
+        put_u32(&mut equal_off, HEADER_SIZE + ITEM_SIZE + 8, 48);
         assert_eq!(
-            StartRecord::parse(&equal_zero_len).unwrap_err(),
+            StartRecord::parse(&equal_off).unwrap_err(),
             StartError::ItemsNotOrdered
         );
 
-        // Overlapping items: item 0 at 48..72 (24 bytes), item 1 at 56..72 (16 bytes).
-        let mut overlapping = build_raw_record(&[(10, 1, &[1; 24]), (11, 1, &[2; 16])]);
-        put_u32(&mut overlapping, HEADER_SIZE + ITEM_SIZE + 8, 56);
+        let mut overlap = raw_record(&[(10, 1, &[1; 24]), (11, 1, &[2; 16])]);
+        put_u32(&mut overlap, HEADER_SIZE + ITEM_SIZE + 8, 56);
         assert_eq!(
-            StartRecord::parse(&overlapping).unwrap_err(),
+            StartRecord::parse(&overlap).unwrap_err(),
             StartError::ItemsOverlap
-        );
-
-        // Item extends past block length.
-        let mut past_end = base.clone();
-        put_u32(&mut past_end, 4, u32::try_from(base.len() - 1).unwrap());
-        assert_eq!(
-            StartRecord::parse(&past_end).unwrap_err(),
-            StartError::ItemOutOfBounds
         );
 
         // Handles length mismatch.
         for bad_len in [0u32, 15, 17, 32] {
-            let mut b = build_raw_record(&[(Kind::HANDLES.to_raw(), 1, &[0u8; 32])]);
-            b[32..48].copy_from_slice(&h_bytes);
+            let mut b = raw_record(&[(1, 1, &[0u8; 32])]);
+            b[32..48].copy_from_slice(&h);
             put_u32(&mut b, HEADER_SIZE + 12, bad_len);
             assert_eq!(
                 StartRecord::parse(&b).unwrap_err(),
@@ -1612,405 +1170,242 @@ mod tests {
             );
         }
 
-        // Zero handle.
-        let zero_h = encode_handle_entry(HandleEntry::from_raw(0, Role::CONTROL, 0));
-        let b = build_raw_record(&[(Kind::HANDLES.to_raw(), 1, &zero_h)]);
-        assert_eq!(StartRecord::parse(&b).unwrap_err(), StartError::ZeroHandle);
-
-        // Non-zero argument for roles 1 to 3.
-        for role in [Role::CONTROL, Role::DIRECTORY, Role::DOMAIN] {
-            let bad = encode_handle_entry(HandleEntry::new(Handle::new(0, 1), role, 1));
-            let b = build_raw_record(&[(Kind::HANDLES.to_raw(), 1, &bad)]);
-            assert_eq!(
-                StartRecord::parse(&b).unwrap_err(),
-                StartError::InvalidRoleArgument
-            );
+        // Handle entry violations (including second-entry zero handle and
+        // non-adjacent duplicate roles with an unknown role in between).
+        let c0 = HandleEntry::control(Handle::new(0, 1));
+        let d0 = HandleEntry::directory(Handle::new(1, 1));
+        let m0 = HandleEntry::domain(Handle::new(2, 1));
+        let g0 = HandleEntry::grant(Handle::new(3, 1), 0);
+        let custom = HandleEntry::new(Handle::new(4, 1), Role::from_raw(0x1000), 7);
+        let handle_cases: &[(&[HandleEntry], StartError)] = &[
+            (
+                &[HandleEntry::from_raw(0, Role::CONTROL, 0)],
+                StartError::ZeroHandle,
+            ),
+            (
+                &[c0, HandleEntry::from_raw(0, Role::DIRECTORY, 0)],
+                StartError::ZeroHandle,
+            ),
+            (
+                &[g0, HandleEntry::from_raw(0, Role::GRANT, 1)],
+                StartError::ZeroHandle,
+            ),
+            (
+                &[HandleEntry::new(Handle::new(0, 1), Role::CONTROL, 1)],
+                StartError::InvalidRoleArgument,
+            ),
+            (
+                &[HandleEntry::new(Handle::new(0, 1), Role::DIRECTORY, 1)],
+                StartError::InvalidRoleArgument,
+            ),
+            (
+                &[HandleEntry::new(Handle::new(0, 1), Role::DOMAIN, 1)],
+                StartError::InvalidRoleArgument,
+            ),
+            (
+                &[HandleEntry::grant(Handle::new(0, 1), 4)],
+                StartError::InvalidRoleArgument,
+            ),
+            (
+                &[HandleEntry::grant(Handle::new(0, 1), u32::MAX)],
+                StartError::InvalidRoleArgument,
+            ),
+            (
+                &[c0, HandleEntry::control(Handle::new(5, 1))],
+                StartError::DuplicateRole,
+            ),
+            (
+                &[c0, custom, HandleEntry::control(Handle::new(5, 1))],
+                StartError::DuplicateRole,
+            ),
+            (
+                &[d0, custom, HandleEntry::directory(Handle::new(5, 1))],
+                StartError::DuplicateRole,
+            ),
+            (
+                &[m0, custom, HandleEntry::domain(Handle::new(5, 1))],
+                StartError::DuplicateRole,
+            ),
+            (
+                &[g0, HandleEntry::grant(Handle::new(5, 1), 0)],
+                StartError::DuplicateRole,
+            ),
+            (
+                &[
+                    HandleEntry::grant(Handle::new(0, 1), 3),
+                    HandleEntry::grant(Handle::new(1, 1), 3),
+                ],
+                StartError::DuplicateRole,
+            ),
+        ];
+        for &(entries, err) in handle_cases {
+            let payload = pack_handles(entries);
+            let b = raw_record(&[(1, u32::try_from(entries.len()).unwrap(), &payload)]);
+            assert_eq!(StartRecord::parse(&b).unwrap_err(), err);
         }
 
-        // Grant place out of range (4, 5, u32::MAX).
-        for place in [4, 5, u32::MAX] {
-            let bad = encode_handle_entry(HandleEntry::grant(Handle::new(0, 1), place));
-            let b = build_raw_record(&[(Kind::HANDLES.to_raw(), 1, &bad)]);
-            assert_eq!(
-                StartRecord::parse(&b).unwrap_err(),
-                StartError::InvalidRoleArgument
-            );
+        // Argument violations (including second string missing trailing zero).
+        let arg_cases: &[(u32, &[u8], StartError)] = &[
+            (1, &[2, 0, 0, 0, b'h', b'i'], StartError::LengthMismatch),
+            (
+                1,
+                &[2, 0, 0, 0, b'h', b'i', 1],
+                StartError::UnterminatedArgument,
+            ),
+            (
+                2,
+                &[1, 0, 0, 0, b'a', 0, 1, 0, 0, 0, b'b', 1],
+                StartError::UnterminatedArgument,
+            ),
+            (
+                1,
+                &[2, 0, 0, 0, b'h', b'i', 0, 0],
+                StartError::LengthMismatch,
+            ),
+            (2, &[2, 0, 0, 0, b'h', b'i', 0], StartError::LengthMismatch),
+            (
+                1,
+                &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                StartError::LengthMismatch,
+            ),
+            (1, &[0, 0, 0], StartError::LengthMismatch),
+        ];
+        for &(count, payload, err) in arg_cases {
+            let b = raw_record(&[(2, count, payload)]);
+            assert_eq!(StartRecord::parse(&b).unwrap_err(), err);
         }
-
-        // Duplicate roles 1 to 3.
-        for role in [Role::CONTROL, Role::DIRECTORY, Role::DOMAIN] {
-            let mut pair = Vec::new();
-            pair.extend_from_slice(&encode_handle_entry(HandleEntry::new(
-                Handle::new(0, 1),
-                role,
-                0,
-            )));
-            pair.extend_from_slice(&encode_handle_entry(HandleEntry::new(
-                Handle::new(1, 1),
-                role,
-                0,
-            )));
-            let b = build_raw_record(&[(Kind::HANDLES.to_raw(), 2, &pair)]);
-            assert_eq!(
-                StartRecord::parse(&b).unwrap_err(),
-                StartError::DuplicateRole
-            );
-        }
-
-        // Duplicate grant place for each place 0..4.
-        for place in 0..4u32 {
-            let mut pair = Vec::new();
-            pair.extend_from_slice(&encode_handle_entry(HandleEntry::grant(
-                Handle::new(0, 1),
-                place,
-            )));
-            pair.extend_from_slice(&encode_handle_entry(HandleEntry::grant(
-                Handle::new(1, 1),
-                place,
-            )));
-            let b = build_raw_record(&[(Kind::HANDLES.to_raw(), 2, &pair)]);
-            assert_eq!(
-                StartRecord::parse(&b).unwrap_err(),
-                StartError::DuplicateRole
-            );
-        }
-
-        // Arguments: missing NUL (too short), non-zero terminator, trailing byte,
-        // count too high, count too low, truncated length prefix.
-        let missing_nul =
-            build_raw_record(&[(Kind::ARGUMENTS.to_raw(), 1, &[2, 0, 0, 0, b'h', b'i'])]);
-        assert_eq!(
-            StartRecord::parse(&missing_nul).unwrap_err(),
-            StartError::LengthMismatch
-        );
-
-        let bad_nul =
-            build_raw_record(&[(Kind::ARGUMENTS.to_raw(), 1, &[2, 0, 0, 0, b'h', b'i', 1])]);
-        assert_eq!(
-            StartRecord::parse(&bad_nul).unwrap_err(),
-            StartError::UnterminatedArgument
-        );
-
-        let trailing =
-            build_raw_record(&[(Kind::ARGUMENTS.to_raw(), 1, &[2, 0, 0, 0, b'h', b'i', 0, 0])]);
-        assert_eq!(
-            StartRecord::parse(&trailing).unwrap_err(),
-            StartError::LengthMismatch
-        );
-
-        let too_few =
-            build_raw_record(&[(Kind::ARGUMENTS.to_raw(), 2, &[2, 0, 0, 0, b'h', b'i', 0])]);
-        assert_eq!(
-            StartRecord::parse(&too_few).unwrap_err(),
-            StartError::LengthMismatch
-        );
-
-        let too_many =
-            build_raw_record(&[(Kind::ARGUMENTS.to_raw(), 1, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0])]);
-        assert_eq!(
-            StartRecord::parse(&too_many).unwrap_err(),
-            StartError::LengthMismatch
-        );
-
-        let short_prefix = build_raw_record(&[(Kind::ARGUMENTS.to_raw(), 1, &[0, 0, 0])]);
-        assert_eq!(
-            StartRecord::parse(&short_prefix).unwrap_err(),
-            StartError::LengthMismatch
-        );
     }
 
     #[test]
     fn changing_every_field_of_a_valid_block_behaves_as_specified() {
-        let handles = [HandleEntry::control(Handle::new(1, 2))];
-        let args: &[&[u8]] = &[b"ab"];
-        let writer = StartWriter::new(&handles, args);
-        let len = writer.encoded_len().unwrap();
-        let mut base = vec![0u8; len];
-        assert_eq!(writer.write(&mut base), Ok(len));
-        // Layout: header 0..16, item0 (handles) 16..32, item1 (args) 32..48,
-        // handles payload 48..64, args payload 64..71. Total = 71.
-        assert_eq!(len, 71);
+        let h = [HandleEntry::control(Handle::new(1, 2))];
+        let mut base = vec![0u8; encoded_len(1, &[b"ab"]).unwrap()];
+        write(&h, &[b"ab"], &mut base).unwrap(); // 71 bytes
 
-        // 1. Header fields (0, 4, 8, 12)
-        let mut b = base.clone();
-        put_u32(&mut b, 0, 2);
-        assert_eq!(
-            StartRecord::parse(&b).unwrap_err(),
-            StartError::UnsupportedFormat
-        );
+        let err_mutations: &[(usize, u32, StartError)] = &[
+            (0, 2, StartError::UnsupportedFormat),
+            (4, 70, StartError::ItemOutOfBounds),
+            (4, 72, StartError::Truncated),
+            (8, 1, StartError::LengthNotExact),
+            (8, 3, StartError::ItemBeforeTableEnd),
+            (12, 1, StartError::ReservedFieldNonZero),
+            (16, 2, StartError::LengthMismatch), // item 0 becomes arguments over handle bytes
+            (20, 2, StartError::LengthMismatch),
+            (24, 56, StartError::ItemOutOfBounds),
+            (28, 15, StartError::LengthMismatch),
+            (32, 1, StartError::DuplicateKind),
+            (36, 2, StartError::LengthMismatch),
+            (40, 65, StartError::OffsetUnaligned),
+            (44, 6, StartError::LengthMismatch),
+            (60, 1, StartError::InvalidRoleArgument),
+            (64, 1, StartError::UnterminatedArgument),
+        ];
+        for &(at, val, err) in err_mutations {
+            let mut b = base.clone();
+            put_u32(&mut b, at, val);
+            assert_eq!(
+                StartRecord::parse(&b).unwrap_err(),
+                err,
+                "at={at} val={val}"
+            );
+        }
 
-        let mut b = base.clone();
-        put_u32(&mut b, 4, 70);
-        assert_eq!(
-            StartRecord::parse(&b).unwrap_err(),
-            StartError::ItemOutOfBounds
-        );
-
-        let mut b = base.clone();
-        put_u32(&mut b, 4, 72);
-        assert_eq!(StartRecord::parse(&b).unwrap_err(), StartError::Truncated);
-
-        let mut b = base.clone();
-        put_u32(&mut b, 8, 1);
-        let parsed = StartRecord::parse(&b).unwrap();
-        assert_eq!(parsed.item_count(), 1);
-        assert_eq!(parsed.argument_count(), 0);
-
-        let mut b = base.clone();
-        put_u32(&mut b, 8, 3);
-        // With 3 items, table_end becomes 64, so item 0 at offset 48 lies inside the directory.
-        assert_eq!(
-            StartRecord::parse(&b).unwrap_err(),
-            StartError::ItemBeforeTableEnd
-        );
-
-        let mut b = base.clone();
-        put_u32(&mut b, 12, 1);
-        assert_eq!(
-            StartRecord::parse(&b).unwrap_err(),
-            StartError::ReservedFieldNonZero
-        );
-
-        // 2. Item 0 directory fields (16: kind, 20: count, 24: offset, 28: length)
-        let mut b = base.clone();
-        put_u32(&mut b, 16, 2); // collides with item 1
-        assert_eq!(
-            StartRecord::parse(&b).unwrap_err(),
-            StartError::DuplicateKind
-        );
-
-        let mut b = base.clone();
-        put_u32(&mut b, 16, 77); // unknown kind: accepted, handles absent
-        let parsed = StartRecord::parse(&b).unwrap();
-        assert_eq!(parsed.handle_count(), 0);
-        assert_eq!(parsed.items().next().unwrap().kind, Kind::from_raw(77));
-
-        let mut b = base.clone();
-        put_u32(&mut b, 20, 2); // count != length/16
-        assert_eq!(
-            StartRecord::parse(&b).unwrap_err(),
-            StartError::LengthMismatch
-        );
-
-        let mut b = base.clone();
-        put_u32(&mut b, 24, 56); // 56 + 16 = 72 > 71
-        assert_eq!(
-            StartRecord::parse(&b).unwrap_err(),
-            StartError::ItemOutOfBounds
-        );
-
-        let mut b = base.clone();
-        put_u32(&mut b, 28, 15); // length != count*16
-        assert_eq!(
-            StartRecord::parse(&b).unwrap_err(),
-            StartError::LengthMismatch
-        );
-
-        // 3. Item 1 directory fields (32: kind, 36: count, 40: offset, 44: length)
-        let mut b = base.clone();
-        put_u32(&mut b, 32, 1); // collides with item 0
-        assert_eq!(
-            StartRecord::parse(&b).unwrap_err(),
-            StartError::DuplicateKind
-        );
-
-        let mut b = base.clone();
-        put_u32(&mut b, 36, 2); // count too large
-        assert_eq!(
-            StartRecord::parse(&b).unwrap_err(),
-            StartError::LengthMismatch
-        );
-
-        let mut b = base.clone();
-        put_u32(&mut b, 40, 65); // unaligned
-        assert_eq!(
-            StartRecord::parse(&b).unwrap_err(),
-            StartError::OffsetUnaligned
-        );
-
-        let mut b = base.clone();
-        put_u32(&mut b, 44, 6); // length too short for "ab\0"
-        assert_eq!(
-            StartRecord::parse(&b).unwrap_err(),
-            StartError::LengthMismatch
-        );
-
-        // 4. Handle entry fields (48: handle, 56: role, 60: argument)
+        // Handle=0, bad arg terminator, and valid single-field mutations.
         let mut b = base.clone();
         put_u64(&mut b, 48, 0);
         assert_eq!(StartRecord::parse(&b).unwrap_err(), StartError::ZeroHandle);
 
         let mut b = base.clone();
+        b[70] = 1;
+        assert_eq!(
+            StartRecord::parse(&b).unwrap_err(),
+            StartError::UnterminatedArgument
+        );
+
+        let mut b = base.clone();
+        put_u32(&mut b, 16, 77);
+        assert_eq!(
+            StartRecord::parse(&b).unwrap().kinds().collect::<Vec<_>>(),
+            [Kind::from_raw(77), Kind::ARGUMENTS]
+        );
+
+        let mut b = base.clone();
         put_u64(&mut b, 48, 0x0009_0008);
-        assert_eq!(
-            StartRecord::parse(&b)
-                .unwrap()
-                .handles()
-                .next()
-                .unwrap()
-                .handle,
-            0x0009_0008
-        );
-
-        let mut b = base.clone();
         put_u32(&mut b, 56, 0x2000);
-        assert_eq!(
-            StartRecord::parse(&b)
-                .unwrap()
-                .handles()
-                .next()
-                .unwrap()
-                .role,
-            Role::from_raw(0x2000)
-        );
-
-        let mut b = base.clone();
-        put_u32(&mut b, 60, 1); // non-zero argument for role CONTROL
-        assert_eq!(
-            StartRecord::parse(&b).unwrap_err(),
-            StartError::InvalidRoleArgument
-        );
-
-        // 5. Argument fields (64: str_len, 68..70: bytes, 70: NUL)
-        let mut b = base.clone();
-        put_u32(&mut b, 64, 1); // leaves trailing byte
-        assert_eq!(
-            StartRecord::parse(&b).unwrap_err(),
-            StartError::UnterminatedArgument
-        );
-
-        let mut b = base.clone();
         b[68] = b'z';
+        let parsed = StartRecord::parse(&b).unwrap();
         assert_eq!(
-            StartRecord::parse(&b).unwrap().arguments().next(),
-            Some(&b"zb"[..])
+            parsed.find(Role::from_raw(0x2000), 0),
+            Some(HandleEntry::from_raw(
+                0x0009_0008,
+                Role::from_raw(0x2000),
+                0
+            ))
         );
-
-        let mut b = base.clone();
-        b[70] = 0x01;
-        assert_eq!(
-            StartRecord::parse(&b).unwrap_err(),
-            StartError::UnterminatedArgument
-        );
+        assert_eq!(parsed.arguments().collect::<Vec<_>>(), [&b"zb"[..]]);
     }
 
     #[test]
-    fn unknown_kinds_and_unknown_roles_are_accepted_and_preserved() {
+    fn unknown_kinds_unknown_roles_and_32_item_limit() {
         let handles = [
             HandleEntry::from_raw(1, Role::from_raw(0), 99),
             HandleEntry::from_raw(2, Role::from_raw(4), 100),
             HandleEntry::from_raw(3, Role::from_raw(15), 101),
             HandleEntry::from_raw(4, Role::from_raw(17), 102),
-            HandleEntry::from_raw(5, Role::from_raw(0x0fff), 103),
+            HandleEntry::from_raw(5, Role::from_raw(0x1000), 1),
             HandleEntry::from_raw(6, Role::from_raw(0x1000), 1),
-            HandleEntry::from_raw(7, Role::from_raw(0x1000), 1),
-            HandleEntry::from_raw(8, Role::from_raw(u32::MAX), u32::MAX),
+            HandleEntry::from_raw(7, Role::from_raw(u32::MAX), u32::MAX),
         ];
+        let h_bytes = pack_handles(&handles);
+        let a_bytes = pack_args(&[b"x"]);
 
-        let mut handle_bytes = Vec::new();
-        for entry in handles {
-            handle_bytes.extend_from_slice(&encode_handle_entry(entry));
-        }
-
-        // Include an unknown kind with empty payload (followed by next item at
-        // offset + 8), handles, unknown kind 0, and kind u32::MAX.
-        let empty_off = HEADER_SIZE + 4 * ITEM_SIZE; // 80
-        let handles_off = empty_off + 8; // 88
-        let tail_off = handles_off + handle_bytes.len();
-        let last_off = align_up(tail_off + 3, ALIGNMENT).unwrap();
-        let final_total = last_off + 5;
-        let mut block = vec![0u8; final_total];
-        put_u32(&mut block, 0, FORMAT);
-        put_u32(&mut block, 4, u32::try_from(final_total).unwrap());
-        put_u32(&mut block, 8, 4);
-        put_u32(&mut block, 12, 0);
-        // Item 0: kind 55, count 7, offset 80, length 0
-        put_u32(&mut block, 16, 55);
-        put_u32(&mut block, 20, 7);
-        put_u32(&mut block, 24, u32::try_from(empty_off).unwrap());
-        put_u32(&mut block, 28, 0);
-        // Item 1: handles at 88
-        put_u32(&mut block, 32, Kind::HANDLES.to_raw());
-        put_u32(&mut block, 36, u32::try_from(handles.len()).unwrap());
-        put_u32(&mut block, 40, u32::try_from(handles_off).unwrap());
-        put_u32(&mut block, 44, u32::try_from(handle_bytes.len()).unwrap());
-        block[handles_off..handles_off + handle_bytes.len()].copy_from_slice(&handle_bytes);
-        // Item 2: kind 0 at tail_off
-        put_u32(&mut block, 48, 0);
-        put_u32(&mut block, 52, 1);
-        put_u32(&mut block, 56, u32::try_from(tail_off).unwrap());
-        put_u32(&mut block, 60, 3);
-        block[tail_off..tail_off + 3].copy_from_slice(&[0xAA, 0xBB, 0xCC]);
-        // Item 3: kind u32::MAX at align_up(tail_off + 3, 8)
-        put_u32(&mut block, 64, u32::MAX);
-        put_u32(&mut block, 68, 2);
-        put_u32(&mut block, 72, u32::try_from(last_off).unwrap());
-        put_u32(&mut block, 76, 5);
-        block[last_off..last_off + 5].copy_from_slice(&[1, 2, 3, 4, 5]);
-
-        let parsed = StartRecord::parse(&block).unwrap();
-        assert_eq!(parsed.item_count(), 4);
-        let items: Vec<Item<'_>> = parsed.items().collect();
-        assert_eq!(items[0].kind, Kind::from_raw(55));
-        assert_eq!(items[0].bytes, &[]);
-        assert_eq!(items[1].kind, Kind::HANDLES);
-        assert_eq!(items[2].kind, Kind::from_raw(0));
-        assert_eq!(items[2].bytes, &[0xAA, 0xBB, 0xCC]);
-        assert_eq!(items[3].kind, Kind::from_raw(u32::MAX));
-        assert_eq!(items[3].bytes, &[1, 2, 3, 4, 5]);
-
-        assert_eq!(parsed.handles().collect::<Vec<_>>(), handles);
-        assert_eq!(parsed.find_role(Role::from_raw(0)), Some(handles[0]));
-        assert_eq!(parsed.find_role(Role::from_raw(0x1000)), Some(handles[5]));
-        assert_eq!(parsed.find_role(Role::from_raw(u32::MAX)), Some(handles[7]));
-
-        // Writer also accepts and round-trips unknown roles.
-        let writer = StartWriter::new(&handles, &[]);
-        let len = writer.encoded_len().unwrap();
-        let mut out = vec![0u8; len];
-        assert_eq!(writer.write(&mut out), Ok(len));
-        let round_trip = StartRecord::parse(&out).unwrap();
-        assert_eq!(round_trip.handles().collect::<Vec<_>>(), handles);
-    }
-
-    #[test]
-    fn thirty_two_items_are_accepted_and_thirty_three_refused() {
-        let h_bytes = encode_handle_entry(HandleEntry::control(Handle::new(0, 1)));
-        let a_bytes = [1, 0, 0, 0, b'x', 0];
-        let payload = [0x5Au8; 4];
-
-        let mut specs: Vec<(u32, u32, &[u8])> = Vec::with_capacity(MAX_ITEMS);
-        specs.push((Kind::HANDLES.to_raw(), 1, &h_bytes));
-        specs.push((Kind::ARGUMENTS.to_raw(), 1, &a_bytes));
-        for kind in 100..130u32 {
-            specs.push((kind, 1, &payload));
+        // 32 items: zero-length unknown, handles, arguments, kind 0, u32::MAX, plus 27 more.
+        let mut specs: Vec<(u32, u32, &[u8])> = vec![
+            (55, 7, &[]),
+            (1, u32::try_from(handles.len()).unwrap(), &h_bytes),
+            (2, 1, &a_bytes),
+            (0, 1, &[0xAA, 0xBB, 0xCC]),
+            (u32::MAX, 2, &[1, 2, 3, 4, 5]),
+        ];
+        for kind in 100..127u32 {
+            specs.push((kind, 1, &[0x5A; 4]));
         }
         assert_eq!(specs.len(), MAX_ITEMS);
 
-        let block_32 = build_raw_record(&specs);
+        let block_32 = raw_record(&specs);
         let parsed = StartRecord::parse(&block_32).unwrap();
-        assert_eq!(parsed.item_count(), MAX_ITEMS);
-        assert_eq!(parsed.items().len(), MAX_ITEMS);
+        assert_eq!(parsed.kinds().len(), MAX_ITEMS);
+        assert_eq!(parsed.handles().collect::<Vec<_>>(), handles);
+        assert_eq!(parsed.find(Role::from_raw(0x1000), 1), Some(handles[4]));
         assert_eq!(
-            parsed.find_role(Role::CONTROL),
-            Some(HandleEntry::control(Handle::new(0, 1)))
+            parsed.find(Role::from_raw(u32::MAX), u32::MAX),
+            Some(handles[6])
         );
-        assert_eq!(parsed.arguments().collect::<Vec<_>>(), vec![&b"x"[..]]);
+        assert_eq!(parsed.arguments().collect::<Vec<_>>(), [&b"x"[..]]);
 
-        specs.push((130, 1, &payload));
-        let block_33 = build_raw_record(&specs);
+        specs.push((127, 1, &[0x5A; 4]));
         assert_eq!(
-            StartRecord::parse(&block_33).unwrap_err(),
+            StartRecord::parse(&raw_record(&specs)).unwrap_err(),
             StartError::TooManyItems
+        );
+
+        // Writer round-trips unknown roles.
+        let len = encoded_len(handles.len(), &[]).unwrap();
+        let mut out = vec![0u8; len];
+        assert_eq!(write(&handles, &[], &mut out), Ok(len));
+        assert_eq!(
+            StartRecord::parse(&out)
+                .unwrap()
+                .handles()
+                .collect::<Vec<_>>(),
+            handles
         );
     }
 
     #[test]
     fn exact_64_kib_block_is_accepted_and_8_bytes_more_refused() {
-        // 1. Handles filling exactly 64 KiB: 16 header + 16 item + 4,094 * 16 = 65,536.
-        let max_handles = (MAX_LENGTH - HEADER_SIZE - ITEM_SIZE) / HANDLE_ENTRY_SIZE;
-        assert_eq!(max_handles, 4094);
-        let entries: Vec<HandleEntry> = (0..max_handles)
+        // 4,094 handles = 65,536 bytes exact.
+        let entries: Vec<HandleEntry> = (0..4094)
             .map(|i| {
                 HandleEntry::from_raw(
                     u64::try_from(i + 1).unwrap(),
@@ -2019,72 +1414,69 @@ mod tests {
                 )
             })
             .collect();
-        let writer = StartWriter::new(&entries, &[]);
-        assert_eq!(writer.encoded_len(), Ok(MAX_LENGTH));
+        assert_eq!(encoded_len(entries.len(), &[]), Ok(MAX_LENGTH));
         let mut buf = vec![0xAAu8; MAX_LENGTH];
-        assert_eq!(writer.write(&mut buf), Ok(MAX_LENGTH));
+        assert_eq!(write(&entries, &[], &mut buf), Ok(MAX_LENGTH));
         let parsed = StartRecord::parse(&buf).unwrap();
-        assert_eq!(parsed.as_bytes().len(), MAX_LENGTH);
-        assert_eq!(parsed.handle_count(), max_handles);
+        assert_eq!(parsed.handles().len(), 4094);
         assert_eq!(parsed.handles().last(), entries.last().copied());
 
-        // 2. Arguments filling exactly 64 KiB: 16 header + 16 item + 4 len + 65,499 data + 1 NUL.
-        let max_arg_bytes = MAX_LENGTH - HEADER_SIZE - ITEM_SIZE - 5;
-        let big_arg = vec![b'a'; max_arg_bytes];
-        let big_args = [big_arg.as_slice()];
-        let writer = StartWriter::new(&[], &big_args);
-        assert_eq!(writer.encoded_len(), Ok(MAX_LENGTH));
+        // One argument filling 65,536 bytes exact; 8 bytes more refused.
+        let max_arg = vec![b'a'; MAX_LENGTH - HEADER_SIZE - ITEM_SIZE - ARGUMENT_OVERHEAD];
+        assert_eq!(encoded_len(0, &[max_arg.as_slice()]), Ok(MAX_LENGTH));
         let mut arg_buf = vec![0xBBu8; MAX_LENGTH];
-        assert_eq!(writer.write(&mut arg_buf), Ok(MAX_LENGTH));
-        let parsed = StartRecord::parse(&arg_buf).unwrap();
-        assert_eq!(parsed.as_bytes().len(), MAX_LENGTH);
-        assert_eq!(parsed.arguments().next(), Some(big_arg.as_slice()));
-
-        // 3. Many empty arguments: 13,100 fit (65,532 bytes), 13,101 exceed 64 KiB.
-        let many_args: Vec<&[u8]> = vec![b""; 13_100];
-        let many_writer = StartWriter::new(&[], &many_args);
-        assert_eq!(many_writer.encoded_len(), Ok(32 + 13_100 * 5));
-        let mut many_buf = vec![0u8; 32 + 13_100 * 5];
-        assert_eq!(many_writer.write(&mut many_buf), Ok(many_buf.len()));
-        let parsed = StartRecord::parse(&many_buf).unwrap();
-        assert_eq!(parsed.argument_count(), 13_100);
-        assert_eq!(parsed.arguments().count(), 13_100);
-
-        let too_many_args: Vec<&[u8]> = vec![b""; 13_101];
         assert_eq!(
-            StartWriter::new(&[], &too_many_args).encoded_len(),
-            Err(StartError::LengthTooLarge)
+            write(&[], &[max_arg.as_slice()], &mut arg_buf),
+            Ok(MAX_LENGTH)
+        );
+        assert_eq!(
+            StartRecord::parse(&arg_buf).unwrap().arguments().next(),
+            Some(max_arg.as_slice())
         );
 
-        // 4. 8 bytes more than 64 KiB (65,544 bytes): refused by both writer and parser.
-        let over_arg = vec![b'a'; max_arg_bytes + 8];
-        let over_args = [over_arg.as_slice()];
-        let over_writer = StartWriter::new(&[], &over_args);
-        assert_eq!(over_writer.encoded_len(), Err(StartError::LengthTooLarge));
+        let over_arg = vec![b'a'; max_arg.len() + 8];
+        assert_eq!(
+            encoded_len(0, &[over_arg.as_slice()]),
+            Err(StartError::LengthTooLarge)
+        );
         let mut over_buf = vec![0u8; MAX_LENGTH + 8];
         assert_eq!(
-            over_writer.write(&mut over_buf),
+            write(&[], &[over_arg.as_slice()], &mut over_buf),
             Err(StartError::LengthTooLarge)
         );
         assert!(StartRecord::parse(&over_buf).is_err());
 
-        let over_raw = build_raw_record(&[(99, 1, &vec![0u8; MAX_LENGTH - 32 + 8])]);
+        let over_raw = raw_record(&[(99, 1, &vec![0u8; MAX_LENGTH - 32 + 8])]);
         assert_eq!(over_raw.len(), MAX_LENGTH + 8);
         assert_eq!(
             StartRecord::parse(&over_raw).unwrap_err(),
             StartError::LengthTooLarge
         );
+
+        // 13,100 empty arguments fit (65,532 bytes); 13,101 exceed 64 KiB.
+        let many: Vec<&[u8]> = vec![b""; 13_100];
+        let mut many_buf = vec![0u8; encoded_len(0, &many).unwrap()];
+        assert_eq!(write(&[], &many, &mut many_buf), Ok(many_buf.len()));
+        assert_eq!(
+            StartRecord::parse(&many_buf).unwrap().arguments().count(),
+            13_100
+        );
+        assert_eq!(
+            encoded_len(0, &vec![&b""[..]; 13_101]),
+            Err(StartError::LengthTooLarge)
+        );
     }
 
     #[test]
     fn offsets_and_lengths_near_u32_max_do_not_overflow() {
-        let valid_handle = encode_handle_entry(HandleEntry::control(Handle::new(0, 1)));
-        let base = build_raw_record(&[(Kind::HANDLES.to_raw(), 1, &valid_handle)]);
+        let h_base = raw_record(&[(
+            1,
+            1,
+            &pack_handles(&[HandleEntry::control(Handle::new(0, 1))]),
+        )]);
+        let u_base = raw_record(&[(99, 1, &[0u8; 16])]);
 
-        // offset + length wrapping u32 to 0..=48, on both a known kind and an
-        // unknown kind (whose payload is not sliced during validation).
-        let unknown_base = build_raw_record(&[(99, 1, &[0u8; 16])]);
-        for template in [&base, &unknown_base] {
+        for template in [&h_base, &u_base] {
             for (offset, length) in [
                 (u32::MAX - 7, 8u32),
                 (u32::MAX - 7, 16),
@@ -2097,26 +1489,22 @@ mod tests {
                 put_u32(&mut b, HEADER_SIZE + 12, length);
                 assert_eq!(
                     StartRecord::parse(&b).unwrap_err(),
-                    StartError::ItemOutOfBounds,
-                    "offset={offset:#x} length={length:#x}"
+                    StartError::ItemOutOfBounds
                 );
             }
         }
 
-        // Handles count * 16 wrapping u32 to 16 (0x1000_0001 * 16 == 16 mod 2^32).
         for bad_count in [0x1000_0001u32, u32::MAX] {
-            let mut b = base.clone();
+            let mut b = h_base.clone();
             put_u32(&mut b, HEADER_SIZE + 4, bad_count);
             assert_eq!(
                 StartRecord::parse(&b).unwrap_err(),
-                StartError::LengthMismatch,
-                "count={bad_count:#x}"
+                StartError::LengthMismatch
             );
         }
 
-        // Arguments count = u32::MAX and string length near u32::MAX.
-        let arg_base = build_raw_record(&[(Kind::ARGUMENTS.to_raw(), 1, &[0, 0, 0, 0, 0])]);
-        let mut b = arg_base.clone();
+        let a_base = raw_record(&[(2, 1, &[0, 0, 0, 0, 0])]);
+        let mut b = a_base.clone();
         put_u32(&mut b, HEADER_SIZE + 4, u32::MAX);
         assert_eq!(
             StartRecord::parse(&b).unwrap_err(),
@@ -2124,53 +1512,45 @@ mod tests {
         );
 
         for bad_str_len in [u32::MAX, u32::MAX - 1, u32::MAX - 4, u32::MAX - 5] {
-            let mut b = arg_base.clone();
+            let mut b = a_base.clone();
             put_u32(&mut b, 32, bad_str_len);
             assert_eq!(
                 StartRecord::parse(&b).unwrap_err(),
-                StartError::LengthMismatch,
-                "str_len={bad_str_len:#x}"
+                StartError::LengthMismatch
             );
         }
     }
 
     #[test]
-    fn writer_refuses_invalid_inputs_and_leaves_no_valid_record_behind() {
-        // Prepare a buffer that already contains a valid start record.
-        let good_handles = [HandleEntry::control(Handle::new(0, 1))];
-        let good_writer = StartWriter::new(&good_handles, &[b"ok"]);
-        let good_len = good_writer.encoded_len().unwrap();
-
-        let make_valid_buf = || {
+    fn writer_refuses_invalid_inputs_and_clears_stale_records() {
+        let good_h = [HandleEntry::control(Handle::new(0, 1))];
+        let good_len = encoded_len(1, &[b"ok"]).unwrap();
+        let make_stale = || {
             let mut buf = vec![0u8; good_len + 64];
-            assert_eq!(good_writer.write(&mut buf), Ok(good_len));
+            assert_eq!(write(&good_h, &[b"ok"], &mut buf), Ok(good_len));
             assert!(StartRecord::parse(&buf).is_ok());
             buf
         };
 
-        // 1. Buffer too small (including 0, 1, 3, 15, and good_len - 1).
         for short in [0, 1, 3, 15, good_len - 1] {
-            let mut buf = make_valid_buf();
+            let mut buf = make_stale();
             assert_eq!(
-                good_writer.write(&mut buf[..short]),
+                write(&good_h, &[b"ok"], &mut buf[..short]),
                 Err(StartError::BufferTooSmall)
             );
-            assert!(
-                StartRecord::parse(&buf[..short]).is_err(),
-                "slice passed to failed write parsed as valid for short={short}"
-            );
+            assert!(StartRecord::parse(&buf[..short]).is_err());
             if short > 0 {
-                assert!(
-                    StartRecord::parse(&buf).is_err(),
-                    "stale valid record survived short={short}"
-                );
+                assert!(StartRecord::parse(&buf).is_err());
             }
         }
 
-        // 2. Invalid handle entries refused by both encoded_len and write.
         let bad_cases: &[(&[HandleEntry], StartError)] = &[
             (
                 &[HandleEntry::from_raw(0, Role::CONTROL, 0)],
+                StartError::ZeroHandle,
+            ),
+            (
+                &[good_h[0], HandleEntry::from_raw(0, Role::DIRECTORY, 0)],
                 StartError::ZeroHandle,
             ),
             (
@@ -2178,22 +1558,11 @@ mod tests {
                 StartError::InvalidRoleArgument,
             ),
             (
-                &[HandleEntry::new(Handle::new(0, 1), Role::DIRECTORY, 2)],
-                StartError::InvalidRoleArgument,
-            ),
-            (
-                &[HandleEntry::new(Handle::new(0, 1), Role::DOMAIN, 3)],
-                StartError::InvalidRoleArgument,
-            ),
-            (
                 &[HandleEntry::grant(Handle::new(0, 1), 4)],
                 StartError::InvalidRoleArgument,
             ),
             (
-                &[
-                    HandleEntry::control(Handle::new(0, 1)),
-                    HandleEntry::control(Handle::new(1, 1)),
-                ],
+                &[good_h[0], HandleEntry::control(Handle::new(1, 1))],
                 StartError::DuplicateRole,
             ),
             (
@@ -2204,82 +1573,15 @@ mod tests {
                 StartError::DuplicateRole,
             ),
         ];
-
-        for &(bad_handles, expected) in bad_cases {
-            let writer = StartWriter::new(bad_handles, &[]);
-            assert_eq!(writer.encoded_len(), Err(expected));
-            let mut buf = make_valid_buf();
-            assert_eq!(writer.write(&mut buf), Err(expected));
+        for &(entries, err) in bad_cases {
+            let mut buf = make_stale();
+            assert_eq!(write(entries, &[], &mut buf), Err(err));
             assert!(StartRecord::parse(&buf).is_err());
         }
-
-        // 3. write_spawn refuses > 4 grants, zero grant, oversize args, and small buffer.
-        let five = [Handle::new(0, 1); MAX_GRANTS + 1];
-        assert_eq!(spawn_len(&five, b""), Err(StartError::InvalidRoleArgument));
-        let mut buf = make_valid_buf();
-        assert_eq!(
-            write_spawn(&five, b"", &mut buf),
-            Err(StartError::InvalidRoleArgument)
-        );
-        assert!(StartRecord::parse(&buf).is_err());
-
-        let zero_grant = [Handle::from_raw(0)];
-        assert_eq!(spawn_len(&zero_grant, b""), Err(StartError::ZeroHandle));
-        let mut buf = make_valid_buf();
-        assert_eq!(
-            write_spawn(&zero_grant, b"", &mut buf),
-            Err(StartError::ZeroHandle)
-        );
-        assert!(StartRecord::parse(&buf).is_err());
-
-        let mut buf = make_valid_buf();
-        assert_eq!(
-            write_spawn(&[Handle::new(0, 1)], b"abc", &mut buf[..10]),
-            Err(StartError::BufferTooSmall)
-        );
-        assert!(StartRecord::parse(&buf).is_err());
     }
 
     #[test]
-    fn header_parse_validates_prefix_before_slicing_full_record() {
-        let handles = [HandleEntry::control(Handle::new(0, 1))];
-        let writer = StartWriter::new(&handles, &[b"hello"]);
-        let len = writer.encoded_len().unwrap();
-        let mut buf = vec![0u8; len];
-        assert_eq!(writer.write(&mut buf), Ok(len));
-
-        // Runtime reads only the 16-byte header first, then slices header.length bytes.
-        let header = Header::parse(&buf[..HEADER_SIZE]).unwrap();
-        assert_eq!(header.format, FORMAT);
-        assert_eq!(header.length, u32::try_from(len).unwrap());
-        assert_eq!(header.item_count, 2);
-
-        let record = StartRecord::parse(&buf[..usize::try_from(header.length).unwrap()]).unwrap();
-        assert_eq!(record.arguments().collect::<Vec<_>>(), vec![&b"hello"[..]]);
-
-        // Header::parse rejects short slices and every broken header rule.
-        assert_eq!(
-            Header::parse(&buf[..HEADER_SIZE - 1]).unwrap_err(),
-            StartError::Truncated
-        );
-        let mut bad_fmt = [0u8; HEADER_SIZE];
-        bad_fmt.copy_from_slice(&buf[..HEADER_SIZE]);
-        put_u32(&mut bad_fmt, 0, 0);
-        assert_eq!(
-            Header::parse(&bad_fmt).unwrap_err(),
-            StartError::UnsupportedFormat
-        );
-
-        // zero_gap zeroes every byte between items on a dirty buffer.
-        let mut dirty = [0xFFu8; 16];
-        zero_gap(&mut dirty, 5, 8);
-        assert_eq!(&dirty[..5], &[0xFF; 5]);
-        assert_eq!(&dirty[5..8], &[0, 0, 0]);
-        assert_eq!(&dirty[8..], &[0xFF; 8]);
-    }
-
-    #[test]
-    fn error_variants_implement_display_and_error() {
+    fn error_variants_have_distinct_display_and_error() {
         let all = [
             StartError::Truncated,
             StartError::UnsupportedFormat,
@@ -2287,6 +1589,7 @@ mod tests {
             StartError::LengthTooLarge,
             StartError::TooManyItems,
             StartError::LengthTooShort,
+            StartError::LengthNotExact,
             StartError::ZeroCount,
             StartError::DuplicateKind,
             StartError::OffsetUnaligned,
@@ -2301,14 +1604,12 @@ mod tests {
             StartError::UnterminatedArgument,
             StartError::BufferTooSmall,
         ];
-
-        for (i, err) in all.iter().enumerate() {
-            let as_error: &dyn core::error::Error = err;
+        let mut seen = BTreeSet::new();
+        for err in all {
+            let as_error: &dyn core::error::Error = &err;
             let text = as_error.to_string();
             assert!(!text.is_empty());
-            for other in &all[i + 1..] {
-                assert_ne!(text, other.to_string());
-            }
+            assert!(seen.insert(text));
         }
     }
 
@@ -2316,7 +1617,6 @@ mod tests {
 
     impl Rng {
         fn next_u64(&mut self) -> u64 {
-            // SplitMix64 with fixed seed for deterministic tests.
             self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
             let mut z = self.0;
             z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -2325,24 +1625,24 @@ mod tests {
         }
 
         fn range(&mut self, bound: usize) -> usize {
-            if bound == 0 {
-                return 0;
-            }
             usize::try_from(self.next_u64() % u64::try_from(bound).unwrap()).unwrap()
         }
     }
 
     #[test]
-    fn parser_never_panics_on_deterministic_mutated_inputs() {
-        let handles = sample_handles();
-        let writer = StartWriter::new(&handles, &[b"alpha", b"b\0c", b""]);
-        let mut seed_a = vec![0u8; writer.encoded_len().unwrap()];
-        writer.write(&mut seed_a).unwrap();
+    fn parser_agrees_with_oracle_and_never_panics_on_mutated_inputs() {
+        let handles = [
+            HandleEntry::control(Handle::new(0, 1)),
+            HandleEntry::grant(Handle::new(1, 1), 0),
+            HandleEntry::new(Handle::new(2, 1), Role::from_raw(0x1000), 9),
+        ];
+        let mut seed_a = vec![0u8; encoded_len(handles.len(), &[b"ab", b"c\0d", b""]).unwrap()];
+        write(&handles, &[b"ab", b"c\0d", b""], &mut seed_a).unwrap();
 
-        let seed_b = build_raw_record(&[
-            (Kind::ARGUMENTS.to_raw(), 1, &[0, 0, 0, 0, 0]),
+        let seed_b = raw_record(&[
+            (2, 1, &[0, 0, 0, 0, 0]),
             (55, 2, &[1, 2, 3]),
-            (Kind::HANDLES.to_raw(), 1, &encode_handle_entry(handles[0])),
+            (1, 1, &pack_handles(&[handles[0]])),
         ]);
         let seed_c = vec![1, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let seeds: [&[u8]; 3] = [&seed_a, &seed_b, &seed_c];
@@ -2360,8 +1660,8 @@ mod tests {
             33,
             48,
             64,
-            MAX_LENGTH_U32,
-            MAX_LENGTH_U32 + 8,
+            65_536,
+            65_544,
             0x1000_0001,
             u32::MAX - 7,
             u32::MAX,
@@ -2369,58 +1669,71 @@ mod tests {
 
         let mut rng = Rng(0x57A2_710C_4101_A001);
         let mut buf = Vec::with_capacity(512);
+        let mut accepted = 0usize;
+        let mut rejected = 0usize;
 
-        for round in 0..20_000 {
+        for round in 0..25_000 {
             buf.clear();
-            if round % 5 == 0 {
-                let len = rng.range(256);
-                buf.resize(len, 0);
-                for byte in &mut buf {
-                    *byte = (rng.next_u64() & 0xff) as u8;
+            match round % 6 {
+                0 => {
+                    let len = rng.range(256);
+                    buf.resize(len, 0);
+                    for byte in &mut buf {
+                        *byte = u8::try_from(rng.next_u64() & 0xff).unwrap();
+                    }
                 }
-            } else {
-                let base = seeds[rng.range(seeds.len())];
-                buf.extend_from_slice(base);
-                let mutations = 1 + rng.range(6);
-                for _ in 0..mutations {
-                    match rng.range(5) {
-                        0 if !buf.is_empty() => {
-                            let at = rng.range(buf.len());
-                            buf[at] ^= 1u8 << rng.range(8);
-                        }
-                        1 if !buf.is_empty() => {
-                            let at = rng.range(buf.len());
-                            buf[at] = (rng.next_u64() & 0xff) as u8;
-                        }
-                        2 if buf.len() >= 4 => {
-                            let at = rng.range(buf.len() - 3);
-                            let word = edge_words[rng.range(edge_words.len())];
-                            put_u32(&mut buf, at, word);
-                        }
-                        3 => {
-                            let new_len = rng.range(buf.len() + 1);
-                            buf.truncate(new_len);
-                        }
-                        _ => {
-                            let extra = rng.range(24);
-                            for _ in 0..extra {
-                                buf.push((rng.next_u64() & 0xff) as u8);
+                1 => {
+                    // Valid block with random extra bytes behind header.length.
+                    buf.extend_from_slice(seeds[rng.range(seeds.len())]);
+                    for _ in 0..rng.range(24) {
+                        buf.push(u8::try_from(rng.next_u64() & 0xff).unwrap());
+                    }
+                }
+                _ => {
+                    buf.extend_from_slice(seeds[rng.range(seeds.len())]);
+                    for _ in 0..1 + rng.range(5) {
+                        match rng.range(5) {
+                            0 if !buf.is_empty() => {
+                                let at = rng.range(buf.len());
+                                buf[at] ^= 1u8 << rng.range(8);
+                            }
+                            1 if !buf.is_empty() => {
+                                let at = rng.range(buf.len());
+                                buf[at] = u8::try_from(rng.next_u64() & 0xff).unwrap();
+                            }
+                            2 if buf.len() >= 4 => {
+                                let at = rng.range(buf.len() - 3);
+                                put_u32(&mut buf, at, edge_words[rng.range(edge_words.len())]);
+                            }
+                            3 => {
+                                let new_len = rng.range(buf.len() + 1);
+                                buf.truncate(new_len);
+                            }
+                            _ => {
+                                for _ in 0..rng.range(16) {
+                                    buf.push(u8::try_from(rng.next_u64() & 0xff).unwrap());
+                                }
                             }
                         }
                     }
                 }
             }
 
-            if let Ok(record) = StartRecord::parse(&buf) {
-                assert!(record.as_bytes().len() <= buf.len());
-                assert!(record.as_bytes().len() <= MAX_LENGTH);
-                assert!(record.item_count() <= MAX_ITEMS);
-                assert_eq!(record.items().count(), record.item_count());
-                assert_eq!(record.handles().count(), record.handle_count());
-                assert_eq!(record.arguments().count(), record.argument_count());
-                let _ = record.find_role(Role::CONTROL);
-                let _ = record.find_grant(0);
+            let expected = oracle_accepts(&buf);
+            let parsed = StartRecord::parse(&buf);
+            assert_eq!(parsed.is_ok(), expected, "round {round}: buf={buf:?}");
+            if let Ok(record) = parsed {
+                accepted += 1;
+                let _ = record.kinds().count();
+                let _ = record.handles().count();
+                let _ = record.arguments().count();
+                let _ = record.find(Role::CONTROL, 0);
+            } else {
+                rejected += 1;
             }
         }
+
+        assert!(accepted > 1_000, "too few accepted blocks: {accepted}");
+        assert!(rejected > 1_000, "too few rejected blocks: {rejected}");
     }
 }
