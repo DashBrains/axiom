@@ -89,7 +89,7 @@ readonly x86_session_table=(
     'memory|self|batch|-|fat|-|heap, refused mappings, device memory, and frame allocator'
     'heap-oom|self|batch|-|fat|-|an oversized allocation takes the fatal path; failure'
     'timer|self|batch|-|fat|-|ticks advance and two tasks share the executor'
-    'apic|self|apic|-|fat|-|interrupt takeover, calibrated ticks, spurious interrupt, and COM1'
+    'apic|self|apic|-|fat|-|interrupt takeover, calibrated ticks, spurious interrupt, COM1, and MSI/MSI-X'
     'apic-pit|self|batch|-|fat|-|the local timer falls back to the PIT channel 2 reference'
     'apic-no-reference|self|batch|-|fat|-|boot stops when neither reference clock is usable'
     'apic-no-acpi|self|batch|-|fat|-|boot stops without an ACPI root'
@@ -973,6 +973,9 @@ check_case() {
             expect_lines '^test apic: reference rates [0-9]+ and [0-9]+ Hz$' 1
             expect_lines '^test apic: timer rate verified$' 1
             expect_lines '^test apic: COM1 line received$' 1
+            expect_lines '^test apic: EDU MSI delivered and disabled$' 1
+            expect_lines '^test apic: e1000e MSI-X pending and delivered$' 1
+            expect_lines '^test apic: message vector ownership verified$' 1
             ;;
         apic-pit)
             expect_status "$status_success"

@@ -110,6 +110,14 @@ for both the test runner and `tools/run-qemu.sh --net`. Use separate
 checkouts for simultaneous runs. Images, logs, and FIFOs use fixed paths
 within each checkout.
 
+### PCI message interrupt case
+
+Run `tools/test-serial.sh apic` to check MSI on EDU and MSI-X on e1000e.
+The runner adds both PCI devices to that session. The guest tests delivery,
+masking, pending bits, and a message that arrives after the source is
+disabled. `cargo test -p pci` checks malformed capabilities and the order of
+the configuration and table accesses.
+
 ### ARM64 boot cases
 
 ```sh

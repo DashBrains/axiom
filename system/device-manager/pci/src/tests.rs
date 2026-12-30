@@ -79,12 +79,25 @@ impl ConfigSpace for FakeConfig {
         }
     }
 
+    fn write16(&mut self, Register { address: a, offset }: Register, value: u16) {
+        let Some(function) = self.functions.get_mut(&(a.bus, a.device, a.function)) else {
+            return;
+        };
+        let dword = &mut function.regs[usize::from(offset / 4)];
+        let shift = (offset & 2) * 8;
+        *dword = (*dword & !(0xffff << shift)) | (u32::from(value) << shift);
+    }
+
     fn write32(&mut self, register: Register, value: u32) {
         let a = register.address;
         let Some(function) = self.functions.get_mut(&(a.bus, a.device, a.function)) else {
             return;
         };
         let index = usize::from(register.offset / 4);
+        if register.offset == COMMAND {
+            function.regs[index] = (function.regs[index] & 0xffff_0000) | (value & 0xffff);
+            return;
+        }
         let is_size_probe = (4..10).contains(&index) && value == u32::MAX;
         if !is_size_probe {
             function.regs[index] = value;
@@ -377,4 +390,455 @@ fn narrow_reads_select_the_right_bytes() {
 fn errors_describe_themselves() {
     let error: &dyn core::error::Error = &BarError::BadIndex;
     assert_eq!(error.to_string(), "no such BAR");
+}
+
+mod messages {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    const FUNCTION: Function = Function {
+        address: Address {
+            bus: 0,
+            device: 0,
+            function: 0,
+        },
+        vendor_id: 0x1234,
+        device_id: 0x5678,
+        class: 0,
+        subclass: 0,
+        prog_if: 0,
+        header_type: 0,
+    };
+
+    fn fixture(pointer: u8) -> FakeConfig {
+        let mut config = FakeConfig::default();
+        let endpoint = config.add(
+            FUNCTION.address,
+            ident(FUNCTION.vendor_id, FUNCTION.device_id, 0),
+        );
+        endpoint.regs[1] = STATUS_CAPABILITIES | u32::from(COMMAND_IO | COMMAND_BUS_MASTER);
+        endpoint.regs[0x34 / 4] = u32::from(pointer);
+        endpoint.regs[0x10 / 4] = 0x8000_0000;
+        endpoint.regs[0x14 / 4] = 0x9000_0000;
+        endpoint.bar_sizes = [0x10000, 0x10000, 0, 0, 0, 0];
+        config
+    }
+
+    fn register(offset: u8) -> Register {
+        FUNCTION.address.register(offset)
+    }
+
+    fn header(id: u8, next: u8, control: u16) -> u32 {
+        u32::from(id) | (u32::from(next) << 8) | (u32::from(control) << 16)
+    }
+
+    #[test]
+    fn rejects_invalid_pointers_loops_and_duplicates() {
+        let mut config = fixture(0x3c);
+        assert_eq!(
+            MessageCapabilities::read(&mut config, FUNCTION),
+            Err(MessageError::InvalidPointer)
+        );
+        for id in [5, 0x11] {
+            let mut config = fixture(0x40);
+            config.write32(register(0x40), header(id, 0x81, 0));
+            assert_eq!(
+                MessageCapabilities::read(&mut config, FUNCTION),
+                Err(MessageError::InvalidPointer)
+            );
+
+            config.write32(register(0x40), header(id, 0x80, 0));
+            config.write32(register(0x80), header(1, 0x40, 0));
+            assert_eq!(
+                MessageCapabilities::read(&mut config, FUNCTION),
+                Err(MessageError::CapabilityLoop)
+            );
+
+            config.write32(register(0x80), header(id, 0, 0));
+            assert_eq!(
+                MessageCapabilities::read(&mut config, FUNCTION),
+                Err(MessageError::DuplicateCapability)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_cut_structures_and_headers_inside_them() {
+        for (id, control, dwords) in [
+            (5, 0, 3),
+            (5, 0x80, 4),
+            (5, 0x100, 5),
+            (5, 0x180, 6),
+            (0x11, 0, 3),
+        ] {
+            let last_legal = 0xfc - 4 * (dwords - 1);
+            let mut config = fixture(last_legal);
+            config.write32(register(last_legal), header(id, 0, control));
+            assert!(MessageCapabilities::read(&mut config, FUNCTION).is_ok());
+
+            for cut in ((last_legal + 4)..=0xfc).step_by(4) {
+                let mut config = fixture(cut);
+                config.write32(register(cut), header(id, 0, control));
+                assert_eq!(
+                    MessageCapabilities::read(&mut config, FUNCTION),
+                    Err(MessageError::InvalidCapabilityLength)
+                );
+            }
+
+            let mut config = fixture(0x40);
+            config.write32(register(0x40), header(id, 0x44, control));
+            config.write32(register(0x44), header(1, 0, 0));
+            assert_eq!(
+                MessageCapabilities::read(&mut config, FUNCTION),
+                Err(MessageError::InvalidCapabilityLength)
+            );
+
+            let mut config = fixture(0x44);
+            config.write32(register(0x44), header(1, 0x40, 0));
+            config.write32(register(0x40), header(id, 0, control));
+            assert_eq!(
+                MessageCapabilities::read(&mut config, FUNCTION),
+                Err(MessageError::InvalidCapabilityLength)
+            );
+        }
+
+        let mut config = fixture(0x40);
+        for control in [0x000c, 0x0010] {
+            config.write32(register(0x40), header(5, 0, control));
+            assert_eq!(
+                MessageCapabilities::read(&mut config, FUNCTION),
+                Err(MessageError::InvalidMsiControl)
+            );
+        }
+    }
+
+    fn msix_cap(config: &mut FakeConfig, [table, pending]: [u32; 2], count: u16) -> Msix {
+        config.write32(register(0x40), header(0x11, 0, (count - 1) | 0x8000));
+        config.write32(register(0x44), table);
+        config.write32(register(0x48), pending);
+        MessageCapabilities::read(config, FUNCTION)
+            .unwrap()
+            .msix
+            .unwrap()
+    }
+
+    #[test]
+    fn msix_checks_entire_physical_extents_and_bars() {
+        let mut config = fixture(0x40);
+        let maximum = msix_cap(&mut config, [0x8000, 0xff01], 2048);
+        assert_eq!(
+            maximum.layout(&mut config),
+            Ok(MsixLayout {
+                table: BarRegion {
+                    physical: 0x8000_8000,
+                    bytes: 32768
+                },
+                pending: BarRegion {
+                    physical: 0x9000_ff00,
+                    bytes: 256
+                },
+            })
+        );
+
+        for (table, pending) in [
+            (0x8008, 0xff01),
+            (0x8000, 0xff09),
+            (0x8006, 0xff01),
+            (0x8000, 0xff07),
+        ] {
+            let capability = msix_cap(&mut config, [table, pending], 2048);
+            assert_eq!(
+                capability.layout(&mut config),
+                Err(MessageError::InvalidBarRegion)
+            );
+        }
+
+        let overlap = msix_cap(&mut config, [0x8000, 0xff00], 2048);
+        assert_eq!(
+            overlap.layout(&mut config),
+            Err(MessageError::OverlappingMsixRegions)
+        );
+        config.write32(register(0x14), 0x8000_0000);
+        assert_eq!(
+            maximum.layout(&mut config),
+            Err(MessageError::OverlappingMsixRegions)
+        );
+
+        config.write32(register(0x14), 0);
+        assert_eq!(
+            maximum.layout(&mut config),
+            Err(MessageError::InvalidBarRegion)
+        );
+        config.functions.get_mut(&(0, 0, 0)).unwrap().bar_sizes[1] = 0x1000;
+        config.write32(register(0x14), 0x1001);
+        assert_eq!(
+            maximum.layout(&mut config),
+            Err(MessageError::InvalidBarRegion)
+        );
+        config.write32(register(0x14), 0x4);
+        assert_eq!(
+            maximum.layout(&mut config),
+            Err(MessageError::InvalidBarRegion)
+        );
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Access {
+        Config32(u8, u32),
+        Config16(u8, u16),
+        TableWrite(usize, u32),
+        TableRead(usize),
+    }
+
+    struct TraceConfig<'a> {
+        config: FakeConfig,
+        trace: &'a RefCell<Vec<Access>>,
+    }
+
+    impl ConfigSpace for TraceConfig<'_> {
+        fn read32(&mut self, register: Register) -> u32 {
+            self.config.read32(register)
+        }
+
+        fn write32(&mut self, register: Register, value: u32) {
+            self.trace
+                .borrow_mut()
+                .push(Access::Config32(register.offset, value));
+            self.config.write32(register, value);
+        }
+
+        fn write16(&mut self, register: Register, value: u16) {
+            self.trace
+                .borrow_mut()
+                .push(Access::Config16(register.offset, value));
+            self.config.write16(register, value);
+        }
+    }
+
+    struct TraceTable<'a> {
+        words: [u32; 8],
+        trace: &'a RefCell<Vec<Access>>,
+        discard_data: bool,
+    }
+
+    impl MsixTable for TraceTable<'_> {
+        fn read32(&mut self, offset: usize) -> u32 {
+            self.trace.borrow_mut().push(Access::TableRead(offset));
+            assert!(offset.is_multiple_of(4));
+            self.words[offset / 4]
+        }
+
+        fn write32(&mut self, offset: usize, value: u32) {
+            self.trace
+                .borrow_mut()
+                .push(Access::TableWrite(offset, value));
+            assert!(offset.is_multiple_of(4));
+            if offset != 8 || !self.discard_data {
+                self.words[offset / 4] = value;
+            }
+        }
+    }
+
+    #[test]
+    fn msi_programs_all_four_layouts_with_word_writes_and_ordered_masks() {
+        use Access::{Config16, Config32};
+        for (wide, masked) in [(false, false), (false, true), (true, false), (true, true)] {
+            const SAVED_COMMAND: u32 = 0x401;
+            let trace = RefCell::new(Vec::new());
+            let mut config = fixture(0x40);
+            let support = (u16::from(wide) * 0x80) | (u16::from(masked) * 0x100) | 0x8004;
+            let initial = support | 0x21;
+            config.write32(register(0x40), header(5, 0x60, initial));
+            config.write32(register(0x60), header(0x11, 0, 0x8000));
+            let data = if wide { 0x4c } else { 0x48 };
+            config.write32(register(data), 0xa5a5_e001);
+            config.write32(register(data + 4), 0x20);
+            config.write32(register(data + 8), 0x51);
+            let mut config = TraceConfig {
+                config,
+                trace: &trace,
+            };
+            let caps = MessageCapabilities::read(&mut config, FUNCTION).unwrap();
+            let msi = caps.msi.unwrap();
+            caps.quiet(&mut config);
+            let high = u32::from(wide);
+            let address = (u64::from(high) << 32) | 0xfee0_0000;
+            assert_eq!(
+                msi.enable(
+                    &mut config,
+                    Message {
+                        address,
+                        data: 0x31
+                    }
+                ),
+                Ok(())
+            );
+            assert_eq!(config.read32(register(data)), 0xa5a5_0031);
+            assert_eq!(config.read32(register(data + 8)), 0x51);
+            assert_eq!(read16(&mut config, FUNCTION.address, 0x40), 0x6005);
+
+            let mut expected = vec![
+                Config32(4, SAVED_COMMAND),
+                Config16(0x42, initial & !1),
+                Config16(0x62, 0),
+            ];
+            if masked {
+                expected.push(Config32(data + 4, 0x21));
+            }
+            expected.extend([Config16(0x42, support), Config32(0x44, 0xfee0_0000)]);
+            if wide {
+                expected.push(Config32(0x48, high));
+            }
+            expected.extend([
+                Config16(data, 0x31),
+                Config32(4, SAVED_COMMAND | 4),
+                Config16(0x42, support | 1),
+            ]);
+            if masked {
+                expected.push(Config32(data + 4, 0x20));
+                assert_eq!(msi.set_masked(&mut config, Mask::Masked), Ok(()));
+                assert_eq!(msi.set_masked(&mut config, Mask::Unmasked), Ok(()));
+                expected.extend([Config32(data + 4, 0x21), Config32(data + 4, 0x20)]);
+                expected.push(Config32(data + 4, 0x21));
+            } else {
+                assert_eq!(
+                    msi.set_masked(&mut config, Mask::Masked),
+                    Err(MessageError::MaskUnsupported)
+                );
+            }
+            msi.disable(&mut config);
+            expected.push(Config16(0x42, support));
+
+            assert_eq!(*trace.borrow(), expected);
+            assert_eq!(
+                msi.enable(
+                    &mut config,
+                    Message {
+                        address,
+                        data: 0x1_0000
+                    }
+                ),
+                Err(MessageError::MessageDoesNotFit)
+            );
+            if !wide {
+                assert_eq!(
+                    msi.enable(
+                        &mut config,
+                        Message {
+                            address: 1 << 32,
+                            data: 0x31
+                        }
+                    ),
+                    Err(MessageError::MessageDoesNotFit)
+                );
+            }
+            assert_eq!(*trace.borrow(), expected);
+        }
+    }
+
+    #[test]
+    fn msix_programs_masks_reads_back_and_disables_in_order() {
+        use Access::{Config16, Config32, TableRead, TableWrite};
+        for discard_data in [false, true] {
+            let trace = RefCell::new(Vec::new());
+            let mut config = fixture(0x40);
+            let msix = msix_cap(&mut config, [0, 0x100], 2);
+            let mut config = TraceConfig {
+                config,
+                trace: &trace,
+            };
+            let caps = MessageCapabilities::read(&mut config, FUNCTION).unwrap();
+            let mut table = TraceTable {
+                words: [0, 0, 0, 0x40, 0, 0, 0, 0x80],
+                trace: &trace,
+                discard_data,
+            };
+            caps.quiet(&mut config);
+            assert_eq!(
+                msix.unmask_entry(&mut table, 2),
+                Err(MessageError::InvalidEntry)
+            );
+            assert_eq!(
+                msix.pending(&mut table, usize::MAX),
+                Err(MessageError::InvalidEntry)
+            );
+
+            let result = msix.enable(MsixSetup {
+                config: &mut config,
+                table: &mut table,
+                message: Message {
+                    address: 0x1_fee0_0000,
+                    data: 0x32,
+                },
+            });
+            let mut expected = vec![
+                Config32(4, 0x401),
+                Config16(0x42, 1),
+                Config32(4, 0x403),
+                Config16(0x42, 0x4001),
+                TableRead(12),
+                TableWrite(12, 0x41),
+                TableRead(28),
+                TableWrite(28, 0x81),
+                TableWrite(0, 0xfee0_0000),
+                TableWrite(4, 1),
+                TableWrite(8, 0x32),
+                TableRead(0),
+                TableRead(4),
+                TableRead(8),
+            ];
+            if discard_data {
+                assert_eq!(result, Err(MessageError::TableReadback));
+            } else {
+                assert_eq!(result, Ok(()));
+                assert_eq!(msix.mask_entry(&mut table, 0), Ok(()));
+                assert_eq!(msix.unmask_entry(&mut table, 0), Ok(()));
+                msix.disable(&mut config, &mut table);
+                expected.extend([
+                    Config32(4, 0x407),
+                    Config16(0x42, 0xc001),
+                    TableRead(12),
+                    TableWrite(12, 0x40),
+                    Config16(0x42, 0x8001),
+                    TableRead(12),
+                    TableWrite(12, 0x41),
+                    TableRead(12),
+                    TableWrite(12, 0x40),
+                    Config16(0x42, 0xc001),
+                    TableRead(12),
+                    TableWrite(12, 0x41),
+                    Config16(0x42, 0x4001),
+                ]);
+            }
+            assert_eq!(*trace.borrow(), expected);
+        }
+    }
+
+    #[test]
+    fn msix_pending_uses_dwords_and_checks_index_at_the_boundary() {
+        let mut config = fixture(0x40);
+        let capability = msix_cap(&mut config, [0, 0x1000], 65);
+        let trace = RefCell::new(Vec::new());
+        let mut pending = TraceTable {
+            words: [0, 0x8000_0000, 1, 0, 0, 0, 0, 0],
+            trace: &trace,
+            discard_data: false,
+        };
+        assert_eq!(capability.pending(&mut pending, 62), Ok(false));
+        assert_eq!(capability.pending(&mut pending, 63), Ok(true));
+        assert_eq!(capability.pending(&mut pending, 64), Ok(true));
+        assert_eq!(
+            capability.pending(&mut pending, 65),
+            Err(MessageError::InvalidEntry)
+        );
+        assert_eq!(
+            *trace.borrow(),
+            [
+                Access::TableRead(4),
+                Access::TableRead(4),
+                Access::TableRead(8)
+            ]
+        );
+    }
 }

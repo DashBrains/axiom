@@ -15,6 +15,7 @@ use super::calibration::{self, Device};
 use super::gdt::DOUBLE_FAULT_IST_INDEX;
 use super::io_apic::Controller;
 use super::local_apic::LocalApic;
+use super::message_interrupts;
 use super::pic;
 use super::user::{self, FaultKind, FaultSite, SyscallFrame};
 use crate::console;
@@ -150,7 +151,13 @@ extern "x86-interrupt" fn external<const TAKEOVER: bool, const VECTOR: u8>(
             local().acknowledge();
         }
     } else if VECTOR != SPURIOUS_VECTOR {
-        panic!("unexpected interrupt vector {VECTOR}");
+        if !message_interrupts::count_delivery(VECTOR) {
+            panic!("unexpected interrupt vector {VECTOR}");
+        }
+        task::wake();
+        local().acknowledge();
+        #[cfg(feature = "test-apic")]
+        assert!(!local().in_service(VECTOR), "message interrupt missed EOI");
     }
 }
 
@@ -365,12 +372,20 @@ pub(super) fn map_controller(physical: u64) -> Result<mmio::MmioRegion, Interrup
         .ok_or(InterruptError::BadControllerPage)
 }
 
+/// The destination becomes visible only when the final interrupt path is ready.
+pub(super) fn interrupt_destination() -> Option<u8> {
+    STARTED.load(Ordering::Acquire).then(|| local().id)
+}
+
 /// Runs once with IRQs masked after the heap and scheduler are ready.
 /// The first success enables IRQs. A failure is fatal to boot.
 pub(crate) fn start_interrupts(root: Option<u64>) -> Result<(), InterruptError> {
     if STARTED.load(Ordering::Acquire) {
         return Ok(());
     }
+
+    #[cfg(feature = "test-apic")]
+    message_interrupts::verify_before_start();
 
     let root = if cfg!(feature = "test-apic-no-acpi") {
         None

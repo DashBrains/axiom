@@ -12,6 +12,7 @@
 //! | `scheduler::clock::tick`, then `scheduler::task::wake` | Timer IRQ | IRQs masked |
 //! | `scheduler::charge_tick`, then `scheduler::preempt` | Timer IRQ that interrupted user code | IRQs masked, IRQ acknowledged |
 //! | `console::receive_interrupt`, then `scheduler::task::wake` | Serial IRQ | IRQs masked |
+//! | `scheduler::task::wake` | Bound device message IRQ | IRQs masked |
 //! | `syscall::handle` | System call entry from user mode | IRQs enabled, on the thread's kernel stack |
 //! | `scheduler::finish_current` | Fault taken in user mode | IRQs masked, no lock held |
 //! | `console::force_write_fmt`, or a panic | Fault taken in the kernel | Any |
@@ -58,6 +59,15 @@ pub(crate) use self::machine::{enable_interrupts, enable_interrupts_and_wait};
 /// calls do nothing. IRQ acknowledgement precedes any preemption.
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::{TICK_HZ, start_interrupts};
+
+/// A device may bind a permanent message vector after the final IDT is ready.
+#[cfg(target_arch = "x86_64")]
+pub(crate) use self::machine::message_interrupts::{
+    InterruptMessage, MessageInterrupt, MessageInterruptError, message_interrupt,
+};
+
+#[cfg(all(target_arch = "x86_64", feature = "test-apic"))]
+pub(crate) use self::machine::message_interrupts::verify_remaining_vectors;
 
 /// Entry and context switch use mapped per-thread stacks. The scheduler
 /// selects the entry stack and a live address space with IRQs off and no

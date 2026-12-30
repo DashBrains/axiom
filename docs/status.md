@@ -1,5 +1,46 @@
 # Axiom status
 
+## M38 x86-64 platform, part 3
+
+Complete. The x86-64 kernel binds one message vector for an MSI or MSI-X
+source. The binding stays reserved until reboot, including after a failed
+setup or device disable. Bound interrupts increment a counter, wake the
+executor, and acknowledge the local APIC. VirtIO block and network still
+poll for completions.
+
+- `kernel/src/arch/` owns vector binding, message encoding, delivery and
+  counting. The PCI configuration adapter can write a single 16-bit field.
+- `system/device-manager/pci/` validates the MSI and MSI-X capability list and
+  MSI-X BAR ranges. It programs, masks and disables a source.
+- `kernel/src/devices/` holds the PCI lock for message setup and maps the MSI-X
+  table and pending bits through the existing MMIO window.
+- `kernel/src/tests/apic.rs` and `tools/test-serial.sh` check MSI delivery on EDU
+  and MSI-X delivery and masking on e1000e. The change adds no dependencies.
+
+Local checks used the pinned Rust toolchain on Apple silicon macOS with
+`CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 AXIOM_NET_PORT=47501`.
+
+- `cargo test -p pci` passed all 16 tests. `cargo clippy -p pci --all-targets
+  -- -D warnings` passed.
+- `cargo clippy -p kernel --all-targets -- -D warnings` passed.
+  The same command with `--features test-apic` and with `--features
+  lint-all-cases` plus every test feature also passed.
+- `cargo clippy -p kernel --target aarch64-unknown-none-softfloat -- -D warnings`
+  passed for the normal image and with `--features qemu-test`,
+  `--features test-breakpoint`, and `--features test-panic` separately.
+  Each run emitted the same 17 unused-dependency warnings as the base revision.
+- `/bin/bash tools/test-serial.sh apic` and `/bin/bash tools/test-serial.sh
+  apic-pit boot block` passed in QEMU 11.1.2 debug images. The APIC case failed
+  with guest status 35 when MSI targeted the wrong vector and when MSI-X left
+  entry 0 masked. Both changes were reverted.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  and `git diff --check` passed.
+
+The full checks, Miri, and QEMU debug and release suites run in the pull
+request's CI. The local runs covered emulation and one vector per PCI endpoint. Physical hardware, interrupt remapping, and delivery to
+multiple CPUs have no evidence from this step. User-space device access
+and vector reuse have not started here.
+
 ## M38 x86-64 platform, part 2
 
 Complete. The x86-64 kernel copies ACPI tables from firmware RAM, permanently masks

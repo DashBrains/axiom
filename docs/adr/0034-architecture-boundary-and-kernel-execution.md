@@ -41,7 +41,8 @@ tables that share supervisor mappings, and checked reuse of physical frames.
 Frame ownership passes through tokens. The boot alias serves page-table
 access, initialization of freshly allocated frames, and checked copies of
 firmware RAM during interrupt setup. The local APIC supplies the tick,
-and the I/O APIC routes COM1. [x86-64 interrupt design](0055-x86-64-interrupts-and-acpi.md)
+and the I/O APIC routes COM1. The x86-64 adapter binds vectors for PCI
+message delivery. [x86-64 interrupt design](0055-x86-64-interrupts-and-acpi.md)
 The `shell-core` library keeps command and line handling host-testable,
 outside the interrupt path.
 
@@ -49,6 +50,7 @@ outside the interrupt path.
 
 - The kernel architecture interface replaces the concrete x86-64 exports with an architecture contract. That work specifies the contract's details.
 - Threads and vector-state support replace the single-thread-per-process model and the prohibition on x87 and SIMD in user mode.
+- User-space device access defines driver ownership of interrupt objects and when a vector may be reused.
 - Early SMP replaces the one-CPU scheduling assumption. Keep the lock and deferred reclamation rules.
 - Memory objects and delegated process control extend the present page-table and process model. The memory and fault ADRs specify the new guarantees.
 

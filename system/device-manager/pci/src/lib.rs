@@ -14,7 +14,14 @@
 #![cfg_attr(not(test), no_std)]
 #![warn(clippy::indexing_slicing, clippy::string_slice)]
 
+mod message;
+
 use core::fmt;
+
+pub use message::{
+    BarRegion, Mask, Message, MessageCapabilities, MessageError, Msi, Msix, MsixLayout, MsixSetup,
+    MsixTable,
+};
 
 /// Location of one PCI function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,19 +58,22 @@ impl Address {
     }
 }
 
-/// One dword in a function's configuration space.
+/// A register in a function's configuration space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Register {
     pub address: Address,
-    /// Byte offset in the function's first 256 bytes, dword-aligned.
+    /// Byte offset in the function's first 256 bytes.
     pub offset: u8,
 }
 
 /// Access to configuration space (the first 256 bytes of each function).
-/// Offsets are dword-aligned; implementations may assume it.
+/// Offsets are aligned to the access width; implementations may assume it.
 pub trait ConfigSpace {
     fn read32(&mut self, register: Register) -> u32;
     fn write32(&mut self, register: Register, value: u32);
+
+    /// Writes one aligned word at its byte offset, without writing its neighbor.
+    fn write16(&mut self, register: Register, value: u16);
 }
 
 const VENDOR_ID: u8 = 0x00;
