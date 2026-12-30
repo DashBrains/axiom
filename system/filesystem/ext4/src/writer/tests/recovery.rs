@@ -11,6 +11,7 @@ use super::super::volume::Scope;
 use super::audit::audit;
 use super::cuts::{self, Cut, Kind, Plan};
 use super::disk::{Event, Image, SECTOR};
+use super::history::Found;
 use super::journal::{self, Header, Number, Writer};
 use super::life::{Life, Trace, is_scribble};
 use super::walk::{Layout, Tree, walk};
@@ -22,8 +23,8 @@ pub(super) struct Checker<'a> {
     /// The headers that emptied the log, each with its event.
     logs: Vec<(usize, Header)>,
     depth: Depth,
-    known: BTreeMap<u64, Rc<Tree>>,
-    trees: BTreeMap<u64, Rc<Tree>>,
+    known: BTreeMap<u64, Rc<Found>>,
+    trees: BTreeMap<u64, Rc<Found>>,
     pub(super) counts: Counts,
 }
 
@@ -87,16 +88,16 @@ impl<'a> Checker<'a> {
             tree
         };
 
-        let legal = &self.trace.states[cut.low..=cut.high.min(self.trace.states.len() - 1)];
-        if !legal.contains(&tree) {
-            let found = self.trace.states.iter().position(|state| *state == *tree);
+        let states = &self.trace.states;
+        if !self.trace.history.allows((states, cut), &tree) {
+            let found = states.iter().position(|state| *state == tree.tree);
             return Err(format!("{}: found state {found:?}", describe(cut)));
         }
 
         Ok(())
     }
 
-    fn recover(&mut self, cut: &Cut<'_>) -> Result<Rc<Tree>, String> {
+    fn recover(&mut self, cut: &Cut<'_>) -> Result<Rc<Found>, String> {
         let image = cut.image;
         let mut life = open(image)?;
         life.unmount()
@@ -112,7 +113,7 @@ impl<'a> Checker<'a> {
             if walked.in_use {
                 return Err("the volume is not clean".into());
             }
-            let tree = Rc::new(walked.tree);
+            let tree = Rc::new(self.trace.history.found(&after, walked));
             self.trees.insert(key, tree.clone());
             tree
         };
@@ -124,20 +125,21 @@ impl<'a> Checker<'a> {
         let renews = journal::header(image, &self.layout).counter() >= 1 << 31;
         let disks = self.counts.disks;
         if (cut.torn && disks.is_multiple_of(torn)) || renews || disks % cuts == 1 {
-            self.again(image, &tree)?;
+            self.again(image, &tree.tree)?;
         }
         if disks % records == 2 {
-            self.old_records(cut, &tree)?;
+            self.old_records(cut, &tree.tree)?;
         }
 
         Ok(tree)
     }
 
     /// Cuts the recovery and the first commit after it.
-    fn again(&mut self, image: &Image, tree: &Rc<Tree>) -> Result<(), String> {
-        let mut life = Life::with_tree(image.flatten(), (**tree).clone(), 11);
+    fn again(&mut self, image: &Image, tree: &Tree) -> Result<(), String> {
+        let mut life = Life::with_tree(image.flatten(), tree.clone(), 11);
         life.area = self.trace.area.clone();
         life.open().map_err(|error| format!("again: {error:?}"))?;
+        life.find_files();
         let file = life.any_file();
         let fields = life.any_fields(file);
         life.change(file, fields)
@@ -221,6 +223,7 @@ impl<'a> Checker<'a> {
                 || (1024..2048).contains(&offset)
                 || descriptors.contains(&offset)
                 || area.metadata.contains(&(offset / layout.block))
+                || (area.writes && area.files.contains(&(offset / layout.block)))
             {
                 continue;
             }

@@ -101,6 +101,7 @@ pub(crate) fn node_entries<'a>(bytes: Bytes<'a>, depth: u8, source: &Source) -> 
     bytes.0.get(HEADER..HEADER + ENTRY * entries)
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ExtentRun {
     pub(crate) logical: Range<u64>,
     pub(crate) physical: Range<u64>,

@@ -23,7 +23,8 @@ use super::orphans::TRACES;
 use super::simulation::mix;
 use super::std::path::PathBuf;
 use super::std::{env, eprintln, fs, thread};
-use super::walk::{Layout, Node, Tree, walk, walk_owners};
+use super::walk::{Layout, Node, walk, walk_owners};
+use super::writes::WRITES;
 use crate::Timestamp;
 
 /// What the tool does with a disk.
@@ -116,8 +117,10 @@ impl Waits {
             assert!(!nameless || has(&gone, number), "inode {number}");
         }
         for (&number, node) in &owners.tree.nodes {
-            let long = end_of(node, layout) > node.size.next_multiple_of(layout.block as u64);
-            assert!(!long || has(&cut, number), "inode {number}");
+            assert!(
+                !is_too_long(node, layout) || has(&cut, number),
+                "inode {number}"
+            );
         }
 
         shared.remove(&0);
@@ -157,6 +160,16 @@ fn end_of(node: &Node, layout: &Layout) -> u64 {
         .map_or(0, |(logical, _)| ((logical + 1) * layout.block) as u64)
 }
 
+/// True for a written block behind the end that `e2fsck` always refuses. It
+/// accepts unwritten ones, and one that starts exactly there if the tree has no
+/// node. The walk knows the difference.
+fn is_too_long(node: &Node, layout: &Layout) -> bool {
+    node.content.iter().any(|&(logical, sum)| {
+        let start = (logical * layout.block) as u64;
+        sum.is_some() && start > node.size
+    })
+}
+
 fn field<const N: usize>(line: &mut String, name: &str, items: &[[u64; N]]) {
     if items.is_empty() {
         return;
@@ -171,7 +184,7 @@ fn field<const N: usize>(line: &mut String, name: &str, items: &[[u64; N]]) {
 struct Disk<'a> {
     task: Task,
     image: &'a Image,
-    legal: &'a [Tree],
+    cut: &'a Cut<'a>,
     /// After our own recovery.
     ours: &'a Image,
     /// Before our own recovery finished what waits.
@@ -195,7 +208,6 @@ fn disks(trace: &Trace, sample: Sample, visit: Visit<'_>) {
     let mut raw = BTreeSet::new();
     let mut recovered = BTreeSet::new();
     each(trace, Plan::full(sample.random, 81), &mut |cut| {
-        let legal = &trace.states[cut.low..=cut.high];
         let new = raw.insert(cut.image.fingerprint(|_| true));
         if !new || !raw.len().is_multiple_of(sample.every) {
             return Ok(());
@@ -220,7 +232,7 @@ fn disks(trace: &Trace, sample: Sample, visit: Visit<'_>) {
                     Task::Raw
                 },
                 image: cut.image,
-                legal,
+                cut,
                 ours: &ours,
                 replayed,
                 waits: &waits,
@@ -231,7 +243,7 @@ fn disks(trace: &Trace, sample: Sample, visit: Visit<'_>) {
             visit(&Disk {
                 task: Task::OldCommit,
                 image: &image,
-                legal,
+                cut,
                 ours: &ours,
                 replayed,
                 waits: &waits,
@@ -243,7 +255,7 @@ fn disks(trace: &Trace, sample: Sample, visit: Visit<'_>) {
             visit(&Disk {
                 task: Task::Recovered,
                 image: &ours,
-                legal,
+                cut,
                 ours: &ours,
                 replayed,
                 waits: &waits,
@@ -356,16 +368,15 @@ fn for_each_trace(work: impl Fn(&str, &Trace, Sample) + Sync) {
                 );
             });
         }
-        for (kind, traced, names) in TRACES {
+        let removals = TRACES.iter().map(|trace| (trace, 2));
+        let writes = WRITES.iter().map(|trace| (trace, 8));
+        for (&(kind, traced, names), every) in removals.chain(writes) {
             for &name in names {
                 scope.spawn(move || {
                     work(
                         &format!("{kind}-{name}"),
                         &traced(name),
-                        Sample {
-                            random: 10,
-                            every: 2,
-                        },
+                        Sample { random: 10, every },
                     )
                 });
             }
@@ -478,7 +489,11 @@ fn other_tools_find_the_same_files() {
             }
             let walked = walk(&image).unwrap_or_else(|error| panic!("{context}: {error}"));
             assert!(!walked.in_use, "{context}");
-            assert!(disk.legal.contains(&walked.tree), "{context}");
+            let found = trace.history.found(&image, walked);
+            assert!(
+                trace.history.allows((&trace.states, disk.cut), &found),
+                "{context}"
+            );
             // Both recoveries find the same transactions.
             let key = disk
                 .ours
@@ -486,7 +501,7 @@ fn other_tools_find_the_same_files() {
             let ours = trees
                 .entry(key)
                 .or_insert_with(|| walk(disk.ours).unwrap().tree);
-            assert!(*ours == walked.tree, "{context}");
+            assert!(*ours == found.tree, "{context}");
         });
         assert_eq!(lines.next(), None);
         eprintln!("{name}: e2fsck left {count} legal disks");

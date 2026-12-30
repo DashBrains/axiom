@@ -48,29 +48,6 @@ impl<D: BlockWrite> WritableVolume<D> {
         self.finish_step(done, now)
     }
 
-    /// Frees the next blocks behind the end of a file that was shortened.
-    /// Returns `Done` if none is left.
-    ///
-    /// # Errors
-    ///
-    /// As for [`Self::release`], but the file can have a name.
-    pub(super) fn go_on_shortening(
-        &mut self,
-        file: Handle,
-        now: Timestamp,
-    ) -> Result<Progress, WriteError> {
-        self.start_change(now)?;
-        let done = self.inode(file).and_then(|_| {
-            let number = file.id.number;
-            match self.orphans.get(number) {
-                Some(orphan) if orphan.is_shortening() => self.shorten_step(number),
-                _ => Ok(Progress::Done),
-            }
-        });
-
-        self.finish_step(done, now)
-    }
-
     /// One step for the orphans that a mount found. Returns `Done` when none is
     /// left.
     pub(super) fn clean_up(&mut self, now: Timestamp) -> Result<Progress, WriteError> {
@@ -103,6 +80,8 @@ impl<D: BlockWrite> WritableVolume<D> {
         debug_assert!(work.inode.metadata.kind == Kind::File && size < work.inode.metadata.size);
         check_content_change(work.inode, &self.reader.sb.geometry)?;
         self.add_orphan(Reason::Shortening, work)?;
+        let block_size = u64::from(self.reader.sb.geometry.block_size);
+        self.tail_waits |= !size.is_multiple_of(block_size) && !planted(Mistake::ForgetShortTail);
 
         self.reader.edit_inode(RecordEdit {
             inode: work.inode,
@@ -139,7 +118,7 @@ impl<D: BlockWrite> WritableVolume<D> {
         })
     }
 
-    fn start_change(&mut self, now: Timestamp) -> Result<(), WriteError> {
+    pub(super) fn start_change(&mut self, now: Timestamp) -> Result<(), WriteError> {
         self.not_frozen()?;
         check_time(now)?;
 
@@ -157,7 +136,7 @@ impl<D: BlockWrite> WritableVolume<D> {
         Ok(progress)
     }
 
-    fn shorten_step(&mut self, number: InodeNumber) -> Result<Progress, WriteError> {
+    pub(super) fn shorten_step(&mut self, number: InodeNumber) -> Result<Progress, WriteError> {
         let mut budget = Budget::for_change();
         let inode = self.orphan_inode(number, &mut budget)?;
         let mut work = Work {

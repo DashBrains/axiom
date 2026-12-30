@@ -332,8 +332,8 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   transactions and checks the resulting block images through an overlay. It
   also encodes the records that Axiom adds. The private `writer` module owns
   the device while a volume is writable: changed blocks, the log, the flags in
-  the superblock, freed blocks, files that wait to be removed or shortened, and
-  recovery. Its crash tests in `writer/tests/` have their
+  the superblock, free and freed blocks, file data, files that wait to be
+  removed or shortened, and recovery. Its crash tests in `writer/tests/` have their
   own parser, journal reader, and model.
   `tools/mkext4/` generates ext4 test images on the host.
   `system/process/` owns `elf-check` and `initramfs`.

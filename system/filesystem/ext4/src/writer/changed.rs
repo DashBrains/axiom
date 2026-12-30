@@ -45,6 +45,9 @@ pub(super) struct Changed {
     bytes: Vec<u8>,
     block_size: usize,
     slots: Vec<Option<Slot>>,
+    /// The most blocks that one operation changed.
+    #[cfg(test)]
+    pub(super) largest: usize,
 }
 
 impl Changed {
@@ -57,6 +60,8 @@ impl Changed {
             bytes: zeroed(BUFFERS * block_size)?,
             block_size,
             slots,
+            #[cfg(test)]
+            largest: 0,
         })
     }
 
@@ -80,6 +85,26 @@ impl Changed {
         if let Some(index) = self.find(block, |state| state == State::Operation) {
             return self.image_mut(index).ok_or(Full);
         }
+
+        let image = self.add(block)?;
+        image.copy_from_slice(current);
+
+        Ok(image)
+    }
+
+    /// Adds a block to the operation that has no content yet. It starts with
+    /// zeros.
+    pub(super) fn create(&mut self, block: u64) -> Result<&mut [u8], Full> {
+        let image = match self.find(block, |state| state == State::Operation) {
+            Some(index) => self.image_mut(index).ok_or(Full)?,
+            None => self.add(block)?,
+        };
+        image.fill(0);
+
+        Ok(image)
+    }
+
+    fn add(&mut self, block: u64) -> Result<&mut [u8], Full> {
         if self.count(State::Operation) == CREDITS {
             return Err(Full);
         }
@@ -89,10 +114,8 @@ impl Changed {
             block,
             state: State::Operation,
         });
-        let image = self.image_mut(index).ok_or(Full)?;
-        image.copy_from_slice(current);
 
-        Ok(image)
+        self.image_mut(index).ok_or(Full)
     }
 
     /// Adds an image of the log before its replay. Returns `None` if there are
@@ -110,6 +133,10 @@ impl Changed {
 
     /// Moves the operation's blocks to the running transaction.
     pub(super) fn join(&mut self) {
+        #[cfg(test)]
+        {
+            self.largest = self.largest.max(self.count(State::Operation));
+        }
         while let Some(index) = self.position(|slot| slot.state == State::Operation) {
             let Some(Some(slot)) = self.slots.get(index).copied() else {
                 return;

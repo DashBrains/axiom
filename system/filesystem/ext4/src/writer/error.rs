@@ -100,6 +100,9 @@ impl From<WriteError> for OpenError {
             | WriteError::AccessList
             | WriteError::SmallInode
             | WriteError::TooLarge
+            | WriteError::NotFile
+            | WriteError::FileTooLarge
+            | WriteError::NoSpace
             | WriteError::HasName
             | WriteError::TooManyOrphans => Self::Refused(Refusal::Corrupted),
         }
@@ -133,6 +136,12 @@ pub(crate) enum WriteError {
     SmallInode,
     /// The operation needed more blocks than one may change.
     TooLarge,
+    /// The content of this kind of inode cannot be read or written as bytes.
+    NotFile,
+    /// The file would have more than 2^32 - 1 blocks.
+    FileTooLarge,
+    /// No block or inode is left for this call. Nothing changed.
+    NoSpace,
     /// Only a file without a name can be released.
     HasName,
     /// Too many files wait to be shortened or removed.
@@ -160,6 +169,9 @@ impl fmt::Display for WriteError {
             Self::AccessList => "changing the mode of an ext4 access list is not supported",
             Self::SmallInode => "the ext4 inode has no room for complete times",
             Self::TooLarge => "the ext4 change needs too many blocks",
+            Self::NotFile => "the ext4 inode is not a regular file",
+            Self::FileTooLarge => "the file would be larger than ext4 allows",
+            Self::NoSpace => "the ext4 volume is full",
             Self::HasName => "the ext4 file still has a name",
             Self::TooManyOrphans => "too many ext4 files wait to be shortened or removed",
         };
@@ -192,10 +204,10 @@ impl WriteError {
             Error::Unsupported(cause) => Self::Unsupported(cause),
             Error::NotFound => Self::Stale,
             Error::WrongVolume => Self::WrongVolume,
+            Error::NotFile => Self::NotFile,
             // These reads give none of the others.
             Error::Device
             | Error::NotDirectory
-            | Error::NotFile
             | Error::NotSymlink
             | Error::InvalidName
             | Error::InvalidPosition

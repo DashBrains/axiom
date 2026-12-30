@@ -1,5 +1,8 @@
+use alloc::vec::Vec;
+
 use crate::cache::Budget;
 use crate::inode::Names;
+use crate::mistake::{Mistake, planted};
 use crate::volume::InodeQuery;
 use crate::{Inode, InodeId, Timestamp, Volume};
 
@@ -39,6 +42,8 @@ pub(crate) struct VolumeStats {
     pub(crate) block_size: u32,
     pub(crate) blocks: u64,
     pub(crate) free_blocks: u64,
+    /// Free blocks that an ordinary call leaves.
+    pub(crate) reserved_blocks: u64,
     pub(crate) inodes: u32,
     pub(crate) free_inodes: u32,
 }
@@ -69,11 +74,23 @@ pub(crate) struct WritableVolume<D> {
     pub(super) orphans: Orphans,
     /// Groups in one flexible group.
     pub(super) per_flex: u32,
+    /// Free blocks that an ordinary call leaves.
+    pub(super) reserved_blocks: u64,
+    /// The extra size of a new inode.
+    pub(super) new_extra: u16,
     /// The block with the pointers of the resize inode, or 0.
     pub(super) resize: u64,
     pub(super) root: InodeId,
     /// The running transaction holds more than changed times.
     pub(super) data_waits: bool,
+    /// The running transaction makes a file end inside a block. Until it is
+    /// durable, nothing may change behind such an end on the disk.
+    pub(super) tail_waits: bool,
+    /// One block for a bitmap, a node, or a block of a file.
+    pub(super) scratch: Vec<u8>,
+    /// The most metadata visits of one write.
+    #[cfg(test)]
+    pub(super) most_visits: u8,
 }
 
 impl<D: BlockWrite> WritableVolume<D> {
@@ -120,6 +137,7 @@ impl<D: BlockWrite> WritableVolume<D> {
             block_size: geometry.block_size,
             blocks: geometry.block_count,
             free_blocks: totals.free_blocks,
+            reserved_blocks: self.reserved_blocks,
             inodes: geometry.inode_count,
             free_inodes: totals.free_inodes,
         }
@@ -151,8 +169,8 @@ impl<D: BlockWrite> WritableVolume<D> {
         Ok(inode)
     }
 
-    /// Makes earlier changes durable. Only a commit is left to do, because every
-    /// other write is followed by a flush.
+    /// Makes earlier changes durable. Data that was written in place needs only
+    /// the flush.
     ///
     /// # Errors
     ///
@@ -166,6 +184,9 @@ impl<D: BlockWrite> WritableVolume<D> {
         };
         if commits {
             self.commit(sync.now)?;
+        }
+        if !planted(Mistake::SyncWithoutFlush) {
+            self.reader.device.io.flush()?;
         }
 
         Ok(())

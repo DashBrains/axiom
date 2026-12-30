@@ -67,6 +67,50 @@ pub(crate) enum Mistake {
     RoundSizeDown,
     /// Marks the volume as clean at an unmount although files wait.
     ClearFlagsWithOrphans,
+    /// Gives bytes of a file although earlier writes may be lost.
+    ReadLostData,
+    /// Leaves taken blocks in the free count of their group.
+    KeepGroupCountOfTaken,
+    /// Leaves the flag of a bitmap that is valid now.
+    KeepUninitialized,
+    /// Leaves a new inode in the unused part of its table.
+    KeepUnusedInodes,
+    /// Takes blocks for free that hold the bitmaps and tables of other groups.
+    ForgetFlexibleGroup,
+    /// Marks all of an unwritten extent as written.
+    ConvertWholeExtent,
+    /// Leaves a higher key in the parent of a node with a new first block.
+    KeepHighKey,
+    NoNewNodeChecksum,
+    /// Leaves new blocks out of the count in the inode.
+    KeepBlocksOfNew,
+    /// Commits the new size and extents before the data is written.
+    DataAfterCommit,
+    /// Leaves old bytes behind the old end when a file grows.
+    KeepOldTail,
+    /// The same for a whole block that starts exactly at the old end.
+    KeepBlockAtEnd,
+    /// Adds an extent in front of the end, but keeps such a block.
+    KeepBlockForNode,
+    /// Does not note that a shortening ends inside a block.
+    ForgetShortTail,
+    /// Writes zeros behind an end that is not durable yet.
+    ZeroTailEarly,
+    /// Writes data behind such an end.
+    WriteTailEarly,
+    /// The same, only for data that ends exactly with the block.
+    FillTailEarly,
+    /// Leaves the old bytes of a new block around the data.
+    DirtyNewBlock,
+    /// Makes a file longer while blocks behind its old end still go.
+    GrowWhileShortening,
+    /// Does not free waiting blocks when no other is left.
+    NoSpaceAtOnce,
+    DataSyncForgetsGrowth,
+    DataSyncForgetsHole,
+    DataSyncForgetsConversion,
+    /// Does not flush data that was written in place.
+    SyncWithoutFlush,
 }
 
 #[cfg(not(test))]

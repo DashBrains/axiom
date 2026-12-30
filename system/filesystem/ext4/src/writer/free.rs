@@ -39,7 +39,15 @@ pub(super) struct Fixed<'a> {
     pub(super) resize: u64,
 }
 
-/// Blocks of one group that will be freed or written.
+/// Blocks of one group that an operation is about to write or to take.
+pub(super) struct Place {
+    pub(super) group: u32,
+    pub(super) blocks: Range<u64>,
+    /// What named the blocks.
+    pub(super) owner: Corruption,
+}
+
+/// Blocks of one group that will be freed, written, or taken.
 struct Target<'a> {
     group: u32,
     /// Those of other groups are skipped.
@@ -77,6 +85,7 @@ impl<D: BlockWrite> WritableVolume<D> {
             owner: work.inode.corrupt(),
         };
         let descriptor = self.reader.outside_metadata(&target, work.budget)?;
+        self.reader.has_bitmap(group, &descriptor)?;
         // Bytes of a file never have an image. The file names one of its own
         // blocks twice, or a block of another one.
         let has_image = |freed: &Freed| {
@@ -144,11 +153,78 @@ impl<D: BlockWrite> WritableVolume<D> {
         block: u64,
         work: &mut Work<'_>,
     ) -> Result<(), WriteError> {
+        self.check_owned(&(block..block.saturating_add(1)), work)
+    }
+
+    /// Checks blocks of a file whose bytes change in place. None can have an
+    /// image, because a later replay or checkpoint would put it over them.
+    pub(super) fn check_data(
+        &mut self,
+        blocks: &Range<u64>,
+        work: &mut Work<'_>,
+    ) -> Result<(), WriteError> {
+        self.check_owned(blocks, work)?;
+        if self.reader.device.changed.holds(blocks) {
+            return Err(WriteError::Corrupted(work.inode.corrupt()));
+        }
+
+        Ok(())
+    }
+
+    /// Checks blocks that the inode has, in every group that they lie in.
+    fn check_owned(&mut self, blocks: &Range<u64>, work: &mut Work<'_>) -> Result<(), WriteError> {
+        let owner = work.inode.corrupt();
+        if blocks.is_empty() || self.space.waits(blocks).is_some() {
+            return Err(WriteError::Corrupted(owner));
+        }
+
+        let mut start = blocks.start;
+        while start < blocks.end {
+            let group = self.space.group_of(start);
+            let end = self
+                .reader
+                .sb
+                .geometry
+                .group_range(group)
+                .end
+                .min(blocks.end);
+            // Only a block outside the volume lies behind its group.
+            if end <= start {
+                return Err(WriteError::Corrupted(owner));
+            }
+            let place = Place {
+                group,
+                blocks: start..end,
+                owner,
+            };
+            let descriptor = self.check_place(place, work.budget)?;
+            self.reader.has_bitmap(group, &descriptor)?;
+            start = end;
+        }
+
+        Ok(())
+    }
+
+    /// Refuses blocks outside the volume and blocks of fixed metadata. Returns
+    /// the descriptor of the group.
+    pub(super) fn check_place(
+        &mut self,
+        place: Place,
+        budget: &mut Budget,
+    ) -> Result<Descriptor, WriteError> {
+        let Place {
+            group,
+            blocks,
+            owner,
+        } = place;
+        // At most one group.
+        let length = u32::try_from(blocks.end.saturating_sub(blocks.start))
+            .map_err(|_| WriteError::Corrupted(owner))?;
         let target = Target {
-            group: self.space.group_of(block),
+            group,
             blocks: &[Freed {
-                start: block,
-                length: 1,
+                start: blocks.start,
+                length,
                 contents: Contents::Metadata,
             }],
             fixed: Fixed {
@@ -157,16 +233,10 @@ impl<D: BlockWrite> WritableVolume<D> {
                 orphan_file: self.orphans.locations(),
                 resize: self.resize,
             },
-            owner: work.inode.corrupt(),
+            owner,
         };
 
-        let owner = target.owner;
-        self.reader.outside_metadata(&target, work.budget)?;
-        if self.space.waits(&(block..block + 1)).is_some() {
-            return Err(WriteError::Corrupted(owner));
-        }
-
-        Ok(())
+        self.reader.outside_metadata(&target, budget)
     }
 
     /// Frees an inode without blocks in its tree, and its attribute block.
@@ -308,8 +378,18 @@ impl<D: BlockWrite> WritableVolume<D> {
 }
 
 impl<D: BlockWrite> Volume<Live<D>> {
-    /// Refuses blocks outside the volume, blocks of fixed metadata, and a group
-    /// without a block of a file. Returns the descriptor of the group.
+    /// Refuses a group that never had a block of a file. Its bitmap is not valid.
+    fn has_bitmap(&self, group: u32, descriptor: &Descriptor) -> Result<(), WriteError> {
+        if descriptor.block_uninitialized {
+            let block = descriptor_block(&self.sb.geometry, group);
+            return Err(WriteError::Corrupted(Corruption::Descriptor(block)));
+        }
+
+        Ok(())
+    }
+
+    /// Refuses blocks outside the volume and blocks of fixed metadata. Returns
+    /// the descriptor of the group.
     fn outside_metadata(
         &mut self,
         target: &Target<'_>,
@@ -347,13 +427,38 @@ impl<D: BlockWrite> Volume<Live<D>> {
             }
         }
 
-        let table_blocks = u64::from(geometry.inodes_per_group) * u64::from(geometry.inode_size)
-            / u64::from(geometry.block_size);
-        let first = group / fixed.per_flex * fixed.per_flex;
-        let end = first
-            .saturating_add(fixed.per_flex)
-            .min(geometry.group_count);
+        let table_blocks = geometry.table_blocks();
         let mut found = None;
+        self.each_in_flexible_group((group, fixed.per_flex, budget), |other, descriptor| {
+            let table = descriptor.inode_table..descriptor.inode_table + table_blocks;
+            for range in ranges() {
+                if range.contains(&descriptor.block_bitmap)
+                    || range.contains(&descriptor.inode_bitmap)
+                    || (range.start < table.end && table.start < range.end)
+                {
+                    return Err(refused);
+                }
+            }
+            if other == group {
+                found = Some(descriptor);
+            }
+            Ok(())
+        })?;
+
+        found.ok_or(refused)
+    }
+
+    /// Reads the descriptors of all groups in the flexible group of `group`. At
+    /// most 64 groups have them in at most four blocks.
+    pub(super) fn each_in_flexible_group(
+        &mut self,
+        (group, per_flex, budget): (u32, u32, &mut Budget),
+        mut each: impl FnMut(u32, Descriptor) -> Result<(), WriteError>,
+    ) -> Result<(), WriteError> {
+        let first = group / per_flex * per_flex;
+        let end = first
+            .saturating_add(per_flex)
+            .min(self.sb.geometry.group_count);
         let mut loaded = None;
         for other in first..end {
             let physical = descriptor_block(&self.sb.geometry, other);
@@ -373,28 +478,10 @@ impl<D: BlockWrite> Volume<Live<D>> {
             let descriptor = self
                 .descriptor_in(slot, other)
                 .map_err(WriteError::from_read)?;
-            let table = descriptor.inode_table..descriptor.inode_table + table_blocks;
-            for range in ranges() {
-                if range.contains(&descriptor.block_bitmap)
-                    || range.contains(&descriptor.inode_bitmap)
-                    || (range.start < table.end && table.start < range.end)
-                {
-                    return Err(refused);
-                }
-            }
-            if other == group {
-                found = Some(descriptor);
-            }
+            each(other, descriptor)?;
         }
 
-        let own = found.ok_or(refused)?;
-        // Its bitmap is not valid.
-        if own.block_uninitialized {
-            let block = descriptor_block(&self.sb.geometry, group);
-            return Err(WriteError::Corrupted(Corruption::Descriptor(block)));
-        }
-
-        Ok(own)
+        Ok(())
     }
 
     /// The block with the pointers of the resize inode, or 0.
@@ -434,6 +521,21 @@ impl<D: BlockWrite> Volume<Live<D>> {
         // The pointers to the blocks with pointers follow 13 other fields.
         Ok(Bytes(&inode.block_field).u32(13 * 4).map_or(0, u64::from))
     }
+}
+
+/// Sets these bits. `None` if one is already set or outside the bitmap.
+pub(super) fn set_bits(bitmap: &mut [u8], bits: Range<u64>) -> Option<()> {
+    for index in bits {
+        let index = usize::try_from(index).ok()?;
+        let byte = bitmap.get_mut(index / 8)?;
+        let mask = 1 << (index % 8);
+        if *byte & mask != 0 {
+            return None;
+        }
+        *byte |= mask;
+    }
+
+    Some(())
 }
 
 /// Clears these bits. `None` if one is already clear or outside the bitmap.

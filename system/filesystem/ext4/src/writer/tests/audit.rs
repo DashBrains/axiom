@@ -11,6 +11,7 @@ use super::life::{Trace, is_scribble};
 use super::walk::Layout;
 
 struct Audit<'a> {
+    trace: &'a Trace,
     layout: &'a Layout,
     /// What is durable, and what every write so far would give.
     durable: Image,
@@ -24,6 +25,7 @@ struct Audit<'a> {
 pub(super) fn audit(trace: &Trace) -> Result<(), String> {
     let layout = Layout::read(&trace.base);
     let mut audit = Audit {
+        trace,
         layout: &layout,
         durable: trace.base.clone(),
         image: trace.base.clone(),
@@ -150,7 +152,8 @@ impl Audit<'_> {
     }
 
     /// A block goes home only while a mount would find the same bytes in the
-    /// durable log.
+    /// durable log. Only bytes of a file need no copy. Then no replay may write
+    /// that block.
     fn home(&self, offset: usize, data: &[u8]) -> Result<(), String> {
         let block = offset / self.layout.block;
         let header = journal::header(&self.durable, self.layout);
@@ -161,8 +164,23 @@ impl Audit<'_> {
             .flatten()
             .rfind(|tag| tag.target == block)
             .map(|tag| tag.image(&self.durable, self.layout));
-        if logged.as_deref() != Some(data) {
+        if logged.as_deref() == Some(data) {
+            return Ok(());
+        }
+        let blocks = block..block + data.len() / self.layout.block;
+        let area = &self.trace.area;
+        if !area.writes || !blocks.clone().all(|block| area.files.contains(&block)) {
             return Err(format!("block {block} goes home without a copy"));
+        }
+        let header = journal::header(&self.image, self.layout);
+        let log = read_log(&self.image, self.layout, first_transaction(header));
+        if log
+            .done
+            .iter()
+            .flatten()
+            .any(|tag| blocks.contains(&tag.target))
+        {
+            return Err(format!("data goes to block {block}, which has a copy"));
         }
 
         Ok(())

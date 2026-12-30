@@ -22,6 +22,8 @@ pub(super) enum Kind {
     HalfSuperblock,
     /// The same for a block of the orphan file.
     HalfOrphanBlock,
+    /// The first or the second half of a write with several blocks.
+    HalfRun,
     /// A descriptor without its last sector.
     OldTail,
     /// A torn block after a missing one.
@@ -34,6 +36,8 @@ pub(super) struct Cut<'a> {
     /// The states of the model between these two are legal.
     pub(super) low: usize,
     pub(super) high: usize,
+    /// The bytes of all writes up to this state are durable.
+    pub(super) data: usize,
     pub(super) kind: Kind,
     /// The number of events before the cut.
     pub(super) event: usize,
@@ -85,6 +89,7 @@ pub(super) fn each(
         waiting: Vec::new(),
         low: 0,
         high: 0,
+        data: 0,
         completed: 0,
         covered: None,
         event: 0,
@@ -123,6 +128,7 @@ struct Walk<'a> {
     waiting: Vec<Write>,
     low: usize,
     high: usize,
+    data: usize,
     completed: usize,
     /// The state that a waiting commit block makes durable.
     covered: Option<usize>,
@@ -158,6 +164,7 @@ impl Walk<'_> {
             image: &image,
             low: self.low,
             high: self.high,
+            data: self.data,
             kind,
             event: self.event,
             torn,
@@ -194,11 +201,13 @@ impl Walk<'_> {
             .contains(&(offset / self.layout.block))
         {
             Some((Kind::HalfOrphanBlock, data.len() / SECTOR / 2))
+        } else if data.len() > self.layout.block {
+            Some((Kind::HalfRun, data.len() / SECTOR / 2))
         } else {
             None
         };
         if let Some((kind, sectors)) = halves {
-            let first = (1 << sectors) - 1;
+            let first = (1_u64 << sectors) - 1;
             for half in [first, !first] {
                 masks.fill(WHOLE);
                 masks[count - 1] = half;
@@ -262,11 +271,12 @@ impl Walk<'_> {
         match note {
             Note::Started(state) => self.high = self.high.max(state),
             Note::Completed(state) => self.completed = state,
-            Note::Durable(state) if state > self.low => {
-                self.low = state;
+            Note::Durable { state, data } if state > self.low || data > self.data => {
+                self.low = self.low.max(state);
+                self.data = self.data.max(data);
                 self.cut(Kind::None, &[])?;
             }
-            Note::Durable(_) => {}
+            Note::Durable { .. } => {}
         }
 
         Ok(())

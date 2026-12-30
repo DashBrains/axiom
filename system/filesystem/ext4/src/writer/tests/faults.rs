@@ -15,6 +15,8 @@ use super::life::{Life, NOTHING};
 use super::recovery::{Checker, Depth};
 use super::std;
 use super::walk::Tree;
+use super::writes::{data_volume, hidden_volume};
+use crate::InodeId;
 use crate::journal::Refusal;
 
 const FAULTS: [Fault; 3] = [Fault::Fails, Fault::FailsAndLoses, Fault::SucceedsAndLoses];
@@ -32,9 +34,16 @@ enum Call {
     /// Takes a name of a file that is in use.
     Unlink(&'static str),
     Shorten(&'static str, usize),
+    /// The size is in halves of a block.
+    ShortenTo(&'static str, u64),
     /// Frees more of a file that is shorter now.
     GoOn(&'static str),
     Release(&'static str),
+    /// Writes from one place on. All places are in halves of a block.
+    Write(&'static str, u64, usize),
+    Grow(&'static str, u64),
+    /// Compares the bytes of a file with the model.
+    ReadBytes(&'static str),
 }
 
 /// Calls for one volume.
@@ -79,6 +88,65 @@ const ORPHANS: Mix = Mix {
     from: 1,
 };
 
+const WRITES: Mix = Mix {
+    volume: data_volume,
+    calls: &[
+        Call::Open,
+        // In place, with both ends inside a block.
+        Call::Write("flat", 1, 4),
+        Call::Sync(Scope::Data),
+        // Into the hole, the unwritten extent, and behind the end.
+        Call::Write("flat", 9, 2),
+        Call::Write("flat", 15, 1),
+        Call::ReadBytes("flat"),
+        Call::Write("flat", 29, 6),
+        Call::Sync(Scope::Data),
+        Call::Checkpoint,
+        Call::ReadBytes("flat"),
+        // The old bytes behind the end wait for the commit.
+        Call::ShortenTo("flat", 5),
+        Call::GoOn("flat"),
+        Call::Write("flat", 3, 9),
+        Call::ShortenTo("flat", 3),
+        Call::Write("flat", 7, 1),
+        Call::Write("flat", 7, 1),
+        Call::Grow("cut0", 27),
+        Call::ShortenTo("one", 0),
+        Call::Write("one", 0, 5),
+        Call::Write("one", 0, 5),
+        Call::ReadBytes("one"),
+        Call::Sync(Scope::All),
+        Call::Write("one", 0, 2),
+        Call::Unmount,
+    ],
+    from: 1,
+};
+
+/// Files with a whole block of old bytes behind the end.
+const HIDDEN: Mix = Mix {
+    volume: hidden_volume,
+    calls: &[
+        Call::Open,
+        // The new size ends inside that block, and far behind it.
+        Call::Grow("share1", 1),
+        Call::Grow("flat", 17),
+        // Far behind it, and from its middle on.
+        Call::Write("share3", 41, 1),
+        Call::Write("share2", 1, 1),
+        // In front of it. The first call frees it, and with the second one the
+        // tree gets a node.
+        Call::Write("twice", 6, 1),
+        Call::Write("twice", 6, 1),
+        Call::ReadBytes("share1"),
+        Call::ReadBytes("flat"),
+        Call::Sync(Scope::Data),
+        Call::ReadBytes("share3"),
+        Call::ReadBytes("twice"),
+        Call::Unmount,
+    ],
+    from: 1,
+};
+
 const CALLS: [Call; 22] = [
     Call::Open,
     Call::Change,
@@ -107,6 +175,7 @@ const CALLS: [Call; 22] = [
 /// What a call told its caller. `None` if it does not exist for the caller.
 fn call(life: &mut Life, call: Call) -> Result<(), Failed> {
     let file = life.any_file();
+    let half = life.layout().block as u64 / 2;
     let done = match call {
         Call::Open => return life.open().map_err(Failed::Open),
         Call::Change => {
@@ -131,6 +200,17 @@ fn call(life: &mut Life, call: Call) -> Result<(), Failed> {
         Call::Unmount => return life.unmount().map_err(Failed::Unmount),
         Call::Unlink(name) => life.unlink(name, Usage::InUse).map(drop),
         Call::Shorten(name, blocks) => life.shorten(life.planted(name), blocks),
+        Call::ShortenTo(name, halves) => life.shorten_to(life.planted(name), halves * half),
+        Call::Write(name, start, halves) => {
+            let bytes = halves * life.layout().block / 2;
+            life.write(life.planted(name), (start * half, bytes))
+                .map(drop)
+        }
+        Call::Grow(name, halves) => life.grow(life.planted(name), halves * half),
+        Call::ReadBytes(name) => {
+            let bytes = 40 * life.layout().block;
+            life.read_bytes(life.planted(name), (0, bytes))
+        }
         Call::GoOn(name) => life.go_on(life.planted(name)).map(drop),
         Call::Release(name) => life.release(life.planted(name)).map(drop),
     };
@@ -202,6 +282,13 @@ fn stays_frozen(mut life: Life) -> Result<Life, String> {
             other => return Err(format!("{step:?} on a frozen volume gave {other:?}")),
         }
     }
+    // Old bytes could pass as new ones now. Metadata comes from memory.
+    let nodes = &life.tree().nodes;
+    let is_file = |id: &&InodeId| nodes[&id.number.0].mode >> 12 == 8;
+    let file = *life.files.iter().find(is_file).unwrap();
+    if life.read_bytes(file, (0, 100)) != Err(WriteError::Device) {
+        return Err("a read hid that writes may be lost".into());
+    }
     for id in life.files.clone() {
         life.read(id)
             .map_err(|error| format!("a read of a frozen volume gave {error:?}"))?;
@@ -259,6 +346,31 @@ fn one_fault_in(name: &str, mix: Mix) -> Result<usize, String> {
     }
 
     Ok(disks)
+}
+
+/// The same for a short mix of writes.
+pub(super) fn one_fault_in_writes(name: &str) -> Result<usize, String> {
+    one_fault_in(name, WRITES)
+}
+
+#[test]
+fn every_request_fails_once_with_a_block_behind_the_end() {
+    for name in ["list-1k", "file-4k"] {
+        let disks = one_fault_in(name, HIDDEN).unwrap();
+        std::eprintln!("faults with a block behind the end on {name}: {disks} disks");
+    }
+}
+
+#[test]
+fn every_request_of_a_write_fails_once_with_a_list() {
+    let disks = one_fault_in_writes("list-4k").unwrap();
+    std::eprintln!("faults with writes on list-4k: {disks} disks");
+}
+
+#[test]
+fn every_request_of_a_write_fails_once_with_an_orphan_file() {
+    let disks = one_fault_in_writes("file-1k").unwrap();
+    std::eprintln!("faults with writes on file-1k: {disks} disks");
 }
 
 fn orphans_survive_faults(name: &str) {

@@ -51,6 +51,8 @@ pub(super) struct Io<D> {
     block_size: u64,
     unflushed: bool,
     frozen: Option<Cause>,
+    /// A write or a flush failed, or the device lost writes.
+    uncertain: bool,
 }
 
 impl<D: BlockWrite> Io<D> {
@@ -61,6 +63,7 @@ impl<D: BlockWrite> Io<D> {
             // What an earlier user wrote may not be durable yet.
             unflushed: true,
             frozen: None,
+            uncertain: false,
         }
     }
 
@@ -81,6 +84,17 @@ impl<D: BlockWrite> Io<D> {
         self.frozen.get_or_insert(cause);
     }
 
+    /// Fails once an earlier write may be lost. File data has no copy in memory,
+    /// so a read could return old bytes.
+    pub(super) fn check_data(&self) -> Result<(), Cause> {
+        if (self.uncertain || self.lost()) && !planted(Mistake::ReadLostData) {
+            return Err(Cause::Device);
+        }
+
+        Ok(())
+    }
+
+    /// Writes one block, or several in a row.
     pub(super) fn write_block(&mut self, block: u64, bytes: &[u8]) -> Result<(), Cause> {
         if let Some(cause) = self.frozen {
             return Err(cause);
@@ -120,6 +134,7 @@ impl<D: BlockWrite> Io<D> {
     /// that lost earlier writes.
     fn settle(&mut self, result: Result<(), DeviceError>) -> Result<(), Cause> {
         if result.is_err() || self.lost() {
+            self.uncertain = true;
             self.freeze(Cause::Device);
             return Err(Cause::Device);
         }
@@ -179,6 +194,8 @@ pub(super) struct Memory {
     pub(super) reader: alloc::vec::Vec<u8>,
     /// One block for the records of the log.
     pub(super) record: alloc::vec::Vec<u8>,
+    /// One block for a bitmap, a node, or a block of a file.
+    pub(super) scratch: alloc::vec::Vec<u8>,
 }
 
 impl Memory {
@@ -187,6 +204,7 @@ impl Memory {
             changed: Changed::allocate(block_size)?,
             reader: crate::journal::zeroed(MOUNT_BYTES)?,
             record: crate::journal::zeroed(block_size)?,
+            scratch: crate::journal::zeroed(block_size)?,
         })
     }
 }
