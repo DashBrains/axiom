@@ -17,7 +17,7 @@ p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa", "sh
 # on `crypto-bigint` (already under `p256`) with our encoding checks.
 p384 = { version = "=0.13.1", default-features = false, features = ["ecdsa", "sha384"] }
 crypto-bigint = { version = "=0.5.5", default-features = false }
-# SHA-NI needs SSE, which ring 3 lacks (ADR 0012, ADR 0029).
+# SHA-NI needs SSE, which the soft-float target of the programs lacks (ADR 0029).
 sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
 rand_core = { version = "=0.6.4", default-features = false }
 

@@ -22,6 +22,7 @@ use abi::AxiomError;
 use object_arena::ObjectId;
 use spin::Mutex;
 
+use crate::arch::SaveArea;
 use crate::arch::user::{self, UserEntry};
 use crate::process::UserReturn;
 use crate::process::usermode;
@@ -94,6 +95,9 @@ static SCHEDULER: Mutex<Scheduler> = Mutex::new(Scheduler {
 
 /// Saved kernel stack pointer of each thread that is not running.
 static CONTEXTS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
+/// The registers that only programs use, of each user thread that is not
+/// running (I7). The kernel thread has none.
+static SAVE_AREAS: [SaveArea; USER_THREADS] = [const { SaveArea::new() }; USER_THREADS];
 /// The running thread, readable without the lock (from the timer).
 static CURRENT: AtomicUsize = AtomicUsize::new(KERNEL_THREAD);
 /// Timer ticks taken while each user thread was in user mode.
@@ -173,6 +177,9 @@ pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
     // use by any thread.
     let saved_stack = unsafe { user::prepare_user_stack(usermode::kernel_stack_top(slot), entry)? };
     store(&CONTEXTS, slot, saved_stack);
+    if let Some(area) = SAVE_AREAS.get(slot) {
+        area.reset();
+    }
     store(&TICKS_CHARGED, slot, 0);
     store(&SWITCH_INS, slot, 0);
     if let Some(flag) = MESSAGE_WAKE.get(slot) {
@@ -274,6 +281,12 @@ pub(crate) fn ticks_charged(slot: usize) -> u64 {
 )]
 pub(crate) fn switch_ins(slot: usize) -> u64 {
     load(&SWITCH_INS, slot)
+}
+
+/// The saved registers of the user thread in `slot`.
+#[cfg(feature = "test-fpu-preempt")]
+pub(crate) fn save_area(slot: usize) -> Option<&'static SaveArea> {
+    SAVE_AREAS.get(slot)
 }
 
 /// The running thread's slot (a user thread's, in syscall context).
@@ -513,9 +526,11 @@ fn ready(slot: &mut Slot, index: usize, ended: &[bool; THREADS]) -> bool {
 
 /// Switches to the next ready thread after the current one, in round-robin
 /// order. Returns `false` without switching if none is ready. Interrupts
-/// must be disabled; the scheduler lock is released before the switch (S2).
+/// must be disabled until the new thread is back in its own code. Only the
+/// choice takes the scheduler lock, and it is released before the switch
+/// (S2). The order of the steps is part of I7.
 fn switch_to_next() -> bool {
-    let (from, to, process, root) = {
+    let (from, to, has_ended, process, root) = {
         let mut scheduler = SCHEDULER.lock();
         let from = scheduler.current;
         let ended: [bool; THREADS] = core::array::from_fn(|index| {
@@ -534,10 +549,12 @@ fn switch_to_next() -> bool {
         let Some(to) = next else {
             return false;
         };
-        if let Some(slot) = scheduler.slots.get_mut(from)
-            && slot.state == ThreadState::Running
-        {
-            slot.state = ThreadState::Runnable;
+        let mut has_ended = false;
+        if let Some(slot) = scheduler.slots.get_mut(from) {
+            has_ended = matches!(slot.state, ThreadState::Finished(_));
+            if slot.state == ThreadState::Running {
+                slot.state = ThreadState::Runnable;
+            }
         }
         let Some(target) = scheduler.slots.get_mut(to) else {
             return false;
@@ -545,13 +562,19 @@ fn switch_to_next() -> bool {
         target.state = ThreadState::Running;
         let (process, root) = (target.process, target.root);
         scheduler.current = to;
-        (from, to, process, root)
+        (from, to, has_ended, process, root)
     };
-    CURRENT.store(to, Ordering::Release);
-    if let Some(cell) = SWITCH_INS.get(to) {
-        cell.fetch_add(1, Ordering::Relaxed);
+
+    if !has_ended && let Some(area) = SAVE_AREAS.get(from) {
+        // SAFETY: interrupts are disabled. The area belongs to the thread
+        // that is switched out, which cannot run before the save is complete.
+        unsafe { area.save() };
     }
-    if to < USER_THREADS {
+    if let Some(area) = SAVE_AREAS.get(to) {
+        // SAFETY: interrupts are disabled. The area belongs to the thread
+        // that is switched in, and the registers of the last user thread are
+        // saved: above, or when that thread was switched out.
+        unsafe { area.load() };
         // SAFETY: the slot's kernel stack is mapped and belongs to the thread
         // being switched in; no user code runs until that thread resumes.
         unsafe { arch::set_kernel_entry_stack(usermode::kernel_stack_top(to)) };
@@ -561,7 +584,13 @@ fn switch_to_next() -> bool {
     // address space is destroyed (S5), and every address space shares the
     // kernel half (P6), so this code stays mapped.
     unsafe { arch::switch_address_space(root) };
+
+    CURRENT.store(to, Ordering::Release);
+    if let Some(cell) = SWITCH_INS.get(to) {
+        cell.fetch_add(1, Ordering::Relaxed);
+    }
     crate::syscall::set_running(process);
+
     let (Some(save), Some(next)) = (CONTEXTS.get(from), CONTEXTS.get(to)) else {
         return false;
     };

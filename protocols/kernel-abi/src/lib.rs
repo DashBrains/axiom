@@ -12,6 +12,7 @@
 use core::fmt;
 use core::ops::BitOr;
 
+pub mod arch;
 pub mod memory;
 pub mod version;
 

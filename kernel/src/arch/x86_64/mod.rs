@@ -1,6 +1,7 @@
 //! x86_64 support: the bootloader adapter, COM1 serial output, descriptor
-//! tables, exception and IRQ handlers, user entry, the APIC timer, paging,
-//! interrupt control, halting, the CMOS registers and RDRAND, and QEMU tests.
+//! tables, exception and IRQ handlers, user entry, vector state, the APIC
+//! timer, paging, interrupt control, halting, the CMOS registers and RDRAND,
+//! and QEMU tests.
 
 pub(super) mod boot;
 mod calibration;
@@ -21,6 +22,7 @@ pub(crate) mod serial;
 #[cfg(feature = "qemu-test")]
 pub(crate) mod testing;
 pub(crate) mod user;
+mod vector;
 
 use core::arch::asm;
 
@@ -28,41 +30,20 @@ use x86_64::VirtAddr;
 use x86_64::instructions::interrupts as cpu_interrupts;
 use x86_64::instructions::port::Port;
 use x86_64::instructions::tables::lidt;
-use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
 use x86_64::structures::DescriptorTablePointer;
 
 pub(crate) use calibration::TICK_HZ;
 pub(crate) use interrupts::start_interrupts;
+pub(crate) use vector::SaveArea;
 
 /// Installs the GDT/TSS and the IDT (exceptions and IRQ vectors), with
-/// interrupts disabled, and disables x87/SIMD. Call once, early in boot.
+/// interrupts disabled, and enables x87 and SSE for programs. Call once, early
+/// in boot.
 pub(crate) fn init() {
     cpu_interrupts::disable();
     gdt::init();
     interrupts::init();
-    disable_simd();
-}
-
-/// Makes any x87 instruction raise #NM and any SSE/AVX instruction raise
-/// #UD, so no thread can keep SIMD state the scheduler does not save. Faults
-/// from ring 3 are contained (U8).
-fn disable_simd() {
-    // SAFETY: the kernel is built for x86_64-unknown-none (soft-float, no
-    // SSE), so ring 0 never uses x87 or SIMD state; only ring-3 programs that
-    // try to use it are affected, and their faults are contained.
-    unsafe {
-        Cr0::update(|flags| {
-            flags.insert(Cr0Flags::EMULATE_COPROCESSOR);
-            flags.remove(Cr0Flags::MONITOR_COPROCESSOR);
-        });
-    }
-
-    // SAFETY: as above: clearing the SSE enables in CR4 only affects ring 3.
-    unsafe {
-        Cr4::update(|flags| {
-            flags.remove(Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE | Cr4Flags::OSXSAVE);
-        });
-    }
+    vector::init();
 }
 
 /// A pointer to the kernel-chosen canonical virtual address `address`.

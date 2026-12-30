@@ -196,15 +196,149 @@ core::arch::global_asm!(
     "mov eax, {exit}",
     "int 0x80",
     "ud2",
-    // SIMD and x87 use: #UD and #NM while disabled for ring 3.
+    // One SSE2 and one x87 calculation, then exit(3 + 4) and exit(1 + 1).
     ".global axiom_user_simd",
     "axiom_user_simd:",
-    "xorps xmm0, xmm0",
+    "mov eax, 3",
+    "mov ecx, 4",
+    "movd xmm0, eax",
+    "movd xmm1, ecx",
+    "paddd xmm0, xmm1",
+    "movd edi, xmm0",
+    "mov eax, {exit}",
+    "int 0x80",
     "ud2",
     ".global axiom_user_x87",
     "axiom_user_x87:",
-    "fninit",
+    "fld1",
+    "fadd st(0), st(0)",
+    "fistp dword ptr [rsp - 8]",
+    "mov edi, dword ptr [rsp - 8]",
+    "mov eax, {exit}",
+    "int 0x80",
     "ud2",
+    // Instructions that stay off for ring 3, then exit(0) if one runs.
+    ".global axiom_user_avx",
+    "axiom_user_avx:",
+    "vxorps xmm0, xmm0, xmm0",
+    "jmp .Lnot_refused",
+    ".global axiom_user_xgetbv",
+    "axiom_user_xgetbv:",
+    "xor ecx, ecx",
+    "xgetbv",
+    "jmp .Lnot_refused",
+    ".global axiom_user_read_base",
+    "axiom_user_read_base:",
+    "rdfsbase rax",
+    ".Lnot_refused:",
+    "xor edi, edi",
+    "mov eax, {exit}",
+    "int 0x80",
+    "ud2",
+    ".if {vector_fixture}",
+    // The programs below share a page with the kernel. Word 0 asks a program
+    // to end, and word 1 counts what it has done. At 512 and 1024 are the
+    // wanted registers in the layout of `fxsave64` and a mask of the bits to
+    // compare. The program saves its own at 1536.
+    //
+    // keep(page): loads the registers and compares them until word 0 is set,
+    // then exit(0), or exit(100 + word) for the first word that differs.
+    ".global axiom_user_keep",
+    "axiom_user_keep:",
+    "mov rbx, rdi",
+    "fldcw word ptr [rbx + 512]",
+    "ldmxcsr dword ptr [rbx + 536]",
+    ".irp register, 7, 6, 5, 4, 3, 2, 1, 0",
+    "fld tbyte ptr [rbx + 544 + 16 * \\register]",
+    ".endr",
+    ".irp register, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15",
+    "movaps xmm\\register, xmmword ptr [rbx + 672 + 16 * \\register]",
+    ".endr",
+    ".Lkeep:",
+    "call .Lcompare",
+    "inc qword ptr [rbx + 8]",
+    "cmp qword ptr [rbx], 0",
+    "je .Lkeep",
+    // initial(page): compares the registers it starts with, once.
+    ".global axiom_user_initial",
+    "axiom_user_initial:",
+    "mov rbx, rdi",
+    "call .Lcompare",
+    "xor edi, edi",
+    "mov eax, {exit}",
+    "int 0x80",
+    "ud2",
+    ".Lcompare:",
+    "fxsave64 [rbx + 1536]",
+    "xor ecx, ecx",
+    ".Lcompare_word:",
+    "mov rax, [rbx + 8 * rcx + 1536]",
+    "xor rax, [rbx + 8 * rcx + 512]",
+    "and rax, [rbx + 8 * rcx + 1024]",
+    "jnz .Ldiffers",
+    "inc ecx",
+    "cmp ecx, 64",
+    "jne .Lcompare_word",
+    "ret",
+    ".Ldiffers:",
+    "lea edi, [rcx + 100]",
+    "mov eax, {exit}",
+    "int 0x80",
+    "ud2",
+    // pending(page): divides by zero with that error unmasked, and runs no
+    // instruction that reports it until word 0 is set. Then exit(1) if the
+    // error is gone.
+    ".global axiom_user_pending",
+    "axiom_user_pending:",
+    "mov rbx, rdi",
+    "fldcw word ptr [rbx + 512]",
+    "fld1",
+    "fldz",
+    "fdivp st(1), st(0)",
+    ".Lpending:",
+    "inc qword ptr [rbx + 8]",
+    "cmp qword ptr [rbx], 0",
+    "je .Lpending",
+    "fwait",
+    "mov edi, 1",
+    "mov eax, {exit}",
+    "int 0x80",
+    "ud2",
+    // selectors(yields): loads the user data selector into all four registers,
+    // yields so often, and ends like read_selectors. A timer tick can clear
+    // them during the load, so it repeats that until it has seen all four.
+    ".global axiom_user_selectors",
+    "axiom_user_selectors:",
+    "mov rbx, rdi",
+    "mov edx, ss",
+    ".Lload_selectors:",
+    ".irp segment, ds, es, fs, gs",
+    "mov \\segment, edx",
+    ".endr",
+    ".irp segment, ds, es, fs, gs",
+    "mov eax, \\segment",
+    "cmp eax, edx",
+    "jne .Lload_selectors",
+    ".endr",
+    ".Lyield_selectors:",
+    "test rbx, rbx",
+    "jz axiom_user_read_selectors",
+    "mov eax, {yield_}",
+    "int 0x80",
+    "dec rbx",
+    "jmp .Lyield_selectors",
+    // read_selectors(): exit(ds | es | fs | gs).
+    ".global axiom_user_read_selectors",
+    "axiom_user_read_selectors:",
+    "xor edi, edi",
+    ".irp segment, ds, es, fs, gs",
+    "mov eax, \\segment",
+    "or edi, eax",
+    ".endr",
+    "mov eax, {exit}",
+    "int 0x80",
+    "ud2",
+    ".endif",
     // proxy(mailbox): runs syscalls on request (test kernels drive it).
     // Mailbox words: 0 request sequence (written by the kernel), 1 done
     // sequence, 2 number, 3-7 rdi, rsi, rdx, r10, r8, 8 rax, 9 rdx.
@@ -312,6 +446,7 @@ core::arch::global_asm!(
     read = const READ,
     sleep = const SLEEP,
     yield_ = const YIELD,
+    vector_fixture = const cfg!(feature = "test-fpu-preempt") as u8,
     busy_fixture = const cfg!(feature = "test-shm") as u8,
     send = const SEND,
     receive = const RECEIVE,
@@ -338,10 +473,22 @@ unsafe extern "C" {
     static axiom_user_sleeper: u8;
     static axiom_user_simd: u8;
     static axiom_user_x87: u8;
+    static axiom_user_avx: u8;
+    static axiom_user_xgetbv: u8;
+    static axiom_user_read_base: u8;
     static axiom_user_proxy: u8;
     static axiom_user_load: u8;
     static axiom_user_store: u8;
     static axiom_user_jump: u8;
+}
+
+#[cfg(feature = "test-fpu-preempt")]
+unsafe extern "C" {
+    static axiom_user_keep: u8;
+    static axiom_user_initial: u8;
+    static axiom_user_pending: u8;
+    static axiom_user_selectors: u8;
+    static axiom_user_read_selectors: u8;
 }
 
 /// An entry point in the program image.
@@ -370,10 +517,31 @@ pub(crate) enum Program {
     Reader,
     /// `sleeper(ticks)`: sleep, then exit(status).
     Sleeper,
-    /// Executes an SSE instruction (#UD while SIMD is disabled).
+    /// Adds 3 and 4 with SSE2 and exits with the sum.
     Simd,
-    /// Executes an x87 instruction (#NM while SIMD is disabled).
+    /// Adds 1 and 1 with x87 and exits with the sum.
     X87,
+    /// Executes an AVX instruction (#UD while `OSXSAVE` is off).
+    Avx,
+    /// Executes `xgetbv` (#UD while `OSXSAVE` is off).
+    Xgetbv,
+    /// Executes `rdfsbase` (#UD while `FSGSBASE` is off).
+    ReadBase,
+    /// `keep(page)`: keeps the registers in the page until told to end.
+    #[cfg(feature = "test-fpu-preempt")]
+    Keep,
+    /// `initial(page)`: compares the registers it starts with.
+    #[cfg(feature = "test-fpu-preempt")]
+    Initial,
+    /// `pending(page)`: holds a pending x87 error until told to end.
+    #[cfg(feature = "test-fpu-preempt")]
+    Pending,
+    /// `selectors(yields)`: loads selectors, yields, and exits with them.
+    #[cfg(feature = "test-fpu-preempt")]
+    Selectors,
+    /// Exits with the selectors it starts with.
+    #[cfg(feature = "test-fpu-preempt")]
+    ReadSelectors,
     /// `proxy(mailbox)`: makes the syscalls the kernel posts to the
     /// mailbox page, forever.
     Proxy,
@@ -411,6 +579,19 @@ pub(crate) fn offset(program: Program) -> u64 {
         Program::Sleeper => &raw const axiom_user_sleeper,
         Program::Simd => &raw const axiom_user_simd,
         Program::X87 => &raw const axiom_user_x87,
+        Program::Avx => &raw const axiom_user_avx,
+        Program::Xgetbv => &raw const axiom_user_xgetbv,
+        Program::ReadBase => &raw const axiom_user_read_base,
+        #[cfg(feature = "test-fpu-preempt")]
+        Program::Keep => &raw const axiom_user_keep,
+        #[cfg(feature = "test-fpu-preempt")]
+        Program::Initial => &raw const axiom_user_initial,
+        #[cfg(feature = "test-fpu-preempt")]
+        Program::Pending => &raw const axiom_user_pending,
+        #[cfg(feature = "test-fpu-preempt")]
+        Program::Selectors => &raw const axiom_user_selectors,
+        #[cfg(feature = "test-fpu-preempt")]
+        Program::ReadSelectors => &raw const axiom_user_read_selectors,
         Program::Proxy => &raw const axiom_user_proxy,
         Program::Load => &raw const axiom_user_load,
         Program::Store => &raw const axiom_user_store,

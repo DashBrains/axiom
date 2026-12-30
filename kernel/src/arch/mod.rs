@@ -76,6 +76,14 @@ pub(crate) use self::machine::message_interrupts::verify_remaining_vectors;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::{set_kernel_entry_stack, switch_address_space, user};
 
+/// The registers of a user thread that the kernel itself does not use. The
+/// scheduler has one area for each user thread and resets it before the
+/// thread starts. In a switch, with IRQs off and no locks held, it saves the
+/// state of the old thread unless that has ended, and loads that of the new
+/// one. The kernel thread has no such state. An area allocates nothing.
+#[cfg(target_arch = "x86_64")]
+pub(crate) use self::machine::SaveArea;
+
 /// Memory serializes page-table updates and supplies owned frames. Only
 /// task or boot code updates mappings. `paging` also copies between kernel
 /// memory and present user pages, through its mapping of physical memory. The backend keeps 4 GiB from

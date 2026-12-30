@@ -45,7 +45,7 @@ Code and tests outrank stale docs. Read the latest entry in `docs/status.md` fir
 - Interrupt, exception, panic, and early-boot paths are bounded, non-blocking, and allocation-free, and take no lock interrupted code may hold (A5, I1, I3). Handlers acknowledge hardware and update minimal shared state without running task or shell logic.
 - Never yield the CPU while holding a lock (S2), and follow the lock order (A6).
 - Validate every user pointer, syscall number, length, handle, ELF field, device descriptor, packet field, and on-disk field before acting (`docs/DEVELOPMENT.md` rule 4, U6).
-- Ring 3 has no SSE. Use `tools/build-image.sh` for reproducible boot archives.
+- Ring 3 may use x87, SSE, and SSE2, and every switch saves them (I7). The kernel and, for now, the shipped programs are soft-float. Use `tools/build-image.sh` for reproducible boot archives.
 
 ## Lints and dependencies
 
@@ -65,7 +65,7 @@ Run targeted checks. CI runs the `checks`, `ext4`, `miri`, `qemu`, and `qemu-rel
 | `cargo test -p <crate>` | One crate's host tests (`cargo test --workspace --exclude kernel` for all) |
 | `tools/build-image.sh [--release] [--test] [--test-case NAME]` | Release user programs, initramfs, and UEFI image |
 | `tools/test-serial.sh [--release] [CASE...]` | Named or all QEMU cases (`AXIOM_NET_PORT` shifts UDP 47201/47202) |
-| `tools/ci.sh checks` | Layout, fmt, shellcheck, metadata, cargo-deny, all Clippy features (`lint-all-cases`), host tests, release image, third-party notices |
+| `tools/ci.sh checks` | Layout, fmt, shellcheck, metadata, cargo-deny, all Clippy features (`lint-all-cases`), host tests, release image, no vector registers in its kernel, third-party notices |
 | `tools/ci.sh ext4` | Compare `mkext4` test volumes with e2fsprogs 1.47.0 or later. macOS uses Docker. |
 | `tools/ci.sh miri` / `qemu` / `qemu-release` / `all` | Miri on VirtIO drivers (`virtio-core`, `virtio-blk`, `virtio-net`) and the program heap (`program-heap`), all QEMU cases, the same cases in release, or `checks`, `ext4`, `miri`, and `qemu` in sequence |
 | `tools/run-qemu.sh [--release] [--keep-disk] [--net \| --internet]` | Interactive QEMU boot (not a deterministic check) |
