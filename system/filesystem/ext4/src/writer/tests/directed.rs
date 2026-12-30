@@ -108,6 +108,9 @@ pub(super) fn the_last_counter_ends_a_mount() -> Result<(), String> {
     life.sync(SyncScope::All).unwrap();
     life.sync(SyncScope::Data).unwrap();
     life.read(file).unwrap();
+    // The refused change is over, so these reads are not noted as its own.
+    let volume = life.volume.as_ref().unwrap();
+    assert!(!volume.reader.cache.has_read(&(0..u64::MAX)));
     life.unmount().unwrap();
     let layout = Layout::read(&life.drive.image());
     let worn = header(&life.drive.image(), &layout);

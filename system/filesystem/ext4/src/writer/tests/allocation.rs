@@ -9,7 +9,7 @@ use super::super::allocate::reserved_inodes;
 use super::super::names::NewNode;
 use super::super::orphans::Usage;
 use super::super::space::Space;
-use super::super::volume::SyncScope;
+use super::super::volume::{Progress, SyncScope};
 use super::super::write::{ReadFrom, WriteStep};
 use super::bounds::{plant_names, volume_with_directory};
 use super::bytes::{crc, le16, le32, put_split, put16, put32, split16};
@@ -539,13 +539,32 @@ fn a_block_of_attributes_is_not_given_away() {
 #[test]
 fn the_old_last_block_is_not_given_away() {
     let mut whole = data_volume("list-1k");
-    let number = number_of(&whole, "lost+found/empty");
-    let layout = Layout::read(&whole);
     let free = free_blocks(&whole);
+    let tail = free[16];
+    let number = plant_blocks(&mut whole, [free[10], free[12], free[14], tail]);
+    change_record(&mut whole, number, |record| put32(record, 4, 6 * 1024 + 9));
+    settle(&mut whole);
+    let walked = walk(&whole).unwrap();
+    let layout = Layout::read(&whole);
+    let group = |block: usize| (block - layout.first) / layout.per_group;
+    assert_eq!(group(free[0]), group(tail));
+
+    for offered in [&[tail][..], &[free[0], tail]] {
+        let damage = block_bitmap(&whole, tail);
+        check_not_taken((&whole, &walked), (offered, damage), |life| {
+            let id = life.planted("empty");
+            life.write_to_the_last(id, (20 * 1024, 9))
+        });
+    }
+}
+
+/// A file on `list-1k` without a tree of nodes that has these blocks.
+fn plant_blocks(image: &mut Image, blocks: [usize; 4]) -> u32 {
+    let number = number_of(image, "lost+found/empty");
     let runs: Vec<_> = (0..4)
         .map(|index| Extent {
             logical: 2 * index,
-            physical: free[10 + 2 * index],
+            physical: blocks[index],
             length: 1,
             unwritten: false,
         })
@@ -557,20 +576,38 @@ fn the_old_last_block_is_not_given_away() {
         depth: 0,
         free: &[],
     };
-    plant_tree(&mut whole, number, &shape);
+    plant_tree(image, number, &shape);
+
+    number
+}
+
+/// The end of a shortening changes the record of the file that waits before this
+/// one, and reads its block of attributes. This file has just freed that block.
+#[test]
+fn a_freed_block_is_not_read_by_the_same_operation() {
+    let mut whole = data_volume("list-1k");
+    let layout = Layout::read(&whole);
+    let free = free_blocks(&whole);
+    let number = plant_blocks(&mut whole, [free[10], free[12], free[14], free[16]]);
     change_record(&mut whole, number, |record| put32(record, 4, 6 * 1024 + 9));
     settle(&mut whole);
     let walked = walk(&whole).unwrap();
-    let tail = runs[3].physical;
-    let group = |block: usize| (block - layout.first) / layout.per_group;
-    assert_eq!(group(free[0]), group(tail));
+    let other = number_of(&whole, "lost+found/tail");
+    let block = le32(&layout.record(&whole, other), 0x68);
 
-    for offered in [&[tail][..], &[free[0], tail]] {
-        let damage = block_bitmap(&whole, tail);
-        check_not_taken((&whole, &walked), (offered, damage), |life| {
-            let id = life.planted("empty");
-            life.write_to_the_last(id, (20 * 1024, 9))
-        });
+    for (block, damaged) in [(block, true), (u32::try_from(free[16]).unwrap(), false)] {
+        let mut image = whole.clone();
+        change_record(&mut image, number, |record| put32(record, 0x34 + 44, block));
+        let mut life = mounted(&image, &walked);
+        let [file, other] = ["empty", "tail"].map(|name| life.planted(name));
+        life.shorten(file, 1).unwrap();
+        life.shorten(other, 1).unwrap();
+        let expected = if damaged {
+            Err(WriteError::Corrupted(Corruption::Inode(number)))
+        } else {
+            Ok(Progress::Done)
+        };
+        assert_eq!(life.go_on(file), expected);
     }
 }
 

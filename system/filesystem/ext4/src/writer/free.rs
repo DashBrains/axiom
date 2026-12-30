@@ -86,16 +86,7 @@ impl<D: BlockWrite> WritableVolume<D> {
         };
         let descriptor = self.reader.outside_metadata(&target, work.budget)?;
         self.reader.has_bitmap(group, &descriptor)?;
-        // Bytes of a file are never metadata. The file names one of its own
-        // blocks twice, or a block of another one.
-        let is_metadata = |freed: &Freed| {
-            freed.contents == Contents::Data
-                && self.space.group_of(freed.start) == group
-                && self.reader.is_known_metadata(&freed.range())
-        };
-        if self.space.operation().iter().any(is_metadata) {
-            return Err(WriteError::Corrupted(work.inode.corrupt()));
-        }
+        self.check_freed(work.inode.corrupt())?;
         let geometry = &self.reader.sb.geometry;
         let first = geometry.group_range(group);
         let damage = Corruption::BlockBitmap(descriptor.block_bitmap);
@@ -144,6 +135,19 @@ impl<D: BlockWrite> WritableVolume<D> {
             },
             budget: work.budget,
         })
+    }
+
+    /// Checks that no freed block with bytes of a file is metadata. Else the file
+    /// names one of its own blocks twice, or a block of another one. Metadata that
+    /// the operation reads later needs another check.
+    pub(super) fn check_freed(&self, owner: Corruption) -> Result<(), WriteError> {
+        for freed in self.space.operation() {
+            if freed.contents == Contents::Data {
+                self.check_no_metadata(&freed.range(), owner)?;
+            }
+        }
+
+        Ok(())
     }
 
     /// Checks one block that the operation writes in its place. A block that is

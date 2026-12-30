@@ -21,8 +21,10 @@ Faults that were found, each fixed and with a test of its own:
   metadata: a tree node, a directory block, or an attribute block. The block then
   became a block of a file as well. `write` returned success, and the bytes or
   the tree were lost.
-- It could also offer the old last block of a file that grows, while the
-  operation still needed its bytes.
+- A file whose tree was damaged could free a block of attributes that belongs to
+  another shortened file, and read it as metadata in the same operation.
+- A damaged bitmap could also offer the old last block of a file that grows,
+  while the operation still needed its bytes.
 - Bytes that a damaged bitmap brought to a block of metadata left the old content
   in the cache. The next mount showed other files than the running one.
 - A file whose own tree named one of its nodes as data could overwrite or free
@@ -73,14 +75,13 @@ Decisions:
 - A volume takes 1,398 KiB from the heap with blocks of 4 KiB, all of it at the
   mount. A sync after one new file writes 7 blocks and flushes twice.
 
-Times on the CI runner, before the last fixes: 50 seconds for 260 library tests, 4
-seconds for the fuzz test, and 105 seconds for the check with all 16,268 disks. The
-last fixes add 8 library tests. On one Mac with four threads the library tests
-took 15 seconds before them and 16 after them, as the middle of three runs each.
+Times on the CI runner: 45 seconds for 268 library tests, 6 seconds for the fuzz
+test, and 104 seconds for the check with all 16,268 disks. One more library test
+came after that run.
 
 Checks on arm64 macOS with the pinned Rust toolchain:
 
-- `cargo test -p ext4 -p mkext4` passed 361 tests, 268 of them in the library of
+- `cargo test -p ext4 -p mkext4` passed 362 tests, 269 of them in the library of
   `ext4`.
 - `cargo clippy -p ext4 -p mkext4 --all-targets -- -D warnings`,
   `cargo clippy -p ext4 -- -D warnings`,
@@ -91,9 +92,8 @@ Checks on arm64 macOS with the pinned Rust toolchain:
 - `tools/ci.sh ext4` passed with Docker and e2fsprogs 1.47.0.
 - Each new check was removed or weakened once, and a test failed each time.
 
-Known limits: the times on the CI runner after the last fixes are not measured
-yet. No disk went through a Linux mount, and no real drive lost power. Power cuts
-with blocks of 2 KiB and volumes with more than 2^32 blocks are not tested. A
+Known limits: no disk went through a Linux mount, and no real drive lost power.
+Power cuts with blocks of 2 KiB and volumes with more than 2^32 blocks are not tested. A
 damaged inode bitmap that calls a used inode free lets a new file take its record.
 The filesystem service that uses the writer is the next milestone and not started.
 

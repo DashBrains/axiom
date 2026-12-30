@@ -84,7 +84,8 @@ pub(crate) struct Cache {
 }
 
 /// The blocks that an operation of the writer has read as metadata, each once.
-/// [`Cache::visit`] is the only way to metadata, so none is missing.
+/// All metadata but the superblock comes from [`Cache::visit`], so none is missing.
+/// No operation can take or free the superblock, because of its place.
 struct ReadBlocks {
     blocks: Vec<u64>,
     /// An operation is under way.

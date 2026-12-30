@@ -428,12 +428,13 @@ group of a block that a file already has must have a valid bitmap. No operation 
 also frees, or one that waits. Else `Corrupted`.
 
 A damaged bitmap can also call a block free that is in use. So each operation keeps a list of the blocks
-that it has read as metadata. All its reads go through one function, which adds them, and all new blocks
-come from one other function. That one refuses a block that is on the list, one with an image in memory,
-and the last block of the old end, whose bytes the operation still needs. The error names the bitmap. A
-block can also be read after it was handed out. So the list is searched again before a block gets its
-first bytes, and for blocks that an operation writes in place or frees. The last of these checks comes
-after all allocations and before the first write of the operation. When bytes of a file go to a block, the
+that it has read as metadata. All its reads but that of the superblock, whose place is fixed, go through
+one function, which adds them. All new blocks come from one other function. That one refuses a block that
+is on the list, one with an image in memory, and the last block of the old end, whose bytes the operation
+still needs. The error names the bitmap. A block can also be read after it was handed out or freed. So
+the list is searched again before a block gets its first bytes, for blocks that an operation writes in
+place, and for blocks of data that it frees. The last of these checks comes after
+all allocations and before the first write of the operation. When bytes of a file go to a block, the
 cache forgets what it had from there.
 
 An operation reads only what it needs. It does not find that a bitmap calls a block free that belongs to

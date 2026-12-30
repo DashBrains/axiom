@@ -349,8 +349,6 @@ impl<D: BlockWrite> WritableVolume<D> {
     /// Starts one operation. Gives it the blocks that it may change and the
     /// ranges that it may free.
     pub(super) fn make_room(&mut self, now: Timestamp) -> Result<(), WriteError> {
-        self.reader.cache.start_operation();
-        self.old_tail = None;
         let changed = &self.reader.device.changed;
         if !changed.transaction_has_room() || !changed.memory_has_room() || !self.space.has_room() {
             self.commit(now)?;
@@ -361,6 +359,8 @@ impl<D: BlockWrite> WritableVolume<D> {
         if self.log.worn() {
             return Err(WriteError::RemountNeeded);
         }
+        // Only an operation that starts comes to its end.
+        self.reader.cache.start_operation();
 
         Ok(())
     }
@@ -388,6 +388,7 @@ impl<D: BlockWrite> WritableVolume<D> {
             self.most_visits = self.most_visits.max(self.reader.cache.visits());
         }
         self.reader.cache.end_operation();
+        self.old_tail = None;
         match result {
             Ok(value) => {
                 self.reader.device.changed.join();
