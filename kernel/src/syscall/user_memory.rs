@@ -21,7 +21,7 @@ use core::cell::Cell;
 use core::marker::PhantomData;
 
 use abi::{AxiomError, syscall, user};
-use mapping_table::Span;
+use mapping_table::{MappingTable, Span};
 use object_arena::ObjectId;
 
 use crate::arch::paging::{UserAccess, UserAddress};
@@ -221,8 +221,7 @@ impl UserMemory {
         (buffer, presence): (&UserBuffer<D>, Presence),
     ) -> Result<(), AxiomError> {
         let end = user::range(buffer.pointer, buffer.length)?;
-        let space = arena.get(self.space).map_err(arena_error)?;
-        let mappings = space.as_address_space()?.mappings();
+        let mappings = self.mappings(arena)?;
 
         let mut virt = buffer.pointer & !(user::PAGE_SIZE - 1);
         while virt < end && !buffer.is_empty() {
@@ -345,6 +344,24 @@ impl UserMemory {
         self.outcome.is_some() || self.page_absent.get() || self.range_changing.get()
     }
 
+    /// The address space of the caller.
+    pub(super) const fn space(&self) -> ObjectId {
+        self.space
+    }
+
+    /// The ranges of the caller's address space.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidHandle` if the address space is gone.
+    pub(super) fn mappings<'a>(
+        &self,
+        arena: &'a ObjectArena,
+    ) -> Result<&'a MappingTable<ObjectId>, AxiomError> {
+        let space = arena.get(self.space).map_err(arena_error)?;
+        Ok(space.as_address_space()?.mappings())
+    }
+
     const fn address(&self, virt: u64) -> UserAddress {
         UserAddress {
             root: self.root,
@@ -387,6 +404,11 @@ impl CheckedBuffer<'_, Read> {
         if memory::read_user(self.memory.address(self.pointer + offset as u64), output).is_none() {
             page_left();
         }
+    }
+
+    /// The word at the start of the buffer, which is aligned, in one atomic load.
+    pub(super) fn load_word(&self, _present: &PagesPresent<'_>) -> u32 {
+        memory::load_user_word(self.memory.address(self.pointer)).unwrap_or_else(|| page_left())
     }
 
     /// Fills the front of `destination` with the whole buffer and returns the

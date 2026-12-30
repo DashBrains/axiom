@@ -50,6 +50,7 @@ static HOOK: Lock<Option<Hook>> = Lock::new(LockName::Test, None);
 static ROUNDS: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(any(
+    feature = "test-futex",
     feature = "test-msg",
     feature = "test-msg-call",
     feature = "test-threads",
@@ -159,6 +160,7 @@ impl Space {
 
     /// Wakes them because no page can be supplied.
     #[cfg(any(
+        feature = "test-futex",
         feature = "test-user-copy",
         feature = "test-msg-negative",
         feature = "test-msg-call",
@@ -260,6 +262,7 @@ pub(super) fn turns_until(mut done: impl FnMut() -> bool) -> bool {
 /// Lets everything run, the reaper too, until `done` holds. `false` if that takes
 /// too long.
 #[cfg(any(
+    feature = "test-futex",
     feature = "test-threads",
     feature = "test-threads-negative",
     feature = "test-udev-negative",
@@ -332,10 +335,10 @@ pub(super) fn registrations() -> u32 {
                 }
                 Object::Thread(thread) => thread.waiters.len(),
                 Object::Device(device) => device.waiters.len(),
+                Object::Memory(memory) => memory.word_waiters.len(),
                 Object::Console
                 | Object::KernelTask
                 | Object::Heap
-                | Object::Memory(_)
                 | Object::File(_)
                 | Object::Directory(_)
                 | Object::NetDevice

@@ -1,0 +1,627 @@
+//! `test-futex`: threads that wait for a word in memory (ADR 0061, W1).
+//!
+//! The kernel test looks at the state of a thread before it goes on. Where the
+//! order of two events counts, it acts itself, as another thread would
+//! ([`wake_as`], the hooks), because no program runs between two of its steps. It
+//! moves the clock by hand, so a thread whose wake is lost gets `TimedOut` instead
+//! of the result that the check wants.
+//!
+//! - **No lost wake:** a store and a wake before the first round, and between the
+//!   check and the park.
+//! - **Who meets:** two programs with one object, words beside each other, and the
+//!   two forms of a key.
+//! - **How many:** chosen threads are counted once, and the longest wait is first.
+//! - **Stops:** a thread that has to stop takes no wake from others.
+//! - **Mappings, absent pages, and other waits:** see [`mappings`].
+//! - **Refusals:** see [`refusals`].
+//! - **A program:** `tests/kernel/threadtest` uses the calls of the runtime.
+
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "a QEMU test case fails by panicking"
+)]
+
+mod mappings;
+mod refusals;
+
+use abi::atomic::{ALL as EVERYONE, PRIVATE as PRIVATE_FLAG};
+use abi::channel::FOREVER;
+use abi::memory::{MapRequest, Permissions};
+use abi::{AxiomError, Handle, ObjectKind, Rights, syscall};
+use alloc::string::String;
+use alloc::vec::Vec;
+use handle_table::Access;
+use object_arena::ObjectId;
+
+use crate::memory::Pages;
+use crate::objects::wait::CallError;
+use crate::objects::{self, insert_memory, with_objects};
+use crate::process::{self, UserReturn};
+use crate::scheduler::{self, Block, ThreadSet, ThreadState, clock};
+use crate::syscall::wake_as;
+use crate::tests::checks::Checks;
+use crate::tests::deadlines::{FAR, TimedCall, deadline_in};
+use crate::tests::hooks::{
+    arm, exit_beside, registrations, resources, settles, turn, turns_until, waits_in, warm_up,
+};
+use crate::tests::job_program::JobProgram;
+use crate::tests::mem_client::{ALL, Client, FREE, PAGE, raw};
+use crate::tests::proxy::Sibling;
+
+const WAIT: u64 = syscall::ATOMIC_WAIT;
+const WAKE: u64 = syscall::ATOMIC_WAKE;
+const PRIVATE: u64 = PRIVATE_FLAG as u64;
+const SHARED: u64 = 0;
+/// The value of a word before a test changes it, and after that.
+const OLD: u32 = 7;
+const NEW: u32 = 8;
+const WOKEN: Result<u64, AxiomError> = Ok(1);
+const CHANGED: Result<u64, AxiomError> = Ok(0);
+const INVALID: Result<u64, AxiomError> = Err(AxiomError::InvalidArgument);
+
+/// The object that two programs share, and the page of it with the words.
+const OBJECT_PAGES: u64 = 3;
+const WORDS: u64 = PAGE;
+/// Where the second program maps the object from [`WORDS`] on. The first one maps
+/// all of it at [`FREE`].
+const ELSEWHERE: u64 = FREE + 0x10_0000;
+/// The place of the word in its page.
+const PLACE: u64 = 64;
+/// The word that both programs use, at the address of each.
+const FIRST: u64 = FREE + WORDS + PLACE;
+const SECOND: u64 = ELSEWHERE + PLACE;
+
+pub(super) fn run() {
+    let mut c = Checks::new("futex");
+    warm_up();
+    let baseline = resources();
+
+    for (name, group) in [
+        (
+            "wakes around a round leave nothing",
+            around_a_round as fn(&mut Checks),
+        ),
+        ("nor do two programs", two_programs),
+        ("nor do keys", keys),
+        ("nor do counted wakes", counts),
+        ("nor do all threads at once", all_threads),
+        ("nor do threads that stop", stops),
+        ("nor do deadlines", deadlines),
+        ("nor do mappings that end", mappings::ends),
+        ("nor does a range in use again", mappings::reuse),
+        ("nor do changes that a wait ignores", mappings::ignored),
+        ("nor do ranges that change", mappings::changing),
+        ("nor do absent pages", mappings::absent),
+        (
+            "nor does the last handle to an object",
+            mappings::last_handle,
+        ),
+        ("nor do other waits beside them", mappings::beside),
+        ("version 1.0 leaves nothing", refusals::versions),
+        ("nor do refused waits", refusals::waits),
+        ("nor do refused wakes", refusals::wakes),
+        ("nor do pairs of failures", refusals::pairs),
+        ("nor does a program with the runtime", program),
+    ] {
+        group(&mut c);
+        c.check(name)
+            .equals((resources(), registrations()), (baseline.clone(), 0));
+    }
+    c.finish();
+}
+
+/// The arguments of an `atomic_wait` for a word that holds [`OLD`]. Its deadline is
+/// far away, and [`Waiter::result`] moves the clock past it.
+fn wait_args(address: u64, flags: u64) -> [u64; 5] {
+    [address, OLD.into(), flags, deadline_in(FAR), 0]
+}
+
+fn is_word(block: Block) -> bool {
+    matches!(block, Block::Word { .. })
+}
+
+/// Wakes as another thread of `client` would, before any program runs.
+fn wake_now(client: &Client, (address, count, flags): (u64, u32, u64)) -> Result<u64, CallError> {
+    wake_as(process_of(client), [address, count.into(), flags])
+}
+
+fn process_of(client: &Client) -> ObjectId {
+    process::object_id(client.proxy.process()).expect("the process")
+}
+
+/// The scope that the names of checks use.
+fn scope(flags: u64) -> &'static str {
+    if flags == PRIVATE {
+        "private"
+    } else {
+        "shared"
+    }
+}
+
+/// A program with a page for words, which all hold [`OLD`].
+fn program_with_words() -> Client {
+    let (mut client, _) = Client::new(&[]);
+    client.map_new(FREE, PAGE).expect("map a page");
+    fill(&mut client, FREE);
+    client
+}
+
+/// Sets every word of the page at `page` to [`OLD`].
+fn fill(client: &mut Client, page: u64) {
+    let words: Vec<u8> = (0..PAGE / 4).flat_map(|_| OLD.to_le_bytes()).collect();
+    client.proxy.write(page, &words);
+}
+
+fn set(client: &mut Client, address: u64, value: u32) {
+    client.proxy.write(address, &value.to_le_bytes());
+}
+
+/// Two programs that have mapped one object, at different addresses and from
+/// different offsets on. Each has a handle to it. The words hold [`OLD`].
+struct Pair {
+    first: Client,
+    second: Client,
+    handles: [Handle; 2],
+}
+
+impl Pair {
+    fn new() -> Self {
+        Self::with(Permissions::READ_WRITE)
+    }
+
+    /// The second program has only `permissions`.
+    fn with(permissions: Permissions) -> Self {
+        let mut pages = Some(Pages::new(OBJECT_PAGES).expect("pages"));
+        let object = with_objects(|arena, kernel| {
+            let id = insert_memory(arena, &mut pages).expect("an object");
+            kernel
+                .insert(Access::new(ObjectKind::MemoryRegion, ALL), id)
+                .expect("a handle")
+        });
+        let (mut first, one) = Client::new(&[(object, ALL)]);
+        let (mut second, two) = Client::new(&[(object, ALL)]);
+        objects::close_kernel_handle(object).expect("close");
+
+        let handles = [one[0], two[0]];
+        let whole = map_request(handles[0], (FREE, 0, OBJECT_PAGES * PAGE));
+        first.map(whole).expect("map all of it");
+        for page in 0..OBJECT_PAGES {
+            fill(&mut first, FREE + page * PAGE);
+        }
+        let part = map_request(handles[1], (ELSEWHERE, WORDS, PAGE));
+        second
+            .map(MapRequest {
+                permissions: permissions.bits(),
+                ..part
+            })
+            .expect("map one page");
+        Self {
+            first,
+            second,
+            handles,
+        }
+    }
+}
+
+/// A request for `length` bytes from `offset` on, readable and writable.
+fn map_request(object: Handle, (address, offset, length): (u64, u64, u64)) -> MapRequest {
+    MapRequest {
+        object: raw(object),
+        offset,
+        length,
+        address,
+        permissions: Permissions::READ_WRITE.bits(),
+        maximum: Permissions::READ_WRITE.bits(),
+        ..MapRequest::default()
+    }
+}
+
+/// Another thread of a program. A live thread needs no handle, and a program has
+/// not enough places for one to each thread.
+fn sibling(client: &mut Client) -> Sibling {
+    let thread = client.proxy.sibling();
+    client.proxy.close(thread.thread).expect("close");
+    thread
+}
+
+/// A thread that makes an `atomic_wait`, beside the first one of its program.
+struct Waiter {
+    thread: Sibling,
+}
+
+impl Waiter {
+    fn new(client: &mut Client) -> Self {
+        Self {
+            thread: sibling(client),
+        }
+    }
+
+    /// A new thread that is parked at the word at `address`.
+    fn parked(client: &mut Client, address: u64, flags: u64) -> Self {
+        let mut waiter = Self::new(client);
+        waiter.park(address, flags);
+        waiter
+    }
+
+    fn park(&mut self, address: u64, flags: u64) {
+        self.post(wait_args(address, flags));
+        assert!(self.parks(), "the thread parks");
+    }
+
+    fn post(&mut self, args: [u64; 5]) {
+        self.thread.post(WAIT, args);
+    }
+
+    /// Whether the thread gets to its park.
+    fn parks(&self) -> bool {
+        waits_in(self.thread.slot, is_word)
+    }
+
+    /// Whether the thread is parked, how often it has run, and nothing else.
+    fn rest(&self) -> (bool, u64) {
+        let slot = self.thread.slot;
+        let is_parked =
+            matches!(scheduler::state(slot), ThreadState::Blocked(block) if is_word(block));
+        (is_parked, scheduler::switch_ins(slot))
+    }
+
+    /// The result of the call after its deadline. If nothing has ended the wait
+    /// before, this is `TimedOut`. The clock moves on only when the call has begun.
+    fn result(&mut self) -> Result<u64, AxiomError> {
+        let slot = self.thread.slot;
+        let has_begun = turns_until(|| {
+            self.thread.is_done() || matches!(scheduler::state(slot), ThreadState::Blocked(_))
+        });
+        assert!(has_begun, "the call returns or parks");
+        clock::advance_to(clock::ticks() + FAR);
+        self.thread.finish()
+    }
+
+    /// The result of the call, which has ended without a move of the clock.
+    fn finish(&mut self) -> Result<u64, AxiomError> {
+        self.thread.finish()
+    }
+
+    /// Makes the thread look again for no reason, and waits until it is parked
+    /// again.
+    fn looks_again(&self) -> bool {
+        let (_, before) = self.rest();
+        scheduler::wake(ThreadSet::only(self.thread.slot));
+        settles(|| self.rest().1 > before) && self.parks()
+    }
+}
+
+/// Lets every thread run that can, more than once.
+fn some_turns() {
+    for _ in 0..8 {
+        turn();
+    }
+}
+
+/// A store and a wake at each point around the check of a waiting thread.
+fn around_a_round(c: &mut Checks) {
+    for flags in [PRIVATE, SHARED] {
+        let mut client = program_with_words();
+        let id = process_of(&client);
+        let space = client.hooks();
+        let mut waiter = Waiter::new(&mut client);
+        let scope = scope(flags);
+        let store_and_wake = move |value: u32| {
+            crate::memory::with_user_page(space.root, FREE, |page| {
+                page[..4].copy_from_slice(&value.to_le_bytes());
+            })
+            .expect("the page of the word");
+            WOKEN_BY_HOOK.store(wake_as(id, [FREE, 1, flags]));
+        };
+
+        // The thread has registered and has not parked.
+        arm(1, move || store_and_wake(NEW));
+        waiter.post(wait_args(FREE, flags));
+        c.check(&alloc::format!(
+            "a {scope} wake between the check and the park ends the wait"
+        ))
+        .equals((waiter.result(), WOKEN_BY_HOOK.take()), (WOKEN, Some(1)));
+
+        store_and_wake(NEW);
+        waiter.post(wait_args(FREE, flags));
+        c.check("one before the call finds nobody, and the call finds the new word")
+            .equals((waiter.finish(), WOKEN_BY_HOOK.take()), (CHANGED, Some(0)));
+
+        // Without a new value, the early wake counts for nothing.
+        store_and_wake(OLD);
+        waiter.post(wait_args(FREE, flags));
+        c.check("and nobody remembers it if the word is as it was")
+            .equals((waiter.parks(), WOKEN_BY_HOOK.take()), (true, Some(0)));
+        store_and_wake(NEW);
+        c.check("until the next one")
+            .equals((waiter.result(), WOKEN_BY_HOOK.take()), (WOKEN, Some(1)));
+    }
+}
+
+/// What the wake of a hook has returned.
+struct HookResult(core::sync::atomic::AtomicU64);
+
+static WOKEN_BY_HOOK: HookResult = HookResult(core::sync::atomic::AtomicU64::new(u64::MAX));
+
+impl HookResult {
+    fn store(&self, woken: Result<u64, CallError>) {
+        let woken = woken.expect("the wake is accepted");
+        self.0.store(woken, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn take(&self) -> Option<u64> {
+        let woken = self.0.swap(u64::MAX, core::sync::atomic::Ordering::Relaxed);
+        (woken != u64::MAX).then_some(woken)
+    }
+}
+
+/// Two programs meet at one word of an object, whatever its addresses are.
+fn two_programs(c: &mut Checks) {
+    let mut pair = Pair::new();
+
+    let mut waiter = Waiter::parked(&mut pair.second, SECOND, SHARED);
+    let woken = pair.first.proxy.call(WAKE, [FIRST, 1, SHARED, 0, 0]);
+    c.check("a program wakes one that has the object at another address")
+        .equals((woken, waiter.result()), (WOKEN, WOKEN));
+
+    let mut other = Waiter::parked(&mut pair.first, FIRST, SHARED);
+    let woken = pair.second.proxy.call(WAKE, [SECOND, 1, SHARED, 0, 0]);
+    c.check("and the reverse")
+        .equals((woken, other.result()), (WOKEN, WOKEN));
+
+    waiter.park(SECOND, SHARED);
+    other.park(FIRST, SHARED);
+    let woken = pair
+        .first
+        .proxy
+        .call(WAKE, [FIRST, u64::from(EVERYONE), SHARED, 0, 0]);
+    c.check("a wake for all reaches both programs").equals(
+        (woken, waiter.result(), other.result()),
+        (Ok(2), WOKEN, WOKEN),
+    );
+
+    set(&mut pair.first, FIRST, NEW);
+    waiter.post(wait_args(SECOND, SHARED));
+    c.check("a store of one program ends the wait of the other")
+        .equals(waiter.finish(), CHANGED);
+}
+
+/// What does not meet: other words, other addresses, and the other form of a key.
+fn keys(c: &mut Checks) {
+    let mut pair = Pair::new();
+    // The first program has the object a second time, so one word has two
+    // addresses in it.
+    let again = map_request(pair.handles[0], (ELSEWHERE, WORDS, PAGE));
+    pair.first.map(again).expect("map it again");
+
+    let mut shared = Waiter::parked(&mut pair.first, FIRST, SHARED);
+    let before = shared.rest();
+    let wakes = |client: &Client, wakes: &[(u64, u64)]| -> Vec<_> {
+        wakes
+            .iter()
+            .map(|&(address, flags)| wake_now(client, (address, EVERYONE, flags)))
+            .collect()
+    };
+    let others = [
+        (FIRST + 4, SHARED),
+        (FIRST - 4, SHARED),
+        (FIRST + PAGE, SHARED),
+        (FIRST - PAGE, SHARED),
+        (FIRST, PRIVATE),
+        (ELSEWHERE + PLACE, PRIVATE),
+    ];
+    c.check("no other word, no other page, and no private wake meets a shared wait")
+        .equals(wakes(&pair.first, &others), alloc::vec![Ok(0); 6]);
+    c.check("nor does a private one of another program at any address")
+        .equals(
+            wakes(&pair.second, &[(FIRST, PRIVATE), (SECOND, PRIVATE)]),
+            alloc::vec![Ok(0); 2],
+        );
+    some_turns();
+    c.check("so the thread has not run")
+        .equals(shared.rest(), before);
+    c.check("the second address in the same program does")
+        .equals(
+            (
+                wakes(&pair.first, &[(ELSEWHERE + PLACE, SHARED)]),
+                shared.result(),
+            ),
+            (alloc::vec![Ok(1)], WOKEN),
+        );
+
+    // Both programs have the object at this address now.
+    let mut private = Waiter::parked(&mut pair.first, ELSEWHERE + PLACE, PRIVATE);
+    let before = private.rest();
+    let others = [
+        (ELSEWHERE + PLACE + 4, PRIVATE),
+        (ELSEWHERE + PLACE - 4, PRIVATE),
+        (FIRST, PRIVATE),
+        (ELSEWHERE + PLACE, SHARED),
+        (FIRST, SHARED),
+    ];
+    c.check("no other address and no shared wake meets a private wait")
+        .equals(wakes(&pair.first, &others), alloc::vec![Ok(0); 5]);
+    let same_address = [(SECOND, PRIVATE), (SECOND, SHARED)];
+    c.check("nor does the same address in another program")
+        .equals(wakes(&pair.second, &same_address), alloc::vec![Ok(0); 2]);
+    some_turns();
+    c.check("and this thread has not run either")
+        .equals(private.rest(), before);
+    c.check("a private wake at its address does").equals(
+        (
+            wakes(&pair.first, &[(ELSEWHERE + PLACE, PRIVATE)]),
+            private.result(),
+        ),
+        (alloc::vec![Ok(1)], WOKEN),
+    );
+}
+
+/// How many threads a wake chooses, and which.
+fn counts(c: &mut Checks) {
+    for flags in [PRIVATE, SHARED] {
+        let scope = scope(flags);
+        let mut client = program_with_words();
+        let mut waiters: Vec<_> = (0..3).map(|_| Waiter::new(&mut client)).collect();
+        // Not in the order of their slots.
+        for index in [2, 0, 1] {
+            waiters[index].park(FREE, flags);
+        }
+        // It keeps its place.
+        assert!(waiters[2].looks_again(), "the thread parks again");
+
+        let woken = wake_now(&client, (FREE, 2, flags));
+        clock::advance_to(clock::ticks() + 1);
+        some_turns();
+        let done = [0, 1, 2].map(|index: usize| waiters[index].thread.is_done());
+        c.check(&alloc::format!(
+            "a {scope} wake for two of three takes those that have waited longest"
+        ))
+        .equals((woken, done), (Ok(2), [true, false, true]));
+        let results = [2, 0].map(|index: usize| waiters[index].result());
+        c.check("and exactly these return 1")
+            .equals((results, waiters[1].finish()), ([WOKEN; 2], TIMED_OUT));
+
+        for index in [1, 2, 0] {
+            waiters[index].park(FREE, flags);
+        }
+        let one_by_one = [(); 4].map(|()| wake_now(&client, (FREE, 1, flags)));
+        c.check("a thread that was chosen and has not run is not chosen again")
+            .equals(one_by_one, [Ok(1), Ok(1), Ok(1), Ok(0)]);
+        c.check("and each of them returns 1, also after its deadline")
+            .equals(
+                [0, 1, 2].map(|index: usize| waiters[index].result()),
+                [WOKEN; 3],
+            );
+
+        waiters[0].park(FREE, flags);
+        waiters[1].park(FREE + 4, flags);
+        waiters[2].park(FREE, flags);
+        let woken = [u32::MAX - 1, EVERYONE].map(|count| wake_now(&client, (FREE, count, flags)));
+        c.check("the largest counts take everyone at this word")
+            .equals(woken, [Ok(2), Ok(0)]);
+        let results = [0, 2].map(|index: usize| waiters[index].result());
+        c.check("and nobody at the next one")
+            .equals((results, waiters[1].finish()), ([WOKEN; 2], TIMED_OUT));
+    }
+}
+
+const TIMED_OUT: Result<u64, AxiomError> = Err(AxiomError::TimedOut);
+
+/// All the threads that the system can have wait for one word.
+fn all_threads(c: &mut Checks) {
+    let mut pair = Pair::new();
+    let mut waiters = Vec::new();
+    for _ in 1..objects::PROCESS_THREADS {
+        waiters.push(Waiter::parked(&mut pair.first, FIRST, SHARED));
+        waiters.push(Waiter::parked(&mut pair.second, SECOND, SHARED));
+    }
+
+    let woken = [1, 7, EVERYONE].map(|count| wake_now(&pair.second, (SECOND, count, SHARED)));
+    c.check("30 threads of two programs wait, and three wakes take them all")
+        .equals(woken, [Ok(1), Ok(7), Ok(22)]);
+    let is_woken = waiters.iter_mut().all(|waiter| waiter.result() == WOKEN);
+    c.check("each one once").equals(is_woken, true);
+}
+
+/// Two programs wait for one word. The one that has waited longer has to stop.
+fn stops(c: &mut Checks) {
+    let waiting = || {
+        let mut pair = Pair::new();
+        let longer = Waiter::parked(&mut pair.first, FIRST, SHARED);
+        let shorter = Waiter::parked(&mut pair.second, SECOND, SHARED);
+        (pair, longer, shorter)
+    };
+
+    // The marked threads run only after the wake.
+    let (pair, longer, mut shorter) = waiting();
+    exit_beside(process_of(&pair.first), 9);
+    let is_parked = longer.rest().0;
+    let woken = [1, 1].map(|count| wake_now(&pair.second, (SECOND, count, SHARED)));
+    c.check("a wake does not choose a thread that has to stop")
+        .equals((is_parked, woken), (true, [Ok(1), Ok(0)]));
+    c.check("the other one gets it")
+        .equals(shorter.result(), WOKEN);
+    c.check("and the program ends")
+        .equals(pair.first.proxy.end(), UserReturn::Exited(9));
+
+    let (pair, _longer, mut shorter) = waiting();
+    let woken = wake_now(&pair.second, (SECOND, 1, SHARED));
+    let still_waits = registrations();
+    exit_beside(process_of(&pair.first), 9);
+    c.check("a wake chooses a thread that has to stop before it runs")
+        .equals((woken, still_waits), (Ok(1), 2));
+    c.check("the thread passes it on")
+        .equals(shorter.result(), WOKEN);
+    c.check("and the program ends too")
+        .equals(pair.first.proxy.end(), UserReturn::Exited(9));
+
+    // Nobody is left to take it.
+    let (pair, _longer, mut shorter) = waiting();
+    let woken = wake_now(&pair.second, (SECOND, EVERYONE, SHARED));
+    exit_beside(process_of(&pair.first), 9);
+    let result = shorter.result();
+    c.check("a passed wake without another thread is over")
+        .equals(
+            (woken, result, pair.first.proxy.end()),
+            (Ok(2), WOKEN, UserReturn::Exited(9)),
+        );
+    shorter.post(wait_args(SECOND, SHARED));
+    c.check("and a later wait does not find it")
+        .equals((shorter.parks(), registrations()), (true, 2));
+
+    // The end of a mapping is nothing to pass on.
+    let (pair, _longer, shorter) = waiting();
+    let before = shorter.rest();
+    pair.first.hooks().unmap(FREE + WORDS);
+    exit_beside(process_of(&pair.first), 9);
+    let end = pair.first.proxy.end();
+    some_turns();
+    c.check("a thread that stops after the end of its mapping wakes nobody")
+        .equals((end, shorter.rest()), (UserReturn::Exited(9), before));
+}
+
+/// Every kind of deadline, as the other calls with one have them.
+fn deadlines(c: &mut Checks) {
+    for flags in [PRIVATE, SHARED] {
+        let mut client = program_with_words();
+        let id = process_of(&client);
+        TimedCall {
+            caller: &mut client.proxy,
+            number: WAIT,
+            args: [FREE, OLD.into(), flags, 0, 0],
+            deadline: 3,
+            late: AxiomError::TimedOut,
+            undo: &mut || (),
+        }
+        .check(c);
+        let woken = wake_as(id, [FREE, 1, flags]);
+        c.check("a wait without a deadline ends with a wake")
+            .equals((woken, client.proxy.finish()), (Ok(1), WOKEN));
+
+        let long_ago = [FREE, NEW.into(), flags, 0, 0];
+        c.check("another value is found also after the deadline")
+            .equals(client.proxy.call(WAIT, long_ago), CHANGED);
+        let never = [FREE, NEW.into(), flags, FOREVER, 0];
+        c.check("and before it")
+            .equals(client.proxy.call(WAIT, never), CHANGED);
+    }
+}
+
+/// An ordinary program and the calls of the runtime.
+fn program(c: &mut Checks) {
+    let mut program = JobProgram::start("threadtest", b"");
+    for (name, job) in [
+        ("two threads of a program take turns at a word", "turns"),
+        ("a wake reaches all of them", "everyone"),
+        ("a word at two addresses, and its deadline", "scopes"),
+    ] {
+        c.check(name)
+            .equals(program.ask(job), Ok(String::from("ok")));
+    }
+    c.check("the program ends well")
+        .equals(program.end(), UserReturn::Exited(0));
+}
+
+/// A handle that can read and write, and be sent.
+const RIGHTS: Rights = ALL;

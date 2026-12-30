@@ -23,11 +23,17 @@
 //! A wake says only that something changed. For a mark, the loop returns
 //! [`CallError::Ended`], and each caller passes that up after it has given
 //! back what it holds.
+//!
+//! A wait for a word ([`word`]) is the one exception: its wake chooses the
+//! thread and says so in the record of the thread. The next round gets that
+//! ([`Wait::word_end`]). If the thread is marked instead, the same hold passes
+//! the wake on.
 
 use abi::AxiomError;
 use abi::channel::MAX_WAIT;
 use object_arena::ObjectId;
 
+use super::word::{self, Key, WordEnd, WordWait};
 use super::{Object, ObjectArena, with_objects};
 use crate::ipc::Interest;
 use crate::scheduler::{self, Block, ThreadSet, clock};
@@ -78,6 +84,9 @@ pub(crate) enum Event {
     Thread,
     /// The reset of a device ended.
     Device,
+    /// A wake for a word, or the end of its mapping. The address space of the
+    /// thread has it, and also the memory object if others can wake the thread.
+    Word,
 }
 
 /// The wait of the running thread: where it is registered.
@@ -88,6 +97,10 @@ pub(crate) struct Wait {
     parked: Option<Block>,
     /// How the last wait for a page ended, if that ends the call.
     outcome: Option<AxiomError>,
+    /// How the last wait for a word ended, if something ended it.
+    word_end: Option<WordEnd>,
+    /// The place of the call among the waits for a word, from its first one on.
+    word_order: Option<u64>,
 }
 
 impl Wait {
@@ -97,6 +110,8 @@ impl Wait {
             registrations: [None; MAX_WAIT],
             parked: None,
             outcome: None,
+            word_end: None,
+            word_order: None,
         }
     }
 
@@ -104,6 +119,33 @@ impl Wait {
     /// returns it after its checks, and has no effect.
     pub(crate) const fn outcome(&self) -> Option<AxiomError> {
         self.outcome
+    }
+
+    /// How the last wait for a word ended. `None` if the call has not waited for
+    /// one, or only looks again.
+    pub(crate) const fn word_end(&self) -> Option<WordEnd> {
+        self.word_end
+    }
+
+    /// Registers the thread for a wake under `key`, for the word at `address` in
+    /// the address space `space`. A call that looks again keeps its place.
+    pub(crate) fn register_word(
+        &mut self,
+        arena: &mut ObjectArena,
+        (key, space, address): (Key, ObjectId, u64),
+    ) {
+        let wait = WordWait {
+            key,
+            space,
+            address,
+            order: *self.word_order.get_or_insert_with(word::next_order),
+            end: None,
+        };
+
+        for owner in wait.owners().into_iter().flatten() {
+            self.register(arena, (owner, Event::Word));
+        }
+        word::store(arena, wait);
     }
 
     /// Registers the thread at `object`, which the round found live.
@@ -118,12 +160,17 @@ impl Wait {
         }
     }
 
-    fn withdraw(&mut self, arena: &mut ObjectArena) {
+    /// Removes the registrations. Returns the record of a wait for a word.
+    fn withdraw(&mut self, arena: &mut ObjectArena) -> Option<WordWait> {
+        let mut has_word = false;
         for (object, event) in self.registrations.iter_mut().filter_map(Option::take) {
+            has_word |= matches!(event, Event::Word);
             if let Some(waiters) = waiters(arena, object, event) {
                 waiters.remove(self.slot);
             }
         }
+
+        has_word.then(|| word::take(arena)).flatten()
     }
 
     /// One hold: the checks that every wait shares, and then `round`.
@@ -144,13 +191,19 @@ impl Wait {
     }
 
     /// Ends the last park: removes the registrations, looks for the mark, and
-    /// notes how a wait for a page ended.
+    /// notes how a wait for a page or a word ended.
     fn resume(&mut self, arena: &mut ObjectArena) -> Result<(), CallError> {
-        self.withdraw(arena);
+        let word = self.withdraw(arena);
         if scheduler::is_marked() {
+            if let Some(word) = word
+                && word.end == Some(WordEnd::Chosen)
+            {
+                word::wake(arena, word.key, 1);
+            }
             return Err(CallError::Ended);
         }
 
+        self.word_end = word.and_then(|word| word.end);
         self.outcome = match self.parked.take() {
             Some(Block::Page) => after_page_wait(NEVER),
             Some(Block::PageUntil(deadline)) => after_page_wait(deadline),
@@ -160,7 +213,8 @@ impl Wait {
                 | Block::Message { .. }
                 | Block::Process
                 | Block::Thread { .. }
-                | Block::Device { .. },
+                | Block::Device { .. }
+                | Block::Word { .. },
             )
             | None => None,
         };
@@ -175,10 +229,16 @@ impl Wait {
 
 /// The set of threads that wait for `event` at `object`. `None` if the object
 /// is gone.
-fn waiters(arena: &mut ObjectArena, object: ObjectId, event: Event) -> Option<&mut ThreadSet> {
+pub(super) fn waiters(
+    arena: &mut ObjectArena,
+    object: ObjectId,
+    event: Event,
+) -> Option<&mut ThreadSet> {
     match (arena.get_mut(object).ok()?, event) {
         (Object::Channel(endpoint), Event::Channel(interest)) => Some(endpoint.waiters(interest)),
         (Object::AddressSpace(space), Event::Page) => Some(space.waiters()),
+        (Object::AddressSpace(space), Event::Word) => Some(space.word_waiters_mut()),
+        (Object::Memory(memory), Event::Word) => Some(&mut memory.word_waiters),
         (Object::Process(process), Event::Process) => {
             let [process] = process.as_mut();
             Some(&mut process.waiters)

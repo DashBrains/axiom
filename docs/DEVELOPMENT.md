@@ -644,13 +644,18 @@ These notes cover the implementation through 0.7.0. The
   process can wait beside each other. `turns_until` runs user threads until a state
   is reached. Use it instead of a count of turns.
 - The feature `thread-hooks` adds to `user-page-hooks` what `stop`, `last-close`,
-  `fault-wait`, `threads`, and `threads-negative` need. `exit_beside` ends a process in the exact
+  `fault-wait`, `threads`, `threads-negative`, and `futex` need. `exit_beside` ends a process in the exact
   round that a test names. A second thread cannot do that, because it runs only when
   the first one has given up the CPU. A hook after a round is the point between the
   check and the park. `turn` gives user threads one turn and the reaper none, which shows what
   a call has left when it returns. Compare `resources` before and after each
   group, and check that `registrations` is 0.
-- `mem-program`, `thread-program`, and `tls` drive ordinary programs through
+- `futex` drives `atomic_wait` and `atomic_wake`. `wake_as` wakes as a thread of a program would,
+  from the kernel thread, so no program runs between two steps of a check. Use it where a check says
+  what holds before the woken thread runs. `Waiter::result` waits until the call has begun, moves the
+  clock past its deadline, and returns the result. So a lost wake is `TimedOut` and no hang.
+  `Waiter::rest` has the number of times the thread ran, which shows a wake for nothing.
+- `mem-program`, `thread-program`, `tls`, and the last group of `futex` drive ordinary programs through
   `kernel/src/tests/job_program.rs`. The program does one job for each message and
   replies `ok` or what went wrong. `tests/kernel/threadtest` builds four programs, and
   `tools/build-image.sh` packs each one only into the image of its case. An ended

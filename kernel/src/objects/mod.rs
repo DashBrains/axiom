@@ -34,11 +34,13 @@ use crate::synchronization::{Lock, LockName};
 use abi::version::Version;
 use address_space::AddressSpace;
 use device::Device;
+use word::WordWait;
 
 pub(crate) mod address_space;
 pub(crate) mod device;
 pub(crate) mod reaper;
 pub(crate) mod wait;
+pub(crate) mod word;
 
 /// Handle slots in the kernel's own table.
 pub(crate) const CAPACITY: usize = 64;
@@ -97,8 +99,8 @@ pub(crate) enum Object {
     Process(Box<[Process; 1]>),
     Thread(Thread),
     AddressSpace(AddressSpace),
-    /// A memory object: cleared pages, all committed (ADR 0045).
-    Memory(Pages),
+    /// A memory object (ADR 0045).
+    Memory(MemoryObject),
     /// An open-file description; it pins its node.
     File(vfs::OpenFile),
     /// An open directory; it pins its node.
@@ -234,11 +236,11 @@ impl Object {
     ///
     /// `WrongKind` for any other object, the kernel heap included.
     pub(crate) fn as_memory(&self) -> Result<&Pages, AxiomError> {
-        let Self::Memory(pages) = self else {
+        let Self::Memory(memory) = self else {
             return Err(AxiomError::WrongKind);
         };
 
-        Ok(pages)
+        Ok(&memory.pages)
     }
 
     /// The open-file description.
@@ -343,6 +345,15 @@ impl Object {
     }
 }
 
+/// The state of a memory object.
+pub(crate) struct MemoryObject {
+    /// Cleared pages, all committed.
+    pages: Pages,
+    /// Threads of any process that wait for a word of the object. Those that
+    /// wait for their own process alone are not here.
+    pub word_waiters: ThreadSet,
+}
+
 /// A user process: its own handle table, and one reference each to its address
 /// space and to its created and live threads. Each live thread holds a
 /// reference to it in turn, until the process has ended and the thread has
@@ -398,6 +409,9 @@ pub(crate) struct Thread {
     /// thread finds it through the entry at the endpoint. The thread itself takes
     /// it back on every way out of the call, so a stopped thread has none.
     pub call: Option<Box<[Call; 1]>>,
+    /// Its wait for a word, from the registration until the thread has seen how
+    /// the wait ended. A stopped thread has none.
+    pub word: Option<WordWait>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -485,7 +499,11 @@ pub(crate) fn insert_memory(
     let pages = pages
         .take_if(|_| arena.has_free_slot())
         .ok_or(AxiomError::OutOfMemory)?;
-    arena.insert(Object::Memory(pages)).map_err(arena_error)
+    let memory = MemoryObject {
+        pages,
+        word_waiters: ThreadSet::EMPTY,
+    };
+    arena.insert(Object::Memory(memory)).map_err(arena_error)
 }
 
 /// Whether this CPU holds the object lock (the hooks). Only a debug build knows.
@@ -863,8 +881,8 @@ impl ReleaseList {
 pub(super) fn release_mapped(object: ObjectId) {
     let released = with_objects(|arena, _| arena.release(object));
     // A memory object holds no other object.
-    if let Ok(Some(Object::Memory(pages))) = released {
-        drop(pages);
+    if let Ok(Some(Object::Memory(memory))) = released {
+        drop(memory);
     }
 }
 
@@ -875,7 +893,7 @@ fn finalize(object: Object, release: impl FnMut(HandleRef)) {
         Object::Process(_) => panic!("a process was destroyed outside the reaper"),
         Object::AddressSpace(space) => space.destroy(),
         // No mapping is left, because each owns a reference (F2).
-        Object::Memory(pages) => drop(pages),
+        Object::Memory(memory) => drop(memory),
         // The last handle to an open description or directory is gone:
         // unpin the node, which frees it if it has no name left. A
         // description that wrote syncs its volume (bounded block I/O; this

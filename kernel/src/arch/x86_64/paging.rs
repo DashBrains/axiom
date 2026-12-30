@@ -13,6 +13,8 @@
 //! mappings may only go under level-4 entries that already exist, so every
 //! address space keeps seeing every kernel mapping (invariant P6).
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::mapper::MapToError;
 use x86_64::structures::paging::page_table::PageTableEntry;
@@ -689,6 +691,29 @@ impl KernelPageTable {
             );
         }
         Some(())
+    }
+
+    /// Loads the word at `address` through the physical alias, in one atomic
+    /// access. So it sees a whole store of a program on another CPU, or none of
+    /// it. `None` if the address is no multiple of 4, or if the page is unmapped
+    /// or absent.
+    pub(crate) fn load_user_word(&self, address: UserAddress) -> Option<u32> {
+        let leaf = self.user_leaf(address)?;
+        let word = self
+            .present_bytes(&leaf, size_of::<AtomicU32>())?
+            .as_mut_ptr::<u32>();
+        if !word.is_aligned() {
+            return None;
+        }
+
+        // SAFETY: `present_bytes` returned the physical alias of four bytes of one
+        // frame, which a user mapping owns, and they are aligned. No Rust
+        // reference to user frames exists. Programs can change the word meanwhile,
+        // which an atomic load allows.
+        let word = unsafe { AtomicU32::from_ptr(word) };
+        // The object lock orders this load after the store of a program that has
+        // woken in an earlier hold.
+        Some(word.load(Ordering::Relaxed))
     }
 
     /// Copies `source` to the user memory at `address`, through the physical

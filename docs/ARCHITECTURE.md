@@ -111,7 +111,7 @@ close a handle meanwhile, and the call sees it. File calls and frame sends do th
 device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.9 can create memory objects and map, reserve,
+A program built for ABI version 1.10 can create memory objects and map, reserve,
 protect, unmap, and query ranges of its own address space. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -240,6 +240,18 @@ clocks. The deadline of `channel_call`, `channel_wait`, `thread_wait`, and `devi
 time of the monotonic clock. A program that has to call again after a wake uses the same
 deadline again. The kernel counts deadlines in ticks and rounds each one up once.
 [Clocks and deadlines](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#clocks)
+
+ABI 1.10 adds `atomic_wait` and `atomic_wake`, which need no handle. A thread sleeps while a word of
+four bytes in its memory holds a value that it names, until another thread wakes it. The kernel
+compares the word and registers the thread in one hold of the object lock, so no wake after a store
+is lost. A private wait meets the wakes of its own program by the address. Any other wait meets those
+of every program that has mapped the same memory object, by the place in the object. A wake chooses
+its threads and returns their number, and a chosen thread returns 1 whatever happens before it runs.
+The end of the mapping ends the wait. An address space and a memory object each have a set of the
+threads that wait for a word there, and the record of the wait is in the thread object, so the calls
+allocate nothing. `objects/word.rs` has these sets, and `syscall/atomic.rs` the calls. The runtime has
+no lock that uses them yet.
+[Waiting for a word](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#waiting-for-a-word)
 
 `wait_any` watches up to eight read handles on channels or the network device.
 `channel_wait` watches up to eight channels for messages, room to send, or

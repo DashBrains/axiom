@@ -509,7 +509,8 @@ the `abi`/`handle-table` host tests check these rules.
   caller may not give. If a page is absent, it checks the grants before it
   waits. The tables of the calls for threads are in ADR 0059, and the
   `threads-negative` case checks each row and which of two rows wins. Those of the calls
-  for devices are in ADR 0060, and `udev-negative` checks them.
+  for devices are in ADR 0060, and `udev-negative` checks them. Those of the two calls for
+  a word are in ADR 0061, and `futex` checks them.
 - **U7 — A copy happens in the same hold of `OBJECTS` as its checks, and
   cannot fail.** A system call touches user memory only in rounds
   (`syscall::user_memory`).
@@ -526,6 +527,10 @@ the `abi`/`handle-table` host tests check these rules.
     ranges, because only then their access is known.
   - A round that copies a record or an array first checks the handles among the
     arguments again, as every other round does.
+  - `atomic_wait` reads its word in one atomic load of four bytes, through the same
+    physical mapping. It settles a wait for the page differently: a page that has
+    come is used also after the deadline, so another value of the word ends the call
+    with 0 (W1).
   - An empty buffer names no page, so it never waits. Its address is still
     checked, except where the call documents that it ignores it.
   - A wait for a page ends without the page if the page cannot be supplied
@@ -577,7 +582,8 @@ the `abi`/`handle-table` host tests check these rules.
   sees the result of the call. A `channel_call` whose request is queued takes its
   record back from the thread object on every way out. That returns the reserved
   slots, the memory for the reply, and a reply that was not delivered, and it
-  leaves an abandoned entry for a reply that has not come. A thread never waits
+  leaves an abandoned entry for a reply that has not come. A thread that a wake for a word has
+  chosen passes that wake on (W1). A thread never waits
   for a sibling before it stops. Checked by the `stop`
   case, which ends a program in every kind of wait, in each phase of a
   `channel_call`, and between the groups of each change, and compares frames,
@@ -782,7 +788,9 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
     still be written through it. The record
     shows the old permissions until the whole range has the new ones.
   - An unmap gives back its objects only when all its entries are gone. The
-    last step removes the mark and wakes the calls that wait for the range.
+    last step removes the mark and wakes the calls that wait for the range. If the
+    program cannot read the range any more, it also ends the waits for the words in
+    it (W1).
   - Until then, every other call that touches the range waits (U7), and so does a
     page fault whose access is allowed after the change (U8).
   - The table and the page tables hold everything that a half-finished change
@@ -865,14 +873,15 @@ rules.
     is marked, or if the condition of its `Block` holds: input is there, or the
     tick has come. The scheduler looks at all three whenever it chooses the next
     thread, so an event between the check and the park is kept.
-  - The deadline of `channel_call`, `channel_wait`, `thread_wait`, and
-    `device_wait` is a time of the monotonic clock in nanoseconds. The call
-    rounds it up to a tick once, before its first round, and later rounds use that
+  - The deadline of `channel_call`, `channel_wait`, `thread_wait`,
+    `device_wait`, and `atomic_wait` is a time of the monotonic clock in nanoseconds.
+    The call rounds it up to a tick once, before its first round, and later rounds use that
     tick. So no wait ends before its deadline by the clock, and a repeated call
     ends when the first one would have. It has passed when the clock is at or above
     it. All ones never passes and is not rounded. `sleep` and `wait_any` count
     ticks from their start (ADR 0061).
-  - A wake says only that something changed. The next round decides. So a wake
+  - A wake says only that something changed. The next round decides. The one
+    exception is a wait for a word, whose wake chooses the thread (W1). So a wake
     does not end `sleep`, and `wait_any` with a network device looks at the
     device each tick without a deadline of its own.
   - After a wait for a page, a passed deadline ends the call, even if the wake
@@ -888,11 +897,34 @@ rules.
     `stop` case (registrations, early wakes, and events just before the park).
     The `msg-call` case checks the delivery after the deadline, and `udev-reset` the
     wait for a device with two threads, a close, and a kill. `msg-call`, `msg`,
-    `threads`, and `udev-reset` give their call every kind of deadline.
+    `threads`, `udev-reset`, and `futex` give their call every kind of deadline.
 - **S7 — Bounded structures.** 32 user threads (one per ring-0 stack, each with
   a save area of 528 bytes) plus the
   kernel thread, in fixed arrays; no scheduler path allocates. `ThreadSet`, one
-  `u64`, holds each set of slots.
+  `u64`, holds each set of slots. So a wake for a word and the end of a mapping look at
+  32 records of waits at most.
+- **W1. A wait for a word compares and registers in one hold of `OBJECTS`, and a wake
+  chooses in one hold.** (`objects::word`, `syscall::atomic`)
+  - The hold that finds the expected value in the word registers the thread. So a
+    program that stores and then calls `atomic_wake` finds the thread, or the thread
+    finds the store. A wake that finds nobody leaves nothing behind.
+  - A wait has one key: the address space and the address if it is private, and
+    otherwise the memory object and the place in it. A wake meets exactly the waits
+    with its own key. A private wake looks at no mapping. Any other wake needs write
+    access. Neither needs the page.
+  - The thread object has the record of the wait. The address space has a set of all
+    threads that wait for a word in it, and a memory object one of those that wait
+    through it. A thread is in both sets or in none.
+  - The hold that ends a wait takes the thread out of the sets and notes the reason in the
+    record. The next round returns that reason before it looks at anything else. So a
+    thread takes one wake at most, and the number that `atomic_wake` returns is exact.
+  - A wake never chooses a thread with a mark. A chosen thread that finds a mark
+    passes the wake on to the next one in the same hold.
+  - The hold that finishes an unmap, or a protect that takes `READ` away, ends the waits
+    in the range. So no wake for a later use of the address reaches an old wait.
+  - No other event wakes these threads: not a page that arrives, a change of another
+    range, or a handle that goes (S6).
+  - Checked by the `futex` case.
 - **S8. A call belongs to its thread, and not to its process.** Several threads
   of one process can be inside calls at once. One CPU runs, and only ring 3 is
   preempted (S1). So another thread runs beside a call only where that call waits or

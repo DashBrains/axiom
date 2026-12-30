@@ -752,7 +752,8 @@ go on, and the process ends when the last one has left. No call ends one thread 
 outside, because it could hold a lock that the others need. A fault in one thread ends
 the process for the same reason. The runtime of the programs builds threads that run a
 closure on these calls. A thread is joined, or its stack stays until the program ends.
-Detached threads that give their stack back need a wait on an address, which comes later.
+ABI 1.10 lets a thread wait for a word in memory, also in memory that two programs share. The
+locks of the runtime and detached threads that give their stack back need this wait and come later.
 [Threads](adr/0059-threads-thread-local-storage-and-vector-state.md)
 
 An address space is a memory-mapping environment.

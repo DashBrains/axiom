@@ -12,6 +12,7 @@ deadlines of provisional calls are points on the monotonic clock, in nanoseconds
 | Part | State |
 | --- | --- |
 | Clocks 1 and 2, `clock_read`, `clock_info`, the offset with its range, and the deadlines of `channel_call`, `channel_wait`, `thread_wait`, and `device_wait` | Decided here and built, with the numbers 97 and 98 in ABI version 1.9. The runtime makes deadlines. |
+| [Waiting for a word](#waiting-for-a-word), without the locks of the runtime | Decided here and built, with the numbers 99 and 100 in ABI version 1.10. The runtime has the two calls as functions. |
 | Everything else below, unless a row names other work | Decided here, not built |
 | The conditions of interrupts and devices | Later in the same work, after [ADR 0060](0060-device-access-from-user-space.md) has built these objects |
 | The clock object, `clock_set`, and reading clock 3 | Later, with the move of the clock to a service in the Service boundary stage |
@@ -200,6 +201,10 @@ see that.
 therefore wakes all, waits with a deadline, or also watches a channel to it. A reader of the page
 can take a wake too.
 
+**A thread that looks again keeps its place.** A page that has left, or a change of the mapping
+that is not finished, can make a waiting thread start a new round. Its place in the order counts from
+the first round of the call that registered it.
+
 **A result of 1 is still a hint**, as in Linux and Zircon. A new use of the same memory can receive
 a late wake meant for the old one. The program looks at the word again.
 
@@ -225,7 +230,8 @@ notes that their mapping has ended. So none of them can take a wake that is mean
 of the address.
 
 A thread that still waits for its page does not wait on the word yet. It checks the mapping that it
-finds.
+finds, and no wake meets it. If the page comes together with the deadline, steps 4 and 5 decide: 0
+for another value, and `TimedOut` for the same one.
 
 ### Who pays
 
@@ -588,6 +594,9 @@ applies wins, and no failure has an effect. These rows are the same everywhere a
 | `clock_set` | An offset above 2^63 - 1 | `InvalidArgument` |
 | | No room in the audit queue ([ADR 0053](0053-event-log-and-audit.md)) | `AuditUnavailable` |
 
+No program can map device memory yet, so nothing refuses a word there. The step that adds such mappings
+has to refuse it in both calls.
+
 A wake through the object waits while the range is changing. It does not need the page. All of the
 array of `wait_set_wait` has to be writable, and only as many events as the result counts are
 written.
@@ -601,7 +610,7 @@ later:
 | Limit | Today | New | What has to change with it |
 | --- | --- | --- | --- |
 | Handles in a process | 16 | 256 | The table moves to the heap. Today it is moved by value over a kernel stack of 16 KiB, and with 256 slots it has 3 KiB. The teardown keeps no array of that length, because the table itself is its list. |
-| Objects | 128 | 1,024 | The table grows from about 18 KiB to about 144 KiB. |
+| Objects | 128 | 1,024 | The table grows from about 23 KiB to about 184 KiB. The record of a wait for a word has made each entry 40 bytes larger. |
 
 **Files on the disk.** The FAT32 volume has room for 128 pins, and each open file and each open
 directory has one. Today the kernel has no more objects than that, so an `open` never finds the room
@@ -683,7 +692,7 @@ Every case passes after each step, and each step is right without the later ones
 | Step | Content | Needs | Files |
 | --- | --- | --- | --- |
 | 1 | `clock_read`, `clock_info`, the offset in nanoseconds with its range. Deadlines for `channel_call`, `channel_wait`, `thread_wait`, and those calls of ADR 0060 that exist. `Deadline` in the runtime. | | `scheduler/clock.rs`, `scheduler/mod.rs`, `devices/wall_clock.rs`, `syscall/`, `protocols/kernel-abi/`, `runtime/native/`, `tests/clock.rs`, `proxy.rs`, and every caller of these calls in `system/`, `tests/kernel/`, and `kernel/src/tests/` |
-| 2 | `atomic_wait`, `atomic_wake`, the case `futex` | 1 | `objects/wait.rs`, `objects/mod.rs`, `address_space.rs`, `process/mod.rs`, `scheduler/mod.rs`, `memory/mod.rs`, `arch/mod.rs`, `arch/x86_64/paging.rs`, new `syscall/atomic.rs`, `syscall/mod.rs`, `protocols/kernel-abi/`, `runtime/native/`, `kernel/Cargo.toml`, `tools/test-serial.sh`, a test program |
+| 2 | `atomic_wait`, `atomic_wake`, the case `futex` | 1 | new `objects/word.rs`, `objects/wait.rs`, `objects/mod.rs`, `address_space.rs`, `process/mod.rs`, `scheduler/`, `memory/mod.rs`, `arch/x86_64/paging.rs`, new `syscall/atomic.rs`, `syscall/mod.rs`, `memory.rs`, `user_memory.rs`, `protocols/kernel-abi/`, `runtime/native/`, `kernel/Cargo.toml`, new `tests/futex/`, `tools/test-serial.sh`, `tools/build-image.sh`, `tests/kernel/threadtest/` |
 | 3 | `Mutex`, `Condvar`, `Once`, the heap lock, detached threads, no `spin`, and their rows of the case `futex` | 2 | `runtime/native/`, `tests/kernel/threadtest/` |
 | 4 | 256 handles, 1,024 objects, the limit under `/disk`, the end of a process in several holds. The heap in use with 1,024 objects is measured before step 6 relies on it. | | `kernel/handle-table/`, `objects/mod.rs`, `reaper.rs`, `process/mod.rs`, `ipc/mod.rs`, `filesystem/`, tests that fill a table |
 | 5 | `object_wait` in place of `channel_wait`, with all callers and tests | 1 | `objects/wait.rs`, `objects/mod.rs`, `ipc/mod.rs`, `scheduler/mod.rs`, `syscall/ipc.rs`, `syscall/mod.rs`, `protocols/kernel-abi/`, `runtime/native/`, `tests/msg.rs`, `msg_negative.rs`, `shm.rs`, `shm_negative.rs`, `stop.rs`, `threads.rs`, `threads_beside.rs`, `user_copy.rs`, `docs/` |
@@ -785,10 +794,12 @@ the rounding of deadlines, and the range of the offset. Miri runs on the crate o
 **Checked for this record.** The sizes and offsets of `SetEntry`, `SetEvent`, and `ClockInfo` were
 compiled on the host. So were a kernel entry with the fields described here, which has 64 bytes, and
 the handle table with 16 and 256 slots, which has 192 and 3,072 bytes. The object table, with the
-kernel's own 64 handles, has 19,208 bytes in a release kernel.
+kernel's own 64 handles, had 19,208 bytes in a release kernel then. With the record of a wait for a word
+it has 24,336.
 
-**Not checked.** Only the parts that the table at the top calls built ran in QEMU. The proof under
-[No wake is lost](#no-wake-is-lost), the bounds of the holds, and the split of the end of a process
+**Not checked.** Only the parts that the table at the top calls built ran in QEMU. The case `futex`
+puts a store and a wake at each point of the proof under [No wake is lost](#no-wake-is-lost), but on
+one CPU. That it holds on several, the bounds of the holds, and the split of the end of a process
 come from reading the code. That a program can use `rdtsc` and `str` comes from the kernel's code,
 which never sets the bits that forbid them.
 
