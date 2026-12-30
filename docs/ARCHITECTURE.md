@@ -139,12 +139,13 @@ program names every right. The object arena tracks references and releases
 resources on last close. Closing one handle
 leaves other valid references intact.
 
-A child receives only its listed grants. Its read-only process handle lets
-the parent wait for it. Closing the last handle or destroying
-the parent ends the child and releases its resources. When `close` returns, the
-child is gone, and so is every process that only the child kept alive. Programs have one
-argument byte string and up to four positional grants. The ABI fixes the stack
-size and program page budget.
+A child receives only its listed grants. Its read-only process handle lets the parent wait for it.
+Closing the last handle or destroying the parent ends the child and releases its resources. When
+`close` returns, the child is gone, and so is every process that only the child kept alive.
+Programs have one argument byte string and up to four positional grants. The ABI fixes the stack
+size and program page budget. Only the kernel loads programs. [Delegated process
+control](adr/0063-delegated-process-control.md) has the design of calls with which a program builds
+another one. None of them exists yet.
 
 A program that says `extern crate alloc` uses the heap of `runtime/native`. The heap
 starts empty and gets its memory in segments. Each segment is a memory object that

@@ -350,13 +350,15 @@ can still start is able to read**. This is the limit.
 
 | Decision | Owner | Deadline |
 | --- | --- | --- |
-| What a program finds at its start, and in which form it gets its first three handles | Process control record | Before that work |
 | `match`, and how clients find a driver's endpoints | Device manager record | Before that work |
 | How the connections of one endpoint are shared among sessions | The record of each service | Before the first login |
 | The message with which audit reports the format of its stored file | System generations record | Before that work |
 | Components from the system volume instead of the bundle | System generations record | Before the installer writes a disk |
 | Which environments end with a session, and which belong to an account. The choice is made when one is created. | Environment manager record | Before that work |
 | Endpoints that a session and an environment can have | Accounts record, environment manager record | Before each work |
+
+[ADR 0063](0063-delegated-process-control.md#the-start-record) has settled what a
+program finds at its start. The first three handles have the roles 1 to 3 there.
 
 ## Invariants, tests, and evidence
 

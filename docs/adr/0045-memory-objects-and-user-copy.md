@@ -99,10 +99,10 @@ free, reserved, or mapped. A reserved range has no memory, faults on access,
 and is never chosen by the kernel for something else. The kernel never merges
 adjacent ranges.
 
-`address_space_self` returns a handle to the caller's own address space with
-`READ` and `WRITE`. It has neither `DUPLICATE` nor `TRANSFER`, so it stays in
-the process. Control of another address space comes with delegated process
-control.
+`address_space_self` returns a handle to the caller's own address space with `READ`
+and `WRITE`. It has neither `DUPLICATE` nor `TRANSFER`, so it stays in the process.
+[ADR 0063](0063-delegated-process-control.md) adds control of another address space,
+which is not built yet.
 
 A mapping records its permissions now and the maximum it can ever have.
 The maximum cannot exceed the rights of the object handle used to map it. The
@@ -190,6 +190,7 @@ If several rows apply, the call returns the first.
 | The object handle in `MapRequest` is stale, dead, has the wrong kind, or lacks a right that `maximum` needs | `InvalidHandle`, `Revoked`, `WrongKind`, `AccessDenied` |
 | `EXECUTE` refused by the job policy | `AccessDenied` |
 | A range outside the object, or an object that a [resident](#pagers-stay-resident) address space cannot map | `InvalidArgument` |
+| Later: the process of the address space has ended ([ADR 0063](0063-delegated-process-control.md)) | `NotFound` |
 | Any change to the entry library's mapping | `AccessDenied` |
 | A fixed address that touches a mapping, or touches a reserved range without flag 1 | `AlreadyExists` |
 | Flag 1 in a map with a range that is not wholly reserved | `NotFound` |
@@ -240,6 +241,11 @@ The address space owns the change with its reserves, not the calling thread. If 
 thread is ended in between, the change still finishes. Until other work can take over a
 change, the thread that runs it finishes it before it stops.
 
+[ADR 0063](0063-delegated-process-control.md) adds one exception, which is not built
+yet. If the process of the address space has ended, the change is given up, also when
+a thread of that process makes it. The call returns `NotFound` to a caller in another
+process, and the teardown frees what the change had reserved and written.
+
 Removal by a revocation follows the same steps, and so does a single page that the
 kernel takes away or replaces by its copy. A revocation of a guard that the range
 has, or would get, wins over a change that is not finished:
@@ -250,11 +256,11 @@ has, or would get, wins over a change that is not finished:
 | Protect | The mapping with that guard goes away, and its range is free. The rest of the change finishes. The call returns 0, as if the revocation had come right after it. |
 | Unmap | It finishes as asked. |
 
-If the job of the address space is killed, a prepared change is taken back by steps 2
-and 3, and a caller in another job gets `NotFound`. If only the job of the caller is
-killed, the change finishes. See [ADR 0048](0048-jobs-and-quotas.md). A running thread
-of the address space can use a page before it is taken back, which is an exception to
-the no-effect rule of ADR 0044.
+If the job of the address space is killed, its process ends. So a prepared change is
+given up, and a caller in another job gets `NotFound`. If only the job of the caller
+is killed, the change finishes. See [ADR 0048](0048-jobs-and-quotas.md). A running
+thread of the address space can use a page before it is gone, which is an exception
+to the no-effect rule of ADR 0044.
 
 **One CPU and several.** The present kernel changes at most 512 pages in one hold of the
 lock, and has one CPU, so step 3 is part of the hold that takes the access away. A
@@ -467,9 +473,10 @@ give it another way to use that memory, such as an object that is never swapped.
 
 ## What the first version leaves out
 
-Copy-on-write, pagers, swap, lazy commit, resizing, atomic replacement of a
-mapping, large pages, device memory, and mapping into another process. Each
-has an additive path: a reserved kind, cache mode, or flag, or a new call.
+Copy-on-write, pagers, swap, lazy commit, resizing, atomic replacement of a mapping,
+large pages, device memory, and mapping into another process, which [ADR
+0063](0063-delegated-process-control.md) adds. Each has an additive path: a reserved
+kind, cache mode, or flag, or a new call.
 
 Two rules bind the later work. A copy-on-write child shows the parent's
 content at the moment of creation, and later writes on either side stay on
