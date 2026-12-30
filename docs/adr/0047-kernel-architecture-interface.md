@@ -58,10 +58,9 @@ adapter keeps the original fault vector, error bits, and diagnostic names
 for the current wait ABI and logs. Common code owns the result of a user program and the record that ends it.
 Today only guest tests read the class, and user faults end the current
 thread. Kernel faults use the fatal path. A deliberate breakpoint can
-report and return to its caller. The paging interface leaves room for
-staged mapping changes, instruction-cache maintenance, and copies through
-the kernel's own mapping.
-[ADR 0045](0045-memory-objects-and-user-copy.md) defines those rules.
+report and return to its caller. One from user mode is a fault. The paging interface leaves room
+for staged mapping changes, instruction-cache maintenance, and copies through the kernel's own
+mapping. [ADR 0045](0045-memory-objects-and-user-copy.md) defines those rules.
 
 The original x86-64 emergency transmitter could wait without limit if the
 UART stopped. [ADR 0057](0057-framebuffer-emergency-output.md) bounds the
