@@ -24,7 +24,7 @@
 
 use abi::channel::{ENDPOINT_RIGHTS, MAX_BYTES, MAX_HANDLES, MESSAGE_HANDLES, QUEUE_MESSAGES};
 use abi::{AxiomError, Handle, ObjectKind, Rights};
-use alloc::{collections::VecDeque, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use handle_table::{Access, HandleTable};
 use message_queue::Queue;
@@ -34,6 +34,8 @@ use crate::objects::{
     self, HandleRef, OBJECT_CAPACITY, Object, ObjectArena, arena_error, drop_reference, undo_insert,
 };
 use crate::scheduler::{self, ThreadSet};
+
+pub(crate) mod calls;
 
 /// A handle carried in a message: the object, and the kind and rights the
 /// receiver's handle will have.
@@ -128,7 +130,12 @@ impl Drop for Payload {
     }
 }
 
-#[cfg(any(feature = "test-msg", feature = "test-msg-negative"))]
+#[cfg(any(
+    feature = "test-msg",
+    feature = "test-msg-negative",
+    feature = "test-msg-call",
+    feature = "test-stop"
+))]
 pub(crate) fn payload_bytes() -> usize {
     PAYLOAD_BYTES.load(Ordering::Relaxed)
 }
@@ -159,6 +166,7 @@ struct NativeEnd {
     reader: bool,
     writers: u32,
     queue: NativeQueue,
+    calls: Option<Box<[calls::Entries; 1]>>,
 }
 
 enum Messages {
@@ -183,6 +191,7 @@ impl Messages {
             reader: true,
             writers: 1,
             queue,
+            calls: None,
         }))
     }
 }
@@ -193,6 +202,7 @@ pub(crate) enum Interest {
     Message,
     Room,
     ReaderLoss,
+    CallPeer,
 }
 
 /// One end of a channel.
@@ -204,9 +214,10 @@ pub(crate) struct Endpoint {
     message_waiters: ThreadSet,
     room_waiters: ThreadSet,
     reader_loss_waiters: ThreadSet,
-    /// Endpoints carried by the messages in `queue`.
+    call_waiters: ThreadSet,
+    /// Endpoint grants in queued messages and replies awaiting delivery here.
     holds: u16,
-    /// Queued messages (anywhere) that carry this endpoint.
+    /// Grants of this endpoint in queued messages and replies awaiting delivery.
     queued_in: u16,
 }
 
@@ -218,6 +229,7 @@ impl Endpoint {
             message_waiters: ThreadSet::EMPTY,
             room_waiters: ThreadSet::EMPTY,
             reader_loss_waiters: ThreadSet::EMPTY,
+            call_waiters: ThreadSet::EMPTY,
             holds: 0,
             queued_in: 0,
         }
@@ -266,6 +278,28 @@ impl Endpoint {
         }
     }
 
+    pub(crate) fn calls(&self) -> Option<&calls::Entries> {
+        match &self.messages {
+            Messages::Native(end) => end.calls.as_deref().map(|[entries]| entries),
+            Messages::Legacy(_) => None,
+        }
+    }
+
+    pub(crate) fn calls_mut(&mut self) -> Option<&mut calls::Entries> {
+        match &mut self.messages {
+            Messages::Native(end) => end.calls.as_deref_mut().map(|[entries]| entries),
+            Messages::Legacy(_) => None,
+        }
+    }
+
+    pub(crate) fn install_calls(&mut self, entries: Box<[calls::Entries; 1]>) {
+        let Messages::Native(end) = &mut self.messages else {
+            panic!("call entries need a new endpoint");
+        };
+        assert!(end.calls.is_none(), "endpoint already has call entries");
+        end.calls = Some(entries);
+    }
+
     pub(crate) const fn has_reader(&self) -> bool {
         match &self.messages {
             Messages::Legacy(_) => true,
@@ -293,6 +327,7 @@ impl Endpoint {
             Interest::Message => &mut self.message_waiters,
             Interest::Room => &mut self.room_waiters,
             Interest::ReaderLoss => &mut self.reader_loss_waiters,
+            Interest::CallPeer => &mut self.call_waiters,
         }
     }
 
@@ -340,6 +375,7 @@ impl Endpoint {
             self.message_waiters,
             self.room_waiters,
             self.reader_loss_waiters,
+            self.call_waiters,
         ]
         .into_iter()
         .map(ThreadSet::len)
@@ -427,6 +463,9 @@ pub(crate) fn withdraw_rights(arena: &mut ObjectArena, id: ObjectId, rights: Rig
         endpoint.wake(Interest::ReaderLoss);
     }
 
+    if lost_writer || rights.contains(Rights::READ) {
+        endpoint.wake(Interest::CallPeer);
+    }
     let peer = endpoint.peer;
     if lost_writer && let Some(peer) = endpoint_mut(arena, peer) {
         peer.wake(Interest::Message);
@@ -444,11 +483,16 @@ pub(crate) fn take_unread(arena: &mut ObjectArena, id: ObjectId) -> Option<Nativ
     }
 
     let queue = core::mem::take(&mut end.queue);
-    endpoint.holds = 0;
+    let mut count = 0;
     for transfer in queue.iter().flat_map(NativeMessage::handles) {
         if let Some(carried) = endpoint_mut(arena, transfer.id) {
             carried.leave_queue();
+            count += 1;
         }
+    }
+    // Replies that wait for their delivery still count as held here.
+    if let Some(endpoint) = endpoint_mut(arena, id) {
+        endpoint.remove_holds(count);
     }
     Some(queue)
 }
@@ -545,7 +589,12 @@ pub(crate) fn finalize(mut endpoint: Endpoint, mut release: impl FnMut(HandleRef
                 carried.leave_queue();
             }
         }
-        for interest in [Interest::Message, Interest::Room, Interest::ReaderLoss] {
+        for interest in [
+            Interest::Message,
+            Interest::Room,
+            Interest::ReaderLoss,
+            Interest::CallPeer,
+        ] {
             endpoint.wake(interest);
         }
         if let Some(peer) = endpoint_mut(arena, endpoint.peer) {

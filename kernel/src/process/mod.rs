@@ -273,6 +273,7 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             slot,
             state: ThreadLife::Created,
             label: thread_label,
+            call: None,
         }))?;
 
         let process = Object::Process(Process {
@@ -526,6 +527,7 @@ pub(crate) fn forget_thread(
     (thread, end): (ObjectId, ThreadEnd),
 ) {
     if let Ok(thread) = thread_mut(arena, thread) {
+        assert!(thread.call.is_none(), "a thread stopped inside a call");
         thread.state = ThreadLife::Stopped(end);
     }
     if let Ok(process) = process_mut(arena, id)

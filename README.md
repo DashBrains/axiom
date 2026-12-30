@@ -137,12 +137,13 @@ clients that stop reading. Counting protocol 2.1 adds counts of up to
 among ready clients. Run `tools/test-serial.sh shm` to see that request and
 the channel waits for queue space, a deadline, or cancellation.
 
-The provisional kernel ABI 1.5 also offers channels with up to 8,192 bytes
+The provisional kernel ABI 1.6 offers channels with up to 8,192 bytes
 and eight handles per message. Each end has one reader. A message can move
-or copy handles with the same or fewer rights. The receiver sees the direct sender's
-process label. The existing services still use the original channel
-operations. Run `tools/test-serial.sh msg msg-negative` to exercise the new
-operations through ring 3.
+or copy handles with the same or fewer rights. The receiver sees the direct
+sender's process label. `channel_call` sends a request and waits for its
+reply until a deadline. The existing services use the original channel
+operations. Run `tools/test-serial.sh msg msg-negative msg-call` to exercise
+the message operations through ring 3.
 
 With a network device (`tools/run-qemu.sh --net`), the kernel shell also
 starts the network service, `/bin/netd` (`Axiom: services: netd started`;
@@ -343,7 +344,7 @@ Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 | `mem-objects` | 118 checks on memory objects and the mappings of a program, from ring 3: zeroed objects of a fixed size; mappings at chosen and fixed addresses, of parts, and twice of one page; a mapping outlives its handle, and the last one frees the frames; unmaps in the middle and over several ranges; reservations; the access that each permission gives to a page, which a call obeys too; a protect of a part, of several mappings, and of 1,100 pages, which keeps the bytes; a call whose buffer loses its write permission during its wait; a protect that finishes though another call took the last range; a fault on an unmapped page that was just in use; calls that wait for a range in an unfinished change; more than 1,024 freed frames come back; a program killed while an object is cleared, or in the middle of a map, a protect, or an unmap, leaves nothing | 33 |
 | `mem-negative` | 165 checks on refusals of the memory calls: sizes, ranges, permissions, rights, flags, and pointers; which error comes first; overlaps with a mapping, a reservation, the stack, and the program; the limits of 256 ranges, 128 objects, and the frames that objects cannot take; a protect above the maximum, over a hole, or of program code; the reserved cache modes; a memory object without `TRANSFER` stays in its process; a program of version 1.0 reaches none of the calls or new rights; no refusal has an effect | 33 |
 | `mem-program` | 20 checks with `memtest`, an ordinary program that only this image contains: `map`, `map_in_reserved`, and `protect` of the runtime; code that the program writes, changes, and runs; `Box`, `Vec`, and `String`; heap cycles of 1,500 pages with the same counts afterward; a heap without memory or without a free object, which refuses and then works again; a failed first allocation that keeps no handle; a write, a read, and a jump that a protect has just forbidden fault at the right address; an allocation that cannot fail ends the program, and so does a panic in the message of a panic | 33 |
-| `stop` | 81 checks on the end of a process at each point of a call, with hooks at the exact place: a kill in every kind of wait, before the first entry, and in ring 3; a map, protect, and unmap that has begun is finished; the first reason stays; early wakes, and input or a frame just before the park; the console claim ends with the last handle to read; a stop with full tables and 64 queued handles; frames, objects, handles, stacks, and heap memory back at the start | 33 |
+| `stop` | 115 checks on the end of a process at each point of a call, with hooks at the exact place: a kill in every kind of wait, before the first entry, and in ring 3; an end in each phase of a `channel_call`, and a timed one whose handle is closed at its deadline; a map, protect, and unmap that has begun is finished; the first reason stays; early wakes, and input or a frame just before the park; the console claim ends with the last handle to read; a stop with full tables and 64 queued handles; frames, objects, handles, stacks, and heap memory back at the start | 33 |
 | `last-close` | 22 checks on closing the last handle to a process, from a version 1.0 parent: 50 closes of a shell with a running child, each followed at once by a `spawn` that needs every slot; processes that drop each other or themselves; a closer that ends before and during its wait; a chain; a `spawn` without room for its handle, from a program and from the kernel | 33 |
 | `fault-wait` | 31 checks on page faults in a range that is changing: loads, stores, and jumps during a map, protect, and unmap wait if the finished change allows them, and end the program at once if not; no page is writable while another view is executable; a later change hides no fault; a protect over mixed permissions and over two views of the same frames | 33 |
 | `shm` | Counting 1 MiB through a shared memory grant to `wcd`, both orders of process teardown while memory is shared, blocked senders woken by queue space, a cancelled wait, a deadline, and peer closure | 33 |

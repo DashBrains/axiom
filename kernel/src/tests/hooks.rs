@@ -135,7 +135,11 @@ impl Space {
     }
 
     /// Wakes them because no page can be supplied.
-    #[cfg(any(feature = "test-user-copy", feature = "test-msg-negative"))]
+    #[cfg(any(
+        feature = "test-user-copy",
+        feature = "test-msg-negative",
+        feature = "test-msg-call"
+    ))]
     pub(super) fn refuse(self) {
         with_objects(|arena, _| {
             let space = arena.get_mut(self.id).expect("a live address space");

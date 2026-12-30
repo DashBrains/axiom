@@ -1,7 +1,7 @@
 //! Owned handles and typed operations for the message ABI.
 
 use abi::channel::{
-    self, ChannelPair, HandleTransfer, MESSAGE_HANDLES, MessageInfo, ReceivedHandle,
+    self, CallRequest, ChannelPair, HandleTransfer, MESSAGE_HANDLES, MessageInfo, ReceivedHandle,
     TransferOperation,
 };
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall as numbers};
@@ -205,12 +205,7 @@ pub fn channel_send(
 ) -> Result<(), AxiomError> {
     let endpoint = endpoint.live()?;
     let mut records = [HandleTransfer::default(); MESSAGE_HANDLES];
-    let records = records
-        .get_mut(..transfers.len())
-        .ok_or(AxiomError::InvalidArgument)?;
-    for (record, transfer) in records.iter_mut().zip(transfers.iter()) {
-        *record = transfer.record()?;
-    }
+    let records = encode_transfers(transfers, &mut records)?;
     let length = u32::try_from(bytes.len()).map_err(|_| AxiomError::InvalidArgument)?;
     syscall(
         numbers::CHANNEL_SEND,
@@ -255,12 +250,92 @@ pub fn channel_receive(
             address_mut(core::slice::from_mut(&mut info)),
         ],
     )?;
+    receive_records(records, info, handles)
+}
+
+/// The request and reply buffers for a channel call.
+pub struct ChannelCall<'a, 'transfer> {
+    pub request: &'a [u8],
+    pub transfers: &'a mut [MessageTransfer<'transfer>],
+    pub reply: &'a mut [u8],
+    pub received: &'a mut [Option<Received>],
+    pub timeout: u64,
+}
+
+/// Sends a request and waits for its reply. The first two request bytes
+/// are restored in the reply. Transfers move on success or `OutcomeUnknown`.
+///
+/// # Errors
+///
+/// Returns a syscall error. `OutcomeUnknown` means the request was queued
+/// and the service may have acted. Other errors leave the source handles.
+pub fn channel_call(
+    endpoint: &OwnedHandle,
+    call: ChannelCall<'_, '_>,
+) -> Result<Message, AxiomError> {
+    let endpoint = endpoint.live()?;
+    let mut transfers = [HandleTransfer::default(); MESSAGE_HANDLES];
+    let transfers = encode_transfers(call.transfers, &mut transfers)?;
+    let mut received = [ReceivedHandle::default(); MESSAGE_HANDLES];
+    let mut info = MessageInfo::default();
+    let request = CallRequest {
+        request_bytes: address(call.request),
+        request_handles: address(transfers),
+        reply_bytes: address_mut(call.reply),
+        reply_handles: address_mut(&mut received),
+        info: address_mut(core::slice::from_mut(&mut info)),
+        request_length: u32::try_from(call.request.len())
+            .map_err(|_| AxiomError::InvalidArgument)?,
+        request_count: u32::try_from(transfers.len()).map_err(|_| AxiomError::InvalidArgument)?,
+        reply_capacity: u32::try_from(call.reply.len()).map_err(|_| AxiomError::InvalidArgument)?,
+        reply_count: u32::try_from(call.received.len().min(MESSAGE_HANDLES))
+            .map_err(|_| AxiomError::InvalidArgument)?,
+        flags: 0,
+        reserved: 0,
+    };
+    let result = syscall(
+        numbers::CHANNEL_CALL,
+        [
+            raw(endpoint),
+            address(core::slice::from_ref(&request)),
+            call.timeout,
+            0,
+            0,
+        ],
+    );
+    if matches!(result, Ok(_) | Err(AxiomError::OutcomeUnknown)) {
+        for transfer in call.transfers {
+            transfer.sent();
+        }
+    }
+    result?;
+    receive_records(received, info, call.received).map_err(|_| AxiomError::OutcomeUnknown)
+}
+
+fn encode_transfers<'a>(
+    transfers: &[MessageTransfer<'_>],
+    records: &'a mut [HandleTransfer; MESSAGE_HANDLES],
+) -> Result<&'a [HandleTransfer], AxiomError> {
+    let records = records
+        .get_mut(..transfers.len())
+        .ok_or(AxiomError::InvalidArgument)?;
+    for (record, transfer) in records.iter_mut().zip(transfers) {
+        *record = transfer.record()?;
+    }
+    Ok(records)
+}
+
+fn receive_records(
+    records: [ReceivedHandle; MESSAGE_HANDLES],
+    info: MessageInfo,
+    handles: &mut [Option<Received>],
+) -> Result<Message, AxiomError> {
     // All installed handles get owners even if another record is invalid.
     let owned = records.map(|record| {
         (record.handle != 0).then(|| handle_from(record.handle).map(OwnedHandle::adopt))
     });
     let received_count = info.handle_count as usize;
-    if received_count > count {
+    if received_count > handles.len().min(MESSAGE_HANDLES) {
         return Err(AxiomError::InvalidArgument);
     }
 

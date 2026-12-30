@@ -261,6 +261,10 @@ pub enum AxiomError {
     BufferTooSmall = 23,
     /// An endpoint cannot travel until a conflicting queued endpoint is received.
     TransferBlocked = 24,
+    /// All 16 call entries on the endpoint are in use.
+    TooManyCalls = 25,
+    /// The request was queued and the caller cannot know its outcome.
+    OutcomeUnknown = 128,
 }
 
 impl AxiomError {
@@ -294,6 +298,8 @@ impl AxiomError {
             22 => Some(Self::PageUnavailable),
             23 => Some(Self::BufferTooSmall),
             24 => Some(Self::TransferBlocked),
+            25 => Some(Self::TooManyCalls),
+            128 => Some(Self::OutcomeUnknown),
             _ => None,
         }
     }
@@ -326,6 +332,8 @@ impl fmt::Display for AxiomError {
             Self::PageUnavailable => "memory page unavailable",
             Self::BufferTooSmall => "message does not fit the receive buffers",
             Self::TransferBlocked => "endpoint transfer blocked",
+            Self::TooManyCalls => "too many calls",
+            Self::OutcomeUnknown => "call outcome unknown",
         };
 
         f.write_str(description)
@@ -557,7 +565,8 @@ pub mod syscall {
     pub const CHANNEL_RECEIVE: u64 = PROVISIONAL + 12;
     /// `handle_info(handle, info)`.
     pub const HANDLE_INFO: u64 = PROVISIONAL + 13;
-    // PROVISIONAL + 14 is reserved for channel_call.
+    /// `channel_call(endpoint, request, timeout)`.
+    pub const CHANNEL_CALL: u64 = PROVISIONAL + 14;
     /// Largest `length` accepted by `random`.
     pub const MAX_RANDOM: u64 = 256;
     /// Largest `length` accepted by `write` and `read`.
@@ -1223,9 +1232,10 @@ mod tests {
                 syscall::CHANNEL_CREATE,
                 syscall::CHANNEL_SEND,
                 syscall::CHANNEL_RECEIVE,
-                syscall::HANDLE_INFO
+                syscall::HANDLE_INFO,
+                syscall::CHANNEL_CALL,
             ],
-            [73, 74, 75, 76, 77]
+            [73, 74, 75, 76, 77, 78]
         );
         assert_eq!(syscall::MAX_RANDOM, 256);
         assert_eq!(syscall::VECTOR, 0x80);
@@ -1310,7 +1320,7 @@ mod tests {
 
     #[test]
     fn error_codes_round_trip() {
-        for code in 1..=24 {
+        for code in (1..=25).chain([128]) {
             assert_eq!(
                 AxiomError::from_code(code).map(AxiomError::code),
                 Some(code)
@@ -1318,7 +1328,7 @@ mod tests {
         }
 
         assert_eq!(AxiomError::from_code(0), None);
-        assert_eq!(AxiomError::from_code(25), None);
+        assert_eq!(AxiomError::from_code(26), None);
         assert_eq!(AxiomError::PeerClosed.code(), 18);
         assert_eq!(AxiomError::TimedOut.code(), 19);
         assert_eq!(AxiomError::Unavailable.code(), 20);
@@ -1333,7 +1343,7 @@ mod tests {
         fn is_error<E: core::error::Error>(_: &E) {}
 
         let mut seen = Vec::new();
-        for code in 1..=24 {
+        for code in (1..=25).chain([128]) {
             let error = AxiomError::from_code(code).unwrap();
             is_error(&error);
 

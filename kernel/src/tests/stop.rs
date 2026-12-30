@@ -13,6 +13,8 @@
 //!   its process with code 0.
 //! - **Conditions:** input, a frame, or a deadline ends a wait without a wake,
 //!   and `sleep` ends for nothing else.
+//! - **Calls:** a process ends in each phase of a `channel_call`, see
+//!   [`stop_calls`](super::stop_calls).
 //! - **Registrations:** none is left when a handle is closed before or during
 //!   the park.
 //! - **Full tables:** a stop and a teardown need no room.
@@ -50,6 +52,7 @@ use crate::tests::hooks::{
 };
 use crate::tests::mem_client::{ALL, ANY, Client, FREE, PAGE, RW, read_write};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};
+use crate::tests::stop_calls;
 use crate::{console, ipc, memory};
 
 const READ: Rights = Rights::READ;
@@ -78,6 +81,11 @@ pub(super) fn run() {
         ("nor do waits that end by a condition", conditions),
         ("nor the claims to the console", console_claims),
         ("nor calls whose handle is closed", closed_handles),
+        ("nor the ends in a channel_call", stop_calls::ends),
+        (
+            "nor a channel_call whose handle is closed at its deadline",
+            stop_calls::closed_at_deadline,
+        ),
         ("nor does a stop with full tables", full_tables),
     ] {
         group(&mut c);
@@ -250,7 +258,7 @@ fn kills_in_waits(c: &mut Checks) {
 }
 
 /// A program that can make every call.
-fn current(grants: &[(Handle, Rights)]) -> (Proxy, Vec<Handle>) {
+pub(super) fn current(grants: &[(Handle, Rights)]) -> (Proxy, Vec<Handle>) {
     Proxy::for_version(version::CURRENT, grants)
 }
 
@@ -276,7 +284,7 @@ fn killed(c: &mut Checks, waiting: Waiting) {
 }
 
 /// A program with a new channel, as `(writer, reader)`.
-fn channel(p: &mut Proxy) -> (Handle, Handle) {
+pub(super) fn channel(p: &mut Proxy) -> (Handle, Handle) {
     let limits = [MESSAGE_BYTES as u64, MESSAGE_HANDLES as u64, PATH_B, 0, 0];
     p.call(syscall::CHANNEL_CREATE, limits).expect("channel");
     let mut record = [0; ChannelPair::SIZE];
@@ -617,6 +625,17 @@ fn console_claims(c: &mut Checks) {
         (before, sent, process::console_input_claimed()),
         (true, Ok(0), false),
     );
+    drop(p);
+
+    let (mut p, console) = reader();
+    p.duplicate(console, WRITE).expect("duplicate");
+    let before = process::console_input_claimed();
+    stop_calls::wait_with(
+        &mut p,
+        HandleTransfer::new(console, TransferOperation::Move, READ),
+    );
+    c.check("so does the request of a call that waits for its reply")
+        .equals((before, process::console_input_claimed()), (true, false));
 }
 
 /// A frame to the peer, which sends one that starts with `E` back, and ends

@@ -479,6 +479,10 @@ the `abi`/`handle-table` host tests check these rules.
     and the buffers again, and before it takes effect or waits. So a closed
     handle or a buffer that is no longer mapped is reported first. A refusal does
     not end a wait for a range that is changing.
+  - `channel_call` settles a passed deadline later in two rounds. The round that
+    queues the request first allocates its memory, because `OutOfMemory` comes
+    before `TimedOut`. The round that delivers the reply ends only if a page is
+    still absent (S6). A refused page ends both as in every other call.
   - In the first round, a deadline that has already passed ends the call only if a
     page is absent, and without a wait.
   - The copy goes through the physical mapping (P1), one page at a time, and
@@ -508,9 +512,13 @@ the `abi`/`handle-table` host tests check these rules.
   therefore live on the kernel stack while a call gives up the CPU. A change of
   a mapping whose range is marked is not given up. Its thread finishes it first
   (G4). The thread then stops at the return to user mode (S4). Its program never
-  sees the result of the call. Checked by the `stop` case, which ends a program
-  in every kind of wait and between the groups of each change, and compares
-  frames, objects, handles, stacks, and heap memory with the start.
+  sees the result of the call. A `channel_call` whose request is queued takes its
+  record back from the thread object on every way out. That returns the reserved
+  slots, the memory for the reply, and a reply that was not delivered, and it
+  leaves an abandoned entry for a reply that has not come. Checked by the `stop`
+  case, which ends a program in every kind of wait, in each phase of a
+  `channel_call`, and between the groups of each change, and compares frames,
+  objects, handles, stacks, and heap memory with the start.
 - **U10 — Program images are untrusted, and the ramdisk is read-only.** The
   boot ramdisk is bootloader-owned memory (non-usable frames, never handed
   out), mapped supervisor-only in the kernel's half. The kernel records it
@@ -551,7 +559,8 @@ and `handles` QEMU cases check these rules.
   process), a process's reference to its address space and to each created or
   live thread, a live thread's reference to its process, and each
   mapping of a memory object owns exactly one arena reference. A queued
-  handle also owns one reference. A move changes the holder of that same
+  handle also owns one reference. A committed call owns a reference to its
+  caller's endpoint and to each handle in an arrived reply. A move changes the holder of that same
   reference. An unmap or a
   protect that splits a mapping takes one more for each new part. Creating or
   duplicating a holder takes a reference, and closing or destroying it drops the
@@ -753,9 +762,15 @@ rules.
   - After a wait for a page, a passed deadline ends the call, even if the wake
     came in time, because the wake does not say which page arrived. The round
     after the wait checks the handles and buffers before that (U7).
+  - `channel_call` waits a second time once its request is queued. That round
+    looks only at the record of the call and its deadline, and registers at the
+    peer of the endpoint. The reply wakes the thread itself. A reply that has
+    arrived is delivered whenever its pages are present, also after the
+    deadline. The deadline then ends only a wait for an absent page.
   - Checked by the `sched` case (a sleeper beside a spinner), the `input`
     case (0 switch-ins over 20 quiet ticks), the `ipc` case (0 over 10), and the
     `stop` case (registrations, early wakes, and events just before the park).
+    The `msg-call` case checks the delivery after the deadline.
 - **S7 — Bounded structures.** 8 user threads (one per ring-0 stack, each with
   a save area of 512 bytes) plus the
   kernel thread, in fixed arrays; no scheduler path allocates. `ThreadSet`, one
@@ -972,9 +987,19 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     list before those it held join. So 31 of the first queue can wait beside 32 of
     a second one. A process is never on this list, because only handle tables name
     it, and its teardown releases one handle in each step (O7).
-  - Queued payloads on new channels share a 1 MiB allowance. Send reserves
-    the allocator's rounded size before allocating. Empty messages have
-    no charge. Receipt and queue discard return the charge exactly once.
+  - A `channel_call` that ends without delivery gives back nine references at
+    most: its endpoint and the eight handles of a reply. A send that discards a
+    reply gives back its eight handles. Each of these references is a release of
+    its own, so the bound stays at 63. The endpoint of the call adds no queue,
+    because its queue went with its reader.
+  - Queued payloads on new channels and reply buffers reserved by calls
+    share a 1 MiB allowance. Send and call reserve the allocator's rounded
+    size before allocating. Empty buffers have no charge. Receipt, queue
+    discard, and the end of a call return the charge once.
+  - A committed call reserves slots in its calling process's table.
+    Other operations cannot use them. Delivery fills the slots it needs.
+    The thread returns the other slots when the call ends, also if the thread has
+    to stop (U9).
 - **X3 — Waits are woken, never lost, and never need `OBJECTS` in the
   scheduler.**
   - Enqueue and loss of the peer's last writer wake receivers. Dequeue
@@ -984,7 +1009,11 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     registered at itself. The kernel sets the wakes under `OBJECTS`. The
     scheduler only reads and clears them (A6).
   - A channel wait rechecks handles and readiness after every wake. Close
-    and move wake a wait on an invalidated handle.
+    and move wake a wait on an invalidated handle. Reply arrival, rejection
+    of an oversized reply, loss of the peer's reader or last writer, and
+    close or move of the caller's handle wake a waiting call. The
+    scheduler also wakes it at its deadline. A call rechecks its reply,
+    handle, peer, and deadline under `OBJECTS` before parking again.
 - **X4 — Refusals change nothing.**
   - The send and receive failure tables in [ADR 0046](adr/0046-handles-and-messages.md)
     apply in order. A refused send keeps the source handles and the queue.
@@ -994,11 +1023,16 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     (U7).
   - Creation allocates queue slots. A new send allocates the payload before
     changing any handles or queue. It copies straight into that allocation.
+  - A call allocates its request and reply buffers and reserves its reply
+    slots before it queues the request. Once queued, all failures return
+    `OutcomeUnknown`. Delivery uses the saved reply and output buffers
+    and can wait for absent output pages until the original deadline.
 - **X5 — Endpoint transfer cannot form a cycle (M18, ADR 0021).** An
   endpoint `W` enters destination `D`'s queue only if `W` is not `D`,
   `W`'s queue holds no endpoints, and `D` sits in no queue. Each endpoint
   counts the endpoints its queue holds and the queued messages carrying
-  it. Send, receipt, and queue discard keep both counts exact.
+  it. An arrived reply owns its endpoints in the same graph while delivery
+  waits. Send, receipt, delivery, and discard keep both counts exact.
 - **X6 — Both readiness calls watch bounded sets and lose no wake.**
   `wait_any` checks up to eight channels or network devices for receive.
   `channel_wait` checks up to eight channels for receive, send, or loss of
@@ -1029,6 +1063,13 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   wake that arrives between unlocking and parking. Each retry checks the
   saved entries against the current table and uses the original deadline.
   The `shm`, `shm-negative`, and `user-copy` cases exercise this rule.
+- **X10. Call IDs bind one reply to one outstanding request.** Each
+  caller endpoint keeps up to 16 outstanding or abandoned IDs. Allocation
+  ranges from 0x8000 through 0xFFFF and skips any ID still in the table.
+  A call queues its request as an ordinary message. Send removes the
+  matching entry at reply arrival, restores the caller's ID for delivery,
+  and discards late, second, and unknown replies. The `msg-call` case
+  exercises these rules.
 
 ## Programs and user spawn
 

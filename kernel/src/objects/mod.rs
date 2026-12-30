@@ -15,12 +15,14 @@
 //!   thread was in user mode and so held no lock.
 
 use abi::{AxiomError, Handle, ObjectKind, Rights};
+use alloc::boxed::Box;
 use handle_table::{Access, HandleTable, TableStats};
 use object_arena::{Arena, ArenaError, ObjectId};
 use spin::{Mutex, Once};
 
 use crate::console;
 use crate::filesystem;
+use crate::ipc::calls::Call;
 use crate::ipc::{self, Endpoint, NativeMessage, NativeQueue, QUEUE_REFERENCES};
 use crate::memory::Pages;
 use crate::process::UserReturn;
@@ -52,6 +54,11 @@ pub(crate) type ProcessHandles = HandleTable<ObjectId, PROCESS_HANDLES>;
 /// can add its own queue, but no endpoint is in that one (X5). A reference
 /// leaves the list before those it held join, so 31 of the first queue wait
 /// beside 32 of a second one.
+///
+/// A `channel_call` that ends has nine references: its endpoint and up to eight
+/// handles of a reply. A send can discard a reply with eight. Each of them goes
+/// on a list of its own, so they add nothing. The endpoint of the call adds no
+/// queue, because its queue went with its reader.
 const RELEASE_REFERENCES: usize = (QUEUE_REFERENCES - 1) + QUEUE_REFERENCES;
 
 /// An owning reference, including the rights to withdraw if it is a handle.
@@ -335,6 +342,10 @@ pub(crate) struct Thread {
     pub slot: usize,
     pub state: ThreadLife,
     pub label: u64,
+    /// The `channel_call` it is in, once the request is queued. The replying
+    /// thread finds it through the entry at the endpoint. The thread itself takes
+    /// it back on every way out of the call, so a stopped thread has none.
+    pub call: Option<Box<[Call; 1]>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

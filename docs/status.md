@@ -6,12 +6,17 @@ Complete. A thread now stops in one way. The end of a process marks its thread.
 The thread leaves its wait, unwinds its system call, and stops at the return to
 user mode. A map, a protect, or an unmap that has begun is finished first. Each
 process still has one thread, and there are still 8 slots. No call was added,
-the kernel ABI stays at 1.5, and every program gets the results it got before.
+the kernel ABI stays as it was, and every program gets the results it got before.
 
 `close` of the last handle to a process returns when that process and all that
 went with it are gone. A page fault in a range that is changing waits if the
 finished change allows the access, and otherwise ends the program at once. A
 protect takes the lost access away in the whole range before it gives any.
+
+`channel_call` waits in the same form as every other call. It has one loop until
+the request is queued and one for the reply. A thread that has to stop in the
+second one gives back the reserved slots, the memory for the reply, and a reply
+that nobody read.
 
 Changed files:
 
@@ -21,6 +26,9 @@ Changed files:
   ended processes on the kernel thread, one reference in each step.
 - `kernel/src/syscall/user_memory.rs` settles how a wait for a page ended after
   the checks of the next round.
+- `kernel/src/syscall/message_call.rs`, `messages.rs`, and
+  `kernel/src/ipc/calls.rs` hold the two loops of `channel_call`, and the way in
+  which it gives back what it holds.
 - `kernel/src/scheduler/` has the mark, the single place where a thread stops,
   and `ThreadSet`. `kernel/src/process/mod.rs` has the one way a process ends,
   the console claim, and the decision about a page fault.
@@ -39,7 +47,11 @@ Decisions:
 - A thread that has to stop unwinds. So calls may keep heap memory on the kernel
   stack during a wait.
 - The release list holds 63 references instead of 230, and has no lock. ADR 0059
-  has the new count for queues of 32 handles.
+  has the new count for queues of 32 handles. The endpoint and the reply handles
+  of a call that ends do not change it, because each is a release of its own.
+- The record of a `channel_call` stays in the thread object, where the thread that
+  replies finds it. Only the calling thread takes it out, so the destruction of a
+  process has no part in it.
 - New channels of a process that ended by itself lose their rights when its last
   thread stops. The cleanup at the start of system calls is gone.
 - `spawn` inserts the handle before it starts the child. If the kernel's own
@@ -48,6 +60,8 @@ Decisions:
   buffers were checked again. So a buffer that was unmapped at the deadline is
   `InvalidArgument`, and a closed handle is `InvalidHandle`. A refusal after the
   deadline is `TimedOut`, and a refusal does not end a wait for a mapping change.
+  `channel_call` still delivers a reply after its deadline if the pages are there,
+  and still reports `OutOfMemory` before `TimedOut`.
 - No dependency was added.
 
 Changed expectations: `sched` waits until the slot of the ended reader is free,
@@ -55,6 +69,8 @@ because the reaper frees it in the same turn. `msg` gives the kernel thread one
 turn before it looks for the loss of a faulted reader, because system calls clean
 up no more. All other expectations are the same. The new cases and `user-copy` no
 longer depend on how far a program gets in one turn, or on the speed of the host.
+`msg-call` keeps its 130 checks and their values, and has 6 more. It and `stop`
+move the clock on to a far deadline, so a slow host has room to prepare a check.
 
 Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 
@@ -72,17 +88,28 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
   `mem-objects`, `mem-negative`, `mem-program`, `abi-version`, `boot`, `input`,
   `userland`, `shell`, `https`, `user-negative`, and `handles`. In release,
   `stop`, `last-close`, `fault-wait`, `sched`, `spawn`, `msg`, and `shm` passed.
-- After the last corrections, these passed again: the 64 host tests, Clippy with
+- After the first corrections, these passed again: the 64 host tests, Clippy with
   all kernel test features and for the ARM64 kernel, format, layout, `shellcheck`,
   and in debug `stop` (81 checks), `last-close` (22), `fault-wait` (31),
   `user-copy` (185), `msg`, `msg-negative`, `spawn`, `input`, and `fat-write`. The
   other cases and the release cases did not run again.
-- 37 deliberate mistakes each failed their case and were reverted.
+- With `channel_call` in the common form, these passed: 123 host tests of `abi`,
+  `handle-table`, `mapping-table`, and `object-arena`; Clippy with default
+  features, with all kernel test features, and for the ARM64 loader and kernel;
+  format, layout, `shellcheck`, and `git diff --check`. In debug `stop` (115
+  checks), `last-close` (22), `fault-wait` (31), `user-copy` (185), `msg` (72),
+  `msg-negative` (107), `msg-call` (136), `ipc`, `shm`, `spawn`, `sched`, and
+  `services` passed. In release `stop`, `last-close`, `msg-call`, and `user-copy`
+  passed. The other cases did not run again.
+- 37 deliberate mistakes each failed their case and were reverted, and so did 18
+  more for `channel_call`.
 - The deepest measured call is a `rename` on the FAT32 volume into a directory
   that has to grow. It needs 13,960 bytes of kernel stack in debug, against 13,848
   before this step, and a timer interrupt adds 472. That leaves 1,952 of 16,384
-  bytes. In release it needs 5,648, against 5,296 before. `spawn` needs 11,864 in
-  debug, against 13,128 before. DEVELOPMENT.md has the other paths.
+  bytes. In release it needs 5,664, against 5,296 before. `spawn` needs 11,864 in
+  debug, against 13,128 before. `channel_call` needs 8,952 in debug and 3,824 in
+  release. A `channel_send` that discards a reply with a changed file needs 9,368
+  and 3,696. DEVELOPMENT.md has the other paths.
 - In release one cycle of `bin/hello` takes 198, 27, and 59 microseconds for
   `spawn`, `wait`, and `close`, against 185, 25, and 38 before (medians on QEMU).
 
@@ -94,6 +121,77 @@ Limits:
   rule for the last handle to a created thread comes with the calls for threads.
 - The next step, the calls for threads with 32 slots and the thread pointer, is
   not started.
+
+## M35 messages, step 2
+
+Complete. ABI 1.6 adds `channel_call` as syscall 78 and introduces
+`TooManyCalls` (25) and `OutcomeUnknown` (128). A call reserves reply
+memory and handle slots before queueing a request. The caller's endpoint
+tracks up to 16 outstanding or abandoned IDs. A matching reply goes
+to the caller even when its ordinary queue is full. The kernel restores
+the caller's ID on delivery. Failures after queueing return
+`OutcomeUnknown`. The caller cannot recover moved request handles.
+
+- `protocols/kernel-abi/` defines the layout and codes. `runtime/native/`
+  provides the typed call and clears the owners of request handles moved
+  on success or an unknown outcome.
+- `kernel/src/ipc/`, `kernel/src/syscall/`, `kernel/handle-table/`,
+  `kernel/src/process/`, and `kernel/src/objects/` track call IDs, wait
+  events, reply reservations, and teardown. Reserved reply memory shares
+  the 1 MiB payload allowance. A process releases at most 19 references.
+  A simple count gives the conservative bounds of 27 for one process
+  and 302 for the depth-first release list. A queue can release 32.
+- `kernel/src/tests/` and `tools/test-serial.sh` add the 130-check
+  `msg-call` case. The baseline call with 8,192-byte payloads and eight
+  reply handles measured 7,656 bytes on the debug stack. The deeper
+  path moves a reader and drops a queue containing a written FAT32 file.
+  It measured 8,376 bytes initially and 8,552 bytes in the repeated probe.
+  The payloads and pending reply ownership use the heap.
+- The README, architecture, development, design, invariants, and
+  ADRs 0043 and 0046 describe the call. No dependency was added.
+
+Checks on arm64 macOS with Bash 3.2.57 and QEMU 11.1.2:
+
+- `cargo test -p abi -p handle-table -p user-runtime -p fat32 -p edit-core`
+  passed 143 host tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed with
+  default features and with every kernel test feature and
+  `kernel/lint-all-cases`. ARM64 Clippy passed for `axiom-loader`
+  targeting `aarch64-unknown-uefi` and for `kernel` targeting
+  `aarch64-unknown-none-softfloat` with default features and separately
+  with `qemu-test`, `test-breakpoint`, and `test-panic`.
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and
+  `git diff --check` passed.
+- With `AXIOM_NET_PORT=47801`, `tools/test-serial.sh msg-call msg msg-negative`,
+  `tools/test-serial.sh ipc shm user-copy`, and
+  `tools/test-serial.sh spawn services abi-version boot` passed.
+  `tools/test-serial.sh --release msg-call msg msg-negative` passed.
+- `tools/build-image.sh --release` and
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel`
+  passed. All 28 mutation runs failed their guest checks as expected,
+  and all mutations were reverted. Hosted CI is pending.
+
+The call now checks the reply pages again after a delivery timeout.
+An unfinished output mapping change delays request commit, and a waiting
+call needs only the caller's receiving right. The two single-element
+allocations use stable Rust.
+
+The follow-up passed the host, Clippy, formatting, layout, ShellCheck,
+and release vector checks above. The debug guest batches
+`tools/test-serial.sh msg-call msg msg-negative`,
+`tools/test-serial.sh ipc shm user-copy`, and
+`tools/test-serial.sh spawn abi-version` passed, as did
+`tools/test-serial.sh --release msg-call msg msg-negative`.
+The call case ran 130 checks in both profiles. Twenty-eight guest
+mutations and the compile-time record-size mutation failed as expected.
+All mutations were reverted.
+
+Revocation, job limits, live pager cases, and same-process sibling calls
+await those mechanisms. The case tests page refusal and unmap through
+kernel hooks. It uses 15 abandoned call IDs and one reply waiting for
+delivery to test capacity. Sixteen simultaneous waiting deliveries need
+more thread slots. Service migration is pending.
 
 ## M61 ext4 writes and journal, step 2
 

@@ -51,6 +51,9 @@ enum Slot<T> {
         generation: u16,
     },
     Occupied(Entry<T>),
+    Reserved {
+        generation: u16,
+    },
     /// Generation space exhausted; never reused.
     Retired,
 }
@@ -118,8 +121,78 @@ impl<T: Copy, const N: usize> HandleTable<T, N> {
         }
     }
 
-    /// Whether [`HandleTable::insert`] would find a slot: one that is neither
-    /// occupied nor retired.
+    /// Counts the slots that can be filled by a new handle.
+    pub fn free_slots(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| matches!(slot, Slot::Free { .. }))
+            .count()
+    }
+
+    /// Reserves all slots, or leaves the table unchanged if they do not fit.
+    /// The output slice must hold no outstanding reservation tokens.
+    ///
+    /// # Errors
+    ///
+    /// `OutOfMemory` if the table has fewer free slots than requested.
+    pub fn reserve(&mut self, reservations: &mut [Option<Handle>]) -> Result<(), AxiomError> {
+        if self.free_slots() < reservations.len() {
+            return Err(AxiomError::OutOfMemory);
+        }
+        let mut vacant = (0..=u16::MAX)
+            .zip(self.slots.iter_mut())
+            .filter_map(|(index, slot)| {
+                let Slot::Free { generation } = *slot else {
+                    return None;
+                };
+                Some((Handle::new(index, generation), slot))
+            });
+        for (reserved, (handle, slot)) in reservations.iter_mut().zip(&mut vacant) {
+            *slot = Slot::Reserved {
+                generation: handle.generation(),
+            };
+            *reserved = Some(handle);
+        }
+        Ok(())
+    }
+
+    /// Fills a previously reserved slot, returning its now-valid handle.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the token does not identify a reservation in this table.
+    pub fn fill_reserved(&mut self, handle: Handle, (access, object): (Access, T)) -> Handle {
+        *self.reservation(handle) = Slot::Occupied(Entry {
+            access,
+            generation: handle.generation(),
+            object,
+        });
+        handle
+    }
+
+    /// Releases a previously reserved slot without consuming its generation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the token does not identify a reservation in this table.
+    pub fn cancel_reserved(&mut self, handle: Handle) {
+        *self.reservation(handle) = Slot::Free {
+            generation: handle.generation(),
+        };
+    }
+
+    fn reservation(&mut self, handle: Handle) -> &mut Slot<T> {
+        let Some(slot) = self.slots.get_mut(usize::from(handle.index())) else {
+            panic!("reserved slot is outside this table");
+        };
+        assert!(
+            matches!(slot, Slot::Reserved { generation } if *generation == handle.generation()),
+            "handle does not name a reserved slot"
+        );
+        slot
+    }
+
+    /// Whether [`HandleTable::insert`] would find a free slot.
     pub fn has_free_slot(&self) -> bool {
         self.slots
             .iter()
@@ -210,7 +283,7 @@ impl<T: Copy, const N: usize> HandleTable<T, N> {
     pub fn iter(&self) -> impl Iterator<Item = (Access, T)> {
         self.slots.iter().filter_map(|slot| match slot {
             Slot::Occupied(entry) => Some((entry.access, entry.object)),
-            Slot::Free { .. } | Slot::Retired => None,
+            Slot::Free { .. } | Slot::Reserved { .. } | Slot::Retired => None,
         })
     }
 
@@ -303,7 +376,7 @@ impl<T: Copy, const N: usize> HandleTable<T, N> {
                     }
                 }
                 Slot::Retired => stats.retired += 1,
-                Slot::Free { .. } => {}
+                Slot::Free { .. } | Slot::Reserved { .. } => {}
             }
         }
 
@@ -321,6 +394,22 @@ impl<T: Copy, const N: usize> HandleTable<T, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reservations_are_invisible_and_keep_their_generation() {
+        let mut table = Table::<2>::new();
+        let mut slots = [None; 2];
+        table.reserve(&mut slots).unwrap();
+        let [Some(first), Some(second)] = slots else {
+            panic!("two reservations")
+        };
+        assert_eq!(table.resolve(first), Err(AxiomError::InvalidHandle));
+        assert_eq!(table.insert(console(RW), 12), Err(AxiomError::OutOfMemory));
+        table.cancel_reserved(second);
+        assert_eq!(table.insert(console(RW), 13), Ok(second));
+        assert_eq!(table.fill_reserved(first, (console(RW), 14)), first);
+        assert_eq!(table.resolve(first), Ok((ObjectKind::Console, RW, 14)));
+    }
 
     const RW: Rights = Rights::READ.union(Rights::WRITE);
     const RWD: Rights = RW.union(Rights::DUPLICATE);

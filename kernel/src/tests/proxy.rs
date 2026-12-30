@@ -121,14 +121,22 @@ impl Proxy {
     }
 
     /// Makes a syscall whose sixth argument is passed in r9.
-    #[cfg(any(feature = "test-msg", feature = "test-msg-negative"))]
+    #[cfg(any(
+        feature = "test-msg",
+        feature = "test-msg-negative",
+        feature = "test-msg-call"
+    ))]
     pub(super) fn call_six(&mut self, number: u64, args: [u64; 6]) -> Result<u64, AxiomError> {
         self.post_six(number, args);
         self.finish()
     }
 
     /// Posts a syscall whose sixth argument is passed in r9.
-    #[cfg(any(feature = "test-msg", feature = "test-msg-negative"))]
+    #[cfg(any(
+        feature = "test-msg",
+        feature = "test-msg-negative",
+        feature = "test-msg-call"
+    ))]
     pub(super) fn post_six(&mut self, number: u64, args: [u64; 6]) {
         let [a, b, c, d, e, f] = args;
         self.set_word(15, f);

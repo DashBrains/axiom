@@ -337,6 +337,11 @@ pub(crate) fn current_slot() -> usize {
     CURRENT.load(Ordering::Acquire)
 }
 
+/// The object of the running user thread.
+pub(crate) fn current_thread() -> ObjectId {
+    ObjectId::from_raw(with_current(|slot| slot.thread).unwrap_or(0))
+}
+
 /// Whether the kernel thread runs, and not a user thread.
 pub(crate) fn is_kernel_thread() -> bool {
     current_slot() == KERNEL_THREAD
@@ -380,7 +385,11 @@ pub(crate) fn wake(threads: ThreadSet) {
 /// thread that waits for a page, unless its deadline has passed, whether it has
 /// parked, has not parked yet, or can run again. A thread that waits for the
 /// change of a mapping looks again.
-#[cfg(any(feature = "test-user-copy", feature = "test-msg-negative"))]
+#[cfg(any(
+    feature = "test-user-copy",
+    feature = "test-msg-negative",
+    feature = "test-msg-call"
+))]
 pub(crate) fn refuse_page(threads: ThreadSet) {
     let mut scheduler = SCHEDULER.lock();
     for (index, slot) in scheduler.slots.iter_mut().enumerate() {

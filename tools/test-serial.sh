@@ -103,6 +103,7 @@ readonly x86_session_table=(
     'shm|self|batch|-|fat|-|a 1 MiB shared count request, object lifetimes, and channel readiness'
     'shm-negative|self|batch|-|fat|-|refused authority, permissions, waits, and capacity limits on shared memory'
     'msg|self|batch|-|fat|-|message transfers, sender labels, and endpoint closure'
+    'msg-call|self|batch|-|fat|-|channel calls, reply matching, deadlines and teardown'
     'msg-negative|self|batch|-|fat|-|message validation, resource limits, and cycle rules'
     'stop|self|batch|peer|fat|-|a thread stops from every wait and from the middle of a change, and leaves nothing'
     'last-close|self|batch|-|fat|-|the close of the last handle returns when the process and all that went with it are gone'
@@ -1296,8 +1297,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 18
             expect_lines '^test abi-version: 18 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.6, this kernel has 1\.5$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.5$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.7, this kernel has 1\.6$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.6$' 4
             expect_lines '^hello from user mode$' 3
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1341,6 +1342,12 @@ check_case() {
             expect_lines '^test shm-negative: 60 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
+        msg-call)
+            expect_status "$status_success"
+            expect_lines '^msg-call: .* ok$' 136
+            expect_lines '^test msg-call: 136 checks passed$' 1
+            expect_lines 'KERNEL PANIC' 0
+            ;;
         msg|msg-negative)
             local message_checks=72
             if [[ "$session" == msg-negative ]]; then
@@ -1354,7 +1361,7 @@ check_case() {
         stop | last-close | fault-wait)
             local stop_checks=0
             case "$session" in
-                stop) stop_checks=81 ;;
+                stop) stop_checks=115 ;;
                 last-close) stop_checks=22 ;;
                 fault-wait) stop_checks=31 ;;
             esac

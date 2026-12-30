@@ -159,6 +159,36 @@ pub(super) fn resources() -> (Counts, usize) {
     )
 }
 
+#[cfg(any(feature = "test-msg", feature = "test-msg-call"))]
+/// Bootstraps a new channel across two processes. A legacy message
+/// copies a writer before the new channel moves its dedicated reader.
+pub(super) fn connect(a: &mut Proxy, b: &mut Proxy) -> (Handle, Handle) {
+    let (kernel_a, kernel_b) = crate::ipc::kernel_pair().expect("bootstrap legacy pair");
+    let bridge_a =
+        crate::process::delegate_into(a.process(), kernel_a, WRITE).expect("legacy sender");
+    let bridge_b =
+        crate::process::delegate_into(b.process(), kernel_b, READ).expect("legacy receiver");
+    crate::process::close(kernel_a).expect("close legacy kernel sender");
+    crate::process::close(kernel_b).expect("close legacy kernel receiver");
+    let (bootstrap, recv) = pair(a, 128, 1);
+    a.send(bridge_a, b"", &[(bootstrap, WRITE)])
+        .expect("copy new writer by old send");
+    let (_, writers) = b
+        .receive(bridge_b, 0, 1)
+        .expect("get writer through legacy channel");
+    let writer = writers[0];
+
+    let (left, right) = pair(b, 8192, 8);
+    send(b, writer, b"", &[moving(left, ALL)]).expect("move reader through new writer");
+    let (_, received, _) = receive(a, recv, 0, 1).expect("get new endpoint");
+    a.close(bridge_a).expect("close bootstrap");
+    a.close(bootstrap).expect("close bootstrap");
+    a.close(recv).expect("close bootstrap");
+    b.close(bridge_b).expect("close bootstrap");
+    b.close(writer).expect("close bootstrap");
+    (handle(received[0].handle), right)
+}
+
 #[cfg(feature = "test-msg")]
 mod positive {
     use abi::channel::{
@@ -213,34 +243,6 @@ mod positive {
         c.check("draining returns frames, objects and heap")
             .equals(resources(), baseline);
         c.finish();
-    }
-
-    /// Bootstraps a new channel across two processes. A legacy message
-    /// copies a writer before the new channel moves its dedicated reader.
-    fn connect(a: &mut Proxy, b: &mut Proxy) -> (Handle, Handle) {
-        let (kernel_a, kernel_b) = ipc::kernel_pair().expect("bootstrap legacy pair");
-        let bridge_a = process::delegate_into(a.process(), kernel_a, WRITE).expect("legacy sender");
-        let bridge_b =
-            process::delegate_into(b.process(), kernel_b, READ).expect("legacy receiver");
-        process::close(kernel_a).expect("close legacy kernel sender");
-        process::close(kernel_b).expect("close legacy kernel receiver");
-        let (bootstrap, recv) = pair(a, 128, 1);
-        a.send(bridge_a, b"", &[(bootstrap, WRITE)])
-            .expect("copy new writer by old send");
-        let (_, writers) = b
-            .receive(bridge_b, 0, 1)
-            .expect("get writer through legacy channel");
-        let writer = writers[0];
-
-        let (left, right) = pair(b, 8192, 8);
-        send(b, writer, b"", &[moving(left, ALL)]).expect("move reader through new writer");
-        let (_, received, _) = receive(a, recv, 0, 1).expect("get new endpoint");
-        a.close(bridge_a).expect("close bootstrap");
-        a.close(bootstrap).expect("close bootstrap");
-        a.close(recv).expect("close bootstrap");
-        b.close(bridge_b).expect("close bootstrap");
-        b.close(writer).expect("close bootstrap");
-        (handle(received[0].handle), right)
     }
 
     fn process_label(a: &mut Proxy, b: &Proxy) -> u64 {

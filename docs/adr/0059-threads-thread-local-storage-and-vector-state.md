@@ -118,6 +118,13 @@ buffer was unmapped at the deadline reports the buffer, and a page that arrives 
 does not save the call. A refused page does not end a wait for a change of a mapping. After a page
 fault such a wait has no deadline either.
 
+**`channel_call` waits twice.** The first loop ends when the request is queued. The second one looks
+only at the record of the call and its deadline, because every failure is `OutcomeUnknown` by then.
+A passed deadline does not end the delivery of a reply that has arrived while its pages are there
+([ADR 0046](0046-handles-and-messages.md#from-request-to-delivery)). A refused page does. The round
+that queues the request settles a passed deadline after its allocations, because `OutOfMemory` comes
+before `TimedOut` in the order of that record.
+
 **Input and time stay conditions.** They set no wake flag. The park and the scheduler check them
 with interrupts masked, as today: whether a console reader has input, and whether the deadline has
 passed. A wait for the network device also leaves the park at the next poll time. That time is
@@ -238,6 +245,18 @@ queue can have handles in its own, but no endpoint among them. A reference leave
 those it held join. So at most 31 + 32 = 63 wait, and the list has room for 63. A process adds
 nothing, even if a message could carry one, because its last reference goes to the reaper. A created
 thread adds nothing either, because it holds nothing.
+
+A `channel_call` that ends gives back up to nine references: its endpoint and the eight handles of a
+reply that was not delivered. A send that discards a reply gives back its eight handles. Each of them
+starts a release of its own, so 63 stays the bound. Together on one list, the eight handles of a
+discarded reply could need 7 + 31 + 32 = 70 places. The endpoint of the call adds no queue. When the
+call has the last reference, no handle is left, and the queue went with the reader.
+
+The record of a call lies in the thread object and not on the kernel stack, because the thread that
+replies has to find it. It gets there through the entry at the endpoint and the generation-checked
+identity of the calling thread. Only the calling thread takes the record out again, on every way out
+of the call. So a stopped thread has none, and neither the reaper nor the destruction of an object
+has a part in it.
 
 ### Closing the last handle
 
@@ -621,7 +640,8 @@ These points are right on one CPU, because kernel code is not preempted. Several
   again whether the page now allows the access.
 - **Endpoints in a queue that is released.** An endpoint leaves the queue of another one in one
   hold, and its own reference is dropped in a later one. Another CPU can put handles into its queue
-  in between. The bound of 63 has to hold for that order too.
+  in between. The bound of 63 has to hold for that order too. The same is true of the handles of a
+  reply that a call or a send gives back.
 
 ## Tests and evidence
 
