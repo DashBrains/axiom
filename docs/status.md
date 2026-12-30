@@ -1,5 +1,73 @@
 # Axiom status
 
+## M41 delegated process control, step 1a
+
+Complete. The `abi` crate now has a `no_std`, allocation-free writer and parser for the start
+record of ADR 0063, with typed names for item kinds and handle roles and host tests. No kernel
+path, runtime path, or program calls it yet, and the ABI version stays 1.10.
+
+`StartWriter` writes a record for a loader with any roles and any number of arguments, and
+`spawn_len` and `write_spawn` write the record for `spawn` with role 16 grants and argument bytes
+as one argument. Callers can query the encoded length first. Every failure zeroes the header prefix
+of the output buffer so no stale or half-valid record can pass parsing. `Header::parse` validates
+the 16-byte header prefix alone so a runtime can learn the block length before slicing the full
+record. `StartRecord::parse` reads every multi-byte field from bytes without requiring alignment,
+checks every rule of the table before returning a record, ignores bytes past the declared length,
+and accepts unknown item kinds and unknown handle roles.
+
+Changed files:
+
+- `protocols/kernel-abi/src/start.rs` is new and holds the constants, `Kind`, `Role`,
+  `HandleEntry`, `Header`, `Item`, `StartRecord` with its iterators and lookups, `StartWriter`,
+  `spawn_len`, `write_spawn`, `StartError`, and 16 host tests.
+- `protocols/kernel-abi/src/lib.rs` exports `pub mod start;`.
+- `docs/adr/0063-delegated-process-control.md` marks the start record writer and parser built
+  without callers in its part table.
+
+Decisions:
+
+- A handle value of 0 is refused by both parser and writer, because 0 is never a valid handle and
+  absent handles are omitted. Handles stay 64 bits on the wire (`u64`), with `HandleEntry::as_handle`
+  returning `Option<Handle>` for 32-bit handles.
+- Roles 1 to 3 refuse any non-zero argument, and role 16 refuses places above 3. Unknown roles
+  accept any argument and may repeat.
+- A non-zero reserved word in the header is refused, and duplicate item kinds are refused for
+  unknown kinds as well as known ones.
+- Unknown item kinds require a count of at least 1 and a valid aligned non-overlapping range, and
+  may have byte length 0 if the next item starts at a strictly higher offset.
+- The parser accepts `header.length` at or above the end of the last item (up to 64 KiB) and does
+  not reject non-zero bytes in alignment gaps between items. The writer sets `header.length` to the
+  exact end of the last item (16 when empty) and writes 0 in gaps between items.
+- `spawn_len` and `write_spawn` emit no arguments item when `args` is empty, and one string when it
+  is non-empty.
+- No dependency and no `unsafe` code were added.
+
+Checks on arm64 macOS:
+
+- `cargo test -p abi` passed 91 tests (16 new tests in `start`, covering a hand-written byte
+  fixture for loader and `spawn` layouts, every rule broken alone, a valid block cut at every
+  length, every field changed, unknown kinds and roles, zero bytes in arguments, empty and absent
+  arguments, 32 items and 33 items, 64 KiB and 64 KiB plus 8 bytes, offsets and counts near
+  `u32::MAX`, unaligned input, writer error invalidation, and a 20,000-round fixed-seed mutation
+  loop).
+- `cargo clippy --workspace --all-targets -- -D warnings` passed.
+- `cargo clippy --lib --target runtime/targets/x86_64-axiom-user.json -Zjson-target-spec -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -p abi -- -D warnings`
+  passed.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, and `git diff --check` passed.
+- 12 wrong changes were tried one at a time in a scratch copy of `protocols/kernel-abi/src/`, and
+  the `start` host tests caught all 12.
+- No kernel image, user program, QEMU case, or Miri run was executed because nothing outside `abi`
+  changed.
+
+Limits:
+
+- Nothing in the kernel or runtime writes or parses a start record yet.
+- `StartRecord::find_role` and `StartRecord::find_grant` scan the handles item linearly, which can
+  hold up to 4,094 entries within the 64 KiB limit.
+
+The next step, writing the start record from `spawn` and the kernel's own starts and parsing it in
+the runtime, has not started.
+
 ## M41 delegated process control, design
 
 Complete. ADR 0063 decides how one program builds, starts, watches, and ends another one. Only
