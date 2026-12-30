@@ -147,7 +147,8 @@ pub(super) enum Stop {
     /// A range is in an unfinished change. The caller waits for its end.
     ChangingRange,
     /// The call waits for an event. The round has registered for it with
-    /// [`Wait::register`], unless it is input or a time.
+    /// [`Wait::register`], unless it is input or a time. If it has checked a
+    /// buffer, it has asked for [`UserMemory::settled`] before.
     Event(Block),
 }
 
@@ -300,6 +301,19 @@ impl UserMemory {
             None | Some(AxiomError::TimedOut) => self.pages_present().ok_or_else(|| self.wait()),
             Some(outcome) => Err(outcome.into()),
         }
+    }
+
+    /// Ends the round if a buffer checked so far lies in an unfinished change. A
+    /// call asks for this before it waits for its event, because the access of
+    /// that buffer is known only after the change. An absent page can still wait
+    /// until the event.
+    pub(super) fn settled(&self) -> Result<(), Stop> {
+        if !self.range_changing.get() {
+            return Ok(());
+        }
+
+        self.page_absent.set(false);
+        Err(self.wait())
     }
 
     /// Whether the buffers checked so far are complete, however the last wait

@@ -274,6 +274,7 @@ pub(super) fn receive(
         let bytes_out = memory.check(arena, &byte_buffer)?;
         let handles_out = memory.check(arena, &handle_buffer)?;
         let Some(message) = front(arena, id)? else {
+            memory.settled()?;
             wait.register(arena, (id, Event::Channel(Interest::Message)));
             return Err(Stop::Event(Block::Message { deadline: FOREVER }));
         };

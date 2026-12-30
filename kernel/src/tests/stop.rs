@@ -35,20 +35,19 @@ use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, version};
 use alloc::format;
 use alloc::vec::Vec;
 use handle_table::Access;
-use object_arena::ObjectId;
 
 use crate::arch::paging::{PageChange, UserAccess};
 use crate::arch::testing::programs::Program;
 use crate::devices::net;
 use crate::memory::Pages;
-use crate::objects::{self, Object, with_objects};
-use crate::process::usermode::{KERNEL_STACK_SLOTS, UserContext};
+use crate::objects;
+use crate::process::usermode::{KERNEL_STACK_SLOTS, TakenStacks, UserContext};
 use crate::process::{self, UserReturn};
 use crate::scheduler::{self, Block, ThreadEnd, ThreadSet, ThreadState, clock};
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{
-    PATIENCE_TICKS, arm, exit_beside, has_stopped, registrations, resources, turn, turns_until,
-    warm_up,
+    Fillers, PATIENCE_TICKS, arm, exit_beside, has_stopped, registrations, resources, turn,
+    turns_until, warm_up,
 };
 use crate::tests::mem_client::{ALL, ANY, Client, FREE, PAGE, RW, read_write};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};
@@ -653,7 +652,7 @@ fn frame(payload: &[u8]) -> Vec<u8> {
 type EndpointCall = (&'static str, usize, fn(&mut Proxy, Handle));
 
 /// Closes the handle that a call waits with, while the kernel keeps the
-/// endpoint alive.
+/// endpoint alive. Another thread does so during the wait, and a hook before it.
 fn closed_handles(c: &mut Checks) {
     let (sender, receiver) = ipc::kernel_pair().expect("channel");
     let calls: [EndpointCall; 3] = [
@@ -672,9 +671,8 @@ fn closed_handles(c: &mut Checks) {
         for is_parked in [false, true] {
             let (mut p, handles) =
                 Proxy::for_version(version::CURRENT, &[(receiver, READ | Rights::DUPLICATE)]);
-            let id = process::object_id(p.process()).expect("proxy id");
+            let mut sibling = p.sibling();
             let end = raw(handles[0]);
-            let close = move || crate::syscall::close_handle(id, end).expect("close");
             let slot = p.slot();
 
             post(&mut p, handles[0]);
@@ -682,9 +680,13 @@ fn closed_handles(c: &mut Checks) {
                 let waits = || matches!(scheduler::state(slot), ThreadState::Blocked(_));
                 assert!(turns_until(waits), "{name} waits");
                 assert_eq!(registrations(), 1, "{name} is registered");
-                close();
+                let closed = sibling.call(syscall::CLOSE, [end, 0, 0, 0, 0]);
+                closed.expect("close");
             } else {
-                arm(round, close);
+                let id = process::object_id(p.process()).expect("proxy id");
+                arm(round, move || {
+                    crate::syscall::close_handle(id, end).expect("close");
+                });
             }
             let done = turns_until(|| p.is_done());
             let when = if is_parked { "during" } else { "before" };
@@ -745,6 +747,7 @@ fn full_tables(c: &mut Checks) {
             .expect("start");
         sleepers.push(sleeper);
     }
+    let taken = TakenStacks::all_but(0);
     let fillers = Fillers::new();
     c.check("no thread and no object is free").equals(
         (
@@ -768,35 +771,5 @@ fn full_tables(c: &mut Checks) {
     c.check("with every handle in its queues")
         .equals(objects::references(boot.console), Ok(own_references - 1));
     drop(fillers);
-}
-
-/// Objects that take every free place in the arena and in the kernel's table.
-struct Fillers {
-    handles: Vec<Handle>,
-    ids: Vec<ObjectId>,
-}
-
-impl Fillers {
-    fn new() -> Self {
-        let mut handles = Vec::with_capacity(objects::CAPACITY);
-        let mut ids = Vec::with_capacity(objects::OBJECT_CAPACITY);
-        with_objects(|arena, kernel| {
-            while let Ok(id) = arena.insert(Object::KernelTask) {
-                match kernel.insert(Access::new(ObjectKind::Task, Rights::NONE), id) {
-                    Ok(handle) => handles.push(handle),
-                    Err(_) => ids.push(id),
-                }
-            }
-        });
-        Self { handles, ids }
-    }
-}
-
-impl Drop for Fillers {
-    fn drop(&mut self) {
-        for &handle in &self.handles {
-            process::close(handle).expect("close");
-        }
-        objects::release(&self.ids);
-    }
+    drop(taken);
 }

@@ -20,12 +20,13 @@ use handle_table::{Access, HandleTable, TableStats};
 use object_arena::{Arena, ArenaError, ObjectId};
 use spin::{Mutex, Once};
 
+use crate::arch::user::UserEntry;
 use crate::console;
 use crate::filesystem;
 use crate::ipc::calls::Call;
 use crate::ipc::{self, Endpoint, NativeMessage, NativeQueue, QUEUE_REFERENCES};
 use crate::memory::Pages;
-use crate::process::UserReturn;
+use crate::process::{self, UserReturn};
 use crate::scheduler::{ThreadEnd, ThreadSet};
 use abi::version::Version;
 use address_space::AddressSpace;
@@ -42,8 +43,9 @@ pub(crate) const CAPACITY: usize = 64;
 pub(crate) const OBJECT_CAPACITY: usize = 128;
 /// Handle slots in each process's table.
 pub(crate) const PROCESS_HANDLES: usize = 16;
-/// Threads that a process has at once, created and live.
-pub(crate) const PROCESS_THREADS: usize = 1;
+/// Threads that a process has at once: created, live, and stopped until the
+/// reaper has taken them.
+pub(crate) const PROCESS_THREADS: usize = 16;
 /// The arena that owns every kernel object.
 pub(crate) type ObjectArena = Arena<Object, OBJECT_CAPACITY>;
 /// A process's handle table.
@@ -85,7 +87,9 @@ pub(crate) enum Object {
     KernelTask,
     /// The kernel heap, as a memory region.
     Heap,
-    Process(Process),
+    /// Beside the arena, because it is by far the largest record, and the others
+    /// would need as much room, also on a stack when they move.
+    Process(Box<[Process; 1]>),
     Thread(Thread),
     AddressSpace(AddressSpace),
     /// A memory object: cleared pages, all committed (ADR 0045).
@@ -139,6 +143,7 @@ impl Object {
             return Err(AxiomError::WrongKind);
         };
 
+        let [process] = process.as_ref();
         Ok(process)
     }
 
@@ -152,6 +157,7 @@ impl Object {
             return Err(AxiomError::WrongKind);
         };
 
+        let [process] = process.as_mut();
         Ok(process)
     }
 
@@ -330,18 +336,21 @@ pub(crate) enum ProcessState {
     Killed,
 }
 
-/// A thread's entry state and its slot. Once started, its saved kernel context
-/// lives on the slot's kernel stack and in the scheduler.
+/// A thread of a process. Once started, its saved kernel context lives on the
+/// slot's kernel stack and in the scheduler.
 pub(crate) struct Thread {
-    pub entry: u64,
-    pub stack_top: u64,
-    /// The six entry arguments: four granted handles, then the program's
-    /// argument bytes and their length.
-    pub args: [u64; 6],
+    /// The process it belongs to. This is no reference, so a thread object that a
+    /// handle keeps can outlive its process.
+    pub process: ObjectId,
+    /// Where the first thread of a process enters its program. `None` for every
+    /// other one, which gets its entry from `thread_start`.
+    pub first_entry: Option<UserEntry>,
     /// Its place in the kernel stack pool and in the scheduler, until it stops.
     pub slot: usize,
     pub state: ThreadLife,
     pub label: u64,
+    /// Threads that wait for its end.
+    pub waiters: ThreadSet,
     /// The `channel_call` it is in, once the request is queued. The replying
     /// thread finds it through the entry at the endpoint. The thread itself takes
     /// it back on every way out of the call, so a stopped thread has none.
@@ -699,6 +708,7 @@ pub(crate) fn release_in(
         };
     }
 
+    process::stop_if_last_handle(arena, id);
     let queue = ipc::remove_rights(arena, id, rights);
     release_object(arena, id, queue)
 }

@@ -19,15 +19,23 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::arch::{asm, naked_asm};
 use core::fmt;
 use core::hint::black_box;
+use core::sync::atomic::{AtomicU64, Ordering};
 
+use user_runtime::abi::arch::x86_64::ThreadStart;
+use user_runtime::abi::channel::FOREVER;
 use user_runtime::abi::memory::{
     MAP_IN_RESERVED, MapRequest, Permissions, RegionInfo, STATE_FREE, STATE_MAPPED, STATE_RESERVED,
 };
+use user_runtime::abi::thread::ThreadExit;
 use user_runtime::abi::{AxiomError, Handle, Rights, user};
 use user_runtime::memory::{self, AddressSpace, Afterward};
-use user_runtime::{Start, close_quietly};
+use user_runtime::{
+    OwnedHandle, Start, close_quietly, thread_create, thread_exit, thread_self, thread_set_pointer,
+    thread_start, thread_wait, yield_now,
+};
 
 user_runtime::main!(run);
 
@@ -128,6 +136,7 @@ fn run(start: &Start) -> u64 {
             b"exhaust" => exhaust(),
             b"objects" => objects(),
             b"slots" => slots(),
+            b"threads" => threads(),
             _ => last_job(job, channel),
         };
         let reply = outcome.err().unwrap_or_else(|| String::from("ok"));
@@ -483,6 +492,148 @@ fn slots() -> Outcome {
     expect("the slot after it", is_still_free, true)?;
     let has_room = bytes.try_reserve(1).is_ok();
     expect("an allocation with free slots", has_room, true)
+}
+
+/// Threads that use the heap beside the first one, and the bytes of the stack
+/// of each.
+const THREADS: u64 = 3;
+const THREAD_STACK: usize = 64 * 1024;
+/// More pages than `memory_create` clears without a pause.
+const MANY_PAGES: usize = 1200;
+/// The most pieces that the other threads can get during a growth, one each at
+/// its start and at its end.
+const MOST_TAKEN: u64 = 2 * THREADS;
+
+/// Threads that take small pieces, what the first thread does beside them, and the
+/// pieces that they got while it was growing the heap.
+static READY: AtomicU64 = AtomicU64::new(0);
+static GROWTH: AtomicU64 = AtomicU64::new(0);
+static TAKEN: AtomicU64 = AtomicU64::new(0);
+/// The values of `GROWTH` after 0.
+const GROWING: u64 = 1;
+const DONE: u64 = 2;
+
+/// Where the threads of [`threads`] begin.
+#[unsafe(naked)]
+extern "C" fn thread_entry() -> ! {
+    naked_asm!("and rsp, -16", "call {}", "ud2", sym use_heap)
+}
+
+/// A thread that expects its number as its thread pointer's word.
+extern "C" fn use_heap(number: u64) -> ! {
+    let is_good = fills_stay(number) && own_number() == number;
+    take_beside();
+    thread_exit(if is_good { number } else { u64::MAX })
+}
+
+/// Takes and gives back pieces of many sizes, and one that needs a new segment
+/// each time. Whether every piece keeps its bytes.
+fn fills_stay(number: u64) -> bool {
+    let [fill, ..] = number.to_le_bytes();
+    (0..4).all(|_| {
+        let large = black_box(alloc::vec![fill; MANY_PAGES * PAGE_BYTES]);
+        let pieces: Vec<Vec<u8>> = (1..200)
+            .map(|piece| black_box(alloc::vec![fill; piece * 37]))
+            .collect();
+        let is_kept = |bytes: &Vec<u8>| bytes.iter().all(|&byte| byte == fill);
+        is_kept(&large) && pieces.iter().all(is_kept)
+    })
+}
+
+/// Takes small pieces until the first thread has done [`grow_beside`], and counts
+/// those that it gets while that one grows the heap.
+fn take_beside() {
+    READY.fetch_add(1, Ordering::SeqCst);
+    while GROWTH.load(Ordering::SeqCst) != DONE {
+        let was_growing = GROWTH.load(Ordering::SeqCst) == GROWING;
+        drop(black_box(Box::new(0u64)));
+        if was_growing && GROWTH.load(Ordering::SeqCst) == GROWING {
+            TAKEN.fetch_add(1, Ordering::SeqCst);
+        }
+        yield_now();
+    }
+}
+
+/// Grows the heap by many pages, and returns how many pieces the other threads got
+/// meanwhile. `memory_create` lets them run after each 64 pages, but this thread
+/// has the lock of the heap. So they can only get one each if the timer stops
+/// this thread just before it takes the lock, or just after it gives it back.
+fn grow_beside() -> u64 {
+    while READY.load(Ordering::SeqCst) != THREADS {
+        yield_now();
+    }
+
+    GROWTH.store(GROWING, Ordering::SeqCst);
+    let large: Vec<u8> = black_box(Vec::with_capacity(MANY_PAGES * PAGE_BYTES));
+    GROWTH.store(DONE, Ordering::SeqCst);
+    drop(large);
+    TAKEN.load(Ordering::SeqCst)
+}
+
+/// The word that the thread pointer names.
+fn own_number() -> u64 {
+    let number;
+    // SAFETY: every caller has a thread pointer that names a word of its
+    // program.
+    unsafe { asm!("mov {}, fs:[0]", out(reg) number, options(nostack, readonly, preserves_flags)) };
+    number
+}
+
+/// Four threads use the heap at once, each with a thread pointer of its own.
+fn threads() -> Outcome {
+    let mut words = Vec::new();
+    let mut siblings: Vec<(OwnedHandle, u64)> = Vec::new();
+    for number in 0..=THREADS {
+        words.push(&*Box::leak(Box::new(number)));
+    }
+    let pointer = |word: &u64| core::ptr::from_ref(word).expose_provenance() as u64;
+
+    for (number, word) in (0..).zip(&words).skip(1) {
+        // The program keeps stacks and words, so an error that ends this test
+        // early takes nothing from a thread that runs.
+        let stack = alloc::vec![0u8; THREAD_STACK].leak();
+        let end = stack.as_mut_ptr_range().end.expose_provenance() as u64;
+        let start = ThreadStart {
+            entry: (thread_entry as extern "C" fn() -> !) as usize as u64,
+            stack: end & !15,
+            thread_pointer: pointer(word),
+            args: [number, 0],
+            ..ThreadStart::default()
+        };
+        let thread = step("thread_create", thread_create())?;
+        // SAFETY: the entry never returns, and it uses the stack and the word
+        // of the thread pointer. Both live as long as the program.
+        step("thread_start", unsafe { thread_start(&thread, &start) })?;
+        siblings.push((thread, number));
+    }
+
+    let Some(first) = words.first() else {
+        return Err(String::from("no word"));
+    };
+    // SAFETY: only `own_number` uses the thread pointer in this thread.
+    let set = unsafe { thread_set_pointer(pointer(first)) };
+    step("thread_set_pointer", set)?;
+    let is_good = fills_stay(0xEE);
+    let taken = grow_beside();
+    let own = own_number();
+    // SAFETY: as above.
+    let reset = unsafe { thread_set_pointer(0) };
+
+    for (thread, number) in &siblings {
+        let end = step("thread_wait", thread_wait(thread, FOREVER))?;
+        expect("the end of a thread", end, ThreadExit::Exited(*number))?;
+    }
+    step("thread_set_pointer", reset)?;
+    expect("the bytes of the first thread", is_good, true)?;
+    let is_alone = taken <= MOST_TAKEN;
+    expect("a growth with the lock of the heap", is_alone, true)?;
+    expect("its thread pointer", own, 0)?;
+    let own = step("thread_self", thread_self())?;
+    expect(
+        "a wait for the thread itself",
+        thread_wait(&own, 0),
+        Err(AxiomError::InvalidArgument),
+    )
 }
 
 /// A value whose text cannot be made.

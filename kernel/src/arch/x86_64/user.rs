@@ -11,6 +11,7 @@
 
 use core::arch::naked_asm;
 
+pub(crate) use abi::arch::x86_64::{THREAD_SET_POINTER, ThreadStart};
 use abi::memory::Permissions;
 use abi::{AxiomError, user};
 use x86_64::VirtAddr;
@@ -29,6 +30,31 @@ pub(crate) struct UserEntry {
     /// Initial `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`; every other register
     /// starts at 0.
     pub args: [u64; 6],
+    /// The base of `fs`.
+    pub thread_pointer: u64,
+}
+
+impl UserEntry {
+    /// Size of the record that `thread_start` takes.
+    pub(crate) const RECORD_SIZE: usize = ThreadStart::SIZE;
+
+    /// The entry that a program asks for in the record of `thread_start`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` for a field with a value that is not accepted.
+    pub(crate) fn from_record(record: &[u8; Self::RECORD_SIZE]) -> Result<Self, AxiomError> {
+        let start = ThreadStart::decode(record);
+        start.check()?;
+
+        let [first, second] = start.args;
+        Ok(Self {
+            instruction_pointer: start.entry,
+            stack_pointer: start.stack,
+            args: [first, second, 0, 0, 0, 0],
+            thread_pointer: start.thread_pointer,
+        })
+    }
 }
 
 /// A CPU exception taken while running user code.

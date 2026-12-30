@@ -104,7 +104,8 @@ mod memory;
     feature = "test-tcp",
     feature = "test-msg",
     feature = "test-msg-negative",
-    feature = "test-msg-call"
+    feature = "test-msg-call",
+    feature = "test-threads"
 ))]
 mod msg;
 #[cfg(feature = "test-msg-call")]
@@ -181,6 +182,12 @@ mod stop;
 mod stop_calls;
 #[cfg(feature = "test-tcp")]
 mod tcp;
+#[cfg(feature = "test-threads")]
+mod threads;
+#[cfg(feature = "test-threads")]
+mod threads_beside;
+#[cfg(feature = "test-threads-negative")]
+mod threads_negative;
 #[cfg(feature = "test-timer")]
 mod timer;
 #[cfg(feature = "test-user")]
@@ -355,7 +362,9 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-stop") as usize
     + cfg!(feature = "test-last-close") as usize
     + cfg!(feature = "test-fault-wait") as usize
-    + cfg!(feature = "test-msg-call") as usize;
+    + cfg!(feature = "test-msg-call") as usize
+    + cfg!(feature = "test-threads") as usize
+    + cfg!(feature = "test-threads-negative") as usize;
 const _: () = match SELECTED_CASES {
     _ if cfg!(feature = "lint-all-cases") => (),
     0 | 1 => (),
@@ -484,6 +493,10 @@ fn run_selected_case(acpi_root: Option<u64>) {
     fault_wait::run();
     #[cfg(feature = "test-msg-call")]
     msg_call::run();
+    #[cfg(feature = "test-threads")]
+    threads::run();
+    #[cfg(feature = "test-threads-negative")]
+    threads_negative::run();
 
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]

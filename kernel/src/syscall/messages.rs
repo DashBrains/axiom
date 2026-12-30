@@ -723,7 +723,10 @@ pub(super) fn handle_info(caller: ObjectId, raw: u64, pointer: u64) -> Result<u6
             ..HandleInfo::default()
         };
         match object {
-            Object::Process(process) => info.label = process.label,
+            Object::Process(process) => {
+                let [process] = process.as_ref();
+                info.label = process.label;
+            }
             Object::Thread(thread) => info.label = thread.label,
             Object::Channel(end) => {
                 let limits = end.limits().unwrap_or(Limits {

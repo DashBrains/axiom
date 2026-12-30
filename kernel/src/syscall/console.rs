@@ -96,6 +96,7 @@ pub(super) fn read(
             if round.wait.outcome().is_some() {
                 return Err(round.memory.wait());
             }
+            round.memory.settled()?;
             process::claim_console_input(round.arena, caller)?;
             return Err(Stop::Event(Block::Input));
         }

@@ -25,7 +25,12 @@ pub(crate) fn ticks() -> u64 {
 
 /// Moves the clock on to `tick`, unless it is past that already. So a case can
 /// reach a far deadline at once, and its preparation has room on a slow host.
-#[cfg(any(feature = "test-msg-call", feature = "test-stop"))]
+#[cfg(any(
+    feature = "test-msg-call",
+    feature = "test-stop",
+    feature = "test-threads",
+    feature = "test-user-copy"
+))]
 pub(crate) fn advance_to(tick: u64) {
     TICKS.fetch_max(tick, Ordering::Relaxed);
 }

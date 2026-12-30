@@ -120,6 +120,13 @@ fn jobs(c: &mut Checks) {
         .equals(memtest.ask("slots"), done());
     memtest.end();
 
+    // Where its segments lie depends on the timer, so this program ends too.
+    let mut memtest = Memtest::start();
+    c.check("four threads use the heap and their own thread pointers at once")
+        .equals(memtest.ask("threads"), done());
+    c.check("and the program ends with them")
+        .equals(memtest.end(), UserReturn::Exited(0));
+
     let mut memtest = Memtest::start();
     let own_pages = counts().user_pages;
     for (name, job) in [

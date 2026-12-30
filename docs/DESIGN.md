@@ -130,8 +130,9 @@ operations. [Kernel architecture interface](adr/0047-kernel-architecture-interfa
 On x86-64 the kernel saves the x87, SSE, and SSE2 registers when a user thread
 leaves the CPU and has not stopped, and loads them when one comes. It does not
 use them itself. It never waits for the first use, because a program could then
-find out that another one used them. AVX needs a larger save area and stays off. ARM64 gets the same rule with
-its user mode.
+find out that another one used them. AVX needs a larger save area and stays off. Each
+thread also has a thread pointer of its own, which programs use for thread-local data.
+ARM64 gets the same rules with its user mode.
 
 The x86-64 interrupt path takes its routing from copied ACPI tables.
 It masks the legacy interrupt controllers and uses the local APIC timer
@@ -510,8 +511,9 @@ enum KernelOperation {
     MemoryProtect,
 
     ThreadCreate,
-    ThreadResume,
+    ThreadStart,
     ThreadExit,
+    ThreadWait,
 
     Wait,
     Signal,
@@ -741,7 +743,12 @@ Job (quotas)
 
 A process is primarily a container of execution resources.
 
-A thread is a schedulable execution context.
+A thread is a schedulable execution context. ABI 1.7 lets a program create threads in
+its own process. No thread has a special role: the first one can leave while others
+go on, and the process ends when the last one has left. No call ends one thread from
+outside, because it could hold a lock that the others need. A fault in one thread ends
+the process for the same reason.
+[Threads](adr/0059-threads-thread-local-storage-and-vector-state.md)
 
 An address space is a memory-mapping environment.
 

@@ -1,8 +1,9 @@
 //! `test-stop`, part two: a process that ends in a `channel_call`, in each
 //! phase of the call, and a call whose handle goes at its deadline.
 //!
-//! One process has both ends of the channel. The kernel test sends the reply as
-//! another of its threads would.
+//! One process has both ends of the channel. A second thread ends it while the
+//! first one waits, and sends the reply before. Where the first one must not run
+//! in between, the kernel test does what the second one would.
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
@@ -85,6 +86,10 @@ fn ends_in(c: &mut Checks, (name, phase): (&str, Phase)) {
     let (mut p, _) = current(&[]);
     let (near, far) = channel(&mut p);
     let (_, carried) = channel(&mut p);
+    let mut sibling = match phase {
+        Phase::Request | Phase::Waiting | Phase::Delivery => Some(p.sibling()),
+        Phase::Arrived | Phase::Marked => None,
+    };
     let id = process::object_id(p.process()).expect("proxy id");
     let slot = p.slot();
     // The test looks at both endpoints after the process is gone.
@@ -103,10 +108,13 @@ fn ends_in(c: &mut Checks, (name, phase): (&str, Phase)) {
         Phase::Request => is_waiting(slot),
         Phase::Waiting | Phase::Arrived | Phase::Delivery | Phase::Marked => waits_for_reply(slot),
     });
-    if matches!(phase, Phase::Arrived | Phase::Delivery) {
+    if phase == Phase::Arrived {
         reply(&mut p, (id, far, carried));
     }
     if phase == Phase::Delivery {
+        let args = reply_args(&mut p, (far, carried));
+        let sibling = sibling.as_mut().expect("a second thread");
+        sibling.call(syscall::CHANNEL_SEND, args).expect("reply");
         assert!(turns_until(|| is_waiting(slot)), "it waits for the page");
     }
     let holds_reply = ipc::payload_bytes() >= charged + CAPACITY as usize;
@@ -116,13 +124,17 @@ fn ends_in(c: &mut Checks, (name, phase): (&str, Phase)) {
             (true, 1, phase != Phase::Request),
         );
 
-    exit_beside(id, 0);
-    if phase == Phase::Marked {
-        reply(&mut p, (id, far, carried));
-    }
-
     // The thread unwinds, and the reaper has no turn.
-    turn();
+    if let Some(sibling) = &mut sibling {
+        sibling.post(syscall::EXIT, [0; 5]);
+        assert!(turns_until(|| has_stopped(slot)), "the end marks both");
+    } else {
+        exit_beside(id, 0);
+        if phase == Phase::Marked {
+            reply(&mut p, (id, far, carried));
+        }
+        turn();
+    }
     // A queued request stays until the reaper closes the other end.
     let returned = ipc::payload_bytes() < charged + CAPACITY as usize;
     let has_reply = matches!(phase, Phase::Arrived | Phase::Delivery | Phase::Marked);
@@ -219,12 +231,19 @@ fn post_call(p: &mut Proxy, (end, timeout): (Handle, u64)) {
     p.post(syscall::CHANNEL_CALL, [raw(end), RECORD, timeout, 0, 0]);
 }
 
-/// Answers the first call with one page that carries the handle `carried`.
+/// Answers the first call as another thread would, without a turn.
 fn reply(p: &mut Proxy, (id, far, carried): (ObjectId, Handle, Handle)) {
+    let args = reply_args(p, (far, carried));
+    crate::syscall::send_as(id, args).expect("reply");
+}
+
+/// The arguments of a `channel_send` that answers the first call and moves the
+/// handle `carried`.
+fn reply_args(p: &mut Proxy, (far, carried): (Handle, Handle)) -> [u64; 5] {
     let transfer = HandleTransfer::new(carried, TransferOperation::Move, Rights::READ);
     p.write(TRANSFERS, &transfer.encode());
     p.write(ANSWER, &calls::FIRST_ID.to_le_bytes());
-    crate::syscall::send_as(id, [raw(far), ANSWER, 2, TRANSFERS, 1]).expect("reply");
+    [raw(far), ANSWER, 2, TRANSFERS, 1]
 }
 
 /// Closes the handle of a timed call at its deadline, while the call waits for

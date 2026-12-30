@@ -172,8 +172,9 @@ impl core::fmt::Display for MemoryStats {
     }
 }
 
-/// Most address spaces alive at once.
-pub(crate) const MAX_ADDRESS_SPACES: usize = 16;
+/// Most address spaces alive at once. The kernel objects run out first, because
+/// each process needs at least four of them.
+pub(crate) const MAX_ADDRESS_SPACES: usize = 32;
 
 struct Memory {
     regions: RegionMap,

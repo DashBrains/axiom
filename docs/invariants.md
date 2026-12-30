@@ -89,8 +89,8 @@ cited below.
 - **P4 — The heap mapping is permanent.** `[HEAP_START, HEAP_START +
   HEAP_SIZE)` (`0xffff_ff00_0000_0000`, the start of the kernel-managed
   level-4 entry 510, 4 MiB) is mapped once in `memory::init` to 1,024 fresh
-  frames and never unmapped. Entry 510 also holds the ring-0 stack pool: 8
-  stacks of 4 pages, each with an unmapped guard page. The pool is mapped once
+  frames and never unmapped. Entry 510 also holds the ring-0 stack pool: 32
+  stacks of 4 pages (512 KiB), each with an unmapped guard page. The pool is mapped once
   by `usermode::init` and never unmapped; slots are reused. Since M13, entry
   510 also holds the MMIO window (2 GiB in, 64 MiB; D1) and the DMA window
   (3 GiB in, 1 MiB; D2). Both only grow, and are never unmapped.
@@ -256,10 +256,12 @@ cited below.
     `CR4.OSXMMEXCPT`, and clears `CR4.OSXSAVE` and `CR4.FSGSBASE`. It clears
     `EFER.FFXSR` only if it reads as 1, because Intel reserves the bit.
   - Each user thread slot has a save area of 512 bytes beside the scheduler,
-    4 KiB for the 8 slots.
+    with the thread pointer next to it. That is 528 bytes with the padding, and
+    16.5 KiB for the 32 slots.
     `scheduler::start` writes the initial state into it, over all that an
-    earlier thread left: the x87 control word is 0x037F, `MXCSR` is 0x1F80, and
-    every register is empty or 0.
+    earlier thread left: the x87 control word is 0x037F, `MXCSR` is 0x1F80,
+    every register is empty or 0, and the thread pointer is the one that the
+    start of the thread names. That is 0 for the first thread of a process.
   - A switch has a fixed order, with interrupts masked from its start until the
     new thread is back in its own code. The scheduler lock covers the first
     step only.
@@ -268,7 +270,7 @@ cited below.
     3. `FNINIT`, and directly after it `FXRSTOR64`, if the new one is a user
        thread. This also applies after the kernel thread.
     4. For the same thread, load 0 into `ds`, `es`, `fs`, and `gs`, and then
-       write 0 to the bases of `fs` and `gs`.
+       write the thread pointer to the base of `fs` and 0 to that of `gs`.
     5. For the same thread, set the kernel entry stack.
     6. Load the address space.
     7. Store the running thread and process.
@@ -280,15 +282,20 @@ cited below.
   - `FNINIT` clears the pointers of the last x87 error, which AMD leaves out of
     the save and the load unless an error is pending.
   - A selector that a program loads reads as 0 after a switch. The selector
-    registers and the bases are not part of the kernel interface, and were not
-    part of version 1.0 either.
+    registers are not part of the kernel interface, and were not part of version
+    1.0 either.
+  - `thread_set_pointer` writes the slot and the register with interrupts masked,
+    so no switch sees only one of them. The value is 0 or below the end of the
+    window. Another value could fault in the kernel when it is loaded. The kernel
+    never reads the memory at a thread pointer.
   - The errors #MF and #XM are arithmetic faults, #NM is an unavailable
     execution state, and #UD, also for AVX, `xgetbv`, and `rdfsbase`, is an
     invalid instruction. From ring 3 they are contained (U8). From the kernel
     they are fatal.
   - Checked by the `fpu-preempt` case, on the default CPU and on `max`, and by
     the `sched` case. The first covers a timer tick in ring 3, a yield, and a
-    call that blocks, and switches from one program directly to another. Emulation does not raise #XM and does not keep the x87
+    call that blocks, and switches from one program directly to another. The `threads` case covers the
+    thread pointer. Emulation does not raise #XM and does not keep the x87
     pointers, so neither is tested in a guest.
 - **I8 — Ring 3 enters the kernel on its own stack.** Interrupts and
   exceptions taken in ring 3, and the `int 0x80` trap gate, switch to `RSP0`:
@@ -434,7 +441,11 @@ the `abi`/`handle-table` host tests check these rules.
   and `RFLAGS = 0x202` (IF=1, IOPL=0, and AC, NT, and TF clear). General
   registers are cleared, except the entry arguments: granted handles in
   `rdi`..`rcx` and the argument bytes' address and length in `r8`/`r9`
-  (ADR 0015). The vector registers have their initial state (I7). The TSS has
+  (ADR 0015). A thread that `thread_start` starts gets its two arguments in `rdi`
+  and `rsi`, and every other general register is 0. Its entry address lies in the
+  window, and its stack is a multiple of 16 that ends inside it. The kernel does
+  not check that anything is mapped there. The vector registers have their initial
+  state (I7). The TSS has
   no I/O bitmap, so privileged instructions raise #GP (checked by the
   `user-negative` case). `TSS.RSP0` points at the running thread's 16 KiB
   ring-0 stack, which has an unmapped guard page below it.
@@ -453,7 +464,8 @@ the `abi`/`handle-table` host tests check these rules.
   no provisional calls (ADR 0044). `spawn` has one exception to the order. It
   reports a bad image, and a missing thread or frame, before a grant that the
   caller may not give. If a page is absent, it checks the grants before it
-  waits.
+  waits. The tables of the calls for threads are in ADR 0059, and the
+  `threads-negative` case checks each row and which of two rows wins.
 - **U7 — A copy happens in the same hold of `OBJECTS` as its checks, and
   cannot fail.** A system call touches user memory only in rounds
   (`syscall::user_memory`).
@@ -466,6 +478,8 @@ the `abi`/`handle-table` host tests check these rules.
     sleeps (S6). The next round starts with
     the first check. The thread pins no page, and nothing it found before the
     wait counts afterward.
+  - A call that waits for an event first waits for the changes of its output
+    ranges, because only then their access is known.
   - A round that copies a record or an array first checks the handles among the
     arguments again, as every other round does.
   - An empty buffer names no page, so it never waits. Its address is still
@@ -504,7 +518,9 @@ the `abi`/`handle-table` host tests check these rules.
   Then the thread waits for the end of this one change, on its own kernel stack
   and without a lock, and repeats the instruction. A later change of the same
   range cannot hide a fault, because the thread waits for a change by its number.
-  Checked by the `fault-wait` case.
+  A fault of one thread ends the whole process, because that thread could hold a
+  lock of the program. Checked by the `fault-wait` case, and with a second thread
+  of the same process by the `threads` case.
 - **U9 — A thread that has to stop unwinds.** The end of a process only marks
   its threads. A marked thread leaves every wait, and each call that it is in
   returns `CallError::Ended` upward and gives back what it holds: references,
@@ -515,7 +531,8 @@ the `abi`/`handle-table` host tests check these rules.
   sees the result of the call. A `channel_call` whose request is queued takes its
   record back from the thread object on every way out. That returns the reserved
   slots, the memory for the reply, and a reply that was not delivered, and it
-  leaves an abandoned entry for a reply that has not come. Checked by the `stop`
+  leaves an abandoned entry for a reply that has not come. A thread never waits
+  for a sibling before it stops. Checked by the `stop`
   case, which ends a program in every kind of wait, in each phase of a
   `channel_call`, and between the groups of each change, and compares frames,
   objects, handles, stacks, and heap memory with the start.
@@ -582,7 +599,8 @@ and `handles` QEMU cases check these rules.
     even if other handles keep the endpoint alive (X2).
 
   A process is not destroyed this way. The reaper takes it apart in steps, and
-  each step ends with at most one release outside the lock (O7).
+  each step ends with at most one release outside the lock (O7). Its record of 416
+  bytes lies on the kernel heap, and the last step frees it under the lock (A6).
 
   A file call holds its own reference to the object it works on and releases
   it after the call, also outside the lock. If the handle was closed
@@ -615,7 +633,8 @@ and `handles` QEMU cases check these rules.
   `wait`, to the peers of its new channels, and to all who wait, in one hold. A send
   before that is a send to a process that is about to end. It succeeds, and the
   message is dropped with the queue. The first reason to stop stays with each
-  thread.
+  thread. `process::end` also stops the created threads. A process whose last
+  live thread leaves with `thread_exit` ends as if by `exit` with code 0.
 - **O7 — The reaper cleans up on the kernel thread.** It takes stopped threads
   off their processes and destroys processes without threads and handles
   (`objects::reaper`).
@@ -636,6 +655,27 @@ and `handles` QEMU cases check these rules.
     because the kernel makes none that would close a circle. A closer that ends
     during its wait leaves the link, and the reaper goes on.
   - Checked by the `last-close` case.
+- **O8. A thread takes a slot until it has stopped, and an object while it is
+  named.** At most 32 user threads exist, and 16 in one process
+  (`KERNEL_STACK_SLOTS`, `PROCESS_THREADS`). Created and live ones count, and those
+  that the reaper has not reached.
+  - A thread is created, live, or stopped, and never goes back. `thread_start`
+    changes the state in the hold that has checked it, so one of two callers
+    starts the thread and the other gets `AlreadyExists`.
+  - `thread_create` takes a slot, an object, a place in the process, and a handle
+    in one hold, or it takes nothing. A created thread is not in the scheduler.
+    The release of its last handle stops it, because nobody can start it any more.
+    The last handle to a live thread changes nothing.
+  - One hold gives back the slot and the place of a stopped thread, stores its
+    exit record in the object, and wakes everyone who waits for it. From then on
+    only handles keep the object, so 200 threads in turn that nobody names need no
+    more than one slot and one object.
+  - The first thread has no special role. It can leave while others go on, and it
+    can be waited for through a handle of `thread_self`.
+  - A handle to a thread has no `TRANSFER`. So it stays in its process, and no
+    message and no grant carries it. No call ends one thread of a process from
+    outside.
+  - Checked by the `threads` and `threads-negative` cases.
 
 ## Memory objects and address spaces
 
@@ -699,8 +739,9 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   use goes back at once, except one spare that is not larger than the next growth.
   An allocation that fails leaves the heap usable, and if it was the first one, it
   leaves no handle behind. The heap uses no memory of a segment after its unmap.
-  Checked by the `program-heap` host
-  tests and the `mem-program` case.
+  One lock guards it, also across the calls that map and unmap a segment. A thread
+  that finds it taken yields until it is free. Checked by the `program-heap` host
+  tests and the `mem-program` case, in which four threads share the heap.
 
 ## Scheduling
 
@@ -723,7 +764,7 @@ rules.
   an ended process runs in the reaper, on the kernel thread (O7).
 - **S3 — The kernel thread always gets a turn.** It is ready whenever it is
   not running, so every round-robin cycle reaches it: it waits at most one
-  tick per ready user thread. It runs user
+  tick per ready user thread, which is 320 ms beside 32 busy ones. It runs user
   threads only from its idle step and kernel waits. The reaper runs in the same
   turn, after the user threads. It gives them the CPU again after the step in
   which a tick has come. O7 names the steps that can take longer.
@@ -771,10 +812,25 @@ rules.
     case (0 switch-ins over 20 quiet ticks), the `ipc` case (0 over 10), and the
     `stop` case (registrations, early wakes, and events just before the park).
     The `msg-call` case checks the delivery after the deadline.
-- **S7 — Bounded structures.** 8 user threads (one per ring-0 stack, each with
-  a save area of 512 bytes) plus the
+- **S7 — Bounded structures.** 32 user threads (one per ring-0 stack, each with
+  a save area of 528 bytes) plus the
   kernel thread, in fixed arrays; no scheduler path allocates. `ThreadSet`, one
   `u64`, holds each set of slots.
+- **S8. A call belongs to its thread, and not to its process.** Several threads
+  of one process can be inside calls at once. One CPU runs, and only ring 3 is
+  preempted (S1). So another thread runs beside a call only where that call waits or
+  yields.
+  - What a call holds across such a point is on its own kernel stack, in the
+    record of its thread, or in a mark on a range. The pages of a new object are
+    on the stack, and the record of a `channel_call` is in the object of the
+    calling thread.
+  - What a sibling can change is checked again after such a point, in the hold in
+    which the call takes effect (U7). So a handle that a sibling closed ends a
+    wait, and two changes of one range follow one after another (G4).
+  - File calls and `spawn` do not give up the CPU between their last check and
+    their effect. So two threads that read one open file get different parts of
+    it. This holds until several CPUs run.
+  - Checked by the `threads` case.
 
 ## Files
 

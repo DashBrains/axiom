@@ -93,7 +93,8 @@ fn push_input(byte: u8) {
     feature = "test-edit",
     feature = "test-user-copy",
     feature = "test-stop",
-    feature = "test-last-close"
+    feature = "test-last-close",
+    feature = "test-threads"
 ))]
 pub(crate) fn inject_input(bytes: &[u8]) {
     crate::arch::disable_interrupts();

@@ -340,10 +340,12 @@ once or returns an error. A partial copy never reports success. Every round chec
 whether the thread is being ended.
 
 A call that waits for an event, such as a message, checks its output buffers for
-access before that wait. After the event it runs the loop again. If another
-thread took the message during a page wait, step 1 finds the queue as it now is
-and the call answers for that. The one call that has an effect before a wait is
-`channel_call`. [ADR 0046](0046-handles-and-messages.md) lists what it still checks
+access before that wait. If the range of a buffer is changing, its access is not
+known yet, so the call waits for the end of the change first. A call that fails for
+another reason during the change, such as a passed deadline, reports that one.
+After the event it runs the loop again. If another thread took the message during a
+page wait, step 1 finds the queue as it now is and the call answers for that. The
+one call that has an effect before a wait is `channel_call`. [ADR 0046](0046-handles-and-messages.md) lists what it still checks
 after its request is queued.
 
 These rules complete the steps.
@@ -570,9 +572,9 @@ references. A6, for the lock order. S1, S2, and S6, for waits inside a call.
 | A resident address space maps the parent of an existing child for writing, and adds write to a read-only mapping of it | Paging |
 | Calls with several absent pages finish while memory is full. A page the kernel wrote keeps its data after eviction. | Memory pressure |
 
-The first kernel to use these rules has one thread per process and one CPU,
-so the ordering tests need the hook. Later tests repeat them with real
-threads. Record sizes and offsets passed a compile check. The
+The first kernel to use these rules had one thread per process, so the ordering
+tests use a hook. The `threads` case repeats changes, closes, and page faults with
+real threads on one CPU. Record sizes and offsets passed a compile check. The
 [status log](../status.md) says what has been built and run since.
 
 This record extends ADR 0034 and depends on ADR 0044.

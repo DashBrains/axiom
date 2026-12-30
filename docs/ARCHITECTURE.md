@@ -60,13 +60,21 @@ names the kernel interface version the program was built for. The image packer
 and the loader read it with the same parser and refuse a version they do not
 serve. [Kernel ABI version](adr/0044-kernel-abi-version-and-entry-library.md)
 
-The scheduler runs one thread
-per process and a kernel thread that runs the cooperative executor and idle
+The scheduler runs up to 32 user threads, 16 of them in one process, and a kernel
+thread that runs the cooperative executor and idle
 loop. The 100 Hz local APIC timer preempts only ring 3. Blocking kernel paths switch
 explicitly and release their locks before switching. The kernel contains
 user faults by ending the offending program.
 
-The end of a process only marks its thread. The thread leaves its wait, unwinds
+The threads of a process share its address space and its handle table. A program
+creates a thread, starts it with an entry address, a stack, a thread pointer, and two
+arguments, and waits for its end. It supplies the stack itself. When the last thread
+leaves with `thread_exit`, the process ends with code 0. `exit` and a fault end all
+threads. A thread that no handle names keeps running, but one that was only created
+stops with its last handle. Each thread has a kernel stack of 16 KiB and a save area
+of 528 bytes. Both are reserved at boot, 528.5 KiB for all 32.
+
+The end of a process only marks its threads. Each one leaves its wait, unwinds
 its system call, and stops at the return to user mode. A change of a mapping that
 has begun is finished first. All waits use one loop in `objects::wait`, which
 checks a condition and registers the thread in one hold of the object lock. The
@@ -78,8 +86,9 @@ A program may use the x87, SSE, and SSE2 registers. A switch saves those of a
 user thread that leaves and has not stopped, and loads those of a user thread
 that comes. The kernel thread has none. A new thread starts in a fixed state.
 AVX is off. The kernel itself is built without these registers, and so are the
-programs in the boot archive for now. The registers `ds`, `es`, `fs`, and `gs`
-are not part of the kernel interface and read as 0 after a switch.
+programs in the boot archive for now. The switch also loads the thread pointer, which
+is the base of `fs`. `thread_set_pointer` changes it. The selector registers `ds`,
+`es`, `fs`, and `gs` are not part of the kernel interface and read as 0 after a switch.
 `VectorState` in `abi::arch::x86_64` is the provisional record for stored
 registers. No call uses it yet. [Invariant I7](invariants.md)
 
@@ -87,11 +96,12 @@ User programs enter the kernel through `int 0x80`. A system call checks its
 handles, buffers, and objects and takes effect in one hold of the object lock.
 It copies through the kernel's own mapping of physical memory and never uses a
 user address. If a page of a buffer is absent, the call releases the lock, waits,
-and checks everything again. File calls and frame sends do their device work
-outside the lock, on kernel buffers.
+and checks everything again. So another thread of the program can change a buffer or
+close a handle meanwhile, and the call sees it. File calls and frame sends do their
+device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.6 can create memory objects and map, reserve,
+A program built for ABI version 1.7 can create memory objects and map, reserve,
 protect, unmap, and query ranges of its own address space. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -136,6 +146,7 @@ only its mapping keeps alive.
 | Return | A segment with nothing in use goes back to the kernel at once. The heap keeps one empty segment that is not larger than the next growth, so a program at the edge of a segment does not make calls for each allocation. |
 | Limit | 64 segments, so that one program does not take all objects. A heap of large segments never gets there. One that could only get small segments can. There is no other limit of its own. Free frames, free addresses, the 256 ranges of the address space, and the 128 objects that all programs share also limit it. |
 | Failure | `try_reserve` and the like return an error. Other allocations panic, which ends the program with status 101. At the object limit no segment can be added, and the ones that exist still work. |
+| Threads | One lock guards the heap. A thread that finds it taken yields until it is free. |
 | Handles | One, for the address space, from the first segment on. Growing needs one more for the time of the call. |
 | Cost | An allocation tries the free pieces of each segment in turn, and freeing looks for its place among them. The time of one operation grows with the number of free pieces. |
 
@@ -177,6 +188,11 @@ outstanding or abandoned request IDs. The calling thread owns its reserved
 reply buffer and handle slots. A fitting reply goes directly to that
 reservation and can arrive while the ordinary queue is full. A failure
 after the request is queued returns `OutcomeUnknown`.
+
+ABI 1.7 adds `thread_self`, `thread_create`, `thread_start`, `thread_exit`,
+`thread_wait`, and `thread_set_pointer`. A handle to a thread cannot be sent or
+granted. Several threads can call or wait at one endpoint, and each message or reply
+goes to one of them.
 
 `wait_any` watches up to eight read handles on channels or the network device.
 `channel_wait` watches up to eight channels for messages, room to send, or
