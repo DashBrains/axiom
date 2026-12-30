@@ -348,9 +348,9 @@ manage, the environment's manager uses `job_kill`. Programs outside are never a 
 
 | Today | With jobs |
 | --- | --- |
-| 64 objects, 64 kernel handles, 16 address spaces, 256 ranges in an address space | No number. Memory is the limit. |
+| 128 objects, 64 kernel handles, 32 address spaces, 256 ranges in an address space | No number. Memory is the limit. |
 | 16 handles for each process | The table grows up to 65,536 slots, which is what a handle value can name before the break. It can rise afterward. It does not shrink before the process ends, so no old value becomes valid again. |
-| 8 user threads | Each thread brings its own kernel stack. |
+| 32 user threads, 16 in a process | Each thread brings its own kernel stack. |
 | 4 MiB kernel heap, list of 1,024 free frames | The heap grows and shrinks in pages. The list is sized at boot. |
 | Release lists of 18 and 72 entries | Replaced by the list that runs through the objects |
 | 4 grants, 256 argument bytes, and 120 pages of a program | Go with `spawn` at the break |

@@ -5,7 +5,8 @@
 Complete. A program can have several threads. ABI 1.7 adds `thread_self` (79),
 `thread_create` (80), `thread_start` (81), `thread_exit` (82), `thread_wait` (83),
 and `thread_set_pointer` (84). A program of version 1.0 gets the same
-results as before. 32 user threads can exist, and 16 in one process.
+results as before. 32 user threads can exist, and 16 in one process. The limit of
+address spaces rises from 16 to 32 with them.
 
 The threads of a process share its memory and its handles. The program supplies the
 stack of each thread. A process ends with code 0 when its last thread leaves with
@@ -20,6 +21,8 @@ Changed files:
   a thread handle, the check of a thread pointer, and version 1.7.
 - `kernel/src/syscall/threads.rs` holds the calls, and
   `kernel/src/process/mod.rs` creates, starts, stops, and forgets threads.
+- `kernel/src/syscall/user_memory.rs`, `process.rs`, `ipc.rs`, and `console.rs` make a
+  call wait for a change of its output range before it waits for its event.
 - `kernel/src/objects/` keeps the exit record and the waiters of a thread, and the
   record of a process on the kernel heap.
 - `kernel/src/arch/x86_64/vector.rs`, `user.rs`, and `kernel/src/scheduler/` keep and
@@ -63,7 +66,7 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
   the kernel, also with `qemu-test`, `test-breakpoint`, and `test-panic`.
 - `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
   `git diff --check`, and `tools/check-vector-use.sh` on the release kernel passed.
-- With ports from 47701 up, these cases passed in debug: `threads` (111 checks),
+- With ports from 47701 up, these cases passed in debug: `threads` (121 checks),
   `threads-negative` (61), `stop` (115), `last-close` (22), `fault-wait` (31), `sched`,
   `fpu-preempt`, `spawn` (45), `process`, `user-copy` (185), `ipc`, `services`, `shm`,
   `msg`, `msg-negative`, `msg-call` (139), `mem-program` (22), `mem-objects`,
@@ -71,7 +74,7 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
   `threads`, `threads-negative`, `stop`, `last-close`, `sched`, `spawn`, and
   `msg-call` passed, and so did `mem-program`.
 - `threads` and `threads-negative` passed six more times in a row on a busy host.
-- 41 deliberate mistakes each failed their case and were reverted.
+- 45 deliberate mistakes each failed their case and were reverted.
 - The deepest measured call is `spawn` with 11,416 bytes of kernel stack in debug,
   against 11,912 before this step. `read` needs 7,336 against 9,792, and
   `channel_call` 9,488 against 8,952. The calls that change the FAT32 volume were

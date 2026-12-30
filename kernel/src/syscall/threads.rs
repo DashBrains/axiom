@@ -101,6 +101,7 @@ pub(super) fn wait(
             if deadline != NEVER && clock::ticks() >= deadline {
                 return Err(AxiomError::TimedOut.into());
             }
+            round.memory.settled()?;
             round.wait.register(round.arena, (id, Event::Thread));
             return Err(Stop::Event(Block::Thread { deadline }));
         };

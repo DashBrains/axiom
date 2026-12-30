@@ -533,7 +533,7 @@ These notes cover the implementation through 0.7.0. The
   process can wait beside each other. `turns_until` runs user threads until a state
   is reached. Use it instead of a count of turns.
 - The feature `thread-hooks` adds to `user-page-hooks` what `stop`, `last-close`,
-  `threads`, and `threads-negative` need. `exit_beside` ends a process in the exact
+  `fault-wait`, `threads`, and `threads-negative` need. `exit_beside` ends a process in the exact
   round that a test names. A second thread cannot do that, because it runs only when
   the first one has given up the CPU. A hook after a round is the point between the
   check and the park. `turn` gives user threads one turn and the reaper none, which shows what

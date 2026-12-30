@@ -582,15 +582,16 @@ fn own_number() -> u64 {
 /// Four threads use the heap at once, each with a thread pointer of its own.
 fn threads() -> Outcome {
     let mut words = Vec::new();
-    let mut stacks = Vec::new();
     let mut siblings: Vec<(OwnedHandle, u64)> = Vec::new();
     for number in 0..=THREADS {
-        words.push(Box::new(number));
-        stacks.push(alloc::vec![0u8; THREAD_STACK]);
+        words.push(&*Box::leak(Box::new(number)));
     }
     let pointer = |word: &u64| core::ptr::from_ref(word).expose_provenance() as u64;
 
-    for ((number, word), stack) in (0..).zip(&words).zip(&mut stacks).skip(1) {
+    for (number, word) in (0..).zip(&words).skip(1) {
+        // The program keeps stacks and words, so an error that ends this test
+        // early takes nothing from a thread that runs.
+        let stack = alloc::vec![0u8; THREAD_STACK].leak();
         let end = stack.as_mut_ptr_range().end.expose_provenance() as u64;
         let start = ThreadStart {
             entry: (thread_entry as extern "C" fn() -> !) as usize as u64,
@@ -601,7 +602,7 @@ fn threads() -> Outcome {
         };
         let thread = step("thread_create", thread_create())?;
         // SAFETY: the entry never returns, and it uses the stack and the word
-        // of the thread pointer. Both live until every thread has stopped.
+        // of the thread pointer. Both live as long as the program.
         step("thread_start", unsafe { thread_start(&thread, &start) })?;
         siblings.push((thread, number));
     }
@@ -615,7 +616,7 @@ fn threads() -> Outcome {
     let is_good = fills_stay(0xEE);
     let taken = grow_beside();
     let own = own_number();
-    // SAFETY: as above. The word goes when this returns.
+    // SAFETY: as above.
     let reset = unsafe { thread_set_pointer(0) };
 
     for (thread, number) in &siblings {

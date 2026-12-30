@@ -69,6 +69,10 @@ pub(super) fn run() {
             "nor do changes that repeat",
             threads_beside::repeated_changes,
         ),
+        (
+            "nor do outputs in a changing range",
+            threads_beside::changing_outputs,
+        ),
         ("nor do changes of one range", threads_beside::one_range),
         ("nor do new objects", threads_beside::new_objects),
         ("nor do waits at one endpoint", threads_beside::one_endpoint),
@@ -613,17 +617,17 @@ impl PointerRecord {
     }
 }
 
-/// Three threads of one process, and one of another process. Two are in the
-/// same place of their programs with different values, one never yields.
+/// Three threads of one process, and one of another process, each with values of
+/// its own. One never yields.
 fn thread_pointers(c: &mut Checks) {
     const END: u64 = DATA + user::PAGE_SIZE;
     const OWN: u64 = DATA;
     const NEXT: u64 = DATA + 2048;
 
-    let mut programs = [(current(), 3_u64), (current(), 1)];
+    let mut programs = [(current(), 0..3_u64), (current(), 3..4)];
     let mut threads = alloc::vec::Vec::new();
-    for (index, (p, count)) in programs.iter_mut().enumerate() {
-        for number in 0..*count {
+    for (index, (p, numbers)) in programs.iter_mut().enumerate() {
+        for number in numbers.clone() {
             let own = OWN + number * PointerRecord::SIZE;
             let next = NEXT + number * 8;
             p.write(next, &(100 + number).to_le_bytes());

@@ -5,6 +5,8 @@
 //!   another one maps, protects, or unmaps it. The change is held between two of
 //!   its groups for one part of the checks, and repeats without a pause for the
 //!   other.
+//! - **Outputs:** a call whose output lies in a changing range waits for the
+//!   change before it waits for its event.
 //! - **One range:** two changes of the same range, and a map beside an unmap.
 //! - **New objects:** two threads are in `memory_create` at once.
 //! - **One endpoint:** two threads receive, wait, and call there.
@@ -17,9 +19,10 @@
 use abi::channel::{CallRequest, FOREVER, WaitCondition};
 use abi::memory::{MapRequest, Permissions, STATE_FREE, STATE_MAPPED};
 use abi::thread::ThreadExit;
-use abi::{AxiomError, Handle, Rights, fs, syscall, user, version};
+use abi::{AxiomError, Handle, ObjectKind, Rights, fs, syscall, user, version};
 use alloc::format;
 
+use crate::arch::paging::PageChange;
 use crate::arch::user::ThreadStart;
 use crate::objects::address_space::CHANGE_GROUP;
 use crate::process::{self, UserReturn};
@@ -181,7 +184,10 @@ struct Changed {
 
 impl Changed {
     fn new() -> Self {
-        let (mut client, _) = Client::new(&[]);
+        Self::with(Client::new(&[]).0)
+    }
+
+    fn with(mut client: Client) -> Self {
         let sibling = client.proxy.sibling();
         let object = client.create(SIZE, ALL).expect("create");
         client.map(request(object, RW)).expect("map");
@@ -367,6 +373,75 @@ pub(super) fn repeated_changes(c: &mut Checks) {
         .equals((reads >= REPEATS, reader.finish().is_ok()), (true, true));
 }
 
+/// A call that waits for an event: its name, its number, its arguments with the
+/// output at [`FREE`], and what it is blocked for.
+type OutputCall = (&'static str, u64, [u64; 5], fn(Block) -> bool);
+
+/// A call looks at its output before it waits for its event. While the range of
+/// the output changes, it can only wait for the change.
+pub(super) fn changing_outputs(c: &mut Checks) {
+    let boot = objects::boot_handles().expect("boot handles");
+    let (client, grants) = Client::new(&[(boot.console, READ | COPY)]);
+    let console = *grants.first().expect("one handle");
+    let Changed { mut client, .. } = Changed::with(client);
+    let space = client.hooks();
+    let p = &mut client.proxy;
+    let (_from, old) = p.channel().expect("channel");
+    let created = p.create_thread().expect("thread_create");
+    let other = current();
+    let running = handle_table::Access::new(ObjectKind::Process, READ);
+    let running = process::grant_in(p.process(), running, other.process()).expect("grant");
+
+    let calls: [OutputCall; 4] = [
+        (
+            "thread_wait",
+            syscall::THREAD_WAIT,
+            wait_args(created, (FOREVER, FREE)),
+            waits_for_thread,
+        ),
+        (
+            "wait",
+            syscall::WAIT,
+            [raw(running), FREE, 0, 0, 0],
+            |block| block == Block::Process,
+        ),
+        (
+            "receive",
+            syscall::RECEIVE,
+            [raw(old), FREE, 8, 0, 0],
+            is_message,
+        ),
+        (
+            "a read of the input",
+            syscall::READ,
+            [raw(console), FREE, 8, 0, 0],
+            |block| block == Block::Input,
+        ),
+    ];
+    for (name, number, args, is_wait) in calls {
+        let mut sibling = client.proxy.sibling();
+        let mut waits_beside = |permissions, sibling: &mut Sibling| {
+            let (protect, protect_args) = client.protect_args((FREE, SIZE), permissions);
+            hold_changes();
+            client.proxy.post(protect, protect_args);
+            assert!(turns_until(|| space.is_changing(FREE)), "it has begun");
+            sibling.post(number, args);
+            let waits = turns_until(|| is_waiting(sibling.slot));
+            release_changes();
+            client.proxy.finish().expect("protect");
+            waits
+        };
+
+        let refused = (waits_beside(R, &mut sibling), sibling.finish());
+        c.check(&format!("{name} waits for a change that takes its output"))
+            .equals(refused, (true, Err(AxiomError::InvalidArgument)));
+        let waits = waits_beside(RW, &mut sibling);
+        let allowed = (waits, waits_in(sibling.slot, is_wait));
+        c.check("and for one that allows it, and then for its event")
+            .equals(allowed, (true, true));
+    }
+}
+
 /// Two threads change the same range.
 pub(super) fn one_range(c: &mut Checks) {
     let mut changed = Changed::new();
@@ -434,7 +509,7 @@ pub(super) fn new_objects(c: &mut Checks) {
     p.proxy.post(syscall::MEMORY_CREATE, first);
     sibling.post(syscall::MEMORY_CREATE, second);
     let has_pages = turns_until(|| resources() != before);
-    // Each of them needs three turns, and gets one after the other.
+    // Each of them needs many turns, one for each 64 pages. This is one more.
     turn();
     let both = (p.proxy.is_done(), sibling.is_done());
     let objects = [p.proxy.finish(), sibling.finish()].map(|object| object.map(handle));
@@ -708,6 +783,28 @@ pub(super) fn shared(c: &mut Checks) {
     let position = p.seek(file, 0, fs::SEEK_CURRENT);
     c.check("two reads of one file get different parts, and the position moves twice")
         .equals((results, is_split, position), ([Ok(64); 2], true, Ok(128)));
+
+    p.seek(file, 0, fs::SEEK_SET).expect("seek");
+    let space = p.space();
+    space.change(DATA, PageChange::Leave);
+    let [late, early] = &mut others;
+    late.post(syscall::READ, [raw(file), DATA, 64, 0, 0]);
+    let waits = turns_until(|| is_waiting(late.slot));
+    early.post(syscall::READ, [raw(file), DATA + PAGE, 64, 0, 0]);
+    let first = early.finish();
+    space.change(DATA, PageChange::Arrive);
+    let results = (waits, first, late.finish());
+    let read = [DATA + PAGE, DATA].map(|page| {
+        let mut bytes = [0; 64];
+        p.read(page, &mut bytes);
+        bytes
+    });
+    let position = p.seek(file, 0, fs::SEEK_CURRENT);
+    c.check("a read that waited for its page goes on behind the read of another thread")
+        .equals(
+            (results, read.as_flattened() == whole, position),
+            ((true, Ok(64), Ok(64)), true, Ok(128)),
+        );
 
     let child = p.spawn(file, &[], b"").expect("spawn");
     for (sibling, page) in others.iter_mut().zip(PAGES) {

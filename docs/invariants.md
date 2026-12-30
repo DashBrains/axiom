@@ -478,6 +478,8 @@ the `abi`/`handle-table` host tests check these rules.
     sleeps (S6). The next round starts with
     the first check. The thread pins no page, and nothing it found before the
     wait counts afterward.
+  - A call that waits for an event first waits for the changes of its output
+    ranges, because only then their access is known.
   - A round that copies a record or an array first checks the handles among the
     arguments again, as every other round does.
   - An empty buffer names no page, so it never waits. Its address is still

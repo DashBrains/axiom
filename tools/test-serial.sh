@@ -1366,7 +1366,7 @@ check_case() {
                 stop) stop_checks=115 ;;
                 last-close) stop_checks=22 ;;
                 fault-wait) stop_checks=31 ;;
-                threads) stop_checks=111 ;;
+                threads) stop_checks=121 ;;
                 threads-negative) stop_checks=61 ;;
             esac
             expect_status "$status_success"
