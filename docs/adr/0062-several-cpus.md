@@ -107,6 +107,7 @@ A CPU that waits for the kernel lock also waits for whatever its holder waits fo
 | Entries that a change of a mapping writes | 512 | 53,000, for a protect | 1.2 million |
 | The same for a protect over 256 mappings of one page | 256 | 107,000 | 1.7 million |
 | Page tables for a new mapping or a protect, prepared for the whole range at once | Up to 514 tables, about 2 MiB to clear | 414,000 | 2.4 million |
+| First hold of a full-window protect that also prepares page tables | 256 mappings and 514 new page tables | 464,850 | Not measured for the combined hold |
 | One message | 8 KiB | Below 30,000 | 371,000 |
 | The load of one segment of a program, under `MEMORY` | Up to 120 pages, 480 KiB, in one copy | 67,000 | 153,000 |
 | Memory for an object, under `MEMORY` | 64 frames to clear, 256 KiB | 42,000 | 90,000 |
@@ -141,10 +142,13 @@ the shorter ones. These came later and are short in release too:
 **The rule.** A hold that a program can make longer than about 1 ms in release is split, and the others stay
 as they are. `device_start` is an exception until a second CPU runs. Two others were longer. The release of
 131,072 frames took 9.8 ms. The release of an address space with all its page tables took 1.3 to 1.8 ms. Now
-each hold of `MEMORY` gives back 4,096 frames in 0.3 ms, or 32 page tables in about 0.1 ms. After
-`device_start`, the longest that is left prepares 514 page tables, in 0.7 to 1 ms. It stays whole because it
-is below the limit. A split would first need a promise of the frames for the tables, as a memory object has
-one, because G4 says that a refusal for a missing frame has no effect.
+each hold of `MEMORY` gives back 4,096 frames in 0.3 ms, or 32 page tables in about 0.1 ms.
+Preparing 514 page tables alone took 0.7 to 1 ms. The combined hold that also checks
+256 mappings for a protect had a median of 0.97 ms and a range of 0.97 to 1.33 ms in
+16 release samples. Those samples used QEMU's ACPI power-management timer with
+ordinary elapsed time. A split would first need a promise of the frames for the
+tables, as a memory object has one, because G4 says that a refusal for a missing
+frame has no effect.
 
 **The method.** A probe in a scratch copy of the kernel read the time-stamp counter when a lock was taken and
 released, and kept the longest hold for each place in the code. One run counted instructions (QEMU's

@@ -1272,8 +1272,8 @@ rules.
     deadline earlier wakes the threads of the set. Nothing else makes it earlier while a
     thread is parked before it. So the interrupt handler does nothing for a timer.
   - One object has at most 128 entries, 4 for each of 32 processes, and a change walks
-    all of them. An ended process whose sets are not taken apart yet is among the 32,
-    because it keeps its address space until then (O7), and only 32 of these exist.
+    all of them. A process with entries still has one of the 32 live roots.
+    The reaper takes apart its sets before it frees that root (O7).
 - **W4. A wait on a set looks only at entries on the ready list, at timers that are due,
   and at the network device.**
   - A round first moves the entries whose interrupts have a bit set to the back of the ready list.

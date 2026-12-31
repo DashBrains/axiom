@@ -143,9 +143,12 @@ protect, unmap, and query ranges of its own address space. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
 The range stays marked until the change completes or the target is torn down.
-Another call that touches it waits at the target address space. A test kernel can
-give a program a handle to another address space and use the same mapping calls. So does a page fault, if the finished change allows the access. A protect
-first takes the lost access away in the whole range, and then gives the new access. A memory object can be granted in a message or at spawn. Both processes
+Another call that touches it waits at the target address space. A page fault
+also waits there if the finished change allows the access. A test kernel can
+give a program a handle to another address space so the program can use the
+same mapping calls on it.
+A protect first takes the lost access away in the whole range, and then gives
+the new access. A memory object can be granted in a message or at spawn. Both processes
 can map the same frames. The mapping's maximum permissions derive from the
 receiver's handle.
 

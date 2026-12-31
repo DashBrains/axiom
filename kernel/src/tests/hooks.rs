@@ -224,30 +224,37 @@ pub(crate) fn between_groups() {
     }
 }
 
-/// The pause after an unmap takes one reference out of its table.
 #[cfg(feature = "test-delegate-end")]
-static UNMAP_TAKE: Lock<Option<usize>> = Lock::new(LockName::Test, None);
-
-#[cfg(feature = "test-delegate-end")]
-static AT_UNMAP_TAKE: AtomicBool = AtomicBool::new(false);
-
-/// Pauses only the unmap of `slot`. Clearing the slot lets it release the object.
-#[cfg(feature = "test-delegate-end")]
-pub(super) fn hold_unmap_take(slot: Option<usize>) {
-    AT_UNMAP_TAKE.store(false, Ordering::Relaxed);
-    *UNMAP_TAKE.lock() = slot;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MappingPause {
+    AfterUnmapTake,
+    BeforeFinish,
 }
 
 #[cfg(feature = "test-delegate-end")]
-pub(super) fn at_unmap_take() -> bool {
-    AT_UNMAP_TAKE.load(Ordering::Relaxed)
+static MAPPING_PAUSE: Lock<Option<(usize, MappingPause)>> = Lock::new(LockName::Test, None);
+
+#[cfg(feature = "test-delegate-end")]
+static AT_MAPPING_PAUSE: AtomicBool = AtomicBool::new(false);
+
+/// Pauses the chosen thread at one point in its change, or releases it with `None`.
+#[cfg(feature = "test-delegate-end")]
+pub(super) fn hold_mapping_at(point: Option<(usize, MappingPause)>) {
+    AT_MAPPING_PAUSE.store(false, Ordering::Relaxed);
+    *MAPPING_PAUSE.lock() = point;
 }
 
 #[cfg(feature = "test-delegate-end")]
-pub(crate) fn after_unmap_take() {
-    let is_chosen = || *UNMAP_TAKE.lock() == Some(scheduler::current_slot());
+pub(super) fn mapping_is_held() -> bool {
+    AT_MAPPING_PAUSE.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "test-delegate-end")]
+pub(crate) fn pause_mapping(point: MappingPause) {
+    let selected = Some((scheduler::current_slot(), point));
+    let is_chosen = || *MAPPING_PAUSE.lock() == selected;
     if is_chosen() {
-        AT_UNMAP_TAKE.store(true, Ordering::Relaxed);
+        AT_MAPPING_PAUSE.store(true, Ordering::Relaxed);
         while is_chosen() {
             scheduler::yield_now();
         }

@@ -547,9 +547,9 @@ pub(super) fn run() {
 /// its registers out of the address space of its driver. Returns whether there was a
 /// step to do. The reset waits for the last one.
 ///
-/// No page shows the registers any more once no thread can use the address space. The
-/// mark that ends a process is not enough, because a marked thread still finishes the
-/// change of a mapping.
+/// A thread of an ended driver can still run on a CPU with the driver's page tables
+/// until it stops. After the last thread stops, the reset can proceed even if the
+/// reaper still has those tables to free.
 fn withdraw(arena: &mut ObjectArena, address: pci::Address) -> bool {
     let Some(withdrawal) = registry::withdrawal(address) else {
         return false;
@@ -565,8 +565,11 @@ fn withdraw(arena: &mut ObjectArena, address: pci::Address) -> bool {
     } else {
         process::address_space_id(arena, driver)
             .and_then(|space| address_space::withdraw(arena, (space, object), current))
-            // The address space is gone, and with it every mapping.
-            .unwrap_or(WithdrawalStep::Done)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "register withdrawal lost a driver mapping with live threads (D12): {error:?}"
+                )
+            })
     };
     let next = match step {
         WithdrawalStep::Next(current) => Some(registry::Withdrawal {
@@ -575,7 +578,7 @@ fn withdraw(arena: &mut ObjectArena, address: pci::Address) -> bool {
         }),
         WithdrawalStep::Done => None,
     };
-    // A range in the change of another thread leaves the withdrawal as it was.
+    // A changing range or an ended driver that still has threads can leave this unchanged.
     if next != Some(withdrawal) {
         registry::set_withdrawal(address, next);
     }

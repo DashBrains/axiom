@@ -121,8 +121,9 @@ impl AddressSpace {
         scheduler::wake(core::mem::take(&mut self.waiters));
     }
 
-    /// Marks the address space in the hold that ends its process, and wakes
-    /// the threads waiting here. No new round can register here after this.
+    /// Marks the address space and wakes its waiters. The caller marks every
+    /// live thread of the process in the same hold, so a page fault round
+    /// refuses the thread before it looks up the ended address space (O6).
     pub(crate) fn end(&mut self) {
         self.ended = true;
         self.wake();
@@ -517,11 +518,15 @@ impl Change {
         if matches!(self.kind, ChangeKind::Unmap(_)) {
             while let Some(object) = self.take_object()? {
                 #[cfg(feature = "test-delegate-end")]
-                crate::tests::hooks::after_unmap_take();
+                crate::tests::hooks::pause_mapping(
+                    crate::tests::hooks::MappingPause::AfterUnmapTake,
+                );
                 release_mapped(object);
             }
         }
 
+        #[cfg(feature = "test-delegate-end")]
+        crate::tests::hooks::pause_mapping(crate::tests::hooks::MappingPause::BeforeFinish);
         with_objects(|arena, _| {
             let space = space_mut(arena, self.space)?;
             match self.kind {
@@ -700,7 +705,7 @@ pub(crate) struct Withdrawn {
 pub(crate) enum WithdrawalStep {
     /// The next step goes on with this range, or looks for one.
     Next(Option<Withdrawn>),
-    /// No page shows the registers any more.
+    /// The reset can proceed because there are no register mappings or no live threads.
     Done,
 }
 
@@ -716,7 +721,9 @@ pub(crate) enum WithdrawalStep {
 ///
 /// # Errors
 ///
-/// `InvalidHandle` if the address space is gone, and with it the mappings.
+/// `InvalidHandle` or `WrongKind` if the address space or a mapped object is
+/// stale or has the wrong kind. This breaks D12 while the driver has live
+/// threads. An ended address space returns `Next(current)`.
 pub(super) fn withdraw(
     arena: &mut ObjectArena,
     (space, device): (ObjectId, ObjectId),
