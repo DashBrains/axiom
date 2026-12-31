@@ -143,7 +143,7 @@ grant. The service answers ready clients
 in turn. Run `tools/test-serial.sh shm` to see that request and
 the channel waits for queue space, a message, or a deadline.
 
-The provisional kernel ABI 1.24 offers channels with up to 8,192 bytes
+The provisional kernel ABI 1.25 offers channels with up to 8,192 bytes
 and eight handles per message. Each end has one reader. A message can move
 or copy handles with the same or fewer rights, including process handles after
 the first start and transferable address-space handles. The receiver sees the direct
@@ -177,7 +177,8 @@ to exercise native faults and their handlers. An authorized program can also
 create a foreign process bound to a fault port on x86-64. The foreign process
 has no handles and uses the wide address range. Each new thread delivers a start
 report, `int 0x80` delivers a system call report instead of reaching native
-calls, and answer 3 ends a stopped foreign thread. Run
+calls, and answer 3 ends a stopped foreign thread. With a live ticket, the
+receiver can read or write up to 8,192 bytes in the stopped foreign process. Run
 `tools/test-serial.sh tickets tickets-negative` to exercise foreign processes.
 
 `object_wait` waits until one object has one of the conditions that a program

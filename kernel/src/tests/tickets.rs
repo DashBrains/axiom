@@ -91,7 +91,25 @@ pub(super) fn run() {
             .check(name)
             .equals((resources(), registrations()), (baseline.clone(), 0));
     }
+    ring3_service_copies();
+    checks
+        .check("ring-3 service reads a child's write buffer and writes back a result")
+        .equals((resources(), registrations()), (baseline, 0));
     checks.finish();
+}
+
+fn ring3_service_copies() {
+    let image = loader::boot_program("foreign-service").expect("foreign-service in initramfs");
+    let name = Name::new("foreign-service").expect("service name");
+    let console = objects::boot_handles().expect("boot handles").console;
+    let service = process::spawn_named(
+        ProgramImage::Elf(image),
+        name,
+        (&[(console, WRITE)], b"copy"),
+    )
+    .expect("spawn foreign-service");
+    assert_eq!(process::wait(service), Ok(UserReturn::Exited(0)));
+    process::close(service).expect("close service");
 }
 
 fn permitted_proxy() -> Proxy {
