@@ -38,7 +38,6 @@ use super::{
 };
 use crate::arch::paging::{UserMapping, UserPage, UserRange, UserSource};
 use crate::console;
-use crate::devices::registry::States;
 use crate::memory::{self, MemoryError, Pages};
 use crate::scheduler::{self, ThreadSet};
 
@@ -443,11 +442,10 @@ pub(crate) fn begin_protect(
 /// that is changing. So no new change can hold up a withdrawal.
 fn check_registers_in(arena: &ObjectArena, space: ObjectId, span: Span) -> Result<(), AxiomError> {
     let space = arena.get(space).map_err(arena_error)?.as_address_space()?;
-    let mut states = None;
     for mapping in space.mappings.mappings_in(span) {
         let object = arena.get(mapping.object).map_err(arena_error)?;
         if let Some(registers) = object.as_memory()?.registers() {
-            registers.check_running(states.get_or_insert_with(States::lock))?;
+            registers.check_running()?;
         }
     }
     Ok(())

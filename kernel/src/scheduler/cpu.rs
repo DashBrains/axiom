@@ -16,6 +16,8 @@ use crate::synchronization::CpuLocks;
 
 /// No thread, in [`Cpu::left`].
 const NOBODY: usize = usize::MAX;
+/// A CPU with no scheduler thread, distinct from thread and turn-owner slots.
+const IDLE: usize = KERNEL_THREAD + 1;
 
 /// The data of one CPU. Two of them never share a cache line, or a pair of lines that
 /// the CPU fetches together.
@@ -32,17 +34,13 @@ pub(crate) struct Cpu {
     pub(crate) locks: CpuLocks,
 }
 
-static CPUS: PerCpu<Cpu> = PerCpu::new(
-    [const {
-        Cpu {
-            current: AtomicUsize::new(KERNEL_THREAD),
-            process: AtomicU32::new(0),
-            left: AtomicUsize::new(NOBODY),
-            #[cfg(debug_assertions)]
-            locks: CpuLocks::new(),
-        }
-    }; MAX_CPUS],
-);
+static CPUS: PerCpu<Cpu> = PerCpu::new({
+    let mut cpus = [const { Cpu::new(IDLE) }; MAX_CPUS];
+    if let Some(boot) = cpus.first_mut() {
+        *boot = Cpu::new(KERNEL_THREAD);
+    }
+    cpus
+});
 
 /// The data of the running CPU.
 #[inline]
@@ -63,7 +61,23 @@ pub(super) fn of(cpu: CpuIndex) -> &'static Cpu {
     CPUS.get(cpu)
 }
 
+#[cfg(feature = "test-cpu-start")]
+pub(crate) fn is_secondary_idle() -> bool {
+    let slot = this().current();
+    (KERNEL_THREAD + 1..usize::MAX).contains(&slot) && running_process().is_none()
+}
+
 impl Cpu {
+    const fn new(current: usize) -> Self {
+        Self {
+            current: AtomicUsize::new(current),
+            process: AtomicU32::new(0),
+            left: AtomicUsize::new(NOBODY),
+            #[cfg(debug_assertions)]
+            locks: CpuLocks::new(),
+        }
+    }
+
     pub(super) fn current(&self) -> usize {
         self.current.load(Ordering::Acquire)
     }

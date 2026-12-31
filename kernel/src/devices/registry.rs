@@ -9,9 +9,10 @@
 //!   screen belongs to the kernel from the start.
 //! - **Assignment:** a device object owns its function from `device_assign` to
 //!   its end, also during the resets before and after its use. There is no
-//!   moment in between in which the function is free. The entry has the only copy
-//!   of the state. [`assign`], [`start`], and [`settle`] change it, and
-//!   [`Entry::stop`], which every way to end a use goes through. A device that
+//!   moment in between in which the function is free. The entry owns the state
+//!   and publishes the parts that readers can use without `PCI`. [`assign`],
+//!   [`start`], and [`settle`] change it, as does [`Entry::stop`] whenever a use
+//!   ends. A device that
 //!   did not confirm a reset keeps its entry, so only another assignment, which
 //!   resets it again, can take it.
 //! - **Registers:** [`registers`] checks the pages of a BAR for the driver. The
@@ -34,6 +35,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use spin::Once;
 
 use abi::AxiomError;
 use abi::device::{DeviceInfo, DeviceState};
@@ -57,12 +60,49 @@ use crate::boot::MemoryRegionKind;
 use crate::console::boot_log;
 use crate::memory;
 use crate::objects::address_space::Withdrawn;
-use crate::synchronization::{Lock, LockGuard, LockName};
+use crate::synchronization::{Lock, LockName};
 
 /// Most PCI functions recorded.
 pub(crate) const MAX_FUNCTIONS: usize = 128;
 
 static PCI: Lock<Option<Registry>> = Lock::new(LockName::Pci, None);
+
+/// Read-only function identities, with the facts used by wait rounds, the idle
+/// loop and reboot. The writers publish under PCI.
+static PUBLISHED: Once<Vec<Published>> = Once::new();
+const NO_RESET: u64 = u64::MAX;
+const RESET_FINISHED: u64 = u64::MAX - 1;
+
+struct Published {
+    function: pci::Function,
+    assignment: AtomicU64,
+    reset_due: AtomicU64,
+    quiet_on_reboot: AtomicBool,
+}
+
+impl Published {
+    fn new(function: pci::Function) -> Self {
+        Self {
+            function,
+            assignment: AtomicU64::new(0),
+            reset_due: AtomicU64::new(NO_RESET),
+            quiet_on_reboot: AtomicBool::new(false),
+        }
+    }
+
+    fn state(&self, object: Option<ObjectId>) -> Option<DeviceState> {
+        let assignment = self.assignment.load(Ordering::Acquire);
+        let raw = assignment >> 32;
+        if object.is_some_and(|id| u64::from(id.to_raw()) != raw) {
+            return None;
+        }
+        DeviceState::from_raw(assignment & u64::from(u32::MAX))
+    }
+}
+
+fn published() -> &'static [Published] {
+    PUBLISHED.get().map_or(&[], Vec::as_slice)
+}
 
 struct Registry {
     config: ConfigAccess,
@@ -71,6 +111,7 @@ struct Registry {
 }
 
 struct Entry {
+    published: &'static Published,
     survey: Survey,
     owner: Owner,
     message_maps: MessageMaps,
@@ -196,10 +237,12 @@ pub(super) fn init() {
     let scan = pci::enumerate(&mut config, &mut found);
     found.truncate(scan.found);
 
-    let mut entries: Vec<_> = found
-        .into_iter()
-        .map(|function| Entry {
-            survey: survey(&mut config, function),
+    let published = PUBLISHED.call_once(|| found.into_iter().map(Published::new).collect());
+    let mut entries: Vec<_> = published
+        .iter()
+        .map(|published| Entry {
+            published,
+            survey: survey(&mut config, published.function),
             owner: Owner::Nobody,
             message_maps: MessageMaps::default(),
             interrupts: Interrupts::default(),
@@ -208,6 +251,10 @@ pub(super) fn init() {
         .collect();
     if let Some(picture) = memory::framebuffer() {
         keep_screen(&mut entries, picture);
+    }
+
+    for entry in &entries {
+        entry.publish();
     }
 
     boot_log!("Axiom: PCI: {} functions", scan.found);
@@ -304,6 +351,7 @@ pub(crate) fn claim(address: pci::Address) -> Result<(), OwnerError> {
     };
 
     entry.owner = Owner::Kernel;
+    entry.publish();
     Ok(())
 }
 
@@ -316,6 +364,7 @@ pub(crate) fn release(address: pci::Address) -> Result<(), OwnerError> {
     entry.check_claimed()?;
 
     entry.owner = Owner::Nobody;
+    entry.publish();
     Ok(())
 }
 
@@ -386,6 +435,30 @@ impl Entry {
     fn state_of(&mut self, object: ObjectId) -> DeviceState {
         self.assigned_to(object)
             .map_or(DeviceState::Ended, |assignment| assignment.stage.state())
+    }
+
+    fn publish(&self) {
+        let (identity, due, quiet) = match &self.owner {
+            Owner::Nobody => (u64::from(DeviceState::Free as u32), NO_RESET, false),
+            Owner::Kernel => (u64::from(DeviceState::Kernel as u32), NO_RESET, false),
+            Owner::Device(assignment) => {
+                let raw = u64::from(assignment.object.to_raw()) << 32;
+                let state = u64::from(assignment.stage.state() as u32);
+                let due = if !assignment.stage.is_in_reset() {
+                    NO_RESET
+                } else if assignment.reset.end().is_some() {
+                    RESET_FINISHED
+                } else {
+                    assignment.reset.due()
+                };
+                (raw | state, due, !assignment.reset.needs_silence())
+            }
+        };
+        self.published.assignment.store(identity, Ordering::Release);
+        self.published.reset_due.store(due, Ordering::Release);
+        self.published
+            .quiet_on_reboot
+            .store(quiet, Ordering::Release);
     }
 
     /// Whether the device has a step to do. A withdrawal always has one, because its
@@ -566,6 +639,7 @@ pub(crate) fn assign(
         stage: Stage::Preparing,
         withdrawal: None,
     });
+    entry.publish();
     Ok(())
 }
 
@@ -609,6 +683,7 @@ pub(crate) fn start(
         return Err(StartError::Refused);
     }
     assignment.stage = Stage::Running { driver };
+    entry.publish();
     Ok(())
 }
 
@@ -651,6 +726,7 @@ pub(crate) fn stop_one_of(driver: ObjectId) -> bool {
     };
 
     entry.stop(config);
+    entry.publish();
     true
 }
 
@@ -667,7 +743,9 @@ fn with_assigned<R>(
     let entry = find(entries, address).ok()?;
     entry.assigned_to(object)?;
 
-    Some(f(entry, config))
+    let result = f(entry, config);
+    entry.publish();
+    Some(result)
 }
 
 /// Why a process cannot use a device.
@@ -863,22 +941,44 @@ pub(crate) fn registers(
 /// For the thread that restarts the machine, which holds no lock and does not give
 /// up the CPU before that. It takes `PCI`, so it cannot run after a halt of other
 /// CPUs that can hold it (ADR 0062).
+#[cfg(feature = "test-udev-stop")]
 pub(crate) fn quiet_assigned() {
-    let mut registry = PCI.lock();
-    let Some(Registry {
-        config, entries, ..
-    }) = registry.as_mut()
-    else {
-        return;
-    };
+    let _held = PCI.lock();
+    quiet_assigned_for_reboot();
+}
 
-    for entry in entries {
-        if let Owner::Device(assignment) = &entry.owner
-            && !assignment.reset.needs_silence()
-        {
-            pci::stop_bus_master(config, entry.survey.function.address);
+/// Runs after the stop protocol sends an NMI to each peer that needs one.
+/// A halted CPU may still own PCI, so read the published decisions. Each config
+/// access selects its own address. The command read-back checks the write.
+pub(crate) fn quiet_assigned_for_reboot() {
+    let mut config = ConfigAccess;
+    for entry in published() {
+        if entry.quiet_on_reboot.load(Ordering::Acquire) {
+            pci::stop_bus_master_for_reboot(&mut config, entry.function.address);
         }
     }
+}
+
+#[cfg(feature = "device-hooks")]
+pub(super) fn will_quiet_on_reboot(address: pci::Address) -> bool {
+    published()
+        .iter()
+        .find(|entry| entry.function.address == address)
+        .is_some_and(|entry| entry.quiet_on_reboot.load(Ordering::Acquire))
+}
+
+#[cfg(feature = "test-cpu-start")]
+pub(crate) fn hold_pci_for_cpu_start(f: impl FnOnce()) {
+    let _held = PCI.lock();
+    f();
+}
+
+#[cfg(any(feature = "test-udev-restart", feature = "test-cpu-start"))]
+pub(crate) fn published_state(address: pci::Address) -> Option<DeviceState> {
+    published()
+        .iter()
+        .find(|entry| entry.function.address == address)?
+        .state(None)
 }
 
 /// What the end of a reset leaves to do for the device object.
@@ -926,6 +1026,7 @@ pub(crate) fn settle(address: pci::Address) -> Option<Settled> {
         #[cfg(feature = "device-hooks")]
         hooks::note(hooks::Event::Released);
     }
+    entry.publish();
     Some(settled)
 }
 
@@ -956,9 +1057,21 @@ pub(crate) fn set_withdrawal(address: pci::Address, next: Option<Withdrawal>) {
 
 /// Whether the teardown or the reset of any device has something to do now.
 pub(crate) fn has_due_reset() -> bool {
-    PCI.lock()
-        .as_ref()
-        .is_some_and(|registry| registry.entries.iter().any(Entry::is_due))
+    let now = crate::scheduler::clock::ticks();
+    #[cfg(feature = "device-hooks")]
+    let held = hooks::HOLD.load(Ordering::Relaxed);
+
+    published().iter().any(|entry| {
+        let due = entry.reset_due.load(Ordering::Acquire);
+        if due == RESET_FINISHED {
+            return true;
+        }
+        #[cfg(feature = "device-hooks")]
+        if held {
+            return false;
+        }
+        due <= now
+    })
 }
 
 /// The functions whose teardown or reset has something to do now. The lock is taken for
@@ -990,29 +1103,33 @@ pub(crate) fn step_reset(address: pci::Address) -> Option<Progress> {
         return None;
     };
 
-    (stage.is_in_reset() && withdrawal.is_none()).then(|| reset.step(&mut registry.config))
+    if !stage.is_in_reset() || withdrawal.is_some() {
+        return None;
+    }
+
+    if reset.starts_reset() {
+        // The reboot path must leave the function alone even if it stops
+        // this CPU immediately after the write that initiates the reset.
+        // Complete publication before the subsequent port I/O.
+        entry
+            .published
+            .quiet_on_reboot
+            .store(false, Ordering::SeqCst);
+    }
+    let result = reset.step(&mut registry.config);
+    entry.publish();
+    Some(result)
 }
 
 /// The state of the device `object`, which had this function.
 pub(crate) fn state(address: pci::Address, object: ObjectId) -> DeviceState {
-    States::lock().of(address, object)
-}
-
-/// The states of all devices, in one hold of `PCI`. A program chooses how many ranges
-/// it has in a row and what they show, so a look at all of them takes the lock once.
-pub(crate) struct States(LockGuard<'static, Option<Registry>>);
-
-impl States {
-    pub(crate) fn lock() -> Self {
-        #[cfg(feature = "device-hooks")]
-        hooks::LOOKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        Self(PCI.lock())
-    }
-
-    /// The state of the device `object`, which had this function.
-    pub(crate) fn of(&mut self, address: pci::Address, object: ObjectId) -> DeviceState {
-        entry_in(&mut self.0, address).map_or(DeviceState::Ended, |entry| entry.state_of(object))
-    }
+    #[cfg(feature = "device-hooks")]
+    hooks::LOOKS.fetch_add(1, Ordering::Relaxed);
+    published()
+        .iter()
+        .find(|entry| entry.function.address == address)
+        .and_then(|entry| entry.state(Some(object)))
+        .unwrap_or(DeviceState::Ended)
 }
 
 /// The record of function `index` of the boot scan, with the state of its
@@ -1058,6 +1175,7 @@ pub(crate) fn forget_assignment(address: pci::Address) {
         && let Owner::Device(_) = entry.owner
     {
         entry.owner = Owner::Nobody;
+        entry.publish();
     }
 }
 
@@ -1126,7 +1244,7 @@ pub(crate) fn check_ports(
 /// The end of the physical addresses of the CPU.
 fn physical_end() -> u64 {
     #[cfg(feature = "device-hooks")]
-    if hooks::NO_ADDRESSES.load(core::sync::atomic::Ordering::Relaxed) {
+    if hooks::NO_ADDRESSES.load(Ordering::Relaxed) {
         return 0;
     }
     arch::paging::physical_end()

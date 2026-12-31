@@ -10,7 +10,7 @@ use abi::memory::{CACHE_NORMAL, CACHE_UNCACHED, KIND_ANONYMOUS, KIND_DEVICE};
 use object_arena::ObjectId;
 
 use crate::arch::paging::UserSource;
-use crate::devices::registry::States;
+use crate::devices::registry;
 use crate::memory::Pages;
 use crate::scheduler::ThreadSet;
 
@@ -53,14 +53,14 @@ impl Registers {
         if space != self.space {
             return Err(AxiomError::AccessDenied);
         }
-        self.check_running(&mut States::lock())
+        self.check_running()
     }
 
     /// # Errors
     ///
     /// `NotFound` if the device is not running any more.
-    pub(super) fn check_running(&self, states: &mut States) -> Result<(), AxiomError> {
-        if states.of(self.address, self.device) != DeviceState::Running {
+    pub(super) fn check_running(&self) -> Result<(), AxiomError> {
+        if registry::state(self.address, self.device) != DeviceState::Running {
             return Err(AxiomError::NotFound);
         }
         Ok(())

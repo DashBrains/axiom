@@ -1173,3 +1173,67 @@ fn a_fadt_may_end_between_its_extended_fields_and_not_inside_one() {
         );
     }
 }
+
+fn local_apic(id: u8, flags: u32) -> [u8; 8] {
+    let [a, b, c, d] = flags.to_le_bytes();
+    [0, 8, 0, id, a, b, c, d]
+}
+
+fn local_x2apic(id: u32, flags: u32) -> [u8; 16] {
+    let [a, b, c, d] = id.to_le_bytes();
+    let [e, f, g, h] = flags.to_le_bytes();
+    [9, 16, 0, 0, a, b, c, d, e, f, g, h, 0, 0, 0, 0]
+}
+
+#[test]
+fn madt_processor_entries_have_a_complete_fixed_part() {
+    for valid in [local_apic(1, 1).as_slice(), local_x2apic(2, 1).as_slice()] {
+        let kind = valid[0];
+        for end in 2..valid.len() {
+            let mut entry = valid[..end].to_vec();
+            entry[1] = u8::try_from(end).unwrap();
+            assert_eq!(
+                madt(&madt_with(&[&entry])),
+                Err(Error::MadtEntryLength(kind)),
+                "entry type {kind}, length {end}"
+            );
+        }
+        let mut entry = valid.to_vec();
+        entry.push(0);
+        entry[1] += 1;
+        assert_eq!(
+            madt(&madt_with(&[&entry])),
+            Err(Error::MadtEntryLength(kind))
+        );
+    }
+}
+
+#[test]
+fn madt_uses_enabled_xapic_ids_once_in_table_order() {
+    let bytes = madt_with(&[
+        &local_apic(1, 2),
+        &local_x2apic(254, 1),
+        &local_apic(254, 1),
+        &local_apic(255, 1),
+        &local_x2apic(255, 1),
+        &local_x2apic(256, 1),
+        &local_apic(1, 3),
+        &local_x2apic(15, 0),
+        &local_apic(4, 1),
+        &local_x2apic(1, 1),
+    ]);
+    let table = madt(&bytes).unwrap();
+    assert_eq!(table.processor_entries(), 10);
+    assert_eq!(table.processor_ids().collect::<Vec<_>>(), [254, 1, 4]);
+}
+
+#[test]
+fn madt_processor_capacity_covers_all_destinations() {
+    let entries: Vec<_> = (0..=u8::MAX).rev().map(|id| local_apic(id, 1)).collect();
+    let mut entries: Vec<_> = entries.iter().map(<[u8; 8]>::as_slice).collect();
+    entries.extend(entries.clone());
+
+    let table = madt(&madt_with(&entries)).unwrap();
+    assert_eq!(table.processor_entries(), 512);
+    assert!(table.processor_ids().eq((0..u8::MAX).rev()));
+}

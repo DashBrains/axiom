@@ -90,6 +90,12 @@ impl MmioRegion {
         self.len
     }
 
+    /// Register address for an architecture entry that runs before it has a stack.
+    pub(crate) fn register32_address(&self, offset: usize) -> u64 {
+        self.pointer::<u32>(offset)
+            .map_or(0, |pointer| pointer.addr() as u64)
+    }
+
     /// The pointer to a `T` at `offset`, if it lies inside the region and
     /// its absolute address is naturally aligned: a region may start at any
     /// offset of its range, so alignment within the region is not enough.

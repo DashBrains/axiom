@@ -51,12 +51,15 @@ pub struct IoApicRoute {
 pub struct Madt {
     io_apics: [Option<IoApic>; MAX_IO_APICS],
     overrides: [Option<InterruptOverride>; MAX_OVERRIDES],
+    processor_ids: [u8; 255],
+    processor_count: usize,
+    processor_entries: usize,
 }
 
 impl Madt {
     pub const SIGNATURE: [u8; 4] = *b"APIC";
 
-    /// Decodes the I/O APICs and interrupt overrides.
+    /// Decodes the processors, I/O APICs and interrupt overrides.
     ///
     /// # Errors
     ///
@@ -75,6 +78,9 @@ impl Madt {
         let mut madt = Self {
             io_apics: [None; MAX_IO_APICS],
             overrides: [None; MAX_OVERRIDES],
+            processor_ids: [0; 255],
+            processor_count: 0,
+            processor_entries: 0,
         };
         let mut rest = bytes.get(MADT_FIXED_BYTES..).ok_or(Error::Truncated)?;
         while !rest.is_empty() {
@@ -89,6 +95,7 @@ impl Madt {
                 .split_at_checked(usize::from(length))
                 .ok_or(Error::MadtEntryLength(kind))?;
             match kind {
+                0 | 9 => madt.add_processor(kind, entry)?,
                 1 => madt.add_io_apic(entry)?,
                 2 => madt.add_override(entry)?,
                 _ => {}
@@ -97,6 +104,44 @@ impl Madt {
         }
 
         Ok(madt)
+    }
+
+    /// Processor entries in the table, including disabled and repeated entries.
+    pub const fn processor_entries(&self) -> usize {
+        self.processor_entries
+    }
+
+    /// Enabled processors with an xAPIC destination, in table order, once per ID.
+    pub fn processor_ids(&self) -> impl Iterator<Item = u8> + '_ {
+        self.processor_ids
+            .iter()
+            .take(self.processor_count)
+            .copied()
+    }
+
+    fn add_processor(&mut self, kind: u8, entry: &[u8]) -> Result<(), Error> {
+        let (id, flags) = match entry {
+            [0, _, _, id, a, b, c, d] => (u32::from(*id), [*a, *b, *c, *d]),
+            [9, _, _, _, a, b, c, d, e, f, g, h, _, _, _, _] => {
+                (u32::from_le_bytes([*a, *b, *c, *d]), [*e, *f, *g, *h])
+            }
+            _ => return Err(Error::MadtEntryLength(kind)),
+        };
+        self.processor_entries += 1;
+        if u32::from_le_bytes(flags) & 1 == 0 {
+            return Ok(());
+        }
+        let Ok(id) = u8::try_from(id) else {
+            return Ok(());
+        };
+        if id != u8::MAX
+            && !self.processor_ids().any(|seen| seen == id)
+            && let Some(slot) = self.processor_ids.get_mut(self.processor_count)
+        {
+            *slot = id;
+            self.processor_count += 1;
+        }
+        Ok(())
     }
 
     pub fn io_apics(&self) -> impl Iterator<Item = IoApic> + '_ {

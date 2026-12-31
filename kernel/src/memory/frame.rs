@@ -109,6 +109,21 @@ pub(crate) struct FrameAllocator {
 }
 
 impl FrameAllocator {
+    /// Reserves the five CPU startup frames before the allocator has handed out any RAM.
+    pub(crate) fn reserve_cpu_start(&mut self, start_limit: u64) -> Option<[Frame; 5]> {
+        debug_assert_eq!(self.allocated, 0);
+        let first = next_run(self.regions, 0)?.start;
+        let second = next_run(self.regions, first + FRAME_SIZE)?.start;
+        if first >= start_limit || second >= 0x1_0000_0000 || self.available() < 5 {
+            return None;
+        }
+
+        Some(core::array::from_fn(|_| match self.allocate() {
+            Some(frame) => frame,
+            None => panic!("the available startup frames disappeared"),
+        }))
+    }
+
     /// # Safety
     ///
     /// Memory in `Usable` regions must be unused by anything else, and at

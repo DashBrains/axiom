@@ -24,6 +24,7 @@ use crate::synchronization::{Lock, LockName};
     feature = "test-threads",
     feature = "test-smp-files",
     feature = "test-smp-holds",
+    feature = "test-cpu-start",
     feature = "test-smp-ipc"
 ))]
 pub(crate) use input::inject_input;
@@ -76,12 +77,18 @@ pub(crate) fn write_fmt(args: fmt::Arguments<'_>) {
     }
 }
 
+#[cfg(feature = "test-cpu-start")]
+pub(crate) fn hold_for_cpu_start(f: impl FnOnce()) {
+    let _held = CONSOLE.lock();
+    f();
+}
+
 /// Writes formatted output without waiting for the console lock. For
 /// exception and panic paths only: output may interleave with a writer that
 /// was interrupted mid-line.
 pub(crate) fn force_write_fmt(args: fmt::Arguments<'_>) {
     // SAFETY: serial output touches no memory the kernel uses. A writer
-    // interrupted on the single CPU may leave interleaved output, which
+    // interrupted mid-line may leave a partial line, which
     // emergency reporting accepts.
     let mut port = unsafe { SerialPort::unlocked() };
     port.write_emergency_args(args);

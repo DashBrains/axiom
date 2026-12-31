@@ -183,6 +183,7 @@ struct Memory {
     physical_memory_offset: u64,
     framebuffer: Option<Range<u64>>,
     frames: FrameAllocator,
+    cpu_start: Option<[Frame; 5]>,
     page_table: KernelPageTable,
     /// Roots of live address spaces; only these (and the kernel's own
     /// table) may be activated.
@@ -221,6 +222,12 @@ pub(crate) fn init(data: &BootData) -> Result<(), MemoryError> {
     // MEMORY is still empty under the lock, so this is the map's only
     // allocator.
     let mut frames = unsafe { FrameAllocator::new(regions) };
+    let start_limit = if cfg!(feature = "test-cpu-start-no-frame") {
+        FRAME_SIZE
+    } else {
+        0x10_0000
+    };
+    let cpu_start = frames.reserve_cpu_start(start_limit);
     // SAFETY: `BootData` guarantees that all physical memory is mapped at
     // `offset`; MEMORY is empty, so no other KernelPageTable exists.
     let mut page_table = unsafe { KernelPageTable::active(offset) }?;
@@ -239,6 +246,7 @@ pub(crate) fn init(data: &BootData) -> Result<(), MemoryError> {
         physical_memory_offset: offset,
         framebuffer,
         frames,
+        cpu_start,
         page_table,
         spaces: [0; MAX_ADDRESS_SPACES],
         space_count: 0,
@@ -247,6 +255,42 @@ pub(crate) fn init(data: &BootData) -> Result<(), MemoryError> {
         dma_pages: 0,
     });
     Ok(())
+}
+
+/// Writes and maps the startup page while nobody can execute it yet.
+pub(crate) fn prepare_cpu_start(
+    write: impl FnOnce(&mut [u8; FRAME_BYTES], u32, u32),
+) -> Option<u8> {
+    let mut memory = MEMORY.lock();
+    let memory = memory.as_mut()?;
+    let frames = memory.cpu_start.as_ref()?;
+    Some(memory.page_table.prepare_cpu_start(frames, write))
+}
+
+/// Returns the startup frames once no CPU can enter or still use their mapping.
+pub(crate) fn release_cpu_start() {
+    let mut memory = MEMORY.lock();
+    if let Some(memory) = memory.as_mut()
+        && let Some(frames) = memory.cpu_start.take()
+    {
+        for frame in frames {
+            memory.page_table.fill_frame(&frame, |bytes| bytes.fill(0));
+            assert_eq!(memory.frames.free(frame), Ok(()));
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "test-cpu-start",
+    feature = "test-cpu-start-late",
+    feature = "test-cpu-start-no-frame"
+))]
+pub(crate) fn cpu_start_reserved() -> usize {
+    MEMORY
+        .lock()
+        .as_ref()
+        .and_then(|memory| memory.cpu_start.as_ref())
+        .map_or(0, |frames| frames.len())
 }
 
 fn framebuffer_range(
@@ -347,7 +391,7 @@ pub(crate) fn give_back(taken: alloc::vec::Vec<Frame>) {
 }
 
 /// Translates a kernel virtual address to its physical address.
-#[cfg(feature = "test-memory")]
+#[cfg(any(feature = "test-memory", feature = "test-cpu-start"))]
 pub(crate) fn translate(virt: u64) -> Option<u64> {
     MEMORY.lock().as_ref()?.page_table.translate(virt)
 }

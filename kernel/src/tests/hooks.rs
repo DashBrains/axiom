@@ -493,6 +493,7 @@ pub(super) fn turns_until(mut done: impl FnMut() -> bool) -> bool {
     feature = "test-udev-driver",
     feature = "test-udev-negative",
     feature = "test-udev-reset",
+    feature = "test-cpu-start",
     feature = "test-udev-restart",
     feature = "test-udev-set",
     feature = "test-udev-stop",
