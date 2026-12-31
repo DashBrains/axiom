@@ -861,7 +861,8 @@ pub(crate) fn registers(
 /// begun can still have it on from the firmware.
 ///
 /// For the thread that restarts the machine, which holds no lock and does not give
-/// up the CPU before that.
+/// up the CPU before that. It takes `PCI`, so it cannot run after a halt of other
+/// CPUs that can hold it (ADR 0062).
 pub(crate) fn quiet_assigned() {
     let mut registry = PCI.lock();
     let Some(Registry {
