@@ -89,7 +89,7 @@ Ubuntu 24.04 jobs, and a fourth job for the release cases:
   Ubuntu 24.04 image. `tools/ci.sh checks` runs the ext4 Rust tests,
   which read the committed volumes, without these tools.
 - `tools/ci.sh miri` runs the host tests of `virtio-core`, `virtio-blk`,
-  `virtio-net`, `program-heap`, and the runtime lock fixture under Miri. The
+  `virtio-net`, `disk-protocol`, `program-heap`, and the runtime lock fixture under Miri. The
   wrap tests use fewer requests there, the simulated block disk is smaller, and
   the heap tests use fewer sizes and rounds. `program-heap` adds about half a
   minute.
@@ -158,7 +158,7 @@ made-up device and clock, and holds the tests of every check.
 
 ### Device access cases
 
-Run `tools/test-serial.sh udev-reset udev-stop udev-restart udev-blk udev-set udev-negative` to exercise the
+Run `tools/test-serial.sh udev-reset udev-stop udev-restart udev-blk udev-driver udev-set udev-negative` to exercise the
 calls for devices through ring 3. The cases have the two disks of `device-reset`. The first one has an
 MSI-X table of 12 entries, which is more than the 8 interrupts that a device can have.
 `udev-negative` also has a VirtIO entropy device that says it is one of several
@@ -194,6 +194,24 @@ With one more object it starts a read that does not end, and writes the addresse
 `device_pin` into that object. For this case the runner limits the disk to 512 bytes in a second, after
 a first amount of 100 KiB. The program reads more than that at first, so the disk holds its next read back
 for minutes. The test kernel ends the program meanwhile.
+
+`udev-driver` runs a driver outside the kernel, `tests/kernel/disk-driver`, and its client,
+`tests/kernel/disk-client`. The test kernel sends the client jobs as text, such as `write 384 64 1`.
+For checks that need a request in flight, the driver publishes it and the test controls when
+the disk is notified. Afterward the host compares `big.bin` and `copy.bin` on the writable
+volume using `mkfatdisk --read`, and the sectors from 1,024 on of
+`target/test-port-disk-1.img`. `cargo test -p disk-protocol` gives the parser of the requests random and
+changed messages.
+
+The last part of the case measures reads through this driver and through the one of the kernel. It prints
+the least, median, and most time for the samples. For client jobs it prints totals from
+dispatch through receipt of the timing report for calls, switches, and interrupts. A debug build makes 50 requests of each kind, to check that the measurement works, and a release build
+1,000. No check depends on a time. For numbers that mean something, run it alone on an idle host:
+
+```sh
+tools/test-serial.sh --release udev-driver
+grep -a -E 'times in us|calls|in the kernel' target/test-serial-udev-driver.log
+```
 
 `NewOwner` in `kernel/src/tests/devices/pins.rs` shows whether a frame is free. It takes every free frame
 up to the ones that a case watches, and counts how many of these are among them.
@@ -710,8 +728,9 @@ These notes cover the implementation through 0.8.0. The
   instead of 0 in a child's `..`. Compare entries by name and count free
   space with `fat32`. Accept both root-parent encodings.
 - Sync at explicit `sync`, last close of a written description, namespace
-  changes on `/disk`, and kernel-shell reboot. Closing only logs a sync
-  failure. Call and check `sync` when durability matters. FAT32 refuses
+  changes on `/disk`, standalone `truncate`, the undoing of a changing open,
+  and kernel-shell reboot. A change and its sync share the same disk turn.
+  Closing only logs a sync failure. Call and check `sync` when durability matters. FAT32 refuses
   unlink or rename of an open node and rename over an open target with
   `Busy`. RamFs allows open-file unlink and rename.
 - A failed FAT32 write or flush, or `Io` or `Corrupted` after the first
@@ -721,6 +740,10 @@ These notes cover the implementation through 0.8.0. The
   fail reads, so caches can change where an operation stops. Test truncate
   to zero and removal of long-name entries directly. Random structural
   checks missed those paths.
+- Run `tools/test-serial.sh smp-files` for ordered file positions, disk
+  handover to both user threads and the reaper, reserved slots in `open`,
+  marks racing with file operations, and a reboot beside queued writes.
+  The host checks the FAT32 volume after the guest resets.
 - Each QEMU case gets an isolated data-disk attachment. Only a case's
   later boots reuse its writable image. `block` and `shell` use the
   writable block fixture. FAT cases with mutations use dedicated writable

@@ -150,6 +150,10 @@ case "$suffix" in
         packages+=(user-devicetest)
         programs+=(user-devicetest)
         ;;
+    -test-udev-driver)
+        packages+=(user-disk-driver user-disk-client)
+        programs+=(user-disk-driver user-disk-client)
+        ;;
     -test-mem-program | -test-msg)
         packages+=(user-memtest)
         programs+=(user-memtest)

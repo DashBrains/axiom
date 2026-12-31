@@ -35,6 +35,7 @@ virtio-net = { path = "../drivers/network/virtio-net" }
 # Service protocols for guest test cases only.
 word-count = { path = "../protocols/word-count", optional = true }
 net-protocol = { path = "../protocols/network", optional = true }
+disk-protocol = { path = "../tests/kernel/disk-protocol", optional = true }
 # The test data disk fixture, for the `block` case only.
 mkdatadisk = { path = "../tools/mkdatadisk", optional = true }
 linked_list_allocator = { version = "=0.10.6", default-features = false }
@@ -126,6 +127,7 @@ test-threads-negative = ["thread-hooks", "proxy-siblings"]
 test-thread-program = ["user-page-hooks"]
 test-tls = ["user-page-hooks"]
 test-udev-blk = ["thread-hooks", "proxy-siblings", "device-hooks"]
+test-udev-driver = ["thread-hooks", "proxy-siblings", "device-hooks", "dep:disk-protocol"]
 test-udev-reset = ["thread-hooks", "proxy-siblings", "device-hooks"]
 test-udev-negative = ["thread-hooks", "proxy-siblings", "device-hooks"]
 test-udev-stop = ["thread-hooks", "proxy-siblings", "device-hooks"]
@@ -135,6 +137,7 @@ test-futex = ["thread-hooks", "proxy-siblings"]
 test-smp-lock = ["thread-hooks"]
 test-cpu-data = ["qemu-test"]
 test-exceptions = ["user-page-hooks"]
+test-smp-files = ["thread-hooks", "proxy-siblings"]
 test-smp-holds = ["thread-hooks", "proxy-siblings"]
 test-smp-ipc = ["thread-hooks", "proxy-siblings"]
 test-smp-unmap = ["thread-hooks", "proxy-siblings"]

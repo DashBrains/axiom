@@ -1,4 +1,4 @@
-//! The one form in which a user thread waits (S6).
+//! Wait rounds for kernel objects (S6). File turns use their own ticket queue.
 //!
 //! A wait is a loop of rounds. Each round runs in one hold of `OBJECTS`.
 //!
@@ -218,7 +218,9 @@ impl Wait {
                 | Block::Device { .. }
                 | Block::Interrupt { .. }
                 | Block::Set { .. }
-                | Block::Word { .. },
+                | Block::Word { .. }
+                | Block::Turn
+                | Block::CleanupTurn { .. },
             )
             | None => None,
         };
@@ -302,11 +304,19 @@ pub(crate) fn until_gone(id: ObjectId) -> Result<(), CallError> {
 ///
 /// The error of the round, and [`CallError::Ended`] if the thread is marked.
 pub(crate) fn until<R>(
+    round: impl FnMut(&mut ObjectArena, &mut Wait) -> Result<R, Pause>,
+) -> Result<R, CallError> {
+    until_after_round(round, || {})
+}
+
+fn until_after_round<R>(
     mut round: impl FnMut(&mut ObjectArena, &mut Wait) -> Result<R, Pause>,
+    mut after_round: impl FnMut(),
 ) -> Result<R, CallError> {
     let mut wait = Wait::new();
     loop {
         let outcome = wait.hold(&mut round)?;
+        after_round();
         #[cfg(feature = "user-page-hooks")]
         crate::tests::hooks::after_round();
 
@@ -320,23 +330,33 @@ pub(crate) fn until<R>(
 }
 
 /// Runs `round` once. `None` means that it had no effect, and that the wait it
-/// asked for is over. If that wait ended without the page, `round` runs again to
-/// settle the outcome after its checks.
+/// asked for is over. `after` runs outside the first hold so the caller can
+/// release resources before parking. If the wait ended without the page,
+/// `round` runs again to settle the outcome after its checks.
 ///
 /// # Errors
 ///
 /// As for [`until`].
 pub(crate) fn once<R>(
     mut round: impl FnMut(&mut ObjectArena, &mut Wait) -> Result<R, Pause>,
+    after: impl FnOnce(),
 ) -> Result<Option<R>, CallError> {
     let mut has_parked = false;
-    until(|arena, wait| {
-        if has_parked && wait.outcome.is_none() {
-            return Ok(None);
-        }
+    let mut after = Some(after);
+    until_after_round(
+        |arena, wait| {
+            if has_parked && wait.outcome.is_none() {
+                return Ok(None);
+            }
 
-        let outcome = round(arena, wait);
-        has_parked = matches!(outcome, Err(Pause::Park(_)));
-        outcome.map(Some)
-    })
+            let outcome = round(arena, wait);
+            has_parked = matches!(outcome, Err(Pause::Park(_)));
+            outcome.map(Some)
+        },
+        || {
+            if let Some(after) = after.take() {
+                after();
+            }
+        },
+    )
 }

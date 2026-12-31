@@ -3,8 +3,10 @@
 //!
 //! - **Transport:** the platform maps the device's capability regions and
 //!   hands them over as [`Registers`] (volatile MMIO in the kernel, a
-//!   simulated device in the host tests). Interrupts are not used; requests
-//!   are polled against a caller-supplied [`Deadline`].
+//!   simulated device in the host tests).
+//! - **Waiting:** the caller supplies a [`Wait`], which says how to wait for a
+//!   request and for how long: the kernel polls, and a driver outside it blocks
+//!   until the device's interrupt.
 //! - **Memory:** the driver owns a fixed set of DMA pages ([`Pages`]): one
 //!   holds the descriptor table and both rings, one the request header and
 //!   status byte, and the rest bounce data. Caller buffers are copied in and
@@ -16,7 +18,9 @@
 //!   byte is a known value.
 //! - **Failure:** a timeout or a malformed completion resets the device,
 //!   which stops it from touching the pages. The driver then refuses
-//!   requests (`Failed`) until [`VirtioBlk::reinitialize`] succeeds.
+//!   requests (`Failed`) until [`VirtioBlk::reinitialize`] succeeds. It also
+//!   refuses them when the device was taken away (`Gone`), but does not touch
+//!   the registers then, because they may be gone too.
 
 #![cfg_attr(not(test), no_std)]
 #![expect(unsafe_code, reason = "volatile access to the driver's DMA pages")]
@@ -24,10 +28,9 @@
 
 use core::fmt;
 pub use virtio_core::{
-    AVAIL, CAP_COMMON, CAP_DEVICE, CAP_ISR, CAP_NOTIFY, Capability, DESC, DESC_NEXT, DESC_WRITE,
-    Deadline, DmaPage, F_VERSION_1, PAGE_SIZE, Regions, Registers, STATUS_ACKNOWLEDGE,
-    STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FAILED, STATUS_FEATURES_OK, STATUS_NEEDS_RESET, USED,
-    common,
+    AVAIL, DESC, DESC_NEXT, DESC_WRITE, DmaPage, F_VERSION_1, PAGE_SIZE, Regions, Registers,
+    STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FAILED, STATUS_FEATURES_OK,
+    STATUS_NEEDS_RESET, USED, common,
 };
 
 use virtio_core::{Buffer, QueueSetup, SetupError, SplitQueue, Transport, dma};
@@ -90,6 +93,39 @@ pub struct Pages {
     pub data: [DmaPage; DATA_PAGES],
 }
 
+/// How the driver waits until the device has completed a request.
+pub trait Wait {
+    /// The entry of the device's interrupt table that the implementation waits on. `None`
+    /// if it polls. The driver asks for it at each initialization.
+    fn vector(&self) -> Option<u16>;
+
+    /// Starts the time limit of one request. The device does not know the request yet, so
+    /// an interrupt from now on can be the one for it.
+    ///
+    /// # Errors
+    ///
+    /// `Gone` if the device was taken away. The request is not made then.
+    fn begin(&mut self) -> Result<(), WaitError>;
+
+    /// Returns when it is worth looking at the queue again. The driver has just looked, and
+    /// the request was not complete. A return without a completion does no harm.
+    ///
+    /// # Errors
+    ///
+    /// `Expired` after the time limit, and `Gone` if the device was taken away.
+    fn wait(&mut self) -> Result<(), WaitError>;
+}
+
+/// Why a [`Wait`] ended without the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitError {
+    /// The time limit is over. The driver resets the device.
+    Expired,
+    /// The device was taken away, and its registers with it. The driver does not touch it
+    /// any more.
+    Gone,
+}
+
 /// Why initialization or a request failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -108,6 +144,8 @@ pub enum Error {
     UnstableConfig,
     /// The device reported `NEEDS_RESET` or `FAILED` during setup.
     DeviceFailed,
+    /// The device did not take the entry of its interrupt table.
+    VectorRefused,
     /// The sector range is outside the device.
     OutOfRange,
     /// The buffer is empty, not a whole number of sectors, or longer than
@@ -125,8 +163,11 @@ pub enum Error {
     DeviceUnsupported,
     /// The completion broke the protocol; the device was reset.
     Malformed(Malformed),
-    /// An earlier timeout or malformed completion reset the device;
-    /// `reinitialize` first.
+    /// The device was taken away. Nobody knows whether it completed the
+    /// request.
+    Gone,
+    /// An earlier timeout or malformed completion reset the device, or it was
+    /// taken away; `reinitialize` first.
     Failed,
 }
 
@@ -140,6 +181,7 @@ impl fmt::Display for Error {
             Self::BadQueue => f.write_str("queue 0 is missing or too small"),
             Self::UnstableConfig => f.write_str("the device configuration kept changing"),
             Self::DeviceFailed => f.write_str("the device reported NEEDS_RESET or FAILED"),
+            Self::VectorRefused => f.write_str("the device did not take the interrupt"),
             Self::OutOfRange => f.write_str("the sector range is outside the device"),
             Self::BadLength => f.write_str("the buffer length is not a valid request size"),
             Self::ReadOnly => f.write_str("the device is read-only"),
@@ -148,6 +190,7 @@ impl fmt::Display for Error {
             Self::IoError => f.write_str("the device reported an I/O error"),
             Self::DeviceUnsupported => f.write_str("the device rejected the request type"),
             Self::Malformed(malformed) => write!(f, "malformed completion: {malformed}"),
+            Self::Gone => f.write_str("the device was taken away"),
             Self::Failed => f.write_str("the device was reset and must be reinitialized"),
         }
     }
@@ -165,6 +208,7 @@ impl From<SetupError> for Error {
             SetupError::BadQueue => Self::BadQueue,
             SetupError::UnstableConfig => Self::UnstableConfig,
             SetupError::DeviceFailed => Self::DeviceFailed,
+            SetupError::VectorRefused => Self::VectorRefused,
         }
     }
 }
@@ -221,6 +265,7 @@ pub enum Fault {
 enum State {
     Ready,
     Failed,
+    Gone,
 }
 
 /// Which way data moves.
@@ -258,10 +303,9 @@ struct Request {
 }
 
 /// The driver.
-pub struct VirtioBlk<R: Registers, D: Deadline> {
+pub struct VirtioBlk<R: Registers, W: Wait> {
     transport: Transport<R>,
-    /// Starts the time limit of one request.
-    deadline: fn() -> D,
+    wait: W,
     pages: Pages,
     queue: SplitQueue,
     notify_offset: usize,
@@ -271,9 +315,9 @@ pub struct VirtioBlk<R: Registers, D: Deadline> {
     requests: u64,
 }
 
-impl<R: Registers, D: Deadline> VirtioBlk<R, D> {
-    /// Resets and initializes the device. Each request then polls until it
-    /// completes or a deadline from `deadline` expires.
+impl<R: Registers, W: Wait> VirtioBlk<R, W> {
+    /// Resets and initializes the device. Each request then waits with `wait`
+    /// until it completes or the time limit is over.
     ///
     /// # Safety
     ///
@@ -284,19 +328,15 @@ impl<R: Registers, D: Deadline> VirtioBlk<R, D> {
     /// # Errors
     ///
     /// Any [`Error`] from setup: a region too small, a reset that does not
-    /// finish, a legacy-only device, rejected features, or a missing or
-    /// too small queue.
-    pub unsafe fn new(
-        regions: Regions<R>,
-        pages: Pages,
-        deadline: fn() -> D,
-    ) -> Result<Self, Error> {
+    /// finish, a legacy-only device, rejected features, a missing or too small
+    /// queue, or a refused interrupt.
+    pub unsafe fn new(regions: Regions<R>, pages: Pages, wait: W) -> Result<Self, Error> {
         let transport = Transport::new(regions, 8)?;
         // SAFETY: the caller's contract covers the queue page.
         let queue = unsafe { SplitQueue::new(pages.queue, 1) };
         let mut driver = Self {
             transport,
-            deadline,
+            wait,
             pages,
             queue,
             notify_offset: 0,
@@ -330,17 +370,22 @@ impl<R: Registers, D: Deadline> VirtioBlk<R, D> {
         self.requests
     }
 
-    /// Whether a timeout or malformed completion reset the device.
+    /// Whether a timeout or malformed completion reset the device, or it was
+    /// taken away.
     pub fn failed(&self) -> bool {
-        self.state == State::Failed
+        self.state != State::Ready
     }
 
-    /// Resets the device and sets it up again (after `Failed`).
+    /// Resets the device and sets it up again.
     ///
     /// # Errors
     ///
-    /// The same setup errors as [`VirtioBlk::new`].
+    /// `Gone` if the device was taken away, and the setup errors of [`VirtioBlk::new`].
     pub fn reinitialize(&mut self) -> Result<(), Error> {
+        if self.state == State::Gone {
+            return Err(Error::Gone);
+        }
+
         self.initialize()
     }
 
@@ -351,7 +396,7 @@ impl<R: Registers, D: Deadline> VirtioBlk<R, D> {
     /// `BadLength` if `buffer` is empty, not a whole number of sectors, or
     /// longer than [`MAX_SECTORS`]; `OutOfRange` past the device's end;
     /// `Failed` after an earlier reset; otherwise the request errors
-    /// (`Timeout`, `IoError`, `DeviceUnsupported`, `Malformed`).
+    /// (`Timeout`, `IoError`, `DeviceUnsupported`, `Malformed`, `Gone`).
     pub fn read(&mut self, sector: u64, buffer: &mut [u8]) -> Result<(), Error> {
         let len = self.check_range(sector, buffer.len())?;
         self.request(Request {
@@ -375,6 +420,9 @@ impl<R: Registers, D: Deadline> VirtioBlk<R, D> {
             return Err(Error::ReadOnly);
         }
         let len = self.check_range(sector, buffer.len())?;
+        if self.failed() {
+            return Err(Error::Failed);
+        }
 
         self.copy_in(buffer);
         self.request(Request {
@@ -480,12 +528,17 @@ impl<R: Registers, D: Deadline> VirtioBlk<R, D> {
     }
 
     fn setup(&mut self) -> Result<(), Error> {
+        let vector = self.wait.vector();
         let features = self.transport.negotiate(SUPPORTED)?;
+        if vector.is_some() {
+            self.transport.silence_config()?;
+        }
         let (size, notify) = self.transport.setup_queue(&QueueSetup {
             index: 0,
             limit: QUEUE_SIZE,
             minimum: CHAIN,
             page: self.pages.queue,
+            vector,
         })?;
         let capacity = self.transport.read_config(|device| {
             (u64::from(device.read32(4)) << 32) | u64::from(device.read32(0))
@@ -517,7 +570,7 @@ impl<R: Registers, D: Deadline> VirtioBlk<R, D> {
             sector,
             direction,
         } = request;
-        let mut deadline = (self.deadline)();
+        self.wait.begin().map_err(|error| self.given_up(error))?;
 
         let header = self.pages.header;
         put32(header, HEADER, kind);
@@ -557,11 +610,7 @@ impl<R: Registers, D: Deadline> VirtioBlk<R, D> {
                 Ok(None) => {}
                 Err(malformed) => return Err(self.malformed(malformed.into())),
             }
-            if deadline.expired() {
-                self.reset_and_ignore_failure();
-                return Err(Error::Timeout);
-            }
-            core::hint::spin_loop();
+            self.wait.wait().map_err(|error| self.given_up(error))?;
         };
         if used.head != head {
             return Err(self.malformed(Malformed::UsedId));
@@ -620,6 +669,20 @@ impl<R: Registers, D: Deadline> VirtioBlk<R, D> {
         }
 
         chain
+    }
+
+    /// Ends the use of the device after a wait without a completion.
+    fn given_up(&mut self, error: WaitError) -> Error {
+        match error {
+            WaitError::Expired => {
+                self.reset_and_ignore_failure();
+                Error::Timeout
+            }
+            WaitError::Gone => {
+                self.state = State::Gone;
+                Error::Gone
+            }
+        }
     }
 
     fn malformed(&mut self, kind: Malformed) -> Error {

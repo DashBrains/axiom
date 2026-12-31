@@ -32,4 +32,6 @@ readonly AXIOM_PROGRAMS=(
     user-host user-nc user-fetch user-date user-crash
 )
 # Packages whose programs only a test case packs.
-readonly AXIOM_TEST_PACKAGES=(user-devicetest user-memtest user-threadtest)
+readonly AXIOM_TEST_PACKAGES=(
+    user-devicetest user-disk-client user-disk-driver user-memtest user-threadtest
+)

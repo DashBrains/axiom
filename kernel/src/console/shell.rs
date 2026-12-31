@@ -16,6 +16,7 @@ use shell_core::{Command, Console, Host, Invocation, Shell};
 use crate::scheduler::task::{Executor, Task, TaskContext};
 use abi::{Handle, ObjectKind};
 
+use crate::filesystem::turn::{Target, Turn};
 use crate::process::UserReturn;
 use crate::process::loader;
 use crate::process::loader::LoadError;
@@ -236,11 +237,16 @@ fn sector_command(inv: &mut Invocation<'_, Kernel>) {
 fn reboot(inv: &mut Invocation<'_, Kernel>) {
     // Leave the disk clean; a failed sync leaves it marked unclean, so the
     // next boot mounts it read-only.
-    if let Err(error) = filesystem::sync() {
+    let Ok(_turn) = Turn::take(Target::Disk) else {
+        panic!("the kernel thread cannot be marked");
+    };
+    if let Err(error) = filesystem::on_disk(|fs| filesystem::sync_volume(fs)) {
         inv.print(format_args!("reboot: /disk sync failed ({error:?})\n"));
     }
     inv.print(format_args!("rebooting\n"));
     devices::registry::quiet_assigned();
+    #[cfg(feature = "test-smp-files")]
+    crate::tests::smp_files::at(crate::tests::smp_files::Point::BeforeReset);
     arch::reboot();
 }
 

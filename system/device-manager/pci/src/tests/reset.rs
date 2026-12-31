@@ -169,7 +169,7 @@ impl Device {
     }
 }
 
-impl ConfigSpace for Device {
+impl ConfigRead for Device {
     fn read32(&mut self, register: Register) -> u32 {
         assert_eq!(register.address, ADDRESS);
         if !self.answers() {
@@ -183,7 +183,9 @@ impl ConfigSpace for Device {
             _ => value,
         }
     }
+}
 
+impl ConfigSpace for Device {
     fn write32(&mut self, register: Register, value: u32) {
         if !self.answers() {
             return;

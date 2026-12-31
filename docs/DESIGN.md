@@ -143,7 +143,8 @@ and the I/O APIC serial route. The kernel can bind a PCI endpoint to a single
 MSI or MSI-X message, whose vector stays reserved until reboot. The APIC test
 uses both modes. An assigned device can have up to 8 MSI-X messages, and their
 vectors are used again after its reset. The block and network drivers of the
-kernel poll for completions.
+kernel poll for completions. The disk driver of a test case is a program and sleeps until its
+interrupt.
 [x86-64 interrupt design](adr/0055-x86-64-interrupts-and-acpi.md)
 
 The first ARM64 kernel uses its own UEFI loader, an interim EL1 handoff, and
@@ -877,15 +878,17 @@ Axiom begins with a small collection of explicit scheduling classes.
 
 The scheduler supports multiple CPU cores and CPU affinity. Today it runs on one core. These parts
 are ready for up to 8: its data and its switch, the copies of user memory, the changes of page tables,
-the end of a process beside the calls of its threads, and the console input. NUMA awareness and
+the end of a process beside the calls of its threads, the file turns, and the console input. NUMA awareness and
 priority inheritance are goals without a planned release. Axiom promises no hard real-time guarantee
 before one is proven.
 
 The kernel starts with one lock around its shared state. That lock is never
 held across a blocking path, a page fault, a wait for a pager, or a wait for
 another CPU. Measurements decide whether it is split later. Today `OBJECTS` is this
-lock. Memory, the heap, the scheduler, devices, the file system, the console output, and whoever
-takes the console input have small locks of their own, all in one order.
+lock. Memory, the heap, the scheduler, the device registry, the network
+driver, and the console have small locks of their own, all in one order.
+The kernel lock protects the owners and waiters of file turns. File calls
+park for those turns and poll the disk outside the kernel lock.
 [Several CPUs behind one kernel lock](adr/0062-several-cpus.md) describes the design.
 
 One architectural decision is **not to allow arbitrary external code to
@@ -1243,7 +1246,8 @@ The kernel provides controlled mechanisms for:
 The kernel can assign a device today, map its registers for the driver, deliver
 its interrupts, and pin memory for it. When the use ends, it takes the registers
 and interrupts away, resets the device, and only then lets go of the memory. Only
-test images use this. Ports come next
+test images use this. One of them has a driver for a VirtIO disk. While serving its client, it holds
+its device, the interrupt, and the client channel. Ports come next
 ([ADR 0060](adr/0060-device-access-from-user-space.md)).
 
 A driver receives the authority needed to operate its assigned device.

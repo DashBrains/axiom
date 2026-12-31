@@ -241,11 +241,19 @@ and resolves the path beneath that base, then calls the backend through
 `vfs::FileSystem`, which takes node IDs and single names. An open file object
 pins its node and holds the offset and append mode shared by duplicated
 handles. Reads and writes on that object need no fresh pathname lookup.
+They take its turn before the namespace and disk turn. Both turn queues
+hand ownership directly to the earliest waiter. The kernel thread joins
+the disk queue for shell and reaper work. It can dispatch user threads
+while waiting for its turn. A read releases its turns before a pager wait.
 
 The kernel mounts the data disk's FAT32 volume at `/disk` under its RAM root. At most 128
 files and directories are open there at once, for all programs together.
 The RAM and FAT32 backends share the node interface. On-disk updates use
-documented write and sync ordering. The kernel mounts an unclean FAT32 volume
+documented write and sync ordering. A creating or truncating open reserves its
+object and handle slots before changing the volume. An ended open returns
+both slots, unpins the node, and syncs any completed change in its disk turn.
+A namespace change and its sync share a turn, and `reboot` keeps that turn
+through reset. The kernel mounts an unclean FAT32 volume
 read-only. The VFS and the raw syscall ABI both expose filesystem operations
 in this release.
 
@@ -376,6 +384,11 @@ entries behind these bits to the ready list and then checks the counts. An event
 `objects/interrupt_entries.rs` brings them to the entries.
 [Interrupts in sets](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#interrupts)
 
+One test program, `disk-driver`, is a whole driver outside the kernel. It uses the library `virtio-blk` as
+the kernel does, waits for its interrupt instead of polling, and serves one client over a channel and
+32 KiB of shared memory. [The first driver](adr/0060-device-access-from-user-space.md#the-first-driver)
+has its design and what a request costs. `/disk` stays with the driver of the kernel.
+
 `device_start` also turns MSI-X and bus mastering on, and the end of the use turns both off in its first
 hold. **Without an IOMMU, a driver can then make its device read and write all memory**, that of the kernel
 included, and raise any interrupt. The kernel trusts it with the whole machine and says so in the boot
@@ -498,13 +511,16 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   the validation and programming of message capabilities, the steps of a
   confirmed reset, and the checks before a function, its registers, or its
   ports are given out
-  ([ADR 0060](adr/0060-device-access-from-user-space.md)). The x86-64 adapter binds and counts
-  message vectors. `drivers/` owns the VirtIO libraries and
+  ([ADR 0060](adr/0060-device-access-from-user-space.md)). It also finds the registers of a VirtIO
+  device, and needs only the right to read configuration space for that. The x86-64 adapter binds and counts
+  message vectors. `drivers/` owns the VirtIO libraries, which the kernel and programs share, and
   `drivers/display/boot-text` owns the host-tested renderer. The x86-64 adapter
   owns the framebuffer mapping and volatile writes.
   `tools/debugger` owns the host decoder and uses the renderer's font. Kernel
   glue sits in
   `kernel/src/`.
+- `tests/kernel/` owns the programs that only test cases pack. `disk-driver/` and
+  `disk-client/` speak the private protocol in `disk-protocol/`, which has host tests.
 - `kernel/acpi-tables/` validates copies of ACPI tables and resolves table
   selection and ISA overrides. Its host tests use captured firmware bytes.
   The x86-64 boot path uses it to read the interrupt and timer tables.

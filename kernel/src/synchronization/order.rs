@@ -22,8 +22,8 @@ macro_rules! lock_order {
     };
 }
 
-// The rank of each lock is ten times that of ADR 0062, where 41 and 42 are its
-// ranks 4a and 4b. A CPU takes a lock only if its rank is above those of all
+// The rank of each lock is ten times that of ADR 0062.
+// A CPU takes a lock only if its rank is above those of all
 // locks that it holds, so it holds at most one of each rank.
 lock_order! {
     /// `process::services::RUNNING`
@@ -34,10 +34,6 @@ lock_order! {
     Pci: 30,
     /// `devices::net::NET`
     Net: 40,
-    /// `filesystem::FS`
-    FileSystem: 41,
-    /// `devices::block::BLOCK`
-    Block: 42,
     /// `memory::MEMORY`
     Memory: 50,
     /// `memory::heap::ALLOCATOR`

@@ -508,10 +508,21 @@ impl Filling {
 }
 
 fn disk_full(c: &mut Checks, p: &mut Proxy, root: Handle) {
-    let free_before = free();
+    p.mkdir(root, "disk/packed").expect("one directory cluster");
+    let names: Vec<_> = (0..14)
+        .map(|n| alloc::format!("disk/packed/F{n:02}.TXT"))
+        .collect();
+    for name in &names {
+        let file = p.open(root, name, CREATE | WRITE).expect("one short entry");
+        p.close(file).expect("close short entry");
+    }
+
     let file = p
         .open(root, "disk/full.bin", CREATE | READ | WRITE)
         .expect("create full.bin");
+    // Creating the name can extend the parent directory. Unlink returns the
+    // file's data clusters.
+    let free_before = free();
     let mut filling = Filling {
         file,
         written: Vec::new(),
@@ -531,8 +542,29 @@ fn disk_full(c: &mut Checks, p: &mut Proxy, root: Handle) {
     c.check("smaller writes stop too")
         .equals(error, AxiomError::NoSpace);
     c.check("when no cluster is left").equals(free(), 0);
-    c.check("mkdir with no cluster left is NoSpace")
-        .equals(p.mkdir(root, "disk/nospace"), Err(AxiomError::NoSpace));
+    p.sync(root)
+        .expect("start the refusals on a clean full volume");
+    c.check("a refused mkdir leaves the full volume clean")
+        .equals(
+            (p.mkdir(root, "disk/nospace"), consistent()),
+            (Err(AxiomError::NoSpace), true),
+        );
+    c.check("an open that cannot grow the directory leaves the volume clean")
+        .equals(
+            (
+                p.open(root, "disk/packed/EXTRA.TXT", CREATE | WRITE),
+                consistent(),
+            ),
+            (Err(AxiomError::NoSpace), true),
+        );
+    c.check("a refused truncate leaves the full volume clean")
+        .equals(
+            (
+                p.truncate(file, filling.written.len() as u64 + 512),
+                consistent(),
+            ),
+            (Err(AxiomError::NoSpace), true),
+        );
 
     p.close(file).expect("close");
     c.check("a full volume is consistent")
@@ -545,6 +577,11 @@ fn disk_full(c: &mut Checks, p: &mut Proxy, root: Handle) {
         p.unlink(root, "disk/full.bin").map(|()| free()),
         Ok(free_before),
     );
+    for name in &names {
+        p.unlink(root, name).expect("remove short entry");
+    }
+    p.rmdir(root, "disk/packed")
+        .expect("remove packed directory");
 }
 
 fn truncation(c: &mut Checks, p: &mut Proxy, root: Handle) {

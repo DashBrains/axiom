@@ -155,6 +155,7 @@ impl Interrupts {
     /// The source of an entry that has a vector (test kernels).
     #[cfg(any(
         feature = "test-udev-blk",
+        feature = "test-udev-driver",
         feature = "test-udev-negative",
         feature = "test-udev-set"
     ))]

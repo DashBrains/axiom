@@ -5,8 +5,9 @@
 //! the thread's own kernel stack and are never preempted (S1). `read`,
 //! `sleep`, `wait`, `receive`, `wait_any`, `object_wait`, `channel_call`,
 //! `thread_wait`, `device_wait`, `interrupt_wait`, `atomic_wait`, and `wait_set_wait` can
-//! block. A call with a buffer can also wait for an absent page. A thread releases its locks before it
-//! waits or gives up the CPU (S2).
+//! block. File calls, including a final file close and releases of file handles, can wait
+//! for file or disk turns. A call with a buffer can also wait for an absent page. A thread
+//! releases its locks before it waits or gives up the CPU (S2).
 
 use abi::{AxiomError, Handle, Rights, syscall};
 use object_arena::ObjectId;
@@ -62,6 +63,8 @@ pub(crate) fn wake_as(process: ObjectId, args: [u64; 3]) -> Result<u64, CallErro
 /// IRQs may run during a call. The timer leaves the call running (S1),
 /// and the call releases every lock before yielding (S2).
 pub(crate) fn handle(number: u64, args: [u64; 6]) -> (u64, u64) {
+    #[cfg(feature = "test-udev-driver")]
+    crate::tests::hooks::note_user_call(number);
     match dispatch(number, args) {
         Ok(value) => (syscall::STATUS_OK, value),
         Err(CallError::Failed(error)) => (u64::from(error.code()), 0),
