@@ -866,10 +866,11 @@ its process invalidates those tickets. The reaper moves pending and delivered
 reports onward, one process per hold. An unhandled fault ends the faulting
 process. Native programs have no Unix signals. ABI 1.24 adds foreign processes
 on x86-64 with wide address spaces, empty handle tables, start reports,
-`int 0x80` system call forwarding, and action 3 to end a foreign thread.
+`int 0x80` and per-CPU `syscall` forwarding (without `swapgs`, returning through
+the single `iretq`), and action 3 to end a foreign thread.
 ABI 1.25 lets a receiver use a live ticket to read or write up to 8,192 bytes
 in the stopped foreign process. An error leaves the destination untouched by
-the copy. The `syscall` entry and `fault_stop` remain planned.
+the copy. `fault_stop` remains planned.
 [Exceptions and foreign execution](adr/0050-exceptions-and-foreign-execution.md)
 
 ### Jobs and quotas
@@ -1448,10 +1449,10 @@ handlers do not depend on how calls reach them. If measurements ask for it, a
 faster route inside the same process can replace forwarding without rewriting
 them. The reports use the fault ports and tickets of [ADR
 0050](adr/0050-exceptions-and-foreign-execution.md#foreign-execution). ABI 1.24
-builds foreign processes with `int 0x80` forwarding, start reports, and action 3
-on x86-64. ABI 1.25 lets the service copy bytes through the ticket with
-`fault_memory_read` and `fault_memory_write`. The `syscall` entry and
-`fault_stop` remain planned. [ADR 0064](adr/0064-forwarding-linux-system-calls.md)
+builds foreign processes on x86-64 with `int 0x80` and `syscall` forwarding,
+start reports, and action 3. ABI 1.25 lets the service copy bytes through the ticket
+with `fault_memory_read` and `fault_memory_write`. `fault_stop` remains planned.
+[ADR 0064](adr/0064-forwarding-linux-system-calls.md)
 proposes how the first static programs run and how their results are compared
 with real Linux.
 
