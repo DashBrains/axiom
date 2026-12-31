@@ -69,18 +69,27 @@ pub enum Afterward {
     Reserved,
 }
 
-/// The program's own address space.
+/// An address space the program can read or change through its handle.
 #[derive(Debug)]
 pub struct AddressSpace(Handle);
 
 impl AddressSpace {
+    pub(crate) const fn adopt(handle: Handle) -> Self {
+        Self(handle)
+    }
+
+    /// Borrows the handle to this space.
+    pub const fn as_handle(&self) -> Handle {
+        self.0
+    }
+
     /// # Errors
     ///
     /// `OutOfMemory` if the program has no free handle slot.
     pub fn own() -> Result<Self, AxiomError> {
         syscall(syscall::ADDRESS_SPACE_SELF, [0; 5])
             .and_then(handle_from)
-            .map(Self)
+            .map(Self::adopt)
     }
 
     /// Its limits, and how much of it is mapped.

@@ -10,13 +10,16 @@
 
 use core::arch::naked_asm;
 
+use abi::AxiomError;
 pub(crate) use abi::arch::x86_64::{THREAD_SET_POINTER, ThreadStart};
 use abi::memory::Permissions;
-use abi::{AxiomError, user};
+use abi::process::ExitFault;
+use mapping_table::Span;
 use x86_64::VirtAddr;
 
 use super::entry::{self, Frame};
 use crate::arch::FaultClass;
+use crate::objects::page_fault::FaultCause;
 
 /// Register state for entering user code.
 #[derive(Debug, Clone, Copy)]
@@ -39,9 +42,12 @@ impl UserEntry {
     /// # Errors
     ///
     /// `InvalidArgument` for a field with a value that is not accepted.
-    pub(crate) fn from_record(record: &[u8; Self::RECORD_SIZE]) -> Result<Self, AxiomError> {
+    pub(crate) fn from_record(
+        record: &[u8; Self::RECORD_SIZE],
+        limits: Span,
+    ) -> Result<Self, AxiomError> {
         let start = ThreadStart::decode(record);
-        start.check()?;
+        start.check_in(limits.start()..limits.end())?;
 
         let [first, second] = start.args;
         Ok(Self {
@@ -166,6 +172,7 @@ pub(crate) struct UserFault {
     pub address: Option<u64>,
     kind: FaultKind,
     error: u64,
+    memory: Option<(FaultCause, Permissions)>,
 }
 
 impl UserFault {
@@ -183,6 +190,36 @@ impl UserFault {
             self.kind
         };
         abi::process::ExitStatus::Faulted(kind.vector())
+    }
+
+    pub(crate) fn with_memory_cause(mut self, cause: FaultCause, access: Permissions) -> Self {
+        self.memory = Some((cause, access));
+        self
+    }
+
+    pub(crate) fn exit_fault(self) -> ExitFault {
+        let class = match self.class {
+            FaultClass::MemoryAccess => 1,
+            FaultClass::Protection => 2,
+            FaultClass::InvalidInstruction => 3,
+            FaultClass::UnavailableExecutionState => 4,
+            FaultClass::Arithmetic => 5,
+            FaultClass::Debug => 6,
+            FaultClass::Alignment => 7,
+        };
+        let (cause, access) = match self.memory {
+            Some((cause, access)) => (cause as u32, access.bits()),
+            None if self.class == FaultClass::MemoryAccess => (FaultCause::Protection as u32, 0),
+            None => (0, 0),
+        };
+        ExitFault {
+            address: self.address,
+            instruction: self.instruction_pointer,
+            detail: (self.error << 32) | u64::from(self.kind.vector()),
+            class,
+            cause,
+            access,
+        }
     }
 
     #[cfg(any(feature = "test-fpu-preempt", feature = "test-user-negative"))]
@@ -211,9 +248,16 @@ const SWITCH_WORDS: usize = 8;
 pub(crate) unsafe fn prepare_user_stack(
     stack_top: u64,
     entry: &UserEntry,
+    limits: Span,
 ) -> Result<u64, AxiomError> {
-    user::range(entry.instruction_pointer, 1)?;
-    user::range(entry.stack_pointer.wrapping_sub(8), 8)?;
+    let entry_in_range = (limits.start()..limits.end()).contains(&entry.instruction_pointer);
+    let stack_in_range = entry.stack_pointer.checked_sub(8).is_some_and(|last_word| {
+        last_word >= limits.start() && entry.stack_pointer <= limits.end()
+    });
+    if !entry_in_range || !stack_in_range {
+        return Err(AxiomError::InvalidArgument);
+    }
+
     let frame = Frame::first(entry).ok_or(AxiomError::Busy)?;
 
     let place = VirtAddr::new_truncate(stack_top)
@@ -267,14 +311,19 @@ const fn user_fault(kind: FaultKind, site: FaultSite) -> UserFault {
         instruction_pointer: site.rip,
         address: site.address,
         error: site.error,
+        memory: None,
     }
 }
 
 /// Ends the running process after a CPU exception taken at CPL 3. The thread stops on its
-/// way back. No kernel code can hold a lock while ring 3 runs, so every lock is free here
-/// (S2); nothing is allocated (U8).
+/// way back. The entry saved the general registers on the thread's stack, also for a
+/// debug trap after its frame has moved. Interrupts from this handler see ring 0 and
+/// do not schedule. The thread holds no lock on entry (S2).
 pub(super) fn contain_fault(kind: FaultKind, site: FaultSite) {
+    crate::arch::enable_interrupts();
     crate::process::contain_fault(user_fault(kind, site));
+    crate::arch::disable_interrupts();
+
     assert!(
         crate::scheduler::is_marked(),
         "a thread goes on after a fault (U8)"
@@ -282,8 +331,11 @@ pub(super) fn contain_fault(kind: FaultKind, site: FaultSite) {
 }
 
 /// Ends the running process because the CPU has refused its return to ring 3 (E5). The
-/// thread cannot go back that way, so it stops here. Like [`contain_fault`], this happens
-/// where the thread holds nothing.
+/// thread stops here. The exception frame is below the refused frame on the current
+/// thread's kernel stack. Read the refused instruction pointer before enabling IRQs.
+/// The TSS still names that stack and the thread still owns the CPU's vector state.
+/// Nested IRQs enter from ring 0 and neither switch threads nor use vector registers.
+/// `contain_fault` masks interrupts again before the marked thread stops.
 pub(super) fn contain_refused_return(kind: FaultKind, error: u64) -> ! {
     let site = FaultSite {
         rip: entry::refused_instruction_pointer(),

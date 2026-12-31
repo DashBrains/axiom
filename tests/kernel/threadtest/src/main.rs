@@ -12,6 +12,7 @@
 
 extern crate alloc;
 
+mod delegated;
 mod detached;
 mod jobs;
 mod locks;
@@ -54,6 +55,7 @@ const LARGE: usize = 1 << 20;
 fn run(start: &Start) -> u64 {
     jobs::serve(start, |job, channel| match job {
         b"block" => block(),
+        b"delegated child" => delegated::round_trip(),
         b"values" => values(),
         b"in turn" => in_turn(),
         b"beside" => beside(),

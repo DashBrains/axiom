@@ -17,8 +17,10 @@
 use abi::channel::{FOREVER, MESSAGE_HANDLES};
 use abi::conditions::Conditions;
 use abi::memory::{MapRequest, Permissions, SPACE_RIGHTS};
-use abi::process::{ExitStatus, PROCESS_RIGHTS};
-use abi::{AxiomError, Handle, ObjectKind, syscall, user};
+use abi::process::{
+    ExitFault, ExitInfo, ExitStatus, OUTLIVE_HANDLES, PROCESS_RIGHTS, ProcessRequest,
+};
+use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, user};
 use alloc::vec::Vec;
 use handle_table::Access;
 use mapping_table::Usage;
@@ -33,6 +35,7 @@ use crate::process::{self, UserReturn};
 use crate::scheduler::task::Executor;
 use crate::scheduler::{Block, ThreadEnd, clock};
 use crate::tests::checks::Checks;
+use crate::tests::delegated::{self, REQUEST};
 use crate::tests::hooks::{
     MappingPause, PATIENCE_TICKS, Space, arm, drop_kernel_handle, exit_beside, has_stopped,
     hold_changes, hold_mapping_at, is_waiting, mapping_is_held, registrations, release_changes,
@@ -77,6 +80,16 @@ pub(super) fn run() {
         ),
         ("nor do created threads", created_threads),
         ("nor do processes in a queue", queued_processes),
+        (
+            "direct creation and teardown leave nothing",
+            direct_teardown,
+        ),
+        ("explicit and self ends leave nothing", explicit_ends),
+        (
+            "closing the last direct handle leaves nothing",
+            outlives_handles,
+        ),
+        ("an interrupted creation leaves nothing", stopped_creator),
         ("nor do 1.0 programs that close", old_program_closes),
         ("nor one that leaves its child", old_program_leaves),
         ("an ended space gives everything back", ended_space),
@@ -236,14 +249,7 @@ fn ended_twice(cause: Cause, second: Second) -> (Result<u64, Option<u64>>, Threa
     if matches!(second, Second::Before) {
         exit_beside(id, LATER);
     }
-    match cause {
-        Cause::Exit => p.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]),
-        Cause::LastThread => p.post(syscall::THREAD_EXIT, [ENDED, 0, 0, 0, 0]),
-        Cause::Fault => {
-            p.read_around(0, HOLE);
-            p.post(syscall::TICKS, [0; 5]);
-        }
-    }
+    post_cause(&mut p, cause);
     assert!(turns_until(|| has_stopped(slot)), "its thread stops");
     if matches!(second, Second::After) {
         exit_beside(id, LATER);
@@ -252,10 +258,22 @@ fn ended_twice(cause: Cause, second: Second) -> (Result<u64, Option<u64>>, Threa
     let end = match p.end() {
         UserReturn::Exited(code) => Ok(code),
         UserReturn::Fault(fault) => Err(fault.address),
+        UserReturn::Ended => Err(None),
     };
     let thread = process::thread_end(record).expect("a thread");
     process::close(record).expect("close");
     (end, thread.expect("it has stopped"))
+}
+
+fn post_cause(p: &mut Proxy, cause: Cause) {
+    match cause {
+        Cause::Exit => p.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]),
+        Cause::LastThread => p.post(syscall::THREAD_EXIT, [ENDED, 0, 0, 0, 0]),
+        Cause::Fault => {
+            p.read_around(0, HOLE);
+            p.post(syscall::TICKS, [0; 5]);
+        }
+    }
 }
 
 /// The last handle ends a process, or finds one that ends already.
@@ -1403,4 +1421,244 @@ fn unmap_reference(c: &mut Checks) {
             (Err(AxiomError::NotFound), Some(1)),
         );
     objects::release(&[taken]);
+}
+
+/// Asks through a third thread while both process waiters are parked and the
+/// reaper has taken exactly the steps the test allowed.
+fn direct_teardown(c: &mut Checks) {
+    let (mut p, _) = current(&[]);
+    let mut waiter = p.sibling();
+    let mut watcher = p.sibling();
+    let before = counts();
+    let child = delegated::create(&mut p, REQUEST).expect("create");
+    let handle = raw(child.process);
+    let read = |p: &mut Proxy| {
+        p.post(syscall::PROCESS_EXIT_INFO, [handle, PATH_B, 0, 0, 0]);
+        assert!(turns_until(|| p.is_done()), "exit info makes progress");
+        p.finish()
+    };
+
+    c.check("a created process has no exit record")
+        .equals(read(&mut p), Err(AxiomError::Busy));
+    waiter.post(syscall::WAIT, [handle, DATA, 0, 0, 0]);
+    watcher.post(
+        syscall::OBJECT_WAIT,
+        wait_args(child.process, Conditions::SETTLED, FOREVER),
+    );
+    assert!(waits_in(waiter.slot, waits_for_process) && waits_in(watcher.slot, waits_for_process));
+    p.post(syscall::PROCESS_END, [handle, 0, 0, 0, 0]);
+    assert!(turns_until(|| p.is_done()), "ending needs no reaper");
+    c.check("process_end returns during teardown")
+        .equals(p.finish(), Ok(0));
+
+    let id = delegated::behind(&p, child.process);
+    let mut steps = 0;
+    let mut every_step_busy = true;
+    while !is_settled(id) && steps < MANY_STEPS {
+        every_step_busy &=
+            read(&mut p) == Err(AxiomError::Busy) && !waiter.is_done() && !watcher.is_done();
+        reaper::run_one_step();
+        steps += 1;
+    }
+    c.check("exit info remains busy and both waiters stay parked until settlement")
+        .equals(
+            (every_step_busy, steps > 0, is_settled(id)),
+            (true, true, true),
+        );
+
+    let waited = waiter.finish();
+    let watched = watcher.finish();
+    let mut status = [0; ExitStatus::SIZE];
+    p.read(DATA, &mut status);
+    let killed = ExitStatus::decode(&status).map(|exit| exit.encode());
+    let wanted = [2, 0, 0, 0, 0, 0, 0, 0, u8::MAX, 0, 0, 0, 0, 0, 0, 0];
+    c.check("both waits see a created process end").equals(
+        (
+            waited,
+            watched,
+            killed,
+            delegated::exit_info(&mut p, child.process),
+        ),
+        (
+            Ok(0),
+            holds(Conditions::SETTLED),
+            Some(wanted),
+            Ok(ExitInfo::Ended),
+        ),
+    );
+    c.check("its frames return before the handles close")
+        .equals(counts().frames_in_use, before.frames_in_use);
+    c.check("ending it again preserves the record").equals(
+        (
+            delegated::end(&mut p, child.process),
+            delegated::exit_info(&mut p, child.process),
+        ),
+        (Ok(0), Ok(ExitInfo::Ended)),
+    );
+}
+
+fn explicit_ends(c: &mut Checks) {
+    let (mut parent, _) = current(&[]);
+    for cause in [Cause::Exit, Cause::LastThread, Cause::Fault] {
+        for explicit in [Second::Before, Second::After] {
+            explicit_end_order(&mut parent, c, (cause, explicit));
+        }
+    }
+
+    let (mut p, _) = current(&[]);
+    let slot = p.slot();
+    let own = process::grant_in(
+        p.process(),
+        Access::new(ObjectKind::Process, Rights::ADMIN),
+        p.process(),
+    )
+    .expect("a handle to itself");
+    p.post(syscall::PROCESS_END, [raw(own), 0, 0, 0, 0]);
+    assert!(turns_until(|| has_stopped(slot)), "the thread stops");
+    c.check("a process that ends itself executes no next instruction")
+        .equals((p.is_done(), p.end()), (false, UserReturn::Ended));
+}
+
+fn explicit_end_order(parent: &mut Proxy, c: &mut Checks, (cause, explicit): (Cause, Second)) {
+    let (mut child, _) = current(&[]);
+    let to_child = process::grant_in(
+        parent.process(),
+        Access::new(ObjectKind::Process, Rights::READ | Rights::ADMIN),
+        child.process(),
+    )
+    .expect("an external process handle");
+    let request_end = |p: &mut Proxy| {
+        p.post(syscall::PROCESS_END, [raw(to_child), 0, 0, 0, 0]);
+        assert!(
+            turns_until(|| p.is_done()),
+            "process_end takes no reaper turn"
+        );
+        assert_eq!(p.finish(), Ok(0));
+    };
+
+    if matches!(explicit, Second::Before) {
+        request_end(parent);
+        post_cause(&mut child, cause);
+    } else {
+        post_cause(&mut child, cause);
+        assert!(
+            turns_until(|| has_stopped(child.slot())),
+            "the natural cause holds first"
+        );
+        if matches!(cause, Cause::LastThread) {
+            // The reaper records the process's result when it takes the last thread.
+            reaper::run_one_step();
+        }
+        request_end(parent);
+    }
+
+    child.end();
+    let record = delegated::exit_info(parent, to_child);
+    let kept = match (explicit, cause) {
+        (Second::Before, _) => record == Ok(ExitInfo::Ended),
+        (Second::After, Cause::Exit) => record == Ok(ExitInfo::Exited(ENDED)),
+        (Second::After, Cause::LastThread) => record == Ok(ExitInfo::Exited(0)),
+        (Second::After, Cause::Fault) => matches!(
+            record,
+            Ok(ExitInfo::Faulted(ExitFault {
+                address: Some(HOLE),
+                class: 1,
+                cause: 1,
+                access: 1,
+                ..
+            }))
+        ),
+    };
+    c.check("explicit end preserves whichever process reason came first")
+        .equals((kept, record.err()), (true, None));
+    parent.close(to_child).expect("release process handle");
+}
+
+fn outlives_handles(c: &mut Checks) {
+    let (mut p, _) = current(&[]);
+    for flags in [0, OUTLIVE_HANDLES] {
+        let request = ProcessRequest { flags, ..REQUEST };
+        let child = delegated::create(&mut p, request).expect("create");
+        let id = delegated::behind(&p, child.process);
+        let entry = delegated::prepare(
+            &p,
+            child,
+            (
+                crate::arch::testing::programs::Program::Sleeper,
+                [1 << 30, 0],
+            ),
+        );
+        let thread = delegated::thread_create(&mut p, child.process, 0).expect("create a thread");
+        let slot = p.slot_behind(thread);
+        delegated::thread_start(&mut p, thread, entry).expect("start");
+        assert!(
+            waits_in(slot, |block| matches!(block, Block::Until(_))),
+            "the child parks"
+        );
+
+        skip_turns(Some(id));
+        p.post(syscall::CLOSE, [raw(child.process), 0, 0, 0, 0]);
+        let outlives = flags != 0;
+        if outlives {
+            assert!(
+                turns_until(|| p.is_done()),
+                "close returns while the child lives"
+            );
+        } else {
+            assert!(
+                waits_in(p.slot(), waits_for_process),
+                "close waits while the child is going away"
+            );
+        }
+        c.check("only a running child with the flag outlives its handle")
+            .equals((p.is_done(), process::is_live(id)), (outlives, true));
+
+        skip_turns(None);
+        p.finish().expect("close");
+        if outlives {
+            assert!(
+                waits_in(slot, |block| matches!(block, Block::Until(_))),
+                "close did not mark the child"
+            );
+            exit_beside(id, ENDED);
+            assert!(
+                settles(|| !process::is_live(id)),
+                "the child ends and leaves"
+            );
+        } else {
+            assert!(
+                !process::is_live(id),
+                "close returns after the process goes"
+            );
+        }
+        p.close(thread).expect("close thread");
+        p.close(child.address_space).expect("close address space");
+    }
+    let child = delegated::create(
+        &mut p,
+        ProcessRequest {
+            flags: OUTLIVE_HANDLES,
+            ..REQUEST
+        },
+    )
+    .expect("created child");
+    let id = delegated::behind(&p, child.process);
+    p.close(child.process).expect("close");
+    c.check("a flagged child that never started still ends at last close")
+        .equals(process::is_live(id), false);
+}
+
+fn stopped_creator(c: &mut Checks) {
+    let (mut p, _) = current(&[]);
+    let output = DATA + user::PAGE_SIZE;
+    p.write(PATH_A, &REQUEST.encode());
+    p.space().change(output, PageChange::Leave);
+    p.post(syscall::PROCESS_CREATE, [PATH_A, output, 0, 0, 0]);
+    assert!(
+        turns_until(|| is_waiting(p.slot())),
+        "the creator is waiting for its output page"
+    );
+    exit_beside(id(&p), ENDED);
+    c.check("an ending creator gives back the unpublished process")
+        .equals(p.end(), UserReturn::Exited(ENDED));
 }

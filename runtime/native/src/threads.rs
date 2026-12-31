@@ -7,6 +7,7 @@
 //! stack. For a closure as a thread, a program uses [`thread`](crate::thread).
 
 use abi::arch::x86_64::{THREAD_SET_POINTER, ThreadStart};
+use abi::process::Name;
 use abi::thread::ThreadExit;
 use abi::{AxiomError, syscall as numbers};
 use core::arch::asm;
@@ -32,9 +33,35 @@ pub fn thread_self() -> Result<OwnedHandle, AxiomError> {
 /// `OutOfMemory` if the program or the system has all the threads it can have,
 /// or if the program has no free handle slot.
 pub fn thread_create() -> Result<OwnedHandle, AxiomError> {
-    syscall(numbers::THREAD_CREATE, [0; 5])
-        .and_then(handle_from)
-        .map(OwnedHandle::adopt)
+    thread_create_for(None, None)
+}
+
+/// Creates a stopped thread. With no target it belongs to the caller.
+/// A target process handle needs `WRITE` and limits the returned rights.
+/// A process other than the caller must still be created.
+///
+/// # Errors
+///
+/// `Busy` if a different process has started, `NotFound` if it has ended,
+/// `AccessDenied` without `WRITE`, or `OutOfMemory` at a thread or handle limit.
+pub fn thread_create_for(
+    target: Option<&OwnedHandle>,
+    name: Option<Name>,
+) -> Result<OwnedHandle, AxiomError> {
+    let target = target.map(OwnedHandle::as_handle).transpose()?;
+    let name = name.map(Name::encode);
+    syscall(
+        numbers::THREAD_CREATE,
+        [
+            target.map_or(0, raw),
+            0,
+            name.as_ref().map_or(0, |bytes| address(bytes)),
+            0,
+            0,
+        ],
+    )
+    .and_then(handle_from)
+    .map(OwnedHandle::adopt)
 }
 
 /// Starts a created thread, whose handle needs `ADMIN`. It then runs with or
@@ -49,7 +76,8 @@ pub fn thread_create() -> Result<OwnedHandle, AxiomError> {
 /// # Errors
 ///
 /// `InvalidArgument` for a field with a value that is not accepted,
-/// `AlreadyExists` if the thread was started, and `NotFound` if it has stopped.
+/// `AlreadyExists` if the thread is live, `NotFound` if it has stopped, and
+/// `Busy` if a different thread started the target process.
 pub unsafe fn thread_start(thread: &OwnedHandle, start: &ThreadStart) -> Result<(), AxiomError> {
     let record = start.encode();
     syscall(

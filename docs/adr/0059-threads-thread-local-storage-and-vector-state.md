@@ -70,8 +70,8 @@ The kernel checks only the number. When `thread_wait` returns 0, the caller can 
 | The last handle to the process goes | The process is killed. |
 | The last handle to a created thread goes | That thread stops, because nobody can start it. |
 
-[ADR 0063](0063-delegated-process-control.md) adds processes that outlive their handles, and a call
-that ends a process. Neither is built yet.
+ABI 1.20 implements the flag for a running process to outlive its handles and the
+`process_end` call from [ADR 0063](0063-delegated-process-control.md).
 
 The hold that ends a process stores the first reason, marks every live thread, and stops every
 created one. A fault ends the whole process, because the faulting thread could hold a lock. Closing
@@ -563,7 +563,7 @@ after those of the new message calls.
 | Call | Arguments | Right | Result |
 | --- | --- | --- | --- |
 | `thread_self` | None | None | Handle |
-| `thread_create` | process, flags `u32`. Both are 0. | None | Handle to a created thread of the caller's process |
+| `thread_create` | Process or 0, flags 0, name pointer or 0 | `WRITE` on a process handle | Handle to a created thread |
 | `thread_start` | thread, pointer to `ThreadStart` | `ADMIN` | 0 |
 | `thread_exit` | code `u64` | None | Does not return |
 | `thread_wait` | thread, deadline, pointer to `ThreadExit` | `READ` | 0 |
@@ -601,7 +601,12 @@ in every round.
 
 | `thread_create` | Result |
 | --- | --- |
-| A process or a flag that is not 0 | `InvalidArgument` |
+| A stale process handle, another kind, or no `WRITE` | `InvalidHandle`, `WrongKind`, `AccessDenied` |
+| A flag that is not 0, or a name outside the caller's range, unmapped, or unreadable | `InvalidArgument` |
+| A page of the name cannot be supplied | `PageUnavailable` |
+| A name with an unaccepted byte or padding | `InvalidArgument` |
+| The target has ended | `NotFound` |
+| A process other than the caller is already running | `Busy` |
 | 16 threads in the process, or no free thread slot, object, or handle slot | `OutOfMemory` |
 
 | `thread_start` | Result |
@@ -612,6 +617,7 @@ in every round.
 | A field with a value that is not accepted | `InvalidArgument` |
 | The thread has stopped | `NotFound` |
 | The thread is live | `AlreadyExists` |
+| An unstarted thread belongs to a process other than the caller that is already running | `Busy` |
 
 | `thread_wait` | Result |
 | --- | --- |
@@ -626,10 +632,10 @@ Several threads can wait for one, and each gets the record. If the process ends 
 effect, the call never returns. If `exit` comes before the last `thread_exit` has taken effect, the
 process ends with the code of `exit`.
 
-[ADR 0063](0063-delegated-process-control.md) changes two calls, which is not built yet.
-`thread_create` will take a process handle and a name, and its thread handle has no more rights than
-the process handle. `thread_start` will check addresses against the limits of the target, and return
-`Busy` for a native process of somebody else that runs already. A thread of a foreign process starts
+ABI 1.20 implements the changes in [ADR 0063](0063-delegated-process-control.md).
+`thread_create` takes a process handle and a name, and its thread handle has no more rights than
+the process handle. `thread_start` checks addresses against the limits of the target, and returns
+`Busy` for an unstarted thread in a running process other than the caller. A thread of a foreign process starts
 with the pointer 0, see [ADR 0050](0050-exceptions-and-foreign-execution.md#threads).
 
 ## The architecture interface

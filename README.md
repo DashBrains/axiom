@@ -139,13 +139,19 @@ grant. The service answers ready clients
 in turn. Run `tools/test-serial.sh shm` to see that request and
 the channel waits for queue space, a message, or a deadline.
 
-The provisional kernel ABI 1.19 offers channels with up to 8,192 bytes
+The provisional kernel ABI 1.20 offers channels with up to 8,192 bytes
 and eight handles per message. Each end has one reader. A message can move
 or copy handles with the same or fewer rights. The receiver sees the direct
 sender's process label. `channel_call` sends a request and waits for its
 reply until a deadline. Both boot services use these operations. Run
 `tools/test-serial.sh msg msg-negative msg-call` to exercise
 the message operations through ring 3.
+
+The same ABI lets a program create a stopped process with separate process and
+address-space handles. The creator maps code and a stack, creates the first
+thread, and starts it. `process_end` requests an end, and `process_exit_info`
+reads the reason after teardown. Run `tools/test-serial.sh delegate-end delegate-negative`
+to check the lifetime rules and create a child through the runtime.
 
 `object_wait` waits until one object has one of the conditions that a program
 names, or until a deadline. A channel can be readable, writable, or closed. A
@@ -353,6 +359,8 @@ Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 | `elf-malformed` | Six corrupted copies of the real image (bad magic, truncated headers, W+X, outside the window, non-executable entry, `ET_DYN`) are rejected before anything is mapped; three malformed archives install nothing, and a malformed program inside a valid archive is skipped | 33 |
 | `abi-version` | 23 checks on `spawn` and the ABI version note, from ring 3, with patched copies of `hello`: this kernel's version runs, and so does the archived 1.0 program with a 1.0 note or with none; the note alone decides how a program finds its handles; `hello` and the archived `hello` of release 0.7.0, which is of version 1.0, run side by side, and every earlier version since 1.1 refuses the first and accepts the second; a later provisional version, the next major version, and major version 0 are `AbiMismatch`, and the console names both versions; a note with flags and a second note are `InvalidImage`; the provisional call numbers are `InvalidArgument` for a program of version 1.0; a refused program creates nothing | 33 |
 | `process` | 50 spawn/wait/destroy cycles (clean exit, fault, rejected image) leave frames in use, user pages, address spaces, objects, handles, and ring-0 stacks at baseline; shared kernel half, separate user frames, stale handles and ids, spawn rights | 33 |
+| `delegate-end` | Process teardown, waits, the first exit reason, last close, and changes in other address spaces | 33 |
+| `delegate-negative` | Delegated process rights, validation order, process limit, fault names, and a runtime-built child | 33 |
 | `handles` | `duplicate` (subset, no escalation, needs `DUPLICATE`, unknown bits), `close` (then double close and write fail), and `yield` from ring 3; references back to baseline | 33 |
 | `sched` | A spinning program does not freeze the kernel (a kernel task keeps being polled, the ELF program runs beside it); two spinners are both charged ticks and both finish; a sleeper beside a spinner is switched in at most 3 times; `read` validation; programs that calculate with SSE and x87 finish; AVX, `xgetbv`, and `rdfsbase` → #UD contained; kills of runnable and blocked threads and every exit return counts to baseline | 33 |
 | `fpu-preempt` | Two boots, on the default CPU and on `-cpu max`, 10 checks each. Programs load a pattern into all x87 and XMM registers and both control registers, and compare it while the kernel switches each of them in 50 times: two programs side by side, and one beside the kernel thread, whose saved registers are checked as well; a program finds its registers unchanged after a `sleep` and after a `yield`, with another program run in between; a program in a used slot starts in the initial state; a pending x87 error ends only the program that caused it; segment selectors and bases do not reach the next program, also when one program is switched directly to another; AVX, `xgetbv`, and `rdfsbase` are contained; the control registers have their settings; counts at baseline | 33, then 33 |

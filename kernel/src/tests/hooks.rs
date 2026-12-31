@@ -228,32 +228,32 @@ pub(crate) fn between_groups() {
     }
 }
 
-#[cfg(feature = "test-delegate-end")]
+#[cfg(any(feature = "test-delegate-end", feature = "test-delegate-negative"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MappingPause {
     AfterUnmapTake,
     BeforeFinish,
 }
 
-#[cfg(feature = "test-delegate-end")]
+#[cfg(any(feature = "test-delegate-end", feature = "test-delegate-negative"))]
 static MAPPING_PAUSE: Lock<Option<(usize, MappingPause)>> = Lock::new(LockName::Test, None);
 
-#[cfg(feature = "test-delegate-end")]
+#[cfg(any(feature = "test-delegate-end", feature = "test-delegate-negative"))]
 static AT_MAPPING_PAUSE: AtomicBool = AtomicBool::new(false);
 
 /// Pauses the chosen thread at one point in its change, or releases it with `None`.
-#[cfg(feature = "test-delegate-end")]
+#[cfg(any(feature = "test-delegate-end", feature = "test-delegate-negative"))]
 pub(super) fn hold_mapping_at(point: Option<(usize, MappingPause)>) {
     AT_MAPPING_PAUSE.store(false, Ordering::Relaxed);
     *MAPPING_PAUSE.lock() = point;
 }
 
-#[cfg(feature = "test-delegate-end")]
+#[cfg(any(feature = "test-delegate-end", feature = "test-delegate-negative"))]
 pub(super) fn mapping_is_held() -> bool {
     AT_MAPPING_PAUSE.load(Ordering::Relaxed)
 }
 
-#[cfg(feature = "test-delegate-end")]
+#[cfg(any(feature = "test-delegate-end", feature = "test-delegate-negative"))]
 pub(crate) fn pause_mapping(point: MappingPause) {
     let selected = Some((scheduler::current_slot(), point));
     let is_chosen = || *MAPPING_PAUSE.lock() == selected;
@@ -331,6 +331,7 @@ impl Space {
 
     /// Wakes them because no page can be supplied.
     #[cfg(any(
+        feature = "test-delegate-negative",
         feature = "test-futex",
         feature = "test-user-copy",
         feature = "test-msg-negative",
@@ -624,6 +625,7 @@ pub(super) fn page_waits() -> usize {
 /// Objects that take the free places in the arena, and every one in the kernel's
 /// table.
 #[cfg(any(
+    feature = "test-delegate-negative",
     feature = "test-limits",
     feature = "test-smp-files",
     feature = "test-mem-program",
@@ -639,6 +641,7 @@ pub(super) struct Fillers {
 }
 
 #[cfg(any(
+    feature = "test-delegate-negative",
     feature = "test-limits",
     feature = "test-smp-files",
     feature = "test-mem-program",
@@ -683,6 +686,7 @@ impl Fillers {
 }
 
 #[cfg(any(
+    feature = "test-delegate-negative",
     feature = "test-limits",
     feature = "test-smp-files",
     feature = "test-mem-program",

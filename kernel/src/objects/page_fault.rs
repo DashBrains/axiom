@@ -36,7 +36,14 @@ pub(crate) enum Fault {
     /// The program goes on at the same instruction, unless its thread is marked.
     Retry,
     /// The program may not use the page so.
-    Real,
+    Real(FaultCause),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FaultCause {
+    NoMapping = 1,
+    Protection = 2,
+    PageUnavailable = 3,
 }
 
 /// Decides about a fault of the running thread, which needed `access` at
@@ -68,7 +75,7 @@ pub(crate) fn decide(process: ObjectId, (address, access): (u64, Permissions)) -
             return Ok(compare(space, (address, access)));
         };
         if !change.permissions.contains(access) {
-            return Ok(Fault::Real);
+            return Ok(Fault::Real(FaultCause::Protection));
         }
 
         awaited = Some(change.id);
@@ -93,7 +100,7 @@ pub(crate) fn decide(process: ObjectId, (address, access): (u64, Permissions)) -
 /// address space of the running thread.
 fn compare(space: &AddressSpace, (address, access): (u64, Permissions)) -> Fault {
     let permissions = recorded(space, address);
-    let recorded = UserPage::new(permissions);
+    let recorded = permissions.and_then(UserPage::new);
     let root = space.root();
     let entry = memory::user_leaf(UserAddress {
         root,
@@ -117,10 +124,17 @@ fn compare(space: &AddressSpace, (address, access): (u64, Permissions)) -> Fault
         );
     }
 
-    let is_allowed =
-        permissions.contains(access) && present.is_some_and(|leaf| leaf.access.allows(access));
-    if !is_allowed {
-        return Fault::Real;
+    let Some(permissions) = permissions else {
+        return Fault::Real(FaultCause::NoMapping);
+    };
+    if !permissions.contains(access) {
+        return Fault::Real(FaultCause::Protection);
+    }
+    let Some(leaf) = present else {
+        return Fault::Real(FaultCause::PageUnavailable);
+    };
+    if !leaf.access.allows(access) {
+        return Fault::Real(FaultCause::Protection);
     }
 
     // Only Intel promises that the fault has removed the old translation. After this, the
@@ -132,13 +146,13 @@ fn compare(space: &AddressSpace, (address, access): (u64, Permissions)) -> Fault
 
 /// What the record of the page at `address`, which no change covers, allows. Nothing
 /// outside the user window, for a free or reserved page.
-fn recorded(space: &AddressSpace, address: u64) -> Permissions {
+fn recorded(space: &AddressSpace, address: u64) -> Option<Permissions> {
     match space.mappings().region(address) {
         Ok(Region {
             usage: Usage::Mapped(mapping),
             ..
-        }) => mapping.permissions,
-        Ok(_) | Err(Refusal::OutsideLimits) => Permissions::NONE,
+        }) => Some(mapping.permissions),
+        Ok(_) | Err(Refusal::OutsideLimits) => None,
         Err(refusal) => panic!("a page without a change has no record (P3): {refusal:?}"),
     }
 }

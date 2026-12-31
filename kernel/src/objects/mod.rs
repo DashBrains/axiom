@@ -457,6 +457,8 @@ pub(crate) struct Process {
     /// the rights it can name.
     pub version: Version,
     pub label: u64,
+    pub name: abi::process::Name,
+    pub outlives_handles: bool,
     /// Threads that wait until it is settled, or until it is gone.
     pub waiters: ThreadSet,
     pub watchers: Watchers,
@@ -487,7 +489,7 @@ pub(crate) enum ProcessState {
     Running,
     /// Its program ended it. Threads can still be on their way to a stop.
     Finished(UserReturn),
-    /// Its last handle went before it had ended.
+    /// A process handle ended it explicitly or closed last.
     Killed,
 }
 
@@ -504,6 +506,8 @@ pub(crate) struct Thread {
     pub slot: usize,
     pub state: ThreadLife,
     pub label: u64,
+    pub name: abi::process::Name,
+    pub limits: mapping_table::Span,
     /// Threads that wait for its end.
     pub waiters: ThreadSet,
     pub watchers: Watchers,

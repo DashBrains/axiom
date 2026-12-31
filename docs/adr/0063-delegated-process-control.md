@@ -14,8 +14,9 @@ The end of a process becomes visible when its handles and its memory are gone.
 | --- | --- |
 | The [states](#states) and [the end of a process](#the-end-of-a-process) for the processes that exist today, with the two changes for 1.0 programs | Decided here and built. No call and no record changes, so the version stays 1.11. |
 | The start record | Decided here and built, since version 1.16. The kernel writes it for each program of a later version than 1.0 that it starts. The runtime reads it, and offers the grants and the first argument. Only the kernel writes one so far, and nothing uses the roles 1 to 3 yet. |
-| An ended address space, the reference of a change, and waits at the target | Built. A test kernel can give a program a handle to another address space. The production interface stays at 1.19. |
-| The calls below, names, production grants of address spaces, processes that outlive their handles, `process_exit_info` | Decided here, not built |
+| An ended address space, the reference of a change, and waits at the target | Built in 1.19. Test kernels could give a program a handle to another address space. `process_create` gives one to the creator in 1.20. |
+| `process_create`, `process_end`, `process_exit_info`, targeted `thread_create`, names, the flag to outlive handles, and the limit of 32 unsettled processes | Built in ABI 1.20 |
+| `process_install` and sending process and address-space handles through new channels | Decided here, not built |
 | A process in another job, and charges | Later, with jobs and quotas ([ADR 0048](0048-jobs-and-quotas.md)). The request has the field. |
 | Foreign execution, fault ports | Later, with [ADR 0050](0050-exceptions-and-foreign-execution.md). The request has the field. |
 | Dead handles and guards | Later, with [ADR 0049](0049-revocation-domains.md). The rules are here. |
@@ -180,11 +181,13 @@ decides which calls the new process reaches and whether the kernel maps the entr
 statement harms only the new process. A program of version 1.0 starts through `spawn` alone, because
 its entry registers carry four grants.
 
-`ExitInfo` has the layout and the reasons of ADR 0050.
+`ExitInfo` has the layout and the reasons of ADR 0050. A fault in a changing range
+reports cause 2 if the change's final permissions forbid the access, including during an unmap.
+The program ignores reserved output fields in both `ProcessCreated` and `ExitInfo`.
 
 **Other calls with a target.** The six calls on an address space take any one that the handle names,
-with the limits of that one. `thread_start` checks the entry and the stack against the limits of the
-target's address space. A thread of a foreign process starts without both (ADR 0050). The thread object
+with the limits of that one. `thread_start` checks the entry, stack, and thread pointer against
+the limits of the target's address space. A thread of a foreign process starts without both (ADR 0050). The thread object
 keeps these limits, so the check does not change when the process is gone. `wait` also takes a process
 from `process_create`. `address_space_self`, `thread_self`, `thread_exit`, `thread_set_pointer`, and
 `exit` act on the caller only. Device registers map only into the driver's own address space ([ADR
@@ -343,8 +346,8 @@ A process and a thread have a **name** beside their numeric label (ADR 0046).
 - It has 32 bytes, with zeros at the end. It uses the ASCII letters `A` to `Z` and `a` to `z`, the
   digits, `.`, `_`, and `-`. Any other byte, or one that is not zero after a zero, is
   `InvalidArgument`. So a name cannot imitate another part of a log line. It can be empty.
-- The creator sets it once. The kernel names the programs that it starts itself after their file. A
-  child of `spawn` has an empty name, because the call gets an open file and no name.
+- The creator sets it once. The kernel names the programs that it starts itself after their file when the file name fits these rules. Otherwise the name is empty. A
+  child of the user `spawn` call has an empty name, because the call gets an open file and no name.
 - The kernel prints label and name in its messages about faults. No call returns a name yet.
 - **A name is a claim by the creator.** Two processes can have the same one. No rule, policy, or
   audit record identifies a program by it.
@@ -518,7 +521,7 @@ Every case passes after each step, and each step is right without the later ones
 | 1b | `spawn` and the kernel's own starts write the record, and the runtime reads it. | 1a; ADR 0061 step 3 | `protocols/kernel-abi/`, `runtime/native/`, new `process/start.rs`, `mod.rs`, `usermode.rs`, `memory/mod.rs`, `tests/spawn.rs`, new `spawn_start.rs`, `abi_version.rs`, `hooks.rs`, `tests/kernel/threadtest/`, `tests/kernel/archived/`, `tools/build-image.sh` |
 | 2 | The end: the states, the teardown with handles left, one step for each process in turn, settled last, the claim to the console, and the links from a queue that a teardown discards | The first half of ADR 0061 step 4 | `objects/reaper.rs`, `objects/mod.rs`, `wait.rs`, `ipc/mod.rs`, `process/mod.rs`, `syscall/process.rs`, `tests/last_close.rs`, `stop.rs`, `process.rs`, `threads.rs`, `spawn.rs`, new `delegate_end.rs`, `tests/kernel/archived/`, `tools/build-image.sh` |
 | 3 | Built. The ended address space, the state check, the shell, the reference of a change, changes that are given up, and waits at the target. A test kernel hands out a handle. | 2 | `objects/address_space.rs`, `objects/mod.rs`, `device.rs`, `page_fault.rs`, `reaper.rs`, `process/mod.rs`, `syscall/memory.rs`, `user_memory.rs`, `atomic.rs`, `tests/hooks.rs`, `processes.rs`, `stop.rs`, `stop_calls.rs`, `fault_wait.rs`, `delegate_end.rs`, `tools/test-serial.sh` |
-| 4a | `process_create` with its flag, `thread_create` with a target, `process_end`, `process_exit_info`, names, the limit of 32 | 1b, 3 | `process/mod.rs`, `services.rs`, `objects/mod.rs`, `reaper.rs`, `arch/x86_64/user.rs`, `syscall/process.rs`, `threads.rs`, `mod.rs`, `protocols/kernel-abi/` with its `arch/x86_64.rs`, `runtime/native/`, `tests/threads_negative.rs`, `delegate_end.rs`, new `delegate_negative.rs`, `tools/check-layout.sh` |
+| 4a | Built. `process_create` with its flag, `thread_create` with a target, `process_end`, `process_exit_info`, names, the limit of 32 | 1b, 3 | `process/mod.rs`, `services.rs`, `objects/mod.rs`, `reaper.rs`, `arch/x86_64/user.rs`, `syscall/process.rs`, `threads.rs`, `mod.rs`, `protocols/kernel-abi/` with its `arch/x86_64.rs`, `runtime/native/`, `tests/threads_negative.rs`, `delegate_end.rs`, new `delegate_negative.rs`, `tools/check-layout.sh` |
 | 4b | `process_install`, process and address space handles in new messages | 4a | `syscall/process.rs`, `messages.rs`, `ipc/mod.rs`, `objects/mod.rs`, `reaper.rs`, `process/mod.rs`, `protocols/kernel-abi/`, `runtime/native/`, `tests/msg_negative.rs`, `delegate_negative.rs`, `delegate_end.rs` |
 | 5 | A library that builds a process from an image, `elf-check`, and a list of grants, and the case `delegate-spawn` | 4b | New `system/process/process-builder/`, `tests/kernel/`, new `tests/delegate_spawn.rs`, `Cargo.toml`, `tools/build-image.sh`, `docs/ARCHITECTURE.md` |
 | 6 | The case `delegate-smp` | 5; ADR 0062 step 6 | `tests/`, `tests/kernel/`, `tools/build-image.sh` |
@@ -531,10 +534,29 @@ For step 4a:
 - `process::ended` reports a settled kill when a handle remains after `process_end`.
 - Each thread stores its target's address limits at creation so `thread_start` can validate the
   entry and stack after the target has ended or gone.
-- A created process owns its address space from publication, and a failed private space
-  uses `objects::release` so its page tables and mappings are finalized.
+- A created process owns its address space from publication. On failure before publication,
+  `process_create` destroys its private space directly. A failed `spawn` releases its space
+  through `objects::release` once the space is in the arena. Both paths use the same destructor.
 - Count unsettled processes separately from live roots, because the reaper gives back the root
   slot before it settles the process.
+
+For step 4b:
+
+- Keep the legacy `send` and `spawn` refusals for process and address-space handles.
+  Check a process handle's state in the native transfer hold. An unstarted process gives
+  `Unsupported`.
+- Check that the install target is created before borrowing its table, because the round
+  already borrowed the caller's table. Check room for every handle. Use `objects::take_handle`
+  for moves so wait set entries leave too. Wake sibling threads through `process::handles_changed`.
+- Keep last-close links in the reaper. The walk stops at a process that still has handles
+  and therefore has no link of its own. Clarify this in the comment on `reaper::link`.
+
+For step 5:
+
+- Match the kernel loader's ELF policy, including the stack region, the program page limit,
+  and the address window. The runtime's `AddressSpace` owns its handle. A loader that needs
+  another handle can duplicate it through `as_handle`. Give any later move an owning
+  conversion so the old wrapper cannot close the transferred handle.
 
 **Step 4 of ADR 0061 splits in two.** Its first half brings 256 handles, 1,024 objects, and the
 limit under `/disk`. Its second half, the end of a process in several holds, is step 2 here and is
@@ -598,19 +620,22 @@ roots. X1, X2, R3, and R4 for handles that travel and for the children of `spawn
 record.
 
 **Checked for this record.** The present behavior comes from reading the kernel, the runtime, and
-the records that the table names. The sizes of the two new records are the sums of their fields.
+the records that the table names. Host tests cover the sizes and encodings of `ProcessRequest`, `ProcessCreated`, and `ExitInfo`.
 
 **Checked in QEMU.** The case `delegate-end` runs the states and the end of a process, step by step,
 and an archived 1.0 program with both changes. It also keeps an address space alive after teardown
-and checks changes and waits that name another process's space. The case `stop` ends a process
+and checks changes and waits that name another process's space. The case `delegate-negative`
+checks production creation, address-space handles, validation order, rights, and limits.
+A guest creates a child, maps its code and stack, starts a thread, and reads its exit
+through the runtime. The case `stop` ends a process
 between groups of its own mapping changes and has the row with 256 channel ends. No call can put
 a process into a message yet, so the test kernel puts eight of them into a queue itself.
 The case `spawn` compares the registers, the stack, the thread pointer, and each byte of the record with
 this text, for up to four grants and for arguments of 0 to 256 bytes. The bytes above the record are 0. It also changes the record of a
 program before its first instruction, and an archived 1.0 program reports its registers beside it.
 
-**Not checked.** Production grants of address spaces and the bound of 63 references with process
-and address space handles in messages depend on later work. No test runs a change in a target on
+**Not checked.** The bound of 63 references with process and address-space handles in messages
+depends on the work that makes them travel. No test runs a change in a target on
 another CPU. The ARM64 column follows from the calling convention and has not run.
 
 ## Sources

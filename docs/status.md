@@ -1,5 +1,97 @@
 # Axiom status
 
+## M41 delegated process control, step 4a
+
+Complete. ABI 1.20 adds `process_create`, `process_end`, `process_exit_info`,
+and a target and name for `thread_create`. Creation returns a process handle
+and a separate address-space handle. A creator can map code and a stack,
+then create and start a thread. `spawn` and direct creation share one
+limit of 32 unsettled processes. A running process can outlive its handles
+if its creator asks for it. Handle installation and transfer of process
+and address-space handles are unstarted.
+
+Changed files
+
+- `kernel/src/process/` shares process and thread initialization with
+  `spawn`, stores names, and counts processes from publication through
+  settlement. `kernel/src/objects/` prepares private address spaces and
+  tears down processes, including ones that never started. A settled
+  process keeps its name, label, and exit record.
+- `kernel/src/syscall/{process,threads,mod}.rs` dispatches the calls.
+  Creating or starting a thread checks the handle, record, and target
+  and takes effect in one hold. `kernel/src/arch/x86_64/user.rs` checks
+  entry addresses against the thread's stored limits and encodes fault
+  details. The shell reports an administrative end.
+- `protocols/kernel-abi/` defines the call numbers and little-endian
+  records. `runtime/native/` exposes process creation and control, targeted
+  thread creation, and mapping through the returned address space.
+- `kernel/src/tests/`, `tests/kernel/threadtest/`, and the image and serial
+  tools check a delegated runtime launch, validation and limits, and
+  teardown. The existing `threads-negative` check now expects
+  `InvalidHandle` for a stale process. The `abi-version` case expects
+  version 1.20.
+- ADRs 0044, 0050, 0059, and 0063 and the architecture, design, development
+  guide, invariants, roadmap, and README describe ABI 1.20.
+
+Decisions
+
+- A direct creation prepares its page tables and process state privately.
+  The second hold validates the output again before publishing both
+  handles. The unpublished page tables and the reaper use the same
+  address-space destruction path. Both holds wait for a changing
+  output before checking context and capacity.
+- Contained user faults record their reason and write the console line
+  with interrupts enabled. The x86-64 handler masks interrupts before
+  stopping or returning.
+- The reaper returns the process place at settlement. Freeing the root in
+  an earlier step does not return that place.
+- A kernel launch uses its file name when it fits the process-name rules.
+  Other file names leave the process name empty.
+- No dependency was added. No system service sets the outlive flag.
+
+Known limitations
+
+- A flagged running process can keep its place after its last handle closes.
+  It can run until it ends or the machine restarts. It still needs one of the
+  32 process places and one of the 32 thread slots.
+- A caller can take the remaining process places and make `spawn` return
+  `OutOfMemory` for other programs. Mapping sparsely in 31 targets can
+  consume more page tables than the 1,024-frame reserve. An in-flight
+  creation waiting to publish uses a root before it takes a process place.
+- `process_install` and transfer of process and address-space handles
+  are unstarted. User-mode builders and fault ports are unstarted here.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  and `git diff --check` passed.
+- `cargo test -p abi -p user-runtime` passed with 100 ABI tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed with
+  default features and with `kernel/lint-all-cases`, `kernel/qemu-test`,
+  and every kernel test feature. The program Clippy command from
+  `tools/ci.sh` passed for `x86_64-axiom-user`.
+- `tools/build-image.sh --release` and `tools/check-vector-use.sh
+  target/x86_64-unknown-none/release/kernel` passed. `tools/check-programs.sh`
+  passed for the shipped programs and `user-threadtest`.
+- `tools/test-serial.sh CASE` passed for `delegate-negative`, `delegate-end`,
+  `threads`, `threads-negative`, `fault-wait`, `mem-negative`, `exceptions`,
+  `fpu-preempt`, `smp-unmap`, `smp-holds`, `smp-files`, `stop`, `spawn`,
+  `process`, `limits`, `last-close`, `abi-version`, `thread-program`, and
+  `user-negative`.
+- `tools/test-serial.sh --release CASE` passed for `delegate-negative`,
+  `delegate-end`, `exceptions`, `stop`, and `spawn`. Both sets ran with
+  `AXIOM_NET_PORT=49861` and `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`.
+- `delegate-negative` runs 90 checks. `delegate-end` runs 167 checks.
+  Both cases check resource counts after the new refusals and teardown
+  paths.
+- The process record measures 312 bytes. In debug with debug info, the
+  syscall stack probes measured up to 8,936 bytes for `process_create`,
+  4,312 for `process_end`, 7,832 for `process_exit_info`, 10,424 for
+  `thread_create`, 8,608 for `thread_start`, and 12,680 for `spawn`.
+  The development guide includes the measurements without debug info.
+- The delegated cases rejected ten scratch kernels that changed rights,
+  validation order, slot capacity checks, or the timing of settlement.
+
 ## A full FAT32 volume stays clean after a refused write
 
 Complete. A FAT32 change clears the clean flag of the volume before it looks for space. A write that a full volume

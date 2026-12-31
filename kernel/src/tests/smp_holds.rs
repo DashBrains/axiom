@@ -262,7 +262,10 @@ fn created_after_the_end(c: &mut Checks) {
     let before = (counts(), free_slots(id));
     plan((Point::Hold, thread.slot, 0), move || {
         exit_beside(id, 0);
-        let refused = with_objects(|arena, _| process::create_thread(arena, id)).err();
+        let refused = with_objects(|arena, _| {
+            process::create_thread(arena, (id, id), abi::process::Name::EMPTY)
+        })
+        .err();
         *FOUND.lock() = refused;
     });
     thread.post(syscall::THREAD_CREATE, [0; 5]);
@@ -286,7 +289,7 @@ fn started_after_the_end(c: &mut Checks) {
     let start = start_of(Program::Spin, [0; 2]);
     let args = p.start_args(new, &start);
 
-    plan((Point::Hold, thread.slot, 1), move || {
+    plan((Point::Hold, thread.slot, 0), move || {
         let new = take_thread(id, slot);
         exit_beside(id, 0);
         let refused = with_objects(|arena, _| {
@@ -295,8 +298,9 @@ fn started_after_the_end(c: &mut Checks) {
             let place = process.threads.iter_mut().find(|place| place.is_none());
             *place.expect("a free place") = Some(new);
 
-            let entry = UserEntry::from_record(&start.encode()).expect("a valid record");
-            process::start_thread(arena, new, &entry).err()
+            let limits = process::thread_limits(arena, new).expect("the thread's limits");
+            let entry = UserEntry::from_record(&start.encode(), limits).expect("a valid record");
+            process::start_thread(arena, (id, new), &entry).err()
         });
         *FOUND.lock() = refused;
     });
