@@ -1,5 +1,25 @@
 # Axiom status
 
+## Linux I/O probe coverage
+
+Complete. The I/O probe now checks fixed guard reservation, replacement
+and release. It measures path and descriptor handling, complete stat
+writes, directory cursor advancement after a partial fault, short
+transfers, and split mapping protection.
+
+The expected Linux frames were recorded on x86-64 QEMU. Record
+comparisons use fixture properties and sort directory entries before
+emitting them. The Axiom comparison records one additional line for an
+oversized `writev` aggregate with an invalid first address range.
+Axiom returns `EINVAL` after checking the aggregate first. Linux returns
+`EFAULT` for the invalid range.
+
+`/bin/bash tools/ci.sh checks` and `/bin/bash tools/ci.sh linux-reference`
+passed. With `AXIOM_NET_PORT=50161` and `AXIOM_CPUS` set to 1 and 4,
+`/bin/bash tools/test-serial.sh linux-io` passed in debug and with
+`--release` on QEMU 11.1.2. All four boots exited 33. Ten mutations each
+failed at their intended measurement.
+
 ## M43 Linux compatibility, step 11
 
 Complete. The owned I/O probe compares named file, transfer and memory checks

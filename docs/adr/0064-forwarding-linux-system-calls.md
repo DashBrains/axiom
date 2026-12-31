@@ -343,8 +343,11 @@ Stdout, stderr and exit frames match Linux. See the
 The owned I/O probes compare named measurements with x86-64 Linux.
 Axiom's `mprotect` checks complete coverage before issuing one native
 operation. Linux can protect a prefix before returning `ENOMEM` for
-a hole. The comparison lists the exact two output lines affected by
-that policy. For the terminal unmapped write, Linux produces a
+a hole. The comparison lists the two output lines affected by that
+policy. It also records the `writev` result when the aggregate exceeds
+`SSIZE_MAX` and the first range extends outside user memory. Axiom
+validates the aggregate first and returns `EINVAL`. The Linux probe
+gets `EFAULT` for the invalid range. For the terminal unmapped write, Linux produces a
 `SIGSEGV` with `SEGV_MAPERR`. The Axiom service observes the native
 fault and ends the guest. The fixture comparison encodes the observed
 address and equivalent diagnosis in either case.
@@ -403,7 +406,7 @@ specifies cwd, argv, env, paths, bytes, modes and case order. The same
 inputs feed a Linux chroot on Ubuntu 24.04.
 Use `LC_ALL=C`, `TZ=UTC`, `PATH=/bin`, fixed umask and separate
 redirected streams. In debug and release, run
-`tools/test-serial.sh linux-applets linux-startup linux-probe`.
+`tools/test-serial.sh linux-applets linux-startup linux-probe linux-io`.
 The applet case starts a fresh guest, launcher and service for each
 recipe entry. The serial runner compares the complete frames byte for
 byte and the kernel checks baseline resources after each guest. The
