@@ -45,8 +45,8 @@ pub(crate) use vector::SaveArea;
 pub(crate) const HAS_COHERENT_DEVICES: bool = true;
 
 /// Installs the GDT/TSS and the IDT (exceptions and IRQ vectors), with
-/// interrupts disabled, sets write protection, the memory types, and the registers
-/// for entries, and enables x87 and SSE for programs. Call once, early in boot.
+/// interrupts disabled, sets write protection, the memory types, machine checks, and the
+/// registers for entries, and enables x87 and SSE for programs. Call once, early in boot.
 pub(crate) fn init() {
     cpu_interrupts::disable();
     #[cfg(feature = "test-cpu-data")]

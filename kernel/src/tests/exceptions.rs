@@ -14,16 +14,20 @@
 //! - **Refused returns:** a frame that the CPU does not take ends only its process.
 //! - **In the kernel:** the same is fatal, and so are a debug trap and a machine check,
 //!   which report also without a stack.
+//! - **On an emergency stack:** an NMI, a machine check, and a double fault that interrupt a
+//!   program report by name too, and none of them can go back to it. A debug trap at the
+//!   return to a program is as fatal as any other one in the kernel.
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
 use abi::{Rights, syscall, user};
 use alloc::format;
+use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::arch;
 use crate::arch::paging::UserAddress;
-use crate::arch::testing::exceptions::{self, ENDED, Event, Gates, Record, Registers};
+use crate::arch::testing::exceptions::{self, ENDED, Emergency, Event, Gates, Record, Registers};
 use crate::arch::testing::programs::{self, Program};
-use crate::arch::{self, FaultClass};
 use crate::memory::{self, Pages};
 use crate::process::UserReturn;
 use crate::process::usermode::{self, CODE_BASE, UserContext};
@@ -46,6 +50,11 @@ pub(super) fn run() {
         b'2' => exceptions::damaged_return_to_kernel(),
         b'3' => exceptions::debug_without_stack(),
         b'4' => exceptions::machine_check_without_stack(),
+        b'5' => stop_in_program(Emergency::Nmi),
+        b'6' => stop_in_program(Emergency::MachineCheck),
+        b'7' => stop_in_program(Emergency::DoubleFault),
+        b'8' => stop_in_program(Emergency::ReturningNmi),
+        b'9' => stop_in_program(Emergency::DebugAtReturn),
         other => panic!("no step {other}"),
     }
 }
@@ -78,6 +87,13 @@ fn start(program: Program, args: [u64; 4]) -> UserContext {
     let mut context = UserContext::new().expect("context");
     context.start(program, args).expect("start");
     context
+}
+
+/// The kernel must stop before the program ends.
+fn stop_in_program(emergency: Emergency) -> ! {
+    let (program, argument) = exceptions::emergency_program(emergency);
+    let end = start(program, [argument, 0, 0, 0]).wait();
+    unreachable!("the kernel goes on after {emergency:?}: {end:?}");
 }
 
 fn faults(c: &mut Checks) {
@@ -192,6 +208,7 @@ fn interrupted_call(c: &mut Checks) {
     let mut context = UserContext::new().expect("context");
     let console = context.delegate_console(Rights::WRITE).expect("console");
     let [in_kernel, _] = exceptions::entries(exceptions::TIMER);
+    static HAS_WAITED: AtomicBool = AtomicBool::new(false);
     hooks::arm(1, || {
         assert!(!scheduler::is_kernel_thread(), "a call of the program");
         assert!(
@@ -203,22 +220,32 @@ fn interrupted_call(c: &mut Checks) {
         while clock::ticks() < end {
             core::hint::spin_loop();
         }
+        HAS_WAITED.store(true, Ordering::Relaxed);
     });
 
     let result = context.run(Program::Hello, [u64::from(console.to_raw()), 0, 0, 0]);
     let [now, _] = exceptions::entries(exceptions::TIMER);
     c.check("a system call goes on after the timer has interrupted it")
         .equals(
-            (result, now >= in_kernel + 2),
-            (Ok(UserReturn::Exited(7)), true),
+            (
+                result,
+                HAS_WAITED.load(Ordering::Relaxed),
+                now >= in_kernel + 2,
+            ),
+            (Ok(UserReturn::Exited(7)), true, true),
         );
 }
 
-/// Starts a `steady` program with an event at its first return after `vector`, which is 0
+/// Starts a program with an event at its first return after `vector`, which is 0
 /// for its first instruction, and returns how it ended, whether the event has happened,
 /// and how often it was in ring 3 later.
 fn run_with(vector: u8, event: Event) -> (UserReturn, bool, u32) {
-    let program = Steady::calling();
+    // A tick rarely finds a program that calls all the time.
+    let program = if vector == exceptions::TIMER {
+        Steady::calculating()
+    } else {
+        Steady::calling()
+    };
     exceptions::arm(program.context.slot().expect("slot"), vector, event);
     let mut end = None;
     run_until("the end of a program", || {
@@ -248,26 +275,30 @@ fn marks(c: &mut Checks) {
 fn refused_returns(c: &mut Checks) {
     let start = CODE_BASE + programs::offset(Program::Steady);
     for (at, vector) in [("first", 0), ("return from a call", syscall::VECTOR)] {
-        let (end, has_happened, returns) = run_with(vector, Event::BadSelector);
-        let UserReturn::Fault(fault) = end else {
-            panic!("a bad selector does not fault: {end:?}");
-        };
-        let is_at_program = (start..start + user::PAGE_SIZE).contains(&fault.instruction_pointer);
-        let name = format!("a selector that does not exist ends its process ({at})");
-        c.check(&name).equals(
-            (
-                fault.class,
-                exceptions::detail(fault),
-                (is_at_program, vector != 0),
-                (has_happened, returns),
-            ),
-            (
-                FaultClass::Protection,
-                exceptions::REFUSED_SELECTOR,
-                (true, fault.instruction_pointer != start),
-                (true, 0),
-            ),
-        );
+        for (what, event) in [
+            ("a selector that does not exist", Event::BadSelector),
+            ("a segment that is not there", Event::NoSegment),
+        ] {
+            let (end, has_happened, returns) = run_with(vector, event);
+            let UserReturn::Fault(fault) = end else {
+                panic!("{what} does not fault: {end:?}");
+            };
+            let ip = fault.instruction_pointer;
+            let is_at_program = (start..start + user::PAGE_SIZE).contains(&ip);
+            let name = format!("{what} ends its process ({at})");
+            c.check(&name).equals(
+                (
+                    Record::of(fault),
+                    (is_at_program, vector != 0),
+                    (has_happened, returns),
+                ),
+                (
+                    exceptions::refusal(event, fault),
+                    (true, ip != start),
+                    (true, 0),
+                ),
+            );
+        }
 
         // A CPU can also load the address and refuse it at the first instruction. A tick
         // before that is one more return, so their number says nothing here.
@@ -277,8 +308,8 @@ fn refused_returns(c: &mut Checks) {
         };
         let name = format!("an address that is not canonical does so too ({at})");
         c.check(&name).equals(
-            (fault.class, fault.instruction_pointer, has_happened),
-            (FaultClass::Protection, exceptions::BAD_ADDRESS, true),
+            (Record::of(fault), has_happened),
+            (exceptions::refusal(Event::BadAddress, fault), true),
         );
     }
 }

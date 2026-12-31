@@ -197,7 +197,8 @@ over all CPUs. It is one constant.
    alias, which is not executable. The page is the same for all CPUs and does not change between them.
    The segment descriptors in it have their accessed bit set, because the CPU would otherwise write it.
    The boot CPU sets `CR0.WP` and the PAT itself, and does not rely on the loader. The PAT gets the value
-   that it has after a reset, 0x0007040600070406. A CPU without it stops the boot. The boot CPU then
+   that it has after a reset, 0x0007040600070406. A CPU without it stops the boot. Every CPU also turns
+   machine checks on if it has them, because only the boot CPU gets them from the firmware. The boot CPU then
    fills one row for each CPU: APIC ID, index, idle stack, TSS, and a state from the table below.
 4. **Start one CPU at a time.** Its state becomes "starting". Then INIT, 10 ms, start-up interrupt, 200
    microseconds, and a second start-up interrupt if the state is still "starting". The local APIC timer
@@ -643,7 +644,7 @@ Every case passes with one CPU after each step, and each step is right without t
 | 1 | Ticket locks with ranks, the checker, "this CPU holds it" in the test hooks. `FS` and `BLOCK` get ranks until step 4. The module is built only for x86-64, like most of the kernel. ARM64 gets it with its user mode. | New `synchronization/`, `main.rs`, every file with a lock, `tests/hooks.rs`, `kernel/Cargo.toml`, `tools/check-layout.sh` |
 | 2 | Data of each CPU, `str`, the larger GDT, separate emergency stacks, `CR0.WP` and PAT, the claim and its last step, the atomic copy of the mark, idle contexts, the idle mask, work for the kernel thread. One CPU uses them. A new crate `cpu-state` holds the mask, the roots, and the counters, with host tests and the models below. | `arch/x86_64/gdt.rs`, `interrupts.rs`, `user.rs`, `vector.rs`, `scheduler/`, `objects/reaper.rs`, `process/mod.rs`, `syscall/mod.rs`, new `kernel/cpu-state/`, `Cargo.toml`, `kernel/Cargo.toml`, `tools/check-layout.sh`, `docs/ARCHITECTURE.md` |
 | 3a | Atomic copies and entries, the two roots and the check before tables are freed, faults on old translations, the longest holds | `memory/`, `arch/x86_64/paging.rs`, `objects/address_space.rs`, `syscall/user_memory.rs`, `scheduler/` |
-| 3b | The mark and the state of the process in holds that add something, the mark at every return (built with ADR 0050), queued endpoints, console output after the hold, console input | `process/`, `objects/mod.rs`, `ipc/`, `syscall/`, `console/`, `arch/x86_64/user.rs`, `interrupts.rs` |
+| 3b | The mark and the state of the process in holds that add something, the mark at every return (built with ADR 0050), queued endpoints, console output after the hold, console input | `process/`, `objects/mod.rs`, `ipc/`, `syscall/`, `console/` |
 | 4 | Turns, the park that a mark does not end, reserved slots for `open`, a change and its sync in one turn, `reboot` with the turn | `filesystem/`, `syscall/fs.rs`, `devices/block.rs`, `objects/mod.rs`, `wait.rs`, `reaper.rs`, `scheduler/mod.rs`, `process/loader.rs`, `console/shell.rs`, `kernel/object-arena/` |
 | 5a | MADT entries, the five frames, start page, bring-up, comparison, nudge, the halt for a panic and for `reboot`. The other CPUs idle and run no thread. The harness sets the CPU thread mode. | `kernel/acpi-tables/`, `arch/x86_64/`, `memory/mod.rs`, `boot/mod.rs`, `console/shell.rs`, `tools/qemu-env.sh` |
 | 5b | Confirmation, the answer in the relax function, the end of a change. A hook loads a test root on another CPU. | `arch/x86_64/paging.rs`, `memory/`, `objects/address_space.rs`, `synchronization/`, `kernel/cpu-state/` |
@@ -722,7 +723,7 @@ Step 2 has built `smp-ipc` for one CPU, where a hook does what another CPU would
 between the save and the last step, the wake directly before the hold, the mark before the first turn, the
 wake flag, and a wake at each point of the idle steps. A CPU that never runs stands for the idle one that
 gets the nudges. A case of its own, `cpu-data`, checks the registers that the kernel sets itself, a write
-to a read-only page, and both emergency stacks, also with an NMI during a double fault. The
+to a read-only page, and the three emergency stacks of each CPU, also with an NMI during a double fault. The
 older cases run with four CPUs too. Blocked receive, exit, faults, and teardown run with one and four.
 `acpi-tables` gets host tests with short, repeated, disabled, and too many entries.
 

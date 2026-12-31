@@ -791,6 +791,8 @@ pub(crate) enum Flagged {
 impl Flagged {
     /// Bytes in front of the instruction: a push of four bytes and `popfq`.
     pub(crate) const FLAGS_BYTES: u64 = 6;
+    /// The vector of [`Self::Interrupt`].
+    pub(crate) const INTERRUPT_VECTOR: u8 = 0x21;
 
     fn symbol(self) -> *const u8 {
         match self {

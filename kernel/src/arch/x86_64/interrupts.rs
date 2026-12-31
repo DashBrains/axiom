@@ -234,7 +234,8 @@ pub(super) extern "sysv64" fn nmi(frame: &mut Frame) {
     panic!("EXCEPTION: NMI");
 }
 
-/// The kernel does not turn machine checks on, so this only names one that comes.
+/// `protection::init` turns machine checks on. The kernel recovers from none, so this only
+/// names one that comes.
 pub(super) extern "sysv64" fn machine_check(frame: &mut Frame) {
     panic!(
         "EXCEPTION: MACHINE CHECK, ip {:#x}, sp {:#x}",
@@ -274,7 +275,13 @@ pub(super) extern "sysv64" fn exception(frame: &mut Frame) {
         user::contain_fault(kind, FaultSite::of(frame));
         return;
     }
-    if entry::is_return_to_user(frame.instruction_pointer()) {
+    // Only these three say that the CPU has refused the frame, and they have no stack of the
+    // CPU. The thread stops below, which it must not do on such a stack (E10).
+    let is_refusal = matches!(
+        kind,
+        FaultKind::GeneralProtection | FaultKind::SegmentNotPresent | FaultKind::StackSegment
+    );
+    if is_refusal && frame.instruction_pointer() == entry::return_to_user() {
         user::contain_refused_return(kind, frame.error());
     }
 

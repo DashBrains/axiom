@@ -145,10 +145,11 @@ cited below.
   - The boot CPU sets `CR0.WP` and the memory types of the PAT itself and does not take
     over what the loader left. From then on a write of the kernel to a read-only page
     faults. The PAT has its value after a reset, which the page tables rely on. A CPU
-    without a PAT stops the boot. It also sets the registers that decide how a program
-    can enter the kernel (I8).
-  - Checked by the `cpu-data` case. Its hook first clears `CR0.WP`, changes the PAT, turns
-    global pages on, and loads a task register that belongs to another CPU.
+    without a PAT stops the boot. It turns machine checks on (`CR4.MCE`) if the CPU has
+    them (I6). It also sets the registers that decide how a program can enter the kernel
+    (I8).
+  - Checked by the `cpu-data` case. Its hook first clears `CR0.WP` and `CR4.MCE`, changes the
+    PAT, turns global pages on, and loads a task register that belongs to another CPU.
 - **A2 — Initialization runs once.** A second `memory::init` returns
   `MemoryError::AlreadyInitialized`. If initialization fails, `kernel_main`
   panics with the `MemoryError` (fatal path below).
@@ -259,12 +260,12 @@ cited below.
   atomic operation (I4). The scheduler lock is taken by the timer only from
   ring 3, and by kernel code otherwise. It does so after it has acknowledged the
   interrupt, when the handler is over and its CPU is in thread context. In a debug
-  build every interrupt handler that returns, and that of a breakpoint, tells the
+  build every interrupt handler that returns, and that of a breakpoint of the kernel, tells the
   checker (A6) from its start until then,
   and a lock that is asked for meanwhile is a panic with its name and that of a lock
   that the CPU holds. Checked by the `smp-lock` case, which enters each of them but
-  those for the start of the APIC, because they are gone by then. A page fault of a program that
-  waits also returns, but it is in thread context (U8) and does not tell the checker. A future lock that an IRQ handler must take from ring 0 has to be held
+  those for the start of the APIC, because they are gone by then. A fault of a program runs
+  in thread context (U8) and does not tell the checker. A future lock that an IRQ handler must take from ring 0 has to be held
   with interrupts disabled for its whole critical section, and needs an update here
   first.
 - **I4 — The idle path cannot lose a wake.** A bit mask names the idle CPUs
@@ -310,8 +311,15 @@ cited below.
     the kernel stack is used up, and an NMI during a double fault does not overwrite its
     stack. A debug trap from ring 3 moves its frame to the stack of the thread before its
     handler starts. One from ring 0 and a machine check are fatal, so the two never need
-    the stack at once. Checked by the `double-fault`, `cpu-data`, and `exceptions` cases.
-  - The kernel does not turn machine checks on. Its gate only names one that comes.
+    the stack at once.
+  - An NMI, a double fault, and a machine check report by name also when they interrupt a
+    program. Their frame stays on the emergency stack. Their way out leads only to the
+    kernel, and a return to a program is a panic there (E10 of
+    [ADR 0050](adr/0050-exceptions-and-foreign-execution.md)). Checked, with the stacks, by
+    the `double-fault`, `cpu-data`, and `exceptions` cases.
+  - `arch::init` turns machine checks on if the CPU has them, and does not rely on the
+    firmware. The kernel recovers from none, so the gate only names one that comes. With
+    machine checks off, the CPU would shut down without a report.
   - The final IDT handles COM1, timer, APIC error, spurious, and bound
     message vectors. An unbound external vector panics by number. All other
     I/O APIC pins and both PICs are masked. A message vector stays reserved
@@ -394,13 +402,16 @@ cited below.
 - **I8 — Ring 3 enters the kernel on its own stack.** Interrupts and
   exceptions taken in ring 3, and `int 0x80`, switch to `RSP0`:
   the running thread's own guarded ring-0 stack, set on every switch in the TSS of
-  the running CPU.
+  the running CPU. Only the four exceptions with an emergency stack do not (I6).
   - Every entry saves all general registers in one frame, which from ring 3 lies at the
-    top of this stack. A debug build checks the place. Then the entry loads the flags with
-    a constant, because no gate clears AC and DF. It does this from any ring, because it
-    can interrupt an entry that has not done so yet.
+    top of this stack. That of a debug trap moves there first. That of an NMI, a double
+    fault, or a machine check stays on the emergency stack, because none of them goes back
+    to the program. A debug build checks the place of every other frame. Then the entry
+    loads the flags with a constant, because no gate clears AC and DF. It does this from any
+    ring, because it can interrupt an entry that has not done so yet.
   - Every gate turns interrupts off. A system call and a page fault that may wait turn
-    them on again, and off before they return.
+    them on again, and off before they return. A debug build checks that such a page fault
+    runs with interrupts on, and the `exceptions` case checks it for a system call.
   - `sysenter` and `syscall` are only faults, no selector names a local descriptor, and
     no address raises a debug trap. `arch::init` sets
     `IA32_SYSENTER_CS` to 0, turns `syscall` off in `EFER`, loads a null selector for the
@@ -663,12 +674,15 @@ the `abi`/`handle-table` host tests check these rules.
   A fault of one thread ends the whole process, because that thread could hold a
   lock of the program. Checked by the `fault-wait` case, and with a second thread
   of the same process by the `threads` case.
-  If the CPU refuses the return to ring 3, the fault comes from CPL 0, at the address of
-  the `iretq` that only this return uses. That also ends only the process. Its record has
-  the address at which the thread would have gone on. The return to interrupted kernel
-  code has another `iretq`, and a fault there is fatal. So is a page fault at either one,
-  because it says nothing about the frame. Checked by the `exceptions` case, which also
-  reads the record of twelve instructions that fault in different ways.
+  If the CPU refuses the return to ring 3, a #GP, #NP, or #SS comes from CPL 0, at the
+  address of the `iretq` that only this return uses. That also ends only the process. Its
+  record has the address at which the thread would have gone on. The return to interrupted
+  kernel code has another `iretq`, and a fault there is fatal. Checked by the `exceptions`
+  case for a selector that does not exist, a segment that is not there, and an address that
+  is not canonical, and in the kernel for the selector. The case also reads the record of twelve
+  instructions that fault in different ways. Any other exception at the first `iretq` is
+  fatal too, because it says nothing about the frame. The case checks that for a debug
+  trap. No case has a page fault there.
 - **U9 — A thread that has to stop unwinds.** The end of a process only marks
   its threads. A marked thread leaves every wait, and each call that it is in
   returns `CallError::Ended` upward and gives back what it holds: references,

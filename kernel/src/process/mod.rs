@@ -713,6 +713,11 @@ pub(crate) fn contain_fault(fault: UserFault) {
 /// Returns if the program goes on at the same instruction. Otherwise the fault
 /// has ended the process.
 pub(crate) fn page_fault(fault: UserFault, access: Permissions) {
+    debug_assert!(
+        crate::arch::interrupts_enabled(),
+        "a page fault that may wait runs with interrupts off (I8)"
+    );
+
     let decision = match (scheduler::running_process(), fault.address) {
         (Some(id), Some(address)) => address_space::wait_for_change(id, (address, access)),
         _ => Fault::Real,
