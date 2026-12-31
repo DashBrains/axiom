@@ -494,7 +494,7 @@ pub(super) fn warm_up() {
 }
 
 /// Everything a process can hold, and the heap.
-#[cfg(feature = "thread-hooks")]
+#[cfg(any(feature = "thread-hooks", feature = "test-spawn"))]
 pub(super) fn resources() -> (super::Counts, usize) {
     let heap = memory::stats().expect("memory stats").heap_used;
     (super::counts(), heap)

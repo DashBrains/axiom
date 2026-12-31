@@ -597,11 +597,12 @@ the `abi`/`handle-table` host tests check these rules.
   debug build checks the selectors, IF, IOPL, and VM of each frame. The first frame of a
   thread (from `prepare_user_stack`) has RPL-3 selectors
   and `RFLAGS = 0x202` (IF=1, IOPL=0, and AC, NT, DF, and TF clear). General
-  registers are cleared, except one: the first thread of a program has the address of its
-  start record in `rsi`, which is also its stack pointer and a multiple of 16 (ADR 0063). A
+  registers are cleared, except `rsi` and `rsp`: the first thread of a program has the address
+  of its start record in both, a multiple of 16 (ADR 0063). A
   program of version 1.0 has no record. It finds the granted handles in
   `rdi`..`rcx` and the argument bytes' address and length in `r8`/`r9`
-  (ADR 0015). Checked by the `spawn` case for both. A thread that `thread_start` starts gets its two arguments in `rdi`
+  (ADR 0015). Programs of 1.1 to 1.15 did too, and this kernel refuses them (U11). Up to 15
+  bytes between the start and the top of the stack are 0. Checked by the `spawn` case for both. A thread that `thread_start` starts gets its two arguments in `rdi`
   and `rsi`, and every other general register is 0. Its entry address lies in the
   window, and its stack is a multiple of 16 that ends inside it. The kernel does
   not check that anything is mapped there. The vector registers have their initial
@@ -1637,7 +1638,7 @@ cases check these rules.
   copy the reader of a new channel. U6 gives the order of the errors.
   The child's table holds the grants alone and has no ambient root (V1). The start
   record names each one with its place, also if two are equal. A start that fails, at
-  whichever step, leaves no frame, object, kernel stack, or handle, and the grants keep
+  whichever step, leaves no frame, object, kernel stack, handle, or heap memory, and the grants keep
   the references they had. Checked by the `spawn` case.
 - **R4 — A child lives only as long as a handle to it.** The `Process` handle
   `spawn` returns holds only `READ` (no `DUPLICATE`), so it cannot be passed

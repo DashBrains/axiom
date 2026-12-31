@@ -11,8 +11,12 @@
 //!   registers are not 0;
 //! - for each of the four places of a grant 4 bytes each: the handle that the runtime
 //!   gives for it, its kind, and its rights, all 0 without a grant;
+//! - 1 in 4 bytes if the runtime gives the argument as text, and 0 if not;
 //! - the length of the argument bytes in 4 bytes, and the bytes;
 //! - the start record.
+//!
+//! Without a grant it has no file. Then its exit status is the address of the record, if
+//! every register is as it should be.
 
 #![no_std]
 #![no_main]
@@ -37,15 +41,20 @@ use user_runtime::{Start, handle_info, write_all};
 user_runtime::main!(run);
 
 const EXIT_OK: u64 = 42;
-/// Exit status without a first grant, or without a start record.
+/// Exit status without a start record, or without a first grant if a register is wrong.
 const EXIT_USAGE: u64 = 2;
 /// Exit status when a call fails: `EXIT_FAILED + error code`.
 const EXIT_FAILED: u64 = 100;
 
 /// The words of the report that the entry point stores.
 const WORDS: usize = 18;
-/// Where `rsi` is among them.
+/// Where these are among them.
 const RSI: usize = 4;
+const RSP: usize = 15;
+const FLAGS: usize = 16;
+const THROUGH_FS: usize = 17;
+/// Interrupts on, and the bit that is always set.
+const INITIAL_FLAGS: u64 = 0x202;
 
 static REGISTERS: [AtomicU64; WORDS] = [const { AtomicU64::new(0) }; WORDS];
 static VECTOR: VectorState = VectorState([const { AtomicU32::new(0) }; 128]);
@@ -94,8 +103,11 @@ unsafe extern "C" fn report_start() -> ! {
 }
 
 fn run(start: &Start) -> u64 {
-    let (Some(file), Some(record)) = (start.handle(0), start_record()) else {
+    let Some(record) = start_record() else {
         return EXIT_USAGE;
+    };
+    let Some(file) = start.handle(0) else {
+        return without_file(record.as_ptr().addr() as u64);
     };
 
     let written = grants(start).and_then(|grants| {
@@ -106,6 +118,7 @@ fn run(start: &Start) -> u64 {
         for word in vector_state().iter().chain(grants.as_flattened()) {
             report.extend_from_slice(&word.to_le_bytes());
         }
+        report.extend_from_slice(&u32::from(start.args().is_some()).to_le_bytes());
         let args = start.arg_bytes();
         report.extend_from_slice(&word(args.len()).to_le_bytes());
         report.extend_from_slice(args);
@@ -116,6 +129,19 @@ fn run(start: &Start) -> u64 {
         Ok(()) => EXIT_OK,
         Err(error) => EXIT_FAILED + u64::from(error.code()),
     }
+}
+
+/// The exit status for a record at `address` when no file was granted.
+fn without_file(address: u64) -> u64 {
+    let is_right = REGISTERS.iter().enumerate().all(|(place, register)| {
+        let wanted = match place {
+            RSI | RSP | THROUGH_FS => address,
+            FLAGS => INITIAL_FLAGS,
+            _ => 0,
+        };
+        register.load(Ordering::Relaxed) == wanted
+    });
+    if is_right { address } else { EXIT_USAGE }
 }
 
 fn word(value: usize) -> u32 {

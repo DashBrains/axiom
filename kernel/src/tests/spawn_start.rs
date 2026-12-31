@@ -3,7 +3,8 @@
 //! - **Reports:** `start-report`, built for this version, and the archived `start-1.0`
 //!   store their registers before any other code of theirs runs, and write them into a
 //!   file. The case compares them with the two forms of a start, whose bytes it puts
-//!   together itself.
+//!   together itself. Without a grant there is no file, so the case reads the start from
+//!   the stack before the program runs.
 //! - **Damage:** the runtime ends a program with status 101 if its start record breaks a
 //!   rule, or if no record can be at the address.
 //! - **Refusals:** a start that fails for want of a frame, an object, a stack, or a
@@ -22,11 +23,12 @@ use alloc::format;
 use alloc::vec::Vec;
 
 use crate::arch::paging::UserAddress;
+use crate::memory::Pages;
 use crate::process::usermode::{TakenStacks, UserContext};
 use crate::process::{self, ProgramImage, UserReturn, loader};
 use crate::tests::checks::Checks;
 use crate::tests::counts;
-use crate::tests::hooks::Fillers;
+use crate::tests::hooks::{self, Fillers};
 use crate::tests::proxy::{DATA, Proxy};
 use crate::{memory, objects};
 
@@ -134,9 +136,9 @@ pub(super) fn run(c: &mut Checks, parent: &mut Parent<'_>) {
         ("one grant and no argument", 0, b""),
         ("two grants and an argument of one byte", 1, b"x"),
         (
-            "three grants and a zero byte in the argument",
+            "three grants and an argument with a zero byte that is no text",
             2,
-            b"/a\0b c",
+            b"/a\0b\xffc",
         ),
         ("four grants and the longest argument", 3, &long),
     ];
@@ -148,6 +150,7 @@ pub(super) fn run(c: &mut Checks, parent: &mut Parent<'_>) {
     c.check("the reports leave every count at its baseline")
         .equals(counts(), before.clone());
 
+    without_grants(c);
     damaged_records(c);
     unknown_numbers(c);
     wrong_addresses(c);
@@ -195,6 +198,12 @@ fn record_of(handles: &[u32], args: &[u8]) -> Vec<u8> {
     bytes
 }
 
+/// `start` with zeros up to the top of the stack.
+fn padded(mut start: Vec<u8>) -> Vec<u8> {
+    start.resize(start.len().next_multiple_of(16), 0);
+    start
+}
+
 /// A program for this version finds a start record, and nothing in other registers.
 fn current(c: &mut Checks, parent: &mut Parent<'_>, start: (&str, usize, &[u8])) {
     let (name, others, args) = start;
@@ -203,6 +212,7 @@ fn current(c: &mut Checks, parent: &mut Parent<'_>, start: (&str, usize, &[u8]))
     let registers: [u64; WORDS] = core::array::from_fn(|_| fields.long());
     let vector: [u32; 3] = core::array::from_fn(|_| fields.word());
     let places: [[u32; 3]; 4] = core::array::from_fn(|_| [(); 3].map(|()| fields.word()));
+    let is_text = fields.word() == 1;
     let length = fields.word() as usize;
     let (seen_args, record) = fields.0.split_at(length);
 
@@ -235,7 +245,10 @@ fn current(c: &mut Checks, parent: &mut Parent<'_>, start: (&str, usize, &[u8]))
     ))
     .equals((places, handles.contains(&0)), (wanted, false));
     c.check(&format!("{name}: and the bytes of the argument"))
-        .equals(seen_args, args);
+        .equals(
+            (seen_args, is_text),
+            (args, core::str::from_utf8(args).is_ok()),
+        );
     c.check(&format!("{name}: its table has no other handle"))
         .equals(children, (kinds, count));
 }
@@ -271,9 +284,10 @@ fn version_one(c: &mut Checks, parent: &mut Parent<'_>, start: (&str, usize, &[u
     .equals((fields.0, children), (args, (kinds, count)));
 }
 
-/// `hello` for this version, not started, with one grant and an argument.
+/// A program that is not started yet.
 struct Prepared {
     context: UserContext,
+    /// Its start, and every byte from there to the top of the stack.
     record: Vec<u8>,
     address: u64,
 }
@@ -281,17 +295,22 @@ struct Prepared {
 impl Prepared {
     const ARGS: &[u8] = b"argument";
 
+    /// `hello` for this version, with one grant and an argument.
     fn new() -> Self {
-        let image = loader::boot_program("hello").expect("hello");
         let console = objects::boot_handles().expect("boot handles").console;
-        let process =
-            process::spawn_with_args(ProgramImage::Elf(image), &[(console, WRITE)], Self::ARGS)
-                .expect("create hello");
+        let length = record_of(&[0], Self::ARGS).len();
+        Self::create(("hello", length), &[(console, WRITE)], Self::ARGS)
+    }
+
+    /// `program`, whose start has `length` bytes.
+    fn create((program, length): (&str, usize), grants: &[(Handle, Rights)], args: &[u8]) -> Self {
+        let image = loader::boot_program(program).expect("a program of this image");
+        let process = process::spawn_with_args(ProgramImage::Elf(image), grants, args)
+            .expect("create the program");
         let context = UserContext::from_process(process);
 
-        let length = record_of(&[0], Self::ARGS).len();
         let address = top(length);
-        let mut record = alloc::vec![0; length];
+        let mut record = alloc::vec![0; length.next_multiple_of(16)];
         let root = context.root().expect("its address space");
         let from = UserAddress {
             root,
@@ -323,11 +342,36 @@ impl Prepared {
     }
 }
 
+/// A start without grants, whose only item is the argument, or which has none. The status of
+/// `start-report` is then the address of the record, if its registers are right.
+fn without_grants(c: &mut Checks) {
+    /// Exit status of `start-1.0` without a first grant.
+    const NO_FILE: UserReturn = UserReturn::Exited(2);
+
+    for (name, args) in [("no grant", &b"x"[..]), ("no grant and no argument", b"")] {
+        let expected = record_of(&[], args);
+        let program = Prepared::create(("start-report", expected.len()), &[], args);
+        let address = program.address;
+        c.check(&format!("{name}: the record, and then zeros"))
+            .equals(&program.record, &padded(expected));
+        c.check(&format!("{name}: only rsi and rsp are set"))
+            .equals(program.end(), UserReturn::Exited(address));
+
+        let program = Prepared::create(("start-1.0", args.len()), &[], args);
+        c.check(&format!(
+            "{name}: a 1.0 program has the bytes, and then zeros"
+        ))
+        .equals(&program.record, &padded(args.to_vec()));
+        c.check(&format!("{name}: and it runs"))
+            .equals(program.end(), NO_FILE);
+    }
+}
+
 fn damaged_records(c: &mut Checks) {
     let whole = Prepared::new();
     let handle = u32::from_le_bytes(whole.record[48..52].try_into().expect("four bytes"));
     c.check("the kernel writes the same record for a program that it starts")
-        .equals(&whole.record, &record_of(&[handle], Prepared::ARGS));
+        .equals(&whole.record, &padded(record_of(&[handle], Prepared::ARGS)));
     whole.write(whole.address, &whole.record);
     c.check("a program with this record runs")
         .equals(whole.end(), UserReturn::Exited(42));
@@ -402,6 +446,30 @@ fn wrong_addresses(c: &mut Checks) {
             .equals(program.end(), REFUSED);
     }
 
+    // The page below the end of what a program can use.
+    let last = user::WINDOW_END - user::PAGE_SIZE;
+    let program = Prepared::new();
+    program
+        .context
+        .map(last, Pages::new(1).expect("a page"))
+        .expect("map it");
+    let header = [1_u32, 64, 1, 0].map(u32::to_le_bytes);
+    program.write(user::WINDOW_END - 16, header.as_flattened());
+    program.start_at(user::WINDOW_END - 16);
+    c.check("a header whose length crosses their end ends the program with 101")
+        .equals(program.end(), REFUSED);
+
+    let program = Prepared::new();
+    program
+        .context
+        .map(last, Pages::new(1).expect("a page"))
+        .expect("map it");
+    let address = user::WINDOW_END - program.record.len() as u64;
+    program.write(address, &program.record);
+    program.start_at(address);
+    c.check("a record just before their end is read there")
+        .equals(program.end(), UserReturn::Exited(42));
+
     let program = Prepared::new();
     program.write(bottom + 8, &program.record);
     program.start_at(bottom + 8);
@@ -410,7 +478,7 @@ fn wrong_addresses(c: &mut Checks) {
 }
 
 /// Starts `hello` with less and less missing, until it works. Each failure is
-/// `OutOfMemory` and changes no count.
+/// `OutOfMemory` and changes no count and no heap.
 fn refused_starts(c: &mut Checks, parent: &mut Parent<'_>) {
     let image = loader::boot_program("hello").expect("hello");
     let plan = elf_check::validate(image, &loader::policy()).expect("a valid program");
@@ -426,7 +494,7 @@ fn refused_starts(c: &mut Checks, parent: &mut Parent<'_>) {
         )
         .expect("open hello");
     let start = |p: &mut Proxy| {
-        let before = counts();
+        let before = hooks::resources();
         match p.spawn(file, &[(console, READ), (file, READ)], b"argument") {
             Ok(child) => {
                 p.wait(child).expect("wait");
@@ -435,7 +503,7 @@ fn refused_starts(c: &mut Checks, parent: &mut Parent<'_>) {
             }
             Err(error) => {
                 assert_eq!(error, AxiomError::OutOfMemory, "one reason for each");
-                assert_eq!(counts(), before, "a refused start leaves nothing");
+                assert_eq!(hooks::resources(), before, "a refused start leaves nothing");
                 false
             }
         }

@@ -1930,9 +1930,9 @@ check_case() {
         spawn)
             expect_status "$status_success"
             # Shell prompts have no newline, so a check line may follow one.
-            expect_lines '^(axiom[$>] )*spawn: .* ok$' 117
-            expect_lines '^test spawn: 117 checks passed$' 1
-            expect_lines 'hello from user mode$' 26
+            expect_lines '^(axiom[$>] )*spawn: .* ok$' 127
+            expect_lines '^test spawn: 127 checks passed$' 1
+            expect_lines 'hello from user mode$' 27
             expect_lines '^sh: hello exited with 42$' 11
             expect_lines '^sh: crash terminated by page fault \(vector 14\)$' 10
             expect_lines 'Axiom user shell$' 10

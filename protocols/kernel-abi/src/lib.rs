@@ -1154,7 +1154,8 @@ pub mod fs {
 ///   it. `spawn` puts it at the top of the stack;
 /// - every other general register, and the thread pointer, 0.
 ///
-/// A program of version 1.0 has no start record. It starts with:
+/// This holds from version 1.16 on. A program of version 1.0 has no start record. It
+/// starts as below, and so did the programs of 1.1 to 1.15, which no later kernel runs:
 /// - `rdi`, `rsi`, `rdx`, `rcx`: the handles its parent granted, in order
 ///   (0 where none was granted; 0 is never a valid handle);
 /// - `r8`, `r9`: the address and length of its argument bytes, copied just
