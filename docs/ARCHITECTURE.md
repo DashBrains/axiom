@@ -52,7 +52,11 @@ The kernel owns physical frames and page tables. Each process has a separate
 user address space and shares the supervisor-only kernel half. Everything a
 program can use is a memory object: a fixed number of cleared pages with a
 reference count. An address space records which object each of its ranges shows,
-and each mapping keeps its object alive. The loader validates static ELF segment
+and each mapping keeps its object alive. Its immutable limits bound user
+addresses, including syscall buffers and thread entry. Native processes use
+the 1 GiB window. On x86-64, test kernels can create a space from `0x10000`
+to the last page below 2^46, exclusive. The root and private descendants
+count toward a 515-table limit per space. The loader validates static ELF segment
 ranges and permissions, maps each segment and the stack as objects of their own,
 and reserves a guard page below the stack. It rejects writable executable
 segments. A note in the program file
@@ -164,6 +168,9 @@ protect, unmap, and query ranges of the address space named by its handle. These
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
 The range stays marked until the change completes or the target is torn down.
+Map and protect check the target's table budget before marking the range. A
+change that needs table 516 returns `OutOfMemory`. Unmap skips reservations
+and keeps empty tables until teardown.
 Another call that touches it waits at the target address space. A page fault
 also waits there if the finished change allows the access. A creator uses the
 address-space handle from `process_create` to call these operations on its child.

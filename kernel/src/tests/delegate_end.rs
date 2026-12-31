@@ -16,21 +16,24 @@
 
 use abi::channel::{FOREVER, HandleTransfer, MESSAGE_HANDLES};
 use abi::conditions::Conditions;
-use abi::memory::{MapRequest, Permissions, SPACE_RIGHTS};
+use abi::memory::{AddressSpaceInfo, MapRequest, Permissions, SPACE_RIGHTS};
 use abi::process::{
     ExitFault, ExitInfo, ExitStatus, OUTLIVE_HANDLES, PROCESS_RIGHTS, ProcessRequest,
 };
 use abi::wait_set::SetEntry;
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, user};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use handle_table::Access;
 use mapping_table::Usage;
 use object_arena::ObjectId;
 
-use crate::arch::paging::PageChange;
+use crate::arch::paging::{PageChange, USER_LIMITS, UserAddress};
+use crate::arch::testing::programs::{self, Program};
+use crate::arch::user::{THREAD_SET_POINTER, ThreadStart};
 use crate::console::shell::ShellTask;
 use crate::ipc;
-use crate::objects::{self, Object, ProcessState, reaper, with_objects};
+use crate::objects::{self, Object, ProcessState, address_space, reaper, with_objects};
 use crate::process::usermode::{TakenStacks, UserContext, kernel_stacks_in_use};
 use crate::process::{self, UserReturn};
 use crate::scheduler::task::Executor;
@@ -45,7 +48,7 @@ use crate::tests::hooks::{
 use crate::tests::mem_client::{ALL, ANY, Client, FREE, PAGE, RW, read_write};
 use crate::tests::msg::{COPY, READ, WRITE, current, holds, moving, pair, poll, send, wait_args};
 use crate::tests::processes::{all_go, copy_writer, hold, id, link, slow};
-use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, Sibling, raw};
+use crate::tests::proxy::{Caller, DATA, PATH_A, PATH_B, Proxy, Sibling, raw};
 use crate::tests::{Counts, counts};
 use crate::{console, memory};
 
@@ -95,6 +98,10 @@ pub(super) fn run() {
             direct_teardown,
         ),
         ("explicit and self ends leave nothing", explicit_ends),
+        (
+            "a wide process leaves nothing after settlement",
+            wide_process,
+        ),
         (
             "closing the last direct handle leaves nothing",
             outlives_handles,
@@ -1715,14 +1722,7 @@ fn outlives_handles(c: &mut Checks) {
         let request = ProcessRequest { flags, ..REQUEST };
         let child = delegated::create(&mut p, request).expect("create");
         let id = delegated::behind(&p, child.process);
-        let entry = delegated::prepare(
-            &p,
-            child,
-            (
-                crate::arch::testing::programs::Program::Sleeper,
-                [1 << 30, 0],
-            ),
-        );
+        let entry = delegated::prepare(&p, child, (Program::Sleeper, [1 << 30, 0]));
         let thread = delegated::thread_create(&mut p, child.process, 0).expect("create a thread");
         let slot = p.slot_behind(thread);
         delegated::thread_start(&mut p, thread, entry).expect("start");
@@ -1796,4 +1796,220 @@ fn stopped_creator(c: &mut Checks) {
     exit_beside(id(&p), ENDED);
     c.check("an ending creator gives back the unpublished process")
         .equals(p.end(), UserReturn::Exited(ENDED));
+}
+
+static BOUNDS_PROBE_ROOT: AtomicU64 = AtomicU64::new(0);
+static OUTSIDE_LEAF_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts page walks for requests that the caller's bounds should reject first.
+pub(crate) fn observe_user_leaf(address: UserAddress) {
+    if BOUNDS_PROBE_ROOT.load(Relaxed) == address.root
+        && !(USER_LIMITS.start()..USER_LIMITS.end()).contains(&address.virt)
+    {
+        OUTSIDE_LEAF_LOOKUPS.fetch_add(1, Relaxed);
+    }
+}
+
+fn wide_process(c: &mut Checks) {
+    const CODE: u64 = 1 << 44;
+    const MAILBOX: u64 = 1 << 45;
+    const DATA: u64 = MAILBOX + 256;
+    const END: u64 = (1 << 46) - PAGE;
+
+    let (mut parent, _) = current(&[]);
+    let mut process =
+        process::EmptyProcess::with_limits(REQUEST, USER_LIMITS).expect("wide process");
+    let parent_id = id(&parent);
+    let created = with_objects(|arena, _| {
+        process::with_handles_taken(arena, parent_id, |arena, handles| {
+            process::EmptyProcess::check_room(arena, handles)?;
+            Ok::<_, AxiomError>(process.publish(arena, handles))
+        })
+    })
+    .expect("publish the wide process");
+
+    let space = delegated::behind(&parent, created.address_space);
+    let child = delegated::behind(&parent, created.process);
+    let console = objects::boot_handles().expect("boot handles").console;
+    let console = with_objects(|arena, kernel| {
+        let console = kernel.resolve(console)?.2;
+        process::with_handles_taken(arena, child, |arena, handles| {
+            let handle =
+                handles.insert(Access::new(ObjectKind::Console, Rights::WRITE), console)?;
+            arena.retain(console).expect("console reference");
+            Ok::<_, AxiomError>(raw(handle))
+        })
+    })
+    .expect("give the wide process a console");
+    let root = with_objects(|arena, _| {
+        arena
+            .get(space)
+            .expect("space")
+            .as_address_space()
+            .expect("live")
+            .root()
+    });
+    let mut image = memory::Pages::new(1).expect("code frame");
+    image.write(0, programs::image()).expect("embedded code");
+    address_space::map_new_object(space, CODE, Permissions::READ_EXECUTE, image)
+        .expect("high code");
+    for address in [MAILBOX, END - PAGE] {
+        let pages = memory::Pages::new(1).expect("one page");
+        address_space::map_new_object(space, address, Permissions::READ_WRITE, pages)
+            .expect("high data");
+    }
+    let thread = delegated::thread_create(&mut parent, created.process, 0).expect("thread");
+    let start = ThreadStart {
+        entry: CODE + programs::offset(Program::Proxy),
+        stack: END,
+        args: [MAILBOX, 0],
+        ..ThreadStart::default()
+    };
+    for (name, record) in [
+        (
+            "the entry cannot be the wide exclusive end",
+            ThreadStart {
+                entry: END,
+                ..start
+            },
+        ),
+        (
+            "the stack cannot go above the wide exclusive end",
+            ThreadStart {
+                stack: END + 16,
+                ..start
+            },
+        ),
+    ] {
+        let before = resources();
+        c.check(name).equals(
+            (
+                delegated::thread_start(&mut parent, thread, record),
+                resources(),
+            ),
+            (Err(AxiomError::InvalidArgument), before),
+        );
+    }
+    c.check("thread start accepts code and stack outside the native window")
+        .equals(delegated::thread_start(&mut parent, thread, start), Ok(0));
+
+    let assert_running = || {
+        let state = with_objects(|arena, _| {
+            arena
+                .get(child)
+                .expect("child")
+                .as_process()
+                .expect("a process")
+                .state
+        });
+        assert!(
+            matches!(state, ProcessState::Running),
+            "the wide process stopped before answering: {state:?}"
+        );
+    };
+    let mut caller = Caller::in_space(root, MAILBOX);
+    let mut call = |number, args| {
+        assert_running();
+        caller.post(number, args);
+        while !caller.is_done() {
+            turn();
+            assert_running();
+        }
+        caller.result()
+    };
+    let self_space = call(syscall::ADDRESS_SPACE_SELF, [0; 5]).expect("wide thread ran");
+    c.check("the high thread can copy a result to its own high address")
+        .equals(
+            call(syscall::ADDRESS_SPACE_INFO, [self_space, DATA, 0, 0, 0]),
+            Ok(0),
+        );
+    let mut bytes = [0; AddressSpaceInfo::SIZE];
+    memory::peek_user(UserAddress { root, virt: DATA }, &mut bytes).expect("range record");
+    let info = AddressSpaceInfo::decode(&bytes);
+    c.check("the high thread reads its own wide limits").equals(
+        (info.lowest, info.end, info.mapped),
+        (0x1_0000, END, 3 * PAGE),
+    );
+    c.check("an atomic wait can read a word above the native window")
+        .equals(
+            call(syscall::ATOMIC_WAIT, [DATA, u64::from(u32::MAX), 0, 0, 0]),
+            Ok(abi::atomic::CHANGED),
+        );
+    c.check("both forms of atomic wake work above the native window")
+        .equals(
+            (
+                call(syscall::ATOMIC_WAKE, [DATA, 1, 0, 0, 0]),
+                call(
+                    syscall::ATOMIC_WAKE,
+                    [DATA, 1, u64::from(abi::atomic::PRIVATE), 0, 0],
+                ),
+            ),
+            (Ok(0), Ok(0)),
+        );
+
+    OUTSIDE_LEAF_LOOKUPS.store(0, Relaxed);
+    BOUNDS_PROBE_ROOT.store(root, Relaxed);
+    let before = resources();
+    for (address, length, expected) in [
+        (0x1_0000 - 1, 0, Err(AxiomError::InvalidArgument)),
+        (0x1_0000 - 1, 1, Err(AxiomError::InvalidArgument)),
+        (END, 0, Ok(0)),
+        (END, 1, Err(AxiomError::InvalidArgument)),
+        (END + 1, 0, Err(AxiomError::InvalidArgument)),
+    ] {
+        c.check("a wide buffer uses its own bounds, including an empty buffer")
+            .equals(
+                (
+                    call(syscall::WRITE, [console, address, length, 0, 0]),
+                    resources(),
+                ),
+                (expected, before.clone()),
+            );
+    }
+    for address in [0x1_0000 - 4, END] {
+        let private = u64::from(abi::atomic::PRIVATE);
+        let results = [
+            call(syscall::ATOMIC_WAIT, [address, 0, 0, 0, 0]),
+            call(syscall::ATOMIC_WAIT, [address, 0, private, 0, 0]),
+            call(syscall::ATOMIC_WAKE, [address, 1, 0, 0, 0]),
+            call(syscall::ATOMIC_WAKE, [address, 1, private, 0, 0]),
+        ];
+        c.check("wait and both wake scopes refuse words outside the wide limits")
+            .equals(
+                (results, resources()),
+                ([Err(AxiomError::InvalidArgument); 4], before.clone()),
+            );
+    }
+    c.check("out-of-range buffer and word checks never reach the page walker")
+        .equals(OUTSIDE_LEAF_LOOKUPS.load(Relaxed), 0);
+    BOUNDS_PROBE_ROOT.store(0, Relaxed);
+
+    let before = resources();
+    c.check("the thread pointer can be high and must stay below the wide limit")
+        .equals(
+            (
+                call(THREAD_SET_POINTER, [DATA, 0, 0, 0, 0]),
+                call(THREAD_SET_POINTER, [END, 0, 0, 0, 0]),
+                resources(),
+            ),
+            (Ok(0), Err(AxiomError::InvalidArgument), before),
+        );
+
+    parent.close(thread).expect("close running thread handle");
+    delegated::end(&mut parent, created.process).expect("end the wide process");
+    finish_reaper();
+    c.check("settlement detaches the wide root while its handle still exists")
+        .equals(
+            (
+                delegated::exit_info(&mut parent, created.process),
+                memory::user_frame(root, CODE),
+            ),
+            (Ok(ExitInfo::Ended), None),
+        );
+    parent
+        .close(created.address_space)
+        .expect("close wide address-space handle");
+    parent
+        .close(created.process)
+        .expect("close wide process handle");
 }

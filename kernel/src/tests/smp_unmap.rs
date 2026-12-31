@@ -100,6 +100,12 @@ struct AfterHold {
     is_mapped: bool,
 }
 
+static MAX_PARENT_SLOTS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn record_parent_slots(visited: usize) {
+    MAX_PARENT_SLOTS.fetch_max(visited, Ordering::Relaxed);
+}
+
 /// Loads of a root, and those of their steps at which something was wrong.
 static ROOT_LOADS: AtomicUsize = AtomicUsize::new(0);
 static WRONG_STEPS: AtomicUsize = AtomicUsize::new(0);
@@ -688,8 +694,9 @@ fn large_releases(c: &mut Checks) {
         span: Span::new(user::WINDOW_START, user::WINDOW_END - user::WINDOW_START)
             .expect("the user window"),
     };
-    let root = memory::create_address_space().expect("address space");
-    memory::prepare_user_range(whole_window(root)).expect("page tables");
+    let root = memory::create_address_space(address_space::NATIVE_LIMITS).expect("address space");
+    memory::prepare_user_range(whole_window(root), || Ok::<_, memory::MemoryError>(()))
+        .expect("page tables");
     c.check("every page table of an address space goes back")
         .equals(
             memory::destroy_address_space(root),
@@ -701,8 +708,9 @@ fn large_releases(c: &mut Checks) {
         );
 
     let pages = Pages::new(LAST_TABLES).expect("pages");
-    let root = memory::create_address_space().expect("address space");
-    memory::prepare_user_range(whole_window(root)).expect("page tables");
+    let root = memory::create_address_space(address_space::NATIVE_LIMITS).expect("address space");
+    memory::prepare_user_range(whole_window(root), || Ok::<_, memory::MemoryError>(()))
+        .expect("page tables");
     let place = |table: u64| user::WINDOW_START + table * COVERS;
     for table in 0..LAST_TABLES {
         memory::map_user_range(UserMapping {
@@ -751,6 +759,8 @@ fn large_releases(c: &mut Checks) {
         .equals(left, (0..17).map(|hold| hold * 32).collect::<Vec<u64>>());
     drop(pages);
 
+    sparse_release(c);
+
     const FRAMES: u64 = 9000;
     let stats = || memory::stats().expect("memory");
     let before = stats();
@@ -772,6 +782,64 @@ fn large_releases(c: &mut Checks) {
         .equals(
             seen,
             alloc::vec![(4096, full.object_frames), (8192, full.object_frames)],
+        );
+}
+
+fn sparse_release(c: &mut Checks) {
+    const TOP_COVERAGE: u64 = 1 << 39;
+    let root = memory::create_address_space(paging::USER_LIMITS).expect("wide address space");
+    for index in 1..=8 {
+        let span = Span::new(index * TOP_COVERAGE, PAGE).expect("one page");
+        memory::prepare_user_range(
+            UserRange { root, span },
+            || Ok::<_, memory::MemoryError>(()),
+        )
+        .expect("sparse page tables");
+    }
+
+    let virt = 8 * TOP_COVERAGE;
+    let page = UserAddress { root, virt };
+    let pages = Pages::new(1).expect("one data page");
+    memory::map_user_range(UserMapping {
+        range: UserRange {
+            root,
+            span: Span::new(virt, PAGE).expect("one page"),
+        },
+        source: UserSource::Frames(pages.frames(0, PAGE).expect("frame")),
+        kind: UserPage::Data,
+    })
+    .expect("map the page before teardown");
+
+    let before = memory::stats().expect("memory").frames_in_use;
+    MAX_PARENT_SLOTS.store(0, Ordering::Relaxed);
+    let (reclaimed, holds) = watch_holds(page, || memory::destroy_address_space(root));
+    let max = MAX_PARENT_SLOTS.load(Ordering::Relaxed);
+    c.check("sparse teardown limits both parent slots and freed tables in every hold")
+        .equals(
+            (
+                reclaimed,
+                (2000..=2048).contains(&max),
+                holds.len() > 1 && holds.iter().all(|hold| !hold.is_mapped),
+                holds
+                    .iter()
+                    .map(|hold| hold.frames_in_use)
+                    .chain(core::iter::once(
+                        memory::stats().expect("memory").frames_in_use,
+                    ))
+                    .try_fold(before, |previous, current| {
+                        (current <= previous && previous - current <= 32).then_some(current)
+                    }),
+            ),
+            (
+                Ok(Reclaimed {
+                    pages: 1,
+                    tables: 25,
+                    refused: 0,
+                }),
+                true,
+                true,
+                Some(before - 25),
+            ),
         );
 }
 
@@ -815,7 +883,7 @@ fn page_without_record() {
         span: Span::new(FREE, PAGE).expect("one page"),
     };
     let pages = Pages::new(1).expect("a page");
-    memory::prepare_user_range(range).expect("page tables");
+    memory::prepare_user_range(range, || Ok::<_, memory::MemoryError>(())).expect("page tables");
     memory::map_user_range(UserMapping {
         range,
         source: UserSource::Frames(pages.frames(0, PAGE).expect("its frame")),
@@ -838,7 +906,7 @@ fn record_without_page() {
 
 /// The CPU uses the page tables that go.
 fn destroy_active_space() {
-    let root = memory::create_address_space().expect("address space");
+    let root = memory::create_address_space(address_space::NATIVE_LIMITS).expect("address space");
     // SAFETY: the address space is new and live, and has the kernel half. Kernel code
     // keeps its CPU, and no handler loads a root (S1).
     unsafe { arch::switch_address_space(arch::cpu_index(), root) };
@@ -847,7 +915,7 @@ fn destroy_active_space() {
 
 /// The page tables go when a CPU has published that it loads them, and before it does.
 fn destroy_space_that_is_loaded() {
-    let root = memory::create_address_space().expect("address space");
+    let root = memory::create_address_space(address_space::NATIVE_LIMITS).expect("address space");
     DESTROYED.store(root, Ordering::Relaxed);
     // SAFETY: as in `destroy_active_space`. The hook in the load is a panic.
     unsafe { arch::switch_address_space(arch::cpu_index(), root) };

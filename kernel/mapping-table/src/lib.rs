@@ -343,11 +343,26 @@ impl<T: Copy> MappingTable<T> {
     ///
     /// # Errors
     ///
+    /// As for [`validate_map`](Self::validate_map), or `OutOfMemory` if the
+    /// table cannot allocate the records it needs.
+    pub fn check_map(&mut self, span: Span, placement: Placement) -> Result<(), Refusal> {
+        let added = self.map_records_needed(span, placement)?;
+        self.make_room(added)
+    }
+
+    /// Checks that a mapping can begin at `span` without allocating records.
+    ///
+    /// # Errors
+    ///
     /// In this order: [`Refusal::OutsideLimits`]; [`Refusal::Changing`];
     /// [`Refusal::AlreadyExists`] if the range touches a mapping, or a
     /// reservation that `placement` does not ask for; [`Refusal::NotFound`] if
     /// a page is not reserved and has to be; [`Refusal::OutOfMemory`].
-    pub fn check_map(&mut self, span: Span, placement: Placement) -> Result<(), Refusal> {
+    pub fn validate_map(&self, span: Span, placement: Placement) -> Result<(), Refusal> {
+        self.map_records_needed(span, placement).map(|_| ())
+    }
+
+    fn map_records_needed(&self, span: Span, placement: Placement) -> Result<usize, Refusal> {
         if !self.limits.contains(span) {
             return Err(Refusal::OutsideLimits);
         }
@@ -372,7 +387,10 @@ impl<T: Copy> MappingTable<T> {
             Placement::InFree => 1,
             Placement::InReserved => split,
         };
-        self.make_room(count, added)
+        if count > MAX_RANGES {
+            return Err(Refusal::OutOfMemory);
+        }
+        Ok(added)
     }
 
     /// Maps `span` and marks it as changing until
@@ -427,7 +445,9 @@ impl<T: Copy> MappingTable<T> {
             return Err(Refusal::NotFound);
         }
 
-        self.make_room_for_ends(span)
+        let (objects, added) = self.check_ends(span)?;
+        self.make_room(added)?;
+        Ok(objects)
     }
 
     /// Splits the ranges at both ends of `span` and marks all of it as
@@ -480,6 +500,31 @@ impl<T: Copy> MappingTable<T> {
         span: Span,
         permissions: Permissions,
     ) -> Result<[Option<T>; 2], Refusal> {
+        let (ends, added) = self.protect_ends(span, permissions)?;
+        self.make_room(added)?;
+        Ok(ends)
+    }
+
+    /// Checks a protect and returns the mappings it would split, without
+    /// allocating records.
+    ///
+    /// # Errors
+    ///
+    /// As for [`check_protect`](Self::check_protect), except that only the
+    /// record limit can cause `OutOfMemory`.
+    pub fn validate_protect(
+        &self,
+        span: Span,
+        permissions: Permissions,
+    ) -> Result<[Option<T>; 2], Refusal> {
+        self.protect_ends(span, permissions).map(|(ends, _)| ends)
+    }
+
+    fn protect_ends(
+        &self,
+        span: Span,
+        permissions: Permissions,
+    ) -> Result<([Option<T>; 2], usize), Refusal> {
         if self.is_changing(span) {
             return Err(Refusal::Changing);
         }
@@ -492,7 +537,7 @@ impl<T: Copy> MappingTable<T> {
             return Err(Refusal::AboveMaximum);
         }
 
-        self.make_room_for_ends(span)
+        self.check_ends(span)
     }
 
     /// Splits the mappings at both ends of `span` and marks all of it as
@@ -578,26 +623,22 @@ impl<T: Copy> MappingTable<T> {
         (first, end)
     }
 
-    /// Makes room for one change. The table then holds `count` ranges, and at
-    /// most `added` more than now while the change goes on.
-    fn make_room(&mut self, count: usize, added: usize) -> Result<(), Refusal> {
-        if count > MAX_RANGES {
-            return Err(Refusal::OutOfMemory);
-        }
-
+    fn make_room(&mut self, added: usize) -> Result<(), Refusal> {
         self.entries
             .try_reserve(added)
             .map_err(|_| Refusal::OutOfMemory)
     }
 
-    /// Makes room for the parts of the ranges that `span` cuts, and returns the
-    /// object of each cut mapping.
-    fn make_room_for_ends(&mut self, span: Span) -> Result<[Option<T>; 2], Refusal> {
+    /// Checks room for the parts of the ranges that `span` cuts, and returns
+    /// the object of each cut mapping.
+    fn check_ends(&self, span: Span) -> Result<([Option<T>; 2], usize), Refusal> {
         let ends = cut_ends(self.touched(span), span);
-        let objects = ends.map(|end| end.and_then(|entry| entry.mapping).map(|m| m.object));
         let added = ends.iter().flatten().count();
-        self.make_room(self.entries.len() + added, added)?;
-        Ok(objects)
+        if self.entries.len() + added > MAX_RANGES {
+            return Err(Refusal::OutOfMemory);
+        }
+        let objects = ends.map(|end| end.and_then(|entry| entry.mapping).map(|m| m.object));
+        Ok((objects, added))
     }
 
     fn next_change(&mut self, permissions: Option<Permissions>) -> Change {

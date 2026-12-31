@@ -203,8 +203,12 @@ If several rows apply, the call returns the first.
 
 Every call that takes a pointer can also return the results under
 [user copy](#user-copy). Quotas add their own error when jobs exist. Until then
-the kernel limits an address space to 256 ranges and keeps a reserve of frames
-that no object can take. Neither number is part of the ABI.
+the kernel limits an address space to 256 ranges and 515 private page-table
+frames, including the root. A map or protect that would need more page-table
+frames returns `OutOfMemory` before changing the range. Tables stay until
+teardown, including when unmap removes the last page of a table. The kernel
+also keeps a reserve of frames that no object can take. These numbers are
+kernel limits and may change without changing the ABI.
 
 ### Changing a mapping
 
@@ -292,10 +296,12 @@ exists, does its own maintenance.
 A program reads its address limits and page size from `address_space_info`. The
 limits are those of the address space the handle names, which can belong to
 another process. The loader, the stack, the entry library, and every map
-call obey the same limits. The present 1 GiB window can grow without an ABI
-change.
+call obey the same limits. Every native process today has the 1 GiB window.
+On x86-64 a test kernel can create an address space with the wider limits below.
+The kernel checks syscall buffers against the caller's limits and target
+operations against the named space's limits.
 
-A process bound for foreign execution gets at most the lower half of the user
+The design for a process bound for foreign execution uses at most the lower half of the user
 addresses that the CPU mode in use allows. That half ends at 2^46 on x86-64
 with four-level tables and at 2^47 on ARM64 with 48-bit addresses. The range starts at
 0x10000, because static Linux programs load near the start. It ends one page below the

@@ -11,7 +11,7 @@ use core::arch::naked_asm;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use abi::AxiomError;
-use abi::arch::x86_64::{MxcsrMask, is_thread_pointer};
+use abi::arch::x86_64::MxcsrMask;
 use x86_64::VirtAddr;
 use x86_64::instructions::segmentation::{DS, ES, FS, GS, Segment};
 use x86_64::registers::control::{Efer, EferFlags};
@@ -97,6 +97,8 @@ pub(crate) struct SaveArea {
     /// also while the thread runs. A save leaves it alone.
     thread_pointer: AtomicU64,
     gs_base: AtomicU64,
+    /// Exclusive user limit set before this slot can run on any CPU.
+    limit_end: AtomicU64,
 }
 
 impl SaveArea {
@@ -106,14 +108,16 @@ impl SaveArea {
             registers: [const { AtomicU64::new(0) }; AREA_WORDS],
             thread_pointer: AtomicU64::new(0),
             gs_base: AtomicU64::new(0),
+            limit_end: AtomicU64::new(0),
         }
     }
 
     /// Writes the state in which a new thread starts, over all that an earlier
     /// thread left. The thread pointer has been checked.
-    pub(crate) fn reset(&self, thread_pointer: u64) {
+    pub(crate) fn reset(&self, thread_pointer: u64, limit_end: u64) {
         self.thread_pointer.store(thread_pointer, Ordering::Relaxed);
         self.gs_base.store(0, Ordering::Relaxed);
+        self.limit_end.store(limit_end, Ordering::Relaxed);
         for (index, word) in self.registers.iter().enumerate() {
             let value = match index {
                 CONTROL_WORD => INITIAL_CONTROL,
@@ -180,10 +184,9 @@ impl SaveArea {
     ///
     /// # Safety
     ///
-    /// Interrupts must be masked, and the area must be that of the running
-    /// thread.
+    /// Interrupts must be masked, and the area must be that of the running thread.
     pub(crate) unsafe fn set_thread_pointer(&self, value: u64) -> Result<(), AxiomError> {
-        if !is_thread_pointer(value) {
+        if value >= self.limit_end.load(Ordering::Relaxed) {
             return Err(AxiomError::InvalidArgument);
         }
 
