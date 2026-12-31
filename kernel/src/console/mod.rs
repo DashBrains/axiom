@@ -38,6 +38,8 @@ pub(crate) use input::inject_input;
     feature = "test-threads"
 ))]
 pub(crate) use input::is_input_claimed;
+#[cfg(feature = "test-udev-negative")]
+pub(crate) use input::receive_one_for_test;
 pub(crate) use input::{InputClaim, input_available, read_bytes, receive_interrupt, try_read_byte};
 
 static CONSOLE: Lock<Option<SerialPort>> = Lock::new(LockName::Console, None);
@@ -77,8 +79,19 @@ pub(crate) fn write_fmt(args: fmt::Arguments<'_>) {
     }
 }
 
-#[cfg(feature = "test-cpu-start")]
-pub(crate) fn hold_for_cpu_start(f: impl FnOnce()) {
+/// Writes a diagnostic if no CPU owns or is queued for the console.
+pub(crate) fn try_write_fmt(args: fmt::Arguments<'_>) -> bool {
+    let Some(mut console) = CONSOLE.try_lock() else {
+        return false;
+    };
+    if let Some(port) = console.as_mut() {
+        port.write_bounded_args(args);
+    }
+    true
+}
+
+#[cfg(any(feature = "test-cpu-start", feature = "test-smp-unmap"))]
+pub(crate) fn hold_for_test(f: impl FnOnce()) {
     let _held = CONSOLE.lock();
     f();
 }
@@ -91,7 +104,7 @@ pub(crate) fn force_write_fmt(args: fmt::Arguments<'_>) {
     // interrupted mid-line may leave a partial line, which
     // emergency reporting accepts.
     let mut port = unsafe { SerialPort::unlocked() };
-    port.write_emergency_args(args);
+    port.write_bounded_args(args);
 }
 
 /// Writes a boot diagnostic to the display and the serial console.

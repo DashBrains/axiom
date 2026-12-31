@@ -129,7 +129,7 @@ pub(super) fn read(
         // A byte that arrives between the look and the block is not lost: the scheduler
         // wakes an input waiter whenever input is available (S6). From the claim on, the
         // kernel's shell takes none.
-        if round.wait.outcome().is_some() {
+        if round.wait.page_outcome().is_some() {
             return Err(round.memory.wait());
         }
         round.memory.settled()?;

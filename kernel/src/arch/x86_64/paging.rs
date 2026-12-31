@@ -42,6 +42,7 @@ use entries::{ENTRIES, Entry, PhysicalMemory, Slot, Table};
 pub(crate) use roots::switch_root;
 #[cfg(feature = "test-smp-unmap")]
 pub(crate) use roots::{active as active_root, is_published};
+pub(crate) use roots::{answer as answer_confirmation, confirm, confirm_removal};
 #[cfg(feature = "test-smp-unmap")]
 pub(crate) use testing::UpperEntry;
 use user_bytes::UserBytes;
@@ -738,8 +739,8 @@ impl KernelPageTable {
     }
 
     /// Unmaps every page in `range` that is mapped, present or absent, and
-    /// makes every CPU forget it. Returns how many there were. Afterward the
-    /// owner can free their frames (F2).
+    /// drops the local translations. Returns how many entries were cleared.
+    /// The caller must confirm the removal pass before releasing frames (F2).
     ///
     /// # Errors
     ///
@@ -761,9 +762,9 @@ impl KernelPageTable {
         Ok(unmapped)
     }
 
-    /// Takes the access away that pages of `kind` do not have, and makes every
-    /// CPU forget it. Every page in `range` is mapped, present or absent, and
-    /// stays as it is otherwise.
+    /// Takes the access away that pages of `kind` do not have. Every page in
+    /// `range` is mapped, present or absent, and stays as it is otherwise.
+    /// Reports whether an entry changed. The caller confirms the removal pass.
     ///
     /// # Errors
     ///
@@ -774,7 +775,7 @@ impl KernelPageTable {
         &mut self,
         range: UserRange,
         kind: UserPage,
-    ) -> Result<(), MapError> {
+    ) -> Result<bool, MapError> {
         let allowed = access_flags(kind);
         self.change_user_flags(range, |mut flags| {
             if !allowed.contains(PageTableFlags::WRITABLE) {
@@ -796,16 +797,17 @@ impl KernelPageTable {
         kind: UserPage,
     ) -> Result<(), MapError> {
         self.change_user_flags(range, |flags| (flags - ACCESS) | access_flags(kind))
+            .map(drop)
     }
 
     /// Applies `change` to the flags of every page in `range`. If an entry
-    /// changed, every CPU forgets the range. This also holds for access that a
-    /// page gains: a CPU could keep the old entry and fault once more.
+    /// changed, the local CPU forgets the range. This also holds for access
+    /// that a page gains, since it could otherwise fault once more.
     fn change_user_flags(
         &mut self,
         range: UserRange,
         change: impl Fn(PageTableFlags) -> PageTableFlags,
-    ) -> Result<(), MapError> {
+    ) -> Result<bool, MapError> {
         self.check_user_range(range)?;
 
         let mut has_changed = false;
@@ -819,7 +821,7 @@ impl KernelPageTable {
         if has_changed {
             forget_translations(range);
         }
-        Ok(())
+        Ok(has_changed)
     }
 
     /// Refuses the kernel's own table and a range outside the x86-64 user limits.
@@ -1211,12 +1213,8 @@ const fn access_flags(kind: UserPage) -> PageTableFlags {
 /// the `iretq` that returns to the program.
 pub(crate) const fn synchronize_code(_frames: &[Frame]) {}
 
-/// Makes every CPU forget its translations of `range`, whose entries have
-/// changed. Only then can a frame that lost its last mapping be used again.
-///
-/// This is the one place that knows which CPUs can hold a translation. One CPU
-/// runs, and it drops all translations of an address space when it leaves
-/// it, so a space that is not active has none.
+/// Drops the running CPU's translations for a changed group. The caller
+/// confirms the entire removal pass before it releases what was mapped.
 fn forget_translations(range: UserRange) {
     if roots::active() != range.root {
         return;

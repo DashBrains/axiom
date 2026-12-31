@@ -1,0 +1,8 @@
+LINUX_FRAME case=echo stream=out seq=0 hex=6178696f6d0a
+LINUX_FRAME case=echo stream=result seq=1 hex=0000
+LINUX_FRAME case=ls stream=out seq=0 hex=68656c6c6f2e7478740a
+LINUX_FRAME case=ls stream=result seq=1 hex=0000
+LINUX_FRAME case=cat stream=out seq=0 hex=68656c6c6f2066726f6d2074686520666978747572650a
+LINUX_FRAME case=cat stream=result seq=1 hex=0000
+LINUX_FRAME case=missing stream=err seq=0 hex=6361743a2063616e2774206f70656e20272f66697874757265732f6d697373696e67273a204e6f20737563682066696c65206f72206469726563746f72790a
+LINUX_FRAME case=missing stream=result seq=1 hex=0001

@@ -2,7 +2,7 @@
 # Run the checks that docs/DEVELOPMENT.md requires before declaring work
 # complete. CI runs this script; it runs the same way locally.
 #
-# Usage: tools/ci.sh [checks|ext4|miri|qemu [N/M]|qemu-release [N/M]|all]   (default: all)
+# Usage: tools/ci.sh [checks|ext4|miri|linux-reference|qemu [N/M]|qemu-release [N/M]|all]   (default: all)
 #   checks  source layout, formatting, shell scripts (shellcheck), workspace
 #           metadata, dependency policy (cargo-deny), clippy (normal image,
 #           every kernel test feature, all of them at once, and the programs
@@ -14,6 +14,7 @@
 #           ext4 volumes with their hashes, and let e2fsck recover the disks of
 #           the ext4 crash tests
 #   miri    the host tests of the VirtIO drivers, the program heap and runtime locks
+#   linux-reference  Ubuntu x86-64 fixture and owned probe chroots
 #   qemu [N/M]          every QEMU test case, or shard N of M (tools/test-serial.sh)
 #   qemu-release [N/M]  the same cases against release builds; not part of `all`
 set -euo pipefail
@@ -49,11 +50,11 @@ run_checks() {
 
     step "cargo fmt --all --check"
     cargo fmt --all --check
-    rustfmt --edition 2024 --check runtime/native/tests/sync.rs
+    rustfmt --edition 2024 --check runtime/native/tests/sync.rs tests/compatibility/linux/probes/*.rs
 
-    step "shellcheck tools/*.sh tools/mkext4/fixtures/*.sh"
+    step "shellcheck tools/*.sh tools/mkext4/fixtures/*.sh tests/compatibility/linux/*.sh"
     require "brew install shellcheck, or apt-get install shellcheck" shellcheck
-    shellcheck tools/*.sh tools/mkext4/fixtures/*.sh
+    shellcheck tools/*.sh tools/mkext4/fixtures/*.sh tests/compatibility/linux/*.sh
 
     step "cargo metadata"
     cargo metadata --format-version 1 --no-deps >/dev/null
@@ -86,6 +87,9 @@ run_checks() {
     done
     step "cargo clippy --all-targets of every program for $AXIOM_PROGRAM_TARGET"
     cargo clippy --all-targets "${AXIOM_PROGRAM_SETTINGS[@]}" "${program_args[@]}" -- -D warnings
+
+    step "clippy of the Linux probe"
+    tests/compatibility/linux/build-probe.sh lint
 
     step "cargo clippy -p axiom-loader --target aarch64-unknown-uefi"
     cargo clippy -p axiom-loader --target aarch64-unknown-uefi -- -D warnings
@@ -227,8 +231,53 @@ run_qemu_release() {
     fi
 }
 
+run_linux_case_suite() {
+    local pid code=0
+    "$@" &
+    pid=$!
+    trap 'trap "" INT TERM; kill -TERM "$pid" 2>/dev/null || :; wait "$pid" || :; exit 130' INT
+    trap 'trap "" INT TERM; kill -TERM "$pid" 2>/dev/null || :; wait "$pid" || :; exit 143' TERM
+    wait "$pid" || code=$?
+    trap - INT TERM
+    return "$code"
+}
+
+run_linux_reference() {
+    local suite=tests/compatibility/linux
+    local runner="$suite/reference.py"
+    local binary
+    local linux=(python3 -B "$runner")
+    if [[ "$(uname -s)" == Linux && "$(id -u)" != 0 ]]; then
+        if ! sudo -n true; then
+            echo "Linux leg absent. Chroot requires root or passwordless sudo. Comparison incomplete." >&2
+            return 5
+        fi
+        linux=(sudo -n "${linux[@]}")
+    fi
+
+    require "install Python 3.10 or newer" python3
+    step "Linux reference harness tests"
+    python3 -B -m unittest discover -s "$suite" -p 'test_*.py'
+
+    step "Build the owned Linux probe"
+    "$suite/build-probe.sh"
+    (umask 077; mkdir -p target/tmp)
+
+    local output=target/linux-probes
+    step "Run and compare the Linux probe"
+    run_linux_case_suite "${linux[@]}" run probe \
+        "$output/write-exit-build" >"$output/probe.frames"
+    python3 -B "$runner" compare probe "$suite/probe.expected.frames" "$output/probe.frames"
+
+    step "Fetch, run and compare the Linux applets"
+    binary="$(python3 -B "$runner" fetch)"
+    run_linux_case_suite "${linux[@]}" run applets \
+        "$binary" >"$output/applets.frames"
+    python3 -B "$runner" compare applets "$suite/applets.expected.frames" "$output/applets.frames"
+}
+
 usage() {
-    echo "usage: $0 [checks|ext4|miri|qemu [N/M]|qemu-release [N/M]|all]" >&2
+    echo "usage: $0 [checks|ext4|miri|linux-reference|qemu [N/M]|qemu-release [N/M]|all]" >&2
     exit 2
 }
 
@@ -245,6 +294,10 @@ case "$target" in
     miri)
         (($# <= 1)) || usage
         run_miri
+        ;;
+    linux-reference)
+        (($# <= 1)) || usage
+        run_linux_reference
         ;;
     qemu)
         (($# <= 2)) || usage

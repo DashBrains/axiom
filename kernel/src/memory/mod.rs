@@ -645,9 +645,9 @@ pub(crate) fn map_user_range(mapping: UserMapping<'_>) -> Result<(), MemoryError
     })
 }
 
-/// Takes the access away that pages of `kind` do not have. When this returns,
-/// no CPU can use the pages of `range` with more.
-pub(crate) fn take_user_access(range: UserRange, kind: UserPage) -> Result<(), MemoryError> {
+/// Takes the access away that pages of `kind` do not have. Returns whether
+/// an entry changed. The caller confirms the pass before releasing its mark.
+pub(crate) fn take_user_access(range: UserRange, kind: UserPage) -> Result<bool, MemoryError> {
     with_user_range(range, |memory| {
         memory.page_table.take_user_access(range, kind)
     })
@@ -671,12 +671,13 @@ fn synchronize(mapping: &UserMapping<'_>) {
     }
 }
 
-/// Unmaps every page in `range`. When this returns, no CPU can use one.
-pub(crate) fn unmap_user_range(range: UserRange) -> Result<(), MemoryError> {
+/// Unmaps every page in `range`. Returns whether an entry changed. The
+/// caller confirms the pass before releasing its mappings or its mark.
+pub(crate) fn unmap_user_range(range: UserRange) -> Result<bool, MemoryError> {
     with_user_range(range, |memory| {
         let unmapped = memory.page_table.unmap_user_range(range)?;
         memory.user_pages = memory.user_pages.saturating_sub(unmapped);
-        Ok(())
+        Ok(unmapped != 0)
     })
 }
 

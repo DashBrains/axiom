@@ -1,14 +1,15 @@
-//! The port ranges of a process. Only the boot CPU schedules threads, and only its
-//! bitmap can be open. OBJECTS serializes changes and the switch's view of a range.
+//! Port grants belong to a process and are changed under OBJECTS. A scheduler
+//! snapshot supplies the ranges for each CPU's return to user mode.
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use abi::AxiomError;
-use cpu_state::CpuIndex;
 use object_arena::ObjectId;
 
-use super::{OBJECT_CAPACITY, ObjectArena, arena_error, with_objects};
-use crate::arch::{self, PortMap, PortRange};
+#[cfg(feature = "test-udev-negative")]
+use super::with_objects;
+use super::{OBJECT_CAPACITY, ObjectArena, arena_error};
+use crate::arch::{PortRange, PortRanges};
 use crate::scheduler;
 
 pub(crate) type Ranges = [Option<Grant>; 8];
@@ -20,10 +21,13 @@ pub(crate) struct Grant {
     range: PortRange,
 }
 
-/// The switch needs no object hold while there are no direct grants in the system.
-/// All writes are under OBJECTS on the sole CPU that runs programs.
-static OPEN: AtomicUsize = AtomicUsize::new(0);
-/// The scheduler can skip the object hold even while some other process has ports.
+/// A single fast-path check covers grants and bitmaps that still have access
+/// while a revoked grant waits for confirmation. OBJECTS serializes grant
+/// changes. Each CPU counts its enabled bitmap until it closes the offset.
+static ACTIVITY: AtomicUsize = AtomicUsize::new(0);
+const BITMAP: usize = 1 << 16;
+const _: () = assert!(OBJECT_CAPACITY * EMPTY.len() < BITMAP);
+/// The switch can skip renewal even while some other process has ports.
 /// The owner updates the hint under OBJECTS before a switch can see the list.
 static OWNERS: [AtomicBool; OBJECT_CAPACITY] = [const { AtomicBool::new(false) }; OBJECT_CAPACITY];
 
@@ -34,17 +38,27 @@ fn owner_slot(process: ObjectId) -> &'static AtomicBool {
     slot
 }
 
-fn has_ports(raw: u32) -> bool {
-    raw != 0 && owner_slot(ObjectId::from_raw(raw)).load(Ordering::Relaxed)
+pub(crate) fn has_ports(raw: u32) -> bool {
+    raw != 0 && owner_slot(ObjectId::from_raw(raw)).load(Ordering::Acquire)
 }
 
 #[inline]
-pub(crate) fn any_open() -> bool {
-    OPEN.load(Ordering::Relaxed) != 0
+pub(crate) fn active() -> bool {
+    ACTIVITY.load(Ordering::Acquire) != 0
 }
 
-fn ports(ranges: &Ranges) -> impl Iterator<Item = PortRange> {
-    ranges.iter().flatten().map(|grant| grant.range)
+pub(crate) fn bitmap_opening() {
+    ACTIVITY.fetch_add(BITMAP, Ordering::Release);
+}
+
+pub(crate) fn bitmap_closed() {
+    ACTIVITY.fetch_sub(BITMAP, Ordering::Release);
+}
+
+fn publish(driver: ObjectId, ranges: Ranges) {
+    let copy: PortRanges = ranges.map(|grant| grant.map(|grant| grant.range));
+    scheduler::set_ports(driver, copy);
+    owner_slot(driver).store(copy.iter().any(Option::is_some), Ordering::Release);
 }
 
 pub(super) fn open(
@@ -66,31 +80,18 @@ pub(super) fn open(
         .find(|slot| slot.is_none())
         .ok_or(AxiomError::OutOfMemory)?;
 
-    // This syscall runs in the driver's process. Switches already brought this
-    // CPU's bitmap up to date, so opening adds only the new range.
     *slot = Some(Grant { device, range });
-    owner_slot(driver).store(true, Ordering::Relaxed);
-    OPEN.fetch_add(1, Ordering::Relaxed);
-    arch::without_interrupts(|| {
-        // SAFETY: this is the running driver's CPU, with interrupts masked.
-        // Adding to its current list closes nothing. The iterators do not yield.
-        unsafe {
-            arch::replace_ports(
-                arch::cpu_index(),
-                core::iter::empty(),
-                core::iter::once(range),
-            )
-        };
-    });
+    publish(driver, *ranges);
+    ACTIVITY.fetch_add(1, Ordering::Release);
 
     Ok(())
 }
 
-/// Takes a device's ranges from its driver's process. If the CPU has them
-/// loaded, close them before returning. Other ranges stay available.
-pub(super) fn close(arena: &mut ObjectArena, (driver, device): (ObjectId, ObjectId)) {
-    if !any_open() {
-        return;
+/// Removes a device's grants and publishes the remaining ranges. Returns
+/// whether the caller must confirm the change after releasing OBJECTS.
+pub(super) fn close(arena: &mut ObjectArena, (driver, device): (ObjectId, ObjectId)) -> bool {
+    if !has_ports(driver.to_raw()) {
+        return false;
     }
     let Ok(process) = arena
         .get_mut(driver)
@@ -101,59 +102,24 @@ pub(super) fn close(arena: &mut ObjectArena, (driver, device): (ObjectId, Object
     };
 
     let mut closed = 0;
-    let mut removed = EMPTY;
-    for (slot, removed) in process.ports.iter_mut().zip(&mut removed) {
+    for slot in &mut process.ports {
         if slot.is_some_and(|grant| grant.device == device) {
-            *removed = slot.take();
+            *slot = None;
             closed += 1;
         }
     }
     if closed == 0 {
-        return;
+        return false;
     }
 
-    let has_ports = process.ports.iter().any(Option::is_some);
-    if scheduler::running_process() == Some(driver) {
-        let map = if has_ports {
-            PortMap::KeepEnabled
-        } else {
-            PortMap::Disable
-        };
-        arch::without_interrupts(|| {
-            // SAFETY: the running CPU holds the driver's grants and masks
-            // interrupts. The iterator reads a fixed list. The PCI survey
-            // refuses overlapping ports of different devices.
-            unsafe { arch::revoke_ports(arch::cpu_index(), ports(&removed), map) };
-        });
-    }
-    owner_slot(driver).store(has_ports, Ordering::Relaxed);
-    OPEN.fetch_sub(closed, Ordering::Relaxed);
-}
-
-/// Replaces the ranges when the CPU switches between processes with interrupts
-/// off. A switch within a process keeps its current ranges.
-pub(crate) fn switch(cpu: CpuIndex, from: u32, to: u32) {
-    if from == to || !(has_ports(from) || has_ports(to)) {
-        return;
-    }
-
-    with_objects(|arena, _| {
-        let ranges = |raw| {
-            arena
-                .get(ObjectId::from_raw(raw))
-                .ok()
-                .and_then(|object| object.as_process().ok())
-                .map_or(&EMPTY, |process| &process.ports)
-        };
-        // SAFETY: the running CPU is switching with interrupts masked. The
-        // object hold gives its complete old and new lists, without yielding.
-        unsafe { arch::replace_ports(cpu, ports(ranges(from)), ports(ranges(to))) };
-    });
+    publish(driver, process.ports);
+    ACTIVITY.fetch_sub(closed, Ordering::Release);
+    true
 }
 
 #[cfg(feature = "test-udev-negative")]
 pub(crate) fn grant_count() -> usize {
-    OPEN.load(Ordering::Relaxed)
+    ACTIVITY.load(Ordering::Acquire)
 }
 
 /// Fills the driver's list while the test kernel is running on the CPU.
@@ -174,7 +140,7 @@ pub(crate) fn fill_for_test(driver: ObjectId, device: ObjectId) {
             *slot = Some(Grant { device, range });
             added += 1;
         }
-        owner_slot(driver).store(true, Ordering::Relaxed);
-        OPEN.fetch_add(added, Ordering::Relaxed);
+        publish(driver, process.ports);
+        ACTIVITY.fetch_add(added, Ordering::Release);
     });
 }

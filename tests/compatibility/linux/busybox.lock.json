@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "source": "Docker Official Image library/busybox:1.35.0-musl (linux/amd64)",
+  "manifest": {
+    "digest": "sha256:e0b2a0f0bbb24966adb038db1fba7f45d25804602b53d901474b21122399962d",
+    "size": 608
+  },
+  "layer": {
+    "digest": "sha256:1f553cf7fa7b057d86820f44fd2889eacc63859abb1588d132dd8c5b37b87dbd",
+    "size": 849038,
+    "tar_size": 1679360
+  },
+  "executable": {
+    "digest": "sha256:7aa708d20fc2c6feb57e7f081404e2cf60f48567388c18214b03580d838fb6a9",
+    "size": 1181592
+  }
+}
