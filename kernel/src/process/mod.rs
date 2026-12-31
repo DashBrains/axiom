@@ -66,6 +66,8 @@ pub(crate) enum UserReturn {
     /// The program faulted and was terminated.
     Fault(UserFault),
     Ended,
+    /// A foreign process whose fault port closed or serving process ended.
+    FaultPortClosed,
 }
 
 impl UserReturn {
@@ -74,7 +76,7 @@ impl UserReturn {
         match self {
             Self::Exited(code) => ExitStatus::Exited(code),
             Self::Fault(fault) => fault.wait_status(),
-            Self::Ended => ExitStatus::ENDED,
+            Self::Ended | Self::FaultPortClosed => ExitStatus::ENDED,
         }
     }
     pub(crate) fn exit_info(self) -> ExitInfo {
@@ -82,8 +84,20 @@ impl UserReturn {
             Self::Exited(code) => ExitInfo::Exited(code),
             Self::Fault(fault) => ExitInfo::Faulted(fault.exit_fault()),
             Self::Ended => ExitInfo::Ended,
+            Self::FaultPortClosed => ExitInfo::FaultPortClosed,
         }
     }
+}
+
+/// Programs started directly by the kernel that receive permission to create
+/// foreign processes until jobs exist (ADR 0050).
+#[cfg(any(feature = "test-tickets", feature = "test-tickets-negative"))]
+const ALLOWED_FOREIGN_PROGRAMS: &[&str] = &["foreign-service", "foreign-launcher"];
+#[cfg(not(any(feature = "test-tickets", feature = "test-tickets-negative")))]
+const ALLOWED_FOREIGN_PROGRAMS: &[&str] = &[];
+
+fn allows_foreign_processes(name: &str) -> bool {
+    ALLOWED_FOREIGN_PROGRAMS.contains(&name)
 }
 
 /// Rights on the kernel's handle to a spawned process: what a parent gets,
@@ -228,7 +242,39 @@ pub(crate) fn spawn_with_args(
     })
 }
 
-fn spawn_kernel(request: NewProcess<'_>) -> Result<Handle, LoadError> {
+/// `spawn`, with argument bytes and a kernel-chosen name (test kernels).
+#[cfg(any(feature = "test-tickets", feature = "test-tickets-negative"))]
+pub(crate) fn spawn_named(
+    image: ProgramImage<'_>,
+    name: Name,
+    (grants, args): (&[(Handle, Rights)], &[u8]),
+) -> Result<Handle, LoadError> {
+    spawn_kernel(NewProcess {
+        image,
+        args,
+        grants,
+        source: GrantSource::Kernel,
+        name,
+    })
+}
+
+/// `spawn`, moving one kernel-owned native channel reader into the named process.
+#[cfg(feature = "test-tickets")]
+pub(crate) fn spawn_named_moving(
+    image: ProgramImage<'_>,
+    name: Name,
+    (reader, rights, args): (Handle, Rights, &[u8]),
+) -> Result<Handle, LoadError> {
+    spawn_kernel(NewProcess {
+        image,
+        args,
+        grants: &[(reader, rights)],
+        source: GrantSource::BootService { reader },
+        name,
+    })
+}
+
+pub(crate) fn spawn_kernel(request: NewProcess<'_>) -> Result<Handle, LoadError> {
     let id = create(request)?;
 
     let inserted = objects::with_objects(|_, kernel| {
@@ -278,9 +324,16 @@ fn check_place() -> Result<(), AxiomError> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum ForeignPermission {
+    Denied,
+    Allowed,
+}
+
 fn make_process(
     request: ProcessRequest,
     handles: ProcessHandles,
+    permission: ForeignPermission,
 ) -> Result<Box<[Process; 1]>, AxiomError> {
     allocate_one(Process {
         handles,
@@ -292,6 +345,8 @@ fn make_process(
         label: new_label()?,
         name: request.name,
         outlives_handles: request.flags & OUTLIVE_HANDLES != 0,
+        is_foreign: request.fault_port != 0,
+        can_create_foreign: matches!(permission, ForeignPermission::Allowed),
         waiters: ThreadSet::EMPTY,
         watchers: Watchers::EMPTY,
         input_claim: None,
@@ -327,12 +382,21 @@ pub(crate) struct EmptyProcess {
 
 impl EmptyProcess {
     pub(crate) fn new(request: ProcessRequest) -> Result<Self, AxiomError> {
-        Self::with_limits(request, address_space::NATIVE_LIMITS)
+        let limits = if request.fault_port != 0 {
+            crate::arch::paging::USER_LIMITS
+        } else {
+            address_space::NATIVE_LIMITS
+        };
+        Self::with_limits(request, limits)
     }
 
     pub(crate) fn with_limits(request: ProcessRequest, limits: Span) -> Result<Self, AxiomError> {
-        let handles = HandleTable::with_slots::<PROCESS_HANDLES>()?;
-        let process = make_process(request, handles)?;
+        let handles = if request.fault_port != 0 {
+            HandleTable::empty()
+        } else {
+            HandleTable::with_slots::<PROCESS_HANDLES>()?
+        };
+        let process = make_process(request, handles, ForeignPermission::Denied)?;
         let space = address_space::Unpublished::with_limits(limits)?;
         Ok(Self {
             process: Some(process),
@@ -352,10 +416,12 @@ impl EmptyProcess {
     }
 
     /// Publishes both handles in the hold that checked room and the result buffer.
+    /// For a foreign process, binds it to the already-validated open `foreign_port`
+    /// and counts it against its serving process.
     pub(crate) fn publish(
         &mut self,
-        arena: &mut ObjectArena,
-        handles: &mut ProcessHandles,
+        (arena, handles): (&mut ObjectArena, &mut ProcessHandles),
+        foreign_port: Option<ObjectId>,
     ) -> ProcessCreated {
         let space = self.space.publish(arena);
         let process = self
@@ -364,6 +430,13 @@ impl EmptyProcess {
             .unwrap_or_else(|| panic!("the private process is published once"));
         let id = publish(arena, process, space)
             .unwrap_or_else(|_| panic!("the checked process object slot is free"));
+        if let Some(port) = foreign_port {
+            let server = objects::fault_port::create_foreign(arena, id, port);
+            process_mut(arena, id)
+                .unwrap_or_else(|_| panic!("the new foreign process disappeared"))
+                .fault_binding = Some(objects::fault_port::port_id(port));
+            reaper::link_foreign_server(arena, id, server);
+        }
         arena
             .retain(space)
             .unwrap_or_else(|_| panic!("the new address space holds one reference"));
@@ -455,7 +528,10 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
         let started_with = StartedWith::new(&handles, granted)?;
 
         check_place()?;
-        let mut thread = new_thread((ObjectId::from_raw(0), limits), slot, name)?;
+        let mut thread = new_thread(
+            (ObjectId::from_raw(0), limits, fault_port::Mode::Native),
+            (slot, name),
+        )?;
         let [first] = thread.as_mut();
         first.first_entry = Some(UserEntry {
             instruction_pointer: entry,
@@ -471,7 +547,16 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             flags: 0,
             name,
         };
-        let mut process = make_process(settings, handles)?;
+        let permission = if matches!(
+            source,
+            GrantSource::Kernel | GrantSource::BootService { .. }
+        ) && allows_foreign_processes(name.as_str())
+        {
+            ForeignPermission::Allowed
+        } else {
+            ForeignPermission::Denied
+        };
+        let mut process = make_process(settings, handles, permission)?;
         let [building] = process.as_mut();
         if let Some(first) = building.threads.first_mut() {
             *first = Some(thread);
@@ -644,19 +729,18 @@ pub(crate) fn address_space_id(arena: &ObjectArena, id: ObjectId) -> Result<Obje
 }
 
 fn new_thread(
-    (process, limits): (ObjectId, Span),
-    slot: usize,
-    name: Name,
+    (process, limits, mode): (ObjectId, Span, fault_port::Mode),
+    (slot, name): (usize, Name),
 ) -> Result<Box<[Thread; 1]>, AxiomError> {
     let fault = objects::fault_port::Saved::allocate()?;
-    allocate_thread((process, limits), (slot, name), fault)
+    allocate_thread((process, limits, mode), (slot, name), fault)
 }
 
 // The fault allocation and the thread record are constructed in separate
 // frames so their temporary values do not share the kernel stack.
 #[inline(never)]
 fn allocate_thread(
-    (process, limits): (ObjectId, Span),
+    (process, limits, mode): (ObjectId, Span, fault_port::Mode),
     (slot, name): (usize, Name),
     fault: Box<[objects::fault_port::Saved; 1]>,
 ) -> Result<Box<[Thread; 1]>, AxiomError> {
@@ -673,6 +757,7 @@ fn allocate_thread(
             first_entry: None,
             slot,
             state: ThreadLife::Created,
+            is_foreign: mode == fault_port::Mode::Foreign,
             label,
             name,
             limits,
@@ -690,7 +775,7 @@ fn allocate_thread(
 ///
 /// # Errors
 ///
-/// `NotFound` if the process has ended. `Busy` if a process other than the
+/// `NotFound` if the process has ended. `Busy` if a native process other than the
 /// caller is already running. `OutOfMemory` if it has all the threads it can
 /// have, if no thread slot or object is free, or if the heap has no room for the thread.
 pub(crate) fn create_thread(
@@ -699,6 +784,11 @@ pub(crate) fn create_thread(
     name: Name,
 ) -> Result<ObjectId, AxiomError> {
     check_thread_target(arena, (caller, id))?;
+    let mode = if process_ref(arena, id)?.is_foreign {
+        fault_port::Mode::Foreign
+    } else {
+        fault_port::Mode::Native
+    };
     let place = process_ref(arena, id)?
         .threads
         .iter()
@@ -707,7 +797,7 @@ pub(crate) fn create_thread(
 
     let limits = address_space(arena, id)?.limits();
     let slot = usermode::allocate_kernel_stack()?;
-    let inserted = new_thread((id, limits), slot, name).and_then(|mut thread| {
+    let inserted = new_thread((id, limits, mode), (slot, name)).and_then(|mut thread| {
         let [record] = thread.as_mut();
         objects::fault_port::assign_owner(record);
         arena.insert(Object::Thread(thread)).map_err(arena_error)
@@ -725,15 +815,16 @@ pub(crate) fn create_thread(
 ///
 /// # Errors
 ///
-/// `NotFound` if it has ended. `Busy` if a process other than the caller is
+/// `NotFound` if it has ended. `Busy` if a native process other than the caller is
 /// already running.
 fn check_thread_target(
     arena: &ObjectArena,
     (caller, id): (ObjectId, ObjectId),
 ) -> Result<(), AxiomError> {
-    match process_ref(arena, id)?.state {
+    let process = process_ref(arena, id)?;
+    match process.state {
         ProcessState::Ready => Ok(()),
-        ProcessState::Running if caller == id => Ok(()),
+        ProcessState::Running if caller == id || process.is_foreign => Ok(()),
         ProcessState::Running => Err(AxiomError::Busy),
         ProcessState::Finished(_) | ProcessState::Killed => Err(AxiomError::NotFound),
     }
@@ -741,6 +832,14 @@ fn check_thread_target(
 
 pub(crate) fn thread_limits(arena: &ObjectArena, id: ObjectId) -> Result<Span, AxiomError> {
     Ok(thread_ref(arena, id)?.limits)
+}
+
+pub(crate) fn thread_is_foreign(arena: &ObjectArena, id: ObjectId) -> Result<bool, AxiomError> {
+    Ok(thread_ref(arena, id)?.is_foreign)
+}
+
+pub(crate) fn can_create_foreign(arena: &ObjectArena, id: ObjectId) -> Result<bool, AxiomError> {
+    Ok(process_ref(arena, id)?.can_create_foreign)
 }
 
 /// Stops a thread that was not started. It leaves its process, and its slot is
@@ -1095,27 +1194,53 @@ pub(crate) fn start_locked(arena: &mut ObjectArena, id: ObjectId) -> Result<(), 
     start_thread(arena, (id, first), &entry)
 }
 
-/// Makes the thread `id` runnable at `entry`. From here on it holds a reference
-/// to its process.
+/// Makes the native thread `id` runnable at `entry`. From here on it holds a
+/// reference to its process.
 ///
 /// # Errors
 ///
 /// `AlreadyExists` if the thread is live, and `NotFound` if it has stopped or its
-/// process has ended. `Busy` if a process other than the caller is already running.
+/// process has ended. `Busy` if a native process other than the caller is already running.
 pub(crate) fn start_thread(
     arena: &mut ObjectArena,
     (caller, id): (ObjectId, ObjectId),
     entry: &UserEntry,
+) -> Result<(), AxiomError> {
+    start_thread_with(arena, (caller, id), Some(entry))
+}
+
+/// Makes the foreign thread `id` runnable. Its first turn delivers a start
+/// report before entering user mode.
+///
+/// # Errors
+///
+/// `AlreadyExists` if the thread is live, and `NotFound` if it has stopped or
+/// its process has ended.
+pub(crate) fn start_foreign_thread(
+    arena: &mut ObjectArena,
+    (caller, id): (ObjectId, ObjectId),
+) -> Result<(), AxiomError> {
+    start_thread_with(arena, (caller, id), None)
+}
+
+fn start_thread_with(
+    arena: &mut ObjectArena,
+    (caller, id): (ObjectId, ObjectId),
+    entry: Option<&UserEntry>,
 ) -> Result<(), AxiomError> {
     let &Thread {
         process,
         slot,
         state,
         limits,
+        is_foreign,
         ..
     } = thread_ref(arena, id)?;
     match state {
         ThreadLife::Created => {}
+        ThreadLife::Live if is_foreign && scheduler::is_slot_marked(slot) => {
+            return Err(AxiomError::NotFound);
+        }
         ThreadLife::Live => return Err(AxiomError::AlreadyExists),
         ThreadLife::Stopped(_) => return Err(AxiomError::NotFound),
     }

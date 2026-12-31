@@ -91,6 +91,11 @@ pub(crate) struct Teardown {
     dropped_by: Option<ObjectId>,
     /// Processes that this one dropped and that are not gone yet.
     drops: u32,
+    /// The serving process of a foreign process. Not a reference: while this
+    /// process is unsettled, `foreign_children` keeps the server from settling.
+    served_by: Option<ObjectId>,
+    /// Unsettled foreign processes created on this process's fault ports.
+    foreign_children: u32,
     /// The next process on the list.
     next: Option<ObjectId>,
 }
@@ -151,12 +156,47 @@ pub(crate) fn run() {
     feature = "test-exceptions",
     feature = "test-limits",
     feature = "test-stop",
+    feature = "test-tickets",
+    feature = "test-tickets-negative",
     feature = "test-timers",
     feature = "test-udev-stop",
     feature = "test-waitset"
 ))]
 pub(crate) fn run_one_step() {
     step();
+}
+
+/// Runs one step and reports whether any reaper queue had work.
+#[cfg(feature = "test-tickets")]
+pub(crate) fn try_run_one_step() -> bool {
+    step()
+}
+
+/// Process held out of the reaper queue before its first teardown step
+/// (`test-tickets` only).
+#[cfg(feature = "test-tickets")]
+static HELD: Lock<Option<ObjectId>> = Lock::new(LockName::Test, None);
+
+#[cfg(feature = "test-tickets")]
+pub(crate) fn hold_process(id: Option<ObjectId>) {
+    *HELD.lock() = id;
+}
+
+#[cfg(feature = "test-tickets")]
+pub(crate) fn release_held(id: ObjectId) {
+    *HELD.lock() = None;
+    with_objects(|arena, _| enqueue(arena, id));
+}
+
+/// Records that the new foreign process `foreign` is served by `server`.
+/// Called in the publication hold after confirming that the port is open.
+pub(crate) fn link_foreign_server(arena: &mut ObjectArena, foreign: ObjectId, server: ObjectId) {
+    assert!(
+        process(arena, foreign).teardown.served_by.is_none(),
+        "a foreign process was linked to a server twice"
+    );
+    process(arena, foreign).teardown.served_by = Some(server);
+    process(arena, server).teardown.foreign_children += 1;
 }
 
 /// Runs the reaper and the user threads until the process `id`, which has lost
@@ -261,6 +301,10 @@ pub(crate) fn begin(arena: &mut ObjectArena, id: ObjectId) {
     if arena.retain(id).is_err() {
         panic!("a process has more references than handles and threads can hold (O7)");
     }
+    #[cfg(feature = "test-tickets")]
+    if *HELD.lock() == Some(id) {
+        return;
+    }
     enqueue(arena, id);
 }
 
@@ -294,13 +338,18 @@ fn tear_down(arena: &mut ObjectArena) -> Option<(ObjectId, Released)> {
                 drop_reference(arena, space);
                 Object::AddressSpace(memory)
             });
-            (
+            let ending = process(arena, id);
+            ending.teardown.stage = Stage::Settling;
+            if ending.teardown.foreign_children == 0 {
+                enqueue(arena, id);
+            }
+            return Some((
+                id,
                 Released {
                     object,
                     ..Released::NOTHING
                 },
-                Stage::Settling,
-            )
+            ));
         }
         // A set closed in teardown may still be on its own queue.
         Stage::Settling if process(arena, id).set_entries != 0 => {
@@ -442,12 +491,31 @@ fn close_from(
 /// Settles the process `id`, which has given everything back, and tells those who
 /// wait for that.
 fn settle(arena: &mut ObjectArena, id: ObjectId) {
-    process(arena, id).teardown.stage = Stage::Settled;
+    let ending = process(arena, id);
+    assert_eq!(
+        ending.teardown.foreign_children, 0,
+        "a serving process settled before its foreign processes (ADR 0050)"
+    );
+    ending.teardown.stage = Stage::Settled;
+    let server = ending.teardown.served_by;
+    let has_drops = ending.teardown.drops != 0;
     process::settled();
     conditions::changed(arena, id, Conditions::SETTLED);
 
+    if let Some(server) = server {
+        let waiting = &mut process(arena, server).teardown;
+        assert!(
+            waiting.foreign_children != 0,
+            "settled an uncounted foreign process (ADR 0050)"
+        );
+        waiting.foreign_children -= 1;
+        if waiting.foreign_children == 0 && waiting.stage == Stage::Settling {
+            enqueue(arena, server);
+        }
+    }
+
     // Otherwise the last of the dropped processes puts this one on the list again.
-    if process(arena, id).teardown.drops == 0 {
+    if !has_drops {
         leave(arena, id);
     }
 }
@@ -506,8 +574,15 @@ pub(super) fn drop_handle(
         return false;
     }
 
+    let is_foreign = process.is_foreign;
+    let end_state = if is_foreign && !fault_port::has_live_binding(arena, id) {
+        ProcessState::Finished(UserReturn::FaultPortClosed)
+    } else {
+        ProcessState::Killed
+    };
+
     // From here on a live thread or the reaper has a reference.
-    process::end(arena, id, ProcessState::Killed);
+    process::end(arena, id, end_state);
     if let Some(dropper) = dropper {
         link(arena, id, dropper);
     }

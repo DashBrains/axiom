@@ -228,32 +228,57 @@ pub(crate) fn between_groups() {
     }
 }
 
-#[cfg(any(feature = "test-delegate-end", feature = "test-delegate-negative"))]
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-delegate-negative",
+    feature = "test-tickets-negative"
+))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MappingPause {
+    #[cfg(feature = "test-delegate-end")]
     AfterUnmapTake,
     BeforeFinish,
 }
 
-#[cfg(any(feature = "test-delegate-end", feature = "test-delegate-negative"))]
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-delegate-negative",
+    feature = "test-tickets-negative"
+))]
 static MAPPING_PAUSE: Lock<Option<(usize, MappingPause)>> = Lock::new(LockName::Test, None);
 
-#[cfg(any(feature = "test-delegate-end", feature = "test-delegate-negative"))]
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-delegate-negative",
+    feature = "test-tickets-negative"
+))]
 static AT_MAPPING_PAUSE: AtomicBool = AtomicBool::new(false);
 
 /// Pauses the chosen thread at one point in its change, or releases it with `None`.
-#[cfg(any(feature = "test-delegate-end", feature = "test-delegate-negative"))]
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-delegate-negative",
+    feature = "test-tickets-negative"
+))]
 pub(super) fn hold_mapping_at(point: Option<(usize, MappingPause)>) {
     AT_MAPPING_PAUSE.store(false, Ordering::Relaxed);
     *MAPPING_PAUSE.lock() = point;
 }
 
-#[cfg(any(feature = "test-delegate-end", feature = "test-delegate-negative"))]
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-delegate-negative",
+    feature = "test-tickets-negative"
+))]
 pub(super) fn mapping_is_held() -> bool {
     AT_MAPPING_PAUSE.load(Ordering::Relaxed)
 }
 
-#[cfg(any(feature = "test-delegate-end", feature = "test-delegate-negative"))]
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-delegate-negative",
+    feature = "test-tickets-negative"
+))]
 pub(crate) fn pause_mapping(point: MappingPause) {
     let selected = Some((scheduler::current_slot(), point));
     let is_chosen = || *MAPPING_PAUSE.lock() == selected;
@@ -279,6 +304,44 @@ pub(super) fn skip_turns(id: Option<ObjectId>) {
 #[cfg(feature = "thread-hooks")]
 pub(crate) fn skips_turn(id: ObjectId) -> bool {
     *SKIPPED.lock() == Some(id)
+}
+
+#[cfg(feature = "test-tickets")]
+static BEFORE_FAULT_REPORT: Lock<Option<Box<dyn FnOnce() + Send>>> =
+    Lock::new(LockName::Test, None);
+
+/// Runs `action` once directly before the next `fault_port::report_event` hold.
+#[cfg(feature = "test-tickets")]
+pub(super) fn arm_before_fault_report(action: impl FnOnce() + Send + 'static) {
+    let action: Box<dyn FnOnce() + Send> = Box::new(action);
+    let old = BEFORE_FAULT_REPORT.lock().replace(action);
+    drop(old);
+}
+
+#[cfg(feature = "test-tickets")]
+pub(crate) fn before_fault_report() {
+    let action = BEFORE_FAULT_REPORT.lock().take();
+    if let Some(action) = action {
+        action();
+    }
+}
+
+#[cfg(any(feature = "test-tickets", feature = "test-tickets-negative"))]
+static HELD_FAULT_EXIT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Holds the thread in `slot` at the exit of `fault_port::report_event` before
+/// it reaches `stop_if_marked`, or releases with `None`.
+#[cfg(any(feature = "test-tickets", feature = "test-tickets-negative"))]
+pub(super) fn hold_fault_exit(slot: Option<usize>) {
+    HELD_FAULT_EXIT.store(slot.unwrap_or(usize::MAX), Ordering::Release);
+}
+
+#[cfg(any(feature = "test-tickets", feature = "test-tickets-negative"))]
+pub(crate) fn pause_fault_exit() {
+    let slot = scheduler::current_slot();
+    while HELD_FAULT_EXIT.load(Ordering::Acquire) == slot {
+        scheduler::yield_now();
+    }
 }
 
 /// Called when the pages of a memory object go. That can free many frames, so
@@ -484,6 +547,7 @@ pub(super) fn turns_until(mut done: impl FnMut() -> bool) -> bool {
 /// too long.
 #[cfg(any(
     feature = "test-delegate-end",
+    feature = "test-delegate-spawn",
     feature = "test-futex",
     feature = "test-last-close",
     feature = "test-smp-files",

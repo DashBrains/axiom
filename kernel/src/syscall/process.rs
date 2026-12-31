@@ -27,7 +27,7 @@ use super::messages::{
 use super::user_memory::{Read, Record, Round, Stop, UserBuffer, Write, complete, copy_in};
 use super::{check_granted_rights, user_handle, with_own_handles};
 use crate::objects::wait::{self, CallError, Event, NEVER};
-use crate::objects::{ProcessHandles, ProcessState, arena_error, undo_insert};
+use crate::objects::{ObjectArena, ProcessHandles, ProcessState, arena_error, undo_insert};
 use crate::process::loader::{self, LoadError};
 use crate::process::{
     self, EmptyProcess, GrantSource, NewProcess, ProgramImage, create, resolve_spawn_grant,
@@ -163,8 +163,13 @@ pub(super) fn wait(caller: ObjectId, process: u64, pointer: u64) -> Result<u64, 
     })
 }
 
-/// The two optional handles are checked for existence before checking kind.
-fn check_context(handles: &ProcessHandles, request: ProcessRequest) -> Result<(), AxiomError> {
+/// The two optional handles are checked for existence before checking kind,
+/// rights, permission, and port liveness.
+fn check_context(
+    (arena, handles): (&ObjectArena, &ProcessHandles),
+    caller: ObjectId,
+    request: ProcessRequest,
+) -> Result<Option<ObjectId>, AxiomError> {
     if request.job != 0 {
         handles.resolve(user_handle(request.job)?)?;
     }
@@ -178,12 +183,18 @@ fn check_context(handles: &ProcessHandles, request: ProcessRequest) -> Result<()
     if request.job != 0 {
         return Err(AxiomError::WrongKind);
     }
-    if let Some(port) = port {
-        handles.get(port, Access::new(ObjectKind::FaultPort, Rights::WRITE))?;
-        // The kernel grants no permission to create a foreign process yet.
+    let Some(port) = port else {
+        return Ok(None);
+    };
+
+    let id = handles.get(port, Access::new(ObjectKind::FaultPort, Rights::WRITE))?;
+    if !process::can_create_foreign(arena, caller)? {
         return Err(AxiomError::AccessDenied);
     }
-    Ok(())
+    if !crate::objects::fault_port::is_open(arena, id) {
+        return Err(AxiomError::PeerClosed);
+    }
+    Ok(Some(id))
 }
 
 pub(super) fn create_empty(caller: ObjectId, request: u64, result: u64) -> Result<u64, CallError> {
@@ -203,7 +214,7 @@ pub(super) fn create_empty(caller: ObjectId, request: u64, result: u64) -> Resul
 
         round.memory.check(round.arena, &result)?;
         round.memory.settled()?;
-        check_context(round.handles, request)?;
+        check_context((round.arena, round.handles), caller, request)?;
         EmptyProcess::check_room(round.arena, round.handles)?;
         Ok(request)
     })?;
@@ -211,11 +222,11 @@ pub(super) fn create_empty(caller: ObjectId, request: u64, result: u64) -> Resul
     complete(caller, |round| {
         let destination = round.memory.check(round.arena, &result)?;
         round.memory.settled()?;
-        check_context(round.handles, request)?;
+        let foreign_port = check_context((round.arena, round.handles), caller, request)?;
         EmptyProcess::check_room(round.arena, round.handles)?;
         let present = round.memory.ready()?;
 
-        let created = child.publish(round.arena, round.handles);
+        let created = child.publish((round.arena, round.handles), foreign_port);
         destination.write_validated(&present, &created.encode());
         Ok(0)
     })
@@ -278,6 +289,9 @@ fn install_round(
         resolve_transfer_sources(round, None, (requests, &mut transfers))?;
 
         let child = round.arena.get(target).map_err(arena_error)?.as_process()?;
+        if child.is_foreign {
+            return Err(AxiomError::Unsupported.into());
+        }
         match child.state {
             ProcessState::Ready => {}
             ProcessState::Running => return Err(AxiomError::Busy.into()),

@@ -59,3 +59,15 @@ name = "user-fault-stack"
 path = "src/bin/fault_stack.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "user-foreign-service"
+path = "src/bin/foreign_service.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "user-foreign-launcher"
+path = "src/bin/foreign_launcher.rs"
+test = false
+bench = false

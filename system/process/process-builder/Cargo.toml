@@ -1,0 +1,17 @@
+[package]
+name = "process-builder"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Load and start an Axiom program in another address space"
+
+[dependencies]
+abi = { path = "../../../protocols/kernel-abi" }
+elf-check = { path = "../elf-check" }
+
+[target.'cfg(all(target_arch = "x86_64", target_os = "none"))'.dependencies]
+user-runtime = { path = "../../../runtime/native" }
+
+[lints]
+workspace = true

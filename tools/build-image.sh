@@ -166,9 +166,17 @@ case "$suffix" in
         packages+=(user-threadtest)
         programs+=(user-wait-sets)
         ;;
+    -test-delegate-spawn)
+        packages+=(user-delegate-spawn user-threadtest)
+        programs+=(user-delegate-spawn user-start-report)
+        ;;
     -test-exceptions)
         packages+=(user-threadtest)
         programs+=(user-fault-stack)
+        ;;
+    -test-tickets)
+        packages+=(user-threadtest)
+        programs+=(user-foreign-service user-foreign-launcher)
         ;;
     -test-spawn)
         packages+=(user-threadtest)

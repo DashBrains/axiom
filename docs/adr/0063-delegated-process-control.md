@@ -13,13 +13,13 @@ The end of a process becomes visible when its handles and its memory are gone.
 | Part | State |
 | --- | --- |
 | The [states](#states) and [the end of a process](#the-end-of-a-process) for the processes that exist today, with the two changes for 1.0 programs | Decided here and built. No call and no record changes, so the version stays 1.11. |
-| The start record | Decided here and built, since version 1.16. The kernel writes it for each program of a later version than 1.0 that it starts. The runtime reads it, and offers the grants and the first argument. Only the kernel writes one so far, and nothing uses the roles 1 to 3 yet. |
+| The start record | Decided here and built, since version 1.16. The kernel writes it for each program of a later version than 1.0 that it starts. The runtime reads it, and offers the grants and the first argument. The kernel and the process builder both write start records. |
 | An ended address space, the reference of a change, and waits at the target | Built in 1.19. Test kernels could give a program a handle to another address space. `process_create` gives one to the creator in 1.20. |
 | `process_create`, `process_end`, `process_exit_info`, targeted `thread_create`, names, the flag to outlive handles, and the limit of 32 unsettled processes | Built in ABI 1.20 |
 | `process_install` and sending process and address-space handles through new channels | Built in ABI 1.21 |
 | A process in another job, and charges | Later, with jobs and quotas ([ADR 0048](0048-jobs-and-quotas.md)). The request has the field. |
 | Binding fault ports to native processes and threads | Built in ABI 1.22 with [ADR 0050](0050-exceptions-and-foreign-execution.md). |
-| Foreign execution | Planned. The process request has a field for the port. |
+| Foreign execution (`process_create` port, `int 0x80`, start reports, answer 3, and server settlement) | Built in ABI 1.24 with [ADR 0050](0050-exceptions-and-foreign-execution.md). The `syscall` entry, ticketed memory copies, and `fault_stop` remain planned. |
 | Dead handles and guards | Later, with [ADR 0049](0049-revocation-domains.md). The rules are here. |
 | The entry library in a new process | Later, with the kernel interface candidate ([ADR 0044](0044-kernel-abi-version-and-entry-library.md)) |
 | All of this on ARM64 | Later, with ARM64 user mode |
@@ -67,7 +67,7 @@ need no second path.
 | --- | --- | --- | --- | --- |
 | `process_install`, `thread_create` for another process | Works | `Busy` | `NotFound` | `NotFound` |
 | `thread_start` from another process, for a thread that has not started | Starts the process | `Busy` | `NotFound` | `NotFound` |
-| Later: `thread_create` and `thread_start` for a foreign process ([ADR 0050](0050-exceptions-and-foreign-execution.md#threads)) | Works | Works | `NotFound` | `NotFound` |
+| `thread_create` and `thread_start` for a foreign process ([ADR 0050](0050-exceptions-and-foreign-execution.md#threads)) | Works | Works | `NotFound` | `NotFound` |
 | Any call on the address space | Works | Works | `NotFound` | `NotFound` |
 | `process_end` | 0, it ends | 0, it ends | 0, nothing changes | 0, nothing changes |
 | `process_exit_info` | `Busy` | `Busy` | `Busy` | The record |
@@ -88,10 +88,9 @@ that a teardown discards makes them too:** each process whose last handle was in
 process that is torn down. A queue that a `close`, a failed send, or anything else discards outside
 a teardown makes no link. A process that still has handles has no link of its own, so the walk ends
 there and the links still form a tree. The walk that prevents a circle can include settled
-processes, so its limit is the arena's 1,024 object slots. `wait` and
-`object_wait` do not wait for dropped processes. With [ADR
-0050](0050-exceptions-and-foreign-execution.md#when-a-port-closes) they will wait for the foreign
-processes that were created on its ports, dropped or not.
+processes, so its limit is the arena's 1,024 object slots. `wait` and `object_wait` do not wait for dropped processes. Under [ADR
+0050](0050-exceptions-and-foreign-execution.md#when-a-port-closes), they wait for the foreign
+processes that were created on a serving process's ports, dropped or not.
 
 ### How handles travel
 
@@ -169,7 +168,7 @@ caller's own process in `thread_create` does what 0 does, with the rights and gu
 | Offset | Field | Size | Accepted values |
 | --- | --- | --- | --- |
 | 0 | job | `Handle` | A job with `WRITE`, or 0 for the caller's own. Until jobs exist, no handle has this kind. |
-| 8 | fault port | `Handle` | 0 for a native process. A fault port without `WRITE` returns `AccessDenied`. A port with `WRITE` also returns `AccessDenied` until the kernel grants permission for foreign execution. A different object kind returns `WrongKind`. |
+| 8 | fault port | `Handle` | 0 for a native process. A fault port with `WRITE` creates a foreign process when the caller has permission and the port is open. Without `WRITE` or permission it returns `AccessDenied`, a closed port returns `PeerClosed`, and a different object kind returns `WrongKind`. |
 | 16, 18 | major and minor version | 2 `u16` | The version in the note of the program. 0 and 0 with a fault port. |
 | 20 | flags | `u32` | 1 outlives its handles |
 | 24 | name | 32 bytes | See [Names](#names) |
@@ -212,8 +211,8 @@ all of them before the next row.
 | 7 | An output is outside the range, not mapped, or not writable. | `InvalidArgument` |
 | 8 | A handle in a record is stale or dead. | `InvalidHandle`, `Revoked` |
 | 9 | The job or the fault port has another kind or lacks the right. A handle to install lacks `TRANSFER`, `DUPLICATE` for a copy, or a right that is asked for. A reader is to be copied, or the receiver of a fault port is to be moved. The caller lacks permission to create a foreign process. | `WrongKind`, `AccessDenied` |
-| 10 | A handle to install is a process that never started, has another kind that cannot travel, is an endpoint of the old `channel`, or names an operation for lent memory. Later: it would need a fifth guard, or the target is a foreign process, whose own table stays empty. | `Unsupported` |
-| 11 | The state of the target, from [the table](#states). For an address space this comes before the rows of ADR 0045 about its mappings, and after those about numbers. Later: the fault port is closed. | `Busy`, `NotFound`, `PeerClosed` |
+| 10 | A handle to install is a process that never started, has another kind that cannot travel, is an endpoint of the old `channel`, or names an operation for lent memory. The target of `process_install` is a foreign process, whose own table stays empty. Later: an installed handle would need a fifth guard. | `Unsupported` |
+| 11 | The state of the target, from [the table](#states). For an address space this comes before the rows of ADR 0045 about its mappings, and after those about numbers. For `process_create`, a closed fault port returns `PeerClosed`. | `Busy`, `NotFound`, `PeerClosed` |
 | 12 | No room in a job, later | `QuotaExceeded` |
 | 13 | No room: a process, a thread, an object, a handle slot in the caller or the target, a frame, or a label | `OutOfMemory` |
 | 14 | A page of an output cannot be supplied. | `PageUnavailable` |
@@ -325,8 +324,8 @@ The items follow the header, 16 bytes each, with kind, count, offset, and length
   Its argument bytes are one argument. The runtime keeps offering grants by place. No argument
   bytes are no argument, so a program cannot tell them from one empty argument of another creator.
 - **Memory.** The kernel builds the record on its own stack and copies it into the new stack, before
-  the program can run. Its longest record has 373 bytes. A start that fails after that gives the
-  record back with the stack.
+  the program can run. A start that fails after that gives the record back
+  with the stack.
 - **No secret goes into the arguments.** The creator can read them.
 
 ### Who checks what
@@ -387,7 +386,9 @@ The first cause that takes effect stays. Threads that never started do not keep 
 The hold that ends the process takes its threads off their fault ports. From
 that hold, ports whose receiver belongs to the process refuse tickets and new
 bindings. The reaper marks those ports before step 3 and moves their stopped threads
-outward in later holds. With foreign execution, step 7 also waits for each
+outward in later holds. When teardown drops the last handle of a live foreign
+process whose fault port has already closed, reason 5 wins over reason 3, while
+any earlier recorded reason stays. With foreign execution, step 7 also waits for each
 process created on those ports. [ADR 0050](0050-exceptions-and-foreign-execution.md#when-a-port-closes)
 
 This runs for every process that has ended, also if handles to it exist. The reaper takes **one step
@@ -528,7 +529,7 @@ Every case passes after each step, and each step is right without the later ones
 | 3 | Built. The ended address space, the state check, the shell, the reference of a change, changes that are given up, and waits at the target. A test kernel hands out a handle. | 2 | `objects/address_space.rs`, `objects/mod.rs`, `device.rs`, `page_fault.rs`, `reaper.rs`, `process/mod.rs`, `syscall/memory.rs`, `user_memory.rs`, `atomic.rs`, `tests/hooks.rs`, `processes.rs`, `stop.rs`, `stop_calls.rs`, `fault_wait.rs`, `delegate_end.rs`, `tools/test-serial.sh` |
 | 4a | Built. `process_create` with its flag, `thread_create` with a target, `process_end`, `process_exit_info`, names, the limit of 32 | 1b, 3 | `process/mod.rs`, `services.rs`, `objects/mod.rs`, `reaper.rs`, `arch/x86_64/user.rs`, `syscall/process.rs`, `threads.rs`, `mod.rs`, `protocols/kernel-abi/` with its `arch/x86_64.rs`, `runtime/native/`, `tests/threads_negative.rs`, `delegate_end.rs`, new `delegate_negative.rs`, `tools/check-layout.sh` |
 | 4b | Built. `process_install`, process and address-space handles in new messages | 4a | `syscall/process.rs`, `messages.rs`, `message_call.rs`, `objects/mod.rs`, `reaper.rs`, `process/mod.rs`, `protocols/kernel-abi/`, `runtime/native/`, `tests/msg_negative.rs`, `delegate_negative.rs`, `delegate_end.rs` |
-| 5 | A library that builds a process from an image, `elf-check`, and a list of grants, and the case `delegate-spawn` | 4b | New `system/process/process-builder/`, `tests/kernel/`, new `tests/delegate_spawn.rs`, `Cargo.toml`, `tools/build-image.sh`, `docs/ARCHITECTURE.md` |
+| 5 | Built for images with a start record. The process builder maps the image and installs its grants. The case `delegate-spawn` exercises the library. | 4b | New `system/process/process-builder/`, `tests/kernel/`, new `tests/delegate_spawn.rs`, `Cargo.toml`, `tools/build-image.sh`, `docs/ARCHITECTURE.md` |
 | 6 | The case `delegate-smp` | 5; ADR 0062 step 6 | `tests/`, `tests/kernel/`, `tools/build-image.sh` |
 
 Paths without a leading folder are in `kernel/src/`. A step with a new case also changes
@@ -556,16 +557,22 @@ For step 4b:
 - Keep last-close links in the reaper. The walk stops at a process that still has handles
   and therefore has no link of its own. Clarify this in the comment on `reaper::link`.
 
-For step 5:
+The process builder shares the kernel's ELF policy, stack region, program page limit,
+and address window. It fills each segment through a temporary writable mapping and
+unmaps it before exposing the segment in the child. It checks grant owners and
+record roles, maps the stack and the record, and creates the stopped first thread
+before installing grants. The first thread takes the process name. Each batch of
+up to eight distinct source values commits on its own and fills the next handle
+values in the record. The kernel checks the handle capacity. Closing a stopped
+target after a later failure releases earlier moves, and those source owners
+remain empty. Copies retain their source handle. The builder closes the child's
+address-space handle before it creates the thread and unmaps its writable view of
+the record before starting it.
 
-- Match the kernel loader's ELF policy, including the stack region, the program page limit,
-  and the address window. Install grants before writing the start record and put the returned
-  values in it with `HandleEntry::from_raw`. Each batch of eight commits on its own. Closing a
-  stopped target after a later failure drops earlier moves without returning them.
-  Use ordinary moves and copies. The wrapper accepts the lent variants, which install refuses.
-- The runtime's `AddressSpace` owns its handle. Duplicate it through `as_handle` if
-  another owner is needed, and use an owning conversion for a move. Drop the builder's
-  address-space handle after the child starts.
+The builder keeps records up to 384 bytes at the top of the stack. Larger records
+get a read-only mapping of their own. The builder refuses archived
+1.0 images because `process_create` refuses 1.0 and delegated `thread_start` supplies
+two arguments. Those images still start through `spawn` with their legacy registers.
 
 **Step 4 of ADR 0061 splits in two.** Its first half brings 256 handles, 1,024 objects, and the
 limit under `/disk`. Its second half, the end of a process in several holds, is step 2 here and is
@@ -648,6 +655,13 @@ groups of its own mapping changes and has the row with 256 channel ends.
 The case `spawn` compares the registers, the stack, the thread pointer, and each byte of the record with
 this text, for up to four grants and for arguments of 0 to 256 bytes. The bytes above the record are 0. It also changes the record of a
 program before its first instruction, and an archived 1.0 program reports its registers beside it.
+
+The `delegate-spawn` case loads an archive image without a file or directory
+handle, compares the two start paths, exercises grant batches and the maximum
+record size, and checks cleanup when the creator ends. Its between-group test
+maps the source image in a larger object because a valid program segment is
+smaller than a single mapping group. An opted-in child answers after its creator
+ends.
 
 **Not checked.** The `smp-holds` case reaches the 63-reference release bound
 with other transferable kinds. The process-handle queues in `delegate-end`

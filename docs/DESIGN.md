@@ -832,9 +832,8 @@ Create initial thread
 Scheduler starts execution
 ```
 
-The application-facing `ProcessBuilder` is a library abstraction. The process
-loader performs the orchestration, while the kernel handles protected objects
-and execution primitives. The memory limit becomes a quota on the job.
+The loader library coordinates these operations. The kernel owns protected
+objects and execution primitives. The memory limit becomes a quota on the job.
 
 ABI 1.20 provides `process_create` for a stopped process and an empty address
 space. The creator maps memory there, creates the first thread, and starts it.
@@ -847,8 +846,16 @@ A creator can permit a running process to outlive its handles. `process_end`
 requests an end using `ADMIN`, and `process_exit_info` reports the reason after the
 reaper frees handles, mappings, and page tables. An address-space handle can
 keep the empty object alive, and its operations return `NotFound` after argument
-validation. Production launches still use `spawn`. A loader library is planned.
-It will write the handles and arguments in the start record already used by `spawn`.
+validation. Production launches use `spawn`. The `process-builder` library
+validates an ELF image before creating a process, then fills each segment through
+a private writable mapping. It removes that mapping before mapping the segment
+in the child. At start it checks grant owners, maps the stack and record, and
+creates the stopped first thread. It writes the record's roles and arguments
+and fills its handle values as each install batch commits. It removes its
+writable alias before starting the first thread. The builder
+ends a stopped process on failure or drop. Each committed move belongs to the
+child, including if a later batch fails. Archived ABI 1.0 images still start
+through `spawn`.
 [Delegated process control](adr/0063-delegated-process-control.md)
 
 ABI 1.22 lets a handler bind a fault port to a native thread or process it
@@ -857,7 +864,10 @@ The receiver can repair the cause and resume the thread, or pass the report
 outward. Each delivery gets its own ticket. Closing the receiver or ending
 its process invalidates those tickets. The reaper moves pending and delivered
 reports onward, one process per hold. An unhandled fault ends the faulting
-process. Native programs have no Unix signals.
+process. Native programs have no Unix signals. ABI 1.24 adds foreign processes
+on x86-64 with wide address spaces, empty handle tables, start reports,
+`int 0x80` system call forwarding, and action 3 to end a foreign thread. The
+`syscall` entry, ticketed memory copies, and `fault_stop` remain planned.
 [Exceptions and foreign execution](adr/0050-exceptions-and-foreign-execution.md)
 
 ### Jobs and quotas
@@ -943,8 +953,8 @@ demand-backed pages.
 
 An address space owns immutable address limits and describes the mappings
 visible to a process. A native program gets the 1 GiB window. The larger
-x86-64 range begins at `0x10000` and ends one page below 2^46. Test kernels
-can create a space with those bounds. A handle names the target's limits for
+x86-64 range begins at `0x10000` and ends one page below 2^46. Foreign
+processes and wide test spaces use those bounds. A handle names the target's limits for
 mapping and queries. User copies use the limits of the process that owns the
 buffer.
 
@@ -1433,8 +1443,10 @@ reads the program's state, does the work, and resumes it. The service's
 handlers do not depend on how calls reach them. If measurements ask for it, a
 faster route inside the same process can replace forwarding without rewriting
 them. The reports use the fault ports and tickets of [ADR
-0050](adr/0050-exceptions-and-foreign-execution.md#foreign-execution), which
-are not built yet.
+0050](adr/0050-exceptions-and-foreign-execution.md#foreign-execution). ABI 1.24
+builds foreign processes with `int 0x80` forwarding, start reports, and action 3
+on x86-64; the `syscall` entry, ticketed memory copies, and `fault_stop` remain
+planned.
 
 Only an authorized launcher can put a process in Linux mode. Nothing written
 inside an executable file can select it.

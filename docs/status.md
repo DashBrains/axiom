@@ -42,47 +42,135 @@ Checks
 The boot CPU runs all user threads. Live ring-3 I/O on secondary CPUs,
 hosted QEMU 8.2.2, KVM, and hardware remain unverified.
 
-## M39 several CPUs, step 5b
+## M42 exceptions, step 5a
 
-Complete. An x86-64 removal pass waits for the CPUs that have or are loading
-the target root to discard their old translations. It keeps the range marked
-and its frames owned until the replies arrive. Device register withdrawal
-confirms before reset. Direct I/O port confirmation remains open.
+Complete. ABI 1.24 adds foreign processes on x86-64. An authorized caller
+creates a foreign process by passing an open fault port with `WRITE` to
+`process_create`. The foreign process has an empty handle table, the wide
+address range `[0x10000, 0x3fff_ffff_f000)`, and no entry library. Every new
+foreign thread reports a start event before entering ring 3, every `int 0x80`
+delivers a system call report instead of reaching native dispatch, and
+`fault_answer` action 3 ends a stopped foreign thread. Ending the last live
+foreign thread ends the process with reason 1 and code 0 in the same hold.
+Closing the port or ending the serving process ends each foreign child with
+reason 5, and the serving process settles only after all of its foreign
+children settle.
 
 Changed files
 
-- `kernel/src/arch/x86_64/` sends and answers requests through the existing
-  counters, nudge vector, and timer. `kernel/src/synchronization/` answers
-  from ticket-lock waits, including with interrupts disabled.
-- `kernel/src/memory/` and `kernel/src/objects/` batch confirmation after
-  removals and before grants, releases, or reset.
-- `kernel/src/tests/` and `tools/test-serial.sh` exercise confirmation with
-  eight CPUs and check both debug guards.
-- ADR 0062, the invariants, the architecture, the design, the development
-  guide, and the README describe the x86-64 behavior. The implementation
-  uses the existing `cpu-state` crate.
+- `protocols/kernel-abi/` bumps the ABI version to 1.24 and adds the foreign
+  report events (`EVENT_SYSCALL`, `EVENT_START`, `EVENT_STOPPED`), report
+  flags (`PROCESS_FOREIGN`, `SATISFIES_REQUEST`), and system call detail
+  constants (`SYSCALL_INSTRUCTION`, `SYSCALL_INT80`). `runtime/native/` adds
+  `FaultAction::EndThread`, `thread_start_foreign`, and owning conversions on
+  `AddressSpace`.
+- `kernel/src/objects/`, `kernel/src/process/`, `kernel/src/syscall/`,
+  `kernel/src/scheduler/`, and `kernel/src/arch/x86_64/` add foreign process
+  creation and fixed-list authorization, wide foreign limits, empty handle
+  tables, lock-free thread foreign marks checked before reading any syscall
+  number, foreign start delivery before the single `iretq`, `int 0x80`
+  forwarding, answer action 3, legacy `wait` mapping for reason 5, and
+  serving-process settlement waiting off the reaper queue until the last
+  foreign child settles. `kernel/src/console/shell.rs` handles reason 5.
+- `tests/kernel/threadtest/` adds `user-foreign-service` and
+  `user-foreign-launcher`. `kernel/src/tests/`, `kernel/src/arch/x86_64/testing.rs`,
+  `kernel/Cargo.toml`, `tools/build-image.sh`, and `tools/test-serial.sh` add
+  the `tickets` and `tickets-negative` QEMU cases and update the `abi-version`
+  version patterns.
+- The README, architecture, design, development guide, roadmap, invariants,
+  and ADRs 0044, 0045, 0046, 0050, 0061, and 0063 describe foreign processes
+  in ABI 1.24.
 
-Checks
+Decisions
 
-- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
-  and `git diff --check` passed.
-- `cargo clippy --workspace --all-targets -- -D warnings` passed normally
-  and with `kernel/lint-all-cases` and every kernel test feature.
-- `cargo clippy -p kernel --target aarch64-unknown-none-softfloat -- -D warnings`
-  passed normally and with `qemu-test`, `test-breakpoint`, and `test-panic`.
-- `cargo test -p cpu-state` passed 34 tests.
+- No new dependency was added. `kernel/fault-port/` already implemented
+  foreign process state transitions and required no changes.
+- Each foreign thread carries an immutable `is_foreign` mark in its thread
+  record and a lock-free atomic flag per scheduler slot. The `int 0x80` path
+  checks the slot flag before reading any syscall number, and `thread_start`
+  checks the thread record even after the owning process has gone.
+- Foreign processes use an empty handle table without allocating the native
+  256-slot table, and `process_install` and `fault_bind` refuse foreign
+  targets with `Unsupported` in the documented refusal order.
+- A serving process keeps a count of unsettled foreign children. When its
+  address space teardown finishes with a nonzero count, it stays off the
+  reaper queue until the last foreign child settles and re-enqueues it.
+- The `syscall` entry stays disabled (`#UD`), ticketed memory copies (calls
+  116 and 117) and `fault_stop` (call 118) remain unstarted, and no
+  production program has foreign creation permission yet.
+
+Verification
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and `git diff --check`
+  passed.
+- `cargo clippy --workspace --all-targets -- -D warnings`, workspace Clippy
+  with `kernel/lint-all-cases` and every kernel test feature together, the
+  program Clippy step of `tools/ci.sh`, and ARM64 kernel Clippy (default,
+  `qemu-test`, `test-breakpoint`, and `test-panic`) passed.
+- `cargo test -p abi -p user-runtime -p fault-port -p object-arena -p mapping-table -p handle-table`
+  passed 230 host tests (103 ABI, 55 fault-port, 28 handle-table, 28
+  mapping-table, and 16 object-arena; `user-runtime` built with 0 host tests).
 - `tools/build-image.sh --release` and
   `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel` passed.
-- With `AXIOM_NET_PORT=49881`, `tools/test-serial.sh smp-unmap smp-lock smp-ipc smp-holds smp-files cpu-start cpu-start-late cpu-data memory mem-negative fault-wait user-copy shm futex stop delegate-end udev-driver udev-stop exceptions panic` passed 20 cases over 65 boots.
-- With the same port, `tools/test-serial.sh --release smp-unmap smp-lock cpu-start mem-negative`
-  passed 4 cases over 36 boots.
-- In the eight-CPU release probe, the longest wait was 5.46 ms and the
-  longest hold was 1.79 ms. The instruction-count run measured 911,063
-  instructions for the longest wait and 59,018 for the longest hold.
+- With `AXIOM_NET_PORT=49981` on x86-64 QEMU 11.1.2 (arm64 macOS, bash
+  3.2.57), `tools/test-serial.sh` passed in debug on the first run for all 9
+  post-merge cases (`tickets`, `tickets-negative`, `exceptions`,
+  `delegate-end`, `delegate-negative`, `threads-negative`, `last-close`,
+  `abi-version`, and `udev-negative`; `tickets` 5 s, `tickets-negative` 5 s),
+  following the 21-case debug run before the ABI 1.23 merge.
+- With the same port, `tools/test-serial.sh --release tickets tickets-negative`
+  passed both release cases on the first run (`tickets` 7 s,
+  `tickets-negative` 8 s), following the 5-case release run before the merge.
+- Wrong-kernel mutations in temporary scratch copies (17 before the merge and
+  14 after) each failed `tickets` or `tickets-negative` at runtime.
+- Deepest measured foreign-path kernel stack with debug info on the merged
+  tree was 11,080 bytes (`fault_answer`) of 16,384 bytes (3,024 bytes in
+  release); `Process` is 448 bytes and `Saved` is 248 bytes.
+- Steps 5b (`syscall` entry), 5c (calls 116 and 117), and 6 (`fault_stop`),
+  hosted CI (QEMU 8.2.2), real hardware, KVM, multi-CPU user execution, and
+  ARM64 user mode remain unverified.
 
-The boot CPU still runs all user threads. The test uses idle stacks to load
-roots on secondary CPUs. User scheduling on those CPUs is unstarted. Real
-hardware, KVM, and hosted CI remain unverified.
+The next step, the per-CPU `syscall` entry (step 5b), remains unstarted.
+
+## M41 delegated process control, step 5
+
+Complete for programs with a start record. The process builder loads a checked
+ELF image, prepares a stopped child, installs its grants, and starts it. The
+release image launches programs through `spawn`.
+
+- The builder checks grant owners and roles, maps the stack and record, and
+  creates the named first thread before installing. It writes handle values
+  directly into the record as each batch commits, then unmaps the writable
+  view. The kernel reports its own table limits. Teardown closes earlier
+  moves if a later batch fails.
+- The ABI crate shares the record encoder with the kernel loader. The
+  builder keeps records of up to 384 bytes on the stack and maps larger
+  ones read-only. No dependency or ABI version changed.
+- The ring-3 fixture checks caller resources before exit, target names and
+  permissions, and failures before and after a committed batch.
+
+Checks on arm64 macOS with QEMU 11.1.2
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and `git diff --check` passed.
+- `cargo test -p abi -p process-builder -p kernel -p user-delegate-spawn`
+  passed 106 host tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed by default
+  and with `kernel/lint-all-cases` and every kernel test feature. The
+  `x86_64-axiom-user` programs step in `tools/ci.sh` passed.
+- `tools/build-image.sh --release` built the release image.
+- With port 49921, `tools/test-serial.sh` passed
+  `delegate-spawn delegate-end delegate-negative spawn elf userland threads
+  abi-version` in debug. `tools/test-serial.sh --release` passed
+  `delegate-spawn spawn`. The separate timed debug boot and the release
+  `delegate-spawn` boot passed all 16 checks, taking 4.73 s and
+  4.65 s of QEMU wall time, respectively.
+
+Limits. Archived ABI 1.0 programs use `spawn`. Delegated creation requires
+a start record and supplies two entry arguments. This case uses one CPU.
+
+Next. Delegated process control tests with several CPUs have not started.
 
 ## M40 device access, step 6
 

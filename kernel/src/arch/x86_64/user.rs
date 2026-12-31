@@ -268,7 +268,37 @@ pub(crate) unsafe fn prepare_user_stack(
     }
 
     let frame = Frame::first(entry).ok_or(AxiomError::Busy)?;
+    // SAFETY: the caller guarantees `stack_top` is the aligned top of an unused
+    // mapped kernel stack belonging to the new thread.
+    Ok(unsafe { write_initial_stack(stack_top, frame, entry::first_turn) })
+}
 
+/// Prepares a fresh ring-0 stack for a foreign thread so that its first turn
+/// delivers a start report before entering user mode.
+///
+/// # Safety
+///
+/// `stack_top` must be the 16-byte-aligned top of a mapped ring-0 stack that
+/// belongs to the new thread and is not in use.
+pub(crate) unsafe fn prepare_foreign_stack(stack_top: u64) -> Result<u64, AxiomError> {
+    let frame = Frame::initial_foreign().ok_or(AxiomError::Busy)?;
+    // SAFETY: the caller guarantees `stack_top` is the aligned top of an unused
+    // mapped kernel stack belonging to the new thread.
+    Ok(unsafe { write_initial_stack(stack_top, frame, entry::first_foreign_turn) })
+}
+
+/// Writes `frame` at the top of the new kernel stack and the initial switch
+/// context directly below it.
+///
+/// # Safety
+///
+/// `stack_top` must be the 16-byte-aligned top of a mapped, writable ring-0
+/// stack owned by the new thread and not in use.
+unsafe fn write_initial_stack(
+    stack_top: u64,
+    frame: Frame,
+    first_turn: unsafe extern "sysv64" fn(),
+) -> u64 {
     let place = VirtAddr::new_truncate(stack_top)
         .as_mut_ptr::<Frame>()
         .wrapping_sub(1);
@@ -276,13 +306,12 @@ pub(crate) unsafe fn prepare_user_stack(
     // the new thread and not otherwise in use.
     unsafe { place.write(frame) };
 
-    let first_turn = entry::first_turn as unsafe extern "sysv64" fn() as usize as u64;
-    let context: [u64; SWITCH_WORDS] = [0x2, 0, 0, 0, 0, 0, 0, first_turn];
+    let context: [u64; SWITCH_WORDS] = [0x2, 0, 0, 0, 0, 0, 0, first_turn as usize as u64];
     let saved = place.cast::<[u64; SWITCH_WORDS]>().wrapping_sub(1);
     // SAFETY: as above, directly below the frame.
     unsafe { saved.write(context) };
 
-    Ok(saved as u64)
+    saved as u64
 }
 
 /// Where and why a CPU exception happened, besides its kind.
@@ -339,14 +368,26 @@ fn finish_fault(frame: &mut Frame, fault: Option<UserFault>) {
     };
     let mut registers = frame.registers(crate::scheduler::segment_bases());
     let resumed = crate::objects::fault_port::report(fault, &mut registers);
+    apply_resumed(frame, resumed.then_some(&registers));
+}
 
+fn apply_resumed(frame: &mut Frame, registers: Option<&Registers>) {
     crate::arch::disable_interrupts();
-    if resumed {
-        frame.set_registers(&registers);
+    if let Some(registers) = registers {
+        frame.set_registers(registers);
         // SAFETY: the bases were validated against the stopped thread's
         // address limits or came from its own save area. IRQs are masked.
         unsafe { crate::scheduler::restore_segment_bases((registers.fs_base, registers.gs_base)) };
     }
+}
+
+/// Delivers the start report of a new foreign thread before its first return
+/// to ring 3. Entered with interrupts masked from `first_foreign_turn`.
+pub(super) extern "sysv64" fn foreign_start(frame: &mut Frame) {
+    crate::arch::enable_interrupts();
+    let mut registers = frame.registers(crate::scheduler::segment_bases());
+    let resumed = crate::objects::fault_port::report_start(&mut registers);
+    apply_resumed(frame, resumed.then_some(&registers));
 }
 
 /// Ends the running process because the CPU has refused its return to ring 3 (E5). The
@@ -368,13 +409,25 @@ pub(super) fn contain_refused_return(kind: FaultKind, error: u64) -> ! {
     panic!("a thread goes on after a refused return (U8)");
 }
 
-/// A system call. It runs with interrupts on.
+/// A system call. It runs with interrupts on. The thread's mode is checked
+/// before any call number is read (ADR 0050).
 pub(super) extern "sysv64" fn system_call(frame: &mut Frame) {
     if !frame.is_from_user() {
         panic!("unexpected interrupt vector {}", abi::syscall::VECTOR);
     }
 
     crate::arch::enable_interrupts();
+    if crate::scheduler::is_foreign_thread() {
+        let mut registers = frame.registers(crate::scheduler::segment_bases());
+        let resumed = crate::objects::fault_port::report_syscall(
+            abi::fault::SYSCALL_INT80,
+            frame.instruction_pointer(),
+            &mut registers,
+        );
+        apply_resumed(frame, resumed.then_some(&registers));
+        return;
+    }
+
     let (number, args) = frame.call();
     frame.set_result(crate::syscall::handle(number, args));
     crate::arch::disable_interrupts();

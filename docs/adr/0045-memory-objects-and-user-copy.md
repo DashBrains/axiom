@@ -101,8 +101,8 @@ adjacent ranges.
 
 `address_space_self` returns a handle to the caller's own address space with `READ`
 and `WRITE`. It has neither `DUPLICATE` nor `TRANSFER`, so it stays in the process.
-The mapping calls can act on a handle to another address space. Only a test kernel gives
-out such a handle today. An ended space keeps its limits after its root and mappings are gone
+The mapping calls can act on a handle to another address space, such as the one
+`process_create` returns for a native or foreign child. An ended space keeps its limits after its root and mappings are gone
 ([ADR 0063](0063-delegated-process-control.md)).
 
 A mapping records its permissions now and the maximum it can ever have.
@@ -297,11 +297,12 @@ A program reads its address limits and page size from `address_space_info`. The
 limits are those of the address space the handle names, which can belong to
 another process. The loader, the stack, the entry library, and every map
 call obey the same limits. Every native process today has the 1 GiB window.
-On x86-64 a test kernel can create an address space with the wider limits below.
+On x86-64, foreign processes created with a fault port in `process_create` (ABI 1.24)
+receive the wider limits below.
 The kernel checks syscall buffers against the caller's limits and target
 operations against the named space's limits.
 
-The design for a process bound for foreign execution uses at most the lower half of the user
+A process bound for foreign execution uses at most the lower half of the user
 addresses that the CPU mode in use allows. That half ends at 2^46 on x86-64
 with four-level tables and at 2^47 on ARM64 with 48-bit addresses. The range starts at
 0x10000, because static Linux programs load near the start. It ends one page below the

@@ -54,8 +54,8 @@ program can use is a memory object: a fixed number of cleared pages with a
 reference count. An address space records which object each of its ranges shows,
 and each mapping keeps its object alive. Its immutable limits bound user
 addresses, including syscall buffers and thread entry. Native processes use
-the 1 GiB window. On x86-64, test kernels can create a space from `0x10000`
-to the last page below 2^46, exclusive. The root and private descendants
+the 1 GiB window. On x86-64, foreign processes and wide test spaces use the
+range from `0x10000` to the last page below 2^46, exclusive. The root and private descendants
 count toward a 515-table limit per space. The loader validates static ELF segment
 ranges and permissions, maps each segment and the stack as objects of their own,
 and reserves a guard page below the stack. It rejects writable executable
@@ -78,8 +78,16 @@ or free its stack before that. A user fault stops the thread on its kernel
 stack. The kernel routes the report to its thread binding and then its process
 binding. A handler holds a ticket for one delivery. It can resume the thread
 with checked registers or pass the fault outward. With no port left, the
-kernel ends the process. The library `kernel/fault-port/` owns the report order
-and the ticket transitions. [Exceptions and foreign execution](adr/0050-exceptions-and-foreign-execution.md)
+kernel ends the process. ABI 1.24 adds foreign processes on x86-64. An authorized
+caller passes an open fault port with `WRITE` to `process_create`. The foreign
+process starts with an empty handle table, the wide address range, and no entry
+library. Each new thread reports a start event before running user code, and
+every `int 0x80` enters the port as a system call event without checking native
+call numbers. Its serving process can create threads while it runs, resume
+stopped threads with checked registers, or end a stopped thread with action 3.
+If the port closes or the serving process ends, each foreign child ends with
+reason 5 and settles before its server settles. The library `kernel/fault-port/`
+owns the report order and the ticket transitions. [Exceptions and foreign execution](adr/0050-exceptions-and-foreign-execution.md)
 
 Kernel locks are ticket locks, which CPUs get in the order in which they asked. Each lock
 has a rank, and a CPU takes them only in rising order. A debug build panics if a lock is taken
@@ -117,8 +125,9 @@ ABI 1.20 adds `process_create`, `process_end`, and `process_exit_info`.
 A creator gets handles to a stopped process and its empty address space in one hold.
 It can map code and a stack, then create and start its first thread. A process handle
 limits the rights of threads made with it. Another process can create a thread only
-before the first start. ABI 1.21 adds `process_install`, which uses `WRITE` on the
-target to install a batch of up to eight handles in one hold before the first start.
+before the first start for a native target, or while the target runs if it is foreign. ABI 1.21 adds `process_install`, which uses `WRITE` on a stopped native
+target to install a batch of up to eight handles in one hold before the first start,
+and refuses a foreign target with `Unsupported`.
 The limit of 32 processes includes created and ended processes
 until they settle. `spawn` shares this limit and gives its caller a read-only process handle.
 [Delegated process control](adr/0063-delegated-process-control.md)
@@ -167,7 +176,7 @@ instruction, and the kernel looks only at the copy, so the program can also chan
 it. File calls and frame sends do their device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.23 can create memory objects and map, reserve,
+A program built for ABI version 1.24 can create memory objects and map, reserve,
 protect, unmap, and query ranges of the address space named by its handle. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -201,13 +210,16 @@ program names every right. The object arena tracks references and releases
 resources on last close. Closing one handle
 leaves other valid references intact.
 
-A child receives only its listed grants. Its read-only process handle lets the parent wait for it.
-Closing the last handle or destroying the parent ends the child and releases its resources. When
+A child receives only its listed grants. The read-only process handle from `spawn` lets its
+parent wait. For a child of `spawn`, closing the last handle or destroying the parent ends
+the child and releases its resources. When
 `close` returns, the child is gone, and so is every process that only the child kept alive.
-Programs have one argument byte string and up to four positional grants. The ABI fixes the stack
-size and program page budget. Only the kernel loads programs. [Delegated process
-control](adr/0063-delegated-process-control.md) has the design of calls with which a program builds
-another one. None of them exists yet.
+With `spawn`, programs have one argument byte string and up to four positional grants.
+The ABI fixes the stack size and program page budget. A program can also use
+`system/process/process-builder` to check an ELF image, create a stopped process,
+map its segments, install grants, and start it. The kernel and the builder share
+the ELF policy. [Delegated process control](adr/0063-delegated-process-control.md)
+describes the calls and the lifetime of a created process.
 
 A program that says `extern crate alloc` uses the heap of `runtime/native`. The heap
 starts empty and gets its memory in segments. Each segment is a memory object that
@@ -236,10 +248,11 @@ mutex, and callers check their predicate again after every return.
 | Failure | A start fails with `OutOfMemory` without a free thread, handle slot, object, range, or address. The closure is dropped, and nothing of the thread stays. If only the heap has no memory for the closure or its value, the program ends as for every other allocation. |
 | End of the program | A panic, an `exit`, and a fault in one thread end the program, and so does the return of its first function. Nothing of the other threads is dropped. |
 
-**A new program** finds its handles and its arguments in a start record at the top of its
-stack, and the address of the record in `rsi`. The kernel writes it with `abi::start`, and
-`runtime/native` reads it with the same module before any code of the program runs. ABI 1.16 adds
-this. A program of version 1.0 finds them in its registers instead. Programs of 1.1 to 1.15 did so too,
+**A new program** finds its handles and its arguments in a start record, with the
+record's address in `rsi`. The kernel and the builder use `abi::start` to write it.
+`spawn` puts its record at the top of the stack. The builder puts records
+of up to 384 bytes there and uses a read-only mapping for larger records. `runtime/native`
+reads the record before calling the program's main function. ABI 1.16 adds this. A program of version 1.0 finds them in its registers instead. Programs of 1.1 to 1.15 did so too,
 and this kernel refuses them. The version in its note decides, for `spawn`, for the
 services, and for the shell. [What a program finds at its
 start](adr/0063-delegated-process-control.md#what-a-program-finds-at-its-start) has the format.
@@ -411,6 +424,12 @@ ABI 1.20 adds `process_create`, `process_end`, and `process_exit_info`.
 A creator gets separate handles to a stopped process and its address space.
 ABI 1.21 adds `process_install` and lets native channels carry a process
 that has started and an address space with `TRANSFER`.
+ABI 1.22 adds fault ports for native threads and processes.
+ABI 1.24 adds foreign processes on x86-64: `process_create` accepts a fault
+port from an authorized caller, `thread_create` accepts a running foreign
+process, `thread_start` accepts pointer 0 for a foreign thread, `int 0x80`
+delivers system call reports instead of native calls, and `fault_answer`
+accepts action 3 to end a foreign thread.
 The first `thread_start` moves the process to running. `process_end` requests
 an end, and `process_exit_info` reads the report after settlement.
 [Delegated process control](adr/0063-delegated-process-control.md)
@@ -547,7 +566,9 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   reader, and model. `tests/write_fuzz.rs` changes damaged volumes through the
   exported calls, on a device that checks each write.
   `tools/mkext4/` generates ext4 test images on the host.
-  `system/process/` owns `elf-check` and `initramfs`.
+  `system/process/` owns `elf-check`, `initramfs`, and `process-builder`.
+  The builder loads an ELF byte slice through the native runtime and returns a
+  process handle. Kernel starts still use the kernel loader.
   `system/device-manager/pci` owns PCI enumeration, the measurement of BARs,
   the validation and programming of message capabilities, the steps of a
   confirmed reset, and the checks before a function, its registers, or its

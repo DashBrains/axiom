@@ -43,6 +43,8 @@ mod block;
     feature = "test-user-negative",
     feature = "test-cpu-data",
     feature = "test-exceptions",
+    feature = "test-tickets",
+    feature = "test-tickets-negative",
     feature = "thread-hooks"
 ))]
 mod checks;
@@ -79,10 +81,14 @@ mod deadlines;
 pub(crate) mod delegate_end;
 #[cfg(feature = "test-delegate-negative")]
 mod delegate_negative;
+#[cfg(feature = "test-delegate-spawn")]
+pub(crate) mod delegate_spawn;
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-delegate-negative",
-    feature = "test-exceptions"
+    feature = "test-exceptions",
+    feature = "test-tickets",
+    feature = "test-tickets-negative"
 ))]
 mod delegated;
 #[cfg(feature = "test-device-reset")]
@@ -182,9 +188,12 @@ mod memory;
     feature = "test-route",
     feature = "test-tcp",
     feature = "test-exceptions",
+    feature = "test-tickets",
+    feature = "test-tickets-negative",
     feature = "test-msg",
     feature = "test-msg-negative",
     feature = "test-msg-call",
+    feature = "test-delegate-spawn",
     feature = "test-shm-negative",
     feature = "test-smp-files",
     feature = "test-smp-holds",
@@ -304,6 +313,10 @@ mod threads;
 mod threads_beside;
 #[cfg(feature = "test-threads-negative")]
 mod threads_negative;
+#[cfg(feature = "test-tickets")]
+mod tickets;
+#[cfg(feature = "test-tickets-negative")]
+mod tickets_negative;
 #[cfg(feature = "test-timer")]
 mod timer;
 #[cfg(feature = "test-timers")]
@@ -504,6 +517,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-last-close") as usize
     + cfg!(feature = "test-delegate-end") as usize
     + cfg!(feature = "test-delegate-negative") as usize
+    + cfg!(feature = "test-delegate-spawn") as usize
     + cfg!(feature = "test-limits") as usize
     + cfg!(feature = "test-fault-wait") as usize
     + cfg!(feature = "test-msg-call") as usize
@@ -535,6 +549,8 @@ const _: () = match SELECTED_CASES {
     feature = "test-cpu-data",
     feature = "test-cpu-start",
     feature = "test-exceptions",
+    feature = "test-tickets",
+    feature = "test-tickets-negative",
     feature = "test-smp-lock",
     feature = "test-smp-unmap"
 ))]
@@ -684,6 +700,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     delegate_end::run();
     #[cfg(feature = "test-delegate-negative")]
     delegate_negative::run();
+    #[cfg(feature = "test-delegate-spawn")]
+    delegate_spawn::run();
     #[cfg(feature = "test-limits")]
     limits::run();
     #[cfg(feature = "test-fault-wait")]
@@ -716,6 +734,10 @@ fn run_selected_case(acpi_root: Option<u64>) {
     arch::test_cpu_start_no_frame();
     #[cfg(feature = "test-exceptions")]
     exceptions::run();
+    #[cfg(feature = "test-tickets")]
+    tickets::run();
+    #[cfg(feature = "test-tickets-negative")]
+    tickets_negative::run();
     #[cfg(feature = "test-smp-files")]
     smp_files::run();
     #[cfg(feature = "test-smp-holds")]

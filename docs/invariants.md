@@ -660,7 +660,7 @@ the `abi`/`handle-table` host tests check these rules.
 
 - **U1. The address space owns its immutable user limits.**
   - The native window is `[0x0000_0080_0000_0000, 0x0000_0080_4000_0000)`, all
-    in level-4 entry 1. An x86-64 test space can use
+    in level-4 entry 1. Foreign processes and x86-64 wide test spaces use
     `[0x10000, 0x3fff_ffff_f000)`. Addresses below `0x10000` and the last
     page below 2^46 are unmappable.
   - User pages exist only in address spaces. Their private page tables map
@@ -683,11 +683,14 @@ the `abi`/`handle-table` host tests check these rules.
   mapping writes to those frames. The page below every user stack is reserved,
   so nothing is mapped there unless the program asks for that page.
 - **U3 — User frames are initialized before mapping.** The kernel clears every
-  frame of a memory object, and copies the program into those of a segment,
-  through the physical alias before any page table can show them. What a program
-  finds at the top of its stack is written once the handles have their numbers, after
-  the stack is mapped and before the process can run. User code
-  never sees what a frame held before. Checked by the `mem-objects` case.
+  frame of a memory object. The kernel loader copies segments through the
+  physical alias before mapping them. The process builder fills segments
+  through temporary writable mappings before mapping them in the child.
+  The kernel loader writes the start record once the handles have their
+  numbers. The process builder writes it without them and adds the values as
+  each batch is installed. Both finish before the first thread runs. User code
+  never sees what a frame held before.
+  The `mem-objects` case checks zeroed frames.
 - **U4 — Entering ring 3 grants no privilege.** One `iretq` in
   `arch/x86_64/entry.rs` is the only way to ring 3, also for a thread that has not been
   there. It loads the frame of the last entry, whose selectors, flags, and address come
@@ -698,18 +701,26 @@ the `abi`/`handle-table` host tests check these rules.
   debug build checks the selectors, IF, IOPL, and VM of each frame. The first frame of a
   thread (from `prepare_user_stack`) checks entry and stack against its own
   address space's limits and has RPL-3 selectors
-  and `RFLAGS = 0x202` (IF=1, IOPL=0, and AC, NT, DF, and TF clear). General
-  registers are cleared, except `rsi` and `rsp`: the first thread of a program has the address
-  of its start record in both, a multiple of 16 (ADR 0063). A
-  program of version 1.0 has no record. It finds the granted handles in
+  and `RFLAGS = 0x202` (IF=1, IOPL=0, and AC, NT, DF, and TF clear).
+  At a program's first entry with a start record, `rsp` is 16-byte aligned
+  at or below `STACK_TOP`. Register `rsi` holds the 8-byte-aligned record
+  address. The two addresses match when the record is at the top of the
+  stack. Register `rdi` holds the entry library address, currently 0. The
+  other general registers start at 0 (ADR 0063).
+  A program of version 1.0 has no record. It finds the granted handles in
   `rdi`..`rcx` and the argument bytes' address and length in `r8`/`r9`
-  (ADR 0015). Programs of 1.1 to 1.15 did too, and this kernel refuses them (U11). Up to 15
-  bytes between the start and the top of the stack are 0. Checked by the `spawn` case for both. A thread that `thread_start` starts gets its two arguments in `rdi`
+  (ADR 0015). Programs of 1.1 to 1.15 did too, and this kernel refuses them (U11).
+  The `spawn` case checks both conventions and the zero padding above the
+  record or argument bytes. A thread that `thread_start` starts gets its two arguments in `rdi`
   and `rsi`, and every other general register is 0. The entry and stack use the
   target's address limits. The entry lies in that range, and the aligned stack
   may end at its upper limit. The thread pointer must be below that limit.
-  The kernel checks the addresses without requiring mappings there. The vector registers have their initial
-  state (I7). IOPL stays zero. Each CPU has a TSS bitmap with an all-ones closing
+  The kernel checks the addresses without requiring mappings there. A foreign
+  thread starts with `thread_start` pointer 0, skips native stack preparation,
+  reports a start event with zero general registers, `RFLAGS = 0x202`, zero
+  segment bases, and initial vector state, and enters ring 3 through the same
+  `iretq` once its serving process answers with checked registers. The vector
+  registers have their initial state (I7). IOPL stays zero. Each CPU has a TSS bitmap with an all-ones closing
   byte inside the TSS limit. The bitmap offset is past that limit when no range is
   open. When a range is open, the bitmap denies every port outside the running
   process's granted ranges. A switch closes the old process's ranges before the next
@@ -735,6 +746,10 @@ the `abi`/`handle-table` host tests check these rules.
   `threads-negative` case checks each row and which of two rows wins. ADR 0063
   specifies `process_create`, `process_install`, `process_end`, `process_exit_info`, and the additional
   target and name checks for thread calls. `delegate-negative` checks their order.
+  On `int 0x80`, the kernel checks the thread's foreign mark before reading any
+  syscall number, so a foreign thread never reaches native dispatch and reports
+  a system call event instead. `tickets` and `tickets-negative` check foreign
+  creation, traps, and refusal order.
   The calls for devices are in ADR 0060, and `udev-negative` checks them. Those of the two calls for
   a word are in ADR 0061, and `futex` checks them. `object_wait` has the other exception.
   The conditions decide which right it needs and whether the object supports them, so
@@ -884,7 +899,8 @@ the `abi`/`handle-table` host tests check these rules.
   leaves every count unchanged, and a failure after validation releases what
   was created. Checked by the `elf-check` host tests and the `abi-version`,
   `elf-malformed`, and `process` cases. A creator using `process_create` supplies and
-  validates the image itself. The kernel checks the ranges and rights of its mappings.
+  validates the image itself. The process builder applies the same ELF policy and
+  byte limit before creating a child. The kernel checks the ranges and rights of its mappings.
 - **U12 — Loaded segments keep W^X and zero-fill.**
   - Each segment and the stack is a memory object of its own, which only its
     mapping keeps alive. The most that mapping can ever allow is what it allows
@@ -895,8 +911,10 @@ the `abi`/`handle-table` host tests check these rules.
     frame is the BSS.
   - No two segments share a page, and no segment touches the stack or its
     guard page.
-  - Checked by the `elf` case, which compares the hardware-level access of
-    every mapped page with the segment's permissions.
+  - The builder fills segments in private writable mappings and removes
+    each one before mapping the segment in the child.
+  - The `elf` and `delegate-spawn` cases compare the hardware-level access
+    of every mapped segment page with the segment's permissions.
 
 ## Objects and processes
 
@@ -944,8 +962,8 @@ and `handles` QEMU cases check these rules.
     even if other handles keep the endpoint alive (X2).
 
   A process is not destroyed this way. The reaper takes it apart in steps, and
-  each step ends with at most one release outside the lock (O7). Its 344-byte
-  record and its handle table of 3 KiB lie on the kernel heap. Whoever drops the last
+  each step ends with at most one release outside the lock (O7). Its 448-byte
+  record and its handle table of 3 KiB (empty for foreign processes) lie on the kernel heap. Whoever drops the last
   reference frees them under the lock (A6). That is the reaper after its last step, or
   the last handle if it closes later. The thread object owns a heap record as well.
   A separate 248-byte fault record goes back with the kernel stack slot, even
@@ -1036,7 +1054,9 @@ and `handles` QEMU cases check these rules.
     and the claim to the console goes with the last one that can read it. Then the
     reaper detaches the mappings and page tables and releases the process's reference
     to the address space. It frees the memory outside `OBJECTS`. The address space
-    stays empty with its limits if a handle or a change holds it. Then the process
+    stays empty with its limits if a handle or a change holds it. If the process served
+    foreign children, it waits off the reaper queue until its last foreign child settles
+    and re-enqueues it. Then the process
     is settled, and those who wait for it wake.
   - A settled process keeps its exit record, label, name, and whether its first thread started.
     It is gone when no handle is left and every process that it dropped is gone.
@@ -1054,8 +1074,9 @@ and `handles` QEMU cases check these rules.
     queues and remembers the next queue across ticks. A process waits before
     closing its handles and before settling until its queued wait sets finish
     closing. One fault-port step moves at most 16 stopped threads of one
-    process and puts the port at the tail. A later step signals closed when the
-    port has no reports and releases the reaper's reference.
+    native process or ends one foreign process with reason 5, and puts the port
+    at the tail. A later step signals closed when the
+    port has no reports or foreign processes and releases the reaper's reference.
   - It looks at the tick between two steps, and lets user threads run after each
     tick. These steps can take longer than a tick: the last close of a file that
     has to be written, and the release of an address space's pages or of a large memory
@@ -1080,7 +1101,7 @@ and `handles` QEMU cases check these rules.
     reference in each hold, until the tick count has changed (D14). A reset waiting for a
     device yields between steps. A reaper step waiting for the disk turn delays device work
     and the settling of processes until the disk turn is granted and the step finishes.
-  - Checked by the `delegate-end`, `last-close`, and `stop` cases, beside a device
+  - Checked by the `delegate-end`, `last-close`, `stop`, and `tickets` cases, beside a device
     by `udev-reset`, as the driver of one by `udev-stop`, and with wait sets by `waitset`.
 - **O8. A thread takes a slot until it has stopped, and an object while it is
   named.** At most 32 user threads exist, and 16 in one process
@@ -1103,9 +1124,12 @@ and `handles` QEMU cases check these rules.
   - The first thread has no special role. It can leave while others go on, and it
     can be waited for through a handle of `thread_self`.
   - A handle to a thread has no `TRANSFER`. It stays in the table that created
-    or copied it. No message and no grant carries it. No call ends one thread of a process from
-    outside.
-  - Checked by the `threads`, `threads-negative`, and `delegate-negative` cases.
+    or copied it. No message and no grant carries it. No call ends one native thread of a process from
+    outside. A serving process ends a stopped foreign thread with `fault_answer` action 3,
+    and ending the last live foreign thread ends its process with reason 1 and code 0 in
+    the same hold.
+  - Checked by the `threads`, `threads-negative`, `delegate-negative`, `tickets`, and
+    `tickets-negative` cases.
 
 ## Memory objects and address spaces
 
@@ -1901,9 +1925,10 @@ cases check these rules.
   whether its parent closes the handle or not. A console claim goes with the last
   console handle that has `READ`, at the latest in the teardown (O7).
 - **R5 — Program limits are shared, not duplicated.** The stack layout,
-  program page budget, grant count, and argument length live in
-  `abi::process`. The kernel's loading policy and the host packer both use
-  them, so a program that packs is a program that loads. `abi::start` has the only code
+  program page budget, and the grant and argument limits for `spawn` live in
+  `abi::process`. The kernel, the host packer, and the builder use the shared
+  ELF policy. The builder uses an independent read-only mapping when a record
+  is larger than 384 bytes. `abi::start` has the only code
   that writes and reads a start record, and the kernel never reads one. The runtime
   checks the whole record before it uses a part, and ends the program with 101 if a
   rule is broken.

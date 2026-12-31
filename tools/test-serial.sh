@@ -109,6 +109,7 @@ readonly x86_session_table=(
     'stop|self|batch|peer|fat|-|a thread stops from every wait and from the middle of a change, and leaves nothing'
     'last-close|self|batch|-|fat|-|the close of the last handle returns when the process and all that went with it are gone'
     'delegate-end|self|batch|-|fat|-|process teardown, ended address spaces, and changes and waits in another process'
+    'delegate-spawn|self|batch|-|fat|-|a ring-3 loader, start records, and cleanup after interrupted creation'
     'delegate-negative|self|batch|-|fat|-|delegated process refusals, resource limits, and creation through the runtime'
     'limits|self|batch|-|fat|-|programs use 256 handles each and all 1,024 objects, and the heap has no room for a process'
     'fault-wait|self|batch|-|fat|-|a program that touches an unfinished change waits, or faults at once'
@@ -192,6 +193,8 @@ readonly x86_session_table=(
     'exceptions-8|self|step|-|-|-|boot 8: the handler of an NMI cannot go back to a program'
     'exceptions-9|self|step|-|-|-|boot 9: a debug trap at the return to a program panics'
     'exceptions-10|self|step|-|-|-|boot 10: fault-port authority, report ordering, retries, and teardown'
+    'tickets|self|batch|-|-|-|foreign processes: start reports, 100 int 0x80 calls, page faults, separate launcher, server teardown, and legacy wait'
+    'tickets-negative|self|batch|-|-|-|foreign process permissions, no-handle refusals, space limits, register bounds, and trap matrix'
     'cpu-start|self|step|-|-|-|one CPU and return of unused startup frames'
     'cpu-start-2|self|step|-|-|-|two CPUs and a nudge with the secondary timer masked'
     'cpu-start-3|self|step|-|-|-|eight CPUs and return of all startup frames'
@@ -1797,9 +1800,21 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 23
             expect_lines '^test abi-version: 23 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.24, this kernel has 1\.23$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.23$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.25, this kernel has 1\.24$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.24$' 4
             expect_lines '^hello from user mode$' 5
+            expect_lines 'KERNEL PANIC' 0
+            ;;
+        tickets)
+            expect_status "$status_success"
+            expect_lines '^tickets: .* ok$' 9
+            expect_lines '^test tickets: 9 checks passed$' 1
+            expect_lines 'KERNEL PANIC' 0
+            ;;
+        tickets-negative)
+            expect_status "$status_success"
+            expect_lines '^tickets-negative: .* ok$' 4
+            expect_lines '^test tickets-negative: 4 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         user-copy)
@@ -1858,13 +1873,14 @@ check_case() {
             expect_lines "^test $session: $message_checks checks passed$" 1
             expect_lines 'KERNEL PANIC' 0
             ;;
-        stop | last-close | delegate-end | delegate-negative | limits | fault-wait | threads | threads-negative | thread-program | tls | futex | waitset | timers)
+        stop | last-close | delegate-end | delegate-negative | delegate-spawn | limits | fault-wait | threads | threads-negative | thread-program | tls | futex | waitset | timers)
             local stop_checks=0
             case "$session" in
                 stop) stop_checks=137 ;;
                 last-close) stop_checks=22 ;;
                 delegate-end) stop_checks=193 ;;
                 delegate-negative) stop_checks=160 ;;
+                delegate-spawn) stop_checks=16 ;;
                 limits) stop_checks=42 ;;
                 fault-wait) stop_checks=31 ;;
                 threads) stop_checks=159 ;;

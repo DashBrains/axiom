@@ -87,6 +87,22 @@ pub unsafe fn thread_start(thread: &OwnedHandle, start: &ThreadStart) -> Result<
     .map(|_| ())
 }
 
+/// Starts a created thread of a foreign process, whose handle needs `ADMIN`.
+/// Its first turn delivers a start report to the process's fault port before
+/// entering user mode.
+///
+/// # Errors
+///
+/// `AlreadyExists` if the thread is live, `NotFound` if it or its process has
+/// ended, or `InvalidArgument` for a native thread.
+pub fn thread_start_foreign(thread: &OwnedHandle) -> Result<(), AxiomError> {
+    syscall(
+        numbers::THREAD_START,
+        [raw(thread.as_handle()?), 0, 0, 0, 0],
+    )
+    .map(|_| ())
+}
+
 /// Ends the calling thread with `code`. Nothing on its stack is dropped. With the
 /// last thread, the program ends with code 0.
 pub fn thread_exit(code: u64) -> ! {

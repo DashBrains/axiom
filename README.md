@@ -11,10 +11,11 @@ what runs today, and [status](docs/status.md) tracks releases and limitations.
 See the [design](docs/DESIGN.md) and [roadmap](docs/roadmap.md) for the path to
 1.0, and the [development guide](docs/DEVELOPMENT.md) for the workflow and checks.
 
-Native programs use a 1 GiB address window. The x86-64 test kernel also
-exercises wide address spaces, each with a cap of 515 private page tables.
-The kernel waits for every x86-64 CPU that can use a changed address space to
-discard its old translations before it reuses frames or grants new access.
+Native programs use a 1 GiB address window. Foreign x86-64 processes and wide
+test spaces use `[0x10000, 0x3fff_ffff_f000)` with a cap of 515 private page
+tables. The kernel waits for every x86-64 CPU that can use a changed address
+space to discard its old translations before it reuses frames or grants new
+access.
 
 ## Host prerequisites
 
@@ -144,7 +145,7 @@ grant. The service answers ready clients
 in turn. Run `tools/test-serial.sh shm` to see that request and
 the channel waits for queue space, a message, or a deadline.
 
-The provisional kernel ABI 1.23 offers channels with up to 8,192 bytes
+The provisional kernel ABI 1.24 offers channels with up to 8,192 bytes
 and eight handles per message. Each end has one reader. A message can move
 or copy handles with the same or fewer rights, including process handles after
 the first start and transferable address-space handles. The receiver sees the direct
@@ -158,7 +159,9 @@ address-space handles. Before starting the first thread, the creator maps
 code and a stack and can use `process_install` to move or copy up to eight
 handles at a time. `process_end` requests an end, and `process_exit_info`
 reads the reason after teardown. Run `tools/test-serial.sh delegate-end delegate-negative`
-to check the lifetime rules and create a child through the runtime.
+to check the lifetime rules and create a child through the runtime. The
+`process-builder` library loads an ELF byte slice, installs grants, and starts
+the child. Run `tools/test-serial.sh delegate-spawn` to exercise it.
 
 On x86-64, `device_ports` opens a checked I/O BAR for its running driver.
 A process with the serial input grant can hold the receiver through an interrupt
@@ -172,7 +175,12 @@ It binds a fault port to a thread or process. The receiver reads a report with
 a single-use ticket and can resume the thread, supply new registers, or pass the
 fault outward. If the last handler gives up, the fault ends the process and
 `process_exit_info` reports it. Run `tools/test-serial.sh exceptions`
-to exercise native faults and their handlers.
+to exercise native faults and their handlers. An authorized program can also
+create a foreign process bound to a fault port on x86-64. The foreign process
+has no handles and uses the wide address range. Each new thread delivers a start
+report, `int 0x80` delivers a system call report instead of reaching native
+calls, and answer 3 ends a stopped foreign thread. Run
+`tools/test-serial.sh tickets tickets-negative` to exercise foreign processes.
 
 `object_wait` waits until one object has one of the conditions that a program
 names, or until a deadline. A channel can be readable, writable, or closed. A
@@ -385,6 +393,7 @@ Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 | `process` | 50 spawn/wait/destroy cycles (clean exit, fault, rejected image) leave frames in use, user pages, address spaces, objects, handles, and ring-0 stacks at baseline; shared kernel half, separate user frames, stale handles and ids, spawn rights | 33 |
 | `delegate-end` | Process teardown, waits, the first exit reason, last close, and changes in other address spaces | 33 |
 | `delegate-negative` | Delegated process rights, validation order, process limit, fault names, and a runtime-built child | 33 |
+| `delegate-spawn` | A ring-3 loader starts an archive image with explicit grants, matches the register and record layout of `spawn`, and releases resources when the creator ends | 33 |
 | `handles` | `duplicate` (subset, no escalation, needs `DUPLICATE`, unknown bits), `close` (then double close and write fail), and `yield` from ring 3; references back to baseline | 33 |
 | `sched` | A spinning program does not freeze the kernel (a kernel task keeps being polled, the ELF program runs beside it); two spinners are both charged ticks and both finish; a sleeper beside a spinner is switched in at most 3 times; `read` validation; programs that calculate with SSE and x87 finish; AVX, `xgetbv`, and `rdfsbase` → #UD contained; kills of runnable and blocked threads and every exit return counts to baseline | 33 |
 | `fpu-preempt` | Two boots, on the default CPU and on `-cpu max`, 10 checks each. Programs load a pattern into all x87 and XMM registers and both control registers, and compare it while the kernel switches each of them in 50 times: two programs side by side, and one beside the kernel thread, whose saved registers are checked as well; a program finds its registers unchanged after a `sleep` and after a `yield`, with another program run in between; a program in a used slot starts in the initial state; a pending x87 error ends only the program that caused it; segment selectors and bases do not reach the next program, also when one program is switched directly to another; AVX, `xgetbv`, and `rdfsbase` are contained; the control registers have their settings; counts at baseline | 33, then 33 |
@@ -436,6 +445,8 @@ Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 | `cpu-data` | Four boots for what the kernel keeps and sets for each CPU. Boot 1: the index of the CPU, write protection, the memory types, and machine checks, all of which a hook had changed before the kernel set them, global pages, which stay off, and three emergency stacks of its own for each CPU. Boot 2: the kernel cannot write to a constant. Boot 3: an NMI without a usable stack reports. Boot 4: so does a double fault, and an NMI during it leaves its stack alone. | 33, then 35 |
 | `exceptions`, boots 1 to 9 | The ways into the kernel and back. Boot 1 has 33 checks: the registers for entries, all of which a hook had changed before the kernel set them, and the gates; twelve instructions that fault with AC, NT, DF, and in all but one TF set, each with its class, address, vector, error, and the value that `wait` shows; two programs that keep their registers and flags across system calls, ticks, and the interrupts of devices; an NMI before the first instruction of a system call, and a tick during one; a mark directly before the return from a system call, a tick, and each kind of device interrupt, and before the first instruction; a return that the CPU refuses, which ends only its process; a handler grows a stack by 16 pages with its general registers, segment bases, flags, and SSE value preserved; counts at baseline. Boot 2: a return to the kernel with a bad frame is fatal. Boots 3 and 4: a debug trap and a machine check in the kernel report without a usable stack. Boots 5 to 7: an NMI, a machine check, and a double fault report by name while a program runs. Boot 8: an NMI cannot go back to a program from its stack. Boot 9: a debug trap at the return to a program is fatal. | 33, then 35 |
 | `exceptions`, boot 10 | Fifteen groups cover receiver rights and legacy refusals, invalid outputs and register answers, stale tickets and bindings, both waits, closure and unbinding, receivers that fault, mapping changes, a full port, and the order of reaper turns. Counts return to baseline after each group. | 33 |
+| `tickets` | Nine groups cover foreign processes on x86-64: a ring-3 service handling a start report, 100 `int 0x80` calls, a page fault, vector and base preservation, a second thread in a running child, and a second child from the first's registers; a separate launcher handing a started foreign child and its address space to a service; server end across six lifecycle stages settling each child first with reason 5; server teardown with the child's sole handle below empty ports recording reason 5 while preserving an earlier reason 3; action 3 on the last live thread ending the process and an unstarted sibling in the same hold while the thread is held; a closed port with a held reaper isolating the child's report path and post-close `thread_start`; a server waiting for a held foreign child with zero reaper steps; server or port closure between the two holds of `process_create`; server chains, `OUTLIVE_HANDLES`, legacy `wait`, and a version 1.0 caller. Counts return to baseline after each group. | 33 |
+| `tickets-negative` | Four groups cover foreign-process refusals: permission inheritance, forgery, and port validation; empty handle tables and refusal order for `process_install`, `fault_bind`, `thread_start`, and `fault_answer` across mapping changes and void tickets; wide address-space bounds, the 515-table cap, and register bounds; the trap matrix for `syscall`, `int 0x80`, `sysenter`, `int3`, `int1`, another `int`, and a far call in foreign and native processes with `TF`, `NT`, `AC`, and `DF` set, after `mov ss`, and from the last mapped bytes. Counts return to baseline after each group. | 33 |
 | `smp-ipc` | 22 checks on one CPU, where a hook does what another CPU would do: a thread is woken, marked, gets its byte or the message of a device in its wait set, or stops between the save of its registers and the last step of the switch, and no other CPU can take it before that step; a new thread that is marked before its first turn; a wake directly before a park; a thread, an input byte, a mark, a wake of the kernel thread, and the end of a process at each point between two looks of an idle CPU, with the timer stopped; a wait of the kernel thread halts after each look that finds nothing; the number of idle CPUs that are woken, also by a wake of three threads and by the start of one; the nudge of the CPU whose thread is marked, and none for a thread that has stopped; a closed wait set, a stopped thread, an ended process, and a wake each tell the kernel thread, but the same call for the reset of a device is not checked; one last step for each switch; counts at baseline after each group | 33 |
 | `cpu-start` | Boots with 1, 2, 8, and 9 advertised CPUs, checks frames and nudges, stops the peers of a panic, and reboots with a clean disk while a stopped CPU owns PCI | 33, 35 on panic, 0 on reboot |
 | `cpu-start-late` | Refuses a late CPU and a differing CPU, starts a later CPU, and stops the machine during bring-up | 33, then 35 |
@@ -615,7 +626,7 @@ tests/kernel/disk-driver/   a driver for a VirtIO disk outside the kernel, for t
 tests/kernel/disk-client/   the client that tests and measures it (package user-disk-client)
 tests/kernel/disk-protocol/ no_std private protocol of the two (host-tested)
 tests/kernel/memtest/       the program of the mem-program case (package user-memtest)
-tests/kernel/threadtest/    the programs of the thread-program, tls, futex, waitset, timers, and spawn cases (package user-threadtest)
+tests/kernel/threadtest/    the programs of the thread-program, tls, futex, waitset, timers, spawn, and tickets cases (package user-threadtest)
 tests/kernel/archived/      version 1.0 programs that the abi-version, delegate-end, and spawn cases run
 tools/boot-image/           host tool: kernel ELF + ramdisk -> UEFI disk image
 tools/debugger/             host tool: decode QEMU screen dumps into text

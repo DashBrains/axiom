@@ -164,7 +164,7 @@ pub(super) fn answer(caller: ObjectId, receiver: u64, pointer: u64) -> Result<u6
             return Err(AxiomError::NotFound.into());
         };
         match (mode, answer.action) {
-            (Mode::Native, RESUME) => {
+            (Mode::Native | Mode::Foreign, RESUME) => {
                 if let Some(registers) = registers.as_ref() {
                     let end =
                         process::thread_limits(round.arena, ports::thread_object(thread))?.end();
@@ -175,6 +175,10 @@ pub(super) fn answer(caller: ObjectId, receiver: u64, pointer: u64) -> Result<u6
             }
             (Mode::Native, PASS) => {
                 diagnostic = ports::move_outward(round.arena, thread);
+                Ok(())
+            }
+            (Mode::Foreign, END_THREAD) => {
+                ports::end_thread(round.arena, thread);
                 Ok(())
             }
             _ => Err(AxiomError::Unsupported.into()),
