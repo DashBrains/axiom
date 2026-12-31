@@ -51,6 +51,8 @@ lock_order! {
     /// A lock that only test kernels have
     #[cfg(feature = "qemu-test")]
     Test: 70,
+    /// `console::input::CLAIMS`, whose holder is the consumer of the input
+    Input: 80,
     /// `console::CONSOLE`
     Console: 80,
     /// The boot text of `console::framebuffer::DISPLAY`

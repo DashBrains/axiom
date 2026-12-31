@@ -381,6 +381,7 @@ pub(super) fn turns_until(mut done: impl FnMut() -> bool) -> bool {
     feature = "test-delegate-end",
     feature = "test-futex",
     feature = "test-last-close",
+    feature = "test-smp-holds",
     feature = "test-threads",
     feature = "test-threads-negative",
     feature = "test-udev-blk",

@@ -271,7 +271,7 @@ pub(super) fn open(
     // Creating or truncating changes the volume and cannot be undone, so the
     // arena slot and the handle slot must exist before it happens (V4).
     // Nothing gives up the CPU until the handle is stored, so the slots found
-    // free here are still free then.
+    // free here are still free then. A thread that is marked meanwhile stores none.
     let changes_volume = options.create || options.truncate;
     let mut buffer = [0u8; MAX_PATH];
     let (base, new_rights) = complete(process, |round| {
@@ -295,17 +295,19 @@ pub(super) fn open(
     let (node, kind) = with_fs(|fs| vfs::open(fs, Location::new(base.value, path), options))?;
 
     // The node is pinned; every failure below must unpin it.
-    let (object, kind) = match kind {
+    let file = match kind {
         vfs::NodeKind::File => {
             let mut file = OpenFile::new(node, options);
             // The last close syncs a volume this description changed.
             if changes_volume {
                 file.mark_written();
             }
-            (Object::File(file), ObjectKind::File)
+            Some(file)
         }
-        vfs::NodeKind::Directory => (Object::Directory(node), ObjectKind::Directory),
+        vfs::NodeKind::Directory => None,
     };
+    let object = file.map_or(Object::Directory(node), Object::File);
+    let kind = object.kind();
     let opened = with_own_handles(process, |arena, handles| {
         if !changes_volume {
             handles.get(base_handle, directory(needed | rights))?;
@@ -321,7 +323,11 @@ pub(super) fn open(
     match opened {
         Ok(handle) => Ok(u64::from(handle.to_raw())),
         Err(error) => {
-            close(node);
+            // The volume can be changed by now, so this is a close as any other.
+            match file {
+                Some(file) => objects::close_file(&file),
+                None => close(node),
+            }
             Err(error.into())
         }
     }

@@ -414,7 +414,9 @@ These notes cover the implementation through 0.8.0. The
   only that checks the order. The reaper frees a user thread's ring-0 stack from the
   kernel thread after the thread has stopped. Keep syscall scratch buffers within
   the 16 KiB kernel stack budget. Current paths use at most two 256-byte paths, a
-  1,024-byte I/O buffer, or one 1,514-byte frame. Message payloads and the reply of
+  1,024-byte I/O buffer, or one 1,514-byte frame. If a call uses a buffer for one kind
+  of object only, put that part into a function that is not inlined, as `write_console`
+  is. Then the other kinds do not carry the buffer. Message payloads and the reply of
   a `channel_call` use heap memory. Work for a stopped thread or an ended process
   belongs in a step of the reaper, and never on top of a call of another process.
   These are the deepest stacks measured in debug on QEMU, from the top of the stack.
@@ -424,8 +426,12 @@ These notes cover the implementation through 0.8.0. The
   lowest changed word after it. It skipped calls in which the clock advanced, unless they had the same
   depth in each run. It also skipped calls in which a test hook ran, because a hook can run a whole
   second call on the same stack. The page fault was not measured with the others. `spawn` and the
-  timer interrupt were measured again with the start record and the common frame of all entries. The
-  other rows are older, also than the atomic copies and page-table entries. A comparison before and after
+  timer interrupt were measured again with the start record and the common frame of all entries.
+  `write` was measured again when its part for the console got a function of its own. Its deepest path
+  in debug is a file on the FAT32 volume, with the 6,920 bytes of the table and 8,416 with debug
+  info. In release that path takes 3,088 bytes. There the console is deeper, with up to 3,848, because
+  its buffer stays on the stack until the bytes are printed.
+  The other rows are older, also than the atomic copies and page-table entries. A comparison before and after
   those showed `spawn` unchanged, and up to about 330 bytes more on the other paths that copy user memory or
   change a mapping. The deepest place of `spawn` is the check of the ELF file, in
   `elf_check::SegmentHeader::parse`.
@@ -440,8 +446,8 @@ These notes cover the implementation through 0.8.0. The
   | `channel_send` that discards a reply with the last handle to such a file | 8,120 |
   | `rename` on the FAT32 volume, into a directory that has to grow | 7,960 |
   | `protect` | 7,456 |
-  | `write` | 7,032 |
   | `close` that writes a changed file to the FAT32 volume | 7,016 |
+  | `write` | 6,920 |
   | `channel_create` | 6,856 |
   | `mkdir` on the FAT32 volume | 6,712 |
   | `read` | 6,504 |
@@ -756,6 +762,11 @@ These notes cover the implementation through 0.8.0. The
   real interrupt. CPU 1 never runs. A check sets its bit in the idle mask and counts its nudges. Most
   checks stop the timer, so a lost wake hangs the case until the limit of the harness. The boot CPU never
   nudges itself for the kernel thread, so the case counts the calls of `work_for_kernel_thread`.
+- `smp-holds` has one CPU too. `at` in `kernel/src/tests/smp_holds.rs` is called before a hold of a call
+  that has no rounds, before a release, before a `write` prints, and before a reader takes a byte. A check
+  plans one action for one thread at one of these points, after a number of times there. If a call gets one
+  more hold before that point, the number in the check changes with it. Write a new hold on the caller's
+  handle table with `with_own_handles`, which refuses a marked thread, and never use it to clean up.
 - `smp-unmap` boots seven times, also with the number of a step. It has one CPU, and hooks do what another one
   would do: change a mapping between a fault and the first hold of its handler, set the accessed and the dirty
   bit between a load and a store of an entry, and write to a page after a chosen word of a copy. That write

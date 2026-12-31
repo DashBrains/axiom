@@ -185,6 +185,7 @@ readonly x86_session_table=(
     'exceptions-7|self|step|-|-|-|boot 7: so does a double fault'
     'exceptions-8|self|step|-|-|-|boot 8: the handler of an NMI cannot go back to a program'
     'exceptions-9|self|step|-|-|-|boot 9: a debug trap at the return to a program panics'
+    'smp-holds|self|batch|-|fat-rw|-|marks and ends directly before a hold, endpoints in a queue that is released, and the bytes of the console'
     'smp-ipc|self|batch|-|-|-|wakes, marks, and ends at each point of a switch and of the idle steps'
     'smp-unmap|self|step|-|-|-|boot 1: faults on old translations, entries and memory that change meanwhile, and the roots of a CPU'
     'smp-unmap-2|self|step|-|-|-|boot 2: an entry with more access than its record panics'
@@ -1215,6 +1216,13 @@ check_case() {
         exceptions-7) expect_one_panic 'EXCEPTION: DOUBLE FAULT, ip 0x8000400[0-9a-f]{3}, .*' ;;
         exceptions-8) expect_one_panic 'a return to ring 3 from an emergency stack \(E10\)' ;;
         exceptions-9) expect_one_panic 'EXCEPTION: DEBUG, error 0x0, .*' ;;
+        smp-holds)
+            expect_status "$status_success"
+            expect_lines 'KERNEL PANIC' 0
+            expect_lines '^smp-holds: written after the end$' 1
+            expect_lines '^smp-holds: .* ok$' 27
+            expect_lines '^test smp-holds: 27 checks passed$' 1
+            ;;
         smp-ipc)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0

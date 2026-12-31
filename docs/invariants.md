@@ -211,7 +211,7 @@ cited below.
   | 5 | `MEMORY` |
   | 6 | The kernel heap |
   | 7 | The scheduler, the kernel stack slots, the lists of ended processes and of closed wait sets, and the locks of test kernels |
-  | 8 | The console and the screen |
+  | 8 | The consumer of the input, the console, and the screen |
   | 9 | An interrupt source: the owner, the acknowledgment, and the mask of one vector |
 
   - Every lock is a `synchronization::Lock`. `Lock::new` takes a `LockName`, and a name
@@ -222,12 +222,12 @@ cited below.
     a panic that names both. A CPU that asks again for a lock that it holds gets this panic
     too, and not an endless wait. A release build holds none of it. The panic path takes no
     lock (A5), so it never reaches the checker. Checked by the `smp-lock` case.
-  - A round of a system call (U7) holds `OBJECTS` and takes `MEMORY`, the console lock, or `NET`
-    for one step at a time. A change of a mapping holds `OBJECTS` for its record and takes
-    `MEMORY` for its page tables (G4). Wakes and marks are set under `OBJECTS`, and the
-    scheduler never takes `OBJECTS` itself (X3, S6). Object destruction that needs `MEMORY` runs
-    after `OBJECTS` is released (O3). The list of references to release is a local value and
-    has no lock (X2).
+  - A round of a system call (U7) holds `OBJECTS` and takes `MEMORY`, the input lock, or `NET`
+    for one step at a time. It prints nothing (C7). A change of a mapping holds `OBJECTS` for
+    its record and takes `MEMORY` for its page tables (G4). Wakes and marks are set under
+    `OBJECTS`, and the scheduler never takes `OBJECTS` itself (X3, S6). Object destruction that
+    needs `MEMORY` runs after `OBJECTS` is released (O3). The list of references to release is a
+    local value and has no lock (X2).
   - Nothing is taken under the locks of rank 7, although the console has a higher rank: a
     program on another CPU would wait for the serial port with them. The global allocator
     takes only the heap lock. The checker does not know these two rules.
@@ -475,21 +475,24 @@ cited below.
 
 ## Console and shell
 
-- **C1. Serial input has one producer.** Boot drains COM1 once after
-  unmasking its I/O APIC input, with CPU interrupts still disabled.
-  After that, the COM1 handler produces all input. The shell task and the
-  `read` syscall consume through `console::try_read_byte`; they never run
-  concurrently (neither is preempted), so the ring needs no lock. Once a
-  user thread has parked in a console `read`, its process owns the input, and
-  the shell reads nothing meanwhile (ADR 0012, ADR 0059). The claim ends when
+- **C1. Serial input has one producer and one consumer at a time.** Boot drains COM1
+  once after unmasking its I/O APIC input, with CPU interrupts still disabled.
+  After that, the COM1 handler produces all input, without a lock. Whoever takes bytes
+  holds the lock of the input consumer, so each byte goes to one reader. Once a
+  user thread has parked in a console `read`, its process owns the input
+  (ADR 0012, ADR 0059). The lock holds the number of processes with such a claim, and the
+  shell looks at it in the hold in which it takes a byte. A claim is set and given up under
+  `OBJECTS` too. A `read` whose byte went to another reader waits again and does not
+  return 0. The claim ends when
   the process loses its last console handle with `READ`. A process that ends loses it
   in its teardown (O7), whether anyone waits for it or not (`delegate-end`). The kernel shell's
   `usermode` child is its foreground job
   and owns the input from the moment it starts until its end is reported, and a
   shell handles at most one line per poll, so a line typed after `usermode
   sh` never reaches the kernel shell (M12). Checked by the `input` case, and
-  deterministically by the `sched` case (the claim outlives the `read`) and
-  the `spawn` case (typed-ahead lines reach `sh`).
+  deterministically by the `sched` case (the claim outlives the `read`),
+  the `spawn` case (typed-ahead lines reach `sh`), and the `smp-holds` case (two readers
+  and one byte, and a claim between two bytes of the shell).
 - **C2 — Input handling is bounded.** Each receive interrupt moves at most 32
   bytes. An absent UART reports an all-ones line status and ends the read.
   The input ring holds 255 bytes and drops the rest, and each shell
@@ -527,6 +530,12 @@ cited below.
   serial locks separately. Archive rejection diagnostics can call it with
   `FS` held. Neither output sink acquires `FS`.
   [ADR 0057](adr/0057-framebuffer-emergency-output.md)
+- **C7. A program's output is copied in the hold and printed after it.** `write` checks its
+  handle and its buffer and copies up to 1 KiB under `OBJECTS`, and then prints with only the
+  console lock. The bytes of one `write` stay together, and one thread's output keeps its
+  order. The writes of two threads can come in either order. A `close`, a mark, or the end of
+  the process after the hold does not stop the output, which is still before the process is
+  settled (O7). Checked by the `smp-holds` case, whose hook takes `OBJECTS` in between.
 
 ## Handles and objects
 
@@ -767,6 +776,11 @@ the `abi`/`handle-table` host tests check these rules.
   case, which ends a program in every kind of wait, in each phase of a
   `channel_call`, and between the groups of each change, and compares frames,
   objects, handles, stacks, and heap memory with the start.
+  - **A marked thread adds nothing.** Every hold that adds something for the caller looks for
+    the mark first: a round at its start, `with_own_handles` for the other holds on the caller's
+    table, and `process::create`. The mark is set in the hold that ends the process, so no other
+    look is needed (ADR 0062). A thread that has to clean up does not use `with_own_handles`.
+    Checked by the `smp-holds` case, with a mark or an end directly before the hold.
 - **U10 — Program images are untrusted, and the ramdisk is read-only.** The
   boot ramdisk is bootloader-owned memory (non-usable frames, never handed
   out), mapped supervisor-only in the kernel's half. The kernel records it
@@ -901,9 +915,11 @@ and `handles` QEMU cases check these rules.
   every table full. Nobody sees the end before the last thread has stopped. Then the
   peers of its channels see it first, and `wait`, `object_wait`, and a wait set when
   the process is settled (O7). `process::ended` and `process::is_settled` are the one place that
-  decides this. A send before the last thread has stopped is a send to a process that
-  is about to end. It succeeds, and the message is dropped with the queue. The first reason to stop stays with each
-  thread. `process::end` also stops the created threads. A process whose last
+  decides this. An ended process gets no thread, and none of its threads can start:
+  `process::create_thread` and `process::start_thread` look at its state, because nothing would
+  stop such a thread. Checked by the `smp-holds` case. A send before the last thread has
+  stopped is a send to a process that is about to end. It succeeds, and the message is dropped
+  with the queue. The first reason to stop stays with each thread. `process::end` also stops the created threads. A process whose last
   live thread leaves with `thread_exit` ends as if by `exit` with code 0.
 - **O7 — The reaper cleans up on the kernel thread.** It takes stopped threads
   off their processes, and takes a process apart when its last thread has stopped
@@ -1267,6 +1283,7 @@ rules.
   - What a sibling can change is checked again after such a point, in the hold in
     which the call takes effect (U7). So a handle that a sibling closed ends a
     wait, and two changes of one range follow one after another (G4).
+  - A call that a mark reaches between two of its holds adds nothing in the later one (U9).
   - File calls and `spawn` do not give up the CPU between their last check and
     their effect. So two threads that read one open file get different parts of
     it. This holds until several CPUs run.
@@ -1300,9 +1317,11 @@ Established in M11 (ADR 0013). The `vfs` host tests and the `fs` and
   exactly as they were, including pins. An `open` that creates or truncates
   finds a free object slot and a free handle slot before it changes the
   volume. Nothing gives up the CPU between that check and the insertion, so
-  the slots are still free. At most 128 files and directories together are open
-  under `/disk`. `vfs::open` finds a place there before it creates or truncates, and
-  returns `OutOfMemory` if there is none. The volume counts its own pins, so the count
+  the slots are still free. An `open` whose thread has to stop meanwhile (U9) is the
+  exception. It leaves the new or the empty file, unpins it, and syncs, and no program
+  sees its result. At most 128 files and directories together are open under `/disk`.
+  `vfs::open` finds a place there before it creates or truncates, and returns
+  `OutOfMemory` if there is none. The volume counts its own pins, so the count
   is that of the open `File` and `Directory` objects. Other volumes have no such limit
   (`fat-write`). `RamFs::check` verifies the whole structure.
 - **V5 — The file system is task-context only.** `FS` is taken only from
@@ -1393,7 +1412,8 @@ randomized model check), `mkfatdisk --check`, and the `fat-write` and
     repaired in the kernel.
 - **V15 — Durable means synced, and syncs are explicit.** `sync`, the last
   close of a written description, every namespace change on the disk, and
-  the kernel shell's `reboot` flush the device and set the clean flag.
+  the kernel shell's `reboot` flush the device and set the clean flag. So does an
+  `open` that has created or truncated a file and then gets no handle (`smp-holds`).
   Nothing else is promised durable after `write` returns.
 
 ## Reading ext4
@@ -1559,8 +1579,8 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     adds the handles of its queue, 32 at most. An endpoint in that queue can have
     handles in its own, but no endpoint among them (X5). A reference leaves the
     list before those it held join. So 31 of the first queue can wait beside 32 of
-    a second one. A process adds nothing to this list, because its last reference
-    goes to the reaper, and its teardown releases one handle in each step (O7). The release of a device
+    a second one. The `smp-holds` case reaches this bound. A process adds nothing to this list,
+    because its last reference goes to the reaper, and its teardown releases one handle in each step (O7). The release of a device
     adds nothing to the list and does no step of a reset (D11).
   - A `channel_call` that ends without delivery gives back nine references at
     most: its endpoint and the eight handles of a reply. A send that discards a
@@ -1609,6 +1629,12 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   counts the endpoints its queue holds and the queued messages carrying
   it. An arrived reply owns its endpoints in the same graph while delivery
   waits. Send, receipt, delivery, and discard keep both counts exact.
+  An endpoint in a message that nobody receives counts as queued until the hold that drops
+  the reference of the message, also when the queue has been detached before. So no
+  endpoint gets into its queue meanwhile, and the bound of X2 holds. Only
+  `objects::release_in` ends this count. A reply that a send discards was never queued.
+  Checked by the `smp-holds` case for an unread message, the queue of a closed old endpoint, and
+  a reply that a call gives back.
 - **X6 — The readiness calls watch a bounded number of objects and lose no wake.**
   `wait_any` checks up to eight channels or network devices for receive, and
   validates all of them before it returns one. `object_wait` checks up to
@@ -1887,8 +1913,9 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     gone to another object, it reads as ended. So an old handle never shows or
     changes the device of a later one.
   - `device_start` makes the caller's process the driver, and only the driver can use the
-    device. The use ends with `device_stop`, with the last handle, or with the last
-    thread of the driver, whichever comes first. All of them go through `Entry::stop` in
+    device. A process that ends during the call before its hold is never the driver (U9). The
+    use ends with `device_stop`, with the last handle, or with the last thread of the driver,
+    whichever comes first. All of them go through `Entry::stop` in
     the registry. In the same hold no call can use the device any more, its interrupts are
     masked, and MSI-X and its bus mastering are off.
   - The kernel thread then withdraws the registers (D12) and resets the device, and it is

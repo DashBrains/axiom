@@ -34,8 +34,8 @@ use object_arena::ObjectId;
 use wait_set::Watchers;
 
 use crate::objects::{
-    self, HandleRef, OBJECT_CAPACITY, Object, ObjectArena, arena_error, conditions::changed,
-    drop_reference, undo_insert,
+    self, HandleRef, OBJECT_CAPACITY, Object, ObjectArena, RELEASE_REFERENCES, arena_error,
+    conditions::changed, drop_reference, undo_insert,
 };
 use crate::scheduler::{self, ThreadSet};
 
@@ -66,10 +66,18 @@ pub(crate) type Message = message_queue::Message<Transfer, MAX_BYTES, MAX_HANDLE
 /// A full queue can hold 4 × 8 = 32 handle references.
 pub(crate) const QUEUE_REFERENCES: usize = QUEUE_MESSAGES * MESSAGE_HANDLES;
 
-// `Endpoint::queued_in` counts in 16 bits. At most, every handle in the queue of
-// every other object and in the reply of every thread names one endpoint.
+/// References in messages that one thread gives back at once: a send can take the reader
+/// away from as many endpoints as a message has handles, and each has a full queue. The
+/// release of one of them has a list, which starts with that queue.
+const RELEASED_REFERENCES: usize = MESSAGE_HANDLES * QUEUE_REFERENCES + RELEASE_REFERENCES;
+
+// `Endpoint::queued_in` counts in 16 bits. At most, every handle in the queue of every
+// other object, in the reply of every thread, and in what every thread and the kernel
+// thread give back names one endpoint.
 const _: () = assert!(
-    OBJECT_CAPACITY * QUEUE_REFERENCES + scheduler::USER_THREADS * MESSAGE_HANDLES
+    OBJECT_CAPACITY * QUEUE_REFERENCES
+        + scheduler::USER_THREADS * MESSAGE_HANDLES
+        + (scheduler::USER_THREADS + 1) * RELEASED_REFERENCES
         <= u16::MAX as usize
 );
 
@@ -162,11 +170,23 @@ impl NativeMessage {
     pub(crate) fn handles(&self) -> &[Transfer] {
         self.transfers.get(..self.count).unwrap_or_default()
     }
+
+    /// How many endpoints it carries.
+    fn endpoints(&self) -> u16 {
+        count_endpoints(self.handles())
+    }
 }
 
 impl Transfer {
+    /// The reference of a handle that no queue has held.
     pub(crate) const fn reference(self) -> HandleRef {
         HandleRef::new(self.id, self.rights)
+    }
+
+    /// The reference of a handle in a message that was in a queue, or in a reply that has
+    /// arrived.
+    pub(crate) const fn queued_reference(self) -> HandleRef {
+        HandleRef::queued(self.id, self.rights)
     }
 }
 
@@ -230,7 +250,8 @@ pub(crate) struct Endpoint {
     watchers: Watchers,
     /// Endpoint grants in queued messages and replies awaiting delivery here.
     holds: u16,
-    /// Grants of this endpoint in queued messages and replies awaiting delivery.
+    /// Grants of this endpoint in queued messages and replies awaiting delivery, and in
+    /// those that nobody received and that still hold their reference.
     queued_in: u16,
 }
 
@@ -529,7 +550,14 @@ fn tell_loss(arena: &mut ObjectArena, id: ObjectId, rights: Rights) {
     changed(arena, peer, conditions);
 }
 
-/// Detaches the queue of a new channel end, for [`finish_loss`].
+/// How many of `transfers` carry an endpoint.
+pub(crate) fn count_endpoints(transfers: &[Transfer]) -> u16 {
+    let is_endpoint = |transfer: &Transfer| u16::from(transfer.kind == ObjectKind::Channel);
+    transfers.iter().map(is_endpoint).sum()
+}
+
+/// Detaches the queue of a new channel end, for [`finish_loss`]. The endpoints in it
+/// count as queued until their references are released.
 fn take_unread(arena: &mut ObjectArena, id: ObjectId) -> Option<NativeQueue> {
     let endpoint = endpoint_mut(arena, id)?;
     let Messages::Native(end) = &mut endpoint.messages else {
@@ -540,17 +568,9 @@ fn take_unread(arena: &mut ObjectArena, id: ObjectId) -> Option<NativeQueue> {
     }
 
     let queue = core::mem::take(&mut end.queue);
-    let mut count = 0;
-    for transfer in queue.iter().flat_map(NativeMessage::handles) {
-        if let Some(carried) = endpoint_mut(arena, transfer.id) {
-            carried.leave_queue();
-            count += 1;
-        }
-    }
     // Replies that wait for their delivery still count as held here.
-    if let Some(endpoint) = endpoint_mut(arena, id) {
-        endpoint.remove_holds(count);
-    }
+    let carried = queue.iter().map(NativeMessage::endpoints).sum();
+    endpoint.remove_holds(carried);
     Some(queue)
 }
 
@@ -628,33 +648,16 @@ fn open_with_rights(
 }
 
 /// Destroys an endpoint that lost its last reference (outside the
-/// `OBJECTS` lock): hands its queued handles to `release`, marks the
-/// endpoints among them as out of its queue. Wakes the threads that wait at the
-/// endpoint itself, and tells those who watch the peer, which can still drain its
-/// queue.
+/// `OBJECTS` lock): hands its queued handles to `release`. Wakes the threads that
+/// wait at the endpoint itself, and tells those who watch the peer, which can still
+/// drain its queue.
 pub(crate) fn finalize(mut endpoint: Endpoint, mut release: impl FnMut(HandleRef)) {
-    let mut endpoints = [ObjectId::from_raw(0); QUEUE_MESSAGES * MAX_HANDLES];
-    let mut count = 0;
     // A native queue has been detached with its reader.
     if let Messages::Legacy(queue) = &mut endpoint.messages {
-        queue.drain(|transfer| {
-            if transfer.kind == ObjectKind::Channel
-                && let Some(slot) = endpoints.get_mut(count)
-            {
-                *slot = transfer.id;
-                count += 1;
-            }
-            release(transfer.reference());
-        });
+        queue.drain(|transfer| release(transfer.queued_reference()));
     }
 
     objects::with_objects(|arena, _| {
-        // Still alive: the references are released after this.
-        for &id in endpoints.iter().take(count) {
-            if let Some(carried) = endpoint_mut(arena, id) {
-                carried.leave_queue();
-            }
-        }
         for interest in [
             Interest::Message,
             Interest::Room,

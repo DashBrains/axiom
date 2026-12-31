@@ -45,25 +45,46 @@ pub(super) fn write(
     if handle_kind(caller, handle)? == ObjectKind::File {
         return fs::write(caller, handle, pointer, length);
     }
+    write_console(caller, handle, (pointer, length))
+}
+
+/// `write` on the console. The bytes are printed after the hold, because the serial port is
+/// slow. Nothing that another thread does meanwhile stops them, also not a `close` of the
+/// handle or the end of the process.
+///
+/// The buffer is only on this path, because a write to a file has one of its own further
+/// down on the same stack.
+#[inline(never)]
+fn write_console(
+    caller: ObjectId,
+    handle: Handle,
+    (pointer, length): (u64, u64),
+) -> Result<u64, CallError> {
     with_own_handles(caller, |_, handles| {
         handles.get(handle, Access::new(ObjectKind::Console, Rights::WRITE))
     })?;
     let source = UserBuffer::<Read>::new(pointer, length)?;
 
-    complete(caller, |round| {
+    let mut buffer = [0u8; MAX_COPY];
+    let count = complete(caller, |round| {
         check_console(round, handle, Rights::WRITE)?;
         let source = round.memory.check(round.arena, &source)?;
         let present = round.memory.ready()?;
 
-        let mut buffer = [0u8; MAX_COPY];
-        console::write_bytes(source.read_to(&present, &mut buffer)?);
-        Ok(length)
-    })
+        Ok(source.read_to(&present, &mut buffer)?.len())
+    })?;
+
+    // An empty one does not wait for the lock of the console.
+    if count != 0 {
+        console::write_bytes(buffer.get(..count).ok_or(AxiomError::InvalidArgument)?);
+    }
+    Ok(length)
 }
 
 /// `read(handle, pointer, length)`: validated like `write` (the handle needs
 /// READ, the buffer must be user-writable), then blocks until console input
-/// is available and copies up to `length` bytes. Returns the count.
+/// is available and copies up to `length` bytes. Returns the count, which is 0 only for an
+/// empty buffer: if another consumer takes the bytes first, the call waits again.
 #[expect(
     clippy::too_many_arguments,
     reason = "the syscall's register arguments and the caller"
@@ -89,30 +110,30 @@ pub(super) fn read(
         if destination.is_empty() {
             return Ok(0);
         }
-        // A byte that arrives between the check and the block is not lost:
-        // the scheduler wakes an input waiter whenever input is available
-        // (S6).
-        if !console::input_available() {
-            if round.wait.outcome().is_some() {
-                return Err(round.memory.wait());
-            }
-            round.memory.settled()?;
-            process::claim_console_input(round.arena, caller)?;
-            return Err(Stop::Event(Block::Input));
-        }
-        let present = round.memory.ready()?;
+        if console::input_available() {
+            let present = round.memory.ready()?;
+            #[cfg(feature = "test-smp-holds")]
+            crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Bytes);
 
-        let mut buffer = [0u8; READ_LIMIT];
-        let mut count = 0;
-        for slot in buffer.iter_mut().take(output.len()) {
-            let Some(byte) = console::try_read_byte() else {
-                break;
-            };
-            *slot = byte;
-            count += 1;
+            let mut buffer = [0u8; READ_LIMIT];
+            let space = output.len().min(READ_LIMIT);
+            let space = buffer.get_mut(..space).ok_or(AxiomError::InvalidArgument)?;
+            let count = console::read_bytes(space);
+            if count != 0 {
+                let bytes = space.get(..count).ok_or(AxiomError::InvalidArgument)?;
+                output.write_from(&present, bytes)?;
+                return Ok(count as u64);
+            }
         }
-        let bytes = buffer.get(..count).ok_or(AxiomError::InvalidArgument)?;
-        output.write_from(&present, bytes)?;
-        Ok(count as u64)
+
+        // A byte that arrives between the look and the block is not lost: the scheduler
+        // wakes an input waiter whenever input is available (S6). From the claim on, the
+        // kernel's shell takes none.
+        if round.wait.outcome().is_some() {
+            return Err(round.memory.wait());
+        }
+        round.memory.settled()?;
+        process::claim_console_input(round.arena, caller)?;
+        Err(Stop::Event(Block::Input))
     })
 }

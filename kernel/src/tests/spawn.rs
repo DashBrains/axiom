@@ -127,7 +127,7 @@ pub(super) fn run() {
     c.check("destroying the parent killed its children; counts at baseline")
         .equals(counts(), baseline.clone());
     c.check("no killed child still claims the console")
-        .equals(crate::process::console_input_claimed(), false);
+        .equals(console::is_input_claimed(), false);
 
     foreground(&mut c);
     c.check("after the kernel shell's session, counts at baseline")
@@ -574,12 +574,12 @@ fn lifetimes(c: &mut Checks, p: &mut Proxy, handles: Handles) {
         .expect("spawn sh");
     p.close(file).expect("close");
 
-    while !crate::process::console_input_claimed() {
+    while !console::is_input_claimed() {
         scheduler::kernel_yield();
     }
     p.close(sh).expect("kill sh");
     c.check("closing a blocked child's handle killed it; counts at baseline")
         .equals(counts(), before);
     c.check("the killed child no longer claims the console")
-        .equals(crate::process::console_input_claimed(), false);
+        .equals(console::is_input_claimed(), false);
 }

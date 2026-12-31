@@ -1,5 +1,119 @@
 # Axiom status
 
+## M39 several CPUs, step 3b
+
+Complete, for one CPU. A thread that has to stop adds nothing in a later hold of its call, and an ended process gets
+no thread. Two readers of the console can no longer get the same byte, and the serial port is no longer written
+under the kernel lock. No system call changed, and no second CPU starts.
+
+- Every hold that adds a handle, an object, a thread, a mapping, or a message for its caller first looks whether that
+  thread has to stop. If so, the call undoes what it has done. A program never sees this refusal. The parts of a new
+  child that no other thread can reach are the exception. They go back if the hold that makes the child refuses.
+- No thread is created or started in a process that has ended.
+- An endpoint in a message that nobody receives counts as queued until the reference of that message is
+  dropped. Until now it counted only until its message left the queue. In between, another CPU could have put
+  an endpoint with a full queue into it, and the release would have needed more than its 63 places.
+- `write` to the console copies its bytes under the kernel lock, and prints them after it. The output of one thread
+  keeps its order, and the bytes of one `write` stay together. The writes of two threads can come in either order.
+  An empty `write` does not wait for the console.
+- Whoever takes bytes from the console input holds a lock of its own. The number of processes with a claim is
+  under that lock, and the kernel's shell looks at it for each byte. A `read` whose byte went to another reader
+  waits again.
+- An `open` that has created or truncated a file and then gets no handle now syncs the volume. It left it
+  marked as not clean before.
+
+Changed files:
+
+- `kernel/src/console/input.rs` is new and has the input ring, the lock of its consumer, and the claims. `console/mod.rs`,
+  `console/shell.rs`, and `synchronization/order.rs` follow.
+- `kernel/src/syscall/mod.rs` looks for the mark in `with_own_handles`. `process/mod.rs` looks for it when it creates
+  a process, and at the state of the process when it creates or starts a thread.
+- `kernel/src/objects/mod.rs` ends the count of a queued endpoint in `release_in`. `ipc/mod.rs`, `ipc/calls.rs`,
+  `syscall/ipc.rs`, and `syscall/messages.rs` no longer do it when they detach a queue. `objects/reaper.rs` gives the claim back.
+- `kernel/src/syscall/console.rs` prints after the hold and waits again. `syscall/fs.rs` closes a file that got no handle
+  as any other. `syscall/message_call.rs` takes the call back also in a marked thread.
+- `kernel/src/tests/smp_holds.rs` is the new case `smp-holds`. `tests/mod.rs`, `hooks.rs`, `input.rs`, `sched.rs`,
+  `spawn.rs`, `stop.rs`, `delegate_end.rs`, `threads_beside.rs`, `devices/stop.rs`, `kernel/Cargo.toml`, and `tools/test-serial.sh` follow.
+- ADR 0062, the invariants, the architecture, the development guide, and the README describe the change.
+
+Decisions:
+
+- The look for the mark is in one function for all holds that are no rounds, and not in each call. A call may not
+  use that function to clean up, because a thread that has to stop does not get in.
+- A mark is enough for the caller's own process, because the hold that ends a process marks its threads.
+- A reply that a send discards was never in a queue, so its release changes no count. ADR 0062 said otherwise.
+- A process claims the input when one of its threads waits for it, as before. A program that finds bytes without
+  waiting has no claim.
+- One expected value of an older case changed, in `udev-stop`. A process that ends between the call of `device_start`
+  and its hold does not become the driver any more. So the device is not turned on, and stays ready for another process
+  with a handle. Before, it was turned on and reset at once.
+- With several CPUs, the kernel thread can wait up to 3.7 s for the console while other CPUs write. ADR 0062 names
+  two ways to end that. One of them is chosen before other CPUs run threads (step 6).
+- No dependency was added.
+
+Costs in release, in instructions of the emulator inside the call, median of 25, before and after:
+
+| Call | Before | After |
+| --- | --- | --- |
+| `duplicate` | 437 | 456 |
+| `thread_self` | 441 | 460 |
+| `thread_create` | 1,152 | 1,187 |
+| `memory_create`, one page | 1,821 | 1,872 |
+| `open` of a file | 4,339 | 4,431 |
+| `write` to the console, 1 and 64 bytes | 1,777, 2,849 | 1,806, 2,815 |
+| `read` from the console, 8 bytes | 1,790 | 1,818 |
+| `channel_send`, 64 bytes | 2,838 | 2,889 |
+| `channel_receive`, 64 bytes | 5,526 | 5,492 |
+| `close` of a reader with 32 unread handles, 8 of them channel ends | 29,843 | 29,968 |
+
+So one look for the mark costs about 19 instructions. The kernel's shell no longer walks all 1,024 objects at each of its
+turns.
+
+The part of `write` for the console is a function of its own, so a `write` to a file does not carry its buffer of 1 KiB.
+The deepest `write` to a file on the FAT32 volume takes 6,920 bytes of the kernel stack in debug (7,000 before),
+and 3,088 in release (3,424 before). A `write` to the console takes up to 3,848 in release (2,648 before), because the
+buffer now stays until the bytes are printed.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57. They ran before the merge with step 5 of the device access
+and before the last changes, which the second list covers:
+
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases` and all
+  kernel test features together, and with `kernel/test-smp-holds` alone. It passed for the programs on their own
+  target, and for the ARM64 kernel with and without `qemu-test`.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
+  `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and
+  `tools/check-programs.sh` passed. The release kernel has 1,015,208 bytes.
+- These cases passed in debug: `smp-holds` (then 24 checks), `smp-ipc`, `smp-lock`, `smp-unmap`, `cpu-data`, `exceptions`,
+  `stop`, `delegate-end`, `last-close`, `threads`, `threads-negative`, `thread-program`, `process`, `spawn`, `services`,
+  `service`, `ipc`, `msg`, `msg-call`, `msg-negative`, `shm`, `shm-negative`, `waitset`, `timers`, `futex`, `limits`,
+  `handles`, `sched`, `input`, `shell`, `userland`, `user-copy`, `fault-wait`, `mem-objects`, `mem-negative`,
+  `mem-program`, `memory`, `fs`, `fs-negative`, `fat`, `fat-write`, `persist`, `edit`, `block`, `udev-stop`, `udev-blk`,
+  `udev-reset`, `udev-restart`, `udev-negative`, `device-reset`, `net`, `netd`, `abi-version`, `apic`, and `boot`.
+- `smp-holds`, `smp-ipc`, `stop`, `last-close`, `msg`, `shell`, `threads`, and `udev-stop` passed in release.
+- No library crate changed, so no host tests were run. `cargo deny check`, `tools/notices.sh`, the other cases, Miri,
+  the ext4 checks, and QEMU 8.2.2 were not run here. Hosted CI runs them on Ubuntu 24.04.
+
+After the merge, `smp-holds`, `udev-stop`, `udev-negative`, and `stop` passed in debug, and Clippy with all cases. Then
+the console part of `write` moved, an empty `write` stopped taking the lock, and `smp-holds` got three more checks. After that:
+
+- `smp-holds` (27 checks), `msg-call`, `stop`, `ipc`, `fs`, `fat-write`, `sched`, `spawn`, `input`, and `boot` passed in
+  debug, and `smp-holds` in release.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed again, also with all cases and with
+  `kernel/test-smp-holds` alone. So did `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, and
+  `git diff --check`.
+- The release image was not built again, so the size above is from before the merge.
+
+Limits:
+
+- One CPU runs, so hooks do what another one would do. That the lock of the input keeps two consumers apart shows only in
+  the code. No case has two CPUs that print.
+- A hook marks a thread before ten kinds of hold. The other calls use the same two functions, and no check has them.
+- `open` still looks for free slots before its disk work and does not reserve them. Another CPU could take them, and
+  the volume would be changed although the call fails. The turns of the file system come with step 4.
+- All measurements are from QEMU's software emulation. Nothing was run on hardware.
+
+Next: step 4 of ADR 0062, turns for files and the file system. Not started.
+
 ## M40 device access, step 5
 
 Complete. The driver of a device can give memory to it. `device_pin` pins whole pages of a memory object and

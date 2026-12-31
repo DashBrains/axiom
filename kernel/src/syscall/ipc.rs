@@ -47,11 +47,6 @@ pub(super) fn endpoints(transfers: &[Transfer]) -> impl Iterator<Item = &Transfe
         .filter(|transfer| transfer.kind == ObjectKind::Channel)
 }
 
-/// How many endpoints `transfers` carry.
-pub(super) fn carried_endpoints(transfers: &[Transfer]) -> Result<u16, AxiomError> {
-    u16::try_from(endpoints(transfers).count()).map_err(|_| AxiomError::InvalidArgument)
-}
-
 /// `send(endpoint, pointer, length, grants, grant_count)`.
 #[expect(
     clippy::too_many_arguments,
@@ -161,7 +156,7 @@ fn check_room(
     peer: ObjectId,
     transfers: &[Transfer],
 ) -> Result<(), AxiomError> {
-    let carried = carried_endpoints(transfers)?;
+    let carried = ipc::count_endpoints(transfers);
     let queue_owner = ipc::endpoint(arena, peer).ok_or(AxiomError::PeerClosed)?;
     if queue_owner.queue()?.is_full() {
         return Err(AxiomError::Busy);
@@ -214,7 +209,7 @@ fn enqueue(
     outgoing: Outgoing<'_>,
 ) -> Result<u64, AxiomError> {
     let Outgoing { bytes, transfers } = outgoing;
-    let carried = carried_endpoints(transfers)?;
+    let carried = ipc::count_endpoints(transfers);
     let destination = ipc::endpoint_mut(arena, peer).ok_or(AxiomError::PeerClosed)?;
     // Lengths and room were checked above, so this succeeds.
     destination
@@ -320,7 +315,7 @@ fn front(arena: &ObjectArena, id: ObjectId) -> Result<Option<Message>, AxiomErro
 /// Removes `message`, the first one queued on the endpoint `id`, and marks
 /// the endpoints among its handles as no longer queued.
 fn take_front(arena: &mut ObjectArena, id: ObjectId, message: &Message) -> Result<(), AxiomError> {
-    let carried = carried_endpoints(message.handles())?;
+    let carried = ipc::count_endpoints(message.handles());
     if let Some(endpoint) = ipc::endpoint_mut(arena, id) {
         endpoint.queue_mut()?.pop();
         endpoint.remove_holds(carried);

@@ -252,6 +252,9 @@ impl Console for SerialConsole {
     }
 
     fn try_read_byte(&mut self) -> Option<u8> {
+        #[cfg(feature = "test-smp-holds")]
+        crate::tests::smp_holds::at(crate::tests::smp_holds::Point::ShellByte);
+
         console::try_read_byte()
     }
 }
@@ -283,8 +286,8 @@ impl Task for ShellTask {
         process::services::reap();
         // The foreground child owns the input until it is reaped. Any other
         // process that has read the console owns it until it has lost its last
-        // console handle with `READ` (C1).
-        let budget = if self.kernel.child.is_some() || process::console_input_claimed() {
+        // console handle with `READ`, and `try_read_byte` looks for that (C1).
+        let budget = if self.kernel.child.is_some() {
             0
         } else {
             MAX_BYTES_PER_POLL
