@@ -35,6 +35,9 @@ mod aarch64;
 use self::aarch64 as machine;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use self::machine::force_write_fmt;
+pub(crate) use self::machine::stop_for_panic;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use crate::console::force_write_fmt;
 
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
@@ -58,6 +61,16 @@ pub(crate) use self::machine::init;
 /// takes no lock and is right in every handler. Before `init` it is the boot CPU.
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::cpu_index;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use self::machine::cpu_start::nudge;
+#[cfg(all(target_arch = "x86_64", feature = "test-cpu-start-late"))]
+pub(crate) use self::machine::cpu_start::testing::run_late as test_cpu_start_late;
+#[cfg(all(target_arch = "x86_64", feature = "test-cpu-start-no-frame"))]
+pub(crate) use self::machine::cpu_start::testing::run_without_frame as test_cpu_start_no_frame;
+#[cfg(all(target_arch = "x86_64", feature = "test-cpu-start"))]
+pub(crate) use self::machine::cpu_start::testing::{
+    note_lock_wait as test_cpu_start_lock_wait, run as test_cpu_start,
+};
 
 /// Set and read local IRQ state. The calls take no lock, allocate nothing, and
 /// do not nest as a save-and-restore pair. A caller that restores the state

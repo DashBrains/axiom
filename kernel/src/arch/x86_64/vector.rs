@@ -8,14 +8,13 @@
 mod features;
 
 use core::arch::naked_asm;
-use core::arch::x86_64::__cpuid;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use abi::AxiomError;
 use abi::arch::x86_64::{MxcsrMask, is_thread_pointer};
 use x86_64::VirtAddr;
 use x86_64::instructions::segmentation::{DS, ES, FS, GS, Segment};
-use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags, Efer, EferFlags};
+use x86_64::registers::control::{Efer, EferFlags};
 use x86_64::registers::model_specific::{FsBase, GsBase};
 use x86_64::structures::gdt::SegmentSelector;
 
@@ -34,37 +33,16 @@ const INITIAL_MXCSR: u64 = 0x1f80;
 /// The mask of `MXCSR` as this CPU saves it, read once at boot.
 static SAVED_MXCSR_MASK: AtomicU32 = AtomicU32::new(0);
 
-/// Lets programs use x87, SSE, and SSE2, and keeps AVX off. Stops the boot on
-/// a CPU without them. Runs once, before any user code.
-pub(super) fn init() {
-    if let Some(feature) = features::missing(__cpuid(1).edx) {
+pub(super) fn require_features(edx: u32) {
+    if let Some(feature) = features::missing(edx) {
         panic!("this CPU does not support {feature}, which Axiom requires");
     }
-
-    set_control_registers();
-    save_whole_registers();
-    record_mxcsr_mask();
 }
 
-fn set_control_registers() {
-    // SAFETY: the kernel is soft-float, so these bits change only what x87
-    // and SSE instructions do in ring 3, and in the save and load below.
-    unsafe {
-        Cr0::update(|flags| {
-            flags.remove(Cr0Flags::EMULATE_COPROCESSOR | Cr0Flags::TASK_SWITCHED);
-            flags.insert(Cr0Flags::MONITOR_COPROCESSOR | Cr0Flags::NUMERIC_ERROR);
-        });
-    }
-
-    // SAFETY: `init` found FXSR and SSE, so the CPU has the two bits that are
-    // set. The kernel uses neither XSAVE nor the instructions for the bases
-    // of `fs` and `gs`, so it does not need the two that are cleared.
-    unsafe {
-        Cr4::update(|flags| {
-            flags.insert(Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE);
-            flags.remove(Cr4Flags::OSXSAVE | Cr4Flags::FSGSBASE);
-        });
-    }
+/// Records the boot CPU's vector state after installing its control registers.
+pub(super) fn init() {
+    save_whole_registers();
+    record_mxcsr_mask();
 }
 
 /// Clears `EFER.FFXSR` if it is set. With it, an AMD CPU leaves the XMM
@@ -81,12 +59,22 @@ fn save_whole_registers() {
 }
 
 fn record_mxcsr_mask() {
+    SAVED_MXCSR_MASK.store(this_mxcsr_mask(), Ordering::Relaxed);
+}
+
+/// Sets the save mode and returns the mask without changing the boot CPU's copy.
+pub(super) fn init_secondary() -> u32 {
+    save_whole_registers();
+    this_mxcsr_mask()
+}
+
+pub(super) fn this_mxcsr_mask() -> u32 {
     let area = SaveArea::new();
     // SAFETY: boot runs with interrupts masked, and the area is its own.
     unsafe { area.save() };
 
     let [_, _, _, _, mask @ ..] = area.word(MXCSR_WORD).to_le_bytes();
-    SAVED_MXCSR_MASK.store(u32::from_le_bytes(mask), Ordering::Relaxed);
+    u32::from_le_bytes(mask)
 }
 
 /// The bits of `MXCSR` that a stored state may have on this CPU.

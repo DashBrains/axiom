@@ -23,14 +23,9 @@ const ISR: usize = 0x100;
 const IRR: usize = 0x200;
 const ESR: usize = 0x280;
 const CMCI: usize = 0x2f0;
-#[cfg(any(
-    feature = "device-hooks",
-    feature = "test-apic",
-    feature = "test-exceptions",
-    feature = "test-smp-lock",
-    feature = "test-smp-ipc"
-))]
 const ICR: usize = 0x300;
+const ICR_DESTINATION: usize = 0x310;
+const DELIVERY_PENDING: u32 = 1 << 12;
 const LVT_TIMER: usize = 0x320;
 const LVT_THERMAL: usize = 0x330;
 const LVT_PERF: usize = 0x340;
@@ -41,6 +36,8 @@ const INITIAL_COUNT: usize = 0x380;
 const CURRENT_COUNT: usize = 0x390;
 const DIVIDE_CONFIG: usize = 0x3e0;
 
+// Intel SDM Vol. 3A §13.6.1 and AMD APM Vol. 2 §16.5, table 16-4.
+const ASSERT_LEVEL: u32 = 1 << 14;
 const MASKED: u32 = 1 << 16;
 const PERIODIC: u32 = 1 << 17;
 const DIVIDE_BY_16: u32 = 0b0011;
@@ -58,6 +55,7 @@ const LVT_REGISTERS: [usize; 7] = [
 pub(super) struct LocalApic {
     registers: MmioRegion,
     pub(super) physical: u64,
+    version: u32,
     lvt_count: usize,
 }
 
@@ -77,11 +75,13 @@ impl LocalApic {
         })?;
 
         let registers = map_controller(physical)?;
-        let lvt_count = config::lvt_count(registers.read32(VERSION), LVT_REGISTERS.len())
+        let version = registers.read32(VERSION);
+        let lvt_count = config::lvt_count(version, LVT_REGISTERS.len())
             .ok_or(InterruptError::BadControllerPage)?;
         Ok(Self {
             registers,
             physical,
+            version,
             lvt_count,
         })
     }
@@ -89,6 +89,48 @@ impl LocalApic {
     /// The ID of the local APIC of the running CPU.
     pub(super) fn id(&self) -> Result<u8, InterruptError> {
         config::controller_id(self.registers.read32(ID)).ok_or(InterruptError::BadApicId)
+    }
+
+    pub(super) fn id_register(&self) -> u64 {
+        self.registers.register32_address(ID)
+    }
+
+    pub(super) fn base_on_this_cpu() -> Option<u64> {
+        config::physical_base(core::arch::x86_64::__cpuid(1).edx, || {
+            // SAFETY: CPUID checked that the current CPU has an APIC.
+            unsafe { Msr::new(IA32_APIC_BASE).read() }
+        })
+        .ok()
+    }
+
+    pub(super) fn version_on_this_cpu(&self) -> u32 {
+        self.registers.read32(VERSION)
+    }
+
+    pub(super) fn compatible_version(&self, version: u32) -> bool {
+        version == self.version
+    }
+
+    /// Sends one physical-destination command. The caller masks interrupts so
+    /// the address and data writes cannot interleave with its own handlers.
+    pub(super) fn send(&self, id: u8, command: u32) -> bool {
+        if !(0..100_000).any(|_| self.registers.read32(ICR) & DELIVERY_PENDING == 0) {
+            return false;
+        }
+
+        self.registers.write32(ICR_DESTINATION, u32::from(id) << 24);
+        let command = command | ASSERT_LEVEL;
+        #[cfg(feature = "test-cpu-start")]
+        assert_ne!(command & (1 << 14), 0, "ICR level must be asserted");
+        self.registers.write32(ICR, command);
+        true
+    }
+
+    pub(super) fn start_oneshot(&self, count: u32) {
+        self.registers
+            .write32(LVT_TIMER, MASKED | u32::from(TIMER_VECTOR));
+        self.registers.write32(DIVIDE_CONFIG, DIVIDE_BY_16);
+        self.registers.write32(INITIAL_COUNT, count);
     }
 
     pub(super) fn prepare(&self) {
@@ -154,13 +196,21 @@ impl LocalApic {
         self.registers.write32(INITIAL_COUNT, count);
     }
 
-    #[cfg(any(feature = "test-smp-files", feature = "test-smp-ipc"))]
+    #[cfg(any(
+        feature = "test-smp-files",
+        feature = "test-smp-ipc",
+        feature = "test-cpu-start"
+    ))]
     pub(super) fn mask_timer(&self) {
         self.registers
             .write32(LVT_TIMER, MASKED | PERIODIC | u32::from(TIMER_VECTOR));
     }
 
-    #[cfg(any(feature = "test-smp-files", feature = "test-smp-ipc"))]
+    #[cfg(any(
+        feature = "test-smp-files",
+        feature = "test-smp-ipc",
+        feature = "test-cpu-start"
+    ))]
     pub(super) fn unmask_timer(&self) {
         self.registers
             .write32(LVT_TIMER, PERIODIC | u32::from(TIMER_VECTOR));
@@ -184,8 +234,8 @@ impl LocalApic {
         feature = "test-smp-ipc"
     ))]
     pub(super) fn send_to_self(&self, vector: u8) {
-        const DELIVERY_PENDING: u32 = 1 << 12;
-        self.registers.write32(ICR, (1 << 18) | u32::from(vector));
+        self.registers
+            .write32(ICR, (1 << 18) | u32::from(vector) | ASSERT_LEVEL);
         assert!((0..100_000).any(|_| self.registers.read32(ICR) & DELIVERY_PENDING == 0));
     }
 

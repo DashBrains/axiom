@@ -101,11 +101,18 @@ pub(super) fn init() {
     for cpu in CpuIndex::all() {
         set_emergency_stacks(cpu);
     }
-    let (gdt, selectors) = GDT.call_once(build_gdt);
-
-    gdt.load();
-    load_segments(selectors, CpuIndex::BOOT);
+    GDT.call_once(build_gdt);
+    load(CpuIndex::BOOT);
     HAS_TASK_REGISTER.store(true, Ordering::Release);
+}
+
+/// Installs the shared GDT and this CPU's previously unused TSS.
+pub(super) fn load(cpu: CpuIndex) {
+    let Some((gdt, selectors)) = GDT.get() else {
+        super::halt_forever();
+    };
+    gdt.load();
+    load_segments(selectors, cpu);
 }
 
 /// The CPU that runs this code, from its task register. Before [`init`] that is the

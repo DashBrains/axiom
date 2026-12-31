@@ -55,16 +55,10 @@ mod syscall;
 mod tests;
 
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(target_arch = "aarch64")]
 use arch::force_write_fmt;
-#[cfg(target_arch = "x86_64")]
-use console::force_write_fmt;
 
 const BOOT_BANNER: &str = "Axiom: booted";
-
-static PANICKING: AtomicBool = AtomicBool::new(false);
 
 /// Disables interrupts, prints the panic message and location without
 /// allocating, then exits QEMU with failure (test images) or halts (normal
@@ -72,7 +66,7 @@ static PANICKING: AtomicBool = AtomicBool::new(false);
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     arch::disable_interrupts();
-    if !PANICKING.swap(true, Ordering::SeqCst) {
+    if arch::stop_for_panic() {
         match info.location() {
             Some(location) => force_write_fmt(format_args!(
                 "\nKERNEL PANIC at {location}: {}\n",

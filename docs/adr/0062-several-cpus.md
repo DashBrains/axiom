@@ -21,7 +21,8 @@ lock. This record keeps all of that and says how.
 | Step 3a, for one CPU: atomic copies and page-table entries, the two roots and the check before tables are freed, faults on old translations, and the longest holds | Decided here and built |
 | Step 3b, for one CPU: the mark and the state of the process in holds that add something, queued endpoints, console output after the hold, and the input consumer | Decided here and built |
 | An ended target, the life of an address space object, and waits at the target | Built for one CPU with [ADR 0063](0063-delegated-process-control.md). |
-| File turns, open reservations, and the disk turn through restart, for one CPU | Decided here and built. Halting other CPUs before the reset still follows the start of those CPUs. |
+| File turns, open reservations, and the disk turn through restart | Built. The shell keeps the disk turn through CPU halt and reset. |
+| Start of other CPUs, nudges, and the halt for panic and reboot | Built on x86-64. Secondary CPUs idle. The boot CPU runs all scheduled threads. |
 | The counters of requests and answers | Built and tested in the crate `cpu-state`. The kernel does not use them yet. |
 | Everything else below, unless a row names other work | Decided here, not built |
 | Run queues for each CPU, and finer locks | Later, with the performance gate, if its measurements ask for them |
@@ -151,7 +152,7 @@ the shorter ones. These came later:
   [see below](#console-output). These times are calculated.
 
 **The rule.** A hold that a program can make longer than about 1 ms in release is split, and the others stay
-as they are. `device_start` is an exception until a second CPU runs. Two others were longer. The release of
+as they are. `device_start` is the exception described below. Two others were longer. The release of
 131,072 frames took 9.8 ms. The release of an address space with all its page tables took 1.3 to 1.8 ms. Now
 each hold of `MEMORY` gives back 4,096 frames in 0.3 ms, or 32 page tables in about 0.1 ms.
 Preparing 514 page tables alone took 0.7 to 1 ms. The combined hold that also checks
@@ -178,10 +179,10 @@ numbers:
 
 ### A round with interrupts
 
-A look at an interrupt or a device takes `PCI` and searches the list of functions, of which the kernel knows
-up to 128. An interrupt then takes the lock of its source as well. The look returns the count for the event, so
-a round looks once at each entry. A release kernel was measured with two disks and all ten interrupts that they
-can have, and with 11 functions, of which the disks were the last two:
+The original look at an interrupt or a device took `PCI` and searched the list of functions, of which the
+kernel knows up to 128. An interrupt also took the lock of its source. The look returns the count for the event,
+so a round looks once at each entry. That implementation was measured in release with two disks and all ten
+interrupts that they can have, and with 11 functions, of which the disks were the last two:
 
 | Part of a round | Instructions |
 | --- | --- |
@@ -196,13 +197,13 @@ The most follows from these. There are 190 vectors for devices, so 190 bits, the
 128 functions and every device at the end of the list, a look costs 840 more. Together that is 260,000
 instructions. The wake of up to 32 threads comes on top once and is less than the 33,000 of the row on a change of
 one object. The round with ten events took at least 22 µs, so 1.6 ns for each instruction. At that speed the
-largest round takes 0.4 ms. This is below the limit, so each look takes `PCI` by itself. One hold of `PCI`
-for the whole round would save the locks and not the searches.
+largest round was estimated at 0.4 ms before accounting for contention on `PCI`.
 
-**A wait that step 5a has to look at.** A step of a reset holds `PCI` without `OBJECTS`. On one CPU no round runs
-beside it. With a second one, a round that looks at an interrupt or a device can wait for such a step, and
-meanwhile it holds the kernel lock. One write to a register took up to 2 ms there in emulation, as said above.
-`interrupt_wait` has the same wait.
+A reset step holds `PCI` without `OBJECTS`. The registry publishes a device's assignment identity and
+state in one atomic value. An `interrupt_wait` or wait-set round reads that value under `OBJECTS`, then
+reads the source under its own lock if the device is running. A reset step does not change the publicly
+visible device state. The kernel publishes that change in the hold of `OBJECTS` that settles the reset.
+The same look can serve a device entry even if a different function is doing slow PCI work.
 
 ### `device_start` before a second CPU
 
@@ -220,13 +221,11 @@ Most of the time with 12 entries goes into the writes that let the device answer
 builds its map of memory again. The rest of the entries adds about 0.3 ms at least. On hardware each read
 waits for the device. That was not measured.
 
-So this hold is above the limit for a large table. It stays whole now, because no other CPU waits for it.
-**Before a second CPU runs (step 5a), it is split or shown to be short on hardware.** Two ways are open:
-
-- Look at the entries in groups, and release both locks between two of them. The device is in a state "starting"
-  meanwhile, which a stop, a second start, and the end of the process have to know.
-- Keep the hold, and let the look of the kernel thread read an atomic instead of taking `PCI`. Then a long
-  start delays only the calls that need the locks, and no look with interrupts off.
+The hold stays whole. Dividing the table into groups would leave the configuration writes that dominate
+the time in one hold and add a state to reconcile with stop and process teardown. The kernel thread's
+idle look reads the published reset deadlines with interrupts off. It takes `PCI` to perform device work
+with interrupts on. Calls that actually access the registry or configuration space can still wait for the
+hold. The measurements above describe the same device work before and after the idle look changed.
 
 ### Lock order
 
@@ -283,11 +282,11 @@ This value must differ from the kernel thread's slot and the disk's no-owner sen
 (`usize::MAX`), so an idle CPU cannot appear to own the disk turn.
 
 Today the block holds the current thread and process, the slot of the thread that the CPU is leaving, and
-in debug builds the locks that it holds. The APIC ID and the TSS are in tables of their own with the same
-index. The claims are under the scheduler lock, with a place for each thread. The two roots of each CPU are
-in one table of the crate `cpu-state`, next to the counters, because another CPU reads both together. The other
-fields come with the step that reads them: the counters with 5b, the port ranges with the ports of ADR
-0060, and the count of ticks and the idle stacks with 5a.
+in debug builds the locks that it holds. The APIC ID, idle stack top, and local tick count are in the
+startup row. The TSS has its own table with the same index. The claims are under the scheduler lock.
+The two roots of each CPU are in one table of the crate `cpu-state`, next to the counters, because
+another CPU reads both together. The kernel uses the request counters when confirmations are added,
+and stores the open port ranges when the switch supports direct ports.
 
 | Item | Rule |
 | --- | --- |
@@ -301,6 +300,10 @@ over all CPUs. It is one constant.
 
 ## Starting the CPUs
 
+This is built on x86-64. The secondary CPUs stay out of the scheduler's idle mask until they can run
+threads. Each has a current slot for its idle context, distinct from the kernel thread and the disk
+turn's no-owner value.
+
 1. **Find.** The kernel reads the processor entries of the MADT, types 0 and 9. It takes entries that are
    enabled, have an ID below 255, and are not the boot CPU, in table order, up to the limit. It skips a
    second entry with the same ID, and entries that can only come online later. The log says how many CPUs
@@ -312,23 +315,32 @@ over all CPUs. It is one constant.
    not writable, and share the kernel half. The kernel writes the page **once**, through its physical
    alias, which is not executable. The page is the same for all CPUs and does not change between them.
    The segment descriptors in it have their accessed bit set, because the CPU would otherwise write it.
-   The boot CPU sets `CR0.WP` and the PAT itself, and does not rely on the loader. The PAT gets the value
-   that it has after a reset, 0x0007040600070406. A CPU without it stops the boot. Every CPU also turns
-   machine checks on if it has them, because only the boot CPU gets them from the firmware. The boot CPU then
-   fills one row for each CPU: APIC ID, index, idle stack, TSS, and a state from the table below.
+   Each CPU writes the complete `CR0` and `CR4` settings the kernel uses, including
+   write protection, PAE, x87, SSE, and machine checks where supported. Clearing PGE
+   flushes any inherited global translations. The kernel uses four-level paging.
+   An entry with LA57 already enabled fails explicitly because long mode forbids
+   turning it off while paging is active. The kernel sets the PAT to its reset value,
+   0x0007040600070406, and requires PAT support. The boot CPU fills one row for each
+   CPU with its APIC ID, index, idle stack, TSS, and the state below.
 4. **Start one CPU at a time.** Its state becomes "starting". Then INIT, 10 ms, start-up interrupt, 200
    microseconds, and a second start-up interrupt if the state is still "starting". The local APIC timer
    measures the short waits. Before each command the sender waits until the delivery status bit of the
-   command register is clear. The hardware does not repeat a start-up interrupt.
-5. **Enter.** The CPU goes from 16-bit code to 32-bit protected mode, as Intel's sequence asks. There it
-   sets `CR4.PAE`, `CR3`, and `EFER` with long mode and no-execute, and then paging with write protection
-   in one write. It jumps to 64-bit kernel code that uses no stack yet.
+   command register is clear. The driver sets ICR Level (bit 14) for every command it
+   issues. Intel specifies assertion except for INIT deassert. AMD defines bit 14 as
+   the assert level and permits either value for these edge and startup commands.
+   See [Intel SDM Vol. 3A §13.6.1](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=3571)
+   and [AMD APM Vol. 2 §16.5, table 16-4](https://www.cs.wm.edu/~smherwig/readings/manuals/amd/sdm/amd64_arch_programmers_manual-vol2-system_programming.pdf#page=702).
+   The hardware does not repeat a start-up interrupt.
+5. **Enter.** The CPU goes from 16-bit code to 32-bit protected mode, as Intel's sequence asks. It checks
+   for PAE, MSRs, long mode, and no-execute before enabling them. It sets `CR4.PAE`, `CR3`, and `EFER`,
+   then enables paging with write protection. It jumps to 64-bit kernel code that uses no stack yet.
 6. **Win its row.** It reads its ID from its local APIC, finds the row with that ID, and changes the
    state to "entered". If there is no such row, or the change fails, it halts. Only then does it use its
    stack. It loads the kernel's own tables, the GDT, the task register, and **after that** the IDT, whose
    gates for a double fault, an NMI, a debug trap, and a machine check need the TSS.
-7. **Compare.** It sets up its registers, local APIC, and timer, and compares itself with the boot CPU.
-   It writes the result to its row, and the boot CPU prints it.
+7. **Compare.** It sets up its CPU registers and compares them with the boot CPU's.
+   It also checks its APIC version register against the boot CPU's value before writing
+   the LVT entries or starting the timer. The boot CPU prints the result from the row.
 8. **Report.** It looks at the [panic word](#panic) and changes its state to "up" or "differs". If it is
    "up", it turns interrupts on and idles. Otherwise, or if the change fails, it halts.
 
@@ -348,6 +360,10 @@ the manual's example, because a busy host can hold back a virtual CPU. **If ever
 or not, the five frames are cleared and given back. If one was given up, they stay reserved until the
 next boot**, because it can still run on them.
 
+On entry to high kernel code, the CPU loads the permanent kernel root before it uses its idle stack.
+It publishes that root after installing its TSS and the final IDT. That leaves no secondary walking
+the temporary tables once all of them have reported.
+
 W^X holds as soon as paging is on. Before that the CPU has no page permissions. An exception or an NMI
 between the switch to 64-bit mode and the load of the IDT has no defined result. This window is accepted:
 maskable interrupts are off, the kernel sends no NMI to a CPU that has not reported, and only the
@@ -358,7 +374,10 @@ hardware could.
 `IA32_STAR`, and the mask for `syscall`, while `IA32_LSTAR` differs on purpose; the CPUID features that
 the kernel or its programs use, the `MXCSR` mask, `RDRAND`, and the address widths; the mode and address
 of the local APIC. A CPU that differs halts, and the others go on. The memory type registers (MTRRs) are
-not compared. The firmware must set them alike, see [Not checked](#not-checked).
+not compared. The firmware must set them alike, see [Not checked](#not-checked). The kernel clears
+`CR4.DE` on both the boot CPU and secondaries. QEMU's UEFI firmware left the bit set on the boot CPU.
+The kernel enables no I/O breakpoints. A CPU whose local APIC cannot be read at the shared address
+halts without claiming a row. The boot CPU reports that as a missing report.
 
 **Timers.** The rate is measured once, on the boot CPU, and used by all. An error on another CPU makes
 only its time slices longer or shorter, because the boot CPU alone advances the clock. An idle CPU whose
@@ -373,8 +392,8 @@ that the time stamp counters of two CPUs agree. xAPIC mode stays, as
 | Nudge | 242 | Wakes, marks, work for the kernel thread, requests for confirmation |
 | Halt | NMI | The CPU that panics or restarts the machine |
 
-There is one vector because the reason is always in memory first. The handler answers a request for
-confirmation and acknowledges the interrupt. If it interrupted ring 3 it then goes through the normal
+There is one vector because the reason is always in memory first. The handler acknowledges the interrupt.
+Answering a request for confirmation is future work. If it interrupted ring 3 it goes through the normal
 return to user mode, which looks for the mark. If it interrupted `hlt`, the idle loop looks for work. The
 command register is written with interrupts off, after its delivery status bit is clear.
 
@@ -470,11 +489,10 @@ interrupts on. Only the reaper can settle a process or drop its last reference, 
 itself, so nothing is missed. The kernel thread reads the disk-turn owner from an atomic without
 taking the kernel lock.
 
-The other locks of a look are those of the scheduler, the reaper's list, and the closed wait sets, which are
-held for a few steps, and `PCI`. Most holds of `PCI` read or write a few registers. One gives out a
-device and makes its object, which can wait for `MEMORY`. It takes 46,000 instructions, so the object stays
-in it. The longest is `device_start`, which reads every entry of a table and can take more than 1 ms. A look that
-waits for it could miss a tick, so [it has to change](#device_start-before-a-second-cpu) before a second CPU runs.
+The other locks of a look are those of the scheduler, the reaper's list, and the closed wait sets,
+which are held for a few steps. Reset deadline and device state reads use the registry's publication.
+`device_start` still reads every entry of the message table in one `PCI` hold. A device appears
+or leaves Running under `OBJECTS`, which also serializes a wait or register mapping with that change.
 
 **The wake flag belongs to the idle step alone.** Every tick and every device interrupt of the boot CPU
 sets it, so a wait that looked at it would never halt. The idle step no longer clears it after the halt, which
@@ -761,25 +779,33 @@ One atomic, the panic word, says which CPU stops the machine and why. The first 
 
 1. A CPU that panics turns interrupts off and sets the word. If another CPU was first, it sets its own
    halted flag and halts, because an NMI does not arrive inside an NMI handler. If the word already names
-   this CPU, it goes straight to the stop.
+   this CPU as the panic owner, it goes straight to the stop. A panic on the reboot
+   owner claims the panic report and follows the panic stop path.
 2. The winner changes each "starting" and "entered" to "given up", as the table in
    [Starting the CPUs](#starting-the-cpus) says. Such a CPU cannot report any more, and it halts. Every
    other CPU that is "up" gets an NMI, also one that reported in this moment. It sets its halted flag and
    halts. An NMI without the word is fatal, as today.
 3. The winner waits for the flags, up to 100 ms of its own APIC timer, which it sets to one masked shot.
-   The number of polls has a limit too.
+   A bound on consecutive identical timer reads handles a timer that has stopped.
+   The winner checks the flags again after the shot before reporting.
 4. It writes to the serial port and the screen without any lock, as today. A CPU that has not halted is
    named, and does not stop the report.
 
 A halted CPU can hold any lock, so the panic path takes none. A CPU never exits QEMU while another one
-reports.
+reports. A secondary CPU that panics runs the same stop protocol as the boot CPU.
 
-**Restart.** `reboot` takes the turn of the file system and never gives it back. It syncs, sets the panic
-word, and halts the others as in steps 2 and 3. From here on it takes no lock. It turns bus mastering off
-for every assigned device, as ADR 0060 asks, and resets the machine. So nothing can write after the sync.
-A CPU that panics meanwhile halts, and its message is lost. When step 5a adds the halt, print the
-restart message before halting the other CPUs, or print through the lock-free panic console afterward.
-Disabling assigned devices' bus mastering after the halt must take no `PCI` lock.
+**Restart.** `reboot` takes the disk turn and holds it through reset. It syncs, sets the
+stop word, and uses the same NMI mechanism. It waits for up to 100 shots of 100 ms and
+checks the flags after each shot and once more at the end. It retries each failed send
+and names each CPU still outstanding once after about a second. The reboot owner halts if
+a stop NMI could never be sent to a CPU still waiting to halt.
+
+If each outstanding stop NMI was sent, the owner continues to device shutdown and reset.
+It takes no lock after stopping its peers. The registry publishes which functions have to
+be left alone before writing the bit that starts a function-level reset. Reboot uses the
+published decisions to turn bus mastering off for the other assigned devices (ADR 0060).
+It reads each command register back and retries the write if mastering is still on. The
+shell prints the restart message before stopping the peers.
 
 ## Memory order
 
@@ -799,6 +825,7 @@ lock therefore uses named orderings from the start, and the table is what ARM64 
 | Nudge | Its reason is visible before the interrupt is sent. ARM64 needs a barrier before the write to the controller, and so would x2APIC mode. |
 | State of a starting CPU | Release when the boot CPU sets "starting" after the row. Acquire and release in each later change. |
 | Panic word, halted flags | Acquire and release for the word, release and acquire for a flag |
+| Published device state, reset deadline, and reboot decision | The registry stores each with release under `PCI`. Its readers use acquire. The assignment identity and its state share one atomic value. |
 | Input ring | As today: release after the byte, acquire before it |
 | Count and bit of an interrupt source (ADR 0061) | The handler raises the count and then sets the bit, both with release, before the fence of the row on the idle mask. A round clears the bit in one atomic operation with acquire, and reads the count after it. |
 | Device memory | The drivers' fences stay |
@@ -879,9 +906,9 @@ Every case passes with one CPU after each step, and each step is right without t
 | 3a | Atomic copies and entries, the two roots and the check before tables are freed, faults on old translations, the longest holds | `memory/`, `arch/x86_64/paging.rs`, `objects/address_space.rs`, `syscall/user_memory.rs`, `scheduler/` |
 | 3b | The mark and the state of the process in holds that add something, the mark at every return (built with ADR 0050), queued endpoints, console output after the hold, console input | `process/`, `objects/mod.rs`, `ipc/`, `syscall/`, `console/` |
 | 4 | Turns, the park that a mark does not end, reserved slots for `open`, a change and its sync in one turn, `reboot` with the turn | `filesystem/`, `syscall/fs.rs`, `devices/block.rs`, `objects/mod.rs`, `wait.rs`, `reaper.rs`, `scheduler/mod.rs`, `process/loader.rs`, `console/shell.rs`, `kernel/object-arena/` |
-| 5a | First `device_start` is split or shown to be short, see [below](#device_start-before-a-second-cpu). The wait of a round for a step of a reset is looked at, see [A round with interrupts](#a-round-with-interrupts). Each idle CPU gets a slot value of its own, and `reboot` takes no lock after the halt. Then MADT entries, the five frames, start page, bring-up, comparison, nudge, the halt for a panic and for `reboot`. The other CPUs idle and run no thread. The harness sets the CPU thread mode. | `kernel/acpi-tables/`, `arch/x86_64/`, `memory/mod.rs`, `boot/mod.rs`, `console/shell.rs`, `tools/qemu-env.sh` |
+| 5a | Published device state and reset deadlines, MADT processors, the five startup frames, bring-up and comparison, nudge, and the halt for panic and reboot. Idle CPUs have their own slot value and run no thread. The harness sets the CPU thread mode. Built. | `kernel/acpi-tables/`, `arch/x86_64/`, `memory/`, `devices/`, `console/shell.rs`, `tools/qemu-env.sh` |
 | 5b | Confirmation, the answer in the relax function, the end of a change. A hook loads a test root on another CPU. | `arch/x86_64/paging.rs`, `memory/`, `objects/address_space.rs`, `synchronization/`, `kernel/cpu-state/` |
-| 6 | First the waits of the kernel thread are settled, for the console (see [Console output](#console-output)) and for the disk turn. Then the other CPUs run threads. The five cases below, and the suite with four CPUs. CI time is measured here, and then its budget is set. | `scheduler/`, `console/`, `tests/`, `tools/`, `.github/` |
+| 6 | First settle the kernel thread's waits for the console and the disk turn. Then the other CPUs run threads. The five cases below, and the suite with four CPUs. CI time is measured here, and then its budget is set. | `scheduler/`, `console/`, `tests/`, `tools/`, `.github/` |
 | 7 | The run under KVM, and what it finds | `docs/`, `tools/` |
 
 The direct ports get their rule in 5b, or in step 6 of ADR 0060 if that comes later. Step 5a needs only 1
@@ -982,8 +1009,20 @@ It checks shared positions, handover after a mark, reservations in full tables, 
 output page. The shell resets with one write completed and one still queued. The host checks the FAT32 image.
 Real concurrency and halting the other CPUs at reset still need the multi-CPU runs.
 
-The older cases run with four CPUs too. Blocked receive, exit, faults, and teardown run with one and four.
-`acpi-tables` gets host tests with short, repeated, disabled, and too many entries.
+`cpu-start` boots with one, two, eight, and nine advertised CPUs. It checks the active kernel root,
+the distinct idle stack and slot, frame return, and nudges with the secondary timers masked.
+It triggers panics on the boot CPU and a secondary CPU, including simultaneous panics. One secondary
+panics while the boot CPU holds the console lock and a third CPU waits for it. Another boot reboots
+while a secondary CPU owns `PCI`. The host checks the volume after reboot. `cpu-start-late` holds a CPU
+on the startup page, then makes it try its row after it was given up. Another CPU reports a different
+MXCSR mask and a later CPU starts normally. Another boot panics while a CPU is still starting.
+`cpu-start-no-frame` tests the one-CPU fallback through the allocator. The `acpi-tables` host tests
+cover both processor entry layouts, bad lengths, repeated and disabled processors, and the full
+range of supported xAPIC IDs.
+
+The three cases added 53 seconds in debug and 34 seconds in release on an ARM64 Mac with QEMU 11.1.2.
+Those are local wall times, including image builds, on 11 boots per profile. The same release cases
+took 69 seconds during shared build activity. The hosted jobs have their own timing. Running the older cases with four CPUs belongs to the later scheduling work.
 
 **Models.** No case can show that a full fence is missing, because QEMU's emulation adds its own. The
 crate `cpu-state` has three models as host tests, without a dependency. They run every order of the steps.
@@ -1004,11 +1043,10 @@ They run in about 2 seconds together, and a test expects that each wrong variant
 check the rules, and only the order of x86-64. The code of the crate has tests of its own. The rest needs
 a reader.
 
-**The harness.** `tools/qemu-env.sh` passes `-smp` and `-accel tcg,thread=multi` explicitly for x86-64,
-and each result line names both. With `thread=single` one spinning CPU uses its whole share of one host
-thread. `AXIOM_CPUS` selects the number, 4 by default. In CI the debug and the release job run all cases
-with four, and the debug job also a fixed set of 12 with one. A release runs the whole suite with one
-CPU.
+**The harness.** `tools/qemu-env.sh` passes `-smp` and `-accel tcg,thread=multi` explicitly for x86-64.
+`AXIOM_CPUS` selects the number, one by default. Cases that exercise CPU startup set their own
+topology. The harness reports the CPU count and TCG mode. The broader four-CPU runs in both CI jobs
+follow user scheduling on secondary CPUs.
 
 **KVM.** One run of the five cases, 100 times each, on an x86-64 Linux host. The entry in
 `docs/status.md` names the CPU, the kernel, the QEMU version, and the command. QEMU's emulation shows a
@@ -1016,8 +1054,8 @@ missing request, but it does not show store reordering or real timing.
 
 ### Not checked
 
-- Real hardware, KVM, and an AMD CPU. Steps 1, 2, 3a, 3b, and 4 have been built in the kernel, and they ran on one
-  CPU. What needs a second one is shown by hooks, by the models, and by host tests on real threads.
+- Real hardware, KVM, and an AMD CPU. The secondary CPU start, nudge, and halt have been exercised in QEMU.
+  Scheduling threads on secondary CPUs and confirmation remain future work.
 - That the lock of the input keeps two consumers apart. Only the code shows it: on one CPU nothing runs between the
   load and the store of the position in the ring.
 - That the copies and the entries are atomic. A case shows that a copy does not come back to a word and that a
@@ -1027,9 +1065,9 @@ missing request, but it does not show store reordering or real timing.
   pass every case, because only the walker acts beside them, and only `change` has a hook.
 - AMD's manual could not be opened. That a fault does not have to drop an old translation there is second
   hand, and so are its rules for start-up interrupts.
-- That the firmware leaves a free frame below 1 MiB, and that it sets the memory types of all CPUs alike,
-  as Intel asks.
-- What QEMU's MADT holds, and QEMU 8.2 with four CPUs. CI uses that version.
+- That real firmware leaves a free frame below 1 MiB, and that it sets the memory types of all CPUs alike.
+  The tested QEMU firmware left a free frame below 1 MiB and supplied the processor entries for the requested CPUs.
+- QEMU 8.2 with several CPUs. CI uses that version.
 - The cost of `str` on hardware, of a nudge, and of a confirmation, and whether QEMU's emulation can keep an old
   permission. The case uses a hook for that reason.
 

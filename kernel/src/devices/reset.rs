@@ -60,6 +60,10 @@ impl DeviceReset {
         self.steps.needs_silence()
     }
 
+    pub(super) const fn starts_reset(&self) -> bool {
+        matches!(self.phase, Phase::Reset) && self.steps.starts_reset()
+    }
+
     /// Whether a step has something to do now. If not, the CPU can sleep until
     /// the next tick.
     pub(super) fn is_due(&self) -> bool {
@@ -69,6 +73,11 @@ impl DeviceReset {
         }
 
         self.end().is_none() && clock::ticks() >= self.due
+    }
+
+    /// The next tick that can advance this reset.
+    pub(super) const fn due(&self) -> u64 {
+        self.due
     }
 
     /// How the reset has ended, if it has.
@@ -180,8 +189,7 @@ pub(crate) mod hooks {
     pub(crate) static BEFORE_RELEASE: AtomicBool = AtomicBool::new(false);
     /// The CPU looks as if it had no physical address at all, for `device_memory`.
     pub(crate) static NO_ADDRESSES: AtomicBool = AtomicBool::new(false);
-    /// Counts the holds of `PCI` that look at the state of devices for a change of a
-    /// mapping.
+    /// Counts looks at published device states.
     pub(crate) static LOOKS: AtomicU64 = AtomicU64::new(0);
     /// Each group of a change to an address space is one page, and each turn of the kernel
     /// thread releases one pin.
@@ -452,6 +460,10 @@ pub(crate) mod hooks {
 
         fn write16(&mut self, register: Register, value: u16) {
             if value & START_RESET != 0 && is_in_capability(self.0, register, (CAP_EXPRESS, 8)) {
+                assert!(
+                    !super::super::registry::will_quiet_on_reboot(register.address),
+                    "the reboot policy must leave the device alone before FLR"
+                );
                 STARTS.fetch_add(1, Ordering::Relaxed);
                 note(Event::Started);
             }

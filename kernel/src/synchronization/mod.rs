@@ -39,6 +39,8 @@ struct Relax;
 
 impl spin::RelaxStrategy for Relax {
     fn relax() {
+        #[cfg(feature = "test-cpu-start")]
+        crate::arch::test_cpu_start_lock_wait();
         core::hint::spin_loop();
     }
 }

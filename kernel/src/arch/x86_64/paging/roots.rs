@@ -23,7 +23,7 @@ pub(crate) fn active() -> u64 {
 
 /// Publishes the root that `cpu`, the running one, already uses. For the start of a
 /// CPU, before any address space exists.
-pub(super) fn publish_active(cpu: CpuIndex) {
+pub(in crate::arch::x86_64) fn publish_active(cpu: CpuIndex) {
     ROOTS.load_root(
         RootOn {
             cpu,
@@ -96,4 +96,9 @@ pub(crate) unsafe fn switch_root(cpu: CpuIndex, root: u64) {
 #[cfg(feature = "test-smp-unmap")]
 pub(crate) fn is_published(root: u64) -> bool {
     ROOTS.is_used(root)
+}
+
+#[cfg(feature = "test-cpu-start")]
+pub(in crate::arch::x86_64) fn can_use(cpu: CpuIndex, root: u64) -> bool {
+    ROOTS.can_use(RootOn { cpu, root })
 }
