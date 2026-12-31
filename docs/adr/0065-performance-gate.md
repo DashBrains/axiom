@@ -180,6 +180,28 @@ QEMU command under `target/performance/<run-id>/`. Publish the figures,
 decision and data needed to recompute them. Keep the suite version and
 settings with the results.
 
+The smoke runner uses the same machine, firmware, memory and storage
+controller for both guests. Linux boots a minimal initramfs with the pinned
+BusyBox fixture. Axiom emits the demonstration through its user shell. Both
+check the number of CPUs they brought online. The four demonstration values
+are fixed inputs for checking the stream and statistics.
+
+Each version 1 serial frame starts on a fresh line with `AXIOM_PERF`.
+The first frame is `AXIOM_PERF 1 boot GUEST CPUS`. Each expected series
+starts with `AXIOM_PERF series NAME CPU COUNT` and supplies `COUNT` frames
+of the form `AXIOM_PERF sample INDEX TICKS`. Indices start at zero. Ticks
+are unsigned 64-bit integers. A series name can recur on a different CPU.
+`AXIOM_PERF end` closes the boot. The reader checks the order, count and
+completion of the expected series and rejects extra frames.
+
+Run `tools/bench-performance.sh --smoke` with Python 3.10 or newer, QEMU,
+OVMF and `bsdtar`. Use `tools/bench-performance.sh --replay RUN` to recompute
+the summaries from the four saved serial logs. Exit codes are `0` for a
+pass, `1` for a budget miss, `3` for an unqualified or unavailable gate, and
+`4` for a harness or workload failure. The smoke manifest leaves affinity
+and host controls empty. The gate returns `3` until the workload probes and
+KVM qualification checks are present.
+
 GitHub announced KVM-backed Android testing on standard x64 hosted Linux
 runners. Expect `/dev/kvm` on those runners and check access in a job that
 uses it. The public standard Ubuntu runners have four vCPUs and the private

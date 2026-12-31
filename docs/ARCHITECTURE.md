@@ -635,6 +635,9 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
 - `tests/compatibility/linux/` owns the Linux reference runner, fixture recipes,
   BusyBox pins, frame comparator, and original probes. The recipes and
   frames provide the Linux reference for the Axiom applet and probe cases.
+  `alpine.py` provisions the pinned kernel used by the reference and
+  performance runners. `tests/integration/performance/` owns the paired
+  performance runner, serial parser, statistics, and saved-run replay.
 - `kernel/acpi-tables/` validates copies of ACPI tables and resolves table
   selection and ISA overrides. Its host tests use captured firmware bytes.
   The x86-64 boot path uses it to read the interrupt and timer tables.

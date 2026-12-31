@@ -1,5 +1,35 @@
 # Axiom status
 
+## M44 step 1. Performance smoke harness
+
+Complete. `tools/bench-performance.sh` boots release Axiom and pinned Alpine
+Linux under TCG with one and four CPUs. Both guests emit four fixed values
+in a versioned serial stream. The runner saves serial logs, image and firmware
+hashes, QEMU settings and paired summaries under `target/performance/`.
+
+- `tests/integration/performance/` owns the parser, nearest-rank statistics,
+  paired gate decisions, smoke runner and replay. `tools/ci.sh checks` runs
+  the host tests.
+- `tests/compatibility/linux/alpine.py` shares the pinned ISO and boot file
+  extraction with the Linux reference runner. The smoke runner uses the
+  existing fixture cache, BusyBox fixture and process-group helper. Its
+  Python code uses the standard library.
+
+Verification
+
+- `python3.10 -B -m unittest discover -s tests/integration/performance` passed
+  16 tests. The same command against `tests/compatibility/linux` passed 21.
+  Six deliberate errors failed their targeted tests in isolated copies.
+- `AXIOM_NET_PORT=50301 /bin/bash tools/bench-performance.sh --smoke` passed
+  all four boots on QEMU 11.1.2. `--replay target/performance/20261231T234422Z-4a521e7c`
+  reproduced all four summaries. `--gate` exited 3 on macOS with one sentence.
+- `reference.py run probe target/linux-probes/write-exit-build` booted
+  Alpine under QEMU. `reference.py compare probe` matched the checked-in
+  frames.
+- `/bin/bash tools/ci.sh checks` passed.
+
+The workload probes, timing budgets and KVM qualification remain unstarted.
+
 ## M42 step 6. Foreign stop ordering coverage
 
 Complete. The four-CPU fault-stop case now covers requests before page
