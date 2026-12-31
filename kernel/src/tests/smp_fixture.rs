@@ -49,6 +49,7 @@ pub(super) fn cpu(index: usize) -> CpuIndex {
     feature = "test-smp-files",
     feature = "test-smp-ipc",
     feature = "test-smp-unmap",
+    feature = "test-tickets-stop",
     feature = "test-udev-negative"
 ))]
 pub(super) fn spin_until(mut done: impl FnMut() -> bool) {
