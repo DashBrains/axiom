@@ -6,11 +6,14 @@
 
 #[cfg(any(
     feature = "test-udev-blk",
+    feature = "test-udev-driver",
     feature = "test-udev-negative",
     feature = "test-udev-reset",
     feature = "test-udev-stop"
 ))]
 mod disk;
+#[cfg(feature = "test-udev-driver")]
+pub(super) mod driver;
 #[cfg(feature = "test-udev-negative")]
 mod interrupt_rows;
 #[cfg(feature = "test-udev-blk")]

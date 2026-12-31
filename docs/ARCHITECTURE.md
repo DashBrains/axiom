@@ -350,6 +350,11 @@ thread drops the references after a confirmed reset and its fence, one in each h
 its pins, and the next reset that is confirmed releases them. No call releases a pin earlier.
 [Memory for the device](adr/0060-device-access-from-user-space.md#memory-for-the-device)
 
+One test program, `disk-driver`, is a whole driver outside the kernel. It uses the library `virtio-blk` as
+the kernel does, waits for its interrupt instead of polling, and serves one client over a channel and
+32 KiB of shared memory. [The first driver](adr/0060-device-access-from-user-space.md#the-first-driver)
+has its design and what a request costs. `/disk` stays with the driver of the kernel.
+
 `device_start` also turns MSI-X and bus mastering on, and the end of the use turns both off in its first
 hold. **Without an IOMMU, a driver can then make its device read and write all memory**, that of the kernel
 included, and raise any interrupt. The kernel trusts it with the whole machine and says so in the boot
@@ -472,13 +477,16 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   the validation and programming of message capabilities, the steps of a
   confirmed reset, and the checks before a function, its registers, or its
   ports are given out
-  ([ADR 0060](adr/0060-device-access-from-user-space.md)). The x86-64 adapter binds and counts
-  message vectors. `drivers/` owns the VirtIO libraries and
+  ([ADR 0060](adr/0060-device-access-from-user-space.md)). It also finds the registers of a VirtIO
+  device, and needs only the right to read configuration space for that. The x86-64 adapter binds and counts
+  message vectors. `drivers/` owns the VirtIO libraries, which the kernel and programs share, and
   `drivers/display/boot-text` owns the host-tested renderer. The x86-64 adapter
   owns the framebuffer mapping and volatile writes.
   `tools/debugger` owns the host decoder and uses the renderer's font. Kernel
   glue sits in
   `kernel/src/`.
+- `tests/kernel/` owns the programs that only test cases pack. `disk-driver/` and
+  `disk-client/` speak the private protocol in `disk-protocol/`, which has host tests.
 - `kernel/acpi-tables/` validates copies of ACPI tables and resolves table
   selection and ISA overrides. Its host tests use captured firmware bytes.
   The x86-64 boot path uses it to read the interrupt and timer tables.

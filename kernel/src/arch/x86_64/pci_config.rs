@@ -2,7 +2,7 @@
 //! `0xCF8` (address) and `0xCFC` (data). Reaches the first 256 bytes of
 //! every function, which is all the PCI layer reads.
 
-use pci::{ConfigSpace, Register};
+use pci::{ConfigRead, ConfigSpace, Register};
 use x86_64::instructions::port::Port;
 
 const ADDRESS_PORT: u16 = 0xcf8;
@@ -30,7 +30,7 @@ fn select(register: Register) {
     unsafe { Port::<u32>::new(ADDRESS_PORT).write(value) };
 }
 
-impl ConfigSpace for PciConfig {
+impl ConfigRead for PciConfig {
     fn read32(&mut self, register: Register) -> u32 {
         select(register);
 
@@ -39,7 +39,9 @@ impl ConfigSpace for PciConfig {
         // function reads as all-ones.
         unsafe { Port::<u32>::new(DATA_PORT).read() }
     }
+}
 
+impl ConfigSpace for PciConfig {
     fn write32(&mut self, register: Register, value: u32) {
         select(register);
 

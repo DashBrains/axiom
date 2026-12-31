@@ -44,6 +44,13 @@ pub(crate) fn send_message(source: super::message_interrupts::InterruptSource) {
     super::interrupts::send_to_self(source.vector());
 }
 
+/// The time stamp counter, which programs can read too.
+#[cfg(feature = "test-udev-driver")]
+pub(crate) fn time_stamp() -> u64 {
+    // SAFETY: every x86-64 CPU has the counter.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
 /// An interrupt that ends a halt, and whose handler wakes nobody.
 #[cfg(feature = "test-smp-ipc")]
 pub(crate) fn interrupt_self() {

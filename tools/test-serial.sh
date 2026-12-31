@@ -135,6 +135,7 @@ readonly x86_session_table=(
     'udev-reset|self|batch|-|fat|-|a program gets a device: its first reset, a stuck one that keeps its memory, last handles, and waits'
     'udev-stop|self|batch|-|fat|-|one process drives a device, which ends with a stop, its last handle, or its driver'
     'udev-blk|self|batch|-|fat|-|the driver of a disk takes its interrupts and pins its memory, also if it is killed in a read'
+    'udev-driver|self|batch|-|fat-rw|-|a program drives a disk for its client, through bad requests, kills, bad answers, and 50 rounds'
     'udev-restart|self|restart|-|fat|-|a restart turns bus mastering off in every device that a program had'
     'udev-negative|self|batch|-|fat|-|the device calls refuse bad arguments, busy and unsupported functions, and full tables in order'
     'fat|self|batch|-|fat|-|the read-only FAT32 volume at /disk from ring 3, with counts at baseline'
@@ -422,9 +423,10 @@ attach_port_disks() {
             vectors=2
         fi
         # The first 100 KiB of reads are free, and the firmware needs fewer. A read is
-        # never cut, so the first one of the driver goes over that by at least 148 KiB. The
-        # read after it waits until that is made up for, which takes longer than the case.
-        if ((number == 2)) && [[ "$session" == udev-blk ]]; then
+        # never cut, so one can go over that: the first one of udev-blk by at least 148 KiB,
+        # and the last good one of udev-driver by up to 32 KiB. The read after it waits until
+        # that is made up for. The driver there gives up after two seconds.
+        if ((number == 2)) && [[ "$session" == udev-blk || "$session" == udev-driver ]]; then
             limit=",throttling.bps-read=512,throttling.bps-read-max=102400"
         fi
         device_args+=(
@@ -1083,6 +1085,32 @@ host_lists() {
             fail_case "the host listing lacks '$line'"
         fi
     done
+}
+
+# The files that the client of udev-driver has copied, as the host finds them: the
+# original, the copy on the same volume, and the one on the disk of the driver.
+host_compares_copies() {
+    local volume="target/test-disk-$case.img" copies="target/test-copies"
+    rm -rf "$copies"
+    mkdir "$copies"
+    if ! cargo run -q -p mkfatdisk -- --read "$volume" big.bin >"$copies/original" ||
+        ! cargo run -q -p mkfatdisk -- --read "$volume" copy.bin >"$copies/copy" ||
+        ! dd if=target/test-port-disk-1.img of="$copies/sectors" \
+            bs=512 skip=1024 count=196 2>/dev/null; then
+        fail_case "the host cannot read the copies"
+        return
+    fi
+
+    local size
+    size="$(wc -c <"$copies/original")"
+    if ((size != 100000)); then
+        fail_case "the original file has $size bytes"
+    elif ! cmp "$copies/original" "$copies/copy"; then
+        fail_case "the copy on the volume is another file"
+    elif ! head -c "$size" "$copies/sectors" | cmp "$copies/original" -; then
+        fail_case "the disk of the driver has another file"
+    fi
+    rm -rf "$copies"
 }
 
 # Whether the images are release builds.
@@ -1941,6 +1969,15 @@ check_case() {
             expect_lines '^udev-blk: .* ok$' 67
             expect_lines '^test udev-blk: 67 checks passed$' 1
             expect_lines '^devicetest: ' 0
+            ;;
+        udev-driver)
+            expect_status "$status_success"
+            expect_lines '^udev-driver: .* ok$' 44
+            expect_lines '^test udev-driver: 44 checks passed$' 1
+            # The programs write nothing, also when they panic.
+            expect_lines '^panicked' 0
+            host_check clean
+            host_compares_copies
             ;;
         udev-restart)
             # The reset ends QEMU with -no-reboot.

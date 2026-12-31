@@ -142,7 +142,11 @@ impl MessageTable {
     }
 
     /// The register with the mask of an entry, as the device has it (test kernels).
-    #[cfg(any(feature = "test-udev-blk", feature = "test-udev-negative"))]
+    #[cfg(any(
+        feature = "test-udev-blk",
+        feature = "test-udev-driver",
+        feature = "test-udev-negative"
+    ))]
     pub(super) fn is_masked(&mut self, entry: u16) -> bool {
         self.table.read32(usize::from(entry) * 16 + 12) & 1 != 0
     }

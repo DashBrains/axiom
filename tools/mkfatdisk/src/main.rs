@@ -8,11 +8,12 @@
 //!                                        until exactly `free` clusters
 //!                                        are left (disk-full tests)
 //!   mkfatdisk --list <image>             list it as the host sees it
+//!   mkfatdisk --read <image> <path>      write a file of it to the standard output
 //!   mkfatdisk --check <image>            verify its structure
 //!
 //! The contents come from `mkdatadisk::fat`, which the kernel's tests also
 //! read. Every timestamp is a fixed date and the volume ID is fixed, so the
-//! same inputs always give the same bytes. `--list` reads the image with
+//! same inputs always give the same bytes. `--list` and `--read` use
 //! `fatfs`, an implementation independent of the kernel's. `--check` runs
 //! the kernel's own `fat32::Fat32::check` (cross-links, chain lengths,
 //! `.`/`..`, lost clusters, FAT copies) and reports the clean flag.
@@ -343,6 +344,17 @@ fn list(image: &[u8]) -> io::Result<Vec<String>> {
     Ok(lines)
 }
 
+/// The contents of the file at `path`.
+fn read(image: Vec<u8>, path: &str) -> io::Result<Vec<u8>> {
+    let mut volume = Cursor::new(image);
+    let fs = fatfs::FileSystem::new(&mut volume, options())?;
+    let mut contents = Vec::new();
+
+    fs.root_dir().open_file(path)?.read_to_end(&mut contents)?;
+
+    Ok(contents)
+}
+
 /// What the command line asks for.
 enum Command<'a> {
     Build {
@@ -357,6 +369,10 @@ enum Command<'a> {
     List {
         image: &'a str,
     },
+    Read {
+        image: &'a str,
+        path: &'a str,
+    },
     Check {
         image: &'a str,
     },
@@ -366,6 +382,7 @@ impl<'a> Command<'a> {
     fn parse(args: &'a [String]) -> Result<Self, String> {
         match args {
             [flag, image] if flag == "--list" => Ok(Self::List { image }),
+            [flag, image, path] if flag == "--read" => Ok(Self::Read { image, path }),
             [flag, image] if flag == "--check" => Ok(Self::Check { image }),
             [flag, free, output, extras @ ..] if flag == "--nearly-full" => {
                 let free = free
@@ -383,7 +400,7 @@ impl<'a> Command<'a> {
             }
             _ => Err(
                 "usage: mkfatdisk [--nearly-full <free>] <output> [path=file ...] \
-                      | --list <image> | --check <image>"
+                      | --list <image> | --read <image> <path> | --check <image>"
                     .into(),
             ),
         }
@@ -415,6 +432,15 @@ impl<'a> Command<'a> {
                 }
 
                 Ok(())
+            }
+            Self::Read { image, path } => {
+                let bytes = read_file(image)?;
+                let contents =
+                    read(bytes, path).map_err(|error| format!("{image}: {path}: {error}"))?;
+
+                io::stdout()
+                    .write_all(&contents)
+                    .map_err(|error| format!("standard output: {error}"))
             }
             Self::Check { image } => {
                 let bytes = read_file(image)?;
@@ -545,6 +571,20 @@ mod tests {
             fnv(fat::DEEP)
         ));
         expect("/empty.txt 0 cbf29ce484222325".into());
+    }
+
+    #[test]
+    fn the_host_reads_one_file() {
+        let found = |path| read(sample(), path);
+
+        assert_eq!(found("docs/deep/path.txt").unwrap(), fat::DEEP);
+        assert_eq!(
+            found("fragmented.bin").unwrap(),
+            fragmented_contents(),
+            "a file in several parts"
+        );
+        assert!(found("docs").is_err(), "a directory");
+        assert!(found("missing").is_err());
     }
 
     /// The kernel's parser and `fatfs` agree on every file.

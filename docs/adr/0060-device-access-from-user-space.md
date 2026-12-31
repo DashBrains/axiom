@@ -22,7 +22,8 @@ When the driver ends, the kernel stops and resets the device before the pinned m
 | `device_memory`, uncached mappings of registers, and their withdrawal | Built, with the number 91 in ABI version 1.15. |
 | Interrupt objects for the entries of a device's MSI-X table, the mask in the handler, and vectors in reuse | Built, with the numbers 94 and 95 in ABI version 1.17. A wait set does not take one yet. |
 | `device_pin`, and the release of the pins in the teardown | Built, with the number 93 in ABI version 1.18 |
-| Everything else below, unless a row names other work | Decided here, not built |
+| A driver outside the kernel for a disk, its client, and the measurement | Built for a test case, see [The first driver](#the-first-driver) |
+| Everything else below, unless a row names other work | Decided here, not built. These are the ports. |
 | Translation, interrupt remapping, and the hardware fence | Later, with the IOMMU work |
 | Guards, and the charge for pinned memory | Later, with revocation domains and with jobs and quotas |
 | The assignment record in the audit | Later, with the event log and audit |
@@ -559,27 +560,119 @@ The strict profile will refuse `device_assign` with `Unsupported` if this flag i
 
 ## The first driver
 
-A test program drives the second VirtIO disk and serves one client through a channel. The kernel
-claims the first disk at boot, as today, and the second one is free. The kernel does not reset the
+Built, for the test case `udev-driver` alone. The program `disk-driver` drives a VirtIO disk and
+serves one client through a channel. The program `disk-client` tests and measures it. The kernel
+claims the data disk at boot, as before, and two more disks are free. The kernel does not reset the
 devices it owns.
 
-**Boot files.** The program comes from the boot archive in memory, and `/disk` stays with the
+**Boot files.** The programs come from the boot archive in memory, and `/disk` stays with the
 kernel's driver. So no driver process is needed to find a driver. Moving that disk is other work,
 and it must keep its driver in the archive.
+
+The kernel's drivers and the program use the same libraries:
 
 | Existing part | Change |
 | --- | --- |
 | `virtio-core` | The registers for MSI-X vectors at offsets 16 and 26. A driver [reads each one back](https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html), because the device can refuse. |
-| `virtio-blk` | The wait inside a request becomes a trait. The kernel polls, and the program calls `interrupt_wait`. |
-| `pci` | Reading configuration space becomes a trait of its own, because a program cannot write it. The walk through VirtIO capabilities moves here from the kernel. |
+| `virtio-blk` | The wait inside a request is the trait `Wait`. It names the vector of the queue, begins once for each request, and returns `Expired` or `Gone`. The kernel polls, and the program calls `interrupt_wait`. After `Gone` the library touches no register. |
+| `pci` | Reading configuration space is the trait `ConfigRead` of its own, because a program cannot write it. The walk through VirtIO capabilities is here and no longer in the kernel. |
 
 The disk sits behind a PCI Express port in the test machine, because QEMU's disk has a
 function-level reset only there. The channel protocol belongs to the test and is not published: one
 request at a time, up to 32 KiB in shared memory.
 
-**Measurement.** 512-byte and 32 KiB reads, 1,000 each, through the driver and through the kernel's
-own driver on the same kind of disk: time, system calls, interrupts, and switches for each request.
-They are emulation results, and no limit follows from them.
+### Authority
+
+| Time | Handles of the driver |
+| --- | --- |
+| Start | The device with `READ` and `WRITE`, and one end of an old channel with `WRITE` |
+| Ready | The same, the reader of its connect channel, and the interrupt |
+| Serving | The device, the interrupt, and the channel of its client |
+
+It has no console, no directory, no devices root, and no right to stop or pass on its device. Its
+exit status says why it ended. Memory objects stay mapped or pinned without a handle.
+
+A `spawn` grant cannot carry the reader of a new channel ([ADR
+0046](0046-handles-and-messages.md#old-and-new-operations-until-the-break)). So the driver makes the
+connect channel itself, and sends the end to connect to whoever has started it. That message also says that
+the disk works. A client connects with a HELLO, as to a boot service. The driver takes the first one and
+closes the rest.
+
+### What it does not trust
+
+| From | Check |
+| --- | --- |
+| Client, messages | The driver has room for the largest message with the most handles. It closes every handle that comes with a request, and refuses a wrong length, an unknown kind, an unused field that is not 0, a range that the disk does not have, and more than 64 sectors. A message without an identifier gets no reply. |
+| Client, memory | The driver makes the shared memory, so its size and its pages cannot change. A write takes one copy of the data into memory of the driver, and the disk gets that copy. |
+| Client, behavior | A reply that finds the queue of the client full ends the driver. A client that goes away ends it after the request that is under way. |
+| Disk | The checks of `virtio-core` and `virtio-blk`: the index, the identifier, the length, and the status of each completion, and the place of each structure in its BAR. A request that the disk does not finish has a time limit. |
+
+After a wrong completion, a passed time limit, or the end of the device, the driver replies that the
+request is lost and ends. The kernel resets the disk, and another driver can have it. A driver that is
+killed cannot reply. Its client then gets `OutcomeUnknown` from `channel_call`. A client that needs
+to know what is on the disk sends a flush and waits for its reply.
+
+**Two copies.** The data goes between the pinned pages and a buffer of the driver, and between that and
+the shared memory. The client could change a page while the disk reads it, and the pinned pages stay
+with the device until its reset, longer than a client lives. The library also owns its pages alone. One
+copy, or none, needs another interface of the library and a rule about the pages of a client. A
+product that wants more than this measurement shows should start there.
+
+**The registers end with the device.** An access after `device_stop` is a page fault that ends the
+driver. The driver asks for the interrupt with a deadline of 0 before each request, which fails if the device
+is gone. A stop between that and the last register access of the request still ends the driver by a fault, and its
+client gets `OutcomeUnknown`.
+
+### Waits
+
+| Wait | Call today | With devices and interrupts in wait sets |
+| --- | --- | --- |
+| For a client or a request | `object_wait` for the channel, then `channel_receive` | One wait for the channel and the end of the device. The driver then learns at once that its device is gone. |
+| For the disk | `interrupt_wait` with a deadline | The same wait, also for the end of the client, and for more than one request |
+| For the first reset | `device_wait` | The condition for a settled device |
+
+The question before each request would go, and with it one of the six calls of the driver.
+
+### Measurement
+
+1,000 reads of each kind from the same disk, one at a time, in release. The kernel's own code reads it
+first, and the driver afterward. The times are in microseconds.
+
+| Read | Least | Median | Most | Calls, client and driver | Interrupts | Switches to the client and the driver |
+| --- | --- | --- | --- | --- | --- | --- |
+| 512 bytes, kernel | 16.0 | 26.0 | 105.2 | None | None | None |
+| 512 bytes, driver | 152.3 | 171.3 | 1,543.2 | 1 + 6 | 1 | 1 + 2 |
+| 32 KiB, kernel | 69.1 | 77.1 | 245.5 | None | None | None |
+| 32 KiB, driver | 284.5 | 312.6 | 675.4 | 1 + 6 | 1 | 1 + 2 |
+| No disk: a request that the driver refuses | 94.1 | 99.2 | 1,470.0 | 1 + 3 | None | 1 + 1 |
+| No driver: the client copies 32 KiB of shared memory | 11.0 | 13.0 | 144.2 | None | None | None |
+| 512 bytes of a file of `/disk` | 23.0 | 39.0 | 1,075.2 | 2 + 0 | None | None |
+| 32 KiB of a file of `/disk` | 1,131.3 | 1,720.5 | 9,266.2 | 33 + 0 | None | None |
+
+These are results of QEMU 11.1.2, which emulates the CPU in software on an arm64 Mac. No limit follows
+from them, and no check depends on them.
+
+The table has the fastest of three runs. In the two others the host had more to do, and the medians
+were 1.1 to 2.2 times as long.
+
+**Where the time goes**, by the medians. These sums are estimates, because the parts were measured
+apart:
+
+| Part | 512 bytes | 32 KiB |
+| --- | --- | --- |
+| The round trip of the request and its reply: 4 calls, 2 switches | 99 | 99 |
+| The work of the library and the disk, as in the kernel | 26 | 77 |
+| The second copy | Below 1 | 13 |
+| The rest: 2 more calls for the interrupt, 1 for its question, a sleep, and a switch | 46 | 124 |
+
+- A request of 512 bytes takes 6.6 times as long as in the kernel, and one of 32 KiB 4.1 times. More
+  than half of the short one is the round trip, which does not depend on the disk.
+- The rest is larger for 32 KiB. The kernel polls while the disk works, and the driver sleeps. The
+  measurement does not split that part further.
+- The second copy is 4 % of a request of 32 KiB. So a rule for one copy is not the first thing to
+  look for. Several requests for each round trip or each interrupt save more.
+- A file of `/disk` is another path, with the file system and a call for each KiB. It shows what a
+  program pays today. For 32 KiB it takes longer than the driver with its shared memory.
 
 ## Calls and records
 
@@ -815,24 +908,29 @@ brings its tests.
 
 Each case runs in debug and in release on QEMU's software emulation. The hooks exist only in test
 kernels. The disk is `virtio-blk-pci` behind `pcie-root-port`. `udev-reset`, `udev-stop`,
-`udev-restart`, `udev-blk`, and `udev-negative` have two of them, each behind its own root port. The checks of ports need
+`udev-restart`, `udev-blk`, `udev-driver`, and `udev-negative` have two of them, each behind its own root port. The checks of ports need
 `disable-legacy=off` on both, which gives an I/O BAR of 128 ports. Until then only the second one has
 it.
 
-Of `udev-blk`, the rows about waits, the mask, the unmask, and the entry that is opened again are
-built. So are those about the recorded steps, with the return of the vectors as one of them, and
-about the next driver, with 12 rounds. The row about the driver that is killed with a read under way is
-built too. The rows about `/disk` and the 50 rounds come with the first driver. Until then the test
-kernel starts most of the reads with the kernel's own code for the disk. One program, `devicetest`, reads a
-sector by itself. It gets every address that it gives to the disk from `device_pin`.
+Every row of `udev-blk` and `udev-driver` is built. In `udev-blk` the test kernel starts most of the
+reads with the kernel's own code for the disk. One program, `devicetest`, reads a sector by itself. It
+gets every address that it gives to the disk from `device_pin`. `udev-driver` has the driver and its
+client.
+
+A request that has to be under way for a check of `udev-driver` is muted. The test kernel takes the entry of
+the MSI-X table from the queue, so the disk does the request and sends no interrupt. The driver then waits
+until the test ends it, stops the device, or changes what the disk has reported.
 
 | Case | Check | Change that must fail it | What QEMU cannot show |
 | --- | --- | --- | --- |
 | `device-reset` | The kernel's disk cannot be claimed twice or reset. Two disks that nobody owns are reset. Each reset is confirmed, and the settings are back. The first disk has forgotten its queue, and it works again with its content. Nobody can claim or reset a function during its reset. With a hidden confirmation the reset has failed, and a second one succeeds. The MSI-X table is mapped once, and in one page with its pending bits. | No owner check, a reset without an owner, a BAR not restored, a time limit taken for a confirmation, or a table mapped at each use | A device that fails, or that shares a page with another one. The host tests cover them. |
-| `udev-blk` | The driver writes and reads the second disk with MSI-X while a program uses `/disk`. Afterward the image has the right content. | A pin that gives a wrong address | |
+| `udev-driver` | The client copies a file of `/disk` to the disk of the driver and back to a new file, and uses `/disk` while each request is under way. Afterward the host finds the same content in both files and on the disk. | A pin that gives a wrong address, a sector that is off by one, or a copy that ends too early | |
+| `udev-driver` | A client sends hellos and requests that are none, with up to 8 KiB and 8 handles. It changes the shared memory during a write, reads no reply, or goes away. The driver refuses, goes on, or ends with a reason, and no other sector changes. | A handle that stays, a missing check, or a wait for the client | Two programs that run at the same time |
+| `udev-driver` | The driver is killed while its client waits. The client learns it. The next driver finds everything that a flush had confirmed. | A write that is confirmed and not done | A disk with a cache that loses power |
+| `udev-driver` | The disk reports an unknown request, a length that is too large, and an index that is too far, which the test kernel writes into the ring. A read stays without an answer for longer than the time limit. The device is stopped while it is idle and during a request. Each time the client learns that the request is lost, and the driver ends with its own reason. | No check of a completion, no deadline, or no question before a register | A disk that does this by itself |
 | `udev-blk` | The disk is slowed, and the driver is killed with a read under way. No handle or mapping of the memory is left, and its frames stay out of use until the fence. Then the kernel fills them with a pattern at once. After 4 seconds the pattern is unchanged. | Frames free before the fence | That the reset and the fence are needed. Bus mastering off is enough there. |
 | `udev-blk` | The kernel records each step of the teardown. The release asserts that steps 1 to 5 of the same teardown came before it, once each and in order, with a confirmed reset. | Any step left out or moved | |
-| `udev-blk` | A new driver gets the disk and works. 50 rounds leave every count as it was, the pages of the kernel's window for device memory included. | BARs not restored, a table mapped again, a vector or a reference lost | |
+| `udev-driver` | A new driver gets the disk and works. 50 rounds, with two drivers at a time, leave every count as it was, the pages of the kernel's window for device memory included. `udev-blk` has 12 more. | BARs not restored, a table mapped again, a vector or a reference lost | |
 | `udev-blk` | A hook raises the interrupt after the check of the count, when the thread is registered and has not parked yet. The wait returns at once. | A park that does not look at the count | |
 | `udev-blk` | The driver completes 100 reads by looking at the queue and never waits. The count stops at 2. Other programs go on. One wait with the count delivers again. | No mask in the handler | Messages on their way when the mask is written |
 | `udev-blk` | A hook raises two deliveries between the flag and the mask word of an unmask. Afterward the flag equals the mask bit in the table, and a source that is never acknowledged stops again. | Interrupts on in that step, in either order of the two writes | |

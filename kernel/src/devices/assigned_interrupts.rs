@@ -153,7 +153,11 @@ impl Interrupts {
     }
 
     /// The source of an entry that has a vector (test kernels).
-    #[cfg(any(feature = "test-udev-blk", feature = "test-udev-negative"))]
+    #[cfg(any(
+        feature = "test-udev-blk",
+        feature = "test-udev-driver",
+        feature = "test-udev-negative"
+    ))]
     pub(super) fn source(&self, entry: u16) -> Option<InterruptSource> {
         self.bindings
             .iter()

@@ -10,6 +10,8 @@
     feature = "thread-hooks"
 ))]
 use core::sync::atomic::AtomicBool;
+#[cfg(feature = "test-udev-driver")]
+use core::sync::atomic::AtomicU64;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(any(
@@ -46,6 +48,8 @@ use crate::objects::{self, Object};
 use crate::process;
 #[cfg(feature = "thread-hooks")]
 use crate::process::UserReturn;
+#[cfg(feature = "test-udev-driver")]
+use crate::process::usermode::KERNEL_STACK_SLOTS;
 #[cfg(any(
     feature = "test-netd",
     feature = "test-services",
@@ -340,6 +344,26 @@ fn begun(result: Result<Change, Refused>) -> Change {
     }
 }
 
+/// System calls of the thread in each slot so far.
+#[cfg(feature = "test-udev-driver")]
+static USER_CALLS: [AtomicU64; KERNEL_STACK_SLOTS] =
+    [const { AtomicU64::new(0) }; KERNEL_STACK_SLOTS];
+
+/// Called at each system call.
+#[cfg(feature = "test-udev-driver")]
+pub(crate) fn note_user_call() {
+    if let Some(calls) = USER_CALLS.get(scheduler::current_slot()) {
+        calls.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "test-udev-driver")]
+pub(super) fn user_calls(slot: usize) -> u64 {
+    USER_CALLS
+        .get(slot)
+        .map_or(0, |calls| calls.load(Ordering::Relaxed))
+}
+
 /// Whether the thread in `slot` waits for a page.
 pub(super) fn is_waiting(slot: usize) -> bool {
     matches!(
@@ -384,6 +408,7 @@ pub(super) fn turns_until(mut done: impl FnMut() -> bool) -> bool {
     feature = "test-threads",
     feature = "test-threads-negative",
     feature = "test-udev-blk",
+    feature = "test-udev-driver",
     feature = "test-udev-negative",
     feature = "test-udev-reset",
     feature = "test-udev-restart",

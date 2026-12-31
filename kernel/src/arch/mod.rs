@@ -88,7 +88,11 @@ pub(crate) use self::machine::message_interrupts::{
 
 #[cfg(all(
     target_arch = "x86_64",
-    any(feature = "test-udev-blk", feature = "test-udev-negative")
+    any(
+        feature = "test-udev-blk",
+        feature = "test-udev-driver",
+        feature = "test-udev-negative"
+    )
 ))]
 pub(crate) use self::machine::message_interrupts::bound_vectors;
 #[cfg(all(target_arch = "x86_64", feature = "test-apic"))]

@@ -1,5 +1,93 @@
 # Axiom status
 
+## M40 device access, step 7
+
+Complete. A program outside the kernel drives a VirtIO disk. It has the device, its interrupt, and the channel of
+one client, and no other handle. The kernel's driver and the program use the same libraries. No system call and no
+interface version changed. The ABI version stays 1.18.
+
+Step 6, the ports of assigned devices, is open. This driver needs no port, so it came first.
+
+The driver is `disk-driver`, and only the test case `udev-driver` packs it. `/disk` stays with the driver of the kernel.
+Without an IOMMU, a driver is still trusted with the whole machine, and only test images hand out devices.
+
+Changed files:
+
+- `drivers/virtio/core/` writes the MSI-X vector of a queue and reads it back. `drivers/storage/virtio-blk/` has the wait
+  inside a request as the trait `Wait`. `drivers/network/virtio-net/` asks for no vector.
+- `system/device-manager/pci/` has the trait `ConfigRead`, for a caller that can only read configuration space. Its new
+  file `virtio.rs` has the walk through the VirtIO capabilities, which was in `kernel/src/devices/virtio.rs`.
+- `kernel/src/devices/block.rs`, `virtio.rs`, `registry.rs`, `reset.rs`, and `arch/x86_64/pci_config.rs` use both and
+  behave as before.
+- `tests/kernel/disk-driver/`, `disk-client/`, and `disk-protocol/` are new: the driver, its client, and what they say to
+  each other. `tests/kernel/devicetest/` sets the vector through the library.
+- `kernel/src/tests/devices/driver.rs` and `driver/measure.rs` are the new case. `tests/hooks.rs` counts the calls of a
+  program for it, with one line in `syscall/mod.rs` that no other build has. `arch/x86_64/testing.rs` reads the time
+  stamp counter.
+- `tools/mkfatdisk` prints one file of a volume with `--read`. `tools/test-serial.sh`, `build-image.sh`, `programs.sh`,
+  and `kernel/Cargo.toml` have the case.
+- ADR 0060, the invariants D2, D3, D4, D13, and D14, the architecture, the design, the development guide, and the README
+  describe the change.
+
+Decisions:
+
+- The driver copies data twice, between the pinned pages, a buffer of its own, and the memory that it shares with its
+  client. A client can change the shared memory at any time, and the pinned pages stay with the device until its reset.
+- The driver makes the channel that clients connect to, and sends its end to whoever has started it. A `spawn` grant
+  cannot carry the reader of a new channel.
+- The driver ends after a wrong completion, after a passed time limit, and when its device or its client is gone. It
+  tries nothing again. Its exit status says why, and the kernel resets the disk.
+- Before each request the driver asks for its interrupt with a deadline of 0. That fails if the device is gone, so the
+  driver does not touch registers that are no longer there.
+- `virtio-core` no longer has the trait `Deadline` and the type `Capability`. `Wait` and `pci` replace them.
+- No outside dependency was added. The three new crates are part of the workspace.
+
+Changed expectations: none. `udev-blk` still has 67 checks. The rows of ADR 0060 about `/disk` beside a driver and
+about 50 rounds are in `udev-driver`, which has 44 checks.
+
+Measurement, 1,000 reads of each kind in release, in microseconds:
+
+| Read | Least | Median | Most |
+| --- | --- | --- | --- |
+| 512 bytes in the kernel | 16.0 | 26.0 | 105.2 |
+| 512 bytes through the driver | 152.3 | 171.3 | 1,543.2 |
+| 32 KiB in the kernel | 69.1 | 77.1 | 245.5 |
+| 32 KiB through the driver | 284.5 | 312.6 | 675.4 |
+
+Each request through the driver takes 7 calls, 3 switches, and 1 interrupt. The kernel polls and needs none of
+them. About 99 of the 171 µs of a short request are the round trip between client and driver. ADR 0060 has the other
+parts. This is the fastest of three runs, and with more work on the host the medians were up to 2.2 times as long.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p pci -p virtio-core -p virtio-blk -p virtio-net -p disk-protocol -p mkfatdisk` passed, with 98, 6, 15,
+  11, 7, and 8 tests.
+- `cargo miri test -p virtio-core` and `cargo miri test -p virtio-blk` passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases` and all kernel test
+  features together. It passed for the kernel with each of `test-udev-driver` and `test-udev-blk` alone, for the programs
+  on their own target, and for the ARM64 kernel.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, ShellCheck, `cargo metadata --locked`, `git diff --check`,
+  `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and `tools/check-programs.sh`
+  passed, the last one also for the driver and its client.
+- These cases passed in debug: `udev-driver`, `udev-blk`, `udev-reset`, `udev-stop`, `udev-restart`, `udev-negative`,
+  `device-reset`, `boot`, `block`, `fat`, `fat-write`, `disk`, `persist`, `net`, and `netd`.
+- `udev-driver`, `udev-blk`, and `boot` passed in release.
+- After these debug runs only the client and a host test changed, and `udev-driver` ran again.
+- `udev-driver` takes 24 to 28 s, and up to 61 s on a busy host.
+- `cargo deny check`, `tools/notices.sh`, the other cases, Miri for the other crates, and the ext4 checks were not run
+  here. Hosted CI runs them on Ubuntu 24.04.
+
+Limits:
+
+- A device that is stopped between the question of the driver and its last access to a register ends the driver by a page
+  fault. Its client gets `OutcomeUnknown` in place of a reply.
+- The driver serves one client and one request at a time, and a new client needs a new driver.
+- Nothing starts a driver again after a fault. The test case does it.
+- The times are those of an emulator in software on another architecture. They say little about hardware.
+- Nothing was run on hardware.
+
+Next: the ports of assigned devices, not started.
+
 ## M40 device access, step 5
 
 Complete. The driver of a device can give memory to it. `device_pin` pins whole pages of a memory object and

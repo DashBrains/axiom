@@ -339,7 +339,11 @@ pub(super) fn deliver(vector: u8) -> bool {
 }
 
 /// How many vectors belong to a device (test kernels).
-#[cfg(any(feature = "test-udev-blk", feature = "test-udev-negative"))]
+#[cfg(any(
+    feature = "test-udev-blk",
+    feature = "test-udev-driver",
+    feature = "test-udev-negative"
+))]
 pub(crate) fn bound_vectors() -> usize {
     usable()
         .filter(|&vector| slot(vector).free_since().is_none())

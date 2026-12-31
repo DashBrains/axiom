@@ -149,7 +149,7 @@ made-up device and clock, and holds the tests of every check.
 
 ### Device access cases
 
-Run `tools/test-serial.sh udev-reset udev-stop udev-restart udev-blk udev-negative` to exercise the
+Run `tools/test-serial.sh udev-reset udev-stop udev-restart udev-blk udev-driver udev-negative` to exercise the
 calls for devices through ring 3. The cases have the two disks of `device-reset`. The first one has an
 MSI-X table of 12 entries, which is more than the 8 interrupts that a device can have.
 `udev-negative` also has a VirtIO entropy device that says it is one of several
@@ -185,6 +185,23 @@ With one more object it starts a read that does not end, and writes the addresse
 `device_pin` into that object. For this case the runner limits the disk to 512 bytes in a second, after
 a first amount of 100 KiB. The program reads more than that at first, so the disk holds its next read back
 for minutes. The test kernel ends the program meanwhile.
+
+`udev-driver` runs a driver outside the kernel, `tests/kernel/disk-driver`, and its client,
+`tests/kernel/disk-client`. The test kernel sends the client jobs as text, such as `write 384 64 1`.
+The runner limits the second disk as for `udev-blk`. Afterward the host compares three things: `big.bin` and
+`copy.bin` on the writable volume, which `mkfatdisk --read` writes to files, and the sectors from 1,024 on of
+`target/test-port-disk-1.img`. `cargo test -p disk-protocol` gives the parser of the requests random and
+changed messages.
+
+The last part of the case measures reads through this driver and through the one of the kernel. It prints
+the least, the median, and the most time, and how many calls, switches, and interrupts all requests together
+took. A debug build makes 50 requests of each kind, to check that the measurement works, and a release build
+1,000. No check depends on a time. For numbers that mean something, run it alone on an idle host:
+
+```sh
+tools/test-serial.sh --release udev-driver
+grep -a -E 'times in us|calls|in the kernel' target/test-serial-udev-driver.log
+```
 
 `NewOwner` in `kernel/src/tests/devices/pins.rs` shows whether a frame is free. It takes every free frame
 up to the ones that a case watches, and counts how many of these are among them.

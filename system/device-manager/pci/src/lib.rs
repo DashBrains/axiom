@@ -11,6 +11,8 @@
 //!   [`check_group`] allowed, and [`Survey::start_sending`] lets it use memory and send
 //!   messages. [`Survey::stop_sending`] takes the last two away again.
 //! - [`ConfigField`] is a part of configuration space that a driver can read.
+//! - [`VirtioStructures`] says where a VirtIO device has its registers. It needs only a
+//!   [`ConfigRead`], so the kernel and a driver outside it find them with the same code.
 //!
 //! Everything a device reports is untrusted:
 //! - enumeration visits at most 256 buses × 32 devices × 8 functions. It stops
@@ -30,6 +32,7 @@ mod message;
 mod reset;
 mod screen;
 mod survey;
+mod virtio;
 
 use core::fmt;
 use core::ops::Range;
@@ -46,6 +49,7 @@ pub use message::{
 pub use reset::{Progress, Reset, ResetError, TICKS_PER_SECOND};
 pub use screen::Screen;
 pub use survey::{Bars, Decoding, Settings, Subsystem, Survey};
+pub use virtio::{VirtioStructure, VirtioStructures};
 
 /// Location of one PCI function.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,10 +94,15 @@ pub struct Register {
     pub offset: u8,
 }
 
-/// Access to configuration space (the first 256 bytes of each function).
-/// Offsets are aligned to the access width; implementations may assume it.
-pub trait ConfigSpace {
+/// Reads of configuration space (the first 256 bytes of each function), which is all that
+/// a driver outside the kernel has. Offsets are aligned to the access width;
+/// implementations may assume it.
+pub trait ConfigRead {
     fn read32(&mut self, register: Register) -> u32;
+}
+
+/// Access to configuration space for its owner, who can also write.
+pub trait ConfigSpace: ConfigRead {
     fn write32(&mut self, register: Register, value: u32);
 
     /// Writes one aligned word at its byte offset, without writing its neighbor.
@@ -158,18 +167,18 @@ fn low_word(value: u32) -> u16 {
 }
 
 /// Reads the byte at `offset` through a dword access.
-pub fn read8(config: &mut impl ConfigSpace, address: Address, offset: u8) -> u8 {
+pub fn read8(config: &mut impl ConfigRead, address: Address, offset: u8) -> u8 {
     let dword = config.read32(address.register(offset & !3));
     low_byte(dword >> ((offset & 3) * 8))
 }
 
 /// Reads the word at `offset` (2-byte aligned) through a dword access.
-pub fn read16(config: &mut impl ConfigSpace, address: Address, offset: u8) -> u16 {
+pub fn read16(config: &mut impl ConfigRead, address: Address, offset: u8) -> u16 {
     let dword = config.read32(address.register(offset & !3));
     low_word(dword >> ((offset & 2) * 8))
 }
 
-fn probe(config: &mut impl ConfigSpace, address: Address) -> Option<Function> {
+fn probe(config: &mut impl ConfigRead, address: Address) -> Option<Function> {
     let id = config.read32(address.register(VENDOR_ID));
     let vendor_id = low_word(id);
     if vendor_id == INVALID_VENDOR || vendor_id == 0 {
@@ -203,7 +212,7 @@ pub struct Scan {
 }
 
 /// Fills `out` with every present function, in bus/device/function order.
-pub fn enumerate(config: &mut impl ConfigSpace, out: &mut [Function]) -> Scan {
+pub fn enumerate(config: &mut impl ConfigRead, out: &mut [Function]) -> Scan {
     let mut found = 0;
 
     for bus in 0..=u8::MAX {
@@ -241,7 +250,7 @@ pub fn enumerate(config: &mut impl ConfigSpace, out: &mut [Function]) -> Scan {
 }
 
 /// The command register.
-pub fn command(config: &mut impl ConfigSpace, address: Address) -> u16 {
+pub fn command(config: &mut impl ConfigRead, address: Address) -> u16 {
     low_word(config.read32(address.register(COMMAND)))
 }
 
@@ -462,7 +471,7 @@ pub struct Capability {
 /// The function's capabilities, in list order: at most `out.len()` and
 /// [`MAX_CAPABILITIES`]. Returns the count.
 pub fn capabilities(
-    config: &mut impl ConfigSpace,
+    config: &mut impl ConfigRead,
     address: Address,
     out: &mut [Capability],
 ) -> usize {

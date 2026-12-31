@@ -62,6 +62,8 @@ pub(crate) fn wake_as(process: ObjectId, args: [u64; 3]) -> Result<u64, CallErro
 /// IRQs may run during a call. The timer leaves the call running (S1),
 /// and the call releases every lock before yielding (S2).
 pub(crate) fn handle(number: u64, args: [u64; 6]) -> (u64, u64) {
+    #[cfg(feature = "test-udev-driver")]
+    crate::tests::hooks::note_user_call();
     match dispatch(number, args) {
         Ok(value) => (syscall::STATUS_OK, value),
         Err(CallError::Failed(error)) => (u64::from(error.code()), 0),
