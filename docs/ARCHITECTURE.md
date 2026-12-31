@@ -617,7 +617,7 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   applies the start plan using the fixture executable and recipe.
   `tests/kernel/linux-server` owns the shared fixture code and test server
   entry points. The launcher and service binaries are packed only in the
-  `linux-probe`, `linux-applets` and `linux-startup` test images.
+  `linux-probe`, `linux-applets`, `linux-startup` and `linux-io` test images.
   `system/device-manager/pci` owns PCI enumeration, the measurement of BARs,
   the validation and programming of message capabilities, the steps of a
   confirmed reset, and the checks before a function, its registers, or its

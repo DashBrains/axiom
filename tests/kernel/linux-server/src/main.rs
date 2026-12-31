@@ -13,13 +13,13 @@ use linux_core::Errno;
 use linux_core::calls::{
     AbortReason, CallContext, CallOutcome, GuestConfig, GuestState, LinuxCall, dispatch_syscall,
 };
-use linux_core::files::{ByteSink, CaptureSinks, FixtureTree, OutputStream};
+use linux_core::files::{CaptureSinks, FixtureTree};
 use linux_core::guest_memory::{GuestCopyError, GuestMemory};
 use linux_core::lifecycle::{EndCause, ExitStatus, FaultSource, GuestOutcome, TransportFailure};
 use linux_core::memory::{GuestAddr, MemoryLedger, VmEffect, VmExecError, VmExecutor};
 use linux_probe_fixture::{
-    FAULT_PROBE_ENTRY, REPEATS, check_image, emit, ledger, read_program, read_register_probe,
-    recipe, tree,
+    Capture, FAULT_PROBE_ENTRY, REPEATS, Terminal, check_image, ledger, read_program,
+    read_register_probe, recipe, tree,
 };
 use linux_server::{GuestAccess, Handler, RunOptions, serve};
 use user_runtime::abi::channel::ENDPOINT_RIGHTS;
@@ -27,7 +27,7 @@ use user_runtime::abi::conditions::Conditions;
 use user_runtime::abi::memory::AddressSpaceInfo;
 use user_runtime::abi::{AxiomError, Handle};
 use user_runtime::{
-    Deadline, MessageTransfer, Mutex, OwnedHandle, Start, WaitSet, channel_create, channel_send,
+    Deadline, MessageTransfer, OwnedHandle, Start, WaitSet, channel_create, channel_send,
     object_wait, write_all,
 };
 
@@ -80,7 +80,7 @@ fn serve_probe(
     let files = tree(&recipe().map_err(|_| AxiomError::InvalidImage)?, &image)?;
     let state = GuestState::new(GuestConfig::new(files.initial_cwd()))
         .map_err(|_| AxiomError::OutOfMemory)?;
-    let output = Arc::new(Mutex::new(CaptureSinks::new(16_384, 16_384)));
+    let output = Capture::new(CaptureSinks::new(16_384, 16_384));
     let sync = sync.map(Arc::new);
     let fill = if mode == b"setup-error" {
         // Leave handles free, but deny the control wait set its entries.
@@ -93,7 +93,7 @@ fn serve_probe(
         image,
         files,
         state,
-        output: Capture(Arc::clone(&output)),
+        output: output.clone(),
         ledger: None,
         sync: sync.clone(),
     };
@@ -153,17 +153,9 @@ fn serve_probe(
     if mode.is_empty()
         && let Ok(GuestOutcome::Exited(status)) = result
     {
-        emit(console, ("write-exit", status), &output.lock())?;
+        output.emit(console, ("write-exit", Terminal::Exit(status)))?;
     }
     Ok(())
-}
-
-struct Capture(Arc<Mutex<CaptureSinks>>);
-
-impl ByteSink for Capture {
-    fn write(&mut self, stream: OutputStream, bytes: &[u8]) -> Result<usize, Errno> {
-        self.0.lock().write(stream, bytes)
-    }
 }
 
 struct Probe {

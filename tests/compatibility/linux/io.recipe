@@ -1,0 +1,15 @@
+linux-fixture-v1
+cwd	/
+umask	022
+env	LC_ALL=C
+dir	0755	/bin
+dir	0755	/dev
+dir	0750	/fixture
+exe	0755	/bin/io-probe
+null	0666	/dev/null
+file	0640	/fixture/data	6162636465666768696a6b6c6d6e6f707172737475767778797a0a
+file	0640	/payload	6162636465666768696a6b6c6d0a6e6f707172737475767778797a0a
+case	io-files	files
+case	io-partial	partial
+case	io-memory	memory
+case	io-fault	terminal

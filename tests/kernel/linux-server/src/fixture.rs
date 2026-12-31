@@ -1,4 +1,4 @@
-//! Disk inputs for applet and startup cases.
+//! Disk inputs and placement for Linux fixture cases.
 
 use alloc::vec::Vec;
 use linux_recipe::{FixtureRecipe, MAX_RECIPE_BYTES};
@@ -17,7 +17,7 @@ pub struct Fixture {
 }
 
 impl Fixture {
-    /// Select an applet or startup case from the kernel test's start argument.
+    /// Select an applet or owned probe case from the kernel test's start argument.
     pub fn for_mode(mode: &'static [u8]) -> Option<Self> {
         let case = core::str::from_utf8(mode).ok()?;
         match case {
@@ -36,6 +36,12 @@ impl Fixture {
                 } else {
                     0x80_0000
                 },
+            }),
+            "io-files" | "io-partial" | "io-memory" | "io-fault" => Some(Self {
+                program: "disk/io-probe",
+                recipe: "disk/io.recipe",
+                case,
+                bias: 0,
             }),
             _ => None,
         }

@@ -147,10 +147,10 @@ prints how many of all cases ran on the last line.
 
 | Command | Result |
 | --- | --- |
-| `tools/ci.sh linux-reference` | Run the harness tests and both Linux suites. A fixture outage or an absent Linux leg fails the comparison. |
+| `tools/ci.sh linux-reference` | Run the harness tests and all four Linux suites. A fixture outage or an absent Linux leg fails the comparison. |
 | `python3 -B tests/compatibility/linux/reference.py fetch` | Fetch or verify the pinned executable in the private cache. |
-| `python3 -B tests/compatibility/linux/reference.py compare applets REFERENCE CANDIDATE` | Validate both complete frame streams and compare output and exit status. Use `probe` for the owned probe. |
-| `tests/compatibility/linux/build-probe.sh lint` | Run Clippy for the freestanding Linux probe. |
+| `python3 -B tests/compatibility/linux/reference.py compare applets REFERENCE CANDIDATE` | Validate both complete frame streams and compare output and exit status. Use `probe`, `startup` or `io` for the owned probes. |
+| `tests/compatibility/linux/build-probe.sh lint` | Run Clippy for the freestanding Linux probes. |
 
 ### Linux compatibility in Axiom
 
@@ -175,22 +175,27 @@ protection and ticket copies. A
 second source-built probe verifies that an `ARCH_SET_FS` result reaches
 the hardware FS base. The case runs on one CPU by default.
 
-Run `tools/test-serial.sh linux-applets linux-startup` for the applet
-and startup comparisons. Each run uses a separate read-only FAT32
-volume with the suite's executable and recipe. The service gets file
-content, paths and modes from the recipe and starts with fresh state.
-The startup program reports initial stack, auxv and TLS properties and
-checks the raw thread exit status. The launcher uses two PIE biases.
-The runner checks every frame against the Linux reference, and the
+Run `tools/test-serial.sh linux-applets linux-startup linux-io` for the
+applet, startup and I/O comparisons. Each suite uses a private read-only
+FAT32 volume with its executable and recipe. The service builds a
+fresh file tree from the recipe for each guest. The startup program
+reports stack, auxv and TLS properties and exercises raw thread exit.
+The runner verifies the spacing of live stdout buffer addresses across
+the two PIE placements. The I/O probe reports named syscall outcomes,
+record fields, partial transfers, mapping contents and a terminal
+unmapped write. The runner compares the frames against Linux. The
 kernel checks resources after each guest. These cases use one CPU by
 default.
 
-The applet case verifies BusyBox in a private cache under `target/`.
-Missing bytes trigger the bounded fetch. An unavailable fixture fails
-`linux-applets`, and other selected cases still run. The independent Linux
-reference job and the QEMU jobs keep the fixture in private job scratch.
-A runner-owned machine-local cache keyed by the fixture lock would let
-CI reuse the checked binary across jobs without exporting it.
+The applet case checks the pinned BusyBox executable in a private cache.
+The cache and the applet disk live under `RUNNER_TEMP` in CI and under
+`target` for local runs. A cache miss requires access to
+`auth.docker.io` and `registry-1.docker.io`. Network timeouts, HTTP
+408 and 429, and server errors retry with growing pauses within a
+90-second budget. A size or digest mismatch fails immediately. The
+required QEMU checks and the release depend on that fetch. During an
+outage, rerun the failed jobs once registry access returns. Keep the
+fixture checks enabled.
 
 ### Delegated process cases
 

@@ -49,7 +49,7 @@ def provision_iso():
             return checked(read_bounded(iso, ISO_PIN["size"]), ISO_PIN, "Alpine ISO")
     except FileNotFoundError:
         try:
-            iso = retry_download(lambda: get(ISO_URL, ISO_PIN["size"]), ISO_ATTEMPT_SECONDS)
+            iso = retry_download(lambda: get(ISO_URL, ISO_PIN["size"]), ISO_ATTEMPT_SECONDS, (1, 2))
         except FixtureUnavailable as error:
             raise LegUnavailable(f"Alpine ISO unavailable: {error}") from error
         checked(iso, ISO_PIN, "Alpine ISO")
@@ -61,7 +61,7 @@ def bundle(suite, binary):
     output = io.BytesIO()
     with tarfile.open(fileobj=output, mode="w") as archive:
         for name in ("reference.py", "fixture.py", "frames.py", "recipe.py", "qemu_leg.py",
-                     "processes.py", "busybox.lock.json", f"{suite}.recipe"):
+                     "processes.py", "fault.py", "busybox.lock.json", f"{suite}.recipe"):
             archive.add(HERE / name, f"tests/compatibility/linux/{name}", recursive=False)
         program = tarfile.TarInfo("binary")
         program.size = len(binary)

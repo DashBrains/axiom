@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import platform
 import resource
+from time import monotonic
 import signal
 import stat
 import subprocess
@@ -18,6 +19,7 @@ from fixture import (
     BadFixture, FixtureUnavailable, HERE, caller_uid, checked, fetch, load_lock, open_fixture,
     read_bounded, scratch_directory,
 )
+from fault import FaultTrace
 from frames import MAX_OUTPUT, FrameError, compare, encode
 from processes import STOP_SIGNALS, process_group, scratch_tree, stop_on_signal
 from qemu_leg import LegUnavailable, check_tools, run_qemu
@@ -60,6 +62,8 @@ def stage(root, recipe, binary):
 
 
 def capture(root, recipe, case):
+    trace = FaultTrace() if case.name == "io-fault" else None
+
     def enter_chroot():
         os.chroot(root)
         os.chdir(recipe.cwd)
@@ -67,6 +71,8 @@ def capture(root, recipe, case):
         os.umask(recipe.umask)
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_OUTPUT + 1, MAX_OUTPUT + 1))
+        if trace:
+            trace.enable()
 
     args = (str(recipe.executable), *case.args)
     with (host_path(root, recipe.null).open("rb") as stdin,
@@ -75,7 +81,13 @@ def capture(root, recipe, case):
         with process_group(args, env=recipe.env, stdin=stdin, stdout=stdout, stderr=stderr,
                            preexec_fn=enter_chroot) as child:
             try:
-                status = child.wait(timeout=CASE_SECONDS)
+                if trace:
+                    terminal = trace.signal_result(child, monotonic() + CASE_SECONDS)
+                else:
+                    status = child.wait(timeout=CASE_SECONDS)
+                    if status < 0:
+                        raise FrameError(f"{case.name}: Linux case died with signal {-status}")
+                    terminal = bytes((0, status))
             except subprocess.TimeoutExpired as error:
                 raise FrameError(f"{case.name}: Linux case timed out") from error
 
@@ -85,9 +97,7 @@ def capture(root, recipe, case):
         err = stderr.read(MAX_OUTPUT + 1)
     if len(out) > MAX_OUTPUT or len(err) > MAX_OUTPUT:
         raise FrameError(f"{case.name}: Linux case exceeded output limit")
-    if status < 0:
-        raise FrameError(f"{case.name}: Linux case died with signal {-status}")
-    return encode(case.name, out, err, bytes((0, status)))
+    return encode(case.name, out, err, terminal)
 
 
 def run(recipe, binary):
@@ -109,13 +119,15 @@ def main():
     commands.add_parser("fetch", help="verify and cache BusyBox")
     commands.add_parser("check-host", help="check whether the Linux leg can run here")
     runner = commands.add_parser("run", help="run one recipe on Linux and emit its frames to stdout")
-    runner.add_argument("suite", choices=("applets", "probe", "startup"))
+    runner.add_argument("suite", choices=("applets", "probe", "startup", "io"))
     runner.add_argument("binary", type=Path, help="path to the verified applet or locally built probe")
     runner.add_argument("--qemu-guest", action="store_true", help=argparse.SUPPRESS)
     comparator = commands.add_parser("compare", help="validate and compare two complete frame streams")
-    comparator.add_argument("suite", choices=("applets", "probe", "startup"))
+    comparator.add_argument("suite", choices=("applets", "probe", "startup", "io"))
     comparator.add_argument("reference", type=Path)
     comparator.add_argument("candidate", type=Path)
+    comparator.add_argument("--axiom", action="store_true",
+                            help="apply the documented Axiom I/O differences")
     args = parser.parse_args()
 
     try:
@@ -139,7 +151,10 @@ def main():
             else:
                 run(recipe, binary)
         else:
-            compare(args.reference, args.candidate, tuple(case.name for case in recipe.cases))
+            if args.axiom and args.suite != "io":
+                raise FrameError("the Axiom differences apply only to the I/O probes")
+            differences = HERE / "io.axiom.tsv" if args.axiom else None
+            compare(args.reference, args.candidate, tuple(case.name for case in recipe.cases), differences)
             print(f"{args.suite}: {len(recipe.cases)} case results match")
     except FixtureUnavailable as error:
         print(f"fixture unavailable: {error}", file=sys.stderr)

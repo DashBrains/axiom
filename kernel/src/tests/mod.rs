@@ -162,7 +162,8 @@ mod limits;
 #[cfg(any(
     feature = "test-linux-probe",
     feature = "test-linux-applets",
-    feature = "test-linux-startup"
+    feature = "test-linux-startup",
+    feature = "test-linux-io"
 ))]
 mod linux_probe;
 #[cfg(any(
@@ -539,6 +540,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-linux-probe") as usize
     + cfg!(feature = "test-linux-applets") as usize
     + cfg!(feature = "test-linux-startup") as usize
+    + cfg!(feature = "test-linux-io") as usize
     + cfg!(feature = "test-limits") as usize
     + cfg!(feature = "test-fault-wait") as usize
     + cfg!(feature = "test-msg-call") as usize
@@ -763,6 +765,11 @@ fn run_selected_case(acpi_root: Option<u64>) {
     linux_probe::run_fixtures("linux-applets", &["echo", "ls", "cat", "missing"]);
     #[cfg(feature = "test-linux-startup")]
     linux_probe::run_fixtures("linux-startup", &["startup-low", "startup-high"]);
+    #[cfg(feature = "test-linux-io")]
+    linux_probe::run_fixtures(
+        "linux-io",
+        &["io-files", "io-partial", "io-memory", "io-fault"],
+    );
     #[cfg(feature = "test-tickets")]
     tickets::run();
     #[cfg(feature = "test-tickets-stop")]
