@@ -253,6 +253,8 @@ mod shm_negative;
 pub(crate) mod smp_ipc;
 #[cfg(feature = "test-smp-lock")]
 pub(crate) mod smp_lock;
+#[cfg(feature = "test-smp-unmap")]
+pub(crate) mod smp_unmap;
 #[cfg(feature = "test-spawn")]
 mod spawn;
 #[cfg(feature = "test-spawn")]
@@ -477,7 +479,8 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-smp-lock") as usize
     + cfg!(feature = "test-cpu-data") as usize
     + cfg!(feature = "test-exceptions") as usize
-    + cfg!(feature = "test-smp-ipc") as usize;
+    + cfg!(feature = "test-smp-ipc") as usize
+    + cfg!(feature = "test-smp-unmap") as usize;
 const _: () = match SELECTED_CASES {
     _ if cfg!(feature = "lint-all-cases") => (),
     0 | 1 => (),
@@ -488,7 +491,8 @@ const _: () = match SELECTED_CASES {
 #[cfg(any(
     feature = "test-cpu-data",
     feature = "test-exceptions",
-    feature = "test-smp-lock"
+    feature = "test-smp-lock",
+    feature = "test-smp-unmap"
 ))]
 fn read_step(case: &str) -> u8 {
     crate::console::println!("test {case}: which step?");
@@ -656,6 +660,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     exceptions::run();
     #[cfg(feature = "test-smp-ipc")]
     smp_ipc::run();
+    #[cfg(feature = "test-smp-unmap")]
+    smp_unmap::run();
 
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]

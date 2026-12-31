@@ -400,7 +400,9 @@ These notes cover the implementation through 0.8.0. The
   lowest changed word after it. It skipped calls in which the clock advanced, unless they had the same
   depth in each run. It also skipped calls in which a test hook ran, because a hook can run a whole
   second call on the same stack. The page fault was not measured with the others. `spawn` was measured
-  again for the start record, which takes 48 of its bytes.
+  again for the start record, which takes 48 of its bytes. The table is older than the atomic copies and
+  page-table entries. A comparison before and after them showed `spawn` unchanged, and up to 424 bytes
+  more on the other paths that copy user memory or change a mapping.
 
   | Path | Bytes |
   | --- | --- |
@@ -726,6 +728,18 @@ These notes cover the implementation through 0.8.0. The
   real interrupt. CPU 1 never runs. A check sets its bit in the idle mask and counts its nudges. Most
   checks stop the timer, so a lost wake hangs the case until the limit of the harness. The boot CPU never
   nudges itself for the kernel thread, so the case counts the calls of `work_for_kernel_thread`.
+- `smp-unmap` boots six times, also with the number of a step. It has one CPU, and hooks do what another one
+  would do: change a mapping between a fault and the first hold of its handler, set the accessed and the dirty bit
+  between a load and a store of an entry, and write to a page after a chosen word of a copy.
+  `change_in_fault` runs a program, and returns how many faults and drops of a translation there were. The later
+  boots damage the page tables or free some that a CPU uses, and have to panic.
+- Change a page-table entry only through `Slot` in `arch/x86_64/paging/entries.rs`, and user memory only
+  through `UserBytes` beside it. A Rust reference to the bytes of a page that a program can write is a bug, also
+  in a test hook. Use `memory::peek_user` and `memory::poke_user` there.
+- To see how long the kernel holds a lock, read the time-stamp counter in `Lock::lock` and in the drop of its
+  guard, in a copy of the tree. Start QEMU with `-icount shift=0,sleep=off` to count instructions instead of time,
+  because a single hold can take 1 to 3 ms only since the emulator translates new code in it.
+  [ADR 0062](adr/0062-several-cpus.md#the-longest-holds) has the longest holds.
 - The host tests of `kernel/cpu-state/` run small models of the idle steps, the switch, and the
   request for a confirmation in every order. Each model also has wrong variants, and a test expects
   that every one of them fails. If you change a rule of the crate, change the model with it.

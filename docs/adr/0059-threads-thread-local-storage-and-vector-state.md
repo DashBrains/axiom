@@ -182,10 +182,14 @@ the program.
    permissions after that change decide at once.
 3. If they allow the access, the thread waits in the common form for the end of that change, returns
    to the same instruction, and tries again.
-4. If they do not, if the range is being unmapped, or if there is no such change, the fault is real
-   and ends the process.
+4. If they do not, or if the range is being unmapped, the fault is real and ends the process.
+5. If there is no such change, the same hold compares the record of the mapping with the entry in the
+   page tables. If both allow the access, only the translation of this CPU was old. The handler drops it,
+   and the thread tries again. [ADR 0062](0062-several-cpus.md#faults-on-old-translations) has every case.
+   In all others the fault is real.
 
-So a later change can hide no fault. The wait allocates nothing, and a mark ends it.
+The thread waits for the end of one change only. A change that is over before the first hold counts as if it
+had come before the access. The wait allocates nothing, and a mark ends it.
 
 The mark on a range is one bit today. It also gets the permissions after the change, which are none
 for an unmap. ADR 0045 lets every fault in a marked range wait, and gets the sentence "A fault waits
@@ -669,7 +673,7 @@ Every case passes after each step, and each step is right without the next one.
 
 | Decision | Owner | Deadline |
 | --- | --- | --- |
-| Faults on old translations, turns at a file, and the three points below | Work on several CPUs | With that work |
+| Turns at a file, and the two points below | Work on several CPUs | With that work |
 
 ADR 0063 has settled which right ends a process, and that no call ends one thread.
 
@@ -678,9 +682,6 @@ These points are right on one CPU, because kernel code is not preempted. Several
 - **The mark after an interrupt.** Only an interrupt that switched threads looks for the mark today.
   Another CPU can mark a thread that runs in user mode, so then every return to user mode has to
   look, and the mark has to interrupt that CPU.
-- **The start of a fault.** A change of a mapping can end between the fault and the first hold of
-  its handler. The handler then finds no change and takes the fault for a real one. It has to look
-  again whether the page now allows the access.
 - **Endpoints in a queue that is released.** An endpoint leaves the queue of another one in one
   hold, and its own reference is dropped in a later one. Another CPU can put handles into its queue
   in between. The bound of 63 has to hold for that order too. The same is true of the handles of a
@@ -718,7 +719,7 @@ the kernel has counted, on the default CPU and on `max`.
 | 2 | An early wake of `sleep`. A handle closed before and during the park, while another handle keeps the endpoint alive. | `sleep` ends early. Registrations removed by handle. |
 | 2 | A stop and a teardown with full tables | An allocation |
 | 3 | `threads`: the first thread leaves first, the last one ends the process with 0, one of three faults, `exit` beside a created thread for which a sibling waits, and 200 threads in turn without a handle | A stopped thread that keeps its slot or object |
-| 2 with a hook, 3 | A sibling loads from, stores to, and runs code in a range during a map, a protect, and an unmap of several groups, also while changes repeat. | A fault that ignores the permissions after the change, or one that a later change hides |
+| 2 with a hook, 3 | A sibling loads from, stores to, and runs code in a range during a map, a protect, and an unmap of several groups, also while changes repeat. | A fault that ignores the permissions after the change, or a wait for more than one change |
 | 3 | Two threads in `memory_create`, in the heap, and at one endpoint | Pages found through the process |
 | 3 | `threads-negative`: each failure row, pairs where the first wins, and each limit | Rows in another order |
 | 3 | Each thread keeps its thread pointer across switches, and sees a new one directly after the call. | The base not loaded |

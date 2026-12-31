@@ -8,6 +8,8 @@ use super::{Frame, MEMORY, MemoryError, to_usize};
 
 /// Pages cleared in one hold of the memory lock.
 pub(crate) const CLEAR_GROUP: u64 = 64;
+/// Frames given back in one hold of the memory lock.
+const RELEASE_GROUP: usize = 4096;
 
 /// A fixed number of pages, all promised by the frame allocator from the
 /// start. The frames go back when this is dropped, so no page table may still
@@ -123,20 +125,30 @@ impl Drop for Pages {
         #[cfg(feature = "user-page-hooks")]
         crate::tests::hooks::pages_dropped();
 
-        let mut memory = MEMORY.lock();
-        let Some(memory) = memory.as_mut() else {
-            return;
-        };
+        let missing = self.missing();
+        loop {
+            let mut memory = MEMORY.lock();
+            let Some(memory) = memory.as_mut() else {
+                return;
+            };
 
-        memory.frames.end_promise(self.count, self.missing());
-        for frame in self.frames.drain(..) {
-            // The allocator refuses only a frame that it did not hand out,
-            // and then keeps it out of use (F6).
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "a drop cannot act on a refused frame, which stays in use"
-            )]
-            let _ = memory.frames.free(frame);
+            let kept = self.frames.len().saturating_sub(RELEASE_GROUP);
+            for frame in self.frames.drain(kept..) {
+                // The allocator refuses only a frame that it did not hand out,
+                // and then keeps it out of use (F6).
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "a drop cannot act on a refused frame, which stays in use"
+                )]
+                let _ = memory.frames.free(frame);
+            }
+            if kept == 0 {
+                // The list goes first, so the lists of all objects stay as small as
+                // the number of their frames says (G2).
+                self.frames = Vec::new();
+                memory.frames.end_promise(self.count, missing);
+                return;
+            }
         }
     }
 }

@@ -182,6 +182,12 @@ readonly x86_session_table=(
     'exceptions-8|self|step|-|-|-|boot 8: the handler of an NMI cannot go back to a program'
     'exceptions-9|self|step|-|-|-|boot 9: a debug trap at the return to a program panics'
     'smp-ipc|self|batch|-|-|-|wakes, marks, and ends at each point of a switch and of the idle steps'
+    'smp-unmap|self|step|-|-|-|boot 1: faults on old translations, entries and memory that change meanwhile, and the roots of a CPU'
+    'smp-unmap-2|self|step|-|-|-|boot 2: an entry with more access than its record panics'
+    'smp-unmap-3|self|step|-|-|-|boot 3: so does a page without a record'
+    'smp-unmap-4|self|step|-|-|-|boot 4: and a record without its page'
+    'smp-unmap-5|self|step|-|-|-|boot 5: page tables that a CPU uses are not freed'
+    'smp-unmap-6|self|step|-|-|-|boot 6: nor are those that it is about to use'
     'framebuffer-panic|self|screen|-|-|-|a panic interrupts a framebuffer write and appears below the boot log'
     'framebuffer-boot|normal|screen|-|-|-|the production image shows its boot log through shell startup without a serial port'
 )
@@ -1185,6 +1191,16 @@ check_case() {
             expect_lines '^smp-ipc: .* ok$' 21
             expect_lines '^test smp-ipc: 21 checks passed$' 1
             ;;
+        smp-unmap)
+            expect_status "$status_success"
+            expect_lines 'KERNEL PANIC' 0
+            expect_lines '^smp-unmap: .* ok$' 23
+            expect_lines '^test smp-unmap: 23 checks passed$' 1
+            ;;
+        smp-unmap-2) expect_one_panic 'the page tables at 0x[0-9a-f]+ allow UserAccess \{ writable: true, executable: false \} at 0x[0-9a-f]+, whose record is Some\(ReadOnly\) \(P3\)' ;;
+        smp-unmap-3) expect_one_panic 'the page tables at 0x[0-9a-f]+ allow UserAccess \{ writable: true, executable: false \} at 0x[0-9a-f]+, whose record is None \(P3\)' ;;
+        smp-unmap-4) expect_one_panic 'the page tables at 0x[0-9a-f]+ have no page at 0x[0-9a-f]+, whose record is ReadOnly \(P3\)' ;;
+        smp-unmap-[56]) expect_one_panic 'the page tables at 0x[0-9a-f]+ go while a CPU uses them \(P7\)' ;;
         breakpoint)
             expect_status "$status_success"
             expect_lines '^EXCEPTION: BREAKPOINT at 0x[0-9a-f]+$' 1

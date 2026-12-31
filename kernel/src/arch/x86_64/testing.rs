@@ -183,6 +183,6 @@ pub(crate) fn overflow_stack() -> ! {
 pub(crate) fn activate_bad_root() -> ! {
     // SAFETY: the root is not frame-aligned, so `switch_root` refuses it
     // before writing CR3.
-    unsafe { super::switch_address_space(0x1001) };
+    unsafe { super::switch_address_space(super::cpu_index(), 0x1001) };
     unreachable!("switch_root returned from a root that is not a frame");
 }

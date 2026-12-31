@@ -83,8 +83,8 @@ impl HiddenUserHalf {
     pub(crate) fn new(root: u64) -> Self {
         let kernel = memory::kernel_root().expect("kernel root");
         // SAFETY: the kernel's own table maps the running code, stack, and
-        // data (P6).
-        unsafe { arch::switch_address_space(kernel) };
+        // data (P6). Kernel code keeps its CPU, and no handler loads a root (S1).
+        unsafe { arch::switch_address_space(arch::cpu_index(), kernel) };
         Self { root }
     }
 }
@@ -92,8 +92,8 @@ impl HiddenUserHalf {
 impl Drop for HiddenUserHalf {
     fn drop(&mut self) {
         // SAFETY: the running thread's address space is live for as long as
-        // the thread runs, and shares the kernel half (P6).
-        unsafe { arch::switch_address_space(self.root) };
+        // the thread runs, and shares the kernel half (P6). The CPU is as above.
+        unsafe { arch::switch_address_space(arch::cpu_index(), self.root) };
     }
 }
 

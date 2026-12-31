@@ -44,6 +44,7 @@ pub(crate) mod address_space;
 pub(crate) mod conditions;
 pub(crate) mod device;
 pub(crate) mod memory_object;
+pub(crate) mod page_fault;
 pub(crate) mod reaper;
 pub(crate) mod wait;
 pub(crate) mod wait_set;

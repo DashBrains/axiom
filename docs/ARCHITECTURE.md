@@ -77,8 +77,11 @@ out of order or in an interrupt handler, or held at a switch or at the return to
 
 The kernel uses one CPU. It already keeps the data of a CPU, its task state segment, and its
 emergency stacks once for each of up to 8 CPUs, and finds them by the index in the task register.
-The crate `cpu-state` has the claims of threads and the mask of idle CPUs. It also has the records
-that later say which CPUs can still use an address space. Nothing but its tests uses those yet.
+The crate `cpu-state` has the claims of threads, the mask of idle CPUs, and the page tables that each CPU
+uses or is about to use. The kernel looks at the last ones before it frees the page tables of a program.
+The crate also has the counters with which a CPU will ask others to drop old translations. Nothing but its
+tests uses those yet. A page-table entry changes in one atomic operation, because the page walker of another
+CPU can set bits in it meanwhile.
 [Several CPUs behind one kernel lock](adr/0062-several-cpus.md) has the design for more CPUs and
 names what is built. [Invariants I4, I7, and S4](invariants.md) have the present rules.
 
@@ -128,7 +131,8 @@ handles, buffers, and objects and takes effect in one hold of the object lock.
 It copies through the kernel's own mapping of physical memory and never uses a
 user address. If a page of a buffer is absent, the call releases the lock, waits,
 and checks everything again. So another thread of the program can change a buffer or
-close a handle meanwhile, and the call sees it. File calls and frame sends do their
+close a handle meanwhile, and the call sees it. Each byte is read or written once, with atomic
+accesses, so the program can also change a buffer in the middle of a copy. File calls and frame sends do their
 device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 

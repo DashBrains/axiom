@@ -34,7 +34,8 @@ use crate::arch::user::{UserEntry, UserFault};
 #[cfg(feature = "qemu-test")]
 use crate::ipc;
 use crate::ipc::calls::allocate_one;
-use crate::objects::address_space::{self, AddressSpace, Fault};
+use crate::objects::address_space::{self, AddressSpace};
+use crate::objects::page_fault::{self, Fault};
 use crate::objects::reaper::{self, Teardown};
 use crate::objects::{
     self, Delegation, HandleRef, Object, ObjectArena, PROCESS_HANDLES, PROCESS_THREADS, Process,
@@ -719,7 +720,7 @@ pub(crate) fn page_fault(fault: UserFault, access: Permissions) {
     );
 
     let decision = match (scheduler::running_process(), fault.address) {
-        (Some(id), Some(address)) => address_space::wait_for_change(id, (address, access)),
+        (Some(id), Some(address)) => page_fault::decide(id, (address, access)),
         _ => Fault::Real,
     };
     if decision == Fault::Real {
