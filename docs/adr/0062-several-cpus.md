@@ -25,10 +25,11 @@ lock. This record keeps all of that and says how.
 | Start of other CPUs, nudges, and the halt for panic and reboot | Built on x86-64. Secondary CPUs idle. The boot CPU runs all scheduled threads. |
 | Confirmation after taking away page access | Built on x86-64 for unmap, protect, device register withdrawal, and direct I/O port grants and withdrawal. The counters and memory-order models are in `cpu-state`. |
 | Kernel thread waits | Kernel diagnostics use a bounded ring. Console, disk, and peer waits advance independent work. FAT32 grows a file in disk turns, and device withdrawal polls for replies between reset rounds. |
+| [COM1 receiver](#serial-receiver-before-secondary-scheduling) | Built on x86-64. Claim, read, return, and transmit status polling can run on any CPU. The boot CPU still takes COM1 interrupts and runs all scheduled threads. |
 | Everything else below, unless a row names other work | Decided here, not built |
 | Run queues for each CPU, and finer locks | Later, with the performance gate, if its measurements ask for them |
 | Affinity, CPU limits, classes, and which wake takes the CPU from a program | Later, with jobs and quotas in the Service boundary stage |
-| The `syscall` entry, without data relative to `gs` | Later, with [ADR 0050](0050-exceptions-and-foreign-execution.md#syscall-without-swapgs) in the Mechanisms stage |
+| The `syscall` entry, without data relative to `gs` | Built on x86-64 with [ADR 0050](0050-exceptions-and-foreign-execution.md#syscall-without-swapgs): per-CPU entry stubs, per-CPU `IA32_LSTAR`, and `IA32_STAR`/`IA32_FMASK` comparison at secondary bring-up. |
 | All of this on ARM64 | Later, with ARM64 user mode in the Service boundary stage |
 
 CPUs that come or go after boot, NUMA, x2APIC mode, and stopping the tick of an idle CPU are not
@@ -71,7 +72,7 @@ included. No system call is new, and none changes its arguments or results.
 | Channels, queues, calls, and lists of waiting threads | Console and screen: their locks |
 | Owners and waiting threads of turns | The file system and the disk: the turn |
 | Every change that combines these with a row on the right | The reaper's list, kernel stack slots: small locks that are taken inside a hold |
-| | Data of one CPU, ticks, the input ring, and confirmations: atomics |
+| | Data of one CPU, ticks, and confirmations: atomics. The input ring has atomic indices, a receiver lock for the producer, and an input lock for the consumer. |
 
 The scheduler keeps its own lock because the timer needs it, as [ADR 0048](0048-jobs-and-quotas.md) says.
 No interrupt handler takes the kernel lock. Code that runs after a handler has acknowledged an interrupt
@@ -112,6 +113,7 @@ A CPU that waits for the kernel lock also waits for whatever its holder waits fo
 | Page tables for a new mapping or a protect, prepared for the whole range at once | Up to 514 tables, about 2 MiB to clear | 414,000 | 2.4 million |
 | First hold of a full-window protect that also prepares page tables | 256 mappings and 514 new page tables | 464,850 | Not measured for the combined hold |
 | One message | 8 KiB | Below 30,000 | 371,000 |
+| A ticketed memory copy | 8 KiB, unaligned across three pages on each side | 5,941 for a read, 5,940 for a write | 82,048 for a read, 82,052 for a write, without debug info |
 | The load of one segment of a program, under `MEMORY` | Up to 120 pages, 480 KiB, in one copy | 67,000 | 153,000 |
 | Memory for an object, under `MEMORY` | 64 frames to clear, 256 KiB | 42,000 | 90,000 |
 | Release of a large object, under `MEMORY` | 4,096 of up to 131,072 frames | 529,000. All in one hold took 18.5 million. | 3.2 million |
@@ -255,7 +257,7 @@ A CPU takes a lock only if it comes later in this list than every lock it holds.
 | 7 | Scheduler, kernel stack slots, reaper lists, the fault-port ticket counter, locks of test kernels | One at a time |
 | 8 | Input consumer, console, screen | One at a time |
 | 8.5 | Console diagnostic ring | The producer releases it before output. The panic reader takes no lock. |
-| 9 | The lock of an interrupt source | Always with interrupts off, and the only one a handler takes from ring 0 |
+| 9 | The COM1 receiver or one MSI-X source | Always with interrupts off. A returning handler can take only a rank-9 source lock. |
 
 A thread that waits for a turn or for a confirmation, parks, switches, or returns to user mode holds none
 of them.
@@ -384,9 +386,10 @@ between the switch to 64-bit mode and the load of the IDT has no defined result.
 maskable interrupts are off, the kernel sends no NMI to a CPU that has not reported, and only the
 hardware could.
 
-**What has to be equal:** `CR0`, `CR4`, `EFER`, and `IA32_PAT` after the setup; with [ADR
-0050](0050-exceptions-and-foreign-execution.md#syscall-without-swapgs) also `IA32_SYSENTER_CS`,
-`IA32_STAR`, and the mask for `syscall`, while `IA32_LSTAR` differs on purpose; the CPUID features that
+**What has to be equal:** `CR0`, `CR4`, `EFER`, and `IA32_PAT` after the setup; `IA32_SYSENTER_CS`,
+`IA32_STAR`, and `IA32_FMASK` for `syscall` ([ADR
+0050](0050-exceptions-and-foreign-execution.md#syscall-without-swapgs)), while `IA32_LSTAR` differs on
+purpose per CPU; the CPUID features that
 the kernel or its programs use, the `MXCSR` mask, `RDRAND`, and the address widths; the mode and address
 of the local APIC. A CPU that differs halts, and the others go on. The memory type registers (MTRRs) are
 not compared. The firmware must set them alike, see [Not checked](#not-checked). The kernel clears
@@ -476,9 +479,8 @@ it in one atomic operation. It nudges that CPU only if this operation changed th
 otherwise chooses again, until the mask is empty. **A wake of *n* threads takes up to *n* idle CPUs in
 this way.** An interrupt handler takes one, because it stores a byte, or a count and then the bit of its
 source (ADR 0061), and does not know who waits. If that makes several threads ready, the CPUs that leave
-pass the nudge on until one finds nothing. The handler needs no lock, because the scheduler checks the
-byte, the count, or the bit as the condition of the wait. A parked thread has no CPU here, so the handler
-looks for none.
+pass the nudge on until one finds nothing. The handler releases its source lock before looking at the
+idle mask. The scheduler checks the byte, the count, or the bit as the condition of the wait.
 
 ### Work for the kernel thread
 
@@ -486,7 +488,8 @@ Only the boot CPU can do it. **Whoever has such work stores it, makes a full fen
 CPU if its bit is set.** The bit stays set, because a clear one would mean that a user thread is ready.
 The sources are the last step of a switch that left a stopped thread, a process or another object that
 goes onto the reaper's list, a device whose reset begins, a turn that is handed to the kernel thread, and
-a kernel wake from another CPU, which sets the wake flag. A device that only waits for a tick is no work.
+a kernel wake from another CPU, which sets the wake flag. Returning COM1 can
+publish console bytes and requests a kernel wake after releasing the receiver. A device that only waits for a tick is no work.
 
 The kernel thread halts in three places. Each follows the steps above with the bit of the boot CPU.
 
@@ -807,10 +810,12 @@ volume before it hands over the disk. The change's error takes precedence if the
 turn validates or searches up to 1,024 FAT entries, stages one cluster of up
 to 32 KiB, or publishes the new size. The original chain and size stay visible
 through another description until publication. Each prepared cluster is zeroed
-and linked to a detached chain. An intervening sync can flush but leaves the
-volume unclean while staging is active. A stop between turns gives the old
-size and a detached chain that the checker counts as lost. The last turn
-clears any gap in the old last cluster, attaches the staged chain, publishes
+and linked to a detached chain. An intervening sync flushes and records its
+request to restore the clean flag. The last growth completes that request
+after publication or cancellation if no ordinary write intervened. A stop
+between turns gives the old size and a detached chain that the checker counts
+as lost. The last turn clears any gap in the old last cluster, attaches the
+staged chain, publishes
 the size, and syncs. A cut in this last turn has the ordinary FAT32 limits,
 including a chain longer than the entry says.
 
@@ -826,6 +831,22 @@ The ext4 writer already grows by making a hole and clearing at most the old
 last block. It can return `More` to finish an earlier shortening first. The
 kernel mounts FAT32 and the ext4 behavior is exercised by host tests.
 
+### Remaining single-turn disk operations
+
+These bounds describe the current implementation. Dividing these operations
+into shorter turns remains open.
+
+| File operation | Bound in one disk turn |
+| --- | --- |
+| First ordinary free-space count, and later allocation searches | The first allocation that needs a free count scans all FAT entries. A search for one free cluster can also scan the volume. Both examine up to 268,435,444 clusters. A multi-cluster allocation may make another search for each cluster it takes. |
+| Read and overwrite | A program moves up to 1 KiB of data in one call. A cold chain validation and a seek each walk up to 8,388,608 clusters for a 32-bit file size and 512-byte clusters. |
+| Write past the end | A seek can leave a gap of nearly 4 GiB to allocate and zero in one turn. |
+| Shrink, unlink, truncating open, and rename over a file | A validation or free walk can visit up to 8,388,608 file clusters. Freeing each cluster updates up to two FAT copies. |
+| Directory lookup, listing, and long-name creation | One scan visits up to 4,096 slots. One readdir index takes one turn. Long-name alias selection can scan those slots for each of 999 candidates, for up to 4,091,904 slot visits. |
+| Path resolution | A path occupies up to 256 bytes and names up to 16 normalized components. A lookup at each component can inspect 4,096 directory slots. |
+| Read an executable | The loader reads up to 120 pages, or 480 KiB, in one turn. FAT32 also validates the file chain. |
+| Sync | Up to two device flushes and two FAT sector updates to set the clean flag. A sync during staged growth flushes without setting the flag. |
+
 ## Console output
 
 A program's `write` holds the console for its bytes. Each call returns after the
@@ -835,52 +856,65 @@ those calls. Once a write has copied its input, it can finish after the close
 or mark that follows. It finishes before its process settles.
 
 Diagnostics from the reaper, device teardown, and service exit reports go
-through a ring of 16 records of up to 256 bytes. Producers format first, take
-only the short producer lock, and publish a whole record. A full ring or
-oversized diagnostic drops the record and increments the count carried by the
-next record that fits. The console owner drains at most one ringful before and
-after each normal write. The kernel thread also tries to drain the ring between
-turns when the console is free. A shell write stays synchronous and dispatches
+through a ring of 16 records of up to 320 bytes. Producers format first, take
+only the short producer lock, and publish a complete record. The formatter
+cuts a longer diagnostic at a UTF-8 boundary and adds `...` and a newline.
+A full ring counts one loss for each diagnostic it refuses. The next accepted
+record carries the count. The console owner drains at most one ringful before
+and after each normal write. The kernel thread also tries to drain the ring
+between turns when the console is free. A shell write stays synchronous and dispatches
 independent work between attempts to take the console. Once it starts waiting,
 new program writers yield until it acquires the console. Existing ticket
 holders finish first, so new writes cannot keep the shell out of the queue.
 
 The panic owner claims published records without a lock after stopping its
-peers. A record already claimed by a writer cannot be claimed again. A CPU
-stopped partway through sending bytes can leave that record or a program's
-write partial on the wire, as with other emergency output.
+peers and reports any remaining loss count. A record already claimed by a
+writer cannot be claimed again. A sibling's fault line may appear before a
+program write whose bytes were already copied. A CPU stopped partway through
+sending bytes can leave that record or a program's write partial on the wire,
+as with other emergency output.
 
 ## Console input
 
 ### Serial receiver before secondary scheduling
 
-Today only the boot CPU runs programs and handles COM1. Step 6 must meet all
-four conditions before a secondary CPU runs any thread:
+The boot CPU still runs programs and takes COM1 interrupts. One rank-9 lock
+serializes all live receiver transactions, wherever they run. Every holder masks
+local interrupts. The interrupt handler takes only the receiver lock and releases
+it before waking either executor or scheduler. The receiver holds end after a
+bounded drain, a pulse, or a register read. Transmit polling releases the
+receiver between polls.
 
-1. Serialize receiver ownership and the serial source on every CPU that can
-   claim, close, or handle it. Reset the delivery count and clear its wait-set
-   bit as one epoch change with respect to delivery. A delivery after that
-   change must increment the new count and leave the bit set. A handler may
-   use an IRQ-safe rank-9 source lock only if every task holder masks local
-   interrupts and the handler takes no other lock. Update I3 and D13 for the
-   chosen IRQ path.
-2. Keep one producer of the console input ring. The return drain and COM1
-   handler may never advance its head concurrently. Route the drain to the
-   boot CPU or serialize both producers before they read and publish bytes.
-3. Make a UART line-status read and the preservation of its errors indivisible
-   with respect to claim, return, and the receiver data read. Otherwise output
-   can lose an error, attach it to the preceding byte, or give it to a later
-   owner. Keep the status, data, interrupt-enable register, and saved errors
-   in the same receiver transaction. Panic output must stay lock-free, even
-   when a stopped peer held the receiver lock.
-4. Serialize the interrupt-enable pulse on return with the handler and the
-   receive drain. After the drain publishes bytes to the console ring, wake
-   the kernel executor and one idle scheduler CPU. A console reader must see
-   input without waiting for the next tick or another receive edge.
+Routing all receiver work to the boot CPU would preserve a single producer. It
+would need a mailbox and a reply for a synchronous claim, read, or close. A
+caller holds the kernel lock during those operations, so deferring them would
+also change when a handoff takes effect. The source lock keeps the current
+handoff in its object hold and reuses the lock order used for MSI-X.
+
+1. Claim changes the owner, resets the delivery count and its acknowledgment,
+   and clears the wait-set bit in one receiver hold. COM1 delivery increments
+   the count and sets the bit in the same lock. A byte waiting at claim raises
+   the count and bit for the new owner. The scheduler reads the published count
+   and bit without taking the receiver lock.
+2. Boot, the COM1 handler, and return publish console bytes under the same
+   receiver lock. The ring advances its head for one producer at a time.
+3. Line-status reads during output, including a returning kernel breakpoint,
+   save errors under the receiver lock. The driver reads status and data and
+   takes the saved errors in one hold. Return discards the old driver's saved
+   errors. Panic output can poll the UART directly after stopping its peers.
+4. Return drains up to 32 bytes and pulses the receive interrupt enable if
+   data is still ready. The handler checks ownership, drains, and rearms under
+   that same lock. After return publishes bytes, it releases the receiver and
+   wakes the kernel executor and one idle scheduler CPU. A blocked reader can
+   run without a tick or another receive edge.
+
+The `serial-input` case uses secondary idle stacks for the handoff and output
+races. Its last boot stops a CPU that holds the receiver and checks the panic
+report. The `udev-negative` case exercises the mediated interface from ring 3.
 
 ### Buffered console input
 
-The boot CPU produces the buffered bytes without the input consumer lock (C1).
+The receiver lock serializes production without taking the input consumer lock (C1).
 One reader takes bytes at a time under that lock. The program's claim on the
 buffered input uses the object hold and the input consumer lock. The kernel's
 shell looks at that claim under the input consumer lock each time it takes a
@@ -1001,7 +1035,7 @@ These [invariants](../invariants.md) change with the step that makes them untrue
 | I2 | Bring-up of the other CPUs after the final IDT |
 | I5, C6 | A panic and a restart halt the others first |
 | I7, S2, S4 | The claim and the last step. A mark looks at every return to user mode. |
-| C1 | Input from the boot CPU's handler, one consumer at a time, and who owns a byte (built) |
+| C1, C2, D13 | One COM1 receiver transaction, a serial producer for the ring, and wake after a return drain (built) |
 | G4 | Confirmation after the last group and without a lock, not in the hold |
 | U4 | Ports open only at the return to user mode. The call that closes the last device handle confirms port withdrawal before returning. |
 | U7, U8 | Copies of memory that changes, and faults on old translations (built) |
@@ -1039,7 +1073,7 @@ Every case passes with one CPU after each step, and each step is right without t
 | 4 | Turns, the park that a mark does not end, reserved slots for `open`, a change and its sync in one turn, `reboot` with the turn | `filesystem/`, `syscall/fs.rs`, `devices/block.rs`, `objects/mod.rs`, `wait.rs`, `reaper.rs`, `scheduler/mod.rs`, `process/loader.rs`, `console/shell.rs`, `kernel/object-arena/` |
 | 5a | Published device state and reset deadlines, MADT processors, the five startup frames, bring-up and comparison, nudge, and the halt for panic and reboot. Idle CPUs have their own slot value and run no thread. The harness sets the CPU thread mode. Built. | `kernel/acpi-tables/`, `arch/x86_64/`, `memory/`, `devices/`, `console/shell.rs`, `tools/qemu-env.sh` |
 | 5b | Confirmation, the answer in the relax function, the end of a change. A hook loads a test root on another CPU. Built for x86-64 page access, register mappings, and direct ports. | `arch/x86_64/paging.rs`, `arch/x86_64/paging/roots.rs`, `arch/x86_64/gdt.rs`, `arch/x86_64/entry.rs`, `memory/`, `scheduler/`, `objects/address_space.rs`, `objects/device.rs`, `objects/ports.rs`, `devices/registry.rs`, `syscall/device.rs`, `syscall/handles.rs`, `synchronization/`, `kernel/cpu-state/` |
-| 6 | The kernel thread now advances work while waiting for the console, disk, or a peer. FAT32 growth gives up the disk between parts, and device withdrawal polls for replies. Satisfy the [serial receiver conditions](#serial-receiver-before-secondary-scheduling) before other CPUs run threads. Run the cases below and the suite with four CPUs, then set the CI budget from the measured time. | `scheduler/`, `console/`, `filesystem/`, `objects/`, `tests/`, `tools/`, `.github/` |
+| 6 | The kernel thread now advances work while waiting for the console, disk, or a peer. FAT32 growth gives up the disk between parts, and device withdrawal polls for replies. The [serial receiver conditions](#serial-receiver-before-secondary-scheduling) are implemented. Scheduling on other CPUs follows. Run the cases below and the suite with four CPUs, then set the CI budget from the measured time. | `scheduler/`, `console/`, `filesystem/`, `objects/`, `tests/`, `tools/`, `.github/` |
 | 7 | The run under KVM, and what it finds | `docs/`, `tools/` |
 
 The confirmation and direct-port return path are built. Step 5a needs only 1

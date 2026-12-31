@@ -19,7 +19,7 @@ use x86_64::instructions::interrupts;
 use x86_64::registers::control::{Cr0, Cr4, Efer};
 use x86_64::registers::model_specific::Msr;
 
-use super::{gdt, halt_forever, local_apic::LocalApic, paging::roots, protection, vector};
+use super::{entry, gdt, halt_forever, local_apic::LocalApic, paging::roots, protection, vector};
 use crate::{console, memory};
 
 const ABSENT: u8 = 0;
@@ -143,6 +143,8 @@ struct Settings {
     efer: u64,
     pat: u64,
     sysenter_cs: Option<u64>,
+    star: Option<u64>,
+    fmask: Option<u64>,
     mxcsr_mask: u32,
     apic: Option<u64>,
 }
@@ -151,7 +153,16 @@ impl Settings {
     fn read(features: Features, mxcsr_mask: u32) -> Self {
         let sysenter_cs = (features.leaf1_edx & (1 << 11) != 0).then(|| {
             // SAFETY: CPUID reported the register. Reading it has no side effect.
-            unsafe { Msr::new(0x174).read() }
+            unsafe { Msr::new(entry::IA32_SYSENTER_CS).read() }
+        });
+        let has_syscall = features.extended_edx & (1 << 11) != 0;
+        let star = has_syscall.then(|| {
+            // SAFETY: CPUID reported SYSCALL support. Reading IA32_STAR has no side effect.
+            unsafe { Msr::new(entry::IA32_STAR).read() }
+        });
+        let fmask = has_syscall.then(|| {
+            // SAFETY: CPUID reported SYSCALL support. Reading IA32_FMASK has no side effect.
+            unsafe { Msr::new(entry::IA32_FMASK).read() }
         });
         Self {
             features,
@@ -160,6 +171,8 @@ impl Settings {
             efer: Efer::read_raw(),
             pat: protection::read_memory_types(),
             sysenter_cs,
+            star,
+            fmask,
             mxcsr_mask,
             apic: LocalApic::base_on_this_cpu(),
         }
@@ -177,6 +190,9 @@ impl Settings {
         }
         if self.mxcsr_mask != boot.mxcsr_mask {
             return 5;
+        }
+        if (self.star, self.fmask) != (boot.star, boot.fmask) {
+            return 8;
         }
         u8::from(self.apic != boot.apic) * 6
     }
@@ -270,6 +286,7 @@ pub(super) fn start(madt: &Madt, local: &LocalApic, (id, count): (u8, u32)) {
                     4 => "SYSENTER",
                     5 => "MXCSR",
                     7 => "APIC version",
+                    8 => "SYSCALL",
                     _ => "local APIC",
                 };
                 crate::console::boot_log!(
@@ -530,12 +547,19 @@ fn finish(cpu: CpuIndex, state: u8) -> ! {
                 continue;
             }
         }
-        #[cfg(feature = "test-udev-negative")]
+        #[cfg(any(feature = "test-udev-negative", feature = "test-serial-input"))]
         {
             interrupts::disable();
+            #[cfg(feature = "test-udev-negative")]
             if crate::tests::devices::peer::has_work(cpu) {
                 interrupts::enable();
                 crate::tests::devices::peer::run_work(cpu);
+                continue;
+            }
+            #[cfg(feature = "test-serial-input")]
+            if crate::tests::serial_input::has_work(cpu) {
+                interrupts::enable();
+                crate::tests::serial_input::run_work();
                 continue;
             }
         }
@@ -556,6 +580,11 @@ pub(super) fn ticks(cpu: CpuIndex) -> u64 {
 
 pub(super) fn boot_apic_id() -> u8 {
     row(CpuIndex::BOOT).id.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "test-serial-input")]
+pub(super) fn test_cpu_is_up(cpu: CpuIndex) -> bool {
+    row(cpu).state() == UP
 }
 
 /// A nudge has no payload. Its consumer finds the reason in memory.

@@ -633,12 +633,15 @@ impl Console for ShellInput {
 
 fn console_and_shell(peer: CpuIndex) {
     let boot = crate::objects::boot_handles().expect("boot handles");
-    let (mut writer, handles) = Proxy::new(&[(boot.console, Rights::WRITE)]);
-    let handle = *handles.first().expect("console handle");
     let length = usize::try_from(syscall::MAX_WRITE_LEN).expect("the console limit");
     let mut bytes = alloc::vec![b'U'; length];
     *bytes.last_mut().expect("one record") = b'\n';
-    writer.write(DATA, &bytes);
+    let mut writers = [(); 3].map(|()| {
+        let (mut writer, handles) = Proxy::new(&[(boot.console, Rights::WRITE)]);
+        let handle = *handles.first().expect("console handle");
+        writer.write(DATA, &bytes);
+        (writer, handle)
+    });
     let (mut user, _) = Proxy::new(&[]);
     let mut shell = ShellTask::new();
     shell.poll_on(&mut ShellInput(b"".iter()));
@@ -647,12 +650,14 @@ fn console_and_shell(peer: CpuIndex) {
     TEST_SETTLEMENT.store(true, Ordering::Relaxed);
     post(peer, LONG_WRITE, 0);
     wait_until(|| WRITE_MIDWAY.load(Ordering::Acquire));
-    writer.post(
-        syscall::WRITE,
-        [raw(handle), DATA, syscall::MAX_WRITE_LEN, 0, 0],
-    );
+    for (writer, handle) in &mut writers {
+        writer.post(
+            syscall::WRITE,
+            [raw(*handle), DATA, syscall::MAX_WRITE_LEN, 0, 0],
+        );
+    }
     user.post(syscall::EXIT, [7, 0, 0, 0, 0]);
-    shell.poll_on(&mut ShellInput(b"help\r".iter()));
+    shell.poll_on(&mut ShellInput(b"help reboot\r".iter()));
     join(peer);
     console::write_str("\n");
     assert_eq!(
@@ -662,21 +667,44 @@ fn console_and_shell(peer: CpuIndex) {
     console::write_str("\n");
     console::println!("smp-unmap: shell wrote after the process settled");
 
-    // Hold the console while filling the ring. A normal writer later drains
-    // the entries and the next successful insertion reports the two losses.
+    let (writer, _) = writers.first().expect("one of the writers");
+    full_ring(peer, writer.space().root);
+    for (writer, _) in &mut writers {
+        assert_eq!(writer.finish(), Ok(syscall::MAX_WRITE_LEN));
+    }
+}
+
+fn full_ring(peer: CpuIndex, root: u64) {
+    // Keep the receiver busy past the first reporting tick. Accounting for
+    // a dropped device report must stop its attempts until the next interval.
+    let kernel = paging::active_root();
+    work(peer, LOAD, root);
     post(peer, HOLD_CONSOLE, 0);
     wait_until(|| CONSOLE_HELD.load(Ordering::Acquire));
     for number in 0..18 {
         console::log(format_args!("smp-unmap: ring entry {number}\n"));
     }
+    HOLD_ANSWERS.store(bit(peer), Ordering::Release);
+    CLOCK.store(0, Ordering::Relaxed);
+    let mut pending = paging::Confirmation::start(root);
+    for tick in [1_000, 1_001] {
+        CLOCK.store(tick, Ordering::Relaxed);
+        assert!(!pending.poll_device());
+    }
+    CLOCK.store(REAL_CLOCK, Ordering::Relaxed);
+    HOLD_ANSWERS.store(0, Ordering::Release);
     CONSOLE_HELD.store(false, Ordering::Release);
     arch::nudge(peer);
     join(peer);
+    work(peer, LOAD, kernel);
     console::flush_log();
     console::log(format_args!("smp-unmap: after the full ring\n"));
     console::flush_log();
 
-    assert_eq!(writer.finish(), Ok(syscall::MAX_WRITE_LEN));
+    let mut long = "L".repeat(315);
+    long.push_str("é still fits before the cut, then the rest is too long");
+    console::log(format_args!("{long}"));
+    console::flush_log();
 }
 
 enum Removal {

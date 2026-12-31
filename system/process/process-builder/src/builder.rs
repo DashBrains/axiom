@@ -12,7 +12,9 @@ use user_runtime::{
 };
 
 use crate::layout::{RecordPlacement, start_layout};
+use crate::segments::{FreshMemory, Space, materialize};
 use crate::{Error, Image};
+use elf_check::LinuxImage;
 
 impl Image<'_> {
     /// Creates a stopped process and loads the image into it. The source
@@ -43,32 +45,21 @@ impl Image<'_> {
             name: options.name,
         };
         let space = builder.space.as_ref().ok_or(AxiomError::NotFound)?;
-        let local = AddressSpace::own()?;
-        for segment in self.load_plan().segments() {
-            let (first, end) = segment.pages();
-            let offset = segment.vaddr - first;
-            let bytes = segment
-                .file_bytes(self.bytes)
-                .ok_or(AxiomError::InvalidImage)?;
-            let permissions = segment.permissions.mapping();
-            let mut object = FreshMemory::new(end - first, permissions)?;
-            if !bytes.is_empty() {
-                object.fill(&local, |out| {
-                    let offset = usize::try_from(offset).map_err(|_| AxiomError::InvalidImage)?;
-                    let destination = out
-                        .get_mut(offset..)
-                        .and_then(|tail| tail.get_mut(..bytes.len()))
-                        .ok_or(AxiomError::InvalidImage)?;
-                    destination.copy_from_slice(bytes);
-                    Ok(())
-                })?;
-            }
-
-            space.map(&object.request(first, permissions)?)?;
-        }
+        materialize(space, self.bytes, self.load_plan().segments())?;
 
         Ok(builder)
     }
+}
+
+/// Materializes a checked Linux image at its planned addresses in a stopped,
+/// unpublished foreign process. The launcher retains ownership of the child.
+///
+/// # Errors
+///
+/// Returns the failed memory operation. On failure the launcher must end the
+/// unpublished child, which releases any segments mapped before the failure.
+pub fn materialize_linux(space: &AddressSpace, image: &LinuxImage<'_>) -> Result<(), Error> {
+    materialize(space, image.bytes(), image.segments())
 }
 
 /// Settings for a new process. By default its last handle ends it.
@@ -125,8 +116,8 @@ impl Builder {
         let process = self.process.as_ref().ok_or(AxiomError::NotFound)?;
         let space = self.space.take().ok_or(AxiomError::NotFound)?;
         space.reserve(STACK_REGION.0, user::PAGE_SIZE)?;
-        let stack = FreshMemory::new(STACK_TOP - STACK_BOTTOM, Permissions::READ_WRITE)?;
-        space.map(&stack.request(STACK_BOTTOM, Permissions::READ_WRITE)?)?;
+        let stack = FreshMemory::new(&space, STACK_TOP - STACK_BOTTOM, Permissions::READ_WRITE)?;
+        stack.map(&space, (STACK_BOTTOM, Permissions::READ_WRITE))?;
 
         let (mut record, address, offset) = match layout {
             RecordPlacement::Stack { pointer } => {
@@ -136,8 +127,8 @@ impl Builder {
             }
             RecordPlacement::Separate { size } => {
                 drop(stack);
-                let record = FreshMemory::new(size, Permissions::READ)?;
-                let address = space.map(&record.request(0, Permissions::READ)?)?;
+                let record = FreshMemory::new(&space, size, Permissions::READ)?;
+                let address = record.map(&space, (0, Permissions::READ))?;
                 (record, address, 0)
             }
         };
@@ -253,51 +244,42 @@ fn batch_len(grants: &[Grant<'_>]) -> Result<usize, AxiomError> {
     Ok(grants.len().min(MESSAGE_HANDLES))
 }
 
-/// A private anonymous object owned by the builder. Segment bytes are filled
-/// before mapping. The record can be filled while mapped into the stopped child.
-struct FreshMemory {
-    object: OwnedHandle,
-    size: u64,
-}
+impl Space for AddressSpace {
+    type Object = OwnedHandle;
 
-impl FreshMemory {
-    fn new(size: u64, permissions: Permissions) -> Result<Self, AxiomError> {
-        let rights = Permissions::READ_WRITE.rights().union(permissions.rights());
-        let object = memory::create(size, rights).map(OwnedHandle::adopt)?;
-        Ok(Self { object, size })
+    fn local(&self) -> Result<Self, AxiomError> {
+        Self::own()
     }
 
-    fn request(&self, address: u64, permissions: Permissions) -> Result<MapRequest, AxiomError> {
-        Ok(MapRequest {
-            object: u64::from(self.object.as_handle()?.to_raw()),
-            length: self.size,
-            address,
-            permissions: permissions.bits(),
-            maximum: permissions.bits(),
-            ..MapRequest::default()
+    fn allocate(&self, size: u64, permissions: Permissions) -> Result<Self::Object, AxiomError> {
+        let rights = Permissions::READ_WRITE.rights().union(permissions.rights());
+        memory::create(size, rights).map(OwnedHandle::adopt)
+    }
+
+    fn map_object(&self, object: &Self::Object, request: MapRequest) -> Result<u64, AxiomError> {
+        self.map(&MapRequest {
+            object: u64::from(object.as_handle()?.to_raw()),
+            ..request
         })
     }
 
-    fn fill(
-        &mut self,
-        local: &AddressSpace,
+    fn write_alias(
+        &self,
+        (address, length): (u64, usize),
         write: impl FnOnce(&mut [u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let length = usize::try_from(self.size).map_err(|_| AxiomError::InvalidArgument)?;
-        let address = local.map(&self.request(0, Permissions::READ_WRITE)?)?;
-        let written = usize::try_from(address)
-            .map_err(|_| AxiomError::InvalidArgument.into())
-            .and_then(|exposed| {
-                let base = ptr::with_exposed_provenance_mut(exposed);
-                // SAFETY: The kernel chose a free writable range for a private,
-                // initialized object. Any child mapping is in a stopped process.
-                // The slice lives only for the internal write below.
-                let bytes = unsafe { core::slice::from_raw_parts_mut(base, length) };
-                write(bytes)
-            });
+        let exposed = usize::try_from(address).map_err(|_| AxiomError::InvalidArgument)?;
+        let base = ptr::with_exposed_provenance_mut(exposed);
+        // SAFETY: The kernel chose a free writable range for a private,
+        // initialized object. Any child mapping is in a stopped process.
+        // The slice lives only for the internal write below.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(base, length) };
+        write(bytes)
+    }
+
+    fn remove_alias(&self, address: u64, size: u64) -> Result<(), AxiomError> {
         // SAFETY: No reference to the private mapping remains. Removing the entire
         // range needs no extra mapping slot, even when the range table is full.
-        unsafe { local.unmap(address, self.size, Afterward::Free) }?;
-        written
+        unsafe { self.unmap(address, size, Afterward::Free) }
     }
 }

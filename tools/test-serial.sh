@@ -129,6 +129,8 @@ readonly x86_session_table=(
     'fpu-preempt|self|batch|-|fat|-|boot 1: programs keep their x87 and SSE registers across switches'
     'fpu-preempt-2|self|batch|-|fat|max|boot 2: the same on a CPU with AVX and more'
     'input|self|input|-|fat|-|a thread blocked in read stays off the CPU until a line arrives'
+    'serial-input|self|batch|-|fat|-|COM1 handoff, output status, receive pulse and a blocked reader on several CPUs'
+    'serial-input-2|serial-input|batch|-|fat|-|panic while a secondary holds the COM1 receiver'
     'fs|self|batch|-|fat|-|the RAM file system from ring 3, with counts back at baseline'
     'fs-negative|self|batch|-|fat|-|file rights, kind misuse, bad paths, and capacity exhaustion fail cleanly'
     'spawn|self|batch|-|fat|-|user-space spawn/wait from ring 3: grants, refusals, crashes, and kills leak nothing'
@@ -193,7 +195,7 @@ readonly x86_session_table=(
     'exceptions-8|self|step|-|-|-|boot 8: the handler of an NMI cannot go back to a program'
     'exceptions-9|self|step|-|-|-|boot 9: a debug trap at the return to a program panics'
     'exceptions-10|self|step|-|-|-|boot 10: fault-port authority, report ordering, retries, and teardown'
-    'tickets|self|batch|-|-|-|foreign processes: start reports, 100 int 0x80 calls, page faults, separate launcher, server teardown, and legacy wait'
+    'tickets|self|batch|-|-|-|foreign processes: start reports, 100 int 0x80 and 100 syscall calls, alternating threads, page faults, separate launcher, server teardown, and legacy wait'
     'tickets-negative|self|batch|-|-|-|foreign process permissions, no-handle refusals, space limits, register bounds, and trap matrix'
     'cpu-start|self|step|-|-|-|one CPU and return of unused startup frames'
     'cpu-start-2|self|step|-|-|-|two CPUs and a nudge with the secondary timer masked'
@@ -648,8 +650,8 @@ run_qemu() {
         local cpus
         case "$session" in
             cpu-start) cpus=1 ;;
-            cpu-start-2 | cpu-start-5 | cpu-start-7 | cpu-start-8 | cpu-start-9 | cpu-start-1[0-3] | cpu-start-no-frame | udev-negative) cpus=2 ;;
-            cpu-start-6) cpus=3 ;;
+            cpu-start-2 | cpu-start-5 | cpu-start-7 | cpu-start-8 | cpu-start-9 | cpu-start-1[0-3] | cpu-start-no-frame | udev-negative | serial-input) cpus=2 ;;
+            cpu-start-6 | serial-input-2) cpus=3 ;;
             cpu-start-late-3) cpus=6 ;;
             cpu-start-3) cpus=8 ;;
             smp-unmap-8) cpus=8 ;;
@@ -1344,6 +1346,9 @@ check_case() {
             expect_lines 'did not halt|waiting writer returned' 0
             expect_lines '^cpu-start: queued before panic one$' 1
             expect_lines '^cpu-start: queued before panic two$' 1
+            expect_lines '^Axiom: dropped 2 console lines$' 1
+            expect_lines '^cpu-start: pending record ([0-9]|1[0-3])$' 14
+            expect_lines '^cpu-start: pending record 1[45]$' 0
             if (( $(first_line '^cpu-start: queued before panic two$') >= $(first_line 'KERNEL PANIC') )); then
                 fail_case 'the panic report preceded the queued lines'
             fi
@@ -1458,8 +1463,8 @@ check_case() {
         exceptions)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^exceptions: .* ok$' 33
-            expect_lines '^test exceptions: 33 checks passed$' 1
+            expect_lines '^exceptions: .* ok$' 34
+            expect_lines '^test exceptions: 34 checks passed$' 1
             expect_lines '^Axiom: fault in .*thread [0-9]+ "recoverable" .*' 0
             ;;
         exceptions-10)
@@ -1480,8 +1485,8 @@ check_case() {
         smp-files)
             expect_status 0
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^smp-files: .* ok$' 28
-            expect_lines '^test smp-files: 28 checks passed$' 1
+            expect_lines '^smp-files: .* ok$' 30
+            expect_lines '^test smp-files: 30 checks passed$' 1
             expect_lines '^rebooting$' 1
             host_lists '/reboot.txt 6'
             host_check clean
@@ -1520,10 +1525,14 @@ check_case() {
             if ! clean_log | awk '
                 /^W+$/ && length($0) == 4096 { writer = NR }
                 /^smp-unmap: reaper finished beside the writer$/ { reaper = NR }
-                /^U+$/ && length($0) == 1023 { user = NR }
-                END { exit !(writer && reaper == writer + 1 && user > reaper) }
+                /^reboot: reset the machine$/ { help = NR }
+                /^U+$/ && length($0) == 1023 {
+                    if (!first_user) first_user = NR
+                    users++
+                }
+                END { exit !(writer && reaper == writer + 1 && help > reaper && first_user > help && users == 3) }
             '; then
-                fail_case 'the reaper line did not follow the whole console write'
+                fail_case 'the whole write, reaper line, shell help and user writes appeared out of order'
             fi
             if ! clean_log | awk '
                 /^smp-unmap: ring entry [0-9]+$/ {
@@ -1533,8 +1542,12 @@ check_case() {
             '; then
                 fail_case 'the log ring did not print each complete entry in order'
             fi
-            expect_lines '^Axiom: dropped 2 console lines$' 1
+            expect_lines '^Axiom: dropped 3 console lines$' 1
             expect_lines '^smp-unmap: after the full ring$' 1
+            if ! clean_log | awk '/^L+[.][.][.]$/ && length($0) == 318 { found++ }
+                END { exit !(found == 1) }'; then
+                fail_case 'the long diagnostic was not cut at the UTF-8 boundary'
+            fi
             expect_lines '^test smp-unmap: confirmations passed$' 1
             ;;
         breakpoint)
@@ -1754,8 +1767,8 @@ check_case() {
         fat-write)
             expect_status "$status_success"
             expect_lines '^Axiom: /disk: FAT32, [0-9]+ clusters of 512 bytes, read-write$' 1
-            expect_lines '^(axiom[$>] )*fat-write: .* ok$' 85
-            expect_lines '^test fat-write: 85 checks passed$' 1
+            expect_lines '^(axiom[$>] )*fat-write: .* ok$' 86
+            expect_lines '^test fat-write: 86 checks passed$' 1
             # The one close whose sync met the degraded volume.
             expect_lines '^objects: sync on close failed: Io$' 1
             expect_lines 'KERNEL PANIC' 0
@@ -1826,21 +1839,21 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 23
             expect_lines '^test abi-version: 23 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.25, this kernel has 1\.24$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.24$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.26, this kernel has 1\.25$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.25$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
         tickets)
             expect_status "$status_success"
-            expect_lines '^tickets: .* ok$' 9
-            expect_lines '^test tickets: 9 checks passed$' 1
+            expect_lines '^tickets: .* ok$' 11
+            expect_lines '^test tickets: 11 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         tickets-negative)
             expect_status "$status_success"
-            expect_lines '^tickets-negative: .* ok$' 4
-            expect_lines '^test tickets-negative: 4 checks passed$' 1
+            expect_lines '^tickets-negative: .* ok$' 12
+            expect_lines '^test tickets-negative: 12 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         user-copy)
@@ -2288,6 +2301,19 @@ check_case() {
             # Nobody stopped these two before.
             expect_lines '^udev-restart: before the reset: (Running|Stuck) disk, bus mastering off$' 2
             expect_lines '^udev-restart: before the reset: Kernel disk, bus mastering on$' 1
+            ;;
+        serial-input)
+            expect_status "$status_success"
+            expect_lines '^serial-input: delivery count and wait-set bit passed$' 1
+            expect_lines '^serial-input: concurrent drain passed$' 1
+            expect_lines '^serial-input: output errors followed their byte and owner$' 1
+            expect_lines '^serial-input: receive pulse passed$' 1
+            expect_lines '^serial-input: sleeping reader woke without a tick$' 1
+            expect_lines '^test serial-input: passed$' 1
+            ;;
+        serial-input-2)
+            expect_one_panic 'serial-input: panic while a peer holds the receiver'
+            expect_lines 'did not halt' 0
             ;;
         udev-negative)
             expect_status "$status_success"

@@ -256,6 +256,8 @@ mod proxy;
 mod route;
 #[cfg(feature = "test-sched")]
 mod sched;
+#[cfg(feature = "test-serial-input")]
+pub(crate) mod serial_input;
 #[cfg(any(
     feature = "test-ipc",
     feature = "test-services",
@@ -478,6 +480,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-sched") as usize
     + cfg!(feature = "test-fpu-preempt") as usize
     + cfg!(feature = "test-input") as usize
+    + cfg!(feature = "test-serial-input") as usize
     + cfg!(feature = "test-fs") as usize
     + cfg!(feature = "test-fs-negative") as usize
     + cfg!(feature = "test-spawn") as usize
@@ -746,6 +749,9 @@ fn run_selected_case(acpi_root: Option<u64>) {
     smp_ipc::run();
     #[cfg(feature = "test-smp-unmap")]
     smp_unmap::run();
+
+    #[cfg(feature = "test-serial-input")]
+    serial_input::run();
 
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]

@@ -19,7 +19,6 @@
 
 use abi::fs::{self as abi_fs, DirEntry, MAX_NAME, MAX_PATH, Stat};
 use abi::{AxiomError, Handle, ObjectKind, Rights};
-use fat32::{Growth, GrowthStep};
 use handle_table::Access;
 use object_arena::{ObjectId, Reservation};
 use vfs::{FileSystem, Location, NodeId, OpenFile, OpenOptions, Position, Rename, Seek, Whence};
@@ -474,83 +473,11 @@ pub(super) fn truncate(process: ObjectId, handle: u64, length: u64) -> Result<u6
     let file = take_file(process, handle, Rights::WRITE)?;
     let _turn = file.file_turn()?;
     let mut description = file.description()?;
-    let node = file.node();
-    loop {
-        let prepared = with_fs(|fs| {
-            description.mark_written();
-            file.store(description)?;
-            if let Some((volume, local)) = fs.on_second(node) {
-                if let Some(growth) = volume.begin_resize(local, length)? {
-                    return Ok(Some(growth));
-                }
-            } else {
-                fs.truncate(node, length)?;
-            }
-            sync_resize(fs, node)?;
-            Ok(None)
-        })?;
-
-        let Some(mut growth) = prepared else {
-            return Ok(0);
-        };
-        if finish_growth(node, &mut growth)? == GrowthStep::Done {
-            return Ok(0);
-        }
-    }
-}
-
-/// Gives up the disk turn between parts while keeping the file turn. A mark
-/// during that gap must cancel the staged chain before the caller can stop.
-fn finish_growth(node: NodeId, growth: &mut Growth) -> Result<GrowthStep, AxiomError> {
-    loop {
-        scheduler::yield_now();
-
-        let mut published = false;
-        let result = with_fs(|fs| {
-            let (volume, _) = fs.on_second(node).ok_or(AxiomError::NotFound)?;
-            let step = volume.grow_step(growth)?;
-            if step == GrowthStep::Done {
-                published = true;
-                sync_resize(fs, node)?;
-            }
-            Ok(step)
-        });
-        match result {
-            Ok(GrowthStep::More) => {
-                #[cfg(feature = "test-smp-files")]
-                crate::tests::smp_files::at(crate::tests::smp_files::Point::GrowTurn);
-            }
-            Ok(GrowthStep::Done) => return result,
-            Ok(GrowthStep::Restart) | Err(_) => {
-                if !published {
-                    let cleanup = cancel_growth(node, growth);
-                    return result.and_then(|step| cleanup.map(|()| step));
-                }
-                return result;
-            }
-        }
-    }
-}
-
-fn cancel_growth(node: NodeId, growth: &mut Growth) -> Result<(), AxiomError> {
-    loop {
-        let turn = Turn::cleanup();
-        let step = filesystem::on_disk(|fs| {
-            let (volume, _) = fs.on_second(node).ok_or(AxiomError::NotFound)?;
-            volume.cancel_growth(growth)
-        })?;
-        if step == GrowthStep::Done {
-            return Ok(());
-        }
-        drop(turn);
-        scheduler::yield_now();
-    }
-}
-
-fn sync_resize(fs: &mut Namespace, node: NodeId) -> Result<(), AxiomError> {
-    #[cfg(feature = "test-smp-files")]
-    crate::tests::smp_files::at(crate::tests::smp_files::Point::Changed);
-    fs.sync(node)
+    filesystem::truncate(file.node(), length, || {
+        description.mark_written();
+        file.store(description)
+    })?;
+    Ok(0)
 }
 
 /// Takes the description behind the caller's `handle`, for a call without a

@@ -223,7 +223,8 @@ impl LocalApic {
         feature = "test-smp-ipc",
         feature = "test-smp-unmap",
         feature = "test-cpu-start",
-        feature = "test-udev-negative"
+        feature = "test-udev-negative",
+        feature = "test-serial-input"
     ))]
     pub(super) fn mask_timer(&self) {
         self.registers
@@ -235,7 +236,8 @@ impl LocalApic {
         feature = "test-smp-ipc",
         feature = "test-smp-unmap",
         feature = "test-cpu-start",
-        feature = "test-udev-negative"
+        feature = "test-udev-negative",
+        feature = "test-serial-input"
     ))]
     pub(super) fn unmask_timer(&self) {
         self.registers
@@ -257,7 +259,8 @@ impl LocalApic {
         feature = "test-apic",
         feature = "test-exceptions",
         feature = "test-smp-lock",
-        feature = "test-smp-ipc"
+        feature = "test-smp-ipc",
+        feature = "test-serial-input"
     ))]
     pub(super) fn send_to_self(&self, vector: u8) {
         self.registers

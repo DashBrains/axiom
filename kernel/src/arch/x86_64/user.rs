@@ -185,6 +185,19 @@ pub(crate) struct UserFault {
 }
 
 impl UserFault {
+    /// Exercises the widest fields of a service fault diagnostic.
+    #[cfg(feature = "test-services")]
+    pub(crate) const fn for_log_test() -> Self {
+        Self {
+            class: FaultClass::UnavailableExecutionState,
+            instruction_pointer: u64::MAX,
+            address: Some(u64::MAX),
+            kind: FaultKind::GeneralProtection,
+            error: u64::MAX,
+            memory: Some((FaultCause::PageUnavailable, Permissions::READ_WRITE)),
+        }
+    }
+
     /// Machine diagnostic for the recovery console.
     pub(crate) fn diagnostic_name(&self) -> impl core::fmt::Debug + '_ {
         &self.kind
@@ -409,8 +422,48 @@ pub(super) fn contain_refused_return(kind: FaultKind, error: u64) -> ! {
     panic!("a thread goes on after a refused return (U8)");
 }
 
-/// A system call. It runs with interrupts on. The thread's mode is checked
-/// before any call number is read (ADR 0050).
+/// Length of the two-byte `syscall` opcode (`0f 05`), excluding any prefix
+/// bytes. The CPU leaves the address after the whole instruction in `rcx`, so
+/// subtracting 2 names the `0f 05` opcode without reading user memory (ADR 0050).
+const SYSCALL_INSTRUCTION_BYTES: u64 = 2;
+
+/// A `syscall` instruction from ring 3 (ADR 0050). Entered with interrupts
+/// masked by `IA32_FMASK`. Foreign threads report a system call with detail
+/// `SYSCALL_INSTRUCTION` (0); native threads receive an invalid-instruction
+/// fault naming the two-byte `0f 05` opcode (`rcx - 2`, without prefix bytes)
+/// while `rcx` and `r11` stay as the CPU changed them.
+pub(super) extern "sysv64" fn syscall_instruction(frame: &mut Frame) {
+    #[cfg(feature = "test-cpu-start")]
+    if super::cpu_start::testing::handle_secondary_syscall(frame) {
+        unreachable!("secondary CPU syscall probe restores its own stack");
+    }
+
+    if crate::scheduler::is_foreign_thread() {
+        crate::arch::enable_interrupts();
+        let mut registers = frame.registers(crate::scheduler::segment_bases());
+        let resumed = crate::objects::fault_port::report_syscall(
+            abi::fault::SYSCALL_INSTRUCTION,
+            frame.instruction_pointer(),
+            &mut registers,
+        );
+        apply_resumed(frame, resumed.then_some(&registers));
+        return;
+    }
+
+    let rip = frame
+        .instruction_pointer()
+        .wrapping_sub(SYSCALL_INSTRUCTION_BYTES);
+    frame.set_instruction_pointer(rip);
+    let site = FaultSite {
+        rip,
+        address: None,
+        error: 0,
+    };
+    contain_fault(frame, FaultKind::InvalidOpcode, site);
+}
+
+/// A system call via `int 0x80`. It runs with interrupts on. The thread's mode
+/// is checked before any call number is read (ADR 0050).
 pub(super) extern "sysv64" fn system_call(frame: &mut Frame) {
     if !frame.is_from_user() {
         panic!("unexpected interrupt vector {}", abi::syscall::VECTOR);

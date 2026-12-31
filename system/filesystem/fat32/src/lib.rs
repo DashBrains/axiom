@@ -683,6 +683,8 @@ struct Inner<D> {
     pins: Vec<Pin>,
     /// Active detached chains keep the volume unclean across syncs.
     growths: usize,
+    /// A clean flag to restore when the last staged chain is resolved.
+    sync_deferred: bool,
     requests: u64,
     mode: Mode,
     /// A write failed: refuse further writes until remounted (V14).
@@ -813,6 +815,7 @@ impl<D: Disk> Fat32<D> {
                 validated: [u64::MAX; VALIDATED],
                 pins,
                 growths: 0,
+                sync_deferred: false,
                 requests: 1,
                 mode: Mode::ReadOnlyDevice,
                 degraded: false,
@@ -1287,7 +1290,7 @@ impl<D: Disk> FileSystem for Fat32<D> {
 }
 
 mod write;
-pub use write::{Growth, GrowthStep};
+pub use write::{Growth, GrowthStep, Resize};
 
 pub use write::{CheckError, Report};
 

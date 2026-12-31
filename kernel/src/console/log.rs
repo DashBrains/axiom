@@ -6,45 +6,59 @@ use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::arch::serial::SerialPort;
 use crate::synchronization::{Lock, LockName};
 
 const CAPACITY: usize = 16;
-const LINE_BYTES: usize = 256;
+const LINE_BYTES: usize = 320;
+const TRUNCATED: &str = "...\n";
 
 #[derive(Clone, Copy)]
 struct Line {
     bytes: [u8; LINE_BYTES],
     len: usize,
-    lost: usize,
+    lost_through: usize,
 }
 
 impl Line {
     const EMPTY: Self = Self {
         bytes: [0; LINE_BYTES],
         len: 0,
-        lost: 0,
+        lost_through: 0,
     };
 
-    fn write(self, port: &mut SerialPort, output: Output) {
-        if self.lost != 0 {
-            let report = format_args!("Axiom: dropped {} console lines\n", self.lost);
-            if output == Output::Emergency {
-                port.write_bounded_args(report);
-            } else {
-                port.write_args(report);
+    fn append(&mut self, text: &str) {
+        let end = self.len + text.len();
+        if let Some(output) = self.bytes.get_mut(self.len..end) {
+            output.copy_from_slice(text.as_bytes());
+            self.len = end;
+        }
+    }
+
+    fn truncate(&mut self, text: &str) {
+        let limit = LINE_BYTES - TRUNCATED.len();
+        if self.len > limit {
+            let current = self
+                .bytes
+                .get(..self.len)
+                .and_then(|bytes| core::str::from_utf8(bytes).ok());
+            self.len = current.map_or(0, |text| text.floor_char_boundary(limit));
+        } else {
+            let end = text.floor_char_boundary(limit - self.len);
+            if let Some(prefix) = text.get(..end) {
+                self.append(prefix);
             }
         }
+        self.append(TRUNCATED);
+    }
 
-        let Some(bytes) = self.bytes.get(..self.len) else {
-            return;
-        };
-        if output == Output::Emergency {
-            if let Ok(text) = core::str::from_utf8(bytes) {
-                port.write_bounded_args(format_args!("{text}"));
-            }
-        } else {
-            port.write_bytes(bytes);
+    fn write(self, publish: &mut impl FnMut(fmt::Arguments<'_>)) {
+        report_losses(self.lost_through, publish);
+        if let Some(text) = self
+            .bytes
+            .get(..self.len)
+            .and_then(|bytes| core::str::from_utf8(bytes).ok())
+        {
+            publish(format_args!("{text}"));
         }
     }
 }
@@ -52,11 +66,19 @@ impl Line {
 impl Write for Line {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         let end = self.len + text.len();
-        let output = self.bytes.get_mut(self.len..end).ok_or(fmt::Error)?;
-        output.copy_from_slice(text.as_bytes());
-        self.len = end;
+        if end > LINE_BYTES {
+            self.truncate(text);
+            return Err(fmt::Error);
+        }
+        self.append(text);
         Ok(())
     }
+}
+
+#[cfg(feature = "test-services")]
+pub(crate) fn fits_for_test(args: fmt::Arguments<'_>) -> bool {
+    let mut line = Line::EMPTY;
+    line.write_fmt(args).is_ok()
 }
 
 struct Slot {
@@ -77,22 +99,35 @@ static SLOTS: [Slot; CAPACITY] = [const {
 }; CAPACITY];
 static HEAD: AtomicUsize = AtomicUsize::new(0);
 static TAIL: AtomicUsize = AtomicUsize::new(0);
-static LOST: Lock<usize> = Lock::new(LockName::ConsoleLog, 0);
+static PRODUCERS: Lock<()> = Lock::new(LockName::ConsoleLog, ());
+static LOST: AtomicUsize = AtomicUsize::new(0);
+static REPORTED: AtomicUsize = AtomicUsize::new(0);
+
+fn report_losses(total: usize, publish: &mut impl FnMut(fmt::Arguments<'_>)) {
+    let previous = REPORTED.fetch_max(total, Ordering::Relaxed);
+    if total > previous {
+        publish(format_args!(
+            "Axiom: dropped {} console lines\n",
+            total - previous
+        ));
+    }
+}
 
 /// Formats outside the lock and publishes one record, or counts a whole drop.
 pub(super) fn push(args: fmt::Arguments<'_>) -> bool {
     let mut line = Line::EMPTY;
-    let fits = line.write_fmt(args).is_ok();
+    line.write_fmt(args).ok();
 
-    let mut lost = LOST.lock();
+    let _producer = PRODUCERS.lock();
     let tail = TAIL.load(Ordering::Relaxed);
     let slot = slot(tail);
-    if !fits || slot.ready.load(Ordering::Acquire) {
-        *lost = lost.saturating_add(1);
+    let lost = LOST.load(Ordering::Relaxed);
+    if slot.ready.load(Ordering::Acquire) {
+        LOST.store(lost.saturating_add(1), Ordering::Release);
         return false;
     }
 
-    line.lost = core::mem::take(&mut *lost);
+    line.lost_through = lost;
     // SAFETY: the producer lock and the free flag give this writer the slot.
     unsafe { slot.line.get().write(line) };
     slot.ready.store(true, Ordering::Relaxed);
@@ -118,7 +153,7 @@ pub(super) enum Output {
 
 /// The console owner drains at most one ringful. Panic can also claim records
 /// if the owner was stopped. A claim is never made twice.
-pub(super) fn drain(port: &mut SerialPort, output: Output) {
+pub(super) fn drain(output: Output, mut publish: impl FnMut(fmt::Arguments<'_>)) {
     let tail = TAIL.load(Ordering::Acquire);
     for _ in 0..CAPACITY {
         let head = HEAD.load(Ordering::Relaxed);
@@ -143,6 +178,9 @@ pub(super) fn drain(port: &mut SerialPort, output: Output) {
         // claimed it, and only this reader can set its ready flag to false.
         let line = unsafe { slot.line.get().read() };
         slot.ready.store(false, Ordering::Release);
-        line.write(port, output);
+        line.write(&mut publish);
+    }
+    if output == Output::Emergency {
+        report_losses(LOST.load(Ordering::Acquire), &mut publish);
     }
 }

@@ -58,6 +58,339 @@ can zero nearly 4 GiB in one disk turn under FAT32's file size limit. A
 panic that halts a UART writer can leave partial bytes from the record it
 was sending. Secondary CPU user scheduling has not started.
 
+### Fix round 1
+
+The fixes are complete on the tree joined with the serial receiver and
+interface 1.25. FAT32 completes a deferred sync when the last staged growth
+ends and no ordinary write is left to sync. The filesystem owns the resize
+loop. A truncate that changes the file marks the open description written.
+The console truncates overlong diagnostics at a UTF-8 boundary, counts a
+rejected device report once, and reports pending losses on panic. ADR 0062
+lists the remaining single-turn disk bounds.
+
+- `tools/ci.sh checks` passed, including workspace and ARM64 Clippy and the
+  host suite with 39 FAT32, 29 VFS, and 269 ext4 unit tests.
+- On QEMU 11.1.2 with `AXIOM_NET_PORT=50121`,
+  `tools/test-serial.sh boot shell services panic smp-files smp-lock smp-unmap
+  udev-negative udev-reset fs fat-write cpu-start smp-holds serial-input tickets`
+  passed 15 cases over 49 boots. `tools/test-serial.sh --release smp-files
+  udev-negative` passed both cases.
+- On QEMU 8.2.2, `smp-files`, `udev-reset`, and `serial-input` passed.
+  `udev-negative` passed after the wrapper relayed the Mac FIFO through
+  Docker stdin. With the original wrapper, the burst stayed in the Mac FIFO
+  and the guest wait timed out.
+- All 11 wrong-change trials failed their intended checks. The ext4 guest
+  leg remains blocked. The ext4 host tests passed.
+
+## M43 Linux compatibility, steps 5 and 6
+
+Complete. The Linux ELF policy checks static x86-64 executables and static
+PIEs at a supplied bias. It validates the in-memory program header table and
+the file ranges and write destinations of REL, RELA and RELR relocations.
+The initial stack planner supplies the entry, aligned stack pointer, payload,
+and stack and guard ranges. Native and Linux segments use the same mapper.
+
+Changed files
+
+- `system/process/elf-check/src/` shares ELF envelope and load-range
+  validation with the native policy and checks Linux-specific headers and
+  relocation metadata. The tests build their own ELF files.
+- `system/linux/core/src/` adds the stack planner and tests for the exact
+  initial bytes, stack placement and input limits. `system/linux/core/Cargo.toml`
+  and `Cargo.lock` add the workspace dependency on `elf-check` for checked
+  load facts. No external dependency was added.
+- `system/process/process-builder/src/` shares zeroed backing allocation,
+  writable alias initialization, alias removal and the final segment map.
+  Host tests inject failure at each mapper step.
+- `docs/ARCHITECTURE.md`, `docs/DESIGN.md`, `docs/invariants.md`, and the
+  Linux system call forwarding design describe the two policies and the
+  launcher's ownership of an unpublished process.
+
+Decisions and limits
+
+- The initial payload cap is 128 KiB including pointers and padding. The
+  stack layout also reserves the 128-byte red zone below the entry pointer.
+- The guest applies its own relocations. RELRO enforcement and the foreign
+  launcher that applies the start plan remain pending.
+
+Verification
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `git diff --check` and
+  `cargo deny check` passed.
+- `cargo test -p elf-check -p process-builder -p linux-core --quiet` passed
+  91 tests. The two focused stack tests passed with
+  `cargo miri test -p linux-core start::tests`. Twenty-five temporary
+  mutations each failed the selected test.
+- `cargo clippy -p elf-check -p process-builder -p linux-core --all-targets -- -D warnings`
+  and the same command with `--target x86_64-unknown-none` in place of
+  `--all-targets` passed. Clippy for `user-delegate-spawn` passed with
+  `--all-targets`, the program target settings in `tools/programs.sh`, and
+  `-- -D warnings`.
+- `RUSTDOCFLAGS="-D warnings" cargo doc -p elf-check -p process-builder -p linux-core --no-deps`
+  and `RUSTDOCFLAGS="-D warnings" cargo doc -p process-builder --target x86_64-unknown-none --no-deps`
+  passed.
+- `AXIOM_NET_PORT=50101 /bin/bash tools/test-serial.sh delegate-spawn spawn`
+  and `AXIOM_NET_PORT=50101 /bin/bash tools/test-serial.sh --release delegate-spawn`
+  passed on QEMU 11.1.2. These cases exercise the native start paths.
+
+The Linux policy now refuses load segments with no read, write or execute
+permissions and requires 8-byte alignment for the program header table.
+It checks TLS templates independently of load-bias alignment. Stack tests
+cover empty vectors, odd word counts and NUL in all three string inputs.
+The merged host checks passed 103 tests. Focused Miri runs passed 9 ELF
+and 4 stack tests. Four temporary mutations each failed the selected test.
+
+The foreign launcher and worker remain unstarted.
+
+## M43 Linux compatibility, steps 2 and 3
+
+Complete. Added the host-tested `no_std` crate `system/linux/core` (`linux-core`)
+with the single-thread guest lifecycle model and the guest virtual-memory ledger,
+both operating under one synchronous control/worker path. Inside the service, a
+control thread owns `GuestLifecycle`, the guest process handle, and all
+surviving effects (stop replies, revocations, `EndProcess`, resource release,
+and final outcome reporting) while a worker thread runs only port and ticket
+operations; before acceptance, the launcher keeps an `ADMIN | READ` handle and
+drops it once the service accepts ownership. `GuestLifecycle` handles open
+pre-handoff creation (deferring `EndProcess` until a guest is confirmed to exist
+and finalizing immediately if none was created), `LauncherLost` (finalizing at
+once while keeping any earlier cause when the handoff channel closes with no
+handle, relying on last-handle and fault-port teardown and service settlement),
+bounded stop holds, caller joining and cancellation, empty pending-hold
+drainage, marked-report holding, next-hold chaining, serialized administrative
+ends, staged exit confirmation (preserving an in-flight `EndThread` exit byte
+across `WorkerLost` so native reason 1 code 0 still confirms it), target-ended
+and abort teardown, port closure, and terminal settlement without holding native
+handles or allocating heap memory. `MemoryLedger` drives `brk`, `mmap`,
+`munmap`, and `mprotect` synchronously through `VmExecutor`, recording only
+confirmed native effects without allocating after native success and closing
+with `TargetEnded` (confirmed end) or `LedgerBroken` (drift or unknown liveness,
+causing handler abort and an idempotent `EndProcess`). It enforces W+X refusal,
+read promotion, `mmap` validation order, one-page fixed `PROT_NONE` guards,
+exact split preflight, retained backing accounting, deferred monotone four-level
+page-table accounting charged on first access, and shared partial unmap handling
+for `munmap` and shrinking `brk`.
+
+Changed files
+
+- `system/linux/core/Cargo.toml`, `system/linux/core/src/lib.rs`, and
+  `system/linux/core/src/errno.rs` define the workspace crate, `no_std` and
+  untrusted-input lints, and shared Linux error numbers.
+- `system/linux/core/src/lifecycle.rs` and `system/linux/core/src/lifecycle/tests.rs`
+  implement `GuestLifecycle`, ABI fault-report decoding, bounded caller sets,
+  named lifecycle tests, and fixed-seed randomized tests against an independent
+  native-port fixture with fixture-side expected outcomes and control-before-worker
+  batch ordering checks.
+- `system/linux/core/src/memory.rs`, `system/linux/core/src/memory/types.rs`,
+  `system/linux/core/src/memory/page_tables.rs`, `system/linux/core/src/memory/tests.rs`,
+  and `system/linux/core/tests/commit_alloc.rs` implement `MemoryLedger`, typed
+  addresses, spans, permissions, deferred monotone page-table accounting, named
+  VM tests, counting-allocator post-ack commit checks, and fixed-seed
+  differential checks against an independent page-array oracle comparing native
+  requests and bidirectional backing identities.
+- `Cargo.toml`, `Cargo.lock`, `docs/ARCHITECTURE.md`, and
+  `docs/adr/0064-forwarding-linux-system-calls.md` register the crate, document
+  its ownership, and specify pre-handoff `ADMIN | READ` launcher retention,
+  `LauncherLost` teardown safety, and in-service control-thread effect delivery.
+
+Decisions
+
+- No external dependency was added (`linux-core` depends only on `abi`).
+- Every `Effects` batch places all control-thread effects before at most one
+  worker-thread effect (`RequestStop`, `DispatchEvent`, or `Answer`) so accepted
+  replies and revocations survive worker loss.
+- `MemoryLedger` pre-reserves all vector capacity before invoking `VmExecutor`
+  and commits via in-place `drain` and `insert` with zero post-ack allocations.
+- Page-table frames are charged when access is first granted (accessible maps or
+  accessible `mprotect`) and stay charged until teardown, matching kernel
+  `prepare_user_range`.
+- `VmExecError` and `VmOutcome` separate `TargetEnded` (confirmed end, passive
+  settlement) from `LedgerBroken` (drift or unknown liveness, handler abort that
+  emits an idempotent `EndProcess`), with unexpected `AxiomError` values mapping
+  to `LedgerBroken`.
+
+Verification
+
+- `tools/check-layout.sh`, `cargo fmt --all --check`,
+  `cargo metadata --format-version 1 --no-deps`, `cargo deny check`, and
+  `git diff --check` passed.
+- `cargo clippy -p linux-core --all-targets -- -D warnings`,
+  `cargo clippy -p linux-core --target x86_64-unknown-none -- -D warnings`, and
+  `RUSTDOCFLAGS="-D warnings" cargo doc -p linux-core --no-deps` passed with
+  zero warnings.
+- `cargo test -p linux-core` passed all 27 host tests (24 unit tests plus 3
+  counting-allocator integration tests) in 0.05 s on arm64 macOS.
+- `cargo miri test -p linux-core` passed all 27 tests in 21 s wall time (with
+  reduced randomized counts under `cfg(miri)`).
+- 5 targeted wrong-code mutations covering post-ack commit allocation,
+  `LauncherLost` settlement and first-cause retention, held-reply emission, and
+  control-before-worker batch order each caused the expected tests to fail in
+  temporary copies that were then deleted.
+- Syscall dispatch, fixture files, initial stack planning, native server
+  integration, multi-thread guest routing, file-backed mappings, and QEMU runs
+  remain unverified and out of scope for this step.
+
+The next step, syscall dispatch and fixture files in `system/linux/core`,
+remains unstarted.
+
+## M39 several CPUs, step 6b
+
+Complete. One IRQ-safe COM1 receiver lock serializes ownership, the delivery
+count and wait-set bit, UART receive registers, and saved errors across CPUs.
+The return drain and interrupt handler publish console bytes through the
+same producer. Return wakes the kernel executor and one idle scheduler CPU
+after publishing bytes and releasing the receiver. Transmit polling preserves
+line errors during live diagnostics. Panic output uses raw UART polling.
+
+Changed files
+
+- `kernel/src/arch/`, `kernel/src/synchronization/`, and
+  `kernel/src/objects/device.rs` coordinate the receiver, the source lock
+  and its rank check, and the handoff in the object hold. COM1 uses the
+  existing ticket lock and mediated port ABI.
+- `kernel/src/console/` publishes through the serialized producer.
+  `kernel/src/scheduler/idle.rs` adds a test gate at the halt.
+- `kernel/Cargo.toml`, `kernel/src/tests/`, the x86-64 test hooks, and
+  `tools/test-serial.sh` exercise claim, close, and transmit polling on a
+  secondary idle stack, the boot CPU's COM1 handler, and reader wakeup.
+- The README, architecture, design, invariants, and ADRs 0060 and 0062
+  describe the source lock, errors, panic reporting, and input delivery.
+
+Checks
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh`, and `git diff --check` passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed for the
+  default build, all 88 QEMU test features individually, and all of them
+  together with `kernel/lint-all-cases`. The ARM64 kernel passed
+  `cargo clippy -p kernel --target aarch64-unknown-none-softfloat -- -D warnings`
+  in the default, `qemu-test`, `test-breakpoint`, and `test-panic` builds.
+- `cargo test -p cpu-state` passed 36 tests. The standalone transmitter
+  policy built with `rustc --edition 2024 --test -D warnings` and passed
+  both tests.
+- On QEMU 11.1.2 with `AXIOM_NET_PORT=50141`,
+  `tools/test-serial.sh serial-input apic shell input userland udev-restart
+  udev-negative disk fat-write persist editor service ping smp-lock
+  cpu-data exceptions cpu-start smp-unmap panic` passed 19 cases over 67
+  boots. `tools/test-serial.sh serial-input breakpoint smp-lock` passed
+  after the final fixture refinement. `tools/test-serial.sh --release
+  serial-input udev-negative` passed 2 cases over 3 boots.
+- On Ubuntu 24.04 QEMU 8.2.2 with `AXIOM_TEST_TIMEOUT=240`,
+  `tools/test-serial.sh serial-input panic breakpoint` passed the standalone
+  panic and breakpoint cases. The runner timed out on the three-CPU boot
+  of `serial-input`. The guest log contained its panic report. A retry of
+  `tools/test-serial.sh serial-input` passed both boots.
+- `tools/test-serial.sh serial-input` rejected seven deliberately broken
+  kernels. The tests caught a lost signal, reordered bytes, errors missing
+  from a byte and leaking to a different owner, a handler entering mid-pulse,
+  a reader left asleep, and panic waiting for the receiver lock. Both
+  restored boots passed and the restored initramfs matched the clean build.
+
+Limits and next step
+
+The boot CPU still runs all user threads. The secondary idle stacks exercise
+the receiver operations, with line errors injected in QEMU. Real UART
+hardware, KVM, and hosted CI remain unverified. Secondary user scheduling
+has not started in this branch.
+
+## M42 exceptions, step 5b
+
+Complete. On x86-64, foreign processes can now enter the kernel through the
+`syscall` instruction in addition to `int 0x80`. Each CPU has its own 32-byte
+entry stub in `IA32_LSTAR` and its own cache-line-aligned stack block updated
+beside `TSS.RSP0` on every switch. The stub saves the untrusted user `rsp` and
+switches to the running thread's kernel stack before pushing any word, builds
+the common 22-word `Frame` without `swapgs` or `gs`-relative memory access, and
+returns through the single `iretq` of E5. `IA32_FMASK` clears `TF`, `IF`, `DF`,
+`IOPL`, `NT`, `RF`, and `AC` before the first instruction of the stub. Foreign
+threads report `EVENT_SYSCALL` with detail `SYSCALL_INSTRUCTION` (0); native
+threads receive an invalid-instruction fault (class 3, vector 6) naming the
+two-byte `0f 05` opcode (`rcx - 2`, without prefix bytes) with `rcx` and `r11`
+left as the CPU changed them.
+Secondary CPU bring-up compares `IA32_STAR`, `IA32_FMASK`, and `EFER` across
+CPUs while keeping per-CPU `IA32_LSTAR`. ABI version stays 1.24.
+
+Changed files
+
+- `kernel/src/arch/x86_64/entry.rs`, `gdt.rs`, `user.rs`, `mod.rs`, and
+  `cpu_start.rs` implement the eight per-CPU `syscall` stubs, per-CPU
+  `SYSCALL_STACKS` updated in `set_kernel_entry_stack`, `IA32_STAR`/`IA32_FMASK`/
+  `IA32_LSTAR`/`EFER.SCE` setup in `entry::set_registers`,
+  `user::syscall_instruction` (foreign forwarding and native `#UD` reporting),
+  `entry-stack` counters, and `IA32_STAR`/`IA32_FMASK` equality checks across
+  CPUs. `kernel/src/scheduler/mod.rs` exposes `current_kernel_stack` for
+  `test-tickets` and `test-tickets-negative` release builds.
+- `kernel/src/arch/x86_64/testing.rs`, `testing/exceptions.rs`,
+  `cpu_start/testing.rs`, `kernel/src/tests/tickets.rs`, `tickets_negative.rs`,
+  `exceptions.rs`, `tests/kernel/threadtest/src/bin/foreign_service.rs`, and
+  `tools/test-serial.sh` extend `tickets`, `tickets-negative`, `exceptions`,
+  `cpu-start`, and `cpu-start-late` to cover 100 `syscall` calls, two
+  alternating foreign threads with `entry-stack` verification, the full trap
+  matrix with ring-3 `TF`/`NT`/`AC`/`DF` and last-bytes checks, an NMI before
+  the `syscall` stub switches stacks, per-CPU `IA32_LSTAR` checks across all 8
+  CPUs, and a controlled `syscall` probe with an unmapped stack pointer on
+  CPU 1.
+- ADRs 0044, 0050, and 0062, `docs/invariants.md`, `docs/ARCHITECTURE.md`,
+  `docs/DESIGN.md`, `docs/DEVELOPMENT.md`, and `README.md` record the `syscall`
+  entry, emulator limits, and measurements.
+
+Decisions and limits
+
+- No new dependency was added and ABI version stays 1.24 (`SYSCALL_INSTRUCTION`
+  was already defined in ABI 1.24 and native `syscall` still reports `#UD`).
+- When `CPUID` leaf `0x8000_0001` EDX bit 11 is absent, `entry::set_registers`
+  leaves `EFER.SCE` cleared and skips the `syscall` MSRs so `syscall` remains
+  `#UD` without faulting on boot.
+- Native `syscall` subtracts the 2-byte `0f 05` opcode length from `rcx` so the
+  fault names the `0f 05` bytes without reading user memory (for a prefixed
+  instruction such as `48 0f 05`, it names `0f 05` rather than the prefix).
+- Measured on x86-64 QEMU 11.1.2 on the 16,384-byte kernel stack: foreign
+  `syscall` used at most 5,064 bytes in debug with debug info (`DEBUG=2`,
+  `tickets`) and 1,832 bytes in release (`tickets-negative`; 1,768 bytes in
+  `tickets`); native `syscall` `#UD` used at most 5,352 bytes in debug
+  (`DEBUG=2`, `tickets-negative`) and 1,928 bytes in release (`tickets-negative`).
+  Under `-icount shift=0,sleep=off` (release, 99 round trips), one forwarded
+  call makes 4 kernel entries, 2 thread switches, and 2 address-space switches,
+  taking 14,902 guest instructions for `int 0x80` and 14,913 for `syscall`.
+- Limits: secondary CPUs do not schedule user threads yet, so secondary-CPU
+  `syscall` execution is verified by a controlled kernel probe on CPU 1 rather
+  than ring-3 user threads. Real Intel and AMD hardware, KVM, SMAP, hardware
+  NMIs during the first stub instructions, and QEMU 11.1.2's unconditional `DF`
+  clearing on `syscall` (even without bit 10 in `IA32_FMASK`) remain outside
+  emulation; `exceptions` reads `IA32_FMASK` directly. Ticketed memory copies
+  (step 5c) and `fault_stop` (step 6) are not started.
+
+Verification
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh`, and `git diff --check` passed.
+- Workspace Clippy (`cargo clippy --workspace --all-targets -- -D warnings`),
+  all kernel test features together with `kernel/lint-all-cases`, individual
+  feature Clippy for changed cases, the program Clippy step of `tools/ci.sh`,
+  and ARM64 kernel Clippy (default, `qemu-test`, `test-breakpoint`,
+  `test-panic`) passed.
+- `cargo test -p abi -p fault-port -p cpu-state -p user-runtime` passed 192 host
+  tests (103 ABI, 55 fault-port, and 34 cpu-state; `user-runtime` built with
+  0 host tests).
+- `tools/build-image.sh --release` and
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel` passed.
+- On x86-64 QEMU 11.1.2 (arm64 macOS, bash 3.2.57) with `AXIOM_NET_PORT=50021`:
+  debug `tools/test-serial.sh` passed on the first run (`tickets` 7 s,
+  `tickets-negative` 8 s, `exceptions` 47 s, `cpu-start` 72 s, `cpu-start-late`
+  15 s, `delegate-spawn` 7 s, plus the earlier 19-case regression sweep
+  covering `user-negative`, `fpu-preempt`, `threads`, `abi-version`,
+  `delegate-end`, `stop`, `shell`, `smp-files`, `smp-holds`, `smp-ipc`,
+  `smp-lock`, `smp-unmap`, `cpu-start-no-frame`, and `cpu-data`); release
+  `tools/test-serial.sh --release` passed `tickets` (7 s), `tickets-negative`
+  (7 s), `exceptions` (39 s), `stop` (8 s), `cpu-start` (62 s), and
+  `cpu-start-late` (17 s).
+- On QEMU 8.2.2 in an Ubuntu 24.04 container: `tickets` (11 s) and
+  `tickets-negative` (12 s) passed cleanly; all 10 boots of `exceptions` passed
+  via `-serial stdio` (VirtioFS host FIFOs do not cross the container boundary).
+- Deliberate wrong-kernel mutations in deleted scratch copies under
+  `target/tmp` were each rejected by their targeted cases.
+- Next step: M42 step 6 (`fault_stop`), not started.
+
 ## M39 several CPUs, step 5b
 
 Complete. An x86-64 removal pass keeps its range marked and its frames owned
@@ -128,6 +461,126 @@ The boot CPU still runs all user threads, and idle secondary stacks exercise
 the root and bitmap checks. Live ring-3 execution and I/O on secondary CPUs,
 full hosted CI, KVM, and real hardware remain unverified. M39 step 6 (user
 scheduling on secondary CPUs) is not started.
+
+## M42 exceptions, step 5c
+
+Complete for foreign x86-64 threads. ABI 1.25 adds `fault_memory_read`
+(116) and `fault_memory_write` (117). A receiver can copy 1 to 8,192 bytes
+through a live ticket. Each round checks both address spaces and the ticket
+before it transfers any bytes. A refused copy stores no bytes. A native
+ticket returns `Unsupported`.
+
+Changed files
+
+- `protocols/kernel-abi/` defines the two calls and the copy bound.
+  `runtime/native/` exposes safe wrappers that take slices.
+- `kernel/src/syscall/` checks both ranges under `OBJECTS`. The round waits
+  at both address spaces and at the stopped thread. `kernel/src/objects/`
+  owns the staging buffer and the stopped-thread wake event.
+- `kernel/src/tests/`, the thread test programs, and `tools/test-serial.sh`
+  check the ABI, refusal order, overlapping aliases, mapping changes, and
+  ticket invalidation. The ring-3 service reads a child's write buffer and
+  writes back a result the child checks.
+- The README, architecture, design, development guide, roadmap, invariants,
+  and ADRs 0044, 0045, 0050 and 0063 describe the interface.
+
+Decisions and limits
+
+- One 8 KiB kernel buffer under `OBJECTS` stages the source before any store.
+  Neither the stack nor an allocation supplies the staging bytes. An unaligned
+  transfer can touch three pages in each space. A running thread may see part
+  of a successful copy or write to the same memory while it runs.
+- Each wake starts a new round. The caller's handle, the ticket, and both
+  mappings are checked again. A copy retains no pages across a wait.
+- No dependency was added. The `syscall` entry, `fault_stop`, production
+  paging, and ARM64 user mode are outside this change.
+
+Verification
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and `git diff --check` passed.
+- `cargo test -p abi -p user-runtime -p kernel -p user-threadtest` passed
+  108 host tests. Workspace Clippy passed with warnings denied for the default
+  build and `kernel/lint-all-cases` with every case. The programs step of
+  `tools/ci.sh`, the ARM64 loader, and all four ARM64 kernel Clippy builds passed.
+- `tools/build-image.sh --release` and
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel` passed.
+- With `AXIOM_NET_PORT=50061`, `tools/test-serial.sh tickets tickets-negative
+  exceptions user-negative mem-negative mem-objects msg msg-negative delegate-end
+  abi-version limits smp-unmap` passed 12 cases on QEMU 11.1.2. The same runner
+  passed `--release tickets tickets-negative`. A later debug and release run
+  of `tickets-negative` passed with the cancelled-write check.
+- QEMU 8.2.2 passed `tickets` and `tickets-negative` with the `int1`
+  compatibility check from `main`.
+- A follow-up checks changing mappings before page requests or refusals.
+  The page wait records its address space, so a refusal elsewhere wakes the
+  copy to retry. Twenty-two debug cases covering the page-wait paths passed.
+  Three deliberate faults were rejected by the added tests.
+- QEMU instruction counting measured at most 5,941 instructions per release
+  hold and 82,052 per debug hold without debug info for an unaligned 8 KiB copy.
+  The stack used at most 2,032 bytes in release and 7,368 in debug without
+  debug info.
+
+## M43 Linux compatibility, step 1
+
+Complete. The Linux reference harness fetches the pinned amd64 BusyBox fixture
+without Docker, runs four applet cases and one owned Rust probe in chroots, and
+compares their stdout, stderr and exit codes. Ubuntu 24.04 x86-64 runs directly.
+On macOS, the harness boots a pinned Alpine x86-64 kernel in QEMU TCG.
+
+Changed files
+
+- `tests/compatibility/linux/` contains the OCI lock and fetcher, versioned
+  recipes and frame vectors, native and QEMU runners, frame comparator,
+  behavior matrix, original probe and harness tests.
+- `tools/ci.sh` and `.github/workflows/ci.yml` add the independent
+  `linux-reference` target and four-minute job. The development, architecture
+  and Linux system-call design documents describe the host check and the
+  recipe and frame formats.
+
+Decisions
+
+- The host harness uses Python's standard library for HTTPS, archives, chroot
+  setup and byte comparison. Bash remains the CI entry point. The fixture
+  and QEMU ISO stay in a private cache under `target/`.
+- The first probe uses the pinned Rust compiler and the preexisting
+  `x86_64-unknown-none` target. It needs no libc or additional target.
+  The pinned musl target archive measured 41,054,420 bytes compressed,
+  237,019,648 bytes as a tar stream and 4.74 seconds to download.
+  The change adds no Rust or Python packages.
+
+Verification
+
+- `python3 -B -m unittest discover -s tests/compatibility/linux -p 'test_*.py'`
+  passed all 13 tests. Seventeen deliberate changes in scratch copies failed
+  their targeted tests, including required frame errors, OCI validation and
+  recipe path handling.
+- `/bin/bash tools/ci.sh linux-reference` passed the probe and four applet
+  comparisons on arm64 macOS using bash 3.2 and QEMU 11.1.2 TCG, in 31.90 s
+  on the final run. The same target passed in 3.35 s in the Ubuntu 24.04
+  amd64 OrbStack container with the pinned Rust compiler. The container
+  uses an ARM host kernel and supplies a harness check. The QEMU run uses
+  an x86-64 kernel.
+- `cargo fmt --all --check`, `rustfmt --edition 2024 --check
+  tests/compatibility/linux/probes/write_exit.rs`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh
+  tests/compatibility/linux/build-probe.sh`,
+  `tests/compatibility/linux/build-probe.sh lint`, and `git diff --check`
+  passed. The missing-QEMU test returned 5 and reported an incomplete
+  comparison.
+
+The follow-up review round gave each case a fresh tree, unified guarded
+fixture opens, and added process-group cleanup and bounded transport retries.
+`/bin/bash tools/ci.sh linux-reference` passed all 20 tests and all five case
+comparisons on macOS QEMU in 32.55 s. Direct SIGINT and SIGTERM checks removed
+the child and scratch tree on macOS QEMU and on Ubuntu through sudo. Seven
+deliberate changes failed their targeted tests. Layout, formatting, ShellCheck,
+probe Clippy and diff whitespace passed again.
+
+Limits. Hosted CI for the follow-up and the Axiom comparison remain unverified.
+The reference runner reports terminating signals as failed cases. The fault
+probes will supply signal details and exercise the fault frame.
+The lifecycle model is a separate step.
 
 ## M42 exceptions, step 5a
 

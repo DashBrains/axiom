@@ -369,6 +369,8 @@ fn tear_down(arena: &mut ObjectArena, disk: Disk) -> Option<(ObjectId, Released)
 
     let stage = process(arena, id).teardown.stage;
     if disk == Disk::Forbidden && step_may_close_file(arena, id, stage) {
+        #[cfg(feature = "test-smp-files")]
+        crate::tests::smp_files::deferred_disk_release();
         enqueue(arena, id);
         return None;
     }

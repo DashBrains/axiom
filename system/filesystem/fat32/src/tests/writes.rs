@@ -585,7 +585,9 @@ fn growth_runs_out_of_space_after_staging_and_cancels() {
     let before = contents(&fs, "hello.txt").unwrap();
     fs.open(file).unwrap();
 
-    let mut growth = fs.begin_resize(file, 2048).unwrap().unwrap();
+    let Resize::Growing(mut growth) = fs.begin_resize(file, 2048).unwrap() else {
+        panic!("expected growth")
+    };
     for _ in 0..300 {
         assert!(matches!(fs.grow_step(&mut growth), Ok(GrowthStep::More)));
         if fs.dirty() {
@@ -613,12 +615,91 @@ fn growth_runs_out_of_space_after_staging_and_cancels() {
 }
 
 #[test]
+fn deferred_sync_marks_clean_after_either_last_growth_outcome() {
+    for finish_last in [false, true] {
+        let rig = Rig::new(image());
+        let mut fs = rig.mount();
+        put(&mut fs, "first.bin", b"old").unwrap();
+        put(&mut fs, "last.bin", b"old").unwrap();
+        let files = ["first.bin", "last.bin"].map(|name| node(&fs, name).unwrap());
+        for file in files {
+            fs.open(file).unwrap();
+        }
+
+        let Resize::Growing(mut first) = fs.begin_resize(files[0], 1024).unwrap() else {
+            panic!("expected growth")
+        };
+        let Resize::Growing(mut last) = fs.begin_resize(files[1], 1024).unwrap() else {
+            panic!("expected growth")
+        };
+        for growth in [&mut first, &mut last] {
+            assert!(fs.grow_step(growth).unwrap() == GrowthStep::More);
+            assert!(fs.grow_step(growth).unwrap() == GrowthStep::More);
+        }
+        fs.sync().unwrap();
+        assert!(!fs.check().unwrap().clean);
+
+        while fs.grow_step(&mut first).unwrap() == GrowthStep::More {}
+        assert!(!fs.check().unwrap().clean, "one detached chain remains");
+        if finish_last {
+            while fs.grow_step(&mut last).unwrap() == GrowthStep::More {}
+        } else {
+            while fs.cancel_growth(&mut last).unwrap() == GrowthStep::More {}
+        }
+        assert!(healthy(&fs).clean);
+        assert_eq!(rig.mount().mode(), Mode::ReadWrite);
+    }
+}
+
+#[test]
+fn a_later_unsynced_write_invalidates_a_deferred_clean_flag() {
+    let rig = Rig::new(image());
+    let mut fs = rig.mount();
+    let file = node(&fs, "hello.txt").unwrap();
+    fs.open(file).unwrap();
+    let Resize::Growing(mut growth) = fs.begin_resize(file, 1024).unwrap() else {
+        panic!("expected growth")
+    };
+    assert!(fs.grow_step(&mut growth).unwrap() == GrowthStep::More);
+    assert!(fs.grow_step(&mut growth).unwrap() == GrowthStep::More);
+    fs.sync().unwrap();
+    fs.write(Position::new(file, 0), b"new").unwrap();
+
+    while fs.cancel_growth(&mut growth).unwrap() == GrowthStep::More {}
+    assert!(!healthy(&fs).clean);
+    fs.sync().unwrap();
+    assert!(healthy(&fs).clean);
+}
+
+#[test]
+fn staged_growth_clears_bytes_left_in_the_old_tail() {
+    let rig = Rig::new(image());
+    let mut fs = rig.mount();
+    put(&mut fs, "tail.bin", &[0x5a; 490]).unwrap();
+    let file = node(&fs, "tail.bin").unwrap();
+    fs.open(file).unwrap();
+    fs.truncate(file, 3).unwrap();
+    fs.sync().unwrap();
+    let Resize::Growing(mut growth) = fs.begin_resize(file, 900).unwrap() else {
+        panic!("expected growth")
+    };
+
+    while fs.grow_step(&mut growth).unwrap() == GrowthStep::More {}
+    let mut expected = vec![0; 900];
+    expected[..3].fill(0x5a);
+    assert_eq!(contents(&fs, "tail.bin").unwrap(), expected);
+    assert!(healthy(&fs).clean);
+}
+
+#[test]
 fn staged_growth_restarts_after_another_description_changes_its_file() {
     let rig = Rig::new(image());
     let mut fs = rig.mount();
     let file = node(&fs, "hello.txt").unwrap();
     fs.open(file).unwrap();
-    let mut growth = fs.begin_resize(file, 8192).unwrap().unwrap();
+    let Resize::Growing(mut growth) = fs.begin_resize(file, 8192).unwrap() else {
+        panic!("expected growth")
+    };
     assert!(matches!(fs.grow_step(&mut growth), Ok(GrowthStep::More)));
     assert!(matches!(fs.grow_step(&mut growth), Ok(GrowthStep::More)));
 
@@ -628,7 +709,9 @@ fn staged_growth_restarts_after_another_description_changes_its_file() {
     while fs.cancel_growth(&mut growth).unwrap() == GrowthStep::More {}
     assert_eq!(contents(&fs, "hello.txt").unwrap(), b"new");
 
-    let mut growth = fs.begin_resize(file, 8192).unwrap().unwrap();
+    let Resize::Growing(mut growth) = fs.begin_resize(file, 8192).unwrap() else {
+        panic!("expected growth")
+    };
     while fs.grow_step(&mut growth).unwrap() == GrowthStep::More {}
     fs.sync().unwrap();
     let mut expected = vec![0; 8192];

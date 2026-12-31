@@ -118,6 +118,14 @@ impl Confirmation {
         }
     }
 
+    /// Polls a device's ticket. The ring accounts for a dropped report once.
+    pub(crate) fn poll_device(&mut self) -> bool {
+        self.poll(|args| {
+            console::log(args);
+            true
+        })
+    }
+
     /// Checks once, retrying nudges and diagnostics at their tick deadlines.
     pub(crate) fn poll(&mut self, report: impl FnMut(fmt::Arguments<'_>) -> bool) -> bool {
         debug_assert_eq!(

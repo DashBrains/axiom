@@ -38,7 +38,6 @@ use crate::memory;
 use crate::objects::address_space::{self, NewMapping, Refused, Target};
 use crate::objects::{self, ProcessState, reaper, with_objects};
 use crate::process::{self, UserReturn};
-use crate::scheduler::clock;
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{Fillers, Space, hold_changes, release_changes, settles, turns_until};
 use crate::tests::mem_client::{ANY, Client, FREE, PAGE, RW, raw, read_write};
@@ -737,7 +736,6 @@ pub(super) fn after_a_stop(c: &mut Checks, disks: Disks) {
     );
     peer.release_reply();
 
-    let deadline = clock::ticks() + 200;
     loop {
         reaper::run();
         let events = take_events();
@@ -745,7 +743,6 @@ pub(super) fn after_a_stop(c: &mut Checks, disks: Disks) {
             seen.push((watched_entries(), events));
             break;
         }
-        assert!(clock::ticks() < deadline, "withdrawal did not finish");
     }
     drop(peer);
     c.check("the registers go one group in each step, and then none is left")

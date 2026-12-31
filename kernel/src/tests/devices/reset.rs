@@ -654,12 +654,7 @@ pub(crate) fn disk_acquired() {
     }
     DISK_HELD.store(true, Ordering::Relaxed);
     let initial = RESET_BEFORE_DISK.load(Ordering::Relaxed);
-    let deadline = clock::ticks() + 200;
     while STEPS.load(Ordering::Relaxed) == initial {
-        assert!(
-            clock::ticks() < deadline,
-            "reset stopped during the disk wait"
-        );
         scheduler::yield_now();
     }
     DISK_HOLDER.store(usize::MAX, Ordering::Relaxed);

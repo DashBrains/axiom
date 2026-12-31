@@ -87,8 +87,8 @@ pub(crate) unsafe fn switch_address_space(cpu: CpuIndex, root: u64) {
     unsafe { paging::switch_root(cpu, root) };
 }
 
-/// Sets `RSP0` of `cpu`, the running one: the stack used when ring-3 code enters
-/// the kernel.
+/// Sets `RSP0` and the `syscall` entry stack of `cpu`, the running one: the
+/// stack used when ring-3 code enters the kernel.
 ///
 /// # Safety
 ///
@@ -98,6 +98,8 @@ pub(crate) unsafe fn switch_address_space(cpu: CpuIndex, root: u64) {
 pub(crate) unsafe fn set_kernel_entry_stack(cpu: CpuIndex, top: u64) {
     // SAFETY: forwarded from this function's contract.
     unsafe { gdt::set_kernel_entry_stack(cpu, top) };
+    // SAFETY: forwarded from this function's contract.
+    unsafe { entry::set_syscall_stack(cpu, top) };
 }
 
 /// Masks maskable interrupts.

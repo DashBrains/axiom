@@ -83,16 +83,25 @@ kernel ends the process. ABI 1.24 adds foreign processes on x86-64. An authorize
 caller passes an open fault port with `WRITE` to `process_create`. The foreign
 process starts with an empty handle table, the wide address range, and no entry
 library. Each new thread reports a start event before running user code, and
-every `int 0x80` enters the port as a system call event without checking native
-call numbers. Its serving process can create threads while it runs, resume
+every `int 0x80` or `syscall` enters the port as a system call event without
+checking native call numbers. On x86-64 each CPU has its own `syscall` entry
+stub in `IA32_LSTAR` and its own stack block updated beside `RSP0`, builds the
+same frame without `swapgs`, and returns through the single `iretq`; native
+threads executing `syscall` receive an invalid-instruction fault at the
+instruction address with `rcx` and `r11` left as the CPU changed them. Its
+serving process can create threads while it runs, resume
 stopped threads with checked registers, or end a stopped thread with action 3.
+ABI 1.25 also lets the receiver copy up to 8,192 bytes to or from the stopped
+foreign process with its ticket. Each round checks both address spaces under
+the object lock before moving bytes.
 If the port closes or the serving process ends, each foreign child ends with
 reason 5 and settles before its server settles. The library `kernel/fault-port/`
 owns the report order and the ticket transitions. [Exceptions and foreign execution](adr/0050-exceptions-and-foreign-execution.md)
 
 Kernel locks are ticket locks, which CPUs get in the order in which they asked. Each lock
-has a rank, and a CPU takes them only in rising order. A debug build panics if a lock is taken
-out of order or in an interrupt handler, or held at a switch or at the return to user mode.
+has a rank, and a CPU takes them only in rising order. A debug build checks the
+order and checks that a handler takes only a source lock with IRQs masked.
+A switch and the return to user mode require all locks to be released.
 [Invariant A6](invariants.md) has the present locks.
 
 On x86-64 the boot CPU starts up to seven more CPUs from the MADT. Each secondary CPU
@@ -177,7 +186,7 @@ instruction, and the kernel looks only at the copy, so the program can also chan
 it. File calls and frame sends do their device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.24 can create memory objects and map, reserve,
+A program built for ABI version 1.25 can create memory objects and map, reserve,
 protect, unmap, and query ranges of the address space named by its handle. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -219,7 +228,7 @@ With `spawn`, programs have one argument byte string and up to four positional g
 The ABI fixes the stack size and program page budget. A program can also use
 `system/process/process-builder` to check an ELF image, create a stopped process,
 map its segments, install grants, and start it. The kernel and the builder share
-the ELF policy. [Delegated process control](adr/0063-delegated-process-control.md)
+the native ELF policy. [Delegated process control](adr/0063-delegated-process-control.md)
 describes the calls and the lifetime of a created process.
 
 A program that says `extern crate alloc` uses the heap of `runtime/native`. The heap
@@ -435,6 +444,8 @@ port from an authorized caller, `thread_create` accepts a running foreign
 process, `thread_start` accepts pointer 0 for a foreign thread, `int 0x80`
 delivers system call reports instead of native calls, and `fault_answer`
 accepts action 3 to end a foreign thread.
+ABI 1.25 adds `fault_memory_read` and `fault_memory_write` for a live ticket
+from the foreign thread's port.
 The first `thread_start` moves the process to running. `process_end` requests
 an end, and `process_exit_info` reads the report after settlement.
 [Delegated process control](adr/0063-delegated-process-control.md)
@@ -447,8 +458,9 @@ can use the driver's root. The call that closes the last device handle waits
 for those confirmations. Device reset waits for withdrawal as well.
 A mediated serial input grant lets one process
 own the receiver through an interrupt handle and read bytes with `port_read`.
-The kernel keeps output and takes input back when that interrupt closes. The
-serial grant is available in test images only.
+One IRQ-safe receiver lock serializes COM1 input, transmit status reads, and
+publication to the console ring. The kernel keeps output and takes input back
+when that interrupt closes. The serial grant is available in test images only.
 [Direct and mediated ports](adr/0060-device-access-from-user-space.md#ports)
 
 One test program, `disk-driver`, is a whole driver outside the kernel. It uses the library `virtio-blk` as
@@ -574,8 +586,13 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   exported calls, on a device that checks each write.
   `tools/mkext4/` generates ext4 test images on the host.
   `system/process/` owns `elf-check`, `initramfs`, and `process-builder`.
-  The builder loads an ELF byte slice through the native runtime and returns a
-  process handle. Kernel starts still use the kernel loader.
+  `elf-check` validates native images and has a separate policy for static
+  Linux executables and self-relocating static PIEs. The process builder uses
+  the native runtime to materialize checked segments in a stopped native or
+  foreign address space. Kernel starts use the kernel loader.
+  `system/linux/core` owns host-tested `no_std` models for the Linux
+  compatibility service, including single-thread lifecycle and stop holds,
+  the guest memory ledger, and the initial stack and auxiliary vector.
   `system/device-manager/pci` owns PCI enumeration, the measurement of BARs,
   the validation and programming of message capabilities, the steps of a
   confirmed reset, and the checks before a function, its registers, or its
@@ -590,6 +607,9 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   `kernel/src/`.
 - `tests/kernel/` owns the programs that only test cases pack. `disk-driver/` and
   `disk-client/` speak the private protocol in `disk-protocol/`, which has host tests.
+- `tests/compatibility/linux/` owns the Linux reference runner, fixture recipes,
+  BusyBox pins, frame comparator, and original probes. The recipes and frames
+  are shared inputs to the future Axiom comparison.
 - `kernel/acpi-tables/` validates copies of ACPI tables and resolves table
   selection and ISA overrides. Its host tests use captured firmware bytes.
   The x86-64 boot path uses it to read the interrupt and timer tables.

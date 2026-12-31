@@ -1,6 +1,6 @@
 //! Ring-3 serving program for the `tickets` QEMU test case (ADR 0050).
 //!
-//! Runs in two modes selected by its start argument:
+//! Runs in three modes selected by its start argument:
 //! - `direct`: creates a foreign child itself, maps code and data in the wide
 //!   foreign range, serves its start, 100 `int 0x80` calls, a page fault, and a
 //!   second thread in the running child, checks vector and base preservation,
@@ -8,6 +8,7 @@
 //! - `launcher`: sends a `WRITE`-only port copy to `foreign-launcher`, receives
 //!   the started child and address space handles, maps the code, serves the
 //!   child, and checks its exit record.
+//! - `copy`: reads a forwarded write buffer and writes a result the child checks.
 
 #![no_std]
 #![no_main]
@@ -19,7 +20,8 @@
 use user_runtime::abi::arch::x86_64::Registers;
 use user_runtime::abi::conditions::Conditions;
 use user_runtime::abi::fault::{
-    ADDRESS_VALID, EVENT_FAULT, EVENT_START, EVENT_SYSCALL, PROCESS_FOREIGN, SYSCALL_INT80,
+    ADDRESS_VALID, EVENT_FAULT, EVENT_START, EVENT_SYSCALL, PROCESS_FOREIGN, SYSCALL_INSTRUCTION,
+    SYSCALL_INT80,
 };
 use user_runtime::abi::memory::{MapRequest, Permissions};
 use user_runtime::abi::process::{ExitInfo, Name, ProcessRequest};
@@ -29,10 +31,10 @@ use user_runtime::abi::version::Version;
 use user_runtime::abi::{AxiomError, Rights};
 use user_runtime::memory::{self, AddressSpace, Afterward};
 use user_runtime::{
-    Deadline, FaultAction, MessageTransfer, OwnedHandle, Received, Start, channel_receive,
-    channel_send, fault_answer, fault_port_create, fault_receive, object_wait, process_create,
-    process_end, process_exit_info, process_install, thread_create_for, thread_start_foreign,
-    thread_wait,
+    Deadline, FaultAction, FaultAddress, MessageTransfer, OwnedHandle, Received, Start,
+    channel_receive, channel_send, fault_answer, fault_memory_read, fault_memory_write,
+    fault_port_create, fault_receive, object_wait, process_create, process_end, process_exit_info,
+    process_install, thread_create_for, thread_start_foreign, thread_wait,
 };
 
 const FOREIGN_START: u64 = 0x1_0000;
@@ -49,8 +51,11 @@ const VECTOR_SENTINEL: u64 = 0x5a77_ef10_6843_1234;
 const SECOND_VECTOR: u64 = 0x1122_3344_5566_7788;
 const CALL_COUNT: u64 = 100;
 const DONE_CALL: u64 = 0x9999;
+const SYSCALL_DONE_CALL: u64 = 0x8888;
 const WORKER_CALL: u64 = 0x7777;
 const FAULT_VALUE: u64 = 0x4242;
+const ANSWER_RCX: u64 = 0xaaaa_bbbb_cccc_dddd;
+const ANSWER_R11: u64 = 0x1111_2222_3333_4444;
 
 const USER_FLAGS: u64 = 0x24_0dd5;
 const INITIAL_FLAGS: u64 = 0x202;
@@ -100,6 +105,43 @@ const MAIN_CODE: &[u8] = &[
     0xb8, 0x99, 0x99, 0x00, 0x00, 0xcd, 0x80, 0x0f, 0x0b,
 ];
 
+/// Foreign thread 1 `syscall` loop (at CODE_ADDR + 0x100):
+/// 1. Loops `r12` from 100 down to 1:
+///    - sets `rax = r12` (iteration 1 uses `rax = 1`, matching native EXIT)
+///    - executes `syscall`
+///    - verifies `rax == r12 + 0x2000`, `rcx == r13`, `r11 == r14`
+/// 2. Verifies `xmm0 == rdi`, `xmm1 == rbx`, `fs:[0] == r8`, `gs:[0] == r9`.
+/// 3. Sets `rax = 0x8888`, executes `syscall`.
+/// 4. Any failure hits `ud2`.
+const SYSCALL_LOOP_CODE: &[u8] = &[
+    // 0..3: loop: mov rax, r12
+    0x4c, 0x89, 0xe0, // 3..5: syscall
+    0x0f, 0x05, // 5..8: mov rdx, r12
+    0x4c, 0x89, 0xe2, // 8..15: add rdx, 0x2000
+    0x48, 0x81, 0xc2, 0x00, 0x20, 0x00, 0x00, // 15..18: cmp rax, rdx
+    0x48, 0x39, 0xd0, // 18..20: jne fail (84)
+    0x75, 0x40, // 20..23: cmp rcx, r13
+    0x4c, 0x39, 0xe9, // 23..25: jne fail (84)
+    0x75, 0x3b, // 25..28: cmp r11, r14
+    0x4d, 0x39, 0xf3, // 28..30: jne fail (84)
+    0x75, 0x36, // 30..33: dec r12
+    0x49, 0xff, 0xcc, // 33..35: jnz loop (0)
+    0x75, 0xdd, // 35..45: movq rax, xmm0; cmp rax, rdi; jne fail (84)
+    0x66, 0x48, 0x0f, 0x7e, 0xc0, 0x48, 0x39, 0xf8, 0x75, 0x27,
+    // 45..55: movq rax, xmm1; cmp rax, rbx; jne fail (84)
+    0x66, 0x48, 0x0f, 0x7e, 0xc8, 0x48, 0x39, 0xd8, 0x75, 0x1d,
+    // 55..66: cmp qword ptr fs:[0], r8; jne fail (84)
+    0x64, 0x4c, 0x39, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x75, 0x12,
+    // 66..77: cmp qword ptr gs:[0], r9; jne fail (84)
+    0x65, 0x4c, 0x39, 0x0c, 0x25, 0x00, 0x00, 0x00, 0x00, 0x75, 0x07,
+    // 77..84: mov eax, 0x8888; syscall
+    0xb8, 0x88, 0x88, 0x00, 0x00, 0x0f, 0x05, // 84..86: fail: ud2
+    0x0f, 0x0b,
+];
+
+const SYSCALL_LOOP_OFFSET: u64 = 0x100;
+const SYSCALL_LOOP_ADDR: u64 = CODE_ADDR + SYSCALL_LOOP_OFFSET;
+
 /// Worker thread / launched child machine code:
 /// Reads live ring-3 RFLAGS into `rdx`, checks kernel-owned bits
 /// (bit 1=1, IF=1, IOPL=0, NT=0, RF=0, VM=0), then executes `int 0x80` with
@@ -126,12 +168,119 @@ user_runtime::main!(run);
 fn run(start: &Start) -> u64 {
     let result = match start.args() {
         Some("launcher") => run_launcher_mode(start),
+        Some("copy") => run_copy_mode(),
         _ => run_direct_mode(),
     };
     match result {
         Ok(()) => 0,
         Err(error) => u64::from(error.code()),
     }
+}
+
+fn run_copy_mode() -> Result<(), AxiomError> {
+    const WRITE_CALL: u64 = 4;
+    const MESSAGE: &[u8] = b"hello from the child";
+    // mov eax, 4; int 0x80; cmp [rdi], rdx; jne fail;
+    // mov eax, 0x9999; int 0x80; fail: ud2
+    const CODE: &[u8] = &[
+        0xb8, 0x04, 0x00, 0x00, 0x00, 0xcd, 0x80, 0x48, 0x39, 0x17, 0x75, 0x07, 0xb8, 0x99, 0x99,
+        0x00, 0x00, 0xcd, 0x80, 0x0f, 0x0b,
+    ];
+    let port = fault_port_create()?;
+    let child = process_create(&ProcessRequest {
+        job: 0,
+        fault_port: u64::from(port.as_handle()?.to_raw()),
+        version: Version::new(0, 0),
+        flags: 0,
+        name: Name::new("foreign-copy")?,
+    })?;
+
+    let own = AddressSpace::own()?;
+    let code = OwnedHandle::adopt(memory::create(
+        PAGE_SIZE,
+        Rights::READ | Rights::WRITE | Rights::EXECUTE,
+    )?);
+    let temporary = map_anywhere((&own, &code), PAGE_SIZE, Permissions::READ_WRITE)?;
+    let base = usize::try_from(temporary).map_err(|_| AxiomError::InvalidArgument)?;
+    // SAFETY: this thread owns the new writable page and both byte ranges fit inside it.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            CODE.as_ptr(),
+            core::ptr::with_exposed_provenance_mut(base),
+            CODE.len(),
+        );
+    }
+    // SAFETY: this thread owns the new writable page and the string follows the code.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            MESSAGE.as_ptr(),
+            core::ptr::with_exposed_provenance_mut(base + CODE.len()),
+            MESSAGE.len(),
+        );
+    }
+    // SAFETY: this thread keeps no references to the temporary mapping.
+    unsafe { own.unmap(temporary, PAGE_SIZE, Afterward::Free) }?;
+    map_object(
+        (&child.address_space, &code),
+        (0, PAGE_SIZE, CODE_ADDR),
+        Permissions::READ_EXECUTE,
+    )?;
+
+    let data = OwnedHandle::adopt(memory::create(PAGE_SIZE, Rights::READ | Rights::WRITE)?);
+    map_object(
+        (&child.address_space, &data),
+        (0, PAGE_SIZE, DATA_ADDR),
+        Permissions::READ_WRITE,
+    )?;
+    let thread = thread_create_for(Some(&child.process), None)?;
+    thread_start_foreign(&thread)?;
+    let mut regs = Registers::default();
+    let start = receive_next(&port, &mut regs)?;
+    assert_eq!(start.event, EVENT_START);
+    let entry = Registers {
+        rip: CODE_ADDR,
+        rsi: CODE_ADDR + CODE.len() as u64,
+        rdi: DATA_ADDR,
+        rdx: MESSAGE.len() as u64,
+        rsp: STACK_TOP,
+        rflags: INITIAL_FLAGS,
+        ..Registers::default()
+    };
+    fault_answer(&port, start.ticket, FaultAction::Resume(Some(&entry)))?;
+
+    let report = receive_next(&port, &mut regs)?;
+    assert_eq!(
+        (report.event, report.detail, regs.rax),
+        (EVENT_SYSCALL, SYSCALL_INT80, WRITE_CALL)
+    );
+    assert_eq!(regs.rdx, MESSAGE.len() as u64);
+    let mut buffer = [0u8; MESSAGE.len()];
+    let source = FaultAddress {
+        ticket: report.ticket,
+        address: regs.rsi,
+    };
+    fault_memory_read(&port, source, &mut buffer)?;
+    assert_eq!(&buffer, MESSAGE);
+    let destination = FaultAddress {
+        ticket: report.ticket,
+        address: regs.rdi,
+    };
+    fault_memory_write(&port, destination, &regs.rdx.to_le_bytes())?;
+    fault_answer(&port, report.ticket, FaultAction::Resume(None))?;
+    let done = receive_next(&port, &mut regs)?;
+    assert_eq!(
+        (done.event, regs.rax),
+        (EVENT_SYSCALL, DONE_CALL),
+        "child completion report {done:?}"
+    );
+    fault_answer(&port, done.ticket, FaultAction::EndThread)?;
+    object_wait(
+        child.process.as_handle()?,
+        Conditions::SETTLED,
+        Deadline::NEVER,
+    )?;
+    assert_eq!(process_exit_info(&child.process)?, ExitInfo::Exited(0));
+    Ok(())
 }
 
 fn run_direct_mode() -> Result<(), AxiomError> {
@@ -282,11 +431,65 @@ fn run_direct_mode() -> Result<(), AxiomError> {
     )?;
     fault_answer(&port, fault.ticket, FaultAction::Resume(None))?;
 
-    // Final syscall from thread 1.
+    // Final int 0x80 from MAIN_CODE, then run 100 calls through `syscall`.
     let done = receive_next(&port, &mut regs)?;
     assert_eq!(done.event, EVENT_SYSCALL);
     assert_eq!(done.detail, SYSCALL_INT80);
     assert_eq!(regs.rax, DONE_CALL);
+
+    let syscall_entry = Registers {
+        rip: SYSCALL_LOOP_ADDR,
+        r12: CALL_COUNT,
+        r13: ANSWER_RCX,
+        r14: ANSWER_R11,
+        ..regs
+    };
+    fault_answer(
+        &port,
+        done.ticket,
+        FaultAction::Resume(Some(&syscall_entry)),
+    )?;
+
+    for remaining in (1..=CALL_COUNT).rev() {
+        let report = receive_next(&port, &mut regs)?;
+        assert_eq!(
+            (
+                report.event,
+                report.class,
+                report.cause,
+                report.access,
+                report.address,
+                report.detail,
+                report.flags,
+            ),
+            (
+                EVENT_SYSCALL,
+                0,
+                0,
+                0,
+                0,
+                SYSCALL_INSTRUCTION,
+                PROCESS_FOREIGN
+            )
+        );
+        assert_eq!(report.instruction, regs.rip);
+        assert_eq!(regs.rcx, regs.rip);
+        assert_eq!(regs.r11 & USER_FLAGS, regs.rflags & USER_FLAGS);
+        assert_eq!(report.thread, start_report.thread);
+        assert_eq!((regs.rax, regs.r12), (remaining, remaining));
+        assert_eq!((regs.fs_base, regs.gs_base), (DATA_ADDR, DATA_ADDR + 8));
+
+        regs.rax = remaining + 0x2000;
+        regs.rcx = ANSWER_RCX;
+        regs.r11 = ANSWER_R11;
+        fault_answer(&port, report.ticket, FaultAction::Resume(Some(&regs)))?;
+    }
+
+    let done = receive_next(&port, &mut regs)?;
+    assert_eq!(
+        (done.event, done.detail, regs.rax),
+        (EVENT_SYSCALL, SYSCALL_INSTRUCTION, SYSCALL_DONE_CALL)
+    );
     let saved_child1 = regs;
 
     // A foreign process still refuses installs while running.
@@ -484,6 +687,8 @@ fn prepare_code_object() -> Result<OwnedHandle, AxiomError> {
     )?);
     let temp = map_anywhere((&own, &obj), PAGE_SIZE, Permissions::READ_WRITE)?;
     let base = usize::try_from(temp).map_err(|_| AxiomError::InvalidArgument)?;
+    let syscall_off =
+        usize::try_from(SYSCALL_LOOP_OFFSET).map_err(|_| AxiomError::InvalidArgument)?;
     let worker_off = usize::try_from(WORKER_OFFSET).map_err(|_| AxiomError::InvalidArgument)?;
     // SAFETY: `temp` is a freshly mapped writable page owned solely by this thread.
     unsafe {
@@ -491,6 +696,14 @@ fn prepare_code_object() -> Result<OwnedHandle, AxiomError> {
             MAIN_CODE.as_ptr(),
             core::ptr::with_exposed_provenance_mut::<u8>(base),
             MAIN_CODE.len(),
+        );
+    }
+    // SAFETY: `base + syscall_off` lies inside the same freshly mapped page.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            SYSCALL_LOOP_CODE.as_ptr(),
+            core::ptr::with_exposed_provenance_mut::<u8>(base + syscall_off),
+            SYSCALL_LOOP_CODE.len(),
         );
     }
     // SAFETY: `base + worker_off` lies inside the same freshly mapped page.

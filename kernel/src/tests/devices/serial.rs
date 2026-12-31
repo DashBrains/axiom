@@ -56,7 +56,6 @@ pub(super) fn run(c: &mut Checks) {
         turns_until(console::input_available),
         "old console input arrives"
     );
-    serial_error();
     serial_claim_fixture(None);
     let interrupt = take(&mut first, ports, SERIAL_INTERRUPT.into()).expect("takes input");
     c.check("the old console keeps bytes already read by the kernel")
@@ -112,12 +111,15 @@ pub(super) fn run(c: &mut Checks) {
 
     serial_loopback(b'e');
     serial_output_with_errors(|| {
-        console::force_write_fmt(format_args!("udev-negative: emergency serial output\n"))
+        assert!(console::try_write_fmt(format_args!(
+            "udev-negative: bounded serial output\n"
+        )));
     });
-    c.check("emergency output also preserves the input byte's errors")
+    c.check("bounded output also preserves the input byte's errors")
         .equals(read(&mut second, copy, 0), byte_with_errors(b'e'));
 
     serial_loopback(b'z');
+    serial_error();
     check_serial_return();
     drop(second);
     c.check("ending the owner returns its unread byte to the kernel")

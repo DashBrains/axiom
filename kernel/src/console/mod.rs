@@ -30,7 +30,7 @@ use crate::synchronization::{Lock, LockGuard, LockName};
     feature = "test-cpu-start",
     feature = "test-smp-ipc"
 ))]
-pub(crate) use input::inject_input;
+pub(crate) use crate::arch::serial::inject_input;
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-input",
@@ -41,9 +41,9 @@ pub(crate) use input::inject_input;
     feature = "test-threads"
 ))]
 pub(crate) use input::is_input_claimed;
-#[cfg(feature = "test-udev-negative")]
-pub(crate) use input::receive_one_for_test;
-pub(crate) use input::{InputClaim, input_available, read_bytes, receive_interrupt, try_read_byte};
+pub(crate) use input::{
+    InputClaim, input_available, publish_input_byte, read_bytes, try_read_byte,
+};
 
 static CONSOLE: Lock<Option<SerialPort>> = Lock::new(LockName::Console, None);
 static KERNEL_WRITER_WAITING: AtomicBool = AtomicBool::new(false);
@@ -80,9 +80,9 @@ pub(crate) fn write_fmt(args: fmt::Arguments<'_>) {
 fn write(f: impl FnOnce(&mut SerialPort)) {
     let mut console = writer();
     if let Some(port) = console.as_mut() {
-        log::drain(port, log::Output::Ordinary);
+        log::drain(log::Output::Ordinary, |args| port.write_args(args));
         f(port);
-        log::drain(port, log::Output::Ordinary);
+        log::drain(log::Output::Ordinary, |args| port.write_args(args));
     }
 }
 
@@ -123,6 +123,9 @@ pub(crate) fn log(args: fmt::Arguments<'_>) -> bool {
     published
 }
 
+#[cfg(feature = "test-services")]
+pub(crate) use log::fits_for_test;
+
 /// Sends pending diagnostics if the console is free.
 pub(crate) fn flush_log() {
     if log::pending()
@@ -130,7 +133,7 @@ pub(crate) fn flush_log() {
         && let Some(mut console) = CONSOLE.try_lock()
         && let Some(port) = console.as_mut()
     {
-        log::drain(port, log::Output::Ordinary);
+        log::drain(log::Output::Ordinary, |args| port.write_args(args));
     }
 }
 
@@ -138,7 +141,7 @@ pub(crate) fn flush_log() {
 pub(crate) fn panic_log() {
     // SAFETY: the panic owner accepts emergency serial output without the lock.
     let mut port = unsafe { SerialPort::unlocked() };
-    log::drain(&mut port, log::Output::Emergency);
+    log::drain(log::Output::Emergency, |args| port.write_bounded_args(args));
 }
 
 /// Writes a diagnostic if no CPU owns or is queued for the console.

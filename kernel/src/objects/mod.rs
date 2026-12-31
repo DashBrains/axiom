@@ -70,6 +70,8 @@ pub(crate) const PROCESS_THREADS: usize = 16;
 pub(crate) struct ObjectArena {
     objects: Arena<Object>,
     tickets: ::fault_port::Tickets,
+    /// Stages one ticketed copy so physical aliases can overlap in any order.
+    pub(crate) ticket_copy: [u8; abi::fault::MAX_MEMORY_COPY as usize],
 }
 
 impl Deref for ObjectArena {
@@ -597,6 +599,7 @@ static OBJECTS: Lock<Objects> = Lock::new(
         arena: ObjectArena {
             objects: Arena::empty(),
             tickets: ::fault_port::Tickets::new(),
+            ticket_copy: [0; abi::fault::MAX_MEMORY_COPY as usize],
         },
         kernel: HandleTable::empty(),
         turns: filesystem::turn::Waiters::new(),
@@ -695,10 +698,8 @@ pub(crate) fn init() -> Result<(), AxiomError> {
 
 fn init_with_root(root: vfs::NodeId) -> Result<(), AxiomError> {
     let mut objects = OBJECTS.lock();
-    objects.arena = ObjectArena {
-        objects: Arena::with_slots::<OBJECT_CAPACITY>().map_err(|_| AxiomError::OutOfMemory)?,
-        tickets: ::fault_port::Tickets::new(),
-    };
+    objects.arena.objects =
+        Arena::with_slots::<OBJECT_CAPACITY>().map_err(|_| AxiomError::OutOfMemory)?;
     objects.kernel = HandleTable::with_slots::<CAPACITY>()?;
 
     let console = register(

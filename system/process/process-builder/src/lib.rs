@@ -20,7 +20,7 @@ use elf_check::{ElfError, LoadPlan};
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod builder;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub use builder::{Builder, Grant, Options};
+pub use builder::{Builder, Grant, Options, materialize_linux};
 
 /// Why an image could not be prepared or started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +111,9 @@ impl<'a> Image<'a> {
 
 #[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
 mod layout;
+
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+mod segments;
 
 #[cfg(test)]
 mod tests;

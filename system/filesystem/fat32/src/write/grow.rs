@@ -18,7 +18,7 @@ pub struct Growth {
     node: u64,
     version: u64,
     new_size: u32,
-    was_dirty: bool,
+    active: bool,
     old_size: u64,
     old_first: u32,
     old_last: u32,
@@ -28,6 +28,14 @@ pub struct Growth {
     first: u32,
     tail: u32,
     added: u64,
+}
+
+/// The result of admitting a resize under the disk turn.
+#[must_use]
+pub enum Resize {
+    Unchanged,
+    Shrunk,
+    Growing(Growth),
 }
 
 /// The result of one step under the disk turn.
@@ -46,7 +54,7 @@ impl<D: Disk> Fat32<D> {
     /// # Errors
     ///
     /// The same errors as ordinary truncate, plus `NotFound` for an unpinned node.
-    pub fn begin_resize(&self, node: NodeId, size: u64) -> Result<Option<Growth>, AxiomError> {
+    pub fn begin_resize(&self, node: NodeId, size: u64) -> Result<Resize, AxiomError> {
         self.mutate(|fs| {
             let node = node.to_raw();
             let entry = fs.entry(node)?;
@@ -57,7 +65,11 @@ impl<D: Disk> Fat32<D> {
             let old_size = u64::from(entry.size);
             if size <= old_size {
                 fs.truncate_file(node, size)?;
-                return Ok(None);
+                return Ok(if size == old_size {
+                    Resize::Unchanged
+                } else {
+                    Resize::Shrunk
+                });
             }
 
             let cluster_bytes = fs.geometry.cluster_bytes();
@@ -72,12 +84,13 @@ impl<D: Disk> Fat32<D> {
 
             let version = fs.pin_version(node).ok_or(AxiomError::NotFound)?;
             let mut inner = fs.inner.borrow_mut();
+            inner.sync_deferred |= !inner.dirty;
             inner.growths += 1;
-            Ok(Some(Growth {
+            Ok(Resize::Growing(Growth {
                 node,
                 version,
                 new_size,
-                was_dirty: inner.dirty,
+                active: true,
                 old_size,
                 old_first: entry.first_cluster,
                 old_last: entry.first_cluster,
@@ -100,7 +113,10 @@ impl<D: Disk> Fat32<D> {
     /// `NoSpace` if the allocator cannot find another cluster. Other errors come
     /// from the device or the on-disk metadata. The caller cancels on error.
     pub fn grow_step(&self, goal: &mut Growth) -> Result<GrowthStep, AxiomError> {
-        self.mutate(|fs| {
+        if !goal.active {
+            return Err(AxiomError::InvalidArgument);
+        }
+        let result = self.mutate_chain(|fs| {
             if fs.pin_version(goal.node) != Some(goal.version) {
                 return Ok(GrowthStep::Restart);
             }
@@ -118,9 +134,19 @@ impl<D: Disk> Fat32<D> {
             }
 
             fs.publish_growth(goal)?;
-            fs.inner.borrow_mut().growths -= 1;
             Ok(GrowthStep::Done)
-        })
+        });
+        if result == Ok(GrowthStep::Done) && self.end_growth(goal) {
+            self.sync()?;
+        }
+        result
+    }
+
+    fn end_growth(&self, goal: &mut Growth) -> bool {
+        goal.active = false;
+        let mut inner = self.inner.borrow_mut();
+        inner.growths -= 1;
+        inner.growths == 0 && inner.sync_deferred
     }
 
     fn walk_old_chain(&self, goal: &mut Growth) -> Result<(), AxiomError> {
@@ -226,7 +252,10 @@ impl<D: Disk> Fat32<D> {
     ///
     /// The disk refused cleanup or its FAT no longer describes the staged chain.
     pub fn cancel_growth(&self, goal: &mut Growth) -> Result<GrowthStep, AxiomError> {
-        let result = self.mutate(|fs| {
+        if !goal.active {
+            return Ok(GrowthStep::Done);
+        }
+        let result = self.mutate_chain(|fs| {
             if goal.first == 0 {
                 return Ok(GrowthStep::Done);
             }
@@ -240,13 +269,13 @@ impl<D: Disk> Fat32<D> {
             Ok(GrowthStep::More)
         });
         if result != Ok(GrowthStep::More) {
-            self.inner.borrow_mut().growths -= 1;
+            let sync = self.end_growth(goal);
             if goal.first != 0 {
                 self.degrade();
             }
-        }
-        if result == Ok(GrowthStep::Done) && !goal.was_dirty {
-            self.sync()?;
+            if sync && result == Ok(GrowthStep::Done) {
+                self.sync()?;
+            }
         }
         result
     }

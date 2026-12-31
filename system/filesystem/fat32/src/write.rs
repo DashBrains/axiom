@@ -38,7 +38,7 @@ use super::{
 
 const END_OF_CHAIN: u32 = 0x0fff_ffff;
 mod grow;
-pub use grow::{Growth, GrowthStep};
+pub use grow::{Growth, GrowthStep, Resize};
 
 const FREE: u32 = 0;
 const ENTRY_MASK: u32 = 0x0fff_ffff;
@@ -571,6 +571,20 @@ impl<D: Disk> Fat32<D> {
         &self,
         f: impl FnOnce(&Self) -> Result<R, AxiomError>,
     ) -> Result<R, AxiomError> {
+        self.mutate_chain(|fs| {
+            let result = f(fs);
+            let mut inner = fs.inner.borrow_mut();
+            if inner.written != inner.op_start {
+                inner.sync_deferred = false;
+            }
+            result
+        })
+    }
+
+    fn mutate_chain<R>(
+        &self,
+        f: impl FnOnce(&Self) -> Result<R, AxiomError>,
+    ) -> Result<R, AxiomError> {
         self.admit()?;
         {
             let mut inner = self.inner.borrow_mut();
@@ -644,12 +658,18 @@ impl<D: Disk> Fat32<D> {
         }
         flushed?;
 
-        if dirty && self.inner.borrow().growths == 0 {
+        if self.inner.borrow().growths != 0 {
+            self.inner.borrow_mut().sync_deferred = true;
+            return Ok(());
+        }
+        if dirty {
             // One FAT copy can have the flag now and the other one not.
             self.set_fat_raw(1, |old| old | CLEAN_SHUTDOWN)
                 .inspect_err(|_| self.degrade())?;
             self.flush_device()?;
-            self.inner.borrow_mut().dirty = false;
+            let mut inner = self.inner.borrow_mut();
+            inner.dirty = false;
+            inner.sync_deferred = false;
         }
         Ok(())
     }

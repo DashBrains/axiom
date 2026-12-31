@@ -6,7 +6,7 @@
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use abi::fs::{APPEND, CREATE, DIRECTORY, EXCLUSIVE, SEEK_CURRENT, SEEK_SET, TRUNCATE};
-use abi::{AxiomError, Handle, Rights, syscall, user};
+use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, user};
 use alloc::boxed::Box;
 use handle_table::Access;
 use object_arena::ObjectId;
@@ -132,6 +132,8 @@ pub(super) fn run() {
     open_slots(&mut checks);
     marked_changes(&mut checks);
     staged_growth(&mut checks);
+    restarted_growth(&mut checks);
+    nested_file_waits_for_disk(&mut checks);
     checks
         .check("all file and process resources return")
         .equals(resources(), before);
@@ -735,6 +737,128 @@ fn staged_growth(c: &mut Checks) {
     reader
         .unlink(reader_root, name)
         .expect("remove growth fixture");
+}
+
+fn restarted_growth(c: &mut Checks) {
+    let (mut grower, root) = proxy();
+    let name = "disk/restarted.bin";
+    let file = grower.open(root, name, CREATE | RW).expect("growth file");
+    grower
+        .write_file(file, DATA, b"old")
+        .expect("initial bytes");
+    grower.close(file).expect("close the written description");
+    let file = grower.open(root, name, RW).expect("fresh description");
+    grower.truncate(file, 3).expect("same size");
+    assert_eq!(grower.truncate(file, u64::MAX), Err(AxiomError::NoSpace));
+    let id = process_id(&grower);
+    with_objects(|arena, _| {
+        process::with_handles_taken::<_, AxiomError>(arena, id, |arena, handles| {
+            let object = handles.get(file, Access::new(ObjectKind::File, Rights::WRITE))?;
+            assert!(!arena.get(object).expect("file object").as_file()?.written());
+            Ok(())
+        })
+        .expect("unwritten description after refusal");
+    });
+    let (mut other, other_root) = proxy();
+    let other_file = other
+        .open(other_root, name, RW)
+        .expect("second description");
+
+    let slot = grower.slot();
+    on(Point::GrowTurn, slot, move || {
+        hold_at(Point::GrowTurn, slot)
+    });
+    grower.post(syscall::TRUNCATE, [raw(file), 1024, 0, 0, 0]);
+    turns(|| HELD.load(Ordering::Relaxed));
+    other
+        .truncate(other_file, 0)
+        .expect("replace the old chain");
+    other
+        .write_file(other_file, DATA, b"new")
+        .expect("new data");
+    let_go();
+
+    turns(|| grower.is_done());
+    other
+        .seek(other_file, 0, SEEK_SET)
+        .expect("read from start");
+    let mut expected = alloc::vec![0; 1024];
+    expected
+        .get_mut(..3)
+        .expect("a prefix")
+        .copy_from_slice(b"new");
+    let report = filesystem::disk_check().expect("mounted").expect("check");
+    c.check("a truncate syscall restarts from a competing size change")
+        .equals(
+            (
+                grower.finish(),
+                other.read_file(other_file, DATA, 1024),
+                report.lost_clusters,
+            ),
+            (Ok(0), Ok(expected), 0),
+        );
+    grower.close(file).expect("close grower");
+    other.close(other_file).expect("close second description");
+    other.unlink(other_root, name).expect("remove fixture");
+}
+
+static WATCH_DISK_RELEASE: AtomicBool = AtomicBool::new(false);
+static DEFERRED_DISK_RELEASE: AtomicBool = AtomicBool::new(false);
+
+/// Records that the reaper put a disk-dependent step back on its queue.
+pub(crate) fn deferred_disk_release() {
+    if WATCH_DISK_RELEASE.load(Ordering::Relaxed) {
+        DEFERRED_DISK_RELEASE.store(true, Ordering::Relaxed);
+    }
+}
+
+fn nested_file_waits_for_disk(c: &mut Checks) {
+    use super::msg::{COPY, moving, pair, send};
+
+    let boot = objects::boot_handles().expect("boot handles");
+    let (mut ending, grants) = super::msg::current(&[(boot.root, Rights::READ | COPY)]);
+    let root = *grants.first().expect("a transferable base");
+    let file = ending
+        .open(
+            root,
+            "disk/hello.txt",
+            u64::from((Rights::READ | COPY).bits()),
+        )
+        .expect("queued disk file");
+    let (outer_tx, _) = pair(&mut ending, 16, 1);
+    let (inner_tx, inner_rx) = pair(&mut ending, 16, 1);
+    send(&mut ending, inner_tx, b"f", &[moving(file, Rights::READ)]).expect("queue the file");
+    send(
+        &mut ending,
+        outer_tx,
+        b"q",
+        &[moving(inner_rx, Rights::READ)],
+    )
+    .expect("queue the reader");
+
+    let (mut owner, owner_root) = proxy();
+    let kernel = scheduler::current_slot();
+    DEFERRED_DISK_RELEASE.store(false, Ordering::Relaxed);
+    HELD.store(false, Ordering::Relaxed);
+    on(Point::DiskAcquired, owner.slot(), || {
+        HELD.store(true, Ordering::Relaxed);
+        turns(|| DEFERRED_DISK_RELEASE.load(Ordering::Relaxed));
+        let_go();
+    });
+    owner.post(syscall::SYNC, sync_args(owner_root));
+    turns(|| HELD.load(Ordering::Relaxed));
+    on(Point::DiskQueued, kernel, || {
+        WATCH_DISK_RELEASE.store(true, Ordering::Relaxed);
+    });
+    ending.post(syscall::EXIT, [0; 5]);
+    let disk = Turn::take(Target::Disk).expect("kernel disk turn");
+    WATCH_DISK_RELEASE.store(false, Ordering::Relaxed);
+    drop(disk);
+    assert_eq!(owner.finish(), Ok(0));
+    assert!(settles(
+        || process::try_wait(ending.process()).is_ok_and(|state| state.is_some())
+    ));
+    c.pass("the reaper defers a disk file carried inside two queues");
 }
 
 fn reboot_with_writes(mut c: Checks) -> ! {
