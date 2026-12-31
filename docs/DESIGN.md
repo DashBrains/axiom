@@ -858,6 +858,12 @@ child, including if a later batch fails. Archived ABI 1.0 images still start
 through `spawn`.
 [Delegated process control](adr/0063-delegated-process-control.md)
 
+For Linux startup, the same segment materializer consumes a checked image with
+its load bias already applied. The launcher owns the stopped foreign process
+and ends it if any segment fails to map. The stack planner supplies the entry
+stack bytes, their address, and the stack and guard ranges. The launcher must
+still map the stack and start the guest.
+
 ABI 1.22 lets a handler bind a fault port to a native thread or process it
 controls. A fault stops the thread and the first open binding gets the report.
 The receiver can repair the cause and resume the thread, or pass the report

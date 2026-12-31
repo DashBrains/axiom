@@ -29,6 +29,7 @@ members = [
     "system/filesystem/ext4",
     "system/filesystem/fat32",
     "system/filesystem/vfs",
+    "system/linux/core",
     "system/networking/http",
     "system/networking/netd",
     "system/networking/stack",

@@ -20,21 +20,43 @@ follow-up work.
 Use one fault port per guest process and one service worker per guest
 thread. The service keeps the receiver and gives its launcher a
 `WRITE` copy without `READ`. The test image starts the launcher from
-the kernel's foreign-creation allowlist. The launcher creates the guest
-and first thread, reads the thread's label, and starts it with a null
-start pointer. It sends the label and moves only the process and
-address-space handles in one handoff. It drops the thread handle and its
-port copy. The process handle carries the sole `ADMIN` right after
-handoff and uses last-close cleanup. Thread handles cannot travel.
+the kernel's foreign-creation allowlist. The launcher creates the guest and first thread, reads the thread's
+label, and starts it with a null start pointer. Until the service
+accepts the guest, the launcher keeps a process handle with `ADMIN` and
+`READ`, and sends the label, a duplicate process handle with the rights
+the service needs, and the address-space handle in one handoff. It drops
+the thread handle and its port copy. If the handoff fails, the launcher
+ends the guest and waits for its settlement before releasing guest
+resources. Once the service accepts the guest, the launcher drops its
+process handle so the service holds the only one and the last close ends
+the guest if the whole service dies. If the launcher dies before sending
+the process handle and the handoff channel is drained and closed with no
+handle received, the service finalizes the guest run at once (keeping
+any earlier cause) without claiming a guest existed or settled. That is
+safe because the kernel ends a process on the drop of its last handle,
+and releasing the guest's resources closes its fault port, which ends
+every guest bound to it so nothing can run on. The service's own
+settlement waits for its foreign children, and that is what a supervisor
+waits for. Thread handles cannot travel.
 
-Reserve the worker before starting the guest. It receives and validates
-the handoff before it reads the port. Compare both report labels with
-the process handle and the handoff. An unexpected label fails the run.
-The initial start report can wait in the port throughout handoff.
-The worker owns receive, all uses of the ticket, and the answer.
-Its wait set watches the port, process settlement and its internal
-control channel. A wake can lead to `Busy`. Wait again, and give
-control and terminal events a turn even while the port is readable.
+Inside the service, a control thread owns the lifecycle state, the
+process handle, and all surviving effects: stop replies, revocations,
+`EndProcess`, resource release, and final outcome reporting. It gives a
+worker thread only operations that need the fault port or a delivered
+ticket (port receive, `fault_stop`, handler dispatch, VM effects, guest
+copies, and `fault_answer`) and takes each immediate native result back
+synchronously, so accepted replies and lifecycle state survive a lost
+worker.
+
+Reserve the worker before starting the guest. The control thread
+receives and validates the handoff before the worker reads the port.
+Compare both report labels with the process handle and the handoff. An
+unexpected label fails the run. The initial start report can wait in the
+port throughout handoff. The worker owns receive, all uses of the
+ticket, and the answer. The wait set watches the port, process
+settlement and the internal control channel. A wake can lead to `Busy`.
+Wait again, and give control and terminal events a turn even while the
+port is readable.
 
 The x86-64 decoder takes the number from `rax`, and arguments from
 `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`. Decode field widths per syscall.
@@ -159,9 +181,10 @@ before it has finished.
 Extend `system/process/elf-check` with a Linux policy and checked
 load bias. Validate envelope, segment bounds, alignments, entry, page
 overlaps and relative relocation ranges. Reject an interpreter,
-dependencies, executable stacks, W+X segments and unsupported
-relocation types. Extend `system/process/process-builder` with a
-bias-aware segment materializer for an already created address space.
+dependencies, executable stacks, loads without any read, write or execute
+permission, W+X segments, and unsupported relocation types. Extend
+`system/process/process-builder` with a bias-aware segment materializer
+for an already created address space.
 Share the current allocation, temporary writable alias, byte copy,
 zero tail and final map path. On failure the caller ends the
 unpublished process. Native `Image::prepare` keeps its native policy,
@@ -172,16 +195,27 @@ start record, grants and entry library.
 then auxv pairs through `AT_NULL`. Put argument bytes and auxv targets
 within the stack and leave a guard page below it. Emit `AT_PHDR`
 as bias plus the load's virtual address plus `e_phoff - p_offset`.
-The entire header table must fit in that file-backed load. Check any
-`PT_PHDR` against the result. Emit `AT_PHENT`, `AT_PHNUM`, `AT_ENTRY`,
-`AT_PAGESZ`, `AT_BASE=0`, `AT_FLAGS=0`, `AT_EXECFN`, the uid and gid
+The table must start at an 8-byte boundary and fit in the file bytes of
+the first load. Check any `PT_PHDR` against the result. Emit `AT_PHENT`,
+`AT_PHNUM`, `AT_ENTRY`, `AT_PAGESZ`, `AT_BASE=0`, `AT_FLAGS=0`, `AT_EXECFN`,
+the uid and gid
 pairs, `AT_SECURE=0` and `AT_RANDOM`. Fill the 16 random bytes through
 the native entropy call and fail the start if it fails. Report only
 supported hardware features, without FSGSBASE. The first profile
 can omit optional hardware capability entries. The vDSO and both
 `AT_SYSINFO` forms are absent. Start at the planned entry with zero
 segment bases and `rdx=0`. musl sets its TLS with `ARCH_SET_FS`,
-which updates the guest's saved base only.
+which updates the guest's saved base only. The guest copies any
+`PT_TLS` template into storage that satisfies its alignment.
+
+The ELF checker now accepts this limited static profile. It checks that
+REL, RELA and RELR tables fit in file-backed loads and their write
+destinations fit in writable loads. It leaves the tables and target
+bytes for the guest. The start planner caps the initial payload at
+128 KiB, including pointers and padding, and leaves room below the
+stack pointer for the 128-byte red zone. Host fixtures cover the ELF
+checks at two biases and the exact initial stack bytes. A launcher
+still needs to apply the plan and boot a Linux image.
 
 ## Files and crate ownership
 

@@ -33,6 +33,157 @@ Checks
 - Six wrong kernels failed as expected. The restored copy passed both
   `serial-input` boots and produced an identical initramfs.
 
+## M43 Linux compatibility, steps 5 and 6
+
+Complete. The Linux ELF policy checks static x86-64 executables and static
+PIEs at a supplied bias. It validates the in-memory program header table and
+the file ranges and write destinations of REL, RELA and RELR relocations.
+The initial stack planner supplies the entry, aligned stack pointer, payload,
+and stack and guard ranges. Native and Linux segments use the same mapper.
+
+Changed files
+
+- `system/process/elf-check/src/` shares ELF envelope and load-range
+  validation with the native policy and checks Linux-specific headers and
+  relocation metadata. The tests build their own ELF files.
+- `system/linux/core/src/` adds the stack planner and tests for the exact
+  initial bytes, stack placement and input limits. `system/linux/core/Cargo.toml`
+  and `Cargo.lock` add the workspace dependency on `elf-check` for checked
+  load facts. No external dependency was added.
+- `system/process/process-builder/src/` shares zeroed backing allocation,
+  writable alias initialization, alias removal and the final segment map.
+  Host tests inject failure at each mapper step.
+- `docs/ARCHITECTURE.md`, `docs/DESIGN.md`, `docs/invariants.md`, and the
+  Linux system call forwarding design describe the two policies and the
+  launcher's ownership of an unpublished process.
+
+Decisions and limits
+
+- The initial payload cap is 128 KiB including pointers and padding. The
+  stack layout also reserves the 128-byte red zone below the entry pointer.
+- The guest applies its own relocations. RELRO enforcement and the foreign
+  launcher that applies the start plan remain pending.
+
+Verification
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `git diff --check` and
+  `cargo deny check` passed.
+- `cargo test -p elf-check -p process-builder -p linux-core --quiet` passed
+  91 tests. The two focused stack tests passed with
+  `cargo miri test -p linux-core start::tests`. Twenty-five temporary
+  mutations each failed the selected test.
+- `cargo clippy -p elf-check -p process-builder -p linux-core --all-targets -- -D warnings`
+  and the same command with `--target x86_64-unknown-none` in place of
+  `--all-targets` passed. Clippy for `user-delegate-spawn` passed with
+  `--all-targets`, the program target settings in `tools/programs.sh`, and
+  `-- -D warnings`.
+- `RUSTDOCFLAGS="-D warnings" cargo doc -p elf-check -p process-builder -p linux-core --no-deps`
+  and `RUSTDOCFLAGS="-D warnings" cargo doc -p process-builder --target x86_64-unknown-none --no-deps`
+  passed.
+- `AXIOM_NET_PORT=50101 /bin/bash tools/test-serial.sh delegate-spawn spawn`
+  and `AXIOM_NET_PORT=50101 /bin/bash tools/test-serial.sh --release delegate-spawn`
+  passed on QEMU 11.1.2. These cases exercise the native start paths.
+
+The Linux policy now refuses load segments with no read, write or execute
+permissions and requires 8-byte alignment for the program header table.
+It checks TLS templates independently of load-bias alignment. Stack tests
+cover empty vectors, odd word counts and NUL in all three string inputs.
+The merged host checks passed 103 tests. Focused Miri runs passed 9 ELF
+and 4 stack tests. Four temporary mutations each failed the selected test.
+
+The foreign launcher and worker remain unstarted.
+
+## M43 Linux compatibility, steps 2 and 3
+
+Complete. Added the host-tested `no_std` crate `system/linux/core` (`linux-core`)
+with the single-thread guest lifecycle model and the guest virtual-memory ledger,
+both operating under one synchronous control/worker path. Inside the service, a
+control thread owns `GuestLifecycle`, the guest process handle, and all
+surviving effects (stop replies, revocations, `EndProcess`, resource release,
+and final outcome reporting) while a worker thread runs only port and ticket
+operations; before acceptance, the launcher keeps an `ADMIN | READ` handle and
+drops it once the service accepts ownership. `GuestLifecycle` handles open
+pre-handoff creation (deferring `EndProcess` until a guest is confirmed to exist
+and finalizing immediately if none was created), `LauncherLost` (finalizing at
+once while keeping any earlier cause when the handoff channel closes with no
+handle, relying on last-handle and fault-port teardown and service settlement),
+bounded stop holds, caller joining and cancellation, empty pending-hold
+drainage, marked-report holding, next-hold chaining, serialized administrative
+ends, staged exit confirmation (preserving an in-flight `EndThread` exit byte
+across `WorkerLost` so native reason 1 code 0 still confirms it), target-ended
+and abort teardown, port closure, and terminal settlement without holding native
+handles or allocating heap memory. `MemoryLedger` drives `brk`, `mmap`,
+`munmap`, and `mprotect` synchronously through `VmExecutor`, recording only
+confirmed native effects without allocating after native success and closing
+with `TargetEnded` (confirmed end) or `LedgerBroken` (drift or unknown liveness,
+causing handler abort and an idempotent `EndProcess`). It enforces W+X refusal,
+read promotion, `mmap` validation order, one-page fixed `PROT_NONE` guards,
+exact split preflight, retained backing accounting, deferred monotone four-level
+page-table accounting charged on first access, and shared partial unmap handling
+for `munmap` and shrinking `brk`.
+
+Changed files
+
+- `system/linux/core/Cargo.toml`, `system/linux/core/src/lib.rs`, and
+  `system/linux/core/src/errno.rs` define the workspace crate, `no_std` and
+  untrusted-input lints, and shared Linux error numbers.
+- `system/linux/core/src/lifecycle.rs` and `system/linux/core/src/lifecycle/tests.rs`
+  implement `GuestLifecycle`, ABI fault-report decoding, bounded caller sets,
+  named lifecycle tests, and fixed-seed randomized tests against an independent
+  native-port fixture with fixture-side expected outcomes and control-before-worker
+  batch ordering checks.
+- `system/linux/core/src/memory.rs`, `system/linux/core/src/memory/types.rs`,
+  `system/linux/core/src/memory/page_tables.rs`, `system/linux/core/src/memory/tests.rs`,
+  and `system/linux/core/tests/commit_alloc.rs` implement `MemoryLedger`, typed
+  addresses, spans, permissions, deferred monotone page-table accounting, named
+  VM tests, counting-allocator post-ack commit checks, and fixed-seed
+  differential checks against an independent page-array oracle comparing native
+  requests and bidirectional backing identities.
+- `Cargo.toml`, `Cargo.lock`, `docs/ARCHITECTURE.md`, and
+  `docs/adr/0064-forwarding-linux-system-calls.md` register the crate, document
+  its ownership, and specify pre-handoff `ADMIN | READ` launcher retention,
+  `LauncherLost` teardown safety, and in-service control-thread effect delivery.
+
+Decisions
+
+- No external dependency was added (`linux-core` depends only on `abi`).
+- Every `Effects` batch places all control-thread effects before at most one
+  worker-thread effect (`RequestStop`, `DispatchEvent`, or `Answer`) so accepted
+  replies and revocations survive worker loss.
+- `MemoryLedger` pre-reserves all vector capacity before invoking `VmExecutor`
+  and commits via in-place `drain` and `insert` with zero post-ack allocations.
+- Page-table frames are charged when access is first granted (accessible maps or
+  accessible `mprotect`) and stay charged until teardown, matching kernel
+  `prepare_user_range`.
+- `VmExecError` and `VmOutcome` separate `TargetEnded` (confirmed end, passive
+  settlement) from `LedgerBroken` (drift or unknown liveness, handler abort that
+  emits an idempotent `EndProcess`), with unexpected `AxiomError` values mapping
+  to `LedgerBroken`.
+
+Verification
+
+- `tools/check-layout.sh`, `cargo fmt --all --check`,
+  `cargo metadata --format-version 1 --no-deps`, `cargo deny check`, and
+  `git diff --check` passed.
+- `cargo clippy -p linux-core --all-targets -- -D warnings`,
+  `cargo clippy -p linux-core --target x86_64-unknown-none -- -D warnings`, and
+  `RUSTDOCFLAGS="-D warnings" cargo doc -p linux-core --no-deps` passed with
+  zero warnings.
+- `cargo test -p linux-core` passed all 27 host tests (24 unit tests plus 3
+  counting-allocator integration tests) in 0.05 s on arm64 macOS.
+- `cargo miri test -p linux-core` passed all 27 tests in 21 s wall time (with
+  reduced randomized counts under `cfg(miri)`).
+- 5 targeted wrong-code mutations covering post-ack commit allocation,
+  `LauncherLost` settlement and first-cause retention, held-reply emission, and
+  control-before-worker batch order each caused the expected tests to fail in
+  temporary copies that were then deleted.
+- Syscall dispatch, fixture files, initial stack planning, native server
+  integration, multi-thread guest routing, file-backed mappings, and QEMU runs
+  remain unverified and out of scope for this step.
+
+The next step, syscall dispatch and fixture files in `system/linux/core`,
+remains unstarted.
+
 ## M39 several CPUs, step 6b
 
 Complete. One IRQ-safe COM1 receiver lock serializes ownership, the delivery
