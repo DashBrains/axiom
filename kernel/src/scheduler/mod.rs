@@ -164,8 +164,8 @@ pub(crate) enum ThreadEnd {
 enum PageWait {
     /// It waits for no page. The change of a mapping is none.
     None,
-    /// It waits until this tick count (`u64::MAX`: without end).
-    Until(u64),
+    /// It waits for a page of this space until the deadline (`u64::MAX`: without end).
+    Until { space: ObjectId, deadline: u64 },
     /// The page cannot be supplied. That was known before the deadline.
     Refused,
 }
@@ -576,8 +576,8 @@ pub(crate) fn clear_wake() {
 
 /// The running thread is about to wait for an absent page until the tick count
 /// `deadline`. Called in the hold in which it registers.
-pub(crate) fn expect_page(deadline: u64) {
-    with_current(|slot| slot.page_wait = PageWait::Until(deadline));
+pub(crate) fn expect_page(space: ObjectId, deadline: u64) {
+    with_current(|slot| slot.page_wait = PageWait::Until { space, deadline });
 }
 
 /// Wakes `threads`: something changed that they wait for. Each checks its call
@@ -621,10 +621,9 @@ pub(crate) fn members(threads: ThreadSet) -> [Option<Member>; USER_THREADS] {
     })
 }
 
-/// Wakes `threads`, because no page can be supplied. This ends the call of a
-/// thread that waits for a page, unless its deadline has passed, whether it has
-/// parked, has not parked yet, or can run again. A thread that waits for the
-/// change of a mapping looks again.
+/// Wakes `threads` because a page of `space` could not be supplied. This
+/// refuses the wait of a thread expecting a page of `space` within its
+/// deadline. All other threads look again.
 #[cfg(any(
     feature = "test-futex",
     feature = "test-exceptions",
@@ -636,13 +635,16 @@ pub(crate) fn members(threads: ThreadSet) -> [Option<Member>; USER_THREADS] {
     feature = "test-udev-negative",
     feature = "test-udev-set",
     feature = "test-timers",
+    feature = "test-tickets-negative",
     feature = "test-waitset"
 ))]
-pub(crate) fn refuse_page(threads: ThreadSet) {
+pub(crate) fn refuse_page(space: ObjectId, threads: ThreadSet) {
     let mut scheduler = SCHEDULER.lock();
     for (index, slot) in scheduler.slots.iter_mut().enumerate() {
         if threads.contains(index) {
-            if matches!(slot.page_wait, PageWait::Until(deadline) if clock::ticks() < deadline) {
+            if matches!(slot.page_wait, PageWait::Until { space: waiting_for, deadline }
+                if waiting_for == space && clock::ticks() < deadline)
+            {
                 slot.page_wait = PageWait::Refused;
             }
             slot.is_woken = true;

@@ -387,6 +387,12 @@ These rules complete the steps.
 - **Input that changes.** Other threads and processes can write to a buffer during
   a call. The kernel reads each input byte once and uses what it read. The
   content is then any mix of the old and new bytes.
+- **Ticketed copies.** ABI 1.25 checks a caller's buffer and the stopped foreign
+  thread's range before copying. The object lock protects both sets of mappings
+  and the ticket until the copy ends. One kernel buffer stages the source before
+  any store, including when different virtual addresses alias the same frames.
+  A wait registers in both spaces and at the stopped thread. The next round
+  checks the receiver and the ticket again. See [ADR 0050](0050-exceptions-and-foreign-execution.md#memory-of-the-stopped-process).
 - **Delivering a fault report.** ABI 1.22 checks both output ranges before
   taking a report and issuing a ticket. An unfinished mapping change can
   delay that hold. When the call retries it finds the current first report.
@@ -446,6 +452,14 @@ The kernel registers the wait in the same hold of the lock in which it found the
 page absent. An event between that and the sleep is therefore not lost. A wake-up
 only starts the next round, so one too many does no harm. Every way out of the wait
 removes the registration.
+
+A round settles any change to a checked range before it asks for a page or
+returns an earlier page refusal. The refusal stays pending while the mapping
+changes, so a mapping or permission that went away takes precedence.
+The wait records the address space of the page it asked for. A refusal in a
+different space only wakes the call to check again. The pager still needs a
+way to distinguish refusals of different pages within the same address space.
+The test-only refusal applies to all threads waiting for an absent page of that space.
 
 | Event during the wait | Result of the call |
 | --- | --- |

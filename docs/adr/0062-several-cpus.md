@@ -111,6 +111,7 @@ A CPU that waits for the kernel lock also waits for whatever its holder waits fo
 | Page tables for a new mapping or a protect, prepared for the whole range at once | Up to 514 tables, about 2 MiB to clear | 414,000 | 2.4 million |
 | First hold of a full-window protect that also prepares page tables | 256 mappings and 514 new page tables | 464,850 | Not measured for the combined hold |
 | One message | 8 KiB | Below 30,000 | 371,000 |
+| A ticketed memory copy | 8 KiB, unaligned across three pages on each side | 5,941 for a read, 5,940 for a write | 82,048 for a read, 82,052 for a write, without debug info |
 | The load of one segment of a program, under `MEMORY` | Up to 120 pages, 480 KiB, in one copy | 67,000 | 153,000 |
 | Memory for an object, under `MEMORY` | 64 frames to clear, 256 KiB | 42,000 | 90,000 |
 | Release of a large object, under `MEMORY` | 4,096 of up to 131,072 frames | 529,000. All in one hold took 18.5 million. | 3.2 million |

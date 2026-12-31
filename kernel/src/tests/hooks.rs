@@ -85,6 +85,7 @@ static ROUNDS: AtomicUsize = AtomicUsize::new(0);
     feature = "test-udev-reset",
     feature = "test-udev-set",
     feature = "test-timers",
+    feature = "test-tickets-negative",
     feature = "test-waitset"
 ))]
 pub(super) fn rounds() -> usize {
@@ -401,6 +402,7 @@ impl Space {
         feature = "test-msg-negative",
         feature = "test-msg-call",
         feature = "test-threads-negative",
+        feature = "test-tickets-negative",
         feature = "test-udev-negative",
         feature = "test-udev-set",
         feature = "test-timers",
@@ -410,7 +412,7 @@ impl Space {
         with_objects(|arena, _| {
             let space = arena.get_mut(self.id).expect("a live address space");
             let space = space.as_address_space_mut().expect("an address space");
-            scheduler::refuse_page(core::mem::take(space.waiters()));
+            scheduler::refuse_page(self.id, core::mem::take(space.waiters()));
         });
     }
 

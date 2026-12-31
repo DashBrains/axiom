@@ -667,7 +667,8 @@ the `abi`/`handle-table` host tests check these rules.
     `USER_ACCESSIBLE` pages only in the limits of their own space. Every
     kernel mapping, the heap, and the physical alias stay supervisor-only.
   - Address-space operations check the target's limits. Syscall buffers
-    and atomic words check the caller's. The range calculation checks for
+    and atomic words check the caller's. A ticketed copy also checks the
+    stopped process's range against that process's limits. The range calculation checks for
     overflow and permits an empty buffer at the exclusive end.
 - **U2 — W^X holds for each user mapping.** User code pages are present,
   user, and executable, with no write permission. Registers of a device are
@@ -753,6 +754,9 @@ the `abi`/`handle-table` host tests check these rules.
   syscall number, so a foreign thread never reaches native dispatch and reports
   a system call event instead. `tickets` and `tickets-negative` check foreign
   creation, traps, and refusal order.
+  A ticketed copy checks the caller's buffer before looking up its ticket.
+  The live ticket authorizes access to the stopped foreign process, so the
+  kernel checks the remote mapping only after it finds that ticket.
   The calls for devices are in ADR 0060, and `udev-negative` checks them. Those of the two calls for
   a word are in ADR 0061, and `futex` checks them. `object_wait` has the other exception.
   The conditions decide which right it needs and whether the object supports them, so
@@ -777,6 +781,10 @@ the `abi`/`handle-table` host tests check these rules.
     ranges, because only then their access is known.
   - A round that copies a record or an array first checks the handles among the
     arguments again, as every other round does.
+  - A ticketed copy checks every page in both spaces before the first store.
+    It reads its source into a kernel buffer owned by `OBJECTS`, then writes its
+    destination through the physical mapping. A failure stores no bytes.
+    Running threads can still access shared memory during a successful copy.
   - `atomic_wait` reads its word in one atomic load of four bytes, through the same
     physical mapping. It settles a wait for the page differently: a page that has
     come is used also after the deadline, so another value of the word ends the call
@@ -788,10 +796,10 @@ the `abi`/`handle-table` host tests check these rules.
     page is there by then. The first of these outcomes stays, whatever wake comes
     later, and a refusal after the deadline is `TimedOut`. A wake never moves a
     deadline.
-  - The next round settles that outcome directly after it has checked the handles
-    and the buffers again, and before it takes effect or waits. So a closed
-    handle or a buffer that is no longer mapped is reported first. A refusal does
-    not end a wait for a range that is changing.
+  - The next round checks the handles and buffers again. It waits for changing
+    ranges before it asks for a page or reports an earlier page refusal. So a closed
+    handle or a buffer that is no longer mapped is reported first. The refusal
+    stays pending across the mapping wait.
   - `channel_call` settles a passed deadline later in two rounds. The round that
     queues the request first allocates its memory, because `OutOfMemory` comes
     before `TimedOut`. The round that delivers the reply ends only if a page is
@@ -1304,6 +1312,11 @@ rules.
   - A fault wait registers at the stopped thread in the same hold that joins
     the port. A valid resume removes the ticket and wakes that thread. A pass
     or unbind can move the report while the thread stays asleep.
+  - A copy that waits with a ticket registers at the stopped thread and at
+    both address spaces. It wakes when that ticket is answered or withdrawn,
+    either address space changes, or the receiver closes. The next round starts
+    with the handle check and resolves the ticket again. A refusal from a
+    space where it did not ask for a page also wakes the copy to retry.
   - A registration names an object and not a handle, so it goes away even if the
     handle was closed meanwhile. A page or an unfinished change is waited for at
     its own address space. Ending a process wakes those who wait at its address
