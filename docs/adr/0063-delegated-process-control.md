@@ -255,8 +255,9 @@ last reference to a shell frees neither page tables nor frames.
 | Threads of the target run on other CPUs | The request to forget old translations goes to the CPUs that have the root of the target ([ADR 0062](0062-several-cpus.md#taking-access-away)). If the target ends meanwhile, the changer still waits for its answers and then finds the shell. |
 
 The teardown waits for no change. It starts after no CPU has the root of the target. On the
-present single CPU, each group invalidates translations for its target root if it is loaded. The
-request and its acknowledgments belong to the work that starts several CPUs.
+present single CPU, each group invalidates translations for its target root if it is loaded.
+This also holds for a test space with wider limits. Each group's addresses and root come from
+that space. The request and its acknowledgments belong to the work that starts several CPUs.
 
 ## What a program finds at its start
 
@@ -407,7 +408,7 @@ close of a changed file.
 | Processes that are not settled | 32 | Today the 32 threads imply it. A created process has no thread. The bound of 128 watchers for one object in ADR 0061 relies on it, and so does the table of roots (P7). |
 | Threads | 32, and 16 in a process | As today |
 | Handles, objects, ranges in one address space | 256, 1,024, and 256 | ADR 0061, and as today for ranges |
-| Page tables in one address space | 515 | As today, whoever maps. With the larger range of a foreign process it becomes a count ([ADR 0050](0050-exceptions-and-foreign-execution.md#limits-until-jobs-exist)). |
+| Page tables in one address space | 515 | The root and private descendants count against the target, whoever maps. They remain charged until teardown ([ADR 0050](0050-exceptions-and-foreign-execution.md#limits-until-jobs-exist)). |
 
 **One creator can use up everything**, and more easily than with `spawn`:
 

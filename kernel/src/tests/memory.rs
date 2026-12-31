@@ -131,7 +131,8 @@ fn refused_mappings() {
         "a refused kernel mapping must free its frame"
     );
 
-    let root = memory::create_address_space().expect("address space");
+    let root = memory::create_address_space(crate::objects::address_space::NATIVE_LIMITS)
+        .expect("address space");
     let page = |start| UserRange {
         root,
         span: Span::new(start, FRAME_SIZE).expect("one page"),
@@ -146,7 +147,7 @@ fn refused_mappings() {
         })
     };
     let first = page(user::WINDOW_START);
-    memory::prepare_user_range(first).expect("page tables");
+    memory::prepare_user_range(first, || Ok::<_, MemoryError>(())).expect("page tables");
     map(first).expect("first mapping");
 
     let mapped = frames_in_use();
@@ -157,7 +158,10 @@ fn refused_mappings() {
         "a refused user mapping must take no frame"
     );
     let outside = page(user::WINDOW_START - FRAME_SIZE);
-    for refused in [memory::prepare_user_range(outside), map(outside)] {
+    for refused in [
+        memory::prepare_user_range(outside, || Ok::<_, MemoryError>(())),
+        map(outside),
+    ] {
         assert_eq!(refused, Err(MemoryError::Map(MapError::InvalidAddress)));
     }
     assert_eq!(

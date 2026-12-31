@@ -322,9 +322,13 @@ pub(crate) struct EmptyProcess {
 
 impl EmptyProcess {
     pub(crate) fn new(request: ProcessRequest) -> Result<Self, AxiomError> {
+        Self::with_limits(request, address_space::NATIVE_LIMITS)
+    }
+
+    pub(crate) fn with_limits(request: ProcessRequest, limits: Span) -> Result<Self, AxiomError> {
         let handles = HandleTable::with_slots::<PROCESS_HANDLES>()?;
         let process = make_process(request, handles)?;
-        let space = address_space::Unpublished::new()?;
+        let space = address_space::Unpublished::with_limits(limits)?;
         Ok(Self {
             process: Some(process),
             space,

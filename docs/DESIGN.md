@@ -943,7 +943,12 @@ Process Memory Mappings
 A memory object represents a collection of physical or potentially
 demand-backed pages.
 
-An address space describes the mappings visible to a process.
+An address space owns immutable address limits and describes the mappings
+visible to a process. A native program gets the 1 GiB window. The larger
+x86-64 range begins at `0x10000` and ends one page below 2^46. Test kernels
+can create a space with those bounds. A handle names the target's limits for
+mapping and queries. User copies use the limits of the process that owns the
+buffer.
 
 The two are separate.
 
@@ -1016,7 +1021,11 @@ customization requires a kernel fork.
 
 ### Paging
 
-The kernel owns page tables, faults, and copy-on-write. User-space pagers
+The kernel owns page tables, faults, and copy-on-write. Each x86-64 space
+can use up to 515 private page tables, including its root. Shared kernel
+tables have no charge against a space. An unmap keeps empty tables until
+teardown. Each teardown hold frees at most 32 tables and bounds how many
+empty entries can be examined between frees. User-space pagers
 supply the content of file-backed memory, so a filesystem service can serve a
 mapped file.
 

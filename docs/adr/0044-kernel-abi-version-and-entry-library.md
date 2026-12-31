@@ -137,7 +137,8 @@ writable data, no relocations, no thread-local storage, and no state.
   in two registers.
 - **Mapping.** The note decides. The kernel maps the whole library into each
   process whose program was built for the candidate or a later version, at an
-  address it chooses near the top of the native range. No handle to the library
+  address it chooses near the top of the native range. The native range still
+  governs executable images and entry records built by the native loader. No handle to the library
   exists, so no program can ask for another mapping of it. Unmap and permission
   changes return `AccessDenied`.
 - **Kernel version.** The library carries the version note above. A program

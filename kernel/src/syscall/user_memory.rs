@@ -68,6 +68,7 @@ pub(super) struct UserBuffer<D: Direction> {
     pointer: u64,
     length: u64,
     direction: PhantomData<D>,
+    ignored: bool,
 }
 
 impl<D: Direction> UserBuffer<D> {
@@ -109,15 +110,17 @@ impl<D: Direction> UserBuffer<D> {
             pointer,
             length,
             direction: PhantomData,
+            ignored: false,
         })
     }
 
     /// The buffer that names no memory.
     pub(super) const fn empty() -> Self {
         Self {
-            pointer: user::WINDOW_START,
+            pointer: 0,
             length: 0,
             direction: PhantomData,
+            ignored: true,
         }
     }
 
@@ -221,8 +224,15 @@ impl UserMemory {
         arena: &ObjectArena,
         (buffer, presence): (&UserBuffer<D>, Presence),
     ) -> Result<(), AxiomError> {
-        let end = user::range(buffer.pointer, buffer.length)?;
-        let mappings = self.mappings(arena)?;
+        if buffer.ignored {
+            return Ok(());
+        }
+        let space = arena
+            .get(self.space)
+            .map_err(arena_error)?
+            .as_address_space()?;
+        let end = space.byte_range_end(buffer.pointer, buffer.length)?;
+        let mappings = space.mappings();
 
         let mut virt = buffer.pointer & !(user::PAGE_SIZE - 1);
         while virt < end && !buffer.is_empty() {
