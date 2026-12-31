@@ -19,6 +19,7 @@ pub mod conditions;
 pub mod device;
 pub mod memory;
 mod messages;
+mod process_control;
 mod record;
 pub mod start;
 pub mod thread;
@@ -612,11 +613,10 @@ pub mod syscall {
     /// `thread_self()`: returns a handle to the calling thread with
     /// [`crate::thread::RIGHTS`].
     pub const THREAD_SELF: u64 = PROVISIONAL + 15;
-    /// `thread_create(process, flags)`: creates a thread in the caller's
-    /// process and returns a handle to it with [`crate::thread::RIGHTS`]. It
-    /// runs after `thread_start`, and is gone if its last handle closes before
-    /// that. Both arguments are 0. `OutOfMemory` at the limit of the process
-    /// or of the system, or without a free handle slot.
+    /// `thread_create(process, flags, name)`: creates a stopped thread and
+    /// returns a handle to it. Process 0 means the caller's own process.
+    /// A process handle needs `WRITE` and limits the thread handle's rights.
+    /// Flags are 0. A name pointer of 0 supplies an empty name.
     pub const THREAD_CREATE: u64 = PROVISIONAL + 16;
     /// `thread_start(thread, pointer)`: starts a created thread as the
     /// `ThreadStart` of the architecture at `pointer` says (the handle needs
@@ -764,6 +764,16 @@ pub mod syscall {
     /// their number (the set needs `READ`). They are returned also after the
     /// deadline (see [`crate::clock`]).
     pub const WAIT_SET_WAIT: u64 = PROVISIONAL + 42;
+    /// `process_create(request, result)`: creates a stopped process with an
+    /// empty address space. See [`crate::process::ProcessRequest`] and
+    /// [`crate::process::ProcessCreated`].
+    pub const PROCESS_CREATE: u64 = PROVISIONAL + 44;
+    /// `process_end(process)`: ends the process with `ADMIN` and returns
+    /// without waiting. A process that ends itself does not return.
+    pub const PROCESS_END: u64 = PROVISIONAL + 46;
+    /// `process_exit_info(process, result)`: writes [`crate::process::ExitInfo`]
+    /// with `READ`, or returns `Busy` until the process is settled.
+    pub const PROCESS_EXIT_INFO: u64 = PROVISIONAL + 47;
     /// Largest `length` accepted by `random`.
     pub const MAX_RANDOM: u64 = 256;
     /// Largest `length` accepted by `write` and `read`.
@@ -1172,6 +1182,7 @@ pub mod fs {
 /// - `rsp`: 16-byte aligned, below the arguments;
 /// - every other general register 0.
 pub mod process {
+    pub use crate::process_control::*;
     use crate::{Handle, Rights, user};
 
     /// Top of the user stack (exclusive).
@@ -1248,11 +1259,14 @@ pub mod process {
         /// It called `exit(code)`.
         Exited(u64),
         /// It raised the CPU exception with this vector and was terminated. A breakpoint
-        /// has 13 instead of 3.
+        /// has 13 instead of 3. A process ended by authority has 255.
         Faulted(u8),
     }
 
     impl ExitStatus {
+        /// Legacy status for a process ended by a handle or another authority.
+        pub const ENDED: Self = Self::Faulted(u8::MAX);
+
         /// Encoded size: kind (u32: 1 exited, 2 faulted), reserved (u32,
         /// zero), value (u64: the code or the vector).
         pub const SIZE: usize = 16;
@@ -1421,6 +1435,14 @@ mod tests {
             ],
             [102, 103, 104, 105, 106]
         );
+        assert_eq!(
+            [
+                syscall::PROCESS_CREATE,
+                syscall::PROCESS_END,
+                syscall::PROCESS_EXIT_INFO
+            ],
+            [108, 110, 111]
+        );
         assert_eq!(syscall::MAX_RANDOM, 256);
         assert_eq!(syscall::VECTOR, 0x80);
         assert_eq!(syscall::STATUS_OK, 0);
@@ -1490,9 +1512,9 @@ mod tests {
         for retired in RETIRED {
             assert!(!numbers.contains(&retired), "{retired} is used again");
         }
-        assert_eq!(numbers.len(), 69);
+        assert_eq!(numbers.len(), 72);
         assert_eq!(numbers.first(), Some(&syscall::WRITE));
-        assert_eq!(numbers.last(), Some(&syscall::WAIT_SET_WAIT));
+        assert_eq!(numbers.last(), Some(&syscall::PROCESS_EXIT_INFO));
     }
 
     #[test]

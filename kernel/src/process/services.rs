@@ -19,6 +19,7 @@
 //! A service is a user process like any other: it holds a kernel stack
 //! slot and its pages while it runs.
 
+use abi::process::Name;
 use abi::{AxiomError, Handle, Rights};
 
 use crate::console;
@@ -26,7 +27,7 @@ use crate::ipc;
 use crate::objects;
 use crate::process::UserReturn;
 use crate::process::loader::{self, LoadError};
-use crate::process::{self, GrantSource, ProgramImage};
+use crate::process::{self, GrantSource, NewProcess, ProgramImage};
 use crate::synchronization::{Lock, LockName};
 
 // HELLO has a two-byte ID, one operation byte and four version bytes.
@@ -110,16 +111,24 @@ pub(crate) fn start(service: Service) -> Result<bool, LoadError> {
         }
     };
     let image = loader::program_image(service.program())?;
+    let name = Name::new(service.program())?;
     let (connect, end) = ipc::service_pair(HELLO_BYTES).map_err(LoadError::Map)?;
 
     let rights = Rights::READ | Rights::WRITE;
     let image = ProgramImage::Elf(&image);
     let source = GrantSource::BootService { reader: end };
+    let spawn = |grants| {
+        process::spawn_kernel(NewProcess {
+            image,
+            args: b"",
+            source,
+            grants,
+            name,
+        })
+    };
     let spawned = match device {
-        Some(device) => {
-            process::spawn_kernel(image, b"", (source, &[(end, rights), (device, rights)]))
-        }
-        None => process::spawn_kernel(image, b"", (source, &[(end, rights)])),
+        Some(device) => spawn(&[(end, rights), (device, rights)]),
+        None => spawn(&[(end, rights)]),
     };
     if spawned.is_err() {
         // Creation may have failed before it moved the reader.

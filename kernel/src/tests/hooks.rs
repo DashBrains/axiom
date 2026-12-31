@@ -327,6 +327,7 @@ impl Space {
 
     /// Wakes them because no page can be supplied.
     #[cfg(any(
+        feature = "test-delegate-negative",
         feature = "test-futex",
         feature = "test-user-copy",
         feature = "test-msg-negative",

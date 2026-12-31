@@ -96,6 +96,14 @@ threads. A thread that no handle names keeps running, but one that was only crea
 stops with its last handle. Each thread has a kernel stack of 16 KiB and a save area
 of 528 bytes. Both are reserved at boot, 528.5 KiB for all 32.
 
+ABI 1.20 adds `process_create`, `process_end`, and `process_exit_info`.
+A creator gets handles to a stopped process and its empty address space in one hold.
+It can map code and a stack, then create and start its first thread. A process handle
+limits the rights of threads made with it. Another process can create a thread only
+before the first start. The limit of 32 processes includes created and ended processes
+until they settle. `spawn` shares this limit and gives its caller a read-only process handle.
+[Delegated process control](adr/0063-delegated-process-control.md)
+
 The end of a process marks its threads and its address space. Each marked thread
 leaves its wait, unwinds its system call, and stops at the return to user mode.
 A mapping change finishes if its target lives. It gives up at the next hold if
@@ -108,8 +116,10 @@ stopped, one in each step. Then every channel end loses the rights of the proces
 tells those who watch one end, or closes one other handle. The reaper frees the
 address space's page tables and mappings last. A handle or an unfinished change
 can keep the empty object alive. Then the process is settled and `wait` returns.
-Ended processes get one step each in turn. A settled process keeps only its record, which holds
-its exit. [Threads](adr/0059-threads-thread-local-storage-and-vector-state.md)
+Ended processes get one step each in turn. A settled process keeps its label, name,
+and exit record. `process_exit_info` reads that record. The last process handle ends
+the process by default. A running process whose creator set the flag can continue
+without a process handle. [Threads](adr/0059-threads-thread-local-storage-and-vector-state.md)
 
 A program may use the x87, SSE, and SSE2 registers. A switch saves those of a
 user thread that leaves and has not stopped, and loads those of a user thread
@@ -138,15 +148,14 @@ instruction, and the kernel looks only at the copy, so the program can also chan
 it. File calls and frame sends do their device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.19 can create memory objects and map, reserve,
-protect, unmap, and query ranges of its own address space. These calls are
+A program built for ABI version 1.20 can create memory objects and map, reserve,
+protect, unmap, and query ranges of the address space named by its handle. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
 The range stays marked until the change completes or the target is torn down.
 Another call that touches it waits at the target address space. A page fault
-also waits there if the finished change allows the access. A test kernel can
-give a program a handle to another address space so the program can use the
-same mapping calls on it.
+also waits there if the finished change allows the access. A creator uses the
+address-space handle from `process_create` to call these operations on its child.
 A protect first takes the lost access away in the whole range, and then gives
 the new access. A memory object can be granted in a message or at spawn. Both processes
 can map the same frames. The mapping's maximum permissions derive from the

@@ -139,6 +139,7 @@ pub(crate) fn run() {
 /// Runs one step, as [`run`] does if the tick count changes during the first one.
 #[cfg(any(
     feature = "test-delegate-end",
+    feature = "test-delegate-negative",
     feature = "test-limits",
     feature = "test-stop",
     feature = "test-timers",
@@ -379,6 +380,7 @@ fn close_from(
 /// wait for that.
 fn settle(arena: &mut ObjectArena, id: ObjectId) {
     process(arena, id).teardown.stage = Stage::Settled;
+    process::settled();
     conditions::changed(arena, id, Conditions::SETTLED);
 
     // Otherwise the last of the dropped processes puts this one on the list again.
@@ -432,6 +434,12 @@ pub(super) fn drop_handle(
     }
     if process(arena, id).teardown.stage == Stage::Left {
         release_settled(arena, id);
+        return false;
+    }
+
+    let process = process(arena, id);
+    if process.outlives_handles && process.state == ProcessState::Running {
+        drop_reference(arena, id);
         return false;
     }
 

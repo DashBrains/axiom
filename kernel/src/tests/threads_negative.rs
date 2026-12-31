@@ -128,7 +128,7 @@ fn create(c: &mut Checks) {
     let mut call = |args| p.call(syscall::THREAD_CREATE, args);
     let bad = [[1, 0, 0, 0, 0], [0, 1, 0, 0, 0], [0, 1 << 32, 0, 0, 0]];
     c.check("thread_create with a process, or a flag")
-        .equals(bad.map(&mut call), [Err(INVALID); 3]);
+        .equals(bad.map(&mut call), [Err(STALE), Err(INVALID), Err(INVALID)]);
 
     // With the first thread, 15 created ones are all that a process can have.
     let created: Vec<_> = (1..PROCESS_THREADS)
@@ -141,7 +141,7 @@ fn create(c: &mut Checks) {
         .expect("close");
     let mut call = |args| p.call(syscall::THREAD_CREATE, args);
     c.check("a flag is looked at before the limits")
-        .equals(bad.map(&mut call), [Err(INVALID); 3]);
+        .equals(bad.map(&mut call), [Err(STALE), Err(INVALID), Err(INVALID)]);
     for thread in created {
         p.close(thread).expect("close");
     }
@@ -174,7 +174,7 @@ fn create(c: &mut Checks) {
     );
     let mut call = |args| p.call(syscall::THREAD_CREATE, args);
     c.check("and a flag comes first there too")
-        .equals(bad.map(&mut call), [Err(INVALID); 3]);
+        .equals(bad.map(&mut call), [Err(STALE), Err(INVALID), Err(INVALID)]);
     p.close(last.expect("thread_create")).expect("close");
     drop(taken);
 

@@ -563,7 +563,7 @@ after those of the new message calls.
 | Call | Arguments | Right | Result |
 | --- | --- | --- | --- |
 | `thread_self` | None | None | Handle |
-| `thread_create` | process, flags `u32`. Both are 0. | None | Handle to a created thread of the caller's process |
+| `thread_create` | Process or 0, flags 0, name pointer or 0 | `WRITE` on a process handle | Handle to a created thread |
 | `thread_start` | thread, pointer to `ThreadStart` | `ADMIN` | 0 |
 | `thread_exit` | code `u64` | None | Does not return |
 | `thread_wait` | thread, deadline, pointer to `ThreadExit` | `READ` | 0 |
@@ -626,10 +626,10 @@ Several threads can wait for one, and each gets the record. If the process ends 
 effect, the call never returns. If `exit` comes before the last `thread_exit` has taken effect, the
 process ends with the code of `exit`.
 
-[ADR 0063](0063-delegated-process-control.md) changes two calls, which is not built yet.
-`thread_create` will take a process handle and a name, and its thread handle has no more rights than
-the process handle. `thread_start` will check addresses against the limits of the target, and return
-`Busy` for a native process of somebody else that runs already. A thread of a foreign process starts
+ABI 1.20 implements the changes in [ADR 0063](0063-delegated-process-control.md).
+`thread_create` takes a process handle and a name, and its thread handle has no more rights than
+the process handle. `thread_start` checks addresses against the limits of the target, and returns
+`Busy` for an unstarted thread in a running process other than the caller. A thread of a foreign process starts
 with the pointer 0, see [ADR 0050](0050-exceptions-and-foreign-execution.md#threads).
 
 ## The architecture interface

@@ -1,5 +1,85 @@
 # Axiom status
 
+## M41 delegated process control, step 4a
+
+Complete. ABI 1.20 adds `process_create`, `process_end`, `process_exit_info`,
+and a target and name for `thread_create`. Creation returns a process handle
+and a separate address-space handle. A creator can map code and a stack,
+then create and start a thread. `spawn` and direct creation share one
+limit of 32 unsettled processes. A running process can outlive its handles
+if its creator asks for it. Handle installation and transfer of process
+and address-space handles are unstarted.
+
+Changed files
+
+- `kernel/src/process/` shares process and thread initialization with
+  `spawn`, stores names, and counts processes from publication through
+  settlement. `kernel/src/objects/` prepares private address spaces and
+  tears down processes, including ones that never started. A settled
+  process keeps its name, label, and exit record.
+- `kernel/src/syscall/{process,threads,mod}.rs` dispatches the calls.
+  Creating or starting a thread checks the handle, record, and target
+  and takes effect in one hold. `kernel/src/arch/x86_64/user.rs` checks
+  entry addresses against the thread's stored limits and encodes fault
+  details. The shell reports an administrative end.
+- `protocols/kernel-abi/` defines the call numbers and little-endian
+  records. `runtime/native/` exposes process creation and control, targeted
+  thread creation, and mapping through the returned address space.
+- `kernel/src/tests/`, `tests/kernel/threadtest/`, and the image and serial
+  tools check a delegated runtime launch, validation and limits, and
+  teardown. The existing `threads-negative` check now expects
+  `InvalidHandle` for a stale process. The `abi-version` case expects
+  version 1.20.
+- ADRs 0044, 0050, 0059, and 0063 and the architecture, design, development
+  guide, invariants, roadmap, and README describe ABI 1.20.
+
+Decisions
+
+- A direct creation prepares its page tables and process state privately.
+  The second hold validates the output again before publishing both
+  handles. The unpublished page tables and the reaper use the same
+  address-space destruction path.
+- The reaper returns the process place at settlement. Freeing the root in
+  an earlier step does not return that place.
+- A kernel launch uses its file name when it fits the process-name rules.
+  Other file names leave the process name empty.
+- No dependency was added. No system service sets the outlive flag.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57
+
+- `cargo test -p abi -p user-runtime` passed. It ran 99 ABI tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed with
+  default features, and with `kernel/lint-all-cases`, `kernel/qemu-test`,
+  and all kernel test features. The program command in `tools/ci.sh`
+  passed for `x86_64-axiom-user`. The ARM64 kernel Clippy checks passed in
+  the default, `qemu-test`, `test-breakpoint`, and `test-panic` configurations
+  and reported the same 19 unused manifest dependencies as the base.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  `cargo metadata --locked --offline --format-version 1`, and `git diff --check`
+  passed. `tools/build-image.sh --release`, `tools/check-vector-use.sh
+  target/x86_64-unknown-none/release/kernel`, and `tools/check-programs.sh`
+  passed.
+- With `AXIOM_NET_PORT=49861`, `tools/test-serial.sh CASE` passed for
+  `delegate-end`, `delegate-negative`, `abi-version`, `last-close`,
+  `stop`, `process`, `spawn`, `threads`, `threads-negative`, `limits`,
+  `userland`, `services`, `shell`, `boot`, `smp-holds`, and
+  `thread-program`. `fault-wait`, `mem-negative`, `exceptions`,
+  `fpu-preempt`, and `smp-unmap` passed before the thread calls were
+  reduced to one hold.
+- With the same port, `tools/test-serial.sh --release CASE` passed for
+  `delegate-end`, `delegate-negative`, `stop`, and `spawn`.
+- `delegate-end` runs 163 checks in its existing boot. `delegate-negative`
+  runs 51 checks in one extra boot. The serial runner reported 8 seconds
+  in debug, and 8 seconds in release, including the image build.
+- With debug info enabled, the largest measured kernel-stack usage was
+  8,808 bytes for `process_create`, 4,232 for `process_end`, and 7,720 for
+  `process_exit_info`. The thread calls reached 10,296 bytes for creation
+  and 8,448 for start. `spawn` reached 12,880 bytes. These are high-water
+  measurements of the tested paths on a 16,384-byte stack.
+- Scratch builds rejected 18 deliberately incorrect changes. They exercised
+  creation error precedence, names, thread authority and entry checks,
+  device mappings, process counting, and the lifetime and exit rules.
+
 ## M41 delegated process control, step 3
 
 Complete. A process marks its address space when it ends. Once its threads have stopped, the

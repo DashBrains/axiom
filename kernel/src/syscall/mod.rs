@@ -148,7 +148,7 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, Ca
         syscall::HANDLE_INFO => messages::handle_info(process, arg0, arg1),
         syscall::CHANNEL_CALL => message_call::call(process, [arg0, arg1, arg2]),
         syscall::THREAD_SELF => Ok(threads::own(process)?),
-        syscall::THREAD_CREATE => Ok(threads::create(process, arg0, arg1)?),
+        syscall::THREAD_CREATE => threads::create(process, [arg0, arg1, arg2]),
         syscall::THREAD_START => threads::start(process, arg0, arg1),
         syscall::THREAD_EXIT => {
             crate::process::exit_thread(arg0);
@@ -179,6 +179,9 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, Ca
         syscall::WAIT_SET_CHANGE => wait_set::change(process, (arg0, arg1), arg2),
         syscall::WAIT_SET_REMOVE => Ok(wait_set::remove(process, arg0, arg1)?),
         syscall::WAIT_SET_WAIT => wait_set::wait(process, [arg0, arg1, arg2, arg3]),
+        syscall::PROCESS_CREATE => process::create_empty(process, arg0, arg1),
+        syscall::PROCESS_END => process::end(process, arg0),
+        syscall::PROCESS_EXIT_INFO => process::exit_info(process, arg0, arg1),
         _ => Err(AxiomError::InvalidArgument.into()),
     }
 }

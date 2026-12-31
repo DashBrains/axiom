@@ -530,6 +530,7 @@ pub(crate) fn members(threads: ThreadSet) -> [Option<Member>; USER_THREADS] {
 /// change of a mapping looks again.
 #[cfg(any(
     feature = "test-futex",
+    feature = "test-delegate-negative",
     feature = "test-user-copy",
     feature = "test-msg-negative",
     feature = "test-msg-call",

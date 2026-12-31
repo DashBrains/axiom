@@ -64,10 +64,18 @@ impl ThreadStart {
     ///
     /// `InvalidArgument` for a value that is not accepted.
     pub const fn check(&self) -> Result<(), AxiomError> {
-        let has_entry = user::WINDOW_START <= self.entry && self.entry < user::WINDOW_END;
-        let has_stack = self.stack.is_multiple_of(16)
-            && user::WINDOW_START < self.stack
-            && self.stack <= user::WINDOW_END;
+        self.check_in(user::WINDOW_START..user::WINDOW_END)
+    }
+
+    /// Checks the entry and stack against the limits of the target space.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` for a field with a value that is not accepted.
+    pub const fn check_in(&self, limits: core::ops::Range<u64>) -> Result<(), AxiomError> {
+        let has_entry = limits.start <= self.entry && self.entry < limits.end;
+        let has_stack =
+            self.stack.is_multiple_of(16) && limits.start < self.stack && self.stack <= limits.end;
         let is_accepted = has_entry
             && has_stack
             && is_thread_pointer(self.thread_pointer)

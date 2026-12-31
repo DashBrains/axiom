@@ -75,6 +75,19 @@ impl MemoryObject {
         }
     }
 
+    /// A register object for testing rejection in a different space. There is
+    /// no running device behind it, so it can never supply a page.
+    #[cfg(feature = "test-delegate-negative")]
+    pub(crate) fn test_registers(space: ObjectId) -> Self {
+        Self::new(Backing::Registers(Registers {
+            device: ObjectId::from_raw(0),
+            address: pci::Address::default(),
+            space,
+            start: 0,
+            length: abi::user::PAGE_SIZE,
+        }))
+    }
+
     /// Bytes that a mapping can show.
     pub(crate) const fn size(&self) -> u64 {
         match &self.backing {

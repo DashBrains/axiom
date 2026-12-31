@@ -154,7 +154,7 @@ case "$suffix" in
         packages+=(user-memtest)
         programs+=(user-memtest)
         ;;
-    -test-thread-program | -test-futex)
+    -test-thread-program | -test-futex | -test-delegate-negative)
         packages+=(user-threadtest)
         programs+=(user-threadtest)
         ;;

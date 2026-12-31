@@ -129,6 +129,15 @@ for both the test runner and `tools/run-qemu.sh --net`. Use separate
 checkouts for simultaneous runs. Images, logs, and FIFOs use fixed paths
 within each checkout.
 
+### Delegated process cases
+
+Run `tools/test-serial.sh delegate-end delegate-negative` to check process teardown
+and direct creation through ring 3. The tests park waiters and step the reaper
+explicitly. They verify the per-process and system limits, check that validation
+precedes publication, and build a child from a shared memory object through the
+runtime. The runner also checks that the kernel prints the full process and
+thread names on a fault.
+
 ### PCI message interrupt case
 
 Run `tools/test-serial.sh apic` to check MSI on EDU and MSI-X on e1000e.

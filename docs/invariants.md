@@ -570,6 +570,8 @@ cited below.
   spaces which can hold references to other objects cannot travel in grants.
   The devices root and a device can, with `DUPLICATE` and `TRANSFER` like a file. An
   interrupt cannot. Its one handle has only `READ` and stays with the driver.
+  A thread created through a process handle receives the intersection of that
+  handle's rights and the rights of a thread handle.
   Moving requires `TRANSFER` and preserves the owning reference. Only a
   move can transfer a reader of a new channel. The source handle becomes
   stale at send commit. A delegated handle is valid only in its destination
@@ -806,7 +808,8 @@ the `abi`/`handle-table` host tests check these rules.
   the file must lie in one readable `PT_LOAD` (ADR 0059). A rejected image
   leaves every count unchanged, and a failure after validation releases what
   was created. Checked by the `elf-check` host tests and the `abi-version`,
-  `elf-malformed`, and `process` cases.
+  `elf-malformed`, and `process` cases. A creator using `process_create` supplies and
+  validates the image itself. The kernel checks the ranges and rights of its mappings.
 - **U12 — Loaded segments keep W^X and zero-fill.**
   - Each segment and the stack is a memory object of its own, which only its
     mapping keeps alive. The most that mapping can ever allow is what it allows
@@ -910,19 +913,23 @@ and `handles` QEMU cases check these rules.
   thread, or the end itself for a process that never ran. It keeps the reference until
   the process is settled and all that it dropped is gone. So the release
   of a handle finds in the same hold whether it was the last one. If it was, the
-  process ends, unless it has ended already.
+  process ends unless it is running with the flag to outlive its handles.
+  A created process always ends with its last process handle.
 - **O5 — Spawn is all or nothing.** Every resource `spawn` creates (the ring-0
   stack slot, address space, objects, and delegated references) is owned by
   the new process on success, or released on failure. The user `spawn` syscall
   inserts the parent's handle before it starts the child. If there is no room
   for the handle, the child never runs, and the call returns after the child is
-  gone.
+  gone. `process_create` prepares a private handle table, process record, and
+  address space outside the hold that publishes both handles. A refused call
+  releases those resources without publishing either handle.
 - **O6 — A process ends once.** `process::end` is the only way. It stores the
   first result, marks the live threads and the address space, and wakes its page
   and change waiters. It allocates nothing, so it works with every table full.
   Address space calls see the mark at once. Peers of its channels see the end after
   the last thread has stopped, and `wait`, `object_wait`, and a wait set when
-  the process is settled (O7). `process::ended` and `process::is_settled` are the one place that
+  the process is settled (O7). `process_exit_info` reports `Busy` until that
+  same hold. `process::ended` and `process::is_settled` are the one place that
   decides this. An ended process gets no thread, and none of its threads can start:
   `process::create_thread` and `process::start_thread` look at its state, because nothing would
   stop such a thread. Checked by the `smp-holds` case. A send before the last thread has
@@ -944,7 +951,7 @@ and `handles` QEMU cases check these rules.
     to the address space. It frees the memory outside `OBJECTS`. The address space
     stays empty with its limits if a handle or a change holds it. Then the process
     is settled, and those who wait for it wake.
-  - A settled process has only its record. It is gone when no handle is left and
+  - A settled process has only its exit record, label, and name. It is gone when no handle is left and
     every process that it dropped is gone.
   - The ended processes get one step each in turn. The place of each walk is in the
     process, so one with much to close holds up no other one.
@@ -990,15 +997,18 @@ and `handles` QEMU cases check these rules.
   - `thread_create` takes a slot, an object, a place in the process, and a handle
     in one hold, or it takes nothing. A created thread is not in the scheduler.
     The release of its last handle stops it, because nobody can start it any more.
-    The last handle to a live thread changes nothing.
+    The last handle to a live thread changes nothing. A thread carries the
+    address limits of its process, so `thread_start` still checks its record
+    before looking at the state of a thread whose process is gone. The first
+    start moves the process to running in the same hold.
   - One hold gives back the slot and the place of a stopped thread, stores its
     exit record in the object, and wakes everyone who waits for it. From then on
     only handles keep the object, so 200 threads in turn that nobody names need no
     more than one slot and one object.
   - The first thread has no special role. It can leave while others go on, and it
     can be waited for through a handle of `thread_self`.
-  - A handle to a thread has no `TRANSFER`. So it stays in its process, and no
-    message and no grant carries it. No call ends one thread of a process from
+  - A handle to a thread has no `TRANSFER`. It stays in the table that created
+    or copied it. No message and no grant carries it. No call ends one thread of a process from
     outside.
   - Checked by the `threads` and `threads-negative` cases.
 
@@ -1200,6 +1210,10 @@ rules.
   kernel thread, and the data of 8 CPUs, in fixed arrays; no scheduler path allocates. `ThreadSet`, one
   `u32`, holds each set of slots. So the end of a mapping looks
   at 32 records of waits at most, and a wake for a word at 32 for each thread that it wakes.
+  Up to 32 processes can be created, running, or ending. `process_create` and
+  `spawn` charge the same count in the hold that publishes a process. Settlement
+  returns the place even if a handle keeps the exit record. Freeing a root before
+  settlement does not return the place.
 - **W1. A wait for a word compares and registers in one hold of `OBJECTS`, and a wake
   chooses in one hold.** (`objects::word`, `syscall::atomic`)
   - The hold that finds the expected value in the word registers the thread. So a
@@ -1272,7 +1286,7 @@ rules.
     deadline earlier wakes the threads of the set. Nothing else makes it earlier while a
     thread is parked before it. So the interrupt handler does nothing for a timer.
   - One object has at most 128 entries, 4 for each of 32 processes, and a change walks
-    all of them. A process with entries still has one of the 32 live roots.
+    all of them. A process with entries still holds one of the 32 unsettled places.
     The reaper takes apart its sets before it frees that root (O7).
 - **W4. A wait on a set looks only at entries on the ready list, at timers that are due,
   and at the network device.**

@@ -218,27 +218,50 @@ pub(crate) struct NewMapping {
     pub(crate) mapping: Mapping<ObjectId>,
 }
 
+/// An empty space whose page tables are owned here until it enters the arena.
+pub(crate) struct Unpublished(Option<AddressSpace>);
+
+impl Unpublished {
+    pub(crate) fn new() -> Result<Self, AxiomError> {
+        let root = memory::create_address_space()?;
+        Ok(Self(Some(AddressSpace {
+            root: Some(root),
+            mappings: MappingTable::new(WINDOW),
+            ended: false,
+            waiters: ThreadSet::EMPTY,
+            word_waiters: ThreadSet::EMPTY,
+        })))
+    }
+
+    /// The caller checked space in the arena in this hold.
+    pub(crate) fn publish(&mut self, arena: &mut ObjectArena) -> ObjectId {
+        let space = self
+            .0
+            .take()
+            .unwrap_or_else(|| panic!("the address space is published once"));
+        arena
+            .insert(Object::AddressSpace(space))
+            .unwrap_or_else(|_| panic!("the checked address-space object slot is free"))
+    }
+}
+
+impl Drop for Unpublished {
+    fn drop(&mut self) {
+        if let Some(space) = self.0.take() {
+            space.destroy();
+        }
+    }
+}
+
 /// Creates an address space with no ranges. The caller owns its reference.
 pub(crate) fn create() -> Result<ObjectId, AxiomError> {
-    let root = memory::create_address_space()?;
-    let space = AddressSpace {
-        root: Some(root),
-        mappings: MappingTable::new(WINDOW),
-        ended: false,
-        waiters: ThreadSet::EMPTY,
-        word_waiters: ThreadSet::EMPTY,
-    };
-
-    with_objects(|arena, _| arena.insert(Object::AddressSpace(space)))
-        .map_err(arena_error)
-        .inspect_err(|_| {
-            // It was never activated, so its teardown cannot fail.
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "an address space that no thread used is never active"
-            )]
-            let _ = memory::destroy_address_space(root);
-        })
+    let mut space = Unpublished::new()?;
+    with_objects(|arena, _| {
+        if !arena.has_free_slot() {
+            return Err(AxiomError::OutOfMemory);
+        }
+        Ok(space.publish(arena))
+    })
 }
 
 fn space_mut(arena: &mut ObjectArena, id: ObjectId) -> Result<&mut AddressSpace, AxiomError> {

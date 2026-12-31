@@ -315,6 +315,7 @@ pub(crate) fn allocate_frame() -> Result<Frame, MemoryError> {
 /// (the mapping tests).
 #[cfg(any(
     feature = "test-mem-negative",
+    feature = "test-delegate-negative",
     feature = "test-spawn",
     feature = "test-udev-negative"
 ))]
@@ -333,6 +334,7 @@ pub(crate) fn take_every_frame() -> alloc::vec::Vec<Frame> {
 /// Gives back what [`take_every_frame`] took.
 #[cfg(any(
     feature = "test-mem-negative",
+    feature = "test-delegate-negative",
     feature = "test-spawn",
     feature = "test-udev-negative"
 ))]

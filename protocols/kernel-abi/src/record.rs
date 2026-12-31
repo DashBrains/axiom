@@ -32,7 +32,7 @@ impl<const N: usize> Writer<N> {
 
     /// A field past the end would be a layout mistake. The layout tests
     /// compare every field, so they would catch it.
-    fn put<const M: usize>(&mut self, field: [u8; M]) {
+    pub(crate) fn put<const M: usize>(&mut self, field: [u8; M]) {
         if let Some(slot) = self.bytes.get_mut(self.at..self.at + M) {
             slot.copy_from_slice(&field);
         }
@@ -64,7 +64,7 @@ impl<'a, const N: usize> Reader<'a, N> {
     }
 
     /// See [`Writer::put`] for a field past the end.
-    fn take<const M: usize>(&mut self) -> [u8; M] {
+    pub(crate) fn take<const M: usize>(&mut self) -> [u8; M] {
         let field = self
             .bytes
             .get(self.at..)

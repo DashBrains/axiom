@@ -12,11 +12,13 @@ use core::arch::naked_asm;
 
 pub(crate) use abi::arch::x86_64::{THREAD_SET_POINTER, ThreadStart};
 use abi::memory::Permissions;
+use abi::process::ExitFault;
 use abi::{AxiomError, user};
 use x86_64::VirtAddr;
 
 use super::entry::{self, Frame};
 use crate::arch::FaultClass;
+use crate::objects::page_fault::FaultCause;
 
 /// Register state for entering user code.
 #[derive(Debug, Clone, Copy)]
@@ -39,9 +41,12 @@ impl UserEntry {
     /// # Errors
     ///
     /// `InvalidArgument` for a field with a value that is not accepted.
-    pub(crate) fn from_record(record: &[u8; Self::RECORD_SIZE]) -> Result<Self, AxiomError> {
+    pub(crate) fn from_record(
+        record: &[u8; Self::RECORD_SIZE],
+        limits: mapping_table::Span,
+    ) -> Result<Self, AxiomError> {
         let start = ThreadStart::decode(record);
-        start.check()?;
+        start.check_in(limits.start()..limits.end())?;
 
         let [first, second] = start.args;
         Ok(Self {
@@ -166,6 +171,7 @@ pub(crate) struct UserFault {
     pub address: Option<u64>,
     kind: FaultKind,
     error: u64,
+    memory: Option<(FaultCause, Permissions)>,
 }
 
 impl UserFault {
@@ -183,6 +189,36 @@ impl UserFault {
             self.kind
         };
         abi::process::ExitStatus::Faulted(kind.vector())
+    }
+
+    pub(crate) fn with_memory_cause(mut self, cause: FaultCause, access: Permissions) -> Self {
+        self.memory = Some((cause, access));
+        self
+    }
+
+    pub(crate) fn exit_fault(self) -> ExitFault {
+        let class = match self.class {
+            FaultClass::MemoryAccess => 1,
+            FaultClass::Protection => 2,
+            FaultClass::InvalidInstruction => 3,
+            FaultClass::UnavailableExecutionState => 4,
+            FaultClass::Arithmetic => 5,
+            FaultClass::Debug => 6,
+            FaultClass::Alignment => 7,
+        };
+        let (cause, access) = match self.memory {
+            Some((cause, access)) => (cause as u32, access.bits()),
+            None if self.class == FaultClass::MemoryAccess => (FaultCause::Protection as u32, 0),
+            None => (0, 0),
+        };
+        ExitFault {
+            address: self.address,
+            instruction: self.instruction_pointer,
+            detail: (self.error << 32) | u64::from(self.kind.vector()),
+            class,
+            cause,
+            access,
+        }
     }
 
     #[cfg(any(feature = "test-fpu-preempt", feature = "test-user-negative"))]
@@ -267,6 +303,7 @@ const fn user_fault(kind: FaultKind, site: FaultSite) -> UserFault {
         instruction_pointer: site.rip,
         address: site.address,
         error: site.error,
+        memory: None,
     }
 }
 
