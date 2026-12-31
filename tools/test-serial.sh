@@ -1465,8 +1465,8 @@ check_case() {
         smp-unmap)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^smp-unmap: .* ok$' 33
-            expect_lines '^test smp-unmap: 33 checks passed$' 1
+            expect_lines '^smp-unmap: .* ok$' 34
+            expect_lines '^test smp-unmap: 34 checks passed$' 1
             ;;
         smp-unmap-2) expect_one_panic 'the page tables at 0x[0-9a-f]+ allow UserAccess \{ writable: true, executable: false \} at 0x[0-9a-f]+, whose record is Some\(ReadOnly\) \(P3\)' ;;
         smp-unmap-3) expect_one_panic 'the page tables at 0x[0-9a-f]+ allow UserAccess \{ writable: true, executable: false \} at 0x[0-9a-f]+, whose record is None \(P3\)' ;;
@@ -1784,8 +1784,8 @@ check_case() {
             ;;
         mem-negative)
             expect_status "$status_success"
-            expect_lines '^mem-negative: .* ok$' 170
-            expect_lines '^test mem-negative: 170 checks passed$' 1
+            expect_lines '^mem-negative: .* ok$' 203
+            expect_lines '^test mem-negative: 203 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         mem-program)
@@ -1828,7 +1828,7 @@ check_case() {
             case "$session" in
                 stop) stop_checks=137 ;;
                 last-close) stop_checks=22 ;;
-                delegate-end) stop_checks=175 ;;
+                delegate-end) stop_checks=193 ;;
                 delegate-negative) stop_checks=160 ;;
                 limits) stop_checks=41 ;;
                 fault-wait) stop_checks=31 ;;

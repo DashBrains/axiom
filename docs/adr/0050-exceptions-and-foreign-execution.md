@@ -19,6 +19,7 @@ also fixes the exit record and the error `AuditUnavailable`.
 | The library `kernel/fault-port/` with the states of stopped threads, the order at a port, the way outward, and the count of tickets | Built and tested on the host. Nothing calls it. |
 | The [x86-64 entry](#the-x86-64-entry) with rules E1, E2, E5, E7 to E10, and E12, without the `syscall` entry, the request of `fault_stop`, and the work on ports | Decided here and built. The case `exceptions` checks it. |
 | Fault ports for threads and processes, reports, tickets, foreign processes, their memory, stop, the `syscall` entry | Decided here, not built. The [order of work](#order-of-work) has the steps. |
+| Address spaces with their own bounds and table charge | Built for x86-64 test kernels. The native ABI still uses its 1 GiB window. |
 | `process_exit_info` | Built in ABI 1.20 with [ADR 0063](0063-delegated-process-control.md). |
 | Fault ports for jobs, causes 4 and 5, the policy for foreign execution. Guards on ports and bindings, `Revoked` | Later, with jobs and quotas ([ADR 0048](0048-jobs-and-quotas.md)), and with revocation domains ([ADR 0049](0049-revocation-domains.md)) |
 | `AuditUnavailable` | Later, with the audit service ([ADR 0053](0053-event-log-and-audit.md)) |
@@ -403,14 +404,22 @@ calls of ADR 0045. If somebody else creates the process, that one also creates a
 thread, and then sends both handles. A process that has not started does not travel (ADR 0063). The
 program stands at its start report meanwhile, and the service answers when it has mapped it.
 
+The x86-64 kernel can already create an address space with those limits in
+test images. Native creation keeps the 1 GiB window. The range belongs to the
+address space, so a creator can map or query it through its handle, while any
+buffers it passes still belong to its own space. Test threads can start with
+code and stack outside the native window. Foreign process creation and trap
+routing are later work.
+
 ### Threads
 
 `thread_create` works for a foreign process also while it runs, because its threads are made by its
 service and not by itself. `thread_start` takes the pointer 0, since there is nothing to state. The
 thread itself keeps the mark that it is foreign, so this check stays the same when its process is gone.
 The first start makes the process running. Every new thread first makes a report with the event start.
-Its registers are 0, except for the fixed values above, and its vector state is the initial one. The
-serving process answers with registers. For a `fork` or `clone` it uses those of the parent, with the
+Its registers are 0, except for the fixed values above, and its vector state is the initial one. Deliver
+the start report before the native stack preparation or a return to user mode. The serving process
+answers with registers. Check their address fields against the stopped thread's own limits. For a `fork` or `clone` it uses those of the parent, with the
 result changed.
 
 A foreign thread ends with the answer 3. `thread_wait` shows it as exited with code 0. The exit code
@@ -434,6 +443,7 @@ changed them. A foreign thread waits inside the kernel only for a page or for th
 
 `fault_memory_read` and `fault_memory_write` copy up to 8,192 bytes, all or nothing. The kernel
 copies, through its own mapping of physical memory, by the loop of ADR 0045. Every round is one hold.
+Check the two buffers against their respective address spaces, including when the same object backs both.
 It checks the receiver, the own buffer, the ticket with its binding, and the range in the stopped
 process with its permissions, and either copies everything or waits for one page without the lock.
 
@@ -637,7 +647,7 @@ record. From then on it is returned also while no audit service runs, when the q
 | --- | --- | --- |
 | Ports, foreign processes | None of their own. They count in the 1,024 objects and 256 handles of ADR 0061, and in the 32 processes and 16 threads for each of ADR 0063. | A port is as small as an empty channel end, and all its lists run through threads and processes. |
 | Reports, valid tickets, requests | One for each of the 32 threads | Their memory is part of the thread's record, 8 KiB for all on x86-64. |
-| Page tables in one address space | 515, now as a count | Today the range of 1 GiB implies it. A range of 2^46 does not. A map or a protect that needs more returns `OutOfMemory`. |
+| Page tables in one address space | 515 | The root and every private descendant count. A map or a protect that needs more returns `OutOfMemory` before it marks a range or installs a table. Unmap leaves tables charged until teardown. |
 
 **A program with the permission can use up** all processes, threads, and objects, as ADR 0063 says
 for every creator, and let 31 threads wait at a port that nobody answers. A foreign program itself can
@@ -728,7 +738,7 @@ Every case passes after each step, and each step is right without the later ones
 | 1 | The library with the table of states, the order at a port, the way outward, and tickets, with [its results](#what-the-library-returns) and host tests, without a caller | | New `kernel/fault-port/`, `Cargo.toml`, `tools/check-layout.sh`, `docs/ARCHITECTURE.md` | Everything |
 | 2, built | Rules E1, E2, E5, E7 to E10, and E12: one frame, one return to ring 3, the third emergency stack, the breakpoint gate with 13 in the old `wait`, and one function that sets the registers of E7 on a CPU. The case `exceptions` with its rows without a port. It reads class, address, and vector from the kernel's own record. | ADR 0062 step 2 | New `arch/x86_64/entry.rs`, `interrupts.rs`, `user.rs`, `gdt.rs`, `testing/`, `scheduler/mod.rs`, new `tests/exceptions.rs`, `user_negative.rs` | ADR 0061 step 8, and ADR 0063 steps 3 and 4b. The other steps of ADR 0062, and steps 2b to 6 of ADR 0060, share `arch/x86_64/` or the scheduler. ADR 0063 steps 1b and 4a share `user.rs`. |
 | 3 | Ports, 112 to 115, both conditions, bindings to threads and processes, the way outward, the port that a fault skips, the base of `gs`, cause and access of a fault, and the checks of `ExitInfo` | 1, 2; ADR 0063 step 4a | `protocols/kernel-abi/`, `runtime/native/`, new `objects/fault_port.rs`, `objects/mod.rs`, `wait.rs`, `reaper.rs`, `process/mod.rs`, `scheduler/mod.rs`, new `syscall/fault.rs`, `syscall/mod.rs`, `object_wait.rs`, `messages.rs`, `handles.rs`, `arch/x86_64/vector.rs`, `user.rs`, `tests/exceptions.rs`, a program in `tests/kernel/`, `Cargo.toml`, `tools/programs.sh`, `tools/build-image.sh` | ADR 0060 step 7, where one of the two merges first, because both change `Cargo.toml` and `tools/build-image.sh`. All others share the process, the waits, `arch/x86_64/`, or the interface crate. |
-| 4 | Address spaces with a range of their own and a count of page tables. A test kernel creates one from 0x10000 to one page below 2^46. | ADR 0063 step 3 | `objects/address_space.rs`, `memory/`, `arch/x86_64/paging.rs`, `syscall/user_memory.rs`, `memory.rs`, `kernel/mapping-table/`, `tests/mem_negative.rs` | ADR 0061 steps 7 and 8, ADR 0063 step 5. ADR 0060 step 3 and ADR 0062 steps 3a and 5b share `memory/`. |
+| 4, built | Address spaces with a range of their own and a count of page tables. A test kernel creates one from 0x10000 to one page below 2^46. | ADR 0063 step 3 | `objects/address_space.rs`, `memory/`, `arch/x86_64/paging.rs`, `syscall/user_memory.rs`, `memory.rs`, `kernel/mapping-table/`, `tests/mem_negative.rs` | ADR 0061 steps 7 and 8, ADR 0063 step 5. ADR 0060 step 3 and ADR 0062 steps 3a and 5b share `memory/`. |
 | 5a | Foreign processes: the port in `process_create`, the permission, the mode before every number, `thread_create` and `thread_start`, the event start, faults and `int 0x80`, action 3, the end with the serving process and its count. `syscall` is still an invalid instruction. | 3, 4; ADR 0063 step 4b | `process/`, `objects/`, `syscall/process.rs`, `threads.rs`, `fault.rs`, `mod.rs`, `arch/x86_64/user.rs`, `protocols/kernel-abi/`, `runtime/native/`, new `tests/tickets.rs`, `tickets_negative.rs`, a program in `tests/kernel/`, `Cargo.toml`, `tools/programs.sh`, `tools/build-image.sh` | As step 3 |
 | 5b | The `syscall` entry with a stub on each CPU, E3 in the function of step 2, and the refusal for native programs. If ADR 0062 step 5a is built, its comparison takes the equal ones. Otherwise that step does it. | 5a | `arch/x86_64/entry.rs`, `gdt.rs`, `user.rs`, `mod.rs`, `tests/tickets.rs`, `exceptions.rs` | 5c here, where the tests of one merge first, ADR 0061 steps 7 and 8, ADR 0063 step 5. Not ADR 0062 step 5a |
 | 5c | 116 and 117 | 5a | `syscall/fault.rs`, `user_memory.rs`, `protocols/kernel-abi/`, `runtime/native/`, `tests/tickets.rs`, `tickets_negative.rs` | ADR 0060 step 7, ADR 0062 step 5a |
@@ -770,6 +780,8 @@ be absent, a call waits in a test for the end of a change that a hook holds back
 | `exceptions` | Each class of fault without a handler, with AC, DF, and TF set. The fault has its class, cause, access, address, and detail. The old `wait` shows the old vector, and 13 for a breakpoint. The case `user-negative` is unchanged. | A breakpoint gate for ring 0 only, or one that shows 3. A handler that goes on with AC set, which a hook reads |
 | `exceptions` | Handlers at the thread and at the process pass on, close, or unbind while the report waits and after it was delivered. When pass on or unbind returns, the report is at the next port. In another run a hook holds the reaper after the close, and a new port is bound at the same level. The old fault goes outward, and a new one reaches the new port. | A way outward that starts again. A reaper that goes by the binding. A thread that has to run to move |
 | `exceptions` | A handler faults after its only `fault_receive` returned `Busy`, and in a second run after one on another port returned `AccessDenied`. The next handler outward gets the fault. | A handler that waits for itself. A port skipped after a refused call |
+| `mem-negative` | Wide bounds, reservation and unmap across the whole range, isolated mappings at the ends, and the map and protect refusals at the table limit. Teardown returns all 515 tables. | Bounds from the caller, a table installed on refusal, or a teardown limited to the native window |
+| `delegate-end` | A thread starts above the native window and uses the wide space for user copy, atomic words, and its thread pointer. Its root goes away at settlement. | Native bounds in the entry, buffer, atomic, or thread-pointer paths |
 | `tickets` | A service starts a child, serves its start, 100 system calls, and page faults, and ends its threads one by one. The process ends with reason 1. The child has no handle, and its vector registers and bases keep their values. | A second route for `int 0x80` or for `syscall`. A stop that loses vector state |
 | `tickets` | The service ends before and after each of its calls, also between the steps of `execve`. In further runs a hook holds the reaper while the child faults, while it makes a system call, and while it has only a thread that never started. In the last one the service closes its port just before it ends. Every child ends with reason 5 and has settled before the service. | A child that runs on, or that gets reason 2. A port whose work ends with the closer. A service that looks only at its open ports |
 | `tickets-negative` | `syscall`, `int 0x80`, `sysenter`, `int3`, `int1`, other `int`, and a far call, each with TF, NT, AC, and DF set, after `mov ss`, and from the last mapped bytes. `rax` has the number of a native call with a visible effect. A foreign and a native process run each. | A number that is read before the mode. A mask without one of the flags. A last page that can be mapped |
@@ -794,7 +806,7 @@ before step 2, and the sums of the record sizes come from reading the
 kernel and the tables here. The rules of Intel were read in the manual, and
 other systems in their public pages, which were not tested.
 
-**Not checked.** Apart from steps 1 and 2, nothing here was compiled or ran, also not the ARM64 column.
+**Not checked.** The foreign execution, fault-port, and ARM64 parts of this decision still need their own evidence.
 AMD's manual was not read again. Its statements about `sysenter` and null selectors come from earlier records. That it may save
 an address that is not canonical is concluded from the Xen advisory. The numbers of entries and
 switches are counted from the design.

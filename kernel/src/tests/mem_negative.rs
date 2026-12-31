@@ -21,9 +21,14 @@ use abi::memory::{
 };
 use abi::{AxiomError, Handle, Rights, process as layout, syscall, user};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use handle_table::Access;
+use mapping_table::Span;
+use object_arena::ObjectId;
 
 use crate::memory::{self, frame};
-use crate::objects::{self, Object};
+use crate::objects::{self, Object, address_space};
+use crate::process;
 use crate::process::usermode::CODE_BASE;
 use crate::tests::checks::Checks;
 use crate::tests::counts;
@@ -58,6 +63,7 @@ pub(super) fn run() {
     protects(&mut c, &mut p);
     cache_modes(&mut c, &mut p);
     reservations_and_queries(&mut c, &mut p);
+    wide_space(&mut c, &mut p);
     never_leaves(&mut c, &mut p, root);
     ranges_run_out(&mut c, &mut p);
     handles_run_out(&mut c, &mut p);
@@ -952,5 +958,403 @@ fn old_program(c: &mut Checks) {
     );
     for handle in [from, to, hello] {
         p.close(handle).expect("close");
+    }
+}
+
+const WIDE_LOW: u64 = 0x1_0000;
+const WIDE_END: u64 = (1 << 46) - PAGE;
+const TOP_LEVEL_COVERAGE: u64 = 1 << 39;
+const LEAF_TABLE_COVERAGE: u64 = 1 << 21;
+
+fn wide_space(c: &mut Checks, p: &mut Client) {
+    let baseline = counts();
+    let native = p.space;
+    let space = address_space::create_wide().expect("wide space");
+    let caller = process::object_id(p.proxy.process()).expect("caller");
+    p.space = objects::with_objects(|arena, _| {
+        process::with_handles_taken(arena, caller, |_, handles| {
+            handles.insert(
+                Access::new(abi::ObjectKind::AddressSpace, abi::memory::SPACE_RIGHTS),
+                space,
+            )
+        })
+    })
+    .expect("test handle to the wide space");
+
+    let root = objects::with_objects(|arena, _| {
+        arena
+            .get(space)
+            .expect("space")
+            .as_address_space()
+            .expect("a live space")
+            .root()
+    });
+    let object = p.create(1 << 23, RW).expect("object for aliases");
+    let target = WideTarget {
+        root,
+        space,
+        object,
+    };
+    let info = p.space_info().expect("wide bounds");
+    c.check("the target supplies the bounds, and reserves no physical pages")
+        .equals(
+            (
+                info.lowest,
+                info.end,
+                info.mapped,
+                memory::user_table_count(root),
+            ),
+            (WIDE_LOW, WIDE_END, 0, Some(1)),
+        );
+
+    wide_refusals(c, p, target);
+    wide_heap_refusal(c, p, target);
+    let request = read_write(object, PAGE);
+
+    let gap = WIDE_END - WIDE_LOW;
+    c.check("the kernel can choose the entire wide reservation")
+        .equals(p.reserve(0, gap), Ok(WIDE_LOW));
+    c.check("the far end of the reservation reports its whole range")
+        .equals(
+            p.query(WIDE_END - 1).map(|r| (r.start, r.length)),
+            Ok((WIDE_LOW, gap)),
+        );
+    let before = wide_resources(p, target);
+    let result = p.map(request);
+    c.check("a map with no address skips the wide reservation without taking resources")
+        .equals(
+            (result, wide_resources(p, target)),
+            (Err(AxiomError::OutOfMemory), before),
+        );
+    c.check("a reservation across the wide space can be unmapped")
+        .equals(p.unmap(WIDE_LOW, gap), Ok(0));
+    c.check("a query in the resulting gap reports both wide bounds")
+        .equals(
+            p.query(1 << 45).map(|r| (r.state, r.start, r.length)),
+            Ok((STATE_FREE, WIDE_LOW, gap)),
+        );
+    c.check("the lowest free page can be mapped below the native window")
+        .equals(p.map(request), Ok(WIDE_LOW));
+
+    let high = WIDE_END - PAGE;
+    c.check("the last usable page can be mapped").equals(
+        p.map(MapRequest {
+            address: high,
+            ..request
+        }),
+        Ok(high),
+    );
+    c.check("an address outside the native window belongs only to the wide root")
+        .equals(
+            (
+                memory::user_frame(root, high).is_some(),
+                memory::user_frame(p.hooks().root, high),
+            ),
+            (true, None),
+        );
+
+    let other =
+        memory::create_address_space(crate::arch::paging::USER_LIMITS).expect("second wide root");
+    c.check("two wide roots have separate user tables and share kernel mappings")
+        .equals(
+            (
+                memory::user_frame(other, high),
+                memory::kernel_mappings_match(other),
+                memory::kernel_mappings_match(root),
+            ),
+            (None, true, true),
+        );
+    memory::destroy_address_space(other).expect("drop the second root");
+
+    for address in [WIDE_LOW, high] {
+        c.check("protect changes the leaf and keeps its table at either end")
+            .equals(
+                (
+                    p.protect((address, PAGE), Permissions::READ),
+                    memory::user_access(root, address).map(|access| access.writable),
+                    memory::user_table_count(root),
+                ),
+                (Ok(0), Some(false), Some(7)),
+            );
+    }
+
+    let middle = WIDE_LOW + PAGE;
+    let hidden = MapRequest {
+        address: middle,
+        length: 1 << 23,
+        permissions: 0,
+        ..request
+    };
+    p.map(hidden).expect("no-access mapping");
+    p.map(MapRequest {
+        address: middle + hidden.length,
+        ..request
+    })
+    .expect("accessible page after the no-access mapping");
+    let span = (WIDE_LOW, hidden.length + 2 * PAGE);
+
+    let (result, holds, bytes) = measure_change(|| p.protect(span, Permissions::NONE));
+    c.check("protect skips the no-access mapping and changes only the two present pages")
+        .equals(
+            (
+                result,
+                holds,
+                bytes,
+                memory::user_frame(root, WIDE_LOW),
+                memory::user_frame(root, middle + hidden.length),
+            ),
+            (Ok(0), 2, 2 * PAGE, None, None),
+        );
+
+    for address in [WIDE_LOW, middle + hidden.length] {
+        p.protect((address, PAGE), Permissions::READ)
+            .expect("give read access again");
+    }
+    let after_hidden = middle + hidden.length + PAGE;
+    p.reserve(after_hidden, high - after_hidden)
+        .expect("middle reservation");
+    let tables = memory::user_table_count(root);
+    let (result, holds, bytes) = measure_change(|| p.unmap(WIDE_LOW, gap));
+    c.check("unmap skips both the no-access mapping and the reservation")
+        .equals((result, holds, bytes), (Ok(0), 3, 3 * PAGE));
+    c.check("unmap removes distant translations but keeps their page tables")
+        .equals(
+            (
+                memory::user_frame(root, WIDE_LOW),
+                memory::user_frame(root, middle + hidden.length),
+                memory::user_frame(root, high),
+                memory::user_table_count(root),
+            ),
+            (None, None, None, tables),
+        );
+
+    wide_table_limit(c, p, target);
+
+    p.proxy.close(object).expect("close memory object");
+    p.proxy.close(p.space).expect("close wide space");
+    p.space = native;
+    c.check("the wide space gives back every table, page and reference")
+        .equals(counts(), baseline);
+}
+
+fn wide_refusals(c: &mut Checks, p: &mut Client, target: WideTarget) {
+    for (address, length) in [
+        (WIDE_LOW - PAGE, PAGE),
+        (WIDE_END, PAGE),
+        (WIDE_END - PAGE, 2 * PAGE),
+        (KERNEL, PAGE),
+    ] {
+        let before = wide_resources(p, target);
+        let results = [
+            p.map(MapRequest {
+                address,
+                ..read_write(target.object, length)
+            })
+            .map(|_| ()),
+            p.reserve(address, length).map(|_| ()),
+            p.unmap(address, length).map(|_| ()),
+            p.protect((address, length), Permissions::READ).map(|_| ()),
+        ];
+        c.check("each range operation refuses a span outside the wide limits without effects")
+            .equals(
+                (results, wide_resources(p, target)),
+                ([Err(INVALID); 4], before),
+            );
+    }
+    for address in [WIDE_LOW - 1, WIDE_END, KERNEL] {
+        let before = wide_resources(p, target);
+        c.check("query refuses an address outside the wide limits without effects")
+            .equals(
+                (p.query(address), wide_resources(p, target)),
+                (Err(INVALID), before),
+            );
+    }
+}
+
+/// Leaves the private root and data frames ready, with no heap for the first range.
+fn wide_heap_refusal(c: &mut Checks, p: &mut Client, target: WideTarget) {
+    let mut blocks = Vec::with_capacity(2048);
+    for bytes in [4096, 128, 1] {
+        loop {
+            let mut block = Vec::<u8>::new();
+            if block.try_reserve_exact(bytes).is_err() {
+                break;
+            }
+            assert!(
+                blocks.len() < blocks.capacity(),
+                "room for every test allocation"
+            );
+            blocks.push(block);
+        }
+    }
+    let before = wide_resources(p, target);
+    let mapped = p.map(read_write(target.object, PAGE));
+    let after = wide_resources(p, target);
+    drop(blocks);
+    c.check("heap exhaustion after table preflight leaves the root and its resources unchanged")
+        .equals(
+            (mapped, after, p.query(WIDE_LOW).map(|r| r.state)),
+            (Err(AxiomError::OutOfMemory), before, Ok(STATE_FREE)),
+        );
+}
+
+static CHANGE_HOLDS: AtomicU64 = AtomicU64::new(0);
+static CHANGE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn record_change_hold(bytes: u64) {
+    CHANGE_HOLDS.fetch_add(1, Relaxed);
+    CHANGE_BYTES.fetch_add(bytes, Relaxed);
+}
+
+fn measure_change<R>(change: impl FnOnce() -> R) -> (R, u64, u64) {
+    CHANGE_HOLDS.store(0, Relaxed);
+    CHANGE_BYTES.store(0, Relaxed);
+    let result = change();
+    (
+        result,
+        CHANGE_HOLDS.load(Relaxed),
+        CHANGE_BYTES.load(Relaxed),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct WideTarget {
+    root: u64,
+    space: ObjectId,
+    object: Handle,
+}
+
+fn wide_table_limit(c: &mut Checks, p: &mut Client, target: WideTarget) {
+    let WideTarget { root, object, .. } = target;
+    let request = read_write(object, PAGE);
+    let prepare = |address, length| {
+        let range = crate::arch::paging::UserRange {
+            root,
+            span: Span::new(address, length).expect("test span"),
+        };
+        memory::prepare_user_range(range, || Ok::<_, memory::MemoryError>(()))
+            .expect("prepare quota fixture tables");
+    };
+    for top in 0..128 {
+        prepare((top * TOP_LEVEL_COVERAGE).max(WIDE_LOW), PAGE);
+    }
+    let base = 127 * TOP_LEVEL_COVERAGE;
+    let remaining = 514 - memory::user_table_count(root).expect("live root");
+    prepare(base + LEAF_TABLE_COVERAGE, remaining * LEAF_TABLE_COVERAGE);
+    c.check("the sparse mappings charge 514 private page tables")
+        .equals(memory::user_table_count(root), Some(514));
+
+    let address = base + (remaining + 2) * LEAF_TABLE_COVERAGE - PAGE;
+    let before = wide_resources(p, target);
+    let result = p.map(MapRequest {
+        address,
+        length: 2 * PAGE,
+        ..request
+    });
+    c.check("a map needing two tables with one left installs neither")
+        .equals(
+            (result, wide_resources(p, target)),
+            (Err(AxiomError::OutOfMemory), before),
+        );
+    c.check("the refused map leaves the target free")
+        .equals(p.query(address).map(|r| r.state), Ok(STATE_FREE));
+    p.map(MapRequest {
+        address,
+        length: 2 * PAGE,
+        permissions: 0,
+        ..request
+    })
+    .expect("back both sides of the leaf-table boundary without access");
+    let original = p.query(address).expect("no-access region");
+    let before = wide_resources(p, target);
+    let result = p.protect((address, 2 * PAGE), Permissions::READ);
+    c.check("a protect needing two tables with one left installs neither")
+        .equals(
+            (result, p.query(address), wide_resources(p, target)),
+            (Err(AxiomError::OutOfMemory), Ok(original), before),
+        );
+    p.unmap(address, 2 * PAGE)
+        .expect("unmap the no-access region");
+    c.check("table 515 can still be used")
+        .equals(p.map(MapRequest { address, ..request }), Ok(address));
+
+    let without_access = address + PAGE;
+    let before = wide_resources(p, target);
+    let result = p.map(MapRequest {
+        address: without_access,
+        ..request
+    });
+    c.check("a map that needs table 516 changes nothing")
+        .equals(
+            (result, wide_resources(p, target)),
+            (Err(AxiomError::OutOfMemory), before),
+        );
+
+    p.reserve(without_access, 3 * PAGE)
+        .expect("space to back without access");
+    p.map(MapRequest {
+        address: without_access,
+        length: 3 * PAGE,
+        permissions: 0,
+        flags: MAP_IN_RESERVED,
+        ..request
+    })
+    .expect("a mapping without access needs no page table");
+    let original = p.query(without_access).expect("the no-access mapping");
+    let before = wide_resources(p, target);
+    let result = p.protect((without_access + PAGE, PAGE), Permissions::READ);
+    c.check("a protect that needs table 516 changes no range or resource")
+        .equals(
+            (
+                result,
+                p.query(without_access + PAGE),
+                wide_resources(p, target),
+            ),
+            (Err(AxiomError::OutOfMemory), Ok(original), before),
+        );
+
+    p.unmap(address, PAGE)
+        .expect("unmap the page that uses table 515");
+    c.check("the existing table can be used again at the limit")
+        .equals(p.map(MapRequest { address, ..request }), Ok(address));
+    c.check("map and protect refusals leave exactly 515 private tables")
+        .equals(memory::user_table_count(root), Some(515));
+}
+
+#[derive(Debug, PartialEq)]
+struct WideResources {
+    counts: crate::tests::Counts,
+    heap: usize,
+    tables: Option<u64>,
+    references: (u32, u32),
+    handles: usize,
+}
+
+fn wide_resources(p: &Client, target: WideTarget) -> WideResources {
+    let WideTarget {
+        root,
+        space,
+        object,
+    } = target;
+    let caller = process::object_id(p.proxy.process()).expect("caller");
+    let (references, handles) = objects::with_objects(|arena, _| {
+        process::with_handles_taken(arena, caller, |arena, handles| {
+            let object = handles.resolve(object).expect("memory handle").2;
+            Ok::<_, AxiomError>((
+                (
+                    arena.references(object).expect("memory object"),
+                    arena.references(space).expect("address space"),
+                ),
+                handles.stats().in_use,
+            ))
+        })
+    })
+    .expect("caller handles");
+    WideResources {
+        counts: counts(),
+        heap: memory::stats().expect("memory").heap_used,
+        tables: memory::user_table_count(root),
+        references,
+        handles,
     }
 }
