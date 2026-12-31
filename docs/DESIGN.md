@@ -874,11 +874,12 @@ Axiom begins with a small collection of explicit scheduling classes.
 | Background | Low-priority maintenance |
 | Idle | Opportunistic workloads |
 
-The scheduler supports multiple CPU cores and CPU affinity. Today it runs on one core. These parts
-are ready for up to 8: its data and its switch, the copies of user memory, the changes of page tables,
-the end of a process beside the calls of its threads, the file turns, and the console input. NUMA awareness and
-priority inheritance are goals without a planned release. Axiom promises no hard real-time guarantee
-before one is proven.
+The x86-64 kernel starts up to eight CPUs. Secondary CPUs use their own stacks, page-table
+root records and local timers, then idle. The boot CPU runs all scheduled threads and advances
+the clock. Scheduling user threads on other CPUs and CPU affinity are future work. The
+design also covers user memory copies, page-table changes, process teardown, file turns,
+and console input with several CPUs. NUMA awareness and priority inheritance are goals
+without a planned release. Axiom promises no hard real-time guarantee before one is proven.
 
 The kernel starts with one lock around its shared state. That lock is never
 held across a blocking path, a page fault, a wait for a pager, or a wait for

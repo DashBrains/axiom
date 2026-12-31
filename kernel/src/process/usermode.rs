@@ -10,6 +10,7 @@ use abi::version::Version;
 use abi::{AxiomError, user};
 #[cfg(feature = "qemu-test")]
 use abi::{Handle, Rights};
+use cpu_state::{CpuIndex, MAX_CPUS};
 #[cfg(feature = "qemu-test")]
 use handle_table::Access;
 use object_arena::ObjectId;
@@ -64,7 +65,8 @@ pub(crate) fn init() -> Result<(), AxiomError> {
     if !memory::user_window_unmapped()? {
         return Err(AxiomError::Busy);
     }
-    for slot in 0..KERNEL_STACK_SLOTS as u64 {
+    // The secondary CPU idle stacks follow the user-thread kernel stacks.
+    for slot in 0..(KERNEL_STACK_SLOTS + MAX_CPUS - 1) as u64 {
         memory::map_kernel_stack(
             KERNEL_STACK_BASE + slot * KERNEL_STACK_STRIDE,
             KERNEL_STACK_PAGES,
@@ -78,6 +80,12 @@ pub(crate) fn kernel_stack_top(slot: usize) -> u64 {
     KERNEL_STACK_BASE
         + slot as u64 * KERNEL_STACK_STRIDE
         + (KERNEL_STACK_PAGES + 1) * user::PAGE_SIZE
+}
+
+/// The permanent idle stack of a secondary CPU, outside the user-thread pool.
+pub(crate) fn idle_stack_top(cpu: CpuIndex) -> u64 {
+    assert_ne!(cpu, CpuIndex::BOOT);
+    kernel_stack_top(KERNEL_STACK_SLOTS + cpu.get() - 1)
 }
 
 /// Reserves a kernel stack slot for a new thread.

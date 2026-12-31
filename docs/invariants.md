@@ -97,12 +97,18 @@ cited below.
   the entry and the mark, so a pager will need its own record of absent pages. An unmap and the teardown handle absent
   pages like present ones. No production path makes a page absent yet. The
   `user-copy` and `mem-objects` tests do.
+  The temporary startup tables are a separate root. Their only low mapping is
+  the read-only executable startup page, whose writable physical alias cannot execute.
+  The five frames are cleared and freed once every selected secondary has reported.
+  A CPU whose startup was given up keeps these frames reserved until restart.
 - **P4 — The heap mapping is permanent.** `[HEAP_START, HEAP_START +
   HEAP_SIZE)` (`0xffff_ff00_0000_0000`, the start of the kernel-managed
   level-4 entry 510, 4 MiB) is mapped once in `memory::init` to 1,024 fresh
   frames and never unmapped. Entry 510 also holds the ring-0 stack pool: 32
-  stacks of 4 pages (512 KiB), each with an unmapped guard page. The pool is mapped once
-  by `usermode::init` and never unmapped; slots are reused. Since M13, entry
+  stacks of 4 pages (512 KiB), each with an unmapped guard page. Seven more 4-page idle
+  stacks follow, also with guards. `usermode::init` maps all the stacks before the kernel
+  half freezes. User-thread slots can be reused, and idle stacks belong to their CPUs.
+  Since M13, entry
   510 also holds the MMIO window (2 GiB in, 64 MiB; D1) and the DMA window
   (3 GiB in, 1 MiB; D2). Both only grow, and are never unmapped.
 - **P5 — One page-table owner.** `KernelPageTable::active` is `unsafe` and is
@@ -133,8 +139,9 @@ cited below.
   - A root that is not a page-table frame panics before CR3 is written (the
     `bad-root` case).
   - A CPU publishes a root as "loading" before it loads it, and as the one that it has
-    afterward (`cpu_state::Confirmations`). `paging::switch_root` is the only place that
-    loads one after boot. It skips a root that the CPU already uses.
+    afterward (`cpu_state::Confirmations`). A secondary CPU loads the kernel root in
+    its stackless entry and publishes it before it reports ready. `paging::switch_root`
+    is the only place that loads a root after CPU bring-up. It skips one the CPU already uses.
   - A root is active while any CPU has it or loads it. The kernel looks at both of every CPU
     before it frees the first page table of an address space. An active root there is a panic
     that names it, because S5 rules it out. The kernel's own root is refused with an error.
@@ -260,8 +267,8 @@ cited below.
 - **I1. Runtime IRQ handlers touch atomics, the local APIC, and the UART.**
   - The code of an entry, before and after its handler, uses only the stack, and in the
     end the mark of the thread (S4). `arch/x86_64/entry.rs` has it for every vector.
-  - The timer handler (vector 240) counts a tick and wakes the executor, both only on
-    the boot CPU, and sends EOI. If it interrupted ring 3, it then charges the tick and can
+  - The timer handler (vector 240) counts a local tick and sends EOI. Only the boot CPU
+    advances the system clock and wakes the executor. If the timer interrupted ring 3, it then charges the tick and can
     switch threads (S1). Test images check that its in-service bit is clear
     before the scheduler can switch.
   - The COM1 handler (vector 48) moves at most 32 received bytes into the
@@ -272,7 +279,7 @@ cited below.
     the kernel's mapping. The handler reads nothing from a device and touches no
     configuration space.
   - The local APIC error handler (vector 241) records the error bits and
-    sends EOI. Spurious vector 255 returns without EOI.
+    sends EOI. The nudge handler (vector 242) sends EOI. Spurious vector 255 returns without EOI.
   - These handlers allocate nothing and run no task code. The timer takes
     only the scheduler lock when it preempts ring 3, where no kernel code
     holds it (S2). A message vector takes only the lock of its source (I3).
@@ -283,9 +290,11 @@ cited below.
     vectors. It temporarily enables interrupts to deliver pending vectors
     through gates that count and acknowledge them. Both sets must be empty
     before it loads the final IDT.
-  - It measures the timer rate, routes COM1, starts the periodic timer, then
-    enables interrupts. A successful start makes later calls do nothing
-    and allows message vector bindings.
+  - It measures the timer rate and routes COM1. It starts each selected secondary CPU with
+    INIT and up to two startup interrupts. A secondary claims its row before using a
+    stack, loads its TSS before the final IDT, and enables interrupts after comparing its
+    settings and reporting ready. The boot CPU starts its periodic timer and enables
+    interrupts. A successful start allows message vector bindings.
 - **I3 — No lock is shared with an interrupt handler that can interrupt its
   holder.** Because of I1, interrupts may arrive while kernel code holds any lock
   without risking a deadlock. A handler that wakes an idle CPU changes a mask with one
@@ -307,7 +316,8 @@ cited below.
   - Another lock that a handler must take from ring 0 needs the same rule, and an update here
     first.
 - **I4 — The idle path cannot lose a wake.** A bit mask names the idle CPUs
-  (`kernel/cpu-state/`). One CPU runs so far, and the steps are right for several.
+  (`kernel/cpu-state/`). Only the boot CPU joins the scheduler's idle mask. Secondary
+  CPUs idle with interrupts on and take no threads from the scheduler yet.
   - An idle CPU has interrupts off. It looks for work, sets its bit, makes a full fence,
     looks again, and halts with `sti; hlt`. `sti` takes effect only once `hlt` has begun,
     so an interrupt that is already pending still ends the halt. After the halt it looks
@@ -343,8 +353,12 @@ cited below.
 - **I5 — Terminal paths run with interrupts disabled.** The panic handler
   and `arch::reboot` disable interrupts first, and `halt_forever` is
   `cli; hlt`, so timer interrupts cannot wake or disturb a stopping kernel.
-  Before `reboot` the kernel shell turns bus mastering off in the assigned devices
-  (D11), because that takes the `PCI` lock. A panic halts and does not touch them.
+  One CPU claims the stop. It abandons pending starts and uses NMIs to halt the other
+  CPUs that are up. It waits for acknowledgment with a timer and a bounded poll count.
+  A panic reports missing acknowledgments on the emergency console and leaves devices
+  alone. Reboot syncs with the disk turn held, stops the other CPUs, then turns off bus
+  mastering in assigned devices (D11). After stopping its peers, it takes no lock. If
+  any peer fails to halt, it stops before accessing PCI configuration space.
 - **I6. Unexpected vectors fail loudly.**
   - Both IDTs provide the exception gates. The NMI gate panics by name
     throughout boot and runtime.
@@ -1194,7 +1208,9 @@ rules.
     kind of deadline.
 - **S7 — Bounded structures.** 32 user threads (one per ring-0 stack, each with
   a save area of 528 bytes) plus the
-  kernel thread, and the data of 8 CPUs, in fixed arrays; no scheduler path allocates. `ThreadSet`, one
+  kernel thread, and the data of 8 CPUs, in fixed arrays; no scheduler path allocates.
+  Each secondary has an idle stack and a current slot distinct from all threads and
+  from the disk turn's no-owner value. `ThreadSet`, one
   `u32`, holds each set of slots. So the end of a mapping looks
   at 32 records of waits at most, and a wake for a word at 32 for each thread that it wakes.
 - **W1. A wait for a word compares and registers in one hold of `OBJECTS`, and a wake
@@ -1356,6 +1372,7 @@ Established in M11 (ADR 0013). The `vfs` host tests and the `fs` and
   waiter and wakes it in the same hold. A marked caller leaves the queue or
   passes on a turn it has just received. Cleanup waits for handover even after
   a mark (U9). A read releases its turns before waiting for an output page.
+  The shell holds the disk turn through sync, the secondary CPU halt, and reset.
 - **V6 — Directories stay a tree.** A directory cannot be renamed beneath
   itself, and only an empty directory can be removed. Every linked node
   except the root is named by exactly one entry.
@@ -1907,7 +1924,8 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     and a second claim is `Busy`. The kernel keeps a function whose setup
     failed.
   - `device_assign` gives a free function to a new device object, in the hold that
-    has checked it. The entry then has the only copy of the state of the device.
+    has checked it. The entry owns the device state. It publishes the assignment identity
+    and state in one atomic value for wait rounds and a reset deadline for the kernel thread.
     A function with an owner is `Busy`, before any check whether it can be given out.
   - The function stays with the device object until the end of its use (D11). The hold
     that ends a confirmed reset makes the device ready, or free if its use has ended.
@@ -1972,7 +1990,8 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
   - Before a restart, bus mastering goes off in every assigned device, also in one that is
     stuck, and in one whose reset has not begun. A device that has not answered since the
     start of its reset is left alone, because the reset has turned bus mastering off
-    before. The devices of the kernel stay as they are.
+    before. The kernel stops the other CPUs first and uses the published register-access
+    decision without taking `PCI`. It leaves its own devices alone.
   - No handle to the devices root exists in a normal boot. Only test images make one.
   - Checked by the `udev-reset`, `udev-stop`, `udev-restart`, `udev-blk`, and `udev-negative`
     cases.

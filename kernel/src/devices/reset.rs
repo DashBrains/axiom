@@ -71,6 +71,11 @@ impl DeviceReset {
         self.end().is_none() && clock::ticks() >= self.due
     }
 
+    /// The next tick that can advance this reset.
+    pub(super) const fn due(&self) -> u64 {
+        self.due
+    }
+
     /// How the reset has ended, if it has.
     pub(super) const fn end(&self) -> Option<Result<(), ResetError>> {
         match self.phase {

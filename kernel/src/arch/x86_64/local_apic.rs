@@ -23,14 +23,9 @@ const ISR: usize = 0x100;
 const IRR: usize = 0x200;
 const ESR: usize = 0x280;
 const CMCI: usize = 0x2f0;
-#[cfg(any(
-    feature = "device-hooks",
-    feature = "test-apic",
-    feature = "test-exceptions",
-    feature = "test-smp-lock",
-    feature = "test-smp-ipc"
-))]
 const ICR: usize = 0x300;
+const ICR_DESTINATION: usize = 0x310;
+const DELIVERY_PENDING: u32 = 1 << 12;
 const LVT_TIMER: usize = 0x320;
 const LVT_THERMAL: usize = 0x330;
 const LVT_PERF: usize = 0x340;
@@ -89,6 +84,37 @@ impl LocalApic {
     /// The ID of the local APIC of the running CPU.
     pub(super) fn id(&self) -> Result<u8, InterruptError> {
         config::controller_id(self.registers.read32(ID)).ok_or(InterruptError::BadApicId)
+    }
+
+    pub(super) fn id_register(&self) -> u64 {
+        self.registers.register32_address(ID)
+    }
+
+    pub(super) fn base_on_this_cpu() -> Option<u64> {
+        config::physical_base(core::arch::x86_64::__cpuid(1).edx, || {
+            // SAFETY: CPUID checked that the current CPU has an APIC.
+            unsafe { Msr::new(IA32_APIC_BASE).read() }
+        })
+        .ok()
+    }
+
+    /// Sends one physical-destination command. The caller masks interrupts so
+    /// the address and data writes cannot interleave with its own handlers.
+    pub(super) fn send(&self, id: u8, command: u32) -> bool {
+        if !(0..100_000).any(|_| self.registers.read32(ICR) & DELIVERY_PENDING == 0) {
+            return false;
+        }
+
+        self.registers.write32(ICR_DESTINATION, u32::from(id) << 24);
+        self.registers.write32(ICR, command);
+        true
+    }
+
+    pub(super) fn start_oneshot(&self, count: u32) {
+        self.registers
+            .write32(LVT_TIMER, MASKED | u32::from(TIMER_VECTOR));
+        self.registers.write32(DIVIDE_CONFIG, DIVIDE_BY_16);
+        self.registers.write32(INITIAL_COUNT, count);
     }
 
     pub(super) fn prepare(&self) {
@@ -154,13 +180,21 @@ impl LocalApic {
         self.registers.write32(INITIAL_COUNT, count);
     }
 
-    #[cfg(any(feature = "test-smp-files", feature = "test-smp-ipc"))]
+    #[cfg(any(
+        feature = "test-smp-files",
+        feature = "test-smp-ipc",
+        feature = "test-cpu-start"
+    ))]
     pub(super) fn mask_timer(&self) {
         self.registers
             .write32(LVT_TIMER, MASKED | PERIODIC | u32::from(TIMER_VECTOR));
     }
 
-    #[cfg(any(feature = "test-smp-files", feature = "test-smp-ipc"))]
+    #[cfg(any(
+        feature = "test-smp-files",
+        feature = "test-smp-ipc",
+        feature = "test-cpu-start"
+    ))]
     pub(super) fn unmask_timer(&self) {
         self.registers
             .write32(LVT_TIMER, PERIODIC | u32::from(TIMER_VECTOR));
@@ -184,7 +218,6 @@ impl LocalApic {
         feature = "test-smp-ipc"
     ))]
     pub(super) fn send_to_self(&self, vector: u8) {
-        const DELIVERY_PENDING: u32 = 1 << 12;
         self.registers.write32(ICR, (1 << 18) | u32::from(vector));
         assert!((0..100_000).any(|_| self.registers.read32(ICR) & DELIVERY_PENDING == 0));
     }

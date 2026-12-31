@@ -1,5 +1,63 @@
 # Axiom status
 
+## M39 several CPUs, step 5a
+
+Complete. The x86-64 kernel starts up to seven secondary CPUs, compares their settings, and leaves
+them idle on guarded stacks. The boot CPU runs all scheduled threads and advances the
+clock. Panic and reboot halt the other CPUs. Reboot keeps the disk turn through reset
+and disables assigned devices' bus mastering without taking `PCI` after the halt.
+
+### Changed files
+
+- `kernel/acpi-tables/` validates the two MADT processor entries and selects distinct
+  enabled xAPIC destinations in table order.
+- `kernel/src/arch/x86_64/`, `kernel/src/memory/`, and `kernel/src/process/usermode.rs`
+  reserve the startup frames, map and enter one immutable start page, and give each
+  secondary a guarded stack, its own TSS, the kernel root, and a local tick count.
+- `kernel/src/scheduler/`, `kernel/src/devices/`, `kernel/src/console/`, and
+  `kernel/src/main.rs` give secondary idle contexts a separate slot, publish device
+  state and reset deadlines for lock-free looks, and stop peers before panic output
+  or reboot.
+- `kernel/Cargo.toml`, the kernel test fixtures, and `tools/` add CPU bring-up, nudge,
+  halt, and frame shortage cases. The x86-64 runner uses one TCG thread per virtual CPU
+  and defaults to one CPU.
+
+### Decisions
+
+- `device_start` keeps one hold. The kernel thread and wait rounds read the state they
+  need without taking `PCI`. The underlying device operations still take that lock.
+- A startup that reports a difference leaves its root before reporting. A startup that
+  is given up keeps all five frames reserved until reboot.
+- Reboot stops before using PCI configuration space if another CPU fails to acknowledge the halt.
+- No dependency was added.
+
+### Checks
+
+- `cargo test -p acpi-tables` passed 40 host tests.
+- Workspace Clippy passed with warnings denied, both normally and with
+  `kernel/lint-all-cases` plus all test features. The programs' Clippy command in
+  `tools/ci.sh` and all four ARM64 kernel Clippy configurations passed.
+- `cargo fmt --all --check`, `shellcheck tools/*.sh`, `tools/check-layout.sh`, and
+  `git diff --check` passed.
+- `tools/build-image.sh --release` and
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel` passed.
+- With `AXIOM_NET_PORT=49881`, `tools/test-serial.sh cpu-start cpu-start-late
+  cpu-start-no-frame boot memory smp-files` passed six cases. The three startup
+  cases took 53 seconds on the final run with macOS and QEMU 11.1.2.
+- The 34 existing debug cases reported passes over 64 boots. The batch ended
+  with a parser diagnostic after an edit to the live harness. The unchanged
+  harness then passed `cpu-start cpu-start-late cpu-start-no-frame smp-lock`.
+- With the same port, `tools/test-serial.sh --release cpu-start cpu-start-late
+  cpu-start-no-frame boot smp-files udev-restart` passed six cases. The startup
+  cases took 34 seconds on a run started without other Cargo or QEMU jobs.
+  The same cases took 69 seconds during shared build activity.
+- `AXIOM_CPUS=2 AXIOM_NET_PORT=49881 tools/run-qemu.sh --release` reported two
+  CPUs up and exited with status 0 after the shell's `reboot` command.
+- The tests caught 21 deliberately incorrect changes in an isolated copy. The copy was removed.
+
+Hosted CI, KVM, AMD CPUs, and real hardware were not exercised. Confirmation and
+user-thread scheduling on secondary CPUs have not started.
+
 ## M39 several CPUs, step 4
 
 Complete for one CPU. The kernel mounts only FAT32, so no case covers ext4. The interface is 1.19

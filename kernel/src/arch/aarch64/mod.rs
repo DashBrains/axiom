@@ -68,6 +68,14 @@ extern "C" fn fatal_exception(vector: u64, syndrome: u64, pc: u64) -> ! {
     panic!("EXCEPTION: ARM64 vector {vector}, ESR {syndrome:#x} at {pc:#x}");
 }
 
+/// Claims the single CPU's emergency console for a panic report.
+pub(crate) fn stop_for_panic() -> bool {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    static PANICKING: AtomicBool = AtomicBool::new(false);
+    !PANICKING.swap(true, Ordering::SeqCst)
+}
+
 pub(crate) fn disable_interrupts() {
     // SAFETY: kernel code runs at EL1 and owns the local interrupt state.
     unsafe {

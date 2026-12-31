@@ -6,6 +6,7 @@
 pub(super) mod boot;
 mod calibration;
 pub(crate) mod cmos;
+pub(super) mod cpu_start;
 pub(crate) mod entropy;
 mod entry;
 pub(super) mod framebuffer;
@@ -37,6 +38,7 @@ use x86_64::instructions::tables::lidt;
 use x86_64::structures::DescriptorTablePointer;
 
 pub(crate) use calibration::TICK_HZ;
+pub(crate) use cpu_start::stop_for_panic;
 pub(crate) use gdt::cpu_index;
 pub(crate) use interrupts::{firmware_ranges, start_interrupts};
 pub(crate) use vector::SaveArea;
@@ -122,7 +124,8 @@ const I8042_PULSE_RESET: u8 = 0xFE;
 /// deliberate triple fault. Under QEMU's `-no-reboot`, either makes QEMU exit
 /// with status 0.
 pub(crate) fn reboot() -> ! {
-    cpu_interrupts::disable();
+    cpu_start::stop_for_reboot();
+    crate::devices::registry::quiet_assigned_for_reboot();
     #[cfg(feature = "test-udev-restart")]
     crate::tests::before_reset();
     pulse_reset_line();

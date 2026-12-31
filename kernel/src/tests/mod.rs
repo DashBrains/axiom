@@ -496,6 +496,9 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-timers") as usize
     + cfg!(feature = "test-smp-lock") as usize
     + cfg!(feature = "test-cpu-data") as usize
+    + cfg!(feature = "test-cpu-start") as usize
+    + cfg!(feature = "test-cpu-start-late") as usize
+    + cfg!(feature = "test-cpu-start-no-frame") as usize
     + cfg!(feature = "test-exceptions") as usize
     + cfg!(feature = "test-smp-files") as usize
     + cfg!(feature = "test-smp-holds") as usize
@@ -510,6 +513,7 @@ const _: () = match SELECTED_CASES {
 /// Asks the harness for the step of this boot, for a case with one boot for each step.
 #[cfg(any(
     feature = "test-cpu-data",
+    feature = "test-cpu-start",
     feature = "test-exceptions",
     feature = "test-smp-lock",
     feature = "test-smp-unmap"
@@ -682,6 +686,12 @@ fn run_selected_case(acpi_root: Option<u64>) {
     smp_lock::run();
     #[cfg(feature = "test-cpu-data")]
     cpu_data::run();
+    #[cfg(feature = "test-cpu-start")]
+    arch::test_cpu_start(read_step("cpu-start"));
+    #[cfg(feature = "test-cpu-start-late")]
+    arch::test_cpu_start_late();
+    #[cfg(feature = "test-cpu-start-no-frame")]
+    arch::test_cpu_start_no_frame();
     #[cfg(feature = "test-exceptions")]
     exceptions::run();
     #[cfg(feature = "test-smp-files")]

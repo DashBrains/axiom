@@ -28,6 +28,9 @@ pub(super) fn init() {
     // SAFETY: from here on a write of the kernel to a page that is mapped read-only
     // faults. The kernel changes such a page only through another mapping.
     unsafe { Cr0::update(|flags| flags.insert(Cr0Flags::WRITE_PROTECT)) };
+    // SAFETY: the kernel enables no I/O breakpoints. Set the same debug mode
+    // on the boot CPU and on an AP that came out of INIT.
+    unsafe { Cr4::update(|flags| flags.remove(Cr4Flags::DEBUGGING_EXTENSIONS)) };
     set_memory_types();
     if features & HAS_MACHINE_CHECK != 0 {
         // SAFETY: the CPU has the flag, and the IDT has the gate. Without the flag a machine

@@ -7,12 +7,17 @@
 
 use abi::channel::FOREVER;
 use abi::device::DeviceState;
+use pci::{ConfigRead, Register};
+use spin::Once;
 
 use super::{COMMAND, Disks, Hooked, IN_USE, Place, Root, assign, drive, stop, wait};
-use crate::console::println;
+use crate::arch::ConfigAccess;
+use crate::console::{force_write_fmt, println};
 use crate::devices::block::{VIRTIO_BLK_MODERN, VIRTIO_VENDOR};
 use crate::devices::registry;
 use crate::devices::reset::hooks::HIDE_CONFIRMATION;
+
+static RESTART_DISKS: Once<[pci::Address; 3]> = Once::new();
 
 pub(in crate::tests) fn run() {
     let disks = Disks::find();
@@ -28,33 +33,46 @@ pub(in crate::tests) fn run() {
     drop(hidden);
     registry::set_activity(disks.transitional.address, IN_USE).expect("a known function");
 
-    report("with the shell");
+    let own = Place::find("the disk of the kernel", |function| {
+        function.address.bus == 0
+            && (function.vendor_id, function.device_id) == (VIRTIO_VENDOR, VIRTIO_BLK_MODERN)
+    });
+    let places = [disks.modern, disks.transitional, own];
+    RESTART_DISKS.call_once(|| places.map(|place| place.address));
+    for place in places {
+        let command = registry::read_config(place.address, COMMAND).expect("a known function");
+        println!(
+            "udev-restart: with the shell: {:?} disk, bus mastering {}",
+            place.state(),
+            mastering(command)
+        );
+    }
     // The program and the root are never dropped, because the shell does not
     // return.
     crate::console::shell::run();
 }
 
-/// Called with interrupts masked and no lock held.
+/// Called after halting the other CPUs, with no locks or allocation.
 pub(in crate::tests) fn before_reset() {
-    report("before the reset");
+    if let Some(addresses) = RESTART_DISKS.get() {
+        for &address in addresses {
+            let command = ConfigAccess.read32(Register {
+                address,
+                offset: COMMAND,
+            });
+            let state = registry::published_state(address).expect("a known function");
+            force_write_fmt(format_args!(
+                "udev-restart: before the reset: {state:?} disk, bus mastering {}\n",
+                mastering(command)
+            ));
+        }
+    }
 }
 
-fn report(when: &str) {
-    let Disks {
-        modern,
-        transitional,
-    } = Disks::find();
-    let own = Place::find("the disk of the kernel", |function| {
-        function.address.bus == 0
-            && (function.vendor_id, function.device_id) == (VIRTIO_VENDOR, VIRTIO_BLK_MODERN)
-    });
-    for place in [modern, transitional, own] {
-        let command = registry::read_config(place.address, COMMAND).expect("a known function");
-        let is_master = command & u32::from(pci::COMMAND_BUS_MASTER) != 0;
-        println!(
-            "udev-restart: {when}: {:?} disk, bus mastering {}",
-            place.state(),
-            if is_master { "on" } else { "off" }
-        );
+fn mastering(command: u32) -> &'static str {
+    if command & u32::from(pci::COMMAND_BUS_MASTER) != 0 {
+        "on"
+    } else {
+        "off"
     }
 }

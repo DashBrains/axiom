@@ -81,12 +81,23 @@ fn save_whole_registers() {
 }
 
 fn record_mxcsr_mask() {
+    SAVED_MXCSR_MASK.store(this_mxcsr_mask(), Ordering::Relaxed);
+}
+
+/// Sets the vector controls and returns the mask without changing the boot CPU's copy.
+pub(super) fn init_secondary() -> u32 {
+    set_control_registers();
+    save_whole_registers();
+    this_mxcsr_mask()
+}
+
+pub(super) fn this_mxcsr_mask() -> u32 {
     let area = SaveArea::new();
     // SAFETY: boot runs with interrupts masked, and the area is its own.
     unsafe { area.save() };
 
     let [_, _, _, _, mask @ ..] = area.word(MXCSR_WORD).to_le_bytes();
-    SAVED_MXCSR_MASK.store(u32::from_le_bytes(mask), Ordering::Relaxed);
+    u32::from_le_bytes(mask)
 }
 
 /// The bits of `MXCSR` that a stored state may have on this CPU.

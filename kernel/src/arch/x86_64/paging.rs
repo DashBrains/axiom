@@ -20,7 +20,7 @@
 //! - `roots` loads a root and publishes which CPU uses it.
 
 mod entries;
-mod roots;
+pub(super) mod roots;
 #[cfg(feature = "test-smp-unmap")]
 mod testing;
 mod user_bytes;
@@ -312,6 +312,53 @@ pub(crate) struct KernelPageTable {
 }
 
 impl KernelPageTable {
+    /// An identity mapping of only the startup page, with the same kernel half.
+    pub(crate) fn prepare_cpu_start(
+        &mut self,
+        [page, top, directory_pointer, directory, leaf]: &[Frame; 5],
+        write: impl FnOnce(&mut [u8; FRAME_BYTES], u32, u32),
+    ) -> u8 {
+        let physical = page.start_address();
+        for table in [top, directory_pointer, directory, leaf] {
+            self.fill_frame(table, |bytes| bytes.fill(0));
+        }
+        for ((parent, child), level) in [
+            (top, directory_pointer),
+            (directory_pointer, directory),
+            (directory, leaf),
+            (leaf, page),
+        ]
+        .into_iter()
+        .zip(LEVEL_SHIFTS)
+        {
+            let flags = if level == PAGE_SHIFT {
+                PageTableFlags::PRESENT
+            } else {
+                PageTableFlags::PRESENT | PageTableFlags::WRITABLE
+            };
+            let frame = PhysFrame::containing_address(PhysAddr::new(child.start_address()));
+            fill_checked(
+                self.table(parent.start_address()).slot(physical, level),
+                Entry::new(frame, flags),
+            );
+        }
+        for (target, source) in self
+            .table(top.start_address())
+            .slots()
+            .iter()
+            .zip(self.table(self.kernel_root).slots())
+            .skip(KERNEL_HALF)
+        {
+            fill_checked(target, source.load());
+        }
+        let page_address =
+            u32::try_from(physical).unwrap_or_else(|_| panic!("startup page above 1 MiB"));
+        let startup_root = u32::try_from(top.start_address())
+            .unwrap_or_else(|_| panic!("startup root above 4 GiB"));
+        self.fill_frame(page, |bytes| write(bytes, page_address, startup_root));
+        u8::try_from(physical / PAGE_SIZE).unwrap_or_else(|_| panic!("startup page above 1 MiB"))
+    }
+
     /// # Safety
     ///
     /// All physical memory must be mapped at `physical_memory_offset`, and no

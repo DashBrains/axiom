@@ -16,6 +16,8 @@ use crate::synchronization::CpuLocks;
 
 /// No thread, in [`Cpu::left`].
 const NOBODY: usize = usize::MAX;
+/// A CPU with no scheduler thread, distinct from thread and turn-owner slots.
+const IDLE: usize = KERNEL_THREAD + 1;
 
 /// The data of one CPU. Two of them never share a cache line, or a pair of lines that
 /// the CPU fetches together.
@@ -61,6 +63,17 @@ pub(super) fn here() -> (CpuIndex, &'static Cpu) {
 #[inline]
 pub(super) fn of(cpu: CpuIndex) -> &'static Cpu {
     CPUS.get(cpu)
+}
+
+/// Registers a secondary CPU's idle context before its first interrupt.
+pub(crate) fn init_idle() {
+    this().set_running(IDLE, 0);
+}
+
+#[cfg(feature = "test-cpu-start")]
+pub(crate) fn is_secondary_idle() -> bool {
+    let slot = this().current();
+    (KERNEL_THREAD + 1..usize::MAX).contains(&slot) && running_process().is_none()
 }
 
 impl Cpu {

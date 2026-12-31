@@ -1,8 +1,7 @@
 //! Idle CPUs, those that wake them, and the waits of the kernel thread, which is the
 //! idle context of the boot CPU (S3, S6, ADR 0062).
 //!
-//! The steps are in [`IdleMask`]. Only the boot CPU runs so far, and it nudges nobody:
-//! an interrupt that wakes it ends its halt by itself.
+//! The steps are in [`IdleMask`]. Secondary CPUs do not run the scheduler yet.
 
 use cpu_state::{CpuIndex, IdleMask, Left, Steps};
 
@@ -52,9 +51,7 @@ pub(super) fn nudge(cpu: CpuIndex) {
         return;
     }
 
-    if cpu != arch::cpu_index() {
-        panic!("CPU {} runs no kernel code yet", cpu.get());
-    }
+    arch::nudge(cpu);
 }
 
 /// Runs the idle steps of this CPU until `look` finds work. Interrupts must be off, and

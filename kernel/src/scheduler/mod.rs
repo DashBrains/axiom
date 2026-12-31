@@ -37,6 +37,9 @@ use crate::{arch, console};
 
 pub(crate) mod clock;
 pub(crate) mod cpu;
+pub(crate) use cpu::init_idle;
+#[cfg(feature = "test-cpu-start")]
+pub(crate) use cpu::is_secondary_idle;
 mod idle;
 mod switch;
 pub(crate) mod task;
