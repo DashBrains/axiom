@@ -199,9 +199,9 @@ readonly x86_session_table=(
     'cpu-start-7|self|step|-|fat-rw|-|reboot halts the secondary CPU holding PCI and leaves a clean disk'
     'cpu-start-8|self|step|-|-|-|two CPUs panic together and only one reports'
     'cpu-start-9|self|step|-|-|-|reboot retries a failed send and waits for a slow halt'
-    'cpu-start-10|self|step|-|-|-|reboot proceeds after a sent NMI gets no acknowledgment'
+    'cpu-start-10|self|step|-|-|-|reboot waits one shot after the final accepted send'
     'cpu-start-11|self|step|-|-|-|a panic on the reboot owner reports once'
-    'cpu-start-12|self|step|-|-|-|reboot halts if it could never send the NMI'
+    'cpu-start-12|self|step|-|-|-|reboot halts if the last ICR write stays pending'
     'cpu-start-13|self|step|-|-|-|a panic observes a halt after its last timer shot'
     'cpu-start-late|self|batch|-|-|-|refuse a late CPU and a CPU with a different setting without losing a later CPU'
     'cpu-start-late-2|self|batch|-|-|-|a running CPU panics while another is still starting'
@@ -560,8 +560,22 @@ drive_screen() {
     fi
 }
 
-# Boots $image with serial captured to $log; interactive sessions are
-# driven over serial. Sets `status` and `timed_out`.
+# Formats the BSD or GNU ps time and etime fields in seconds.
+timeout_usage() {
+    LC_ALL=C awk '
+        function seconds(value, parts, count, total) {
+            count = split(value, parts, /[-:]/)
+            total = parts[count]
+            if (count >= 2) total += 60 * parts[count - 1]
+            if (count >= 3) total += 3600 * parts[count - 2]
+            if (count >= 4) total += 86400 * parts[count - 3]
+            return total
+        }
+        NF == 2 { printf " (used %gs of CPU time in %gs)", seconds($1), seconds($2) }
+    ' "$1"
+}
+
+# Boots QEMU, drives it when needed, and records its status and any timeout.
 run_qemu() {
     local image=$1 marker="$log.timed-out" pipe_base="${log%.log}"
     local serial_args=(-serial "file:$log") monitor_args=(-monitor none)
@@ -660,9 +674,21 @@ run_qemu() {
         </dev/null &
     qemu_pid=$!
     (
+        local usage watchdog_cancelled=0
         sleep "$timeout_secs"
-        touch "$marker"
-        kill "$qemu_pid" 2>/dev/null
+        usage="$(LC_ALL=C ps -p "$qemu_pid" -o time= -o etime= 2>/dev/null || true)"
+        # The waiting shell can cancel the watchdog as soon as QEMU exits.
+        # Finish publishing the sample if the signal successfully reached it.
+        trap 'watchdog_cancelled=1' TERM
+        if ! kill "$qemu_pid" 2>/dev/null; then
+            exit 0
+        fi
+        printf '%s\n' "$usage" >"$marker"
+        trap 'exit 0' TERM
+        if ((watchdog_cancelled)); then
+            exit 0
+        fi
+
         # QEMU handles SIGTERM in its main loop, which a stuck device write
         # can block for good.
         sleep 5
@@ -697,8 +723,10 @@ run_qemu() {
         rm -f "$monitor_base.in"
     fi
     timed_out=0
+    timeout_details=""
     if [[ -f "$marker" ]]; then
         timed_out=1
+        timeout_details="$(timeout_usage "$marker")"
         rm -f "$marker"
     fi
 }
@@ -1296,6 +1324,7 @@ check_case() {
         cpu-start-7)
             expect_status 0
             expect_lines '^cpu-start: idle and wait lookups completed while a secondary CPU held PCI$' 1
+            expect_lines '^cpu-start: releasing the PCI holder after two stop shots$' 1
             expect_lines '^cpu-start: CPU 0 halted 1 peers$' 1
             expect_lines '^udev-restart: before the reset: Running disk, bus mastering off$' 1
             expect_lines '^udev-restart: before the reset: Stuck disk, bus mastering off$' 1
@@ -1314,6 +1343,7 @@ check_case() {
             ;;
         cpu-start-10)
             expect_status 0
+            expect_lines '^cpu-start: waiting for the final stop NMI handler$' 1
             expect_lines '^cpu-start: all 100 reboot shots elapsed$' 1
             expect_lines '^Axiom: CPU 1 did not halt$' 1
             expect_lines 'reboot stopped|KERNEL PANIC' 0
@@ -1323,6 +1353,7 @@ check_case() {
             ;;
         cpu-start-12)
             expect_status "$status_success"
+            expect_lines '^cpu-start: holding the final ICR write pending$' 1
             expect_lines '^cpu-start: all 100 reboot shots elapsed$' 1
             expect_lines '^Axiom: CPU 1 did not halt$' 1
             expect_lines '^Axiom: reboot stopped before device shutdown: could not send a stop NMI$' 1
@@ -2265,7 +2296,7 @@ run_session() {
         return 0
     fi
     if ((timed_out)); then
-        fail_case "QEMU did not exit within ${timeout_secs}s"
+        fail_case "QEMU did not exit within ${timeout_secs}s$timeout_details"
         return 0
     fi
 

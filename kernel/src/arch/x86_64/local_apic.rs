@@ -111,10 +111,14 @@ impl LocalApic {
         version == self.version
     }
 
-    /// Sends one physical-destination command. The caller masks interrupts so
+    /// Sends one physical-destination command. Returns true when the local APIC
+    /// completes delivery within the poll limit. The caller masks interrupts so
     /// the address and data writes cannot interleave with its own handlers.
     pub(super) fn send(&self, id: u8, command: u32) -> bool {
-        if !(0..100_000).any(|_| self.registers.read32(ICR) & DELIVERY_PENDING == 0) {
+        if !self.wait_for_delivery(
+            #[cfg(feature = "test-cpu-start")]
+            0,
+        ) {
             return false;
         }
 
@@ -123,7 +127,25 @@ impl LocalApic {
         #[cfg(feature = "test-cpu-start")]
         assert_ne!(command & (1 << 14), 0, "ICR level must be asserted");
         self.registers.write32(ICR, command);
-        true
+        #[cfg(feature = "test-cpu-start")]
+        let injected_status = if super::cpu_start::testing::stop_delivery_pending() {
+            DELIVERY_PENDING
+        } else {
+            0
+        };
+        self.wait_for_delivery(
+            #[cfg(feature = "test-cpu-start")]
+            injected_status,
+        )
+    }
+
+    fn wait_for_delivery(&self, #[cfg(feature = "test-cpu-start")] injected_status: u32) -> bool {
+        (0..100_000).any(|_| {
+            let status = self.registers.read32(ICR);
+            #[cfg(feature = "test-cpu-start")]
+            let status = status | injected_status;
+            status & DELIVERY_PENDING == 0
+        })
     }
 
     pub(super) fn start_oneshot(&self, count: u32) {

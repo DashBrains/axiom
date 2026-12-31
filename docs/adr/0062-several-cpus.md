@@ -325,9 +325,10 @@ turn's no-owner value.
    CPU with its APIC ID, index, idle stack, TSS, and the state below.
 4. **Start one CPU at a time.** Its state becomes "starting". Then INIT, 10 ms, start-up interrupt, 200
    microseconds, and a second start-up interrupt if the state is still "starting". The local APIC timer
-   measures the short waits. Before each command the sender waits until the delivery status bit of the
-   command register is clear. The driver sets ICR Level (bit 14) for every command it
-   issues. Intel specifies assertion except for INIT deassert. AMD defines bit 14 as
+   measures the short waits. Before and after each command the sender polls the command
+   register for a clear delivery-pending bit, with a limit on reads. If the bit remains
+   set, the boot CPU tries to give up the startup. The driver sets ICR Level (bit 14)
+   for every command it issues. Intel specifies assertion except for INIT deassert. AMD defines bit 14 as
    the assert level and permits either value for these edge and startup commands.
    See [Intel SDM Vol. 3A §13.6.1](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=3571)
    and [AMD APM Vol. 2 §16.5, table 16-4](https://www.cs.wm.edu/~smherwig/readings/manuals/amd/sdm/amd64_arch_programmers_manual-vol2-system_programming.pdf#page=702).
@@ -807,9 +808,11 @@ reports. A secondary CPU that panics runs the same stop protocol as the boot CPU
 
 **Restart.** `reboot` takes the disk turn and holds it through reset. It syncs, sets the
 stop word, and uses the same NMI mechanism. It waits for up to 100 shots of 100 ms and
-checks the flags after each shot and once more at the end. It retries each failed send
-and names each CPU still outstanding once after about a second. The reboot owner halts if
-a stop NMI could never be sent to a CPU still waiting to halt.
+checks the flags after each shot and once more at the end. It retries failed sends
+between shots so even the last accepted send gets a shot for acknowledgment. A send
+counts once the local APIC clears the command's delivery-pending bit. The reboot owner
+names each CPU still outstanding once after about a second and halts if a stop NMI
+could never be sent to a CPU still waiting to halt.
 
 If each outstanding stop NMI was sent, the owner continues to device shutdown and reset.
 It takes no lock after stopping its peers. The registry publishes which functions have to
