@@ -457,9 +457,9 @@ pub(super) fn drop_handle(
 /// Records that `dropper` is not gone before `id`.
 ///
 /// If the walk along the links from `dropper` meets `id`, there is no link, because
-/// it would close a circle. A process with a link has lost its last handle, and so
-/// has `id`. So none of the threads of a process on such a circle returns from the
-/// `close` that would wait.
+/// it would close a circle. A process that still has a handle has no link of its
+/// own. Every process on a circle would have lost its last handle, so none of
+/// its threads would return from the `close` that waits.
 fn link(arena: &mut ObjectArena, id: ObjectId, dropper: ObjectId) {
     let mut next = Some(dropper);
     while let Some(at) = next {

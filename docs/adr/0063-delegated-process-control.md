@@ -16,7 +16,7 @@ The end of a process becomes visible when its handles and its memory are gone.
 | The start record | Decided here and built, since version 1.16. The kernel writes it for each program of a later version than 1.0 that it starts. The runtime reads it, and offers the grants and the first argument. Only the kernel writes one so far, and nothing uses the roles 1 to 3 yet. |
 | An ended address space, the reference of a change, and waits at the target | Built in 1.19. Test kernels could give a program a handle to another address space. `process_create` gives one to the creator in 1.20. |
 | `process_create`, `process_end`, `process_exit_info`, targeted `thread_create`, names, the flag to outlive handles, and the limit of 32 unsettled processes | Built in ABI 1.20 |
-| `process_install` and sending process and address-space handles through new channels | Decided here, not built |
+| `process_install` and sending process and address-space handles through new channels | Built in ABI 1.21 |
 | A process in another job, and charges | Later, with jobs and quotas ([ADR 0048](0048-jobs-and-quotas.md)). The request has the field. |
 | Foreign execution, fault ports | Later, with [ADR 0050](0050-exceptions-and-foreign-execution.md). The request has the field. |
 | Dead handles and guards | Later, with [ADR 0049](0049-revocation-domains.md). The rules are here. |
@@ -76,8 +76,8 @@ need no second path.
 
 A thread that is still live in an ended process gives `AlreadyExists`, as [below](#failures).
 
-What a settled process leaves is its exit record, its label, and its name. They can be read as long
-as a handle exists.
+A handle to a settled process still names its exit record, label, and name. The kernel also
+remembers whether the first thread started, for transfer checks.
 
 **`close` keeps its promise of version 1.0.** If the last handle to a process closes and the process
 ends by that or has ended before, `close` returns when it is gone. So it also waits for each process
@@ -95,14 +95,14 @@ processes that were created on its ports, dropped or not.
 
 | Handle | In a message, or into a new process | Reason |
 | --- | --- | --- |
-| Process, running or later | Yes, with `TRANSFER` | The end of a process empties its table, whoever has a handle to it. So two processes that hold each other leave nothing behind when they end. |
-| Process, created | `Unsupported` | A channel end installed in it could hold its own handle in the queue, and nobody could start or end it. |
+| Process whose first thread started | Yes, with `TRANSFER`, including after settlement | The end of a process empties its table, whoever has a handle to it. So two processes that hold each other leave nothing behind when they end. |
+| Process that never started | `Unsupported`, even after it ends | A channel end installed in it could hold its own handle in the queue, and nobody could start or end it. |
 | Address space from `process_create` | Yes, with `TRANSFER` | It refers to memory objects, which refer to nothing. |
 | Address space from `address_space_self`, thread | No | As today, they have no `TRANSFER`. |
 
 Only the new channels and `process_install` carry a process or an address space. The old `send` and
-a grant of `spawn` return `Unsupported` for both, so no 1.0 program receives a right that it cannot
-name.
+a grant of `spawn` return `Unsupported` for both when the source has the required rights. An
+`address_space_self` handle lacks `TRANSFER`, so the earlier rights check refuses it.
 
 A dropped message can hold the last handle to a process, which then ends. Its last reference goes to
 the reaper and not onto the release list. An address space on that list adds nothing, because its
@@ -154,7 +154,7 @@ New calls have numbers from 108, after those of ADR 0061. All are provisional. N
 | Call | Arguments | Right | Result |
 | --- | --- | --- | --- |
 | `process_create` (108) | pointer to `ProcessRequest`, pointer to `ProcessCreated` | None | 0 |
-| `process_install` (109) | process, `HandleTransfer` array, count `u32` from 1 to 8, pointer to as many `Handle` | `WRITE` | 0. The values in the target's table are in the order of the array. |
+| `process_install` (109) | process, `HandleTransfer` array, count `u32` from 1 to 8, pointer to as many `Handle` | `WRITE` | 0. It writes eight bytes per handle, with the target's value in the low 32 bits, in input order. |
 | `process_end` (110) | process | `ADMIN` | 0. A process that ends itself does not return. |
 | `process_exit_info` (111) | process, pointer to `ExitInfo` | `READ` | 0 |
 | `thread_create`, changed | process or 0, flags 0, pointer to a name of 32 bytes or 0 | `WRITE`, none for 0 | Handle in the caller's table |
@@ -210,7 +210,7 @@ all of them before the next row.
 | 7 | An output is outside the range, not mapped, or not writable. | `InvalidArgument` |
 | 8 | A handle in a record is stale or dead. | `InvalidHandle`, `Revoked` |
 | 9 | The job or the fault port has another kind or lacks the right. A handle to install lacks `TRANSFER`, `DUPLICATE` for a copy, or a right that is asked for. A reader is to be copied. Later: the receiver of a fault port is to be moved or copied, or the policy of the job does not allow a foreign process. | `WrongKind`, `AccessDenied` |
-| 10 | A handle to install is a created process, has another kind that cannot travel, is an endpoint of the old `channel`, or names an operation for lent memory. Later: it would need a fifth guard, or the target is a foreign process, which never has a handle. | `Unsupported` |
+| 10 | A handle to install is a process that never started, has another kind that cannot travel, is an endpoint of the old `channel`, or names an operation for lent memory. Later: it would need a fifth guard, or the target is a foreign process, which never has a handle. | `Unsupported` |
 | 11 | The state of the target, from [the table](#states). For an address space this comes before the rows of ADR 0045 about its mappings, and after those about numbers. Later: the fault port is closed. | `Busy`, `NotFound`, `PeerClosed` |
 | 12 | No room in a job, later | `QuotaExceeded` |
 | 13 | No room: a process, a thread, an object, a handle slot in the caller or the target, a frame, or a label | `OutOfMemory` |
@@ -228,7 +228,7 @@ all of them before the next row.
 | Call | Work |
 | --- | --- |
 | `process_create` | One hold checks rows 1 to 11. Then the call makes the empty page tables and the tables on the heap without the lock. A second hold checks again, takes a place, two objects, and two handle slots, and writes the result. A failure gives everything back outside the hold. |
-| `process_install` | One hold checks up to 8 handles and all free slots, moves them, and writes their values. It wakes the threads that wait on a moved handle, and takes such a handle out of the wait sets. |
+| `process_install` | After copying the input, one hold checks up to 8 handles and all free slots, installs the whole batch, and writes the values. It wakes the threads that wait on a moved handle and removes that handle from their wait sets. |
 | `thread_create`, `thread_start` | One hold each. The hold of the first `thread_start` makes the process running, so an install comes before it or gets `Busy`. |
 | `process_end` | One hold stores the reason and marks at most 16 threads. It does not wait. |
 | Map, protect, unmap | Groups of 512 pages, as today |
@@ -522,7 +522,7 @@ Every case passes after each step, and each step is right without the later ones
 | 2 | The end: the states, the teardown with handles left, one step for each process in turn, settled last, the claim to the console, and the links from a queue that a teardown discards | The first half of ADR 0061 step 4 | `objects/reaper.rs`, `objects/mod.rs`, `wait.rs`, `ipc/mod.rs`, `process/mod.rs`, `syscall/process.rs`, `tests/last_close.rs`, `stop.rs`, `process.rs`, `threads.rs`, `spawn.rs`, new `delegate_end.rs`, `tests/kernel/archived/`, `tools/build-image.sh` |
 | 3 | Built. The ended address space, the state check, the shell, the reference of a change, changes that are given up, and waits at the target. A test kernel hands out a handle. | 2 | `objects/address_space.rs`, `objects/mod.rs`, `device.rs`, `page_fault.rs`, `reaper.rs`, `process/mod.rs`, `syscall/memory.rs`, `user_memory.rs`, `atomic.rs`, `tests/hooks.rs`, `processes.rs`, `stop.rs`, `stop_calls.rs`, `fault_wait.rs`, `delegate_end.rs`, `tools/test-serial.sh` |
 | 4a | Built. `process_create` with its flag, `thread_create` with a target, `process_end`, `process_exit_info`, names, the limit of 32 | 1b, 3 | `process/mod.rs`, `services.rs`, `objects/mod.rs`, `reaper.rs`, `arch/x86_64/user.rs`, `syscall/process.rs`, `threads.rs`, `mod.rs`, `protocols/kernel-abi/` with its `arch/x86_64.rs`, `runtime/native/`, `tests/threads_negative.rs`, `delegate_end.rs`, new `delegate_negative.rs`, `tools/check-layout.sh` |
-| 4b | `process_install`, process and address space handles in new messages | 4a | `syscall/process.rs`, `messages.rs`, `ipc/mod.rs`, `objects/mod.rs`, `reaper.rs`, `process/mod.rs`, `protocols/kernel-abi/`, `runtime/native/`, `tests/msg_negative.rs`, `delegate_negative.rs`, `delegate_end.rs` |
+| 4b | Built. `process_install`, process and address-space handles in new messages | 4a | `syscall/process.rs`, `messages.rs`, `message_call.rs`, `objects/mod.rs`, `reaper.rs`, `process/mod.rs`, `protocols/kernel-abi/`, `runtime/native/`, `tests/msg_negative.rs`, `delegate_negative.rs`, `delegate_end.rs` |
 | 5 | A library that builds a process from an image, `elf-check`, and a list of grants, and the case `delegate-spawn` | 4b | New `system/process/process-builder/`, `tests/kernel/`, new `tests/delegate_spawn.rs`, `Cargo.toml`, `tools/build-image.sh`, `docs/ARCHITECTURE.md` |
 | 6 | The case `delegate-smp` | 5; ADR 0062 step 6 | `tests/`, `tests/kernel/`, `tools/build-image.sh` |
 
@@ -542,9 +542,9 @@ For step 4a:
 
 For step 4b:
 
-- Keep the legacy `send` and `spawn` refusals for process and address-space handles.
-  Check a process handle's state in the native transfer hold. An unstarted process gives
-  `Unsupported`.
+- Legacy `send` and `spawn` refuse process and address-space handles. Native transfers check
+  in the transfer hold whether the referenced process ever started. A process that never
+  started gives `Unsupported`.
 - Check that the install target is created before borrowing its table, because the round
   already borrowed the caller's table. Check room for every handle. Use `objects::take_handle`
   for moves so wait set entries leave too. Wake sibling threads through `process::handles_changed`.
@@ -602,7 +602,11 @@ each row. These rows carry the promises. Each step adds rows for its own refusal
 | `delegate-end` | All six operations refuse a marked address space before its last thread stops, and again after teardown. Bad query and info output addresses and a map outside its object win over the ended state. Query, reserve, map, protect, and unmap wait at a live target. Two queries at an ending target wake before the changer resumes, including one with an absent output page. | An end that only marks at teardown, an early state check, a wait at the caller, or an end that leaves a waiter asleep |
 | `delegate-end` | An unmap over two objects gives up after taking the first reference out of the target table. The reaper releases the second before the target settles. The changer releases the first before returning. When only the caller ends or a sibling closes both handles to a live target, map, protect, and unmap finish. | A double release, a leaked reference, or a partial change in a live target |
 | `delegate-end` | A 1.0 program ends while its child runs and its parent keeps the handle. The child is ended, and the peer of an old channel sees the loss. Then `close` of the parent returns only when the grandchild is gone, while a hook keeps it from stopping. | A link that is lost when the parent has settled. The two changes for 1.0 programs in another form |
-| `delegate-end` | The queue of a channel end has the last handles to eight running processes. `close` of the process that owns this end returns only when all eight are gone, while a hook keeps one of them from stopping. | A process dropped with a queue that nobody waits for |
+| `delegate-end` | A channel queue has the last handles to eight running processes. Closing the process that owns the reader waits for those processes to go away, including through a nested queue. Closing the reader directly returns while one process is held before stopping. A process can also drop its own last handle from its queue. | A process dropped with a queue that nobody waits for, or a close that waits for itself or for a process discarded outside teardown |
+| `delegate-end` | Installing a channel reader removes the moved handle from its old wait set and wakes the waiting sibling, which gets `InvalidHandle`. | A move that leaves a wait set entry or a waiter behind |
+| `delegate-negative` | Eight handles for seven free slots leave both tables and the output intact. A sibling that starts the target between the input copy and the commit makes the install return `Busy`. | A partial install or a stale target check |
+| `delegate-negative` | A creator installs a reader with a queued byte, then starts its child. The child receives the byte and echoes it to the creator, which uses the runtime wrappers. | Copying the reader or discarding its queue |
+| `delegate-negative`, `msg-negative` | In native messages, a running process and a created address space travel with narrowed rights. A process that never starts and the caller's own address space are refused. The legacy paths refuse all four. | Wrong rules for what can travel |
 | `delegate-smp`, four CPUs | Three threads of a child write a counter in shared memory. The child ends by `exit`, by a fault, and from outside. A hook keeps one thread from stopping, and the peer does not see `closed`. The hook lets go, the peer sees `closed` and clears the counter. It is still 0 when the child has settled. | Rights withdrawn when the threads are marked |
 | `delegate-smp` | A loader unmaps, and then protects, a page of a child that runs on another CPU. A hook records the root in each request and holds back the answer. The root is that of the child. The call does not return, and the frame is not free, before the answer. In a second run the child ends while the answer is held back. | A request for the caller's root, or none for a protect. A frame that is freed too early |
 
@@ -626,17 +630,17 @@ the records that the table names. Host tests cover the sizes and encodings of `P
 and an archived 1.0 program with both changes. It also keeps an address space alive after teardown
 and checks changes and waits that name another process's space. The case `delegate-negative`
 checks production creation, address-space handles, validation order, rights, and limits.
-A guest creates a child, maps its code and stack, starts a thread, and reads its exit
-through the runtime. The case `stop` ends a process
-between groups of its own mapping changes and has the row with 256 channel ends. No call can put
-a process into a message yet, so the test kernel puts eight of them into a queue itself.
+A guest creates a child, maps its code and stack, installs a channel end, starts a thread,
+and reads its reply and exit through the runtime. The case `stop` ends a process between
+groups of its own mapping changes and has the row with 256 channel ends.
 The case `spawn` compares the registers, the stack, the thread pointer, and each byte of the record with
 this text, for up to four grants and for arguments of 0 to 256 bytes. The bytes above the record are 0. It also changes the record of a
 program before its first instruction, and an archived 1.0 program reports its registers beside it.
 
-**Not checked.** The bound of 63 references with process and address-space handles in messages
-depends on the work that makes them travel. No test runs a change in a target on
-another CPU. The ARM64 column follows from the calling convention and has not run.
+**Not checked.** The `smp-holds` case reaches the 63-reference release bound
+with other transferable kinds. The process-handle queues in `delegate-end`
+exercise the reaper links. No test runs a change in a target on another CPU.
+The ARM64 column follows from the calling convention and has not run.
 
 ## Sources
 

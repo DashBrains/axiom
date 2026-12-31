@@ -138,7 +138,9 @@ pub(super) fn send(
     let requests = requests
         .get_mut(..count)
         .ok_or(AxiomError::InvalidArgument)?;
-    read_requests(caller, (handle, SEND), (records, requests, NEVER))?;
+    read_requests(caller, (records, requests, NEVER), |arena, handles| {
+        native_end(arena, handles, (handle, SEND)).map(|_| ())
+    })?;
 
     let mut effects = SendEffects::new();
     let outgoing = SendInput {
@@ -157,8 +159,8 @@ pub(super) fn send(
 #[inline(never)]
 pub(super) fn read_requests(
     caller: ObjectId,
-    endpoint: (Handle, Access),
     (records, requests, deadline): (UserBuffer<Read>, &mut [Request], u64),
+    check: impl Fn(&ObjectArena, &ProcessHandles) -> Result<(), AxiomError>,
 ) -> Result<(), CallError> {
     if requests.is_empty() {
         return Ok(());
@@ -166,7 +168,7 @@ pub(super) fn read_requests(
 
     let mut raw_records = [0; MESSAGE_HANDLES * HandleTransfer::SIZE];
     complete_before(caller, deadline, |round| {
-        native_end(round.arena, round.handles, endpoint)?;
+        check(round.arena, round.handles)?;
         let records = round.memory.check(round.arena, &records)?;
         let present = round.memory.ready()?;
         records.read_to(&present, &mut raw_records)?;
@@ -455,14 +457,7 @@ impl Transfers {
     }
 }
 
-/// Runs each row across the whole array before checking the next one.
-pub(super) fn resolve_transfers(
-    round: &Round<'_>,
-    route: Route,
-    (requests, resolved): (&[Request], &mut Transfers),
-) -> Result<(), AxiomError> {
-    let Round { arena, handles, .. } = round;
-    let Route { sender, peer } = route;
+pub(super) fn check_distinct(requests: &[Request]) -> Result<(), AxiomError> {
     for (index, request) in requests.iter().enumerate() {
         if requests
             .iter()
@@ -472,7 +467,26 @@ pub(super) fn resolve_transfers(
             return Err(AxiomError::InvalidArgument);
         }
     }
+    Ok(())
+}
 
+pub(super) fn resolve_transfers(
+    round: &Round<'_>,
+    route: Route,
+    (requests, resolved): (&[Request], &mut Transfers),
+) -> Result<(), AxiomError> {
+    check_distinct(requests)?;
+    resolve_transfer_sources(round, Some(route), (requests, resolved))
+}
+
+/// Runs each row across the whole array before checking the next one. An
+/// install has no channel route and cannot carry a lent transfer.
+pub(super) fn resolve_transfer_sources(
+    round: &Round<'_>,
+    route: Option<Route>,
+    (requests, resolved): (&[Request], &mut Transfers),
+) -> Result<(), AxiomError> {
+    let Round { arena, handles, .. } = round;
     let Transfers { entries, sources } = resolved;
     let carried = entries
         .get_mut(..requests.len())
@@ -495,9 +509,10 @@ pub(super) fn resolve_transfers(
         };
     }
 
-    if carried
-        .iter()
-        .any(|transfer| transfer.id == sender || transfer.id == peer)
+    if let Some(Route { sender, peer }) = route
+        && carried
+            .iter()
+            .any(|transfer| transfer.id == sender || transfer.id == peer)
     {
         return Err(AxiomError::InvalidArgument);
     }
@@ -512,12 +527,21 @@ pub(super) fn resolve_transfers(
         }
     }
     for (request, transfer) in requests.iter().zip(carried.iter()) {
-        process::check_can_leave(transfer.kind)?;
         let object = arena.get(transfer.id).map_err(arena_error)?;
+        if let Object::Process(process) = object {
+            let [process] = process.as_ref();
+            if !process.started {
+                return Err(AxiomError::Unsupported);
+            }
+        } else if !matches!(object, Object::AddressSpace(_)) {
+            process::check_can_leave(transfer.kind)?;
+        }
         if matches!(object, Object::Heap)
             || ipc::endpoint(arena, transfer.id).is_some_and(|end| !end.is_native())
             || (request.operation.is_lent()
-                && (request.rights.contains(Rights::EXECUTE) || object.as_memory().is_err()))
+                && (route.is_none()
+                    || request.rights.contains(Rights::EXECUTE)
+                    || object.as_memory().is_err()))
         {
             return Err(AxiomError::Unsupported);
         }

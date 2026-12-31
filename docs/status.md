@@ -1,5 +1,79 @@
 # Axiom status
 
+## M41 delegated process control, step 4b
+
+Complete. ABI 1.21 adds `process_install` as call 109. A caller with `WRITE`
+can move or copy up to eight handles into a created process in one batch.
+The call returns the target's handle values in input order. A move removes
+the source handle from its wait sets and wakes siblings that wait on it.
+Native channels can carry a process handle after the first start and an
+address-space handle with `TRANSFER`. Legacy `send` and `spawn` refuse both
+kinds.
+
+Changed files
+
+- `kernel/src/syscall/{process,mod,messages,message_call}.rs` adds the call
+  and shares transfer source checks and move accounting with native IPC.
+  `kernel/src/process/mod.rs` and `kernel/src/objects/mod.rs` remember a
+  successful first start. `kernel/src/objects/reaper.rs` documents how a
+  close walks the existing links when a teardown discards process handles.
+- `protocols/kernel-abi/` defines the number and version. `runtime/native/`
+  adds the owning wrapper for moves and copies. The architecture and ABI
+  comments describe interrupts at a contained fault and the thread-pointer
+  check at start.
+- `kernel/src/tests/`, `tests/kernel/threadtest/`, and `tools/test-serial.sh`
+  cover failure precedence, capacity, first start, waiters, a queued handle
+  to the reader's own process, and queues discarded with and without teardown.
+  A guest installs a channel reader and its child echoes a queued byte.
+- ADRs 0044, 0046, 0061, 0062, and 0063, the architecture, design, development
+  guide, invariants, roadmap, and README describe the calls and their limits.
+
+Decisions
+
+- The first start and the install commit use the same object lock. The
+  install checks state and room before modifying either table. A process
+  that has never started cannot travel, even after it ends.
+- A moved reader keeps its queue if the move keeps `READ`. Dropping a queue
+  in teardown links processes whose last handles were in it. Ordinary
+  queue discard adds no link.
+- No dependency was added.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57
+
+- `cargo test -p abi -p user-runtime -p user-threadtest` passed 100 ABI tests.
+- Workspace Clippy passed with warnings denied, both by default and with
+  `kernel/lint-all-cases` and every kernel test feature. The program Clippy
+  command from `tools/ci.sh` passed. ARM64 kernel Clippy passed with the
+  existing 19 manifest warnings in the normal and three test configurations.
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and `git diff --check`
+  passed. `tools/build-image.sh --release`, `tools/check-vector-use.sh`,
+  and `tools/check-programs.sh` passed for the release image and programs.
+- With `AXIOM_NET_PORT=49921`, debug `tools/test-serial.sh` passed
+  `delegate-negative`, `delegate-end`, `abi-version`, `msg`, `msg-call`,
+  `msg-negative`, `waitset`, `timers`, `shm`, `shm-negative`, `handles`,
+  `ipc`, `last-close`, `stop`, `spawn`, `limits`, `services`, `shell`,
+  `userland`, `thread-program`, `smp-holds`, `process`, `user-negative`,
+  `futex`, and `tls`.
+  Release passed `delegate-negative`, `delegate-end`, `stop`, and `msg-call`.
+  The delegated cases run 136 and 171 checks respectively, in their existing boots.
+- With a full caller table and eight moves, the release install reached
+  49,061 virtual TSC ticks under instruction-counted QEMU. The 8 KiB send
+  with eight moves reached 8,537. The sampled debug stacks with debug info
+  reached 9,064 and 11,704 bytes respectively, of 16,384.
+- Scratch builds rejected 22 wrong variants, including changes to error
+  order, capacity, the first-start check, reader ownership, waiters, and
+  teardown links.
+- In a local comparison, the two delegated boots took 2.97 seconds longer
+  in debug and 0.42 seconds less in release than before the change.
+
+Limits. A process can keep itself or another process alive through a handle
+after start. Teardown breaks the links when a process ends. Jobs, revocation
+guards, foreign process control, and multi-CPU testing of these calls remain
+future work. Hosted CI has not run these changes.
+
+Next. The process builder library is not started.
+
 ## M41 delegated process control, step 4a
 
 Complete. ABI 1.20 adds `process_create`, `process_end`, `process_exit_info`,

@@ -2,7 +2,7 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
-use abi::channel::HandleInfo;
+use abi::channel::{HandleInfo, HandleTransfer, MESSAGE_HANDLES, TransferOperation};
 use abi::memory::{MapRequest, Permissions};
 use abi::process::{CREATED_PROCESS_RIGHTS, CREATED_SPACE_RIGHTS, ExitInfo, Name, ProcessCreated};
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, user, version};
@@ -20,7 +20,7 @@ use crate::process::{self, UserReturn, usermode::CODE_BASE};
 use crate::tests::Counts;
 use crate::tests::checks::Checks;
 use crate::tests::delegated::{
-    REQUEST, behind, create, end, exit_info, prepare, thread_create, thread_start,
+    REQUEST, behind, create, end, exit_info, install_args, prepare, thread_create, thread_start,
 };
 use crate::tests::hooks::{
     Fillers, MappingPause, arm, hold_mapping_at, is_waiting, mapping_is_held, registrations,
@@ -28,6 +28,7 @@ use crate::tests::hooks::{
 };
 use crate::tests::job_program::JobProgram;
 use crate::tests::mem_client::{Client, FREE, PAGE, read_write};
+use crate::tests::msg::{READ, WRITE, copying, moving, pair, query, receive, send};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};
 
 const WRONG: AxiomError = AxiomError::WrongKind;
@@ -38,6 +39,7 @@ const DENIED: AxiomError = AxiomError::AccessDenied;
 const FULL: AxiomError = AxiomError::OutOfMemory;
 const BUSY: AxiomError = AxiomError::Busy;
 const GONE: AxiomError = AxiomError::NotFound;
+const UNSUPPORTED: AxiomError = AxiomError::Unsupported;
 const HOLE: u64 = user::WINDOW_START;
 const BUFFER: u64 = DATA + PAGE;
 
@@ -62,6 +64,10 @@ pub(super) fn run() {
         ("two callers starting one process leave nothing", start_race),
         ("mapping refusals leave nothing", mapping_rights),
         ("the process limit leaves nothing", process_limit),
+        ("install refusals leave nothing", install_errors),
+        ("a full target leaves nothing", install_capacity),
+        ("install and start leave nothing", install_start),
+        ("processes in messages leave nothing", process_messages),
         ("the runtime creation leaves nothing", runtime),
     ] {
         check(&mut c);
@@ -161,15 +167,16 @@ fn call_create(p: &mut Proxy, output: u64) -> Result<u64, AxiomError> {
 
 fn creation_errors(c: &mut Checks) {
     let (mut old, _) = Proxy::new(&[]);
-    c.check("a legacy program reaches none of the three calls")
+    c.check("a legacy program reaches none of the process control calls")
         .equals(
             [
                 syscall::PROCESS_CREATE,
+                syscall::PROCESS_INSTALL,
                 syscall::PROCESS_END,
                 syscall::PROCESS_EXIT_INFO,
             ]
             .map(|call| old.call(call, [0; 5])),
-            [Err(INVALID); 3],
+            [Err(INVALID); 4],
         );
     drop(old);
 
@@ -272,12 +279,12 @@ fn creation_shortages(c: &mut Checks) {
     for (name, request, error) in [
         (
             "an older provisional version is refused",
-            version::Version::new(1, 19),
+            version::Version::new(1, version::CURRENT.minor - 1),
             AxiomError::AbiMismatch,
         ),
         (
             "a later provisional version is refused",
-            version::Version::new(1, 21),
+            version::Version::new(1, version::CURRENT.minor + 1),
             AxiomError::AbiMismatch,
         ),
         (
@@ -880,6 +887,411 @@ fn process_limit(c: &mut Checks) {
         .spawn(file, &[], b"")
         .expect("spawn uses the released place");
     p.close(spawned).expect("close spawned process");
+}
+
+fn install_errors(c: &mut Checks) {
+    let mut p = proxy();
+    let child = create(&mut p, REQUEST).expect("child");
+    let target = child.process;
+    let read_only = p.duplicate(target, READ).expect("process without WRITE");
+    let (sender, reader) = pair(&mut p, 1, 8);
+    let (other, _) = pair(&mut p, 1, 0);
+    let (old, _) = p.channel().expect("legacy pair");
+    let memory = p
+        .call(
+            syscall::MEMORY_CREATE,
+            [PAGE, u64::from((READ | Rights::TRANSFER).bits()), 0, 0, 0],
+        )
+        .map(crate::tests::msg::handle)
+        .expect("transferable memory");
+    let local = p.duplicate(other, WRITE).expect("without TRANSFER");
+    let move_only = p
+        .duplicate(other, WRITE | Rights::TRANSFER)
+        .expect("without DUPLICATE");
+    let stale = Handle::from_raw(0);
+
+    for (name, args, error) in [
+        ("stale target wins over every argument", [0; 5], STALE),
+        (
+            "wrong target kind wins over a bad count",
+            [raw(reader), 0, 0, 0, 0],
+            WRONG,
+        ),
+        (
+            "target WRITE wins over a bad count",
+            [raw(read_only), 0, 0, 0, 0],
+            DENIED,
+        ),
+        (
+            "empty install",
+            [raw(target), PATH_A, 0, PATH_B, 0],
+            INVALID,
+        ),
+        (
+            "install is bounded at eight",
+            [raw(target), PATH_A, 9, PATH_B, 0],
+            INVALID,
+        ),
+        (
+            "the input must be mapped",
+            [raw(target), HOLE, 1, PATH_B, 0],
+            INVALID,
+        ),
+    ] {
+        refused((c, &mut p), (name, error), |p| {
+            p.call(syscall::PROCESS_INSTALL, args)
+        });
+    }
+
+    for (name, transfers, error) in [
+        (
+            "an unknown operation",
+            alloc::vec![HandleTransfer {
+                operation: 4,
+                ..moving(stale, READ)
+            }],
+            INVALID,
+        ),
+        (
+            "an unknown right",
+            alloc::vec![HandleTransfer {
+                rights: 0x1_0000,
+                ..moving(stale, READ)
+            }],
+            INVALID,
+        ),
+        (
+            "a repeated stale value",
+            alloc::vec![moving(stale, READ); 2],
+            INVALID,
+        ),
+        (
+            "move needs TRANSFER",
+            alloc::vec![moving(local, WRITE)],
+            DENIED,
+        ),
+        (
+            "copy needs DUPLICATE",
+            alloc::vec![copying(move_only, WRITE)],
+            DENIED,
+        ),
+        (
+            "the installed rights must be held",
+            alloc::vec![moving(move_only, READ)],
+            DENIED,
+        ),
+        (
+            "there cannot be a second reader",
+            alloc::vec![copying(reader, READ)],
+            DENIED,
+        ),
+        (
+            "an old endpoint cannot be installed",
+            alloc::vec![moving(old, READ)],
+            UNSUPPORTED,
+        ),
+        (
+            "a created process cannot be installed in itself",
+            alloc::vec![moving(target, READ)],
+            UNSUPPORTED,
+        ),
+        (
+            "lent memory cannot be installed",
+            alloc::vec![HandleTransfer::new(
+                memory,
+                TransferOperation::MoveLent,
+                READ
+            )],
+            UNSUPPORTED,
+        ),
+    ] {
+        let args = install_args(&mut p, target, &transfers);
+        refused((c, &mut p), (name, error), |p| {
+            p.call(syscall::PROCESS_INSTALL, args)
+        });
+    }
+
+    for (name, first) in [
+        ("stale wins over missing TRANSFER", moving(local, WRITE)),
+        ("stale wins over the created process", moving(target, READ)),
+    ] {
+        let transfers = [first, moving(stale, READ)];
+        let args = install_args(&mut p, target, &transfers);
+        refused((c, &mut p), (name, STALE), |p| {
+            p.call(syscall::PROCESS_INSTALL, args)
+        });
+        refused(
+            (c, &mut p),
+            ("native send has the same precedence", STALE),
+            |p| send(p, sender, b"", &transfers),
+        );
+    }
+
+    let mut args = install_args(&mut p, target, &[moving(stale, READ)]);
+    args[3] = HOLE;
+    refused(
+        (c, &mut p),
+        ("the output mapping wins over a stale source", INVALID),
+        |p| p.call(syscall::PROCESS_INSTALL, args),
+    );
+    let mut args = install_args(&mut p, target, &[copying(other, WRITE)]);
+    p.write(BUFFER, &copying(other, WRITE).encode());
+    args[1] = BUFFER;
+    refused(
+        (c, &mut p),
+        ("an absent input can be refused", ABSENT),
+        |p| without_page(p, syscall::PROCESS_INSTALL, args),
+    );
+    args[1] = PATH_A;
+    args[3] = BUFFER;
+    refused(
+        (c, &mut p),
+        ("an absent output can be refused", ABSENT),
+        |p| without_page(p, syscall::PROCESS_INSTALL, args),
+    );
+
+    p.post(syscall::PROCESS_END, [raw(target), 0, 0, 0, 0]);
+    assert!(
+        turns_until(|| p.is_done()),
+        "the child is marked before teardown"
+    );
+    assert_eq!(p.finish(), Ok(0));
+    let args = install_args(&mut p, target, &[copying(other, WRITE)]);
+    refused(
+        (c, &mut p),
+        ("an ended target takes no handles", GONE),
+        |p| {
+            p.post(syscall::PROCESS_INSTALL, args);
+            assert!(
+                turns_until(|| p.is_done()),
+                "install refuses before teardown"
+            );
+            p.finish()
+        },
+    );
+    p.wait(target).expect("the target settles");
+    refused(
+        (c, &mut p),
+        ("a settled target takes no handles", GONE),
+        |p| p.call(syscall::PROCESS_INSTALL, args),
+    );
+}
+
+fn install_capacity(c: &mut Checks) {
+    let mut p = proxy();
+    let child = create(&mut p, REQUEST).expect("child");
+    let target = behind(&p, child.process);
+    let object = behind(&p, child.address_space);
+    objects::with_objects(|arena, _| {
+        process::with_handles_taken::<_, AxiomError>(arena, target, |arena, handles| {
+            for _ in 7..handles.free_slots() {
+                let access = Access::new(ObjectKind::AddressSpace, READ);
+                objects::delegate_resolved(arena, (access, object), handles)?;
+            }
+            Ok(())
+        })
+        .expect("fill the target");
+    });
+    let sources: [Handle; MESSAGE_HANDLES] = core::array::from_fn(|_| pair(&mut p, 1, 0).0);
+    let transfers = sources.map(|handle| moving(handle, READ));
+    let marker = [0xa5; MESSAGE_HANDLES * size_of::<u64>()];
+    p.write(PATH_B, &marker);
+    let args = install_args(&mut p, child.process, &transfers);
+    refused(
+        (c, &mut p),
+        ("eight handles cannot fit in seven free slots", FULL),
+        |p| p.call(syscall::PROCESS_INSTALL, args),
+    );
+    let mut output = [0; MESSAGE_HANDLES * size_of::<u64>()];
+    p.read(PATH_B, &mut output);
+    let free = objects::with_objects(|arena, _| {
+        arena
+            .get(target)
+            .expect("target")
+            .as_process()
+            .expect("process")
+            .handles
+            .free_slots()
+    });
+    c.check("a refused batch changes neither table nor its output")
+        .equals(
+            (
+                output,
+                free,
+                sources
+                    .into_iter()
+                    .all(|handle| query(&mut p, handle).is_ok()),
+            ),
+            (marker, 7, true),
+        );
+}
+
+fn install_start(c: &mut Checks) {
+    let mut p = proxy();
+    let mut sibling = p.sibling();
+    let child = create(&mut p, REQUEST).expect("child");
+    let start = prepare(&p, child, (Program::Sleeper, [1 << 30, 0]));
+    let thread = thread_create(&mut p, child.process, 0).expect("thread");
+    let (source, _) = pair(&mut p, 1, 0);
+    let args = install_args(&mut p, child.process, &[moving(source, READ)]);
+    p.write(BUFFER, &start.encode());
+    CREATOR_PAUSED.store(false, Ordering::Relaxed);
+    LET_CREATOR_GO.store(false, Ordering::Relaxed);
+    arm(1, || {
+        CREATOR_PAUSED.store(true, Ordering::Relaxed);
+        while !LET_CREATOR_GO.load(Ordering::Relaxed) {
+            turn();
+        }
+    });
+
+    p.post(syscall::PROCESS_INSTALL, args);
+    assert!(
+        turns_until(|| CREATOR_PAUSED.load(Ordering::Relaxed)),
+        "install copied its input"
+    );
+    sibling.post(syscall::THREAD_START, [raw(thread), BUFFER, 0, 0, 0]);
+    assert_eq!(sibling.finish(), Ok(0));
+    let before = held(&p);
+    LET_CREATOR_GO.store(true, Ordering::Relaxed);
+    c.check("starting while the install is between holds leaves its source")
+        .equals(
+            (p.finish(), held(&p), query(&mut p, source).is_ok()),
+            (Err(BUSY), before, true),
+        );
+}
+
+fn process_messages(c: &mut Checks) {
+    let root = objects::boot_handles().expect("boot").root;
+    let (mut p, grants) = Proxy::for_version(version::CURRENT, &[(root, READ)]);
+    let file = p
+        .open(
+            *grants.first().expect("root"),
+            "bin/hello",
+            u64::from(READ.bits()),
+        )
+        .expect("program");
+    let (sender, receiver) = pair(&mut p, 1, 8);
+    let (legacy, _) = p.channel().expect("legacy channel");
+    let created = create(&mut p, REQUEST).expect("created child");
+    let running = create(&mut p, REQUEST).expect("running child");
+    let start = prepare(&p, running, (Program::Sleeper, [1 << 30, 0]));
+    let thread = thread_create(&mut p, running.process, 0).expect("thread");
+    thread_start(&mut p, thread, start).expect("start child");
+    let own = p
+        .call(syscall::ADDRESS_SPACE_SELF, [0; 5])
+        .map(crate::tests::msg::handle)
+        .expect("own space");
+
+    for (source, error) in [
+        (created.process, UNSUPPORTED),
+        (running.process, UNSUPPORTED),
+        (created.address_space, UNSUPPORTED),
+        (own, DENIED),
+    ] {
+        refused(
+            (c, &mut p),
+            ("legacy send still refuses the handle", error),
+            |p| p.send(legacy, b"", &[(source, READ)]),
+        );
+        refused((c, &mut p), ("spawn still refuses the grant", error), |p| {
+            p.spawn(file, &[(source, READ)], b"")
+        });
+    }
+    refused(
+        (c, &mut p),
+        ("native send refuses a created process", UNSUPPORTED),
+        |p| send(p, sender, b"", &[moving(created.process, READ)]),
+    );
+    refused(
+        (c, &mut p),
+        ("native send refuses the caller's own space", DENIED),
+        |p| send(p, sender, b"", &[moving(own, READ)]),
+    );
+
+    let process_id = behind(&p, running.process);
+    let space_id = behind(&p, created.address_space);
+    let target = behind(&p, created.process);
+    let args = install_args(
+        &mut p,
+        created.process,
+        &[
+            copying(running.process, READ),
+            copying(created.address_space, READ),
+        ],
+    );
+    assert_eq!(p.call(syscall::PROCESS_INSTALL, args), Ok(0));
+    let mut output = [[0; size_of::<u64>()]; 2];
+    p.read(PATH_B, output.as_flattened_mut());
+    let installed = output.map(|word| crate::tests::msg::handle(u64::from_le_bytes(word)));
+    let entries = objects::with_objects(|arena, _| {
+        let child = arena
+            .get(target)
+            .expect("target")
+            .as_process()
+            .expect("a process");
+        installed.map(|handle| child.handles.resolve(handle))
+    });
+    c.check("an install returns the child's ordered handles with exactly the named rights")
+        .equals(
+            entries,
+            [
+                Ok((ObjectKind::Process, READ, process_id)),
+                Ok((ObjectKind::AddressSpace, READ, space_id)),
+            ],
+        );
+
+    send(
+        &mut p,
+        sender,
+        b"",
+        &[
+            copying(running.process, READ),
+            moving(created.address_space, READ),
+        ],
+    )
+    .expect("send both kinds");
+    let (_, received, _) = receive(&mut p, receiver, 0, 2).expect("receive both kinds");
+    let received: [abi::channel::ReceivedHandle; 2] = received.try_into().expect("two handles");
+    let received = received.map(|item| {
+        let handle = crate::tests::msg::handle(item.handle);
+        (item.kind, item.rights, behind(&p, handle))
+    });
+    c.check("native messages carry the process and address space with exactly the named rights")
+        .equals(
+            (received, query(&mut p, created.address_space).err()),
+            (
+                [
+                    (
+                        ObjectKind::Process as u32,
+                        u32::from(READ.bits()),
+                        process_id,
+                    ),
+                    (
+                        ObjectKind::AddressSpace as u32,
+                        u32::from(READ.bits()),
+                        space_id,
+                    ),
+                ],
+                Some(STALE),
+            ),
+        );
+    end(&mut p, created.process).expect("end without starting");
+    p.wait(created.process)
+        .expect("the process that never started settles");
+    refused(
+        (c, &mut p),
+        (
+            "an ended process that never started still cannot travel",
+            UNSUPPORTED,
+        ),
+        |p| send(p, sender, b"", &[moving(created.process, READ)]),
+    );
+    end(&mut p, running.process).expect("end after starting");
+    c.check("an ended process that started still travels")
+        .equals(
+            send(&mut p, sender, b"", &[moving(running.process, READ)]),
+            Ok(0),
+        );
 }
 
 fn runtime(c: &mut Checks) {

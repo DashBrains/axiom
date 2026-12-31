@@ -100,7 +100,9 @@ ABI 1.20 adds `process_create`, `process_end`, and `process_exit_info`.
 A creator gets handles to a stopped process and its empty address space in one hold.
 It can map code and a stack, then create and start its first thread. A process handle
 limits the rights of threads made with it. Another process can create a thread only
-before the first start. The limit of 32 processes includes created and ended processes
+before the first start. ABI 1.21 adds `process_install`, which uses `WRITE` on the
+target to install a batch of up to eight handles in one hold before the first start.
+The limit of 32 processes includes created and ended processes
 until they settle. `spawn` shares this limit and gives its caller a read-only process handle.
 [Delegated process control](adr/0063-delegated-process-control.md)
 
@@ -148,7 +150,7 @@ instruction, and the kernel looks only at the copy, so the program can also chan
 it. File calls and frame sends do their device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.20 can create memory objects and map, reserve,
+A program built for ABI version 1.21 can create memory objects and map, reserve,
 protect, unmap, and query ranges of the address space named by its handle. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -387,6 +389,8 @@ entries behind these bits to the ready list and then checks the counts. An event
 
 ABI 1.20 adds `process_create`, `process_end`, and `process_exit_info`.
 A creator gets separate handles to a stopped process and its address space.
+ABI 1.21 adds `process_install` and lets native channels carry a process
+that has started and an address space with `TRANSFER`.
 The first `thread_start` moves the process to running. `process_end` requests
 an end, and `process_exit_info` reads the report after settlement.
 [Delegated process control](adr/0063-delegated-process-control.md)

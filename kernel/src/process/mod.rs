@@ -286,6 +286,7 @@ fn make_process(
         address_space: None,
         threads: [None; PROCESS_THREADS],
         state: ProcessState::Ready,
+        started: false,
         version: request.version,
         label: new_label()?,
         name: request.name,
@@ -960,8 +961,8 @@ pub(crate) fn resolve_spawn_grant(
     ))
 }
 
-/// Only kinds whose outgoing references cannot form a cycle can travel.
-/// Channel references also need the queue checks in X5.
+/// Kinds accepted by the legacy send and spawn grant paths. Channel
+/// references also need the queue checks in X5.
 pub(crate) const fn check_can_leave(kind: ObjectKind) -> Result<(), AxiomError> {
     match kind {
         ObjectKind::Channel
@@ -1069,7 +1070,9 @@ pub(crate) fn start_thread(
     }
 
     thread_mut(arena, id)?.state = ThreadLife::Live;
-    process_mut(arena, process)?.state = ProcessState::Running;
+    let process = process_mut(arena, process)?;
+    process.state = ProcessState::Running;
+    process.started = true;
     Ok(())
 }
 
