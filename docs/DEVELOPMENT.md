@@ -922,7 +922,8 @@ These notes cover the implementation through 0.8.0. The
   double fault, or a debug trap at its return.
 - QEMU 8.2.2, which Ubuntu 24.04 has, takes `int1` for an invalid instruction, and returns to an address
   that is not canonical and then finds no page there. Newer versions raise a debug trap and #GP, as CPUs
-  do. For these two, `exceptions` accepts exactly the record of either.
+  do. For these two, `exceptions` accepts exactly the record of either, and `tickets-negative` does for
+  `int1`.
 - `cpu-start` boots x86-64 with one, two, eight, and nine virtual CPUs. It checks the
   number that reports, return of startup frames, stack guards, and nudges with secondary
   timers masked. It then enables a secondary timer and checks that it leaves the system clock alone.
