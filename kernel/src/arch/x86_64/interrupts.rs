@@ -3,10 +3,11 @@
 mod firmware;
 
 use core::ops::Range;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use abi::memory::Permissions;
 use acpi_tables::{Error as AcpiError, IoApicRoute, Madt, Trigger};
+use cpu_state::{CpuIndex, MAX_CPUS, PerCpu};
 use spin::Once;
 use x86_64::instructions::interrupts as cpu_interrupts;
 use x86_64::registers::control::Cr2;
@@ -14,7 +15,7 @@ use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, Pag
 use x86_64::{PrivilegeLevel, VirtAddr};
 
 use super::calibration::{self, Device};
-use super::gdt::DOUBLE_FAULT_IST_INDEX;
+use super::gdt::{self, DOUBLE_FAULT_IST_INDEX, NMI_IST_INDEX};
 use super::io_apic::Controller;
 use super::local_apic::LocalApic;
 use super::message_interrupts;
@@ -24,8 +25,7 @@ use crate::arch::FirmwareRanges;
 use crate::console;
 use crate::memory::frame::{FRAME_BYTES, FRAME_SIZE};
 use crate::memory::{MemoryError, mmio};
-use crate::scheduler::clock;
-use crate::scheduler::task;
+use crate::scheduler::{self, clock, task};
 use crate::synchronization;
 
 pub(super) const COM1_VECTOR: u8 = 48;
@@ -38,6 +38,8 @@ const MAX_CONTROLLERS: usize = 8;
 static TAKEOVER_IDT: Once<InterruptDescriptorTable> = Once::new();
 static FINAL_IDT: Once<InterruptDescriptorTable> = Once::new();
 static LOCAL: Once<LocalApic> = Once::new();
+/// The ID of the local APIC of each CPU, once its interrupts are set up.
+static APIC_IDS: PerCpu<AtomicU8> = PerCpu::new([const { AtomicU8::new(0) }; MAX_CPUS]);
 static STARTED: AtomicBool = AtomicBool::new(false);
 static FIRMWARE_RANGES: Once<FirmwareRanges> = Once::new();
 static TAKEOVER_COUNTS: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
@@ -72,7 +74,6 @@ pub(super) fn init() {
 fn idt<const TAKEOVER: bool>() -> InterruptDescriptorTable {
     let mut idt = InterruptDescriptorTable::new();
     idt.breakpoint.set_handler_fn(breakpoint_handler);
-    idt.non_maskable_interrupt.set_handler_fn(nmi_handler);
     idt.page_fault.set_handler_fn(page_fault_handler);
     idt.divide_error.set_handler_fn(divide_error_handler);
     idt.debug.set_handler_fn(debug_handler);
@@ -94,11 +95,18 @@ fn idt<const TAKEOVER: bool>() -> InterruptDescriptorTable {
     idt.simd_floating_point
         .set_handler_fn(simd_floating_point_handler);
 
-    // SAFETY: gdt::init installed the dedicated double-fault stack.
+    // SAFETY: gdt::init gave each CPU a stack for this handler.
     unsafe {
         idt.double_fault
             .set_handler_fn(double_fault_handler)
             .set_stack_index(DOUBLE_FAULT_IST_INDEX);
+    }
+
+    // SAFETY: as above, and it is another stack.
+    unsafe {
+        idt.non_maskable_interrupt
+            .set_handler_fn(nmi_handler)
+            .set_stack_index(NMI_IST_INDEX);
     }
 
     macro_rules! vectors {
@@ -160,7 +168,7 @@ extern "x86-interrupt" fn external<const TAKEOVER: bool, const VECTOR: u8>(
         if !message_interrupts::count_delivery(VECTOR) {
             panic!("unexpected interrupt vector {VECTOR}");
         }
-        task::wake();
+        wake_for_device();
         local().acknowledge();
         #[cfg(feature = "test-apic")]
         assert!(!local().in_service(VECTOR), "message interrupt missed EOI");
@@ -170,7 +178,20 @@ extern "x86-interrupt" fn external<const TAKEOVER: bool, const VECTOR: u8>(
     crate::tests::smp_lock::in_handler(VECTOR);
 }
 
+/// Wakes whoever waits for what a device has just reported: the kernel thread, and one
+/// idle CPU for the threads. All handlers of message vectors share this one copy.
+#[inline(never)]
+fn wake_for_device() {
+    task::wake();
+    scheduler::wake_one_cpu();
+}
+
 extern "x86-interrupt" fn nmi_handler(_frame: InterruptStackFrame) {
+    #[cfg(feature = "test-cpu-data")]
+    if super::testing::cpu_data::takes_nmi() {
+        return;
+    }
+
     panic!("EXCEPTION: NMI");
 }
 
@@ -284,6 +305,9 @@ extern "x86-interrupt" fn page_fault_handler(
 }
 
 extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, _error: u64) -> ! {
+    #[cfg(feature = "test-cpu-data")]
+    super::testing::cpu_data::nmi_in_double_fault();
+
     panic!(
         "EXCEPTION: DOUBLE FAULT, ip {:#x}, sp {:#x}",
         frame.instruction_pointer.as_u64(),
@@ -343,16 +367,19 @@ extern "sysv64" fn timer_interrupt(frame: &SyscallFrame) {
     count_tick();
 
     if frame.is_from_user() {
-        crate::scheduler::charge_tick();
-        crate::scheduler::preempt();
-        crate::scheduler::stop_if_marked();
+        scheduler::charge_tick();
+        scheduler::preempt();
+        scheduler::stop_if_marked();
     }
 }
 
 fn count_tick() {
     let _handler = synchronization::enter_handler();
-    clock::tick();
-    task::wake();
+    // The other CPUs have a tick of their own, which ends only their time slices.
+    if gdt::cpu_index() == CpuIndex::BOOT {
+        clock::tick();
+        task::wake_here();
+    }
 
     let local = local();
     #[cfg(feature = "test-apic")]
@@ -371,7 +398,7 @@ fn count_tick() {
 extern "x86-interrupt" fn com1_handler(_frame: InterruptStackFrame) {
     let _handler = synchronization::enter_handler();
     console::receive_interrupt();
-    task::wake();
+    wake_for_device();
     local().acknowledge();
 
     #[cfg(feature = "test-smp-lock")]
@@ -417,9 +444,12 @@ pub(super) fn map_controller(physical: u64) -> Result<mmio::MmioRegion, Interrup
         .ok_or(InterruptError::BadControllerPage)
 }
 
-/// The destination becomes visible only when the final interrupt path is ready.
+/// The boot CPU, which takes the interrupts of all devices. It becomes visible only
+/// when the final interrupt path is ready.
 pub(super) fn interrupt_destination() -> Option<u8> {
-    STARTED.load(Ordering::Acquire).then(|| local().id)
+    STARTED
+        .load(Ordering::Acquire)
+        .then(|| APIC_IDS.get(CpuIndex::BOOT).load(Ordering::Relaxed))
 }
 
 /// Runs once with IRQs masked after the heap and scheduler are ready.
@@ -439,6 +469,8 @@ pub(crate) fn start_interrupts(root: Option<u64>) -> Result<(), InterruptError> 
     };
     let tables = firmware::read(root)?;
     let local_apic = LocalApic::map()?;
+    let id = local_apic.id()?;
+    APIC_IDS.get(CpuIndex::BOOT).store(id, Ordering::Relaxed);
     let wiring = Wiring::map(&tables.madt, local_apic.physical)?;
     let controllers = tables.config_space.map(|mut memory| {
         memory.extend(wiring.pages());
@@ -456,7 +488,7 @@ pub(crate) fn start_interrupts(root: Option<u64>) -> Result<(), InterruptError> 
 
     let rate = calibrate(local, tables.pm_timer_port)?;
     let count = calibration::periodic_count(rate);
-    wiring.route_serial(local.id);
+    wiring.route_serial(id);
     local.start_periodic(count);
 
     #[cfg(any(feature = "test-apic", feature = "test-apic-pit"))]
@@ -785,4 +817,24 @@ pub(super) fn enter_each_handler(device: u8) -> [u8; 6] {
         error,
         device,
     ]
+}
+
+/// Sends `vector` to this CPU. The handler runs once interrupts are on.
+#[cfg(feature = "test-smp-ipc")]
+pub(super) fn send_to_self(vector: u8) {
+    local().send_to_self(vector);
+}
+
+/// Masks the timer, and lets a tick that is pending arrive.
+#[cfg(feature = "test-smp-ipc")]
+pub(super) fn stop_timer() {
+    local().mask_timer();
+    while local().pending(TIMER_VECTOR) {
+        core::hint::spin_loop();
+    }
+}
+
+#[cfg(feature = "test-smp-ipc")]
+pub(super) fn resume_timer() {
+    local().unmask_timer();
 }

@@ -687,7 +687,7 @@ pub(crate) fn exit(id: ObjectId, code: u64) {
 /// user mode, so it holds no lock. The whole process ends, because the thread
 /// could hold a lock of its program.
 pub(crate) fn contain_fault(fault: UserFault) {
-    let Some(id) = crate::syscall::running_process() else {
+    let Some(id) = scheduler::running_process() else {
         panic!("a user fault without a process");
     };
     objects::with_objects(|arena, _| {
@@ -701,7 +701,7 @@ pub(crate) fn contain_fault(fault: UserFault) {
 /// Returns if the program goes on at the same instruction. Otherwise the fault
 /// has ended the process.
 pub(crate) fn page_fault(fault: UserFault, access: Permissions) {
-    let decision = match (crate::syscall::running_process(), fault.address) {
+    let decision = match (scheduler::running_process(), fault.address) {
         (Some(id), Some(address)) => address_space::wait_for_change(id, (address, access)),
         _ => Fault::Real,
     };
@@ -908,7 +908,8 @@ pub(crate) fn wait(process: Handle) -> Result<UserReturn, AxiomError> {
         if let Some(result) = try_wait(process)? {
             return Ok(result);
         }
-        scheduler::kernel_yield();
+        // Only the reaper settles a process, so nothing changes before the wait.
+        scheduler::kernel_wait(|| false);
     }
 }
 

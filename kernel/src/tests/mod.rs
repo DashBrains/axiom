@@ -41,11 +41,14 @@ mod block;
     feature = "test-tls",
     feature = "test-user-copy",
     feature = "test-user-negative",
+    feature = "test-cpu-data",
     feature = "thread-hooks"
 ))]
 mod checks;
 #[cfg(feature = "test-clock")]
 mod clock;
+#[cfg(feature = "test-cpu-data")]
+mod cpu_data;
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-futex",
@@ -243,6 +246,8 @@ mod set_client;
 mod shm;
 #[cfg(feature = "test-shm-negative")]
 mod shm_negative;
+#[cfg(feature = "test-smp-ipc")]
+pub(crate) mod smp_ipc;
 #[cfg(feature = "test-smp-lock")]
 pub(crate) mod smp_lock;
 #[cfg(feature = "test-spawn")]
@@ -464,12 +469,26 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-futex") as usize
     + cfg!(feature = "test-waitset") as usize
     + cfg!(feature = "test-timers") as usize
-    + cfg!(feature = "test-smp-lock") as usize;
+    + cfg!(feature = "test-smp-lock") as usize
+    + cfg!(feature = "test-cpu-data") as usize
+    + cfg!(feature = "test-smp-ipc") as usize;
 const _: () = match SELECTED_CASES {
     _ if cfg!(feature = "lint-all-cases") => (),
     0 | 1 => (),
     _ => panic!("enable at most one test-* feature"),
 };
+
+/// Asks the harness for the step of this boot, for a case with one boot for each step.
+#[cfg(any(feature = "test-cpu-data", feature = "test-smp-lock"))]
+fn read_step(case: &str) -> u8 {
+    crate::console::println!("test {case}: which step?");
+    loop {
+        if let Some(byte) = crate::console::try_read_byte() {
+            return byte;
+        }
+        crate::scheduler::kernel_yield();
+    }
+}
 
 /// Runs the selected case, then exits QEMU with success. Fatal cases end in
 /// the panic path, which exits with failure.
@@ -621,6 +640,10 @@ fn run_selected_case(acpi_root: Option<u64>) {
     timers::run();
     #[cfg(feature = "test-smp-lock")]
     smp_lock::run();
+    #[cfg(feature = "test-cpu-data")]
+    cpu_data::run();
+    #[cfg(feature = "test-smp-ipc")]
+    smp_ipc::run();
 
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]

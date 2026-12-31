@@ -120,7 +120,7 @@ cited below.
   ACPI root address and framebuffer mapping before heap setup.
   `boot::kernel_main` initializes the display
   before `console::init` and `arch::init`
-  (interrupts off, then GDT, TSS, and IDT), then `memory::init`, `filesystem::init`
+  (interrupts off, then GDT, a TSS for each possible CPU, and IDT), then `memory::init`, `filesystem::init`
   (the empty RAM file system), `objects::init` (which pins the root for its
   boot handle), `usermode::init` (the ring-0 stack pool), and
   `scheduler::init` (the boot context becomes the kernel thread). It then
@@ -134,6 +134,16 @@ cited below.
   FAT32 volume at `/disk`, V7). Nothing allocates before
   `memory::init` returns. `arch::init` also checks and enables x87 and SSE
   for programs (I7).
+  - A CPU finds its own data by the index in its task register. Until the boot CPU has
+    loaded that register, a flag says so and the index is 0, because the firmware can
+    leave any selector there. The console takes its lock in that time, and a panic can
+    come then.
+  - The boot CPU sets `CR0.WP` and the memory types of the PAT itself and does not take
+    over what the loader left. From then on a write of the kernel to a read-only page
+    faults. The PAT has its value after a reset, which the page tables rely on. A CPU
+    without a PAT stops the boot.
+  - Checked by the `cpu-data` case. Its hook first clears `CR0.WP`, changes the PAT, turns
+    global pages on, and loads a task register that belongs to another CPU.
 - **A2 — Initialization runs once.** A second `memory::init` returns
   `MemoryError::AlreadyInitialized`. If initialization fails, `kernel_main`
   panics with the `MemoryError` (fatal path below).
@@ -212,13 +222,13 @@ cited below.
 ## Interrupt context
 
 - **I1. Runtime IRQ handlers touch atomics, the local APIC, and the UART.**
-  - The timer handler (vector 240) counts a tick, wakes the executor, and
-    sends EOI. If it interrupted ring 3, it then charges the tick and can
+  - The timer handler (vector 240) counts a tick and wakes the executor, both only on
+    the boot CPU, and sends EOI. If it interrupted ring 3, it then charges the tick and can
     switch threads (S1). Test images check that its in-service bit is clear
     before the scheduler can switch.
   - The COM1 handler (vector 48) moves at most 32 received bytes into the
-    lock-free input ring, sets the wake flag, and sends EOI (C1).
-  - A bound message vector counts the delivery, wakes the executor, and
+    lock-free input ring, sets the wake flag, wakes one idle CPU, and sends EOI (C1).
+  - A bound message vector counts the delivery, wakes the executor and one idle CPU, and
     sends EOI. The handler touches no PCI configuration space or device
     registers.
   - The local APIC error handler (vector 241) records the error bits and
@@ -238,7 +248,8 @@ cited below.
     and allows message vector bindings.
 - **I3 — No lock is shared with an interrupt handler that can interrupt its
   holder.** Because of I1, interrupts may arrive while kernel code holds any lock
-  without risking a deadlock. The scheduler lock is taken by the timer only from
+  without risking a deadlock. A handler that wakes an idle CPU changes a mask with one
+  atomic operation (I4). The scheduler lock is taken by the timer only from
   ring 3, and by kernel code otherwise. It does so after it has acknowledged the
   interrupt, when the handler is over and its CPU is in thread context. In a debug
   build every interrupt handler that returns, and that of a breakpoint, tells the
@@ -249,13 +260,33 @@ cited below.
   waits also returns, but it is in thread context (U8) and does not tell the checker. A future lock that an IRQ handler must take from ring 0 has to be held
   with interrupts disabled for its whole critical section, and needs an update here
   first.
-- **I4 — The idle path cannot lose a wake.**
-  - The executor checks the wake flag with interrupts disabled, runs user
-    threads if any is ready (returning when the kernel thread's turn comes
-    round), and otherwise halts with `sti; hlt`. `sti` takes effect only once `hlt` has begun, so an
-    interrupt that is already pending still ends the halt.
-  - The `timer` test checks both halves: tasks keep making progress (the CPU
-    wakes), and there are at most `2 × ticks + 2` rounds (the CPU sleeps).
+- **I4 — The idle path cannot lose a wake.** A bit mask names the idle CPUs
+  (`kernel/cpu-state/`). One CPU runs so far, and the steps are right for several.
+  - An idle CPU has interrupts off. It looks for work, sets its bit, makes a full fence,
+    looks again, and halts with `sti; hlt`. `sti` takes effect only once `hlt` has begun,
+    so an interrupt that is already pending still ends the halt. After the halt it looks
+    before it sets its bit again.
+  - Whoever has work for a CPU stores it, makes a full fence, and then takes the bit of an
+    idle CPU in one atomic operation. It nudges that CPU only if this operation cleared the
+    bit. A wake of several threads takes as many CPUs. An interrupt handler takes one.
+  - A CPU clears its bit when it leaves these steps. If a waker took the bit first, the CPU
+    wakes one more, because there can be more work than it takes.
+  - Work for the kernel thread leaves the bit of the boot CPU set, because only that CPU can
+    do it. Such work is a stopped thread, an ended process, a closed wait set, a device
+    that has to be reset, and a kernel wake.
+  - The kernel thread is the idle context of the boot CPU, and all its waits follow these
+    steps. It looks for the end of its own wait first, then for user threads, and then for
+    work of the reaper. The wake flag belongs to the idle step of the executor alone, which
+    reads and clears it in one operation. Every tick and every device interrupt of the boot
+    CPU sets the flag, so another wait that looked at it would never halt.
+  - The condition of such a wait does not take the kernel lock. Interrupts are off, the boot
+    CPU counts the time, and its APIC keeps only one tick meanwhile. A look can wait for one
+    hold of every other CPU, and two looks can follow each other directly.
+  - The `smp-ipc` case makes a thread ready, marks one, sends a byte, ends a process, and
+    wakes the kernel thread at each point between two looks, with the timer stopped. The host tests of
+    `cpu-state` run the steps for up to three CPUs in every order.
+  - The `timer` test checks that tasks keep making progress (the CPU wakes), and that there
+    are at most `2 × ticks + 2` rounds (the CPU sleeps).
   - A device whose reset waits for a tick is no work, so an idle CPU halts until
     that tick. The `udev-reset` case counts the turns of an idle kernel beside
     such a device.
@@ -267,6 +298,9 @@ cited below.
 - **I6. Unexpected vectors fail loudly.**
   - Both IDTs provide the exception gates. The NMI gate panics by name
     throughout boot and runtime.
+  - The handlers of a double fault and of an NMI each have a stack of 20 KiB, on each
+    CPU. So both report also when the kernel stack is used up, and an NMI during a double
+    fault does not overwrite its stack. Checked by the `double-fault` and `cpu-data` cases.
   - The final IDT handles COM1, timer, APIC error, spurious, and bound
     message vectors. An unbound external vector panics by number. All other
     I/O APIC pins and both PICs are masked. A message vector stays reserved
@@ -303,8 +337,9 @@ cited below.
     its runtime sets it.
   - A switch has a fixed order, with interrupts masked from its start until the
     new thread is back in its own code. The scheduler lock covers the first
-    step only.
-    1. Choose the new thread and set both states.
+    step, and then the last one.
+    1. Take the last look at the old thread, choose the new one, claim it, and set both
+       states (S4).
     2. `FXSAVE64`, if the old thread is a user thread that has not stopped.
     3. `FNINIT`, and directly after it `FXRSTOR64`, if the new one is a user
        thread. This also applies after the kernel thread.
@@ -313,7 +348,10 @@ cited below.
     5. For the same thread, set the kernel entry stack.
     6. Load the address space.
     7. Store the running thread and process.
-    8. Change the stack. The thread goes on where it was in the kernel.
+    8. Change the stack.
+    9. Drop the claim on the old thread, and look whether it can run again or has
+       stopped. Then the new thread goes on where it was in the kernel. A thread that
+       runs for the first time does this before it looks at its mark.
   - The save and the load never wait for a first use. The kernel thread has no
     area. A switch to it can leave the values of the last program in the
     registers, and no other program can read them there. None of the three instructions waits for a pending x87 error,
@@ -342,7 +380,8 @@ cited below.
     pointers, so neither is tested in a guest.
 - **I8 — Ring 3 enters the kernel on its own stack.** Interrupts and
   exceptions taken in ring 3, and the `int 0x80` trap gate, switch to `RSP0`:
-  the running thread's own guarded ring-0 stack, set on every switch.
+  the running thread's own guarded ring-0 stack, set on every switch in the TSS of
+  the running CPU.
   Syscalls run with interrupts enabled; they may take normal locks, because
   the timer never preempts ring 0 (S1) and no thread gives up the CPU while
   holding one (S2). Interrupts are masked only around the switch itself. A
@@ -747,6 +786,8 @@ and `handles` QEMU cases check these rules.
     every process that it dropped is gone.
   - The ended processes get one step each in turn. The place of each walk is in the
     process, so one with much to close holds up no other one.
+  - Whoever gives it work on another CPU nudges the boot CPU, where it runs (I4). It takes
+    a stopped thread only when no CPU claims it (S4).
   - It releases at most one reference in each step. It allocates nothing and
     needs no free slot of any table. Its lists are the tables themselves and a link
     in each process, so it needs no array that grows with them.
@@ -893,25 +934,33 @@ rules.
   that waits for a change (U8), the stop of a thread at its return to user mode (S4),
   timer preemption of ring 3, and the kernel thread's idle step or kernel waits. None
   of these holds a spin lock; the scheduler's own lock is released before the switch
-  saves or loads anything (I7), and switches run with interrupts disabled. On one CPU,
+  saves or loads anything (I7), and switches run with interrupts disabled. The last step
+  of a switch takes it once more, on the stack of the new thread. On one CPU,
   every lock is therefore deadlock-free. In a debug build a park, a switch, and the
   return to user mode panic if this CPU holds a lock (A6). Checked by the `smp-lock`
   case. A resumed syscall performs only its own work. All work for a stopped thread or
   an ended process runs in the reaper, on the kernel thread (O7).
 - **S3 — The kernel thread always gets a turn.** It is ready whenever it is
-  not running, so every round-robin cycle reaches it: it waits at most one
+  not running, so every round-robin cycle of the boot CPU reaches it: it waits at most one
   tick per ready user thread, which is 320 ms beside 32 busy ones. It runs user
   threads only from its idle step and kernel waits. The reaper runs in the same
   turn, after the user threads. It gives them the CPU again after the step in
   which a tick has come. O7 names the steps that can take longer.
 - **S4 — A thread stops in one place, and never frees its own stack.** Whatever
-  ends a thread only sets its mark. `scheduler::stop_if_marked` runs with
+  ends a thread only sets its mark, and an atomic copy of it that the thread reads without
+  a lock. A mark interrupts the CPU that claims the thread, or acts as a wake if none does. `scheduler::stop_if_marked` runs with
   interrupts masked before each entry to user mode: the first one, the end of
   each system call, the end of a page fault that waited, and a timer interrupt
   that switched threads. With a mark, the thread stores its exit record in its
   slot, becomes `Stopped`, and switches away for good without saving its vector
   state. It holds nothing but its stack by then (U9). The reaper frees the slot
-  and the stack from the kernel thread (O7). The other interrupt handlers need no
+  and the stack from the kernel thread (O7).
+  A CPU claims the thread that it switches to in the hold that chooses it. It drops the
+  claim in the last step of the switch away from that thread, on the next stack. Until
+  then no other CPU takes the thread, and the reaper does not see it. A wake, a mark, or a
+  byte that comes meanwhile finds it claimed, and the last step looks at the whole
+  condition of the wait again. Checked by the `smp-ipc` case at each point, and by a model
+  in the host tests of `cpu-state`. The other interrupt handlers need no
   check on one CPU: only other threads can mark a thread in user mode, and they
   run only after a switch.
 - **S5 — A process is taken apart after its threads have stopped.** The end of a
@@ -931,8 +980,10 @@ rules.
     no registrations.
   - The thread parks without a lock (`Block`). It goes on if it was woken, if it
     is marked, or if the condition of its `Block` holds: input is there, or the
-    tick has come. The scheduler looks at all three whenever it chooses the next
-    thread, so an event between the check and the park is kept.
+    tick has come. The hold that chooses the next thread looks at all three first, and
+    the thread goes on without a switch if one is true. So an event between the check and
+    the park is kept. The scheduler looks at them again in the last step of the switch, and
+    whenever it chooses a thread.
   - The deadline of `channel_call`, `object_wait`, `thread_wait`,
     `device_wait`, `atomic_wait`, and `wait_set_wait` is a time of the monotonic clock in nanoseconds.
     The call rounds it up to a tick once, before its first round, and later rounds use that
@@ -964,7 +1015,7 @@ rules.
     `threads`, `udev-reset`, and `futex` give their call every kind of deadline.
 - **S7 — Bounded structures.** 32 user threads (one per ring-0 stack, each with
   a save area of 528 bytes) plus the
-  kernel thread, in fixed arrays; no scheduler path allocates. `ThreadSet`, one
+  kernel thread, and the data of 8 CPUs, in fixed arrays; no scheduler path allocates. `ThreadSet`, one
   `u32`, holds each set of slots. So the end of a mapping looks
   at 32 records of waits at most, and a wake for a word at 32 for each thread that it wakes.
 - **W1. A wait for a word compares and registers in one hold of `OBJECTS`, and a wake

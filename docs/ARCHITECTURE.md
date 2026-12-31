@@ -63,16 +63,24 @@ serve. [Kernel ABI version](adr/0044-kernel-abi-version-and-entry-library.md)
 The scheduler runs up to 32 user threads, 16 of them in one process, and a kernel
 thread that runs the cooperative executor and idle
 loop. The 100 Hz local APIC timer preempts only ring 3. Blocking kernel paths switch
-explicitly and release their locks before switching. The kernel contains
+explicitly and release their locks before switching. A CPU claims the thread that it runs, and
+drops the claim in the last step of the switch away from it, so no other CPU can take the thread
+or free its stack before that. The kernel contains
 user faults by ending the offending program. [Exceptions and foreign
 execution](adr/0050-exceptions-and-foreign-execution.md) has the design of handlers in user
 space that can repair a fault. Its library `kernel/fault-port/` exists, and nothing calls it yet.
 
 Kernel locks are ticket locks, which CPUs get in the order in which they asked. Each lock
 has a rank, and a CPU takes them only in rising order. A debug build panics if a lock is taken
-out of order or in an interrupt handler, or held at a switch or at the return to user mode. The
-kernel uses one CPU. [Several CPUs behind one kernel lock](adr/0062-several-cpus.md) has the
-order and the design for more. [Invariant A6](invariants.md) has the present locks.
+out of order or in an interrupt handler, or held at a switch or at the return to user mode.
+[Invariant A6](invariants.md) has the present locks.
+
+The kernel uses one CPU. It already keeps the data of a CPU, its task state segment, and its
+emergency stacks once for each of up to 8 CPUs, and finds them by the index in the task register.
+The crate `cpu-state` has the claims of threads and the mask of idle CPUs. It also has the records
+that later say which CPUs can still use an address space. Nothing but its tests uses those yet.
+[Several CPUs behind one kernel lock](adr/0062-several-cpus.md) has the design for more CPUs and
+names what is built. [Invariants I4, I7, and S4](invariants.md) have the present rules.
 
 The threads of a process share its address space and its handle table, which has 256
 slots on the kernel heap. All programs together have 1,024 objects. A program
@@ -363,7 +371,7 @@ areas, including directories that only appear when they gain code.
 
 | Area | Allowed directories |
 | --- | --- |
-| `kernel/` | `src/`, `handle-table/`, `object-arena/`, `wait-set/`, `mapping-table/`, `message-queue/`, `fault-port/`, `cmos-rtc/`, `acpi-tables/`, `boot-handoff/`, `loader/` with `loader/core/` |
+| `kernel/` | `src/`, `handle-table/`, `object-arena/`, `wait-set/`, `cpu-state/`, `mapping-table/`, `message-queue/`, `fault-port/`, `cmos-rtc/`, `acpi-tables/`, `boot-handoff/`, `loader/` with `loader/core/` |
 | `system/` | `supervisor/`, `process/`, `filesystem/`, `networking/`, `identity/`, `device-manager/`, `logging/`, `shell/`, `utilities/`, `linux/` for the Linux service |
 | `drivers/` | `storage/`, `network/`, `usb/`, `display/`, `virtio/` |
 | `runtime/` | `native/`, `targets/` for the target files of programs, `libc/`, `posix/` |
@@ -381,7 +389,7 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
 | `arch/` | Target-selected interface and machine operations. The check allows `x86_64/` and `aarch64/`. The `aarch64/` adapter implements entry, emergency serial, exceptions, halt, and QEMU test exit. |
 | `boot/` | Axiom boot data and common initialization order. The target adapter owns the loader configuration. |
 | `memory/` | Frames, the pages of memory objects, paging policy, and heap. |
-| `scheduler/` | Thread scheduling, the save areas for vector state, timer ticks, and cooperative tasks. |
+| `scheduler/` | Thread scheduling, the switch and its last step, the data of each CPU, idle CPUs and the waits of the kernel thread, the save areas for vector state, timer ticks, and cooperative tasks. |
 | `objects/` | Object arena, handles, object lifetime, and address spaces with their mappings. |
 | `capabilities/` | Rights and delegation policy beyond handle tables. |
 | `ipc/` | Channels, events, and shared-memory grants. |

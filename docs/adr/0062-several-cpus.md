@@ -16,6 +16,8 @@ lock. This record keeps all of that and says how.
 | Part | State |
 | --- | --- |
 | Ticket locks with ranks, one relax function, and the checker of debug builds, for one CPU | Decided here and built. The relax function answers no request yet. The lock of the input consumer and that of an interrupt source do not exist yet and get their ranks when they are built. |
+| Step 2 of the [order of work](#order-of-work), for one CPU: the index of a CPU in its task register, a TSS and two emergency stacks for each of 8 CPUs, `CR0.WP` and the PAT, the claim and the last step, the copy of the mark, the idle mask, and work for the kernel thread | Decided here and built |
+| The two roots and the counters | Built and tested in the crate `cpu-state`. The kernel does not use them yet. |
 | Everything else below, unless a row names other work | Decided here, not built |
 | Run queues for each CPU, and finer locks | Later, with the performance gate, if its measurements ask for them |
 | Affinity, CPU limits, classes, and which wake takes the CPU from a program | Later, with jobs and quotas in the Service boundary stage |
@@ -165,6 +167,12 @@ wrong there, it halts.
 
 Kernel code is not preempted, so the index stays valid until the thread gives up the CPU.
 
+Today the block holds the current thread and process, the slot of the thread that the CPU is leaving, and
+in debug builds the locks that it holds. The APIC ID and the TSS are in tables of their own with the same
+index. The claims are under the scheduler lock, with a place for each thread. The other fields come with
+the step that reads them: the roots and counters with 3a and 5b, the port ranges with the ports of ADR
+0060, and the count of ticks and the idle stacks with 5a.
+
 | Item | Rule |
 | --- | --- |
 | GDT and IDT | One of each, shared, not changed after boot except for the busy bits. The GDT needs 22 places, because a TSS descriptor takes two. |
@@ -299,8 +307,9 @@ and step 4 sees it.
 
 ### Idle CPUs
 
-A bit mask says which CPUs are idle. With interrupts off, an idle CPU does this. After a switch it starts
-at 2, because the switch has looked.
+A bit mask says which CPUs are idle. With interrupts off, an idle CPU does this. After a switch it can
+start at 2 if interrupts stay off, because the switch has looked. The kernel thread always starts at 1. When
+its turn comes, it turns interrupts on and lets the reaper run, so an earlier look says nothing any more.
 
 1. It looks for work. If there is some, it leaves.
 2. It sets its bit, notes whether the bit was clear, makes a full fence, and looks again. If there is
@@ -325,21 +334,34 @@ on which the thread is parked. That goes, because a parked thread has no CPU her
 Only the boot CPU can do it. **Whoever has such work stores it, makes a full fence, and nudges the boot
 CPU if its bit is set.** The bit stays set, because a clear one would mean that a user thread is ready.
 The sources are the last step of a switch that left a stopped thread, a process or another object that
-goes onto the reaper's list, a turn that is handed to the kernel thread, and a kernel wake from another
-CPU, which sets the wake flag.
+goes onto the reaper's list, a device whose reset begins, a turn that is handed to the kernel thread, and
+a kernel wake from another CPU, which sets the wake flag. A device that only waits for a tick is no work.
 
 The kernel thread halts in three places. Each follows the steps above with the bit of the boot CPU.
 
 | Place | Looks for |
 | --- | --- |
 | Idle step | The wake flag, which the look clears in one operation; user threads; the reaper's work |
-| Wait for the end of a process, or for the reaper | Its own condition; user threads; the reaper's work |
+| Wait for the end of a process, or for the reaper | User threads; the reaper's work |
 | Wait for the turn of the file system | Whether it is the owner; user threads |
 
-**The wake flag belongs to the idle step alone.** Every interrupt of the boot CPU sets it, so a wait that
-looked at it would never halt. The idle step no longer clears it after the halt, which could wipe out a
-wake from another CPU. A wait looks at its condition inside the steps, with interrupts off. The last wait
-does not look at the reaper's work, because the reaper can need the same turn.
+**A look does not take the kernel lock.** Interrupts are off, and the boot CPU counts the time. Its APIC
+keeps one tick meanwhile and loses the next one, so two looks in a row have to end within the 10 ms between
+two ticks. The relax function does not help here, because it answers confirmations and not interrupts. With 8
+CPUs a look can wait for 7 holds. At 1 ms each, which is what step 3a allows, two looks could take 14 ms.
+So the kernel thread looks for the end of a process between two waits, with interrupts on. Only the reaper
+can settle a process or drop its last reference, and that is the kernel thread itself, so nothing is missed.
+Whether it owns the turn of the file system has to be readable without the kernel lock too (step 4).
+
+The other locks of a look are those of the scheduler, the reaper's list, and the closed wait sets, which are
+held for a few steps, and `PCI`. A hold of `PCI` reads or writes a few registers. The longest one gives out a
+device and makes its object, which can wait for `MEMORY`. Step 3a measures this hold with the others and
+moves the object out of it if it is too long.
+
+**The wake flag belongs to the idle step alone.** Every tick and every device interrupt of the boot CPU
+sets it, so a wait that looked at it would never halt. The idle step no longer clears it after the halt, which
+could wipe out a wake from another CPU. The last wait does not look at the reaper's work, because the reaper
+can need the same turn.
 
 ### Ending threads on other CPUs
 
@@ -694,12 +716,17 @@ limit of the harness.
 | `smp-lock` | A wrong order, a park with a lock, and a confirmation under a lock or with interrupts off each panic with the names. | The checker off |
 | `smp-lock` | A holds the lock. B asks for it, and C asks only after the relax function has reported B. A releases it and takes it again at once. The order is B, C, A, in each of 1,000 rounds. | A lock without a queue |
 
-The rows for steps 3a to 4 run first on one CPU, where a hook gives up the CPU at the critical point. The
+The rows for steps 3a to 4 run first on one CPU, where a hook gives up the CPU at the critical point.
+Step 2 has built `smp-ipc` for one CPU, where a hook does what another CPU would do. It covers the window
+between the save and the last step, the wake directly before the hold, the mark before the first turn, the
+wake flag, and a wake at each point of the idle steps. A CPU that never runs stands for the idle one that
+gets the nudges. A case of its own, `cpu-data`, checks the registers that the kernel sets itself, a write
+to a read-only page, and both emergency stacks, also with an NMI during a double fault. The
 older cases run with four CPUs too. Blocked receive, exit, faults, and teardown run with one and four.
 `acpi-tables` gets host tests with short, repeated, disabled, and too many entries.
 
 **Models.** No case can show that a full fence is missing, because QEMU's emulation adds its own. The
-crate `cpu-state` has two models as host tests, without a dependency. They run every order of the steps.
+crate `cpu-state` has three models as host tests, without a dependency. They run every order of the steps.
 
 - **Fences:** the roots and the idle bit on two CPUs whose stores reach memory late. It fails without any
   one fence, if "has" is read before "loading", if "loading" is cleared before "has" is stored, and if
@@ -708,8 +735,14 @@ crate `cpu-state` has two models as host tests, without a dependency. They run e
   makes two threads ready or two wakers at once. It fails without any one of the rules on taking a bit,
   passing on, and what step 2 sees.
 
-First versions of about 100 and 130 lines pass the rules as written above in under a second. They check
-the rules and not the code, and only the order of x86-64. The rest needs a reader.
+- **Switches:** a thread that parks or stops, beside a CPU that wakes or marks it, another one that takes
+  threads, and the reaper, which sleeps until it is told. It fails if the claim is dropped before the save,
+  if the last step wakes nobody, looks only at the state, or does not tell the reaper, if a park takes two
+  holds, and if the reaper takes a claimed thread.
+
+They run in about 2 seconds together, and a test expects that each wrong variant named here fails. They
+check the rules, and only the order of x86-64. The code of the crate has tests of its own. The rest needs
+a reader.
 
 **The harness.** `tools/qemu-env.sh` passes `-smp` and `-accel tcg,thread=multi` explicitly for x86-64,
 and each result line names both. With `thread=single` one spinning CPU uses its whole share of one host
@@ -723,14 +756,14 @@ missing request, but it does not show store reordering or real timing.
 
 ### Not checked
 
-- Real hardware, KVM, and an AMD CPU. Only the locks and their checker have been built in the kernel, and
-  they ran on one CPU.
+- Real hardware, KVM, and an AMD CPU. Steps 1 and 2 have been built in the kernel, and they ran on one
+  CPU. What needs a second one is shown by hooks, by the models, and by host tests on real threads.
 - AMD's manual could not be opened. That a fault does not have to drop an old translation there is second
   hand, and so are its rules for start-up interrupts.
 - That the firmware leaves a free frame below 1 MiB, and that it sets the memory types of all CPUs alike,
   as Intel asks.
 - What QEMU's MADT holds, and QEMU 8.2 with four CPUs. CI uses that version.
-- The cost of `str`, a nudge, and a confirmation, and whether QEMU's emulation can keep an old
+- The cost of `str` on hardware, of a nudge, and of a confirmation, and whether QEMU's emulation can keep an old
   permission. The case uses a hook for that reason.
 
 ## Sources

@@ -157,8 +157,10 @@ pub(crate) fn drive_until_gone(id: ObjectId) {
         return;
     }
 
+    // Only the reaper drops the last reference, so nothing changes between this look and
+    // the next wait.
     while with_objects(|arena, _| arena.get(id).is_ok()) {
-        scheduler::kernel_yield();
+        scheduler::kernel_wait(|| false);
     }
 }
 
@@ -463,6 +465,7 @@ fn enqueue(arena: &mut ObjectArena, id: ObjectId) {
     if let Some(last) = last {
         process(arena, last).teardown.next = Some(id);
     }
+    scheduler::work_for_kernel_thread();
 }
 
 /// Takes the first process off the list.

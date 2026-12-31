@@ -9,8 +9,7 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::scheduler::clock;
-use crate::{arch, scheduler};
+use crate::scheduler::{self, clock};
 
 /// A unit of cooperative kernel work.
 pub(crate) trait Task {
@@ -51,11 +50,19 @@ impl From<SpawnError> for abi::AxiomError {
     }
 }
 
-/// Set by interrupt handlers to request another executor round.
+/// Set by interrupt handlers to request another executor round. Only [`idle`] looks at
+/// it and clears it. Every tick and every device interrupt of the boot CPU sets it, so
+/// another wait that did would never halt.
 static WAKE: AtomicBool = AtomicBool::new(false);
 
-/// Requests another executor round. Interrupt-safe: one atomic store.
+/// Requests another executor round. Interrupt-safe: it takes no lock.
 pub(crate) fn wake() {
+    wake_here();
+    scheduler::work_for_kernel_thread();
+}
+
+/// The same for a caller that knows it is on the boot CPU, where nobody has to be nudged.
+pub(crate) fn wake_here() {
     WAKE.store(true, Ordering::Release);
 }
 
@@ -127,22 +134,15 @@ impl<'a, const N: usize> Executor<'a, N> {
     }
 }
 
-/// Waits for a reason to run another round: runs user threads if any can
-/// run (returning when the kernel thread's turn comes round again),
-/// otherwise sleeps until an interrupt. The wake flag is checked with
-/// interrupts disabled, and the architecture re-enables them together with
-/// the wait, so a wake that races the check is never lost.
-fn idle() {
-    arch::disable_interrupts();
-    if WAKE.swap(false, Ordering::Acquire) {
-        arch::enable_interrupts();
-        return;
-    }
-    if scheduler::run_user_threads() {
-        return;
-    }
-    arch::enable_interrupts_and_wait();
-    // The interrupt that ended the halt has been handled; the round that
-    // follows serves its wake request.
-    WAKE.store(false, Ordering::Relaxed);
+/// Takes the request for another round, if there is one. One operation reads the flag
+/// and clears it, so a wake that comes after a halt is not lost.
+pub(crate) fn take_wake() -> bool {
+    WAKE.swap(false, Ordering::Acquire)
+}
+
+/// Waits for a reason to run another round: a wake, or a turn of the user threads and
+/// the reaper, which ends when the kernel thread's turn comes round again. Otherwise the
+/// CPU sleeps until an interrupt.
+pub(crate) fn idle() {
+    scheduler::kernel_wait(take_wake);
 }

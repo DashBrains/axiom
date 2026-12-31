@@ -1,14 +1,12 @@
 //! System calls: the dispatcher and the helpers every syscall
 //! shares (U6, U7).
 //!
-//! The scheduler records the running process here on every switch. Syscalls run
-//! on the thread's own kernel stack and are never preempted (S1). `read`,
+//! The scheduler knows the process that runs on this CPU. Syscalls run on
+//! the thread's own kernel stack and are never preempted (S1). `read`,
 //! `sleep`, `wait`, `receive`, `wait_any`, `object_wait`, `channel_call`,
 //! `thread_wait`, `device_wait`, `atomic_wait`, and `wait_set_wait` can block. A call with a
 //! buffer can also wait for an absent page. A thread releases its locks before it
 //! waits or gives up the CPU (S2).
-
-use core::sync::atomic::{AtomicU32, Ordering};
 
 use abi::{AxiomError, Handle, Rights, syscall};
 use object_arena::ObjectId;
@@ -60,23 +58,6 @@ pub(crate) fn wake_as(process: ObjectId, args: [u64; 3]) -> Result<u64, CallErro
     atomic::wake(process, address, count, flags)
 }
 
-/// The running process (raw `ObjectId`; 0 = none).
-static CURRENT_PROCESS: AtomicU32 = AtomicU32::new(0);
-
-/// Records the running process (raw `ObjectId`; 0 = none). Called by the
-/// scheduler on every switch, with interrupts disabled.
-pub(crate) fn set_running(process: u32) {
-    CURRENT_PROCESS.store(process, Ordering::Release);
-}
-
-/// The running process. `None` on the kernel thread.
-pub(crate) fn running_process() -> Option<ObjectId> {
-    match CURRENT_PROCESS.load(Ordering::Acquire) {
-        0 => None,
-        raw => Some(ObjectId::from_raw(raw)),
-    }
-}
-
 /// Dispatches a decoded user call on the running thread's kernel stack.
 /// IRQs may run during a call. The timer leaves the call running (S1),
 /// and the call releases every lock before yielding (S2).
@@ -91,7 +72,7 @@ pub(crate) fn handle(number: u64, args: [u64; 6]) -> (u64, u64) {
 
 fn dispatch(number: u64, args: [u64; 6]) -> Result<u64, CallError> {
     let [arg0, arg1, arg2, arg3, arg4, _] = args;
-    let process = running_process().ok_or(AxiomError::Busy)?;
+    let process = scheduler::running_process().ok_or(AxiomError::Busy)?;
     if number >= syscall::PROVISIONAL {
         return provisional(process, number, args);
     }

@@ -6,26 +6,30 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::order::LockName;
+use crate::scheduler::cpu;
 
 /// What the checker knows about one CPU. Only that CPU uses it, and its handlers
 /// leave `held` as it is, so no access needs an ordering.
-struct CpuLocks {
+pub(crate) struct CpuLocks {
     /// The locks that the CPU holds: a [`bit`] for each.
     held: AtomicU32,
     /// How many interrupt handlers the CPU is in, one inside the other.
     handlers: AtomicU32,
 }
 
-/// The state of the running CPU. There is one CPU.
+/// The state of the running CPU.
 fn this_cpu() -> &'static CpuLocks {
-    static BOOT_CPU: CpuLocks = CpuLocks {
-        held: AtomicU32::new(0),
-        handlers: AtomicU32::new(0),
-    };
-    &BOOT_CPU
+    &cpu::this().locks
 }
 
 impl CpuLocks {
+    pub(crate) const fn new() -> Self {
+        Self {
+            held: AtomicU32::new(0),
+            handlers: AtomicU32::new(0),
+        }
+    }
+
     /// A lock that the CPU holds and that has at least this rank.
     fn held_from(&self, rank: u8) -> Option<LockName> {
         let held = self.held.load(Ordering::Relaxed);

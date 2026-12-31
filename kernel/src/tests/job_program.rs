@@ -80,12 +80,10 @@ impl JobProgram {
     #[cfg(feature = "test-futex")]
     pub(super) fn reply_without_interrupt(&mut self, job: &str) -> Result<String, AxiomError> {
         self.reply_with(|| {
-            crate::arch::disable_interrupts();
-            let progressed = scheduler::run_user_threads();
-            if !progressed {
-                crate::arch::enable_interrupts();
-                panic!("job {job:?} parked all its threads without a reply");
-            }
+            assert!(
+                scheduler::run_ready(),
+                "job {job:?} parked all its threads without a reply"
+            );
         })
     }
 

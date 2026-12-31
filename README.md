@@ -395,6 +395,8 @@ Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 | `threads` | 159 checks on programs with several threads: the registers, stack, and thread pointer of a new thread; the first thread leaves first, and the last one ends the process with 0; one of three threads faults; `exit` beside a created thread and beside threads in each kind of wait; 200 threads in turn without a handle; the last handle to a created thread; several threads wait for one; a wait with every kind of deadline; `object_wait` until a thread or a process has settled, also by a fault, which is not before the last thread has stopped; each thread keeps its thread pointer over 50 switches; loads, stores, and jumps beside a map, protect, and unmap, also while the changes repeat; a call whose output lies in a changing range; two threads that change one range, create memory objects, use one endpoint, read one file, or wait for one child; a handle that another thread closes during a wait; a `spawn` beside the end of its process; counts at baseline after each group | 33 |
 | `threads-negative` | 61 checks on refusals of the thread calls: a version 1.0 program has none of them; each row of the failure tables and pairs of rows, where the first one wins; 16 threads in a process, 32 in the system, no free object, and no free handle; missing rights; no message and no grant carries a thread; a refused call changes nothing | 33 |
 | `smp-lock` | Nine boots for the order of the kernel locks. Boot 1: two locks in order, a replaced hook, which locks this CPU holds, and which code is an interrupt handler. Boots 2 to 9 make one mistake each: a lock out of order, two locks of one rank, a lock held at a park, at a switch, and at the return to a program, a lock in an interrupt handler, once while the console is locked, and a lock that the CPU already holds. A debug kernel panics with the names of the locks. A release kernel has no checker and goes on. | 33, then 35 (33 in release) |
+| `cpu-data` | Four boots for what the kernel keeps and sets for each CPU. Boot 1: the index of the CPU, write protection, and the memory types, all of which a hook had changed before the kernel set them, global pages, which stay on, and two emergency stacks of its own for each CPU. Boot 2: the kernel cannot write to a constant. Boot 3: an NMI without a usable stack reports. Boot 4: so does a double fault, and an NMI during it leaves its stack alone. | 33, then 35 |
+| `smp-ipc` | 21 checks on one CPU, where a hook does what another CPU would do: a thread is woken, marked, gets its byte, or stops between the save of its registers and the last step of the switch, and no other CPU can take it before that step; a new thread that is marked before its first turn; a wake directly before a park; a thread, an input byte, a mark, a wake of the kernel thread, and the end of a process at each point between two looks of an idle CPU, with the timer stopped; a wait of the kernel thread halts after each look that finds nothing; the number of idle CPUs that are woken, also by a wake of three threads and by the start of one; the nudge of the CPU whose thread is marked, and none for a thread that has stopped; a closed wait set, a stopped thread, an ended process, and a wake each tell the kernel thread, but the same call for the reset of a device is not checked; one last step for each switch; counts at baseline after each group | 33 |
 | `thread-program` | 21 checks with `threadtest`, an ordinary program that only this image contains: closures as threads take values and return them; 200 threads in turn; threads that start and join threads at once; the size of a stack and the guard page below it; a start without handle slots, addresses, ranges, or threads left, which drops the closure and leaves nothing; live detached threads retain their handles, and a later operation reclaims threads that returned; a thread that leaves with `thread_exit`; a thread that joins itself; a stack overflow, a frame that is larger than the guard page, a panic, and an `exit` in one thread end the program | 33 |
 | `tls` | 17 checks on thread-local variables in three programs that only this image contains: variables with data and with zeros and an alignment of 64, variables with zeros only, and variables with an alignment of 4,096; the initial values and the thread pointer in the first thread and in four others at once, each with its own copy; the same counts afterward; four threads that divide with rounding modes of their own, beside Rust code that rounds to nearest; two programs that keep different sums in SSE registers while each is switched in 50 times | 33 |
 | `futex` | 283 checks on threads that wait for a word in memory, most of them for a private wait and for one through the memory object: a store and a wake before the call, and between the check and the park; two programs that have one object at different addresses; words, pages, addresses, and programs that must not meet; the number of threads that a wake takes, and their order; 30 threads at one word; a thread that has to stop, before and after a wake chose it; every kind of deadline; an unmap, a protect, and a new use of the address, before the thread runs; changes elsewhere, closed and moved handles, which must not wake it; a change that is not finished; a page that is absent, leaves, comes back with another value, comes late, or never comes; the last handle to the object; the other kinds of wait beside it; bad addresses, flags, values, and counts; a program of version 1.0; an ordinary program that uses the calls of the runtime; mutex contention and its syscall-free fast path, condition notifications, one-time initialization, and detached-thread cleanup; counts at baseline after each group | 33 |
@@ -408,13 +410,13 @@ one data disk, which is never rebuilt between their boots (logs
 `target/test-serial-CASE-N.log` for boot N > 1). Their interactive boots
 use the `disk` image (the kernel shell).
 
-The `shell`, `input`, `userland`, and `smp-lock` cases drive the guest over a FIFO. The
+The `shell`, `input`, `userland`, `smp-lock`, and `cpu-data` cases drive the guest over a FIFO. The
 shell case sends each line only after the previous `axiom> ` prompt appears,
 and waits for the asynchronous `usermode: exited` report and the prompt after
 it. The input case sends its line once the guest reports its reader blocked.
-The `smp-lock` case sends the number of a step at each boot.
+The `smp-lock` and `cpu-data` cases send the number of a step at each boot.
 The userland case waits for the next `axiom> ` or `axiom$ ` prompt, as
-appropriate (`AXIOM_STEP_TIMEOUT`, default 30 s per step). All four check
+appropriate (`AXIOM_STEP_TIMEOUT`, default 30 s per step). All five check
 the full transcript.
 
 Every case also requires exactly one boot banner on its checked output.
@@ -515,7 +517,7 @@ kernel/                     the kernel crate (built for x86_64-unknown-none by d
   src/boot/                 boot data and initialization order
   src/memory/               frames, pages of memory objects, kernel paging, heap
   src/synchronization/      the kernel's lock type, the lock order, and its checker for debug builds
-  src/scheduler/            preemptive scheduler, timer ticks, cooperative executor
+  src/scheduler/            preemptive scheduler, the switch, data of each CPU, idle CPUs, timer ticks, cooperative executor
   src/objects/              object arena, kernel handles, object lifetimes, address spaces
   src/syscall/              int 0x80 dispatch and user-memory validation
   src/ipc/                  channel endpoints: pairs, queued handles, waiter wakeups
@@ -526,6 +528,7 @@ kernel/                     the kernel crate (built for x86_64-unknown-none by d
   src/tests/                QEMU test cases (test images only)
   handle-table/             no_std bounded handle table with generation/kind/rights checks (host-tested)
   object-arena/             no_std reference-counted object arena (host-tested)
+  cpu-state/                no_std claims of threads, idle CPUs, and confirmations of several CPUs, with models of their steps (host-tested)
   wait-set/                 no_std entries of wait sets, with their lists (host-tested)
   fault-port/               no_std rules for stopped threads and their tickets, not used yet (host-tested)
   mapping-table/            no_std table of the ranges of an address space (host-tested)

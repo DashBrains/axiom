@@ -1,5 +1,7 @@
 //! Platform fixtures and termination for QEMU test images.
 
+#[cfg(feature = "test-cpu-data")]
+pub(crate) mod cpu_data;
 pub(crate) mod programs;
 #[cfg(feature = "test-fpu-preempt")]
 pub(crate) mod vector;
@@ -17,6 +19,27 @@ pub(crate) fn enter_each_handler() -> [u8; 6] {
     let binding = super::message_interrupts::message_interrupt().expect("a free vector");
     let device = u8::try_from(binding.message().data).expect("a vector");
     super::interrupts::enter_each_handler(device)
+}
+
+/// An interrupt that ends a halt, and whose handler wakes nobody.
+#[cfg(feature = "test-smp-ipc")]
+pub(crate) fn interrupt_self() {
+    super::interrupts::send_to_self(super::interrupts::ERROR_VECTOR);
+}
+
+/// The interrupt of the serial port, without a byte in the port.
+#[cfg(feature = "test-smp-ipc")]
+pub(crate) fn serial_interrupt() {
+    super::interrupts::send_to_self(super::interrupts::COM1_VECTOR);
+}
+
+/// Runs `work` without timer interrupts. The one before it can be pending no more.
+#[cfg(feature = "test-smp-ipc")]
+pub(crate) fn with_timer_stopped<R>(work: impl FnOnce() -> R) -> R {
+    super::interrupts::stop_timer();
+    let result = work();
+    super::interrupts::resume_timer();
+    result
 }
 
 /// Address outside the user window for buffer and ELF validation cases.

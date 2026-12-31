@@ -692,6 +692,20 @@ These notes cover the implementation through 0.8.0. The
   APIC uses. Each of the others
   makes one mistake with a lock, and a debug kernel has to panic with the names. The same mistakes do
   no harm in a release kernel, which has no checker, so there the case expects the boot to go on.
+- `cpu-data` boots four times, also with the number of a step. Before the kernel sets up the CPU,
+  a hook clears write protection, changes the memory types, turns global pages on, and loads the task
+  register of another CPU. So the case shows what the kernel sets itself and not what the loader left.
+- `smp-ipc` has one CPU. `at` in `kernel/src/tests/smp_ipc.rs` is called at each point of a switch
+  and of the idle steps, and a check plans what happens at one of them. A nudge of this CPU becomes a
+  real interrupt. CPU 1 never runs. A check sets its bit in the idle mask and counts its nudges. Most
+  checks stop the timer, so a lost wake hangs the case until the limit of the harness. The boot CPU never
+  nudges itself for the kernel thread, so the case counts the calls of `work_for_kernel_thread`.
+- The host tests of `kernel/cpu-state/` run small models of the idle steps, the switch, and the
+  request for a confirmation in every order. Each model also has wrong variants, and a test expects
+  that every one of them fails. If you change a rule of the crate, change the model with it.
+- Wait on the kernel thread with `scheduler::kernel_wait`. It looks at the condition with interrupts
+  off, before each halt and after it. Never look at the wake flag of the executor there, and do not take
+  the kernel lock. Look at an object between two waits, if only the kernel thread changes it.
 - The feature `proxy-siblings` lets a proxy have more threads. `Proxy::sibling`
   creates one that takes calls through a mailbox of its own, so two calls of one
   process can wait beside each other. `turns_until` runs user threads until a state

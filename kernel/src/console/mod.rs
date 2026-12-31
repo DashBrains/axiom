@@ -94,14 +94,18 @@ fn push_input(byte: u8) {
     feature = "test-stop",
     feature = "test-delegate-end",
     feature = "test-last-close",
-    feature = "test-threads"
+    feature = "test-threads",
+    feature = "test-smp-ipc"
 ))]
 pub(crate) fn inject_input(bytes: &[u8]) {
+    let were_enabled = crate::arch::interrupts_enabled();
     crate::arch::disable_interrupts();
     for &byte in bytes {
         push_input(byte);
     }
-    crate::arch::enable_interrupts();
+    if were_enabled {
+        crate::arch::enable_interrupts();
+    }
 }
 
 /// Whether input is waiting in the ring.

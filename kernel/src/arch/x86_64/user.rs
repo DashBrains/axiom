@@ -315,7 +315,7 @@ extern "sysv64" fn syscall_trampoline(frame: &mut SyscallFrame) {
 
 /// The first turn of a thread, before it has been in user mode.
 extern "sysv64" fn before_first_entry() {
-    crate::scheduler::stop_if_marked();
+    crate::scheduler::begin_first_turn();
 }
 
 /// Saves the current kernel context on the current stack and its stack
@@ -351,7 +351,7 @@ pub(crate) unsafe extern "sysv64" fn switch_context(save: *mut u64, load: u64) {
 }
 
 /// First code of a new user thread, reached by `switch_context`'s `ret` with
-/// interrupts masked: checks whether the thread has to stop, loads the argument
+/// interrupts masked: ends the switch, checks whether the thread has to stop, loads the argument
 /// registers, clears the rest, and `iretq`s to ring 3. The 11 words above `rsp`
 /// leave it 8 bytes off the alignment that a `call` needs.
 #[unsafe(naked)]
