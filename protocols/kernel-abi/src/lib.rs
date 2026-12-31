@@ -178,10 +178,12 @@ pub enum ObjectKind {
     DevicesRoot = 30,
     /// One assigned device, for one use ([`crate::device`]).
     Device = 31,
+    /// One interrupt of a device, for its driver ([`crate::device`]).
+    Interrupt = 32,
 }
 
 impl ObjectKind {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Task,
         Self::Channel,
         Self::MemoryRegion,
@@ -195,6 +197,7 @@ impl ObjectKind {
         Self::WaitSet,
         Self::DevicesRoot,
         Self::Device,
+        Self::Interrupt,
     ];
 
     pub const fn from_u8(value: u8) -> Option<Self> {
@@ -212,6 +215,7 @@ impl ObjectKind {
             24 => Some(Self::WaitSet),
             30 => Some(Self::DevicesRoot),
             31 => Some(Self::Device),
+            32 => Some(Self::Interrupt),
             _ => None,
         }
     }
@@ -232,6 +236,7 @@ impl ObjectKind {
             Self::WaitSet => 10,
             Self::DevicesRoot => 11,
             Self::Device => 12,
+            Self::Interrupt => 13,
         }
     }
 }
@@ -642,11 +647,11 @@ pub mod syscall {
     pub const DEVICE_ASSIGN: u64 = PROVISIONAL + 22;
     /// `device_start(device)`: makes the caller's process the driver of a device
     /// that is ready (the handle needs `WRITE`). Only the driver can use the
-    /// device, which answers to its memory addresses from now on. It answers to
-    /// its ports too, if no other device can have one of them. `Busy` while the
-    /// device is preparing, `AlreadyExists` if it has a driver, `NotFound` once
-    /// it is stopping, ended, or stuck, and `Unavailable` if the device does not
-    /// take what the kernel writes.
+    /// device. From now on it answers to its memory addresses, can use memory, and
+    /// can send the interrupts of `interrupt_create`. It answers to its ports too, if
+    /// no other device can have one of them. `Busy` while the device is preparing,
+    /// `AlreadyExists` if it has a driver, `NotFound` once it is stopping, ended, or
+    /// stuck, and `Unavailable` if the device does not take what the kernel writes.
     pub const DEVICE_START: u64 = PROVISIONAL + 23;
     /// `device_stop(device)`: ends the use of the device, for any process with
     /// the handle (it needs `ADMIN`). The kernel resets the device, see
@@ -677,6 +682,26 @@ pub mod syscall {
     /// table of the device, and `Unsupported` for pages that the kernel cannot
     /// give out.
     pub const DEVICE_MEMORY: u64 = PROVISIONAL + 27;
+    /// `interrupt_create(device, index)`: returns a handle to one interrupt of the
+    /// device (the handle needs `WRITE`, and the caller's process must be the
+    /// driver). `index` is the function times 65,536 plus the entry of its MSI-X
+    /// table. The new handle has only `READ`, so it can be neither copied nor sent.
+    /// `NotFound` if the device is not running or has no such entry,
+    /// `AccessDenied` for another process, `AlreadyExists` if the entry has an
+    /// interrupt, `OutOfMemory` also over
+    /// [`crate::device::MAX_INTERRUPTS`], and `Unavailable` if the device does
+    /// not take what the kernel writes.
+    pub const INTERRUPT_CREATE: u64 = PROVISIONAL + 30;
+    /// `interrupt_wait(interrupt, seen, deadline)`: acknowledges the first `seen`
+    /// deliveries, blocks until there are more, and returns their number (the
+    /// handle needs `READ`). The count starts at 0 and only grows. The kernel
+    /// stops the interrupt at the second delivery that is not acknowledged, and a
+    /// wait with the whole count lets it go on. `NotFound` once the device is not
+    /// running, `InvalidArgument` if `seen` is above the count, and `Busy` if
+    /// another thread waits. A higher count is returned also after the deadline
+    /// (see [`crate::clock`]), and a call that ends with `TimedOut` has
+    /// acknowledged `seen`.
+    pub const INTERRUPT_WAIT: u64 = PROVISIONAL + 31;
     /// `clock_read(clock)`: returns the value of [`crate::clock::MONOTONIC`]
     /// or [`crate::clock::UTC`] in nanoseconds. `Unavailable` if the wall clock
     /// has no date, and `InvalidArgument` for any other clock.
@@ -1129,7 +1154,8 @@ pub mod fs {
 ///   it. `spawn` puts it at the top of the stack;
 /// - every other general register, and the thread pointer, 0.
 ///
-/// A program of version 1.0 has no start record. It starts with:
+/// This holds from version 1.16 on. A program of version 1.0 has no start record. It
+/// starts as below, and so did the programs of 1.1 to 1.15, which no later kernel runs:
 /// - `rdi`, `rsi`, `rdx`, `rcx`: the handles its parent granted, in order
 ///   (0 where none was granted; 0 is never a valid handle);
 /// - `r8`, `r9`: the address and length of its argument bytes, copied just
@@ -1368,6 +1394,10 @@ mod tests {
             ],
             [85, 86, 87, 88, 89, 90, 91]
         );
+        assert_eq!(
+            [syscall::INTERRUPT_CREATE, syscall::INTERRUPT_WAIT],
+            [94, 95]
+        );
         assert_eq!([syscall::CLOCK_READ, syscall::CLOCK_INFO], [97, 98]);
         assert_eq!([syscall::ATOMIC_WAIT, syscall::ATOMIC_WAKE], [99, 100]);
         assert_eq!(syscall::OBJECT_WAIT, 101);
@@ -1450,7 +1480,7 @@ mod tests {
         for retired in RETIRED {
             assert!(!numbers.contains(&retired), "{retired} is used again");
         }
-        assert_eq!(numbers.len(), 66);
+        assert_eq!(numbers.len(), 68);
         assert_eq!(numbers.first(), Some(&syscall::WRITE));
         assert_eq!(numbers.last(), Some(&syscall::WAIT_SET_WAIT));
     }
@@ -1503,14 +1533,15 @@ mod tests {
         assert_eq!(ObjectKind::from_u8(23), None);
         assert_eq!(ObjectKind::from_u8(25), None);
         assert_eq!(ObjectKind::from_u8(29), None);
-        assert_eq!(ObjectKind::from_u8(32), None);
+        assert_eq!(ObjectKind::from_u8(33), None);
         assert_eq!(
             [
                 ObjectKind::WaitSet as u8,
                 ObjectKind::DevicesRoot as u8,
                 ObjectKind::Device as u8,
+                ObjectKind::Interrupt as u8,
             ],
-            [24, 30, 31]
+            [24, 30, 31, 32]
         );
     }
 

@@ -205,6 +205,7 @@ cited below.
   | 6 | The kernel heap |
   | 7 | The scheduler, the kernel stack slots, the lists of ended processes and of closed wait sets, and the locks of test kernels |
   | 8 | The console and the screen |
+  | 9 | An interrupt source: the owner, the acknowledgment, and the mask of one vector |
 
   - Every lock is a `synchronization::Lock`. `Lock::new` takes a `LockName`, and a name
     without a rank does not compile. `clippy.toml` refuses the lock types of `spin` in the
@@ -223,12 +224,17 @@ cited below.
   - Nothing is taken under the locks of rank 7, although the console has a higher rank: a
     program on another CPU would wait for the serial port with them. The global allocator
     takes only the heap lock. The checker does not know these two rules.
+  - The lock of an interrupt source is held with interrupts off, for a few steps that take no
+    other lock. It is the only lock that a handler takes from ring 0 (I3).
   - `spin::Once` has no rank, and a CPU that waits for one checks nothing. Each is
     initialized during boot by the only CPU that runs, and only read later.
   - Every call on a device, the close of its last handle, the end of its driver, and the
     end of a reset hold `OBJECTS` and `PCI` (D9). A step of a reset holds only `PCI`, and
     so does the step that quiets the devices before a restart. `PCI` is held over
-    `MEMORY` to map BARs, to set up messages, and to check a page range.
+    `MEMORY` to map BARs, to set up messages, and to check a page range. It is held over the lock of
+    an interrupt source when an interrupt is made or closed, when a use ends, and when the vectors
+    come back. `interrupt_wait` holds `OBJECTS`, takes `PCI` for the state of the device, and takes
+    the lock of the source after it has released `PCI`.
   - Code holding `FS` takes only what V5 names. File syscalls take `FS` without `OBJECTS`,
     because the disk can be slow. `BLOCK` is taken after the probe releases `PCI`, and
     requests take no other lock while it is held (D4). `NET` is taken alone or after
@@ -255,14 +261,16 @@ cited below.
     before the scheduler can switch.
   - The COM1 handler (vector 48) moves at most 32 received bytes into the
     lock-free input ring, sets the wake flag, wakes one idle CPU, and sends EOI (C1).
-  - A bound message vector counts the delivery, wakes the executor and one idle CPU, and
-    sends EOI. The handler touches no PCI configuration space or device
-    registers.
+  - A message vector that a device has had counts the delivery, wakes the executor and one
+    idle CPU, and sends EOI. For the source of a program it also masks the entry at the
+    second delivery without an acknowledgment. That is one write to the MSI-X table through
+    the kernel's mapping. The handler reads nothing from a device and touches no
+    configuration space.
   - The local APIC error handler (vector 241) records the error bits and
     sends EOI. Spurious vector 255 returns without EOI.
   - These handlers allocate nothing and run no task code. The timer takes
     only the scheduler lock when it preempts ring 3, where no kernel code
-    holds it (S2).
+    holds it (S2). A message vector takes only the lock of its source (I3).
 - **I2. Boot enables normal IRQ delivery after completing takeover.**
   - `arch::init` disables interrupts and loads the takeover IDT.
   - With no lock held, `arch::start_interrupts` masks the PICs and I/O APIC
@@ -284,9 +292,15 @@ cited below.
   and a lock that is asked for meanwhile is a panic with its name and that of a lock
   that the CPU holds. Checked by the `smp-lock` case, which enters each of them but
   those for the start of the APIC, because they are gone by then. A fault of a program runs
-  in thread context (U8) and does not tell the checker. A future lock that an IRQ handler must take from ring 0 has to be held
-  with interrupts disabled for its whole critical section, and needs an update here
-  first.
+  in thread context (U8) and does not tell the checker.
+  - **The one exception is the lock of an interrupt source** (rank 9). The handler of a
+    message vector takes it from ring 0. So every other hold has interrupts off from before
+    the lock until after its release, and takes no lock inside. The handler on another CPU
+    waits for a few steps at most. `Slot::hold` in `arch/x86_64/message_interrupts.rs` is the
+    only other place that takes it. The checker lets a handler take no lock of rank 1 to 8, and it
+    panics if this lock is asked for or released with interrupts on. Checked by the `smp-lock` case.
+  - Another lock that a handler must take from ring 0 needs the same rule, and an update here
+    first.
 - **I4 — The idle path cannot lose a wake.** A bit mask names the idle CPUs
   (`kernel/cpu-state/`). One CPU runs so far, and the steps are right for several.
   - An idle CPU has interrupts off. It looks for work, sets its bit, makes a full fence,
@@ -300,7 +314,9 @@ cited below.
     wakes one more, because there can be more work than it takes.
   - Work for the kernel thread leaves the bit of the boot CPU set, because only that CPU can
     do it. Such work is a stopped thread, an ended process, a closed wait set, a device
-    that has to be reset, and a kernel wake.
+    that has to be reset or whose vectors have to come back, and a kernel wake.
+  - The handler of a message raises the count of its source first and then follows this order.
+    A CPU that looks for user threads checks that count as the condition of the wait (S6).
   - The kernel thread is the idle context of the boot CPU, and all its waits follow these
     steps. It looks for the end of its own wait first, then for user threads, and then for
     work of the reaper. The wake flag belongs to the idle step of the executor alone, which
@@ -339,11 +355,15 @@ cited below.
   - `arch::init` turns machine checks on if the CPU has them, and does not rely on the
     firmware. The kernel recovers from none, so the gate only names one that comes. With
     machine checks off, the CPU would shut down without a report.
-  - The final IDT handles COM1, timer, APIC error, spurious, and bound
-    message vectors. An unbound external vector panics by number. All other
-    I/O APIC pins and both PICs are masked. A message vector stays reserved
+  - The final IDT handles COM1, timer, APIC error, spurious, and message
+    vectors. An external vector that no device ever had panics by number. All other
+    I/O APIC pins and both PICs are masked. A vector of a kernel driver stays reserved
     until reboot so a delivery already in flight can still be counted after
     the source is disabled.
+  - A vector of an assigned device comes back after its reset and the fence, if the boot CPU
+    has it neither pending nor in service (D13). A message that still comes on such a vector is
+    counted. If the vector has a new owner by then, that driver looks at its device once more
+    than it had to. The vector that has been free longest is taken first.
   - Ring 3 can use two gates: the final syscall gate at vector 0x80, and that of the
     breakpoint at vector 3. An attempt to use another one with `int n` raises a contained
     #GP (U8). A breakpoint of a program is a debug fault. `wait` shows 13 for it, as when
@@ -528,7 +548,8 @@ cited below.
   boundary also needs `TRANSFER` on the source. A 1.0 caller naming `DUPLICATE`
   preserves `TRANSFER` only if the source holds it. Objects such as address
   spaces which can hold references to other objects cannot travel in grants.
-  The devices root and a device can, with `DUPLICATE` and `TRANSFER` like a file.
+  The devices root and a device can, with `DUPLICATE` and `TRANSFER` like a file. An
+  interrupt cannot. Its one handle has only `READ` and stays with the driver.
   Moving requires `TRANSFER` and preserves the owning reference. Only a
   move can transfer a reader of a new channel. The source handle becomes
   stale at send commit. A delegated handle is valid only in its destination
@@ -593,11 +614,12 @@ the `abi`/`handle-table` host tests check these rules.
   debug build checks the selectors, IF, IOPL, and VM of each frame. The first frame of a
   thread (from `prepare_user_stack`) has RPL-3 selectors
   and `RFLAGS = 0x202` (IF=1, IOPL=0, and AC, NT, DF, and TF clear). General
-  registers are cleared, except one: the first thread of a program has the address of its
-  start record in `rsi`, which is also its stack pointer and a multiple of 16 (ADR 0063). A
+  registers are cleared, except `rsi` and `rsp`: the first thread of a program has the address
+  of its start record in both, a multiple of 16 (ADR 0063). A
   program of version 1.0 has no record. It finds the granted handles in
   `rdi`..`rcx` and the argument bytes' address and length in `r8`/`r9`
-  (ADR 0015). Checked by the `spawn` case for both. A thread that `thread_start` starts gets its two arguments in `rdi`
+  (ADR 0015). Programs of 1.1 to 1.15 did too, and this kernel refuses them (U11). Up to 15
+  bytes between the start and the top of the stack are 0. Checked by the `spawn` case for both. A thread that `thread_start` starts gets its two arguments in `rdi`
   and `rsi`, and every other general register is 0. Its entry address lies in the
   window, and its stack is a multiple of 16 that ends inside it. The kernel does
   not check that anything is mapped there. The vector registers have their initial
@@ -783,9 +805,11 @@ and `handles` QEMU cases check these rules.
   process marks its threads, and a stopped thread holds nothing, so that circle
   always opens. The registry entry of a device names its object and its driver without a
   reference. A memory object of registers names the device object and the address space of
-  the driver in the same way (D12). The reaper stops the device before the identity of its
-  driver goes stale (O7). Only if the last handle ends the use of the device, or closes
-  during a reset, the reference of that handle moves to the entry until the reset has ended
+  the driver in the same way (D12). An interrupt object names its device object, and
+  the entry of the registry names the interrupt objects of its device, both without a
+  reference (D13). The reaper stops the device before the identity of its driver goes
+  stale (O7). Only if the last handle ends the use of the device, or closes during a
+  reset, the reference of that handle moves to the entry until the reset has ended
   (D11).
 - **O2 — The last reference destroys; ids then go stale.** `Arena::release`
   returns the object when its count reaches zero and bumps the slot's
@@ -821,6 +845,10 @@ and `handles` QEMU cases check these rules.
   A device object holds nothing, so its end has no work outside the lock. If its last
   handle ends the use of the device, or goes during a reset, the reference of that
   handle moves to the registry entry, and the end of the reset drops it (D11).
+
+  An interrupt object holds nothing either. The hold of `OBJECTS` that closes its handle masks its
+  entry under `PCI`, if the device still runs for the same device object, and then takes the object out
+  of the arena (D13).
 
   An insertion that finds no free slot destroys nothing under the lock either.
   `objects::insert_memory` takes the pages only once it has found a slot, and
@@ -1077,13 +1105,14 @@ rules.
     handle was closed meanwhile. A process or an address space that is gone has
     no registrations.
   - The thread parks without a lock (`Block`). It goes on if it was woken, if it
-    is marked, or if the condition of its `Block` holds: input is there, or the
+    is marked, or if the condition of its `Block` holds: input is there, the source of an
+    interrupt has counted more messages than the thread has seen, or the
     tick has come. The hold that chooses the next thread looks at all three first, and
     the thread goes on without a switch if one is true. So an event between the check and
     the park is kept. The scheduler looks at them again in the last step of the switch, and
     whenever it chooses a thread.
   - The deadline of `channel_call`, `object_wait`, `thread_wait`,
-    `device_wait`, `atomic_wait`, and `wait_set_wait` is a time of the monotonic clock in nanoseconds.
+    `device_wait`, `interrupt_wait`, `atomic_wait`, and `wait_set_wait` is a time of the monotonic clock in nanoseconds.
     The call rounds it up to a tick once, before its first round, and later rounds use that
     tick. So no wait ends before its deadline by the clock, and a repeated call
     ends when the first one would have. It has passed when the clock is at or above
@@ -1109,8 +1138,10 @@ rules.
     `stop` case (registrations, early wakes, and events just before the park).
     `waitset` does the same for sets, and counts the rounds of a thread that has nothing to do.
     The `msg-call` case checks the delivery after the deadline, and `udev-reset` the
-    wait for a device with two threads, a close, and a kill. `msg-call`, `msg`,
-    `threads`, `udev-reset`, and `futex` give their call every kind of deadline.
+    wait for a device with two threads, a close, and a kill. `udev-blk` sends a message
+    just before the park of `interrupt_wait`, and ends that wait by a stop, a close, and the end
+    of the driver. `msg-call`, `msg`, `threads`, `udev-reset`, and `futex` give their call every
+    kind of deadline.
 - **S7 — Bounded structures.** 32 user threads (one per ring-0 stack, each with
   a save area of 528 bytes) plus the
   kernel thread, and the data of 8 CPUs, in fixed arrays; no scheduler path allocates. `ThreadSet`, one
@@ -1640,7 +1671,7 @@ cases check these rules.
   copy the reader of a new channel. U6 gives the order of the errors.
   The child's table holds the grants alone and has no ambient root (V1). The start
   record names each one with its place, also if two are equal. A start that fails, at
-  whichever step, leaves no frame, object, kernel stack, or handle, and the grants keep
+  whichever step, leaves no frame, object, kernel stack, handle, or heap memory, and the grants keep
   the references they had. Checked by the `spawn` case.
 - **R4 — A child lives only as long as a handle to it.** The `Process` handle
   `spawn` returns holds only `READ` (no `DUPLICATE`), so it cannot be passed
@@ -1693,7 +1724,8 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     MSI-X maps the table and pending bits only after verifying each physical
     range against its memory BAR and checking that the ranges do not overlap.
     The registry keeps the mapping, also if the setup fails later, so no page
-    of them is mapped twice. If both share a page, one mapping holds both.
+    of them is mapped twice. If both share a page, one mapping holds both. The first
+    assignment of a device maps them, so no later call for it needs room for that.
 - **D2 — DMA memory is driver-owned RAM, never the alias.**
   - A DMA page is a zeroed frame mapped into the DMA window; the driver gets
     that address and the physical one, never the physical-memory alias.
@@ -1729,8 +1761,8 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
 - **D4 — Device waits are bounded and never in interrupt context.**
   - Every request is polled for at most `TIMEOUT_TICKS` ticks (plus a
     poll-count backstop), and a timeout resets the device.
-  - No interrupt handler touches PCI configuration space, device BARs,
-    DMA, or the `BLOCK` or `NET` lock. The network device is polled when it is used,
+  - No interrupt handler touches PCI configuration space, DMA, or the `BLOCK` or `NET`
+    lock. The only access to a BAR is the write of a mask word (I1). The network device is polled when it is used,
     and a thread
     waiting on it re-polls every tick (`wait_any`, and a wait set with an entry for it).
   - Device configuration needs the `PCI` lock, which serializes the
@@ -1835,8 +1867,8 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
   - `device_start` makes the caller's process the driver, and only the driver can use the
     device. The use ends with `device_stop`, with the last handle, or with the last
     thread of the driver, whichever comes first. All of them go through `Entry::stop` in
-    the registry. In the same hold no call can use the device any more, and its bus
-    mastering is off.
+    the registry. In the same hold no call can use the device any more, its interrupts are
+    masked, and MSI-X and its bus mastering are off.
   - The kernel thread then withdraws the registers (D12) and resets the device, and it is
     free or stuck afterward. A device that was never started ends at once if it is ready,
     and with its first reset if it is preparing. A reset never starts inside another one.
@@ -1847,15 +1879,22 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     release, goes when the reset has ended.
   - A program reads of a device what the boot has saved, and its state. The driver also
     reads the first 256 bytes of configuration space, and no program writes them.
-  - `device_start` lets the device answer to its BARs (D12), reads that back, and undoes it if
-    the device does not take it. The device answers until its reset. No call turns bus
-    mastering on yet.
+  - `device_start` lets the device answer to its BARs (D12), turns MSI-X on with every entry masked,
+    and turns bus mastering on, in this order. It reads each of them back, and undoes them all
+    if the device does not take one. The device answers until its reset.
+  - **From `device_start` on, a driver without an IOMMU is trusted with the whole machine.** Its
+    device can read and write all memory and raise any interrupt, whatever the kernel checks.
+    The boot log and the log line of each assignment say so. The kernel also keeps no page for a
+    device yet. A request that is under way when the use ends can still write to a page of the
+    driver that has a new owner. So a program must not give its device an address yet. The
+    tests that do it wait for the end of each request first.
   - Before a restart, bus mastering goes off in every assigned device, also in one that is
     stuck, and in one whose reset has not begun. A device that has not answered since the
     start of its reset is left alone, because the reset has turned bus mastering off
     before. The devices of the kernel stay as they are.
   - No handle to the devices root exists in a normal boot. Only test images make one.
-  - Checked by the `udev-reset`, `udev-stop`, `udev-restart`, and `udev-negative` cases.
+  - Checked by the `udev-reset`, `udev-stop`, `udev-restart`, `udev-blk`, and `udev-negative`
+    cases.
 
 - **D12. Only the driver reaches the registers of a device, and only until its reset
   (ADR 0060).**
@@ -1889,6 +1928,31 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     gets it only if the program unmaps it first, or names the address and asks for a
     reserved range. Otherwise a late access faults and ends the program that makes it.
   - Checked by the `udev-negative` and `udev-stop` cases.
+- **D13. An interrupt of a device belongs to its driver, and no message is lost between a check
+  and a wait (ADR 0060).**
+  - `interrupt_create` makes an object for one entry of the MSI-X table, for the running driver
+    alone. An entry has one object at most, and a device has at most 8 entries with a vector.
+    The entry keeps its vector until the reset, so closing and opening it takes no other one.
+  - The object names the device object and the source of the entry, and keeps neither. The source
+    belongs to it only while the device runs for the same device object. Every use of the
+    source checks that in a hold of `OBJECTS`, in which the device cannot stop.
+  - The count of a source only grows while its object exists. `interrupt_wait` acknowledges what
+    the driver has seen and returns when the count is higher. The scheduler checks the count
+    itself (S6), so no wake can come too early.
+  - The handler masks an entry at the second message without an acknowledgment. The
+    acknowledged count, the flag, and the mask word change in one hold of the lock of the
+    source, with interrupts off (I3). So the flag and the word never disagree while the source has its
+    mask word, and a masked entry delivers again once the driver has seen every message.
+  - The end of the use masks every entry and takes the mask word away from the handler, because
+    the table stops answering soon after. It wakes whoever waits, and those calls return
+    `NotFound`. The close of the only handle masks its entry alone.
+  - The vectors come back in the last step of the teardown, after a confirmed reset and its
+    fence, and only once the boot CPU has no message of them pending or in service. The device
+    keeps its state until then. A stuck device keeps its vectors.
+  - The MSI-X table is never mapped into a program (D12). Without interrupt remapping a device can
+    still send any message as a write to memory (D11).
+  - Checked by the `udev-blk`, `udev-negative`, and `apic` cases, and by the host tests of `pci` for
+    the writes to the table.
 
 ## The network service
 

@@ -170,12 +170,14 @@ is delivered.
 | Program | Argument registers at entry | Entry library |
 | --- | --- | --- |
 | 1.0 | The four grants, then the address and length of the argument bytes | None |
-| 1.n from before the candidate | First 0, then the address of the start record. The others are 0. | None |
+| 1.16 to the last version before the candidate | First 0, then the address of the start record. The others are 0. | None |
 | Built for the candidate or later | First the library's ELF header, then the address of the start record. The others are 0. | Mapped |
 
 [ADR 0063](0063-delegated-process-control.md#the-start-record) has the start record. It
 replaced a fixed record of 48 bytes that this ADR had, before any program used that one.
-The first two rows are built.
+The first two rows are built. Versions 1.1 to 1.15 had the registers of 1.0. This kernel
+refuses their programs with `AbiMismatch`, as it does every provisional version but its own.
+The only one of them that is meant for a release is 1.13, for 0.8.0.
 
 An archived 1.0 program therefore starts the same way on every release until the
 break. `spawn` fills in either form, whatever the version of its caller.
@@ -401,7 +403,10 @@ frozen guarantee on each architecture.
 A compile check on the pinned toolchain confirmed the size and offsets of the
 note, and that the two-value result uses `rax` and `rdx` on
 `x86_64-unknown-none` and `x0` and `x1` on `aarch64-apple-darwin`. The
-freestanding ARM64 target is unchecked. Nothing else here has been built or run.
+freestanding ARM64 target is unchecked. The version note, its check by the packer and the
+loader, the provisional numbers, and the first two rows of the table under "Program start"
+are built, and the `abi-version` and `spawn` cases run them in QEMU. The entry library,
+`console_write`, the candidate, and what comes after it have not been built or run.
 
 This record extends ADR 0033 and [ADR
 0035](0035-boot-artifacts-and-program-validation.md). It revisits

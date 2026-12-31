@@ -4,7 +4,9 @@
 //! The harness boots the image once for each step and sends its number. Step 1
 //! does only what is allowed. Every other step makes one mistake. A debug kernel
 //! panics with the names of the locks, and a release kernel, which has no
-//! checker, goes on. No mistake here makes a kernel without a checker wait.
+//! checker, goes on. No mistake here makes a kernel without a checker wait. The
+//! last step has no lock to name. The handler that takes the lock of an interrupt
+//! source finds there that no device has had the vector, and stops every kernel.
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
@@ -18,7 +20,6 @@ use abi::Rights;
 use super::hooks;
 use super::proxy::Proxy;
 use super::read_step;
-#[cfg(debug_assertions)]
 use crate::arch;
 use crate::console::println;
 use crate::scheduler::{self, Block};
@@ -27,6 +28,8 @@ use crate::{memory, objects};
 
 static EARLY: Lock<()> = Lock::new(LockName::Net, ());
 static LATE: Lock<()> = Lock::new(LockName::Test, ());
+/// A lock with the name of the only one that a handler takes. No handler takes this one.
+static SOURCE: Lock<()> = Lock::new(LockName::InterruptSource, ());
 
 pub(super) fn run() {
     match read_step("smp-lock") {
@@ -39,6 +42,9 @@ pub(super) fn run() {
         b'7' => lock_in_handler(),
         b'8' => lock_in_handler_beside_another(),
         b'9' => again(),
+        b'a' => source_with_interrupts(),
+        b'b' => source_released_with_interrupts(),
+        b'c' => arch::testing::take_message_without_owner(),
         other => panic!("no step {other}"),
     }
     println!("test smp-lock: went on");
@@ -165,6 +171,17 @@ fn again() {
     let _late = LATE.lock();
     #[cfg(debug_assertions)]
     drop(LATE.lock());
+}
+
+fn source_with_interrupts() {
+    drop(SOURCE.lock());
+}
+
+fn source_released_with_interrupts() {
+    arch::disable_interrupts();
+    let source = SOURCE.lock();
+    arch::enable_interrupts();
+    drop(source);
 }
 
 /// The time has come already, so the thread would not wait.

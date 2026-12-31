@@ -74,12 +74,23 @@ pub(crate) use self::machine::{enable_interrupts, enable_interrupts_and_wait, in
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::{TICK_HZ, start_interrupts};
 
-/// A device may bind a permanent message vector after the final IDT is ready.
+/// A device may bind a message vector after the final IDT is ready. It keeps the vector
+/// until the next boot, or until it gives it back. The backend answers then whether the
+/// CPU still has a message of it to take. An `InterruptSource` counts the messages of one
+/// vector. The backend masks it through its `EntryMask` if nobody acknowledges them. Its
+/// operations take the lock of the source, with IRQs off, and no other one. The count is
+/// read without a lock.
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::message_interrupts::{
-    InterruptMessage, MessageInterrupt, MessageInterruptError, message_interrupt,
+    EntryMask, InterruptMessage, InterruptSource, MessageInterrupt, MessageInterruptError,
+    message_interrupt,
 };
 
+#[cfg(all(
+    target_arch = "x86_64",
+    any(feature = "test-udev-blk", feature = "test-udev-negative")
+))]
+pub(crate) use self::machine::message_interrupts::bound_vectors;
 #[cfg(all(target_arch = "x86_64", feature = "test-apic"))]
 pub(crate) use self::machine::message_interrupts::verify_remaining_vectors;
 

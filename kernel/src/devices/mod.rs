@@ -9,6 +9,7 @@
 use crate::arch;
 use crate::console::boot_log;
 
+mod assigned_interrupts;
 pub(crate) mod block;
 pub(crate) mod entropy;
 mod information;

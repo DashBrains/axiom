@@ -429,7 +429,8 @@ fn is_ready(arena: &ObjectArena, object: &Object) -> Result<bool, AxiomError> {
         | Object::Directory(_)
         | Object::WaitSet(_)
         | Object::DevicesRoot
-        | Object::Device(_) => Err(AxiomError::WrongKind),
+        | Object::Device(_)
+        | Object::Interrupt(_) => Err(AxiomError::WrongKind),
     }
 }
 

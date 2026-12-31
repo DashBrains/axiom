@@ -79,6 +79,7 @@ mod delegate_end;
 #[cfg(feature = "test-device-reset")]
 mod device_reset;
 #[cfg(any(
+    feature = "test-udev-blk",
     feature = "test-udev-reset",
     feature = "test-udev-negative",
     feature = "test-udev-restart",
@@ -440,6 +441,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-disk") as usize
     + cfg!(feature = "test-device-reset") as usize
     + cfg!(feature = "test-udev-reset") as usize
+    + cfg!(feature = "test-udev-blk") as usize
     + cfg!(feature = "test-udev-negative") as usize
     + cfg!(feature = "test-udev-stop") as usize
     + cfg!(feature = "test-udev-restart") as usize
@@ -580,6 +582,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     device_reset::run();
     #[cfg(feature = "test-udev-reset")]
     devices::reset::run();
+    #[cfg(feature = "test-udev-blk")]
+    devices::interrupts::run();
     #[cfg(feature = "test-udev-negative")]
     devices::negative::run();
     #[cfg(feature = "test-udev-stop")]

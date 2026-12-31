@@ -4,10 +4,11 @@
 use core::ops::Range;
 
 use crate::{
-    Address, BAR_COUNT, BAR0, Bar, BarError, COMMAND_INTX_DISABLE, COMMAND_IO, COMMAND_MEMORY,
-    Capability, ConfigSpace, Function, HEADER_TYPE, MAX_CAPABILITIES, MessageCapabilities,
-    MessageError, Msix, MsixLayout, Register, SUBSYSTEM, capabilities, command, decode, is_wide,
-    low_word, probe_mask, read8, read16, set_command,
+    Address, BAR_COUNT, BAR0, Bar, BarError, COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_IO,
+    COMMAND_MEMORY, Capability, ConfigSpace, Function, HEADER_TYPE, MAX_CAPABILITIES,
+    MessageCapabilities, MessageError, Msix, MsixLayout, MsixTable, Register, SUBSYSTEM,
+    capabilities, command, decode, is_wide, low_word, probe_mask, read8, read16, set_command,
+    stop_bus_master,
 };
 
 const DECODING: u16 = COMMAND_IO | COMMAND_MEMORY;
@@ -467,6 +468,45 @@ impl Survey {
         is_taken
     }
 
+    /// Lets the function send, for a driver: its messages are on with every entry of
+    /// `table` masked, and it can use memory. The function answers to its addresses, and
+    /// `table` is the one that [`Self::msix`] describes.
+    ///
+    /// Returns whether the function took all of it. If not, messages are off, and it
+    /// neither uses memory nor answers any more.
+    #[must_use]
+    pub fn start_sending(&self, config: &mut impl ConfigSpace, table: &mut impl MsixTable) -> bool {
+        const ACTIVE: u16 = COMMAND_IO | COMMAND_MEMORY | COMMAND_BUS_MASTER;
+        let address = self.function.address;
+        let Some((msix, _)) = self.msix() else {
+            let inactive = command(config, address) & !ACTIVE;
+            set_command(config, address, inactive);
+            return false;
+        };
+
+        // Messages are writes to memory, so none leaves the device before the last step.
+        let is_taken = msix.start(config, table) && {
+            let active = command(config, address) | COMMAND_BUS_MASTER;
+            set_command(config, address, active);
+            command(config, address) & COMMAND_BUS_MASTER != 0
+        };
+        if !is_taken {
+            msix.stop(config);
+            let inactive = command(config, address) & !ACTIVE;
+            set_command(config, address, inactive);
+        }
+        is_taken
+    }
+
+    /// Turns off the function's use of memory and its messages. It still answers to its
+    /// addresses.
+    pub fn stop_sending(&self, config: &mut impl ConfigSpace) {
+        stop_bus_master(config, self.function.address);
+        if let Some((msix, _)) = self.msix() {
+            msix.stop(config);
+        }
+    }
+
     /// The MSI-X capability and where its table and pending bits lie, if both
     /// lie in memory BARs that have an address.
     pub fn msix(&self) -> Option<(Msix, MsixLayout)> {
@@ -497,5 +537,5 @@ fn find(list: &[Capability], id: u8, length: u8) -> Result<Option<u8>, ()> {
 /// The command register after a reset: as the boot found it, but without
 /// decoding, bus mastering and legacy interrupts.
 pub(crate) fn quiet_command(command: u16) -> u16 {
-    (command | COMMAND_INTX_DISABLE) & !(DECODING | crate::COMMAND_BUS_MASTER)
+    (command | COMMAND_INTX_DISABLE) & !(DECODING | COMMAND_BUS_MASTER)
 }

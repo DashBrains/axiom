@@ -23,6 +23,20 @@ pub(crate) fn enter_each_handler() -> [u8; 6] {
     super::interrupts::enter_each_handler(device)
 }
 
+/// Sends a message on a vector that no device has had, and waits until this CPU has
+/// taken it.
+#[cfg(feature = "test-smp-lock")]
+pub(crate) fn take_message_without_owner() {
+    super::interrupts::enter_handler_of(super::message_interrupts::LAST);
+}
+
+/// Sends a message of a device source to this CPU, as its device would. The handler runs
+/// once interrupts are on.
+#[cfg(feature = "device-hooks")]
+pub(crate) fn send_message(source: super::message_interrupts::InterruptSource) {
+    super::interrupts::send_to_self(source.vector());
+}
+
 /// An interrupt that ends a halt, and whose handler wakes nobody.
 #[cfg(feature = "test-smp-ipc")]
 pub(crate) fn interrupt_self() {

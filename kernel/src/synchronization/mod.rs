@@ -9,6 +9,9 @@
 //! holds. It panics, with the names, for a lock that is taken out of order or
 //! in an interrupt handler, and for one that is held where none may be. In a
 //! release build `unchecked.rs` takes its place, which does nothing.
+//!
+//! The lock of an interrupt source is the one that a handler does take. So the
+//! checker panics if anyone asks for it, or releases it, with interrupts on.
 
 #[cfg(debug_assertions)]
 mod checked;
@@ -63,8 +66,9 @@ impl<T> Lock<T> {
     }
 
     /// Waits until this CPU has the lock. The caller holds only locks with a
-    /// lower rank and is in no interrupt handler, and it releases the lock
-    /// before it gives up the CPU.
+    /// lower rank, and it releases the lock before it gives up the CPU. It is in no
+    /// interrupt handler, except for the lock of an interrupt source, which it takes
+    /// with interrupts off.
     #[cfg_attr(debug_assertions, track_caller)]
     pub(crate) fn lock(&self) -> LockGuard<'_, T> {
         self.place.check();

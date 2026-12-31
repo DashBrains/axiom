@@ -2,9 +2,8 @@
 //! from [`crate::syscall::DEVICE_INFO`] on (ADR 0060). All of them are
 //! provisional.
 //!
-//! The numbers 92 to 96 are kept for the calls that give a driver the ports,
-//! memory, and interrupts of its device. Until they exist they answer like
-//! any unknown number.
+//! The numbers 92, 93, and 96 are kept for the calls that give a driver ports and
+//! memory for its device. Until they exist they answer like any unknown number.
 
 use crate::Rights;
 use crate::record::{Reader, Writer};
@@ -36,6 +35,10 @@ pub const BAR_MEMORY: u32 = 1;
 pub const BAR_IO: u32 = 2;
 /// [`BarInfo::flags`]: reads of the memory have no side effects.
 pub const BAR_PREFETCHABLE: u32 = 4;
+
+/// Interrupts that one device can have. The kernel counts the entries of its interrupt
+/// table that ever had one in this use, so a closed interrupt still counts.
+pub const MAX_INTERRUPTS: usize = 8;
 
 /// Bytes of configuration space that a driver can read.
 pub const CONFIG_SIZE: u32 = 256;

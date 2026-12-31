@@ -5,6 +5,7 @@ use super::*;
 mod checks;
 mod reset;
 mod screen;
+mod start;
 mod survey;
 
 /// A fake function: 64 config dwords, plus the size of each BAR (0 = none),

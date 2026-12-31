@@ -5,11 +5,16 @@
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
 #[cfg(any(
+    feature = "test-udev-blk",
     feature = "test-udev-negative",
     feature = "test-udev-reset",
     feature = "test-udev-stop"
 ))]
 mod disk;
+#[cfg(feature = "test-udev-negative")]
+mod interrupt_rows;
+#[cfg(feature = "test-udev-blk")]
+pub(super) mod interrupts;
 #[cfg(feature = "test-udev-negative")]
 pub(super) mod negative;
 #[cfg(feature = "test-udev-negative")]
@@ -39,7 +44,12 @@ use crate::tests::proxy::{DATA, Proxy, raw};
 const VIRTIO_BLK_TRANSITIONAL: u16 = 0x1001;
 const COMMAND: u8 = 0x04;
 /// The command bits of a device that its driver uses.
-#[cfg(any(feature = "test-udev-restart", feature = "test-udev-stop"))]
+#[cfg(any(
+    feature = "test-udev-blk",
+    feature = "test-udev-negative",
+    feature = "test-udev-restart",
+    feature = "test-udev-stop"
+))]
 const IN_USE: u16 = pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER;
 
 /// One of the functions, as the boot has found it.
@@ -203,6 +213,7 @@ fn device_rights_without(without: Rights) -> Rights {
 
 /// Makes the caller's process the driver.
 #[cfg(any(
+    feature = "test-udev-blk",
     feature = "test-udev-negative",
     feature = "test-udev-restart",
     feature = "test-udev-stop"
@@ -212,6 +223,7 @@ fn start(p: &mut Proxy, device: Handle) -> Result<u64, AxiomError> {
 }
 
 #[cfg(any(
+    feature = "test-udev-blk",
     feature = "test-udev-negative",
     feature = "test-udev-restart",
     feature = "test-udev-stop"
@@ -220,30 +232,26 @@ fn stop(p: &mut Proxy, device: Handle) -> Result<u64, AxiomError> {
     p.call(syscall::DEVICE_STOP, [raw(device), 0, 0, 0, 0])
 }
 
-/// Assigns the device and starts it once it is ready. The kernel leaves bus
-/// mastering off, so the case turns it on, as if the driver used it.
-#[cfg(any(feature = "test-udev-restart", feature = "test-udev-stop"))]
+/// Assigns the device and starts it once it is ready.
+#[cfg(any(
+    feature = "test-udev-blk",
+    feature = "test-udev-restart",
+    feature = "test-udev-stop"
+))]
 fn drive(p: &mut Proxy, list: Handle, place: Place) -> Handle {
     let device = assign(p, list, place.number()).expect("device_assign");
     let ready = wait(p, device, abi::channel::FOREVER);
     assert_eq!(ready, Ok(DeviceState::Ready), "the first reset");
     assert_eq!(start(p, device), Ok(0), "device_start");
-    turn_bus_master_on(place);
     device
 }
 
-/// Turns bus mastering on and leaves the rest as it is.
-#[cfg(any(feature = "test-udev-restart", feature = "test-udev-stop"))]
-fn turn_bus_master_on(place: Place) {
-    let command = registry::read_config(place.address, COMMAND).expect("a known function");
-    let [low, high, ..] = command.to_le_bytes();
-    let active = u16::from_le_bytes([low, high]) & (pci::COMMAND_IO | pci::COMMAND_MEMORY);
-    registry::set_activity(place.address, active | pci::COMMAND_BUS_MASTER)
-        .expect("a known function");
-}
-
 /// Gives another process a handle to the object behind `device`.
-#[cfg(any(feature = "test-udev-negative", feature = "test-udev-stop"))]
+#[cfg(any(
+    feature = "test-udev-blk",
+    feature = "test-udev-negative",
+    feature = "test-udev-stop"
+))]
 fn share(p: &Proxy, (device, rights): (Handle, Rights), other: &Proxy) -> Handle {
     let [from, to] =
         [p, other].map(|proxy| process::object_id(proxy.process()).expect("its process"));

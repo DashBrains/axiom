@@ -72,7 +72,9 @@ pub fn device_wait(device: &OwnedHandle, deadline: Deadline) -> Result<DeviceSta
 
 /// Makes this program the driver of a device that is ready. The handle needs
 /// `WRITE`. Only the driver can use the device, until it is stopped, the program
-/// ends, or the last handle closes.
+/// ends, or the last handle closes. The device can use memory from now on, so a wrong
+/// address in it can hit any memory of the machine, unless its information has
+/// `abi::device::FLAG_ISOLATED`.
 ///
 /// # Errors
 ///
@@ -172,4 +174,52 @@ pub fn device_memory(
     )
     .and_then(handle_from)
     .map(OwnedHandle::adopt)
+}
+
+/// Makes one interrupt of the device, for its driver. The handle of the device needs
+/// `WRITE`. `index` is the function times 65,536 plus the entry of its MSI-X table, and
+/// the program tells the device which entry to use for what. Closing the interrupt turns
+/// the entry off, and it can be made again.
+///
+/// # Errors
+///
+/// `NotFound` if the device is not running or has no such entry, `AccessDenied` if
+/// another program is the driver, and `AlreadyExists` if the entry has an interrupt.
+/// `OutOfMemory` without room for the interrupt or its handle, and for more than
+/// `abi::device::MAX_INTERRUPTS` entries. `Unavailable` if the device does not take what
+/// the kernel writes.
+pub fn interrupt_create(device: &OwnedHandle, index: u32) -> Result<OwnedHandle, AxiomError> {
+    syscall(
+        numbers::INTERRUPT_CREATE,
+        [raw(device.as_handle()?), index.into(), 0, 0, 0],
+    )
+    .and_then(handle_from)
+    .map(OwnedHandle::adopt)
+}
+
+/// Acknowledges the first `seen` deliveries of the interrupt, blocks until there are
+/// more, and returns their number. A driver begins with 0 and gives each result to the
+/// next call, after it has handled everything that its device has finished:
+///
+/// - No delivery is lost. One that comes in between ends the next call at once.
+/// - One delivery can stand for several events, and one can come without an event. So the
+///   driver looks at the device each time.
+/// - The kernel stops the interrupt at the second delivery that is not acknowledged. The
+///   call that acknowledges all of them lets it go on, also one with
+///   [`Deadline::PASSED`], which does not wait.
+///
+/// # Errors
+///
+/// `TimedOut` if nothing new has come at the deadline. The deliveries are acknowledged
+/// then. `NotFound` once the device is not running, `InvalidArgument` if `seen` is above
+/// the count, and `Busy` if another thread waits for the interrupt.
+pub fn interrupt_wait(
+    interrupt: &OwnedHandle,
+    seen: u64,
+    deadline: Deadline,
+) -> Result<u64, AxiomError> {
+    syscall(
+        numbers::INTERRUPT_WAIT,
+        [raw(interrupt.as_handle()?), seen, deadline.to_raw(), 0, 0],
+    )
 }

@@ -84,6 +84,9 @@ pub(crate) enum Event {
     Thread,
     /// The reset of a device ended.
     Device,
+    /// The use of a device ended. A message wakes nobody. It raises the count that
+    /// [`Block::Interrupt`] looks at.
+    Interrupt,
     /// An entry of a wait set became ready.
     Set,
     /// A wake for a word, or the end of its mapping. The address space of the
@@ -213,6 +216,7 @@ impl Wait {
                 | Block::Process { .. }
                 | Block::Thread { .. }
                 | Block::Device { .. }
+                | Block::Interrupt { .. }
                 | Block::Set { .. }
                 | Block::Word { .. },
             )
@@ -248,6 +252,7 @@ pub(super) fn waiters(
             Some(&mut thread.waiters)
         }
         (Object::Device(device), Event::Device) => Some(&mut device.waiters),
+        (Object::Interrupt(interrupt), Event::Interrupt) => Some(&mut interrupt.waiters),
         (Object::WaitSet(set), Event::Set) => {
             let [set] = set.as_mut();
             Some(&mut set.waiters)

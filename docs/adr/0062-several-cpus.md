@@ -15,7 +15,8 @@ lock. This record keeps all of that and says how.
 
 | Part | State |
 | --- | --- |
-| Ticket locks with ranks, one relax function, and the checker of debug builds, for one CPU | Decided here and built. The relax function answers no request yet. The lock of the input consumer and that of an interrupt source do not exist yet and get their ranks when they are built. |
+| Ticket locks with ranks, one relax function, and the checker of debug builds, for one CPU | Decided here and built. The relax function answers no request yet. The lock of the input consumer does not exist yet and gets its rank when it is built. |
+| The lock of an interrupt source with rank 9, and the count that a handler raises before it wakes an idle CPU | Built with the interrupts of [ADR 0060](0060-device-access-from-user-space.md). The bit of a source follows with the wait sets of [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md). |
 | Step 2 of the [order of work](#order-of-work), for one CPU: the index of a CPU in its task register, a TSS and emergency stacks for each of 8 CPUs, `CR0.WP` and the PAT, the claim and the last step, the copy of the mark, the idle mask, and work for the kernel thread | Decided here and built |
 | Step 3a, for one CPU: atomic copies and page-table entries, the two roots and the check before tables are freed, faults on old translations, and the longest holds | Decided here and built |
 | The counters of requests and answers | Built and tested in the crate `cpu-state`. The kernel does not use them yet. |
@@ -114,6 +115,7 @@ A CPU that waits for the kernel lock also waits for whatever its holder waits fo
 | The end of a process | First 15 threads that never started. Then 256 handles, without a walk. Then in each hold 64 entries of a set, or one end with 128 entries. The same for a process that never had a live thread. | 41,000 | 570,000 |
 | A `close` or another call on one handle | A set or a process that goes onto the list of the reaper, or one end with its entries | 64,000 | 510,000 |
 | The taking of a device, under `PCI` | A few registers, and the object of the device | 46,000 | 510,000 |
+| `device_start`, also under `PCI` | One read of the device for each entry of its MSI-X table, up to 2,048. The program does not choose the number, but whoever assigns the device chooses the device. | Not counted | Not counted. In time about 2 ms, see below. |
 
 The rows on wait sets and on the end of a process are from
 [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#together-with-several-cpus), which also lists
@@ -146,6 +148,12 @@ numbers:
   up to 2 ms under `PCI`. It is one write to a register, and no program can make it more.
 - In debug a group of 512 entries takes 1 to 2 ms, a group of frames or tables about 3 ms, and the 515 page
   tables about 5 ms. The limit is for release.
+
+`device_start` came later and is not split. It was measured around the two steps that turn the device on, 27 starts each. A table of 12
+entries took 0.50 ms at least, 0.53 ms in the median, and 1.15 ms at most. One of 2,048 entries took 1.93,
+2.02, and 3.01 ms. This was a debug kernel in emulation on another kind of CPU, and the times take the time
+stamp counter for one of nanoseconds, which nobody checked. So they say that the hold grows with the table
+and belongs in this list, and not how long it is on hardware.
 
 ### Lock order
 
@@ -358,8 +366,8 @@ otherwise chooses again, until the mask is empty. **A wake of *n* threads takes 
 this way.** An interrupt handler takes one, because it stores a byte, or a count and then the bit of its
 source (ADR 0061), and does not know who waits. If that makes several threads ready, the CPUs that leave
 pass the nudge on until one finds nothing. The handler needs no lock, because the scheduler checks the
-byte, the count, or the bit as the condition of the wait. ADR 0060 says that a handler interrupts the CPU
-on which the thread is parked. That goes, because a parked thread has no CPU here.
+byte, the count, or the bit as the condition of the wait. A parked thread has no CPU here, so the handler
+looks for none.
 
 ### Work for the kernel thread
 

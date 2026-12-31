@@ -147,27 +147,39 @@ made-up device and clock, and holds the tests of every check.
 
 ### Device access cases
 
-Run `tools/test-serial.sh udev-reset udev-stop udev-restart udev-negative` to exercise the
-calls for devices through ring 3. The cases have the two disks of `device-reset`.
+Run `tools/test-serial.sh udev-reset udev-stop udev-restart udev-blk udev-negative` to exercise the
+calls for devices through ring 3. The cases have the two disks of `device-reset`. The first one has an
+MSI-X table of 12 entries, which is more than the 8 interrupts that a device can have.
 `udev-negative` also has a VirtIO entropy device that says it is one of several
 functions. It could be reset, so only its group keeps it from being assigned. Another one
 sits on the root bus, where QEMU gives it no reset. The feature
-`device-hooks` adds six switches. One stops all steps of the resets, so a test can look
-at a device that is preparing or stopping. One holds `device_start` before it looks at the
-device, so a test can end the process there. One hides the confirmation. One keeps transactions
-pending and stops the clock of the reset, so the wait lasts as long as the test needs. One makes
-a device refuse the command that lets it answer. One makes each group of a change to an address
-space one page, so a change of four pages can be stopped in the middle. No check depends on the speed of the host. The runner also counts the log lines about
-devices that are assigned or stuck.
+`device-hooks` adds fourteen switches. One stops all steps of the resets, so a test can look at a
+device that is preparing or stopping. One holds `device_start` before it looks at the device, so a
+test can end the process there. One hides the confirmation. One keeps transactions pending and
+stops the clock of the reset, so the wait lasts as long as the test needs. One makes a device
+refuse the command that lets it answer, and two more do that for MSI-X and for bus mastering. One
+hides that an entry of the MSI-X table has kept its message. One puts a table that is mapped for the
+first time in RAM, and one makes it too long for the kernel's window for device memory. One sends two messages in the middle
+of an unmask, and one sends a message directly before a vector comes back. One takes all physical
+addresses from the CPU for `device_memory`. One makes each group of a change to an address space
+one page, so a change of four pages can be stopped in the middle. No check depends on the speed of
+the host. The runner also counts the log lines about devices that are assigned or stuck.
 
-No call turns bus mastering on yet. `drive` in `kernel/src/tests/devices/mod.rs`
-does it after `device_start`, so that `udev-stop` finds a device that could write to memory.
-The hook `note` records the close, the end of the withdrawal, the start of the reset, the
+`device_start` turns bus mastering on, so a test that starts a device has one that can write to
+memory. The hook `note` records the close, the end of the withdrawal, the start of the reset, the
 restored BARs, the fence, and the release. `take_events` returns them as one number, with 4 bits
-for each and the newest one lowest, so `0x123456` is a whole teardown. `watch` names four pages,
-and `left_at_start` tells how many of them the page tables still showed when the next reset
-began. `udev-stop` also runs `tests/kernel/devicetest`, which exits with 0 or prints the step that
-failed.
+for each and the newest one lowest, so `0x123456` is a whole teardown. Event 7 is the return of
+all vectors, between the fence and the release, and event 8 a try that found a message on its way.
+A device without an interrupt records neither. `watch` names four pages, and `left_at_start` tells
+how many of them the page tables still showed when the next reset began. `udev-stop` also runs
+`tests/kernel/devicetest`, which exits with 0 or prints the step that failed.
+
+In `udev-blk` a program has the interrupt of the first disk and waits for it. The test kernel starts most
+reads with its own code for the disk, because a program cannot name memory to a device yet. `devicetest`
+runs there with a second argument, the physical address of a page that the test kernel tells it. It then
+sets a queue up by itself, reads a sector, and sleeps until the interrupt comes.
+`arch::testing::send_message` sends a message of a vector from the CPU to itself. It stands for one that a
+device had on its way. A device cannot be stopped at the right moment for that.
 
 `udev-restart` starts the kernel shell beside a program that drives a disk, and the runner
 types `reboot`. A hook in `arch::reboot` prints whether bus mastering is on directly before the
@@ -395,18 +407,21 @@ These notes cover the implementation through 0.8.0. The
   a `channel_call` use heap memory. Work for a stopped thread or an ended process
   belongs in a step of the reaper, and never on top of a call of another process.
   These are the deepest stacks measured in debug on QEMU, from the top of the stack.
-  They are measured paths and no upper bounds. A timer interrupt adds up to 488 bytes at any depth. The
+  They are measured paths and no upper bounds. The table is for a build without debug info
+  (`CARGO_PROFILE_DEV_DEBUG=0`). A timer interrupt adds up to 488 bytes there at any depth. The
   probe filled the free part of the stack with a pattern before each call, and looked for the
   lowest changed word after it. It skipped calls in which the clock advanced, unless they had the same
   depth in each run. It also skipped calls in which a test hook ran, because a hook can run a whole
-  second call on the same stack. The page fault was not measured with the others. `spawn` was measured
-  again for the start record, which takes 48 of its bytes. The table is older than the atomic copies and
-  page-table entries. A comparison before and after them showed `spawn` unchanged, and up to 424 bytes
-  more on the other paths that copy user memory or change a mapping.
+  second call on the same stack. The page fault was not measured with the others. `spawn` and the
+  timer interrupt were measured again with the start record and the common frame of all entries. The
+  other rows are older, also than the atomic copies and page-table entries. A comparison before and after
+  those showed `spawn` unchanged, and up to 424 bytes more on the other paths that copy user memory or
+  change a mapping. The deepest place of `spawn` is the check of the ELF file, in
+  `elf_check::SegmentHeader::parse`.
 
   | Path | Bytes |
   | --- | --- |
-  | `spawn` | 12,600 |
+  | `spawn` | 11,512 |
   | `channel_call` without a file in a queue | 8,616 |
   | `channel_call` that moves a reader, with a changed file on the FAT32 volume in its queue, or gives back a reply with one | 8,600 |
   | `open` that creates a file on the FAT32 volume | 8,408 |
@@ -436,8 +451,9 @@ These notes cover the implementation through 0.8.0. The
   | `thread_exit` | 1,808 |
   | The reaper on the kernel thread, whose stack has 80 KiB, without what lies above it | 5,208 |
 
-  With a timer interrupt, the deepest of these leaves 4,368 bytes of the 16 KiB in
-  debug. Measure again after a change on one of these paths. In debug, each move of
+  With a timer interrupt, the deepest of these leaves 4,384 bytes of the 16 KiB. **Debug info makes the
+  frames larger, and an ordinary debug build and CI have it.** There `spawn` takes 12,728 bytes, in the
+  length of the start record, and a timer interrupt 672, so 2,984 bytes are left. Measure both builds again after a change on one of these paths. In debug, each move of
   a value takes its size again. So a large record in `Object` or in a process makes
   every path deeper that releases a reference.
 - The end of a process does not remove its threads. It sets a mark, and each
@@ -697,11 +713,12 @@ These notes cover the implementation through 0.8.0. The
   if this CPU frees the pages of a memory object while it holds the object lock. Only a debug
   build has this check, because only the lock checker knows who holds a lock. `hooks::arm` drops
   the old hook after it releases its own lock, because that frees heap memory.
-- `smp-lock` boots nine times and sends the number of a step each time. The first step
+- `smp-lock` boots twelve times and sends the step each time: 1 to 9, and then a, b, and c. The first step
   does what is allowed, and enters every interrupt handler that returns, except those that only the start of the
-  APIC uses. Each of the others
+  APIC uses. Each of the others but the last
   makes one mistake with a lock, and a debug kernel has to panic with the names. The same mistakes do
   no harm in a release kernel, which has no checker, so there the case expects the boot to go on.
+  The last step sends a message on a vector that no device has had, and every kernel has to panic.
 - `cpu-data` boots four times, also with the number of a step. Before the kernel sets up the CPU,
   a hook clears write protection, turns machine checks off, changes the memory types, turns global pages on, and loads the task
   register of another CPU. So the case shows what the kernel sets itself and not what the loader left.
@@ -772,7 +789,9 @@ These notes cover the implementation through 0.8.0. The
   runtime. They store all registers first, and write them into a file. The case builds the bytes of the
   record itself, and not with `abi::start`, so a mistake there shows. For the damaged records it changes
   the stack of `hello` between its creation and its start. A refused start grants a file that has no
-  other handle, because a lost reference to a long-lived object changes no count.
+  other handle, because a lost reference to a long-lived object changes no count. Without a grant there
+  is no file for a report. Then the exit status of `start-report` is the address of its record, or 2 if a
+  register is wrong.
 - `futex` drives `atomic_wait` and `atomic_wake`. `wake_as` wakes as a thread of a program would,
   from the kernel thread, so no program runs between two steps of a check. Use it where a check says
   what holds before the woken thread runs. `Waiter::result` waits until the call has begun, moves the
