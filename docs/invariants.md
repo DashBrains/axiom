@@ -68,7 +68,9 @@ cited below.
   ready. A copy requires continuous coverage by firmware RAM and refuses
   overflow and overlap with other memory kinds or the framebuffer. The same mapping
   can cover device memory. The kernel never uses it for that, and it gives no program
-  an address in it (D12).
+  an address in it (D12). It is cached, and a CPU can read ahead through it. So it
+  relies on the firmware's memory type registers to make device ranges uncached, as
+  [ADR 0055](adr/0055-x86-64-interrupts-and-acpi.md) says.
   Test images also use it to reach the syscall proxy's mailbox.
 - **P2 — Bootloader mappings are never modified.** The kernel image, stack
   (including its guard page), boot info, framebuffer, GDT, and physical-memory
@@ -904,7 +906,8 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
 `mem-objects`, `mem-negative`, and `mem-program` QEMU cases check them.
 
 - **G1 — A memory object owns its frames until the last reference goes.** Its
-  size never changes, and it has all its frames from the start. Each handle and
+  size never changes, and it has all its frames from the start. Only an object of
+  registers has none (D12). Each handle and
   each mapping holds one reference (O1), so a mapping outlives the handle that
   made it, and a mapping of one page keeps the whole object. A queued grant
   holds a reference too. Each process needs the object rights for the maximum
@@ -956,7 +959,8 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   - Checked by the `stop` and `fault-wait` cases.
 - **G5 — Page tables stay until the address space goes.** An unmap leaves empty
   page tables in place, at most 515 for each address space.
-- **G6 — The cache mode belongs to the object.** Every object has the normal mode.
+- **G6 — The cache mode belongs to the object.** An object of RAM has the normal mode,
+  and one of registers is uncached (D12).
   `memory_create` refuses any flag, which covers the reserved modes too.
 - **G7 — The heap of a program gives back what is free.** A segment with nothing in
   use goes back at once, except one spare that is not larger than the next growth.
@@ -1810,7 +1814,7 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     release, goes when the reset has ended.
   - A program reads of a device what the boot has saved, and its state. The driver also
     reads the first 256 bytes of configuration space, and no program writes them.
-  - `device_start` lets the device answer to its BARs, reads that back, and undoes it if
+  - `device_start` lets the device answer to its BARs (D12), reads that back, and undoes it if
     the device does not take it. The device answers until its reset. No call turns bus
     mastering on yet.
   - Before a restart, bus mastering goes off in every assigned device, also in one that is
@@ -1826,13 +1830,21 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     running driver alone. `pci::check_pages` refuses a page with a part of the MSI-X
     table, of another function, or of anything that the memory map or a firmware table
     names. The object has no frame, and its handle cannot be copied or sent.
+  - A device in use answers with all of its memory BARs, so `pci::check_group` refuses a
+    function if one of them has no address, was not measured, or overlaps another
+    function. If that is so for ports, their decoding stays off. `device_assign` decides
+    it, and `device_start` writes only the result.
   - The object names the device object and the address space of the driver. The hold that
-    begins a map checks both, and the hold that begins a protect checks the device. So
-    nobody else maps the registers, and no map or protect begins after the use has ended.
+    begins a map checks both. The hold that begins a protect checks the devices of all its
+    ranges, and takes `PCI` once for that. So nobody else maps the registers, and no map or
+    protect begins after the use has ended.
   - Every user mapping of a register is uncached and not executable.
     `arch::x86_64::paging::map_user_range` sets both, and no other page of a program is
     uncached. The kernel itself maps no register for a driver, and reaches
     none through a user pointer (U7).
+  - The kernel's cached mapping of physical memory can cover the same registers (P1). This
+    is right only where the firmware's memory type registers make the range uncached, as
+    [ADR 0055](adr/0055-x86-64-interrupts-and-acpi.md) says.
   - The withdrawal takes every such mapping out of the address space of the driver. The
     kernel thread runs it, with at most 512 entries in each hold, and every CPU forgets
     the old translations in the hold that clears them. It takes whole ranges, so it needs
@@ -1840,8 +1852,9 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     end of that change.
   - The reset does not begin before the last entry is gone, or the address space is, or
     the last thread of the driver has stopped. The mark of an ended process is not enough.
-  - A withdrawn range stays reserved until the program unmaps it. So a late access faults
-    and ends the program that makes it, and never reaches something new.
+  - A withdrawn range is reserved. The kernel never chooses an address in it, and a mapping
+    gets it only if the program unmaps it first, or names the address and asks for a
+    reserved range. Otherwise a late access faults and ends the program that makes it.
   - Checked by the `udev-negative` and `udev-stop` cases.
 
 ## The network service

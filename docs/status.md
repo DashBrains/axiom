@@ -82,6 +82,10 @@ never executable. Nobody else can have it, the page with the MSI-X table is refu
 reads or writes a register for a program. `device_start` now lets the device answer to its BARs. The ABI
 version is 1.15.
 
+A device answers with all of its memory BARs at once. So `device_assign` refuses a function with a memory
+BAR that has no address, was not measured, or overlaps another function. If that is so for its ports, they
+stay off.
+
 When the use of a device ends, the kernel thread takes its registers away before the reset begins. It
 takes at most 512 pages in each turn, and first lets another thread finish a change of the range. A thread
 that still uses a register faults, which ends its program. The range stays reserved, so nothing new
@@ -93,8 +97,8 @@ Changed files:
 
 - `protocols/kernel-abi/` has the number 91, the kind and the cache mode of registers, and version 1.15.
   `runtime/native/src/devices.rs` has the function.
-- `system/device-manager/pci/` turns on the decoding that the BARs of a function need, reads it back, and
-  undoes it if the function does not take it.
+- `system/device-manager/pci/` decides what a function may answer to, turns that on, reads it back, and
+  undoes it if the function does not take it. It refuses pages above the addresses of the CPU.
 - `kernel/mapping-table/` lists the ranges with their marks.
 - `kernel/src/objects/memory_object.rs` is new. A memory object has either pages of its own or registers of
   a device. `address_space.rs` checks the device before a map and a protect, and has the withdrawal.
@@ -117,7 +121,13 @@ Decisions:
   So a handle or a mapping holds up no end.
 - A private `atomic_wake` looks at no mapping, as before, so it returns 0 for a register. Every other call
   for a word refuses one.
-- A BAR above the physical addresses of the CPU is `Unsupported`, like one without an address.
+- A BAR above the physical addresses of the CPU is `Unsupported`, like one that does not start on a page. A
+  CPU that does not name its limit counts as one with 36 bits.
+- One bit of the device covers all of its memory BARs, and it comes on before the driver asks for a page. So
+  the check of these BARs is part of `device_assign`. A function beside one with unknown ranges is refused
+  too, because an overlap cannot be ruled out. It got no page before either.
+- A protect looks at the devices of all its ranges in one hold of `PCI`, so a program cannot choose how
+  often this lock is taken.
 - The device answers to its addresses until the reset begins, because its registers can still be mapped.
 - No dependency was added.
 
@@ -126,12 +136,12 @@ Changed expectations:
 - `abi-version`: the kernel names itself 1.15, and the later version that it refuses is 1.16.
 - `udev-stop`: a started device answers to its addresses. The disk with an I/O BAR also answers to ports,
   until its reset. A teardown has the end of the withdrawal as a sixth event. It still has 82 checks.
-- `udev-negative`: 154 checks in place of 74, and 35 assignments in place of 15. A program of version 1.0
+- `udev-negative`: 167 checks in place of 74, and 37 assignments in place of 15. A program of version 1.0
   finds none of seven calls, and the number 91 left the list of unknown ones.
 
 Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 
-- `cargo test -p abi -p pci -p mapping-table` passed 95, 81, and 27 tests.
+- `cargo test -p abi -p pci -p mapping-table` passed 95, 86, and 27 tests.
 - `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases` and all
   kernel test features together. It passed for the kernel with each of `test-udev-negative`,
   `test-udev-stop`, `test-udev-restart`, `test-udev-reset`, `test-device-reset`, `test-mem-negative`,
@@ -145,8 +155,10 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
   `delegate-end`, `last-close`, `limits`, `abi-version`, `memory`, `threads`, `msg`, `ipc`, `shm-negative`,
   and `fault-wait`.
 - `udev-negative`, `udev-stop`, `udev-restart`, `device-reset`, `user-copy`, and `stop` passed in release.
-- After these runs one type got another name, and `udev-negative` got one more check. Then only
-  `udev-negative` and `udev-stop` ran again, in debug and in release.
+- After these runs the check of the memory BARs, the look at the devices in a protect, the limit of the CPU,
+  and the tests changed. Then the host tests, Clippy, the format and layout checks, and `shellcheck` passed
+  again. `udev-negative`, `udev-stop`, `udev-restart`, `udev-reset`, `device-reset`, and `mem-objects` passed
+  again in debug, and `udev-negative` and `udev-stop` in release. The rest was not repeated.
 - The other cases, Miri, and the ext4 checks were not run here. Hosted CI runs them on Ubuntu 24.04.
 
 Limits:
@@ -154,10 +166,20 @@ Limits:
 - The test disks have registers of 4 pages. A test hook makes each group one page. A range of more than 512
   pages was not mapped.
 - No test device has a BAR without an address, a BAR above the physical addresses of the CPU, or a page that
-  it shares with another device. The host tests of `pci` cover the first and the last of them. For the second
-  one, the case checks only the function that the call asks.
+  it shares with another device. The host tests of `pci` cover all three. For the second one, a hook also
+  takes all addresses from the CPU, and the call refuses. That `device_assign` passes the ranges of the other
+  functions to its check was only read.
+- `device_assign` compares the BARs of a device only with those of other functions. A BAR that lies over RAM
+  or an interrupt controller does not refuse the device. `device_memory` refuses its pages.
+- The kernel's own mapping of physical memory is cached and can cover the same registers. The kernel does
+  not use it for them, but a CPU can read ahead through it. Registers outside of the ranges that the firmware
+  marks as uncached are therefore not safe on real hardware, until the kernel has its own mapping of physical
+  memory without device ranges.
+- A withdrawn range takes one of the 256 places of the address space until the program unmaps it.
 - QEMU does not show what a cached mapping of a register would do. The case reads the page-table entries.
-- One CPU runs. A withdrawal on several CPUs has to wait until each of them has forgotten the range.
+- One CPU runs. A withdrawal on several CPUs has to wait until each of them has forgotten the range. While it
+  waits for the change of a thread on another CPU, the kernel thread would also look again in every turn and
+  not halt.
 - A driver cannot get interrupts, give memory to its device, or use ports yet.
 - Nothing was run on hardware.
 

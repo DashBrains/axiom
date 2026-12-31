@@ -39,6 +39,8 @@ use crate::console::println;
 use crate::devices::registry::{
     self, AssignError, OwnerError, Refusal, RegistersError, Settled, StartError, UseError,
 };
+#[cfg(feature = "device-hooks")]
+use crate::devices::reset::hooks;
 use crate::process;
 use crate::scheduler::{self, ThreadSet};
 
@@ -228,8 +230,7 @@ const fn registers_error(error: RegistersError) -> AxiomError {
             | PageRefusal::UnknownPlatform
             | PageRefusal::OtherFunction
             | PageRefusal::Reserved,
-        )
-        | RegistersError::OutOfReach => AxiomError::Unsupported,
+        ) => AxiomError::Unsupported,
     }
 }
 
@@ -277,6 +278,8 @@ pub(super) fn run() {
         if with_objects(|arena, _| withdraw(arena, address)) {
             continue;
         }
+        #[cfg(feature = "device-hooks")]
+        with_objects(|arena, _| hooks::look(arena));
         registry::step_reset(address);
         if let Some(settled) = with_objects(|arena, _| settle(arena, address)) {
             log_stuck(address, &settled);
@@ -316,7 +319,10 @@ fn withdraw(arena: &mut ObjectArena, address: pci::Address) -> bool {
         }),
         WithdrawalStep::Done => None,
     };
-    registry::set_withdrawal(address, next);
+    // A range in the change of another thread leaves the withdrawal as it was.
+    if next != Some(withdrawal) {
+        registry::set_withdrawal(address, next);
+    }
     true
 }
 

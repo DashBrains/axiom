@@ -14,7 +14,6 @@
 //! address space keeps seeing every kernel mapping (invariant P6).
 
 use core::arch::x86_64::__cpuid;
-use core::ops::Range;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use x86_64::registers::control::Cr3;
@@ -1080,14 +1079,23 @@ fn device_frame(phys: u64) -> Result<PhysFrame, MapError> {
     PhysFrame::from_start_address(phys).map_err(|_| MapError::InvalidAddress)
 }
 
-/// Whether this CPU has physical addresses for all of `range`. A device can name
-/// a base above them, and a page table cannot hold that.
-pub(crate) fn has_physical(range: &Range<u64>) -> bool {
+/// The end of the physical addresses that this CPU has. A device can name a base
+/// above them, and a page table cannot hold that.
+pub(crate) fn physical_end() -> u64 {
+    const LAST_EXTENDED_LEAF: u32 = 0x8000_0000;
+    const ADDRESS_SIZES: u32 = 0x8000_0008;
+    /// The width of a CPU without that leaf (SDM volume 3A, 4.1.4).
+    const DEFAULT_BITS: u32 = 36;
     /// The widest address that an entry of a page table holds.
     const ENTRY_BITS: u32 = 52;
-    let bits = __cpuid(0x8000_0008).eax & 0xff;
 
-    range.end <= 1 << bits.min(ENTRY_BITS)
+    // A CPU answers to a leaf above its last one with the data of another leaf.
+    let bits = if __cpuid(LAST_EXTENDED_LEAF).eax >= ADDRESS_SIZES {
+        __cpuid(ADDRESS_SIZES).eax & 0xff
+    } else {
+        DEFAULT_BITS
+    };
+    1 << bits.min(ENTRY_BITS)
 }
 
 /// Supplies intermediate page-table frames from the kernel frame allocator.

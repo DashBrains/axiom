@@ -637,13 +637,16 @@ pub mod syscall {
     /// [`crate::device::RIGHTS`] (the root needs `ADMIN`). The kernel resets
     /// the device meanwhile, see `device_wait`. `NotFound` if there is no such
     /// function, `Busy` if it has an owner, and `Unsupported` if the kernel
-    /// cannot give it out. A stuck device can be assigned again.
+    /// cannot give it out, for example because one of its memory BARs has no
+    /// address of its own. A stuck device can be assigned again.
     pub const DEVICE_ASSIGN: u64 = PROVISIONAL + 22;
     /// `device_start(device)`: makes the caller's process the driver of a device
     /// that is ready (the handle needs `WRITE`). Only the driver can use the
-    /// device, which answers to its addresses from now on. `Busy` while the device is preparing, `AlreadyExists` if it has
-    /// a driver, `NotFound` once it is stopping, ended, or stuck, and
-    /// `Unavailable` if the device does not take what the kernel writes.
+    /// device, which answers to its memory addresses from now on. It answers to
+    /// its ports too, if no other device can have one of them. `Busy` while the
+    /// device is preparing, `AlreadyExists` if it has a driver, `NotFound` once
+    /// it is stopping, ended, or stuck, and `Unavailable` if the device does not
+    /// take what the kernel writes.
     pub const DEVICE_START: u64 = PROVISIONAL + 23;
     /// `device_stop(device)`: ends the use of the device, for any process with
     /// the handle (it needs `ADMIN`). The kernel resets the device, see

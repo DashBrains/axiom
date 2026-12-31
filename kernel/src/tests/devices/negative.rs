@@ -80,6 +80,7 @@ pub(in crate::tests) fn run() {
         ("nor does device_config_read", reading),
         ("nor does device_memory", registers::refusals),
         ("nor do registers in use", registers::in_use),
+        ("nor do parts of the registers", registers::in_parts),
         ("nor do registers after a stop", registers::after_a_stop),
         ("nor does a stop beside a change", registers::beside_changes),
         ("nor does a stop without memory", registers::without_memory),
