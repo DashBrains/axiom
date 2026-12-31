@@ -229,7 +229,7 @@ the monitor log, last PPM and decoded grid under `target/`.
 
 ## Engineering notes
 
-These notes cover the implementation through 0.7.0. The
+These notes cover the implementation through 0.8.0. The
 [0.1 build specification](archive/BUILD_SPEC-0.1.0.md) records earlier lessons.
 
 ### Build and tools
