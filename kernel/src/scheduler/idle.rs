@@ -64,6 +64,8 @@ fn wait<W>(mut look: impl FnMut() -> Option<W>) -> W {
         found
     };
     let halt = || {
+        #[cfg(feature = "test-serial-input")]
+        crate::tests::serial_input::before_halt();
         arch::enable_interrupts_and_wait();
         arch::disable_interrupts();
         #[cfg(feature = "test-smp-ipc")]

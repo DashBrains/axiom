@@ -1,7 +1,7 @@
 //! Console input: a lock-free ring that the boot drain, the serial receive interrupt,
 //! and the return of the serial receiver fill. It has one consumer at a time (C1).
 //!
-//! The producer runs only on the boot CPU, with interrupts masked. A consumer holds
+//! The COM1 receiver lock serializes the producer, with interrupts masked. A consumer holds
 //! [`CLAIMS`], so two of them on different CPUs never get the same byte. A process that
 //! has claimed the input owns every byte in the ring and every later one, until it gives
 //! the claim back. The kernel's own reader looks at the claims in the hold in which it
@@ -9,7 +9,6 @@
 
 use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
-use crate::arch::serial::SerialPort;
 use crate::synchronization::{Lock, LockName};
 
 const CAPACITY: usize = 256;
@@ -20,8 +19,6 @@ static HEAD: AtomicUsize = AtomicUsize::new(0);
 static TAIL: AtomicUsize = AtomicUsize::new(0);
 /// Bytes dropped because the ring was full.
 static DROPPED: AtomicU64 = AtomicU64::new(0);
-/// Bytes taken per receive interrupt, bounding the handler's work.
-const BYTES_PER_INTERRUPT: usize = 32;
 
 /// How many processes have claimed the input. Whoever holds this lock is the consumer.
 /// The number changes only while `OBJECTS` is held too, because the claim belongs to a
@@ -45,72 +42,21 @@ impl Drop for InputClaim {
     }
 }
 
-/// Moves bytes into the input ring at boot, on a receive interrupt, or when a
-/// driver returns the serial receiver. The boot CPU runs it with interrupts
-/// masked. It takes no lock and allocates nothing.
-pub(crate) fn receive_interrupt() {
-    drain_receiver(BYTES_PER_INTERRUPT);
-}
-
-#[cfg(feature = "test-udev-negative")]
-pub(crate) fn receive_one_for_test() {
-    drain_receiver(1);
-}
-
-fn drain_receiver(limit: usize) {
-    // SAFETY: reading the receive and line-status registers touches no
-    // memory and does not disturb a writer holding the console lock.
-    let mut port = unsafe { SerialPort::unlocked() };
-    for _ in 0..limit {
-        let Some(byte) = port.try_read_byte() else {
-            break;
-        };
-        push(byte);
-    }
-}
-
 /// Appends one byte to the input ring, or drops it if the ring is full.
-/// Only the single producer may call this.
-fn push(byte: u8) {
+/// The caller holds the receiver lock. Returns whether it published a byte.
+pub(crate) fn publish_input_byte(byte: u8) -> bool {
     let head = HEAD.load(Ordering::Relaxed);
     let next = (head + 1) % CAPACITY;
     if next == TAIL.load(Ordering::Acquire) {
         DROPPED.fetch_add(1, Ordering::Relaxed);
-        return;
+        return false;
     }
 
     if let Some(cell) = BYTES.get(head) {
         cell.store(byte, Ordering::Relaxed);
     }
     HEAD.store(next, Ordering::Release);
-}
-
-/// Adds bytes to the input ring as if they had arrived on the serial port (test
-/// kernels with no serial input). Interrupts are disabled meanwhile, so the
-/// receive handler cannot produce at the same time.
-#[cfg(any(
-    feature = "test-sched",
-    feature = "test-spawn",
-    feature = "test-edit",
-    feature = "test-user-copy",
-    feature = "test-stop",
-    feature = "test-delegate-end",
-    feature = "test-last-close",
-    feature = "test-threads",
-    feature = "test-smp-files",
-    feature = "test-smp-holds",
-    feature = "test-cpu-start",
-    feature = "test-smp-ipc"
-))]
-pub(crate) fn inject_input(bytes: &[u8]) {
-    let were_enabled = crate::arch::interrupts_enabled();
-    crate::arch::disable_interrupts();
-    for &byte in bytes {
-        push(byte);
-    }
-    if were_enabled {
-        crate::arch::enable_interrupts();
-    }
+    true
 }
 
 /// Whether input is waiting in the ring. Another consumer can take it before the caller

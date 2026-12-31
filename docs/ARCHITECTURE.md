@@ -99,8 +99,9 @@ reason 5 and settles before its server settles. The library `kernel/fault-port/`
 owns the report order and the ticket transitions. [Exceptions and foreign execution](adr/0050-exceptions-and-foreign-execution.md)
 
 Kernel locks are ticket locks, which CPUs get in the order in which they asked. Each lock
-has a rank, and a CPU takes them only in rising order. A debug build panics if a lock is taken
-out of order or in an interrupt handler, or held at a switch or at the return to user mode.
+has a rank, and a CPU takes them only in rising order. A debug build checks the
+order and checks that a handler takes only a source lock with IRQs masked.
+A switch and the return to user mode require all locks to be released.
 [Invariant A6](invariants.md) has the present locks.
 
 On x86-64 the boot CPU starts up to seven more CPUs from the MADT. Each secondary CPU
@@ -453,8 +454,9 @@ can use the driver's root. The call that closes the last device handle waits
 for those confirmations. Device reset waits for withdrawal as well.
 A mediated serial input grant lets one process
 own the receiver through an interrupt handle and read bytes with `port_read`.
-The kernel keeps output and takes input back when that interrupt closes. The
-serial grant is available in test images only.
+One IRQ-safe receiver lock serializes COM1 input, transmit status reads, and
+publication to the console ring. The kernel keeps output and takes input back
+when that interrupt closes. The serial grant is available in test images only.
 [Direct and mediated ports](adr/0060-device-access-from-user-space.md#ports)
 
 One test program, `disk-driver`, is a whole driver outside the kernel. It uses the library `virtio-blk` as

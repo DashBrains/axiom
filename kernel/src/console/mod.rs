@@ -27,7 +27,7 @@ use crate::synchronization::{Lock, LockName};
     feature = "test-cpu-start",
     feature = "test-smp-ipc"
 ))]
-pub(crate) use input::inject_input;
+pub(crate) use crate::arch::serial::inject_input;
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-input",
@@ -38,9 +38,9 @@ pub(crate) use input::inject_input;
     feature = "test-threads"
 ))]
 pub(crate) use input::is_input_claimed;
-#[cfg(feature = "test-udev-negative")]
-pub(crate) use input::receive_one_for_test;
-pub(crate) use input::{InputClaim, input_available, read_bytes, receive_interrupt, try_read_byte};
+pub(crate) use input::{
+    InputClaim, input_available, publish_input_byte, read_bytes, try_read_byte,
+};
 
 static CONSOLE: Lock<Option<SerialPort>> = Lock::new(LockName::Console, None);
 

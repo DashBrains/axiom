@@ -91,6 +91,66 @@ Verification
 The next step, syscall dispatch and fixture files in `system/linux/core`,
 remains unstarted.
 
+## M39 several CPUs, step 6b
+
+Complete. One IRQ-safe COM1 receiver lock serializes ownership, the delivery
+count and wait-set bit, UART receive registers, and saved errors across CPUs.
+The return drain and interrupt handler publish console bytes through the
+same producer. Return wakes the kernel executor and one idle scheduler CPU
+after publishing bytes and releasing the receiver. Transmit polling preserves
+line errors during live diagnostics. Panic output uses raw UART polling.
+
+Changed files
+
+- `kernel/src/arch/`, `kernel/src/synchronization/`, and
+  `kernel/src/objects/device.rs` coordinate the receiver, the source lock
+  and its rank check, and the handoff in the object hold. COM1 uses the
+  existing ticket lock and mediated port ABI.
+- `kernel/src/console/` publishes through the serialized producer.
+  `kernel/src/scheduler/idle.rs` adds a test gate at the halt.
+- `kernel/Cargo.toml`, `kernel/src/tests/`, the x86-64 test hooks, and
+  `tools/test-serial.sh` exercise claim, close, and transmit polling on a
+  secondary idle stack, the boot CPU's COM1 handler, and reader wakeup.
+- The README, architecture, design, invariants, and ADRs 0060 and 0062
+  describe the source lock, errors, panic reporting, and input delivery.
+
+Checks
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh`, and `git diff --check` passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed for the
+  default build, all 88 QEMU test features individually, and all of them
+  together with `kernel/lint-all-cases`. The ARM64 kernel passed
+  `cargo clippy -p kernel --target aarch64-unknown-none-softfloat -- -D warnings`
+  in the default, `qemu-test`, `test-breakpoint`, and `test-panic` builds.
+- `cargo test -p cpu-state` passed 36 tests. The standalone transmitter
+  policy built with `rustc --edition 2024 --test -D warnings` and passed
+  both tests.
+- On QEMU 11.1.2 with `AXIOM_NET_PORT=50141`,
+  `tools/test-serial.sh serial-input apic shell input userland udev-restart
+  udev-negative disk fat-write persist editor service ping smp-lock
+  cpu-data exceptions cpu-start smp-unmap panic` passed 19 cases over 67
+  boots. `tools/test-serial.sh serial-input breakpoint smp-lock` passed
+  after the final fixture refinement. `tools/test-serial.sh --release
+  serial-input udev-negative` passed 2 cases over 3 boots.
+- On Ubuntu 24.04 QEMU 8.2.2 with `AXIOM_TEST_TIMEOUT=240`,
+  `tools/test-serial.sh serial-input panic breakpoint` passed the standalone
+  panic and breakpoint cases. The runner timed out on the three-CPU boot
+  of `serial-input`. The guest log contained its panic report. A retry of
+  `tools/test-serial.sh serial-input` passed both boots.
+- `tools/test-serial.sh serial-input` rejected seven deliberately broken
+  kernels. The tests caught a lost signal, reordered bytes, errors missing
+  from a byte and leaking to a different owner, a handler entering mid-pulse,
+  a reader left asleep, and panic waiting for the receiver lock. Both
+  restored boots passed and the restored initramfs matched the clean build.
+
+Limits and next step
+
+The boot CPU still runs all user threads. The secondary idle stacks exercise
+the receiver operations, with line errors injected in QEMU. Real UART
+hardware, KVM, and hosted CI remain unverified. Secondary user scheduling
+has not started in this branch.
+
 ## M42 exceptions, step 5b
 
 Complete. On x86-64, foreign processes can now enter the kernel through the

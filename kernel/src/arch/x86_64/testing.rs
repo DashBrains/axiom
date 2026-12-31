@@ -75,7 +75,7 @@ pub(crate) fn interrupt_self() {
 }
 
 /// The interrupt of the serial port, without a byte in the port.
-#[cfg(feature = "test-smp-ipc")]
+#[cfg(any(feature = "test-smp-ipc", feature = "test-serial-input"))]
 pub(crate) fn serial_interrupt() {
     super::interrupts::send_to_self(super::interrupts::COM1_VECTOR);
 }
@@ -84,7 +84,8 @@ pub(crate) fn serial_interrupt() {
 #[cfg(any(
     feature = "test-smp-files",
     feature = "test-smp-ipc",
-    feature = "test-udev-negative"
+    feature = "test-udev-negative",
+    feature = "test-serial-input"
 ))]
 pub(crate) fn with_timer_stopped<R>(work: impl FnOnce() -> R) -> R {
     super::interrupts::stop_timer();
@@ -261,9 +262,17 @@ pub(crate) fn load_reboot_bitmap(range: super::PortRange) {
     super::restore_ports(super::cpu_index(), ranges);
 }
 
-#[cfg(feature = "test-udev-negative")]
+#[cfg(any(feature = "test-udev-negative", feature = "test-serial-input"))]
 pub(crate) fn serial_loopback(byte: u8) {
-    super::without_interrupts(|| super::serial::queue_loopback_byte(byte));
+    super::serial::queue_loopback_byte(byte);
+}
+
+#[cfg(feature = "test-serial-input")]
+pub(crate) use super::serial::testing as serial_test;
+
+#[cfg(feature = "test-serial-input")]
+pub(crate) fn serial_panic_boot() -> bool {
+    cpu_state::CpuIndex::new(2).is_some_and(super::cpu_start::test_cpu_is_up)
 }
 
 #[cfg(feature = "test-udev-negative")]
