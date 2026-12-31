@@ -100,6 +100,24 @@ impl Pages {
         Some(())
     }
 
+    /// Whether every byte of the pages, which no page table shows, is `byte` (test
+    /// kernels).
+    #[cfg(feature = "test-udev-blk")]
+    pub(crate) fn is_filled_with(&self, byte: u8) -> bool {
+        let mut memory = MEMORY.lock();
+        let Some(memory) = memory.as_mut() else {
+            return false;
+        };
+
+        self.frames.iter().all(|frame| {
+            let mut is_filled = false;
+            memory.page_table.fill_frame(frame, |page| {
+                is_filled = page.iter().all(|&found| found == byte);
+            });
+            is_filled
+        })
+    }
+
     /// Bytes in all pages.
     pub(crate) const fn size(&self) -> u64 {
         self.count * FRAME_SIZE

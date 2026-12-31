@@ -116,6 +116,7 @@ A CPU that waits for the kernel lock also waits for whatever its holder waits fo
 | A `close` or another call on one handle | A set or a process that goes onto the list of the reaper, or one end with its entries | 64,000 | 510,000 |
 | The taking of a device, under `PCI` | A few registers, and the object of the device | 46,000 | 510,000 |
 | `device_start`, also under `PCI` | One read of the device for each entry of its MSI-X table, up to 2,048. The program does not choose the number, but whoever assigns the device chooses the device. | Not counted | Not counted. In time about 2 ms, see below. |
+| `device_pin`: the checks, one reference, and the copy of the addresses to the program | 512 pages, so 4 KiB of addresses | 17,000 | 377,000 |
 
 The rows on wait sets and on the end of a process are from
 [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#together-with-several-cpus), which also lists
@@ -125,6 +126,8 @@ the shorter ones. These came later and are short in release too:
   instructions in the cases that use them.
 - The first hold of a protect over 256 mappings takes 38,000. For registers it also reads the state of their
   device. That was not measured with 256 mappings of registers.
+- The release of one pin of a device takes fewer than 1,500, and 17,000 in debug. A device has up to 32, and
+  each goes in a hold of its own. An object that goes with its last pin frees its frames in the groups of the table.
 - The look for a claim on the console walks all 1,024 objects. A walk that also counts them takes 103,000.
 
 **The rule.** A hold that a program can make longer than about 1 ms in release is split, and the others stay as

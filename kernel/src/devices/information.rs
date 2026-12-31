@@ -9,11 +9,14 @@ use abi::device::{
 use pci::{Bar, Function, Survey};
 
 use crate::arch;
+use crate::memory::frame::FRAME_SIZE;
 
 /// The functions that are assigned together with the described one.
 pub(super) struct Group {
     pub(super) functions: u32,
     pub(super) state: DeviceState,
+    /// Pages that their drivers have pinned.
+    pub(super) pinned: u64,
 }
 
 /// The device number of ADR 0060. Its segment, above bit 15, is always 0,
@@ -64,8 +67,7 @@ pub(super) fn record(survey: &Survey, group: Group) -> DeviceInfo {
         } else {
             0
         },
-        // No program can pin memory for a device yet.
-        pinned: 0,
+        pinned: group.pinned * FRAME_SIZE,
         reserved: 0,
         bars,
     }

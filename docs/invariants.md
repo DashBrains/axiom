@@ -28,7 +28,9 @@ cited below.
   `FrameAllocator::free`, called by its owner once no mapping refers to it and
   no TLB entry can. A memory object owns every frame that a program can use
   (G1), and an address space owns only its page tables. The registers of a device are
-  no frames, and no frame allocator knows them (D12). Checked by the
+  no frames, and no frame allocator knows them (D12). A device can still write a frame after its
+  last mapping has gone. So a pin keeps the owner of the frame, until the device has been reset (D14).
+  Checked by the
   `memory` case (no duplicates while exhausting the allocator), the `process`
   case (frames in use return to baseline after every cycle), and the
   `mem-objects` case (a frame is free only after its last mapping is gone).
@@ -807,7 +809,8 @@ and `handles` QEMU cases check these rules.
   reference. A memory object of registers names the device object and the address space of
   the driver in the same way (D12). An interrupt object names its device object, and
   the entry of the registry names the interrupt objects of its device, both without a
-  reference (D13). The reaper stops the device before the identity of its driver goes
+  reference (D13). Each pin in the entry of a device owns one reference to its memory object, until the
+  reset of the device is confirmed (D14). The reaper stops the device before the identity of its driver goes
   stale (O7). Only if the last handle ends the use of the device, or closes during a
   reset, the reference of that handle moves to the entry until the reset has ended
   (D11).
@@ -845,6 +848,9 @@ and `handles` QEMU cases check these rules.
   A device object holds nothing, so its end has no work outside the lock. If its last
   handle ends the use of the device, or goes during a reset, the reference of that
   handle moves to the registry entry, and the end of the reset drops it (D11).
+
+  A pin of a device goes in a hold of its own, on the kernel thread. If its reference was the last one,
+  the frames of the object are freed after that hold (D14).
 
   An interrupt object holds nothing either. The hold of `OBJECTS` that closes its handle masks its
   entry under `PCI`, if the device still runs for the same device object, and then takes the object out
@@ -930,7 +936,8 @@ and `handles` QEMU cases check these rules.
     during its wait leaves the link, and the reaper goes on. A process with a handle
     has no link of its own.
   - After these steps, each turn gives every device that is due one short step of its
-    withdrawal (D12) or its reset (D10). So a slow device does not hold up the end of a
+    withdrawal (D12) or its reset (D10). After a confirmed reset its pins go in the same turn, one
+    reference in each hold, until the tick count has changed (D14). So a slow device does not hold up the end of a
     process, and `close` does not wait for a device.
   - Checked by the `delegate-end`, `last-close`, and `stop` cases, beside a device
     by `udev-reset`, as the driver of one by `udev-stop`, and with wait sets by `waitset`.
@@ -965,7 +972,8 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   size never changes, and it has all its frames from the start. Only an object of
   registers has none (D12). Each handle and
   each mapping holds one reference (O1), so a mapping outlives the handle that
-  made it, and a mapping of one page keeps the whole object. A queued grant
+  made it, and a mapping of one page keeps the whole object. So does a pin of one page for a
+  device (D14). A queued grant
   holds a reference too. Each process needs the object rights for the maximum
   permissions of its mapping, even when its initial permissions are lower.
 - **G2 — An object takes only frames that it was promised.** `memory_create`
@@ -1884,10 +1892,8 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     if the device does not take one. The device answers until its reset.
   - **From `device_start` on, a driver without an IOMMU is trusted with the whole machine.** Its
     device can read and write all memory and raise any interrupt, whatever the kernel checks.
-    The boot log and the log line of each assignment say so. The kernel also keeps no page for a
-    device yet. A request that is under way when the use ends can still write to a page of the
-    driver that has a new owner. So a program must not give its device an address yet. The
-    tests that do it wait for the end of each request first.
+    The boot log and the log line of each assignment say so. The kernel keeps the memory that the
+    driver has pinned (D14). It keeps nothing for an address that the driver has from anywhere else.
   - Before a restart, bus mastering goes off in every assigned device, also in one that is
     stuck, and in one whose reset has not begun. A device that has not answered since the
     start of its reset is left alone, because the reset has turned bus mastering off
@@ -1953,6 +1959,26 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     still send any message as a write to memory (D11).
   - Checked by the `udev-blk`, `udev-negative`, and `apic` cases, and by the host tests of `pci` for
     the writes to the table.
+- **D14. No frame that a driver has pinned gets another owner before the reset of the device is
+  confirmed and its fence is over (ADR 0060).**
+  - `device_pin` takes whole pages of one anonymous memory object, for the running driver alone. It
+    adds one reference to that object to the registry entry of the device, and writes one address for
+    each page. The check of the pin, the reference, the entry, and the addresses are in one hold of
+    `OBJECTS`, after everything that can fail. So no program has an address without a pin, and a
+    refused call has pinned nothing.
+  - The reference keeps every frame of the object (G1). No call drops it. An unmap, a protect, a close
+    of the memory handle, the end of the driver, and the last handle to the device leave it alone.
+  - `registry::take_pin` gives a pin back only when the reset of its device is confirmed and the fence
+    is over. The kernel thread drops each reference in a hold of its own. The vectors come back after
+    the last pin (D13), and only then the device is free or ready.
+  - A reset that is not confirmed releases nothing. The pins stay in the entry of the stuck device,
+    with or without a handle. Another `device_assign` leaves them there, and its reset releases them
+    if it is confirmed. The older object then reads 0 pinned bytes.
+  - A device has at most 32 pins, with 512 pages in each and 4,096 pages together. A page counts once
+    for each pin that has it. The places are in the entry, so a pin needs no heap memory.
+  - A driver can still give its device an address that is not from `device_pin`. Without an IOMMU
+    nothing stops that (D11).
+  - Checked by the `udev-negative`, `udev-stop`, `udev-reset`, and `udev-blk` cases.
 
 ## The network service
 

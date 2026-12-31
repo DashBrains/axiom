@@ -6,10 +6,11 @@
 //! whoever started it, and a device from [`device_assign`] or in a message. It uses
 //! the device from [`device_start`] on.
 
-use abi::device::{DeviceInfo, DeviceState};
+use abi::device::{DeviceInfo, DeviceState, PinRequest};
+use abi::user::PAGE_SIZE;
 use abi::{AxiomError, Rights, syscall as numbers};
 
-use crate::{Deadline, OwnedHandle, address_mut, handle_from, raw, syscall};
+use crate::{Deadline, OwnedHandle, address, address_mut, handle_from, raw, syscall};
 
 /// What is known of function `index`, of the whole machine for the devices root
 /// and of the device otherwise. The handle needs `READ`.
@@ -174,6 +175,56 @@ pub fn device_memory(
     )
     .and_then(handle_from)
     .map(OwnedHandle::adopt)
+}
+
+/// Lets the device use whole pages of the anonymous object `memory`, from `offset` on, one
+/// for each element of `addresses`. The program must be the driver, and the handle of the
+/// device needs `WRITE`. `access` says what the device does with the pages. With
+/// `abi::device::PIN_DEVICE_READS` the handle of the memory needs `READ`, and with
+/// `abi::device::PIN_DEVICE_WRITES` it needs `WRITE`.
+///
+/// Each element gets what the program tells the device about its page: the address of the
+/// first byte, as the device sees it. The program adds only an offset within the page. A
+/// device that cannot take 64 address bits needs a look at each address.
+///
+/// - The pages stay pinned until the kernel has reset the device, also if the program
+///   unmaps them, closes the object, or ends. There is no call that releases a pin alone, so
+///   a driver pins its buffers once and uses them again.
+/// - A device has room for 32 pins and 4,096 pages now. Later versions can have other limits.
+/// - Without `abi::device::FLAG_ISOLATED` nothing stops the device at any other address.
+///
+/// # Errors
+///
+/// `InvalidArgument` for no page or more than 512, for an offset that is not a multiple of
+/// the page size, for another `access`, and for a range that leaves the object. `NotFound` if
+/// the device is not running, `AccessDenied` also if another program is the driver,
+/// `Unsupported` for memory of another kind, such as the registers of a device, and
+/// `OutOfMemory` at a limit of the device. Nothing is pinned then.
+pub fn device_pin(
+    device: &OwnedHandle,
+    (memory, offset, access): (&OwnedHandle, u64, u32),
+    addresses: &mut [u64],
+) -> Result<(), AxiomError> {
+    let request = PinRequest {
+        memory: raw(memory.as_handle()?),
+        offset,
+        length: (addresses.len() as u64).saturating_mul(PAGE_SIZE),
+        addresses: address_mut(addresses),
+        access,
+        flags: 0,
+    };
+
+    syscall(
+        numbers::DEVICE_PIN,
+        [
+            raw(device.as_handle()?),
+            address(&request.encode()),
+            0,
+            0,
+            0,
+        ],
+    )
+    .map(drop)
 }
 
 /// Makes one interrupt of the device, for its driver. The handle of the device needs

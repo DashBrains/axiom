@@ -7,11 +7,14 @@
 //! - **One entry** used again and again, by one driver and by the next one.
 //! - **The end of a use:** everything is off when the call returns, a wait ends, and the
 //!   vectors come back only when no message is on its way to the CPU.
-//! - **A program** that reads a sector and sleeps until the disk is done.
+//! - **A program** that reads a sector into memory that it has pinned, and sleeps until the
+//!   disk is done.
+//! - **A read under way** when its driver is killed. The next owner of the memory finds
+//!   nothing of it.
 //!
-//! The program that is the driver only waits. The kernel's own code for the disk hands it
-//! the reads, because a program cannot name memory to a device yet. The disk sends the
-//! interrupts in both cases. A hook sends the other messages from the CPU to itself.
+//! In the other checks the driver only waits, and the kernel's own code for the disk hands it
+//! the reads. The disk sends the interrupts in both cases. A hook sends the other messages
+//! from the CPU to itself.
 
 use core::sync::atomic::Ordering;
 
@@ -19,10 +22,12 @@ use abi::channel::FOREVER;
 use abi::device::{DeviceState, RIGHTS, ROOT_RIGHTS};
 use abi::process::ExitStatus;
 use abi::{AxiomError, Handle, Rights, syscall};
+use alloc::vec::Vec;
 
 use super::disk::{
     SECTOR, activity, device_objects, physical, settled, spare_disk, takes_messages,
 };
+use super::pins::{NewOwner, pinned_pages};
 use super::{Disks, Hooked, IN_USE, Place, Root, drive, handle, share, state, stop, wait};
 use crate::arch::{self, InterruptSource};
 use crate::devices::block::SpareDisk;
@@ -60,6 +65,7 @@ pub(in crate::tests) fn run() {
     let mut disk = Disk::new(disks.modern);
     // The first assignment maps the table for good.
     drop(Use::begin(&Root::new(), &mut disk));
+    map_table(disks.transitional);
     assert!(disks.modern.settles_as(DeviceState::Free), "it ends");
     let baseline = resources();
     let kept = (arch::bound_vectors(), mapped_pages());
@@ -75,6 +81,7 @@ pub(in crate::tests) fn run() {
         ("nor does a device that was stuck", stuck),
         ("nor do many uses in a row", rounds),
         ("nor does the program", program),
+        ("nor does a read under way", killed_in_a_read),
     ] {
         group(&mut c, &mut disk);
         settled(&mut c, disks, &baseline, name);
@@ -82,6 +89,15 @@ pub(in crate::tests) fn run() {
             .equals((arch::bound_vectors(), mapped_pages()), kept);
     }
     c.finish();
+}
+
+/// Assigns the disk once.
+fn map_table(place: Place) {
+    let root = Root::new();
+    let (mut p, list) = root.program();
+    drive(&mut p, list, place);
+    drop(p);
+    assert!(place.settles_as(DeviceState::Free), "it ends");
 }
 
 /// Pages in the kernel's window for device memory.
@@ -524,38 +540,124 @@ fn rounds(c: &mut Checks, disk: &mut Disk) {
         .equals((delivered, device_objects()), (LIMIT * ROUNDS as u64, 0));
 }
 
-/// An ordinary program that reads a sector. The kernel tells it where its page is, which
-/// no call does yet.
+/// The program `devicetest`, which a parent has started as the driver of a disk.
+struct Program {
+    parent: Client,
+    child: Handle,
+    /// The objects that it got, and where the parent has mapped them.
+    memory: Vec<(Handle, u64)>,
+}
+
+impl Program {
+    /// `sizes` has the pages of each object.
+    fn start(root: &Root, place: Place, sizes: &[u64]) -> Self {
+        const COPY: Rights = Rights::DUPLICATE.union(Rights::TRANSFER);
+        let boot = objects::boot_handles().expect("boot handles");
+        let grants = [
+            (root.0, ROOT_RIGHTS),
+            (boot.root, Rights::READ | COPY),
+            (boot.console, Rights::WRITE | COPY),
+        ];
+        let (mut p, handles) = Client::new(&grants);
+        let [list, files, console] = *handles.as_slice() else {
+            panic!("three handles");
+        };
+
+        let mut grants = alloc::vec![(console, Rights::WRITE), (list, ROOT_RIGHTS)];
+        let mut memory = Vec::new();
+        for pages in sizes {
+            let object = p.create(pages * PAGE, RW | COPY).expect("memory");
+            let address = p.map(read_write(object, pages * PAGE)).expect("map it");
+            grants.push((object, RW));
+            memory.push((object, address));
+        }
+        let read = Rights::READ.bits().into();
+        let file = p.proxy.open(files, "bin/devicetest", read).expect("open");
+        let number = alloc::format!("{}", place.number());
+        let child = p.proxy.spawn(file, &grants, number.as_bytes());
+        Self {
+            parent: p,
+            child: child.expect("spawn"),
+            memory,
+        }
+    }
+
+    /// The 8 bytes at `address` of the parent.
+    fn word(&self, address: u64) -> u64 {
+        let mut word = [0; 8];
+        self.parent.proxy.read(address, &mut word);
+        u64::from_le_bytes(word)
+    }
+}
+
+/// An ordinary program that pins its page and reads a sector.
 fn program(c: &mut Checks, disk: &mut Disk) {
-    const COPY: Rights = Rights::DUPLICATE.union(Rights::TRANSFER);
-    let place = disk.place;
     let root = Root::new();
-    let boot = objects::boot_handles().expect("boot handles");
-    let grants = [
-        (root.0, ROOT_RIGHTS),
-        (boot.root, Rights::READ | COPY),
-        (boot.console, Rights::WRITE | COPY),
-    ];
-    let (mut p, handles) = Client::new(&grants);
-    let [list, files, console] = *handles.as_slice() else {
-        panic!("three handles");
-    };
-
-    let object = p.create(PAGE, RW | COPY).expect("a page");
-    let address = p.map(read_write(object, PAGE)).expect("map it");
-    p.proxy.write(address, &[1]);
-    let entry = memory::user_entry_bits(p.hooks().address(address));
-    let frame = entry.expect("a present page") & 0x000f_ffff_ffff_f000;
-    let file = p
-        .proxy
-        .open(files, "bin/devicetest", Rights::READ.bits().into());
-    let args = alloc::format!("{} {frame}", place.number());
-    let grants = [(console, Rights::WRITE), (list, ROOT_RIGHTS), (object, RW)];
-    let child = p.proxy.spawn(file.expect("open"), &grants, args.as_bytes());
-
-    let child = child.expect("spawn");
-    let end = p.proxy.wait(child);
+    let mut program = Program::start(&root, disk.place, &[1]);
+    let end = program.parent.proxy.wait(program.child);
     c.check("a program reads a sector and sleeps until the interrupt of the disk")
         .equals(end, Ok(ExitStatus::Exited(0)));
-    assert!(place.settles_as(DeviceState::Free), "its device ends");
+    assert!(disk.place.settles_as(DeviceState::Free), "its device ends");
+}
+
+/// The other disk makes a read wait for minutes after a long one, so the driver is killed
+/// while the disk still has an address of its memory (`tools/test-serial.sh`).
+fn killed_in_a_read(c: &mut Checks, _: &mut Disk) {
+    /// Where `devicetest` has the status of its read, and what it is before the end.
+    const STATUS: u64 = 3072 + 16;
+    const NO_STATUS: u64 = 0xff;
+    /// What the next owner writes, and how long it looks: 4 seconds.
+    const PATTERN: u8 = 0xa5;
+    const LATER: u64 = 400;
+
+    let place = Disks::find().transitional;
+    let root = Root::new();
+    let mut program = Program::start(&root, place, &[2, 1]);
+    let [(memory, at), (_, report)] = *program.memory.as_slice() else {
+        panic!("two objects");
+    };
+    let space = program.parent.hooks().address(at).root;
+    let frames = [at, at + PAGE].map(|page| memory::user_frame(space, page).expect("a page"));
+    let has_begun = settles(|| program.word(report + 2 * 8) == 1);
+    assert!(has_begun, "the driver starts its read");
+    c.check("a program gets the addresses of the pages that it pins")
+        .equals([0, 8].map(|word| program.word(report + word)), frames);
+    c.check("its disk does not finish a read, and has the pages")
+        .equals(
+            (program.word(at + STATUS) & 0xff, pinned_pages(place)),
+            (NO_STATUS, 2),
+        );
+
+    // Now only the driver and its device have the memory.
+    let Program {
+        parent: p, child, ..
+    } = &mut program;
+    p.unmap(at, 2 * PAGE).expect("unmap");
+    p.proxy.close(memory).expect("close");
+    take_events();
+    let held = Hooked::on(&HOLD);
+    p.proxy.close(*child).expect("close");
+    c.check("a driver that is killed in the read is gone before the memory is free")
+        .equals(
+            (
+                place.state(),
+                NewOwner::of(&frames).taken(),
+                pinned_pages(place),
+            ),
+            (DeviceState::Stopping, 0, 2),
+        );
+    drop(held);
+    assert!(place.settles_as(DeviceState::Free), "the device ends");
+
+    let mut owner = NewOwner::of(&frames);
+    owner.fill(PATTERN);
+    c.check("the pages go after the fence, before the vectors, and then the device is free")
+        .equals(
+            (take_events(), owner.taken()),
+            (trace(&[Event::Unpinned, Event::Returned]), 2),
+        );
+    let end = clock::ticks() + LATER;
+    assert!(settles(|| clock::ticks() >= end), "4 seconds pass");
+    c.check("nothing of the read comes to their next owner")
+        .equals(owner.is_filled_with(PATTERN), true);
 }

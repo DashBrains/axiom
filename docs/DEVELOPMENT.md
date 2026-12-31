@@ -169,15 +169,23 @@ the host. The runner also counts the log lines about devices that are assigned o
 memory. The hook `note` records the close, the end of the withdrawal, the start of the reset, the
 restored BARs, the fence, and the release. `take_events` returns them as one number, with 4 bits
 for each and the newest one lowest, so `0x123456` is a whole teardown. Event 7 is the return of
-all vectors, between the fence and the release, and event 8 a try that found a message on its way.
-A device without an interrupt records neither. `watch` names four pages, and `left_at_start` tells
+all vectors, between the fence and the release, event 8 a try that found a message on its way, and
+event 9 the release of the last pin, directly before event 7. A device without an interrupt or a pin does
+not record them. `watch` names four pages, and `left_at_start` tells
 how many of them the page tables still showed when the next reset began. `udev-stop` also runs
 `tests/kernel/devicetest`, which exits with 0 or prints the step that failed.
 
 In `udev-blk` a program has the interrupt of the first disk and waits for it. The test kernel starts most
-reads with its own code for the disk, because a program cannot name memory to a device yet. `devicetest`
-runs there with a second argument, the physical address of a page that the test kernel tells it. It then
-sets a queue up by itself, reads a sector, and sleeps until the interrupt comes.
+reads with its own code for the disk. `devicetest` runs there too, with a memory object from the test
+kernel. It pins the object, sets a queue up by itself, reads a sector, and sleeps until the interrupt comes.
+With one more object it starts a read that does not end, and writes the addresses that it got from
+`device_pin` into that object. For this case the runner limits the disk to 512 bytes in a second, after
+a first amount of 100 KiB. The program reads more than that at first, so the disk holds its next read back
+for minutes. The test kernel ends the program meanwhile.
+
+`NewOwner` in `kernel/src/tests/devices/pins.rs` shows whether a frame is free. It takes every free frame
+up to the ones that a case watches, and counts how many of these are among them.
+
 `arch::testing::send_message` sends a message of a vector from the CPU to itself. It stands for one that a
 device had on its way. A device cannot be stopped at the right moment for that.
 

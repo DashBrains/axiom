@@ -165,6 +165,7 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, Ca
         syscall::DEVICE_STOP => Ok(device::stop(process, arg0)?),
         syscall::DEVICE_CONFIG_READ => Ok(device::config_read(process, [arg0, arg1, arg2, arg3])?),
         syscall::DEVICE_MEMORY => Ok(device::memory(process, [arg0, arg1, arg2, arg3, arg4])?),
+        syscall::DEVICE_PIN => device::pin(process, arg0, arg1),
         syscall::DEVICE_WAIT => device::wait(process, arg0, arg1),
         syscall::INTERRUPT_CREATE => Ok(device::create_interrupt(process, arg0, arg1)?),
         syscall::INTERRUPT_WAIT => device::wait_for_interrupt(process, [arg0, arg1, arg2]),

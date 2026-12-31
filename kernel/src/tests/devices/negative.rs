@@ -8,6 +8,7 @@
 //! - **Limits:** the objects of the kernel and the handles of the process.
 //! - **Registers:** what [`registers`] checks.
 //! - **Interrupts:** what [`interrupt_rows`] checks.
+//! - **Pins:** what [`pin_rows`] checks.
 //!
 //! No reset does a step during most of the checks, so that a device is
 //! preparing or stopping for as long as they need.
@@ -24,7 +25,7 @@ use super::{
     Disks, Hooked, IN_USE, Place, Root, assign, device_rights_without, info, settled_args, share,
     start, state, stop, wait, wait_args,
 };
-use super::{interrupt_rows, registers};
+use super::{interrupt_rows, pin_rows, registers};
 use crate::arch::paging::PageChange;
 use crate::devices::block::{self, VIRTIO_VENDOR};
 use crate::devices::registry;
@@ -53,13 +54,13 @@ const FULL: AxiomError = AxiomError::OutOfMemory;
 const REFUSED: AxiomError = AxiomError::PageUnavailable;
 
 /// A page that nothing is mapped at.
-const HOLE: u64 = user::WINDOW_START;
+pub(super) const HOLE: u64 = user::WINDOW_START;
 /// The page of an output, alone.
-const RECORD: u64 = DATA + user::PAGE_SIZE;
+pub(super) const RECORD: u64 = DATA + user::PAGE_SIZE;
 /// A program can read this page and not write it.
 const READ_ONLY: u64 = CODE_BASE;
 /// Outputs outside the range, not mapped, or not writable.
-const BAD_OUTPUTS: [u64; 5] = [0, HOLE, READ_ONLY, user::WINDOW_END, u64::MAX - 7];
+pub(super) const BAD_OUTPUTS: [u64; 5] = [0, HOLE, READ_ONLY, user::WINDOW_END, u64::MAX - 7];
 /// A number that does not fit 32 bits, and that looks like 0 if it is cut.
 const WIDE: u64 = 1 << 32;
 /// Device ID of a VirtIO entropy device that only new drivers can use.
@@ -97,6 +98,11 @@ pub(in crate::tests) fn run() {
         ("nor do registers after a stop", registers::after_a_stop),
         ("nor does a stop beside a change", registers::beside_changes),
         ("nor does a stop without memory", registers::without_memory),
+        ("nor does device_pin", pin_rows::refusals),
+        ("nor do its waits", pin_rows::waiting),
+        ("nor do its limits", pin_rows::limits),
+        ("nor do parts of objects", pin_rows::pages),
+        ("nor does memory that its program gives up", pin_rows::kept),
     ] {
         group(&mut c, disks);
         assert!(disks.modern.settles_as(DeviceState::Free), "{name}");
@@ -122,22 +128,22 @@ fn versions(c: &mut Checks, disks: Disks) {
         (syscall::DEVICE_STOP, [list, 0, 0, 0, 0]),
         (syscall::DEVICE_CONFIG_READ, [list, 0, 0, 4, 0]),
         (syscall::DEVICE_MEMORY, [list, 4, 0, user::PAGE_SIZE, 1]),
+        (syscall::DEVICE_PIN, [list, DATA, 0, 0, 0]),
         (syscall::INTERRUPT_CREATE, [list, 0, 0, 0, 0]),
         (syscall::INTERRUPT_WAIT, [list, 0, 0, 0, 0]),
     ];
-    c.check("a 1.0 program finds none of the nine calls")
-        .equals(
-            calls.map(|(number, args)| p.call(number, args)),
-            [Err(INVALID); 9],
-        );
+    c.check("a 1.0 program finds none of the ten calls").equals(
+        calls.map(|(number, args)| p.call(number, args)),
+        [Err(INVALID); 10],
+    );
     c.check("and none has an effect")
         .equals(disks.modern.state(), DeviceState::Free);
 
     let (mut p, list) = root.program();
-    let later = [92, 93, 96, 97];
+    let later = [92, 96, 107];
     c.check("the numbers of later calls are unknown").equals(
         later.map(|number| p.call(number, [raw(list), 0, DATA, 0, 0])),
-        [Err(INVALID); 4],
+        [Err(INVALID); 3],
     );
 }
 
