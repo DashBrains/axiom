@@ -652,8 +652,9 @@ impl Proxy {
         ]
     }
 
-    /// Repeatedly sends one message from ring 3 and drains replies whenever
-    /// the queue fills. The proxy stops when its process is closed.
+    /// Repeatedly sends one message from ring 3, and drains the replies whenever as
+    /// many messages as a queue holds have none. The proxy stops when its process is
+    /// closed.
     #[cfg(feature = "test-shm")]
     pub(super) fn flood(
         &mut self,
@@ -665,7 +666,7 @@ impl Proxy {
         self.post(syscall::CHANNEL_SEND, args);
     }
 
-    /// How often the busy sender filled its request queue.
+    /// How often the busy sender had as many messages without a reply as a queue holds.
     #[cfg(feature = "test-shm")]
     pub(super) fn busy_sends(&self) -> u64 {
         self.first.word(BUSY_SENDS).saturating_sub(1)

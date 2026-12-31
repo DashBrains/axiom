@@ -302,7 +302,7 @@ mod positive {
         while busy.busy_sends() == 0 {
             assert!(
                 clock::ticks() < limit,
-                "the busy client's queue never filled"
+                "the busy client never sent as much as its queue holds"
             );
             scheduler::kernel_yield();
         }
@@ -314,7 +314,7 @@ mod positive {
                 &[super::super::msg::copying(small, Rights::READ)],
             )
             .expect("send small count");
-        c.check("the second client is answered while the first keeps its queue full")
+        c.check("the second client is answered while the first sends without a pause")
             .equals(
                 other.call(
                     syscall::OBJECT_WAIT,
@@ -327,10 +327,11 @@ mod positive {
             .expect("small count");
         let counted =
             WordCounts::decode(header, &reply, handles.len()).expect("decode small count");
-        let busy_alive = process::try_wait(busy.process())
-            .expect("busy client state")
-            .is_none();
-        assert!(busy_alive, "busy client stopped");
+        assert_eq!(
+            process::try_wait(busy.process()),
+            Ok(None),
+            "the busy client runs on"
+        );
         assert_eq!(
             counted,
             Ok(WordCounts {
@@ -449,13 +450,17 @@ mod positive {
             first.send(*write, b"x", &[]).expect("fill the queue");
         }
         let args = wait_args(*write, Conditions::WRITABLE, 0);
-        let switches = scheduler::switch_ins(first.slot());
-        first.post(syscall::OBJECT_WAIT, args);
-        let result = completed(&mut first, "passed deadline waiter");
+        // A tick can give the thread another turn. A park does it in every try.
+        let polls = [(); 10].map(|()| {
+            let turns = scheduler::switch_ins(first.slot());
+            first.post(syscall::OBJECT_WAIT, args);
+            let result = completed(&mut first, "passed deadline waiter");
+            (result, scheduler::switch_ins(first.slot()) - turns)
+        });
         c.check("a full-queue poll returns TimedOut without parking")
             .equals(
-                (result, scheduler::switch_ins(first.slot()) - switches),
-                (Err(AxiomError::TimedOut), 1),
+                polls.into_iter().min_by_key(|&(_, turns)| turns),
+                Some((Err(AxiomError::TimedOut), 1)),
             );
         c.check("a channel with a message is ready to receive")
             .equals(
