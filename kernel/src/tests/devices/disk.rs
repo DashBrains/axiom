@@ -82,6 +82,7 @@ pub(super) fn bars(place: Place) -> [u32; BARS.len()] {
 /// The physical address of BAR 4, which has 64 bits.
 #[cfg(any(
     feature = "test-udev-blk",
+    feature = "test-udev-driver",
     feature = "test-udev-negative",
     feature = "test-udev-set"
 ))]
@@ -117,6 +118,17 @@ pub(super) fn takes_messages(place: Place) -> bool {
         }
         at = next;
     }
+}
+
+/// Pages in the kernel's window for device memory.
+#[cfg(any(
+    feature = "test-udev-blk",
+    feature = "test-udev-driver",
+    feature = "test-udev-set"
+))]
+pub(super) fn mapped_pages() -> u64 {
+    let stats = crate::memory::stats().expect("memory stats");
+    stats.mmio_pages
 }
 
 /// How many device objects exist.

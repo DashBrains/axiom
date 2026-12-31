@@ -81,6 +81,7 @@ mod delegate_end;
 mod device_reset;
 #[cfg(any(
     feature = "test-udev-blk",
+    feature = "test-udev-driver",
     feature = "test-udev-reset",
     feature = "test-udev-negative",
     feature = "test-udev-restart",
@@ -171,6 +172,7 @@ mod memory;
     feature = "test-msg-negative",
     feature = "test-msg-call",
     feature = "test-shm-negative",
+    feature = "test-smp-files",
     feature = "test-smp-holds",
     feature = "test-threads",
     feature = "test-udev-set",
@@ -258,6 +260,8 @@ mod set_client;
 mod shm;
 #[cfg(feature = "test-shm-negative")]
 mod shm_negative;
+#[cfg(feature = "test-smp-files")]
+pub(crate) mod smp_files;
 #[cfg(feature = "test-smp-holds")]
 pub(crate) mod smp_holds;
 #[cfg(feature = "test-smp-ipc")]
@@ -452,6 +456,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-device-reset") as usize
     + cfg!(feature = "test-udev-reset") as usize
     + cfg!(feature = "test-udev-blk") as usize
+    + cfg!(feature = "test-udev-driver") as usize
     + cfg!(feature = "test-udev-negative") as usize
     + cfg!(feature = "test-udev-stop") as usize
     + cfg!(feature = "test-udev-set") as usize
@@ -492,6 +497,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-smp-lock") as usize
     + cfg!(feature = "test-cpu-data") as usize
     + cfg!(feature = "test-exceptions") as usize
+    + cfg!(feature = "test-smp-files") as usize
     + cfg!(feature = "test-smp-holds") as usize
     + cfg!(feature = "test-smp-ipc") as usize
     + cfg!(feature = "test-smp-unmap") as usize;
@@ -596,6 +602,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     devices::reset::run();
     #[cfg(feature = "test-udev-blk")]
     devices::interrupts::run();
+    #[cfg(feature = "test-udev-driver")]
+    devices::driver::run();
     #[cfg(feature = "test-udev-negative")]
     devices::negative::run();
     #[cfg(feature = "test-udev-stop")]
@@ -676,6 +684,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     cpu_data::run();
     #[cfg(feature = "test-exceptions")]
     exceptions::run();
+    #[cfg(feature = "test-smp-files")]
+    smp_files::run();
     #[cfg(feature = "test-smp-holds")]
     smp_holds::run();
     #[cfg(feature = "test-smp-ipc")]

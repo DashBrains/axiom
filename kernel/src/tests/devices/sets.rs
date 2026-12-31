@@ -32,8 +32,8 @@ use abi::wait_set::{ONCE, SetEntry};
 use abi::{AxiomError, Handle, syscall, user};
 use alloc::vec::Vec;
 
-use super::disk::settled;
-use super::interrupts::{Disk, ENTRY, LIMIT, Program, Use, mapped_pages};
+use super::disk::{mapped_pages, settled};
+use super::interrupts::{Disk, ENTRY, LIMIT, Program, Use};
 use super::{Disks, Hooked, Root, assign, pins, set_ends, set_rows, start, state, stop, wait};
 use crate::arch::paging::PageChange;
 use crate::arch::{self, InterruptSource, SourceSet};

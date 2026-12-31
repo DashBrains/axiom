@@ -154,13 +154,13 @@ impl LocalApic {
         self.registers.write32(INITIAL_COUNT, count);
     }
 
-    #[cfg(feature = "test-smp-ipc")]
+    #[cfg(any(feature = "test-smp-files", feature = "test-smp-ipc"))]
     pub(super) fn mask_timer(&self) {
         self.registers
             .write32(LVT_TIMER, MASKED | PERIODIC | u32::from(TIMER_VECTOR));
     }
 
-    #[cfg(feature = "test-smp-ipc")]
+    #[cfg(any(feature = "test-smp-files", feature = "test-smp-ipc"))]
     pub(super) fn unmask_timer(&self) {
         self.registers
             .write32(LVT_TIMER, PERIODIC | u32::from(TIMER_VECTOR));

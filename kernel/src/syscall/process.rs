@@ -103,7 +103,9 @@ pub(super) fn spawn(
     })?);
     let args = args.get(..args_length).ok_or(AxiomError::InvalidArgument)?;
 
+    let turn = description.file_turn()?;
     let image = loader::read_program(description.node())?;
+    drop(turn);
     let child = create(NewProcess {
         image: ProgramImage::Elf(&image),
         args,

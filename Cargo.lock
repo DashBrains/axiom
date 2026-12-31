@@ -279,6 +279,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "disk-protocol"
+version = "0.8.0"
+dependencies = [
+ "wire",
+]
+
+[[package]]
 name = "ecdsa"
 version = "0.16.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -613,6 +620,7 @@ dependencies = [
  "bootloader_api",
  "cmos-rtc",
  "cpu-state",
+ "disk-protocol",
  "elf-check",
  "fat32",
  "handle-table",
@@ -1241,6 +1249,24 @@ version = "0.8.0"
 dependencies = [
  "user-runtime",
  "virtio-core",
+]
+
+[[package]]
+name = "user-disk-client"
+version = "0.8.0"
+dependencies = [
+ "disk-protocol",
+ "user-runtime",
+]
+
+[[package]]
+name = "user-disk-driver"
+version = "0.8.0"
+dependencies = [
+ "disk-protocol",
+ "pci",
+ "user-runtime",
+ "virtio-blk",
 ]
 
 [[package]]

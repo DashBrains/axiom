@@ -1,23 +1,22 @@
 //! The kernel's file systems: the in-kernel `vfs::RamFs`, with the data
-//! disk's FAT32 volume mounted at `/disk`, behind one lock and reached only
+//! disk's FAT32 volume mounted at `/disk`, with one turn and reached only
 //! through `File` and `Directory` handles. Everything above them speaks the
 //! `vfs::FileSystem` node protocol, so they can move behind IPC later.
 //!
-//! - **Durability:** writes reach the device before the syscall
-//!   returns; `sync` (a syscall, the last close of a written description,
-//!   every namespace change on the disk, and the shell's `reboot`) flushes
-//!   the device and marks the volume cleanly unmounted.
-//! - **Lock order:** `OBJECTS`, then `FS`, then `BLOCK` (FAT32 reads go to
-//!   the disk while `FS` is held) or the heap (A6).
-//! - **Interrupts:** the block layer never takes `FS`, and interrupt paths
-//!   never touch either.
+//! - **Durability:** writes reach the device before the syscall returns.
+//!   Explicit sync, the last close of a written description, namespace changes,
+//!   standalone truncate, an undone changing open, and reboot sync the volume.
+//! - **Turns:** an open file's turn comes before the namespace and disk turn.
+//!   Interrupt, exception, and panic paths use neither.
+
+pub(crate) mod turn;
 
 use abi::AxiomError;
 use fat32::{Fat32, Geometry, Mode, MountError};
 use vfs::{FileSystem, Limits, Mounted, NodeId, OpenFile, RamFs};
 
 use crate::devices::block::{self, BlockError};
-use crate::synchronization::{Lock, LockName};
+use turn::{DiskState, Target, Turn};
 
 /// The RAM file system's enforced limits: 2 MiB of file data in total, well
 /// inside the 4 MiB heap and enough for the programs in `/bin`, 512 KiB per
@@ -44,7 +43,7 @@ const _: () = assert!(DISK_OPEN <= fat32::MAX_PINNED);
 /// The mount point's name in the RAM file system's root.
 pub(crate) const DISK_MOUNT: &str = "disk";
 
-static FS: Lock<Option<Namespace>> = Lock::new(LockName::FileSystem, None);
+static FS: DiskState<Option<Namespace>> = DiskState::new(None);
 
 /// The data disk, as FAT32 sees it: whole sectors through the block layer.
 pub(crate) struct BlockDisk {
@@ -95,12 +94,14 @@ fn block_disk() -> Result<BlockDisk, DiskError> {
 /// Creates the empty file system. Runs once, after the heap and before
 /// `objects::init`.
 pub(crate) fn init() -> Result<(), AxiomError> {
-    let mut fs = FS.lock();
-    if fs.is_some() {
-        return Err(AxiomError::Busy);
-    }
-    *fs = Some(Mounted::new(RamFs::new(LIMITS)?, DISK_OPEN));
-    Ok(())
+    let _turn = Turn::take(Target::Disk)?;
+    FS.with(|fs| {
+        if fs.is_some() {
+            return Err(AxiomError::Busy);
+        }
+        *fs = Some(Mounted::new(RamFs::new(LIMITS)?, DISK_OPEN));
+        Ok(())
+    })
 }
 
 /// Why the disk was not mounted.
@@ -119,9 +120,11 @@ pub(crate) enum DiskError {
 /// unmounted. Runs once, at boot, after `devices::init`. The mount point is
 /// created only if the volume is valid.
 pub(crate) fn mount_disk() -> Result<(Geometry, Mode), DiskError> {
+    let _turn = Turn::take(Target::Disk).map_err(DiskError::Namespace)?;
     let volume = Fat32::mount(block_disk()?).map_err(DiskError::Volume)?;
     let mounted = (*volume.geometry(), volume.mode());
-    with_fs(|fs| {
+
+    on_disk(|fs| {
         let root = fs.root();
         vfs::mkdir(fs, root, DISK_MOUNT.as_bytes())?;
         fs.mount(volume, DISK_MOUNT)
@@ -143,19 +146,27 @@ pub(crate) fn mode_name(mode: Mode) -> &'static str {
 /// does to the volume, without one. `Busy` while anything on it is open.
 #[cfg(feature = "qemu-test")]
 pub(crate) fn remount_disk() -> Result<Mode, DiskError> {
-    with_fs(|fs| fs.unmount().map(drop)).map_err(DiskError::Namespace)?;
+    let _turn = Turn::take(Target::Disk).map_err(DiskError::Namespace)?;
+    on_disk(|fs| fs.unmount().map(drop)).map_err(DiskError::Namespace)?;
     let volume = Fat32::mount(block_disk()?).map_err(DiskError::Volume)?;
     let mode = volume.mode();
-    with_fs(|fs| fs.mount(volume, DISK_MOUNT)).map_err(DiskError::Namespace)?;
+    on_disk(|fs| fs.mount(volume, DISK_MOUNT)).map_err(DiskError::Namespace)?;
     Ok(mode)
 }
 
-/// Runs `f` on the file system, under the `FS` lock.
+/// Takes the disk turn and runs `f` on the file system.
 pub(crate) fn with_fs<R>(
     f: impl FnOnce(&mut Namespace) -> Result<R, AxiomError>,
 ) -> Result<R, AxiomError> {
-    let mut fs = FS.lock();
-    f(fs.as_mut().ok_or(AxiomError::Busy)?)
+    let _turn = Turn::take(Target::Disk)?;
+    on_disk(f)
+}
+
+/// Borrows the file system when this thread already owns the disk turn.
+pub(crate) fn on_disk<R>(
+    f: impl FnOnce(&mut Namespace) -> Result<R, AxiomError>,
+) -> Result<R, AxiomError> {
+    FS.with(|fs| f(fs.as_mut().ok_or(AxiomError::Busy)?))
 }
 
 /// Pins the root directory for the kernel's boot handle.
@@ -169,72 +180,74 @@ pub(crate) fn open_root() -> Result<NodeId, AxiomError> {
 
 /// Drops the pin of a destroyed `File` or `Directory` object (O3).
 pub(crate) fn close(node: NodeId) {
-    if let Some(fs) = FS.lock().as_mut() {
-        fs.close(node);
-    }
+    let _turn = Turn::cleanup();
+    FS.with(|fs| {
+        if let Some(fs) = fs.as_mut() {
+            fs.close(node);
+        }
+    });
 }
 
 /// Drops the pin of a destroyed open-file description. If anything was
 /// written through it, syncs the volume holding the file.
 pub(crate) fn close_file(description: &OpenFile) -> Result<(), AxiomError> {
-    let mut fs = FS.lock();
-    let Some(fs) = fs.as_mut() else {
-        return Ok(());
-    };
-
-    let node = description.node();
-    fs.close(node);
-    if description.written() {
-        fs.sync(node)
-    } else {
+    let _turn = Turn::cleanup();
+    on_disk(|fs| {
+        let node = description.node();
+        fs.close(node);
+        if description.written() {
+            fs.sync(node)?;
+        }
         Ok(())
-    }
+    })
 }
 
 /// Makes every completed change on the disk durable and marks it clean.
-/// `Io` if the device failed now or since the last sync: the volume then
-/// stays marked unclean.
-pub(crate) fn sync() -> Result<(), AxiomError> {
-    match FS.lock().as_ref().and_then(Namespace::second) {
-        Some(volume) => volume.sync(),
-        None => Ok(()),
-    }
+/// A failure leaves the volume marked unclean.
+pub(crate) fn sync_volume(fs: &Namespace) -> Result<(), AxiomError> {
+    fs.second().map_or(Ok(()), Fat32::sync)
 }
 
 /// The mounted disk's mode and whether a write failed, if mounted.
 #[cfg(feature = "qemu-test")]
 pub(crate) fn disk_mode() -> Option<(Mode, bool)> {
-    let fs = FS.lock();
-    let volume = fs.as_ref()?.second()?;
-    Some((volume.mode(), volume.degraded()))
+    with_fs(|fs| Ok(fs.second().map(|volume| (volume.mode(), volume.degraded()))))
+        .ok()
+        .flatten()
 }
 
 /// The mounted disk's free clusters.
 #[cfg(feature = "qemu-test")]
 pub(crate) fn disk_free() -> Option<Result<u32, AxiomError>> {
-    FS.lock().as_ref()?.second().map(Fat32::free_clusters)
+    with_fs(|fs| Ok(fs.second().map(Fat32::free_clusters)))
+        .ok()
+        .flatten()
 }
 
 /// Verifies the mounted disk's whole structure (test kernels).
 #[cfg(feature = "qemu-test")]
 pub(crate) fn disk_check() -> Option<Result<fat32::Report, fat32::CheckError>> {
-    FS.lock().as_ref()?.second().map(Fat32::check)
+    with_fs(|fs| Ok(fs.second().map(Fat32::check)))
+        .ok()
+        .flatten()
 }
 
 /// The RAM file system's consumption.
 #[cfg(feature = "qemu-test")]
 pub(crate) fn usage() -> Option<vfs::Usage> {
-    FS.lock().as_ref().map(|fs| fs.first().usage())
+    with_fs(|fs| Ok(fs.first().usage())).ok()
 }
 
 /// The mounted disk's pins and request count, if mounted.
 #[cfg(feature = "qemu-test")]
 pub(crate) fn disk_usage() -> Option<fat32::Usage> {
-    FS.lock().as_ref()?.second().map(Fat32::usage)
+    with_fs(|fs| Ok(fs.second().map(Fat32::usage)))
+        .ok()
+        .flatten()
 }
 
 /// Verifies the RAM file system's whole tree (test kernels).
 #[cfg(feature = "qemu-test")]
 pub(crate) fn check() -> Result<(), &'static str> {
-    FS.lock().as_ref().ok_or("no file system")?.first().check()
+    with_fs(|fs| Ok(fs.first().check())).map_err(|_| "no file system")?
 }

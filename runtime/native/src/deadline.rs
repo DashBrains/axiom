@@ -27,11 +27,7 @@ impl Deadline {
     ///
     /// If the kernel has no monotonic clock, which it promises to have.
     pub fn after(duration: Duration) -> Self {
-        let Ok(now) = syscall(numbers::CLOCK_READ, [MONOTONIC.into(), 0, 0, 0, 0]) else {
-            panic!("the kernel has no monotonic clock");
-        };
-
-        Self(deadline_after(now, duration))
+        Self(deadline_after(monotonic(), duration))
     }
 
     /// When the count of [`ticks`](crate::ticks) becomes `tick`, for a program
@@ -40,9 +36,26 @@ impl Deadline {
         Self(tick_start(tick))
     }
 
+    /// Whether a call with this deadline would stop waiting now.
+    ///
+    /// # Panics
+    ///
+    /// If the kernel has no monotonic clock, which it promises to have.
+    pub fn has_passed(self) -> bool {
+        self != Self::NEVER && monotonic() >= self.0
+    }
+
     pub(crate) const fn to_raw(self) -> u64 {
         self.0
     }
+}
+
+fn monotonic() -> u64 {
+    let Ok(now) = syscall(numbers::CLOCK_READ, [MONOTONIC.into(), 0, 0, 0, 0]) else {
+        panic!("the kernel has no monotonic clock");
+    };
+
+    now
 }
 
 /// How long `ticks` are, the unit of service messages, [`sleep`](crate::sleep),

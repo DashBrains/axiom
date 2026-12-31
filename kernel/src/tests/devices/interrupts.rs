@@ -25,7 +25,7 @@ use abi::{AxiomError, Handle, Rights, syscall};
 use alloc::vec::Vec;
 
 use super::disk::{
-    SECTOR, activity, device_objects, physical, settled, spare_disk, takes_messages,
+    SECTOR, activity, device_objects, mapped_pages, physical, settled, spare_disk, takes_messages,
 };
 use super::pins::{NewOwner, pinned_pages};
 use super::{Disks, Hooked, IN_USE, Place, Root, drive, handle, share, state, stop, wait};
@@ -98,11 +98,6 @@ fn map_table(place: Place) {
     drive(&mut p, list, place);
     drop(p);
     assert!(place.settles_as(DeviceState::Free), "it ends");
-}
-
-/// Pages in the kernel's window for device memory.
-pub(super) fn mapped_pages() -> u64 {
-    memory::stats().expect("memory stats").mmio_pages
 }
 
 /// The disk behind the kernel's driver, and the registers that tie it to an entry.

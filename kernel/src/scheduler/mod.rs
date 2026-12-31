@@ -44,6 +44,7 @@ mod thread_set;
 
 use self::switch::Leave;
 pub(crate) use cpu::running_process;
+pub(crate) use idle::kernel_wait_for_disk;
 #[cfg(any(feature = "test-futex", feature = "test-smp-ipc"))]
 pub(crate) use idle::run_ready;
 #[cfg(feature = "test-smp-ipc")]
@@ -91,6 +92,10 @@ pub(crate) enum Block {
     /// Until a wake for a word chooses the thread or its mapping ends, or the
     /// tick count reaches `deadline` (`u64::MAX`: never).
     Word { deadline: u64 },
+    /// Until an open file or disk turn is handed over, or this thread is marked.
+    Turn,
+    /// The disk turn for a release that must finish even after a mark.
+    CleanupTurn { slot: usize },
 }
 
 impl Block {
@@ -121,7 +126,8 @@ impl Block {
             | Self::Thread { deadline }
             | Self::Device { deadline }
             | Self::Word { deadline } => clock::ticks() >= deadline,
-            Self::Page => false,
+            Self::CleanupTurn { slot } => crate::filesystem::turn::owns_disk(slot),
+            Self::Page | Self::Turn => false,
         }
     }
 }
@@ -188,6 +194,9 @@ impl Slot {
     /// Whether the thread goes on after a wait: something woke it, it has to
     /// stop, or its condition holds.
     fn is_over(&self, block: Block) -> bool {
+        if matches!(block, Block::CleanupTurn { .. }) {
+            return block.holds();
+        }
         self.is_woken || self.mark.is_some() || block.holds()
     }
 
@@ -569,7 +578,10 @@ pub(crate) fn mark(slot: usize, end: ThreadEnd) {
         };
         entry.mark.get_or_insert(end);
         copy.fetch_or(IS_MARKED, Ordering::Release);
-        if matches!(entry.state, ThreadState::Stopped(_)) {
+        if matches!(
+            entry.state,
+            ThreadState::Stopped(_) | ThreadState::Blocked(Block::CleanupTurn { .. })
+        ) {
             return;
         }
         scheduler.claims.holder(slot)

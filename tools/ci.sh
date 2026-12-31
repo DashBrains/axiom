@@ -186,6 +186,9 @@ run_miri() {
     step "cargo miri test -p virtio-net"
     cargo miri test -p virtio-net
 
+    step "cargo miri test -p disk-protocol"
+    cargo miri test -p disk-protocol
+
     step "cargo miri test -p program-heap"
     cargo miri test -p program-heap
 

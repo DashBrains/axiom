@@ -210,7 +210,6 @@ cited below.
   | 2 | `OBJECTS`, the kernel lock: the object arena and the kernel handle table |
   | 3 | `PCI`: the device registry and configuration space |
   | 4 | `NET`: the network driver |
-  | 4a, 4b | `FS`, then `BLOCK`, the block driver |
   | 5 | `MEMORY` |
   | 6 | The kernel heap |
   | 7 | The scheduler, the kernel stack slots, the lists of ended processes and of closed wait sets, and the locks of test kernels |
@@ -246,10 +245,8 @@ cited below.
     come back. `interrupt_wait` holds `OBJECTS`, takes `PCI` for the state of the device, and takes
     the lock of the source after it has released `PCI`. So does each look at an interrupt that a wait
     set watches, in `wait_set_add`, `wait_set_change`, and `wait_set_wait`.
-  - Code holding `FS` takes only what V5 names. File syscalls take `FS` without `OBJECTS`,
-    because the disk can be slow. `BLOCK` is taken after the probe releases `PCI`, and
-    requests take no other lock while it is held (D4). `NET` is taken alone or after
-    `OBJECTS` (D6).
+  - The file system and block driver share the disk turn (V5). A thread waits for
+    a turn with no lock held. `NET` is taken alone or after `OBJECTS` (D6).
 
 - **A7 — ARM64 canary entry.** The loader exits UEFI boot services and enters
   the ARM64 kernel at EL1 with all interrupts masked. The firmware's
@@ -325,12 +322,14 @@ cited below.
     wakes one more, because there can be more work than it takes.
   - Work for the kernel thread leaves the bit of the boot CPU set, because only that CPU can
     do it. Such work is a stopped thread, an ended process, a closed wait set, a device
-    that has to be reset or whose vectors have to come back, and a kernel wake.
+    that has to be reset or whose vectors have to come back, a disk turn handed to
+    the kernel thread, and a kernel wake.
   - The handler of a message raises the count of its source and sets its bit first, and then follows
     this order. A CPU that looks for user threads checks either as the condition of a wait (S6).
   - The kernel thread is the idle context of the boot CPU, and all its waits follow these
     steps. It looks for the end of its own wait first, then for user threads, and then for
-    work of the reaper. The wake flag belongs to the idle step of the executor alone, which
+    work of the reaper. A wait for the disk turn omits the look for reaper work,
+    which can need the same turn. The wake flag belongs to the idle step of the executor alone, which
     reads and clears it in one operation. Every tick and every device interrupt of the boot
     CPU sets the flag, so another wait that looked at it would never halt.
   - The condition of such a wait does not take the kernel lock. Interrupts are off, the boot
@@ -532,7 +531,7 @@ cited below.
   with IRQs masked, even if boot text was being drawn. The emergency UART
   writer bounds its output and polls. The boot writer takes the cursor and
   serial locks separately. Archive rejection diagnostics can call it with
-  `FS` held. Neither output sink acquires `FS`.
+  the disk turn. Neither output sink takes that turn.
   [ADR 0057](adr/0057-framebuffer-emergency-output.md)
 - **C7. A program's output is copied in the hold and printed after it.** `write` checks its
   handle and its buffer and copies up to 1 KiB under `OBJECTS`, and then prints with only the
@@ -764,8 +763,8 @@ the `abi`/`handle-table` host tests check these rules.
   fatal too, because it says nothing about the frame. The case checks that for a debug
   trap. No case has a page fault there.
 - **U9 — A thread that has to stop unwinds.** The end of a process only marks
-  its threads. A marked thread leaves every wait, and each call that it is in
-  returns `CallError::Ended` upward and gives back what it holds: references,
+  its threads. A marked thread leaves its interruptible wait and the call
+  gives back what it holds: references,
   pins, heap memory, promised frames, and registrations. Such values may
   therefore live on the kernel stack while a call gives up the CPU. A thread
   finishes a marked mapping change before it stops if the target still lives.
@@ -776,14 +775,16 @@ the `abi`/`handle-table` host tests check these rules.
   slots, the memory for the reply, and a reply that was not delivered, and it
   leaves an abandoned entry for a reply that has not come. A thread that a wake for a word has
   chosen passes that wake on (W1). A thread that has closed a wait set has nothing to hand over,
-  because the set is on the list of closed ones since the hold that closed it (O7). A thread never waits
-  for a sibling before it stops. Checked by the `stop`
+  because the set is on the list of closed ones since the hold that closed it (O7).
+  Releasing the last file or directory reference is the one cleanup that can
+  park after a mark. It waits only for the disk turn, whose owner needs nothing
+  from it. `smp-files` checks that handover. Checked by the `stop`
   case, which ends a program in every kind of wait, in each phase of a
   `channel_call`, and between the groups of each change, and compares frames,
   objects, handles, stacks, and heap memory with the start.
   - **A marked thread adds nothing.** Every hold that adds something for the caller looks for
     the mark first: a round at its start, `with_own_handles` for the other holds on the caller's
-    table, and `process::create`. The mark is set in the hold that ends the process, so no other
+    table, `open` when filling its reserved slots, and `process::create`. The mark is set in the hold that ends the process, so no other
     look is needed (ADR 0062). A thread that has to clean up does not use `with_own_handles`.
     Checked by the `smp-holds` case, with a mark or an end directly before the hold.
 - **U10 — Program images are untrusted, and the ramdisk is read-only.** The
@@ -859,7 +860,7 @@ and `handles` QEMU cases check these rules.
     the hold. The page tables go before the objects of the mappings. The last
     reference to the empty address space has no memory left to free.
   - a memory object frees its frames;
-  - an open-file description or directory unpins its node (V3);
+  - an open-file description or directory takes the disk turn and unpins its node (V3);
   - a destroyed legacy endpoint releases the handles in its queue.
     Losing a new endpoint's reader detaches its queue for release,
     even if other handles keep the endpoint alive (X2).
@@ -872,8 +873,9 @@ and `handles` QEMU cases check these rules.
   thread object.
 
   A file call holds its own reference to the object it works on and releases
-  it after the call, also outside the lock. If the handle was closed
-  meanwhile, that release destroys the object.
+  it outside the lock. If the handle was closed meanwhile, that release
+  destroys the object. The last release of a written description performs its
+  last-close sync, even when the call holding the reference performs that release.
 
   A wait set whose last handle goes keeps the reference of that handle until its entries
   are out of the lists of their objects, at most 64 in each hold. The last of these holds
@@ -946,8 +948,8 @@ and `handles` QEMU cases check these rules.
     is settled, and those who wait for it wake.
   - A settled process has only its record. It is gone when no handle is left and
     every process that it dropped is gone.
-  - The ended processes get one step each in turn. The place of each walk is in the
-    process, so one with much to close holds up no other one.
+  - The ended processes get one step each in turn. The place of each walk is in
+    the process. A step that waits for the disk turn delays the next steps.
   - Whoever gives it work on another CPU nudges the boot CPU, where it runs (I4). It takes
     a stopped thread only when no CPU claims it (S4).
   - It releases at most one reference in each step. It allocates nothing and
@@ -976,8 +978,9 @@ and `handles` QEMU cases check these rules.
     has no link of its own.
   - After these steps, each turn gives every device that is due one short step of its
     withdrawal (D12) or its reset (D10). After a confirmed reset its pins go in the same turn, one
-    reference in each hold, until the tick count has changed (D14). So a slow device does not hold up the end of a
-    process, and `close` does not wait for a device.
+    reference in each hold, until the tick count has changed (D14). A reset waiting for a
+    device yields between steps. A reaper step waiting for the disk turn delays device work
+    and the settling of processes until the disk turn is granted and the step finishes.
   - Checked by the `delegate-end`, `last-close`, and `stop` cases, beside a device
     by `udev-reset`, as the driver of one by `udev-stop`, and with wait sets by `waitset`.
 - **O8. A thread takes a slot until it has stopped, and an object while it is
@@ -1103,7 +1106,8 @@ rules.
   frame it interrupted is at CPL 3. Kernel code, including every syscall and
   the kernel thread's tasks, runs until it gives up the CPU itself.
 - **S2 — Nothing gives up the CPU holding a lock.** Threads switch only in `yield`,
-  `sleep`, a syscall that waits for an event or for an absent page, a syscall between
+  `sleep`, a syscall that waits for an event or for an absent page, a wait for a
+  file or disk turn (including object destruction), a syscall between
   two groups of the pages it clears, maps, protects, or unmaps (G2, G4), a page fault
   that waits for a change (U8), the stop of a thread at its return to user mode (S4),
   timer preemption of ring 3, and the kernel thread's idle step or kernel waits. None
@@ -1117,12 +1121,14 @@ rules.
 - **S3 — The kernel thread always gets a turn.** It is ready whenever it is
   not running, so every round-robin cycle of the boot CPU reaches it: it waits at most one
   tick per ready user thread, which is 320 ms beside 32 busy ones. It runs user
-  threads only from its idle step and kernel waits. The reaper runs in the same
-  turn, after the user threads. It gives them the CPU again after the step in
-  which a tick has come. O7 names the steps that can take longer.
+  threads only from its idle step and kernel waits. The reaper runs after user
+  threads in the idle step and in waits for a process or the reaper. A wait for
+  the disk runs user threads alone. The reaper gives user threads the CPU again
+  after the step in which a tick has come. O7 names the steps that can take longer.
 - **S4 — A thread stops in one place, and never frees its own stack.** Whatever
   ends a thread only sets its mark, and an atomic copy of it that the thread reads without
-  a lock. A mark interrupts the CPU that claims the thread, or acts as a wake if none does. `scheduler::stop_if_marked` runs with
+  a lock. A mark interrupts the CPU that claims the thread, or acts as a wake if none does.
+  A thread parked for the cleanup turn stays parked until handover. `scheduler::stop_if_marked` runs with
   interrupts masked before each entry to user mode: the first one, and the return from
   every system call, fault, and interrupt. It is the last thing before the `iretq`. After
   it the CPU takes no lock and turns no interrupts on, so a mark that comes later finds
@@ -1145,8 +1151,8 @@ rules.
   address space. The kernel looks at the published roots of every CPU before it frees the page
   tables (P7). Checked by the `sched` case (kills of a runnable spinner and
   of a blocked sleeper return every count to baseline) and by the `stop` case.
-- **S6 — Every wait has one form, and blocked threads are not scheduled.**
-  A thread waits only in the loop of `objects::wait`.
+- **S6 — A wait registers in a hold and parks outside it.**
+  A thread waits in the loop of `objects::wait` or in the file-turn queue (V5).
   - A round runs in one hold of `OBJECTS`. It removes the thread's earlier
     registrations. Then it checks the mark, the handles, whether the call can
     finish, and the deadline, in this order. If the call has to wait, the same
@@ -1163,6 +1169,10 @@ rules.
     the thread goes on without a switch if one is true. So an event between the check and
     the park is kept. The scheduler looks at them again in the last step of the switch, and
     whenever it chooses a thread.
+  - The cleanup park for the disk turn ends when this thread becomes its owner.
+    Other wakes and marks leave it parked. The kernel thread can wait for the
+    disk turn, running user threads and checking the owner without taking `OBJECTS`.
+    It runs no reaper work from that wait.
   - The deadline of `channel_call`, `object_wait`, `thread_wait`,
     `device_wait`, `interrupt_wait`, `atomic_wait`, and `wait_set_wait` is a time of the monotonic clock in nanoseconds.
     The call rounds it up to a tick once, before its first round, and later rounds use that
@@ -1311,10 +1321,10 @@ rules.
     which the call takes effect (U7). So a handle that a sibling closed ends a
     wait, and two changes of one range follow one after another (G4).
   - A call that a mark reaches between two of its holds adds nothing in the later one (U9).
-  - File calls and `spawn` do not give up the CPU between their last check and
-    their effect. So two threads that read one open file get different parts of
-    it. This holds until several CPUs run.
-  - Checked by the `threads` case.
+  - Calls on the same file description take its turn before they read or change
+    its offset. A file call can keep its reference while waiting for the disk turn.
+    A creating or truncating `open` reserves slots before it changes the volume.
+  - Checked by the `threads` and `smp-files` cases.
 
 ## Files
 
@@ -1342,23 +1352,23 @@ Established in M11 (ADR 0013). The `vfs` host tests and the `fs` and
   fallible and made before any change. Writes are all or nothing. A failed
   create, write, truncate, rename, or open leaves the tree and its usage
   exactly as they were, including pins. An `open` that creates or truncates
-  finds a free object slot and a free handle slot before it changes the
-  volume. Nothing gives up the CPU between that check and the insertion, so
-  the slots are still free. An `open` whose thread has to stop meanwhile (U9) is the
-  exception. It leaves the new or the empty file, unpins it, and syncs, and no program
-  sees its result. At most 128 files and directories together are open under `/disk`.
+  reserves an object slot and a handle slot before it changes the volume. The
+  reserved slots are invisible to callers and returned on failure. An `open`
+  whose thread has to stop after the disk work (U9) leaves the new or empty file.
+  It returns both slots, unpins its node, and syncs in the same disk turn. At most 128 files and directories together are open under `/disk`.
   `vfs::open` finds a place there before it creates or truncates, and returns
   `OutOfMemory` if there is none. The volume counts its own pins, so the count
   is that of the open `File` and `Directory` objects. Other volumes have no such limit
   (`fat-write`). `RamFs::check` verifies the whole structure.
-- **V5 — The file system is task-context only.** `FS` is taken only from
-  syscalls, object destruction, the kernel shell, and boot, never from
-  interrupt, exception, or panic paths. Code that holds it may take three
-  kinds of lock and no other (A6): the heap lock, `BLOCK` for disk reads,
-  writes, and flushes, and the locks of the boot diagnostic path (C6), through
-  which archive installation reports rejections. The block layer never takes
-  `FS`. File syscalls hold no other lock while they
-  use it and pass it only kernel memory (U7).
+- **V5 — The file system and its disk have one turn.** Only task context can
+  acquire it. An open file has its own earlier turn. A thread with a file turn
+  may wait for the disk turn, and the holder of the disk turn polls for the
+  device without giving up the CPU. File-system work takes place outside the
+  kernel lock and uses only kernel memory (U7). The kernel lock serializes
+  registration and handover. Release gives the turn to the lowest numbered
+  waiter and wakes it in the same hold. A marked caller leaves the queue or
+  passes on a turn it has just received. Cleanup waits for handover even after
+  a mark (U9). A read releases its turns before waiting for an output page.
 - **V6 — Directories stay a tree.** A directory cannot be renamed beneath
   itself, and only an empty directory can be removed. Every linked node
   except the root is named by exactly one entry.
@@ -1438,10 +1448,11 @@ randomized model check), `mkfatdisk --check`, and the `fat-write` and
   - A volume found unclean at mount is mounted read-only. Nothing is
     repaired in the kernel.
 - **V15 — Durable means synced, and syncs are explicit.** `sync`, the last
-  close of a written description, every namespace change on the disk, and
-  the kernel shell's `reboot` flush the device and set the clean flag. So does an
-  `open` that has created or truncated a file and then gets no handle (`smp-holds`).
-  Nothing else is promised durable after `write` returns.
+  close of a written description, namespace changes, standalone `truncate`, and
+  the kernel shell's `reboot` flush the device and set the clean flag. An
+  `open` that has created or truncated a file and then gets no handle does so
+  too. Each change that syncs does so in its disk turn. `reboot` retains that
+  turn until reset. Ordinary writes remain subject to explicit or last-close sync.
 
 ## Reading ext4
 
@@ -1809,6 +1820,8 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     copied through them, so the device touches nothing else.
   - The pages count in `frames_in_use`; requests allocate no frames or
     heap.
+  - The disk driver of the `udev-driver` case keeps the same rule in ring 3. It pins its 10 pages once
+    (D14), and the disk never gets an address of memory that a client can change.
 - **D3 — Device responses are untrusted.**
   - **PCI:** enumeration, BAR decoding, and capability walks are bounded and
     validated (`pci`). A BAR whose address is no multiple of its size is not
@@ -1818,7 +1831,8 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     use these values and never probe a BAR again.
     Message setup rejects a loop, a duplicate capability,
     or a message capability that crosses a config-space boundary or overlaps
-    another listed header.
+    another listed header. `pci` also finds the registers of a VirtIO device, for the kernel
+    and for a program, and a structure must lie inside its BAR before anyone maps it.
   - **Setup:** the drivers require `VIRTIO_F_VERSION_1`, power-of-two
     queues large enough for their chains, and stable configuration reads
     (the network driver also a MAC).
@@ -1830,14 +1844,20 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     exactly the expected length on success, and a known status.
   - **Received frames:** 14 to 1,514 bytes, no offloads, one buffer; a
     frame that fails is dropped and counted, never handed on.
+  - **Vector:** a driver that waits for an interrupt reads the vector of its queue back before
+    it turns the queue on, because the device can refuse it.
   - **On violation:** the device is reset (stopping its DMA) and the driver
-    refuses requests until re-initialized. Range and length checks happen
+    refuses requests until re-initialized. A driver whose device was taken away touches no
+    register for that. Range and length checks happen
     before the device sees a request.
 - **D4 — Device waits are bounded and never in interrupt context.**
   - Every request is polled for at most `TIMEOUT_TICKS` ticks (plus a
-    poll-count backstop), and a timeout resets the device.
-  - No interrupt handler touches PCI configuration space, DMA, or the `BLOCK` or `NET`
-    lock. The only access to a BAR is the write of a mask word (I1). The network device is polled when it is used,
+    poll-count backstop), and a timeout resets the device. The userspace disk driver brings its own
+    wait (`virtio_blk::Wait`). After an interrupt leaves the ring empty, it checks the same absolute
+    deadline before asking for another interrupt.
+  - No interrupt handler touches PCI configuration space or DMA, takes the disk turn, or takes `NET`.
+    Requests to the bound disk use the same turn as the namespace (V5). The only access to a BAR is
+    the write of a mask word (I1). The network device is polled when it is used,
     and a thread
     waiting on it re-polls every tick (`wait_any`, and a wait set with an entry for it).
   - Device configuration needs the `PCI` lock, which serializes the
@@ -2029,8 +2049,8 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     keeps its state until then. A stuck device keeps its vectors.
   - The MSI-X table is never mapped into a program (D12). Without interrupt remapping a device can
     still send any message as a write to memory (D11).
-  - Checked by the `udev-blk`, `udev-set`, `udev-negative`, and `apic` cases, and by the host tests of `pci` for
-    the writes to the table.
+  - Checked by the `udev-blk`, `udev-driver`, `udev-set`, `udev-negative`, and `apic` cases, and by
+    the host tests of `pci` for the writes to the table.
 - **D14. No frame that a driver has pinned gets another owner before the reset of the device is
   confirmed and its fence is over (ADR 0060).**
   - `device_pin` takes whole pages of one anonymous memory object, for the running driver alone. It
@@ -2050,7 +2070,7 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     for each pin that has it. The places are in the entry, so a pin needs no heap memory.
   - A driver can still give its device an address that is not from `device_pin`. Without an IOMMU
     nothing stops that (D11).
-  - Checked by the `udev-negative`, `udev-stop`, `udev-reset`, and `udev-blk` cases.
+  - Checked by the `udev-negative`, `udev-stop`, `udev-reset`, `udev-blk`, and `udev-driver` cases.
 
 ## The network service
 
