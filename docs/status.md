@@ -62,6 +62,41 @@ Verification
   `lint-all-cases`, user program Clippy, ARM64 Clippy, all host tests, release
   image build, vector-use check, program checks, and third-party notices).
 
+## M42 step 6. Foreign stop ordering coverage
+
+Complete. The four-CPU fault-stop case now covers requests before page
+wait registration and before parking, port closure and process end with
+a pending request, scheduler slot reuse, migration after sampling the
+CPU claim, and return from a real `syscall` and a single-step debug trap.
+The one-CPU case also checks refusal of a native thread label and an ABI
+1.0 caller.
+
+- `kernel/src/tests/tickets_stop.rs` and the x86-64 test fixtures exercise
+  these orders. Test hooks in the page fault, object wait, reaper, and
+  timer paths place each event. `tools/test-serial.sh` expects 11 checks
+  with four CPUs.
+- `kernel/src/arch/x86_64/entry.rs` rechecks the debug return frame and
+  interrupt state after a requested stop. The timer can confirm kernel
+  entry if the nudge fails. `kernel/cpu-state/src/entry.rs` aligns the
+  confirmation record to 128 bytes like other per-CPU records. No new
+  dependency was added.
+
+The reciprocal stop from the two caller CPUs was omitted because a
+native caller keeps its CPU claim through the confirmation wait.
+
+Verification
+
+- `AXIOM_NET_PORT=50201 /bin/bash tools/test-serial.sh [--release] CASE`
+  passed for `tickets-stop` and `tickets-stop-smp` on QEMU 11.1.2, with
+  one and four CPUs respectively. Each boot exited 33.
+- `AXIOM_CPUS=4 AXIOM_NET_PORT=50201 /bin/bash tools/test-serial.sh tickets-stop`
+  passed ten consecutive runs. Eight deliberately broken kernels failed
+  their targeted checks.
+- `AXIOM_CPUS=1 AXIOM_NET_PORT=50201 /bin/bash tools/test-serial.sh CASE`
+  passed for `tickets`, `exceptions` (all ten boots), and `linux-probe`.
+- `cargo test -p cpu-state` passed 37 tests. `/bin/bash tools/ci.sh checks`
+  passed.
+
 ## M42 step 6. Foreign thread stop requests
 
 Complete. ABI 1.26 adds syscall 118 and the native `fault_stop` wrapper. A receiver can request a new report from a live
