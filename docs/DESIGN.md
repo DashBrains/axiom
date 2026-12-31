@@ -145,6 +145,12 @@ uses both modes. An assigned device can have up to 8 MSI-X messages, and their
 vectors are used again after its reset. The block and network drivers of the
 kernel poll for completions. The disk driver of a test case is a program and sleeps until its
 interrupt.
+
+The boot CPU and secondaries use the same defined control-register settings. Secondary
+CPUs validate their local APIC version before configuring it. On reboot the kernel holds
+the disk turn through reset and reads the published device state to shut down DMA without
+taking the PCI lock. See [ADR 0062](adr/0062-several-cpus.md).
+
 [x86-64 interrupt design](adr/0055-x86-64-interrupts-and-acpi.md)
 
 The first ARM64 kernel uses its own UEFI loader, an interim EL1 handoff, and

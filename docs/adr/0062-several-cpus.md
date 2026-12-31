@@ -307,14 +307,22 @@ turn's no-owner value.
    not writable, and share the kernel half. The kernel writes the page **once**, through its physical
    alias, which is not executable. The page is the same for all CPUs and does not change between them.
    The segment descriptors in it have their accessed bit set, because the CPU would otherwise write it.
-   The boot CPU sets `CR0.WP` and the PAT itself, and does not rely on the loader. The PAT gets the value
-   that it has after a reset, 0x0007040600070406. A CPU without it stops the boot. Every CPU also turns
-   machine checks on if it has them, because only the boot CPU gets them from the firmware. The boot CPU then
-   fills one row for each CPU: APIC ID, index, idle stack, TSS, and a state from the table below.
+   Each CPU writes the complete `CR0` and `CR4` settings the kernel uses, including
+   write protection, PAE, x87, SSE, and machine checks where supported. Clearing PGE
+   flushes any inherited global translations. The kernel uses four-level paging.
+   An entry with LA57 already enabled fails explicitly because long mode forbids
+   turning it off while paging is active. The kernel sets the PAT to its reset value,
+   0x0007040600070406, and requires PAT support. The boot CPU fills one row for each
+   CPU with its APIC ID, index, idle stack, TSS, and the state below.
 4. **Start one CPU at a time.** Its state becomes "starting". Then INIT, 10 ms, start-up interrupt, 200
    microseconds, and a second start-up interrupt if the state is still "starting". The local APIC timer
    measures the short waits. Before each command the sender waits until the delivery status bit of the
-   command register is clear. The hardware does not repeat a start-up interrupt.
+   command register is clear. The driver sets ICR Level (bit 14) for every command it
+   issues. Intel specifies assertion except for INIT deassert. AMD defines bit 14 as
+   the assert level and permits either value for these edge and startup commands.
+   See [Intel SDM Vol. 3A §13.6.1](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=3571)
+   and [AMD APM Vol. 2 §16.5, table 16-4](https://www.cs.wm.edu/~smherwig/readings/manuals/amd/sdm/amd64_arch_programmers_manual-vol2-system_programming.pdf#page=702).
+   The hardware does not repeat a start-up interrupt.
 5. **Enter.** The CPU goes from 16-bit code to 32-bit protected mode, as Intel's sequence asks. It checks
    for PAE, MSRs, long mode, and no-execute before enabling them. It sets `CR4.PAE`, `CR3`, and `EFER`,
    then enables paging with write protection. It jumps to 64-bit kernel code that uses no stack yet.
@@ -322,8 +330,9 @@ turn's no-owner value.
    state to "entered". If there is no such row, or the change fails, it halts. Only then does it use its
    stack. It loads the kernel's own tables, the GDT, the task register, and **after that** the IDT, whose
    gates for a double fault, an NMI, a debug trap, and a machine check need the TSS.
-7. **Compare.** It sets up its registers, local APIC, and timer, and compares itself with the boot CPU.
-   It writes the result to its row, and the boot CPU prints it.
+7. **Compare.** It sets up its CPU registers and compares them with the boot CPU's.
+   It also checks its APIC version register against the boot CPU's value before writing
+   the LVT entries or starting the timer. The boot CPU prints the result from the row.
 8. **Report.** It looks at the [panic word](#panic) and changes its state to "up" or "differs". If it is
    "up", it turns interrupts on and idles. Otherwise, or if the change fails, it halts.
 
@@ -472,11 +481,10 @@ interrupts on. Only the reaper can settle a process or drop its last reference, 
 itself, so nothing is missed. The kernel thread reads the disk-turn owner from an atomic without
 taking the kernel lock.
 
-The other locks of a look are those of the scheduler, the reaper's list, and the closed wait sets, which are
-held for a few steps, and `PCI`. Most holds of `PCI` read or write a few registers. One gives out a
-device and makes its object, which can wait for `MEMORY`. It takes 46,000 instructions, so the object stays
-in it. The longest is `device_start`, which reads every entry of a table and can take more than 1 ms. A look that
-waits for it could miss a tick, so [it has to change](#device_start-before-a-second-cpu) before a second CPU runs.
+The other locks of a look are those of the scheduler, the reaper's list, and the closed wait sets,
+which are held for a few steps. Reset deadline and device state reads use the registry's publication.
+`device_start` still reads every entry of the message table in one `PCI` hold. A device appears
+or leaves Running under `OBJECTS`, which also serializes a wait or register mapping with that change.
 
 **The wake flag belongs to the idle step alone.** Every tick and every device interrupt of the boot CPU
 sets it, so a wait that looked at it would never halt. The idle step no longer clears it after the halt, which
@@ -762,26 +770,33 @@ One atomic, the panic word, says which CPU stops the machine and why. The first 
 
 1. A CPU that panics turns interrupts off and sets the word. If another CPU was first, it sets its own
    halted flag and halts, because an NMI does not arrive inside an NMI handler. If the word already names
-   this CPU, it goes straight to the stop.
+   this CPU as the panic owner, it goes straight to the stop. A panic on the reboot
+   owner claims the panic report and follows the panic stop path.
 2. The winner changes each "starting" and "entered" to "given up", as the table in
    [Starting the CPUs](#starting-the-cpus) says. Such a CPU cannot report any more, and it halts. Every
    other CPU that is "up" gets an NMI, also one that reported in this moment. It sets its halted flag and
    halts. An NMI without the word is fatal, as today.
 3. The winner waits for the flags, up to 100 ms of its own APIC timer, which it sets to one masked shot.
-   The number of polls has a limit too.
+   A bound on consecutive identical timer reads handles a timer that has stopped.
+   The winner checks the flags again after the shot before reporting.
 4. It writes to the serial port and the screen without any lock, as today. A CPU that has not halted is
    named, and does not stop the report.
 
 A halted CPU can hold any lock, so the panic path takes none. A CPU never exits QEMU while another one
 reports. A secondary CPU that panics runs the same stop protocol as the boot CPU.
 
-**Restart.** `reboot` takes the turn of the file system and never gives it back. It syncs, sets the panic
-word, and halts the others as in steps 2 and 3. From here on it takes no lock. It turns bus mastering off
-for every assigned device that may still master the bus, as ADR 0060 asks, and resets the machine.
-The registry publishes which functions to quiet. Reboot reads the publication and accesses their PCI
-configuration registers directly after the halt, so a CPU that stopped holding `PCI` cannot block it.
-If a CPU does not acknowledge the halt, reboot stops before accessing PCI configuration space. The shell
-prints the restart message before the halt. The emergency console reports a CPU that did not halt.
+**Restart.** `reboot` takes the disk turn and holds it through reset. It syncs, sets the
+stop word, and uses the same NMI mechanism. It waits for up to 100 shots of 100 ms and
+checks the flags after each shot and once more at the end. It retries each failed send
+and names each CPU still outstanding once after about a second. The reboot owner halts if
+a stop NMI could never be sent to a CPU still waiting to halt.
+
+If each outstanding stop NMI was sent, the owner continues to device shutdown and reset.
+It takes no lock after stopping its peers. The registry publishes which functions have to
+be left alone before writing the bit that starts a function-level reset. Reboot uses the
+published decisions to turn bus mastering off for the other assigned devices (ADR 0060).
+It reads each command register back and retries the write if mastering is still on. The
+shell prints the restart message before stopping the peers.
 
 ## Memory order
 

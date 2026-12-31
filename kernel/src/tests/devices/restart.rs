@@ -19,7 +19,13 @@ use crate::devices::reset::hooks::HIDE_CONFIRMATION;
 
 static RESTART_DISKS: Once<[pci::Address; 3]> = Once::new();
 
+#[cfg(feature = "test-udev-restart")]
 pub(in crate::tests) fn run() {
+    let (_root, _program) = prepare_disks();
+    crate::console::shell::run();
+}
+
+fn prepare_disks() -> (Root, crate::tests::proxy::Proxy) {
     let disks = Disks::find();
     let root = Root::new();
     let (mut p, list) = root.program();
@@ -47,9 +53,36 @@ pub(in crate::tests) fn run() {
             mastering(command)
         );
     }
-    // The program and the root are never dropped, because the shell does not
-    // return.
-    crate::console::shell::run();
+    (root, p)
+}
+
+#[cfg(feature = "test-cpu-start")]
+pub(crate) fn prepare_reboot_under_pci_lock(hold: impl FnOnce()) -> ! {
+    use crate::objects;
+    use crate::tests::proxy::Proxy;
+    use abi::Rights;
+    use abi::fs::{CREATE, TRUNCATE};
+
+    let (_device_root, _driver) = prepare_disks();
+    let root = objects::boot_handles().expect("boot handles").root;
+    let rights = Rights::READ | Rights::WRITE;
+    let (mut writer, handles) = Proxy::for_version(abi::version::CURRENT, &[(root, rights)]);
+    let root = *handles.first().expect("a directory handle");
+    let file = writer
+        .open(
+            root,
+            "disk/reboot.txt",
+            CREATE | TRUNCATE | u64::from(rights.bits()),
+        )
+        .expect("open a writable file");
+    assert_eq!(writer.write_file(file, super::DATA, b"reboot data"), Ok(11));
+    assert!(
+        crate::filesystem::with_fs(|fs| Ok(fs.second().is_some_and(fat32::Fat32::dirty)))
+            .expect("the disk is mounted")
+    );
+    hold();
+    crate::console::inject_input(b"reboot\n");
+    crate::console::shell::run()
 }
 
 /// Called after halting the other CPUs, with no locks or allocation.

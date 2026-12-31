@@ -8,7 +8,7 @@ use core::arch::x86_64::__cpuid;
 use x86_64::registers::control::{Cr0, Cr0Flags, Cr3, Cr4, Cr4Flags};
 use x86_64::registers::model_specific::Msr;
 
-use super::entry;
+use super::{entry, vector};
 
 /// Bits of `EDX` in `CPUID` leaf 1.
 const HAS_MACHINE_CHECK: u32 = 1 << 7;
@@ -25,18 +25,40 @@ pub(super) fn init() {
         panic!("this CPU does not support PAT, which Axiom requires");
     }
 
-    // SAFETY: from here on a write of the kernel to a page that is mapped read-only
-    // faults. The kernel changes such a page only through another mapping.
-    unsafe { Cr0::update(|flags| flags.insert(Cr0Flags::WRITE_PROTECT)) };
-    // SAFETY: the kernel enables no I/O breakpoints. Set the same debug mode
-    // on the boot CPU and on an AP that came out of INIT.
-    unsafe { Cr4::update(|flags| flags.remove(Cr4Flags::DEBUGGING_EXTENSIONS)) };
-    set_memory_types();
+    vector::require_features(features);
+
+    let inherited = Cr4::read();
+    assert!(
+        !inherited.contains(Cr4Flags::L5_PAGING),
+        "Axiom requires four-level paging at entry"
+    );
+
+    const CR0: Cr0Flags = Cr0Flags::PROTECTED_MODE_ENABLE
+        .union(Cr0Flags::MONITOR_COPROCESSOR)
+        .union(Cr0Flags::EXTENSION_TYPE)
+        .union(Cr0Flags::NUMERIC_ERROR)
+        .union(Cr0Flags::WRITE_PROTECT)
+        .union(Cr0Flags::PAGING);
+    let mut cr4 =
+        Cr4Flags::PHYSICAL_ADDRESS_EXTENSION | Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE;
     if features & HAS_MACHINE_CHECK != 0 {
-        // SAFETY: the CPU has the flag, and the IDT has the gate. Without the flag a machine
-        // check would shut the CPU down without a report.
-        unsafe { Cr4::update(|flags| flags.insert(Cr4Flags::MACHINE_CHECK_EXCEPTION)) };
+        cr4.insert(Cr4Flags::MACHINE_CHECK_EXCEPTION);
     }
+
+    if inherited.contains(Cr4Flags::PCID) {
+        let (root, _) = Cr3::read_raw();
+        // SAFETY: this retains the active root while selecting PCID zero, so
+        // its low bits can have their ordinary CR3 meaning after PCIDE is off.
+        unsafe { Cr3::write_raw(root, 0) };
+    }
+    // SAFETY: paging stays active in four-level long mode. The IDT is installed
+    // for machine checks and CPUID confirmed the vector features. Clearing PGE
+    // also discards any global translations left by the loader.
+    unsafe { Cr4::write_raw(cr4.bits()) };
+    // SAFETY: the kernel uses write-back caching, enables x87 and never writes
+    // through a read-only mapping. Paging and protected mode stay enabled.
+    unsafe { Cr0::write_raw(CR0.bits()) };
+    set_memory_types();
     entry::set_registers();
 }
 
@@ -57,23 +79,14 @@ fn set_memory_types() {
     // SAFETY: the CPU has the register, and every byte of the value is a valid type.
     unsafe { register.write(MEMORY_TYPES) };
 
-    let control = Cr4::read();
-    if control.contains(Cr4Flags::PAGE_GLOBAL) {
-        // SAFETY: this drops every translation, also the global ones, which a load of the
-        // root would keep. The kernel relies on none of them.
-        unsafe { Cr4::write(control - Cr4Flags::PAGE_GLOBAL) };
-    } else {
-        let (root, flags) = Cr3::read();
-        // SAFETY: this loads the root that is in use already, and so drops every
-        // translation. There are no global ones, and nothing here turns PCIDs on.
-        unsafe { Cr3::write(root, flags) };
-    }
+    let (root, flags) = Cr3::read();
+    // SAFETY: this retains the active root and flushes its translations. The
+    // kernel has already disabled global pages and PCIDs.
+    unsafe { Cr3::write(root, flags) };
 
     // SAFETY: this writes the caches back and empties them, and changes no content of
     // memory. New lines get the new types, because no old translation is left.
     unsafe { asm!("wbinvd", options(nostack, preserves_flags)) };
-    // SAFETY: this puts back the flag that was cleared above, if it was.
-    unsafe { Cr4::write(control) };
 }
 
 pub(super) fn read_memory_types() -> u64 {

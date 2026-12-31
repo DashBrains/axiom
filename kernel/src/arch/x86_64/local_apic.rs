@@ -36,6 +36,8 @@ const INITIAL_COUNT: usize = 0x380;
 const CURRENT_COUNT: usize = 0x390;
 const DIVIDE_CONFIG: usize = 0x3e0;
 
+// Intel SDM Vol. 3A §13.6.1 and AMD APM Vol. 2 §16.5, table 16-4.
+const ASSERT_LEVEL: u32 = 1 << 14;
 const MASKED: u32 = 1 << 16;
 const PERIODIC: u32 = 1 << 17;
 const DIVIDE_BY_16: u32 = 0b0011;
@@ -53,6 +55,7 @@ const LVT_REGISTERS: [usize; 7] = [
 pub(super) struct LocalApic {
     registers: MmioRegion,
     pub(super) physical: u64,
+    version: u32,
     lvt_count: usize,
 }
 
@@ -72,11 +75,13 @@ impl LocalApic {
         })?;
 
         let registers = map_controller(physical)?;
-        let lvt_count = config::lvt_count(registers.read32(VERSION), LVT_REGISTERS.len())
+        let version = registers.read32(VERSION);
+        let lvt_count = config::lvt_count(version, LVT_REGISTERS.len())
             .ok_or(InterruptError::BadControllerPage)?;
         Ok(Self {
             registers,
             physical,
+            version,
             lvt_count,
         })
     }
@@ -98,6 +103,14 @@ impl LocalApic {
         .ok()
     }
 
+    pub(super) fn version_on_this_cpu(&self) -> u32 {
+        self.registers.read32(VERSION)
+    }
+
+    pub(super) fn compatible_version(&self, version: u32) -> bool {
+        version == self.version
+    }
+
     /// Sends one physical-destination command. The caller masks interrupts so
     /// the address and data writes cannot interleave with its own handlers.
     pub(super) fn send(&self, id: u8, command: u32) -> bool {
@@ -106,6 +119,9 @@ impl LocalApic {
         }
 
         self.registers.write32(ICR_DESTINATION, u32::from(id) << 24);
+        let command = command | ASSERT_LEVEL;
+        #[cfg(feature = "test-cpu-start")]
+        assert_ne!(command & (1 << 14), 0, "ICR level must be asserted");
         self.registers.write32(ICR, command);
         true
     }
@@ -218,7 +234,8 @@ impl LocalApic {
         feature = "test-smp-ipc"
     ))]
     pub(super) fn send_to_self(&self, vector: u8) {
-        self.registers.write32(ICR, (1 << 18) | u32::from(vector));
+        self.registers
+            .write32(ICR, (1 << 18) | u32::from(vector) | ASSERT_LEVEL);
         assert!((0..100_000).any(|_| self.registers.read32(ICR) & DELIVERY_PENDING == 0));
     }
 

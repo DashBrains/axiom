@@ -9,9 +9,10 @@
 //!   screen belongs to the kernel from the start.
 //! - **Assignment:** a device object owns its function from `device_assign` to
 //!   its end, also during the resets before and after its use. There is no
-//!   moment in between in which the function is free. The entry has the only copy
-//!   of the state. [`assign`], [`start`], and [`settle`] change it, and
-//!   [`Entry::stop`], which every way to end a use goes through. A device that
+//!   moment in between in which the function is free. The entry owns the state
+//!   and publishes the parts that readers can use without `PCI`. [`assign`],
+//!   [`start`], and [`settle`] change it, as does [`Entry::stop`] whenever a use
+//!   ends. A device that
 //!   did not confirm a reset keeps its entry, so only another assignment, which
 //!   resets it again, can take it.
 //! - **Registers:** [`registers`] checks the pages of a BAR for the driver. The
@@ -59,7 +60,7 @@ use crate::boot::MemoryRegionKind;
 use crate::console::boot_log;
 use crate::memory;
 use crate::objects::address_space::Withdrawn;
-use crate::synchronization::{Lock, LockGuard, LockName};
+use crate::synchronization::{Lock, LockName};
 
 /// Most PCI functions recorded.
 pub(crate) const MAX_FUNCTIONS: usize = 128;
@@ -946,15 +947,24 @@ pub(crate) fn quiet_assigned() {
     quiet_assigned_for_reboot();
 }
 
-/// Runs only after stopping the other CPUs. This cannot borrow the registry
-/// because a halted CPU may own PCI. Each config access selects its own address.
+/// Runs after the stop protocol sends an NMI to each peer that needs one.
+/// A halted CPU may still own PCI, so read the published decisions. Each config
+/// access selects its own address. The command read-back checks the write.
 pub(crate) fn quiet_assigned_for_reboot() {
     let mut config = ConfigAccess;
     for entry in published() {
         if entry.quiet_on_reboot.load(Ordering::Acquire) {
-            pci::stop_bus_master(&mut config, entry.function.address);
+            pci::stop_bus_master_for_reboot(&mut config, entry.function.address);
         }
     }
+}
+
+#[cfg(feature = "device-hooks")]
+pub(super) fn will_quiet_on_reboot(address: pci::Address) -> bool {
+    published()
+        .iter()
+        .find(|entry| entry.function.address == address)
+        .is_some_and(|entry| entry.quiet_on_reboot.load(Ordering::Acquire))
 }
 
 #[cfg(feature = "test-cpu-start")]
@@ -963,7 +973,7 @@ pub(crate) fn hold_pci_for_cpu_start(f: impl FnOnce()) {
     f();
 }
 
-#[cfg(feature = "test-udev-restart")]
+#[cfg(any(feature = "test-udev-restart", feature = "test-cpu-start"))]
 pub(crate) fn published_state(address: pci::Address) -> Option<DeviceState> {
     published()
         .iter()
@@ -1093,10 +1103,22 @@ pub(crate) fn step_reset(address: pci::Address) -> Option<Progress> {
         return None;
     };
 
-    let result =
-        (stage.is_in_reset() && withdrawal.is_none()).then(|| reset.step(&mut registry.config));
+    if !stage.is_in_reset() || withdrawal.is_some() {
+        return None;
+    }
+
+    if reset.starts_reset() {
+        // The reboot path must leave the function alone even if it stops
+        // this CPU immediately after the write that initiates the reset.
+        // Complete publication before the subsequent port I/O.
+        entry
+            .published
+            .quiet_on_reboot
+            .store(false, Ordering::SeqCst);
+    }
+    let result = reset.step(&mut registry.config);
     entry.publish();
-    result
+    Some(result)
 }
 
 /// The state of the device `object`, which had this function.
@@ -1108,23 +1130,6 @@ pub(crate) fn state(address: pci::Address, object: ObjectId) -> DeviceState {
         .find(|entry| entry.function.address == address)
         .and_then(|entry| entry.state(Some(object)))
         .unwrap_or(DeviceState::Ended)
-}
-
-/// The states of all devices, in one hold of `PCI`. A program chooses how many ranges
-/// it has in a row and what they show, so a look at all of them takes the lock once.
-pub(crate) struct States(LockGuard<'static, Option<Registry>>);
-
-impl States {
-    pub(crate) fn lock() -> Self {
-        #[cfg(feature = "device-hooks")]
-        hooks::LOOKS.fetch_add(1, Ordering::Relaxed);
-        Self(PCI.lock())
-    }
-
-    /// The state of the device `object`, which had this function.
-    pub(crate) fn of(&mut self, address: pci::Address, object: ObjectId) -> DeviceState {
-        entry_in(&mut self.0, address).map_or(DeviceState::Ended, |entry| entry.state_of(object))
-    }
 }
 
 /// The record of function `index` of the boot scan, with the state of its

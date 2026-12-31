@@ -476,6 +476,52 @@ fn stopping_a_bus_master_leaves_the_rest() {
 }
 
 #[test]
+fn stopping_bus_master_for_reboot_reads_back_and_retries() {
+    struct CommandRegister {
+        bits: u16,
+        ignore_first: bool,
+        reads: usize,
+        writes: usize,
+    }
+
+    impl ConfigRead for CommandRegister {
+        fn read32(&mut self, register: Register) -> u32 {
+            assert_eq!(register, addr(0, 0, 0).register(COMMAND));
+            self.reads += 1;
+            u32::from(self.bits)
+        }
+    }
+
+    impl ConfigSpace for CommandRegister {
+        fn write32(&mut self, register: Register, value: u32) {
+            assert_eq!(register, addr(0, 0, 0).register(COMMAND));
+            assert_eq!(value, u32::from(COMMAND_MEMORY));
+            self.writes += 1;
+            if !self.ignore_first || self.writes > 1 {
+                self.bits = COMMAND_MEMORY;
+            }
+        }
+
+        fn write16(&mut self, _register: Register, _value: u16) {
+            panic!("reboot rewrites the command register as a doubleword");
+        }
+    }
+
+    for attempts in [1, 2] {
+        let mut command = CommandRegister {
+            bits: COMMAND_MEMORY | COMMAND_BUS_MASTER,
+            ignore_first: attempts == 2,
+            reads: 0,
+            writes: 0,
+        };
+        stop_bus_master_for_reboot(&mut command, addr(0, 0, 0));
+        assert_eq!(command.writes, attempts);
+        assert_eq!(command.reads, attempts + 1);
+        assert_eq!(command.bits, COMMAND_MEMORY);
+    }
+}
+
+#[test]
 fn errors_describe_themselves() {
     let error: &dyn core::error::Error = &BarError::BadIndex;
     assert_eq!(error.to_string(), "no such BAR");

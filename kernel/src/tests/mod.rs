@@ -89,6 +89,7 @@ mod device_reset;
     feature = "test-udev-reset",
     feature = "test-udev-negative",
     feature = "test-udev-restart",
+    feature = "test-cpu-start",
     feature = "test-udev-set",
     feature = "test-udev-stop"
 ))]
@@ -410,10 +411,13 @@ pub(crate) fn counts() -> Counts {
 }
 
 /// Called directly before the machine resets, with interrupts masked.
-#[cfg(feature = "test-udev-restart")]
+#[cfg(any(feature = "test-udev-restart", feature = "test-cpu-start"))]
 pub(crate) fn before_reset() {
     devices::restart::before_reset();
 }
+
+#[cfg(feature = "test-cpu-start")]
+pub(crate) use devices::restart::prepare_reboot_under_pci_lock;
 
 /// Narrows a syscall result or address to an in-memory size.
 #[expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]

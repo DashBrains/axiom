@@ -34,17 +34,13 @@ pub(crate) struct Cpu {
     pub(crate) locks: CpuLocks,
 }
 
-static CPUS: PerCpu<Cpu> = PerCpu::new(
-    [const {
-        Cpu {
-            current: AtomicUsize::new(KERNEL_THREAD),
-            process: AtomicU32::new(0),
-            left: AtomicUsize::new(NOBODY),
-            #[cfg(debug_assertions)]
-            locks: CpuLocks::new(),
-        }
-    }; MAX_CPUS],
-);
+static CPUS: PerCpu<Cpu> = PerCpu::new({
+    let mut cpus = [const { Cpu::new(IDLE) }; MAX_CPUS];
+    if let Some(boot) = cpus.first_mut() {
+        *boot = Cpu::new(KERNEL_THREAD);
+    }
+    cpus
+});
 
 /// The data of the running CPU.
 #[inline]
@@ -65,11 +61,6 @@ pub(super) fn of(cpu: CpuIndex) -> &'static Cpu {
     CPUS.get(cpu)
 }
 
-/// Registers a secondary CPU's idle context before its first interrupt.
-pub(crate) fn init_idle() {
-    this().set_running(IDLE, 0);
-}
-
 #[cfg(feature = "test-cpu-start")]
 pub(crate) fn is_secondary_idle() -> bool {
     let slot = this().current();
@@ -77,6 +68,16 @@ pub(crate) fn is_secondary_idle() -> bool {
 }
 
 impl Cpu {
+    const fn new(current: usize) -> Self {
+        Self {
+            current: AtomicUsize::new(current),
+            process: AtomicU32::new(0),
+            left: AtomicUsize::new(NOBODY),
+            #[cfg(debug_assertions)]
+            locks: CpuLocks::new(),
+        }
+    }
+
     pub(super) fn current(&self) -> usize {
         self.current.load(Ordering::Acquire)
     }

@@ -56,6 +56,8 @@ pub(crate) fn init() {
     testing::cpu_data::before_init();
     #[cfg(feature = "test-exceptions")]
     testing::exceptions::before_init();
+    #[cfg(feature = "test-cpu-start")]
+    cpu_start::testing::seed_controls();
     gdt::init();
     interrupts::init();
     protection::init();
@@ -126,7 +128,7 @@ const I8042_PULSE_RESET: u8 = 0xFE;
 pub(crate) fn reboot() -> ! {
     cpu_start::stop_for_reboot();
     crate::devices::registry::quiet_assigned_for_reboot();
-    #[cfg(feature = "test-udev-restart")]
+    #[cfg(any(feature = "test-udev-restart", feature = "test-cpu-start"))]
     crate::tests::before_reset();
     pulse_reset_line();
     triple_fault()

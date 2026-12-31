@@ -10,8 +10,9 @@ const DATA_PORT: u16 = 0xcfc;
 const ENABLE: u32 = 1 << 31;
 
 /// Configuration-space access. The address/data pair is not atomic, so
-/// callers serialize it with the PCI lock. During reboot the stopping CPU
-/// owns it after all peers have halted. Interrupt handlers never use it.
+/// callers serialize it with the PCI lock. Terminal reboot accesses run after
+/// the NMI stop protocol and read the command register back after a write.
+/// Interrupt handlers never use these ports.
 pub(crate) struct PciConfig;
 
 /// Writes the CONFIG_ADDRESS register so the next data access reaches
@@ -46,7 +47,7 @@ impl ConfigSpace for PciConfig {
         select(register);
 
         // SAFETY: port 0xCFC is the PCI CONFIG_DATA register, written right
-        // after selecting the register with exclusive access. BAR probes run
+        // after selecting the register. BAR probes run
         // with decoding off and restore the BAR. Drivers keep DMA within
         // their own pages and quiesce DMA before enabling bus mastering
         // during message setup. The architecture binding supplies the

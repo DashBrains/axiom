@@ -197,8 +197,14 @@ readonly x86_session_table=(
     'cpu-start-6|self|step|-|-|-|a panic halts the boot CPU holding the console and a secondary waiting to print'
     'cpu-start-7|self|step|-|fat-rw|-|reboot halts the secondary CPU holding PCI and leaves a clean disk'
     'cpu-start-8|self|step|-|-|-|two CPUs panic together and only one reports'
+    'cpu-start-9|self|step|-|-|-|reboot retries a failed send and waits for a slow halt'
+    'cpu-start-10|self|step|-|-|-|reboot proceeds after a sent NMI gets no acknowledgment'
+    'cpu-start-11|self|step|-|-|-|a panic on the reboot owner reports once'
+    'cpu-start-12|self|step|-|-|-|reboot halts if it could never send the NMI'
+    'cpu-start-13|self|step|-|-|-|a panic observes a halt after its last timer shot'
     'cpu-start-late|self|batch|-|-|-|refuse a late CPU and a CPU with a different setting without losing a later CPU'
     'cpu-start-late-2|self|batch|-|-|-|a running CPU panics while another is still starting'
+    'cpu-start-late-3|self|batch|-|-|-|mismatching CPUs that answered leave no startup frames reserved'
     'cpu-start-no-frame|self|batch|-|-|-|one CPU boots when there is no free startup frame below 1 MiB'
     'smp-files|self|batch|-|fat-rw|-|ordered file and disk turns, marks, reserved open slots, and reboot'
     'smp-holds|self|batch|-|fat-rw|-|marks and ends directly before a hold, endpoints in a queue that is released, and the bytes of the console'
@@ -568,8 +574,9 @@ run_qemu() {
         local cpus
         case "$session" in
             cpu-start) cpus=1 ;;
-            cpu-start-2 | cpu-start-5 | cpu-start-7 | cpu-start-8 | cpu-start-no-frame) cpus=2 ;;
+            cpu-start-2 | cpu-start-5 | cpu-start-7 | cpu-start-8 | cpu-start-9 | cpu-start-1[0-3] | cpu-start-no-frame) cpus=2 ;;
             cpu-start-6) cpus=3 ;;
+            cpu-start-late-3) cpus=6 ;;
             cpu-start-3) cpus=8 ;;
             cpu-start-4) cpus=9 ;;
             cpu-start-late) cpus=4 ;;
@@ -582,7 +589,7 @@ run_qemu() {
     local device_args=()
     if [[ "$session" == apic ]]; then
         device_args=(-nic none -device edu -device e1000e)
-    elif [[ "$session" == device-reset || "$session" == udev-* ]]; then
+    elif [[ "$session" == device-reset || "$session" == udev-* || "$session" == cpu-start-7 ]]; then
         attach_port_disks
     fi
     if [[ "$session" == udev-negative ]]; then
@@ -1251,11 +1258,39 @@ check_case() {
             expect_status 0
             expect_lines '^cpu-start: idle and wait lookups completed while a secondary CPU held PCI$' 1
             expect_lines '^cpu-start: CPU 0 halted 1 peers$' 1
+            expect_lines '^udev-restart: before the reset: Running disk, bus mastering off$' 1
+            expect_lines '^udev-restart: before the reset: Stuck disk, bus mastering off$' 1
+            expect_lines '^udev-restart: before the reset: Kernel disk, bus mastering on$' 1
             expect_lines 'did not halt|KERNEL PANIC|reboot: /disk sync failed' 0
             host_check clean
             ;;
         cpu-start-8)
             expect_one_panic 'cpu-start: simultaneous panic'
+            expect_lines 'did not halt' 0
+            ;;
+        cpu-start-9)
+            expect_status 0
+            expect_lines '^cpu-start: CPU 0 halted 1 peers$' 1
+            expect_lines 'did not halt|KERNEL PANIC' 0
+            ;;
+        cpu-start-10)
+            expect_status 0
+            expect_lines '^cpu-start: all 100 reboot shots elapsed$' 1
+            expect_lines '^Axiom: CPU 1 did not halt$' 1
+            expect_lines 'reboot stopped|KERNEL PANIC' 0
+            ;;
+        cpu-start-11)
+            expect_one_panic 'cpu-start: panic on the reboot owner'
+            ;;
+        cpu-start-12)
+            expect_status "$status_success"
+            expect_lines '^cpu-start: all 100 reboot shots elapsed$' 1
+            expect_lines '^Axiom: CPU 1 did not halt$' 1
+            expect_lines '^Axiom: reboot stopped before device shutdown: could not send a stop NMI$' 1
+            ;;
+        cpu-start-13)
+            expect_one_panic 'cpu-start: panic at the last halt check'
+            expect_lines '^cpu-start: CPU 0 halted 1 peers$' 1
             expect_lines 'did not halt' 0
             ;;
         cpu-start-late-2)
@@ -1270,6 +1305,14 @@ check_case() {
             expect_lines '^Axiom: CPU 3 APIC [0-9]+: up$' 1
             expect_lines '^Axiom: CPUs: 4 entries, 2 up, 2 skipped$' 1
             expect_lines '^cpu-start: late CPU refused before its stack, startup frames retained$' 1
+            ;;
+        cpu-start-late-3)
+            expect_status "$status_success"
+            expect_lines '^Axiom: CPU 1 APIC [0-9]+: differs \(APIC version\)$' 1
+            expect_lines '^Axiom: CPU 2 APIC [0-9]+: differs \(MXCSR\)$' 1
+            expect_lines '^Axiom: CPU 3 APIC [0-9]+: differs \(features\)$' 1
+            expect_lines '^Axiom: CPUs: 6 entries, 3 up, 3 skipped$' 1
+            expect_lines '^cpu-start: only differences, startup frames returned$' 1
             ;;
         cpu-start-no-frame)
             expect_status "$status_success"

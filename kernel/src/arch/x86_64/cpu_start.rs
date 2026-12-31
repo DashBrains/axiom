@@ -20,7 +20,7 @@ use x86_64::registers::control::{Cr0, Cr4, Efer};
 use x86_64::registers::model_specific::Msr;
 
 use super::{gdt, halt_forever, local_apic::LocalApic, paging::roots, protection, vector};
-use crate::{console, memory, scheduler};
+use crate::{console, memory};
 
 const ABSENT: u8 = 0;
 const STARTING: u8 = 1;
@@ -30,7 +30,7 @@ const DIFFERS: u8 = 4;
 const GIVEN_UP: u8 = 5;
 const NO_ID: u8 = 255;
 
-const INIT: u32 = (5 << 8) | (1 << 14);
+const INIT: u32 = 5 << 8;
 const STARTUP: u32 = 6 << 8;
 const NMI: u32 = 4 << 8;
 
@@ -101,7 +101,7 @@ fn row_for_test(index: usize) -> &'static Row {
 static TIMER_COUNT: AtomicU32 = AtomicU32::new(0);
 static BOOT_SETTINGS: Once<Settings> = Once::new();
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Features {
     leaf1_edx: u32,
     leaf1_ecx: u32,
@@ -135,7 +135,7 @@ impl Features {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Settings {
     features: Features,
     cr0: u64,
@@ -199,7 +199,11 @@ pub(super) fn start(madt: &Madt, local: &LocalApic, (id, count): (u8, u32)) {
     }
 
     #[cfg(feature = "test-cpu-start-late")]
-    let late_cpu = if found == 5 { 2 } else { 1 };
+    let late_cpu: u8 = match found {
+        4 => 1,
+        5 => 2,
+        _ => 0,
+    };
     #[cfg(feature = "test-cpu-start-late")]
     {
         testing::LATE_CPU.store(late_cpu, Ordering::Relaxed);
@@ -211,7 +215,11 @@ pub(super) fn start(madt: &Madt, local: &LocalApic, (id, count): (u8, u32)) {
         apic_base: local.physical,
         kernel_root: roots::active(),
         #[cfg(feature = "test-cpu-start-late")]
-        late_apic: targets().nth(usize::from(late_cpu) - 1).unwrap_or(NO_ID),
+        late_apic: if late_cpu == 1 {
+            targets().next().unwrap_or(NO_ID)
+        } else {
+            NO_ID
+        },
     };
     #[cfg(feature = "test-cpu-start")]
     testing::BOOT_ROOT.store(entry.kernel_root, Ordering::Relaxed);
@@ -261,6 +269,7 @@ pub(super) fn start(madt: &Madt, local: &LocalApic, (id, count): (u8, u32)) {
                     3 => "PAT",
                     4 => "SYSENTER",
                     5 => "MXCSR",
+                    7 => "APIC version",
                     _ => "local APIC",
                 };
                 crate::console::boot_log!(
@@ -330,10 +339,17 @@ impl Startup<'_> {
                 .id
                 .load(Ordering::Relaxed)
         {
+            let gate = if testing::PANIC_DURING_START.load(Ordering::Relaxed) {
+                "finish"
+            } else {
+                "the low startup page"
+            };
+            console::force_write_fmt(format_args!("cpu-start: waiting for APIC {id} at {gate}\n"));
             while !testing::LATE_WAITING.load(Ordering::Acquire) {
                 core::hint::spin_loop();
             }
             if testing::PANIC_DURING_START.load(Ordering::Relaxed) {
+                console::force_write_fmt(format_args!("cpu-start: waiting for CPU 1 to panic\n"));
                 nudge(CpuIndex::new(1).unwrap_or(CpuIndex::BOOT));
                 loop {
                     core::hint::spin_loop();
@@ -341,6 +357,8 @@ impl Startup<'_> {
             }
             timed = true;
         }
+        #[cfg(any(feature = "test-cpu-start", feature = "test-cpu-start-late"))]
+        console::force_write_fmt(format_args!("cpu-start: waiting for APIC {id} to report\n"));
         // Ordinary test boots let the harness time out if an expected CPU never reports.
         local.start_oneshot(count.saturating_mul(super::TICK_HZ));
         while matches!(row.state(), STARTING | ENTERED) {
@@ -434,12 +452,19 @@ extern "sysv64" fn on_stack(index: usize) -> ! {
     gdt::load(cpu);
     super::interrupts::load_final_idt();
     roots::publish_active(cpu);
-    scheduler::init_idle();
+    #[cfg(feature = "test-cpu-start")]
+    testing::check_entry();
 
     let Some(boot) = BOOT_SETTINGS.get() else {
         halt_forever();
     };
     let features = Features::read();
+    #[cfg(feature = "test-cpu-start-late")]
+    let features = Features {
+        leaf1_edx: features.leaf1_edx
+            ^ u32::from(cpu.get() == 3 && testing::LATE_CPU.load(Ordering::Relaxed) == 0),
+        ..features
+    };
     if boot.features != features {
         row(cpu).difference.store(1, Ordering::Relaxed);
         finish(cpu, DIFFERS);
@@ -450,19 +475,41 @@ extern "sysv64" fn on_stack(index: usize) -> ! {
         settings.mxcsr_mask ^= 1;
     }
     let difference = settings.difference(boot);
-    row(cpu).difference.store(difference, Ordering::Relaxed);
+    if difference != 0 {
+        row(cpu).difference.store(difference, Ordering::Relaxed);
+        finish(cpu, DIFFERS);
+    }
     let Some(local) = super::interrupts::mapped_local() else {
         halt_forever();
     };
+    let version = local.version_on_this_cpu();
+    #[cfg(feature = "test-cpu-start-late")]
+    let version = version
+        ^ (u32::from(cpu.get() == 1 && testing::LATE_CPU.load(Ordering::Relaxed) == 0) << 16);
+    if !local.compatible_version(version) {
+        row(cpu).difference.store(7, Ordering::Relaxed);
+        finish(cpu, DIFFERS);
+    }
     local.prepare();
     local.start_periodic(TIMER_COUNT.load(Ordering::Relaxed));
     #[cfg(feature = "test-cpu-start")]
     testing::entered(local, cpu);
-    finish(cpu, if difference == 0 { UP } else { DIFFERS });
+    finish(cpu, UP);
 }
 
 fn finish(cpu: CpuIndex, state: u8) -> ! {
+    #[cfg(feature = "test-cpu-start-late")]
+    if testing::PANIC_DURING_START.load(Ordering::Relaxed) && cpu.get() == 2 {
+        testing::LATE_WAITING.store(true, Ordering::Release);
+        while !testing::LATE_CONTINUE.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+    }
     if STOP.load(Ordering::Acquire) != 0 {
+        #[cfg(feature = "test-cpu-start-late")]
+        if cpu.get() == 2 && testing::PANIC_DURING_START.load(Ordering::Relaxed) {
+            testing::LATE_REJECTED.store(true, Ordering::Release);
+        }
         stop_here();
     }
     let reported =
@@ -520,6 +567,8 @@ fn stop_here() -> ! {
 pub(super) fn on_nmi() -> bool {
     let stopping = STOP.load(Ordering::Acquire);
     if stopping != 0 && usize::from(stopping & !REBOOT) != gdt::cpu_index().get() + 1 {
+        #[cfg(feature = "test-cpu-start")]
+        testing::before_stop_nmi();
         stop_here();
     }
     stopping != 0
@@ -542,22 +591,26 @@ fn stop_others(reason: u8) -> bool {
         if winner & !REBOOT != own {
             stop_here();
         }
-        return false;
+        if reason == REBOOT || winner & REBOOT == 0 {
+            return false;
+        }
+
+        // A fault on the reboot owner gets the panic report. A nested panic
+        // sees that the panic already owns STOP and cannot report twice.
+        STOP.store(own, Ordering::Release);
     }
 
     let Some(local) = super::interrupts::mapped_local() else {
         return true;
     };
-    let mut waiting = 0_u64;
-    for cpu in CpuIndex::all().filter(|&cpu| cpu != here) {
-        let target = row(cpu);
-        if target.give_up() == UP && !target.halted.load(Ordering::Acquire) {
-            waiting |= 1 << cpu.get();
-            local.send(target.id.load(Ordering::Relaxed), NMI);
-        }
-    }
+    let mut waiting = CpuIndex::all()
+        .filter(|&cpu| cpu != here && row(cpu).give_up() == UP)
+        .fold(0, |mask, cpu| mask | (1 << cpu.get()));
+    waiting = unacknowledged(waiting);
+    let mut unsent = send_stop(local, waiting);
     #[cfg(feature = "test-cpu-start-late")]
     if testing::PANIC_DURING_START.load(Ordering::Relaxed) {
+        console::force_write_fmt(format_args!("cpu-start: waiting for startup rejection\n"));
         testing::LATE_CONTINUE.store(true, Ordering::Release);
         while !testing::LATE_REJECTED.load(Ordering::Acquire) {
             core::hint::spin_loop();
@@ -565,6 +618,12 @@ fn stop_others(reason: u8) -> bool {
         console::force_write_fmt(format_args!(
             "cpu-start: starting CPU refused during halt\n"
         ));
+        console::force_write_fmt(format_args!(
+            "cpu-start: waiting for the boot CPU to halt\n"
+        ));
+        while waiting & 1 != 0 && !row(CpuIndex::BOOT).halted.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
     }
     if waiting == 0 {
         return true;
@@ -573,19 +632,28 @@ fn stop_others(reason: u8) -> bool {
     #[cfg(feature = "test-cpu-start")]
     let requested = waiting;
     let limit = TIMER_COUNT.load(Ordering::Relaxed).saturating_mul(10);
-    local.start_oneshot(limit);
-    for _ in 0..1_000_000 {
-        for cpu in CpuIndex::all() {
-            if waiting & (1 << cpu.get()) != 0 && row(cpu).halted.load(Ordering::Acquire) {
-                waiting &= !(1 << cpu.get());
-            }
-        }
-        if waiting == 0 || local.current_count() == 0 {
+    let shots = if reason == REBOOT { 100 } else { 1 };
+    let mut reported = 0;
+    for shot in 1..=shots {
+        waiting = wait_for_stop(local, limit, waiting);
+        #[cfg(feature = "test-cpu-start")]
+        testing::after_stop_shot(shot, waiting);
+        if reason != REBOOT {
             break;
         }
-        core::hint::spin_loop();
+        waiting = unacknowledged(waiting);
+        if waiting == 0 {
+            break;
+        }
+        unsent = send_stop(local, unsent & waiting);
+        if shot == 10 {
+            waiting = unacknowledged(waiting);
+            report_unacknowledged(waiting);
+            reported = waiting;
+        }
     }
 
+    waiting = unacknowledged(waiting);
     #[cfg(feature = "test-cpu-start")]
     if waiting == 0 {
         console::force_write_fmt(format_args!(
@@ -594,14 +662,70 @@ fn stop_others(reason: u8) -> bool {
             requested.count_ones()
         ));
     }
-    for cpu in CpuIndex::all().filter(|cpu| waiting & (1 << cpu.get()) != 0) {
-        console::force_write_fmt(format_args!("Axiom: CPU {} did not halt\n", cpu.get()));
-    }
-    if reason == REBOOT && waiting != 0 {
+    report_unacknowledged(waiting & !reported);
+    if reason == REBOOT && unsent & waiting != 0 {
         console::force_write_fmt(format_args!(
-            "Axiom: reboot stopped before device shutdown\n"
+            "Axiom: reboot stopped before device shutdown: could not send a stop NMI\n"
         ));
+        #[cfg(feature = "test-cpu-start")]
+        testing::before_unsent_halt();
         halt_forever();
     }
     true
+}
+
+fn unacknowledged(mut waiting: u64) -> u64 {
+    for cpu in CpuIndex::all() {
+        if waiting & (1 << cpu.get()) != 0 && row(cpu).halted.load(Ordering::Acquire) {
+            waiting &= !(1 << cpu.get());
+        }
+    }
+    waiting
+}
+
+fn send_stop(local: &LocalApic, targets: u64) -> u64 {
+    let mut unsent = 0;
+    for cpu in CpuIndex::all().filter(|cpu| targets & (1 << cpu.get()) != 0) {
+        #[cfg(feature = "test-cpu-start")]
+        if testing::fail_stop_send() {
+            unsent |= 1 << cpu.get();
+            continue;
+        }
+        if !local.send(row(cpu).id.load(Ordering::Relaxed), NMI) {
+            unsent |= 1 << cpu.get();
+        }
+    }
+    unsent
+}
+
+fn wait_for_stop(local: &LocalApic, limit: u32, mut waiting: u64) -> u64 {
+    local.start_oneshot(limit);
+    let mut last = limit;
+    let mut unchanged = 0;
+    loop {
+        waiting = unacknowledged(waiting);
+        let count = local.current_count();
+        if waiting == 0 || count == 0 {
+            return waiting;
+        }
+
+        // Bound a broken timer, without bounding the number of observations of
+        // a timer that is counting down.
+        if count == last {
+            unchanged += 1;
+            if unchanged == 1_000_000 {
+                return waiting;
+            }
+        } else {
+            last = count;
+            unchanged = 0;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+fn report_unacknowledged(waiting: u64) {
+    for cpu in CpuIndex::all().filter(|cpu| waiting & (1 << cpu.get()) != 0) {
+        console::force_write_fmt(format_args!("Axiom: CPU {} did not halt\n", cpu.get()));
+    }
 }

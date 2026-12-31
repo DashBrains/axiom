@@ -246,14 +246,14 @@ cited below.
     other lock. It is the only lock that a handler takes from ring 0 (I3).
   - `spin::Once` has no rank, and a CPU that waits for one checks nothing. Each is
     initialized during boot by the only CPU that runs, and only read later.
-  - Every call on a device, the close of its last handle, the end of its driver, and the
-    end of a reset hold `OBJECTS` and `PCI` (D9). A step of a reset holds only `PCI`, and
-    so does the step that quiets the devices before a restart. `PCI` is held over
+  - Calls that change a device assignment, the close of its last handle, the end of its
+    driver, and the end of a reset hold `OBJECTS` and `PCI` (D9). A step of a reset holds only `PCI`.
+    Reboot quiets devices without taking a lock (I5). `PCI` is held over
     `MEMORY` to map BARs, to set up messages, and to check a page range. It is held over the lock of
     an interrupt source when an interrupt is made or closed, when a use ends, and when the vectors
-    come back. `interrupt_wait` holds `OBJECTS`, takes `PCI` for the state of the device, and takes
-    the lock of the source after it has released `PCI`. So does each look at an interrupt that a wait
-    set watches, in `wait_set_add`, `wait_set_change`, and `wait_set_wait`.
+    come back. While holding `OBJECTS`, interrupt waits, wait sets, and register mappings read the
+    published device state. When an interrupt wait or wait set needs the source, it takes the
+    source lock. Every transition into or out of Running holds `OBJECTS`.
   - The file system and block driver share the disk turn (V5). A thread waits for
     a turn with no lock held. `NET` is taken alone or after `OBJECTS` (D6).
 
@@ -358,15 +358,21 @@ cited below.
 - **I5 — Terminal paths run with interrupts disabled.** The panic handler
   and `arch::reboot` disable interrupts first, and `halt_forever` is
   `cli; hlt`, so timer interrupts cannot wake or disturb a stopping kernel.
-  One CPU claims the stop. It abandons pending starts and uses NMIs to halt the other
-  CPUs that are up. It waits for acknowledgment with a timer and a bounded poll count.
-  A panic reports missing acknowledgments on the emergency console and leaves devices
-  alone. Reboot syncs with the disk turn held, stops the other CPUs, then turns off bus
-  mastering in assigned devices (D11). After stopping its peers, it takes no lock. If
-  any peer fails to halt, it stops before accessing PCI configuration space.
+  One CPU claims the stop. It abandons pending starts and sends NMIs to the other CPUs
+  that are up. A panic waits up to about 100 ms and checks the flags again before reporting
+  missing acknowledgments. A panic on the reboot owner can claim the report once.
+  Reboot syncs with the disk turn held and keeps it through reset. It waits for up to
+  100 shots of 100 ms, checks the flags after each shot and at the end, and retries failed
+  sends. It reports each missing acknowledgment once after about a second. A stalled
+  timer has a bound on consecutive identical reads.
+  If a stop NMI could never be sent to a peer still waiting to halt, reboot halts before
+  accessing PCI configuration space. Otherwise it uses the published quieting decisions,
+  disables bus mastering in the selected devices, reads each command back and retries
+  when needed, then resets (D11). This part of reboot takes no lock.
 - **I6. Unexpected vectors fail loudly.**
-  - Both IDTs provide the exception gates. The NMI gate panics by name
-    throughout boot and runtime.
+  - Both IDTs provide the exception gates. An unexpected NMI panics by name. During a
+    stop, an NMI on a peer acknowledges and halts that CPU. The owner can continue
+    if an NMI reaches it.
   - The handlers of a double fault and of an NMI each have a stack of 20 KiB, on each
     CPU. A debug trap and a machine check share a third one. So all four report also when
     the kernel stack is used up, and an NMI during a double fault does not overwrite its
@@ -382,7 +388,7 @@ cited below.
     firmware. The kernel recovers from none, so the gate only names one that comes. With
     machine checks off, the CPU would shut down without a report.
   - The final IDT handles COM1, timer, APIC error, spurious, and message
-    vectors. An external vector that no device ever had panics by number. All other
+    vectors. Vector 242 is a nudge that acknowledges its delivery without scheduling. An external vector that no device ever had panics by number. All other
     I/O APIC pins and both PICs are masked. A vector of a kernel driver stays reserved
     until reboot so a delivery already in flight can still be counted after
     the source is disabled.
@@ -1350,7 +1356,7 @@ rules.
   - W2 to W4 are checked by the `waitset`, `timers`, and `udev-set` cases and the host tests of
     `wait-set`.
 - **S8. A call belongs to its thread, and not to its process.** Several threads
-  of one process can be inside calls at once. One CPU runs, and only ring 3 is
+  of one process can be inside calls at once. The boot CPU runs all threads, and only ring 3 is
   preempted (S1). So another thread runs beside a call only where that call waits or
   yields.
   - What a call holds across such a point is on its own kernel stack, in the
@@ -2028,8 +2034,9 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
   - Before a restart, bus mastering goes off in every assigned device, also in one that is
     stuck, and in one whose reset has not begun. A device that has not answered since the
     start of its reset is left alone, because the reset has turned bus mastering off
-    before. The kernel stops the other CPUs first and uses the published register-access
-    decision without taking `PCI`. It leaves its own devices alone.
+    before. The kernel publishes that decision before issuing the reset write. Reboot uses
+    the published decisions without taking `PCI` after its stop protocol (I5). It leaves its
+    own devices alone.
   - No handle to the devices root exists in a normal boot. Only test images make one.
   - Checked by the `udev-reset`, `udev-stop`, `udev-restart`, `udev-blk`, and `udev-negative`
     cases.
