@@ -67,10 +67,14 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: tools/ci.sh miri
 
-  qemu:
-    name: QEMU tests
+  qemu-parts:
+    name: QEMU part ${{ matrix.shard }} of 3
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install QEMU and UEFI firmware
@@ -80,33 +84,81 @@ jobs:
       - name: Install the pinned toolchain (rust-toolchain.toml)
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - run: tools/ci.sh qemu
+        with:
+          shared-key: qemu
+          save-if: ${{ matrix.shard == 1 }}
+      - name: Run QEMU tests (part ${{ matrix.shard }} of 3)
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: tools/ci.sh qemu "$SHARD/3"
       - name: Upload serial logs
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: serial-logs
+          name: serial-logs-part-${{ matrix.shard }}
+          path: target/test-serial-*.log
+          if-no-files-found: ignore
+
+  qemu:
+    name: QEMU tests
+    needs: qemu-parts
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require all QEMU parts to succeed
+        env:
+          PARTS_RESULT: ${{ needs.qemu-parts.result }}
+        run: |
+          if [ "$PARTS_RESULT" != "success" ]; then
+            echo "QEMU parts result: $PARTS_RESULT" >&2
+            exit 1
+          fi
+
+  qemu-release-parts:
+    name: QEMU (release) part ${{ matrix.shard }} of 3
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install QEMU and UEFI firmware
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf qemu-system-arm qemu-efi-aarch64
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: qemu-release
+          save-if: ${{ matrix.shard == 1 }}
+      - name: Run QEMU tests in release (part ${{ matrix.shard }} of 3)
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: tools/ci.sh qemu-release "$SHARD/3"
+      - name: Upload serial logs
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: serial-logs-release-part-${{ matrix.shard }}
           path: target/test-serial-*.log
           if-no-files-found: ignore
 
   qemu-release:
     name: QEMU tests (release)
+    needs: qemu-release-parts
+    if: always()
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install QEMU and UEFI firmware
+      - name: Require all QEMU release parts to succeed
+        env:
+          PARTS_RESULT: ${{ needs.qemu-release-parts.result }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf qemu-system-arm qemu-efi-aarch64
-      - name: Install the pinned toolchain (rust-toolchain.toml)
-        run: rustup toolchain install
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - run: tools/ci.sh qemu-release
-      - name: Upload serial logs
-        if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: serial-logs-release
-          path: target/test-serial-*.log
-          if-no-files-found: ignore
+          if [ "$PARTS_RESULT" != "success" ]; then
+            echo "QEMU release parts result: $PARTS_RESULT" >&2
+            exit 1
+          fi

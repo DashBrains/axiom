@@ -11,8 +11,8 @@ Run the check script locally before you open a pull request. The script takes on
 - `tools/ci.sh checks` checks source layout, formatting, shell scripts with ShellCheck, workspace metadata, dependency policy with `cargo-deny`, Clippy across the workspace, every kernel test feature and the programs for their own target, host unit tests, the release image build, that the kernel uses no vector registers, that the programs use no crypto or AVX instructions and name no path of the build machine, and the third-party notices with `cargo-about`.
 - `tools/ci.sh ext4` compares generated ext4 test volumes with e2fsprogs 1.47.0 or later. On macOS it uses Docker.
 - `tools/ci.sh miri` runs the VirtIO driver host tests (`virtio-core`, `virtio-blk`, `virtio-net`) under Miri.
-- `tools/ci.sh qemu` runs every automated QEMU test case through `tools/test-serial.sh`.
-- `tools/ci.sh qemu-release` runs the same QEMU cases against release builds.
+- `tools/ci.sh qemu [N/M]` runs every automated QEMU test case through `tools/test-serial.sh`, or shard `N` of `M`.
+- `tools/ci.sh qemu-release [N/M]` runs the same QEMU cases against release builds, or shard `N` of `M`.
 - `tools/ci.sh all` runs `checks`, `ext4`, `miri`, and `qemu` in order.
 
 ## Code standards and layout

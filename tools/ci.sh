@@ -2,7 +2,7 @@
 # Run the checks that docs/DEVELOPMENT.md requires before declaring work
 # complete. CI runs this script; it runs the same way locally.
 #
-# Usage: tools/ci.sh [checks|ext4|miri|qemu|qemu-release|all]   (default: all)
+# Usage: tools/ci.sh [checks|ext4|miri|qemu [N/M]|qemu-release [N/M]|all]   (default: all)
 #   checks  source layout, formatting, shell scripts (shellcheck), workspace
 #           metadata, dependency policy (cargo-deny), clippy (normal image,
 #           every kernel test feature, all of them at once, and the programs
@@ -14,8 +14,8 @@
 #           ext4 volumes with their hashes, and let e2fsck recover the disks of
 #           the ext4 crash tests
 #   miri    the host tests of the VirtIO drivers, the program heap and runtime locks
-#   qemu    every QEMU test case (tools/test-serial.sh)
-#   qemu-release  the same cases against release builds; not part of `all`
+#   qemu [N/M]          every QEMU test case, or shard N of M (tools/test-serial.sh)
+#   qemu-release [N/M]  the same cases against release builds; not part of `all`
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -196,35 +196,78 @@ run_miri() {
 }
 
 run_qemu() {
-    step "tools/test-serial.sh"
-    tools/test-serial.sh
+    if (($# > 0)); then
+        step "tools/test-serial.sh --shard $1"
+        tools/test-serial.sh --shard "$1"
 
-    step "tools/test-serial.sh --arch aarch64 boot breakpoint panic"
-    tools/test-serial.sh --arch aarch64 boot breakpoint panic
+        step "tools/test-serial.sh --arch aarch64 --shard $1"
+        tools/test-serial.sh --arch aarch64 --shard "$1"
+    else
+        step "tools/test-serial.sh"
+        tools/test-serial.sh
+
+        step "tools/test-serial.sh --arch aarch64 boot breakpoint panic"
+        tools/test-serial.sh --arch aarch64 boot breakpoint panic
+    fi
 }
 
 run_qemu_release() {
-    step "tools/test-serial.sh --release"
-    tools/test-serial.sh --release
+    if (($# > 0)); then
+        step "tools/test-serial.sh --release --shard $1"
+        tools/test-serial.sh --release --shard "$1"
 
-    step "tools/test-serial.sh --arch aarch64 --release boot breakpoint panic"
-    tools/test-serial.sh --arch aarch64 --release boot breakpoint panic
+        step "tools/test-serial.sh --arch aarch64 --release --shard $1"
+        tools/test-serial.sh --arch aarch64 --release --shard "$1"
+    else
+        step "tools/test-serial.sh --release"
+        tools/test-serial.sh --release
+
+        step "tools/test-serial.sh --arch aarch64 --release boot breakpoint panic"
+        tools/test-serial.sh --arch aarch64 --release boot breakpoint panic
+    fi
 }
 
-case "${1:-all}" in
-    checks) run_checks ;;
-    ext4) run_ext4 ;;
-    miri) run_miri ;;
-    qemu) run_qemu ;;
-    qemu-release) run_qemu_release ;;
+usage() {
+    echo "usage: $0 [checks|ext4|miri|qemu [N/M]|qemu-release [N/M]|all]" >&2
+    exit 2
+}
+
+target="${1:-all}"
+case "$target" in
+    checks)
+        (($# <= 1)) || usage
+        run_checks
+        ;;
+    ext4)
+        (($# <= 1)) || usage
+        run_ext4
+        ;;
+    miri)
+        (($# <= 1)) || usage
+        run_miri
+        ;;
+    qemu)
+        (($# <= 2)) || usage
+        if (($# == 2)); then
+            run_qemu "$2"
+        else
+            run_qemu
+        fi
+        ;;
+    qemu-release)
+        (($# <= 2)) || usage
+        if (($# == 2)); then
+            run_qemu_release "$2"
+        else
+            run_qemu_release
+        fi
+        ;;
     all)
+        (($# <= 1)) || usage
         run_checks
         run_ext4
         run_miri
         run_qemu
         ;;
-    *)
-        echo "usage: $0 [checks|ext4|miri|qemu|qemu-release|all]" >&2
-        exit 2
-        ;;
+    *) usage ;;
 esac
