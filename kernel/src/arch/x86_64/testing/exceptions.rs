@@ -7,6 +7,7 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use abi::process::ExitStatus;
+use cpu_state::CpuIndex;
 use spin::Once;
 use x86_64::instructions::tables::{sgdt, sidt};
 use x86_64::registers::control::{Efer, EferFlags};
@@ -15,7 +16,13 @@ use x86_64::registers::model_specific::Msr;
 use x86_64::registers::rflags;
 use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable};
 
-use super::super::entry::{self, DEBUG_CONTROL, Frame, IA32_SYSENTER_CS};
+use super::super::entry::{
+    self, DEBUG_CONTROL, Frame, IA32_FMASK, IA32_LSTAR, IA32_STAR, IA32_SYSENTER_CS,
+};
+/// Independent copy of the E3 `IA32_FMASK` (TF, IF, DF, IOPL, NT, RF, AC) so a
+/// wrong kernel constant cannot pass the register check.
+const WANTED_SYSCALL_MASK: u64 =
+    (1 << 8) | (1 << 9) | (1 << 10) | (3 << 12) | (1 << 14) | (1 << 16) | (1 << 18);
 use super::super::gdt;
 use super::super::interrupts::{
     COM1_VECTOR, ERROR_VECTOR, MACHINE_CHECK_VECTOR, NMI_VECTOR, PAGE_FAULT_VECTOR, TIMER_VECTOR,
@@ -59,13 +66,26 @@ pub(in crate::arch::x86_64) fn before_init() {
 
     // SAFETY: only `sysenter` reads the register, and nothing executes that before `init`.
     unsafe { Msr::new(IA32_SYSENTER_CS).write(8) };
-    // SAFETY: as above, for `syscall`.
-    unsafe { Efer::update(|flags| flags.insert(EferFlags::SYSTEM_CALL_EXTENSIONS)) };
+    if entry::has_syscall() {
+        // SAFETY: no program runs before `init`; leave `syscall` off with wrong MSRs so
+        // `entry::set_registers` must program all four registers itself.
+        unsafe { Efer::update(|flags| flags.remove(EferFlags::SYSTEM_CALL_EXTENSIONS)) };
+        // SAFETY: CPUID confirmed SYSCALL support; wrong kernel CS and nonzero sysretq field.
+        unsafe { Msr::new(IA32_STAR).write(0x001b_0010_0000_0000) };
+        // SAFETY: CPUID confirmed SYSCALL support; clear mask so `init` must set it.
+        unsafe { Msr::new(IA32_FMASK).write(0) };
+        // SAFETY: CPUID confirmed SYSCALL support; zero stub address so `init` must set it.
+        unsafe { Msr::new(IA32_LSTAR).write(0) };
+    }
     // A breakpoint for an instruction, at an address where the kernel has none.
     Dr0::write(0);
     Dr7::write_raw(BREAK_AT_DR0);
 
-    assert_ne!(registers(), Registers::WANTED, "the kernel has to set them");
+    assert_ne!(
+        registers(),
+        Registers::wanted(),
+        "the kernel has to set them"
+    );
 }
 
 /// The registers that decide how a program can enter the kernel.
@@ -73,17 +93,26 @@ pub(in crate::arch::x86_64) fn before_init() {
 pub(crate) struct Registers {
     sysenter_code: u64,
     has_syscall: bool,
+    star: Option<u64>,
+    fmask: Option<u64>,
+    lstar: Option<u64>,
     local_table: u16,
     debug_control: u64,
 }
 
 impl Registers {
-    pub(crate) const WANTED: Self = Self {
-        sysenter_code: 0,
-        has_syscall: false,
-        local_table: 0,
-        debug_control: DEBUG_CONTROL,
-    };
+    pub(crate) fn wanted() -> Self {
+        let has_syscall = entry::has_syscall();
+        Self {
+            sysenter_code: 0,
+            has_syscall,
+            star: has_syscall.then_some(entry::expected_star()),
+            fmask: has_syscall.then_some(WANTED_SYSCALL_MASK),
+            lstar: has_syscall.then(|| entry::syscall_stub_address(CpuIndex::BOOT)),
+            local_table: 0,
+            debug_control: DEBUG_CONTROL,
+        }
+    }
 }
 
 pub(crate) fn registers() -> Registers {
@@ -92,10 +121,23 @@ pub(crate) fn registers() -> Registers {
     unsafe {
         asm!("sldt {0:x}", out(reg) local_table, options(nomem, nostack, preserves_flags));
     }
+    let has_syscall_cpuid = entry::has_syscall();
     Registers {
         // SAFETY: the CPUs of the case have the register.
         sysenter_code: unsafe { Msr::new(IA32_SYSENTER_CS).read() },
         has_syscall: Efer::read().contains(EferFlags::SYSTEM_CALL_EXTENSIONS),
+        star: has_syscall_cpuid.then(|| {
+            // SAFETY: CPUID confirmed SYSCALL support; reading IA32_STAR has no side effect.
+            unsafe { Msr::new(IA32_STAR).read() }
+        }),
+        fmask: has_syscall_cpuid.then(|| {
+            // SAFETY: CPUID confirmed SYSCALL support; reading IA32_FMASK has no side effect.
+            unsafe { Msr::new(IA32_FMASK).read() }
+        }),
+        lstar: has_syscall_cpuid.then(|| {
+            // SAFETY: CPUID confirmed SYSCALL support; reading IA32_LSTAR has no side effect.
+            unsafe { Msr::new(IA32_LSTAR).read() }
+        }),
         local_table,
         debug_control: Dr7::read_raw(),
     }
@@ -378,9 +420,15 @@ pub(in crate::arch::x86_64) fn at_entry(frame: &Frame) {
 
 /// NMIs before the first instruction of a system call whose program had set AC and DF.
 static EARLY_NMIS: AtomicU32 = AtomicU32::new(0);
+/// NMIs at the first instruction of the `syscall` stub, before it switches stacks.
+static SYSCALL_EARLY_NMIS: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn early_nmis() -> u32 {
     EARLY_NMIS.load(Ordering::Relaxed)
+}
+
+pub(crate) fn syscall_early_nmis() -> u32 {
+    SYSCALL_EARLY_NMIS.load(Ordering::Relaxed)
 }
 
 /// Whether the handler of an NMI returns also to a program, as it must not.
@@ -395,6 +443,16 @@ pub(in crate::arch::x86_64) fn takes_nmi(frame: &Frame) -> bool {
     }
     if frame.flags() & INTERRUPTS != 0 {
         return false;
+    }
+
+    if entry::is_in_boot_syscall_stub(frame.instruction_pointer()) {
+        assert_eq!(
+            frame.flags() & WANTED_SYSCALL_MASK,
+            0,
+            "syscall stub entered with unmasked flags (E3)"
+        );
+        SYSCALL_EARLY_NMIS.fetch_add(1, Ordering::Relaxed);
+        return true;
     }
 
     if frame.flags() & KEPT_FLAGS == KEPT_FLAGS {

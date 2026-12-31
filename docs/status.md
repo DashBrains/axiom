@@ -1,5 +1,102 @@
 # Axiom status
 
+## M42 exceptions, step 5b
+
+Complete. On x86-64, foreign processes can now enter the kernel through the
+`syscall` instruction in addition to `int 0x80`. Each CPU has its own 32-byte
+entry stub in `IA32_LSTAR` and its own cache-line-aligned stack block updated
+beside `TSS.RSP0` on every switch. The stub saves the untrusted user `rsp` and
+switches to the running thread's kernel stack before pushing any word, builds
+the common 22-word `Frame` without `swapgs` or `gs`-relative memory access, and
+returns through the single `iretq` of E5. `IA32_FMASK` clears `TF`, `IF`, `DF`,
+`IOPL`, `NT`, `RF`, and `AC` before the first instruction of the stub. Foreign
+threads report `EVENT_SYSCALL` with detail `SYSCALL_INSTRUCTION` (0); native
+threads receive an invalid-instruction fault (class 3, vector 6) at the
+`syscall` instruction address with `rcx` and `r11` left as the CPU changed them.
+Secondary CPU bring-up compares `IA32_STAR`, `IA32_FMASK`, and `EFER` across
+CPUs while keeping per-CPU `IA32_LSTAR`. ABI version stays 1.24.
+
+Changed files
+
+- `kernel/src/arch/x86_64/entry.rs`, `gdt.rs`, `user.rs`, `mod.rs`, and
+  `cpu_start.rs` implement the eight per-CPU `syscall` stubs, per-CPU
+  `SYSCALL_STACKS` updated in `set_kernel_entry_stack`, `IA32_STAR`/`IA32_FMASK`/
+  `IA32_LSTAR`/`EFER.SCE` setup in `entry::set_registers`,
+  `user::syscall_instruction` (foreign forwarding and native `#UD` reporting),
+  `entry-stack` counters, and `IA32_STAR`/`IA32_FMASK` equality checks across
+  CPUs. `kernel/src/scheduler/mod.rs` exposes `current_kernel_stack` for
+  `test-tickets` and `test-tickets-negative` release builds.
+- `kernel/src/arch/x86_64/testing.rs`, `testing/exceptions.rs`,
+  `cpu_start/testing.rs`, `kernel/src/tests/tickets.rs`, `tickets_negative.rs`,
+  `exceptions.rs`, `tests/kernel/threadtest/src/bin/foreign_service.rs`, and
+  `tools/test-serial.sh` extend `tickets`, `tickets-negative`, `exceptions`,
+  `cpu-start`, and `cpu-start-late` to cover 100 `syscall` calls, two
+  alternating foreign threads with `entry-stack` verification, the full trap
+  matrix with ring-3 `TF`/`NT`/`AC`/`DF` and last-bytes checks, an NMI before
+  the `syscall` stub switches stacks, per-CPU `IA32_LSTAR` checks across all 8
+  CPUs, and a controlled `syscall` probe with an unmapped stack pointer on
+  CPU 1.
+- ADRs 0050 and 0062, `docs/invariants.md`, `docs/ARCHITECTURE.md`,
+  `docs/DESIGN.md`, `docs/DEVELOPMENT.md`, and `README.md` record the `syscall`
+  entry, emulator limits, and measurements.
+
+Decisions and limits
+
+- No new dependency was added and ABI version stays 1.24 (`SYSCALL_INSTRUCTION`
+  was already defined in ABI 1.24 and native `syscall` still reports `#UD`).
+- When `CPUID` leaf `0x8000_0001` EDX bit 11 is absent, `entry::set_registers`
+  leaves `EFER.SCE` cleared and skips the `syscall` MSRs so `syscall` remains
+  `#UD` without faulting on boot.
+- Native `syscall` subtracts the 2-byte `0f 05` length from `rcx` to report the
+  instruction address without reading user memory.
+- Measured on x86-64 QEMU 11.1.2 on the 16,384-byte kernel stack: foreign
+  `syscall` used at most 5,064 bytes in debug with debug info (`DEBUG=2`) and
+  1,768 bytes in release; native `syscall` `#UD` used at most 5,352 bytes in
+  debug (`DEBUG=2`) and 1,928 bytes in release. Under `-icount shift=0,sleep=off`
+  (release, 99 round trips), one forwarded call makes 4 kernel entries, 2 thread
+  switches, and 2 address-space switches, taking 14,902 guest instructions for
+  `int 0x80` and 14,913 for `syscall`.
+- Limits: secondary CPUs do not schedule user threads yet, so secondary-CPU
+  `syscall` execution is verified by a controlled kernel probe on CPU 1 rather
+  than ring-3 user threads. Real Intel and AMD hardware, KVM, SMAP, hardware
+  NMIs during the first stub instructions, and QEMU 11.1.2's unconditional `DF`
+  clearing on `syscall` (even without bit 10 in `IA32_FMASK`) remain outside
+  emulation; `exceptions` reads `IA32_FMASK` directly. Ticketed memory copies
+  (step 5c) and `fault_stop` (step 6) are not started.
+
+Verification
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh`, and `git diff --check` passed.
+- Workspace Clippy (`cargo clippy --workspace --all-targets -- -D warnings`),
+  all kernel test features together with `kernel/lint-all-cases`, individual
+  feature Clippy for changed cases, the program Clippy step of `tools/ci.sh`,
+  and ARM64 kernel Clippy (default, `qemu-test`, `test-breakpoint`,
+  `test-panic`) passed.
+- `cargo test -p abi -p fault-port -p cpu-state -p user-runtime` passed 192 host
+  tests (103 ABI, 55 fault-port, and 34 cpu-state; `user-runtime` built with
+  0 host tests).
+- `tools/build-image.sh --release` and
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel` passed.
+- On x86-64 QEMU 11.1.2 (arm64 macOS, bash 3.2.57) with `AXIOM_NET_PORT=50021`:
+  debug `tools/test-serial.sh` passed all 19 cases on the first run (`tickets`
+  7 s, `tickets-negative` 6 s, `exceptions` 49 s, `user-negative`,
+  `fpu-preempt`, `threads`, `abi-version`, `delegate-end`, `stop`, `shell`,
+  `smp-files`, `smp-holds`, `smp-ipc`, `smp-lock`, `smp-unmap`, `cpu-start`,
+  `cpu-start-late`, `cpu-start-no-frame`, `cpu-data`); release
+  `tools/test-serial.sh --release` passed `tickets` (9 s), `tickets-negative`
+  (7 s), `exceptions` (37 s), `stop` (8 s), `cpu-start` (62 s), and
+  `cpu-start-late` (17 s).
+- On QEMU 8.2.2 in the `axiom-qemu822` container: `tickets` passed (16 s);
+  all 10 boots of `exceptions` passed via `-serial stdio` (VirtioFS host FIFOs
+  do not cross the container boundary); `tickets-negative` hit only the known
+  `int1` class 3 vs 6 difference on QEMU 8.2.2 and passed completely when `int1`
+  was relaxed in a scratch copy.
+- Sixteen deliberate wrong-kernel mutations in a deleted scratch copy under
+  `target/tmp` were each rejected by their targeted cases.
+- Next steps: M42 step 5c (ticketed memory copies) and step 6 (`fault_stop`),
+  not started.
+
 ## M42 exceptions, step 5a
 
 Complete. ABI 1.24 adds foreign processes on x86-64. An authorized caller

@@ -467,7 +467,12 @@ pub(crate) fn current_slot() -> usize {
 }
 
 /// The top of the kernel stack of the running user thread.
-#[cfg(any(debug_assertions, feature = "test-exceptions"))]
+#[cfg(any(
+    debug_assertions,
+    feature = "test-exceptions",
+    feature = "test-tickets",
+    feature = "test-tickets-negative"
+))]
 pub(crate) fn current_kernel_stack() -> u64 {
     usermode::kernel_stack_top(current_slot())
 }

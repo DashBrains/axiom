@@ -859,8 +859,9 @@ its process invalidates those tickets. The reaper moves pending and delivered
 reports onward, one process per hold. An unhandled fault ends the faulting
 process. Native programs have no Unix signals. ABI 1.24 adds foreign processes
 on x86-64 with wide address spaces, empty handle tables, start reports,
-`int 0x80` system call forwarding, and action 3 to end a foreign thread. The
-`syscall` entry, ticketed memory copies, and `fault_stop` remain planned.
+`int 0x80` and per-CPU `syscall` forwarding (without `swapgs`, returning through
+the single `iretq`), and action 3 to end a foreign thread. Ticketed memory
+copies and `fault_stop` remain planned.
 [Exceptions and foreign execution](adr/0050-exceptions-and-foreign-execution.md)
 
 ### Jobs and quotas

@@ -163,21 +163,28 @@ to check the order of turns without concurrent CPUs.
 Run `tools/test-serial.sh tickets tickets-negative` to exercise foreign
 processes in ABI 1.24. `tickets` runs ring-3 programs (`foreign-service` and
 `foreign-launcher`, binaries of `user-threadtest`) to serve a foreign child's
-start, 100 `int 0x80` system calls, a page fault, vector and base preservation,
+start, 100 `int 0x80` calls, 100 `syscall` calls (verifying `rcx` and `r11`
+reports and answered values), a page fault, vector and base preservation,
 a second thread in the running child, a second child started from the first's
-registers, and separate launcher-to-service handoff. It also checks server
-death across six lifecycle stages, a closed port with a held reaper, a server
-waiting for a held foreign child with zero reaper steps, server or port closure
-between the two holds of `process_create`, server chains, `OUTLIVE_HANDLES`,
-legacy `wait` reason 5, and a version 1.0 caller. `tickets-negative` checks
-permission inheritance and port refusals, empty handle tables and refusal order
-for `process_install`, `fault_bind`, `thread_start`, and `fault_answer`, wide
-foreign address limits and the 515-table budget, and the trap matrix across
-`syscall`, `int 0x80`, `sysenter`, `int3`, `int1`, another `int`, and a far
-call in both foreign and native processes with `TF`, `NT`, `AC`, and `DF` set,
-after `mov ss`, and from the last mapped bytes.
+registers, and separate launcher-to-service handoff. It also checks two foreign
+threads taking turns on one CPU through `syscall` with exact per-thread
+registers and checked entry stacks, server death across six lifecycle stages, a
+closed port with a held reaper (across `int 0x80`, `syscall`, and page fault),
+a server waiting for a held foreign child with zero reaper steps, server or
+port closure between the two holds of `process_create`, server chains,
+`OUTLIVE_HANDLES`, legacy `wait` reason 5, and a version 1.0 caller.
+`tickets-negative` checks permission inheritance and port refusals, empty
+handle tables and refusal order for `process_install`, `fault_bind`,
+`thread_start`, and `fault_answer`, wide foreign address limits and the
+515-table budget, and the trap matrix across `syscall`, `int 0x80`, `sysenter`,
+`int3`, `int1`, another `int`, and a far call in both foreign and native
+processes with `TF`, `NT`, `AC`, and `DF` set in ring 3, after `mov ss`, and
+from the last mapped bytes (including `syscall` forwarding with detail 0 for
+foreign threads, single-step and answered `rcx`/`r11`/`rflags` after `syscall`,
+resume at the unmapped range end, and native `#UD` at the `syscall` address
+with `rcx`/`r11` preserved and re-fault on resume without registers).
 
-Measured on x86-64 QEMU 11.1.2 for the foreign-process paths in `tickets`
+Measured on x86-64 QEMU 11.1.2 for the foreign-process and `syscall` paths
 (16,384-byte kernel stack):
 
 | Path | Debug stack bytes with debug info | Release stack bytes |
@@ -186,10 +193,19 @@ Measured on x86-64 QEMU 11.1.2 for the foreign-process paths in `tickets`
 | `thread_create` (foreign) | 10,088 | 1,984 |
 | `thread_start` (foreign) | 9,200 | 1,976 |
 | `report_start` | 4,984 | 1,736 |
-| `report_syscall` (`int 0x80`) | 5,240 | 1,736 |
+| `report_syscall` (`int 0x80`) | 5,208 | 1,768 |
+| `syscall_instruction` (foreign `syscall`) | 5,064 | 1,768 |
+| `syscall_instruction` (native `syscall` `#UD`) | 5,352 | 1,928 |
 | `report` (foreign fault) | 5,816 | 2,040 |
 | `fault_receive` | 9,912 | 2,308 |
 | `fault_answer` | 11,000 | 2,800 |
+
+Under QEMU `-icount shift=0,sleep=off` (release build, 99 complete forwarded
+round trips, measuring emulator instruction and entry counts rather than
+hardware time), one forwarded call through `int 0x80` and one through `syscall`
+each make 4 kernel entries (the trap plus `object_wait`, `fault_receive`, and
+`fault_answer`), 2 thread switches, and 2 address-space switches, taking 14,902
+guest instructions for `int 0x80` and 14,913 for `syscall`.
 
 ### Wide address-space checks
 
@@ -902,25 +918,31 @@ These notes cover the implementation through 0.8.0. The
   `leave_emergency_stack`, which goes back only to the kernel. A test image for
   `exceptions` has two more things in each entry: a look at the frame and, in a system call, an NMI
   before the first instruction. Do not measure that image.
-- `exceptions` boots nine times, also with the number of a step. Before the kernel sets up the CPU, a
-  hook sets the registers that would let a program in through `sysenter`, `syscall`, a local
-  descriptor, or a debug trap. The hooks in `arch/x86_64/testing/exceptions.rs` see every entry, and
+- `exceptions` boots ten times, also with the number of a step. Before the kernel sets up the CPU, a
+  hook sets wrong values in `IA32_SYSENTER_CS`, `EFER.SCE`, `IA32_STAR`, `IA32_FMASK`, `IA32_LSTAR`,
+  the local descriptor table, and `DR7`. The hooks in `arch/x86_64/testing/exceptions.rs` see every
+  entry, inject `int 2` before the first instruction of `int 0x80` and CPU 0's `syscall` stub, and see
   each return to ring 3 directly before and after its look at the mark. They send the interrupts of
   devices while a program runs, end a process at that point, or damage the frame of one return. A
   program whose name starts with `axiom_user_flagged` sets AC, NT, DF, and TF before the instruction that faults.
   The later boots change a gate or a debug register, so that a program causes an NMI, a machine check, a
   double fault, or a debug trap at its return.
-- QEMU 8.2.2, which Ubuntu 24.04 has, takes `int1` for an invalid instruction, and returns to an address
-  that is not canonical and then finds no page there. Newer versions raise a debug trap and #GP, as CPUs
-  do. For these two, `exceptions` accepts exactly the record of either.
+- QEMU 8.2.2, which Ubuntu 24.04 has, takes `int1` for an invalid instruction, delivers a ring-3
+  single-step `#DB` after `mov ss` with `TF` set, and returns to an address that is not canonical and
+  then finds no page there. Newer versions raise a debug trap for `int1`, suppress the step after
+  `mov ss`, and raise `#GP` for a non-canonical return, as CPUs do. QEMU 11.1.2 also clears `DF` on
+  `syscall` even when bit 10 is absent from `IA32_FMASK`, so `exceptions` reads `IA32_FMASK` directly.
 - `cpu-start` boots x86-64 with one, two, eight, and nine virtual CPUs. It checks the
-  number that reports, return of startup frames, stack guards, and nudges with secondary
-  timers masked. It then enables a secondary timer and checks that it leaves the system clock alone.
+  number that reports, return of startup frames, stack guards, nudges with secondary
+  timers masked, per-CPU `IA32_LSTAR` and equal `IA32_STAR`/`IA32_FMASK`/`EFER.SCE`
+  across all secondaries, and a controlled `syscall` probe with an unmapped stack pointer
+  on CPU 1. It then enables a secondary timer and checks that it leaves the system clock alone.
   It also checks panic on the boot CPU and on a secondary while a third CPU waits to print,
   simultaneous panics, and reboot while a halted CPU owns `PCI`. The host checks the disk
   after reboot.
 - `cpu-start-late` holds a CPU in the startup page until its report is abandoned, rejects a
-  different MXCSR mask, then starts another CPU. A second boot panics while a CPU is still
+  different MXCSR mask, then starts another CPU, and checks `Settings` comparisons including
+  `IA32_STAR` and `IA32_FMASK`. A second boot panics while a CPU is still
   in the startup page. `cpu-start-no-frame` makes the allocator decline the low page.
 - The x86-64 harness uses one TCG thread per virtual CPU. `AXIOM_CPUS` overrides the
   default of one for cases without a fixed topology. The same default applies to

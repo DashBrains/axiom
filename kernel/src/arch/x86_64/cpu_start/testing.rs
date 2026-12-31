@@ -62,6 +62,45 @@ static STOP_SEND_FAILED: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "test-cpu-start")]
 static STOP_SEND_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "test-cpu-start")]
+static PROBE_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "test-cpu-start")]
+static PROBE_PASSED: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "test-cpu-start")]
+static PROBE_EXPECTED_TOP: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "test-cpu-start")]
+static PROBE_SAVED_RSP: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "test-cpu-start")]
+static PROBE_BOOT_SNAPSHOT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+#[cfg(feature = "test-cpu-start")]
+#[repr(align(16))]
+struct ProbeStack(core::cell::UnsafeCell<[u8; 4096]>);
+#[cfg(feature = "test-cpu-start")]
+// SAFETY: accessed only by secondary CPU 1 during its single boot-time probe
+// with interrupts disabled, before CPU 1 reports `UP`.
+unsafe impl Sync for ProbeStack {}
+#[cfg(feature = "test-cpu-start")]
+static PROBE_STACK: ProbeStack = ProbeStack(core::cell::UnsafeCell::new([0; 4096]));
+/// Unmapped sentinel loaded into `rsp` before CPU 1 executes `syscall`. Any
+/// push before the stub switches to `PROBE_STACK` faults immediately.
+#[cfg(feature = "test-cpu-start")]
+const PROBE_UNMAPPED_RSP: u64 = 0x0000_dead_beef_b000;
+#[cfg(feature = "test-cpu-start")]
+const PROBE_RAX: u64 = 0x1111_2222_3333_4444;
+#[cfg(feature = "test-cpu-start")]
+const PROBE_RBX: u64 = 0x2222_3333_4444_5555;
+#[cfg(feature = "test-cpu-start")]
+const PROBE_RDX: u64 = 0x3333_4444_5555_6666;
+#[cfg(feature = "test-cpu-start")]
+const PROBE_RSI: u64 = 0x4444_5555_6666_7777;
+#[cfg(feature = "test-cpu-start")]
+const PROBE_RDI: u64 = 0x5555_6666_7777_8888;
+#[cfg(feature = "test-cpu-start")]
+const PROBE_R8: u64 = 0x6666_7777_8888_9999;
+#[cfg(feature = "test-cpu-start")]
+const PROBE_R15: u64 = 0x7777_8888_9999_aaaa;
+#[cfg(feature = "test-cpu-start")]
+const PROBE_FLAGS: u64 = (1 << 18) | (1 << 14) | (1 << 10);
+#[cfg(feature = "test-cpu-start")]
 const REBOOT_WITH_PCI: u8 = b'7';
 #[cfg(feature = "test-cpu-start")]
 const SLOW_STOP: u8 = b'9';
@@ -284,8 +323,164 @@ pub(super) fn entered(local: &super::LocalApic, cpu: CpuIndex) {
     assert_eq!(root, BOOT_ROOT.load(Ordering::Relaxed));
     assert!(super::roots::can_use(cpu, root));
     assert!(crate::scheduler::is_secondary_idle());
+    if super::entry::has_syscall() {
+        use x86_64::registers::control::{Efer, EferFlags};
+        use x86_64::registers::model_specific::Msr;
+
+        assert!(Efer::read().contains(EferFlags::SYSTEM_CALL_EXTENSIONS));
+        // SAFETY: CPUID confirmed SYSCALL support; reading these MSRs has no side effect.
+        let star = unsafe { Msr::new(super::entry::IA32_STAR).read() };
+        // SAFETY: as above.
+        let fmask = unsafe { Msr::new(super::entry::IA32_FMASK).read() };
+        // SAFETY: as above.
+        let lstar = unsafe { Msr::new(super::entry::IA32_LSTAR).read() };
+        assert_eq!(star, super::entry::expected_star());
+        assert_eq!(fmask, super::entry::SYSCALL_MASK);
+        assert_eq!(lstar, super::entry::syscall_stub_address(cpu));
+        assert_ne!(lstar, super::entry::syscall_stub_address(CpuIndex::BOOT));
+
+        if cpu.get() == 1 {
+            probe_secondary_syscall(cpu);
+        }
+    }
     local.mask_timer();
     ENTERED.fetch_or(1 << cpu.get(), Ordering::Release);
+}
+
+#[cfg(feature = "test-cpu-start")]
+pub(in crate::arch::x86_64) fn secondary_syscall_stack_top() -> Option<u64> {
+    if PROBE_ACTIVE.load(Ordering::Acquire) && super::gdt::cpu_index().get() == 1 {
+        Some(PROBE_EXPECTED_TOP.load(Ordering::Acquire))
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "test-cpu-start")]
+fn probe_secondary_syscall(cpu: CpuIndex) {
+    let probe_top = PROBE_STACK.0.get() as u64 + 4096;
+    let (boot_k, boot_u) = super::entry::syscall_stack_snapshot(CpuIndex::BOOT);
+    PROBE_BOOT_SNAPSHOT[0].store(boot_k, Ordering::Relaxed);
+    PROBE_BOOT_SNAPSHOT[1].store(boot_u, Ordering::Relaxed);
+    PROBE_EXPECTED_TOP.store(probe_top, Ordering::Release);
+    PROBE_ACTIVE.store(true, Ordering::Release);
+    // SAFETY: `cpu` is CPU 1 with interrupts disabled and no user code running;
+    // `probe_top` is the 16-byte-aligned top of `PROBE_STACK`.
+    unsafe { super::entry::set_syscall_stack(cpu, probe_top) };
+
+    // SAFETY: runs on CPU 1 with interrupts masked; `handle_secondary_syscall`
+    // verifies the built frame on `PROBE_STACK` and restores CPU 1's idle stack.
+    unsafe { invoke_secondary_syscall() };
+
+    // SAFETY: clears the temporary probe stack pointer while interrupts stay off.
+    unsafe { super::entry::set_syscall_stack(cpu, 0) };
+    PROBE_ACTIVE.store(false, Ordering::Release);
+    PROBE_EXPECTED_TOP.store(0, Ordering::Release);
+    assert!(
+        PROBE_PASSED.load(Ordering::Acquire),
+        "secondary CPU syscall probe did not run"
+    );
+}
+
+#[cfg(feature = "test-cpu-start")]
+pub(in crate::arch::x86_64) fn handle_secondary_syscall(frame: &super::entry::Frame) -> bool {
+    if !PROBE_ACTIVE.load(Ordering::Acquire) || super::gdt::cpu_index().get() != 1 {
+        return false;
+    }
+
+    assert_eq!(
+        x86_64::registers::rflags::read_raw() & super::entry::SYSCALL_MASK,
+        0,
+        "secondary CPU syscall mask left forbidden flags"
+    );
+    let end = (&raw const *frame).wrapping_add(1) as u64;
+    assert_eq!(end, PROBE_EXPECTED_TOP.load(Ordering::Acquire));
+
+    let regs = frame.registers((0, 0));
+    unsafe extern "C" {
+        static axiom_secondary_syscall_after: u8;
+    }
+    let expected_rip = (&raw const axiom_secondary_syscall_after) as u64;
+    assert_eq!(regs.rip, expected_rip);
+    assert_eq!(regs.rcx, expected_rip);
+    assert_eq!(regs.rsp, PROBE_UNMAPPED_RSP);
+    assert_eq!(regs.r11 & PROBE_FLAGS, PROBE_FLAGS);
+    assert_eq!(regs.rax, PROBE_RAX);
+    assert_eq!(regs.rbx, PROBE_RBX);
+    assert_eq!(regs.rdx, PROBE_RDX);
+    assert_eq!(regs.rsi, PROBE_RSI);
+    assert_eq!(regs.rdi, PROBE_RDI);
+    assert_eq!(regs.r8, PROBE_R8);
+    assert_eq!(regs.r15, PROBE_R15);
+    assert_eq!(
+        super::entry::syscall_stack_snapshot(CpuIndex::BOOT),
+        (
+            PROBE_BOOT_SNAPSHOT[0].load(Ordering::Relaxed),
+            PROBE_BOOT_SNAPSHOT[1].load(Ordering::Relaxed),
+        ),
+        "secondary CPU syscall stub touched boot CPU stack block"
+    );
+
+    PROBE_PASSED.store(true, Ordering::Release);
+    // SAFETY: `PROBE_SAVED_RSP` holds the saved idle-stack frame created by
+    // `invoke_secondary_syscall` on CPU 1 with interrupts disabled.
+    unsafe { restore_secondary_syscall_probe(PROBE_SAVED_RSP.load(Ordering::Acquire)) }
+}
+
+#[cfg(feature = "test-cpu-start")]
+#[unsafe(naked)]
+unsafe extern "sysv64" fn invoke_secondary_syscall() {
+    core::arch::naked_asm!(
+        "push rbp",
+        "push rbx",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "pushfq",
+        "mov [rip + {saved_rsp}], rsp",
+        "pushfq",
+        "or qword ptr [rsp], {probe_flags}",
+        "popfq",
+        "movabs rax, {rax}",
+        "movabs rbx, {rbx}",
+        "movabs rdx, {rdx}",
+        "movabs rsi, {rsi}",
+        "movabs rdi, {rdi}",
+        "movabs r8, {r8}",
+        "movabs r15, {r15}",
+        "movabs rsp, {unmapped_rsp}",
+        "syscall",
+        ".global axiom_secondary_syscall_after",
+        "axiom_secondary_syscall_after:",
+        "ud2",
+        saved_rsp = sym PROBE_SAVED_RSP,
+        probe_flags = const PROBE_FLAGS,
+        rax = const PROBE_RAX,
+        rbx = const PROBE_RBX,
+        rdx = const PROBE_RDX,
+        rsi = const PROBE_RSI,
+        rdi = const PROBE_RDI,
+        r8 = const PROBE_R8,
+        r15 = const PROBE_R15,
+        unmapped_rsp = const PROBE_UNMAPPED_RSP,
+    )
+}
+
+#[cfg(feature = "test-cpu-start")]
+#[unsafe(naked)]
+unsafe extern "sysv64" fn restore_secondary_syscall_probe(saved_rsp: u64) -> ! {
+    core::arch::naked_asm!(
+        "mov rsp, rdi",
+        "popfq",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbx",
+        "pop rbp",
+        "ret",
+    )
 }
 
 fn check_rows(expected_up: usize) {
@@ -326,6 +521,21 @@ pub(crate) fn run(step: u8) {
         super::nudge(cpu);
     }
     assert_eq!(ENTERED.load(Ordering::Acquire), mask);
+    if expected >= 2 && super::entry::has_syscall() {
+        assert!(
+            PROBE_PASSED.load(Ordering::Acquire),
+            "secondary CPU syscall probe must pass"
+        );
+    }
+    let mut stubs = [0_u64; cpu_state::MAX_CPUS];
+    for (cpu, slot) in CpuIndex::all().zip(&mut stubs) {
+        *slot = super::entry::syscall_stub_address(cpu);
+    }
+    for (index, &address) in stubs.iter().enumerate() {
+        for &other in stubs.iter().skip(index + 1) {
+            assert_ne!(address, other, "every CPU has its own syscall stub");
+        }
+    }
     console::println!("cpu-start: waiting for the startup nudges");
     while NUDGED.load(Ordering::Acquire) != mask {
         core::hint::spin_loop();
@@ -497,10 +707,38 @@ fn check_settings() {
             },
             5,
         ),
+        (
+            super::Settings {
+                star: boot.star.map(|value| value ^ 1),
+                ..boot
+            },
+            8,
+        ),
+        (
+            super::Settings {
+                fmask: boot.fmask.map(|value| value ^ 1),
+                ..boot
+            },
+            8,
+        ),
+        (
+            super::Settings {
+                star: None,
+                fmask: None,
+                ..boot
+            },
+            8,
+        ),
         (super::Settings { apic: None, ..boot }, 6),
     ] {
         assert_eq!(settings.difference(&boot), expected);
     }
+    let no_syscall = super::Settings {
+        star: None,
+        fmask: None,
+        ..boot
+    };
+    assert_eq!(no_syscall.difference(&no_syscall), 0);
 }
 
 #[cfg(feature = "test-cpu-start-no-frame")]

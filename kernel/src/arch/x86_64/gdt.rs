@@ -40,6 +40,14 @@ const _: () = assert!(
 
 const EMERGENCY_STACK_SIZE: usize = 5 * FRAME_BYTES;
 
+/// Fixed segment selectors in the shared GDT. `syscall` relies on `KERNEL_DATA`
+/// directly following `KERNEL_CODE` (E3), and the per-CPU stubs push the user
+/// selectors as immediates.
+pub(super) const KERNEL_CODE_SELECTOR: u16 = 0x08;
+pub(super) const KERNEL_DATA_SELECTOR: u16 = 0x10;
+pub(super) const USER_DATA_SELECTOR: u16 = 0x1b;
+pub(super) const USER_CODE_SELECTOR: u16 = 0x23;
+
 /// The null descriptor, four segments, two places for each TSS, and one more segment
 /// in a test image.
 const GDT_PLACES: usize = 5 + 2 * MAX_CPUS + 1;
@@ -325,6 +333,16 @@ fn build_gdt() -> (Gdt, Selectors) {
     let kernel_data = gdt.append(Descriptor::kernel_data_segment());
     let user_data = gdt.append(Descriptor::user_data_segment());
     let user_code = gdt.append(Descriptor::user_code_segment());
+    assert_eq!(
+        (kernel_code.0, kernel_data.0, user_data.0, user_code.0),
+        (
+            KERNEL_CODE_SELECTOR,
+            KERNEL_DATA_SELECTOR,
+            USER_DATA_SELECTOR,
+            USER_CODE_SELECTOR
+        ),
+        "`syscall` setup and stubs rely on fixed segment selectors (E3)"
+    );
 
     let mut tss = [SegmentSelector::NULL; MAX_CPUS];
     for (cpu, selector) in CpuIndex::all().zip(&mut tss) {
@@ -382,6 +400,13 @@ fn load_segments(selectors: &Selectors, cpu: CpuIndex) {
     // SAFETY: the selector indexes a valid, not-yet-loaded 'static TSS
     // descriptor of the same GDT.
     unsafe { load_tss(*selectors.tss.get(cpu)) };
+}
+
+/// Ring-0 code and data selectors (RPL 0), for configuring `IA32_STAR` (E3).
+pub(super) fn kernel_selectors() -> Option<(u16, u16)> {
+    let (_, selectors) = GDT.get()?;
+
+    Some((selectors.kernel_code.0, selectors.kernel_data.0))
 }
 
 /// Ring-3 code and stack selectors (RPL 3), for building an `iretq` frame.

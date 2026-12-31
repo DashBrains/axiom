@@ -487,22 +487,46 @@ cited below.
   exceptions taken in ring 3, and `int 0x80`, switch to `RSP0`:
   the running thread's own guarded ring-0 stack, set on every switch in the TSS of
   the running CPU. Only the four exceptions with an emergency stack do not (I6).
+  For `syscall`, each CPU has its own entry stub in `IA32_LSTAR` and its own
+  cache-line-aligned stack block (`arch::x86_64::entry::SYSCALL_STACKS`), updated
+  in `set_kernel_entry_stack` alongside `RSP0`. Before pushing any word, the stub
+  saves the untrusted user `rsp` into that CPU's scratch slot and loads the
+  thread's kernel stack top, then builds the same 22-word `Frame` and returns
+  through the single `iretq` of E5. No `swapgs` or `gs`-relative memory access is
+  used.
   - Every entry saves all general registers in one frame, which from ring 3 lies at the
     top of this stack. That of a debug trap moves there first. That of an NMI, a double
     fault, or a machine check stays on the emergency stack, because none of them goes back
-    to the program. A debug build checks the place of every other frame. Then the entry
-    loads the flags with a constant, because no gate clears AC and DF. It does this from any
-    ring, because it can interrupt an entry that has not done so yet.
-  - Every gate turns interrupts off. A system call and a user fault that may wait turn
-    them on again, and off before they return. A debug build checks that such a page fault
-    runs with interrupts on, and the `exceptions` case checks it for a system call.
-  - `sysenter` and `syscall` are only faults, no selector names a local descriptor, and
-    no address raises a debug trap. `arch::init` sets
-    `IA32_SYSENTER_CS` to 0, turns `syscall` off in `EFER`, loads a null selector for the
-    local descriptor table, and clears the breakpoints in `DR7`. It does not rely on the
-    firmware for any of them.
-  - Checked by the `exceptions` case. Its hook first sets all four registers to other
-    values, and an NMI comes before the first instruction of each system call.
+    to the program. A debug build and the entry and foreign test builds check the place of
+    every other frame. Gate entries load the flags with a constant, because no gate clears
+    AC and DF; they do this from any ring because they can interrupt an entry that has not
+    done so yet. `syscall` clears TF, IF, DF, IOPL, NT, RF, and AC before the first
+    instruction of its stub through `IA32_FMASK`.
+  - Every gate turns interrupts off, and `IA32_FMASK` turns interrupts off on `syscall`.
+    A system call and a user fault that may wait turn them on again, and off before they
+    return. A debug build checks that such a page fault runs with interrupts on, and the
+    `exceptions` case checks it for a system call.
+  - `sysenter` stays disabled, no selector names a local descriptor, and no address raises
+    a debug trap. `arch::init` (and secondary CPU bring-up) sets `IA32_SYSENTER_CS` to 0,
+    loads a null selector for the local descriptor table, clears the breakpoints in `DR7`,
+    and when CPUID reports `SYSCALL` support writes `IA32_STAR` (kernel code segment with
+    0 in the `sysretq` field), `IA32_FMASK` (`0x5_7700`), and this CPU's `IA32_LSTAR`
+    before setting `EFER.SCE`. Without `SYSCALL` support `EFER.SCE` stays cleared.
+    `cpu_start` compares `IA32_STAR`, `IA32_FMASK`, `EFER`, and `IA32_SYSENTER_CS` across
+    CPUs while each CPU keeps its own `IA32_LSTAR`.
+  - A `syscall` from a foreign thread reports `EVENT_SYSCALL` with detail 0 without reading
+    any native syscall number. A `syscall` from a native thread reports an invalid
+    instruction fault (class 3, vector 6) at the address of the `syscall` instruction while
+    leaving `rcx` and `r11` as the CPU changed them.
+  - Checked by the `exceptions`, `tickets`, `tickets-negative`, `cpu-start`, and
+    `cpu-start-late` cases. `exceptions` seeds wrong values into `IA32_SYSENTER_CS`,
+    `EFER.SCE`, `IA32_STAR`, `IA32_FMASK`, `IA32_LSTAR`, `LDTR`, and `DR7` before `init`
+    and injects an NMI before the first instruction of `int 0x80` and CPU 0's `syscall`
+    stub. `tickets` checks 100 `syscall` calls and two foreign threads taking turns on one
+    CPU with checked entry stacks, `tickets-negative` checks `syscall` across all flag,
+    `mov ss`, and last-bytes modes for both foreign and native processes, and `cpu-start`
+    checks every secondary CPU's `IA32_LSTAR` and executes a controlled `syscall` probe
+    with an unmapped stack pointer on CPU 1.
 
   Syscalls run with interrupts enabled; they may take normal locks, because
   the timer never preempts ring 0 (S1) and no thread gives up the CPU while

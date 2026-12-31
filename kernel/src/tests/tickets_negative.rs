@@ -7,7 +7,7 @@
 use abi::conditions::Conditions;
 use abi::fault::{
     ADDRESS_VALID, END_THREAD, EVENT_FAULT, EVENT_START, EVENT_SYSCALL, FaultAnswer, FaultReport,
-    PASS, PROCESS_FOREIGN, RESUME, SYSCALL_INT80,
+    PASS, PROCESS_FOREIGN, RESUME, SYSCALL_INSTRUCTION, SYSCALL_INT80,
 };
 use abi::memory::{MapRequest, Permissions};
 use abi::process::{ExitInfo, Name, ProcessRequest};
@@ -16,8 +16,9 @@ use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, user};
 
 use crate::arch::paging::{MAX_USER_TABLES, USER_LIMITS};
 use crate::arch::testing::{
-    FOREIGN_JUMP_TARGET, FOREIGN_SYSCALL_LOOP, TrapKind, TrapMode, build_trap_page,
-    foreign_registers, instruction_pointer, invalid_bases, syscall_result, trap_registers,
+    FOREIGN_JUMP_TARGET, FOREIGN_SYSCALL_LOOP, NestedTask, TrapKind, TrapMode, build_trap_page,
+    check_syscall_answered_state, check_syscall_trap_registers, foreign_registers,
+    instruction_pointer, invalid_bases, syscall_answer_clear_tf, syscall_result, trap_registers,
     with_instruction_pointer, with_jump_target,
 };
 use crate::arch::user::Registers;
@@ -756,7 +757,7 @@ fn check_foreign_trap(kind: TrapKind, mode: TrapMode) {
 
     // Put a visible-effect native call (EXIT or FAULT_PORT_CREATE) in rax.
     // A foreign thread must never reach native syscall dispatch.
-    let call_number = if kind == TrapKind::Int80 {
+    let call_number = if matches!(kind, TrapKind::Int80 | TrapKind::Syscall) {
         syscall::EXIT
     } else {
         syscall::FAULT_PORT_CREATE
@@ -771,12 +772,15 @@ fn check_foreign_trap(kind: TrapKind, mode: TrapMode) {
     let (mut report, mut saved) = receive_ready(&mut server, port);
     // Per tests.md, QEMU 8.2.2 may deliver a single-step #DB right after `mov ss`
     // at `trap_addr` before executing the trap instruction. Accept and continue.
+    // Resuming from that fault clears kernel-owned `NT` before `syscall` runs.
+    let mut saw_mov_ss_step = false;
     if mode == TrapMode::MovSs
         && report.event == EVENT_FAULT
         && report.class == 6
         && report.instruction == trap_addr
         && kind != TrapKind::Int1
     {
+        saw_mov_ss_step = true;
         assert_eq!(
             answer(&mut server, (port, report.ticket), (RESUME, None)),
             Ok(0)
@@ -803,10 +807,83 @@ fn check_foreign_trap(kind: TrapKind, mode: TrapMode) {
         }
         TrapKind::Syscall => {
             assert_eq!(
-                (report.event, report.class, report.instruction),
-                (EVENT_FAULT, 3, trap_addr),
+                (
+                    report.event,
+                    report.class,
+                    report.cause,
+                    report.access,
+                    report.address,
+                    report.detail,
+                    report.instruction,
+                ),
+                (EVENT_SYSCALL, 0, 0, 0, 0, SYSCALL_INSTRUCTION, next_addr),
                 "foreign syscall ({mode:?})"
             );
+            let nested_task = if saw_mov_ss_step {
+                NestedTask::Cleared
+            } else {
+                NestedTask::Expected
+            };
+            check_syscall_trap_registers(&saved, (next_addr, next_addr), nested_task);
+
+            if mode == TrapMode::LastBytes {
+                assert_eq!(next_addr, USER_LIMITS.end());
+                // Resuming with the reported registers (rip == end) is accepted
+                // and immediately faults on the unmapped guard page (E6).
+                assert_eq!(
+                    answer(&mut server, (port, report.ticket), (RESUME, Some(saved))),
+                    Ok(0)
+                );
+                let (pf, _) = receive_ready(&mut server, port);
+                assert_eq!(
+                    (
+                        pf.event,
+                        pf.class,
+                        pf.cause,
+                        pf.access,
+                        pf.address,
+                        pf.instruction,
+                        pf.flags,
+                    ),
+                    (
+                        EVENT_FAULT,
+                        1,
+                        1,
+                        4,
+                        USER_LIMITS.end(),
+                        USER_LIMITS.end(),
+                        ADDRESS_VALID | PROCESS_FOREIGN
+                    )
+                );
+                report = pf;
+            } else if mode == TrapMode::Flags {
+                // Resuming without registers preserves TF=1, so the `nop` at
+                // `next_addr` raises a single-step `#DB` at `next_addr + 1`.
+                assert_eq!(
+                    answer(&mut server, (port, report.ticket), (RESUME, None)),
+                    Ok(0)
+                );
+                let (step, step_regs) = receive_ready(&mut server, port);
+                assert_eq!(
+                    (step.event, step.class, step.instruction),
+                    (EVENT_FAULT, 6, next_addr + 1)
+                );
+                // Clearing TF and answering with custom rcx/r11 runs
+                // `pushfq; pop rbx; ud2`, verifying AC/DF/IF stay set, NT/TF
+                // are clear, and the thread sees the answered rcx and r11.
+                let updated = syscall_answer_clear_tf(step_regs);
+                assert_eq!(
+                    answer(&mut server, (port, step.ticket), (RESUME, Some(updated))),
+                    Ok(0)
+                );
+                let (ud, ud_regs) = receive_ready(&mut server, port);
+                assert_eq!(
+                    (ud.event, ud.class, ud.instruction),
+                    (EVENT_FAULT, 3, next_addr + 3)
+                );
+                check_syscall_answered_state(&ud_regs);
+                report = ud;
+            }
         }
         TrapKind::Sysenter => {
             // Intel raises #GP (class 2) with IA32_SYSENTER_CS=0; AMD/qemu64 raises #UD (class 3).
@@ -920,12 +997,14 @@ fn check_native_trap(kind: TrapKind, mode: TrapMode) {
     );
 
     let (mut report, mut saved) = receive_ready(&mut monitor, port);
+    let mut saw_mov_ss_step = false;
     if mode == TrapMode::MovSs
         && report.event == EVENT_FAULT
         && report.class == 6
         && report.instruction == trap_addr
         && kind != TrapKind::Int1
     {
+        saw_mov_ss_step = true;
         assert_eq!(
             answer(&mut monitor, (port, report.ticket), (RESUME, None)),
             Ok(0)
@@ -956,9 +1035,43 @@ fn check_native_trap(kind: TrapKind, mode: TrapMode) {
         TrapKind::Syscall => {
             assert_eq!(objects::stats().live(ObjectKind::FaultPort), ports_before);
             assert_eq!(
-                (report.event, report.class, report.instruction),
-                (EVENT_FAULT, 3, trap_addr)
+                (
+                    report.event,
+                    report.class,
+                    report.cause,
+                    report.access,
+                    report.detail,
+                    report.instruction,
+                ),
+                (EVENT_FAULT, 3, 0, 0, 6, trap_addr)
             );
+            let nested_task = if saw_mov_ss_step {
+                NestedTask::Cleared
+            } else {
+                NestedTask::Expected
+            };
+            check_syscall_trap_registers(&saved, (trap_addr, next_addr), nested_task);
+
+            if mode == TrapMode::Flags {
+                // Resuming without registers re-executes `syscall` at `trap_addr`
+                // and faults again rather than skipping past it. The kernel
+                // supplied fixed kernel-owned bits (NT=0) on return.
+                assert_eq!(
+                    answer(&mut monitor, (port, report.ticket), (RESUME, None)),
+                    Ok(0)
+                );
+                let (again, again_regs) = receive_ready(&mut monitor, port);
+                assert_eq!(objects::stats().live(ObjectKind::FaultPort), ports_before);
+                assert_eq!(
+                    (again.event, again.class, again.detail, again.instruction),
+                    (EVENT_FAULT, 3, 6, trap_addr)
+                );
+                check_syscall_trap_registers(
+                    &again_regs,
+                    (trap_addr, next_addr),
+                    NestedTask::Cleared,
+                );
+            }
         }
         TrapKind::Sysenter => {
             assert_eq!(objects::stats().live(ObjectKind::FaultPort), ports_before);

@@ -19,7 +19,8 @@
 use user_runtime::abi::arch::x86_64::Registers;
 use user_runtime::abi::conditions::Conditions;
 use user_runtime::abi::fault::{
-    ADDRESS_VALID, EVENT_FAULT, EVENT_START, EVENT_SYSCALL, PROCESS_FOREIGN, SYSCALL_INT80,
+    ADDRESS_VALID, EVENT_FAULT, EVENT_START, EVENT_SYSCALL, PROCESS_FOREIGN, SYSCALL_INSTRUCTION,
+    SYSCALL_INT80,
 };
 use user_runtime::abi::memory::{MapRequest, Permissions};
 use user_runtime::abi::process::{ExitInfo, Name, ProcessRequest};
@@ -49,8 +50,11 @@ const VECTOR_SENTINEL: u64 = 0x5a77_ef10_6843_1234;
 const SECOND_VECTOR: u64 = 0x1122_3344_5566_7788;
 const CALL_COUNT: u64 = 100;
 const DONE_CALL: u64 = 0x9999;
+const SYSCALL_DONE_CALL: u64 = 0x8888;
 const WORKER_CALL: u64 = 0x7777;
 const FAULT_VALUE: u64 = 0x4242;
+const ANSWER_RCX: u64 = 0xaaaa_bbbb_cccc_dddd;
+const ANSWER_R11: u64 = 0x1111_2222_3333_4444;
 
 const USER_FLAGS: u64 = 0x24_0dd5;
 const INITIAL_FLAGS: u64 = 0x202;
@@ -99,6 +103,43 @@ const MAIN_CODE: &[u8] = &[
     0x4c, 0x39, 0x16, 0x75, 0xcf, // 146..155: mov eax, 0x9999; int 0x80; ud2
     0xb8, 0x99, 0x99, 0x00, 0x00, 0xcd, 0x80, 0x0f, 0x0b,
 ];
+
+/// Foreign thread 1 `syscall` loop (at CODE_ADDR + 0x100):
+/// 1. Loops `r12` from 100 down to 1:
+///    - sets `rax = r12` (iteration 1 uses `rax = 1`, matching native EXIT)
+///    - executes `syscall`
+///    - verifies `rax == r12 + 0x2000`, `rcx == r13`, `r11 == r14`
+/// 2. Verifies `xmm0 == rdi`, `xmm1 == rbx`, `fs:[0] == r8`, `gs:[0] == r9`.
+/// 3. Sets `rax = 0x8888`, executes `syscall`.
+/// 4. Any failure hits `ud2`.
+const SYSCALL_LOOP_CODE: &[u8] = &[
+    // 0..3: loop: mov rax, r12
+    0x4c, 0x89, 0xe0, // 3..5: syscall
+    0x0f, 0x05, // 5..8: mov rdx, r12
+    0x4c, 0x89, 0xe2, // 8..15: add rdx, 0x2000
+    0x48, 0x81, 0xc2, 0x00, 0x20, 0x00, 0x00, // 15..18: cmp rax, rdx
+    0x48, 0x39, 0xd0, // 18..20: jne fail (84)
+    0x75, 0x40, // 20..23: cmp rcx, r13
+    0x4c, 0x39, 0xe9, // 23..25: jne fail (84)
+    0x75, 0x3b, // 25..28: cmp r11, r14
+    0x4d, 0x39, 0xf3, // 28..30: jne fail (84)
+    0x75, 0x36, // 30..33: dec r12
+    0x49, 0xff, 0xcc, // 33..35: jnz loop (0)
+    0x75, 0xdd, // 35..45: movq rax, xmm0; cmp rax, rdi; jne fail (84)
+    0x66, 0x48, 0x0f, 0x7e, 0xc0, 0x48, 0x39, 0xf8, 0x75, 0x27,
+    // 45..55: movq rax, xmm1; cmp rax, rbx; jne fail (84)
+    0x66, 0x48, 0x0f, 0x7e, 0xc8, 0x48, 0x39, 0xd8, 0x75, 0x1d,
+    // 55..66: cmp qword ptr fs:[0], r8; jne fail (84)
+    0x64, 0x4c, 0x39, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x75, 0x12,
+    // 66..77: cmp qword ptr gs:[0], r9; jne fail (84)
+    0x65, 0x4c, 0x39, 0x0c, 0x25, 0x00, 0x00, 0x00, 0x00, 0x75, 0x07,
+    // 77..84: mov eax, 0x8888; syscall
+    0xb8, 0x88, 0x88, 0x00, 0x00, 0x0f, 0x05, // 84..86: fail: ud2
+    0x0f, 0x0b,
+];
+
+const SYSCALL_LOOP_OFFSET: u64 = 0x100;
+const SYSCALL_LOOP_ADDR: u64 = CODE_ADDR + SYSCALL_LOOP_OFFSET;
 
 /// Worker thread / launched child machine code:
 /// Checks kernel-owned rflags bits (IF=1, IOPL=0, NT=0), then executes
@@ -280,11 +321,65 @@ fn run_direct_mode() -> Result<(), AxiomError> {
     )?;
     fault_answer(&port, fault.ticket, FaultAction::Resume(None))?;
 
-    // Final syscall from thread 1.
+    // Final int 0x80 from MAIN_CODE, then run 100 calls through `syscall`.
     let done = receive_next(&port, &mut regs)?;
     assert_eq!(done.event, EVENT_SYSCALL);
     assert_eq!(done.detail, SYSCALL_INT80);
     assert_eq!(regs.rax, DONE_CALL);
+
+    let syscall_entry = Registers {
+        rip: SYSCALL_LOOP_ADDR,
+        r12: CALL_COUNT,
+        r13: ANSWER_RCX,
+        r14: ANSWER_R11,
+        ..regs
+    };
+    fault_answer(
+        &port,
+        done.ticket,
+        FaultAction::Resume(Some(&syscall_entry)),
+    )?;
+
+    for remaining in (1..=CALL_COUNT).rev() {
+        let report = receive_next(&port, &mut regs)?;
+        assert_eq!(
+            (
+                report.event,
+                report.class,
+                report.cause,
+                report.access,
+                report.address,
+                report.detail,
+                report.flags,
+            ),
+            (
+                EVENT_SYSCALL,
+                0,
+                0,
+                0,
+                0,
+                SYSCALL_INSTRUCTION,
+                PROCESS_FOREIGN
+            )
+        );
+        assert_eq!(report.instruction, regs.rip);
+        assert_eq!(regs.rcx, regs.rip);
+        assert_eq!(regs.r11 & USER_FLAGS, regs.rflags & USER_FLAGS);
+        assert_eq!(report.thread, start_report.thread);
+        assert_eq!((regs.rax, regs.r12), (remaining, remaining));
+        assert_eq!((regs.fs_base, regs.gs_base), (DATA_ADDR, DATA_ADDR + 8));
+
+        regs.rax = remaining + 0x2000;
+        regs.rcx = ANSWER_RCX;
+        regs.r11 = ANSWER_R11;
+        fault_answer(&port, report.ticket, FaultAction::Resume(Some(&regs)))?;
+    }
+
+    let done = receive_next(&port, &mut regs)?;
+    assert_eq!(
+        (done.event, done.detail, regs.rax),
+        (EVENT_SYSCALL, SYSCALL_INSTRUCTION, SYSCALL_DONE_CALL)
+    );
     let saved_child1 = regs;
 
     // A foreign process still refuses installs while running.
@@ -475,6 +570,8 @@ fn prepare_code_object() -> Result<OwnedHandle, AxiomError> {
     )?);
     let temp = map_anywhere((&own, &obj), PAGE_SIZE, Permissions::READ_WRITE)?;
     let base = usize::try_from(temp).map_err(|_| AxiomError::InvalidArgument)?;
+    let syscall_off =
+        usize::try_from(SYSCALL_LOOP_OFFSET).map_err(|_| AxiomError::InvalidArgument)?;
     let worker_off = usize::try_from(WORKER_OFFSET).map_err(|_| AxiomError::InvalidArgument)?;
     // SAFETY: `temp` is a freshly mapped writable page owned solely by this thread.
     unsafe {
@@ -482,6 +579,14 @@ fn prepare_code_object() -> Result<OwnedHandle, AxiomError> {
             MAIN_CODE.as_ptr(),
             core::ptr::with_exposed_provenance_mut::<u8>(base),
             MAIN_CODE.len(),
+        );
+    }
+    // SAFETY: `base + syscall_off` lies inside the same freshly mapped page.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            SYSCALL_LOOP_CODE.as_ptr(),
+            core::ptr::with_exposed_provenance_mut::<u8>(base + syscall_off),
+            SYSCALL_LOOP_CODE.len(),
         );
     }
     // SAFETY: `base + worker_off` lies inside the same freshly mapped page.

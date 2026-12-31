@@ -27,7 +27,7 @@ lock. This record keeps all of that and says how.
 | Everything else below, unless a row names other work | Decided here, not built |
 | Run queues for each CPU, and finer locks | Later, with the performance gate, if its measurements ask for them |
 | Affinity, CPU limits, classes, and which wake takes the CPU from a program | Later, with jobs and quotas in the Service boundary stage |
-| The `syscall` entry, without data relative to `gs` | Later, with [ADR 0050](0050-exceptions-and-foreign-execution.md#syscall-without-swapgs) in the Mechanisms stage |
+| The `syscall` entry, without data relative to `gs` | Built on x86-64 with [ADR 0050](0050-exceptions-and-foreign-execution.md#syscall-without-swapgs): per-CPU entry stubs, per-CPU `IA32_LSTAR`, and `IA32_STAR`/`IA32_FMASK` comparison at secondary bring-up. |
 | All of this on ARM64 | Later, with ARM64 user mode in the Service boundary stage |
 
 CPUs that come or go after boot, NUMA, x2APIC mode, and stopping the tick of an idle CPU are not
@@ -371,9 +371,10 @@ between the switch to 64-bit mode and the load of the IDT has no defined result.
 maskable interrupts are off, the kernel sends no NMI to a CPU that has not reported, and only the
 hardware could.
 
-**What has to be equal:** `CR0`, `CR4`, `EFER`, and `IA32_PAT` after the setup; with [ADR
-0050](0050-exceptions-and-foreign-execution.md#syscall-without-swapgs) also `IA32_SYSENTER_CS`,
-`IA32_STAR`, and the mask for `syscall`, while `IA32_LSTAR` differs on purpose; the CPUID features that
+**What has to be equal:** `CR0`, `CR4`, `EFER`, and `IA32_PAT` after the setup; `IA32_SYSENTER_CS`,
+`IA32_STAR`, and `IA32_FMASK` for `syscall` ([ADR
+0050](0050-exceptions-and-foreign-execution.md#syscall-without-swapgs)), while `IA32_LSTAR` differs on
+purpose per CPU; the CPUID features that
 the kernel or its programs use, the `MXCSR` mask, `RDRAND`, and the address widths; the mode and address
 of the local APIC. A CPU that differs halts, and the others go on. The memory type registers (MTRRs) are
 not compared. The firmware must set them alike, see [Not checked](#not-checked). The kernel clears

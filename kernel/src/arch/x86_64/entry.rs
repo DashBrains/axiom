@@ -19,8 +19,12 @@
 
 use core::arch::x86_64::__cpuid;
 use core::arch::{asm, naked_asm};
+use core::cell::UnsafeCell;
 use core::mem::offset_of;
+#[cfg(feature = "test-tickets")]
+use core::sync::atomic::{AtomicU64, Ordering};
 
+use cpu_state::{CpuIndex, MAX_CPUS};
 use x86_64::registers::control::{Efer, EferFlags};
 use x86_64::registers::debug::Dr7;
 use x86_64::registers::model_specific::Msr;
@@ -36,10 +40,19 @@ const INITIAL_FLAGS: u64 = 0x202;
 #[cfg(debug_assertions)]
 const KERNEL_FLAGS: u64 = 1 << 9 | 3 << 12 | 1 << 17;
 
-/// Debug builds look at each frame. So does the case about entries, in every build.
-const HAS_CHECKS: u8 = cfg!(any(debug_assertions, feature = "test-exceptions")) as u8;
+/// Debug builds look at each frame. So do the entry and foreign-execution cases, in every build.
+const HAS_CHECKS: u8 = cfg!(any(
+    debug_assertions,
+    feature = "test-exceptions",
+    feature = "test-tickets",
+    feature = "test-tickets-negative"
+)) as u8;
 /// In that case a second entry comes before the first instruction of each system call.
 const INTERRUPTS_CALLS: u8 = cfg!(feature = "test-exceptions") as u8;
+/// Sentinel vector recorded in [`Frame`] for entries via the `syscall` instruction.
+/// Lies outside every IDT vector used by the kernel (240..=242, 255) and outside
+/// [`ON_EMERGENCY_STACK`].
+pub(super) const SYSCALL_INSTRUCTION_VECTOR: u8 = 254;
 
 // The user owns CF, PF, AF, ZF, SF, TF, DF, OF, AC, and ID.
 const USER_FLAGS: u64 = 0x24_0dd5;
@@ -215,10 +228,177 @@ impl Frame {
         self.cs = u64::from(selector);
     }
 
-    #[cfg(feature = "test-exceptions")]
     pub(super) fn set_instruction_pointer(&mut self, address: u64) {
         self.instruction_pointer = address;
     }
+}
+
+/// Per-CPU stack pointers used by the `syscall` entry stubs (ADR 0050).
+///
+/// Each CPU owns one cache-line-aligned slot. Only that CPU writes `kernel_rsp`
+/// (in [`set_syscall_stack`] with interrupts masked) and `user_rsp` (in its own
+/// `syscall_stub` with interrupts masked). Nothing that can interrupt the stub
+/// (NMI, `#MC`, `#DB`, `#DF`) touches this block.
+#[repr(C, align(64))]
+struct SyscallStack {
+    kernel_rsp: u64,
+    user_rsp: u64,
+}
+
+#[repr(transparent)]
+struct SyscallStackCell(UnsafeCell<SyscallStack>);
+
+// SAFETY: each element of `SYSCALL_STACKS` belongs exclusively to one CPU,
+// accessed only by that CPU with interrupts masked (in `set_syscall_stack` and
+// in that CPU's own `syscall_stub`). No Rust reference to a slot is ever held.
+unsafe impl Sync for SyscallStackCell {}
+
+const _: () = assert!(size_of::<SyscallStackCell>() == size_of::<SyscallStack>());
+
+static SYSCALL_STACKS: [SyscallStackCell; MAX_CPUS] = [const {
+    SyscallStackCell(UnsafeCell::new(SyscallStack {
+        kernel_rsp: 0,
+        user_rsp: 0,
+    }))
+}; MAX_CPUS];
+
+/// Updates the kernel stack top read by `cpu`'s `syscall` stub.
+///
+/// # Safety
+///
+/// `top` must be the 16-byte-aligned top of a mapped kernel stack used for
+/// nothing else, `cpu` must be the running CPU and not running ring-3 code, and
+/// interrupts must be masked.
+pub(super) unsafe fn set_syscall_stack(cpu: CpuIndex, top: u64) {
+    debug_assert_eq!(cpu, gdt::cpu_index());
+    debug_assert!(!super::interrupts_enabled());
+    let Some(slot) = SYSCALL_STACKS.get(cpu.get()) else {
+        panic!("CPU {} has no syscall stack slot", cpu.get());
+    };
+    // SAFETY: only this CPU reads or writes its slot, interrupts are masked, no
+    // user code runs, and no Rust reference to the slot exists.
+    let field = unsafe { &raw mut (*slot.0.get()).kernel_rsp };
+    // SAFETY: the aligned field belongs exclusively to this CPU.
+    unsafe { field.write_volatile(top) };
+}
+
+/// Reads the kernel stack top stored in `cpu`'s `syscall` block, for tests.
+#[cfg(feature = "test-cpu-start")]
+pub(super) fn syscall_stack_snapshot(cpu: CpuIndex) -> (u64, u64) {
+    let Some(slot) = SYSCALL_STACKS.get(cpu.get()) else {
+        panic!("CPU {} has no syscall stack slot", cpu.get());
+    };
+    // SAFETY: `cpu` is idle or stopped during the test check; forming a raw
+    // pointer avoids creating any Rust reference to `SYSCALL_STACKS`.
+    let kernel_field = unsafe { &raw const (*slot.0.get()).kernel_rsp };
+    // SAFETY: as above.
+    let user_field = unsafe { &raw const (*slot.0.get()).user_rsp };
+    // SAFETY: the aligned field is initialized and mapped for the kernel lifetime.
+    let kernel_rsp = unsafe { kernel_field.read_volatile() };
+    // SAFETY: as above.
+    let user_rsp = unsafe { user_field.read_volatile() };
+    (kernel_rsp, user_rsp)
+}
+
+/// Per-CPU `syscall` entry stub (E1, E3, E4, E9, ADR 0050).
+///
+/// On entry, `IF`, `TF`, `DF`, `IOPL`, `NT`, `RF`, and `AC` are already cleared
+/// by `IA32_FMASK`; `rcx` holds the user's next `rip`; `r11` holds the user's
+/// pre-`syscall` `rflags`; and `rsp` still holds the untrusted user stack
+/// pointer. The stub saves `rsp` to this CPU's dedicated scratch slot and loads
+/// this CPU's kernel stack top before pushing any word, then builds the same
+/// `iretq` frame as an interrupt gate without touching any general register.
+#[unsafe(naked)]
+unsafe extern "sysv64" fn syscall_stub<const CPU: usize>() {
+    naked_asm!(
+        ".if {interrupts_calls}",
+        "int {nmi}",
+        ".endif",
+        "mov qword ptr [rip + {stacks} + {user_rsp}], rsp",
+        "mov rsp, qword ptr [rip + {stacks} + {kernel_rsp}]",
+        "push {user_data}",
+        "push qword ptr [rip + {stacks} + {user_rsp}]",
+        "push r11",
+        "push {user_code}",
+        "push rcx",
+        "jmp {common}",
+        interrupts_calls = const INTERRUPTS_CALLS,
+        nmi = const interrupts::NMI_VECTOR,
+        stacks = sym SYSCALL_STACKS,
+        user_rsp = const CPU * size_of::<SyscallStack>() + offset_of!(SyscallStack, user_rsp),
+        kernel_rsp = const CPU * size_of::<SyscallStack>() + offset_of!(SyscallStack, kernel_rsp),
+        user_data = const gdt::USER_DATA_SELECTOR as u64,
+        user_code = const gdt::USER_CODE_SELECTOR as u64,
+        common = sym syscall_common,
+    )
+}
+
+/// Common tail behind every per-CPU `syscall` stub. The five `iretq` words are
+/// already on the running thread's kernel stack, and `IA32_FMASK` has already
+/// cleared `TF`, `IF`, `DF`, `IOPL`, `NT`, `RF`, and `AC` (E3).
+#[unsafe(naked)]
+unsafe extern "sysv64" fn syscall_common() {
+    naked_asm!(
+        "push 0",
+        "push {vector}",
+        "push rax",
+        "push rbx",
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push rdi",
+        "push rbp",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        ".if {has_checks}",
+        "mov rdi, rsp",
+        "call {check}",
+        ".endif",
+        "mov rdi, rsp",
+        "call {handler}",
+        "jmp {leave}",
+        vector = const SYSCALL_INSTRUCTION_VECTOR,
+        has_checks = const HAS_CHECKS,
+        check = sym check_entry,
+        handler = sym user::syscall_instruction,
+        leave = sym leave_to_user,
+    )
+}
+
+const _: () = assert!(MAX_CPUS == 8, "`SYSCALL_STUBS` lists one stub per CPU");
+
+static SYSCALL_STUBS: [unsafe extern "sysv64" fn(); MAX_CPUS] = [
+    syscall_stub::<0>,
+    syscall_stub::<1>,
+    syscall_stub::<2>,
+    syscall_stub::<3>,
+    syscall_stub::<4>,
+    syscall_stub::<5>,
+    syscall_stub::<6>,
+    syscall_stub::<7>,
+];
+
+/// Address loaded into `IA32_LSTAR` on `cpu`.
+pub(super) fn syscall_stub_address(cpu: CpuIndex) -> u64 {
+    let Some(&stub) = SYSCALL_STUBS.get(cpu.get()) else {
+        panic!("CPU {} has no syscall stub", cpu.get());
+    };
+    stub as usize as u64
+}
+
+/// Whether `ip` is directly behind the test NMI injected at the start of CPU 0's
+/// `syscall` stub.
+#[cfg(feature = "test-exceptions")]
+pub(super) fn is_in_boot_syscall_stub(ip: u64) -> bool {
+    let stub = syscall_stub_address(CpuIndex::BOOT);
+    // `int 2` is two bytes (`cd 02`) at offset 0 of `syscall_stub::<0>`.
+    ip == stub + 2
 }
 
 /// The place of the frame of the running thread, at the top of its kernel stack.
@@ -339,7 +519,12 @@ entry! {
 
 /// The entries whose frame stays on an emergency stack of the CPU, also from ring 3. They
 /// end in [`leave_emergency_stack`].
-#[cfg(any(debug_assertions, feature = "test-exceptions"))]
+#[cfg(any(
+    debug_assertions,
+    feature = "test-exceptions",
+    feature = "test-tickets",
+    feature = "test-tickets-negative"
+))]
 const ON_EMERGENCY_STACK: [u8; 3] = [
     interrupts::NMI_VECTOR,
     interrupts::DOUBLE_FAULT_VECTOR,
@@ -554,22 +739,85 @@ extern "sysv64" fn move_to_thread_stack(frame: &Frame) -> *const Frame {
     own
 }
 
-/// Looks at the frame of an entry, before its handler. A release build does not call it.
+#[cfg(feature = "test-tickets")]
+static ENTRY_STACK_COUNT: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "test-tickets")]
+static SYSCALL_ENTRY_STACK_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "test-tickets")]
+pub(super) fn entry_stack_counts() -> (u64, u64) {
+    (
+        ENTRY_STACK_COUNT.load(Ordering::Relaxed),
+        SYSCALL_ENTRY_STACK_COUNT.load(Ordering::Relaxed),
+    )
+}
+
+/// Flags that must be clear whenever any entry reaches `check_entry` (E2, E3):
+/// TF, IF, DF, IOPL, NT, RF, and AC. Kept distinct from [`SYSCALL_MASK`] so a
+/// wrong `IA32_FMASK` value cannot hide itself from the entry check.
+#[cfg(any(
+    debug_assertions,
+    feature = "test-exceptions",
+    feature = "test-tickets",
+    feature = "test-tickets-negative"
+))]
+const ENTRY_FORBIDDEN_FLAGS: u64 =
+    (1 << 8) | (1 << 9) | (1 << 10) | (3 << 12) | (1 << 14) | (1 << 16) | (1 << 18);
+
+/// Looks at the frame of an entry, before its handler. A normal release build does not call it.
 extern "sysv64" fn check_entry(frame: &Frame) {
-    #[cfg(any(debug_assertions, feature = "test-exceptions"))]
-    if frame.is_from_user() && !ON_EMERGENCY_STACK.contains(&frame.vector()) {
-        check_place(frame);
+    #[cfg(any(
+        debug_assertions,
+        feature = "test-exceptions",
+        feature = "test-tickets",
+        feature = "test-tickets-negative"
+    ))]
+    {
+        assert_eq!(
+            x86_64::registers::rflags::read_raw() & ENTRY_FORBIDDEN_FLAGS,
+            0,
+            "entry {} starts with forbidden flags (E2/E3)",
+            frame.vector()
+        );
+        if frame.is_from_user() && !ON_EMERGENCY_STACK.contains(&frame.vector()) {
+            check_place(frame);
+            #[cfg(feature = "test-tickets")]
+            {
+                ENTRY_STACK_COUNT.fetch_add(1, Ordering::Relaxed);
+                if frame.vector() == SYSCALL_INSTRUCTION_VECTOR {
+                    SYSCALL_ENTRY_STACK_COUNT.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
     }
     #[cfg(feature = "test-exceptions")]
     super::testing::exceptions::at_entry(frame);
-    #[cfg(not(any(debug_assertions, feature = "test-exceptions")))]
+    #[cfg(not(any(
+        debug_assertions,
+        feature = "test-exceptions",
+        feature = "test-tickets",
+        feature = "test-tickets-negative"
+    )))]
     let _ = frame;
 }
 
 /// Panics if the frame of a program is not at the top of the stack of its thread (E1).
-#[cfg(any(debug_assertions, feature = "test-exceptions"))]
+#[cfg(any(
+    debug_assertions,
+    feature = "test-exceptions",
+    feature = "test-tickets",
+    feature = "test-tickets-negative"
+))]
 fn check_place(frame: &Frame) {
     let end = (&raw const *frame).wrapping_add(1) as u64;
+    #[cfg(feature = "test-cpu-start")]
+    if let Some(expected) = super::cpu_start::testing::secondary_syscall_stack_top() {
+        assert_eq!(
+            end, expected,
+            "secondary CPU syscall probe frame on wrong stack (E1)"
+        );
+        return;
+    }
     assert_eq!(
         end,
         scheduler::current_kernel_stack(),
@@ -622,25 +870,69 @@ pub(super) fn refused_instruction_pointer() -> u64 {
 
 /// Bit of `EDX` in `CPUID` leaf 1.
 const HAS_SYSENTER: u32 = 1 << 11;
+/// Bit of `EDX` in `CPUID` leaf `0x8000_0001`.
+const HAS_SYSCALL: u32 = 1 << 11;
 pub(super) const IA32_SYSENTER_CS: u32 = 0x174;
+pub(super) const IA32_STAR: u32 = 0xc000_0081;
+pub(super) const IA32_LSTAR: u32 = 0xc000_0082;
+pub(super) const IA32_FMASK: u32 = 0xc000_0084;
+/// Flags cleared by `syscall`: TF, IF, DF, IOPL, NT, RF, and AC (E3).
+pub(super) const SYSCALL_MASK: u64 =
+    1 << 8 | 1 << 9 | 1 << 10 | 3 << 12 | 1 << 14 | 1 << 16 | 1 << 18;
 /// `DR7` without a breakpoint.
 pub(super) const DEBUG_CONTROL: u64 = 1 << 10;
 
+/// Whether this CPU advertises `SYSCALL`/`SYSRET` support in `CPUID`.
+pub(super) fn has_syscall() -> bool {
+    __cpuid(0x8000_0000).eax >= 0x8000_0001 && __cpuid(0x8000_0001).edx & HAS_SYSCALL != 0
+}
+
+/// The `IA32_STAR` value installed on every CPU that supports `syscall` (E3).
+pub(super) const fn expected_star() -> u64 {
+    (gdt::KERNEL_CODE_SELECTOR as u64) << 32
+}
+
 /// Sets the registers that decide how a program can get into the kernel, instead of
-/// trusting the firmware (E7). They are equal on all CPUs. Runs once on each CPU, with
-/// interrupts disabled.
+/// trusting the firmware (E3, E7). Runs once on each CPU, with interrupts disabled,
+/// after the GDT and this CPU's task register are loaded.
 ///
-/// `sysenter` and `syscall` then fault, no selector names a local descriptor, and no
-/// address raises a debug trap.
+/// `sysenter` stays disabled, no selector names a local descriptor, no address raises
+/// a debug trap, and `syscall` enters this CPU's own stub when CPUID reports support
+/// (otherwise `EFER.SCE` stays cleared so `syscall` raises `#UD`).
 pub(super) fn set_registers() {
     if __cpuid(1).edx & HAS_SYSENTER != 0 {
         // SAFETY: the CPU has the register. With 0 there, `sysenter` raises #GP.
         unsafe { Msr::new(IA32_SYSENTER_CS).write(0) };
     }
 
-    if Efer::read().contains(EferFlags::SYSTEM_CALL_EXTENSIONS) {
-        // SAFETY: this turns `syscall` and `sysret` off, which the kernel does not use.
-        // Every other bit keeps its value.
+    if has_syscall() {
+        let Some((kernel_code, kernel_data)) = gdt::kernel_selectors() else {
+            panic!("GDT must be loaded before entry registers are set");
+        };
+        assert_eq!(
+            kernel_data,
+            kernel_code + 8,
+            "`syscall` requires kernel data directly after kernel code in the GDT (E3)"
+        );
+        let star = u64::from(kernel_code) << 32;
+        assert_eq!(star, expected_star());
+        let lstar = syscall_stub_address(gdt::cpu_index());
+
+        // SAFETY: CPUID confirmed SYSCALL/SYSRET support. STAR, FMASK, and LSTAR are
+        // written before enabling EFER.SCE. STAR[63:48] is 0 because `sysretq` is
+        // never used (E3, E4).
+        unsafe { Msr::new(IA32_STAR).write(star) };
+        // SAFETY: CPUID confirmed SYSCALL/SYSRET support; clears TF, IF, DF, IOPL,
+        // NT, RF, and AC before the first instruction of the stub (E3).
+        unsafe { Msr::new(IA32_FMASK).write(SYSCALL_MASK) };
+        // SAFETY: CPUID confirmed SYSCALL/SYSRET support; `lstar` is the canonical
+        // address of this CPU's dedicated `syscall` entry stub.
+        unsafe { Msr::new(IA32_LSTAR).write(lstar) };
+        // SAFETY: STAR, FMASK, and LSTAR are valid for this CPU; every other EFER bit
+        // keeps its value.
+        unsafe { Efer::update(|flags| flags.insert(EferFlags::SYSTEM_CALL_EXTENSIONS)) };
+    } else if Efer::read().contains(EferFlags::SYSTEM_CALL_EXTENSIONS) {
+        // SAFETY: CPUID reports no SYSCALL support; clear SCE if firmware set it.
         unsafe { Efer::update(|flags| flags.remove(EferFlags::SYSTEM_CALL_EXTENSIONS)) };
     }
 
