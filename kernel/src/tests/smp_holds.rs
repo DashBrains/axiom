@@ -1,0 +1,632 @@
+//! `test-smp-holds`: what another CPU can do between two holds of one call (ADR 0062). One
+//! CPU runs, and a hook does it at a chosen point.
+//!
+//! - **Marks and ends:** a thread is marked, or its process ends, directly before a hold
+//!   that adds something. The hold adds nothing, and the call undoes what it has done.
+//! - **Queued endpoints:** a thread stops between the hold that takes a queue and the
+//!   release of what was in it. Meanwhile no endpoint gets into the queue of one of these
+//!   endpoints, so the list of the release stays below its bound.
+//! - **Console:** the bytes of a `write` are printed with no lock held, and each byte of
+//!   the input has one reader.
+
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use abi::channel::{CallRequest, FOREVER, MESSAGE_HANDLES, QUEUE_MESSAGES};
+use abi::fs::CREATE;
+use abi::{AxiomError, Handle, syscall, user};
+use alloc::boxed::Box;
+use object_arena::ObjectId;
+
+use super::msg::{ALL, COPY, INFO, READ, WRITE, copying, current, moving, pair, send};
+use crate::arch::testing::programs::Program;
+use crate::arch::user::UserEntry;
+use crate::console;
+use crate::console::shell::ShellTask;
+use crate::filesystem;
+use crate::ipc::calls;
+use crate::objects::{self, RELEASE_REFERENCES, ThreadLife, with_objects};
+use crate::process::{self, UserReturn};
+use crate::scheduler::task::Executor;
+use crate::scheduler::{self, Block, ThreadEnd, ThreadState};
+use crate::synchronization::{Lock, LockName};
+use crate::tests::checks::Checks;
+use crate::tests::hooks::{
+    arm, exit_beside, has_stopped, registrations, resources, settles, turns_until, waits_in,
+    warm_up,
+};
+use crate::tests::proxy::{DATA, PATH_B, Proxy, Sibling, raw, start_of};
+use crate::tests::{Counts, counts};
+
+/// Where a hook is. No lock is held there, except at [`Point::Bytes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Point {
+    /// Before a hold of a call that has no rounds, or of the creation of a process.
+    Hold,
+    /// The references of a queue or of a reply are detached, and none is released.
+    Release,
+    /// The bytes of a console `write` are copied, and none is printed.
+    Print,
+    /// A console `read` has found input and has not taken it. `OBJECTS` is held.
+    Bytes,
+    /// The kernel's shell is about to take a byte.
+    ShellByte,
+}
+
+/// What a check does when one thread is at a point.
+struct Plan {
+    point: Point,
+    /// The scheduler slot of the thread.
+    slot: usize,
+    /// How often the thread passes the point before.
+    skipped: usize,
+    action: Box<dyn FnOnce() + Send>,
+}
+
+static PLAN: Lock<Option<Plan>> = Lock::new(LockName::Test, None);
+
+/// The most references that waited in one release.
+static MOST_WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// Called at each point.
+pub(crate) fn at(point: Point) {
+    let due = {
+        let slot = scheduler::current_slot();
+        let mut plan = PLAN.lock();
+        plan.take_if(|plan| {
+            if (plan.point, plan.slot) != (point, slot) {
+                return false;
+            }
+            let is_due = plan.skipped == 0;
+            plan.skipped = plan.skipped.saturating_sub(1);
+            is_due
+        })
+    };
+    // The lock is released, so the action can take any other one.
+    if let Some(plan) = due {
+        (plan.action)();
+    }
+}
+
+/// Called with the number of references that wait in a release.
+pub(crate) fn release_waits(count: usize) {
+    MOST_WAITING.fetch_max(count, Ordering::Relaxed);
+}
+
+/// Does `action` when the thread in `slot` is at `point`, after `skipped` times there.
+fn plan((point, slot, skipped): (Point, usize, usize), action: impl FnOnce() + Send + 'static) {
+    let plan = Plan {
+        point,
+        slot,
+        skipped,
+        action: Box::new(action),
+    };
+    let old = PLAN.lock().replace(plan);
+    assert!(old.is_none(), "the action of the last check is left");
+}
+
+static IS_STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// Stops the thread in `slot` at the next release, until [`go_on`].
+fn stop_before_release(slot: usize) {
+    plan((Point::Release, slot, 0), || {
+        IS_STOPPED.store(true, Ordering::Relaxed);
+        while IS_STOPPED.load(Ordering::Relaxed) {
+            scheduler::yield_now();
+        }
+    });
+}
+
+fn until_stopped() {
+    let is_stopped = turns_until(|| IS_STOPPED.load(Ordering::Relaxed));
+    assert!(is_stopped, "the thread releases nothing");
+}
+
+fn go_on() {
+    IS_STOPPED.store(false, Ordering::Relaxed);
+}
+
+pub(super) fn run() {
+    let mut c = Checks::new("smp-holds");
+    warm_up();
+    let baseline = resources();
+
+    for (name, group) in [
+        (
+            "marks and ends leave nothing",
+            marks_and_ends as fn(&mut Checks),
+        ),
+        ("nor do the queued endpoints", queued_endpoints),
+        ("nor does the console", console_bytes),
+    ] {
+        group(&mut c);
+        c.check(name)
+            .equals((resources(), registrations()), (baseline.clone(), 0));
+    }
+    c.finish();
+}
+
+fn id_of(p: &Proxy) -> ObjectId {
+    process::object_id(p.process()).expect("its object")
+}
+
+/// The free slots in the handle table of the process `id`.
+fn free_slots(id: ObjectId) -> usize {
+    with_objects(|arena, _| {
+        let process = arena.get(id).expect("a live process");
+        let process = process.as_process().expect("a process");
+        process.handles.free_slots()
+    })
+}
+
+fn is_gone(slot: usize) -> bool {
+    scheduler::state(slot) == ThreadState::Free
+}
+
+fn marks_and_ends(c: &mut Checks) {
+    marked_before_a_hold(c);
+    created_after_the_end(c);
+    started_after_the_end(c);
+    spawned_after_the_end(c);
+}
+
+/// A call, and how many holds of it a thread passes before it is marked.
+type MarkedCall = (&'static str, u64, [u64; 5], usize);
+
+/// The process lives on, so what a marked thread adds would stay in its table. The reaper
+/// has no turn between the call and the look.
+fn marked_before_a_hold(c: &mut Checks) {
+    let boot = objects::boot_handles().expect("boot handles");
+    let (mut p, grants) = current(&[(boot.root, READ | WRITE | COPY)]);
+    let root = *grants.first().expect("one handle");
+    let id = id_of(&p);
+    let file = p
+        .open(root, "bin/hello", READ.bits().into())
+        .expect("open a program");
+    // The path of the two `open` calls.
+    p.write(PATH_B, b"bin/hello");
+    p.write(PATH_B + 64, b"disk/new.txt");
+    let changing = CREATE | u64::from(WRITE.bits());
+    let read = u64::from(READ.bits());
+
+    let calls: [MarkedCall; 10] = [
+        (
+            "duplicate",
+            syscall::DUPLICATE,
+            [raw(root), read, 0, 0, 0],
+            0,
+        ),
+        ("channel", syscall::CHANNEL, [0; 5], 0),
+        ("thread_self", syscall::THREAD_SELF, [0; 5], 0),
+        ("thread_create", syscall::THREAD_CREATE, [0; 5], 0),
+        ("address_space_self", syscall::ADDRESS_SPACE_SELF, [0; 5], 0),
+        (
+            "wait_set_create",
+            syscall::WAIT_SET_CREATE,
+            [1, 0, 0, 0, 0],
+            0,
+        ),
+        (
+            "memory_create",
+            syscall::MEMORY_CREATE,
+            [user::PAGE_SIZE, read, 0, 0, 0],
+            1,
+        ),
+        ("open", syscall::OPEN, [raw(root), PATH_B, 9, read, 0], 1),
+        (
+            "open of a new file",
+            syscall::OPEN,
+            [raw(root), PATH_B + 64, 12, changing, 0],
+            1,
+        ),
+        ("spawn", syscall::SPAWN, [raw(file), 0, 0, 0, 0], 1),
+    ];
+    for (name, number, args, skipped) in calls {
+        let mut thread = p.sibling();
+        let slot = thread.slot;
+        let before = (counts(), free_slots(id));
+        plan((Point::Hold, slot, skipped), move || {
+            scheduler::mark(slot, ThreadEnd::Exited(0));
+        });
+        thread.post(number, args);
+        assert!(turns_until(|| has_stopped(slot)), "{name} goes on");
+        assert_eq!((counts(), free_slots(id)), before, "{name}");
+        assert!(settles(|| is_gone(slot)), "{name}: the thread stays");
+    }
+    c.pass("a thread that is marked before a hold adds nothing in it");
+
+    let report = filesystem::disk_check().expect("a disk").expect("a volume");
+    let made = p.open(root, "disk/new.txt", read);
+    c.check("an open that cannot store its handle still syncs the volume it has changed")
+        .equals((report.clean, made.is_ok()), (true, true));
+}
+
+/// What a hook found when it did the last step itself.
+static FOUND: Lock<Option<AxiomError>> = Lock::new(LockName::Test, None);
+
+/// What the process of a call has, while the thread of that call has stopped and the
+/// reaper has not run.
+fn at_the_end(slot: usize, id: ObjectId) -> (Counts, usize) {
+    assert!(turns_until(|| has_stopped(slot)), "the end marks it");
+    (counts(), free_slots(id))
+}
+
+/// Another thread ends the process directly before the hold that creates a thread.
+fn created_after_the_end(c: &mut Checks) {
+    let (mut p, _) = current(&[]);
+    let id = id_of(&p);
+    let mut thread = p.sibling();
+    let before = (counts(), free_slots(id));
+    plan((Point::Hold, thread.slot, 0), move || {
+        exit_beside(id, 0);
+        let refused = with_objects(|arena, _| process::create_thread(arena, id)).err();
+        *FOUND.lock() = refused;
+    });
+    thread.post(syscall::THREAD_CREATE, [0; 5]);
+    c.check("a thread that is created after the end of its process takes no object and no stack")
+        .equals(at_the_end(thread.slot, id), before);
+    c.check("because an ended process gets no thread")
+        .equals(FOUND.lock().take(), Some(AxiomError::NotFound));
+    c.check("and it is gone").equals(p.end(), ENDED);
+}
+
+const ENDED: UserReturn = UserReturn::Exited(0);
+
+/// The end stops every created thread. So the hook takes one out of the list of the process
+/// meanwhile, which is as if it had been created after the end.
+fn started_after_the_end(c: &mut Checks) {
+    let (mut p, _) = current(&[]);
+    let id = id_of(&p);
+    let mut thread = p.sibling();
+    let new = p.create_thread().expect("thread_create");
+    let slot = p.slot_behind(new);
+    let start = start_of(Program::Spin, [0; 2]);
+    let args = p.start_args(new, &start);
+
+    plan((Point::Hold, thread.slot, 1), move || {
+        let new = take_thread(id, slot);
+        exit_beside(id, 0);
+        let refused = with_objects(|arena, _| {
+            let process = arena.get_mut(id).expect("a live process");
+            let process = process.as_process_mut().expect("a process");
+            let place = process.threads.iter_mut().find(|place| place.is_none());
+            *place.expect("a free place") = Some(new);
+
+            let entry = UserEntry::from_record(&start.encode()).expect("a valid record");
+            process::start_thread(arena, new, &entry).err()
+        });
+        *FOUND.lock() = refused;
+    });
+    thread.post(syscall::THREAD_START, args);
+    assert!(turns_until(|| has_stopped(thread.slot)), "the end marks it");
+    c.check("a thread that is started after the end of its process never runs")
+        .equals(
+            (is_gone(slot), FOUND.lock().take()),
+            (true, Some(AxiomError::NotFound)),
+        );
+    c.check("and the process is gone").equals(p.end(), ENDED);
+}
+
+/// Takes the created thread in `slot` out of the list of the process `id`.
+fn take_thread(id: ObjectId, slot: usize) -> ObjectId {
+    with_objects(|arena, _| {
+        let process = arena.get(id).expect("a live process");
+        let threads = process.as_process().expect("a process").threads;
+        let place = threads.iter().position(|thread| {
+            thread.is_some_and(|thread| {
+                let thread = arena.get(thread).expect("a live thread");
+                let thread = thread.as_thread().expect("a thread");
+                thread.slot == slot && thread.state == ThreadLife::Created
+            })
+        });
+
+        let process = arena.get_mut(id).expect("a live process");
+        let process = process.as_process_mut().expect("a process");
+        let place = process.threads.get_mut(place.expect("a created thread"));
+        place.and_then(Option::take).expect("the thread")
+    })
+}
+
+/// The child exists already, and nobody has a handle to it.
+fn spawned_after_the_end(c: &mut Checks) {
+    let boot = objects::boot_handles().expect("boot handles");
+    let before = counts().processes;
+    let (mut p, grants) = current(&[(boot.root, READ | COPY)]);
+    let root = *grants.first().expect("one handle");
+    let file = p
+        .open(root, "bin/hello", READ.bits().into())
+        .expect("open a program");
+    let id = id_of(&p);
+    let mut thread = p.sibling();
+    plan((Point::Hold, thread.slot, 2), move || exit_beside(id, 0));
+    thread.post(syscall::SPAWN, [raw(file), 0, 0, 0, 0]);
+    assert!(turns_until(|| has_stopped(thread.slot)), "the end marks it");
+    let unstarted = counts().processes - before;
+    let end = p.end();
+    drop(p);
+    c.check("a child that is finished after the end of its parent never runs, and goes with it")
+        .equals((unstarted, end, counts().processes), (2, ENDED, before));
+}
+
+/// Handles to fill a message with, because one message takes each only once.
+type Fillers = [Handle; MESSAGE_HANDLES];
+
+/// An endpoint with a full queue, to put into the queue of another one: `(far, near)`.
+fn full_pair(p: &mut Proxy, fillers: &Fillers) -> (Handle, Handle) {
+    let (far, near) = pair(p, 16, 8);
+    fill(p, far, (QUEUE_MESSAGES, fillers));
+    (far, near)
+}
+
+/// Sends `messages` with as many handles as they can have.
+fn fill(p: &mut Proxy, end: Handle, (messages, fillers): (usize, &Fillers)) {
+    for _ in 0..messages {
+        send(p, end, b"", &fillers.map(|filler| copying(filler, READ))).expect("fill a queue");
+    }
+}
+
+fn queued_endpoints(c: &mut Checks) {
+    let boot = objects::boot_handles().expect("boot handles");
+    let (mut p, grants) = current(&[(boot.root, READ | COPY)]);
+    let root = *grants.first().expect("one handle");
+    let fillers = [(); MESSAGE_HANDLES].map(|()| p.duplicate(root, READ | COPY).expect("a copy"));
+
+    unread_messages(c, (&mut p, &fillers));
+    destroyed_queue(c, (&mut p, &fillers));
+    returned_reply(c, (&mut p, &fillers));
+}
+
+/// The reader closes its end, and the messages in a full queue have two endpoints that
+/// nobody else keeps. The first release adds a full queue to the list, which is the most
+/// that a release can have.
+fn unread_messages(c: &mut Checks, (p, fillers): (&mut Proxy, &Fillers)) {
+    let mut closer = p.sibling();
+    let (far, near) = pair(p, 16, 8);
+    let (_, last) = full_pair(p, fillers);
+    let (into, target) = pair(p, 16, 8);
+    fill(p, into, (QUEUE_MESSAGES - 1, fillers));
+    let (_, full) = full_pair(p, fillers);
+    let (into_kept, kept) = pair(p, 16, 8);
+    let (_, spare) = pair(p, 16, 8);
+
+    fill(p, far, (QUEUE_MESSAGES - 1, fillers));
+    let mut transfers = fillers.map(|filler| copying(filler, READ));
+    let (_, ends) = transfers.split_last_chunk_mut().expect("eight places");
+    *ends = [copying(kept, WRITE), moving(target, ALL), moving(last, ALL)];
+    send(p, far, b"", &transfers).expect("the last message");
+
+    MOST_WAITING.store(0, Ordering::Relaxed);
+    stop_before_release(closer.slot);
+    closer.post(syscall::CLOSE, [raw(near), 0, 0, 0, 0]);
+    until_stopped();
+    let meanwhile = [
+        send(p, into, b"", &[moving(full, ALL)]),
+        send(p, into_kept, b"", &[moving(spare, ALL)]),
+    ];
+    go_on();
+    let closed = closer.finish();
+    c.check("an endpoint in an unread message takes no endpoint until its reference is released")
+        .equals((meanwhile, closed), ([BLOCKED; 2], Ok(0)));
+    c.check("the release of a full queue stays at its bound")
+        .equals(MOST_WAITING.load(Ordering::Relaxed), RELEASE_REFERENCES);
+
+    let afterward = [
+        send(p, into, b"", &[moving(full, ALL)]),
+        send(p, into_kept, b"", &[moving(spare, ALL)]),
+    ];
+    c.check("after that, the one that is kept takes one, and the other is gone")
+        .equals(afterward, [Err(AxiomError::PeerClosed), Ok(0)]);
+}
+
+const BLOCKED: Result<u64, AxiomError> = Err(AxiomError::TransferBlocked);
+
+/// The last handle to an old endpoint goes, and with it the endpoint.
+fn destroyed_queue(c: &mut Checks, (p, fillers): (&mut Proxy, &Fillers)) {
+    let mut closer = p.sibling();
+    let [(far, near), (into, target), (_, other)] = [(); 3].map(|()| p.channel().expect("channel"));
+    p.send(into, b"", &[(fillers[0], READ)]).expect("send");
+    p.send(far, b"", &[(target, READ)]).expect("send");
+    p.close(target).expect("close");
+
+    stop_before_release(closer.slot);
+    closer.post(syscall::CLOSE, [raw(near), 0, 0, 0, 0]);
+    until_stopped();
+    let meanwhile = p.send(into, b"", &[(other, READ)]);
+    go_on();
+    let closed = closer.finish();
+    let afterward = p.send(into, b"", &[(other, READ)]);
+    c.check("nor does one in the queue of an old endpoint that is gone")
+        .equals(
+            (meanwhile, closed, afterward),
+            (Err(AxiomError::Busy), Ok(0), Err(AxiomError::PeerClosed)),
+        );
+}
+
+/// The caller is marked when the reply has arrived, so it gives the reply back. A later
+/// reply finds no call.
+fn returned_reply(c: &mut Checks, (p, fillers): (&mut Proxy, &Fillers)) {
+    let (near, far) = pair(p, 16, 8);
+    let (into, target) = pair(p, 16, 8);
+    let (_, full) = full_pair(p, fillers);
+    let mut caller = p.sibling();
+    let slot = caller.slot;
+    post_call(p, (&mut caller, near));
+    assert!(
+        waits_in(slot, |block| block == Block::Message { deadline: FOREVER }),
+        "the call waits for its reply"
+    );
+
+    stop_before_release(slot);
+    // The rounds of the send that answers: one for the records, and one for the rest.
+    arm(2, move || scheduler::mark(slot, ThreadEnd::Exited(0)));
+    let id = calls::FIRST_ID.to_le_bytes();
+    let answered = send(p, far, &id, &[moving(target, ALL)]);
+    until_stopped();
+    let meanwhile = send(p, into, b"", &[moving(full, ALL)]);
+    go_on();
+    assert!(settles(|| is_gone(slot)), "the caller stops");
+    let afterward = send(p, into, b"", &[moving(full, ALL)]);
+    c.check("nor does one in a reply that a marked caller gives back")
+        .equals(
+            (answered, meanwhile, afterward),
+            (Ok(0), BLOCKED, Err(AxiomError::PeerClosed)),
+        );
+
+    // No call has this ID, so the send discards its message, which was in no queue.
+    let (holder, _) = pair(p, 16, 8);
+    let (into, kept) = pair(p, 16, 8);
+    send(p, holder, b"", &[copying(kept, WRITE)]).expect("queue a copy");
+    let discarded = send(p, far, &[0x7f, 0xff], &[copying(kept, WRITE)]);
+    let refused = send(p, into, b"", &[moving(full, ALL)]);
+    c.check("a discarded reply leaves the count of an endpoint that is in a queue")
+        .equals((discarded, refused), (Ok(0), BLOCKED));
+}
+
+/// Posts a call without handles, whose reply can have eight.
+fn post_call(p: &mut Proxy, (caller, end): (&mut Sibling, Handle)) {
+    let record = DATA + user::PAGE_SIZE;
+    let request = CallRequest {
+        request_bytes: record + 256,
+        request_length: 2,
+        reply_bytes: record + 256,
+        reply_handles: PATH_B,
+        reply_capacity: 2,
+        reply_count: 8,
+        info: INFO + 256,
+        ..CallRequest::default()
+    };
+    p.write(record, &request.encode());
+    caller.post(syscall::CHANNEL_CALL, [raw(end), record, FOREVER, 0, 0]);
+}
+
+fn console_bytes(c: &mut Checks) {
+    printed_after_the_hold(c);
+    one_byte_for_two(c);
+    taken_after_the_look(c);
+    claimed_between_two_bytes(c);
+}
+
+/// The harness looks for the line. The hook takes `OBJECTS`, which panics if this CPU holds it.
+fn printed_after_the_hold(c: &mut Checks) {
+    let console = objects::boot_handles().expect("boot handles").console;
+    let (mut p, grants) = current(&[(console, WRITE)]);
+    let console = *grants.first().expect("one handle");
+    let id = id_of(&p);
+    let line = b"smp-holds: written after the end\n";
+    p.write(DATA, line);
+
+    static HAS_ENDED: AtomicBool = AtomicBool::new(false);
+    plan((Point::Print, p.slot(), 0), move || {
+        exit_beside(id, 0);
+        HAS_ENDED.store(true, Ordering::Relaxed);
+    });
+    p.post(
+        syscall::WRITE,
+        [raw(console), DATA, line.len() as u64, 0, 0],
+    );
+    let end = p.end();
+    c.check("a write prints after its last hold, also if the process ends in between")
+        .equals((HAS_ENDED.load(Ordering::Relaxed), end), (true, ENDED));
+}
+
+/// A program that can read the console, and its handle.
+fn reader() -> (Proxy, Handle) {
+    let console = objects::boot_handles().expect("boot handles").console;
+    let (p, grants) = current(&[(console, READ)]);
+    (p, *grants.first().expect("one handle"))
+}
+
+fn read_args(console: Handle) -> [u64; 5] {
+    [raw(console), DATA, 8, 0, 0]
+}
+
+fn waits_for_input(slot: usize) -> bool {
+    waits_in(slot, |block| block == Block::Input)
+}
+
+/// Runs the kernel's shell beside the programs for a few turns.
+fn run_shell(shell: &mut ShellTask) {
+    let mut executor: Executor<'_, 1> = Executor::new();
+    executor.spawn(shell).expect("spawn the kernel's shell");
+    let mut polls = 0;
+    executor.run_until(|| {
+        polls += 1;
+        polls > 20
+    });
+    // The shell has echoed what it got.
+    console::write_str("\n");
+}
+
+fn one_byte_for_two(c: &mut Checks) {
+    let (mut p, console) = reader();
+    let mut readers = [p.sibling(), p.sibling()];
+    for reader in &mut readers {
+        reader.post(syscall::READ, read_args(console));
+        assert!(waits_for_input(reader.slot), "a read waits");
+    }
+
+    console::inject_input(b"a");
+    run_shell(&mut ShellTask::new());
+    let done = readers.iter().filter(|reader| reader.is_done()).count();
+    let waiting = readers
+        .iter()
+        .filter(|reader| waits_for_input(reader.slot))
+        .count();
+    c.check("one byte ends one of two reads, and the other still waits")
+        .equals((done, waiting), (1, 1));
+
+    console::inject_input(b"b");
+    let read = readers.each_mut().map(Sibling::finish);
+    c.check("until the next byte").equals(read, [Ok(1), Ok(1)]);
+    drop(p);
+    c.check("the end of the process gives the input back")
+        .equals(console::is_input_claimed(), false);
+}
+
+/// Here the kernel's shell is faster than a program that has not claimed the input yet.
+fn taken_after_the_look(c: &mut Checks) {
+    static TAKEN: AtomicUsize = AtomicUsize::new(0);
+
+    let (mut p, console) = reader();
+    console::inject_input(b"c");
+    plan((Point::Bytes, p.slot(), 0), || {
+        let byte = console::try_read_byte();
+        TAKEN.store(byte.map_or(0, usize::from), Ordering::Relaxed);
+    });
+    p.post(syscall::READ, read_args(console));
+    let has_waited = waits_for_input(p.slot());
+    let is_claimed = console::is_input_claimed();
+    console::inject_input(b"d");
+    let read = p.finish();
+    let mut byte = [0];
+    p.read(DATA, &mut byte);
+    c.check("a read whose byte another reader has taken waits, and does not return 0")
+        .equals(
+            (TAKEN.load(Ordering::Relaxed), has_waited, is_claimed),
+            (usize::from(b'c'), true, true),
+        );
+    c.check("and gets the next one")
+        .equals((read, byte), (Ok(1), *b"d"));
+}
+
+fn claimed_between_two_bytes(c: &mut Checks) {
+    let (mut p, console) = reader();
+    let id = id_of(&p);
+    console::inject_input(b"efg");
+    let mut shell = ShellTask::new();
+    plan(
+        (Point::ShellByte, scheduler::current_slot(), 1),
+        move || {
+            with_objects(|arena, _| process::claim_console_input(arena, id)).expect("a claim");
+        },
+    );
+    run_shell(&mut shell);
+    // So the read ends, also if the shell has taken all the others.
+    console::inject_input(b"h");
+    let read = p.call(syscall::READ, read_args(console));
+    let mut bytes = [0; 3];
+    p.read(DATA, &mut bytes);
+    c.check("the kernel's shell takes no byte after the claim of a program")
+        .equals((read, bytes), (Ok(3), *b"fgh"));
+}

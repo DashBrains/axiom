@@ -745,6 +745,11 @@ These notes cover the implementation through 0.8.0. The
   real interrupt. CPU 1 never runs. A check sets its bit in the idle mask and counts its nudges. Most
   checks stop the timer, so a lost wake hangs the case until the limit of the harness. The boot CPU never
   nudges itself for the kernel thread, so the case counts the calls of `work_for_kernel_thread`.
+- `smp-holds` has one CPU too. `at` in `kernel/src/tests/smp_holds.rs` is called before a hold of a call
+  that has no rounds, before a release, before a `write` prints, and before a reader takes a byte. A check
+  plans one action for one thread at one of these points, after a number of times there. If a call gets one
+  more hold before that point, the number in the check changes with it. Write a new hold on the caller's
+  handle table with `with_own_handles`, which refuses a marked thread, and never use it to clean up.
 - `smp-unmap` boots seven times, also with the number of a step. It has one CPU, and hooks do what another one
   would do: change a mapping between a fault and the first hold of its handler, set the accessed and the dirty
   bit between a load and a store of an entry, and write to a page after a chosen word of a copy. That write

@@ -885,10 +885,10 @@ pub(super) fn shared(c: &mut Checks) {
             "it leaves"
         );
     }
-    let kept = process::console_input_claimed();
+    let kept = console::is_input_claimed();
     p.close(console).expect("close");
     c.check("the process keeps the input after the threads that read have left")
-        .equals((kept, process::console_input_claimed()), (true, false));
+        .equals((kept, console::is_input_claimed()), (true, false));
 }
 
 /// One thread spawns, and another one ends the process in the same turn.

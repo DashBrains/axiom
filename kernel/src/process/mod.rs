@@ -31,6 +31,7 @@ use wait_set::Watchers;
 
 use crate::arch::paging::UserAddress;
 use crate::arch::user::{UserEntry, UserFault};
+use crate::console::InputClaim;
 #[cfg(feature = "qemu-test")]
 use crate::ipc;
 use crate::ipc::calls::allocate_one;
@@ -40,7 +41,7 @@ use crate::objects::reaper::{self, Teardown};
 use crate::objects::{
     self, Delegation, HandleRef, Object, ObjectArena, PROCESS_HANDLES, PROCESS_THREADS, Process,
     ProcessHandles, ProcessState, Thread, ThreadLife, arena_error, conditions, drop_reference,
-    has_console_reader,
+    update_input_claim,
 };
 use crate::scheduler::{self, NewThread, ThreadEnd, ThreadSet};
 use loader::LoadError;
@@ -273,7 +274,13 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
     let stack_pointer = usermode::map_stack(space, start.length(grants.len())?)?;
 
     let mut undo = Undo::new();
+    #[cfg(feature = "test-smp-holds")]
+    crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Hold);
     let result = objects::with_objects(|arena, kernel| {
+        if scheduler::is_marked() {
+            return Err(AxiomError::NotFound);
+        }
+
         let mut registration = Registration {
             arena,
             kernel,
@@ -327,7 +334,7 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             label: process_label,
             waiters: ThreadSet::EMPTY,
             watchers: Watchers::EMPTY,
-            reads_console: false,
+            input_claim: None,
             set_entries: 0,
             teardown: Teardown::default(),
         })?;
@@ -503,9 +510,10 @@ pub(crate) fn address_space_id(arena: &ObjectArena, id: ObjectId) -> Result<Obje
 ///
 /// # Errors
 ///
-/// `OutOfMemory` if the process has all the threads it can have, if no thread
-/// slot or object is free, or if the heap has no room for the thread.
+/// `NotFound` if the process has ended. `OutOfMemory` if it has all the threads it can
+/// have, if no thread slot or object is free, or if the heap has no room for the thread.
 pub(crate) fn create_thread(arena: &mut ObjectArena, id: ObjectId) -> Result<ObjectId, AxiomError> {
+    check_not_ended(arena, id)?;
     let place = process_ref(arena, id)?
         .threads
         .iter()
@@ -533,6 +541,19 @@ pub(crate) fn create_thread(arena: &mut ObjectArena, id: ObjectId) -> Result<Obj
         *entry = Some(thread);
     }
     Ok(thread)
+}
+
+/// Checks that the process `id` can get a thread to run. [`end`] has stopped or marked
+/// every thread that an ended one had, and nothing stops a later one.
+///
+/// # Errors
+///
+/// `NotFound` if it has ended.
+fn check_not_ended(arena: &ObjectArena, id: ObjectId) -> Result<(), AxiomError> {
+    match process_ref(arena, id)?.state {
+        ProcessState::Ready | ProcessState::Running => Ok(()),
+        ProcessState::Finished(_) | ProcessState::Killed => Err(AxiomError::NotFound),
+    }
 }
 
 /// Stops a thread that was not started. It leaves its process, and its slot is
@@ -586,31 +607,21 @@ pub(crate) fn live_threads(arena: &ObjectArena, id: ObjectId) -> ThreadSet {
 /// handle to read the console with, the process gives up its claim to the input.
 pub(crate) fn handles_changed(arena: &mut ObjectArena, id: ObjectId, handles: &ProcessHandles) {
     if let Ok(process) = process_mut(arena, id) {
-        process.reads_console &= has_console_reader(handles);
+        update_input_claim(&mut process.input_claim, handles);
     }
 
     let for_words = address_space(arena, id).map_or(ThreadSet::EMPTY, AddressSpace::word_waiters);
     scheduler::wake(live_threads(arena, id).without(for_words));
 }
 
-/// Whether a process has claimed the console input: one of its threads has
-/// waited in a console `read`. Between two reads the input is still its own, so
-/// the kernel shell leaves it alone. The claim ends when the process loses its last
-/// handle to read the console with, at the latest before it is settled.
-pub(crate) fn console_input_claimed() -> bool {
-    objects::with_objects(|arena, _| {
-        arena.iter().any(|(_, object)| {
-            object
-                .as_process()
-                .is_ok_and(|process| process.reads_console)
-        })
-    })
-}
-
 /// Claims the console input for the process `id`, whose thread is about to wait
-/// for it.
+/// for it. Between two reads the input is still its own, so the kernel shell leaves it
+/// alone. The claim ends when the process loses its last handle to read the console
+/// with, at the latest before it is settled.
 pub(crate) fn claim_console_input(arena: &mut ObjectArena, id: ObjectId) -> Result<(), AxiomError> {
-    process_mut(arena, id)?.reads_console = true;
+    process_mut(arena, id)?
+        .input_claim
+        .get_or_insert_with(InputClaim::new);
     Ok(())
 }
 
@@ -840,7 +851,8 @@ pub(crate) fn start_locked(arena: &mut ObjectArena, id: ObjectId) -> Result<(), 
 ///
 /// # Errors
 ///
-/// `AlreadyExists` if the thread is live, and `NotFound` if it has stopped.
+/// `AlreadyExists` if the thread is live, and `NotFound` if it has stopped or its
+/// process has ended.
 pub(crate) fn start_thread(
     arena: &mut ObjectArena,
     id: ObjectId,
@@ -857,6 +869,7 @@ pub(crate) fn start_thread(
         ThreadLife::Live => return Err(AxiomError::AlreadyExists),
         ThreadLife::Stopped(_) => return Err(AxiomError::NotFound),
     }
+    check_not_ended(arena, process)?;
     let root = address_space(arena, process)?.root();
 
     arena.retain(process).map_err(arena_error)?;

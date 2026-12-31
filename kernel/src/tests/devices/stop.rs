@@ -620,14 +620,14 @@ fn around_start(c: &mut Checks, disks: Disks) {
     assert!(is_inside, "the call has begun");
     exit_beside(id_of(&p), 7);
     drop(held);
-    // The start succeeds, and the program never learns it.
+    // The hold of the start refuses a thread that is marked (U9).
     assert!(settles(|| has_settled(&p)), "the process ends");
-    c.check("a process that ends in its start gives the device back")
-        .equals(
-            (wait(&mut other, copy, FOREVER), take_events()),
-            (Ok(DeviceState::Ended), trace(&TEARDOWN)),
-        );
+    c.check("so does one that ends in its start").equals(
+        (place.state(), start(&mut other, copy), take_events()),
+        (DeviceState::Ready, Ok(0), 0),
+    );
     other.close(copy).expect("close");
+    assert!(place.settles_as(DeviceState::Free), "it ends");
     drop(p);
 
     // This one can return from its start and does nothing with the device.
@@ -641,13 +641,14 @@ fn around_start(c: &mut Checks, disks: Disks) {
     let has_started = turns_until(|| place.state() == DeviceState::Running);
     assert!(has_started, "the start succeeds");
     exit_beside(id_of(&p), 7);
-    c.check("so does one that ends right after it").equals(
-        (
-            settles(|| state(&mut other, copy) == DeviceState::Ended),
-            take_events(),
-        ),
-        (true, trace(&TEARDOWN)),
-    );
+    c.check("one that ends right after it gives the device back")
+        .equals(
+            (
+                settles(|| state(&mut other, copy) == DeviceState::Ended),
+                take_events(),
+            ),
+            (true, trace(&TEARDOWN)),
+        );
     other.close(copy).expect("close");
 }
 

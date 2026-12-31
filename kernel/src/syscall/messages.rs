@@ -10,7 +10,7 @@ use abi::{AxiomError, Handle, Rights};
 use handle_table::Access;
 use object_arena::ObjectId;
 
-use super::ipc::{carried_endpoints, endpoints, free_slots, insert_received};
+use super::ipc::{endpoints, free_slots, insert_received};
 use super::user_memory::{Read, Round, UserBuffer, Write, complete, complete_before};
 use super::{user_handle, with_own_handles};
 use crate::ipc::{self, Limits, NativeMessage, NativeQueue, Payload, Transfer, calls};
@@ -658,7 +658,7 @@ pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, CallError
         if transfers.len() > free_slots(round.handles) {
             return Err(AxiomError::OutOfMemory.into());
         }
-        let carried = carried_endpoints(transfers)?;
+        let carried = ipc::count_endpoints(transfers);
         let present = round.memory.ready()?;
 
         let header = MessageInfo {

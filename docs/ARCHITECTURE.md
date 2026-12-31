@@ -83,7 +83,8 @@ The crate also has the counters with which a CPU will ask others to drop old tra
 tests uses those yet. A page-table entry changes in one atomic operation, because the page walker of another
 CPU can set bits in it meanwhile.
 [Several CPUs behind one kernel lock](adr/0062-several-cpus.md) has the design for more CPUs and
-names what is built. [Invariants I4, I7, and S4](invariants.md) have the present rules.
+names what is built. A thread that has to stop adds nothing in a later hold of its call, and an ended process
+gets no thread. [Invariants I4, I7, S4, and U9](invariants.md) have the present rules.
 
 The threads of a process share its address space and its handle table, which has 256
 slots on the kernel heap. All programs together have 1,024 objects. A program
@@ -433,7 +434,7 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
 | `synchronization/` | The kernel's lock type, the lock order, and its checker for debug builds. Built for x86-64 only, until ARM64 has user mode. |
 | `syscall/` | Syscall dispatch and user-memory validation. |
 | `process/` | Processes, program loading, and boot services. |
-| `console/` | Serial console, recovery shell, and ownership of the boot and panic display. |
+| `console/` | Serial console, the input with its one consumer at a time, recovery shell, and ownership of the boot and panic display. |
 | `filesystem/` | Glue for the RAM root, FAT32 mount, and disk sync. |
 | `devices/` | The registry of PCI functions and their owners, function-level resets, MMIO, DMA, message interrupt setup, driver binding, wall clock, and entropy. |
 | `tests/` | Feature-gated QEMU tests. |
