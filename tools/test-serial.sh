@@ -2271,6 +2271,9 @@ check_case() {
             expect_lines '^serial-input: delivery count and wait-set bit passed$' 1
             expect_lines '^serial-input: concurrent drain passed$' 1
             expect_lines '^serial-input: output errors followed their byte and owner$' 1
+            expect_lines '^EXCEPTION: BREAKPOINT at 0x[0-9a-f]+$' 1
+            expect_lines '^serial-input: refused diagnostic' 0
+            expect_lines '^serial-input: diagnostic line completed$' 1
             expect_lines '^serial-input: receive pulse passed$' 1
             expect_lines '^serial-input: sleeping reader woke without a tick$' 1
             expect_lines '^test serial-input: passed$' 1

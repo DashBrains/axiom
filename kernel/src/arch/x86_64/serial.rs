@@ -3,15 +3,11 @@
 //! COM1's receiver and the console ring's producer share one source lock.
 //! The line-status register clears receive errors on read, even for output.
 
-#[cfg(feature = "test-serial-input")]
+#[cfg(feature = "qemu-test")]
 pub(crate) mod testing;
 mod transmit;
 
 use core::fmt;
-#[cfg(any(feature = "test-udev-negative", feature = "test-serial-input"))]
-use core::sync::atomic::AtomicU8;
-#[cfg(feature = "test-udev-negative")]
-use core::sync::atomic::{AtomicBool, AtomicU16};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::device::SERIAL_PRESENT;
@@ -139,9 +135,26 @@ impl SerialPort {
         let _ = fmt::Write::write_fmt(self, args);
     }
 
-    /// Writes an emergency diagnostic with a fixed output budget.
-    pub(crate) fn write_bounded_args(&mut self, args: fmt::Arguments<'_>) {
-        self.write_bounded(args, || self.output_status());
+    /// Starts a bounded diagnostic only while the receiver is available.
+    /// After the first byte, finish using the ordinary receiver hold.
+    pub(crate) fn try_write_bounded_args(&mut self, args: fmt::Arguments<'_>) -> bool {
+        let mut contended = false;
+        self.write_bounded(args, |started| {
+            if started {
+                return self.output_status();
+            }
+
+            without_interrupts(|| {
+                if let Some(mut receiver) = RECEIVER.try_lock() {
+                    receiver.status(self)
+                } else {
+                    contended = true;
+                    // Stop the bounded poll without marking the transmitter stalled.
+                    UART_ABSENT
+                }
+            })
+        });
+        !contended
     }
 
     fn write_byte(&self, byte: u8) -> fmt::Result {
@@ -157,11 +170,12 @@ impl SerialPort {
         hold_receiver(|receiver| receiver.status(self))
     }
 
-    fn write_bounded(&self, args: fmt::Arguments<'_>, status: impl FnMut() -> u8) {
+    fn write_bounded(&self, args: fmt::Arguments<'_>, status: impl FnMut(bool) -> u8) {
         let mut writer = BoundedWriter {
             port: self,
             status,
             remaining: EMERGENCY_BYTES,
+            started: false,
         };
         #[expect(
             clippy::let_underscore_must_use,
@@ -176,12 +190,7 @@ impl SerialPort {
         // memory.
         unsafe { Port::<u8>::new(self.base + register).write(value) };
         #[cfg(feature = "test-udev-negative")]
-        if register == REG_INTERRUPT_ENABLE {
-            let trace = TEST_REARM_TRACE.load(Ordering::Relaxed);
-            if trace != 0 {
-                TEST_REARM_TRACE.store((trace << 2) | value, Ordering::Relaxed);
-            }
-        }
+        testing::after_register_write(register, value);
     }
 
     fn read_reg(&self, register: u16) -> u8 {
@@ -190,9 +199,7 @@ impl SerialPort {
         // memory.
         let value = unsafe { Port::<u8>::new(self.base + register).read() };
         #[cfg(any(feature = "test-udev-negative", feature = "test-serial-input"))]
-        if register == REG_LINE_STATUS {
-            return value | TEST_STATUS_ERRORS.swap(0, Ordering::Relaxed);
-        }
+        let value = testing::after_register_read(register, value);
         value
     }
 }
@@ -200,18 +207,13 @@ impl SerialPort {
 fn hold_receiver<T>(f: impl FnOnce(&mut Receiver) -> T) -> T {
     without_interrupts(|| {
         #[cfg(feature = "test-serial-input")]
-        if testing::probe_on_boot() {
-            // A contender that gets in leaves the peer paused until the
-            // test finishes its boot CPU operations.
-            if let Some(mut receiver) = RECEIVER.try_lock() {
-                let result = f(&mut receiver);
-                testing::attempted();
-                return result;
-            }
-            testing::attempted();
-            testing::release();
+        {
+            testing::with_receiver(f)
         }
-        f(&mut RECEIVER.lock())
+        #[cfg(not(feature = "test-serial-input"))]
+        {
+            f(&mut RECEIVER.lock())
+        }
     })
 }
 
@@ -219,10 +221,7 @@ impl Receiver {
     fn status(&mut self, port: &SerialPort) -> u8 {
         let status = port.read_reg(REG_LINE_STATUS);
         #[cfg(feature = "test-serial-input")]
-        {
-            testing::pause(testing::Point::StatusRead);
-            testing::pause(testing::Point::StatusOwner);
-        }
+        testing::after_status_read();
         if status != UART_ABSENT
             && let Some(driver) = &mut self.driver
         {
@@ -251,10 +250,7 @@ impl Receiver {
         if data_ready(self.status(port)) {
             port.write_reg(REG_INTERRUPT_ENABLE, 0);
             #[cfg(feature = "test-serial-input")]
-            if testing::at(testing::Point::PulseLow) {
-                self.loopback(port, b'c');
-                testing::pause(testing::Point::PulseLow);
-            }
+            testing::during_rearm(self, port);
             port.write_reg(REG_INTERRUPT_ENABLE, INTERRUPT_RECEIVED_DATA);
         }
     }
@@ -296,7 +292,7 @@ pub(crate) fn claim_input() {
     hold_receiver(|receiver| {
         let port = SerialPort::com1();
         #[cfg(feature = "test-udev-negative")]
-        prepare_test_claim(receiver, &port);
+        testing::prepare_claim(receiver, &port);
         let status = port.read_reg(REG_LINE_STATUS);
         let pending = data_ready(status);
         receiver.driver = Some(DriverInput {
@@ -342,36 +338,11 @@ pub(crate) fn return_input() {
     let published = hold_receiver(|receiver| {
         let port = SerialPort::com1();
         receiver.driver = None;
-        #[cfg(feature = "test-udev-negative")]
-        let trace_rearm = TEST_REARM.swap(false, Ordering::Relaxed);
-        #[cfg(feature = "test-udev-negative")]
-        let short_drain = trace_rearm;
-        #[cfg(not(feature = "test-udev-negative"))]
-        let short_drain = false;
-        #[cfg(feature = "test-serial-input")]
-        let short_drain = short_drain || testing::at(testing::Point::PulseLow);
-        let published = receiver.drain(&port, if short_drain { 1 } else { DRAIN_LIMIT });
+        #[cfg(any(feature = "test-udev-negative", feature = "test-serial-input"))]
+        let published = testing::drain_on_return(receiver, &port);
+        #[cfg(not(any(feature = "test-udev-negative", feature = "test-serial-input")))]
+        let published = receiver.drain(&port, DRAIN_LIMIT);
 
-        #[cfg(feature = "test-udev-negative")]
-        {
-            if CHECK_RETURN.swap(false, Ordering::Relaxed) {
-                assert!(
-                    !data_ready(receiver.status(&port)) && crate::console::input_available(),
-                    "the unread byte must reach the old console with interrupts still off"
-                );
-            }
-            if trace_rearm {
-                assert!(
-                    data_ready(receiver.status(&port)),
-                    "a byte remains after the short drain"
-                );
-                assert!(
-                    receive_irq_enabled(&port),
-                    "the UART already has receive IRQs on"
-                );
-                TEST_REARM_TRACE.store(INTERRUPT_RECEIVED_DATA, Ordering::Relaxed);
-            }
-        }
         receiver.rearm(&port);
         published
     });
@@ -397,67 +368,11 @@ pub(super) fn receive_interrupt() {
     });
 }
 
-/// Adds test input through the same producer that publishes UART bytes.
-#[cfg(any(
-    feature = "test-sched",
-    feature = "test-spawn",
-    feature = "test-edit",
-    feature = "test-user-copy",
-    feature = "test-stop",
-    feature = "test-delegate-end",
-    feature = "test-last-close",
-    feature = "test-threads",
-    feature = "test-smp-files",
-    feature = "test-smp-holds",
-    feature = "test-cpu-start",
-    feature = "test-smp-ipc"
-))]
-pub(crate) fn inject_input(bytes: &[u8]) {
-    hold_receiver(|_| {
-        for &byte in bytes {
-            crate::console::publish_input_byte(byte);
-        }
-    });
-}
-
 /// The recoverable kernel breakpoint can bypass the console lock. Its explicit
-/// trap sites are outside receiver holds, so its status reads still preserve errors.
+/// trap sites are outside rank-9 source holds. Its status reads preserve errors.
 pub(super) fn write_breakpoint(args: fmt::Arguments<'_>) {
-    SerialPort::com1().write_bounded_args(args);
-}
-
-#[cfg(any(
-    feature = "test-apic",
-    feature = "test-udev-negative",
-    feature = "test-serial-input"
-))]
-impl Receiver {
-    fn loopback(&mut self, port: &SerialPort, byte: u8) {
-        const LOOPBACK: u8 = 1 << 4;
-        const TRANSMITTER_EMPTY: u8 = 1 << 6;
-
-        assert!((0..100_000).any(|_| {
-            let status = self.status(port);
-            status != UART_ABSENT && status & TRANSMITTER_EMPTY != 0
-        }));
-
-        let modem = port.read_reg(REG_MODEM_CONTROL);
-        port.write_reg(REG_MODEM_CONTROL, modem | LOOPBACK);
-        port.write_reg(REG_DATA, byte);
-        let received = (0..100_000).any(|_| data_ready(self.status(port)));
-        port.write_reg(REG_MODEM_CONTROL, modem);
-        assert!(received, "UART loopback did not queue a byte");
-    }
-}
-
-/// Queues a byte through the UART while the test keeps other writers away.
-#[cfg(any(
-    feature = "test-apic",
-    feature = "test-udev-negative",
-    feature = "test-serial-input"
-))]
-pub(super) fn queue_loopback_byte(byte: u8) {
-    hold_receiver(|receiver| receiver.loopback(&SerialPort::com1(), byte));
+    let port = SerialPort::com1();
+    port.write_bounded(args, |_| port.output_status());
 }
 
 impl fmt::Write for SerialPort {
@@ -473,7 +388,7 @@ pub(crate) struct EmergencyPort(SerialPort);
 impl EmergencyPort {
     pub(crate) fn write_bounded_args(&mut self, args: fmt::Arguments<'_>) {
         self.0
-            .write_bounded(args, || self.0.read_reg(REG_LINE_STATUS));
+            .write_bounded(args, |_| self.0.read_reg(REG_LINE_STATUS));
     }
 }
 
@@ -481,19 +396,21 @@ struct BoundedWriter<'a, F> {
     port: &'a SerialPort,
     status: F,
     remaining: usize,
+    started: bool,
 }
 
-impl<F: FnMut() -> u8> fmt::Write for BoundedWriter<'_, F> {
+impl<F: FnMut(bool) -> u8> fmt::Write for BoundedWriter<'_, F> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         for byte in text.bytes() {
             let wire_bytes = if byte == b'\n' { 2 } else { 1 };
             self.remaining = self.remaining.checked_sub(wire_bytes).ok_or(fmt::Error)?;
             write_text_byte(byte, |wire_byte| {
-                if !emergency_ready(&mut self.status) {
+                if !emergency_ready(|| (self.status)(self.started)) {
                     return Err(fmt::Error);
                 }
 
                 self.port.write_reg(REG_DATA, wire_byte);
+                self.started = true;
                 Ok(())
             })?;
         }
@@ -506,75 +423,4 @@ fn write_text_byte(byte: u8, mut write: impl FnMut(u8) -> fmt::Result) -> fmt::R
         write(b'\r')?;
     }
     write(byte)
-}
-
-#[cfg(feature = "test-udev-negative")]
-pub(super) static CHECK_RETURN: AtomicBool = AtomicBool::new(false);
-
-#[cfg(feature = "test-udev-negative")]
-pub(super) fn receive_ready() -> bool {
-    hold_receiver(|receiver| data_ready(receiver.status(&SerialPort::com1())))
-}
-
-#[cfg(feature = "test-udev-negative")]
-pub(super) fn keep_test_errors() {
-    hold_receiver(|receiver| {
-        if let Some(driver) = &mut receiver.driver {
-            driver.errors = LINE_STATUS_ERRORS;
-        }
-    });
-}
-
-#[cfg(any(feature = "test-udev-negative", feature = "test-serial-input"))]
-static TEST_STATUS_ERRORS: AtomicU8 = AtomicU8::new(0);
-#[cfg(feature = "test-udev-negative")]
-pub(super) static TEST_CLAIM: AtomicU16 = AtomicU16::new(0);
-#[cfg(feature = "test-udev-negative")]
-pub(super) static TEST_REARM: AtomicBool = AtomicBool::new(false);
-#[cfg(feature = "test-udev-negative")]
-static TEST_REARM_TRACE: AtomicU8 = AtomicU8::new(0);
-
-#[cfg(feature = "test-udev-negative")]
-pub(super) fn test_receive_rearmed() -> bool {
-    // The trace starts with IER enabled. Each actual IER write appends
-    // two bits, so a full pulse is 01_00_01.
-    TEST_REARM_TRACE.swap(0, Ordering::Relaxed) == 0b01_00_01 && test_receive_irq_enabled()
-}
-
-#[cfg(feature = "test-udev-negative")]
-fn prepare_test_claim(receiver: &mut Receiver, port: &SerialPort) {
-    let fixture = TEST_CLAIM.swap(0, Ordering::Relaxed);
-    if fixture == 0 {
-        return;
-    }
-
-    let [byte, queued] = fixture.to_le_bytes();
-    if queued != 0 {
-        // Hold off the real IRQ until the driver has checked the claim's hint.
-        port.write_reg(REG_INTERRUPT_ENABLE, 0);
-        receiver.loopback(port, byte);
-    }
-    TEST_STATUS_ERRORS.store(LINE_STATUS_ERRORS, Ordering::Relaxed);
-}
-
-#[cfg(feature = "test-udev-negative")]
-pub(super) fn restore_test_receive_irq() {
-    hold_receiver(|_| SerialPort::com1().write_reg(REG_INTERRUPT_ENABLE, INTERRUPT_RECEIVED_DATA));
-}
-
-#[cfg(feature = "test-udev-negative")]
-pub(super) fn test_receive_irq_enabled() -> bool {
-    hold_receiver(|_| receive_irq_enabled(&SerialPort::com1()))
-}
-
-#[cfg(feature = "test-udev-negative")]
-fn receive_irq_enabled(port: &SerialPort) -> bool {
-    port.read_reg(REG_INTERRUPT_ENABLE) == INTERRUPT_RECEIVED_DATA
-}
-
-#[cfg(feature = "test-udev-negative")]
-pub(super) fn with_test_status_errors(output: impl FnOnce()) {
-    TEST_STATUS_ERRORS.store(LINE_STATUS_ERRORS, Ordering::Relaxed);
-    output();
-    TEST_STATUS_ERRORS.store(0, Ordering::Relaxed);
 }

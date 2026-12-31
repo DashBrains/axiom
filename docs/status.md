@@ -1,5 +1,38 @@
 # Axiom status
 
+## M39 several CPUs, step 6b follow-up
+
+Complete. An access confirmation defers its diagnostic when the receiver is
+contended before the first UART byte. After output starts, the bounded writer
+finishes the line using the receiver lock. The confirmation loop uses its
+existing retry on a later tick.
+
+- `kernel/src/arch/x86_64/serial.rs` and `kernel/src/console/mod.rs` return
+  receiver contention to the caller. UART fixtures live in
+  `kernel/src/arch/x86_64/serial/testing.rs`.
+- `kernel/src/tests/serial_input.rs` and the scheduler test hooks check the
+  idle-mask wake, publication before notification, both stages of diagnostic
+  output, stale wait-set bits, and error preservation through a kernel
+  breakpoint. `tools/test-serial.sh` checks the resulting output.
+- The architecture interface and invariant A5 describe the source-lock
+  precondition for a returning kernel breakpoint.
+
+Checks
+
+- `cargo clippy --workspace --all-targets -- -D warnings` passed for the
+  default build, 88 QEMU test features individually, and their combined
+  build with `kernel/lint-all-cases`. Formatting, layout, ShellCheck, and
+  the whitespace check passed.
+- With `AXIOM_NET_PORT=50141` on QEMU 11.1.2,
+  `tools/test-serial.sh serial-input udev-negative breakpoint smp-unmap`
+  passed 4 cases over 12 boots. `tools/test-serial.sh --release serial-input`
+  passed both boots.
+- Three debug runs of `tools/test-serial.sh serial-input` with QEMU 8.2.2
+  and `AXIOM_TEST_TIMEOUT=240` passed six boots, including all three panic
+  exits.
+- Six wrong kernels failed as expected. The restored copy passed both
+  `serial-input` boots and produced an identical initramfs.
+
 ## M43 Linux compatibility, steps 5 and 6
 
 Complete. The Linux ELF policy checks static x86-64 executables and static
