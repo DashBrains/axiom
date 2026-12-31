@@ -86,7 +86,7 @@ pub(crate) enum Event {
     FaultReadable,
     /// The closed port has passed its stopped threads on.
     FaultClosed,
-    /// The stopped thread was answered and can resume.
+    /// The stopped thread was answered. A copy rechecks its ticket.
     FaultResume,
     /// The reset of a device ended.
     Device,

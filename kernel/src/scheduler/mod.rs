@@ -598,6 +598,7 @@ pub(crate) fn members(threads: ThreadSet) -> [Option<Member>; USER_THREADS] {
     feature = "test-udev-negative",
     feature = "test-udev-set",
     feature = "test-timers",
+    feature = "test-tickets-negative",
     feature = "test-waitset"
 ))]
 pub(crate) fn refuse_page(threads: ThreadSet) {

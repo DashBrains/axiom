@@ -664,7 +664,8 @@ the `abi`/`handle-table` host tests check these rules.
     `USER_ACCESSIBLE` pages only in the limits of their own space. Every
     kernel mapping, the heap, and the physical alias stay supervisor-only.
   - Address-space operations check the target's limits. Syscall buffers
-    and atomic words check the caller's. The range calculation checks for
+    and atomic words check the caller's. A ticketed copy also checks the
+    stopped process's range against that process's limits. The range calculation checks for
     overflow and permits an empty buffer at the exclusive end.
 - **U2 — W^X holds for each user mapping.** User code pages are present,
   user, and executable, with no write permission. Registers of a device are
@@ -747,6 +748,9 @@ the `abi`/`handle-table` host tests check these rules.
   syscall number, so a foreign thread never reaches native dispatch and reports
   a system call event instead. `tickets` and `tickets-negative` check foreign
   creation, traps, and refusal order.
+  A ticketed copy checks the caller's buffer before looking up its ticket.
+  The live ticket authorizes access to the stopped foreign process, so the
+  kernel checks the remote mapping only after it finds that ticket.
   The calls for devices are in ADR 0060, and `udev-negative` checks them. Those of the two calls for
   a word are in ADR 0061, and `futex` checks them. `object_wait` has the other exception.
   The conditions decide which right it needs and whether the object supports them, so
@@ -771,6 +775,10 @@ the `abi`/`handle-table` host tests check these rules.
     ranges, because only then their access is known.
   - A round that copies a record or an array first checks the handles among the
     arguments again, as every other round does.
+  - A ticketed copy checks every page in both spaces before the first store.
+    It reads its source into a kernel buffer owned by `OBJECTS`, then writes its
+    destination through the physical mapping. A failure stores no bytes.
+    Running threads can still access shared memory during a successful copy.
   - `atomic_wait` reads its word in one atomic load of four bytes, through the same
     physical mapping. It settles a wait for the page differently: a page that has
     come is used also after the deadline, so another value of the word ends the call
@@ -1290,6 +1298,10 @@ rules.
   - A fault wait registers at the stopped thread in the same hold that joins
     the port. A valid resume removes the ticket and wakes that thread. A pass
     or unbind can move the report while the thread stays asleep.
+  - A copy that waits with a ticket registers at the stopped thread and at
+    both address spaces. It wakes when that ticket is answered or withdrawn,
+    either address space changes, or the receiver closes. The next round starts
+    with the handle check and resolves the ticket again.
   - A registration names an object and not a handle, so it goes away even if the
     handle was closed meanwhile. A page or an unfinished change is waited for at
     its own address space. Ending a process wakes those who wait at its address

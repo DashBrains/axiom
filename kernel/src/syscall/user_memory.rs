@@ -146,7 +146,7 @@ pub(super) enum Stop {
     /// The call fails.
     Failed(AxiomError),
     /// A page is absent. The caller waits until it arrives or is refused.
-    AbsentPage,
+    AbsentPage(ObjectId),
     /// A range is in an unfinished change. The caller waits for its end.
     ChangingRange(ObjectId),
     /// The call waits for an event. The round has registered for it with
@@ -172,7 +172,7 @@ pub(super) struct Round<'a> {
     pub(super) memory: UserMemory,
 }
 
-/// The caller's address space during one round.
+/// One address space during a round.
 pub(super) struct UserMemory {
     space: ObjectId,
     root: u64,
@@ -193,6 +193,32 @@ enum Presence {
 }
 
 impl UserMemory {
+    fn new(space: ObjectId, (root, deadline, outcome): (u64, u64, Option<AxiomError>)) -> Self {
+        Self {
+            space,
+            root,
+            deadline,
+            outcome,
+            page_absent: Cell::new(false),
+            range_changing: Cell::new(false),
+        }
+    }
+
+    /// Checks buffers in another process in the same round and under the same lock.
+    pub(super) fn for_process(
+        &self,
+        arena: &ObjectArena,
+        process: ObjectId,
+    ) -> Result<Self, AxiomError> {
+        let space = process::address_space_id(arena, process)?;
+        let root = arena
+            .get(space)
+            .map_err(arena_error)?
+            .as_address_space()?
+            .root();
+        Ok(Self::new(space, (root, self.deadline, self.outcome)))
+    }
+
     /// Checks that `buffer` lies in the user window and that each of its
     /// pages is mapped with the access its direction needs. An absent page
     /// is no error here: [`ready`](Self::ready) reports it, after every other
@@ -363,7 +389,7 @@ impl UserMemory {
         }
 
         if space == self.space && self.page_absent.get() {
-            Stop::AbsentPage
+            Stop::AbsentPage(space)
         } else {
             Stop::ChangingRange(space)
         }
@@ -578,20 +604,13 @@ fn run<R>(
             arena,
             handles,
             wait,
-            memory: UserMemory {
-                space,
-                root,
-                deadline,
-                outcome,
-                page_absent: Cell::new(false),
-                range_changing: Cell::new(false),
-            },
+            memory: UserMemory::new(space, (root, deadline, outcome)),
         }))
     })?;
     match stop {
         Ok(result) => Ok(result),
         Err(Stop::Failed(error)) => Err(error.into()),
-        Err(Stop::AbsentPage) => {
+        Err(Stop::AbsentPage(space)) => {
             scheduler::expect_page(deadline);
             wait.register(arena, (space, Event::Page));
             Err(Pause::Park(Block::page(deadline)))

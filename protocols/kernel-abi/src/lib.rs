@@ -813,6 +813,8 @@ pub mod syscall {
     pub const FAULT_RECEIVE: u64 = PROVISIONAL + 50;
     /// Answers a report with a ticket and an action.
     pub const FAULT_ANSWER: u64 = PROVISIONAL + 51;
+    pub const FAULT_MEMORY_READ: u64 = PROVISIONAL + 52;
+    pub const FAULT_MEMORY_WRITE: u64 = PROVISIONAL + 53;
     /// Largest `length` accepted by `random`.
     pub const MAX_RANDOM: u64 = 256;
     /// Largest `length` accepted by `write` and `read`.
@@ -1506,8 +1508,10 @@ mod tests {
                 syscall::FAULT_BIND,
                 syscall::FAULT_RECEIVE,
                 syscall::FAULT_ANSWER,
+                syscall::FAULT_MEMORY_READ,
+                syscall::FAULT_MEMORY_WRITE,
             ],
-            [112, 113, 114, 115]
+            [112, 113, 114, 115, 116, 117]
         );
         assert_eq!(syscall::MAX_RANDOM, 256);
         assert_eq!(syscall::VECTOR, 0x80);
@@ -1578,9 +1582,9 @@ mod tests {
         for retired in RETIRED {
             assert!(!numbers.contains(&retired), "{retired} is used again");
         }
-        assert_eq!(numbers.len(), 79);
+        assert_eq!(numbers.len(), 81);
         assert_eq!(numbers.first(), Some(&syscall::WRITE));
-        assert_eq!(numbers.last(), Some(&syscall::FAULT_ANSWER));
+        assert_eq!(numbers.last(), Some(&syscall::FAULT_MEMORY_WRITE));
     }
 
     #[test]

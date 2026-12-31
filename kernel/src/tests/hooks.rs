@@ -401,6 +401,7 @@ impl Space {
         feature = "test-msg-negative",
         feature = "test-msg-call",
         feature = "test-threads-negative",
+        feature = "test-tickets-negative",
         feature = "test-udev-negative",
         feature = "test-udev-set",
         feature = "test-timers",

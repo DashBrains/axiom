@@ -170,11 +170,12 @@ process. `cargo test -p process-builder` checks the ELF plan, validation order,
 and how the record fits in memory.
 
 Run `tools/test-serial.sh tickets tickets-negative` to exercise foreign
-processes in ABI 1.24. `tickets` runs ring-3 programs (`foreign-service` and
+processes and ticketed memory copies in ABI 1.25. `tickets` runs ring-3 programs (`foreign-service` and
 `foreign-launcher`, binaries of `user-threadtest`) to serve a foreign child's
 start, 100 `int 0x80` system calls, a page fault, vector and base preservation,
 a second thread in the running child, a second child started from the first's
-registers, and separate launcher-to-service handoff. It also checks server
+registers, and separate launcher-to-service handoff. The service reads a child's
+write buffer through the ticket and writes back a result the child checks. It also checks server
 death across six lifecycle stages, a closed port with a held reaper, a server
 waiting for a held foreign child with zero reaper steps, server or port closure
 between the two holds of `process_create`, server chains, `OUTLIVE_HANDLES`,
@@ -184,7 +185,9 @@ for `process_install`, `fault_bind`, `thread_start`, and `fault_answer`, wide
 foreign address limits and the 515-table budget, and the trap matrix across
 `syscall`, `int 0x80`, `sysenter`, `int3`, `int1`, another `int`, and a far
 call in both foreign and native processes with `TF`, `NT`, `AC`, and `DF` set,
-after `mov ss`, and from the last mapped bytes.
+after `mov ss`, and from the last mapped bytes. It checks copy refusal order,
+the 8,192-byte bound, all-or-nothing writes, overlapping aliases, changes in
+either address space, and invalidation of a ticket during a wait.
 
 Measured on x86-64 QEMU 11.1.2 for the foreign-process paths in `tickets`
 (16,384-byte kernel stack):

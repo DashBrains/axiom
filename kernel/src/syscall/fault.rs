@@ -2,16 +2,18 @@
 //! in every round before a report or answer takes effect.
 
 use crate::arch::user::{Registers, check_answer};
-use abi::fault::{END_THREAD, FaultAnswer, FaultReport, PASS, RESUME};
+use abi::fault::{END_THREAD, FaultAnswer, FaultReport, MAX_MEMORY_COPY, PASS, RESUME};
 use abi::{AxiomError, ObjectKind, Rights};
 use fault_port::{Look, Mode};
 use handle_table::Access;
 use object_arena::ObjectId;
 
-use super::user_memory::{Read, Stop, UserBuffer, Write, complete};
+use super::user_memory::{
+    CheckedBuffer, Direction, PagesPresent, Read, Stop, UserBuffer, Write, complete,
+};
 use super::{user_handle, with_own_handles};
 use crate::objects::fault_port::{self as ports, Port, Target};
-use crate::objects::wait::CallError;
+use crate::objects::wait::{CallError, Event};
 use crate::objects::{Object, ProcessHandles, arena_error, drop_reference};
 use crate::process;
 
@@ -77,7 +79,7 @@ pub(super) fn bind(caller: ObjectId, target_value: u64, port: u64) -> Result<u64
 }
 
 /// Checks the pointer and size pair before either buffer is accessed.
-fn registers_buffer<D: super::user_memory::Direction>(
+fn registers_buffer<D: Direction>(
     pointer: u64,
     size: u64,
 ) -> Result<Option<UserBuffer<D>>, AxiomError> {
@@ -154,7 +156,10 @@ pub(super) fn answer(caller: ObjectId, receiver: u64, pointer: u64) -> Result<u6
             return Err(error.into());
         }
         let mut bytes = [0; FaultAnswer::SIZE];
-        let present = round.memory.pages_present().ok_or(Stop::AbsentPage)?;
+        let present = round
+            .memory
+            .pages_present()
+            .ok_or(Stop::AbsentPage(round.memory.space()))?;
         source.read_to(&present, &mut bytes)?;
         let answer = FaultAnswer::decode(&bytes);
         awaited_registers = true;
@@ -213,8 +218,110 @@ fn read_answer_registers(
         return Err(error.into());
     }
     let mut bytes = [0; Registers::SIZE];
-    let present = round.memory.pages_present().ok_or(Stop::AbsentPage)?;
+    let present = round
+        .memory
+        .pages_present()
+        .ok_or(Stop::AbsentPage(round.memory.space()))?;
     source.read_to(&present, &mut bytes)?;
     *registers = Some(Registers::decode(&bytes));
     Ok(())
+}
+
+pub(super) fn read_memory(caller: ObjectId, args: [u64; 5]) -> Result<u64, CallError> {
+    copy_memory(
+        caller,
+        args,
+        |(own, own_pages), (remote, remote_pages), scratch| {
+            transfer((remote, remote_pages), (own, own_pages), scratch);
+        },
+    )
+}
+
+pub(super) fn write_memory(caller: ObjectId, args: [u64; 5]) -> Result<u64, CallError> {
+    copy_memory(caller, args, |own, remote, scratch| {
+        transfer(own, remote, scratch)
+    })
+}
+
+type ReadyBuffer<'a, D> = (&'a CheckedBuffer<'a, D>, &'a PagesPresent<'a>);
+
+fn copy_memory<Own: Direction, Remote: Direction>(
+    caller: ObjectId,
+    args: [u64; 5],
+    transfer: impl Fn(ReadyBuffer<'_, Own>, ReadyBuffer<'_, Remote>, &mut [u8]),
+) -> Result<u64, CallError> {
+    let [receiver, ticket, remote, own, length] = args;
+    let receiver = user_handle(receiver)?;
+    let access = Access::new(ObjectKind::FaultPort, Rights::READ);
+
+    complete(caller, |round| {
+        let port = ports::port_id(round.handles.get(receiver, access)?);
+        if length == 0 || own.checked_add(length).is_none() || remote.checked_add(length).is_none()
+        {
+            return Err(AxiomError::InvalidArgument.into());
+        }
+        let own = UserBuffer::<Own>::with_limit(own, length, u64::from(MAX_MEMORY_COPY))?;
+        let remote = UserBuffer::<Remote>::with_limit(remote, length, u64::from(MAX_MEMORY_COPY))?;
+        let own = round.memory.check(round.arena, &own)?;
+
+        let Look::Held { thread, mode } = fault_port::look(round.arena, port, ticket) else {
+            return Err(AxiomError::NotFound.into());
+        };
+        if mode == Mode::Native {
+            return Err(AxiomError::Unsupported.into());
+        }
+        let thread = ports::thread_object(thread);
+        let process = process::thread_ref(round.arena, thread)?.process;
+        let remote_memory = round.memory.for_process(round.arena, process)?;
+        let remote = remote_memory.check(round.arena, &remote).map_err(|error| {
+            if error == AxiomError::InvalidArgument {
+                AxiomError::AccessDenied
+            } else {
+                error
+            }
+        })?;
+
+        let pages = round
+            .memory
+            .ready()
+            .and_then(|own| Ok((own, remote_memory.ready()?)));
+        let (own_pages, remote_pages) = match pages {
+            Err(stop @ (Stop::AbsentPage(space) | Stop::ChangingRange(space))) => {
+                // The round loop registers at the space whose page it needs.
+                let other = if space == round.memory.space() {
+                    remote_memory.space()
+                } else {
+                    round.memory.space()
+                };
+                if other != space {
+                    round.wait.register(round.arena, (other, Event::Page));
+                }
+                round
+                    .wait
+                    .register(round.arena, (thread, Event::FaultResume));
+                return Err(stop);
+            }
+            result => result?,
+        };
+
+        transfer(
+            (&own, &own_pages),
+            (&remote, &remote_pages),
+            &mut round.arena.ticket_copy,
+        );
+        Ok(0)
+    })
+}
+
+fn transfer(
+    (source, source_pages): ReadyBuffer<'_, Read>,
+    (destination, destination_pages): ReadyBuffer<'_, Write>,
+    scratch: &mut [u8],
+) {
+    let bytes = scratch
+        .get_mut(..source.len())
+        .unwrap_or_else(|| panic!("validated ticket copy exceeds scratch space"));
+    // Stage every input byte before a store can change an aliased source page.
+    source.read_part(source_pages, (0, bytes));
+    destination.write_validated(destination_pages, bytes);
 }
