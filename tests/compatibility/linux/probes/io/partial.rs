@@ -101,21 +101,28 @@ fn write_vectors(edge: u64) {
 
 fn directory_records() {
     let dir = fd(DIR, 0x10000);
-    let mut record = [0; 24];
-    let buf = addr(record.as_mut_ptr());
+    let mut records = [[0_u8; 24]; 3];
+    let buf = addr(records.as_mut_ptr());
     result(
         "getdents buffer one byte short",
         call(GETDENTS64, [dir, buf, 23]),
     );
-    for name in ["dot", "dotdot", "data"] {
-        result(name, call(GETDENTS64, [dir, buf, record.len() as u64]));
-        // Each buffer is initialized before reading; Linux can leave tail padding untouched.
+    let mut lengths = [0; 3];
+    for (record, length) in records.iter_mut().zip(&mut lengths) {
+        // Each buffer is zeroed before reading; Linux can leave tail padding untouched.
+        *length = call(GETDENTS64, [dir, addr(record.as_mut_ptr()), 24]);
+    }
+
+    // Linux promises no order. ext4 sorts by a hash that differs between file systems.
+    records.sort_unstable_by(|a, b| a.get(16..).cmp(&b.get(16..)));
+    for ((name, length), record) in ["dot", "dotdot", "data"].iter().zip(lengths).zip(&records) {
+        result(name, length);
         result(
             "dirent reclen, type and name",
             Hex(record.get(16..).unwrap_or_default()),
         );
-        record.fill(0);
     }
+
     result("getdents EOF", call(GETDENTS64, [dir, buf, 24]));
     result("close dirent source", call(CLOSE, [dir, 0, 0]));
 }
