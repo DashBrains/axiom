@@ -1,5 +1,92 @@
 # Axiom status
 
+## M37 waits and clocks, step 7
+
+Complete. A wait set can have timers. A program adds an entry with the condition 16, a deadline, and a
+period, and no handle. Such an entry is due once, or first at the deadline and then after each period.
+The event has the number of times the timer was due since the last one, so a program that was late gets
+one event, and the times stay on their grid. `wait_set_add`, `wait_set_change`, and `wait_set_remove`
+take timers with the records that they already had. No call is new. The ABI version is 1.13.
+
+A set keeps its timers in a heap by deadline, and a thread that waits parks until the first one at the
+latest. An add or a change that makes the first deadline earlier wakes the threads of the set. There is
+no list of all timers, and the timer interrupt does no work for them.
+
+Changed files:
+
+- `kernel/wait-set/src/timer.rs` is new and has the heap and the arithmetic of the times. `set.rs`,
+  `scan.rs`, and `watchers.rs` there have the second form of an entry, still without `unsafe` code.
+  `src/tests/timers.rs` compares them with a plain list in random orders.
+- `kernel/src/syscall/wait_set.rs` decodes the two forms, reads the clock once in each round, and
+  chooses how long a thread parks. `kernel/src/objects/wait_set.rs` has the new size in its comments.
+- `protocols/kernel-abi/` has the constant `TIMER` and the version. `runtime/native/` has the types
+  `Timer` and `TimerEntry`, `WaitSet::add_timer`, `change_timer`, and `remove_timer`, and
+  `Event::times_due`.
+- `kernel/src/tests/timers/` and `tests/kernel/threadtest/src/timers.rs` are new. The program
+  `wait-sets` does their jobs. `kernel/src/tests/set_client.rs` is new too and has the calls that
+  `waitset` and `timers` share. `kernel/src/scheduler/`, `kernel/src/objects/reaper.rs`, and `hooks.rs`,
+  `deadlines.rs`, `processes.rs`, and `proxy.rs` in the tests offer their hooks to the new case.
+- `kernel/Cargo.toml`, `tools/build-image.sh`, and `tools/test-serial.sh` have the case.
+- ADR 0061, the invariants with W2 to W4, the architecture, the design, the development guide, and the
+  README follow the change.
+
+Decisions:
+
+- The heap is a second array in the set, with two bytes for each entry. `wait_set_create` takes it with
+  the slots, so no add fails for want of memory. A slot still has 64 bytes, because an entry has either
+  the fields of an object or those of a timer.
+- A thread is woken only if the first deadline of the set becomes earlier. ADR 0061 has the reason why
+  no other change can leave a thread asleep past a timer.
+- One round has one time for the timers and for the deadline of the call. A timer that is due at the
+  deadline is reported, and the call does not time out.
+- A timer that was due once is paused after its report, as if its deadline were all ones. A change
+  starts it again.
+- A record that mixes the two forms, such as a timer with a handle or with a flag, returns
+  `InvalidArgument`.
+- No dependency was added.
+
+Measurements:
+
+- The release kernel has 1,021,384 bytes. It had 1,018,336 before.
+- A slot of a set has 64 bytes, and its place in the heap 2. A set has another 96 bytes (72 before).
+  Twelve sets with all 8,192 entries took 541,824 bytes of the heap (525,232 before). Beside the
+  largest load of `limits`, 971,200 bytes stay free.
+- In debug, `wait_set_wait` took 5,808 bytes of kernel stack (5,792 before), `wait_set_change` 4,736 and
+  `wait_set_create` 4,584 (4,664 and 4,408 before), and `wait_set_add` 4,664 as before.
+- The longest hold has 128 looks and 64 reports. It moves timers through the heap 128 times at most, for
+  example 64 that are due and then get their next time. In three runs of `timers` in release under emulation the longest round took 0.9 ms,
+  and the longest step of 64 entries at the end of a set 0.13 ms. In debug they took 5.7 ms and 0.22 ms.
+
+Changed expectations:
+
+- `abi-version` reads version 1.13 in the refusals of the loader.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p abi -p wait-set -p object-arena` passed 130 tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases`
+  and all kernel test features together. Clippy passed for the programs on their own target and for the
+  ARM64 kernel.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
+  `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and
+  `tools/check-programs.sh` passed.
+- These cases passed in debug: `timers`, `waitset`, `futex`, `clock`, `sched`, `stop`, `delegate-end`,
+  `limits`, `netd`, `services`, `abi-version`, `threads`, and `last-close`. `timers` and `waitset`
+  passed in release.
+- 51 mistakes, each made alone in a copy, all failed `timers`. 6 of them stopped it until its time limit
+  instead of failing a check.
+- The full suites are left to the hosted CI.
+
+Limits:
+
+- A timer is as exact as the tick of 10 ms. A period below that makes a timer due at each tick.
+- Interrupts and devices cannot be in a set yet. `netd` and `wcd` do not use sets yet.
+- A second reading of the clock within one round would not fail a check, because the test clock stands
+  still in a round. That there is only one comes from reading the code.
+- One CPU ran.
+
+The next step, `netd` and `wcd` with wait sets, has not started.
+
 ## M37 waits and clocks, step 6
 
 Complete. A thread can wait for many objects at once with a wait set. `wait_set_create`,

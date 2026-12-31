@@ -118,7 +118,7 @@ close a handle meanwhile, and the call sees it. File calls and frame sends do th
 device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.12 can create memory objects and map, reserve,
+A program built for ABI version 1.13 can create memory objects and map, reserve,
 protect, unmap, and query ranges of its own address space. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -288,6 +288,13 @@ out in groups of 64, after those of sets that were closed before it. The reaper 
 thread has to stop. The crate `wait-set` has
 the lists, `objects/wait_set.rs` the object, its limits, and its end, and `syscall/wait_set.rs` the
 calls. [Wait sets](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#wait-sets)
+
+ABI 1.13 adds timers to the sets. A timer is an entry that names a time of the monotonic clock and a
+period instead of an object. Its event says how many times it was due since the last one. Each set has a
+heap of its timers by deadline, in memory that it takes when it is made. A thread that waits parks
+until the first timer at the latest, and then moves the timers that are due to the back of the ready
+list itself. So the kernel has no list of all timers, and the timer interrupt does nothing for them.
+[Timers](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#timers)
 
 `wait_any` watches up to eight read handles on channels or the network device. It takes
 ticks from now.

@@ -393,6 +393,7 @@ impl Proxy {
     #[cfg(any(
         feature = "test-delegate-end",
         feature = "test-last-close",
+        feature = "test-timers",
         feature = "test-waitset"
     ))]
     pub(super) fn returned(&mut self) -> Result<u64, AxiomError> {

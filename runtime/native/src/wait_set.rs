@@ -1,21 +1,24 @@
-//! One wait for many objects (ADR 0061). The calls are provisional: a program
+//! One wait for many objects and timers (ADR 0061). The calls are provisional: a program
 //! that uses them runs only on a kernel of the ABI version it was built for.
 
+use core::time::Duration;
+
 use abi::conditions::Conditions;
-use abi::wait_set::{ONCE, SetEntry, SetEvent};
+use abi::wait_set::{ONCE, SetEntry, SetEvent, TIMER};
 use abi::{AxiomError, Handle, syscall as numbers};
 
 use crate::{Deadline, OwnedHandle, address, address_mut, count_from, handle_from, raw, syscall};
 
-/// A set of entries, each of which watches one object of this program. Dropping it
-/// removes them all. Several threads can use one set at the same time.
+/// A set of entries, each of which watches one object of this program or is a timer.
+/// Dropping it removes them all. Several threads can use one set at the same time.
 #[derive(Debug)]
 pub struct WaitSet {
     handle: OwnedHandle,
 }
 
-/// An entry of a set: the set, its number there, and the handle that it was added
-/// with. It is of no use for another set.
+/// An entry for an object: the set, its number there, and the handle that it was added
+/// with. It is of no use for another set. A timer is a [`TimerEntry`], so neither can
+/// take the place of the other.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WaitEntry {
     set: Handle,
@@ -31,7 +34,41 @@ impl WaitEntry {
     }
 }
 
-/// What an entry watches and reports.
+/// A timer in a set: the set, and the number of the timer there. It is of no use for
+/// another set.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TimerEntry {
+    set: Handle,
+    number: u64,
+}
+
+impl TimerEntry {
+    /// As [`WaitEntry::number`]. No two entries of a set have the same number, also
+    /// not a timer and one of an object. Two sets can have the same numbers.
+    pub const fn number(&self) -> u64 {
+        self.number
+    }
+}
+
+/// When a timer is due. It has one event for all the times since the last one, however
+/// late the program is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Timer {
+    /// Any value. Each event of the timer has it.
+    pub key: u64,
+    /// The first time. With [`Deadline::PASSED`] it is due at once, and with
+    /// [`Deadline::NEVER`] only after a change. The times of a period count from here, so
+    /// with [`Deadline::PASSED`] they count from the start of the clock. Use
+    /// [`Deadline::after`] for one that starts now.
+    pub first: Deadline,
+    /// The time from one to the next. They stay on this grid, so an event that comes
+    /// late does not move those after it. [`Duration::ZERO`] is a timer that is due
+    /// once, until [`WaitSet::change_timer`] starts it again. A time that the clock
+    /// cannot reach never comes.
+    pub period: Duration,
+}
+
+/// What an entry for an object watches and reports.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Interest {
     /// Any value. Each event of the entry has it.
@@ -43,19 +80,20 @@ pub struct Interest {
     pub is_once: bool,
 }
 
-/// One entry for which a watched condition holds. [`WaitSet::wait`] fills an array of
-/// them, which starts out with the default.
+/// One entry for which a watched condition holds, or a timer that was due.
+/// [`WaitSet::wait`] fills an array of them, which starts out with the default.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Event(SetEvent);
 
 impl Event {
-    /// The key of the entry, as in [`Interest::key`].
+    /// The key of the entry, as in [`Interest::key`] and [`Timer::key`].
     pub const fn key(&self) -> u64 {
         self.0.key
     }
 
-    /// The number of the entry, as in [`WaitEntry::number`].
+    /// The number of the entry, as in [`WaitEntry::number`] and
+    /// [`TimerEntry::number`].
     pub const fn entry(&self) -> u64 {
         self.0.entry
     }
@@ -64,6 +102,16 @@ impl Event {
     /// [`object_wait`](crate::object_wait), this is a hint.
     pub const fn holds(&self, condition: Conditions) -> bool {
         self.0.conditions & condition.bits() == condition.bits()
+    }
+
+    /// How many times a timer was due since its last event: at least 1. `None` for an
+    /// entry of an object.
+    pub const fn times_due(&self) -> Option<u64> {
+        if self.0.conditions == TIMER {
+            Some(self.0.value)
+        } else {
+            None
+        }
     }
 }
 
@@ -99,15 +147,24 @@ impl WaitSet {
     pub fn add(&self, object: Handle, interest: Interest) -> Result<WaitEntry, AxiomError> {
         let set = self.handle.as_handle()?;
 
-        syscall(
-            numbers::WAIT_SET_ADD,
-            [raw(set), address(&[record(object, interest)]), 0, 0, 0],
-        )
-        .map(|number| WaitEntry {
-            set,
-            number,
-            object,
-        })
+        self.add_record(record(object, interest))
+            .map(|number| WaitEntry {
+                set,
+                number,
+                object,
+            })
+    }
+
+    /// Adds a timer. It needs no object and no handle.
+    ///
+    /// # Errors
+    ///
+    /// `OutOfMemory` if the set is full.
+    pub fn add_timer(&self, timer: Timer) -> Result<TimerEntry, AxiomError> {
+        let set = self.handle.as_handle()?;
+
+        self.add_record(timer_record(timer))
+            .map(|number| TimerEntry { set, number })
     }
 
     /// Changes what the entry watches and reports, and arms it again. If a condition
@@ -118,12 +175,22 @@ impl WaitSet {
     /// The errors of [`add`](Self::add) except `OutOfMemory`, `InvalidArgument` for an
     /// entry of another set, and `NotFound` if the entry is gone.
     pub fn change(&self, entry: WaitEntry, interest: Interest) -> Result<(), AxiomError> {
-        let record = [record(entry.object, interest)];
-        syscall(
-            numbers::WAIT_SET_CHANGE,
-            [self.raw_of(entry)?, entry.number, address(&record), 0, 0],
+        change_record(
+            self.raw_of(entry.set)?,
+            entry.number,
+            record(entry.object, interest),
         )
-        .map(|_| ())
+    }
+
+    /// Gives a timer another key and other times. No later wait reports a time from
+    /// before, also not one that has passed without an event.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` for a timer of another set, and `NotFound` if the timer is
+    /// gone.
+    pub fn change_timer(&self, entry: TimerEntry, timer: Timer) -> Result<(), AxiomError> {
+        change_record(self.raw_of(entry.set)?, entry.number, timer_record(timer))
     }
 
     /// Removes an entry. No later wait reports it.
@@ -133,11 +200,17 @@ impl WaitSet {
     /// `InvalidArgument` for an entry of another set, and `NotFound` if the entry is
     /// gone.
     pub fn remove(&self, entry: WaitEntry) -> Result<(), AxiomError> {
-        syscall(
-            numbers::WAIT_SET_REMOVE,
-            [self.raw_of(entry)?, entry.number, 0, 0, 0],
-        )
-        .map(|_| ())
+        remove_number(self.raw_of(entry.set)?, entry.number)
+    }
+
+    /// Removes a timer. No later wait reports it, also not if it was due before.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` for a timer of another set, and `NotFound` if the timer is
+    /// gone.
+    pub fn remove_timer(&self, entry: TimerEntry) -> Result<(), AxiomError> {
+        remove_number(self.raw_of(entry.set)?, entry.number)
     }
 
     /// Blocks until an entry has something to report, and returns as many events as
@@ -170,19 +243,38 @@ impl WaitSet {
         events.get(..count).ok_or(AxiomError::InvalidArgument)
     }
 
+    fn add_record(&self, record: SetEntry) -> Result<u64, AxiomError> {
+        syscall(
+            numbers::WAIT_SET_ADD,
+            [self.raw()?, address(&[record]), 0, 0, 0],
+        )
+    }
+
     fn raw(&self) -> Result<u64, AxiomError> {
         self.handle.as_handle().map(raw)
     }
 
-    /// The set, for a call about its `entry`.
-    fn raw_of(&self, entry: WaitEntry) -> Result<u64, AxiomError> {
+    /// The set, for a call about an entry that is in the set `owner`.
+    fn raw_of(&self, owner: Handle) -> Result<u64, AxiomError> {
         let set = self.handle.as_handle()?;
-        if entry.set != set {
+        if owner != set {
             return Err(AxiomError::InvalidArgument);
         }
 
         Ok(raw(set))
     }
+}
+
+fn change_record(set: u64, number: u64, record: SetEntry) -> Result<(), AxiomError> {
+    syscall(
+        numbers::WAIT_SET_CHANGE,
+        [set, number, address(&[record]), 0, 0],
+    )
+    .map(|_| ())
+}
+
+fn remove_number(set: u64, number: u64) -> Result<(), AxiomError> {
+    syscall(numbers::WAIT_SET_REMOVE, [set, number, 0, 0, 0]).map(|_| ())
 }
 
 fn record(object: Handle, interest: Interest) -> SetEntry {
@@ -196,6 +288,18 @@ fn record(object: Handle, interest: Interest) -> SetEntry {
         key,
         conditions: conditions.map_or(0, Conditions::bits),
         flags: if is_once { ONCE } else { 0 },
+        ..SetEntry::default()
+    }
+}
+
+fn timer_record(timer: Timer) -> SetEntry {
+    let Timer { key, first, period } = timer;
+    SetEntry {
+        key,
+        conditions: TIMER,
+        deadline: first.to_raw(),
+        // The next time after a longer period does not fit the clock either.
+        period: u64::try_from(period.as_nanos()).unwrap_or(u64::MAX),
         ..SetEntry::default()
     }
 }

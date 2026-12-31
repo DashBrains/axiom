@@ -4,7 +4,8 @@
 //! - **Owner:** a set belongs to the process that made it, because its entries
 //!   name handles of that process. No message can carry one.
 //! - **References:** an entry has none. It goes in the hold that takes its handle
-//!   out of the table ([`super::take_handle`]), so the object outlives it.
+//!   out of the table ([`super::take_handle`]), so the object outlives it. A timer
+//!   names no object, and goes with the set at the latest.
 //! - **The end:** the hold that drops the last handle closes the set and puts it at the
 //!   end of the list here. The `close` then takes entries out of the lists of their
 //!   objects, [`STEP`] in each hold and the first set first, until its own set is gone.
@@ -28,7 +29,7 @@ use crate::ipc::calls::allocate_one;
 use crate::scheduler::ThreadSet;
 use crate::synchronization::{Lock, LockName};
 
-/// The most entries that all sets together have room for: 512 KiB of the heap.
+/// The most entries that all sets together have room for: 528 KiB of the heap.
 const ALL_ENTRIES: usize = 8192;
 /// The most entries that one hold takes out of a closed set.
 pub(super) const STEP: usize = 64;

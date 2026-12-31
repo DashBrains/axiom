@@ -18,7 +18,8 @@ deadlines of provisional calls are points on the monotonic clock, in nanoseconds
 | 256 handles, 1,024 objects, and the limit of 128 open files and directories under `/disk` ([Limits](#limits)) | Decided here and built. No call and no record changes, so the version stays 1.11. |
 | [The end of a process](#when-a-process-ends) in several holds, without wait sets | Decided here and built, in the order of [ADR 0063](0063-delegated-process-control.md#the-end-of-a-process). No call and no record changes, so the version stays 1.11. |
 | [Wait sets](#wait-sets) with channels, processes, threads, and the network device | Decided here and built, with the kind 24 and the numbers 102 to 106 in ABI version 1.12. The runtime has the type `WaitSet`. |
-| [Timers](#timers) in sets, and everything else below, unless a row names other work | Decided here, not built |
+| [Timers](#timers) in sets | Decided here and built, as entries with the condition 16, in ABI version 1.13. No call is new. The runtime has the types `Timer` and `TimerEntry`. |
+| The services in sets, and everything else below, unless a row names other work | Decided here, not built |
 | The conditions of interrupts, and devices and interrupts in sets | Later in the same work, after [ADR 0060](0060-device-access-from-user-space.md) has built the interrupt objects |
 | The clock object, `clock_set`, and reading clock 3 | Later, with the move of the clock to a service in the Service boundary stage |
 | The conditions of jobs, domains, fault ports, and record queues | Later, with the work that builds each object |
@@ -303,7 +304,7 @@ allows copies in the same process. There is no `TRANSFER`. A set belongs to the 
 it, because its entries name handles of that process. So no set can lie in a queue and close a
 cycle.
 
-**The sets of one process have at most 2,048 entries, and all sets together 8,192**, which is 512
+**The sets of one process have at most 2,048 entries, and all sets together 8,192**, which is 528
 KiB of the 4 MiB heap. The capacity counts, not the use. Until jobs charge for entries, four
 programs together can use up this allowance for all programs.
 
@@ -331,7 +332,7 @@ programs together can use up this allowance for all programs.
   conditions in the same hold. Threads that share a set use this, because otherwise two of them can
   get the same channel.
 - **A change** replaces everything except the handle, which has to be the same number as in the add.
-  An object never becomes a timer, or the reverse.
+  An object never becomes a timer, or the reverse. This is checked before the handle in the record.
 - **The number can come too late.** If another thread already waits on the set, it can get the event
   before this one has stored the entry number. A program that compares numbers adds the entry
   paused, stores the number, and then arms it with a change. A timer is added with the deadline all
@@ -344,8 +345,7 @@ programs together can use up this allowance for all programs.
 - **An interrupt has one entry.** While it exists, `interrupt_wait` with deadline 0 acknowledges as
   usual. Any other deadline returns `Busy` with no effect.
 - **What a set does not take yet.** A device returns `Unsupported` until [step 9](#order-of-work),
-  and `object_wait` stays the wait for it. The condition timer, and a deadline or a period that is not
-  0, return `InvalidArgument` until [step 7](#order-of-work).
+  and `object_wait` stays the wait for it.
 - **A set in a set** is refused with `WrongKind`. It would bring cycles and a walk of unknown depth
   into each send.
 
@@ -375,9 +375,14 @@ once. Today `wait_any` returns the first ready handle in the order of the array,
 never stops hides the ones behind it.
 
 **One round looks at 128 entries at most**, and moving a due timer to the ready list counts as one
-look. It can meet entries that were ready and are not any more. Each of them was put on the list by
-one change, and the round takes it off. If the round finds nothing to report and more is left, the
-call goes on in another hold without parking.
+look. When the timer's turn on the list comes, in the same round or in a later one, that is another
+look. A round can meet entries that were ready and are not any more. Each of them was put on the list
+by one change, and the round takes it off. If the round finds nothing to report and more is left, the
+call goes on in another hold without parking. So a set in which 128 timers are due needs a second hold
+before the first report, and one in which all 1,024 are due needs nine at most.
+
+**One round has one time.** It reads the clock once, for the timers and for the deadline of the call. A
+timer that is due at the deadline is therefore reported.
 
 **The pages of the array.** If an event is there and a page is absent, the call waits for the page,
 also after the deadline. Otherwise a program that only polls might never get the event. The events
@@ -482,8 +487,10 @@ periodic one is due at its deadline and after each period.
 - **One report for all that was missed.** The value of the event is the number of times the timer
   was due since the last report. A slow program gets one event with the value 5, not five events.
 - **The grid stays.** The next time is the last one plus the period, in nanoseconds and not in
-  ticks, so no period drifts. If the next time does not fit 64 bits, the timer is never due again.
-- **A one-shot timer is paused after its report**, and `wait_set_change` starts it again.
+  ticks, so no period drifts. If the next time does not fit 64 bits, or is all ones, the timer is
+  never due again.
+- **A one-shot timer is paused after its report**, as if its deadline were all ones, and
+  `wait_set_change` starts it again.
 - **Cancelling** is `wait_set_remove`, or a change to the deadline all ones. After either call
   returns, no wait reports the old time. A change also drops what was due and not reported. An event
   that was read before stays read.
@@ -491,7 +498,20 @@ periodic one is due at its deadline and after each period.
 
 A set keeps its timers in a heap by deadline. The thread that waits parks until the earliest of its
 own deadline and the first timer. So there is no global timer queue, and the interrupt handler does
-no work for a timer. A new earlier timer wakes the threads of the set.
+no work for a timer. An add or a change that makes the first deadline of the set earlier wakes the
+threads of the set, and no other one does.
+
+**No thread sleeps past a timer.** A thread that parks has found the ready list empty, so every timer
+that can pass is in the heap, and the thread parks until the first one at the latest. After that the
+first deadline becomes earlier only by an add or a change, which wake the thread, or because another
+thread reports a timer and gives it its next time. But that timer was due, so the first deadline had
+passed, and the thread that parked goes on as well. For the same reason a thread can put a timer on the
+ready list and then fail or end: every other thread was parked until that time at the latest.
+
+**An entry is in the heap or on a list, and never in both.** A timer knows its place in the heap, so a
+change and a remove take it out anywhere, in at most 11 levels. A timer that is never due is in
+neither. The slot of an entry has either what an object needs or what a timer needs, so it did not
+grow. The heap is an array of two bytes for each entry, which `wait_set_create` takes with the slots.
 
 **No slack and no shortest period.** Slack lets a kernel join deadlines that lie close together,
 which the tick does already. The reserved field can hold a slack when the clock gets finer. A period
@@ -668,11 +688,12 @@ whole budget of 2 MiB, 476,736 bytes would still be free. The bytes of all messa
 of 1 MiB, which that load uses almost completely, so longer messages do not add to it. As many ends of old
 channels, which reserve their queues when they are made, need 2,427,328 bytes.
 
-**Memory for wait sets.** A slot of a set has 64 bytes, so 8,192 of them take 512 KiB, and each set has
-another 72 bytes. Twelve sets of four programs with all 8,192 entries took 525,232 bytes. Beside the
-largest load above, 987,792 bytes would still be free. If the files of the RAM root also took their
-whole budget, the heap would be too small by 48,496 bytes. `wait_set_create` takes its memory at once,
-so it is one of the calls that would return `OutOfMemory` then.
+**Memory for wait sets.** A slot of a set has 64 bytes, and its place in the heap of the timers 2, so
+8,192 entries take 528 KiB. Each set has another 96 bytes. Twelve sets of four programs with all 8,192
+entries took 541,824 bytes. Beside the largest load above, 971,200 bytes would still be free. If the
+files of the RAM root also took their whole budget, the heap would be too small by 65,088 bytes.
+`wait_set_create` takes its memory at once, so it is one of the calls that would return `OutOfMemory`
+then.
 
 These numbers leave out two things. An end that was used for a `channel_call` also has a record for 16
 calls, and memory objects have lists of their pages. The budgets of the RAM root, of messages, and of
@@ -693,7 +714,7 @@ the longest holds that this work adds. None covers a park, a page wait, or a wai
 
 | Hold | At most |
 | --- | --- |
-| A round of `wait_set_wait` | 128 looks, and 64 events with 2 KiB to copy |
+| A round of `wait_set_wait` | 128 looks, and 64 events with 2 KiB to copy. A timer that a look moves to the ready list, or that is reported, moves through 11 levels of the heap. |
 | A change of one object, such as a send, and an add | A walk of 128 entries, and one wake of up to 32 threads |
 | A send or a call that moves 8 channel ends | For each end, a walk of its 128 entries and of the 128 of its peer. With the peer of the channel itself 2,176 entries |
 | `atomic_wake`, and the end of a mapping | 32 waiting threads |
@@ -764,7 +785,7 @@ Every case passes after each step, and each step is right without the later ones
 | 4 | 256 handles, 1,024 objects, the limit under `/disk`. The heap in use with 1,024 objects is measured before step 6 relies on it. The end of a process in several holds is [step 2 of ADR 0063](0063-delegated-process-control.md#order-of-work), which says what this step keeps until then. | | `kernel/handle-table/`, `objects/mod.rs`, `reaper.rs`, `process/mod.rs`, `ipc/mod.rs`, `filesystem/`, `system/filesystem/vfs/`, `system/filesystem/fat32/`, new `tests/limits.rs`, tests that fill a table |
 | 5 | `object_wait` in place of `channel_wait`, with all callers and tests | 1 | new `syscall/object_wait.rs`, `syscall/ipc.rs`, `syscall/mod.rs`, `device.rs`, `messages.rs`, `process.rs`, `objects/wait.rs`, `objects/device.rs`, `ipc/mod.rs`, `process/mod.rs`, `scheduler/mod.rs`, `protocols/kernel-abi/`, `runtime/native/`, `tests/msg.rs`, `msg_negative.rs`, `shm.rs`, `shm_negative.rs`, `stop.rs`, `threads.rs`, `threads_beside.rs`, `user_copy.rs`, `deadlines.rs`, `last_close.rs`, `msg_call.rs`, `futex/mappings.rs`, `devices/`, `tools/test-serial.sh`, `docs/` |
 | 6 | Wait sets with channels, processes, threads, and the network device, and the case `waitset` | 4, 5; step 2 of ADR 0063 | new crate `kernel/wait-set/` for the lists, new `objects/wait_set.rs`, new `objects/conditions.rs`, `objects/wait.rs`, `objects/mod.rs`, `device.rs`, `reaper.rs`, `process/mod.rs`, `ipc/mod.rs`, `scheduler/`, new `syscall/wait_set.rs`, `syscall/mod.rs`, `object_wait.rs`, `handles.rs`, `ipc.rs`, `messages.rs`, `message_call.rs`, `user_memory.rs`, `protocols/kernel-abi/`, `runtime/native/`, `kernel/Cargo.toml`, new `tests/waitset/`, `tools/check-layout.sh`, `tools/build-image.sh`, `tools/test-serial.sh`, a program in `tests/kernel/threadtest/` |
-| 7 | Timers in sets with their heap of deadlines, and the case `timers` | 6 | `kernel/wait-set/`, `objects/wait_set.rs`, `scheduler/mod.rs`, `syscall/wait_set.rs`, `runtime/native/`, `kernel/Cargo.toml`, `tools/test-serial.sh`, the test program |
+| 7 | Timers in sets with their heap of deadlines, and the case `timers` | 6 | `kernel/wait-set/`, `objects/wait_set.rs`, `syscall/wait_set.rs`, `protocols/kernel-abi/`, `runtime/native/`, `kernel/Cargo.toml`, `tools/test-serial.sh`, the test program |
 | 8 | `netd` and `wcd` move, and the runtime loses `wait_any` | 6 | `system/networking/netd/`, `system/utilities/wcd/`, `runtime/native/`, `tests/kernel/threadtest/src/floats.rs`, `tests/netd.rs`, `services.rs` |
 | 9 | Interrupts and devices in sets, and the conditions of interrupts | 6; steps 2a and 4 of ADR 0060 | `objects/device.rs`, `objects/wait_set.rs`, `scheduler/mod.rs`, `devices/message_interrupts.rs`, `arch/x86_64/serial.rs`, `arch/x86_64/interrupts.rs`, `syscall/device.rs` |
 
@@ -851,6 +872,8 @@ failure rows of its calls, with pairs where the first row wins.
 | `timers` | A one-shot timer fires into a set beside a channel. After the first report of a periodic one the clock jumps by 5.5 periods: one event with the value 5, and the next due time is on the grid. A period of 1.5 ticks stays on its grid for 100 periods. 200 timers with a period below one tick are all reported, and the call returns. | One event for each period, or a new grid from now. A next time in ticks |
 | `timers` | A change to an earlier time while a thread is parked, to a later one, to never, and of a timer that is already due. A remove between due and wait gives no event. | No wake of the parked thread. A due entry that stays on the list |
 | `timers` | 1,000 timers are added in shuffled order. Every third one is removed, and some are changed. Exactly the others come out, by deadline. A timer that is due at every tick and a channel that is always ready are both reported, with a count of 1. | A heap that loses an element after a remove. One of the two always first |
+| `timers` | Several threads wait on one set with one timer. Each time is an event for one of them, and the others wait for the next one. One thread finds the timer due and fails, because its page cannot be supplied, and the other one gets the event. | A thread that sleeps past a timer because another one has moved it |
+| `timers` | A set with 900 timers closes while a thread waits on it. A process with such a set ends by an exit, in a wait, and in the middle of the close. | A hold that takes out more than 64 timers |
 | `timers` | Deadlines 1 ns before, at, and after a tick. 0 and all ones. A period whose next time does not fit is reported once and never again. A page that cannot be supplied leaves a due timer due. | Rounding down. A time that wraps |
 | `netd` | The existing cases without a change. One client that always has a request ready, and three others are answered. | The old fixed order |
 | Later, with the clock object and system sleep | A new offset, a jump back, the largest offset and one more, a full audit queue. `ticks` is unaffected. After a sleep between the computation of an offset and `clock_set` the date is right, and the number of changes has grown. | An offset that waits, or a rate. An offset computed from clock 1 |
@@ -868,9 +891,9 @@ process or a thread that a set watches, because the entry goes with the handle. 
 condition closed.
 
 **Checked for this record.** The sizes and offsets of `SetEntry`, `SetEvent`, and `ClockInfo` were
-compiled on the host. So were a kernel entry with the fields described here, which has 64 bytes as in the kernel now, and
-the handle table with 16 and 256 slots, which has 192 and 3,072 bytes. The case `limits` measures the
-heap with the most objects that the calls can make.
+compiled on the host. So were a kernel entry with the fields described here, which has 64 bytes as in
+the kernel now, also with timers, and the handle table with 16 and 256 slots, which has 192 and 3,072
+bytes. The case `limits` measures the heap with the most objects that the calls can make.
 
 **Not checked.** Only the parts that the table at the top calls built ran in QEMU. The case `futex`
 puts a store and a wake at each point of the proof under [No wake is lost](#no-wake-is-lost), but on

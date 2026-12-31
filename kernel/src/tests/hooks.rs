@@ -59,6 +59,7 @@ static ROUNDS: AtomicUsize = AtomicUsize::new(0);
     feature = "test-msg-call",
     feature = "test-threads",
     feature = "test-udev-reset",
+    feature = "test-timers",
     feature = "test-waitset"
 ))]
 pub(super) fn rounds() -> usize {
@@ -195,6 +196,7 @@ impl Space {
         feature = "test-msg-call",
         feature = "test-threads-negative",
         feature = "test-udev-negative",
+        feature = "test-timers",
         feature = "test-waitset"
     ))]
     pub(super) fn refuse(self) {
@@ -275,13 +277,20 @@ pub(super) fn turn() {
     scheduler::yield_now();
 }
 
+/// The most turns before a check of `timers` fails, whose clock stands still.
+#[cfg(feature = "thread-hooks")]
+const PATIENCE_TURNS: u32 = 100_000;
+
 /// Gives turns, and none to the reaper, until `done` holds. `false` if that
 /// takes too long.
 #[cfg(feature = "thread-hooks")]
 pub(super) fn turns_until(mut done: impl FnMut() -> bool) -> bool {
     let end = clock::ticks() + PATIENCE_TICKS;
+    let mut turns = 0;
     while !done() {
-        if clock::ticks() > end {
+        turns += 1;
+        let is_long = cfg!(feature = "test-timers") && turns > PATIENCE_TURNS;
+        if clock::ticks() > end || is_long {
             return false;
         }
         turn();

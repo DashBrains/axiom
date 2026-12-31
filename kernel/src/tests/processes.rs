@@ -8,6 +8,7 @@ use abi::Rights;
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-stop",
+    feature = "test-timers",
     feature = "test-waitset"
 ))]
 use abi::channel::{MESSAGE_BYTES, MESSAGE_HANDLES};
@@ -21,6 +22,7 @@ use object_arena::ObjectId;
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-stop",
+    feature = "test-timers",
     feature = "test-waitset"
 ))]
 use crate::ipc::{self, Limits};
@@ -29,6 +31,7 @@ use crate::objects::address_space::CHANGE_GROUP;
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-stop",
+    feature = "test-timers",
     feature = "test-waitset"
 ))]
 use crate::objects::with_objects;
@@ -42,6 +45,7 @@ use crate::tests::proxy::Proxy;
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-last-close",
+    feature = "test-timers",
     feature = "test-waitset"
 ))]
 pub(super) fn id(p: &Proxy) -> ObjectId {
@@ -81,6 +85,7 @@ pub(super) fn slow(groups: u64) -> Client {
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-stop",
+    feature = "test-timers",
     feature = "test-waitset"
 ))]
 pub(super) struct Link {
@@ -97,6 +102,7 @@ pub(super) struct Link {
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-stop",
+    feature = "test-timers",
     feature = "test-waitset"
 ))]
 pub(super) fn link(first: Handle, second: Handle) -> Link {

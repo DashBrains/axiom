@@ -401,14 +401,15 @@ These notes cover the implementation through 0.7.0. The
   | `mkdir` on the FAT32 volume | 6,712 |
   | `read` | 6,504 |
   | `channel_receive` | 6,152 |
-  | `wait_set_wait` | 5,792 |
+  | `wait_set_wait` | 5,808 |
   | `close` in every other case, such as the last handle to a process or a wait set | 5,352 |
+  | `wait_set_change` | 4,736 |
   | `atomic_wake` | 4,728 |
-  | `wait_set_add` and `wait_set_change` | 4,664 |
+  | `wait_set_add` | 4,664 |
   | `thread_start` | 4,616 |
+  | `wait_set_create` | 4,584 |
   | `thread_create` | 4,552 |
   | `object_wait` | 4,496 |
-  | `wait_set_create` | 4,408 |
   | `atomic_wait` | 4,376 |
   | `thread_wait` | 4,344 |
   | `sync` of the FAT32 volume | 3,136 |
@@ -676,7 +677,7 @@ These notes cover the implementation through 0.7.0. The
   process can wait beside each other. `turns_until` runs user threads until a state
   is reached. Use it instead of a count of turns.
 - The feature `thread-hooks` adds to `user-page-hooks` what `stop`, `last-close`,
-  `delegate-end`, `fault-wait`, `threads`, `threads-negative`, `futex`, and `waitset` need. `exit_beside` ends a process in the exact
+  `delegate-end`, `fault-wait`, `threads`, `threads-negative`, `futex`, `waitset`, and `timers` need. `exit_beside` ends a process in the exact
   round that a test names. A second thread cannot do that, because it runs only when
   the first one has given up the CPU. A hook after a round is the point between the
   check and the park. `turn` gives user threads one turn and the reaper none, which shows what
@@ -705,7 +706,7 @@ These notes cover the implementation through 0.7.0. The
   fixture sends a notification from inside the mutex wake stub before unlock
   returns. The detached jobs use observation handles to check exact thread stops
   and compare resource counts while the program is still live.
-- `mem-program`, `thread-program`, `tls`, and a group of `futex` and of `waitset` drive ordinary programs through
+- `mem-program`, `thread-program`, `tls`, and a group of `futex`, of `waitset`, and of `timers` drive ordinary programs through
   `kernel/src/tests/job_program.rs`. The program does one job for each message and
   replies `ok` or what went wrong. `tests/kernel/threadtest` builds five programs, and
   `tools/build-image.sh` packs each one only into the image of its case. If a
@@ -713,6 +714,13 @@ These notes cover the implementation through 0.7.0. The
   harness gets `PeerClosed`, although it keeps the handle to the program. The variables of
   `tls-pages` have a size that is no multiple of their alignment. Keep it so, because
   the other two programs also pass with a block that starts at the wrong offset.
+- `timers` stops the clock with `clock::with_ticks_paused` and moves it on with `pass`, so every check
+  knows the exact tick. Timer interrupts still run, and so does the kernel thread. `turns_until` then
+  counts turns, because its limit in ticks never comes. `Waiter::parked_until` reads the tick until
+  which a thread is parked, which shows a wrong deadline before it passes. A new wait can get a
+  timer that a program has just added, so add several timers that are due before a thread waits. The
+  jobs of the program run while the clock does, and check nothing that depends on how fast.
+- `waitset` and `timers` share the calls in `kernel/src/tests/set_client.rs`.
 - `waitset` drives the calls through proxies in `kernel/src/tests/waitset/`. It counts the looks
   that a wait takes with a hook in `syscall/wait_set.rs`, so a scan of the whole set fails without
   a time limit. It runs the reaper one step at a time to see how many entries each hold takes out.

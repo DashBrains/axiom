@@ -154,7 +154,7 @@ case "$suffix" in
         packages+=(user-threadtest)
         programs+=(user-threadtest)
         ;;
-    -test-waitset)
+    -test-waitset | -test-timers)
         packages+=(user-threadtest)
         programs+=(user-wait-sets)
         ;;

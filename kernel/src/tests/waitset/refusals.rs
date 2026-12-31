@@ -173,7 +173,7 @@ fn creates(c: &mut Checks, b: &mut Bench) {
         .equals(refused, [INVALID; 6]);
 }
 
-/// Records with a value that no entry has.
+/// Records with a value that no entry for an object has.
 fn wrong_records(good: SetEntry) -> [SetEntry; 10] {
     [
         SetEntry {
@@ -227,7 +227,7 @@ fn adds(c: &mut Checks, b: &mut Bench) {
         .map(|at| quick(&mut b.p, syscall::WAIT_SET_ADD, [set, at, 0, 0, 0]));
     c.check("and a record in its memory")
         .equals(pointers, [INVALID; 4]);
-    c.check("no entry has an unknown value, or one of a timer")
+    c.check("no entry for an object has an unknown value, or one of a timer")
         .equals(
             wrong_records(good).map(|record| b.add(record)),
             [INVALID; 10],

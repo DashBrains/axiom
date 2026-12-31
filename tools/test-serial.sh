@@ -116,6 +116,7 @@ readonly x86_session_table=(
     'tls|self|batch|-|fat|-|programs have thread-local variables in each thread, with alignments up to a page'
     'futex|self|batch|-|fat|-|threads wait for a word in memory, alone and through a shared object, and no wake is lost'
     'waitset|self|batch|peer|fat|-|one wait for many channels, processes, threads, and the network device, and their entries go with their handles'
+    'timers|self|batch|-|fat|-|timers in wait sets are due on their grid, in turn with channels, and change while threads wait'
     'elf|self|batch|-|fat|-|a ramdisk ELF is validated, mapped W^X, prints, and exits 42'
     'elf-malformed|self|batch|-|fat|-|corrupted ELF images are rejected before mapping'
     'abi-version|self|batch|-|fat|-|spawn accepts and refuses programs by their ABI version note'
@@ -1401,8 +1402,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 21
             expect_lines '^test abi-version: 21 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.13, this kernel has 1\.12$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.12$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.14, this kernel has 1\.13$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.13$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1462,7 +1463,7 @@ check_case() {
             expect_lines "^test $session: $message_checks checks passed$" 1
             expect_lines 'KERNEL PANIC' 0
             ;;
-        stop | last-close | delegate-end | limits | fault-wait | threads | threads-negative | thread-program | tls | futex | waitset)
+        stop | last-close | delegate-end | limits | fault-wait | threads | threads-negative | thread-program | tls | futex | waitset | timers)
             local stop_checks=0
             case "$session" in
                 stop) stop_checks=137 ;;
@@ -1476,6 +1477,7 @@ check_case() {
                 tls) stop_checks=17 ;;
                 futex) stop_checks=283 ;;
                 waitset) stop_checks=209 ;;
+                timers) stop_checks=92 ;;
             esac
             expect_status "$status_success"
             expect_lines "^(axiom[\$>] )*$session: .* ok\$" "$stop_checks"

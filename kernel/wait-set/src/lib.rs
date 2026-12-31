@@ -9,6 +9,9 @@
 //!   be in many sets ([`Watchers`]). [`signal`] walks it when the object changes.
 //! - **Ready list:** the entries for which something has happened since they were
 //!   last found without a condition. A [`Scan`] takes them from the front.
+//! - **Timers:** the second form of an entry. Those that are not on the ready list are
+//!   in a heap by deadline, and a scan moves the ones that are due to the list. An
+//!   entry is in the heap or on a list, and never twice.
 //! - **Polled entries:** an object without signals is looked at in every scan. Its
 //!   armed entries wait in a list of their own.
 //!
@@ -25,11 +28,15 @@ extern crate alloc;
 
 mod scan;
 mod set;
+mod timer;
 mod watchers;
 
-pub use scan::{Found, SCAN_LOOKS, Scan};
-pub use set::{MAX_CAPACITY, Set, Watch};
-pub use watchers::{Watchers, add, change, count, forget, remove, signal, take_apart};
+pub use scan::{Found, News, SCAN_LOOKS, Scan};
+pub use set::{MAX_CAPACITY, Set, Source, Watch};
+pub use timer::Timer;
+pub use watchers::{
+    Watchers, add, add_timer, change, change_timer, count, forget, remove, signal, take_apart,
+};
 
 use object_arena::ObjectId;
 

@@ -939,7 +939,7 @@ rules.
     exception is a wait for a word, whose wake chooses the thread (W1). So a wake
     does not end `sleep`, and `wait_any` with a network device looks at the
     device each tick without a deadline of its own. A wait set that watches it does the
-    same.
+    same. One with timers parks its threads until the first of them at the latest (W3).
   - `wait_set_wait` can end a round with entries left to look at. Its thread then goes on
     in another hold without a park, also after the deadline (W4).
   - After a wait for a page, a passed deadline ends the call, even if the wake
@@ -988,17 +988,20 @@ rules.
   - Checked by the `futex` case.
 - **W2. An entry of a wait set exists only as long as its handle.** (`objects::wait_set`,
   the crate `wait-set`)
-  - An entry names a handle of the process that made the set, and the object behind it. It
-    has no reference. The hold that takes the handle out of the table removes the entry
-    (`objects::take_handle`): a `close`, a move in a message or a reply, and the teardown.
+  - A timer is the other form of an entry. It names no handle and no object, and goes with
+    a remove or with its set. No change makes one form of the other.
+  - Any other entry names a handle of the process that made the set, and the object
+    behind it. It has no reference. The hold that takes the handle out of the table removes
+    the entry (`objects::take_handle`): a `close`, a move in a message or a reply, and the teardown.
     This also holds in a set that is closed and not empty yet. So the object outlives every
     entry, and a new handle in the same slot has no entry.
   - A set belongs to its process. Its handle has no `TRANSFER`, and no message and no grant
     carries it.
   - A set takes the memory for its capacity when it is made. The capacity counts, not the
     use: 1,024 entries for one set, 2,048 for the sets of one process, and 8,192 for all of
-    them, which is 512 KiB. A process has at most 4 entries for one object. An entry number
-    is never given out twice by one set.
+    them, which is 528 KiB with the heaps of the timers. So no add fails for want of
+    memory. A process has at most 4 entries for one object, and timers count only for the
+    set. An entry number is never given out twice by one set.
   - A closed set reports nothing and takes no signal. Its room counts until its last entry
     is out, and `close` returns after that. The closed sets are taken apart in the order in
     which they were closed, and a `close` does not wait for a set that was closed later.
@@ -1015,24 +1018,36 @@ rules.
     before that sees the loss.
   - The network device gives no signal. A set that watches it looks at it in each round, and
     its thread parks for one tick at most.
+  - A timer gives no signal either. The set has its timers in a heap by deadline, and a thread
+    parks until the first one at the latest. An add or a change that makes the first
+    deadline earlier wakes the threads of the set. Nothing else makes it earlier while a
+    thread is parked before it. So the interrupt handler does nothing for a timer.
   - One object has at most 128 entries, 4 for each of 32 processes, and a change walks
     all of them. An ended process whose sets are not taken apart yet is among the 32,
     because it keeps its address space until then (O7), and only 32 of these exist.
-- **W4. A wait on a set looks only at entries on the ready list and at the network
-  device.**
+- **W4. A wait on a set looks only at entries on the ready list, at timers that are due,
+  and at the network device.**
+  - A round moves the timers that are due to the back of the ready list, in the order of
+    their deadlines. A timer is in the heap or on the list, and never in both. It gets its
+    count and its next time in the hold that reports it. So it moves once before each
+    report, however short its period is, and its grid stays.
+  - The next time is computed in nanoseconds without a loop over the periods. One that does
+    not fit 64 bits never comes.
   - Each event is checked again in the hold that reports it, so no event is out of date
     when it is written. A condition is a level: an entry stays on the list while it holds.
     With the flag once, the report pauses the entry.
   - The wait takes entries from the front of the list and puts the reported ones behind
     those that were there at its start. So one call reports an entry once at most, and no
     entry twice before each other one that was ready with it.
-  - One round looks at 128 entries at most. If it finds nothing and more are left, the call
-    goes on in another hold. A deadline that has passed ends the call only when no entry is
-    left to look at.
+  - One round looks at 128 entries at most, and the move of a timer is one look. If it
+    finds nothing and more are left, the call goes on in another hold. A deadline that has
+    passed ends the call only when no entry is left to look at.
   - No ready event leaves the list before all pages of the event array are there. If a page
     cannot be supplied, the events stay.
-  - A wait looks at no entry while a range with the event array is changing (U7).
-  - W2 to W4 are checked by the `waitset` case and the host tests of `wait-set`.
+  - A wait looks at no entry and moves no timer while a range with the event array is
+    changing (U7).
+  - W2 to W4 are checked by the `waitset` and `timers` cases and the host tests of
+    `wait-set`.
 - **S8. A call belongs to its thread, and not to its process.** Several threads
   of one process can be inside calls at once. One CPU runs, and only ring 3 is
   preempted (S1). So another thread runs beside a call only where that call waits or

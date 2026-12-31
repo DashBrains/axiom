@@ -1,11 +1,12 @@
-//! The list of entries at each object, and what changes it.
+//! The list of entries at each object, and the calls that change an entry.
 
 use abi::Handle;
 use abi::conditions::Conditions;
 use object_arena::ObjectId;
 
 use crate::Store;
-use crate::set::{Entry, Place, Queue, Watch};
+use crate::set::{Entry, Form, List, Place, Queue, Set, Watch, Watched};
+use crate::timer::Timer;
 
 /// An entry, from outside its set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,29 +32,50 @@ impl Watchers {
     }
 }
 
-fn entry<S: Store>(store: &mut S, link: Link) -> Option<&mut Entry> {
-    store.set(link.set).entry_mut(link.place)
+/// An entry in the list of an object, which no timer is in.
+fn watched<S: Store>(store: &mut S, link: Link) -> Option<&mut Watched> {
+    let entry = store.set(link.set).entry_mut(link.place);
+    entry.and_then(Entry::watched_mut)
 }
 
-/// Adds an entry to the set `id` and returns its number. `holds` says whether one of
-/// its conditions holds now. `None` if the set is full.
+/// Adds an entry for an object to the set `id` and returns its number. `holds` says
+/// whether one of its conditions holds now. `None` if the set is full.
 ///
 /// It visits two entries.
 pub fn add<S: Store>(store: &mut S, id: ObjectId, (watch, holds): (Watch, bool)) -> Option<u64> {
     let set = store.set(id);
-    let place = set.store(watch)?;
+    let place = set.store(Form::Object(Watched {
+        watch,
+        previous: None,
+        next: None,
+    }))?;
     let number = set.number_at(place);
     let link = Link { set: id, place };
 
     let next = store.watchers(watch.object).first.replace(link);
-    if let Some(next) = next.and_then(|next| entry(store, next)) {
+    if let Some(next) = next.and_then(|next| watched(store, next)) {
         next.previous = Some(link);
     }
-    if let Some(entry) = entry(store, link) {
+    if let Some(entry) = watched(store, link) {
         entry.next = next;
     }
 
     arm(store, (link, holds));
+    Some(number)
+}
+
+/// Adds a timer to the set `id` and returns its number. `None` if the set is full.
+///
+/// It visits the timers on one way through the heap, which has at most 11 levels.
+pub fn add_timer<S: Store>(store: &mut S, id: ObjectId, timer: Timer) -> Option<u64> {
+    let set = store.set(id);
+    let before = set.first_deadline();
+    let place = set.store(Form::Timer(timer))?;
+    let number = set.number_at(place);
+
+    if start(set, place, before) {
+        store.wake(id);
+    }
     Some(number)
 }
 
@@ -64,7 +86,7 @@ pub fn add<S: Store>(store: &mut S, id: ObjectId, (watch, holds): (Watch, bool))
 ///
 /// # Panics
 ///
-/// If the object is another one.
+/// If the object is another one, or the entry is a timer.
 pub fn change<S: Store>(
     store: &mut S,
     (id, number): (ObjectId, u64),
@@ -75,38 +97,72 @@ pub fn change<S: Store>(
         return false;
     };
     set.unqueue(place);
-    if let Some(entry) = set.entry_mut(place) {
-        assert_eq!(
-            entry.watch.object, watch.object,
-            "a change keeps the object"
-        );
-        entry.watch = watch;
+    match set.entry_mut(place).and_then(Entry::watched_mut) {
+        Some(entry) if entry.watch.object == watch.object => entry.watch = watch,
+        _ => panic!("a change keeps the object of an entry"),
     }
 
     arm(store, (Link { set: id, place }, holds));
     true
 }
 
-/// Puts an entry that is in no queue into the one for its state.
+/// Gives the timer `number` of the set `id` another key and other times. What was due
+/// and is not reported is dropped. `false` if there is no such entry.
+///
+/// It visits the timers on two ways through the heap, which has at most 11 levels.
+///
+/// # Panics
+///
+/// If the entry is one of an object.
+pub fn change_timer<S: Store>(store: &mut S, (id, number): (ObjectId, u64), timer: Timer) -> bool {
+    let set = store.set(id);
+    let Some(place) = set.place_of(number) else {
+        return false;
+    };
+    let before = set.first_deadline();
+    set.unqueue(place);
+    match set.entry_mut(place).map(|entry| &mut entry.form) {
+        Some(Form::Timer(old)) => *old = timer,
+        _ => panic!("a change keeps a timer a timer"),
+    }
+
+    if start(set, place, before) {
+        store.wake(id);
+    }
+    true
+}
+
+/// Starts the timer at `place`, which waits nowhere. Returns whether it is the first
+/// one now, and earlier than the first one `before` the call.
+///
+/// Only then a waiting thread has to look again. No thread waits longer than to the
+/// first deadline of its round. The first one can become earlier only here: a timer
+/// that a scan has reported had passed that deadline before, and the wait had ended.
+fn start(set: &mut Set, place: Place, before: Option<u64>) -> bool {
+    set.start_timer(place);
+    let first = set.first_deadline();
+    first.is_some_and(|first| before.is_none_or(|before| first < before))
+}
+
+/// Puts an entry of an object that is on no list on the one for its state.
 fn arm<S: Store>(store: &mut S, (link, holds): (Link, bool)) {
-    let set = store.set(link.set);
-    let Some(watch) = set.entry(link.place).map(|entry| entry.watch) else {
+    let Some(watch) = watched(store, link).map(|entry| entry.watch) else {
         return;
     };
-    let queue = match watch.conditions {
-        Some(_) if holds => Queue::Ready,
-        Some(_) if watch.is_polled => Queue::Polled,
+    let list = match watch.conditions {
+        Some(_) if holds => List::Ready,
+        Some(_) if watch.is_polled => List::Polled,
         _ => return,
     };
 
     // A thread that waits for a signal alone would not look at a polled entry.
-    set.enqueue(link.place, queue);
+    store.set(link.set).enqueue(link.place, list);
     store.wake(link.set);
 }
 
 /// Removes the entry `number` of the set `id`. `false` if there is none.
 ///
-/// It visits five entries.
+/// It visits five entries, or the timers on one way through the heap.
 pub fn remove<S: Store>(store: &mut S, (id, number): (ObjectId, u64)) -> bool {
     let Some(place) = store.set(id).place_of(number) else {
         return false;
@@ -117,7 +173,7 @@ pub fn remove<S: Store>(store: &mut S, (id, number): (ObjectId, u64)) -> bool {
 }
 
 fn take_out<S: Store>(store: &mut S, link: Link) {
-    if let Some(entry) = entry(store, link) {
+    if let Some(entry) = watched(store, link) {
         let ends = (entry.previous, entry.next);
         let object = entry.watch.object;
         unlink(store, object, ends);
@@ -133,13 +189,13 @@ fn unlink<S: Store>(
 ) {
     match previous {
         Some(previous) => {
-            if let Some(previous) = entry(store, previous) {
+            if let Some(previous) = watched(store, previous) {
                 previous.next = next;
             }
         }
         None => store.watchers(object).first = next,
     }
-    if let Some(next) = next.and_then(|next| entry(store, next)) {
+    if let Some(next) = next.and_then(|next| watched(store, next)) {
         next.previous = previous;
     }
 }
@@ -148,7 +204,7 @@ fn unlink<S: Store>(
 fn walk<S: Store>(store: &mut S, object: ObjectId, mut each: impl FnMut(&mut S, Link)) {
     let mut next = store.watchers(object).first;
     while let Some(link) = next {
-        next = entry(store, link).and_then(|entry| entry.next);
+        next = watched(store, link).and_then(|entry| entry.next);
         each(store, link);
     }
 }
@@ -160,7 +216,7 @@ fn walk<S: Store>(store: &mut S, object: ObjectId, mut each: impl FnMut(&mut S, 
 pub fn forget<S: Store>(store: &mut S, owner: ObjectId, (handle, object): (Handle, ObjectId)) {
     walk(store, object, |store, link| {
         let is_owned = store.set(link.set).owner() == owner;
-        if is_owned && entry(store, link).is_some_and(|entry| entry.watch.handle == handle) {
+        if is_owned && watched(store, link).is_some_and(|entry| entry.watch.handle == handle) {
             take_out(store, link);
         }
     });
@@ -187,13 +243,13 @@ pub fn signal<S: Store>(store: &mut S, object: ObjectId, conditions: Conditions)
         let set = store.set(link.set);
         let is_news = !set.is_closed()
             && set.entry(link.place).is_some_and(|entry| {
-                let watched = entry.watch.conditions;
-                entry.queue != Queue::Ready
+                let watched = entry.watched().and_then(|entry| entry.watch.conditions);
+                entry.queue != Queue::In(List::Ready)
                     && watched.is_some_and(|watched| watched.intersects(conditions))
             });
         if is_news {
             set.unqueue(link.place);
-            set.enqueue(link.place, Queue::Ready);
+            set.enqueue(link.place, List::Ready);
             store.wake(link.set);
         }
     });
@@ -212,7 +268,7 @@ pub fn take_apart<S: Store>(store: &mut S, id: ObjectId, slots: usize) -> bool {
         let Some(slot) = store.set(id).pop() else {
             return true;
         };
-        if let Some(entry) = slot {
+        if let Some(Form::Object(entry)) = slot.map(|entry| entry.form) {
             unlink(store, entry.watch.object, (entry.previous, entry.next));
         }
     }
