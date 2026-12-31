@@ -13,12 +13,13 @@ probes. A chroot alone does not isolate a hostile root process.
 The target runs the owned probes before fetching BusyBox. Fetch uses
 anonymous HTTPS and the three sizes and SHA-256 digests in
 [`busybox.lock.json`](busybox.lock.json). It checks the cache on every
-use. The fetch has at most three 10-second attempts, with delays of
-one and two seconds. HTTP 404, 408, 429, transient network errors and
-HTTP 5xx responses retry and can produce exit 3, `fixture unavailable`.
-Wrong bytes produce exit 4. On macOS the runner needs
-`qemu-system-x86_64` and `bsdtar`. The Alpine virt 3.23.8 x86-64
-ISO uses the same retry policy with up to 120 seconds per attempt.
+use. The fetch has at most five 12-second attempts. It pauses for 2, 4,
+8 and 16 seconds on transport errors, HTTP 408 and 429, or HTTP 5xx.
+An unavailable fixture produces exit 3 and a size or digest mismatch
+produces exit 4. HTTP 404 fails the fetch immediately with exit 3.
+On macOS the runner needs `qemu-system-x86_64` and `bsdtar`. The Alpine
+virt 3.23.8 x86-64 ISO uses up to three 120-second attempts, with pauses
+of one and two seconds.
 The runner pins the boot image. Each QEMU guest installs the current
 Python package from the live Alpine 3.23 repository. The guest runs
 each recipe in a chroot and returns frames over serial. Its traffic
@@ -31,9 +32,11 @@ check the harness and output while its kernel still runs on ARM.
 The Bash entry point invokes Python for TLS, JSON, gzip, tar, chroot
 and byte comparison. This keeps the runner within the standard
 library. The archive never becomes an on-disk tree. The verified
-executable lives in the private `target/linux-reference` cache and
-the chroot lives in temporary scratch under `target/tmp`. Keep both
-out of shared caches, images, releases and uploaded artifacts.
+executable lives in the private `linux-reference` cache and the
+chroot lives in temporary scratch under `tmp`. Both use `RUNNER_TEMP`
+in CI and `target` locally. Only the private test disk carries the
+executable into QEMU. Keep the executable and disk out of shared
+caches, release images and uploaded artifacts.
 BusyBox is GPL-2.0-only. See the
 [BusyBox license](https://busybox.net/license.html) and
 [GPL version 2](https://www.gnu.org/licenses/old-licenses/gpl-2.0.html)
@@ -48,8 +51,11 @@ links Rust target support from the pinned toolchain. A distributor
 of the probe must provide MPL-covered source and the notices for
 linked Rust components. The owned probes link no libc or external
 crate. The startup probe is a static PIE without runtime relocations.
-Its frames cover the input vector order, promised auxv entries, installed
-FS base and an exit argument of `0x1234a5`, which yields status 165.
+Its frames cover entry `rdx`, input vector order, auxv entries, FS base
+installation and clearing, and an exit argument of `0x1234a5`, which
+yields status 165. The I/O probe reports raw return values and payloads
+for file and memory operations. It selects a group from the recipe so
+each group starts with a fresh process.
 Install `x86_64-unknown-linux-musl` in a probe job when a
 probe needs musl startup or libc. The pinned target archive was
 41,054,420 bytes compressed and 237,019,648 bytes as a tar stream.
@@ -85,13 +91,28 @@ paths. Case IDs match `[a-z][a-z0-9-]{0,31}`.
 
 ## Axiom cases
 
-Run `tools/test-serial.sh linux-applets linux-startup linux-probe` to
-compare all three suites. The runner attaches the suite's recipe and
+Run `tools/test-serial.sh linux-applets linux-startup linux-probe linux-io`
+to compare all four suites. The runner attaches the suite's recipe and
 executable on a private read-only FAT32 disk. Each case uses a fresh
 guest and builds its file metadata from the recipe. The kernel checks
 that resources return to the baseline after each guest. The runner
 checks the exact frame lines in recipe order and keeps the frame
 vectors on the host. The owned probes run without fetching BusyBox.
+
+Compare an extracted Axiom I/O stream with the following command.
+
+```sh
+python3 -B tests/compatibility/linux/reference.py compare io --axiom \
+    tests/compatibility/linux/io.expected.frames axiom.frames
+```
+
+The [I/O frames](io.expected.frames) come from real x86-64 Linux on
+Alpine under QEMU. Omit `--axiom` when comparing a Linux run. That switch
+applies [the listed profile differences](io.axiom.tsv) to the comparison
+in memory. Each row names a case and gives one exact Linux stdout line
+and its exact Axiom equivalent, separated by tabs. A stale or duplicate
+row fails, and stderr and terminal bytes must still match. See the
+[behavior matrix](behavior.md#io-and-memory-probes) for the rationale.
 
 ## Frame version 1
 
@@ -113,15 +134,16 @@ each case is its one result frame.
 | Tag | Remaining result bytes |
 | --- | --- |
 | 0 | An unsigned 8-bit Linux exit status. |
-| 1 | An unsigned 8-bit Linux signal, a signed 32-bit Linux `si_code`, and an unsigned 64-bit fault address. The kernel-specific producer normalizes the address for its probe. |
+| 1 | An unsigned 8-bit Linux signal, a signed 32-bit Linux `si_code`, and an unsigned 64-bit fault address. The producer records the observed address. |
 | 2 | An unsigned 16-bit transport failure code. |
 
-Multibyte fields are little-endian. The current Linux cases expect
-ordinary exits. The runner reports a terminating signal as a failed
-case and saves tag 1 for fault probes with a source of `siginfo`.
-A tag 2 always fails the comparison. The standalone comparison command
-allows different output chunk boundaries and relative order between
-streams. Order and bytes within each stream must match.
+Multibyte fields are little-endian. The Linux runner uses `ptrace` for
+`io-fault` to read `siginfo` and confirm that the signal ends the child.
+Axiom encodes the matching native diagnosis after the service observes
+the reported guest fault. Other cases require ordinary exits. A tag 2
+always fails the comparison. The standalone Linux comparison allows
+different output chunk boundaries and relative order between streams.
+The Axiom I/O comparison also requires canonical chunk boundaries.
 
 The harness writes current frames to `target/linux-probes`. To compare
 an Axiom frame stream later, run:

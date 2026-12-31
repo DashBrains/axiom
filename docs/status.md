@@ -1,5 +1,60 @@
 # Axiom status
 
+## M43 Linux compatibility, step 11
+
+Complete. The owned I/O probe compares named file, transfer and memory checks
+with x86-64 Linux. Each of its four cases runs in a fresh guest.
+The kernel checks resources and wait registrations after settlement.
+
+Changed files
+
+- `tests/compatibility/linux/` adds the I/O probe, its recipe, Linux
+  reference frames and the two output lines affected by Axiom's
+  protection policy. It captures signal information from the Linux
+  fault probe.
+- `tests/kernel/linux-server/`, `kernel/` and `tools/` run the
+  `linux-io` suite through the existing fixture service and attach
+  the probe and recipe on a private read-only disk.
+- The startup probe checks entry `rdx`, distinct stack string and
+  random-byte ranges, and clearing the FS base. Axiom verifies
+  that the two live PIE placements are 4 MiB apart. The startup
+  reference frames were recorded again on Linux.
+- The fixture fetch retries transient failures within 90 seconds.
+  Hosted jobs keep the fixture cache and disks under `RUNNER_TEMP`.
+  CI keeps the applets in its required QEMU checks.
+- The README, development guide, behavior matrix and forwarding
+  ADR document the comparisons. No dependency or kernel ABI changed.
+
+Decisions and limits
+
+- Axiom checks complete mapping coverage before calling native
+  protection. Linux can protect a prefix before returning `ENOMEM`
+  for a hole. The Axiom difference list covers the resulting
+  return and byte values. The Linux frame file records Linux as run.
+- Linux terminates the unmapped-store probe with `SIGSEGV` and
+  `SEGV_MAPERR`. Axiom reports a terminal memory fault for a write
+  without a mapping. Both record address `0x18000000`. The Axiom
+  profile ends the guest without Linux signal delivery.
+
+Verification
+
+- `/bin/bash tools/ci.sh checks` passed the workspace and kernel-feature
+  lints, host tests, release image checks and notices.
+- `/bin/bash tools/ci.sh linux-reference` passed 21 harness tests and all
+  four Linux reference comparisons. The pinned Linux leg runs Alpine
+  3.23.8 on x86-64 QEMU.
+- With `AXIOM_NET_PORT=50161` and `AXIOM_CPUS` set to 1 and 4,
+  `/bin/bash tools/test-serial.sh CASE` passed for `linux-io`,
+  `linux-startup`, `linux-probe`, `linux-applets` and `tickets` on
+  QEMU 11.1.2 and 8.2.2. The same cases passed with `--release` on
+  QEMU 11.1.2. All 30 boots exited 33.
+- Four I/O mutations changed descriptor order, short-read reporting,
+  protection errors or the terminal address. Each triggered its named
+  comparison failure. Reusing the same startup bias also failed.
+- `git diff --check origin/main` passed.
+
+The stop and cost cases are unstarted.
+
 ## M43 Linux compatibility, steps 9 and 10
 
 Complete. Four pinned BusyBox cases and two runs of an owned startup
@@ -154,6 +209,53 @@ Cleanup and deadline verification
   their expected QEMU assertions. These included dropped process handles
   during rejection, premature receiver closure and worker detachment.
   `git diff --check` passed.
+
+## M39 several CPUs, step 6c
+
+Complete. The x86-64 scheduler runs user threads on all started CPUs. Secondary CPUs switch to private
+kernel-root idle stacks when they have nothing ready. The boot CPU also
+runs the kernel thread and advances the global clock. A switch saves user
+registers and leaves the old stack before releasing its claim.
+
+- `kernel/src/scheduler/` and `kernel/src/arch/x86_64/cpu_start.rs` join
+  secondary CPUs to the shared scheduler and idle mask. Existing local
+  ticks preempt and charge each CPU's own user thread.
+- The guest cases under `kernel/src/tests/` check four-CPU startup and
+  execution, register preservation across migration, nudges, cross-CPU
+  calls, a migrating unmap, file turns and reboot, ticket order, and port
+  withdrawal during a real root switch. The cases use the existing ABI.
+- `tools/test-serial.sh` adds dedicated multicore boots and keeps one CPU
+  as the default for cases without a fixed topology. `tools/run-qemu.sh`
+  defaults to four x86-64 CPUs. The architecture, development guide,
+  design, invariants, and scheduling record describe the change.
+
+Checks
+
+- `tools/ci.sh checks` passed workspace and all-feature Clippy, ARM64
+  Clippy, the host workspace tests including 36 cpu-state tests, layout,
+  formatting, ShellCheck, and the release image and notice checks.
+  The final IPC idle handshake also passed targeted workspace Clippy.
+- With `AXIOM_NET_PORT=50181` on QEMU 11.1.2, the one-CPU regression
+  command passed 14 cases over 36 boots. It used `sched spawn threads
+  futex waitset timers fpu-preempt tickets exceptions delegate-end
+  last-close stop smp-holds cpu-start`. The startup case keeps its fixed
+  topologies. Its scheduler preemption check is in `sched`.
+- `tools/test-serial.sh --release smp smp-ipc smp-unmap` passed 12
+  boots. On QEMU 8.2.2, `tools/test-serial.sh smp smp-ipc` with
+  `AXIOM_TEST_TIMEOUT=240` passed three boots. The standard interactive
+  launcher reported four CPUs, ran `hello`, and rebooted.
+- The six new multicore boots each passed ten consecutive debug runs.
+  The earlier series exposed a race in the test placement, which now
+  changes under the scheduler lock. The final IPC handshake also
+  passed in release and on QEMU 8.2.2. All twelve wrong-kernel variants
+  failed as expected, including both IPC nudge omissions after the
+  tests began holding the CPUs past their last empty idle look.
+- `tools/test-serial.sh cpu-start-late cpu-start-no-frame` passed four
+  debug boots. The two `serial-input` boots also passed.
+
+The earlier single-CPU cases still exercise the synthetic idle-edge,
+thread-creation, console, and marked file-turn combinations. The broader
+four-CPU suite, timing measurements, and CI budget are unstarted.
 
 ## M43 Linux compatibility, step 4
 

@@ -201,7 +201,7 @@ protection keys.
 | `brk` | Track the byte break above the page-rounded image end. Grow with zeroed anonymous objects and shrink by releasing full pages. Keep bytes on pages still retained. A failed change returns the previous break. |
 | `mmap` | Support bounded private anonymous maps. Round length up and treat non-fixed address hints as advisory. A one-page fixed none guard uses `address_space_reserve` on a free page or unmap-to-reservation on a mapped page. A guard already reserved as anonymous none stays reserved. Use fresh zeroed backing if later enabled. An invalid descriptor is `EBADF` for a file map, a fixture file without mapping support gives `ENODEV`, and unsupported shared or fixed forms give `EINVAL`. W+X is refused with `EACCES`. |
 | `munmap` | Validate start, length and overflow, then walk the ledger and skip holes. Unmap each contiguous mapped or reserved span and update the ledger after each success. A range of holes succeeds. Preflight ledger splits. If the native range limit refuses a later span, return `ENOMEM` and retain already committed removals in the ledger. Record any observable partial update in the matrix. |
-| `mprotect` | Protect a mapped span within recorded maximums. Enable a whole anonymous guard with a new object. For mixed mapped and reserved ranges outside this profile, return `ENOMEM`. Holes give `ENOMEM`, W+X or permissions above policy give `EACCES`. |
+| `mprotect` | Protect a mapped span within recorded maximums. Enable a whole anonymous guard with a new object. For mixed mapped and reserved ranges outside this profile, return `ENOMEM`. Preflight full coverage. A hole gives `ENOMEM` without changing any protections. W+X or permissions above policy give `EACCES`. |
 
 Return `EINVAL` for invalid alignments and consumed flag or
 protection values as applicable. Bound the ledger and committed
@@ -339,6 +339,15 @@ Stdout, stderr and exit frames match Linux. See the
 | `sendfile` (40) | Fd 1 from fd 3, null offset and count 16,777,216. Return 23, then 0, for the regular file. Null input gives `EINVAL`, triggering cat's fallback. Use `EBADF` for unsuitable fd modes and `EINVAL` for unsupported endpoint and explicit-offset shapes so callers can fall back. Advance the input offset by committed bytes and cap count at Linux's maximum. |
 | `exit_group` (231), `exit` (60) | Exit-group codes 0 and 1 were observed. A raw thread exit is an owned probe. Apply the end rules. |
 | Other syscall numbers | `ENOSYS`. Name the architecture, instruction ABI, number and known Linux name in the matrix. |
+
+The owned I/O probes compare named measurements with x86-64 Linux.
+Axiom's `mprotect` checks complete coverage before issuing one native
+operation. Linux can protect a prefix before returning `ENOMEM` for
+a hole. The comparison lists the exact two output lines affected by
+that policy. For the terminal unmapped write, Linux produces a
+`SIGSEGV` with `SEGV_MAPERR`. The Axiom service observes the native
+fault and ends the guest. The fixture comparison encodes the observed
+address and equivalent diagnosis in either case.
 
 The matrix lives in `tests/compatibility/linux/behavior.md`.
 Record fixture, argument class, Linux and Axiom results, evidence and

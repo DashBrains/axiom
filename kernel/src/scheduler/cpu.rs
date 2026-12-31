@@ -4,7 +4,7 @@
 //! not preempted, so a reference stays right until the thread gives up the CPU, and
 //! nobody may keep one across a switch.
 
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use cpu_state::{CpuIndex, MAX_CPUS, PerCpu};
 use object_arena::ObjectId;
@@ -17,7 +17,7 @@ use crate::synchronization::CpuLocks;
 /// No thread, in [`Cpu::left`].
 const NOBODY: usize = usize::MAX;
 /// A CPU with no scheduler thread, distinct from thread and turn-owner slots.
-const IDLE: usize = KERNEL_THREAD + 1;
+pub(super) const IDLE: usize = KERNEL_THREAD + 1;
 
 /// The data of one CPU. Two of them never share a cache line, or a pair of lines that
 /// the CPU fetches together.
@@ -30,6 +30,9 @@ pub(crate) struct Cpu {
     /// The slot of the thread that the CPU has switched away from, until the last step
     /// of that switch.
     left: AtomicUsize,
+    /// Where the next scheduling round starts on the secondary's idle stack.
+    last_thread: AtomicUsize,
+    pub(super) idle_context: AtomicU64,
     #[cfg(debug_assertions)]
     pub(crate) locks: CpuLocks,
 }
@@ -63,8 +66,7 @@ pub(super) fn of(cpu: CpuIndex) -> &'static Cpu {
 
 #[cfg(feature = "test-cpu-start")]
 pub(crate) fn is_secondary_idle() -> bool {
-    let slot = this().current();
-    (KERNEL_THREAD + 1..usize::MAX).contains(&slot) && running_process().is_none()
+    this().current() == IDLE && running_process().is_none()
 }
 
 impl Cpu {
@@ -73,6 +75,8 @@ impl Cpu {
             current: AtomicUsize::new(current),
             process: AtomicU32::new(0),
             left: AtomicUsize::new(NOBODY),
+            last_thread: AtomicUsize::new(KERNEL_THREAD),
+            idle_context: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             locks: CpuLocks::new(),
         }
@@ -84,6 +88,10 @@ impl Cpu {
 
     pub(super) fn process_raw(&self) -> u32 {
         self.process.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn last_thread(&self) -> usize {
+        self.last_thread.load(Ordering::Relaxed)
     }
 
     pub(super) fn set_running(&self, slot: usize, process: u32) {
@@ -100,6 +108,9 @@ impl Cpu {
             "a switch before the end of the last one (S4)"
         );
         self.left.store(slot, Ordering::Relaxed);
+        if slot != IDLE {
+            self.last_thread.store(slot, Ordering::Relaxed);
+        }
     }
 
     /// Takes the slot that the last switch has left.

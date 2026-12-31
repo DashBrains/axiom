@@ -161,7 +161,8 @@ mod limits;
 #[cfg(any(
     feature = "test-linux-probe",
     feature = "test-linux-applets",
-    feature = "test-linux-startup"
+    feature = "test-linux-startup",
+    feature = "test-linux-io"
 ))]
 mod linux_probe;
 #[cfg(any(
@@ -203,6 +204,7 @@ mod memory;
     feature = "test-shm-negative",
     feature = "test-smp-files",
     feature = "test-smp-holds",
+    feature = "test-smp-ipc",
     feature = "test-threads",
     feature = "test-udev-set",
     feature = "test-timers",
@@ -291,8 +293,12 @@ mod set_client;
 mod shm;
 #[cfg(feature = "test-shm-negative")]
 mod shm_negative;
+#[cfg(feature = "test-smp")]
+mod smp;
 #[cfg(feature = "test-smp-files")]
 pub(crate) mod smp_files;
+#[cfg(feature = "smp-user-hooks")]
+pub(crate) mod smp_fixture;
 #[cfg(feature = "test-smp-holds")]
 pub(crate) mod smp_holds;
 #[cfg(feature = "test-smp-ipc")]
@@ -530,6 +536,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-linux-probe") as usize
     + cfg!(feature = "test-linux-applets") as usize
     + cfg!(feature = "test-linux-startup") as usize
+    + cfg!(feature = "test-linux-io") as usize
     + cfg!(feature = "test-limits") as usize
     + cfg!(feature = "test-fault-wait") as usize
     + cfg!(feature = "test-msg-call") as usize
@@ -546,6 +553,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-cpu-start-late") as usize
     + cfg!(feature = "test-cpu-start-no-frame") as usize
     + cfg!(feature = "test-exceptions") as usize
+    + cfg!(feature = "test-smp") as usize
     + cfg!(feature = "test-smp-files") as usize
     + cfg!(feature = "test-smp-holds") as usize
     + cfg!(feature = "test-smp-ipc") as usize
@@ -752,10 +760,17 @@ fn run_selected_case(acpi_root: Option<u64>) {
     linux_probe::run_fixtures("linux-applets", &["echo", "ls", "cat", "missing"]);
     #[cfg(feature = "test-linux-startup")]
     linux_probe::run_fixtures("linux-startup", &["startup-low", "startup-high"]);
+    #[cfg(feature = "test-linux-io")]
+    linux_probe::run_fixtures(
+        "linux-io",
+        &["io-files", "io-partial", "io-memory", "io-fault"],
+    );
     #[cfg(feature = "test-tickets")]
     tickets::run();
     #[cfg(feature = "test-tickets-negative")]
     tickets_negative::run();
+    #[cfg(feature = "test-smp")]
+    smp::run();
     #[cfg(feature = "test-smp-files")]
     smp_files::run();
     #[cfg(feature = "test-smp-holds")]

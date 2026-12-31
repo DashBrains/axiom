@@ -34,6 +34,9 @@ const INIT: u32 = 5 << 8;
 const STARTUP: u32 = 6 << 8;
 const NMI: u32 = 4 << 8;
 
+#[cfg(any(feature = "test-smp-unmap", feature = "test-udev-negative"))]
+static TEST_SCHEDULING: AtomicBool = AtomicBool::new(false);
+
 #[repr(C)]
 struct Row {
     id: AtomicU8,
@@ -537,36 +540,87 @@ fn finish(cpu: CpuIndex, state: u8) -> ! {
         halt_forever();
     }
 
+    // These cases give the secondary stacks to their own fixtures.
+    #[cfg(any(
+        feature = "test-cpu-start",
+        feature = "test-smp-unmap",
+        feature = "test-udev-negative",
+        feature = "test-serial-input"
+    ))]
+    reserved_peer(cpu);
+
     loop {
-        #[cfg(feature = "test-smp-unmap")]
-        {
-            interrupts::disable();
-            if crate::tests::smp_unmap::confirmation::has_work(cpu) {
-                interrupts::enable();
-                crate::tests::smp_unmap::confirmation::run_work(cpu);
-                continue;
-            }
+        let action = crate::scheduler::secondary_wait(|| idle_action(cpu));
+        action(cpu);
+    }
+}
+
+#[cfg(any(
+    feature = "test-cpu-start",
+    feature = "test-smp-unmap",
+    feature = "test-udev-negative",
+    feature = "test-serial-input"
+))]
+fn reserved_peer(cpu: CpuIndex) {
+    loop {
+        interrupts::disable();
+        #[cfg(any(feature = "test-smp-unmap", feature = "test-udev-negative"))]
+        if TEST_SCHEDULING.load(Ordering::Acquire) {
+            return;
         }
-        #[cfg(any(feature = "test-udev-negative", feature = "test-serial-input"))]
-        {
-            interrupts::disable();
-            #[cfg(feature = "test-udev-negative")]
-            if crate::tests::devices::peer::has_work(cpu) {
-                interrupts::enable();
-                crate::tests::devices::peer::run_work(cpu);
-                continue;
-            }
-            #[cfg(feature = "test-serial-input")]
-            if crate::tests::serial_input::has_work(cpu) {
-                interrupts::enable();
-                crate::tests::serial_input::run_work();
-                continue;
-            }
+        if let Some(action) = idle_action(cpu) {
+            interrupts::enable();
+            action(cpu);
+            continue;
         }
         interrupts::enable_and_hlt();
         #[cfg(feature = "test-cpu-start")]
         testing::after_idle();
     }
+}
+
+#[cfg(any(feature = "test-smp-unmap", feature = "test-udev-negative"))]
+pub(super) fn enable_test_scheduling() {
+    TEST_SCHEDULING.store(true, Ordering::Release);
+    for cpu in CpuIndex::all().skip(1) {
+        nudge(cpu);
+    }
+}
+
+fn idle_action(cpu: CpuIndex) -> Option<fn(CpuIndex)> {
+    match cpu {
+        #[cfg(any(feature = "test-smp", feature = "test-smp-ipc"))]
+        cpu if crate::tests::smp_fixture::timer_command_pending(cpu) => Some(|_| {
+            super::interrupts::stop_timer();
+            crate::tests::smp_fixture::timer_stopped();
+        }),
+        #[cfg(feature = "test-smp-unmap")]
+        cpu if crate::tests::smp_unmap::confirmation::has_work(cpu) => {
+            Some(crate::tests::smp_unmap::confirmation::run_work)
+        }
+        #[cfg(feature = "test-udev-negative")]
+        cpu if crate::tests::devices::peer::has_work(cpu) => {
+            Some(crate::tests::devices::peer::run_work)
+        }
+        #[cfg(feature = "test-serial-input")]
+        cpu if crate::tests::serial_input::has_work(cpu) => {
+            Some(|_| crate::tests::serial_input::run_work())
+        }
+        #[cfg(feature = "test-smp-lock")]
+        cpu if crate::tests::smp_lock::has_work(cpu) => Some(crate::tests::smp_lock::run_work),
+        _ => None,
+    }
+}
+
+#[cfg(any(
+    feature = "test-smp",
+    feature = "test-smp-ipc",
+    feature = "test-smp-files",
+    feature = "test-udev-negative"
+))]
+pub(super) fn test_apic_id(cpu: CpuIndex) -> Option<u8> {
+    let row = row(cpu);
+    (row.state() == UP).then(|| row.id.load(Ordering::Relaxed))
 }
 
 /// Counts a local APIC tick without advancing the system clock.

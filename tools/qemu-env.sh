@@ -297,13 +297,18 @@ prepare_data_disk() {
                 write-exit=target/linux-probes/write-exit-build fs-base=target/linux-probes/fs-base) || return
             readonly=",readonly=on"
             ;;
-        linux-startup | linux-applets)
+        linux-startup | linux-applets | linux-io)
             local suite="${kind#linux-}" binary program fixtures=tests/compatibility/linux
             case "$suite" in
                 startup)
                     "$fixtures/build-probe.sh" build startup || return
                     program=startup
                     binary=target/linux-probes/startup-build
+                    ;;
+                io)
+                    "$fixtures/build-probe.sh" build io || return
+                    program=io-probe
+                    binary=target/linux-probes/io-probe-build
                     ;;
                 applets)
                     program=busybox

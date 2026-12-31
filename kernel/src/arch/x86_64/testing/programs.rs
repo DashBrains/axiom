@@ -62,6 +62,71 @@ core::arch::global_asm!(
     "mov eax, {exit}",
     "int 0x80",
     "ud2",
+    ".if {smp_fixture}",
+    // smp_hold(page, sleep_ticks, cookie): publish the TSS selector and keep
+    // vector and TLS state while waiting for the kernel to set word 0.
+    ".global axiom_user_smp_hold",
+    "axiom_user_smp_hold:",
+    "mov rbx, rdi",
+    "mov r13, rsi",
+    "mov r14, rdx",
+    "mov [rbx + 32], r14",
+    "mov rdi, r14",
+    "shl rdi, 6",
+    "add rdi, rbx",
+    "mov [rdi + 32], r14",
+    "mov eax, {set_pointer}",
+    "int 0x80",
+    "test rax, rax",
+    "jnz .Lsmp_bad",
+    "movq xmm0, r14",
+    "fild dword ptr [rbx + 32]",
+    "ldmxcsr [rbx + 24]",
+    ".Lsmp_loop:",
+    "movq rax, xmm0",
+    "cmp rax, r14",
+    "jne .Lsmp_bad",
+    "cmp fs:[32], r14",
+    "jne .Lsmp_bad",
+    "fist dword ptr [rbx + 40]",
+    "cmp [rbx + 40], r14d",
+    "jne .Lsmp_bad",
+    "stmxcsr [rbx + 40]",
+    "mov eax, [rbx + 24]",
+    "cmp [rbx + 40], eax",
+    "jne .Lsmp_bad",
+    "xor eax, eax",
+    "str ax",
+    "mov [rbx + 8], rax",
+    "inc qword ptr [rbx + 16]",
+    "cmp qword ptr [rbx], 0",
+    "jne .Lsmp_end",
+    "test r13, r13",
+    "jz .Lsmp_loop",
+    "mov rdi, r13",
+    "mov eax, {sleep}",
+    "int 0x80",
+    "test rax, rax",
+    "jz .Lsmp_loop",
+    ".Lsmp_bad:",
+    "mov edi, 99",
+    "jmp .Lsmp_exit",
+    ".Lsmp_end:",
+    "xor edi, edi",
+    ".Lsmp_exit:",
+    "mov eax, {exit}",
+    "int 0x80",
+    "ud2",
+    ".endif",
+    ".if {smp_unmap_fixture}",
+    ".global axiom_user_load_and_wait",
+    "axiom_user_load_and_wait:",
+    "mov rax, [rdi]",
+    "mov [rsi], rax",
+    ".Lload_wait:",
+    "pause",
+    "jmp .Lload_wait",
+    ".endif",
     ".global axiom_user_invalid_opcode",
     "axiom_user_invalid_opcode:",
     "ud2",
@@ -742,6 +807,8 @@ core::arch::global_asm!(
     thread_exit = const THREAD_EXIT,
     set_pointer = const THREAD_SET_POINTER,
     vector_fixture = const cfg!(feature = "test-fpu-preempt") as u8,
+    smp_fixture = const cfg!(feature = "test-smp") as u8,
+    smp_unmap_fixture = const cfg!(feature = "test-smp-unmap") as u8,
     busy_fixture = const cfg!(feature = "test-shm") as u8,
     entry_fixture = const cfg!(feature = "test-exceptions") as u8,
     all_flags = const ALL_FLAGS,
@@ -760,6 +827,10 @@ unsafe extern "C" {
     static axiom_user_hello: u8;
     static axiom_user_probe: u8;
     static axiom_user_spin: u8;
+    #[cfg(feature = "test-smp")]
+    static axiom_user_smp_hold: u8;
+    #[cfg(feature = "test-smp-unmap")]
+    static axiom_user_load_and_wait: u8;
     static axiom_user_invalid_opcode: u8;
     static axiom_user_privileged: u8;
     static axiom_user_divide_by_zero: u8;
@@ -880,6 +951,10 @@ pub(crate) enum Program {
     Probe,
     /// `spin(iterations)`: loops in ring 3, exits 0.
     Spin,
+    #[cfg(feature = "test-smp")]
+    SmpHold,
+    #[cfg(feature = "test-smp-unmap")]
+    LoadAndWait,
     InvalidInstruction,
     /// Executes `hlt` (#GP in ring 3).
     Privileged,
@@ -968,6 +1043,10 @@ pub(crate) fn offset(program: Program) -> u64 {
         Program::Hello => &raw const axiom_user_hello,
         Program::Probe => &raw const axiom_user_probe,
         Program::Spin => &raw const axiom_user_spin,
+        #[cfg(feature = "test-smp")]
+        Program::SmpHold => &raw const axiom_user_smp_hold,
+        #[cfg(feature = "test-smp-unmap")]
+        Program::LoadAndWait => &raw const axiom_user_load_and_wait,
         Program::InvalidInstruction => &raw const axiom_user_invalid_opcode,
         Program::Privileged => &raw const axiom_user_privileged,
         Program::DivideByZero => &raw const axiom_user_divide_by_zero,

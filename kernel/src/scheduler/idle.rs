@@ -1,7 +1,7 @@
 //! Idle CPUs, those that wake them, and the waits of the kernel thread, which is the
 //! idle context of the boot CPU (S3, S6, ADR 0062).
 //!
-//! The steps are in [`IdleMask`]. Secondary CPUs do not run the scheduler yet.
+//! Both the kernel thread and the secondary idle contexts use [`IdleMask`].
 
 use cpu_state::{CpuIndex, IdleMask, Left, Steps};
 
@@ -70,6 +70,8 @@ fn wait<W>(mut look: impl FnMut() -> Option<W>) -> W {
     let halt = || {
         #[cfg(feature = "test-serial-input")]
         crate::tests::serial_input::before_halt();
+        #[cfg(feature = "test-smp-ipc")]
+        crate::tests::smp_ipc::before_halt();
         arch::enable_interrupts_and_wait();
         arch::disable_interrupts();
         #[cfg(feature = "test-smp-ipc")]
@@ -82,6 +84,28 @@ fn wait<W>(mut look: impl FnMut() -> Option<W>) -> W {
         wake_cpus(1);
     }
     work
+}
+
+/// Runs user threads on a secondary CPU from its private idle stack. Returns with
+/// interrupts enabled when an architecture test has asked for work on that stack.
+pub(crate) fn secondary_wait<W>(mut pending: impl FnMut() -> Option<W>) -> W {
+    arch::disable_interrupts();
+    loop {
+        let next = wait(|| {
+            if let Some(work) = pending() {
+                Some(Ok(work))
+            } else {
+                switch::choose(Leave::Ready).map(Err)
+            }
+        });
+        match next {
+            Ok(work) => {
+                arch::enable_interrupts();
+                return work;
+            }
+            Err(next) => switch::perform(next),
+        }
+    }
 }
 
 /// What ends a wait of the kernel thread.

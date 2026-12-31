@@ -1,0 +1,2 @@
+io-memory	write through syscall after protection across hole = -14	write through syscall after protection across hole = 1
+io-memory	first byte after protection across hole = 65	first byte after protection across hole = 97

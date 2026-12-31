@@ -22,10 +22,11 @@ lock. This record keeps all of that and says how.
 | Step 3b, for one CPU: the mark and the state of the process in holds that add something, queued endpoints, console output after the hold, and the input consumer | Decided here and built |
 | An ended target, the life of an address space object, and waits at the target | Built for one CPU with [ADR 0063](0063-delegated-process-control.md). |
 | File turns, open reservations, and the disk turn through restart | Built. The shell keeps the disk turn through CPU halt and reset. |
-| Start of other CPUs, nudges, and the halt for panic and reboot | Built on x86-64. Secondary CPUs idle. The boot CPU runs all scheduled threads. |
+| Start of other CPUs, nudges, and the halt for panic and reboot | Built on x86-64. |
 | Confirmation after taking away page access | Built on x86-64 for unmap, protect, device register withdrawal, and direct I/O port grants and withdrawal. The counters and memory-order models are in `cpu-state`. |
 | Kernel thread waits | Kernel diagnostics use a bounded ring. Console, disk, and peer waits advance independent work. FAT32 grows a file in disk turns, and device withdrawal polls for replies between reset rounds. |
-| [COM1 receiver](#serial-receiver-before-secondary-scheduling) | Built on x86-64. Claim, read, return, and transmit status polling can run on any CPU. The boot CPU still takes COM1 interrupts and runs all scheduled threads. |
+| [COM1 receiver](#serial-receiver-before-secondary-scheduling) | Built on x86-64. Claim, read, return, and transmit status polling can run on any CPU. The boot CPU takes COM1 interrupts. |
+| User scheduling on secondary CPUs | Built on x86-64. Each started CPU takes user threads from the shared table and has its own idle context. |
 | Everything else below, unless a row names other work | Decided here, not built |
 | Run queues for each CPU, and finer locks | Later, with the performance gate, if its measurements ask for them |
 | Affinity, CPU limits, classes, and which wake takes the CPU from a program | Later, with jobs and quotas in the Service boundary stage |
@@ -298,11 +299,12 @@ This value must differ from the kernel thread's slot and the disk's no-owner sen
 (`usize::MAX`), so an idle CPU cannot appear to own the disk turn.
 
 Today the block holds the current thread and process, the slot of the thread that the CPU is leaving, and
-in debug builds the locks that it holds. The APIC ID, idle stack top, and local tick count are in the
+in debug builds the locks that it holds. It also saves the secondary's idle stack pointer and last
+user slot. The APIC ID, idle stack top, and local tick count are in the
 startup row. The TSS has its own table with the same index. The claims are under the scheduler lock.
 The two roots of each CPU are in one table of the crate `cpu-state`, next to the counters, because
 another CPU reads both together. The kernel uses the request counters to confirm access removal,
-and will store a copy of the open port ranges when secondary CPUs can schedule threads.
+and the scheduler keeps a copy of the open port ranges for bitmap renewal.
 
 | Item | Rule |
 | --- | --- |
@@ -359,7 +361,7 @@ turn's no-owner value.
    It also checks its APIC version register against the boot CPU's value before writing
    the LVT entries or starting the timer. The boot CPU prints the result from the row.
 8. **Report.** It looks at the [panic word](#panic) and changes its state to "up" or "differs". If it is
-   "up", it turns interrupts on and idles. Otherwise, or if the change fails, it halts.
+   "up", it begins the scheduler's idle steps. Otherwise, or if the change fails, it halts.
 
 | State | Next | Who changes it, and when |
 | --- | --- | --- |
@@ -421,7 +423,7 @@ looks at everything. If a nudge is lost, the target looks at its own next tick, 
 
 ## Scheduling
 
-**One table for all CPUs.** The 32 slots and the scheduler lock stay. Each CPU goes round the table from
+**One table for all CPUs.** The 32 user slots and their scheduler lock serve every CPU. Each CPU goes round the table from
 the slot it ran last, as today, and takes the next thread that is ready and that no CPU claims. A ready
 thread is reached at the latest when any one CPU has gone round once, so no thread starves. With one CPU
 the order is the same as today. A thread changes its CPU only if there are more ready threads than CPUs,
@@ -461,9 +463,9 @@ and step 4 sees it.
 
 ### Idle CPUs
 
-A bit mask says which CPUs are idle. With interrupts off, an idle CPU does this. After a switch it can
-start at 2 if interrupts stay off, because the switch has looked. The kernel thread always starts at 1. When
-its turn comes, it turns interrupts on and lets the reaper run, so an earlier look says nothing any more.
+A bit mask says which CPUs are idle. With interrupts off, an idle CPU always starts
+at step 1. The switch may have made the old thread ready by dropping its claim.
+The kernel thread also resumes with interrupts enabled to let the reaper run.
 
 1. It looks for work. If there is some, it leaves.
 2. It sets its bit, notes whether the bit was clear, makes a full fence, and looks again. If there is
@@ -691,8 +693,8 @@ the same promise. It also needs the caches to agree before copied code runs (`sy
 ### Direct ports
 
 The process holds its port grants under `OBJECTS`. The same hold updates a
-copy of its ranges under the scheduler lock. The boot CPU still runs all user
-threads. Tests load a driver's root and inspect the bitmap on an idle secondary.
+copy of its ranges under the scheduler lock. Tests use real driver threads on
+different CPUs and inspect the bitmap separately on an idle secondary.
 
 - **An answer closes all ports** on its CPU without a lock. It moves the TSS bitmap
   offset past the limit and marks the bitmap for renewal. The asking CPU does
@@ -878,7 +880,7 @@ as with other emergency output.
 
 ### Serial receiver before secondary scheduling
 
-The boot CPU still runs programs and takes COM1 interrupts. One rank-9 lock
+The boot CPU takes COM1 interrupts. User threads can run on every started CPU. One rank-9 lock
 serializes all live receiver transactions, wherever they run. Every holder masks
 local interrupts. The interrupt handler takes only the receiver lock and releases
 it before waking either executor or scheduler. The receiver holds end after a
@@ -1073,7 +1075,7 @@ Every case passes with one CPU after each step, and each step is right without t
 | 4 | Turns, the park that a mark does not end, reserved slots for `open`, a change and its sync in one turn, `reboot` with the turn | `filesystem/`, `syscall/fs.rs`, `devices/block.rs`, `objects/mod.rs`, `wait.rs`, `reaper.rs`, `scheduler/mod.rs`, `process/loader.rs`, `console/shell.rs`, `kernel/object-arena/` |
 | 5a | Published device state and reset deadlines, MADT processors, the five startup frames, bring-up and comparison, nudge, and the halt for panic and reboot. Idle CPUs have their own slot value and run no thread. The harness sets the CPU thread mode. Built. | `kernel/acpi-tables/`, `arch/x86_64/`, `memory/`, `devices/`, `console/shell.rs`, `tools/qemu-env.sh` |
 | 5b | Confirmation, the answer in the relax function, the end of a change. A hook loads a test root on another CPU. Built for x86-64 page access, register mappings, and direct ports. | `arch/x86_64/paging.rs`, `arch/x86_64/paging/roots.rs`, `arch/x86_64/gdt.rs`, `arch/x86_64/entry.rs`, `memory/`, `scheduler/`, `objects/address_space.rs`, `objects/device.rs`, `objects/ports.rs`, `devices/registry.rs`, `syscall/device.rs`, `syscall/handles.rs`, `synchronization/`, `kernel/cpu-state/` |
-| 6 | The kernel thread now advances work while waiting for the console, disk, or a peer. FAT32 growth gives up the disk between parts, and device withdrawal polls for replies. The [serial receiver conditions](#serial-receiver-before-secondary-scheduling) are implemented. Scheduling on other CPUs follows. Run the cases below and the suite with four CPUs, then set the CI budget from the measured time. | `scheduler/`, `console/`, `filesystem/`, `objects/`, `tests/`, `tools/`, `.github/` |
+| 6 | The kernel thread now advances work while waiting for the console, disk, or a peer. FAT32 growth gives up the disk between parts, and device withdrawal polls for replies. The [serial receiver conditions](#serial-receiver-before-secondary-scheduling) are implemented. User scheduling runs on all started x86-64 CPUs. The broader suite with four CPUs and a measured CI budget follow. | `scheduler/`, `console/`, `filesystem/`, `objects/`, `tests/`, `tools/`, `.github/` |
 | 7 | The run under KVM, and what it finds | `docs/`, `tools/` |
 
 The confirmation and direct-port return path are built. Step 5a needs only 1
@@ -1173,7 +1175,7 @@ kernel's shell. The longest list of a release is counted, and it reaches 63.
 The one-CPU case `smp-files` queues callers and the reaper at file-turn hooks.
 It checks shared positions, handover after a mark, reservations in full tables, and a read with a missing
 output page. The shell resets with one write completed and one still queued. The host checks the FAT32 image.
-Real concurrency and halting the other CPUs at reset still need the multi-CPU runs.
+The four-CPU boot repeats the shared-file writes and the reboot with a disk write queued.
 
 `cpu-start` boots with one, two, eight, and nine advertised CPUs. It checks the active kernel root,
 the distinct idle stack and slot, frame return, and nudges with the secondary timers masked.
@@ -1189,6 +1191,21 @@ range of supported xAPIC IDs.
 The three cases added 53 seconds in debug and 34 seconds in release on an ARM64 Mac with QEMU 11.1.2.
 Those are local wall times, including image builds, on 11 boots per profile. The same release cases
 took 69 seconds during shared build activity. The hosted jobs have their own timing. Running the older cases with four CPUs belongs to the later scheduling work.
+
+The scheduling cases use a test-only placement constraint to select the
+CPU of a thread before its first turn or after it parks. The production
+scheduler chooses from the whole ready table. The fork of `smp-ipc`
+with four CPUs masks the participating timers. It exchanges numbered
+messages and calls, receives a send in the window between save and
+claim release, and waits on the boot CPU for a remote thread to stop.
+An additional send takes the three idle bits before any woken CPU
+leaves its idle steps.
+
+The later `udev-negative` boot starts the driver and a sibling on
+separate CPUs. The sibling reads a grant from ring 3. It parks, and a
+test holds its next root load while the driver withdraws a range.
+The loading CPU replies with interrupts off. The sibling returns
+with only the retained port, then faults when it tries the revoked port.
 
 **Models.** No case can show that a full fence is missing, because QEMU's emulation adds its own. The
 crate `cpu-state` has three models as host tests, without a dependency. They run every order of the steps.
@@ -1221,7 +1238,8 @@ missing request, but it does not show store reordering or real timing.
 ### Not checked
 
 - Real hardware, KVM, and an AMD CPU. The secondary CPU start, nudge, and halt have been exercised in QEMU.
-  The boot CPU still runs all scheduled threads. The eight-CPU test loads user roots on idle stacks to exercise confirmation.
+  The eight-CPU test loads user roots on idle stacks to exercise confirmation. A separate
+  four-CPU boot moves an actual unmap call between groups and confirms the old CPU.
 - That the lock of the input keeps two consumers apart. Only the code shows it: on one CPU nothing runs between the
   load and the store of the position in the ring.
 - That the copies and the entries are atomic. A case shows that a copy does not come back to a word and that a

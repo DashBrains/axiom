@@ -20,18 +20,23 @@ from urllib.parse import urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 HERE = Path(__file__).resolve().parent
-CACHE = HERE.parents[2] / "target" / "linux-reference"
+CACHE_PARENT = Path(os.environ["RUNNER_TEMP"]) if os.environ.get("RUNNER_TEMP") else HERE.parents[2] / "target"
+CACHE = CACHE_PARENT / "linux-reference"
 REGISTRY = "https://registry-1.docker.io/v2/library/busybox"
 TOKEN_URL = "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/busybox:pull"
 MANIFEST_TYPE = "application/vnd.oci.image.manifest.v1+json"
 LAYER_TYPE = "application/vnd.oci.image.layer.v1.tar+gzip"
-ATTEMPTS = 3
-ATTEMPT_SECONDS = 10
+REGISTRY_ATTEMPT_SECONDS = 12
+REGISTRY_RETRY_DELAYS = (2, 4, 8, 16)
 MAX_REDIRECTS = 4
 
 
 class FixtureUnavailable(Exception):
     """The registry or its network path could not supply the fixture."""
+
+
+class FixtureMissing(FixtureUnavailable):
+    """The server reports that the pinned resource does not exist."""
 
 
 class BadFixture(ValueError):
@@ -97,7 +102,9 @@ def get(url, limit, headers=None):
                     if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
                         raise BadFixture("registry redirected outside HTTPS") from error
                     continue
-                if error.code in (404, 408, 429) or 500 <= error.code < 600:
+                if error.code == 404:
+                    raise FixtureMissing("registry HTTP 404") from error
+                if error.code in (408, 429) or 500 <= error.code < 600:
                     raise FixtureUnavailable(f"registry HTTP {error.code}") from error
                 raise BadFixture(f"registry HTTP {error.code}") from error
         except (OSError, HTTPException) as error:
@@ -173,16 +180,19 @@ def network_deadline(seconds):
         signal.signal(signal.SIGALRM, previous)
 
 
-def retry_download(operation, seconds=ATTEMPT_SECONDS):
-    for attempt in range(1, ATTEMPTS + 1):
+def retry_download(operation, seconds=REGISTRY_ATTEMPT_SECONDS, delays=REGISTRY_RETRY_DELAYS):
+    attempts = len(delays) + 1
+    for attempt, delay in enumerate((*delays, None), 1):
         try:
             with network_deadline(seconds):
                 return operation()
+        except FixtureMissing:
+            raise
         except FixtureUnavailable as error:
-            if attempt == ATTEMPTS:
+            if delay is None:
                 raise
-            print(f"fixture attempt {attempt}/{ATTEMPTS}: {error}", file=sys.stderr)
-        time.sleep(attempt)
+            print(f"fixture attempt {attempt}/{attempts}: {error}", file=sys.stderr)
+            time.sleep(delay)
 
 
 def private_cache():

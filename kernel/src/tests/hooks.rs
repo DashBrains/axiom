@@ -224,6 +224,8 @@ pub(super) fn release_changes() {
 /// Called by a system call between two groups of a change, with no lock held.
 #[cfg(feature = "thread-hooks")]
 pub(crate) fn between_groups() {
+    #[cfg(feature = "test-smp-unmap")]
+    super::smp_unmap::confirmation::park_between_groups();
     while ARE_CHANGES_HELD.load(Ordering::Relaxed) {
         scheduler::yield_now();
     }

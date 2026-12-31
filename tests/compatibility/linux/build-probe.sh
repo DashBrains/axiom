@@ -7,7 +7,7 @@ mode="${1:-build}"
 case "$mode" in
     build) compiler=rustc ;;
     lint) compiler=clippy-driver ;;
-    *) echo "usage: $0 [build|lint] [probe|startup]" >&2; exit 2 ;;
+    *) echo "usage: $0 [build|lint] [probe|startup|io]" >&2; exit 2 ;;
 esac
 
 build() {
@@ -25,9 +25,11 @@ mkdir -p target/linux-probes
 case "${2:-all}" in
     probe) build write-exit write_exit static ;;
     startup) build startup startup pic -C link-arg=-pie ;;
+    io) build io-probe io static ;;
     all)
         build write-exit write_exit static
         build startup startup pic -C link-arg=-pie
+        build io-probe io static
         ;;
-    *) echo "usage: $0 [build|lint] [probe|startup]" >&2; exit 2 ;;
+    *) echo "usage: $0 [build|lint] [probe|startup|io]" >&2; exit 2 ;;
 esac

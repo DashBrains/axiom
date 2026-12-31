@@ -8,6 +8,21 @@ pub(crate) mod programs;
 #[cfg(feature = "test-fpu-preempt")]
 pub(crate) mod vector;
 
+#[cfg(any(
+    feature = "test-smp",
+    feature = "test-smp-ipc",
+    feature = "test-smp-files",
+    feature = "test-udev-negative"
+))]
+pub(crate) fn apic_id(cpu: cpu_state::CpuIndex) -> Option<u8> {
+    super::cpu_start::test_apic_id(cpu)
+}
+
+#[cfg(any(feature = "test-smp-unmap", feature = "test-udev-negative"))]
+pub(crate) fn enable_test_scheduling() {
+    super::cpu_start::enable_test_scheduling();
+}
+
 #[cfg(any(feature = "test-apic", feature = "test-apic-pit"))]
 pub(crate) fn verify_interrupt_timer() {
     super::interrupts::verify_timer();

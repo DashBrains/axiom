@@ -98,12 +98,17 @@ const ALLOWED_FOREIGN_PROGRAMS: &[&str] = &[
     "foreign-launcher",
     #[cfg(feature = "test-linux-probe")]
     "linux-server",
-    #[cfg(any(feature = "test-linux-applets", feature = "test-linux-startup"))]
+    #[cfg(any(
+        feature = "test-linux-applets",
+        feature = "test-linux-startup",
+        feature = "test-linux-io"
+    ))]
     "linux-fixture-server",
     #[cfg(any(
         feature = "test-linux-probe",
         feature = "test-linux-applets",
-        feature = "test-linux-startup"
+        feature = "test-linux-startup",
+        feature = "test-linux-io"
     ))]
     "linux-launcher",
 ];
@@ -275,7 +280,8 @@ pub(crate) fn spawn_named(
     feature = "test-tickets",
     feature = "test-linux-probe",
     feature = "test-linux-applets",
-    feature = "test-linux-startup"
+    feature = "test-linux-startup",
+    feature = "test-linux-io"
 ))]
 pub(crate) fn spawn_named_moving(
     image: ProgramImage<'_>,

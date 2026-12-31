@@ -244,6 +244,7 @@ pub(super) fn run() {
         b'6' => destroy_space_that_is_loaded(),
         b'7' => entry_that_is_executable(),
         b'8' => confirmation::run(),
+        b'9' => confirmation::scheduled(),
         other => panic!("no step {other}"),
     }
 }

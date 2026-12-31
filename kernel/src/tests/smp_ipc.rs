@@ -10,7 +10,7 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use abi::{AxiomError, Handle, Rights, syscall, version};
 use alloc::boxed::Box;
@@ -26,6 +26,10 @@ use crate::tests::checks::Checks;
 use crate::tests::hooks::{has_stopped, registrations, resources, warm_up};
 use crate::tests::proxy::{DATA, Proxy, Sibling, raw, start_of};
 use crate::{console, objects, process};
+
+mod multi;
+
+static MULTI: AtomicBool = AtomicBool::new(false);
 
 /// Where a hook is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +69,13 @@ static LAST_STEPS: AtomicUsize = AtomicUsize::new(0);
 
 /// Called by the scheduler, with interrupts off and no lock held.
 pub(crate) fn at(point: Point) {
+    if MULTI.load(Ordering::Acquire) {
+        multi::at(point);
+        return;
+    }
+    if arch::cpu_index() != CpuIndex::BOOT {
+        return;
+    }
     let counter = match point {
         Point::Park => Some(&PARKS),
         Point::Saved => Some(&SWITCHES),
@@ -89,6 +100,9 @@ pub(crate) fn at(point: Point) {
 
 /// Called after each look of the idle steps.
 pub(crate) fn after_look<W>(found: Option<&W>) {
+    if MULTI.load(Ordering::Acquire) || arch::cpu_index() != CpuIndex::BOOT {
+        return;
+    }
     let look = LOOKS.fetch_add(1, Ordering::Relaxed) + 1;
     if found.is_none() {
         at(Point::Look(look));
@@ -97,11 +111,28 @@ pub(crate) fn after_look<W>(found: Option<&W>) {
 
 /// Called after each halt of the idle steps, with interrupts off again.
 pub(crate) fn after_halt() {
+    if MULTI.load(Ordering::Acquire) {
+        multi::after_halt();
+        return;
+    }
+    if arch::cpu_index() != CpuIndex::BOOT {
+        return;
+    }
     at(Point::Halt(HALTS.fetch_add(1, Ordering::Relaxed) + 1));
+}
+
+pub(crate) fn before_halt() {
+    if MULTI.load(Ordering::Acquire) {
+        multi::before_halt();
+    }
 }
 
 /// Called for each nudge. Returns whether the CPU is one that only this case knows.
 pub(crate) fn nudged(cpu: CpuIndex) -> bool {
+    if MULTI.load(Ordering::Acquire) {
+        multi::nudged(cpu);
+        return false;
+    }
     NUDGES.get(cpu).fetch_add(1, Ordering::Relaxed);
     if cpu == CpuIndex::BOOT {
         testing::interrupt_self();
@@ -164,6 +195,11 @@ fn reset() {
 }
 
 pub(super) fn run() {
+    if testing::apic_id(other_cpu()).is_some() {
+        MULTI.store(true, Ordering::Release);
+        multi::run();
+        return;
+    }
     let mut c = Checks::new("smp-ipc");
     warm_up();
     let baseline = resources();

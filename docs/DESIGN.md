@@ -906,9 +906,10 @@ Axiom begins with a small collection of explicit scheduling classes.
 | Background | Low-priority maintenance |
 | Idle | Opportunistic workloads |
 
-The x86-64 kernel starts up to eight CPUs. Secondary CPUs use their own stacks, page-table
-root records and local timers, then idle. The boot CPU runs all scheduled threads and advances
-the clock. Scheduling user threads on other CPUs and CPU affinity are future work. A CPU
+The x86-64 kernel starts up to eight CPUs. Each CPU schedules user threads from
+one round-robin table and uses its own stacks, page-table root records and local
+timer. The boot CPU also runs the kernel executor and advances the clock.
+CPU affinity is future work. A CPU
 that can use a changed address space confirms that it dropped the old translations
 before frames can be reused or new access can be given. A CPU can answer a nudge,
 a timer tick, or a ticket-lock wait without taking a lock. NUMA awareness and priority inheritance are goals
@@ -1006,7 +1007,7 @@ mappings. Copy-on-write is not implemented yet.
 [ADR 0045](adr/0045-memory-objects-and-user-copy.md)
 defines memory objects, mappings, and these rules. It also says
 [in what order a mapping changes](adr/0045-memory-objects-and-user-copy.md#changing-a-mapping),
-on the present single CPU and on several.
+including confirmation when several CPUs can use it.
 
 ### Application allocators
 
