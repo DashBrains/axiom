@@ -503,13 +503,21 @@ These notes cover the implementation through 0.7.0. The
   after connecting can get `Busy` while its peer still sits in the
   connect queue. Retry briefly, as `nc` does, or make a plain request
   first.
-- `sleep`, `wait_any`, and the times in service messages are ticks from now. The
+- `sleep` and the times in service messages are ticks from now. The
   provisional calls that wait take a deadline on the monotonic clock. Make it once
   with `Deadline::after`, and pass the same one when a call has to be repeated. A
   client that gives a service some ticks waits for that time and a little longer.
-- Channel send has no wake for space becoming free. A service with queued
-  output can retry each tick. A blocked cancellation can go unnoticed
-  until another timeout when the service does not read that channel.
+  A service that keeps its times in ticks, such as `netd`, uses `Deadline::at_tick`.
+- A service with a wait set pauses the entry of a client that it does not want to
+  read. If it only skips the event, the next wait returns at once and the service
+  never sleeps. It arms the entry in the same place that ends the reason. A dropped
+  client needs no call for its entry. Events of one wait that are handled after each
+  other can be out of date, so find the client by the entry number and not by its
+  place, or take one event at a time.
+- A channel in a wait set can also report room for a message. `netd` does not use
+  that. It has to try again for want of message memory too, so it retries each
+  tick. A blocked cancellation can go unnoticed until another timeout when the
+  service does not read that channel.
 
 ### Storage and devices
 
@@ -774,6 +782,10 @@ These notes cover the implementation through 0.7.0. The
   runs the real `wc` binary, inspects the kernel-assigned request ID,
   and checks that `wc` reports an unknown outcome and sends no second
   count. `netclient` supplies shared network test helpers.
+- `HeldService` in `kernel/src/tests/held_service.rs` stops a service after each round of
+  its system calls. So a case can make several sources ready before the service waits, and
+  keep one always ready, on a host of any speed. It uses the hook after a round, which comes with
+  `user-page-hooks`.
 - Test images start no boot services by default. To test one, call
   `services::start` and give a proxy its connect endpoint. For programs
   using slot 3, start both services. Check idleness using the service's

@@ -8,20 +8,26 @@
 //!   the lease's address, prefix, router, and DNS server; it loses them
 //!   if the lease ends. Until then, pings and lookups are `NotConfigured`.
 //!   Destinations off the local network go through the router.
-//! - **Waiting:** one `wait_any` over the device, the connect endpoint, and
-//!   every client without a request in progress, with a timeout at the
-//!   next deadline (DHCP, an ARP or DNS retry, a request's timeout, or a
-//!   probe of a failed device). Up to [`MAX_CLIENTS`] clients are served at
-//!   once.
-//! - **Requests:** one at a time per client. A ping or a lookup in progress
-//!   takes the client out of the wait set until it is answered, so its
+//! - **Waiting:** one wait set for as long as the service runs, with the
+//!   device, the connect endpoint, the clients, and the connections (see
+//!   [`watched`]). A wait ends at the next deadline (DHCP, an ARP or DNS
+//!   retry, a request's timeout, or a probe of a failed device). Up to
+//!   [`MAX_CLIENTS`] clients are served at once.
+//! - **Turns:** a turn does the work that depends on time, waits once, and
+//!   handles each event of that wait: first at most [`RECEIVE_BURST`] frames,
+//!   and then one message of each client and each connection, and one new
+//!   client. So a client that never stops asking holds up nothing for longer
+//!   than a turn.
+//! - **Requests:** one at a time per client. A ping, a lookup, or an open in
+//!   progress pauses the client's entry until it is answered, so its
 //!   further requests wait in its channel. A lookup's query uses its own
 //!   UDP port, bound while it is in progress.
 //! - **The device:** a `Busy` send is retried a few times, a tick apart,
 //!   then counted as failed. A device failure (`Io`) answers every request
-//!   in progress with `DeviceFailed`; the device then leaves the wait set
-//!   (where it would always be ready) and is probed every [`PROBE_TICKS`],
-//!   so a failed device costs no busy loop. Nothing here resets it.
+//!   in progress with `DeviceFailed`; the device's entry is then paused
+//!   (it would always be ready), and the device is probed every
+//!   [`PROBE_TICKS`], so a failed device costs no busy loop. Nothing here
+//!   resets it.
 //! - **TCP:** up to [`MAX_CONNECTIONS`] connections, each on its own
 //!   channel (see [`connections`]).
 //! - **Memory:** the service's state is a [`Static`], built constant and
@@ -46,21 +52,26 @@ use net_stack::dns::{self, Failure, Name, Outcome, Resolver};
 use net_stack::{
     Event, Interface, Link, MAX_FRAME, PingRequest, SendError, Sent, Stack, ipv4, tcp, udp,
 };
-use user_runtime::abi::channel::{FOREVER, MAX_HANDLES, MAX_WAIT};
+use user_runtime::abi::channel::MAX_HANDLES;
 use user_runtime::abi::{AxiomError, Handle, ObjectKind, Rights};
 use user_runtime::{
-    OwnedHandle, Received, Start, Static, accept_service, channel_receive, channel_send,
+    Deadline, OwnedHandle, Received, Start, Static, WaitSet, accept_service, channel_receive,
+    channel_send,
 };
 
-use connections::{Connections, SlotId, Xorshift};
+use connections::{Connections, Xorshift};
+use watched::{Watch, Watched};
 
 mod connections;
+mod watched;
 
 user_runtime::main!(run);
 
-/// Clients served at once: the wait set also holds the device, the
-/// connect endpoint, and the connections' channels.
-const MAX_CLIENTS: usize = MAX_WAIT - 2 - MAX_CONNECTIONS;
+/// Clients served at once.
+const MAX_CLIENTS: usize = 4;
+/// Entries of the wait set: the device, the connect endpoint, the clients, and
+/// the connections.
+const SOURCES: usize = 2 + MAX_CLIENTS + MAX_CONNECTIONS;
 /// Ticks between probes of a failed device.
 const PROBE_TICKS: u64 = 100;
 /// Tries for a send the device refuses as `Busy`, a tick apart.
@@ -94,9 +105,6 @@ const IDENT_BASE: u16 = 0x4e00;
 const _: () = assert!(dns::QUERIES >= MAX_CLIENTS);
 // Every client's slot fits an echo identifier.
 const _: () = assert!(MAX_CLIENTS < 0x100);
-// The wait set has room for every source: the device, the connect endpoint,
-// the clients, and the connections.
-const _: () = assert!(2 + MAX_CLIENTS + MAX_CONNECTIONS <= MAX_WAIT);
 
 /// Whether the device works; a failed one is probed from `probe_at` on.
 #[derive(Clone, Copy)]
@@ -113,6 +121,14 @@ struct Device {
 impl Device {
     fn is_failed(&self) -> bool {
         matches!(self.health, Health::Failed { .. })
+    }
+
+    /// A failed device is always ready, so only a probe looks at it.
+    fn watch(&self) -> Watch {
+        match self.health {
+            Health::Working => Watch::Armed,
+            Health::Failed { .. } => Watch::Paused,
+        }
     }
 
     fn fail(&mut self) {
@@ -175,72 +191,18 @@ enum Activity {
 }
 
 struct Client {
-    endpoint: OwnedHandle,
+    endpoint: Watched,
     header: Option<RequestHeader>,
     activity: Activity,
 }
 
 impl Client {
-    fn is_busy(&self) -> bool {
-        !matches!(self.activity, Activity::Idle)
-    }
-}
-
-/// What a wait on the wait set can be ready for.
-#[derive(Clone, Copy)]
-enum Owner {
-    Device,
-    Entry,
-    Client(usize),
-    Connection(SlotId),
-}
-
-/// The handles one `wait_any` waits on, and what each is for.
-struct WaitSet {
-    handles: [Handle; MAX_WAIT],
-    owners: [Owner; MAX_WAIT],
-    length: usize,
-}
-
-impl WaitSet {
-    fn new() -> Self {
-        Self {
-            handles: [Handle::from_raw(0); MAX_WAIT],
-            owners: [Owner::Entry; MAX_WAIT],
-            length: 0,
+    /// A client with a request in progress is not read.
+    fn watch(&self) -> Watch {
+        match self.activity {
+            Activity::Idle => Watch::Armed,
+            Activity::Pinging(_) | Activity::Resolving | Activity::Opening => Watch::Paused,
         }
-    }
-
-    /// Adds a source. The sources never exceed [`MAX_WAIT`] (asserted
-    /// above), so none is dropped.
-    fn push(&mut self, handle: Handle, owner: Owner) {
-        let (Some(handle_slot), Some(owner_slot)) = (
-            self.handles.get_mut(self.length),
-            self.owners.get_mut(self.length),
-        ) else {
-            return;
-        };
-
-        *handle_slot = handle;
-        *owner_slot = owner;
-        self.length += 1;
-    }
-
-    fn is_empty(&self) -> bool {
-        self.length == 0
-    }
-
-    fn handles(&self) -> &[Handle] {
-        self.handles.get(..self.length).unwrap_or(&[])
-    }
-
-    /// What the source at `index` in [`WaitSet::handles`] is for.
-    fn owner(&self, index: usize) -> Option<Owner> {
-        if index >= self.length {
-            return None;
-        }
-
-        self.owners.get(index).copied()
     }
 }
 
@@ -255,6 +217,8 @@ struct Service {
     clients: [Option<Client>; MAX_CLIENTS],
     frame: [u8; MAX_FRAME],
     connections: Connections,
+    /// Where new clients and connections get their entries. `run` fills it.
+    wait_set: Option<&'static WaitSet>,
     segment: [u8; tcp::MAX_SEGMENT],
     /// TCP counters kept by the service, and those of freed connections.
     tcp_totals: TcpCounters,
@@ -293,6 +257,7 @@ impl Service {
         clients: [const { None }; MAX_CLIENTS],
         frame: [0; MAX_FRAME],
         connections: Connections::EMPTY,
+        wait_set: None,
         segment: [0; tcp::MAX_SEGMENT],
         tcp_totals: NO_COUNTS,
         tcp_retired: NO_COUNTS,
@@ -302,6 +267,8 @@ impl Service {
 }
 
 static SERVICE: Static<Service> = Static::new(Service::EMPTY);
+/// Each entry has a reference to the set, to arm and pause itself.
+static WAIT_SET: Static<Option<WaitSet>> = Static::new(None);
 
 /// A message from a client, taken at tick `now`: its bytes and the handles
 /// it carried.
@@ -345,19 +312,28 @@ fn seed(mac: [u8; 6]) -> (u64, SeedSource) {
 }
 
 fn run(start: &Start) -> u64 {
-    let (Some(entry), Some(handle)) = (start.handle(0), start.handle(1)) else {
+    let (Some(connect), Some(handle)) = (start.handle(0), start.handle(1)) else {
         return 2;
     };
     let Ok(info) = user_runtime::net_info(handle) else {
         return 3;
     };
-    let Some(service) = SERVICE.take() else {
+    let (Some(service), Some(wait_set)) = (SERVICE.take(), WAIT_SET.take()) else {
         return 4;
+    };
+    let Ok(set) = u16::try_from(SOURCES)
+        .map_err(|_| AxiomError::InvalidArgument)
+        .and_then(WaitSet::new)
+    else {
+        return 5;
     };
 
     service.initialize(handle, info.mac);
 
-    service.main_loop(OwnedHandle::adopt(entry))
+    match service.main_loop(wait_set.insert(set), OwnedHandle::adopt(connect)) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
 }
 
 impl Service {
@@ -376,50 +352,63 @@ impl Service {
     }
 
     /// Serves until the connect endpoint's peer is gone and no client is
-    /// left; returns the exit status.
-    fn main_loop(&mut self, entry: OwnedHandle) -> u64 {
-        let mut entry = Some(entry);
+    /// left.
+    ///
+    /// # Errors
+    ///
+    /// An error of the wait set. No request causes one.
+    fn main_loop(&mut self, set: &'static WaitSet, connect: OwnedHandle) -> Result<(), AxiomError> {
+        let device = OwnedHandle::adopt(self.device.handle);
+        let mut device = Watched::add(set, device, Watch::Armed)?;
+        let mut connect = Some(Watched::add(set, connect, Watch::Armed)?);
+        let mut events = [user_runtime::Event::default(); SOURCES];
+        self.wait_set = Some(set);
 
         loop {
             self.work(user_runtime::ticks());
-            if entry.is_none() && self.clients.iter().all(Option::is_none) {
-                return 0;
+            if connect.is_none() && self.clients.iter().all(Option::is_none) {
+                return Ok(());
             }
+            device.watch(self.device.watch())?;
 
-            let wait = self.wait_set(entry.as_ref());
-            let timeout = match self.next_deadline() {
-                Some(deadline) => deadline.saturating_sub(user_runtime::ticks()),
-                None => FOREVER,
-            };
-            if wait.is_empty() {
-                // Only deadlines are left (every client waits, and the
-                // device failed): sleep until the next.
-                user_runtime::sleep(timeout.min(PROBE_TICKS));
-                continue;
-            }
-
-            let ready = match user_runtime::wait_any(wait.handles(), timeout) {
-                Ok(ready) => ready,
+            let deadline = self
+                .next_deadline()
+                .map_or(Deadline::NEVER, Deadline::at_tick);
+            let events = match set.wait(&mut events, deadline) {
+                Ok(events) => events,
                 Err(AxiomError::TimedOut) => continue,
-                Err(_) => return 1,
-            };
-            let Some(owner) = wait.owner(ready) else {
-                return 1;
+                Err(error) => return Err(error),
             };
 
-            match owner {
-                Owner::Device => self.receive_frames(),
-                Owner::Entry => {
-                    if let Some(handle) = entry.as_ref()
-                        && !self.accept(handle)
-                    {
-                        entry = None;
+            // Frames first. They can free the connection that a client asks for in
+            // the same turn.
+            if events.iter().any(|event| device.is_source_of(event)) {
+                self.receive_frames();
+            }
+            for event in events {
+                if let Some(endpoint) = &connect
+                    && endpoint.is_source_of(event)
+                {
+                    if !self.accept(endpoint.handle()) {
+                        connect = None;
                     }
+                } else if let Some(index) = self.client_behind(event) {
+                    self.serve(index);
+                } else if let Some(id) = self.connections.behind(event) {
+                    self.read_connection(id, user_runtime::ticks());
                 }
-                Owner::Client(index) => self.serve(index),
-                Owner::Connection(id) => self.read_connection(id, user_runtime::ticks()),
+                // Otherwise it is the device, or something earlier in this turn closed or
+                // paused the source.
             }
         }
+    }
+
+    fn client_behind(&self, event: &user_runtime::Event) -> Option<usize> {
+        self.clients.iter().position(|client| {
+            client
+                .as_ref()
+                .is_some_and(|client| client.endpoint.is_source_of(event))
+        })
     }
 
     /// Moves everything that depends on time on: the device probe, ARP,
@@ -441,42 +430,6 @@ impl Service {
         }
 
         self.advance(now);
-    }
-
-    /// The wait set: the device (unless failed), the connect endpoint (until
-    /// its peer is gone), and every client without a request in progress.
-    fn wait_set(&self, entry: Option<&OwnedHandle>) -> WaitSet {
-        let mut wait = WaitSet::new();
-
-        if !self.device.is_failed() {
-            wait.push(self.device.handle, Owner::Device);
-        }
-        if let Some(handle) = entry.and_then(|endpoint| endpoint.as_handle().ok()) {
-            wait.push(handle, Owner::Entry);
-        }
-
-        for (index, client) in self.clients.iter().enumerate() {
-            if let Some(client) = client
-                && !client.is_busy()
-                && let Ok(handle) = client.endpoint.as_handle()
-            {
-                wait.push(handle, Owner::Client(index));
-            }
-        }
-
-        for id in Connections::ids() {
-            let connection = &self.connections[id];
-            if connection.readable()
-                && let Some(handle) = connection
-                    .channel
-                    .as_ref()
-                    .and_then(|owner| owner.as_handle().ok())
-            {
-                wait.push(handle, Owner::Connection(id));
-            }
-        }
-
-        wait
     }
 
     fn next_deadline(&self) -> Option<u64> {
@@ -508,9 +461,13 @@ impl Service {
     }
 
     /// Reads waiting frames into the stack, and answers requests whose
-    /// replies arrived.
+    /// replies arrived. A device that has failed in this turn gives no more.
     fn receive_frames(&mut self) {
         for _ in 0..RECEIVE_BURST {
+            if self.device.is_failed() {
+                return;
+            }
+
             match user_runtime::net_receive(self.device.handle, &mut self.frame) {
                 Ok(Some(length)) => self.handle_frame(length),
                 Ok(None) => return,
@@ -698,16 +655,19 @@ impl Service {
 
     /// Takes a connect request on the connect endpoint. False once its
     /// peer is gone.
-    fn accept(&mut self, entry: &OwnedHandle) -> bool {
+    fn accept(&mut self, connect: &OwnedHandle) -> bool {
         let slot = self.clients.iter_mut().find(|slot| slot.is_none());
         let room = if slot.is_some() {
             ClientRoom::Available
         } else {
             ClientRoom::Full
         };
-        match accept_service(entry, VERSION, (MAX_REPLY, room)) {
+        match accept_service(connect, VERSION, (MAX_REPLY, room)) {
             Ok(Some((endpoint, _))) => {
-                if let Some(slot) = slot {
+                // Without an entry the client is closed.
+                if let (Some(slot), Some(set)) = (slot, self.wait_set)
+                    && let Ok(endpoint) = Watched::add(set, endpoint, Watch::Armed)
+                {
                     *slot = Some(Client {
                         endpoint,
                         header: None,
@@ -729,7 +689,7 @@ impl Service {
 
         let mut bytes = [0u8; MAX_MESSAGE];
         let mut handles = [const { None }; MAX_HANDLES];
-        let received = match channel_receive(&client.endpoint, &mut bytes, &mut handles) {
+        let received = match channel_receive(client.endpoint.handle(), &mut bytes, &mut handles) {
             Ok(message) => message,
             Err(AxiomError::Busy) => return,
             Err(_) => {
@@ -744,6 +704,13 @@ impl Service {
             now: user_runtime::ticks(),
         };
         self.answer(index, message);
+
+        // `reply` arms the entry again.
+        if let Some(Some(client)) = self.clients.get_mut(index)
+            && client.endpoint.watch(client.watch()).is_err()
+        {
+            self.disconnect(index);
+        }
     }
 
     /// Answers a client's message, or starts its request.
@@ -765,9 +732,8 @@ impl Service {
                 } else {
                     Status::BadRequest
                 };
-                if channel_send(&client.endpoint, &header.reply_bytes(status as u8), &mut [])
-                    .is_err()
-                {
+                let reply = header.reply_bytes(status as u8);
+                if channel_send(client.endpoint.handle(), &reply, &mut []).is_err() {
                     self.disconnect(index);
                 }
                 return;
@@ -832,13 +798,12 @@ impl Service {
                 };
                 let open = connections::OpenRequest {
                     client: index,
-                    channel: received.handle,
                     to,
                     port,
                     timeout,
                     now: message.now,
                 };
-                if let Some(reply) = self.start_open(open) {
+                if let Some(reply) = self.start_open(&open, received.handle) {
                     self.reply(index, &reply);
                 }
             }
@@ -1045,8 +1010,9 @@ impl Service {
         }
     }
 
-    /// Sends a reply; a client that is gone or not reading is
-    /// disconnected, so it stalls no one else.
+    /// Sends a reply, after which the client's next request is read. A
+    /// client that is gone or not reading is disconnected, so it stalls no
+    /// one else.
     fn reply<R: Reply>(&mut self, index: usize, reply: &R) {
         let Some(Some(client)) = self.clients.get_mut(index) else {
             return;
@@ -1060,9 +1026,9 @@ impl Service {
             .encode_for(header, &mut out)
             .ok()
             .and_then(|length| out.get(..length));
-        let sent =
-            bytes.is_some_and(|bytes| channel_send(&client.endpoint, bytes, &mut []).is_ok());
-        if !sent {
+        let sent = bytes
+            .is_some_and(|bytes| channel_send(client.endpoint.handle(), bytes, &mut []).is_ok());
+        if !sent || client.endpoint.watch(client.watch()).is_err() {
             self.disconnect(index);
         }
     }

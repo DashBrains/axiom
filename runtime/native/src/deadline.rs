@@ -34,6 +34,12 @@ impl Deadline {
         Self(deadline_after(now, duration))
     }
 
+    /// When the count of [`ticks`](crate::ticks) becomes `tick`, for a program
+    /// that keeps its times in ticks.
+    pub const fn at_tick(tick: u64) -> Self {
+        Self(tick_start(tick))
+    }
+
     pub(crate) const fn to_raw(self) -> u64 {
         self.0
     }

@@ -247,27 +247,74 @@ pub(super) fn connect_reader_refs(service: crate::process::services::Service) ->
     })
 }
 
+#[cfg(any(
+    feature = "test-netd",
+    feature = "test-services",
+    feature = "test-shm",
+    feature = "test-tcp"
+))]
+pub(super) fn thread_slot(service: crate::process::services::Service) -> usize {
+    let process = crate::process::services::process(service).expect("a running service");
+    crate::process::thread_slot(process).expect("the thread of the service")
+}
+
+/// Waits until the service has nothing to do and sleeps in its wait set. A service
+/// that comes back for an event that it does not handle never does.
+#[cfg(any(feature = "test-netd", feature = "test-shm", feature = "test-tcp"))]
+pub(super) fn await_asleep(service: crate::process::services::Service) {
+    use crate::scheduler::{Block, ThreadState};
+
+    // A woken thread still counts as blocked until its next turn. A yield of the
+    // kernel thread gives each thread that is ready one.
+    crate::scheduler::kernel_yield();
+    let slot = thread_slot(service);
+    let deadline = crate::scheduler::clock::ticks() + 500;
+    while !matches!(
+        crate::scheduler::state(slot),
+        ThreadState::Blocked(Block::Set { .. })
+    ) {
+        assert!(
+            crate::scheduler::clock::ticks() < deadline,
+            "the service never sleeps"
+        );
+        crate::scheduler::kernel_yield();
+    }
+}
+
+/// The messages in the queues of a channel.
+#[cfg(any(feature = "test-netd", feature = "test-services", feature = "test-tcp"))]
+pub(super) struct Queued {
+    /// Those for the program itself.
+    pub(super) here: usize,
+    /// Those that the other side has not taken.
+    pub(super) there: usize,
+}
+
+#[cfg(any(feature = "test-netd", feature = "test-services", feature = "test-tcp"))]
+pub(super) fn queued(proxy: &Proxy, handle: Handle) -> Queued {
+    let id = crate::process::object_id(proxy.process()).expect("client process");
+    crate::objects::with_objects(|arena, _| {
+        let process = arena
+            .get(id)
+            .expect("client")
+            .as_process()
+            .expect("process");
+        let (_, _, end) = process.handles.resolve(handle).expect("client handle");
+        let length = |end| {
+            let end = crate::ipc::endpoint(arena, end).expect("an endpoint");
+            end.native_queue().expect("native queue").len()
+        };
+        Queued {
+            here: length(end),
+            there: length(crate::ipc::endpoint(arena, end).expect("client end").peer()),
+        }
+    })
+}
+
 #[cfg(any(feature = "test-netd", feature = "test-services", feature = "test-tcp"))]
 pub(super) fn await_full_queue(proxy: &Proxy, handle: Handle) {
-    let id = crate::process::object_id(proxy.process()).expect("client process");
     let deadline = crate::scheduler::clock::ticks() + 500;
-    loop {
-        let ready = crate::objects::with_objects(|arena, _| {
-            let process = arena
-                .get(id)
-                .expect("client")
-                .as_process()
-                .expect("process");
-            let (_, _, end) = process.handles.resolve(handle).expect("client handle");
-            let queue = crate::ipc::endpoint(arena, end)
-                .expect("client endpoint")
-                .native_queue()
-                .expect("native queue");
-            queue.len() == abi::channel::QUEUE_MESSAGES
-        });
-        if ready {
-            return;
-        }
+    while queued(proxy, handle).here != abi::channel::QUEUE_MESSAGES {
         assert!(
             crate::scheduler::clock::ticks() < deadline,
             "client queue did not fill"

@@ -77,6 +77,7 @@ mod positive {
     };
     use crate::scheduler::{self, Block, ThreadState, clock};
     use crate::tests::msg::{holds, poll, wait_args};
+    use crate::tests::service_ipc::await_asleep;
     use crate::tests::{checks::Checks, counts, deadlines::deadline_in, hooks};
 
     use super::*;
@@ -181,14 +182,13 @@ mod positive {
 
         // The first mapping may have allocated page tables the service keeps.
         let service = services::process(Service::Counting).expect("counting process");
-        let slot = process::thread_slot(service).expect("counting thread slot");
-        blocked_slot(slot);
+        await_asleep(Service::Counting);
         let before = counts();
         c.check("wcd counts the same object again").equals(
             shared_count(&mut p, channel, (memory, Rights::READ, length)),
             Ok(expected),
         );
-        blocked_slot(slot);
+        await_asleep(Service::Counting);
         c.check("the running service releases each grant and mapping before the next request")
             .equals(counts(), before);
         let service = process::object_id(service).expect("counting process id");
@@ -401,10 +401,7 @@ mod positive {
     }
 
     fn blocked(p: &Proxy) {
-        blocked_slot(p.slot());
-    }
-
-    fn blocked_slot(slot: usize) {
+        let slot = p.slot();
         let deadline = clock::ticks() + 500;
         while !matches!(
             scheduler::state(slot),
