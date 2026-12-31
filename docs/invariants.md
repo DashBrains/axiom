@@ -1796,6 +1796,8 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     copied through them, so the device touches nothing else.
   - The pages count in `frames_in_use`; requests allocate no frames or
     heap.
+  - The disk driver of the `udev-driver` case keeps the same rule in ring 3. It pins its 10 pages once
+    (D14), and the disk never gets an address of memory that a client can change.
 - **D3 — Device responses are untrusted.**
   - **PCI:** enumeration, BAR decoding, and capability walks are bounded and
     validated (`pci`). A BAR whose address is no multiple of its size is not
@@ -1805,7 +1807,8 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     use these values and never probe a BAR again.
     Message setup rejects a loop, a duplicate capability,
     or a message capability that crosses a config-space boundary or overlaps
-    another listed header.
+    another listed header. `pci` also finds the registers of a VirtIO device, for the kernel
+    and for a program, and a structure must lie inside its BAR before anyone maps it.
   - **Setup:** the drivers require `VIRTIO_F_VERSION_1`, power-of-two
     queues large enough for their chains, and stable configuration reads
     (the network driver also a MAC).
@@ -1817,12 +1820,17 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     exactly the expected length on success, and a known status.
   - **Received frames:** 14 to 1,514 bytes, no offloads, one buffer; a
     frame that fails is dropped and counted, never handed on.
+  - **Vector:** a driver that waits for an interrupt reads the vector of its queue back before
+    it turns the queue on, because the device can refuse it.
   - **On violation:** the device is reset (stopping its DMA) and the driver
-    refuses requests until re-initialized. Range and length checks happen
+    refuses requests until re-initialized. A driver whose device was taken away touches no
+    register for that. Range and length checks happen
     before the device sees a request.
 - **D4 — Device waits are bounded and never in interrupt context.**
   - Every request is polled for at most `TIMEOUT_TICKS` ticks (plus a
-    poll-count backstop), and a timeout resets the device.
+    poll-count backstop), and a timeout resets the device. The userspace disk driver brings its own
+    wait (`virtio_blk::Wait`). After an interrupt leaves the ring empty, it checks the same absolute
+    deadline before asking for another interrupt.
   - No interrupt handler touches PCI configuration space, DMA, or the `BLOCK` or `NET`
     lock. The only access to a BAR is the write of a mask word (I1). The network device is polled when it is used,
     and a thread
@@ -2016,8 +2024,8 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     keeps its state until then. A stuck device keeps its vectors.
   - The MSI-X table is never mapped into a program (D12). Without interrupt remapping a device can
     still send any message as a write to memory (D11).
-  - Checked by the `udev-blk`, `udev-set`, `udev-negative`, and `apic` cases, and by the host tests of `pci` for
-    the writes to the table.
+  - Checked by the `udev-blk`, `udev-driver`, `udev-set`, `udev-negative`, and `apic` cases, and by
+    the host tests of `pci` for the writes to the table.
 - **D14. No frame that a driver has pinned gets another owner before the reset of the device is
   confirmed and its fence is over (ADR 0060).**
   - `device_pin` takes whole pages of one anonymous memory object, for the running driver alone. It
@@ -2037,7 +2045,7 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     for each pin that has it. The places are in the entry, so a pin needs no heap memory.
   - A driver can still give its device an address that is not from `device_pin`. Without an IOMMU
     nothing stops that (D11).
-  - Checked by the `udev-negative`, `udev-stop`, `udev-reset`, and `udev-blk` cases.
+  - Checked by the `udev-negative`, `udev-stop`, `udev-reset`, `udev-blk`, and `udev-driver` cases.
 
 ## The network service
 

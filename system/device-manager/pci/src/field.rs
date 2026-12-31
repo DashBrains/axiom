@@ -1,7 +1,7 @@
 //! The part of configuration space that a driver can read: one field of the
 //! first 256 bytes, which is all that a [`Register`](crate::Register) reaches.
 
-use crate::{Address, ConfigSpace, read8, read16};
+use crate::{Address, ConfigRead, read8, read16};
 
 /// 1, 2, or 4 aligned bytes. Only [`new`](Self::new) makes one, so a field
 /// never leaves its register.
@@ -33,7 +33,7 @@ impl ConfigField {
     }
 
     /// Reads the field, which changes nothing in the device.
-    pub fn read(self, config: &mut impl ConfigSpace, address: Address) -> u32 {
+    pub fn read(self, config: &mut impl ConfigRead, address: Address) -> u32 {
         match self.width {
             Width::Byte => read8(config, address, self.offset).into(),
             Width::Half => read16(config, address, self.offset).into(),

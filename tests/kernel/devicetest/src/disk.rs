@@ -11,16 +11,12 @@ use user_runtime::{
     Deadline, OwnedHandle, device_assign, device_info, device_pin, device_start, device_stop,
     device_wait, interrupt_create, interrupt_wait,
 };
-use virtio_core::{
-    Buffer, DmaPage, MAX_QUEUE, QueueSetup, Registers as _, SplitQueue, Transport, common, dma,
-};
+use virtio_core::{Buffer, DmaPage, MAX_QUEUE, QueueSetup, SplitQueue, Transport, dma};
 
 use super::{Failure, PAGE, Registers, check, step};
 
 /// The entry of the MSI-X table that the queue uses.
 pub(super) const ENTRY: u16 = 1;
-/// Where the common registers have the entry of the chosen queue.
-const QUEUE_ENTRY: usize = 26;
 /// The sector that the test has written, and its size.
 pub(super) const SECTOR: u64 = 5;
 pub(super) const SECTOR_SIZE: u32 = 512;
@@ -196,16 +192,13 @@ impl Disk {
             limit: MAX_QUEUE,
             minimum: MAX_QUEUE,
             page,
+            vector: Some(ENTRY),
         };
         let (size, notify) = transport.setup_queue(&setup).map_err(different)?;
         // SAFETY: the page is mapped for good, only this program uses it, and `device_pin`
         // has said where it is for the disk, which looks at it from `ready` on.
         let queue = unsafe { SplitQueue::new(page, size) };
 
-        let common = &transport.regions().common;
-        common.write16(common::QUEUE_SELECT, 0);
-        common.write16(QUEUE_ENTRY, ENTRY);
-        check("the entry of the queue", common.read16(QUEUE_ENTRY), ENTRY)?;
         transport.ready().map_err(different)?;
         Ok(Self {
             transport,

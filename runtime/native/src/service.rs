@@ -138,6 +138,30 @@ pub fn accept_service(
     version: Version,
     (largest_reply, room): (usize, ClientRoom),
 ) -> Result<Option<(OwnedHandle, Version)>, AxiomError> {
+    let capacity = ServiceReplyCapacity {
+        bytes: largest_reply,
+        handles: 0,
+    };
+    accept_service_with_capacity(entry, version, (capacity, room))
+}
+
+/// Capacity the client channel must have for every service reply.
+#[derive(Clone, Copy, Debug)]
+pub struct ServiceReplyCapacity {
+    pub bytes: usize,
+    pub handles: u32,
+}
+
+/// Accepts a HELLO only if the channel can carry replies with the required bytes and handles.
+///
+/// # Errors
+///
+/// The receive errors of [`accept_service`].
+pub fn accept_service_with_capacity(
+    entry: &OwnedHandle,
+    version: Version,
+    (capacity, room): (ServiceReplyCapacity, ClientRoom),
+) -> Result<Option<(OwnedHandle, Version)>, AxiomError> {
     let mut bytes = [0; Hello::SIZE];
     let mut received = [None];
     let message = channel_receive(entry, &mut bytes, &mut received)?;
@@ -164,7 +188,7 @@ pub fn accept_service(
     if max_bytes < HelloReply::SIZE || info.peer_has_no_reader {
         return Ok(None);
     }
-    let reply = if max_bytes < largest_reply {
+    let reply = if max_bytes < capacity.bytes || info.max_handles < capacity.handles {
         HelloReply {
             status: HelloStatus::Unsupported.into(),
             version,

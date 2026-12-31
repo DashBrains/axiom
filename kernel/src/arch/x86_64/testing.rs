@@ -46,7 +46,11 @@ pub(crate) fn send_message(source: super::message_interrupts::InterruptSource) {
 
 /// Counts a message of a device source, as the handler of another CPU would. It wakes
 /// nobody.
-#[cfg(any(feature = "test-smp-ipc", feature = "test-udev-set"))]
+#[cfg(any(
+    feature = "test-smp-ipc",
+    feature = "test-udev-driver",
+    feature = "test-udev-set"
+))]
 pub(crate) fn count_message(source: super::message_interrupts::InterruptSource) {
     let had_interrupts = super::interrupts_enabled();
     super::disable_interrupts();
@@ -55,6 +59,13 @@ pub(crate) fn count_message(source: super::message_interrupts::InterruptSource) 
         super::enable_interrupts();
     }
     assert!(is_known, "a device has the vector");
+}
+
+/// The time stamp counter, which programs can read too.
+#[cfg(feature = "test-udev-driver")]
+pub(crate) fn time_stamp() -> u64 {
+    // SAFETY: every x86-64 CPU has the counter.
+    unsafe { core::arch::x86_64::_rdtsc() }
 }
 
 /// An interrupt that ends a halt, and whose handler wakes nobody.

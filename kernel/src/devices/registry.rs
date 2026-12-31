@@ -322,7 +322,7 @@ pub(crate) fn release(address: pci::Address) -> Result<(), OwnerError> {
 /// Reads one register of a function, whoever owns it (test kernels).
 #[cfg(feature = "device-hooks")]
 pub(crate) fn read_config(address: pci::Address, offset: u8) -> Result<u32, OwnerError> {
-    use pci::ConfigSpace;
+    use pci::ConfigRead;
 
     let mut registry = PCI.lock();
     let registry = registry.as_mut().ok_or(OwnerError::Unknown)?;
@@ -805,6 +805,7 @@ pub(crate) fn take_pin(address: pci::Address) -> Option<Pin> {
 /// which answers while the device runs (test kernels).
 #[cfg(any(
     feature = "test-udev-blk",
+    feature = "test-udev-driver",
     feature = "test-udev-negative",
     feature = "test-udev-set"
 ))]

@@ -2,10 +2,9 @@
 //! writes the driver's DMA pages through their "physical" addresses, like
 //! hardware would, and can be told to misbehave.
 
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::*;
 
@@ -51,6 +50,18 @@ struct Device {
     torn_config: bool,
     resets: usize,
     handled: usize,
+    config_vector: u16,
+    queue_vector: u16,
+    /// Entries of its interrupt table.
+    vectors: u16,
+    /// Writes to the vector registers.
+    vector_writes: usize,
+    /// It completes a request only when somebody waits.
+    slow: bool,
+    /// A slow device was notified.
+    pending: bool,
+    /// Its registers are gone, so every access is a mistake.
+    gone: bool,
 }
 
 fn to_usize(value: u64) -> usize {
@@ -106,6 +117,13 @@ impl Device {
             torn_config: false,
             resets: 0,
             handled: 0,
+            config_vector: common::NO_VECTOR,
+            queue_vector: common::NO_VECTOR,
+            vectors: 3,
+            vector_writes: 0,
+            slow: false,
+            pending: false,
+            gone: false,
         }
     }
 
@@ -142,6 +160,20 @@ impl Device {
         self.queue_enable = 0;
         self.last_avail = 0;
         self.used_idx = 0;
+        self.config_vector = common::NO_VECTOR;
+        self.queue_vector = common::NO_VECTOR;
+        self.pending = false;
+    }
+
+    /// What a vector register holds after a write: the entry, or none if there is no
+    /// such entry.
+    fn vector(&mut self, value: u16) -> u16 {
+        self.vector_writes += 1;
+        if value < self.vectors {
+            value
+        } else {
+            common::NO_VECTOR
+        }
     }
 
     fn process(&mut self) {
@@ -296,9 +328,17 @@ struct Region {
     len: usize,
 }
 
+impl Region {
+    fn device(&self) -> RefMut<'_, Device> {
+        let device = self.device.borrow_mut();
+        assert!(!device.gone, "a register of a device that was taken away");
+        device
+    }
+}
+
 impl Registers for Region {
     fn read8(&self, offset: usize) -> u8 {
-        let mut d = self.device.borrow_mut();
+        let mut d = self.device();
         match offset {
             common::DEVICE_STATUS => {
                 if d.stuck_in_reset {
@@ -318,17 +358,19 @@ impl Registers for Region {
     }
 
     fn read16(&self, offset: usize) -> u16 {
-        let d = self.device.borrow();
+        let d = self.device();
         match offset {
             common::NUM_QUEUES => 1,
             common::QUEUE_SIZE => d.queue_max,
             common::QUEUE_NOTIFY_OFF => NOTIFY_OFF,
+            common::CONFIG_VECTOR => d.config_vector,
+            common::QUEUE_VECTOR => d.queue_vector,
             _ => panic!("read16 {offset}"),
         }
     }
 
     fn read32(&self, offset: usize) -> u32 {
-        let d = self.device.borrow();
+        let d = self.device();
         match (self.kind, offset) {
             (Kind::Common, common::DEVICE_FEATURE) => low32(d.offered >> (32 * d.feature_select)),
             (Kind::DeviceConfig, 0) => low32(d.capacity),
@@ -338,7 +380,7 @@ impl Registers for Region {
     }
 
     fn write8(&self, offset: usize, value: u8) {
-        let mut d = self.device.borrow_mut();
+        let mut d = self.device();
         assert_eq!(offset, common::DEVICE_STATUS);
         if value == 0 {
             d.reset();
@@ -355,12 +397,16 @@ impl Registers for Region {
     }
 
     fn write16(&self, offset: usize, value: u16) {
-        let mut d = self.device.borrow_mut();
+        let mut d = self.device();
         if self.kind == Kind::Notify {
             assert_eq!(offset, usize::from(NOTIFY_OFF) * MULTIPLIER as usize);
             assert_eq!(value, 0, "queue 0");
             assert!(d.status & STATUS_DRIVER_OK != 0 && d.queue_enable == 1);
-            d.process();
+            if d.slow {
+                d.pending = true;
+            } else {
+                d.process();
+            }
             return;
         }
         match offset {
@@ -370,12 +416,17 @@ impl Registers for Region {
                 d.queue_size = value;
             }
             common::QUEUE_ENABLE => d.queue_enable = value,
+            common::CONFIG_VECTOR => d.config_vector = d.vector(value),
+            common::QUEUE_VECTOR => {
+                assert_eq!(d.queue_enable, 0, "the vector of a running queue");
+                d.queue_vector = d.vector(value);
+            }
             _ => panic!("write16 {offset}"),
         }
     }
 
     fn write32(&self, offset: usize, value: u32) {
-        let mut d = self.device.borrow_mut();
+        let mut d = self.device();
         let value = u64::from(value);
         match offset {
             common::DEVICE_FEATURE_SELECT => d.feature_select = low32(value),
@@ -445,17 +496,14 @@ impl Rig {
     }
 
     fn driver(&mut self) -> Result<VirtioBlk<Region, Budget>, Error> {
-        self.driver_with(budget)
+        self.driver_with(Budget::new(1000))
     }
 
-    fn driver_with<D: Deadline>(
-        &mut self,
-        deadline: fn() -> D,
-    ) -> Result<VirtioBlk<Region, D>, Error> {
+    fn driver_with<W: Wait>(&mut self, wait: W) -> Result<VirtioBlk<Region, W>, Error> {
         let regions = self.regions(64, 4096);
         // SAFETY: the pages are boxed and owned by the rig, which outlives
         // the driver in every test; the device maps the same memory.
-        unsafe { VirtioBlk::new(regions, self.pages.take().unwrap(), deadline) }
+        unsafe { VirtioBlk::new(regions, self.pages.take().unwrap(), wait) }
     }
 
     fn misbehave(&self, how: Misbehave) {
@@ -468,30 +516,94 @@ impl Rig {
     }
 }
 
-/// Expires after a number of polls.
-struct Budget(u32);
+/// Polls a number of times for each request.
+struct Budget {
+    limit: u32,
+    left: u32,
+}
 
-impl Deadline for Budget {
-    fn expired(&mut self) -> bool {
-        self.0 = self.0.saturating_sub(1);
-        self.0 == 0
+impl Budget {
+    fn new(limit: u32) -> Self {
+        Self { limit, left: 0 }
     }
 }
 
-fn budget() -> Budget {
-    Budget(1000)
+impl Wait for Budget {
+    fn vector(&self) -> Option<u16> {
+        None
+    }
+
+    fn begin(&mut self) -> Result<(), WaitError> {
+        self.left = self.limit;
+        Ok(())
+    }
+
+    fn wait(&mut self) -> Result<(), WaitError> {
+        self.left = self.left.saturating_sub(1);
+        if self.left == 0 {
+            return Err(WaitError::Expired);
+        }
+        Ok(())
+    }
 }
 
-/// Polls made by `a_silent_device_times_out_and_is_reset`, its only user.
-static SILENT_POLLS: AtomicU32 = AtomicU32::new(0);
+/// The entry that [`Interrupts`] names.
+const ENTRY: u16 = 2;
 
-/// A 50-poll budget that counts its polls in [`SILENT_POLLS`].
-struct Counted(Budget);
+/// What a wait by interrupt did, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// `begin`, and how many requests the device had handled by then.
+    Begin(usize),
+    Wait,
+}
 
-impl Deadline for Counted {
-    fn expired(&mut self) -> bool {
-        SILENT_POLLS.fetch_add(1, Ordering::Relaxed);
-        self.0.expired()
+/// Waits for interrupts of a device that completes a request only when somebody waits for
+/// it, like one that needs time.
+struct Interrupts {
+    device: Rc<RefCell<Device>>,
+    steps: Rc<RefCell<Vec<Step>>>,
+    /// Waits that end without a completion before the one that has it.
+    early: usize,
+    /// The device is taken away at this step.
+    gone_at: Option<usize>,
+}
+
+impl Interrupts {
+    fn step(&self, step: Step) -> Result<(), WaitError> {
+        let mut steps = self.steps.borrow_mut();
+        steps.push(step);
+        if self.gone_at.is_some_and(|at| steps.len() > at) {
+            self.device.borrow_mut().gone = true;
+            return Err(WaitError::Gone);
+        }
+        Ok(())
+    }
+}
+
+impl Wait for Interrupts {
+    fn vector(&self) -> Option<u16> {
+        Some(ENTRY)
+    }
+
+    fn begin(&mut self) -> Result<(), WaitError> {
+        let handled = self.device.borrow().handled;
+        self.step(Step::Begin(handled))
+    }
+
+    fn wait(&mut self) -> Result<(), WaitError> {
+        self.step(Step::Wait)?;
+        if self.early > 0 {
+            self.early -= 1;
+            return Ok(());
+        }
+
+        let mut device = self.device.borrow_mut();
+        assert!(device.pending, "a wait without a request");
+        assert_eq!(device.queue_vector, ENTRY, "no interrupt for the queue");
+        device.pending = false;
+        device.process();
+        Ok(())
     }
 }
 
@@ -636,20 +748,148 @@ fn malformed_completions_reset_the_device_until_reinitialized() {
 #[test]
 fn a_silent_device_times_out_and_is_reset() {
     let mut rig = Rig::new(64);
-    let mut driver = rig.driver_with(|| Counted(Budget(50))).unwrap();
+    let mut driver = rig.driver_with(Budget::new(50)).unwrap();
     rig.misbehave(Misbehave::NoCompletion);
     let mut sector = [0u8; SECTOR_SIZE];
     assert_eq!(driver.read(0, &mut sector), Err(Error::Timeout));
-    assert_eq!(
-        SILENT_POLLS.load(Ordering::Relaxed),
-        50,
-        "polled until the deadline"
-    );
+    assert_eq!(driver.wait.left, 0, "polled until the deadline");
     assert!(driver.failed());
     assert_eq!(rig.device.borrow().status, 0, "reset");
     rig.misbehave(Misbehave::None);
     driver.reinitialize().unwrap();
     driver.read(0, &mut sector).unwrap();
+}
+
+/// A driver that waits for interrupts of a slow device, and what its waits did.
+#[expect(clippy::type_complexity, reason = "the parts of one test")]
+fn by_interrupt(
+    rig: &mut Rig,
+    (early, gone_at): (usize, Option<usize>),
+) -> (
+    Result<VirtioBlk<Region, Interrupts>, Error>,
+    Rc<RefCell<Vec<Step>>>,
+) {
+    rig.device.borrow_mut().slow = true;
+    let steps = Rc::new(RefCell::new(Vec::new()));
+    let wait = Interrupts {
+        device: Rc::clone(&rig.device),
+        steps: Rc::clone(&steps),
+        early,
+        gone_at,
+    };
+    (rig.driver_with(wait), steps)
+}
+
+#[test]
+fn a_driver_that_polls_leaves_the_vectors_alone() {
+    let mut rig = Rig::new(64);
+    let mut driver = rig.driver().unwrap();
+    driver.flush().unwrap();
+    assert_eq!(rig.device.borrow().vector_writes, 0);
+}
+
+#[test]
+fn a_driver_can_wait_for_interrupts() {
+    let mut rig = Rig::new(64);
+    let (driver, steps) = by_interrupt(&mut rig, (2, None));
+    let mut driver = driver.unwrap();
+    {
+        let device = rig.device.borrow();
+        assert_eq!(device.queue_vector, ENTRY);
+        assert_eq!(device.config_vector, common::NO_VECTOR);
+        assert_eq!(device.vector_writes, 2);
+    }
+
+    // Two waits that end early do no harm. The time limit starts before the device knows
+    // of the request.
+    let mut sector = [0u8; SECTOR_SIZE];
+    driver.read(1, &mut sector).unwrap();
+    driver.read(2, &mut sector).unwrap();
+    assert_eq!(sector.to_vec(), rig.disk(2, SECTOR_SIZE));
+    assert_eq!(
+        *steps.borrow(),
+        [
+            Step::Begin(0),
+            Step::Wait,
+            Step::Wait,
+            Step::Wait,
+            Step::Begin(1),
+            Step::Wait
+        ]
+    );
+
+    // The entry is set again after a reset.
+    driver.reinitialize().unwrap();
+    assert_eq!(rig.device.borrow().queue_vector, ENTRY);
+}
+
+#[test]
+fn a_device_that_refuses_the_vector_is_refused() {
+    let mut rig = Rig::new(64);
+    rig.device.borrow_mut().vectors = ENTRY;
+    let (driver, _) = by_interrupt(&mut rig, (0, None));
+    assert_eq!(driver.err(), Some(Error::VectorRefused));
+    let device = rig.device.borrow();
+    assert_eq!(device.queue_enable, 0);
+    assert!(device.status & STATUS_FAILED != 0);
+}
+
+#[test]
+fn invalid_notify_alignment_and_the_no_vector_sentinel_refuse_setup() {
+    let rig = Rig::new(64);
+    let page = rig.pages.as_ref().unwrap().queue;
+    for (multiplier, vector, error) in [
+        (1, None, SetupError::BadRegion),
+        (
+            MULTIPLIER,
+            Some(common::NO_VECTOR),
+            SetupError::VectorRefused,
+        ),
+    ] {
+        let mut regions = rig.regions(64, 4096);
+        regions.notify_multiplier = multiplier;
+        let transport = Transport::new(regions, 8).unwrap();
+        let setup = QueueSetup {
+            index: 0,
+            limit: QUEUE_SIZE,
+            minimum: CHAIN,
+            page,
+            vector,
+        };
+        assert_eq!(transport.setup_queue(&setup), Err(error));
+        let device = rig.device.borrow();
+        assert_eq!(
+            (
+                device.desc,
+                device.driver,
+                device.device_area,
+                device.queue_enable
+            ),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(device.vector_writes, 0);
+    }
+}
+
+#[test]
+fn a_device_that_was_taken_away_is_not_touched() {
+    // Before the request, during the first wait, and during the second one. The simulated
+    // registers fail the test at any access after that.
+    for (gone_at, handed_over) in [(0, 0), (1, 1), (2, 1)] {
+        let mut rig = Rig::new(64);
+        let data = rig.pages.as_ref().unwrap().data[0].phys;
+        let (driver, _) = by_interrupt(&mut rig, (2, Some(gone_at)));
+        let mut driver = driver.unwrap();
+        let mut sector = [0u8; SECTOR_SIZE];
+        assert_eq!(driver.read(1, &mut sector), Err(Error::Gone));
+        assert_eq!(driver.requests(), handed_over);
+        assert!(driver.failed());
+        assert_eq!(driver.read(1, &mut sector), Err(Error::Failed));
+        assert_eq!(driver.reinitialize(), Err(Error::Gone));
+        let before = rig.device.borrow().read::<u8>(data);
+        assert_eq!(driver.write(1, &[!before; SECTOR_SIZE]), Err(Error::Failed));
+        assert_eq!(rig.device.borrow().read::<u8>(data), before);
+    }
 }
 
 #[test]
@@ -742,53 +982,13 @@ fn bad_regions_are_refused() {
     let mut rig = Rig::new(64);
     let regions = rig.regions(32, 4096);
     // SAFETY: as in `Rig::driver`.
-    let short_common = unsafe { VirtioBlk::new(regions, rig.pages.take().unwrap(), budget) };
+    let short_common =
+        unsafe { VirtioBlk::new(regions, rig.pages.take().unwrap(), Budget::new(1)) };
     assert_eq!(short_common.err(), Some(Error::BadRegion));
     let mut rig = Rig::new(64);
     let regions = rig.regions(64, 12); // the notify slot is at 12..14
     // SAFETY: as above.
-    let short_notify = unsafe { VirtioBlk::new(regions, rig.pages.take().unwrap(), budget) };
+    let short_notify =
+        unsafe { VirtioBlk::new(regions, rig.pages.take().unwrap(), Budget::new(1)) };
     assert_eq!(short_notify.err(), Some(Error::BadRegion));
-}
-
-#[test]
-fn capabilities_parse_and_regions_are_bounded() {
-    // vendor 9, next 0x84, len 16, type common; bar 4; offset 0; length 0x1000.
-    let common = Capability::parse([0x0110_8409, 4, 0, 0x1000, 0]).unwrap();
-    assert_eq!(
-        (common.cfg_type, common.bar, common.length),
-        (CAP_COMMON, 4, 0x1000)
-    );
-    assert_eq!(common.notify_multiplier, 0);
-    let notify = Capability::parse([0x0214_7009, 4, 0x3000, 0x1000, 4]).unwrap();
-    assert_eq!((notify.cfg_type, notify.notify_multiplier), (CAP_NOTIFY, 4));
-    assert_eq!(
-        Capability::parse([0x0110_8411, 4, 0, 0x1000, 0]),
-        None,
-        "not a vendor capability"
-    );
-    assert_eq!(
-        Capability::parse([0x0210_7009, 4, 0, 0x1000, 4]),
-        None,
-        "notify too short"
-    );
-    assert_eq!(
-        Capability::parse([0x0110_8409, 6, 0, 0x1000, 0]),
-        None,
-        "BAR index"
-    );
-    assert_eq!(common.region_in(0x4000, common::LENGTH), Some((0, 0x1000)));
-    assert_eq!(notify.region_in(0x3fff, 2), None, "past the BAR");
-    let huge = Capability::parse([0x0110_8409, 4, u32::MAX, u32::MAX, 0]).unwrap();
-    assert_eq!(
-        huge.region_in(u64::MAX, 1),
-        Some((u64::from(u32::MAX), u32::MAX as usize))
-    );
-    assert_eq!(huge.region_in(0x4000, 1), None);
-    let tiny = Capability::parse([0x0110_8409, 4, 0, 8, 0]).unwrap();
-    assert_eq!(
-        tiny.region_in(0x4000, common::LENGTH),
-        None,
-        "shorter than required"
-    );
 }

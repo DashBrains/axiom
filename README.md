@@ -289,7 +289,8 @@ the volume synced. The kernel shell's `reboot` syncs too. A volume left
 unsynced (QEMU killed while a file was open for writing) mounts read-only
 on the next boot (ADR 0018). On the host, `cargo run -p mkfatdisk --
 --list target/fat-disk.img` lists the image with an independent reader,
-and `--check` runs the kernel's structural check on it.
+`--read target/fat-disk.img <path>` prints one file of it, and `--check` runs
+the kernel's structural check on it.
 
 Options:
 
@@ -370,6 +371,7 @@ Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 | `udev-stop` | 92 checks on one process that drives a device: every aligned field of configuration space; a stop by the driver, by another process, and in each state; the last handle of a device in use, in a message, and in the middle of the teardown; the end of the driver by `exit`, `thread_exit`, and a kill, before, in, and after its start, while another process waits; the devices of a driver stop one in each step, before another process sees the end of its channel; two devices of one driver; what `reboot` does to a device before its first reset and in the silence of it; a hidden confirmation in the teardown, which leaves the device stuck; bus mastering is on after `device_start` and off when each of these returns, and the steps of the teardown come once and in order; after each kind of end, 32 pinned pages stay out of use until the fence, and go one in each turn of the kernel, before the vector and the device are free; `devicetest`, an ordinary program that only this image contains, uses every call through the runtime and a register of the disk; counts at baseline | 33 |
 | `udev-restart` | Interactive: `reboot` while a program runs one device and another device is stuck, both with bus mastering on. Directly before the reset it is off in both, and still on in the kernel's own disk | 0 (reset) |
 | `udev-blk` | 67 checks on the interrupts and the memory of a disk, which its driver waits for: a message before a wait, in it, and just before the park; the source stops at the second message that nobody has acknowledged, while 100 reads go on, and one wait starts it again; two messages in the middle of an unmask; one entry opened 200 times with one vector; a late message of the use before, which only counts; a close, a stop by another process, the last device handle in another process, and the end of the driver, each beside a wait; MSI-X and bus mastering are off when the stop returns; the vectors come back after the fence, and one turn later if the CPU has a message left to take; a stuck device keeps them; 12 uses in a row; `devicetest` sets a queue up, reads a sector, and sleeps until the interrupt, with addresses from `device_pin`; its driver is killed in a read that is under way, the pages of the read are free only after the fence, and their next owner finds nothing of the read in them for 4 seconds; counts, vectors, and mapped device pages at baseline after each part | 33 |
+| `udev-driver` | 46 checks on a driver outside the kernel, `disk-driver`, and its client, which the kernel's test starts as a device manager would: at work the driver has a device, an interrupt, and a channel, and no other handle; the client copies a file between `/disk` and the disk of the driver, and back in pipelined steps, and the host compares the result; invalid hellos and requests with up to 8 KiB and 8 handles, including a channel without room for the reply handle; shared memory that changes during a write; a client that closes before connecting, queues a write and closes, or reads no reply; starts without a device, a channel, or a time limit; a driver that is killed while its client waits, and the next one, which finds what a flush had confirmed; a disk that is taken away, idle and during a request; a disk that reports an unknown request, a wrong length, or a wrong index, or sends interrupts beyond the deadline without completing a request after a successful read; 50 starts and ends, two at a time; reads through the driver and through the kernel, measured and not checked; counts, vectors, and mapped device pages at baseline after each part | 33 |
 | `udev-set` | 112 checks on wait sets with a disk and its interrupt: a message before the add, directly after the look at the count, just before the park, for a paused entry, and in the middle of an acknowledgment; two sources with a bit each, which both report in one round and take turns; two threads, of which one takes the bit and fails for its page, and entries that report once; an interrupt that is added, removed, closed, or moved to another set beside a wait; an entry and `interrupt_wait` exclude each other in both orders, and the deadline 0 acknowledges; a device in its first reset, ready, running, ended, and stuck, and one whose event comes with its last pin; a stop with a paused entry; a stop by another process, the last device handle, and the end of the driver, each beside a wait, which report the count 0; the next driver gets the same source, and nothing of it reaches the old entry; each failure and which of two wins; `devicetest` pins a page and waits in one set for a channel, a timer, its disk, and the interrupt; counts, vectors, and mapped device pages at baseline after each part | 33 |
 | `udev-negative` | 256 checks on refusals of the ten calls for devices, and of `object_wait` for a device, and of a wait set with the devices root: a program of version 1.0 and the numbers of later calls; handles, rights, numbers, and output pages, and which of two failures wins; the kernel's disk and the function behind the screen are `Busy`, and a bridge, one of several functions, and a function without a reset `Unsupported`; what each state of a device refuses; widths, offsets, and functions that do not exist, and a process that is not the driver; no free object or handle; an MSI-X table in RAM, one without room in the kernel's window, and one that stays mapped after an assignment without room; a deadline of 0 and of 5 ticks; the registers of a disk, which a program writes and reads: uncached pages without code, also in parts of a BAR, an object, and a mapping, no buffer and no word for a call, and none for another process; a protect over the registers of two devices; their end one group of pages in each step, before the reset begins, also beside a map, a protect, an unmap, and an exit of other threads, and without a free frame or range; a thread that still uses one faults; each entry of the MSI-X table that a program may not have, a device that does not keep a message, whose vector counts as never used, and no room for an interrupt, its handle, or its vector; counts that `interrupt_wait` refuses, which acknowledge nothing; each row of `device_pin` and which of two wins, a stop, a close of either handle, and an unmap of the addresses while it waits for a page, its limits of 32 pins and 4,096 pages, parts of an object, pins that outlive a protect, an unmap, and a close, and memory that its program still has after the end of the pins; each leaving counts at baseline | 33 |
 | `userland` | Interactive: `usermode sh`, then the acceptance transcript (`mkdir`, `write`, `cat`, `ls`, `stat`), `hello`, `date` (on the pinned clock) and its usage, `crash`, an unknown program, and failing programs; `exit` back to the kernel shell with the same objects and frames in use; a second `sh` still reads the file; then `reboot` | 0 (reset) |
@@ -436,7 +438,7 @@ failed case and includes the decoded grid for framebuffer cases.
 tools/ci.sh           # checks, ext4, miri, and qemu, exactly as CI runs them
 tools/ci.sh checks    # format, lint, host tests, release image, notices
 tools/ci.sh ext4      # compare the generated ext4 images with e2fsprogs
-tools/ci.sh miri      # the tests of the VirtIO drivers and the program heap under Miri
+tools/ci.sh miri      # VirtIO, disk-protocol, the program heap, and runtime locks under Miri
 tools/ci.sh qemu      # QEMU cases only
 tools/ci.sh qemu-release  # the QEMU cases against release builds
 ```
@@ -454,8 +456,8 @@ carry-less multiply, SHA, or AVX instructions, and no paths of the build machine
 and `tools/notices.sh` (needs cargo-about 0.9.3). `tools/ci.sh ext4` checks the
 generated images at 1, 2, and 4 KiB block sizes and the hashes of the committed ext4
 volumes, and lets `e2fsck` recover the disks of the ext4 crash tests. `tools/ci.sh
-miri` runs the host tests of the VirtIO drivers and of the heap and the locks of the
-programs under Miri, with smaller sizes under `cfg(miri)`: the ring-wrap tests go around the
+miri` runs the host tests of the VirtIO drivers, `disk-protocol`, and the programs' heap
+and locks under Miri, with smaller sizes under `cfg(miri)`: the ring-wrap tests go around the
 ring a few hundred times instead of past the 16-bit index wrap, and virtio-blk's
 simulated disk has 256 sectors. `tools/ci.sh qemu` runs `tools/test-serial.sh` for
 x86-64 and for the three ARM64 cases.
@@ -567,6 +569,9 @@ runtime/targets/            the compiler target of the programs, x86_64-axiom-us
 runtime/native/heap/        no_std heap that grows by memory objects and gives them back (host-tested)
 runtime/native/thread-block/ no_std layout of the thread-local variables around a thread pointer (host-tested)
 tests/kernel/devicetest/    the program of the udev-stop, udev-blk, and udev-set cases (package user-devicetest)
+tests/kernel/disk-driver/   a driver for a VirtIO disk outside the kernel, for the udev-driver case (package user-disk-driver)
+tests/kernel/disk-client/   the client that tests and measures it (package user-disk-client)
+tests/kernel/disk-protocol/ no_std private protocol of the two (host-tested)
 tests/kernel/memtest/       the program of the mem-program case (package user-memtest)
 tests/kernel/threadtest/    the programs of the thread-program, tls, futex, waitset, timers, and spawn cases (package user-threadtest)
 tests/kernel/archived/      version 1.0 programs that the abi-version, delegate-end, and spawn cases run
@@ -574,7 +579,7 @@ tools/boot-image/           host tool: kernel ELF + ramdisk -> UEFI disk image
 tools/debugger/             host tool: decode QEMU screen dumps into text
 tools/mkinitramfs/          host tool: packs elf-check-validated programs into the boot archive
 tools/mkext4/              host tool: builds deterministic ext4 test volumes
-tools/mkfatdisk/            host tool: builds, lists, and checks the deterministic FAT32 data volume
+tools/mkfatdisk/            host tool: builds, lists, reads, and checks the deterministic FAT32 data volume
 tools/netpeer/              host tool: the controlled peer for the network cases (ARP, ICMP, DHCP, DNS, TCP, HTTP, TLS, a router with one host behind it; test certificates in certs/)
 tools/mkdatadisk/           host tool + no_std fixture description: the disposable test data disk
 tools/build-image.sh        build the programs (release), the archive, the kernel, and the image

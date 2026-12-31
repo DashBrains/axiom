@@ -110,11 +110,13 @@ struct CommandTrace {
     fixed: u16,
 }
 
-impl ConfigSpace for CommandTrace {
+impl ConfigRead for CommandTrace {
     fn read32(&mut self, register: Register) -> u32 {
         self.config.read32(register)
     }
+}
 
+impl ConfigSpace for CommandTrace {
     fn write32(&mut self, register: Register, value: u32) {
         if register.offset == COMMAND {
             self.commands += 1;
@@ -294,11 +296,13 @@ struct Masked {
     masks: [u32; 2],
 }
 
-impl ConfigSpace for Masked {
+impl ConfigRead for Masked {
     fn read32(&mut self, register: Register) -> u32 {
         self.config.read32(register)
     }
+}
 
+impl ConfigSpace for Masked {
     fn write32(&mut self, register: Register, value: u32) {
         let index = usize::from(register.offset / 4);
         if !(4..6).contains(&index) {
@@ -571,11 +575,13 @@ struct Refusing {
     refused: u16,
 }
 
-impl ConfigSpace for Refusing {
+impl ConfigRead for Refusing {
     fn read32(&mut self, register: Register) -> u32 {
         self.config.read32(register)
     }
+}
 
+impl ConfigSpace for Refusing {
     fn write32(&mut self, register: Register, value: u32) {
         let mut value = value;
         if register.offset == COMMAND {

@@ -15,7 +15,7 @@
 
 use core::fmt;
 
-use virtio_blk::{DATA_PAGES, Deadline, Pages, VirtioBlk};
+use virtio_blk::{DATA_PAGES, Pages, VirtioBlk, Wait, WaitError};
 
 use super::virtio::{Region, claim, dma_page};
 pub(crate) use super::virtio::{SetupError, VIRTIO_VENDOR};
@@ -32,25 +32,33 @@ pub(crate) const TIMEOUT_TICKS: u64 = 100;
 /// Polls before giving up even if ticks do not advance.
 const MAX_POLLS: u64 = 1 << 28;
 
-/// Expires after `TIMEOUT_TICKS`, or after `MAX_POLLS` polls.
-struct TickDeadline {
+/// Polls, until `TIMEOUT_TICKS` or `MAX_POLLS` polls are over.
+struct Poll {
     end: u64,
     polls: u64,
 }
 
-impl TickDeadline {
-    fn new() -> Self {
-        Self {
+impl Wait for Poll {
+    fn vector(&self) -> Option<u16> {
+        None
+    }
+
+    fn begin(&mut self) -> Result<(), WaitError> {
+        *self = Self {
             end: clock::ticks().saturating_add(TIMEOUT_TICKS),
             polls: 0,
-        }
+        };
+        Ok(())
     }
-}
 
-impl Deadline for TickDeadline {
-    fn expired(&mut self) -> bool {
+    fn wait(&mut self) -> Result<(), WaitError> {
         self.polls += 1;
-        clock::ticks() >= self.end || self.polls >= MAX_POLLS
+        if clock::ticks() >= self.end || self.polls >= MAX_POLLS {
+            return Err(WaitError::Expired);
+        }
+
+        core::hint::spin_loop();
+        Ok(())
     }
 }
 
@@ -118,7 +126,7 @@ impl fmt::Display for Info {
 
 struct Block {
     address: pci::Address,
-    driver: VirtioBlk<Region, TickDeadline>,
+    driver: VirtioBlk<Region, Poll>,
     id: [u8; virtio_blk::ID_BYTES],
     writable: bool,
 }
@@ -165,8 +173,8 @@ fn bind(address: pci::Address) -> Result<Block, BlockError> {
     // SAFETY: the pages are fresh DMA pages (zeroed RAM frames mapped into
     // the DMA window), permanent and owned by this driver alone; `phys` is
     // the address the device uses (no IOMMU).
-    let mut driver =
-        unsafe { VirtioBlk::new(regions, pages, TickDeadline::new) }.map_err(BlockError::Driver)?;
+    let mut driver = unsafe { VirtioBlk::new(regions, pages, Poll { end: 0, polls: 0 }) }
+        .map_err(BlockError::Driver)?;
     let id = driver.device_id().map_err(BlockError::Driver)?;
 
     Ok(Block {
