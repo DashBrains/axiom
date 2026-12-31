@@ -49,6 +49,73 @@ and ARM64 case still runs once per profile in each CI run.
 - Hosted GitHub Actions execution of `.github/workflows/ci.yml` and `actionlint` were not
   run locally (`actionlint` is not installed on this machine).
 
+## M41 delegated process control, step 4b
+
+Complete. ABI 1.21 adds `process_install` as call 109. A caller with `WRITE`
+can move or copy up to eight handles into a created process in one batch.
+The call returns the target's handle values in input order. A move removes
+the source handle from its wait sets and wakes siblings that wait on it.
+Native channels can carry a process handle after the first start and an
+address-space handle with `TRANSFER`. Legacy `send` and `spawn` refuse both
+kinds.
+
+Changed files
+
+- `kernel/src/syscall/{process,mod,messages,message_call}.rs` adds the call
+  and shares transfer source checks and move accounting with native IPC.
+  `kernel/src/process/mod.rs` and `kernel/src/objects/mod.rs` remember a
+  successful first start. `kernel/src/objects/reaper.rs` documents how a
+  close walks the existing links when a teardown discards process handles.
+- `protocols/kernel-abi/` defines the number and version. `runtime/native/`
+  adds the owning wrapper for moves and copies. The architecture and ABI
+  comments describe interrupts at a contained fault and the thread-pointer
+  check at start.
+- `kernel/src/tests/`, `tests/kernel/threadtest/`, and `tools/test-serial.sh`
+  cover failure precedence, capacity, first start, waiters, a queued handle
+  to the reader's own process, and queues discarded with and without teardown.
+  A guest installs a channel reader and its child echoes a queued byte.
+- ADRs 0044, 0046, 0061, 0062, and 0063, the architecture, design, development
+  guide, invariants, roadmap, and README describe the calls and their limits.
+
+Decisions
+
+- The first start and the install commit use the same object lock. The
+  install checks state and room before modifying either table. A process
+  that has never started cannot travel, even after it ends.
+- A moved reader keeps its queue if the move keeps `READ`. Dropping a queue
+  in teardown links processes whose last handles were in it. Ordinary
+  queue discard adds no link.
+- No dependency was added.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and `git diff --check`
+  passed.
+- `cargo test -p kernel -p abi -p user-runtime -p handle-table -p wait-set`
+  passed all 150 host tests. Workspace Clippy passed with warnings denied,
+  both by default and with `kernel/lint-all-cases` and every kernel test
+  feature.
+- With `AXIOM_NET_PORT=49921`, debug `tools/test-serial.sh` passed
+  `delegate-negative`, `delegate-end`, `msg`, `msg-call`, `msg-negative`,
+  `waitset`, `last-close`, `stop`, `spawn`, and `abi-version`.
+  Release passed `delegate-negative`, `delegate-end`, and `msg-call`.
+  These three cases run 160, 175, and 152 checks, respectively.
+- With full tables and 1,984 wait set entry visits, the longest release
+  install hold measured 287,291 instructions under QEMU instruction
+  counting. The longest elapsed sample was 1.422 ms. The ten samples after
+  the first install of each boot took 0.326 to 0.429 ms.
+- Compared with the merge head before these checks were added, the three
+  affected QEMU boots took 3.69 seconds longer in debug and 0.15 seconds
+  less in release locally.
+
+Limits. A process can keep itself or another process alive through a handle
+after start. Teardown breaks the links when a process ends. Jobs, revocation
+guards, foreign process control, and multi-CPU testing of these calls remain
+future work. Hosted CI has not run these changes.
+
+Next. The process builder library is not started.
+
 ## M39 several CPUs, step 5a
 
 Complete. The x86-64 kernel starts up to seven secondary CPUs and compares their CPU

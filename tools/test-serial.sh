@@ -1731,8 +1731,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 23
             expect_lines '^test abi-version: 23 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.21, this kernel has 1\.20$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.20$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.22, this kernel has 1\.21$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.21$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1778,8 +1778,8 @@ check_case() {
             ;;
         msg-call)
             expect_status "$status_success"
-            expect_lines '^msg-call: .* ok$' 149
-            expect_lines '^test msg-call: 149 checks passed$' 1
+            expect_lines '^msg-call: .* ok$' 152
+            expect_lines '^test msg-call: 152 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         msg|msg-negative)
@@ -1797,8 +1797,8 @@ check_case() {
             case "$session" in
                 stop) stop_checks=137 ;;
                 last-close) stop_checks=22 ;;
-                delegate-end) stop_checks=167 ;;
-                delegate-negative) stop_checks=90 ;;
+                delegate-end) stop_checks=175 ;;
+                delegate-negative) stop_checks=160 ;;
                 limits) stop_checks=41 ;;
                 fault-wait) stop_checks=31 ;;
                 threads) stop_checks=159 ;;

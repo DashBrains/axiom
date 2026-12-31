@@ -49,7 +49,9 @@ pub use deadline::*;
 pub use devices::*;
 pub use messages::*;
 pub use objects::*;
-pub use process::{CreatedProcess, process_create, process_end, process_exit_info};
+pub use process::{
+    CreatedProcess, process_create, process_end, process_exit_info, process_install,
+};
 pub use service::*;
 pub use sync::{Condvar, Mutex, MutexGuard, Once, WaitOutcome};
 pub use threads::*;

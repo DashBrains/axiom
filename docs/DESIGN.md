@@ -838,14 +838,17 @@ and execution primitives. The memory limit becomes a quota on the job.
 
 ABI 1.20 provides `process_create` for a stopped process and an empty address
 space. The creator maps memory there, creates the first thread, and starts it.
+ABI 1.21 lets the creator move or copy up to eight handles at a time with
+`process_install`. The call returns the target's handle values in input order.
+The creator can put them in the start record. Native channels can carry a
+process after its first start and an address space with `TRANSFER`.
 The kernel reads no file for it. A process ends with its last handle by default.
 A creator can permit a running process to outlive its handles. `process_end`
 requests an end using `ADMIN`, and `process_exit_info` reports the reason after the
 reaper frees handles, mappings, and page tables. An address-space handle can
 keep the empty object alive, and its operations return `NotFound` after argument
-validation. Production launches still use `spawn`. Installing handles in a created
-process and a loader library are planned. The program will find its handles and
-arguments in the start record already used by `spawn`.
+validation. Production launches still use `spawn`. A loader library is planned.
+It will write the handles and arguments in the start record already used by `spawn`.
 [Delegated process control](adr/0063-delegated-process-control.md)
 
 When a thread faults, the kernel reports the fault to a handler in user space.

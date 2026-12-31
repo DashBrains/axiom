@@ -101,7 +101,7 @@ impl MessageTransfer<'_> {
         Ok(HandleTransfer::new(owner.as_handle()?, operation, rights))
     }
 
-    fn sent(&mut self) {
+    pub(crate) fn sent(&mut self) {
         match self {
             Self::Move(owner, _) | Self::MoveLent(owner, _) => owner.handle = None,
             Self::Copy(_, _) | Self::CopyLent(_, _) => {}
@@ -314,7 +314,7 @@ pub fn channel_call(
     receive_records(received, info, call.received).map_err(|_| AxiomError::OutcomeUnknown)
 }
 
-fn encode_transfers<'a>(
+pub(crate) fn encode_transfers<'a>(
     transfers: &[MessageTransfer<'_>],
     records: &'a mut [HandleTransfer; MESSAGE_HANDLES],
 ) -> Result<&'a [HandleTransfer], AxiomError> {
