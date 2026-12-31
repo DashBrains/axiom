@@ -99,8 +99,9 @@ reason 5 and settles before its server settles. The library `kernel/fault-port/`
 owns the report order and the ticket transitions. [Exceptions and foreign execution](adr/0050-exceptions-and-foreign-execution.md)
 
 Kernel locks are ticket locks, which CPUs get in the order in which they asked. Each lock
-has a rank, and a CPU takes them only in rising order. A debug build panics if a lock is taken
-out of order or in an interrupt handler, or held at a switch or at the return to user mode.
+has a rank, and a CPU takes them only in rising order. A debug build checks the
+order and checks that a handler takes only a source lock with IRQs masked.
+A switch and the return to user mode require all locks to be released.
 [Invariant A6](invariants.md) has the present locks.
 
 On x86-64 the boot CPU starts up to seven more CPUs from the MADT. Each secondary CPU
@@ -227,7 +228,7 @@ With `spawn`, programs have one argument byte string and up to four positional g
 The ABI fixes the stack size and program page budget. A program can also use
 `system/process/process-builder` to check an ELF image, create a stopped process,
 map its segments, install grants, and start it. The kernel and the builder share
-the ELF policy. [Delegated process control](adr/0063-delegated-process-control.md)
+the native ELF policy. [Delegated process control](adr/0063-delegated-process-control.md)
 describes the calls and the lifetime of a created process.
 
 A program that says `extern crate alloc` uses the heap of `runtime/native`. The heap
@@ -453,8 +454,9 @@ can use the driver's root. The call that closes the last device handle waits
 for those confirmations. Device reset waits for withdrawal as well.
 A mediated serial input grant lets one process
 own the receiver through an interrupt handle and read bytes with `port_read`.
-The kernel keeps output and takes input back when that interrupt closes. The
-serial grant is available in test images only.
+One IRQ-safe receiver lock serializes COM1 input, transmit status reads, and
+publication to the console ring. The kernel keeps output and takes input back
+when that interrupt closes. The serial grant is available in test images only.
 [Direct and mediated ports](adr/0060-device-access-from-user-space.md#ports)
 
 One test program, `disk-driver`, is a whole driver outside the kernel. It uses the library `virtio-blk` as
@@ -580,15 +582,20 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   exported calls, on a device that checks each write.
   `tools/mkext4/` generates ext4 test images on the host.
   `system/process/` owns `elf-check`, `initramfs`, and `process-builder`.
-  The builder loads an ELF byte slice through the native runtime and returns a
-  process handle. Kernel starts still use the kernel loader.
+  `elf-check` validates native images and has a separate policy for static
+  Linux executables and self-relocating static PIEs. The process builder uses
+  the native runtime to materialize checked segments in a stopped native or
+  foreign address space. Kernel starts use the kernel loader.
   `system/linux/core` owns host-tested `no_std` models for the Linux
   compatibility service: single-thread guest lifecycle and stop-hold
   arbitration, the guest virtual-memory ledger and native effect planner,
-  version-1 fixture recipe validation and the read-only in-memory
-  `FileProvider`, open-file descriptions and descriptor tables, the bounded
-  guest-memory copy trait, x86-64 wire records (`stat`, `linux_dirent64`,
-  `iovec`), and x86-64 system-call decoding and dispatch.
+  the initial stack and auxiliary vector planner,
+  the `FileProvider` boundary and read-only in-memory tree, open-file
+  descriptions and descriptor tables, the bounded guest-memory copy trait,
+  x86-64 wire records (`stat`, `linux_dirent64`, `iovec`), and x86-64
+  system-call decoding and dispatch.
+  `tests/compatibility/linux/recipe` owns the host-tested `no_std` parser for
+  version-1 fixture recipes shared by the compatibility replay and canary.
   `system/device-manager/pci` owns PCI enumeration, the measurement of BARs,
   the validation and programming of message capabilities, the steps of a
   confirmed reset, and the checks before a function, its registers, or its

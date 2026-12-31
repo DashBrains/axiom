@@ -77,7 +77,7 @@ impl Controller {
         #[cfg(feature = "test-apic")]
         {
             assert!(self.pin_masked(pin));
-            super::serial::queue_loopback_byte(b'L');
+            super::serial::testing::queue_loopback_byte(b'L');
         }
 
         self.write(register, entry.low);
@@ -86,7 +86,7 @@ impl Controller {
             !self.pin_masked(pin),
             "serial pin must be unmasked before draining"
         );
-        crate::console::receive_interrupt();
+        super::serial::receive_interrupt();
 
         #[cfg(feature = "test-apic")]
         assert_eq!(crate::console::try_read_byte(), Some(b'L'));

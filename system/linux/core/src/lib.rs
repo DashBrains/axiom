@@ -12,10 +12,11 @@
 //!   helpers.
 //! - [`records`]: Explicit x86-64 Linux wire records (`stat`, `linux_dirent64`,
 //!   `iovec`) and syscall ABI constants.
-//! - [`recipe`]: Version-1 fixture recipe parser and validator.
 //! - [`files`]: `FileProvider` boundary, read-only in-memory fixture tree,
-//!   byte path resolution, open file descriptions, descriptor table, and sinks.
+//!   byte path resolution, open file descriptions, descriptor table, and output
+//!   sinks.
 //! - [`calls`]: Linux x86-64 syscall decoding and synchronous dispatch.
+//! - [`start`]: Initial stack and auxiliary vector planning for a checked ELF image.
 
 #![cfg_attr(not(test), no_std)]
 #![warn(clippy::indexing_slicing, clippy::string_slice)]
@@ -28,7 +29,7 @@ pub mod files;
 pub mod guest_memory;
 pub mod lifecycle;
 pub mod memory;
-pub mod recipe;
 pub mod records;
+pub mod start;
 
 pub use errno::Errno;

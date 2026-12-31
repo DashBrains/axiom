@@ -87,13 +87,19 @@ can instead end with native reason 2. There is no signal delivery here.
 One owner serializes administrative ends because `process_end` also
 succeeds on an ended process. A reason of 3 alone cannot identify the
 winning caller. An incomplete handoff, lost worker or timeout ends the
-guest. Service death closes its receivers and voids tickets. The
-kernel ends its guests with reason 5 when that cause wins, and waits
-for their settlement before settling the service. An external end
-or invalid ticket cancels every held or pending request. Keep the
-handles needed to observe settlement, then release the worker and
-guest resources. The supervisor waits for settlement before replacing
-the service.
+guest. Axiom ends the whole service process when any thread faults or
+panics because that thread could hold a shared lock (ADR 0059), and no
+native call kills another thread. A worker is therefore lost only at a
+point it chooses itself, outside every shared lock: it gives up and
+reports loss. A native call that hangs is ended by ending the guest, so
+the worker returns from its native call with an error. State that must
+survive stays on the control thread. Service death closes its receivers
+and voids tickets. The kernel ends its guests with reason 5 when that
+cause wins, and waits for their settlement before settling the service.
+An external end or invalid ticket cancels every held or pending request.
+Keep the handles needed to observe settlement, then release the worker
+and guest resources. The supervisor waits for settlement before
+replacing the service.
 
 For one guest thread, the worker drives both port and stop controls.
 The first caller issues one kernel stop through the worker. Further
@@ -181,9 +187,10 @@ before it has finished.
 Extend `system/process/elf-check` with a Linux policy and checked
 load bias. Validate envelope, segment bounds, alignments, entry, page
 overlaps and relative relocation ranges. Reject an interpreter,
-dependencies, executable stacks, W+X segments and unsupported
-relocation types. Extend `system/process/process-builder` with a
-bias-aware segment materializer for an already created address space.
+dependencies, executable stacks, loads without any read, write or execute
+permission, W+X segments, and unsupported relocation types. Extend
+`system/process/process-builder` with a bias-aware segment materializer
+for an already created address space.
 Share the current allocation, temporary writable alias, byte copy,
 zero tail and final map path. On failure the caller ends the
 unpublished process. Native `Image::prepare` keeps its native policy,
@@ -194,16 +201,27 @@ start record, grants and entry library.
 then auxv pairs through `AT_NULL`. Put argument bytes and auxv targets
 within the stack and leave a guard page below it. Emit `AT_PHDR`
 as bias plus the load's virtual address plus `e_phoff - p_offset`.
-The entire header table must fit in that file-backed load. Check any
-`PT_PHDR` against the result. Emit `AT_PHENT`, `AT_PHNUM`, `AT_ENTRY`,
-`AT_PAGESZ`, `AT_BASE=0`, `AT_FLAGS=0`, `AT_EXECFN`, the uid and gid
+The table must start at an 8-byte boundary and fit in the file bytes of
+the first load. Check any `PT_PHDR` against the result. Emit `AT_PHENT`,
+`AT_PHNUM`, `AT_ENTRY`, `AT_PAGESZ`, `AT_BASE=0`, `AT_FLAGS=0`, `AT_EXECFN`,
+the uid and gid
 pairs, `AT_SECURE=0` and `AT_RANDOM`. Fill the 16 random bytes through
 the native entropy call and fail the start if it fails. Report only
 supported hardware features, without FSGSBASE. The first profile
 can omit optional hardware capability entries. The vDSO and both
 `AT_SYSINFO` forms are absent. Start at the planned entry with zero
 segment bases and `rdx=0`. musl sets its TLS with `ARCH_SET_FS`,
-which updates the guest's saved base only.
+which updates the guest's saved base only. The guest copies any
+`PT_TLS` template into storage that satisfies its alignment.
+
+The ELF checker now accepts this limited static profile. It checks that
+REL, RELA and RELR tables fit in file-backed loads and their write
+destinations fit in writable loads. It leaves the tables and target
+bytes for the guest. The start planner caps the initial payload at
+128 KiB, including pointers and padding, and leaves room below the
+stack pointer for the 128-byte red zone. Host fixtures cover the ELF
+checks at two biases and the exact initial stack bytes. A launcher
+still needs to apply the plan and boot a Linux image.
 
 ## Files and crate ownership
 
@@ -250,7 +268,7 @@ made 18 distinct guest syscalls. The Linux launcher exec is excluded.
 | `mprotect` (10) | Owned probe only. Change permissions or enable an anonymous guard as above. |
 | `open` (2), `close` (3) | Open readonly with `O_LARGEFILE`, plus `O_DIRECTORY` and `O_CLOEXEC` for ls. Accept inert `O_NOCTTY`, `O_NOFOLLOW`, `O_NONBLOCK` and ignore unknown bits as applicable to raw `open`. Permit write opens of null. Directory writes give `EISDIR`, regular-file writes and creation give `EROFS`. Missing path gives `ENOENT`, wrong path type `ENOTDIR`, bad pointers `EFAULT`, length `ENAMETOOLONG`, and table exhaustion `EMFILE`. Close frees the slot or gives `EBADF`. |
 | `read` (0), `write` (1) | Cat reads 4,096 from null and gets EOF. Echo writes six bytes to fd 1, and the missing-path case writes 63 to fd 2. Return the transferred count. Check fd and mode, including for zero lengths. A directory read gives `EISDIR`. A zero-length transfer uses no ticket copy. A first bad data page gives `EFAULT` where bytes are consumed. |
-| `writev` (20) | Ls writes lengths 9 and 1 to fd 1. Check fd and count 0 through 1,024. Zero count returns 0 for a writable fd. Snapshot up to 16,384 bytes of descriptors in at most two copies and skip zero-length bases. Reject invalid signed lengths or totals exceeding `SSIZE_MAX` with `EINVAL` and cap a valid transfer at `0x7ffff000`. Bad pointers yield `EFAULT` or the committed short count. |
+| `writev` (20) | Ls writes lengths 9 and 1 to fd 1. Check fd and count 0 through 1,024. Zero count returns 0 for a writable fd. Snapshot up to 16,384 bytes of descriptors in at most two copies. Reject invalid signed lengths or totals exceeding `SSIZE_MAX` with `EINVAL`, validate every vector's raw user address range (including zero-length bases) with `EFAULT` before writing, skip reading payload bytes for zero-length bases, and cap a valid transfer at `0x7ffff000`. Bad pointers yield `EFAULT` or the committed short count. |
 | `stat` (4), `lstat` (6) | `/fixtures` and `/fixtures/hello.txt`. Encode the x86-64 record with zeroed padding and copy it whole. Return `ENOENT` or `EFAULT` where applicable. The fixture has no symlinks. |
 | `getdents64` (217) | Fd 3 and count 2,048. Return 80 bytes for dot, dot-dot and hello.txt, then EOF. Return whole aligned records with opaque cookies. Bad fd or type gives `EBADF` or `ENOTDIR`. A too-small buffer gives `EINVAL`. Advance only for records copied. |
 | `fcntl` (72), `ioctl` (16) | Accept `F_SETFD, FD_CLOEXEC` and `F_GETFD` for the probe. Unknown fcntl commands give `EINVAL`, and bad fds give `EBADF`. `TIOCGWINSZ` on fd 0 and 1 gives `ENOTTY` without writing the output. |

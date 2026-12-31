@@ -1,9 +1,9 @@
 //! Read-only fixture file provider, path resolution, open file descriptions,
-//! bounded descriptor table, and byte sinks.
+//! bounded descriptor table, and output sinks.
 //!
-//! The environments milestone swaps [`FixtureTree`] for a [`FileProvider`]
-//! backed by granted native directories and swaps test [`ByteSink`]s for a
-//! granted native console or pipe adapter.
+//! A native file provider can replace [`FixtureTree`] with granted directory
+//! handles and replace [`CaptureSinks`] with a granted console or pipe adapter
+//! implementing [`ByteSink`].
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -11,7 +11,6 @@ use core::num::NonZeroU64;
 
 use crate::Errno;
 use crate::guest_memory::NAME_MAX;
-use crate::recipe::{FixtureRecipe, RecipeEntryKind};
 use crate::records::{
     DT_CHR, DT_DIR, DT_REG, LinuxStat, NULL_DEVICE_RDEV, O_ACCMODE, O_RDONLY, O_RDWR, O_WRONLY,
     S_IFCHR, S_IFDIR, S_IFREG, makedev,
@@ -76,21 +75,36 @@ pub struct DirEntryInfo {
 /// Narrow filesystem boundary separating Linux file policy from tree storage.
 pub trait FileProvider {
     fn root(&self) -> NodeId;
+
     /// # Errors
     /// Returns [`Errno::Enoent`] if `node` does not exist.
     fn kind(&self, node: NodeId) -> Result<NodeKind, Errno>;
+
     /// # Errors
     /// Returns [`Errno::Enotdir`] or [`Errno::Enoent`].
     fn lookup_child(&self, dir: NodeId, name: &[u8]) -> Result<NodeId, Errno>;
+
     /// # Errors
     /// Returns [`Errno::Enotdir`] if `dir` is not a directory.
     fn parent(&self, dir: NodeId) -> Result<NodeId, Errno>;
+
     /// # Errors
     /// Returns [`Errno::Enoent`] if `node` does not exist.
     fn stat(&self, node: NodeId) -> Result<LinuxStat, Errno>;
+
+    /// Reads bytes from a regular file at `req.offset` into `dst`.
+    ///
+    /// Implementations must never return a count greater than `dst.len()`.
+    ///
     /// # Errors
     /// Returns [`Errno::Eisdir`] for a directory or [`Errno::Einval`] for non-regular nodes.
     fn read_at(&self, req: FileRead, dst: &mut [u8]) -> Result<usize, Errno>;
+
+    /// Reads directory entry at `at` (`0` = `.`, `1` = `..`, `2..` = children).
+    ///
+    /// Implementations must return `info.name_len <= NAME_MAX` with no NUL
+    /// bytes in `name_buf[..info.name_len]`.
+    ///
     /// # Errors
     /// Returns [`Errno::Enotdir`] if `at.dir` is not a directory.
     fn dir_entry(
@@ -98,6 +112,15 @@ pub trait FileProvider {
         at: DirCursor,
         name_buf: &mut [u8; NAME_MAX],
     ) -> Result<Option<DirEntryInfo>, Errno>;
+}
+
+/// Declarative entry used to populate a read-only [`FixtureTree`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TreeEntry<'a> {
+    pub kind: NodeKind,
+    pub path: &'a [u8],
+    pub mode: u16,
+    pub data: &'a [u8],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -108,6 +131,7 @@ pub struct FixtureTimes {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TreeBuildError {
+    InvalidPath,
     MissingParent,
     DuplicatePath,
     OutOfMemory,
@@ -116,6 +140,7 @@ pub enum TreeBuildError {
 impl fmt::Display for TreeBuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::InvalidPath => "invalid fixture entry path",
             Self::MissingParent => "fixture entry parent missing",
             Self::DuplicatePath => "duplicate fixture entry path",
             Self::OutOfMemory => "out of memory building fixture tree",
@@ -144,25 +169,14 @@ pub struct FixtureTree {
 }
 
 impl FixtureTree {
-    /// Builds a read-only fixture tree from a validated [`FixtureRecipe`].
+    /// Creates an empty read-only tree containing only `/` (mode `0o755`).
     ///
     /// # Errors
-    /// Returns [`TreeBuildError`] on allocation failure or malformed links.
-    pub fn from_recipe(recipe: &FixtureRecipe) -> Result<Self, TreeBuildError> {
-        Self::from_recipe_with_exe(recipe, &[])
-    }
-
-    /// Builds a read-only fixture tree from `recipe`, filling `exe` with `exe_bytes`.
-    ///
-    /// # Errors
-    /// Returns [`TreeBuildError`] on allocation failure or malformed links.
-    pub fn from_recipe_with_exe(
-        recipe: &FixtureRecipe,
-        exe_bytes: &[u8],
-    ) -> Result<Self, TreeBuildError> {
+    /// Returns [`TreeBuildError::OutOfMemory`] if allocation fails.
+    pub fn new() -> Result<Self, TreeBuildError> {
         let mut nodes = Vec::new();
         nodes
-            .try_reserve(recipe.entries.len().saturating_add(1))
+            .try_reserve(1)
             .map_err(|_| TreeBuildError::OutOfMemory)?;
         nodes.push(TreeNode {
             ino: 1,
@@ -172,78 +186,108 @@ impl FixtureTree {
             data: Vec::new(),
             children: Vec::new(),
         });
-        let mut tree = Self {
+        Ok(Self {
             nodes,
             times: FixtureTimes::default(),
             cwd: NodeId(NonZeroU64::MIN),
+        })
+    }
+
+    /// Inserts one directory, regular file, or null device under an existing
+    /// parent directory.
+    ///
+    /// # Errors
+    /// Returns [`TreeBuildError`] for invalid paths, missing parents,
+    /// duplicates, or allocation failure.
+    pub fn add(&mut self, entry: TreeEntry<'_>) -> Result<NodeId, TreeBuildError> {
+        let rest = entry
+            .path
+            .strip_prefix(b"/")
+            .ok_or(TreeBuildError::InvalidPath)?;
+        if rest.is_empty() || rest.ends_with(b"/") {
+            return Err(TreeBuildError::InvalidPath);
+        }
+        let pos_slash = entry.path.iter().rposition(|&b| b == b'/');
+        let (parent_path, leaf) = match pos_slash {
+            Some(0) => (&b"/"[..], rest),
+            Some(p) => (
+                entry.path.get(..p).ok_or(TreeBuildError::InvalidPath)?,
+                entry.path.get(p + 1..).ok_or(TreeBuildError::InvalidPath)?,
+            ),
+            None => return Err(TreeBuildError::InvalidPath),
+        };
+        if leaf.is_empty() || leaf == b"." || leaf == b".." || leaf.len() > NAME_MAX {
+            return Err(TreeBuildError::InvalidPath);
+        }
+        let parent_idx = self.dir_index(parent_path)?;
+        let name = copy_bytes(leaf)?;
+        let data = match entry.kind {
+            NodeKind::RegularFile => copy_bytes(entry.data)?,
+            NodeKind::Directory | NodeKind::NullDevice => Vec::new(),
         };
 
-        for entry in &recipe.entries {
-            let (parent_str, leaf) = entry
-                .path
-                .rsplit_once('/')
-                .filter(|(_, l)| !l.is_empty())
-                .ok_or(TreeBuildError::MissingParent)?;
-            let parent_path = if parent_str.is_empty() {
-                "/"
-            } else {
-                parent_str
-            };
-            let PathLookup::Found {
-                node: parent_id, ..
-            } = resolve_path(&tree, tree.root(), parent_path.as_bytes())
-                .map_err(|_| TreeBuildError::MissingParent)?
-            else {
-                return Err(TreeBuildError::MissingParent);
-            };
-            let parent_idx =
-                usize::try_from(parent_id.raw() - 1).map_err(|_| TreeBuildError::MissingParent)?;
-            let (kind, raw) = match entry.kind {
-                RecipeEntryKind::Dir => (NodeKind::Directory, &[][..]),
-                RecipeEntryKind::File => (NodeKind::RegularFile, entry.contents.as_slice()),
-                RecipeEntryKind::Exe => (NodeKind::RegularFile, exe_bytes),
-                RecipeEntryKind::Null => (NodeKind::NullDevice, &[][..]),
-            };
-            let child_idx = tree.nodes.len();
-            let ino = u64::try_from(child_idx + 1).map_err(|_| TreeBuildError::OutOfMemory)?;
-            tree.nodes.push(TreeNode {
-                ino,
-                kind,
-                mode: entry.mode,
-                parent: parent_idx,
-                data: copy_bytes(raw)?,
-                children: Vec::new(),
-            });
-            let name = copy_bytes(leaf.as_bytes())?;
-            let parent = tree
-                .nodes
-                .get_mut(parent_idx)
-                .ok_or(TreeBuildError::MissingParent)?;
-            let pos = parent
-                .children
-                .partition_point(|(n, _)| n.as_slice() < name.as_slice());
-            if parent
-                .children
-                .get(pos)
-                .is_some_and(|(n, _)| n.as_slice() == name.as_slice())
-            {
-                return Err(TreeBuildError::DuplicatePath);
-            }
-            parent
+        let parent = self
+            .nodes
+            .get(parent_idx)
+            .ok_or(TreeBuildError::MissingParent)?;
+        let pos = parent
+            .children
+            .partition_point(|(n, _)| n.as_slice() < name.as_slice());
+        if parent
+            .children
+            .get(pos)
+            .is_some_and(|(n, _)| n.as_slice() == name.as_slice())
+        {
+            return Err(TreeBuildError::DuplicatePath);
+        }
+
+        let child_idx = self.nodes.len();
+        let ino = u64::try_from(child_idx + 1).map_err(|_| TreeBuildError::OutOfMemory)?;
+        let node_id = NodeId::new(ino).ok_or(TreeBuildError::OutOfMemory)?;
+        self.nodes
+            .try_reserve(1)
+            .map_err(|_| TreeBuildError::OutOfMemory)?;
+        if let Some(parent_mut) = self.nodes.get_mut(parent_idx) {
+            parent_mut
                 .children
                 .try_reserve(1)
                 .map_err(|_| TreeBuildError::OutOfMemory)?;
-            parent.children.insert(pos, (name, child_idx));
         }
+        self.nodes.push(TreeNode {
+            ino,
+            kind: entry.kind,
+            mode: entry.mode,
+            parent: parent_idx,
+            data,
+            children: Vec::new(),
+        });
+        if let Some(parent_mut) = self.nodes.get_mut(parent_idx) {
+            parent_mut.children.insert(pos, (name, child_idx));
+        }
+        Ok(node_id)
+    }
 
+    /// Sets the initial working directory to an existing directory path.
+    ///
+    /// # Errors
+    /// Returns [`TreeBuildError::MissingParent`] if `path` is not a directory.
+    pub fn set_cwd(&mut self, path: &[u8]) -> Result<NodeId, TreeBuildError> {
+        let idx = self.dir_index(path)?;
+        let node = Self::id_for_index(idx).map_err(|_| TreeBuildError::MissingParent)?;
+        self.cwd = node;
+        Ok(node)
+    }
+
+    fn dir_index(&self, path: &[u8]) -> Result<usize, TreeBuildError> {
         let PathLookup::Found { node, .. } =
-            resolve_path(&tree, tree.root(), recipe.cwd.as_bytes())
-                .map_err(|_| TreeBuildError::MissingParent)?
+            resolve_path(self, self.root(), path).map_err(|_| TreeBuildError::MissingParent)?
         else {
             return Err(TreeBuildError::MissingParent);
         };
-        tree.cwd = node;
-        Ok(tree)
+        if self.kind(node) != Ok(NodeKind::Directory) {
+            return Err(TreeBuildError::MissingParent);
+        }
+        usize::try_from(node.raw() - 1).map_err(|_| TreeBuildError::MissingParent)
     }
 
     pub fn set_times(&mut self, times: FixtureTimes) {
@@ -482,21 +526,32 @@ pub fn resolve_path<P: FileProvider>(
     }
 }
 
+/// Guest standard output stream selected by fd 1 or fd 2.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AccessMode {
     ReadOnly,
     WriteOnly,
     ReadWrite,
-    Neither,
 }
 
 impl AccessMode {
-    pub const fn from_open_flags(flags: u32) -> Self {
+    /// Decodes Linux `O_RDONLY`, `O_WRONLY`, or `O_RDWR`, rejecting access
+    /// mode 3 with [`Errno::Einval`] under this narrow profile.
+    ///
+    /// # Errors
+    /// Returns [`Errno::Einval`] when `flags & O_ACCMODE == 3`.
+    pub const fn from_open_flags(flags: u32) -> Result<Self, Errno> {
         match flags & O_ACCMODE {
-            O_RDONLY => Self::ReadOnly,
-            O_WRONLY => Self::WriteOnly,
-            O_RDWR => Self::ReadWrite,
-            _ => Self::Neither,
+            O_RDONLY => Ok(Self::ReadOnly),
+            O_WRONLY => Ok(Self::WriteOnly),
+            O_RDWR => Ok(Self::ReadWrite),
+            _ => Err(Errno::Einval),
         }
     }
     pub const fn is_readable(self) -> bool {
@@ -524,16 +579,7 @@ pub enum OpenTarget {
     File(NodeId),
     Directory(NodeId),
     Null,
-    Stdout,
-    Stderr,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct OpenSpec {
-    pub(crate) target: OpenTarget,
-    pub(crate) access: AccessMode,
-    pub(crate) append: AppendMode,
-    pub(crate) cloexec: Cloexec,
+    Stream(OutputStream),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -543,20 +589,21 @@ pub struct OpenFileDescription {
     pub append: AppendMode,
     pub offset: u64,
     pub dir_cursor: usize,
-    ref_count: usize,
 }
 
+/// One descriptor slot storing its open file description and `FD_CLOEXEC`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FdEntry {
-    pub description_index: usize,
+    pub desc: OpenFileDescription,
     pub cloexec: Cloexec,
 }
 
-/// Bounded descriptor table and open-file description table.
+/// Bounded file-descriptor table with separate descriptor and open-file limits.
 #[derive(Clone, Debug)]
 pub struct FdTable {
     slots: Vec<Option<FdEntry>>,
-    descriptions: Vec<Option<OpenFileDescription>>,
+    max_open_files: usize,
+    open_count: usize,
 }
 
 impl FdTable {
@@ -573,29 +620,55 @@ impl FdTable {
             .try_reserve_exact(max_fds)
             .map_err(|_| Errno::Enomem)?;
         slots.resize(max_fds, None);
-        let mut descriptions = Vec::new();
-        descriptions
-            .try_reserve_exact(max_open_files)
-            .map_err(|_| Errno::Enomem)?;
-        descriptions.resize(max_open_files, None);
 
         let mut table = Self {
             slots,
-            descriptions,
+            max_open_files,
+            open_count: 0,
         };
         for (target, access) in [
             (OpenTarget::Null, AccessMode::ReadOnly),
-            (OpenTarget::Stdout, AccessMode::WriteOnly),
-            (OpenTarget::Stderr, AccessMode::WriteOnly),
+            (
+                OpenTarget::Stream(OutputStream::Stdout),
+                AccessMode::WriteOnly,
+            ),
+            (
+                OpenTarget::Stream(OutputStream::Stderr),
+                AccessMode::WriteOnly,
+            ),
         ] {
-            let _ = table.open_new(OpenSpec {
-                target,
-                access,
-                append: AppendMode::Normal,
+            let _ = table.open_new(FdEntry {
+                desc: OpenFileDescription {
+                    target,
+                    access,
+                    append: AppendMode::Normal,
+                    offset: 0,
+                    dir_cursor: 0,
+                },
                 cloexec: Cloexec::Clear,
             })?;
         }
         Ok(table)
+    }
+
+    fn free_slot(&self) -> Result<usize, Errno> {
+        let idx = self
+            .slots
+            .iter()
+            .position(Option::is_none)
+            .ok_or(Errno::Emfile)?;
+        if self.open_count >= self.max_open_files {
+            return Err(Errno::Enfile);
+        }
+        Ok(idx)
+    }
+
+    fn entry_mut(&mut self, fd: i32) -> Result<&mut FdEntry, Errno> {
+        let idx = usize::try_from(fd).map_err(|_| Errno::Ebadf)?;
+        self.slots
+            .get_mut(idx)
+            .and_then(Option::as_mut)
+            .ok_or(Errno::Ebadf)
     }
 
     /// Checks free capacity, reporting `EMFILE` before `ENFILE`.
@@ -603,77 +676,40 @@ impl FdTable {
     /// # Errors
     /// Returns [`Errno::Emfile`] or [`Errno::Enfile`].
     pub fn check_capacity(&self) -> Result<(), Errno> {
-        if !self.slots.iter().any(Option::is_none) {
-            return Err(Errno::Emfile);
-        }
-        if !self.descriptions.iter().any(Option::is_none) {
-            return Err(Errno::Enfile);
-        }
+        let _ = self.free_slot()?;
         Ok(())
     }
 
-    pub(crate) fn open_new(&mut self, spec: OpenSpec) -> Result<i32, Errno> {
-        let fd_idx = self
-            .slots
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Errno::Emfile)?;
-        let desc_idx = self
-            .descriptions
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Errno::Enfile)?;
-        let fd = i32::try_from(fd_idx).map_err(|_| Errno::Emfile)?;
-        if let Some(slot) = self.descriptions.get_mut(desc_idx) {
-            *slot = Some(OpenFileDescription {
-                target: spec.target,
-                access: spec.access,
-                append: spec.append,
-                offset: 0,
-                dir_cursor: 0,
-                ref_count: 1,
-            });
-        }
-        if let Some(slot) = self.slots.get_mut(fd_idx) {
-            *slot = Some(FdEntry {
-                description_index: desc_idx,
-                cloexec: spec.cloexec,
-            });
+    pub(crate) fn open_new(&mut self, entry: FdEntry) -> Result<i32, Errno> {
+        let idx = self.free_slot()?;
+        let fd = i32::try_from(idx).map_err(|_| Errno::Emfile)?;
+        if let Some(slot) = self.slots.get_mut(idx) {
+            *slot = Some(entry);
+            self.open_count = self.open_count.saturating_add(1);
         }
         Ok(fd)
     }
 
     /// # Errors
     /// Returns [`Errno::Ebadf`] if `fd` is negative or not open.
-    pub fn get(&self, fd: i32) -> Result<(FdEntry, &OpenFileDescription), Errno> {
-        let entry = self.entry(fd)?;
-        let desc = self
-            .descriptions
-            .get(entry.description_index)
+    pub fn get(&self, fd: i32) -> Result<&FdEntry, Errno> {
+        let idx = usize::try_from(fd).map_err(|_| Errno::Ebadf)?;
+        self.slots
+            .get(idx)
             .and_then(Option::as_ref)
-            .ok_or(Errno::Ebadf)?;
-        Ok((entry, desc))
-    }
-
-    /// # Errors
-    /// Returns [`Errno::Ebadf`] if `fd` is negative or not open.
-    pub fn get_description_mut(&mut self, fd: i32) -> Result<&mut OpenFileDescription, Errno> {
-        let entry = self.entry(fd)?;
-        self.descriptions
-            .get_mut(entry.description_index)
-            .and_then(Option::as_mut)
             .ok_or(Errno::Ebadf)
     }
 
     /// # Errors
     /// Returns [`Errno::Ebadf`] if `fd` is negative or not open.
+    pub fn get_description_mut(&mut self, fd: i32) -> Result<&mut OpenFileDescription, Errno> {
+        Ok(&mut self.entry_mut(fd)?.desc)
+    }
+
+    /// # Errors
+    /// Returns [`Errno::Ebadf`] if `fd` is negative or not open.
     pub fn set_cloexec(&mut self, fd: i32, cloexec: Cloexec) -> Result<(), Errno> {
-        let idx = usize::try_from(fd).map_err(|_| Errno::Ebadf)?;
-        self.slots
-            .get_mut(idx)
-            .and_then(Option::as_mut)
-            .ok_or(Errno::Ebadf)?
-            .cloexec = cloexec;
+        self.entry_mut(fd)?.cloexec = cloexec;
         Ok(())
     }
 
@@ -681,47 +717,38 @@ impl FdTable {
     /// Returns [`Errno::Ebadf`] if `fd` is negative or not open.
     pub fn close(&mut self, fd: i32) -> Result<(), Errno> {
         let idx = usize::try_from(fd).map_err(|_| Errno::Ebadf)?;
-        let entry = self
+        let _ = self
             .slots
             .get_mut(idx)
             .ok_or(Errno::Ebadf)?
             .take()
             .ok_or(Errno::Ebadf)?;
-        if let Some(slot) = self.descriptions.get_mut(entry.description_index)
-            && let Some(desc) = slot.as_mut()
-        {
-            desc.ref_count = desc.ref_count.saturating_sub(1);
-            if desc.ref_count == 0 {
-                *slot = None;
-            }
-        }
+        self.open_count = self.open_count.saturating_sub(1);
         Ok(())
     }
 
-    pub fn open_fd_count(&self) -> usize {
-        self.slots.iter().filter(|s| s.is_some()).count()
+    pub const fn open_fd_count(&self) -> usize {
+        self.open_count
     }
-    pub fn open_description_count(&self) -> usize {
-        self.descriptions.iter().filter(|d| d.is_some()).count()
-    }
+
     pub fn max_fds(&self) -> usize {
         self.slots.len()
     }
-
-    fn entry(&self, fd: i32) -> Result<FdEntry, Errno> {
-        let idx = usize::try_from(fd).map_err(|_| Errno::Ebadf)?;
-        self.slots.get(idx).and_then(|s| *s).ok_or(Errno::Ebadf)
-    }
 }
 
-/// Byte sink for guest stdout (fd 1) and stderr (fd 2).
+/// Output adapter routing guest writes on fd 1 (stdout) and fd 2 (stderr).
+///
+/// Implementations must never return a byte count greater than `data.len()`.
 pub trait ByteSink {
+    /// Writes up to `data.len()` bytes to `stream` and returns the accepted
+    /// count (`<= data.len()`).
+    ///
     /// # Errors
     /// Returns a Linux [`Errno`] if no bytes could be written.
-    fn write(&mut self, data: &[u8]) -> Result<usize, Errno>;
+    fn write(&mut self, stream: OutputStream, data: &[u8]) -> Result<usize, Errno>;
 }
 
-/// Bounded in-memory byte sink for stdout or stderr capture.
+/// Bounded in-memory capture buffer for one output stream.
 #[derive(Clone, Debug)]
 pub struct BoundedSink {
     bytes: Vec<u8>,
@@ -741,10 +768,12 @@ impl BoundedSink {
     pub const fn capacity(&self) -> usize {
         self.capacity
     }
-}
 
-impl ByteSink for BoundedSink {
-    fn write(&mut self, data: &[u8]) -> Result<usize, Errno> {
+    /// Appends up to `data.len()` bytes within `capacity`.
+    ///
+    /// # Errors
+    /// Returns [`Errno::Enospc`] when full or [`Errno::Enomem`] on allocation failure.
+    pub fn push(&mut self, data: &[u8]) -> Result<usize, Errno> {
         if data.is_empty() {
             return Ok(0);
         }
@@ -757,5 +786,30 @@ impl ByteSink for BoundedSink {
         self.bytes.try_reserve(take).map_err(|_| Errno::Enomem)?;
         self.bytes.extend_from_slice(slice);
         Ok(take)
+    }
+}
+
+/// Paired stdout and stderr capture buffers implementing [`ByteSink`].
+#[derive(Clone, Debug)]
+pub struct CaptureSinks {
+    pub stdout: BoundedSink,
+    pub stderr: BoundedSink,
+}
+
+impl CaptureSinks {
+    pub const fn new(stdout_capacity: usize, stderr_capacity: usize) -> Self {
+        Self {
+            stdout: BoundedSink::new(stdout_capacity),
+            stderr: BoundedSink::new(stderr_capacity),
+        }
+    }
+}
+
+impl ByteSink for CaptureSinks {
+    fn write(&mut self, stream: OutputStream, data: &[u8]) -> Result<usize, Errno> {
+        match stream {
+            OutputStream::Stdout => self.stdout.push(data),
+            OutputStream::Stderr => self.stderr.push(data),
+        }
     }
 }

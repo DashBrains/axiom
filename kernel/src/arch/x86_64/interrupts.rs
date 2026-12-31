@@ -22,10 +22,9 @@ use super::gdt::{self, DEBUG_IST_INDEX, DOUBLE_FAULT_IST_INDEX, NMI_IST_INDEX};
 use super::io_apic::Controller;
 use super::local_apic::LocalApic;
 use super::message_interrupts;
-use super::pic;
 use super::user::{self, FaultKind, FaultSite};
+use super::{pic, serial as uart};
 use crate::arch::FirmwareRanges;
-use crate::console;
 use crate::memory::frame::{FRAME_BYTES, FRAME_SIZE};
 use crate::memory::{MemoryError, mmio};
 use crate::scheduler::{self, clock, task};
@@ -215,7 +214,7 @@ pub(super) extern "sysv64" fn message(frame: &mut Frame) {
 
 /// Wakes whoever waits for what a device has just reported: the kernel thread, and one
 /// idle CPU for the threads.
-fn wake_for_device() {
+pub(super) fn wake_for_device() {
     task::wake();
     scheduler::wake_one_cpu();
 }
@@ -258,7 +257,7 @@ pub(super) extern "sysv64" fn breakpoint(frame: &mut Frame) {
     }
 
     let _handler = synchronization::enter_handler();
-    console::force_write_fmt(format_args!(
+    uart::write_breakpoint(format_args!(
         "EXCEPTION: BREAKPOINT at {:#x}\n",
         frame.instruction_pointer()
     ));
@@ -424,11 +423,7 @@ fn count_tick() {
 
 pub(super) extern "sysv64" fn serial(_frame: &mut Frame) {
     let _handler = synchronization::enter_handler();
-    if super::serial::input_owned() {
-        message_interrupts::InterruptSource::serial_delivery();
-    } else {
-        console::receive_interrupt();
-    }
+    uart::receive_interrupt();
     wake_for_device();
     local().acknowledge();
 
@@ -882,7 +877,8 @@ pub(super) fn enter_handler_of(vector: u8) {
 #[cfg(any(
     feature = "test-exceptions",
     feature = "test-smp-ipc",
-    feature = "device-hooks"
+    feature = "device-hooks",
+    feature = "test-serial-input"
 ))]
 pub(super) fn send_to_self(vector: u8) {
     local().send_to_self(vector);
@@ -893,7 +889,8 @@ pub(super) fn send_to_self(vector: u8) {
     feature = "test-smp-files",
     feature = "test-smp-ipc",
     feature = "test-smp-unmap",
-    feature = "test-udev-negative"
+    feature = "test-udev-negative",
+    feature = "test-serial-input"
 ))]
 pub(super) fn stop_timer() {
     local().mask_timer();
@@ -906,7 +903,8 @@ pub(super) fn stop_timer() {
     feature = "test-smp-files",
     feature = "test-smp-ipc",
     feature = "test-smp-unmap",
-    feature = "test-udev-negative"
+    feature = "test-udev-negative",
+    feature = "test-serial-input"
 ))]
 pub(super) fn resume_timer() {
     local().unmask_timer();

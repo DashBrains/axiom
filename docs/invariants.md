@@ -205,11 +205,11 @@ cited below.
   then halts, or exits QEMU with status 35 in test images. Checked by the
   `memory` (`try_reserve`) and `heap-oom` test cases.
 - **A5 — No allocation in interrupt, exception, or panic paths.** Kernel
-  exceptions and panics format straight to serial (`console::force_write_fmt`). The x86-64
-  panic handler also draws to the reserved screen rows (C6). None of these paths
-  takes any lock, so they cannot deadlock on state held by the code they
-  interrupted (A6). IRQ handlers are stricter still (I1). An exception from ring 3
-  interrupts no kernel code. It runs in thread context and takes locks as a system
+  panics format straight to serial (`console::force_write_fmt`) and draw to the
+  reserved screen rows on x86-64 (C6), without locks. A returning x86-64 kernel
+  breakpoint takes only the receiver lock for each line-status read. Kernel
+  code executes that explicit trap outside rank-9 source holds. IRQ handlers follow
+  I1 and I3. An exception from ring 3 interrupts no kernel code. It runs in thread context and takes locks as a system
   call does (U8). So does the end of a process whose return the CPU has refused.
   Both record and print the fault with interrupts enabled, and mask them before
   stopping or returning. The fault line uses the console lock.
@@ -227,7 +227,7 @@ cited below.
   | 6 | The kernel heap |
   | 7 | The scheduler, the kernel stack slots, the reaper lists, and the locks of test kernels |
   | 8 | The consumer of the input, the console, and the screen |
-  | 9 | An interrupt source: the owner, the acknowledgment, and the mask of one vector |
+  | 9 | An interrupt source: the COM1 receiver or the owner, acknowledgment, and mask of one MSI-X vector |
 
   - Every lock is a `synchronization::Lock`. `Lock::new` takes a `LockName`, and a name
     without a rank does not compile. `clippy.toml` refuses the lock types of `spin` in the
@@ -286,7 +286,7 @@ cited below.
     switch threads (S1). Test images check that its in-service bit is clear
     before the scheduler can switch.
   - The boot CPU takes the COM1 interrupt (vector 48). The handler moves at most
-    32 bytes into the lock-free input ring while the kernel owns the receiver.
+    32 bytes into the console input ring while the kernel owns the receiver.
     With a driver, it counts the edge and raises the wait-set bit. Either path
     sets the wake flag, wakes one idle CPU, and sends EOI (C1).
   - A message vector that a device has had counts the delivery, sets the bit of its source for wait
@@ -299,7 +299,7 @@ cited below.
     confirmations. Spurious vector 255 returns without EOI.
   - These handlers allocate nothing and run no task code. The timer's switch
     runs in thread context after it acknowledges an interrupt from ring 3
-    (I3, S2). A message vector takes only the lock of its source (I3).
+    (I3, S2). COM1 and a message vector each take only their source lock (I3).
 - **I2. Boot enables normal IRQ delivery after completing takeover.**
   - `arch::init` disables interrupts and loads the takeover IDT.
   - With no lock held, `arch::start_interrupts` masks the PICs and I/O APIC
@@ -313,27 +313,23 @@ cited below.
     settings and reporting ready. The boot CPU starts its periodic timer and enables
     interrupts. A successful start allows message vector bindings.
 - **I3 — No lock is shared with an interrupt handler that can interrupt its
-  holder.** Because of I1, interrupts may arrive while kernel code holds any lock
-  without risking a deadlock. A handler that wakes an idle CPU changes a mask with one
+  holder.** Kernel code masks interrupts while it holds an interrupt source lock. A handler that wakes an idle CPU changes a mask with one
   atomic operation (I4). The scheduler lock is taken by the timer only from
   ring 3, and by kernel code otherwise. It does so after it has acknowledged the
   interrupt, when the handler is over and its CPU is in thread context. Port
   confirmation takes no lock. A pending bitmap renewal on return to ring 3
   reads the scheduler copy before the last mark check. In a debug build every
   interrupt handler that returns, and that of a breakpoint of the kernel, tells the
-  checker (A6) from its start until then,
-  and a lock that is asked for meanwhile is a panic with its name and that of a lock
-  that the CPU holds. Checked by the `smp-lock` case, which enters each of them but
+  checker (A6) from its start until then. An invalid acquire panics with the
+  lock's name and the name of any lock held on that CPU. Checked by the `smp-lock` case, which enters each of them but
   those for the start of the APIC, because they are gone by then. A fault of a program runs
   in thread context (U8) and does not tell the checker.
-  - **The one exception is the lock of an interrupt source** (rank 9). The handler of a
-    message vector takes it from ring 0. So every other hold has interrupts off from before
-    the lock until after its release, and takes no lock inside. The handler on another CPU
-    waits for a few steps at most. `Slot::hold` in `arch/x86_64/message_interrupts.rs` is the
-    only other place that takes it. The checker lets a handler take no lock of rank 1 to 8, and it
-    panics if this lock is asked for or released with interrupts on. Checked by the `smp-lock` case.
-  - Another lock that a handler must take from ring 0 needs the same rule, and an update here
-    first.
+  - **A rank-9 interrupt source lock can be taken in a handler.** COM1 takes its
+    receiver lock. A message vector takes its MSI-X source lock. Every holder masks
+    local interrupts before acquiring the lock and restores them after releasing it.
+    Source holds take no other lock. Each hold does bounded work. The checker
+    rejects ranks 1 to 8 in a handler and rejects a rank-9 acquire or release
+    with interrupts on. Checked by the `smp-lock` case.
 - **I4 — The idle path cannot lose a wake.** A bit mask names the idle CPUs
   (`kernel/cpu-state/`). Only the boot CPU joins the scheduler's idle mask. Secondary
   CPUs idle with interrupts on and take no threads from the scheduler yet.
@@ -542,17 +538,16 @@ cited below.
 
 - **C1. Serial input has one producer and one consumer at a time.** Boot drains COM1
   once after unmasking its I/O APIC input, with CPU interrupts still disabled.
-  Only the boot CPU runs programs and takes the COM1 interrupt. Thus the
-  receive handler and the return drain are one producer, with interrupts masked
-  on that CPU. [ADR 0062](adr/0062-several-cpus.md#serial-receiver-before-secondary-scheduling)
-  gives the conditions for using the receiver from several CPUs.
-  The COM1 handler fills the kernel's buffer without a lock while the kernel owns the
-  receiver. With a serial interrupt object, only its process can read the receiver,
-  through `port_read`. The handler then counts receive edges and takes no byte. The
-  kernel and its old console calls keep the bytes already in their buffer. Closing
-  the interrupt, including at process teardown, returns the receiver and drains it
-  into that buffer before interrupts come back on. Whoever takes buffered bytes
-  holds the lock of the input consumer, so each byte goes to one reader. Once a
+  The boot CPU takes the COM1 interrupt. Boot, the receiver handler, and the
+  return drain produce through the same rank-9 receiver lock, with local
+  interrupts masked. [ADR 0062](adr/0062-several-cpus.md#serial-receiver-before-secondary-scheduling)
+  describes the handoff. With a serial interrupt object, only its process can
+  read the receiver through `port_read`. The handler counts receive edges.
+  The kernel and its old console calls keep the bytes already in the ring.
+  Closing the interrupt, including at process teardown, returns the receiver
+  and drains it into the ring. After it releases the receiver, a return that
+  published bytes wakes the kernel executor and one idle scheduler CPU.
+  Whoever takes buffered bytes holds the input consumer lock. Once a
   user thread has parked in a console `read`, its process owns the input
   (ADR 0012, ADR 0059). The lock holds the number of processes with such a claim, and the
   shell looks at it in the hold in which it takes a byte. A claim is set and given up under
@@ -565,12 +560,14 @@ cited below.
   shell handles at most one line per poll, so a line typed after `usermode
   sh` never reaches the kernel shell (M12). Checked by the `input` case, and
   deterministically by the `sched` case (the claim outlives the `read`),
-  the `spawn` case (typed-ahead lines reach `sh`), and the `smp-holds` case (two readers
-  and one byte, and a claim between two bytes of the shell).
+  the `spawn` case (typed-ahead lines reach `sh`), the `smp-holds` case (two readers
+  and one byte, and a claim between two bytes of the shell), and the `serial-input`
+  case (a competing producer and a reader that wakes without a tick).
 - **C2. Input handling is bounded.** With the kernel as the receiver's owner, a
   receive interrupt moves at most 32 bytes. The same bound applies to the drain
   when an interrupt object returns the receiver to the kernel. The kernel re-arms
-  the receive edge if more input arrived and the receiver still has data. An absent UART reports an all-ones line status and ends the read.
+  the receive edge under the receiver lock if data is still ready. An absent
+  UART reports an all-ones line status and ends the read.
   The input ring holds 255 bytes and drops the rest, and each shell
   poll takes at most 64 bytes, so a flood of input cannot monopolize the
   executor. The line editor stores at most 128
@@ -917,10 +914,10 @@ the `abi`/`handle-table` host tests check these rules.
   boot ramdisk is bootloader-owned memory (non-usable frames, never handed
   out), mapped supervisor-only in the kernel's half. The kernel records it
   once in `loader::init` and only ever reads it. Every byte of an image, and
-  of every program file in `/bin` (which is writable), is treated as hostile
-  until `elf_check::validate` accepts it; each spawn validates again.
-  The ELF notes are part of that input: `elf-check` holds the one parser, and
-  a malformed or second Axiom note is an invalid image.
+  of every native program file in `/bin` (which is writable), is treated as
+  hostile until `elf_check::validate` accepts it. Each spawn validates again.
+  The native ELF policy rejects a malformed or second Axiom ABI note.
+  Linux images use the separate Linux policy in the same parser.
 - **U11 — Validation precedes mapping.** `process::create` allocates and maps
   nothing until the whole image passes validation: header, program header
   table, and every `PT_LOAD` segment against the window, the stack
@@ -934,8 +931,11 @@ the `abi`/`handle-table` host tests check these rules.
   leaves every count unchanged, and a failure after validation releases what
   was created. Checked by the `elf-check` host tests and the `abi-version`,
   `elf-malformed`, and `process` cases. A creator using `process_create` supplies and
-  validates the image itself. The process builder applies the same ELF policy and
-  byte limit before creating a child. The kernel checks the ranges and rights of its mappings.
+  validates the image itself. The process builder applies the same native ELF
+  policy and byte limit before creating a native child. The kernel checks the
+  ranges and rights of its mappings. For Linux, the checker validates load
+  ranges at their final addresses and ties those ranges to the original bytes.
+  If a Linux segment fails to map, the launcher ends the unpublished process.
 - **U12 — Loaded segments keep W^X and zero-fill.**
   - Each segment and the stack is a memory object of its own, which only its
     mapping keeps alive. The most that mapping can ever allow is what it allows
@@ -1967,9 +1967,9 @@ cases check these rules.
 - **R5 — Program limits are shared, not duplicated.** The stack layout,
   program page budget, and the grant and argument limits for `spawn` live in
   `abi::process`. The kernel, the host packer, and the builder use the shared
-  ELF policy. The builder uses an independent read-only mapping when a record
-  is larger than 384 bytes. `abi::start` has the only code
-  that writes and reads a start record, and the kernel never reads one. The runtime
+  native ELF policy. The builder uses an independent read-only mapping when a
+  record is larger than 384 bytes. `abi::start` writes and reads the start
+  record, and the kernel never reads one. The runtime
   checks the whole record before it uses a part, and ends the program with 101 if a
   rule is broken.
 - **R6 — A save never damages the file it replaces (M16, ADR 0019).**
@@ -2247,12 +2247,14 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
   - The count of a source only grows while its object exists. `interrupt_wait` acknowledges what
     the driver has seen and returns when the count is higher. The scheduler checks the count
     itself (S6), so no wake can come too early. An event of a wait set acknowledges nothing.
-  - The serial source belongs to one interrupt object and one process. The boot CPU
-    alone runs programs and takes COM1, so local interrupt masking serializes the
-    count, the wait-set bit, and the handoff. The handler takes no lock and leaves the
-    source unmasked. Closing the object returns the receiver in the same hold.
-    Console output, including emergency output, keeps line errors read while the
-    serial driver owns input.
+  - The serial source belongs to one interrupt object and one process. One
+    receiver lock serializes the owner, delivery epoch, acknowledgment, UART
+    receiver registers, and errors. The handler takes that lock with interrupts
+    off and counts an edge when there is an owner. Claim resets the count and
+    clears the wait-set bit in one hold. Closing the object returns the receiver
+    in the same object hold. Each live line-status read preserves errors for
+    the current driver's next byte. Panic output uses raw UART polling after
+    stopping the peers, without taking the receiver lock.
   - The MSI-X handler masks an entry at the second message without an acknowledgment. The
     acknowledged count, the flag, and the mask word change in one hold of the lock of the
     source, with interrupts off (I3). So the flag and the word never disagree while the source has its
@@ -2265,8 +2267,8 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     keeps its state until then. A stuck device keeps its vectors.
   - The MSI-X table is never mapped into a program (D12). Without interrupt remapping a device can
     still send any message as a write to memory (D11).
-  - Checked by the `udev-blk`, `udev-driver`, `udev-set`, `udev-negative`, and `apic` cases, and by
-    the host tests of `pci` for the writes to the table.
+  - Checked by `udev-blk`, `udev-driver`, `udev-set`, `udev-negative`, `serial-input`,
+    and `apic`, and by the host tests of `pci` for the writes to the table.
 - **D14. No frame that a driver has pinned gets another owner before the reset of the device is
   confirmed and its fence is over (ADR 0060).**
   - `device_pin` takes whole pages of one anonymous memory object, for the running driver alone. It

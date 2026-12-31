@@ -129,6 +129,8 @@ readonly x86_session_table=(
     'fpu-preempt|self|batch|-|fat|-|boot 1: programs keep their x87 and SSE registers across switches'
     'fpu-preempt-2|self|batch|-|fat|max|boot 2: the same on a CPU with AVX and more'
     'input|self|input|-|fat|-|a thread blocked in read stays off the CPU until a line arrives'
+    'serial-input|self|batch|-|fat|-|COM1 handoff, output status, receive pulse and a blocked reader on several CPUs'
+    'serial-input-2|serial-input|batch|-|fat|-|panic while a secondary holds the COM1 receiver'
     'fs|self|batch|-|fat|-|the RAM file system from ring 3, with counts back at baseline'
     'fs-negative|self|batch|-|fat|-|file rights, kind misuse, bad paths, and capacity exhaustion fail cleanly'
     'spawn|self|batch|-|fat|-|user-space spawn/wait from ring 3: grants, refusals, crashes, and kills leak nothing'
@@ -648,8 +650,8 @@ run_qemu() {
         local cpus
         case "$session" in
             cpu-start) cpus=1 ;;
-            cpu-start-2 | cpu-start-5 | cpu-start-7 | cpu-start-8 | cpu-start-9 | cpu-start-1[0-3] | cpu-start-no-frame | udev-negative) cpus=2 ;;
-            cpu-start-6) cpus=3 ;;
+            cpu-start-2 | cpu-start-5 | cpu-start-7 | cpu-start-8 | cpu-start-9 | cpu-start-1[0-3] | cpu-start-no-frame | udev-negative | serial-input) cpus=2 ;;
+            cpu-start-6 | serial-input-2) cpus=3 ;;
             cpu-start-late-3) cpus=6 ;;
             cpu-start-3) cpus=8 ;;
             smp-unmap-8) cpus=8 ;;
@@ -2263,6 +2265,22 @@ check_case() {
             # Nobody stopped these two before.
             expect_lines '^udev-restart: before the reset: (Running|Stuck) disk, bus mastering off$' 2
             expect_lines '^udev-restart: before the reset: Kernel disk, bus mastering on$' 1
+            ;;
+        serial-input)
+            expect_status "$status_success"
+            expect_lines '^serial-input: delivery count and wait-set bit passed$' 1
+            expect_lines '^serial-input: concurrent drain passed$' 1
+            expect_lines '^serial-input: output errors followed their byte and owner$' 1
+            expect_lines '^EXCEPTION: BREAKPOINT at 0x[0-9a-f]+$' 1
+            expect_lines '^serial-input: refused diagnostic' 0
+            expect_lines '^serial-input: diagnostic line completed$' 1
+            expect_lines '^serial-input: receive pulse passed$' 1
+            expect_lines '^serial-input: sleeping reader woke without a tick$' 1
+            expect_lines '^test serial-input: passed$' 1
+            ;;
+        serial-input-2)
+            expect_one_panic 'serial-input: panic while a peer holds the receiver'
+            expect_lines 'did not halt' 0
             ;;
         udev-negative)
             expect_status "$status_success"

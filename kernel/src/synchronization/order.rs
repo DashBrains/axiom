@@ -56,4 +56,6 @@ lock_order! {
     /// The source of one vector in the backend's `message_interrupts::VECTORS`. A
     /// handler can take it, and everyone else takes it with interrupts off.
     InterruptSource: 90,
+    /// The COM1 receiver, including line-status reads during transmit polling.
+    SerialReceiver: 90,
 }

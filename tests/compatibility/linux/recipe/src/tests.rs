@@ -6,43 +6,11 @@ use super::{
     MAX_TREE_ENTRIES, RecipeEntryKind, RecipeError,
 };
 
-const APPLETS_RECIPE: &[u8] = concat!(
-    "linux-fixture-v1\n",
-    "cwd\t/\n",
-    "umask\t022\n",
-    "env\tLC_ALL=C\n",
-    "env\tTZ=UTC\n",
-    "env\tPATH=/bin\n",
-    "dir\t0755\t/bin\n",
-    "dir\t0755\t/dev\n",
-    "dir\t0755\t/fixtures\n",
-    "exe\t0755\t/bin/busybox\n",
-    "null\t0666\t/dev/null\n",
-    "file\t0644\t/fixtures/hello.txt\t68656c6c6f2066726f6d2074686520666978747572650a\n",
-    "case\techo\techo\taxiom\n",
-    "case\tls\tls\t-1\t/fixtures\n",
-    "case\tcat\tcat\t/fixtures/hello.txt\t/dev/null\n",
-    "case\tmissing\tcat\t/fixtures/missing\n",
-)
-.as_bytes();
-
-const PROBE_RECIPE: &[u8] = concat!(
-    "linux-fixture-v1\n",
-    "cwd\t/\n",
-    "umask\t022\n",
-    "env\tLC_ALL=C\n",
-    "env\tTZ=UTC\n",
-    "env\tPATH=/bin\n",
-    "dir\t0755\t/bin\n",
-    "dir\t0755\t/dev\n",
-    "exe\t0755\t/bin/probe\n",
-    "null\t0666\t/dev/null\n",
-    "case\twrite-exit\n",
-)
-.as_bytes();
+const APPLETS_RECIPE: &[u8] = include_bytes!("../../applets.recipe");
+const PROBE_RECIPE: &[u8] = include_bytes!("../../probe.recipe");
 
 #[test]
-fn parses_applets_and_probe_recipes_and_empty_file_and_deferred_cwd() {
+fn parses_shared_applets_and_probe_recipes_and_empty_file_and_deferred_cwd() {
     let applets = FixtureRecipe::parse(APPLETS_RECIPE).expect("valid applets recipe");
     assert_eq!(applets.cwd, "/");
     assert_eq!(applets.umask, 0o022);
@@ -60,7 +28,6 @@ fn parses_applets_and_probe_recipes_and_empty_file_and_deferred_cwd() {
     assert_eq!(probe.cases[0].id, "write-exit");
     assert!(probe.cases[0].args.is_empty());
 
-    // cwd may precede its dir; empty file keeps trailing TAB; empty case arg allowed; empty env value allowed.
     let custom = concat!(
         "linux-fixture-v1\n",
         "cwd\t/work\n",
@@ -100,87 +67,70 @@ fn rejects_malformed_recipes_and_enforces_every_limit() {
     );
 
     let cases: &[(&str, RecipeError)] = &[
-        // Missing parent before child
         (
             "linux-fixture-v1\ncwd\t/\numask\t022\nfile\t0644\t/a/b\t\nexe\t0755\t/e\nnull\t0666\t/n\ncase\ta\n",
             RecipeError::MissingParent,
         ),
-        // Uppercase hex rejected
         (
             "linux-fixture-v1\ncwd\t/\numask\t022\nfile\t0644\t/f\t0A\nexe\t0755\t/e\nnull\t0666\t/n\ncase\ta\n",
             RecipeError::InvalidContents,
         ),
-        // Odd hex length rejected
         (
             "linux-fixture-v1\ncwd\t/\numask\t022\nfile\t0644\t/f\t0a0\nexe\t0755\t/e\nnull\t0666\t/n\ncase\ta\n",
             RecipeError::InvalidContents,
         ),
-        // Dot-dot in path rejected
         (
             "linux-fixture-v1\ncwd\t/\numask\t022\ndir\t0755\t/..\nexe\t0755\t/e\nnull\t0666\t/n\ncase\ta\n",
             RecipeError::InvalidPath,
         ),
-        // Trailing slash rejected
         (
             "linux-fixture-v1\ncwd\t/\numask\t022\ndir\t0755\t/bin/\nexe\t0755\t/e\nnull\t0666\t/n\ncase\ta\n",
             RecipeError::InvalidPath,
         ),
-        // Mode without leading zero rejected
         (
             "linux-fixture-v1\ncwd\t/\numask\t022\ndir\t755\t/bin\nexe\t0755\t/e\nnull\t0666\t/n\ncase\ta\n",
             RecipeError::InvalidMode,
         ),
-        // Duplicate path rejected
         (
             "linux-fixture-v1\ncwd\t/\numask\t022\ndir\t0755\t/a\nfile\t0644\t/a\t\nexe\t0755\t/e\nnull\t0666\t/n\ncase\ta\n",
             RecipeError::DuplicateEntry,
         ),
-        // Duplicate exe rejected
         (
             "linux-fixture-v1\ncwd\t/\numask\t022\nexe\t0755\t/e1\nexe\t0755\t/e2\nnull\t0666\t/n\ncase\ta\n",
             RecipeError::DuplicateEntry,
         ),
-        // Duplicate null rejected
         (
             "linux-fixture-v1\ncwd\t/\numask\t022\nexe\t0755\t/e\nnull\t0666\t/n1\nnull\t0666\t/n2\ncase\ta\n",
             RecipeError::DuplicateEntry,
         ),
-        // Undeclared cwd directory rejected
         (
             "linux-fixture-v1\ncwd\t/missing\numask\t022\nexe\t0755\t/e\nnull\t0666\t/n\ncase\ta\n",
             RecipeError::MissingRequired,
         ),
-        // Missing cases rejected
         (
             "linux-fixture-v1\ncwd\t/\numask\t022\nexe\t0755\t/e\nnull\t0666\t/n\n",
             RecipeError::MissingRequired,
         ),
-        // Blank line rejected
         (
             "linux-fixture-v1\n\ncwd\t/\numask\t022\nexe\t0755\t/e\nnull\t0666\t/n\ncase\ta\n",
             RecipeError::InvalidRecord,
         ),
-        // Invalid env key rejected
         (
             "linux-fixture-v1\ncwd\t/\numask\t022\nenv\tlower=1\nexe\t0755\t/e\nnull\t0666\t/n\ncase\ta\n",
             RecipeError::InvalidRecord,
         ),
-        // Duplicate env key rejected
         (
             "linux-fixture-v1\ncwd\t/\numask\t022\nenv\tA=1\nenv\tA=2\nexe\t0755\t/e\nnull\t0666\t/n\ncase\ta\n",
             RecipeError::DuplicateEntry,
         ),
-        // Invalid case id rejected
         (
             "linux-fixture-v1\ncwd\t/\numask\t022\nexe\t0755\t/e\nnull\t0666\t/n\ncase\tBad\n",
             RecipeError::InvalidRecord,
         ),
-        // Duplicate case id rejected
         (
             "linux-fixture-v1\ncwd\t/\numask\t022\nexe\t0755\t/e\nnull\t0666\t/n\ncase\ta\ncase\ta\n",
             RecipeError::DuplicateEntry,
         ),
-        // Extra field on dir rejected
         (
             "linux-fixture-v1\ncwd\t/\numask\t022\ndir\t0755\t/d\textra\nexe\t0755\t/e\nnull\t0666\t/n\ncase\ta\n",
             RecipeError::InvalidRecord,
@@ -194,7 +144,6 @@ fn rejects_malformed_recipes_and_enforces_every_limit() {
         );
     }
 
-    // Limit: 32 tree entries ok, 33 rejected.
     let mut many_entries =
         String::from("linux-fixture-v1\ncwd\t/\numask\t022\nexe\t0755\t/e\nnull\t0666\t/n\n");
     for i in 0..(MAX_TREE_ENTRIES - 2) {
@@ -208,7 +157,6 @@ fn rejects_malformed_recipes_and_enforces_every_limit() {
         Err(RecipeError::LimitExceeded)
     );
 
-    // Limit: 16 env ok, 17 rejected.
     let mut many_env = String::from(
         "linux-fixture-v1\ncwd\t/\numask\t022\nexe\t0755\t/e\nnull\t0666\t/n\ncase\ta\n",
     );
@@ -222,7 +170,6 @@ fn rejects_malformed_recipes_and_enforces_every_limit() {
         Err(RecipeError::LimitExceeded)
     );
 
-    // Limit: 16 cases ok, 17 rejected; 8 args ok, 9 rejected.
     let mut many_cases =
         String::from("linux-fixture-v1\ncwd\t/\numask\t022\nexe\t0755\t/e\nnull\t0666\t/n\n");
     for i in 0..MAX_CASES {
@@ -247,7 +194,6 @@ fn rejects_malformed_recipes_and_enforces_every_limit() {
         Err(RecipeError::LimitExceeded)
     );
 
-    // Limit: 1,024 file bytes ok, 1,025 rejected.
     let max_hex = "61".repeat(MAX_FILE_BYTES);
     let max_file = format!(
         "linux-fixture-v1\ncwd\t/\numask\t022\nexe\t0755\t/e\nnull\t0666\t/n\nfile\t0644\t/f\t{max_hex}\ncase\ta\n"

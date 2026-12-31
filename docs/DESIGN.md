@@ -858,6 +858,12 @@ child, including if a later batch fails. Archived ABI 1.0 images still start
 through `spawn`.
 [Delegated process control](adr/0063-delegated-process-control.md)
 
+For Linux startup, the same segment materializer consumes a checked image with
+its load bias already applied. The launcher owns the stopped foreign process
+and ends it if any segment fails to map. The stack planner supplies the entry
+stack bytes, their address, and the stack and guard ranges. The launcher must
+still map the stack and start the guest.
+
 ABI 1.22 lets a handler bind a fault port to a native thread or process it
 controls. A fault stops the thread and the first open binding gets the report.
 The receiver can repair the cause and resume the thread, or pass the report
@@ -1403,8 +1409,10 @@ opens an emergency console. It never restarts the machine for this reason. It is
 its input through a user-space serial driver. The kernel already supports
 the serial ownership handoff in test images. The driver reads a mediated row
 and waits on the serial interrupt when the receiver is empty. Closing the
-interrupt returns the receiver and its unread bytes to the old console.
-The kernel keeps its serial diagnostics and emergency framebuffer output.
+interrupt returns the receiver and its unread bytes to the old console and
+wakes waiting readers. COM1 has one receiver lock for the handoff, interrupts,
+and line-status reads during output. Panic reporting can still use serial and
+the framebuffer after stopping the other CPUs.
 
 ---
 

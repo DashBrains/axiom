@@ -12,6 +12,8 @@ pub enum Errno {
     Enoent = 2,
     /// Input/output error (`EIO`).
     Eio = 5,
+    /// Argument list too long (`E2BIG`).
+    E2big = 7,
     /// Bad file descriptor (`EBADF`).
     Ebadf = 9,
     /// Out of memory (`ENOMEM`).
@@ -69,6 +71,7 @@ impl fmt::Display for Errno {
             Self::Eperm => "EPERM",
             Self::Enoent => "ENOENT",
             Self::Eio => "EIO",
+            Self::E2big => "E2BIG",
             Self::Ebadf => "EBADF",
             Self::Enomem => "ENOMEM",
             Self::Eacces => "EACCES",

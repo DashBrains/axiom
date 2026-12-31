@@ -2,85 +2,207 @@
 
 ## M43 Linux compatibility, step 4
 
-Complete. Extended `system/linux/core` (`linux-core`) with version-1 fixture
-recipe parsing, the `FileProvider` boundary and in-memory read-only
-`FixtureTree`, byte-path resolution with rooted `..`, open-file descriptions
-with access mode, byte offset and directory cursor, bounded descriptor and
-open-file tables with `FD_CLOEXEC`, the null device, stdout and stderr byte
-sinks, the 8,192-byte all-or-nothing `GuestMemory` copy trait, x86-64 Linux
-wire records (`stat`, `linux_dirent64`, `iovec`) with zeroed padding, and
+Complete. Extended `system/linux/core` (`linux-core`) with the `FileProvider`
+boundary and in-memory read-only `FixtureTree`, byte-path resolution with
+rooted `..`, open-file descriptions with access mode, byte offset and directory
+cursor, bounded descriptor and open-file limits with `FD_CLOEXEC`, the null
+device, a single `ByteSink` output adapter with `OutputStream` selection and
+`CaptureSinks`, the 8,192-byte all-or-nothing `GuestMemory` copy trait, x86-64
+Linux wire records (`stat`, `linux_dirent64`, `iovec`) with zeroed padding, and
 x86-64 Linux system-call decoding and synchronous dispatch for the first guest
-profile. `decode_syscall` enforces x86-64 register widths and rejects `int 0x80`,
-x32 numbers (bit 30), and unassigned numbers with `ENOSYS`. Both `GuestCopyError`
-and `CallOutcome` distinguish guest access refusal (`EFAULT`), confirmed target
-end (`TargetEnded`), and unconfirmed or broken ledger/copy state
+profile. Extracted the bounded version-1 fixture recipe parser into its own
+`no_std` workspace crate `tests/compatibility/linux/recipe` (`linux-recipe`) so
+the host replay and future canary share it while core receives a built tree.
+`decode_syscall` normalizes the syscall selector to the low 32 bits of `rax`
+before x32 bit-30 classification and table dispatch and rejects `int 0x80`,
+x32 numbers, and unassigned numbers with `ENOSYS`. Both `GuestCopyError` and
+`CallOutcome` distinguish guest access refusal (`EFAULT`), confirmed target end
+(`TargetEnded`), and unconfirmed or broken ledger/copy state
 (`Abort(AbortReason)`).
 
 Changed files
 
 - `system/linux/core/src/errno.rs` expands `Errno` with the Linux x86-64 error
   numbers returned by file and I/O calls.
+- `system/linux/core/src/lifecycle.rs` and
+  `docs/adr/0064-forwarding-linux-system-calls.md` document the Axiom
+  worker-loss contract (process-wide fault/panic termination under ADR 0059,
+  voluntary loss outside shared locks, ending hanging native calls via
+  `process_end`, control-thread ownership of surviving state) and clarify raw
+  `writev` range checks.
 - `system/linux/core/src/memory.rs` adds `MemoryLedger::bounds` so
-  `arch_prctl(ARCH_SET_FS)` validates against the ledger's guest address limit
-  without duplicating bounds state.
+  `arch_prctl(ARCH_SET_FS)` and raw I/O range checks use the ledger's guest
+  address limit without duplicating bounds state.
 - `system/linux/core/src/guest_memory.rs` defines `GuestMemory` (1 to 8,192
   bytes, all or nothing), `GuestCopyError`, page-boundary partial copy helpers,
   and page-by-page guest C-string reading up to `PATH_MAX`.
 - `system/linux/core/src/records.rs` defines explicit-layout x86-64 `LinuxStat`
   (144 bytes), `LinuxDirent64` (8-byte aligned), `LinuxIovec` (16 bytes), and
   Linux ABI constants with zeroed padding.
-- `system/linux/core/src/recipe.rs` and `system/linux/core/src/recipe/tests.rs`
-  implement and test the bounded version-1 fixture recipe parser and validator.
-- `system/linux/core/src/files.rs` implements `FileProvider`, `FixtureTree`,
-  `resolve_path`, `FdTable`, `OpenFileDescription`, `ByteSink`, and
-  `BoundedSink`.
+- `tests/compatibility/linux/recipe/` (`Cargo.toml`, `src/lib.rs`,
+  `src/tests.rs`) and workspace `Cargo.toml` own and test the bounded version-1
+  fixture recipe parser against `applets.recipe` and `probe.recipe`.
+- `system/linux/core/src/files.rs` implements `FileProvider`, `FixtureTree`
+  (`new`, `add(TreeEntry)`, `set_cwd`), `resolve_path`, single-description
+  `FdTable` with separate open-file limit, `OutputStream`, `ByteSink`,
+  `BoundedSink`, and `CaptureSinks`.
 - `system/linux/core/src/calls.rs`, `system/linux/core/src/calls/tests.rs`, and
   `system/linux/core/src/lib.rs` implement syscall decoding, `GuestState`,
-  `CallContext`, `dispatch_syscall`, BusyBox applet replays against the expected
-  frame bytes and exit codes, per-call error precedence and table limit tests,
-  missing-page partial transfer tests, and a fixed-seed randomized differential
-  test against an independent simple I/O model.
-- `docs/ARCHITECTURE.md` and `docs/status.md` update crate ownership and record
+  `CallContext`, `dispatch_syscall`, BusyBox applet and `write-exit` replays
+  reading the shared recipes and expected frames from
+  `tests/compatibility/linux/`, per-call error precedence, trait-contract and
+  table-limit tests, partial transfers with immediate cursor updates before
+  terminal fallback errors, and a fixed-seed randomized differential test
+  against an independent I/O and dirent64 oracle.
+- `tests/compatibility/linux/behavior.md`, `docs/ARCHITECTURE.md`, and
+  `docs/status.md` record narrow profile policies, crate ownership, and
   verification.
 
 Decisions and limits
 
-- No external dependency was added (`linux-core` still depends only on `abi`).
+- No external dependency was added (`linux-recipe` has no dependencies;
+  `linux-core` depends on workspace crates `abi` and `elf-check`, with
+  `linux-recipe` as a dev-dependency).
 - `GuestState` owns one reusable 8,192-byte heap scratch buffer so 1,024-entry
-  `writev` descriptor snapshots finish in at most two guest copies without
-  large stack arrays.
-- `sendfile` rejects non-null explicit offsets and non-regular inputs with
-  `EINVAL` so callers fall back to `read`; `mmap` treats unreadable descriptors
-  as `EBADF` and readable fixture descriptors as `ENODEV`; `ioctl` returns
-  `ENOTTY` for valid non-TTY descriptors without writing to guest memory.
-- The environments follow-up replaces `FixtureTree` with a `FileProvider` backed
-  by granted native directories and replaces `BoundedSink` with a granted native
-  console or pipe `ByteSink` adapter.
-- Initial stack planning, ELF policy extension, native server integration,
-  real Linux probes, and QEMU runs are outside this step.
+  `writev` descriptor snapshots finish in at most two guest copies and
+  `getdents64` builds one bounded batch without a second allocation.
+- `read`, `write`, and `writev` validate raw user ranges arithmetically after
+  fd and mode checks before capping or early returns; `open` validates
+  `O_CREAT|O_DIRECTORY`, `O_PATH`, and access mode 3 (`EINVAL`) before copying
+  the pathname and rejects empty paths (`ENOENT`) before checking descriptor
+  capacity; `getdents64` uses a signed 32-bit record budget and advances the
+  cursor after each copied record; `sendfile` checks `count > SSIZE_MAX`
+  (`EINVAL`) after `in_fd` validation and before checking `out_fd`.
+- Narrow policies documented in `tests/compatibility/linux/behavior.md`:
+  `open` refuses `O_PATH` and access mode 3 with `EINVAL`; `sendfile` refuses
+  non-null explicit offsets, `O_APPEND` output, and non-regular inputs with
+  `EINVAL`; `mmap` treats unreadable descriptors as `EBADF` and readable
+  fixture descriptors as `ENODEV`; `ioctl` returns `ENOTTY` for valid non-TTY
+  descriptors without writing to guest memory.
+- `dispatch_syscall` enforces the `FileProvider::read_at`,
+  `FileProvider::dir_entry`, and `ByteSink::write` contracts, returning `EIO`
+  (or the already committed prefix) if an adapter exceeds the offered slice or
+  supplies an invalid directory entry name.
+- Native server integration and Axiom QEMU runs remain outside this step.
 
 Verification
 
-- `tools/check-layout.sh`, `cargo fmt --all --check`, and `git diff --check`
-  passed.
-- `cargo clippy -p linux-core --all-targets -- -D warnings`,
-  `cargo clippy -p linux-core --target x86_64-unknown-none -- -D warnings`, and
-  `RUSTDOCFLAGS="-D warnings" cargo doc -p linux-core --no-deps` passed with
-  zero warnings.
-- `cargo test -p linux-core` passed all 34 unit tests and 3 allocation tests in
-  0.05 s on arm64 macOS, including all four BusyBox applet replays and the
-  randomized differential I/O model.
-- `cargo miri test -p linux-core` passed all 34 unit tests and 3 allocation
-  tests with zero errors.
-- Twelve targeted wrong-code mutations covering wire padding, dirent alignment,
-  recipe hex and empty-file rules, x32 and `int 0x80` ABI checks, `open` error
-  precedence, `writev` `SSIZE_MAX` overflow, partial `read` across two mapped
-  pages before a hole, `getdents64` cursor advancement on fault, `LedgerBroken`
-  abort mapping, and relative-path `cwd` resolution each caused the expected
-  tests to fail in temporary copies under `target/tmp`, which were then deleted.
+- `tools/check-layout.sh`, `cargo fmt --all --check`, `git diff --check`, and
+  `cargo deny check` passed.
+- `cargo clippy -p linux-core -p linux-recipe --all-targets -- -D warnings`,
+  `cargo clippy -p linux-core -p linux-recipe --target x86_64-unknown-none -- -D warnings`,
+  and `RUSTDOCFLAGS="-D warnings" cargo doc -p linux-core -p linux-recipe --no-deps`
+  passed with zero warnings.
+- `cargo test -p linux-core -p linux-recipe` passed 36 unit tests and 3
+  allocation tests in `linux-core` plus 2 unit tests in `linux-recipe` in
+  0.05 s on arm64 macOS.
+- `cargo miri test -p linux-recipe` (2 tests),
+  `cargo miri test -p linux-core --test commit_alloc` (3 tests),
+  `cargo miri test -p linux-core start::tests` (4 tests), and
+  `cargo miri test -p linux-core --lib calls::tests` (8 tests) all passed with
+  zero errors.
+- Thirteen targeted wrong-code mutations covering raw user-range checks,
+  `writev` zero-length vector range checks, `open` flag and empty-path
+  precedence, `O_PATH`, 32-bit syscall selector masking, signed `getdents64`
+  count, `sendfile` `SSIZE_MAX` order, per-record `getdents64` cursor commit
+  before terminal fallback errors, `O_CLOEXEC`, `..` inode identity, dirent
+  alignment padding, and `ByteSink` over-reporting each failed the expected
+  tests in temporary copies under `target/tmp`, which were then deleted.
 
-The next step, start planning and native server integration, remains unstarted
-on this branch.
+The next step, native server integration, remains unstarted on this branch.
+
+## M39 several CPUs, step 6b follow-up
+
+Complete. An access confirmation defers its diagnostic when the receiver is
+contended before the first UART byte. After output starts, the bounded writer
+finishes the line using the receiver lock. The confirmation loop uses its
+existing retry on a later tick.
+
+- `kernel/src/arch/x86_64/serial.rs` and `kernel/src/console/mod.rs` return
+  receiver contention to the caller. UART fixtures live in
+  `kernel/src/arch/x86_64/serial/testing.rs`.
+- `kernel/src/tests/serial_input.rs` and the scheduler test hooks check the
+  idle-mask wake, publication before notification, both stages of diagnostic
+  output, stale wait-set bits, and error preservation through a kernel
+  breakpoint. `tools/test-serial.sh` checks the resulting output.
+- The architecture interface and invariant A5 describe the source-lock
+  precondition for a returning kernel breakpoint.
+
+Checks
+
+- `cargo clippy --workspace --all-targets -- -D warnings` passed for the
+  default build, 88 QEMU test features individually, and their combined
+  build with `kernel/lint-all-cases`. Formatting, layout, ShellCheck, and
+  the whitespace check passed.
+- With `AXIOM_NET_PORT=50141` on QEMU 11.1.2,
+  `tools/test-serial.sh serial-input udev-negative breakpoint smp-unmap`
+  passed 4 cases over 12 boots. `tools/test-serial.sh --release serial-input`
+  passed both boots.
+- Three debug runs of `tools/test-serial.sh serial-input` with QEMU 8.2.2
+  and `AXIOM_TEST_TIMEOUT=240` passed six boots, including all three panic
+  exits.
+- Six wrong kernels failed as expected. The restored copy passed both
+  `serial-input` boots and produced an identical initramfs.
+
+## M43 Linux compatibility, steps 5 and 6
+
+Complete. The Linux ELF policy checks static x86-64 executables and static
+PIEs at a supplied bias. It validates the in-memory program header table and
+the file ranges and write destinations of REL, RELA and RELR relocations.
+The initial stack planner supplies the entry, aligned stack pointer, payload,
+and stack and guard ranges. Native and Linux segments use the same mapper.
+
+Changed files
+
+- `system/process/elf-check/src/` shares ELF envelope and load-range
+  validation with the native policy and checks Linux-specific headers and
+  relocation metadata. The tests build their own ELF files.
+- `system/linux/core/src/` adds the stack planner and tests for the exact
+  initial bytes, stack placement and input limits. `system/linux/core/Cargo.toml`
+  and `Cargo.lock` add the workspace dependency on `elf-check` for checked
+  load facts. No external dependency was added.
+- `system/process/process-builder/src/` shares zeroed backing allocation,
+  writable alias initialization, alias removal and the final segment map.
+  Host tests inject failure at each mapper step.
+- `docs/ARCHITECTURE.md`, `docs/DESIGN.md`, `docs/invariants.md`, and the
+  Linux system call forwarding design describe the two policies and the
+  launcher's ownership of an unpublished process.
+
+Decisions and limits
+
+- The initial payload cap is 128 KiB including pointers and padding. The
+  stack layout also reserves the 128-byte red zone below the entry pointer.
+- The guest applies its own relocations. RELRO enforcement and the foreign
+  launcher that applies the start plan remain pending.
+
+Verification
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `git diff --check` and
+  `cargo deny check` passed.
+- `cargo test -p elf-check -p process-builder -p linux-core --quiet` passed
+  91 tests. The two focused stack tests passed with
+  `cargo miri test -p linux-core start::tests`. Twenty-five temporary
+  mutations each failed the selected test.
+- `cargo clippy -p elf-check -p process-builder -p linux-core --all-targets -- -D warnings`
+  and the same command with `--target x86_64-unknown-none` in place of
+  `--all-targets` passed. Clippy for `user-delegate-spawn` passed with
+  `--all-targets`, the program target settings in `tools/programs.sh`, and
+  `-- -D warnings`.
+- `RUSTDOCFLAGS="-D warnings" cargo doc -p elf-check -p process-builder -p linux-core --no-deps`
+  and `RUSTDOCFLAGS="-D warnings" cargo doc -p process-builder --target x86_64-unknown-none --no-deps`
+  passed.
+- `AXIOM_NET_PORT=50101 /bin/bash tools/test-serial.sh delegate-spawn spawn`
+  and `AXIOM_NET_PORT=50101 /bin/bash tools/test-serial.sh --release delegate-spawn`
+  passed on QEMU 11.1.2. These cases exercise the native start paths.
+
+The Linux policy now refuses load segments with no read, write or execute
+permissions and requires 8-byte alignment for the program header table.
+It checks TLS templates independently of load-bias alignment. Stack tests
+cover empty vectors, odd word counts and NUL in all three string inputs.
+The merged host checks passed 103 tests. Focused Miri runs passed 9 ELF
+and 4 stack tests. Four temporary mutations each failed the selected test.
+
+The foreign launcher and worker remain unstarted.
 
 ## M43 Linux compatibility, steps 2 and 3
 
@@ -172,6 +294,66 @@ Verification
 
 The next step, syscall dispatch and fixture files in `system/linux/core`,
 remains unstarted.
+
+## M39 several CPUs, step 6b
+
+Complete. One IRQ-safe COM1 receiver lock serializes ownership, the delivery
+count and wait-set bit, UART receive registers, and saved errors across CPUs.
+The return drain and interrupt handler publish console bytes through the
+same producer. Return wakes the kernel executor and one idle scheduler CPU
+after publishing bytes and releasing the receiver. Transmit polling preserves
+line errors during live diagnostics. Panic output uses raw UART polling.
+
+Changed files
+
+- `kernel/src/arch/`, `kernel/src/synchronization/`, and
+  `kernel/src/objects/device.rs` coordinate the receiver, the source lock
+  and its rank check, and the handoff in the object hold. COM1 uses the
+  existing ticket lock and mediated port ABI.
+- `kernel/src/console/` publishes through the serialized producer.
+  `kernel/src/scheduler/idle.rs` adds a test gate at the halt.
+- `kernel/Cargo.toml`, `kernel/src/tests/`, the x86-64 test hooks, and
+  `tools/test-serial.sh` exercise claim, close, and transmit polling on a
+  secondary idle stack, the boot CPU's COM1 handler, and reader wakeup.
+- The README, architecture, design, invariants, and ADRs 0060 and 0062
+  describe the source lock, errors, panic reporting, and input delivery.
+
+Checks
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh`, and `git diff --check` passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed for the
+  default build, all 88 QEMU test features individually, and all of them
+  together with `kernel/lint-all-cases`. The ARM64 kernel passed
+  `cargo clippy -p kernel --target aarch64-unknown-none-softfloat -- -D warnings`
+  in the default, `qemu-test`, `test-breakpoint`, and `test-panic` builds.
+- `cargo test -p cpu-state` passed 36 tests. The standalone transmitter
+  policy built with `rustc --edition 2024 --test -D warnings` and passed
+  both tests.
+- On QEMU 11.1.2 with `AXIOM_NET_PORT=50141`,
+  `tools/test-serial.sh serial-input apic shell input userland udev-restart
+  udev-negative disk fat-write persist editor service ping smp-lock
+  cpu-data exceptions cpu-start smp-unmap panic` passed 19 cases over 67
+  boots. `tools/test-serial.sh serial-input breakpoint smp-lock` passed
+  after the final fixture refinement. `tools/test-serial.sh --release
+  serial-input udev-negative` passed 2 cases over 3 boots.
+- On Ubuntu 24.04 QEMU 8.2.2 with `AXIOM_TEST_TIMEOUT=240`,
+  `tools/test-serial.sh serial-input panic breakpoint` passed the standalone
+  panic and breakpoint cases. The runner timed out on the three-CPU boot
+  of `serial-input`. The guest log contained its panic report. A retry of
+  `tools/test-serial.sh serial-input` passed both boots.
+- `tools/test-serial.sh serial-input` rejected seven deliberately broken
+  kernels. The tests caught a lost signal, reordered bytes, errors missing
+  from a byte and leaking to a different owner, a handler entering mid-pulse,
+  a reader left asleep, and panic waiting for the receiver lock. Both
+  restored boots passed and the restored initramfs matched the clean build.
+
+Limits and next step
+
+The boot CPU still runs all user threads. The secondary idle stacks exercise
+the receiver operations, with line errors injected in QEMU. Real UART
+hardware, KVM, and hosted CI remain unverified. Secondary user scheduling
+has not started in this branch.
 
 ## M42 exceptions, step 5b
 

@@ -11,8 +11,8 @@ mod tests;
 use crate::Errno;
 use crate::files::{
     AccessMode, AppendMode, ByteSink, Cloexec, DEFAULT_MAX_FDS, DEFAULT_MAX_OPEN_FILES, DirCursor,
-    FdTable, FileProvider, FileRead, NodeId, NodeKind, OpenSpec, OpenTarget, PathLookup,
-    resolve_path,
+    FdEntry, FdTable, FileProvider, FileRead, NodeId, NodeKind, OpenFileDescription, OpenTarget,
+    PathLookup, resolve_path,
 };
 use crate::guest_memory::{
     CstrError, GuestCopyError, GuestMemory, MAX_GUEST_COPY, NAME_MAX, copy_in_partial,
@@ -25,7 +25,7 @@ use crate::memory::{
 };
 use crate::records::{
     ARCH_GET_FS, ARCH_SET_FS, F_GETFD, F_SETFD, FD_CLOEXEC, LinuxDirent64, LinuxIovec, LinuxStat,
-    MAX_RW_COUNT, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_TRUNC, SSIZE_MAX,
+    MAX_RW_COUNT, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_PATH, O_TRUNC, SSIZE_MAX,
     UIO_MAXIOV,
 };
 
@@ -161,14 +161,18 @@ pub enum LinuxCall {
 }
 
 /// Decodes an instruction ABI and raw x86-64 register frame into [`LinuxCall`].
+///
+/// Matches x86-64 Linux `do_syscall_64` by normalizing the selector to the low
+/// 32 bits of `rax` before x32 classification and dispatch.
 pub const fn decode_syscall(abi: SyscallAbi, r: SyscallRegs) -> LinuxCall {
-    if !matches!(abi, SyscallAbi::Syscall) || r.number & X32_SYSCALL_BIT != 0 {
+    let nr = r.number & 0xffff_ffff;
+    if !matches!(abi, SyscallAbi::Syscall) || nr & X32_SYSCALL_BIT != 0 {
         return LinuxCall::UnsupportedAbi {
             abi,
             number: r.number,
         };
     }
-    match r.number {
+    match nr {
         nr::READ => LinuxCall::Read {
             fd: low_i32(r.rdi),
             buf: GuestAddr::new(r.rsi),
@@ -245,7 +249,7 @@ pub const fn decode_syscall(abi: SyscallAbi, r: SyscallRegs) -> LinuxCall {
         },
         nr::SET_TID_ADDRESS => LinuxCall::SetTidAddress(GuestAddr::new(r.rdi)),
         nr::EXIT_GROUP => LinuxCall::ExitGroup(ExitStatus::from_linux_code(r.rdi.cast_signed())),
-        number => LinuxCall::Unknown(number),
+        _ => LinuxCall::Unknown(r.number),
     }
 }
 
@@ -349,34 +353,20 @@ impl GuestState {
 }
 
 /// Borrowed subsystems supplied to [`dispatch_syscall`].
-pub struct CallContext<
-    'a,
-    F: FileProvider,
-    M: GuestMemory,
-    V: VmExecutor,
-    Out: ByteSink,
-    Err: ByteSink,
-> {
+pub struct CallContext<'a, F: FileProvider, M: GuestMemory, V: VmExecutor, S: ByteSink> {
     pub files: &'a F,
     pub memory: &'a mut M,
     pub ledger: &'a mut MemoryLedger,
     pub vm: &'a mut V,
-    pub stdout: &'a mut Out,
-    pub stderr: &'a mut Err,
+    pub output: &'a mut S,
 }
 
 /// Runs one decoded [`LinuxCall`] synchronously against guest state, files,
-/// VM ledger, guest memory, and output sinks.
-pub fn dispatch_syscall<
-    F: FileProvider,
-    M: GuestMemory,
-    V: VmExecutor,
-    Out: ByteSink,
-    Err: ByteSink,
->(
+/// VM ledger, guest memory, and output sink.
+pub fn dispatch_syscall<F: FileProvider, M: GuestMemory, V: VmExecutor, S: ByteSink>(
     state: &mut GuestState,
     call: LinuxCall,
-    ctx: &mut CallContext<'_, F, M, V, Out, Err>,
+    ctx: &mut CallContext<'_, F, M, V, S>,
 ) -> CallOutcome {
     ctx.dispatch(state, call)
 }
@@ -427,9 +417,7 @@ fn finish(res: Result<u64, StepErr>) -> CallOutcome {
     }
 }
 
-impl<F: FileProvider, M: GuestMemory, V: VmExecutor, Out: ByteSink, Err: ByteSink>
-    CallContext<'_, F, M, V, Out, Err>
-{
+impl<F: FileProvider, M: GuestMemory, V: VmExecutor, S: ByteSink> CallContext<'_, F, M, V, S> {
     fn dispatch(&mut self, state: &mut GuestState, call: LinuxCall) -> CallOutcome {
         match call {
             LinuxCall::Read { fd, buf, count } => finish(self.handle_read(state, (fd, buf, count))),
@@ -453,7 +441,7 @@ impl<F: FileProvider, M: GuestMemory, V: VmExecutor, Out: ByteSink, Err: ByteSin
                     MmapBacking::Anonymous
                 } else {
                     let kind = match state.fds.get(fd) {
-                        Ok((_, d)) if d.access.is_readable() => FileMmapKind::UnsupportedDevice,
+                        Ok(e) if e.desc.access.is_readable() => FileMmapKind::UnsupportedDevice,
                         Ok(_) | Err(_) => FileMmapKind::BadFd,
                     };
                     MmapBacking::File(kind)
@@ -529,15 +517,17 @@ impl<F: FileProvider, M: GuestMemory, V: VmExecutor, Out: ByteSink, Err: ByteSin
         }
     }
 
+    fn user_limit(&self) -> u64 {
+        self.ledger.bounds().end().raw()
+    }
+
     fn handle_arch_prctl(
         &mut self,
         state: &mut GuestState,
         (code, addr): (i32, u64),
     ) -> CallOutcome {
         match code {
-            ARCH_SET_FS if addr >= self.ledger.bounds().end().raw() => {
-                finish(Err(Errno::Eperm.into()))
-            }
+            ARCH_SET_FS if addr >= self.user_limit() => finish(Err(Errno::Eperm.into())),
             ARCH_SET_FS => {
                 state.fs_base = addr;
                 CallOutcome::Return {
@@ -560,8 +550,16 @@ impl<F: FileProvider, M: GuestMemory, V: VmExecutor, Out: ByteSink, Err: ByteSin
         state: &mut GuestState,
         (path_ptr, flags): (GuestAddr, u32),
     ) -> Result<u64, StepErr> {
+        if (flags & O_CREAT != 0 && flags & O_DIRECTORY != 0) || flags & O_PATH != 0 {
+            return Err(Errno::Einval.into());
+        }
+        let access = AccessMode::from_open_flags(flags)?;
         let path = read_guest_cstr(self.memory, path_ptr, &mut state.scratch)?;
+        if path.is_empty() {
+            return Err(Errno::Enoent.into());
+        }
         state.fds.check_capacity()?;
+
         let (node, trailing) = match resolve_path(self.files, state.cwd, &path)? {
             PathLookup::Found {
                 node,
@@ -582,28 +580,36 @@ impl<F: FileProvider, M: GuestMemory, V: VmExecutor, Out: ByteSink, Err: ByteSin
         if trailing && kind != NodeKind::Directory {
             return Err(Errno::Enotdir.into());
         }
+        if trailing && flags & O_CREAT != 0 {
+            return Err(Errno::Eisdir.into());
+        }
         if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
             return Err(Errno::Eexist.into());
         }
         if flags & O_DIRECTORY != 0 && kind != NodeKind::Directory {
             return Err(Errno::Enotdir.into());
         }
-        let access = AccessMode::from_open_flags(flags);
         let wants_write = access.is_writable() || (flags & O_TRUNC != 0);
         let target = match kind {
-            NodeKind::Directory if wants_write => return Err(Errno::Eisdir.into()),
+            NodeKind::Directory if wants_write || (flags & O_CREAT != 0) => {
+                return Err(Errno::Eisdir.into());
+            }
             NodeKind::RegularFile if wants_write => return Err(Errno::Erofs.into()),
             NodeKind::Directory => OpenTarget::Directory(node),
             NodeKind::RegularFile => OpenTarget::File(node),
             NodeKind::NullDevice => OpenTarget::Null,
         };
-        let fd = state.fds.open_new(OpenSpec {
-            target,
-            access,
-            append: if flags & O_APPEND != 0 {
-                AppendMode::Append
-            } else {
-                AppendMode::Normal
+        let fd = state.fds.open_new(FdEntry {
+            desc: OpenFileDescription {
+                target,
+                access,
+                append: if flags & O_APPEND != 0 {
+                    AppendMode::Append
+                } else {
+                    AppendMode::Normal
+                },
+                offset: 0,
+                dir_cursor: 0,
             },
             cloexec: if flags & O_CLOEXEC != 0 {
                 Cloexec::Set
@@ -640,22 +646,24 @@ impl<F: FileProvider, M: GuestMemory, V: VmExecutor, Out: ByteSink, Err: ByteSin
         state: &mut GuestState,
         (fd, mut addr, count): (i32, GuestAddr, u64),
     ) -> Result<u64, StepErr> {
-        let (_, desc) = state.fds.get(fd)?;
-        let (target, access, mut offset) = (desc.target, desc.access, desc.offset);
-        if !access.is_readable() {
+        let desc = state.fds.get(fd)?.desc;
+        if !desc.access.is_readable() {
             return Err(Errno::Ebadf.into());
         }
-        let node = match target {
+        if !in_user_range(addr, count, self.user_limit()) {
+            return Err(Errno::Efault.into());
+        }
+        let node = match desc.target {
             OpenTarget::Directory(_) => return Err(Errno::Eisdir.into()),
             OpenTarget::Null => return Ok(0),
-            OpenTarget::Stdout | OpenTarget::Stderr => return Err(Errno::Ebadf.into()),
+            OpenTarget::Stream(_) => return Err(Errno::Ebadf.into()),
             OpenTarget::File(id) => id,
         };
         if count == 0 {
             return Ok(0);
         }
 
-        let (mut rem, mut total) = (count.min(MAX_RW_COUNT), 0u64);
+        let (mut offset, mut rem, mut total) = (desc.offset, count.min(MAX_RW_COUNT), 0u64);
         while rem > 0 {
             let step = usize::try_from(rem)
                 .unwrap_or(MAX_GUEST_COPY)
@@ -665,6 +673,7 @@ impl<F: FileProvider, M: GuestMemory, V: VmExecutor, Out: ByteSink, Err: ByteSin
             };
             let n = match self.files.read_at(FileRead { node, offset }, buf) {
                 Ok(0) => break,
+                Ok(n) if n > step => return partial_or_err(total, Errno::Eio),
                 Ok(n) => n,
                 Err(err) => return partial_or_err(total, err),
             };
@@ -700,20 +709,24 @@ impl<F: FileProvider, M: GuestMemory, V: VmExecutor, Out: ByteSink, Err: ByteSin
         state: &mut GuestState,
         (fd, buf, count): (i32, GuestAddr, u64),
     ) -> Result<u64, StepErr> {
-        let (_, desc) = state.fds.get(fd)?;
-        let (target, access) = (desc.target, desc.access);
-        if !access.is_writable() {
+        let desc = state.fds.get(fd)?.desc;
+        if !desc.access.is_writable() {
             return Err(Errno::Ebadf.into());
+        }
+        if !in_user_range(buf, count, self.user_limit()) {
+            return Err(Errno::Efault.into());
         }
         if count == 0 {
             return Ok(0);
         }
         let capped = count.min(MAX_RW_COUNT);
-        if target == OpenTarget::Null {
-            return Ok(capped);
+        match desc.target {
+            OpenTarget::Null => Ok(capped),
+            OpenTarget::Stream(stream) => self
+                .stream_to_sink((stream, buf, capped, 0), &mut state.scratch)
+                .map(|(n, _)| n),
+            OpenTarget::File(_) | OpenTarget::Directory(_) => Err(Errno::Ebadf.into()),
         }
-        self.stream_to_sink((target, buf, capped, 0), &mut state.scratch)
-            .map(|(n, _)| n)
     }
 
     fn handle_writev(
@@ -721,9 +734,8 @@ impl<F: FileProvider, M: GuestMemory, V: VmExecutor, Out: ByteSink, Err: ByteSin
         state: &mut GuestState,
         (fd, iov_addr, iovcnt): (i32, GuestAddr, i32),
     ) -> Result<u64, StepErr> {
-        let (_, desc) = state.fds.get(fd)?;
-        let (target, access) = (desc.target, desc.access);
-        if !access.is_writable() {
+        let desc = state.fds.get(fd)?.desc;
+        if !desc.access.is_writable() {
             return Err(Errno::Ebadf.into());
         }
         let count = usize::try_from(iovcnt).map_err(|_| Errno::Einval)?;
@@ -732,6 +744,13 @@ impl<F: FileProvider, M: GuestMemory, V: VmExecutor, Out: ByteSink, Err: ByteSin
         }
         if count == 0 {
             return Ok(0);
+        }
+        let iov_bytes = u64::try_from(count)
+            .ok()
+            .and_then(|n| n.checked_mul(u64::try_from(LinuxIovec::SIZE).unwrap_or(16)))
+            .ok_or(Errno::Efault)?;
+        if !in_user_range(iov_addr, iov_bytes, self.user_limit()) {
+            return Err(Errno::Efault.into());
         }
         let iovecs = snapshot_iovecs(self.memory, &mut state.scratch, (iov_addr, count))?;
 
@@ -743,10 +762,19 @@ impl<F: FileProvider, M: GuestMemory, V: VmExecutor, Out: ByteSink, Err: ByteSin
             }
             aggregate = next;
         }
-        let mut rem = aggregate.min(MAX_RW_COUNT);
-        if target == OpenTarget::Null {
-            return Ok(rem);
+        let limit = self.user_limit();
+        for vec in &iovecs {
+            if !in_user_range(vec.guest_base(), vec.len, limit) {
+                return Err(Errno::Efault.into());
+            }
         }
+
+        let mut rem = aggregate.min(MAX_RW_COUNT);
+        let stream = match desc.target {
+            OpenTarget::Null => return Ok(rem),
+            OpenTarget::Stream(stream) => stream,
+            OpenTarget::File(_) | OpenTarget::Directory(_) => return Err(Errno::Ebadf.into()),
+        };
 
         let mut total = 0u64;
         for vec in iovecs {
@@ -757,7 +785,7 @@ impl<F: FileProvider, M: GuestMemory, V: VmExecutor, Out: ByteSink, Err: ByteSin
                 continue;
             }
             let (written, stopped) = self.stream_to_sink(
-                (target, vec.guest_base(), vec.len.min(rem), total),
+                (stream, vec.guest_base(), vec.len.min(rem), total),
                 &mut state.scratch,
             )?;
             rem = rem.saturating_sub(written.saturating_sub(total));
@@ -774,28 +802,28 @@ impl<F: FileProvider, M: GuestMemory, V: VmExecutor, Out: ByteSink, Err: ByteSin
         state: &mut GuestState,
         (out_fd, in_fd, offset_ptr, count): (i32, i32, GuestAddr, u64),
     ) -> Result<u64, StepErr> {
-        let (_, in_desc) = state.fds.get(in_fd)?;
-        let (in_target, in_access, mut offset) = (in_desc.target, in_desc.access, in_desc.offset);
-        if !in_access.is_readable() {
+        let in_desc = state.fds.get(in_fd)?.desc;
+        if !in_desc.access.is_readable() {
             return Err(Errno::Ebadf.into());
         }
-        let (_, out_desc) = state.fds.get(out_fd)?;
-        let (out_target, out_access, out_append) =
-            (out_desc.target, out_desc.access, out_desc.append);
-        if !out_access.is_writable() {
-            return Err(Errno::Ebadf.into());
-        }
-        if offset_ptr.raw() != 0 || out_append == AppendMode::Append {
+        if count > SSIZE_MAX {
             return Err(Errno::Einval.into());
         }
-        let OpenTarget::File(in_node) = in_target else {
+        let out_desc = state.fds.get(out_fd)?.desc;
+        if !out_desc.access.is_writable() {
+            return Err(Errno::Ebadf.into());
+        }
+        if offset_ptr.raw() != 0 || out_desc.append == AppendMode::Append {
+            return Err(Errno::Einval.into());
+        }
+        let OpenTarget::File(in_node) = in_desc.target else {
             return Err(Errno::Einval.into());
         };
         if count == 0 {
             return Ok(0);
         }
 
-        let (mut rem, mut total) = (count.min(MAX_RW_COUNT), 0u64);
+        let (mut offset, mut rem, mut total) = (in_desc.offset, count.min(MAX_RW_COUNT), 0u64);
         while rem > 0 {
             let step = usize::try_from(rem)
                 .unwrap_or(MAX_GUEST_COPY)
@@ -811,19 +839,20 @@ impl<F: FileProvider, M: GuestMemory, V: VmExecutor, Out: ByteSink, Err: ByteSin
                 buf,
             ) {
                 Ok(0) => break,
+                Ok(n) if n > step => return partial_or_err(total, Errno::Eio),
                 Ok(n) => n,
                 Err(err) => return partial_or_err(total, err),
             };
             let Some(data) = state.scratch.get(..n) else {
                 break;
             };
-            let written = match out_target {
+            let written = match out_desc.target {
                 OpenTarget::Null => Ok(n),
-                OpenTarget::Stdout => self.stdout.write(data),
-                OpenTarget::Stderr => self.stderr.write(data),
+                OpenTarget::Stream(stream) => self.output.write(stream, data),
                 OpenTarget::File(_) | OpenTarget::Directory(_) => Err(Errno::Einval),
             };
             match written {
+                Ok(acc) if acc > n => return partial_or_err(total, Errno::Eio),
                 Ok(acc) => {
                     let a64 = u64::try_from(acc).unwrap_or(0);
                     offset = offset.saturating_add(a64);
@@ -847,76 +876,109 @@ impl<F: FileProvider, M: GuestMemory, V: VmExecutor, Out: ByteSink, Err: ByteSin
         state: &mut GuestState,
         (fd, mut addr, count): (i32, GuestAddr, u32),
     ) -> Result<u64, StepErr> {
-        let (_, desc) = state.fds.get(fd)?;
-        let (target, mut cursor) = (desc.target, desc.dir_cursor);
-        let OpenTarget::Directory(dir) = target else {
+        let desc = state.fds.get(fd)?.desc;
+        let OpenTarget::Directory(dir) = desc.target else {
             return Err(Errno::Enotdir.into());
         };
-
-        let capacity = usize::try_from(count).unwrap_or(0);
-        let mut total = 0usize;
+        let limit = usize::try_from(count.cast_signed())
+            .unwrap_or(0)
+            .min(MAX_GUEST_COPY);
+        let mut cursor = desc.dir_cursor;
+        let mut batch_len = 0usize;
+        let mut batch_entries = 0usize;
         let mut name_buf = [0u8; NAME_MAX];
 
         loop {
-            let limit = capacity.saturating_sub(total).min(MAX_GUEST_COPY);
-            let mut batch_len = 0usize;
-            let mut sizes = Vec::new();
-            loop {
-                let idx = cursor.saturating_add(sizes.len());
-                let entry = match self
-                    .files
-                    .dir_entry(DirCursor { dir, index: idx }, &mut name_buf)
-                {
-                    Ok(Some(info)) => info,
-                    Ok(None) => break,
-                    Err(err) => return partial_or_err(u64::try_from(total).unwrap_or(0), err),
-                };
-                let rec_len = LinuxDirent64::record_len(entry.name_len).ok_or(Errno::Einval)?;
-                if batch_len.saturating_add(rec_len) > limit {
-                    if total == 0 && batch_len == 0 {
-                        return Err(Errno::Einval.into());
-                    }
-                    break;
-                }
-                let rec = LinuxDirent64 {
-                    d_ino: entry.ino,
-                    d_off: i64::try_from(idx + 1).unwrap_or(i64::MAX),
-                    d_type: entry.kind.dirent_type(),
-                };
-                let name = name_buf.get(..entry.name_len).ok_or(Errno::Einval)?;
-                let dst = state.scratch.get_mut(batch_len..).ok_or(Errno::Einval)?;
-                let enc = rec.encode_into(name, dst).ok_or(Errno::Einval)?;
-                sizes.try_reserve(1).map_err(|_| Errno::Enomem)?;
-                sizes.push(enc);
-                batch_len = batch_len.saturating_add(enc);
-            }
-
-            if batch_len == 0 {
-                break;
-            }
-            let (copied_bytes, copied_entries, faulted) =
-                copy_dirents(self.memory, &state.scratch, (addr, batch_len, &sizes))?;
-            if copied_bytes > 0 {
-                cursor = cursor.saturating_add(copied_entries);
-                total = total.saturating_add(copied_bytes);
-                if let Ok(d) = state.fds.get_description_mut(fd) {
-                    d.dir_cursor = cursor;
-                }
-            }
-            if faulted {
-                return partial_or_err(u64::try_from(total).unwrap_or(0), Errno::Efault);
-            }
-            let Some(next) = addr.checked_add(u64::try_from(copied_bytes).unwrap_or(0)) else {
+            let idx = cursor.saturating_add(batch_entries);
+            let Some(entry) = self
+                .files
+                .dir_entry(DirCursor { dir, index: idx }, &mut name_buf)?
+            else {
                 break;
             };
-            addr = next;
+            if entry.name_len == 0 || entry.name_len > NAME_MAX {
+                return Err(Errno::Eio.into());
+            }
+            let name = name_buf.get(..entry.name_len).ok_or(Errno::Eio)?;
+            if name.contains(&0) {
+                return Err(Errno::Eio.into());
+            }
+            let rec_len = LinuxDirent64::record_len(entry.name_len).ok_or(Errno::Eio)?;
+            if batch_len.saturating_add(rec_len) > limit {
+                if batch_len == 0 {
+                    return Err(Errno::Einval.into());
+                }
+                break;
+            }
+            let rec = LinuxDirent64 {
+                d_ino: entry.ino,
+                d_off: i64::try_from(idx + 1).unwrap_or(i64::MAX),
+                d_type: entry.kind.dirent_type(),
+            };
+            let dst = state.scratch.get_mut(batch_len..).ok_or(Errno::Einval)?;
+            let enc = rec.encode_into(name, dst).ok_or(Errno::Einval)?;
+            batch_len = batch_len.saturating_add(enc);
+            batch_entries = batch_entries.saturating_add(1);
         }
-        Ok(u64::try_from(total).unwrap_or(0))
+
+        if batch_len == 0 {
+            return Ok(0);
+        }
+        let batch = state.scratch.get(..batch_len).ok_or(Errno::Efault)?;
+        let b64 = u64::try_from(batch_len).unwrap_or(0);
+        if addr.checked_add(b64).is_some() {
+            match self.memory.copy_out(addr, batch) {
+                Ok(()) => {
+                    if let Ok(d) = state.fds.get_description_mut(fd) {
+                        d.dir_cursor = cursor.saturating_add(batch_entries);
+                    }
+                    return Ok(b64);
+                }
+                Err(GuestCopyError::TargetEnded) => return Err(StepErr::TargetEnded),
+                Err(GuestCopyError::CopyBroken) => {
+                    return Err(StepErr::Abort(AbortReason::CopyBroken));
+                }
+                Err(GuestCopyError::Refused) => {}
+            }
+        }
+
+        let mut off = 0usize;
+        while off < batch_len {
+            let Some(rest) = state.scratch.get(off..batch_len) else {
+                break;
+            };
+            let Some(rec_len) = LinuxDirent64::encoded_len(rest) else {
+                break;
+            };
+            let Some(slice) = rest.get(..rec_len) else {
+                break;
+            };
+            let r64 = u64::try_from(rec_len).unwrap_or(0);
+            let Some(next) = addr.checked_add(r64) else {
+                break;
+            };
+            match self.memory.copy_out(addr, slice) {
+                Ok(()) => {
+                    cursor = cursor.saturating_add(1);
+                    off = off.saturating_add(rec_len);
+                    addr = next;
+                    if let Ok(d) = state.fds.get_description_mut(fd) {
+                        d.dir_cursor = cursor;
+                    }
+                }
+                Err(GuestCopyError::TargetEnded) => return Err(StepErr::TargetEnded),
+                Err(GuestCopyError::CopyBroken) => {
+                    return Err(StepErr::Abort(AbortReason::CopyBroken));
+                }
+                Err(GuestCopyError::Refused) => break,
+            }
+        }
+        partial_or_err(u64::try_from(off).unwrap_or(0), Errno::Efault)
     }
 
     fn stream_to_sink(
         &mut self,
-        (target, mut cursor, mut rem, mut total): (OpenTarget, GuestAddr, u64, u64),
+        (stream, mut cursor, mut rem, mut total): (crate::files::OutputStream, GuestAddr, u64, u64),
         scratch: &mut [u8],
     ) -> Result<(u64, StreamStop), StepErr> {
         while rem > 0 {
@@ -931,23 +993,11 @@ impl<F: FileProvider, M: GuestMemory, V: VmExecutor, Out: ByteSink, Err: ByteSin
                 Err(GuestCopyError::CopyBroken) => {
                     return Err(StepErr::Abort(AbortReason::CopyBroken));
                 }
-                Err(GuestCopyError::Refused) => {
-                    return if total > 0 {
-                        Ok((total, StreamStop::Stop))
-                    } else {
-                        Err(Errno::Efault.into())
-                    };
-                }
+                Err(GuestCopyError::Refused) => return stream_err(total, Errno::Efault),
             };
             let data = scratch.get(..copied).ok_or(Errno::Efault)?;
-            let res = match target {
-                OpenTarget::Stdout => self.stdout.write(data),
-                OpenTarget::Stderr => self.stderr.write(data),
-                OpenTarget::Null | OpenTarget::File(_) | OpenTarget::Directory(_) => {
-                    Err(Errno::Ebadf)
-                }
-            };
-            match res {
+            match self.output.write(stream, data) {
+                Ok(acc) if acc > copied => return stream_err(total, Errno::Eio),
                 Ok(acc) => {
                     let a64 = u64::try_from(acc).unwrap_or(0);
                     total = total.saturating_add(a64);
@@ -960,13 +1010,7 @@ impl<F: FileProvider, M: GuestMemory, V: VmExecutor, Out: ByteSink, Err: ByteSin
                         return Ok((total, StreamStop::Stop));
                     }
                 }
-                Err(err) => {
-                    return if total > 0 {
-                        Ok((total, StreamStop::Stop))
-                    } else {
-                        Err(err.into())
-                    };
-                }
+                Err(err) => return stream_err(total, err),
             }
         }
         Ok((total, StreamStop::Continue))
@@ -979,46 +1023,20 @@ enum StreamStop {
     Stop,
 }
 
-fn copy_dirents<M: GuestMemory>(
-    memory: &mut M,
-    scratch: &[u8],
-    (mut addr, batch_len, sizes): (GuestAddr, usize, &[usize]),
-) -> Result<(usize, usize, bool), StepErr> {
-    let batch = scratch.get(..batch_len).ok_or(Errno::Efault)?;
-    let b64 = u64::try_from(batch_len).unwrap_or(0);
-    if addr.checked_add(b64).is_some() {
-        match memory.copy_out(addr, batch) {
-            Ok(()) => return Ok((batch_len, sizes.len(), false)),
-            Err(GuestCopyError::TargetEnded) => return Err(StepErr::TargetEnded),
-            Err(GuestCopyError::CopyBroken) => return Err(StepErr::Abort(AbortReason::CopyBroken)),
-            Err(GuestCopyError::Refused) => {}
-        }
+fn stream_err(total: u64, err: Errno) -> Result<(u64, StreamStop), StepErr> {
+    if total > 0 {
+        Ok((total, StreamStop::Stop))
+    } else {
+        Err(err.into())
     }
-    let (mut off, mut entries) = (0usize, 0usize);
-    for &rec_len in sizes {
-        let Some(slice) = scratch.get(off..off.saturating_add(rec_len)) else {
-            break;
-        };
-        let r64 = u64::try_from(rec_len).unwrap_or(0);
-        let Some(next) = addr.checked_add(r64) else {
-            break;
-        };
-        match memory.copy_out(addr, slice) {
-            Ok(()) => {
-                off = off.saturating_add(rec_len);
-                entries = entries.saturating_add(1);
-                addr = next;
-            }
-            Err(GuestCopyError::TargetEnded) => return Err(StepErr::TargetEnded),
-            Err(GuestCopyError::CopyBroken) => return Err(StepErr::Abort(AbortReason::CopyBroken)),
-            Err(GuestCopyError::Refused) => break,
-        }
-    }
-    Ok((off, entries, true))
+}
+
+const fn in_user_range(addr: GuestAddr, len: u64, limit: u64) -> bool {
+    addr.raw() < limit && len <= limit - addr.raw()
 }
 
 fn handle_fcntl(state: &mut GuestState, (fd, cmd, arg): (i32, i32, u64)) -> Result<u64, StepErr> {
-    let (entry, _) = state.fds.get(fd)?;
+    let entry = state.fds.get(fd)?;
     match cmd {
         F_GETFD => Ok(match entry.cloexec {
             Cloexec::Clear => 0,

@@ -1,5 +1,10 @@
 //! Parser and validator for fixture recipe version 1 (`linux-fixture-v1`).
 
+#![cfg_attr(not(test), no_std)]
+#![warn(clippy::indexing_slicing, clippy::string_slice)]
+
+extern crate alloc;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;

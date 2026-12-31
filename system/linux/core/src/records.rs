@@ -27,6 +27,7 @@ pub const O_LARGEFILE: u32 = 0o100_000;
 pub const O_DIRECTORY: u32 = 0o200_000;
 pub const O_NOFOLLOW: u32 = 0o400_000;
 pub const O_CLOEXEC: u32 = 0o2_000_000;
+pub const O_PATH: u32 = 0o10_000_000;
 
 pub const F_GETFD: i32 = 1;
 pub const F_SETFD: i32 = 2;
@@ -115,34 +116,6 @@ impl LinuxStat {
         }
         out
     }
-
-    /// Decodes a little-endian x86-64 `struct stat`.
-    pub fn decode(bytes: &[u8; Self::SIZE]) -> Self {
-        Self {
-            st_dev: u64::from_le_bytes(take_bytes(bytes, 0)),
-            st_ino: u64::from_le_bytes(take_bytes(bytes, 8)),
-            st_nlink: u64::from_le_bytes(take_bytes(bytes, 16)),
-            st_mode: u32::from_le_bytes(take_bytes(bytes, 24)),
-            st_uid: u32::from_le_bytes(take_bytes(bytes, 28)),
-            st_gid: u32::from_le_bytes(take_bytes(bytes, 32)),
-            pad0: u32::from_le_bytes(take_bytes(bytes, 36)),
-            st_rdev: u64::from_le_bytes(take_bytes(bytes, 40)),
-            st_size: i64::from_le_bytes(take_bytes(bytes, 48)),
-            st_blksize: i64::from_le_bytes(take_bytes(bytes, 56)),
-            st_blocks: i64::from_le_bytes(take_bytes(bytes, 64)),
-            st_atime: i64::from_le_bytes(take_bytes(bytes, 72)),
-            st_atime_nsec: i64::from_le_bytes(take_bytes(bytes, 80)),
-            st_mtime: i64::from_le_bytes(take_bytes(bytes, 88)),
-            st_mtime_nsec: i64::from_le_bytes(take_bytes(bytes, 96)),
-            st_ctime: i64::from_le_bytes(take_bytes(bytes, 104)),
-            st_ctime_nsec: i64::from_le_bytes(take_bytes(bytes, 112)),
-            unused: [
-                i64::from_le_bytes(take_bytes(bytes, 120)),
-                i64::from_le_bytes(take_bytes(bytes, 128)),
-                i64::from_le_bytes(take_bytes(bytes, 136)),
-            ],
-        }
-    }
 }
 
 /// Header fields of a Linux x86-64 `struct linux_dirent64`.
@@ -182,6 +155,13 @@ impl LinuxDirent64 {
             .copy_from_slice(name);
         Some(rec_len)
     }
+
+    /// Reads the `d_reclen` field from an already-encoded record header.
+    pub(crate) fn encoded_len(record: &[u8]) -> Option<usize> {
+        let bytes = record.get(16..)?.first_chunk::<2>().copied()?;
+        let len = usize::from(u16::from_le_bytes(bytes));
+        (len >= Self::HEADER_SIZE && len <= record.len()).then_some(len)
+    }
 }
 
 /// Linux x86-64 `struct iovec` (16 bytes).
@@ -203,13 +183,6 @@ impl LinuxIovec {
 
     pub const fn guest_base(self) -> GuestAddr {
         GuestAddr::new(self.base)
-    }
-
-    pub fn encode(self) -> [u8; Self::SIZE] {
-        let mut out = [0u8; Self::SIZE];
-        put_le(&mut out, 0, &self.base.to_le_bytes());
-        put_le(&mut out, 8, &self.len.to_le_bytes());
-        out
     }
 
     pub fn decode(bytes: &[u8; Self::SIZE]) -> Self {

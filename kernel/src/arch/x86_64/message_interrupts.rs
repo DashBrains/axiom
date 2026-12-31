@@ -17,7 +17,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::interrupts::{COM1_VECTOR, TIMER_VECTOR, interrupt_destination, is_outstanding};
-use super::{disable_interrupts, enable_interrupts, interrupt_signals, interrupts_enabled};
+use super::{disable_interrupts, enable_interrupts, interrupt_signals, interrupts_enabled, serial};
 use crate::memory::mmio::MmioRegion;
 use crate::synchronization::{Lock, LockName};
 
@@ -237,27 +237,6 @@ impl InterruptSource {
 
     pub(crate) const SERIAL: Self = Self(COM1_VECTOR);
 
-    /// Starts a new count for the serial receiver. Its handler cannot run
-    /// meanwhile, and the source never has a mask word.
-    pub(super) fn open_serial() {
-        debug_assert!(!interrupts_enabled());
-        let slot = slot(COM1_VECTOR);
-        slot.hold(|source| {
-            slot.begin(source, None);
-            interrupt_signals::clear(Self::SERIAL);
-        });
-    }
-
-    /// Counts a serial receive edge or bytes already waiting at the handoff.
-    /// Only the boot CPU writes the count, with interrupts masked.
-    pub(super) fn serial_delivery() {
-        debug_assert!(!interrupts_enabled());
-        let deliveries = &slot(COM1_VECTOR).deliveries;
-        let count = deliveries.load(Ordering::Relaxed).saturating_add(1);
-        deliveries.store(count, Ordering::Release);
-        interrupt_signals::raise(Self::SERIAL);
-    }
-
     pub(crate) fn index(self) -> usize {
         self.0.into()
     }
@@ -268,6 +247,10 @@ impl InterruptSource {
 
     /// The number of messages, if it is above the last acknowledgment.
     pub(crate) fn unacknowledged(self) -> Option<u64> {
+        if self == Self::SERIAL {
+            return serial::unacknowledged();
+        }
+
         let slot = slot(self.0);
         slot.hold(|source| {
             let deliveries = slot.deliveries.load(Ordering::Relaxed);
@@ -277,6 +260,10 @@ impl InterruptSource {
 
     /// Messages since the source was opened. This takes no lock.
     pub(crate) fn deliveries(self) -> u64 {
+        if self == Self::SERIAL {
+            return serial::deliveries();
+        }
+
         slot(self.0).deliveries.load(Ordering::Acquire)
     }
 
@@ -295,6 +282,10 @@ impl InterruptSource {
     /// Acknowledges the first `seen` messages. If these are all, a masked source delivers
     /// again. Returns the number of messages.
     pub(crate) fn acknowledge(self, seen: u64) -> u64 {
+        if self == Self::SERIAL {
+            return serial::acknowledge(seen);
+        }
+
         let slot = slot(self.0);
         slot.hold(|source| {
             let deliveries = slot.deliveries.load(Ordering::Relaxed);
