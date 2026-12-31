@@ -7,6 +7,7 @@
 //! - [`check_group`], [`check_pages`] and [`check_ports`] decide from surveys
 //!   alone, so an answer does not change when a device does.
 //! - [`Reset`] is a function-level reset in steps that never wait.
+//! - [`ConfigField`] is a part of configuration space that a driver can read.
 //!
 //! Everything a device reports is untrusted:
 //! - enumeration visits at most 256 buses × 32 devices × 8 functions. It stops
@@ -21,6 +22,7 @@
 #![warn(clippy::indexing_slicing, clippy::string_slice)]
 
 mod checks;
+mod field;
 mod message;
 mod reset;
 mod screen;
@@ -33,6 +35,7 @@ pub use checks::{
     GroupRefusal, Occupied, PageRefusal, PageRequest, Platform, PortRefusal, check_group,
     check_pages, check_ports,
 };
+pub use field::ConfigField;
 pub use message::{
     BarRegion, Mask, Message, MessageCapabilities, MessageError, Msi, Msix, MsixLayout, MsixSetup,
     MsixTable,
@@ -243,6 +246,13 @@ pub fn command(config: &mut impl ConfigSpace, address: Address) -> u16 {
 /// are write-one-to-clear).
 pub fn set_command(config: &mut impl ConfigSpace, address: Address, value: u16) {
     config.write32(address.register(COMMAND), u32::from(value));
+}
+
+/// Turns bus mastering off and leaves the rest as it is, so the device still
+/// answers to its addresses.
+pub fn stop_bus_master(config: &mut impl ConfigSpace, address: Address) {
+    let bits = command(config, address);
+    set_command(config, address, bits & !COMMAND_BUS_MASTER);
 }
 
 /// A decoded base address register.

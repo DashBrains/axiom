@@ -81,6 +81,54 @@ pub(super) fn assign(caller: ObjectId, root: u64, number: u64) -> Result<u64, Ax
     Ok(u64::from(handle.to_raw()))
 }
 
+/// `device_start(device)`. The caller's process is the driver from now on.
+pub(super) fn start(caller: ObjectId, device: u64) -> Result<u64, AxiomError> {
+    let handle = user_handle(device)?;
+    #[cfg(feature = "device-hooks")]
+    devices::reset::hooks::before_start();
+
+    with_own_handles(caller, |arena, handles| {
+        let id = handles.get(handle, Access::new(ObjectKind::Device, Rights::WRITE))?;
+        device::start(arena, id, caller)
+    })?;
+    Ok(0)
+}
+
+/// `device_stop(device)`. Any process with the right can stop it.
+pub(super) fn stop(caller: ObjectId, device: u64) -> Result<u64, AxiomError> {
+    let handle = user_handle(device)?;
+    with_own_handles(caller, |arena, handles| {
+        let id = handles.get(handle, Access::new(ObjectKind::Device, Rights::ADMIN))?;
+        device::stop(arena, id)
+    })?;
+    Ok(0)
+}
+
+/// `device_config_read(device, function, offset, width)`.
+pub(super) fn config_read(
+    caller: ObjectId,
+    [device, function, offset, width]: [u64; 4],
+) -> Result<u64, AxiomError> {
+    let handle = user_handle(device)?;
+    with_own_handles(caller, |arena, handles| {
+        let id = handles.get(handle, Access::new(ObjectKind::Device, Rights::READ))?;
+        let [function, offset, width] = narrow([function, offset, width])?;
+        let field = pci::ConfigField::new(offset, width).ok_or(AxiomError::InvalidArgument)?;
+
+        let value = device::read_config(arena, (id, caller), (function, field))?;
+        Ok(value.into())
+    })
+}
+
+/// Arguments that are 32 bits wide.
+fn narrow<const N: usize>(values: [u64; N]) -> Result<[u32; N], AxiomError> {
+    let mut narrowed = [0; N];
+    for (value, narrow) in values.into_iter().zip(&mut narrowed) {
+        *narrow = u32::try_from(value).map_err(|_| AxiomError::InvalidArgument)?;
+    }
+    Ok(narrowed)
+}
+
 /// `device_wait(device, deadline)`. Several threads can wait, and each gets the
 /// state. A state that ends the wait is reported even if the deadline has
 /// passed.

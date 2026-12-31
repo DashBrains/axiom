@@ -1,8 +1,9 @@
-//! The function-level reset of an assigned device. The steps are in
-//! `pci::Reset`. This module gives them the clock and knows when the next one
-//! is due. The registry owns the reset and calls it under its lock.
+//! The function-level reset of an assigned device, and the fence after it. The
+//! steps of the reset are in `pci::Reset`. This module gives them the clock and
+//! knows when the next one is due. The registry owns the reset and calls it
+//! under its lock.
 
-use pci::{Progress, Reset, ResetError, Survey};
+use pci::{Address, ConfigSpace, Progress, Reset, ResetError, Survey};
 
 use crate::arch::{self, ConfigAccess};
 use crate::scheduler::clock;
@@ -12,22 +13,45 @@ const _: () = assert!(
     "the reset counts its times in ticks"
 );
 
-/// A reset under way.
+/// The resets of one device, one after another.
 pub(super) struct DeviceReset {
+    address: Address,
     steps: Reset,
     /// The tick count from which the next step makes sense.
     due: u64,
-    end: Option<Result<(), ResetError>>,
+    phase: Phase,
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Reset,
+    /// The reset is confirmed. Its own step, because everything that the device
+    /// has written before is in memory only after it.
+    Fence,
+    Over(Result<(), ResetError>),
 }
 
 impl DeviceReset {
     /// `None` if the function has no reset that the kernel can confirm.
     pub(super) fn new(survey: &Survey) -> Option<Self> {
         Some(Self {
+            address: survey.function.address,
             steps: Reset::new(survey)?,
             due: 0,
-            end: None,
+            phase: Phase::Reset,
         })
+    }
+
+    /// Lets another reset begin. The one before must be over, so that no two of
+    /// them share the time in which the device is left alone.
+    pub(super) fn restart(&mut self) {
+        assert!(
+            self.end().is_some(),
+            "a reset starts inside another one (D10)"
+        );
+        self.steps.restart();
+        self.due = 0;
+        self.phase = Phase::Reset;
     }
 
     /// Whether a step has something to do now. If not, the CPU can sleep until
@@ -38,31 +62,61 @@ impl DeviceReset {
             return false;
         }
 
-        self.end.is_none() && clock::ticks() >= self.due
+        self.end().is_none() && clock::ticks() >= self.due
     }
 
     /// How the reset has ended, if it has.
     pub(super) const fn end(&self) -> Option<Result<(), ResetError>> {
-        self.end
+        match self.phase {
+            Phase::Reset | Phase::Fence => None,
+            Phase::Over(result) => Some(result),
+        }
     }
 
     /// Does one short step and never waits. Nothing changes after the end.
     pub(super) fn step(&mut self, config: &mut ConfigAccess) -> Progress {
         #[cfg(feature = "device-hooks")]
-        let progress = self
-            .steps
-            .step(&mut hooks::Config::new(config), hooks::clock);
+        let config = &mut hooks::Config::new(config);
+
+        self.phase = match self.phase {
+            Phase::Reset => match self.reset(config) {
+                Progress::Confirmed => Phase::Fence,
+                Progress::Failed(error) => Phase::Over(Err(error)),
+                progress @ (Progress::Working | Progress::Waiting) => return progress,
+            },
+            Phase::Fence => {
+                fence(config, self.address);
+                Phase::Over(Ok(()))
+            }
+            Phase::Over(result) => Phase::Over(result),
+        };
+
+        match self.phase {
+            Phase::Reset | Phase::Fence => Progress::Working,
+            Phase::Over(Ok(())) => Progress::Confirmed,
+            Phase::Over(Err(error)) => Progress::Failed(error),
+        }
+    }
+
+    fn reset(&mut self, config: &mut impl ConfigSpace) -> Progress {
+        #[cfg(feature = "device-hooks")]
+        let progress = self.steps.step(config, hooks::clock);
         #[cfg(not(feature = "device-hooks"))]
         let progress = self.steps.step(config, clock::ticks);
 
-        match progress {
-            Progress::Working => {}
-            Progress::Waiting => self.due = clock::ticks() + 1,
-            Progress::Confirmed => self.end = Some(Ok(())),
-            Progress::Failed(error) => self.end = Some(Err(error)),
+        if progress == Progress::Waiting {
+            self.due = clock::ticks() + 1;
         }
         progress
     }
+}
+
+/// Reads configuration space once more. When the answer arrives, every earlier
+/// write of the device is in memory.
+fn fence(config: &mut impl ConfigSpace, address: Address) {
+    pci::command(config, address);
+    #[cfg(feature = "device-hooks")]
+    hooks::note(hooks::Event::Fenced);
 }
 
 /// What the tests let a device do wrong in its reset.
@@ -75,6 +129,7 @@ pub(crate) mod hooks {
     use crate::arch::ConfigAccess;
     use crate::scheduler::clock;
 
+    const BAR0: u8 = 0x10;
     const CAP_EXPRESS: u8 = 0x10;
     const CAP_MSIX: u8 = 0x11;
     /// Bits of the registers that hold the MSI-X control word and the status
@@ -97,6 +152,52 @@ pub(crate) mod hooks {
     pub(crate) static STEPS: AtomicU64 = AtomicU64::new(0);
     /// Counts the writes that start a reset.
     pub(crate) static STARTS: AtomicU64 = AtomicU64::new(0);
+
+    /// A system call stays between its entry and the hold that starts a device,
+    /// so that a test can end the process in between.
+    pub(crate) static HOLD_START: AtomicBool = AtomicBool::new(false);
+    /// Counts the calls that stay there.
+    pub(crate) static HELD_STARTS: AtomicU64 = AtomicU64::new(0);
+
+    /// Called by `device_start` before its hold, with no lock held.
+    pub(crate) fn before_start() {
+        if !HOLD_START.load(Ordering::Relaxed) {
+            return;
+        }
+
+        HELD_STARTS.fetch_add(1, Ordering::Relaxed);
+        while HOLD_START.load(Ordering::Relaxed) {
+            crate::scheduler::yield_now();
+        }
+    }
+
+    /// What the kernel has done to a device, in the order of its end.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u8)]
+    pub(crate) enum Event {
+        /// Bus mastering is off, and nobody can use the device.
+        Closed = 1,
+        /// The reset has begun.
+        Started,
+        /// Its BARs are written for the first time after the start.
+        Restored,
+        Fenced,
+        /// The device has left the assignment.
+        Released,
+    }
+
+    /// The last 16 events of all devices, 4 bits each and the newest one lowest.
+    static EVENTS: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn note(event: Event) {
+        let events = EVENTS.load(Ordering::Relaxed);
+        EVENTS.store(events << 4 | event as u64, Ordering::Relaxed);
+    }
+
+    /// Takes the events since the last call.
+    pub(crate) fn take_events() -> u64 {
+        EVENTS.swap(0, Ordering::Relaxed)
+    }
 
     /// The clock of the resets.
     pub(super) fn clock() -> u64 {
@@ -147,12 +248,17 @@ pub(crate) mod hooks {
         }
 
         fn write32(&mut self, register: Register, value: u32) {
+            let was_started = EVENTS.load(Ordering::Relaxed) & 0xf == Event::Started as u64;
+            if was_started && register.offset == BAR0 {
+                note(Event::Restored);
+            }
             self.0.write32(register, value);
         }
 
         fn write16(&mut self, register: Register, value: u16) {
             if value & START_RESET != 0 && self.is_in_capability(register, (CAP_EXPRESS, 8)) {
                 STARTS.fetch_add(1, Ordering::Relaxed);
+                note(Event::Started);
             }
             self.0.write16(register, value);
         }

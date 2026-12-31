@@ -74,7 +74,12 @@ mod deadlines;
 mod delegate_end;
 #[cfg(feature = "test-device-reset")]
 mod device_reset;
-#[cfg(any(feature = "test-udev-reset", feature = "test-udev-negative"))]
+#[cfg(any(
+    feature = "test-udev-reset",
+    feature = "test-udev-negative",
+    feature = "test-udev-restart",
+    feature = "test-udev-stop"
+))]
 mod devices;
 #[cfg(feature = "test-dns")]
 mod dns;
@@ -370,6 +375,12 @@ pub(crate) fn counts() -> Counts {
     }
 }
 
+/// Called directly before the machine resets, with interrupts masked.
+#[cfg(feature = "test-udev-restart")]
+pub(crate) fn before_reset() {
+    devices::restart::before_reset();
+}
+
 /// Narrows a syscall result or address to an in-memory size.
 #[expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 fn to_usize(value: u64) -> usize {
@@ -416,6 +427,8 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-device-reset") as usize
     + cfg!(feature = "test-udev-reset") as usize
     + cfg!(feature = "test-udev-negative") as usize
+    + cfg!(feature = "test-udev-stop") as usize
+    + cfg!(feature = "test-udev-restart") as usize
     + cfg!(feature = "test-fat-write") as usize
     + cfg!(feature = "test-edit") as usize
     + cfg!(feature = "test-ipc") as usize
@@ -534,6 +547,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     devices::reset::run();
     #[cfg(feature = "test-udev-negative")]
     devices::negative::run();
+    #[cfg(feature = "test-udev-stop")]
+    devices::stop::run();
     #[cfg(feature = "test-fat")]
     fat::run();
     #[cfg(feature = "test-fat-write")]
@@ -608,6 +623,10 @@ fn run_selected_case(acpi_root: Option<u64>) {
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]
     input::run();
+
+    // Driven over serial; ends when `reboot` resets.
+    #[cfg(feature = "test-udev-restart")]
+    devices::restart::run();
 
     // Driven over serial by tools/test-serial.sh; ends when `reboot` resets.
     #[cfg(any(

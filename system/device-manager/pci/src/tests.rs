@@ -422,6 +422,56 @@ fn narrow_reads_select_the_right_bytes() {
 }
 
 #[test]
+fn a_config_field_is_aligned_and_below_256() {
+    let mut config = FakeConfig::default();
+    let regs = &mut config.add(addr(0, 0, 0), ident(0xabcd, 0x1234, 0)).regs;
+    regs[63] = 0x4433_2211;
+
+    for width in 0..=8 {
+        for offset in (0..=260).chain([1 << 8 | 4, 1 << 16, 1 << 31, u32::MAX - 3, u32::MAX]) {
+            let is_allowed =
+                matches!(width, 1 | 2 | 4) && offset.is_multiple_of(width) && offset < 256;
+            assert_eq!(
+                ConfigField::new(offset, width).is_some(),
+                is_allowed,
+                "{width} bytes at {offset}"
+            );
+        }
+    }
+    assert_eq!(ConfigField::new(0, 1 << 8 | 1), None);
+
+    for (offset, width, value) in [
+        (0, 4, 0x1234_abcd),
+        (0, 2, 0xabcd),
+        (2, 2, 0x1234),
+        (1, 1, 0xab),
+        (252, 4, 0x4433_2211),
+        (252, 2, 0x2211),
+        (254, 2, 0x4433),
+        (252, 1, 0x11),
+        (253, 1, 0x22),
+        (254, 1, 0x33),
+        (255, 1, 0x44),
+    ] {
+        let field = ConfigField::new(offset, width).unwrap();
+        assert_eq!(field.read(&mut config, addr(0, 0, 0)), value, "{offset}");
+    }
+}
+
+#[test]
+fn stopping_a_bus_master_leaves_the_rest() {
+    let mut config = FakeConfig::default();
+    let active = COMMAND_IO | COMMAND_MEMORY | COMMAND_INTX_DISABLE | 1 << 8;
+    let regs = &mut config.add(addr(0, 0, 0), ident(0xabcd, 0x1234, 0)).regs;
+    regs[1] = u32::from(active | COMMAND_BUS_MASTER);
+
+    for _ in 0..2 {
+        stop_bus_master(&mut config, addr(0, 0, 0));
+        assert_eq!(command(&mut config, addr(0, 0, 0)), active);
+    }
+}
+
+#[test]
 fn errors_describe_themselves() {
     let error: &dyn core::error::Error = &BarError::BadIndex;
     assert_eq!(error.to_string(), "no such BAR");

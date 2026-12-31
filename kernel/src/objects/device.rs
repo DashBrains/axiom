@@ -6,14 +6,20 @@
 //! function.
 //!
 //! - **Assignment** makes the object and gives it the function in one hold.
+//! - **Use:** [`start`] makes a process the driver. Only this process can use the
+//!   device until it ends.
+//! - **Teardown:** [`stop`], the last handle, and the end of the driver each take
+//!   the device away in one hold. It is reset afterward, and free or stuck then.
 //! - **Reset:** the kernel thread does one short step for each device in a turn,
 //!   after the ends of processes. A step takes only the registry's lock.
-//! - **The last handle:** nothing long runs in its `close`. During the reset, the
-//!   last reference moves to the reset. In every other state it is dropped at
-//!   once, so the release list of a message never waits for a device.
+//! - **The last handle:** nothing long runs in its `close`. If a reset runs then
+//!   or begins with it, the last reference moves to the registry entry. In every
+//!   other state it is dropped at once, so the release list of a message never
+//!   waits for a device.
 //!
 //! Every change of the state has its one function here, in one hold of
-//! `OBJECTS`: [`assign`], [`drop_last_handle`], and [`settle`].
+//! `OBJECTS`: [`assign`], [`start`], [`stop`], [`drop_last_handle`],
+//! [`stop_one_of`], and [`settle`].
 
 use abi::conditions::Conditions;
 use abi::device::{DeviceState, RIGHTS};
@@ -25,7 +31,7 @@ use super::{
     Object, ObjectArena, ProcessHandles, arena_error, conditions, drop_reference, with_objects,
 };
 use crate::console::println;
-use crate::devices::registry::{self, AssignError, OwnerError, Refusal, Settled};
+use crate::devices::registry::{self, AssignError, OwnerError, Refusal, Settled, UseError};
 use crate::scheduler::ThreadSet;
 
 pub(crate) struct Device {
@@ -95,6 +101,71 @@ pub(crate) fn state(arena: &ObjectArena, id: ObjectId) -> Result<DeviceState, Ax
     Ok(registry::state(device.address, id))
 }
 
+/// Makes the process `driver`, a thread of which makes the call, the driver of
+/// the device `id`.
+///
+/// # Errors
+///
+/// `WrongKind` for any other object, `Busy` if the device is not ready yet,
+/// `AlreadyExists` if it has a driver, and `NotFound` if its use is over or it is
+/// stuck.
+pub(crate) fn start(arena: &ObjectArena, id: ObjectId, driver: ObjectId) -> Result<(), AxiomError> {
+    let device = arena.get(id).map_err(arena_error)?.as_device()?;
+    registry::start((device.address, id), driver).map_err(|state| match state {
+        DeviceState::Preparing => AxiomError::Busy,
+        DeviceState::Running => AxiomError::AlreadyExists,
+        DeviceState::Free
+        | DeviceState::Kernel
+        | DeviceState::Ready
+        | DeviceState::Stopping
+        | DeviceState::Ended
+        | DeviceState::Stuck => AxiomError::NotFound,
+    })
+}
+
+/// Begins the end of the device `id`, if its use is not over. Nobody can use it
+/// from now on, and the kernel thread resets it. One that is ready ends at once.
+///
+/// # Errors
+///
+/// `WrongKind` for any other object.
+pub(crate) fn stop(arena: &ObjectArena, id: ObjectId) -> Result<(), AxiomError> {
+    let device = arena.get(id).map_err(arena_error)?.as_device()?;
+    registry::stop(device.address, id);
+    Ok(())
+}
+
+/// Does the same for one of the devices that the process `driver` uses. Its last
+/// thread has stopped, so it cannot start another one. Returns whether there was
+/// one.
+pub(super) fn stop_one_of(driver: ObjectId) -> bool {
+    registry::stop_one_of(driver)
+}
+
+/// Reads one field of configuration space for `caller`, the driver of the device
+/// `id`.
+///
+/// # Errors
+///
+/// `WrongKind` for any other object, `NotFound` if the device has no driver or no
+/// function `function`, and `AccessDenied` for any other process.
+pub(crate) fn read_config(
+    arena: &ObjectArena,
+    (id, caller): (ObjectId, ObjectId),
+    (function, field): (u32, pci::ConfigField),
+) -> Result<u32, AxiomError> {
+    let address = arena.get(id).map_err(arena_error)?.as_device()?.address;
+    registry::with_running((address, id), caller, |config| {
+        // A device is one function until the kernel can assign several.
+        (function == 0).then(|| field.read(config, address))
+    })
+    .map_err(|error| match error {
+        UseError::NotRunning => AxiomError::NotFound,
+        UseError::NotDriver => AxiomError::AccessDenied,
+    })?
+    .ok_or(AxiomError::NotFound)
+}
+
 /// Whether no reset of the device `id` is running, so that `device_wait` returns.
 ///
 /// # Errors
@@ -107,9 +178,9 @@ pub(crate) fn is_settled(arena: &ObjectArena, id: ObjectId) -> Result<bool, Axio
     ))
 }
 
-/// Ends the use of a device whose last handle is about to go. Returns whether
-/// the reset keeps the reference of that handle. For any other object, and for
-/// a device with more handles, nothing happens.
+/// Ends the use of a device whose last handle is about to go. Returns whether the
+/// registry entry keeps the reference of that handle. For any other object, and for a
+/// device with more handles, nothing happens.
 pub(super) fn drop_last_handle(arena: &ObjectArena, id: ObjectId) -> bool {
     let Ok(Object::Device(device)) = arena.get(id) else {
         return false;
@@ -138,13 +209,13 @@ pub(super) fn run() {
     }
 }
 
-/// Takes the device out of its reset, if that has ended. It is ready or stuck
-/// now, and those who wait learn it. If its last handle has gone, it is free or
-/// stuck, and the object goes too.
+/// Takes the device out of its reset, if that has ended. It is ready, ended, or
+/// stuck now, and those who wait learn it. If its last handle has gone, the object
+/// goes too.
 fn settle(arena: &mut ObjectArena, address: pci::Address) -> Option<Settled> {
     let settled = registry::settle(address)?;
     conditions::changed(arena, settled.object, Conditions::SETTLED);
-    if settled.is_abandoned {
+    if settled.has_reference {
         // The object holds nothing, so there is no more to destroy.
         drop_reference(arena, settled.object);
     }

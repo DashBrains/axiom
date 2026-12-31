@@ -121,7 +121,12 @@ pub(crate) enum Object {
     WaitSet(Box<[WaitSet; 1]>),
     /// The list of all devices. It names no state of its own.
     #[cfg_attr(
-        not(any(feature = "test-udev-reset", feature = "test-udev-negative")),
+        not(any(
+            feature = "test-udev-reset",
+            feature = "test-udev-negative",
+            feature = "test-udev-restart",
+            feature = "test-udev-stop"
+        )),
         expect(dead_code, reason = "only test images hand it out")
     )]
     DevicesRoot,

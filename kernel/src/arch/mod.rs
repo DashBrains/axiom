@@ -175,8 +175,9 @@ pub(crate) use self::machine::entropy;
 /// never returns, takes no lock, and allocates nothing.
 #[cfg(not(feature = "qemu-test"))]
 pub(crate) use self::machine::halt_forever;
-/// The recovery shell resets the machine. The call masks IRQs, never
-/// returns, takes no lock, and allocates nothing.
+/// The recovery shell resets the machine, after it has turned bus mastering
+/// off in every assigned device. The call masks IRQs, never returns, takes no
+/// lock, and allocates nothing.
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::reboot;
 

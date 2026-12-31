@@ -4,10 +4,16 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
+#[cfg(any(feature = "test-udev-reset", feature = "test-udev-stop"))]
+mod disk;
 #[cfg(feature = "test-udev-negative")]
 pub(super) mod negative;
 #[cfg(feature = "test-udev-reset")]
 pub(super) mod reset;
+#[cfg(feature = "test-udev-restart")]
+pub(super) mod restart;
+#[cfg(feature = "test-udev-stop")]
+pub(super) mod stop;
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -25,6 +31,12 @@ use crate::tests::proxy::{DATA, Proxy, raw};
 
 /// Device ID of a virtio-blk device that old drivers can use too.
 const VIRTIO_BLK_TRANSITIONAL: u16 = 0x1001;
+#[cfg(any(
+    feature = "test-udev-reset",
+    feature = "test-udev-restart",
+    feature = "test-udev-stop"
+))]
+const COMMAND: u8 = 0x04;
 
 /// One of the functions, as the boot has found it.
 #[derive(Clone, Copy)]
@@ -183,4 +195,51 @@ fn state(p: &mut Proxy, device: Handle) -> DeviceState {
 fn device_rights_without(without: Rights) -> Rights {
     let kept = abi::device::RIGHTS.bits() & !without.bits();
     Rights::from_bits(kept).expect("known rights")
+}
+
+/// Makes the caller's process the driver.
+#[cfg(any(
+    feature = "test-udev-negative",
+    feature = "test-udev-restart",
+    feature = "test-udev-stop"
+))]
+fn start(p: &mut Proxy, device: Handle) -> Result<u64, AxiomError> {
+    p.call(syscall::DEVICE_START, [raw(device), 0, 0, 0, 0])
+}
+
+#[cfg(any(
+    feature = "test-udev-negative",
+    feature = "test-udev-restart",
+    feature = "test-udev-stop"
+))]
+fn stop(p: &mut Proxy, device: Handle) -> Result<u64, AxiomError> {
+    p.call(syscall::DEVICE_STOP, [raw(device), 0, 0, 0, 0])
+}
+
+/// Assigns the device and starts it once it is ready. The kernel leaves decoding
+/// and bus mastering off, so the case turns them on, as if the driver used them.
+#[cfg(any(feature = "test-udev-restart", feature = "test-udev-stop"))]
+fn drive(p: &mut Proxy, list: Handle, place: Place) -> Handle {
+    let device = assign(p, list, place.number()).expect("device_assign");
+    let ready = wait(p, device, abi::channel::FOREVER);
+    assert_eq!(ready, Ok(DeviceState::Ready), "the first reset");
+    assert_eq!(start(p, device), Ok(0), "device_start");
+    registry::activate(place.address).expect("a known function");
+    device
+}
+
+/// Gives another process a handle to the object behind `device`.
+#[cfg(any(feature = "test-udev-negative", feature = "test-udev-stop"))]
+fn share(p: &Proxy, (device, rights): (Handle, Rights), other: &Proxy) -> Handle {
+    let [from, to] =
+        [p, other].map(|proxy| process::object_id(proxy.process()).expect("its process"));
+    let shared = with_objects(|arena, _| {
+        let found = process::with_handles_taken(arena, from, |_, handles| {
+            handles.attenuate(device, rights)
+        })?;
+        process::with_handles_taken(arena, to, |arena, handles| {
+            crate::objects::delegate_resolved(arena, found, handles)
+        })
+    });
+    shared.expect("a copy of the handle")
 }

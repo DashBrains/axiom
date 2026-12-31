@@ -421,6 +421,43 @@ fn a_second_try_brings_its_own_witness() {
     );
 }
 
+/// The reset at the end of a use has every step of the first one, with a witness
+/// and limits of its own.
+#[test]
+fn a_reset_starts_over_after_its_end() {
+    let time = Time::default();
+    let survey = Device::new(&time, EXPRESS, Faults::default()).survey();
+    let mut device = Device::new(&time, EXPRESS, Faults::default());
+    let mut reset = Reset::new(&survey).unwrap();
+    let mut finish = |device: &mut Device| loop {
+        match reset.step(device, || time.ticks()) {
+            Progress::Working => {}
+            Progress::Waiting => time.advance_to_tick(),
+            result @ (Progress::Confirmed | Progress::Failed(_)) => {
+                reset.restart();
+                return result;
+            }
+        }
+    };
+
+    assert_eq!(finish(&mut device), Progress::Confirmed);
+    let first = device.reset_at.unwrap();
+
+    // The device works for its driver, and has transactions under way.
+    device.regs[1] |= u32::from(COMMAND_MEMORY | COMMAND_BUS_MASTER);
+    device.faults.pending_until = time.now() + 50 * MILLISECOND;
+    assert_eq!(finish(&mut device), Progress::Confirmed);
+    assert!(device.reset_at.unwrap() >= first + QUIET_TIME);
+    assert!(!device.was_pending && !device.was_disturbed);
+
+    device.faults.drops_msix = true;
+    assert_eq!(
+        finish(&mut device),
+        Progress::Failed(ResetError::NoWitness),
+        "the witness of the reset before does not count"
+    );
+}
+
 #[test]
 fn a_device_may_come_back_late_but_not_too_late() {
     let silence = |milliseconds: u64| Faults {

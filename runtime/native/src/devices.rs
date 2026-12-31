@@ -3,7 +3,8 @@
 //! built for.
 //!
 //! The items follow the calls one by one. A program gets the devices root from
-//! whoever started it, and a device from [`device_assign`] or in a message.
+//! whoever started it, and a device from [`device_assign`] or in a message. It uses
+//! the device from [`device_start`] on.
 
 use abi::device::{DeviceInfo, DeviceState};
 use abi::{AxiomError, syscall as numbers};
@@ -66,4 +67,64 @@ pub fn device_wait(device: &OwnedHandle, deadline: Deadline) -> Result<DeviceSta
     )?;
 
     DeviceState::from_raw(state).ok_or(AxiomError::InvalidArgument)
+}
+
+/// Makes this program the driver of a device that is ready. The handle needs
+/// `WRITE`. Only the driver can use the device, until it is stopped, the program
+/// ends, or the last handle closes.
+///
+/// # Errors
+///
+/// `Busy` while the kernel still resets the device, `AlreadyExists` if it has a
+/// driver, and `NotFound` once its use is over or if it is stuck.
+pub fn device_start(device: &OwnedHandle) -> Result<(), AxiomError> {
+    syscall(
+        numbers::DEVICE_START,
+        [raw(device.as_handle()?), 0, 0, 0, 0],
+    )
+    .map(drop)
+}
+
+/// Ends the use of the device, whoever drives it. The handle needs `ADMIN`. The
+/// kernel resets the device, and [`device_wait`] tells when that is over. If the
+/// use is over already, or if the device is stuck, nothing changes.
+///
+/// # Errors
+///
+/// Those of the handle.
+pub fn device_stop(device: &OwnedHandle) -> Result<(), AxiomError> {
+    syscall(numbers::DEVICE_STOP, [raw(device.as_handle()?), 0, 0, 0, 0]).map(drop)
+}
+
+/// Reads `width` bytes of the configuration space of function `function`, as the
+/// driver of the device. The handle needs `READ`.
+///
+/// # Errors
+///
+/// `InvalidArgument` for a width other than 1, 2, or 4, and for an offset that is
+/// not a multiple of it or not below `abi::device::CONFIG_SIZE`. `NotFound` if the
+/// device is not running or has no such function, and `AccessDenied` if another
+/// program is the driver.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the arguments of the call"
+)]
+pub fn device_config_read(
+    device: &OwnedHandle,
+    function: u32,
+    offset: u32,
+    width: u32,
+) -> Result<u32, AxiomError> {
+    let value = syscall(
+        numbers::DEVICE_CONFIG_READ,
+        [
+            raw(device.as_handle()?),
+            function.into(),
+            offset.into(),
+            width.into(),
+            0,
+        ],
+    )?;
+
+    u32::try_from(value).map_err(|_| AxiomError::InvalidArgument)
 }

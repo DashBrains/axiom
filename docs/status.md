@@ -1,5 +1,97 @@
 # Axiom status
 
+## M40 device access, step 2b
+
+Complete. A program can start a device, read its configuration space, and stop it. The process that
+starts a device is its driver, and only the driver can use the device. The use ends with
+`device_stop`, with the last handle to the device, or with the driver, whichever comes first. The
+kernel then resets the device before anyone else gets it. ABI version 1.14 has the three new calls,
+and they are provisional.
+
+The first step of an end is one hold. From then on nobody can use the device, and its bus mastering
+is off. The kernel thread does the rest in short steps: the reset, one more read of configuration
+space as a fence, and the release. A device that does not confirm the reset is stuck. Neither a call
+nor the end of a process waits for this. `device_wait` does.
+
+`reboot` turns bus mastering off in every assigned device before the machine resets.
+
+Decoding and bus mastering stay off after `device_start`, because a driver cannot map registers, pin
+memory, or get interrupts yet. No program of an ordinary boot has a handle to the devices root.
+
+Changed files:
+
+- `protocols/kernel-abi/` has the calls 87, 88, and 90, the constant `CONFIG_SIZE`, and the version.
+  `runtime/native/src/devices.rs` has thin wrappers for the calls.
+- `system/device-manager/pci/` has `ConfigField`, which is a checked offset and width, the step that
+  turns off only bus mastering, and a reset that can run again.
+- `kernel/src/devices/registry.rs` has the running and the stopping stage and the one function that
+  begins every end. `reset.rs` has the fence and the hooks of the tests.
+- `kernel/src/objects/device.rs` has the start, the stop, and the read. `reaper.rs` stops the devices
+  of an ended process, and `kernel/src/syscall/` has the calls.
+- `kernel/src/console/shell.rs` quiets the devices before `reboot`. `kernel/src/arch/` has a hook for
+  the case that looks at them.
+- `kernel/src/tests/devices/` has the new cases `udev-stop` and `udev-restart`, more rows in
+  `udev-negative`, and `disk.rs` with what the cases share. `tests/kernel/devicetest/` is a new
+  program that uses all six calls. `Cargo.toml`, `kernel/Cargo.toml`, `tools/programs.sh`,
+  `tools/build-image.sh`, and `tools/test-serial.sh` have both.
+- ADR 0060, the invariants, the architecture, the development guide, and the README describe the
+  change. The design says nothing that changes with it.
+
+Decisions:
+
+- The first step turns off bus mastering and leaves decoding on until the reset. A register that a
+  driver has mapped then still answers while its mapping is taken away in a later step of the work.
+- The devices of an ended process are stopped before its channel ends are withdrawn, one in each step.
+- A stop while the first reset runs lets that reset finish, and the device ends with it. A device that
+  is ready ends at once, because nothing has used it.
+- `reboot` also quiets a device that is stuck or preparing. It leaves the kernel's own devices alone,
+  as ADR 0060 says. A panic halts the machine and does not touch a device.
+- `device_start` writes nothing to the device yet, so it cannot return `Unavailable`.
+- The boot log line stays `no IOMMU in use` until a driver's device can do DMA.
+- No dependency was added.
+
+Measurements under emulation, in one run of `udev-stop` each:
+
+- The release kernel has 1,026,808 bytes. It had 1,021,384 before.
+- In debug, `device_start` took 2,888 bytes of kernel stack, `device_stop` 2,792, and
+  `device_config_read` 3,608. In release they took 808, 808, and 976.
+- The longest holds of `OBJECTS` that begin an end took 0.87 ms in debug and 0.64 ms in release, with
+  the interrupts that came meanwhile. The longest step of a reset, which holds only `PCI`, took
+  1.4 ms and 1.0 ms. The means are below 0.15 ms.
+
+Changed expectations:
+
+- `abi-version` reads version 1.14 in the refusals of the loader.
+- `udev-negative` expects 73 checks and 15 assignments (51 and 6 before). A program of version 1.0 now
+  finds none of six calls, and the numbers 87, 88, and 90 are no longer unknown to others.
+- The test of `abi` that reads the call numbers expects 65 of them.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p abi` passed 95 tests, and `cargo test -p pci` 78. The runtime has no host test for its
+  wrappers. `devicetest` runs them.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases`
+  and all kernel test features together, and for the kernel with each feature of a device case alone.
+  Clippy passed for the programs on their own target and for the ARM64 kernel.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
+  `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and
+  `tools/check-programs.sh` passed.
+- `udev-stop` (77 checks), `udev-restart`, `udev-negative`, `udev-reset`, `device-reset`, `stop`,
+  `delegate-end`, `last-close`, `limits`, `waitset`, `timers`, `threads`, `process`, `sched`, `spawn`,
+  `boot`, `shell`, `userland`, `abi-version`, `panic`, `page-fault`, `double-fault`, and
+  `framebuffer-panic` passed in debug. `udev-stop`, `udev-restart`, `udev-negative`, `udev-reset`,
+  `stop`, and `boot` passed in release.
+- The other cases were not run here. Hosted CI runs them on Ubuntu 24.04.
+
+Limits:
+
+- A driver can only read configuration space. The test kernel turns decoding and bus mastering on by
+  itself, so that the cases find a device that could write to memory.
+- The teardown has no registers to withdraw and no pins or vectors to give back yet.
+- Nothing was run on hardware. QEMU's disk always confirms its reset, so a hook stands in for a device
+  that fails. No case has DMA under way during a stop.
+- A wait set cannot have a device yet.
+
 ## M37 waits and clocks, step 7
 
 Complete. A wait set can have timers. A program adds an entry with the condition 16, a deadline, and a

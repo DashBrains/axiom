@@ -1227,6 +1227,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "user-devicetest"
+version = "0.7.0"
+dependencies = [
+ "user-runtime",
+]
+
+[[package]]
 name = "user-edit"
 version = "0.7.0"
 dependencies = [

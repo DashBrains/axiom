@@ -55,6 +55,7 @@ members = [
     "system/utilities/wc",
     "system/utilities/wcd",
     "system/utilities/write",
+    "tests/kernel/devicetest",
     "tests/kernel/memtest",
     "tests/kernel/threadtest",
     "tools/boot-image",

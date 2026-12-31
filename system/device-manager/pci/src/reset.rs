@@ -118,6 +118,13 @@ impl Reset {
         })
     }
 
+    /// Starts over, for another reset of the same function. A reset that has
+    /// begun may not be cut short, because the device needs its silence.
+    pub const fn restart(&mut self) {
+        self.has_witness = false;
+        self.step = Step::Quiet;
+    }
+
     /// Does the next step. `clock` counts [`TICKS_PER_SECOND`] and never goes
     /// back.
     ///

@@ -190,8 +190,9 @@ cited below.
     takes only the heap lock. The checker does not know these two rules.
   - `spin::Once` has no rank, and a CPU that waits for one checks nothing. Each is
     initialized during boot by the only CPU that runs, and only read later.
-  - Every call on a device, the close of its last handle, and the end of a reset hold
-    `OBJECTS` and `PCI` (D9). A step of a reset holds only `PCI`. `PCI` is held over
+  - Every call on a device, the close of its last handle, the end of its driver, and the
+    end of a reset hold `OBJECTS` and `PCI` (D9). A step of a reset holds only `PCI`, and
+    so does the step that quiets the devices before a restart. `PCI` is held over
     `MEMORY` to map BARs, to set up messages, and to check a page range.
   - Code holding `FS` takes only what V5 names. File syscalls take `FS` without `OBJECTS`,
     because the disk can be slow. `BLOCK` is taken after the probe releases `PCI`, and
@@ -261,6 +262,8 @@ cited below.
 - **I5 — Terminal paths run with interrupts disabled.** The panic handler
   and `arch::reboot` disable interrupts first, and `halt_forever` is
   `cli; hlt`, so timer interrupts cannot wake or disturb a stopping kernel.
+  Before `reboot` the kernel shell turns bus mastering off in the assigned devices
+  (D11), because that takes the `PCI` lock. A panic halts and does not touch them.
 - **I6. Unexpected vectors fail loudly.**
   - Both IDTs provide the exception gates. The NMI gate panics by name
     throughout boot and runtime.
@@ -652,8 +655,8 @@ and `handles` QEMU cases check these rules.
   duplicating a holder takes a reference, and closing or destroying it drops the
   reference. A process and its live threads hold each other. Every end of a
   process marks its threads, and a stopped thread holds nothing, so that circle
-  always opens. The registry entry of a device names its object without a
-  reference. Only if the last handle closes during a reset, the reference of that
+  always opens. The registry entry of a device names its object and its driver without a
+  reference. The driver stops the device before its own identity goes stale (O7). Only if the last handle closes during a reset, the reference of that
   handle moves to the entry until the reset has ended (D11).
 - **O2 — The last reference destroys; ids then go stale.** `Arena::release`
   returns the object when its count reaches zero and bumps the slot's
@@ -730,7 +733,8 @@ and `handles` QEMU cases check these rules.
   off their processes, and takes a process apart when its last thread has stopped
   (`objects::reaper`). A process without a live thread starts there at once. Handles
   to the process change nothing about this.
-  - The steps have one order. One hold withdraws the rights of all new channel ends,
+  - The steps have one order. First the devices that the process drives are stopped, one
+    in each step (D11). Then one hold withdraws the rights of all new channel ends,
     closes the wait sets of the process, and wakes nobody. Then the sets give up their
     entries, at most 64 in each step. Then each step tells those who watch one end and
     closes its handle. If the handle had `READ`, the same step empties the queue, and no
@@ -770,7 +774,7 @@ and `handles` QEMU cases check these rules.
     reset (D10). So a slow device does not hold up the end of a process, and `close`
     does not wait for a device.
   - Checked by the `delegate-end`, `last-close`, and `stop` cases, beside a device
-    by `udev-reset`, and with wait sets by `waitset`.
+    by `udev-reset`, as the driver of one by `udev-stop`, and with wait sets by `waitset`.
 - **O8. A thread takes a slot until it has stopped, and an object while it is
   named.** At most 32 user threads exist, and 16 in one process
   (`KERNEL_STACK_SLOTS`, `PROCESS_THREADS`). Created and live ones count, and those
@@ -1353,7 +1357,7 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     list before those it held join. So 31 of the first queue can wait beside 32 of
     a second one. A process adds nothing to this list, because its last reference
     goes to the reaper, and its teardown releases one handle in each step (O7). The release of a device
-    adds nothing to the list and starts no step of the device (D11).
+    adds nothing to the list and does no step of a reset (D11).
   - A `channel_call` that ends without delivery gives back nine references at
     most: its endpoint and the eight handles of a reply. A send that discards a
     reply gives back its eight handles. Each of these references is a release of
@@ -1661,20 +1665,36 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     register alone and a time limit prove nothing.
   - The kernel thread runs the reset of an assigned device. One step holds `PCI` and
     never waits. The kernel does not reset a function that it owns.
+  - After a confirmed reset the kernel reads configuration space once more, in a step of
+    its own. That is the fence: what the device wrote before the reset is in memory then.
+    A device leaves its assignment only after it.
   - Checked by the `pci` host tests against a made-up device and by the
-    `device-reset` and `udev-reset` cases.
+    `device-reset`, `udev-reset`, and `udev-stop` cases.
 - **D11. A device object is for one use (ADR 0060).**
-  - It goes from preparing to ready or stuck, and never back. Once its function has
+  - It goes from preparing to ready, running, stopping, and ended, and never back. It can
+    leave out states, and a reset that fails makes it stuck. Once its function has
     gone to another object, it reads as ended. So an old handle never shows or
     changes the device of a later one.
+  - `device_start` makes the caller's process the driver, and only the driver can use the
+    device. The use ends with `device_stop`, with the last handle, or with the last
+    thread of the driver, whichever comes first. All of them go through `Entry::stop` in
+    the registry. In the same hold nobody can use the device any more, and its bus
+    mastering is off.
+  - The kernel thread then resets the device, and it is free or stuck afterward. A
+    device that was never started ends at once if it is ready, and with its first reset
+    if it is preparing. A reset never starts inside another one.
+  - No call and no end of a process waits for this. A process settles while its device is
+    still stopping, and `device_wait` tells when the device has ended.
   - The release of the last handle does no step of a reset. A ready, stuck, or ended
-    object goes at once. An object in its reset goes when the reset has ended, and
-    the device does not become ready before that. A second reset does not start
-    inside the first.
-  - A program reads of a device only what the boot has saved, and its state. Decoding
-    and bus mastering are off in a device that is ready. No call turns them on yet.
+    object goes at once. An object in a reset, or whose teardown begins with this
+    release, goes when the reset has ended.
+  - A program reads of a device what the boot has saved, and its state. The driver also
+    reads the first 256 bytes of configuration space, and nobody writes them. No call
+    turns decoding or bus mastering on yet.
+  - Before a restart, bus mastering goes off in every assigned device, also in one that is
+    stuck. The devices of the kernel stay as they are.
   - No handle to the devices root exists in a normal boot. Only test images make one.
-  - Checked by the `udev-reset` and `udev-negative` cases.
+  - Checked by the `udev-reset`, `udev-stop`, `udev-restart`, and `udev-negative` cases.
 
 ## The network service
 
