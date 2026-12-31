@@ -73,21 +73,30 @@ Verification
   `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel` passed.
 - With `AXIOM_NET_PORT=49981` on x86-64 QEMU 11.1.2 (arm64 macOS, bash
   3.2.57), `tools/test-serial.sh` passed in debug on the first run for all 9
-  post-merge cases (`tickets`, `tickets-negative`, `exceptions`,
-  `delegate-end`, `delegate-negative`, `threads-negative`, `last-close`,
-  `abi-version`, and `udev-negative`; `tickets` 5 s, `tickets-negative` 5 s),
-  following the 21-case debug run before the ABI 1.23 merge.
-- With the same port, `tools/test-serial.sh --release tickets tickets-negative`
-  passed both release cases on the first run (`tickets` 7 s,
-  `tickets-negative` 8 s), following the 5-case release run before the merge.
-- Wrong-kernel mutations in temporary scratch copies (17 before the merge and
-  14 after) each failed `tickets` or `tickets-negative` at runtime.
-- Deepest measured foreign-path kernel stack with debug info on the merged
-  tree was 11,080 bytes (`fault_answer`) of 16,384 bytes (3,024 bytes in
-  release); `Process` is 448 bytes and `Saved` is 248 bytes.
+  cases at `85d64cd` (I/O-port merge `ad192dc` plus fixes in `85d64cd`:
+  `tickets`, `tickets-negative`, `exceptions`, `delegate-end`,
+  `delegate-negative`, `threads-negative`, `last-close`, `abi-version`, and
+  `udev-negative`; `tickets` 5 s, `tickets-negative` 5 s), following the
+  21-case debug run at `ae2a067` before the ABI 1.23 merge.
+- With the same port at `85d64cd`,
+  `tools/test-serial.sh --release tickets tickets-negative` passed both
+  release cases on the first run (`tickets` 7 s, `tickets-negative` 8 s),
+  following the 5-case release run at `ae2a067`.
+- On the follow-up based on `ea978fe` (which merged `85d64cd` with process
+  builder `0cf78c7` and QEMU 8.2.2 `int1` handling), `tickets` and
+  `tickets-negative` passed in debug (`6 s`, `5 s`) and release (`8 s`, `7 s`)
+  on QEMU 11.1.2, and `tickets-negative` passed in debug (`29 s`) on
+  QEMU 8.2.2 in an Ubuntu 24.04 container.
+- Wrong-kernel mutations in temporary scratch copies (17 at `ae2a067`, 14 at
+  `85d64cd`, and 6 on the `ea978fe` follow-up, including one reaching the
+  256-step drain bound and one on QEMU 8.2.2) each failed `tickets` or
+  `tickets-negative` at runtime.
+- Deepest measured foreign-path kernel stack with debug info at `85d64cd` was
+  11,080 bytes (`fault_answer`) of 16,384 bytes (3,024 bytes in release);
+  `Process` was 448 bytes and `Saved` was 248 bytes at `85d64cd`.
 - Steps 5b (`syscall` entry), 5c (calls 116 and 117), and 6 (`fault_stop`),
-  hosted CI (QEMU 8.2.2), real hardware, KVM, multi-CPU user execution, and
-  ARM64 user mode remain unverified.
+  hosted CI, real hardware, KVM, multi-CPU user execution, and ARM64 user
+  mode remain unverified.
 
 The next step, the per-CPU `syscall` entry (step 5b), remains unstarted.
 
