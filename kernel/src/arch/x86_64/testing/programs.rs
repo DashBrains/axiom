@@ -127,6 +127,48 @@ core::arch::global_asm!(
     "pause",
     "jmp .Lload_wait",
     ".endif",
+    ".if {delegate_smp_fixture}",
+    // delegate_counter(shared, index): increment shared[0] and shared[2 + index]
+    // in ring 3; thread 0 checks shared[1] for exit(7) or ud2.
+    ".global axiom_user_delegate_counter",
+    "axiom_user_delegate_counter:",
+    "lea rcx, [rdi + rsi*8 + 16]",
+    ".Ldelegate_count_loop:",
+    "lock inc qword ptr [rdi]",
+    "inc qword ptr [rcx]",
+    "test rsi, rsi",
+    "jnz .Ldelegate_count_loop",
+    "mov rax, [rdi + 8]",
+    "test rax, rax",
+    "jz .Ldelegate_count_loop",
+    "cmp rax, 1",
+    "jne .Ldelegate_count_fault",
+    "mov edi, 7",
+    "mov eax, {exit}",
+    "int 0x80",
+    ".Ldelegate_count_fault:",
+    "ud2",
+    // delegate_touch(status): load one word from status[0..3], store the sum at
+    // status[4], set status[3] = 1, then spin until status[5] != 0 and exit(0).
+    ".global axiom_user_delegate_touch",
+    "axiom_user_delegate_touch:",
+    "mov rcx, [rdi]",
+    "mov rax, [rcx]",
+    "mov rcx, [rdi + 8]",
+    "add rax, [rcx]",
+    "mov rcx, [rdi + 16]",
+    "add rax, [rcx]",
+    "mov [rdi + 32], rax",
+    "mov qword ptr [rdi + 24], 1",
+    ".Ldelegate_touch_spin:",
+    "pause",
+    "cmp qword ptr [rdi + 40], 0",
+    "je .Ldelegate_touch_spin",
+    "xor edi, edi",
+    "mov eax, {exit}",
+    "int 0x80",
+    "ud2",
+    ".endif",
     ".global axiom_user_invalid_opcode",
     "axiom_user_invalid_opcode:",
     "ud2",
@@ -809,6 +851,7 @@ core::arch::global_asm!(
     vector_fixture = const cfg!(feature = "test-fpu-preempt") as u8,
     smp_fixture = const cfg!(feature = "test-smp") as u8,
     smp_unmap_fixture = const cfg!(feature = "test-smp-unmap") as u8,
+    delegate_smp_fixture = const cfg!(feature = "test-delegate-smp") as u8,
     busy_fixture = const cfg!(feature = "test-shm") as u8,
     entry_fixture = const cfg!(feature = "test-exceptions") as u8,
     all_flags = const ALL_FLAGS,
@@ -831,6 +874,10 @@ unsafe extern "C" {
     static axiom_user_smp_hold: u8;
     #[cfg(feature = "test-smp-unmap")]
     static axiom_user_load_and_wait: u8;
+    #[cfg(feature = "test-delegate-smp")]
+    static axiom_user_delegate_counter: u8;
+    #[cfg(feature = "test-delegate-smp")]
+    static axiom_user_delegate_touch: u8;
     static axiom_user_invalid_opcode: u8;
     static axiom_user_privileged: u8;
     static axiom_user_divide_by_zero: u8;
@@ -955,6 +1002,10 @@ pub(crate) enum Program {
     SmpHold,
     #[cfg(feature = "test-smp-unmap")]
     LoadAndWait,
+    #[cfg(feature = "test-delegate-smp")]
+    DelegateCounter,
+    #[cfg(feature = "test-delegate-smp")]
+    DelegateTouch,
     InvalidInstruction,
     /// Executes `hlt` (#GP in ring 3).
     Privileged,
@@ -1047,6 +1098,10 @@ pub(crate) fn offset(program: Program) -> u64 {
         Program::SmpHold => &raw const axiom_user_smp_hold,
         #[cfg(feature = "test-smp-unmap")]
         Program::LoadAndWait => &raw const axiom_user_load_and_wait,
+        #[cfg(feature = "test-delegate-smp")]
+        Program::DelegateCounter => &raw const axiom_user_delegate_counter,
+        #[cfg(feature = "test-delegate-smp")]
+        Program::DelegateTouch => &raw const axiom_user_delegate_touch,
         Program::InvalidInstruction => &raw const axiom_user_invalid_opcode,
         Program::Privileged => &raw const axiom_user_privileged,
         Program::DivideByZero => &raw const axiom_user_divide_by_zero,

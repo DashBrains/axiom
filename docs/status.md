@@ -1,5 +1,67 @@
 # Axiom status
 
+## M41 step 6. Four-CPU delegated teardown and remote mapping tests
+
+Complete. Added the `delegate-smp` four-CPU QEMU case completing the delegated
+process control test suite with no production kernel behavior change and no new
+dependencies.
+
+Changed files
+
+- `kernel/src/tests/delegate_smp.rs` adds seven four-CPU checks covering both
+  test rows. Three checks run a delegated child with three ring-3 threads on
+  CPUs 1, 2, and 3 writing a shared counter across `exit`, an unhandled
+  `InvalidInstruction` fault, and `process_end` while a test hook keeps the
+  third thread from stopping; the peer on CPU 0 verifies its channel stays open
+  until the held thread stops, then sees closure, clears the counter, and
+  confirms it stays 0 through settlement. Four checks run a ring-3 loader on
+  CPU 2 unmapping and protecting (`RW` to `R` and `RW` to `RX`) pages of a
+  child running on CPU 1 while a test hook records the confirmation root and
+  holds back CPU 1's answer, verifying the request names the child root, the
+  call waits and the unmapped frame stays allocated until answered, and that
+  ending the child from CPU 3 during a held unmap or protect lets teardown
+  settle while the loader still waits for confirmation and then returns
+  `NotFound`.
+- `kernel/Cargo.toml`, `kernel/src/tests/mod.rs`, `kernel/src/tests/proxy.rs`,
+  `kernel/src/tests/hooks.rs`, `kernel/src/scheduler/mod.rs`,
+  `kernel/src/arch/x86_64/paging/roots.rs`,
+  `kernel/src/arch/x86_64/testing/programs.rs`,
+  `kernel/src/arch/x86_64/testing.rs`, and
+  `kernel/src/arch/x86_64/cpu_start.rs` wire `test-delegate-smp`, its embedded
+  ring-3 fixtures (`DelegateCounter`, `DelegateTouch`), and its test-only hooks.
+- `tools/test-serial.sh` registers `delegate-smp` in `x86_session_table` with a
+  fixed four-CPU topology and checks all seven passed lines and exit status 33.
+- `README.md`, `docs/DEVELOPMENT.md`, and
+  `docs/adr/0063-delegated-process-control.md` document the case and mark step
+  6 built.
+
+Limitations
+
+- ARM64 user-mode delegated process control remains unstarted.
+- Real-hardware x86-64 verification of `delegate-smp` has not run.
+
+Verification
+
+- `AXIOM_NET_PORT=50281 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh delegate-smp`
+  passed on QEMU 11.1.2 (4 CPUs, 7 checks, exit status 33).
+- `AXIOM_NET_PORT=50281 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh --release delegate-smp`
+  passed on QEMU 11.1.2 (4 CPUs, 7 checks, exit status 33).
+- Twenty consecutive debug runs of `delegate-smp` on QEMU 11.1.2 with 4 CPUs
+  all passed (20/20, exit status 33, 5 to 6 s each).
+- Debug `delegate-smp` on QEMU 8.2.2 in the `axiom-qemu822` container passed
+  (4 CPUs, 7 checks, exit status 33, 12 s).
+- `AXIOM_NET_PORT=50281 AXIOM_CPUS=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh delegate-spawn delegate-negative delegate-end mem-objects fault-wait`
+  passed all five 1-CPU neighbour cases on QEMU 11.1.2 (exit status 33 each).
+- Four wrong-kernel mutations (withdrawing channel rights when threads are
+  marked, confirming the caller's root instead of the target's, skipping
+  confirmation on `protect`, and releasing an unmapped object's frame before
+  confirmation) each failed `delegate-smp` with exit status 35 at their
+  targeted assertions and were reverted.
+- `tools/ci.sh checks` passed (layout, formatting, shellcheck, metadata,
+  cargo-deny, workspace and all kernel test feature Clippy builds including
+  `lint-all-cases`, user program Clippy, ARM64 Clippy, all host tests, release
+  image build, vector-use check, program checks, and third-party notices).
+
 ## M42 step 6. Foreign thread stop requests
 
 Complete. ABI 1.26 adds syscall 118 and the native `fault_stop` wrapper. A receiver can request a new report from a live

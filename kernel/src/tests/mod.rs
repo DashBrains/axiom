@@ -81,11 +81,14 @@ mod deadlines;
 pub(crate) mod delegate_end;
 #[cfg(feature = "test-delegate-negative")]
 mod delegate_negative;
+#[cfg(feature = "test-delegate-smp")]
+pub(crate) mod delegate_smp;
 #[cfg(feature = "test-delegate-spawn")]
 pub(crate) mod delegate_spawn;
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-delegate-negative",
+    feature = "test-delegate-smp",
     feature = "test-exceptions",
     feature = "test-tickets",
     feature = "test-tickets-stop",
@@ -203,6 +206,7 @@ mod memory;
     feature = "test-msg-negative",
     feature = "test-msg-call",
     feature = "test-delegate-spawn",
+    feature = "test-delegate-smp",
     feature = "test-shm-negative",
     feature = "test-smp-files",
     feature = "test-smp-holds",
@@ -537,6 +541,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-delegate-end") as usize
     + cfg!(feature = "test-delegate-negative") as usize
     + cfg!(feature = "test-delegate-spawn") as usize
+    + cfg!(feature = "test-delegate-smp") as usize
     + cfg!(feature = "test-linux-probe") as usize
     + cfg!(feature = "test-linux-applets") as usize
     + cfg!(feature = "test-linux-startup") as usize
@@ -727,6 +732,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     delegate_negative::run();
     #[cfg(feature = "test-delegate-spawn")]
     delegate_spawn::run();
+    #[cfg(feature = "test-delegate-smp")]
+    delegate_smp::run();
     #[cfg(feature = "test-limits")]
     limits::run();
     #[cfg(feature = "test-fault-wait")]
