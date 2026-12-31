@@ -2,7 +2,9 @@
 //!
 //! The TSS gives the handlers of a double fault and of an NMI their own stacks, so a
 //! kernel stack overflow reports a double fault instead of triple-faulting, and an
-//! NMI during a double fault leaves that report alone. It also holds `RSP0`, the
+//! NMI during a double fault leaves that report alone. A debug trap and a machine check
+//! share a third one. The four can come while the stack pointer is not the kernel's. The
+//! TSS also holds `RSP0`, the
 //! stack the CPU switches to when ring-3 code enters the kernel. The GDT order is
 //! kernel code, kernel data, user data, user code, then the TSS of each CPU, so the
 //! task register also says which CPU runs ([`cpu_index`]).
@@ -23,11 +25,14 @@ use x86_64::structures::tss::TaskStateSegment;
 
 use crate::memory::frame::FRAME_BYTES;
 
-/// IST slots of the two handlers with stacks of their own.
+/// IST slots of the handlers with stacks of their own. A debug trap from ring 3 leaves its
+/// stack before its handler starts, and one from ring 0 and a machine check never return.
+/// So these two need only one stack.
 pub(super) const DOUBLE_FAULT_IST_INDEX: u16 = 0;
 pub(super) const NMI_IST_INDEX: u16 = 1;
+pub(super) const DEBUG_IST_INDEX: u16 = 2;
 const _: () = assert!(
-    DOUBLE_FAULT_IST_INDEX == 0 && NMI_IST_INDEX == 1,
+    DOUBLE_FAULT_IST_INDEX == 0 && NMI_IST_INDEX == 1 && DEBUG_IST_INDEX == 2,
     "`set_emergency_stacks` fills these slots"
 );
 
@@ -46,8 +51,8 @@ type Gdt = GlobalDescriptorTable<GDT_PLACES>;
 #[expect(dead_code, reason = "only the CPU uses this memory, as a stack")]
 struct Stack([u8; EMERGENCY_STACK_SIZE]);
 
-/// Memory a CPU reads or writes on its own (privilege transitions and the delivery of
-/// a double fault or an NMI), which Rust code touches only where noted.
+/// Memory a CPU reads or writes on its own (privilege transitions and the delivery of an
+/// exception with a stack of its own), which Rust code touches only where noted.
 struct CpuOwned<T>(UnsafeCell<T>);
 
 // SAFETY: each value belongs to one CPU. Rust code writes a TSS only in `init` (before
@@ -56,10 +61,13 @@ struct CpuOwned<T>(UnsafeCell<T>);
 // stack.
 unsafe impl<T> Sync for CpuOwned<T> {}
 
-/// The stacks for the two handlers. Only the CPU that has one writes to it.
+/// The emergency stacks. Only the CPU that has one writes to it.
 static DOUBLE_FAULT_STACKS: PerCpu<CpuOwned<Stack>> =
     PerCpu::new([const { CpuOwned(UnsafeCell::new(Stack([0; EMERGENCY_STACK_SIZE]))) }; MAX_CPUS]);
 static NMI_STACKS: PerCpu<CpuOwned<Stack>> =
+    PerCpu::new([const { CpuOwned(UnsafeCell::new(Stack([0; EMERGENCY_STACK_SIZE]))) }; MAX_CPUS]);
+/// For a debug trap and a machine check.
+static DEBUG_STACKS: PerCpu<CpuOwned<Stack>> =
     PerCpu::new([const { CpuOwned(UnsafeCell::new(Stack([0; EMERGENCY_STACK_SIZE]))) }; MAX_CPUS]);
 
 /// The TSS of each CPU, writable after it is loaded so that `RSP0` can be set once the
@@ -133,7 +141,7 @@ fn bad_task_register(selector: u32) -> ! {
 /// Points the IST slots in the TSS of `cpu` at the tops of its stacks.
 fn set_emergency_stacks(cpu: CpuIndex) {
     // Stacks grow down, so a slot holds the end of the region.
-    let [double_fault, nmi] = [&DOUBLE_FAULT_STACKS, &NMI_STACKS]
+    let [double_fault, nmi, debug] = [&DOUBLE_FAULT_STACKS, &NMI_STACKS, &DEBUG_STACKS]
         .map(|stacks| VirtAddr::from_ptr(stacks.get(cpu).0.get()) + EMERGENCY_STACK_SIZE as u64);
 
     let tss = TSS.get(cpu).0.get();
@@ -142,6 +150,8 @@ fn set_emergency_stacks(cpu: CpuIndex) {
     unsafe { (*tss).interrupt_stack_table[0] = double_fault };
     // SAFETY: as above.
     unsafe { (*tss).interrupt_stack_table[1] = nmi };
+    // SAFETY: as above.
+    unsafe { (*tss).interrupt_stack_table[2] = debug };
 }
 
 fn build_gdt() -> (Gdt, Selectors) {
@@ -231,6 +241,15 @@ pub(super) unsafe fn set_kernel_entry_stack(cpu: CpuIndex, top: u64) {
     unsafe { (*tss).privilege_stack_table[0] = VirtAddr::new(top) };
 }
 
+/// `RSP0` of the running CPU: the top of the kernel stack of its user thread.
+pub(super) fn kernel_entry_stack() -> u64 {
+    let tss = TSS.get(cpu_index()).0.get();
+    // SAFETY: only this CPU writes the field, in `set_kernel_entry_stack`, and no Rust
+    // reference to the TSS exists (see `CpuOwned`).
+    let [top, ..] = unsafe { (*tss).privilege_stack_table };
+    top.as_u64()
+}
+
 /// Loads the task register with the place of CPU 1, as a loader could have left it.
 #[cfg(feature = "test-cpu-data")]
 pub(super) fn load_foreign_task_register() {
@@ -242,15 +261,15 @@ pub(super) fn load_foreign_task_register() {
     }
 }
 
-/// The tops of the two emergency stacks in the TSS of each CPU, and the size of each.
+/// The tops of the emergency stacks in the TSS of each CPU, and the size of each.
 #[cfg(feature = "test-cpu-data")]
-pub(super) fn emergency_stacks() -> (PerCpu<[u64; 2]>, usize) {
-    let mut tops = [[0; 2]; MAX_CPUS];
+pub(super) fn emergency_stacks() -> (PerCpu<[u64; 3]>, usize) {
+    let mut tops = [[0; 3]; MAX_CPUS];
     for (cpu, tops) in CpuIndex::all().zip(&mut tops) {
         // SAFETY: only `init` writes the table of these stacks, before any other use.
         let table = unsafe { (*TSS.get(cpu).0.get()).interrupt_stack_table };
-        let [double_fault, nmi, ..] = table;
-        *tops = [double_fault, nmi].map(VirtAddr::as_u64);
+        let [double_fault, nmi, debug, ..] = table;
+        *tops = [double_fault, nmi, debug].map(VirtAddr::as_u64);
     }
     (PerCpu::new(tops), EMERGENCY_STACK_SIZE)
 }

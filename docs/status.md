@@ -89,6 +89,101 @@ Limits:
 
 Next: interrupts of assigned devices, not started.
 
+## M42 exceptions and foreign execution, step 2
+
+Complete. On x86-64 every entry from a program, whether a system call, a fault, or an interrupt, now saves
+all general registers in one frame at the top of the thread's kernel stack. One piece of code returns to
+programs, also for a thread that has not run yet. The last thing there is the look at the mark of the
+thread. Before this, only system calls and the timer did both.
+
+If the CPU refuses such a return, only the process ends, and its record has the address at which the thread
+would have gone on. A return to interrupted kernel code is a different instruction, and a fault there still
+stops the kernel. Every entry loads its flags with a constant, because a program can leave AC and DF set.
+
+A program can now use the breakpoint instruction. That is a debug fault, and `wait` still shows 13 for it. A
+debug trap and a machine check share a third emergency stack on each CPU. The kernel turns `sysenter`,
+`syscall`, local descriptors, and hardware breakpoints off itself, and no longer relies on the firmware. No
+system call changed, and the ABI version stays 1.14.
+
+Changed files:
+
+- `kernel/src/arch/x86_64/entry.rs` is new. It has the frame, the code of every entry, both returns, the
+  first code of a new thread, and the registers that decide how a program can enter the kernel.
+- `kernel/src/arch/x86_64/interrupts.rs` and `user.rs` have the handlers, which take the frame, and the end
+  of a process after a refused return. `gdt.rs` has the third stack. `protection.rs`, `mod.rs`, and
+  `arch/mod.rs` follow.
+- `kernel/src/scheduler/mod.rs` leaves the look at the mark of a new thread to the common return.
+- `kernel/src/tests/exceptions.rs` and `arch/x86_64/testing/exceptions.rs` are the new case `exceptions`.
+  `testing/programs.rs` has its programs. `testing.rs`, `local_apic.rs`, `tests/mod.rs`, and
+  `tests/cpu_data.rs` follow.
+- `kernel/src/main.rs`, `kernel/Cargo.toml`, and `tools/check-layout.sh` no longer have the unstable
+  interrupt ABI of the compiler, which nothing uses now. `tools/test-serial.sh` has the case. `Cargo.lock`
+  has version 0.8.0 for `cpu-state` and `user-devicetest`, which it still listed with 0.7.0.
+- ADR 0050, ADR 0062, the invariants, the architecture, the development guide, and the README describe the
+  change.
+
+Decisions:
+
+- Entries from the kernel use the same frame and the same code until the return. One form is easier to check
+  than two, and costs a few instructions in an interrupt of the kernel.
+- The return looks at the mark after every interrupt, not only after a tick. One CPU does not need this yet.
+- The kernel also turns `syscall` off, which ADR 0050 took for granted.
+- A page fault at the return to a program stays fatal. It says nothing about the frame, but that the kernel
+  has lost its own stack or descriptors.
+- The look of a debug build at each frame checks its place, the selectors, and the flags that a program
+  cannot change. It accepts an address that is not canonical, because the CPU refuses it.
+- No dependency was added.
+
+Measurements under emulation, where the time stamp counter counted instructions (`-icount shift=0`), with
+the least of seven runs. One routine measured both trees:
+
+| Path | Release before | Release now | Debug before | Debug now |
+| --- | --- | --- | --- | --- |
+| Timer interrupt in the kernel | 93 | 100 | 1,210 | 1,232 |
+| System call with a number that does not exist | 186 | 194 | 4,970 | 5,696 |
+| `yield`, with a turn of the kernel thread: two switches and a system call | 2,019 | 2,016 | 57,252 | 58,007 |
+
+- An interrupt has 7 more: two words of the frame for the vector and the error, one for the flags, one jump
+  to the common return, two that ask for the ring there, and one that takes the two words off again.
+- The code of a system call has 9 more: the same without the two for the ring, two that turn interrupts on,
+  one that passes the frame to the common return, and one jump there. The measured difference is 8.
+- The code of a switch did not change. A debug build also checks each frame of a program at its entry and at
+  the return.
+- The release kernel has 949,768 bytes and had 1,031,896 when built the same way. The 448 external vectors
+  of the two tables no longer have a copy each of the code that saves registers. Its zeroed memory grew by
+  160 KiB, which is the third emergency stack for 8 CPUs.
+
+Changed expectations: `cpu-data` expects 24 emergency stacks instead of 16, because each of the 8 CPUs has a
+third one. A breakpoint of a program is now named `Breakpoint` in the report of the kernel shell.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases`
+  and all kernel test features together, and for the kernel with seven test features alone. Clippy passed for
+  the programs on their own target and for the ARM64 kernel in its four forms.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
+  `cargo deny check`, `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel,
+  and `tools/check-programs.sh` passed.
+- These cases passed in debug: `exceptions` (30 checks in the first of four boots), `user-negative`,
+  `cpu-data`, `smp-ipc`, `smp-lock`, `sched`, `fpu-preempt`, `threads`, `threads-negative`, `stop`,
+  `delegate-end`, `process`, `userland`, `shell`, `tls`, `abi-version`, `breakpoint`, `panic`, `page-fault`,
+  `double-fault`, `bad-root`, `framebuffer-panic`, `heap-oom`, `fault-wait`, `apic`, `apic-pit`,
+  `apic-no-reference`, `apic-no-acpi`, `timer`, `boot`, `user`, and `spawn`.
+- `exceptions`, `user-negative`, `sched`, `fpu-preempt`, `stop`, `cpu-data`, and `boot` passed in release.
+- No library with host tests changed, so none of these tests ran. `tools/notices.sh`, Miri, the ARM64 cases,
+  and the other QEMU cases were not run here. Hosted CI runs them on Ubuntu 24.04.
+
+Limits:
+
+- QEMU does not show some of this: `sysenter` on an Intel CPU, a saved address that is not canonical, SMAP,
+  and a trap after `mov ss`. ADR 0050 has the list for real machines.
+- An NMI in the first instructions of a system call is raised by `int 2` in the test, not by hardware.
+- The case has no fault for an alignment check, a missing FPU, or an SSE exception. Emulation does not raise
+  all of them, and their code is the same as for the others.
+- There are no fault ports yet, so every fault still ends its process.
+
+Next: step 3 of ADR 0050, the fault ports for threads and processes. Not started.
+
 ## M39 several CPUs, step 2
 
 Complete. The kernel still uses one CPU, but its data, its switch, and its idle steps are now right for

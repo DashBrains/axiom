@@ -13,11 +13,11 @@
 //! | `scheduler::charge_tick`, then `scheduler::preempt` | Timer IRQ that interrupted user code | IRQs masked, IRQ acknowledged |
 //! | `console::receive_interrupt`, then `scheduler::task::wake` and `scheduler::wake_one_cpu` | Serial IRQ | IRQs masked |
 //! | `scheduler::task::wake`, then `scheduler::wake_one_cpu` | Bound device message IRQ | IRQs masked |
-//! | `syscall::handle` | System call entry from user mode | IRQs enabled, on the thread's kernel stack |
+//! | `syscall::handle` | System call from user mode, once its registers are saved | IRQs enabled, on the thread's kernel stack |
 //! | `process::page_fault` | Page fault taken in user mode | IRQs enabled, on the thread's kernel stack |
-//! | `process::contain_fault` | Any other fault taken in user mode | IRQs masked, no lock held |
+//! | `process::contain_fault` | Any other fault taken in user mode, and a return to it that the CPU refuses | IRQs masked, no lock held |
 //! | `scheduler::begin_first_turn` | First code of a new thread, on its stack | IRQs masked, no lock held |
-//! | `scheduler::stop_if_marked` | Every other entry to user mode, directly before it | IRQs masked, no lock held |
+//! | `scheduler::stop_if_marked` | Every entry to user mode, also the first one, directly before it, and a refused one | IRQs masked, no lock held |
 //! | `console::force_write_fmt`, or a panic | Fault taken in the kernel | Any |
 //!
 //! The initial ARM64 kernel uses only emergency serial, exception and test

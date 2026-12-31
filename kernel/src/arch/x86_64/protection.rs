@@ -1,11 +1,14 @@
-//! What the kernel relies on for every access to memory, and sets itself instead of
-//! trusting the loader: write protection in ring 0, and the memory types (ADR 0062).
+//! What the kernel sets itself on each CPU instead of trusting the firmware and the
+//! loader: write protection in ring 0 and the memory types (ADR 0062), and through
+//! [`entry::set_registers`] which instructions can enter the kernel (ADR 0050).
 
 use core::arch::asm;
 use core::arch::x86_64::__cpuid;
 
 use x86_64::registers::control::{Cr0, Cr0Flags, Cr3, Cr4, Cr4Flags};
 use x86_64::registers::model_specific::Msr;
+
+use super::entry;
 
 /// Bit of `EDX` in `CPUID` leaf 1.
 const HAS_PAT: u32 = 1 << 16;
@@ -24,6 +27,7 @@ pub(super) fn init() {
     // faults. The kernel changes such a page only through another mapping.
     unsafe { Cr0::update(|flags| flags.insert(Cr0Flags::WRITE_PROTECT)) };
     set_memory_types();
+    entry::set_registers();
 }
 
 /// The register comes first, then the translations, and then the caches. In another order

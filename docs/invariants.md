@@ -145,7 +145,8 @@ cited below.
   - The boot CPU sets `CR0.WP` and the memory types of the PAT itself and does not take
     over what the loader left. From then on a write of the kernel to a read-only page
     faults. The PAT has its value after a reset, which the page tables rely on. A CPU
-    without a PAT stops the boot.
+    without a PAT stops the boot. It also sets the registers that decide how a program
+    can enter the kernel (I8).
   - Checked by the `cpu-data` case. Its hook first clears `CR0.WP`, changes the PAT, turns
     global pages on, and loads a task register that belongs to another CPU.
 - **A2 — Initialization runs once.** A second `memory::init` returns
@@ -168,7 +169,7 @@ cited below.
   takes any lock, so they cannot deadlock on state held by the code they
   interrupted (A6). IRQ handlers are stricter still (I1). An exception from ring 3
   interrupts no kernel code. It runs in thread context and takes locks as a system
-  call does (U8).
+  call does (U8). So does the end of a process whose return the CPU has refused.
 - **A6 — Lock order.** A CPU takes a lock only if its rank is higher than the ranks of
   all locks that it holds, so it holds at most one of each rank
   ([ADR 0062](adr/0062-several-cpus.md#lock-order)).
@@ -226,6 +227,8 @@ cited below.
 ## Interrupt context
 
 - **I1. Runtime IRQ handlers touch atomics, the local APIC, and the UART.**
+  - The code of an entry, before and after its handler, uses only the stack, and in the
+    end the mark of the thread (S4). `arch/x86_64/entry.rs` has it for every vector.
   - The timer handler (vector 240) counts a tick and wakes the executor, both only on
     the boot CPU, and sends EOI. If it interrupted ring 3, it then charges the tick and can
     switch threads (S1). Test images check that its in-service bit is clear
@@ -303,15 +306,21 @@ cited below.
   - Both IDTs provide the exception gates. The NMI gate panics by name
     throughout boot and runtime.
   - The handlers of a double fault and of an NMI each have a stack of 20 KiB, on each
-    CPU. So both report also when the kernel stack is used up, and an NMI during a double
-    fault does not overwrite its stack. Checked by the `double-fault` and `cpu-data` cases.
+    CPU. A debug trap and a machine check share a third one. So all four report also when
+    the kernel stack is used up, and an NMI during a double fault does not overwrite its
+    stack. A debug trap from ring 3 moves its frame to the stack of the thread before its
+    handler starts. One from ring 0 and a machine check are fatal, so the two never need
+    the stack at once. Checked by the `double-fault`, `cpu-data`, and `exceptions` cases.
+  - The kernel does not turn machine checks on. Its gate only names one that comes.
   - The final IDT handles COM1, timer, APIC error, spurious, and bound
     message vectors. An unbound external vector panics by number. All other
     I/O APIC pins and both PICs are masked. A message vector stays reserved
     until reboot so a delivery already in flight can still be counted after
     the source is disabled.
-  - Only the final syscall gate at vector 0x80 has DPL 3. An attempt to use
-    another gate from ring 3 with `int n` raises a contained #GP (U8).
+  - Ring 3 can use two gates: the final syscall gate at vector 0x80, and that of the
+    breakpoint at vector 3. An attempt to use another one with `int n` raises a contained
+    #GP (U8). A breakpoint of a program is a debug fault. `wait` shows 13 for it, as when
+    its gate refused ring 3. One of the kernel is reported, and the kernel goes on.
 - **I7. Each program has its own x87 and SSE state, and the kernel uses
   none.** ([ADR 0059](adr/0059-threads-thread-local-storage-and-vector-state.md))
   - The kernel target (`x86_64-unknown-none`) is soft-float and has no red
@@ -383,9 +392,23 @@ cited below.
     thread pointer, and `tls` the rounding modes of four threads in one program. Emulation does not raise #XM and does not keep the x87
     pointers, so neither is tested in a guest.
 - **I8 — Ring 3 enters the kernel on its own stack.** Interrupts and
-  exceptions taken in ring 3, and the `int 0x80` trap gate, switch to `RSP0`:
+  exceptions taken in ring 3, and `int 0x80`, switch to `RSP0`:
   the running thread's own guarded ring-0 stack, set on every switch in the TSS of
   the running CPU.
+  - Every entry saves all general registers in one frame, which from ring 3 lies at the
+    top of this stack. A debug build checks the place. Then the entry loads the flags with
+    a constant, because no gate clears AC and DF. It does this from any ring, because it
+    can interrupt an entry that has not done so yet.
+  - Every gate turns interrupts off. A system call and a page fault that may wait turn
+    them on again, and off before they return.
+  - `sysenter` and `syscall` are only faults, no selector names a local descriptor, and
+    no address raises a debug trap. `arch::init` sets
+    `IA32_SYSENTER_CS` to 0, turns `syscall` off in `EFER`, loads a null selector for the
+    local descriptor table, and clears the breakpoints in `DR7`. It does not rely on the
+    firmware for any of them.
+  - Checked by the `exceptions` case. Its hook first sets all four registers to other
+    values, and an NMI comes before the first instruction of each system call.
+
   Syscalls run with interrupts enabled; they may take normal locks, because
   the timer never preempts ring 0 (S1) and no thread gives up the CPU while
   holding one (S2). Interrupts are masked only around the switch itself. A
@@ -531,9 +554,13 @@ the `abi`/`handle-table` host tests check these rules.
   frame of a memory object, and copies the program into those of a segment,
   through the physical alias before any page table can show them. User code
   never sees what a frame held before. Checked by the `mem-objects` case.
-- **U4 — Entering ring 3 grants no privilege.** The first `iretq` of a
-  thread (from `prepare_user_stack` and `user_start`) uses RPL-3 selectors
-  and `RFLAGS = 0x202` (IF=1, IOPL=0, and AC, NT, and TF clear). General
+- **U4 — Entering ring 3 grants no privilege.** One `iretq` in
+  `arch/x86_64/entry.rs` is the only way to ring 3, also for a thread that has not been
+  there. It loads the frame of the last entry, whose selectors, flags, and address come
+  from the CPU. The kernel writes only the result registers of a system call into it. A
+  debug build checks the selectors, IF, IOPL, and VM of each frame. The first frame of a
+  thread (from `prepare_user_stack`) has RPL-3 selectors
+  and `RFLAGS = 0x202` (IF=1, IOPL=0, and AC, NT, DF, and TF clear). General
   registers are cleared, except the entry arguments: granted handles in
   `rdi`..`rcx` and the argument bytes' address and length in `r8`/`r9`
   (ADR 0015). A thread that `thread_start` starts gets its two arguments in `rdi`
@@ -545,8 +572,7 @@ the `abi`/`handle-table` host tests check these rules.
   `user-negative` case). `TSS.RSP0` points at the running thread's 16 KiB
   ring-0 stack, which has an unmapped guard page below it.
 - **U5 — No kernel locks are held in ring 3.** A thread enters or resumes
-  ring 3 only by returning from an interrupt or syscall frame, or through
-  its first `iretq`, and no kernel path suspends holding a lock (S2). In a debug build the
+  ring 3 only through the one return of U4, and no kernel path suspends holding a lock (S2). In a debug build the
   return to user mode panics with the name of a lock that is held.
 - **U6 — Syscalls validate everything before acting.** The order is the
   handles among the arguments (slot, generation, kind, rights, through the
@@ -633,6 +659,12 @@ the `abi`/`handle-table` host tests check these rules.
   A fault of one thread ends the whole process, because that thread could hold a
   lock of the program. Checked by the `fault-wait` case, and with a second thread
   of the same process by the `threads` case.
+  If the CPU refuses the return to ring 3, the fault comes from CPL 0, at the address of
+  the `iretq` that only this return uses. That also ends only the process. Its record has
+  the address at which the thread would have gone on. The return to interrupted kernel
+  code has another `iretq`, and a fault there is fatal. So is a page fault at either one,
+  because it says nothing about the frame. Checked by the `exceptions` case, which also
+  reads the record of twelve instructions that fault in different ways.
 - **U9 — A thread that has to stop unwinds.** The end of a process only marks
   its threads. A marked thread leaves every wait, and each call that it is in
   returns `CallError::Ended` upward and gives back what it holds: references,
@@ -958,9 +990,11 @@ rules.
 - **S4 — A thread stops in one place, and never frees its own stack.** Whatever
   ends a thread only sets its mark, and an atomic copy of it that the thread reads without
   a lock. A mark interrupts the CPU that claims the thread, or acts as a wake if none does. `scheduler::stop_if_marked` runs with
-  interrupts masked before each entry to user mode: the first one, the end of
-  each system call, the end of a page fault that waited, and a timer interrupt
-  that switched threads. With a mark, the thread stores its exit record in its
+  interrupts masked before each entry to user mode: the first one, and the return from
+  every system call, fault, and interrupt. It is the last thing before the `iretq`. After
+  it the CPU takes no lock and turns no interrupts on, so a mark that comes later finds
+  the thread in user mode, or on its way there with an interrupt pending. With a mark,
+  the thread stores its exit record in its
   slot, becomes `Stopped`, and switches away for good without saving its vector
   state. It holds nothing but its stack by then (U9). The reaper frees the slot
   and the stack from the kernel thread (O7).
@@ -969,9 +1003,9 @@ rules.
   then no other CPU takes the thread, and the reaper does not see it. A wake, a mark, or a
   byte that comes meanwhile finds it claimed, and the last step looks at the whole
   condition of the wait again. Checked by the `smp-ipc` case at each point, and by a model
-  in the host tests of `cpu-state`. The other interrupt handlers need no
-  check on one CPU: only other threads can mark a thread in user mode, and they
-  run only after a switch.
+  in the host tests of `cpu-state`. The `exceptions` case sets a mark directly before the
+  last look: after a system call, a tick, and each kind of device interrupt, and in a
+  thread that has not run yet. `fault-wait` covers a page fault that waited.
 - **S5 — A process is taken apart after its threads have stopped.** The end of a
   process marks them, also when its last handle goes. The address space and the handles go only when no
   thread is left, so CR3 never points at a destroyed
