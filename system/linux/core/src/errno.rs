@@ -6,6 +6,8 @@ use core::fmt;
 #[repr(i32)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Errno {
+    /// Argument list too long (E2BIG).
+    E2big = 7,
     /// Bad file descriptor (`EBADF`).
     Ebadf = 9,
     /// Out of memory (`ENOMEM`).
@@ -38,6 +40,7 @@ impl Errno {
 impl fmt::Display for Errno {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = match self {
+            Self::E2big => "E2BIG",
             Self::Ebadf => "EBADF",
             Self::Enomem => "ENOMEM",
             Self::Eacces => "EACCES",

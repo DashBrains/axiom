@@ -1,5 +1,65 @@
 # Axiom status
 
+## M43 Linux compatibility, steps 5 and 6
+
+Complete. The Linux ELF policy checks static x86-64 executables and static
+PIEs at a supplied bias. It validates the in-memory program header table and
+the file ranges and write destinations of REL, RELA and RELR relocations.
+The initial stack planner supplies the entry, aligned stack pointer, payload,
+and stack and guard ranges. Native and Linux segments use the same mapper.
+
+Changed files
+
+- `system/process/elf-check/src/` shares ELF envelope and load-range
+  validation with the native policy and checks Linux-specific headers and
+  relocation metadata. The tests build their own ELF files.
+- `system/linux/core/src/` adds the stack planner and tests for the exact
+  initial bytes, stack placement and input limits. `system/linux/core/Cargo.toml`
+  and `Cargo.lock` add the workspace dependency on `elf-check` for checked
+  load facts. No external dependency was added.
+- `system/process/process-builder/src/` shares zeroed backing allocation,
+  writable alias initialization, alias removal and the final segment map.
+  Host tests inject failure at each mapper step.
+- `docs/ARCHITECTURE.md`, `docs/DESIGN.md`, `docs/invariants.md`, and the
+  Linux system call forwarding design describe the two policies and the
+  launcher's ownership of an unpublished process.
+
+Decisions and limits
+
+- The initial payload cap is 128 KiB including pointers and padding. The
+  stack layout also reserves the 128-byte red zone below the entry pointer.
+- The guest applies its own relocations. RELRO enforcement and the foreign
+  launcher that applies the start plan remain pending.
+
+Verification
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `git diff --check` and
+  `cargo deny check` passed.
+- `cargo test -p elf-check -p process-builder -p linux-core --quiet` passed
+  91 tests. The two focused stack tests passed with
+  `cargo miri test -p linux-core start::tests`. Twenty-five temporary
+  mutations each failed the selected test.
+- `cargo clippy -p elf-check -p process-builder -p linux-core --all-targets -- -D warnings`
+  and the same command with `--target x86_64-unknown-none` in place of
+  `--all-targets` passed. Clippy for `user-delegate-spawn` passed with
+  `--all-targets`, the program target settings in `tools/programs.sh`, and
+  `-- -D warnings`.
+- `RUSTDOCFLAGS="-D warnings" cargo doc -p elf-check -p process-builder -p linux-core --no-deps`
+  and `RUSTDOCFLAGS="-D warnings" cargo doc -p process-builder --target x86_64-unknown-none --no-deps`
+  passed.
+- `AXIOM_NET_PORT=50101 /bin/bash tools/test-serial.sh delegate-spawn spawn`
+  and `AXIOM_NET_PORT=50101 /bin/bash tools/test-serial.sh --release delegate-spawn`
+  passed on QEMU 11.1.2. These cases exercise the native start paths.
+
+The Linux policy now refuses load segments with no read, write or execute
+permissions and requires 8-byte alignment for the program header table.
+It checks TLS templates independently of load-bias alignment. Stack tests
+cover empty vectors, odd word counts and NUL in all three string inputs.
+The merged host checks passed 103 tests. Focused Miri runs passed 9 ELF
+and 4 stack tests. Four temporary mutations each failed the selected test.
+
+The foreign launcher and worker remain unstarted.
+
 ## M43 Linux compatibility, steps 2 and 3
 
 Complete. Added the host-tested `no_std` crate `system/linux/core` (`linux-core`)

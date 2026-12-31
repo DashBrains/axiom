@@ -8,6 +8,7 @@ description = "Host-tested no_std core models for the Axiom Linux compatibility 
 
 [dependencies]
 abi = { path = "../../../protocols/kernel-abi" }
+elf-check = { path = "../../process/elf-check" }
 
 [lints]
 workspace = true

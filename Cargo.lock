@@ -661,6 +661,7 @@ name = "linux-core"
 version = "0.8.0"
 dependencies = [
  "abi",
+ "elf-check",
 ]
 
 [[package]]

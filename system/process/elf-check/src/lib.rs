@@ -1,8 +1,8 @@
-//! Validation of static ELF64 x86_64 executables for the Axiom loader.
+//! Validation of static ELF64 x86_64 executables for Axiom.
 //!
 //! Every field of the image is untrusted. [`validate`] reads it only through
 //! bounds-checked accessors and returns a [`LoadPlan`] only when the whole
-//! image satisfies the [`Policy`]:
+//! native image satisfies the [`Policy`]:
 //!
 //! - **Header:** ELF magic; class 64; little-endian; version 1; `ET_EXEC`;
 //!   `EM_X86_64`; 56-byte program headers; a program header table that lies
@@ -13,7 +13,7 @@
 //!   so on) are ignored.
 //! - **Notes:** every `PT_NOTE` segment is read before any segment is
 //!   checked. At most one note may record an ABI version, and the policy's
-//!   kernel version must serve it ([`notes`]).
+//!   kernel version must serve it.
 //! - **Each `PT_LOAD`:**
 //!   - non-empty, with `filesz <= memsz`;
 //!   - its file bytes lie inside the image;
@@ -27,9 +27,11 @@
 //!   within the policy's budget.
 //! - **Thread-local storage:** one `PT_TLS` is checked and mapped nowhere,
 //!   because the program's own runtime makes the blocks from the template in a
-//!   `PT_LOAD` ([`thread_local`]). A program of version 1.0 cannot have one.
+//!   `PT_LOAD`. A program of version 1.0 cannot have one.
 //!
-//! No `unsafe`, no allocation.
+//! [`LinuxImage`] checks static executables and PIEs for foreign processes.
+//!
+//! Neither policy allocates or uses unsafe code.
 
 #![cfg_attr(not(test), no_std)]
 #![warn(clippy::indexing_slicing, clippy::string_slice)]
@@ -40,8 +42,11 @@ use abi::memory::Permissions as MappingPermissions;
 use abi::version::{self, Version};
 use abi::{process, user};
 
+mod linux;
 mod notes;
 mod thread_local;
+
+pub use linux::{LinuxError, LinuxImage, LinuxPlacement};
 
 /// The page size segments are mapped in.
 pub const PAGE_SIZE: u64 = 4096;
@@ -365,7 +370,17 @@ impl SegmentHeader {
 
 /// Checks the ELF header; returns the entry point and the program header
 /// table.
-fn read_header(image: &[u8]) -> Result<(u64, &[u8]), ElfError> {
+struct Header<'a> {
+    entry: u64,
+    table_offset: u64,
+    table: &'a [u8],
+    kind: u16,
+}
+
+fn read_header(
+    image: &[u8],
+    allowed_kind: impl FnOnce(u16) -> bool,
+) -> Result<Header<'_>, ElfError> {
     let header = image.get(..HEADER_SIZE).ok_or(ElfError::TruncatedHeader)?;
     if header.get(..4) != Some(&MAGIC[..]) {
         return Err(ElfError::BadMagic);
@@ -379,7 +394,8 @@ fn read_header(image: &[u8]) -> Result<(u64, &[u8]), ElfError> {
     if header.get(6) != Some(&VERSION_CURRENT) || read_u32(header, 20) != Some(1) {
         return Err(ElfError::BadVersion);
     }
-    if read_u16(header, 16) != Some(TYPE_EXECUTABLE) {
+    let kind = read_u16(header, 16).ok_or(ElfError::TruncatedHeader)?;
+    if !allowed_kind(kind) {
         return Err(ElfError::NotExecutable);
     }
     if read_u16(header, 18) != Some(MACHINE_X86_64) {
@@ -406,7 +422,12 @@ fn read_header(image: &[u8]) -> Result<(u64, &[u8]), ElfError> {
         })
         .ok_or(ElfError::ProgramHeadersOutOfBounds)?;
 
-    Ok((entry, table))
+    Ok(Header {
+        entry,
+        table_offset,
+        table,
+        kind,
+    })
 }
 
 /// Validates `image` against `policy`.
@@ -420,7 +441,7 @@ fn read_header(image: &[u8]) -> Result<(u64, &[u8]), ElfError> {
 /// segments that overlap or exceed the page budget, an entry point outside
 /// executable code, or a thread-local segment that no block can be made from.
 pub fn validate(image: &[u8], policy: &Policy<'_>) -> Result<LoadPlan, ElfError> {
-    let (entry, table) = read_header(image)?;
+    let Header { entry, table, .. } = read_header(image, |kind| kind == TYPE_EXECUTABLE)?;
     let (headers, _) = table.as_chunks::<PROGRAM_HEADER_SIZE>();
 
     // The version decides first, because a program for another version may
@@ -463,7 +484,7 @@ pub fn validate(image: &[u8], policy: &Policy<'_>) -> Result<LoadPlan, ElfError>
             _ => continue,
         }
 
-        let segment = load_segment(image, header, policy)?;
+        let segment = load_segment(image, SegmentHeader::parse(header)?, policy)?;
         total_pages = add_pages(total_pages, &segment, policy.max_pages)?;
         plan.push(segment)?;
     }
@@ -494,7 +515,11 @@ fn add_pages(total: u64, segment: &Segment, max_pages: u64) -> Result<u64, ElfEr
     Ok(total)
 }
 
-fn load_segment(image: &[u8], header: &[u8], policy: &Policy<'_>) -> Result<Segment, ElfError> {
+fn load_segment(
+    image: &[u8],
+    header: SegmentHeader,
+    policy: &Policy<'_>,
+) -> Result<Segment, ElfError> {
     let SegmentHeader {
         flags,
         file_offset,
@@ -502,7 +527,7 @@ fn load_segment(image: &[u8], header: &[u8], policy: &Policy<'_>) -> Result<Segm
         filesz,
         memsz,
         align: _,
-    } = SegmentHeader::parse(header)?;
+    } = header;
 
     if memsz == 0 {
         return Err(ElfError::EmptySegment);
