@@ -132,7 +132,7 @@ pub(crate) mod hooks {
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use object_arena::ObjectId;
-    use pci::{ConfigSpace, MsixTable, Register};
+    use pci::{ConfigRead, ConfigSpace, MsixTable, Register};
 
     use crate::arch::paging::UserAddress;
     use crate::arch::{self, ConfigAccess, InterruptSource};
@@ -310,7 +310,7 @@ pub(crate) mod hooks {
     /// Configuration space for `device_start`.
     pub(in crate::devices) struct Answers<'a>(pub(in crate::devices) &'a mut ConfigAccess);
 
-    impl ConfigSpace for Answers<'_> {
+    impl ConfigRead for Answers<'_> {
         fn read32(&mut self, register: Register) -> u32 {
             const COMMAND: u8 = 0x04;
             let mut value = self.0.read32(register);
@@ -327,7 +327,9 @@ pub(crate) mod hooks {
             }
             value
         }
+    }
 
+    impl ConfigSpace for Answers<'_> {
         fn write32(&mut self, register: Register, value: u32) {
             self.0.write32(register, value);
         }
@@ -422,7 +424,7 @@ pub(crate) mod hooks {
         }
     }
 
-    impl ConfigSpace for Config<'_> {
+    impl ConfigRead for Config<'_> {
         fn read32(&mut self, register: Register) -> u32 {
             let mut value = self.0.read32(register);
             if HIDE_CONFIRMATION.load(Ordering::Relaxed)
@@ -437,7 +439,9 @@ pub(crate) mod hooks {
             }
             value
         }
+    }
 
+    impl ConfigSpace for Config<'_> {
         fn write32(&mut self, register: Register, value: u32) {
             let was_started = EVENTS.load(Ordering::Relaxed) & 0xf == Event::Started as u64;
             if was_started && register.offset == BAR0 {

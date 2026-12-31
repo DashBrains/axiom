@@ -372,6 +372,7 @@ pub(super) fn deliver(vector: u8) -> bool {
 /// How many vectors belong to a device (test kernels).
 #[cfg(any(
     feature = "test-udev-blk",
+    feature = "test-udev-driver",
     feature = "test-udev-negative",
     feature = "test-udev-set"
 ))]

@@ -1,0 +1,13 @@
+[package]
+name = "disk-protocol"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "What the test driver of a disk and its one client send each other, and the memory that they share"
+
+[dependencies]
+wire = { path = "../../../protocols/wire" }
+
+[lints]
+workspace = true

@@ -150,6 +150,7 @@ pub(crate) enum Object {
     #[cfg_attr(
         not(any(
             feature = "test-udev-blk",
+            feature = "test-udev-driver",
             feature = "test-udev-reset",
             feature = "test-udev-negative",
             feature = "test-udev-restart",

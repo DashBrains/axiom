@@ -6,8 +6,10 @@
 //!   hands them over as [`Registers`] (volatile MMIO in the kernel, a
 //!   simulated device in host tests). [`Transport`] resets the device,
 //!   negotiates features (`VIRTIO_F_VERSION_1` is required), sets queues
-//!   up, reads device configuration consistently, and notifies queues.
-//!   Interrupts are not used: drivers poll.
+//!   up, reads device configuration consistently, and notifies queues. A
+//!   driver that waits for interrupts names an entry of the device's interrupt
+//!   table (MSI-X) for each queue. A driver that polls names none, and the
+//!   vector registers stay as they are.
 //! - **Split virtqueue:** [`SplitQueue`] keeps several descriptor chains in
 //!   flight. It allocates descriptors from its own free list, remembers each
 //!   chain in driver memory (never read back from the device-visible
@@ -46,16 +48,22 @@ pub mod common {
     pub const DEVICE_FEATURE: usize = 4;
     pub const DRIVER_FEATURE_SELECT: usize = 8;
     pub const DRIVER_FEATURE: usize = 12;
+    /// The entry of the interrupt table for changes of the device configuration.
+    pub const CONFIG_VECTOR: usize = 16;
     pub const NUM_QUEUES: usize = 18;
     pub const DEVICE_STATUS: usize = 20;
     pub const CONFIG_GENERATION: usize = 21;
     pub const QUEUE_SELECT: usize = 22;
     pub const QUEUE_SIZE: usize = 24;
+    /// The entry of the interrupt table for the selected queue.
+    pub const QUEUE_VECTOR: usize = 26;
     pub const QUEUE_ENABLE: usize = 28;
     pub const QUEUE_NOTIFY_OFF: usize = 30;
     pub const QUEUE_DESC: usize = 32;
     pub const QUEUE_DRIVER: usize = 40;
     pub const QUEUE_DEVICE: usize = 48;
+    /// What a vector register holds without an entry, also when the device refused one.
+    pub const NO_VECTOR: u16 = 0xffff;
     /// Bytes a common configuration region must have.
     pub const LENGTH: usize = 56;
 }
@@ -87,7 +95,7 @@ pub trait Registers {
     fn size(&self) -> usize;
 }
 
-/// The mapped regions a driver uses (the ISR region is not: no interrupts).
+/// The mapped regions a driver uses (the ISR region is not: no interrupts by pin).
 pub struct Regions<R> {
     pub common: R,
     pub notify: R,
@@ -96,73 +104,11 @@ pub struct Regions<R> {
     pub device: R,
 }
 
-/// A VirtIO PCI capability (VirtIO 1.x §4.1.4), as read from configuration
-/// space.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Capability {
-    pub cfg_type: u8,
-    pub bar: u8,
-    pub offset: u32,
-    pub length: u32,
-    /// Only for the notify capability.
-    pub notify_multiplier: u32,
-}
-
-pub const CAP_COMMON: u8 = 1;
-pub const CAP_NOTIFY: u8 = 2;
-pub const CAP_ISR: u8 = 3;
-pub const CAP_DEVICE: u8 = 4;
-
-impl Capability {
-    /// Decodes the capability's dwords (`dwords[0]` at the capability's
-    /// offset). Returns `None` for a non-vendor capability, a too-short
-    /// one, or a BAR index above 5.
-    pub fn parse(dwords: [u32; 5]) -> Option<Self> {
-        let [first, second, offset, length, multiplier] = dwords;
-        let [vendor, _, cap_len, cfg_type] = first.to_le_bytes();
-        let [bar, ..] = second.to_le_bytes();
-        if vendor != 0x09 || cap_len < 16 || bar > 5 {
-            return None;
-        }
-        if cfg_type == CAP_NOTIFY && cap_len < 20 {
-            return None;
-        }
-        Some(Self {
-            cfg_type,
-            bar,
-            offset,
-            length,
-            notify_multiplier: if cfg_type == CAP_NOTIFY {
-                multiplier
-            } else {
-                0
-            },
-        })
-    }
-
-    /// The region `[offset, offset + length)` if it lies inside a BAR of
-    /// `bar_size` bytes and is at least `minimum` bytes long.
-    pub fn region_in(&self, bar_size: u64, minimum: usize) -> Option<(u64, usize)> {
-        let end = u64::from(self.offset).checked_add(u64::from(self.length))?;
-        let length = usize::try_from(self.length).ok()?;
-        if end > bar_size || length < minimum {
-            return None;
-        }
-
-        Some((u64::from(self.offset), length))
-    }
-}
-
 /// One 4 KiB DMA page: its address for the driver and for the device.
 #[derive(Clone, Copy, Debug)]
 pub struct DmaPage {
     pub virt: *mut u8,
     pub phys: u64,
-}
-
-/// When a polled operation gives up.
-pub trait Deadline {
-    fn expired(&mut self) -> bool;
 }
 
 /// Why setting the device up failed.
@@ -183,18 +129,21 @@ pub enum SetupError {
     UnstableConfig,
     /// The device reported `NEEDS_RESET` or `FAILED` during setup.
     DeviceFailed,
+    /// The device did not take the entry of its interrupt table.
+    VectorRefused,
 }
 
 impl fmt::Display for SetupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
-            Self::BadRegion => "a device region is too small or the notify location is outside it",
+            Self::BadRegion => "a device region is too small or its notify location is invalid",
             Self::ResetTimeout => "the device did not finish a reset",
             Self::NotModern => "the device lacks VIRTIO_F_VERSION_1",
             Self::FeaturesRejected => "the device refused the negotiated features",
             Self::BadQueue => "a queue is missing or too small",
             Self::UnstableConfig => "the device configuration kept changing while being read",
             Self::DeviceFailed => "the device reported NEEDS_RESET or FAILED during setup",
+            Self::VectorRefused => "the device did not take the entry of its interrupt table",
         };
         f.write_str(message)
     }
@@ -294,15 +243,21 @@ impl<R: Registers> Transport<R> {
     /// # Errors
     ///
     /// `BadQueue` if the device has no such queue or offers one smaller than
-    /// `minimum`; `BadRegion` if the queue's notify location falls outside
-    /// the notify region.
+    /// `minimum`; `BadRegion` if the queue's notify location is unaligned
+    /// or falls outside the notify region; `VectorRefused` if the device does not take
+    /// `vector`.
     pub fn setup_queue(&self, queue: &QueueSetup) -> Result<(u16, usize), SetupError> {
         let QueueSetup {
             index,
             limit,
             minimum,
             page,
+            vector,
         } = *queue;
+        if vector == Some(common::NO_VECTOR) {
+            return Err(SetupError::VectorRefused);
+        }
+
         let common = &self.regions.common;
         if common.read16(common::NUM_QUEUES) <= index {
             return Err(SetupError::BadQueue);
@@ -321,17 +276,41 @@ impl<R: Registers> Transport<R> {
         let notify = usize::from(common.read16(common::QUEUE_NOTIFY_OFF))
             .checked_mul(multiplier)
             .filter(|&offset| {
-                offset
-                    .checked_add(2)
-                    .is_some_and(|end| end <= self.regions.notify.size())
+                offset.is_multiple_of(size_of::<u16>())
+                    && offset
+                        .checked_add(size_of::<u16>())
+                        .is_some_and(|end| end <= self.regions.notify.size())
             })
             .ok_or(SetupError::BadRegion)?;
         common.write16(common::QUEUE_SIZE, size);
         write64(common, common::QUEUE_DESC, page.phys + DESC as u64);
         write64(common, common::QUEUE_DRIVER, page.phys + AVAIL as u64);
         write64(common, common::QUEUE_DEVICE, page.phys + USED as u64);
+        if let Some(vector) = vector {
+            self.set_vector(common::QUEUE_VECTOR, vector)?;
+        }
         common.write16(common::QUEUE_ENABLE, 1);
         Ok((size, notify))
+    }
+
+    /// Lets changes of the device configuration raise no interrupt, for a driver that uses
+    /// interrupts for its queues alone.
+    ///
+    /// # Errors
+    ///
+    /// `VectorRefused` if the device keeps an entry.
+    pub fn silence_config(&self) -> Result<(), SetupError> {
+        self.set_vector(common::CONFIG_VECTOR, common::NO_VECTOR)
+    }
+
+    /// Writes a vector register and reads it back, which is how a device without room for
+    /// the entry says so.
+    fn set_vector(&self, register: usize, vector: u16) -> Result<(), SetupError> {
+        self.regions.common.write16(register, vector);
+        if self.regions.common.read16(register) != vector {
+            return Err(SetupError::VectorRefused);
+        }
+        Ok(())
     }
 
     /// Marks the driver ready (`DRIVER_OK`), and checks the device agrees.
@@ -409,6 +388,9 @@ pub struct QueueSetup {
     pub minimum: u16,
     /// The page that holds the queue's rings.
     pub page: DmaPage,
+    /// The entry of the interrupt table that tells of completions. `None` leaves the
+    /// register alone, for a driver that polls.
+    pub vector: Option<u16>,
 }
 
 /// A completed chain: its head, and the bytes the device says it wrote.

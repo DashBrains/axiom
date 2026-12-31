@@ -99,6 +99,141 @@ Checks on the merged code:
   cleanup regression failed at the 60-second QEMU limit after the FIFO checks.
 
 Step 5a of ADR 0062 is not started.
+- After the later merge with the first driver outside the kernel, Clippy with all test features and the debug cases
+  `udev-driver` and `smp-files` passed again.
+
+## M40 device access, step 7
+
+Complete. A program outside the kernel drives a VirtIO disk. It has the device, its interrupt, and the channel of
+one client, and no other handle. The kernel's driver and the program use the same libraries. The program uses ABI 1.19 and
+the existing system calls.
+
+Step 6, the ports of assigned devices, is open. This driver needs no port, so it came first.
+
+The driver is `disk-driver`, and only the test case `udev-driver` packs it. `/disk` stays with the driver of the kernel.
+Without an IOMMU, a driver is still trusted with the whole machine, and only test images hand out devices.
+
+Changed files:
+
+- `drivers/virtio/core/` writes the MSI-X vector of a queue and reads it back. `drivers/storage/virtio-blk/` has the wait
+  inside a request as the trait `Wait`. `drivers/network/virtio-net/` asks for no vector.
+- `system/device-manager/pci/` has the trait `ConfigRead`, for a caller that can only read configuration space. Its new
+  file `virtio.rs` has the walk through the VirtIO capabilities, which was in `kernel/src/devices/virtio.rs`.
+- `kernel/src/devices/block.rs`, `virtio.rs`, `registry.rs`, `reset.rs`, and `arch/x86_64/pci_config.rs` use both and
+  behave as before.
+- `tests/kernel/disk-driver/`, `disk-client/`, and `disk-protocol/` are new: the driver, its client, and what they say to
+  each other. `tests/kernel/devicetest/` sets the vector through the library.
+- `kernel/src/tests/devices/driver.rs` and `driver/measure.rs` are the new case. `tests/hooks.rs` counts the calls of a
+  program for it, with one line in `syscall/mod.rs` that no other build has. `arch/x86_64/testing.rs` reads the time
+  stamp counter.
+- `tools/mkfatdisk` prints one file of a volume with `--read`. `tools/test-serial.sh`, `build-image.sh`, `programs.sh`,
+  and `kernel/Cargo.toml` have the case. `tools/ci.sh miri` runs `disk-protocol` too.
+- `runtime/native/` lets a program ask whether a deadline has passed, and lets a service refuse a channel that cannot
+  carry its handles.
+- ADR 0060, the invariants D2, D3, D4, D13, and D14, the architecture, the design, the development guide, and the README
+  describe the change.
+
+Decisions:
+
+- The driver copies data twice, between the pinned pages, a buffer of its own, and the memory that it shares with its
+  client. A client can change the shared memory at any time, and the pinned pages stay with the device until its reset.
+- The driver makes the channel that clients connect to, and sends its end to whoever has started it. A `spawn` grant
+  cannot carry the reader of a new channel.
+- The driver ends after a wrong completion, after a passed time limit, and when its device or its client is gone. It
+  tries nothing again. Its exit status says why, and the kernel resets the disk.
+- Before each request the driver asks for its interrupt with a deadline of 0. That fails if the device is gone, so the
+  driver does not touch registers that are no longer there.
+- `virtio-core` no longer has the trait `Deadline` and the type `Capability`. `Wait` and `pci` replace them.
+- No outside dependency was added. The three new crates are part of the workspace.
+
+The case `udev-driver` has 46 checks, including HELLO capacity and an interrupt beyond the
+deadline with the used ring empty. The case `udev-blk` has 67 checks.
+
+Measurement of the final driver, 1,000 reads of each kind in release on QEMU 11.1.2.
+Times are in microseconds.
+
+| Read | Least | Median | Most |
+| --- | --- | --- | --- |
+| 512 bytes in the kernel | 13.9 | 18.9 | 97.9 |
+| 32 KiB in the kernel | 75.9 | 81.9 | 275.9 |
+| 512 bytes through the driver | 193.9 | 207.9 | 1609.5 |
+| 32 KiB through the driver | 301.9 | 317.9 | 641.8 |
+
+Both jobs through the driver recorded 1,002 client calls and 6,000 driver calls, with 1,000
+interrupts per job. The 512-byte job recorded 1,002 client switches and 2,000 driver switches.
+The 32 KiB job recorded 1,001 client switches and 2,000 driver switches. The counters cover
+dispatch through receipt of the timing report.
+
+A read with one blocking interrupt wait uses `channel_call` in the client. The driver's calls
+are `object_wait`, `channel_receive`, `interrupt_wait` with a zero deadline, `clock_read` for
+the deadline, the blocking `interrupt_wait`, and `channel_send`. A completion already in
+the ring can skip the wait. A hint without a completion can add calls. ADR 0060 records the
+other measured jobs and what they cover.
+
+Checks before the merge on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p pci -p virtio-core -p virtio-blk -p virtio-net -p disk-protocol -p mkfatdisk` passed, with 98, 6, 15,
+  11, 7, and 8 tests.
+- `cargo miri test -p virtio-core` and `cargo miri test -p virtio-blk` passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases` and all kernel test
+  features together. It passed for the kernel with each of `test-udev-driver` and `test-udev-blk` alone, for the programs
+  on their own target, and for the ARM64 kernel.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, ShellCheck, `cargo metadata --locked`, `git diff --check`,
+  `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and `tools/check-programs.sh`
+  passed, the last one also for the driver and its client.
+- These cases passed in debug: `udev-driver`, `udev-blk`, `udev-reset`, `udev-stop`, `udev-restart`, `udev-negative`,
+  `device-reset`, `boot`, `block`, `fat`, `fat-write`, `disk`, `persist`, `net`, and `netd`.
+- `udev-driver`, `udev-blk`, and `boot` passed in release.
+- After these debug runs only the client and a host test changed, and `udev-driver` ran again.
+- `udev-driver` takes 24 to 28 s, and up to 61 s on a busy host.
+- `cargo deny check`, `tools/notices.sh`, the other cases, Miri for the other crates, and the ext4 checks were not run
+  here. Hosted CI runs them on Ubuntu 24.04.
+
+Checks on the resolved merge with the same tools:
+
+- `cargo fmt --all --check`, `rustfmt --edition 2024 --check runtime/native/tests/sync.rs`,
+  `tools/check-layout.sh`, `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and
+  `cargo metadata --locked --offline --format-version 1` passed. So did `git diff --check`,
+  `git diff --cached --check`, and `git diff --check 0f5f596`.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed with the default features and
+  with `--features` listing `kernel/lint-all-cases` and all kernel test features. The programs'
+  Clippy step from `tools/ci.sh` passed for `x86_64-axiom-user`. `cargo clippy -p kernel
+  --target aarch64-unknown-none-softfloat -- -D warnings` passed with the default features
+  and separately with each of `qemu-test`, `test-breakpoint`, and `test-panic`. Cargo reported
+  unused dependency warnings for the ARM64 kernel manifest.
+- Separate debug runs of `tools/test-serial.sh` passed for `udev-driver` (44 checks and the
+  host file comparisons), `udev-set` (112), `udev-blk` (67), `block` (46), and `boot`.
+  Each boot exited QEMU with status 33. Release tests ran before the merge.
+
+Checks after the merge with `main` and the last corrections, on the same arm64 Mac:
+
+- `cargo test -p pci -p virtio-core -p virtio-blk -p virtio-net -p disk-protocol -p user-runtime`
+  passed. The five crates with host tests passed 99, 6, 16, 11, and 8 tests, respectively.
+- `cargo miri test -p virtio-core` passed 6 tests and `cargo miri test -p disk-protocol` passed
+  8 tests in 8.39 seconds of wall time. CI now includes the latter. The final `virtio-blk` Miri
+  run is left to hosted CI.
+- Clippy passed with `cargo clippy --workspace --all-targets -- -D warnings`, and with
+  `--features` listing `kernel/lint-all-cases` and all kernel test features. The programs'
+  Clippy step from `tools/ci.sh` passed. The ARM64 kernel Clippy command above passed for
+  each of the same four feature selections. Cargo reported existing ARM64 manifest warnings.
+- `cargo fmt --all --check`, `rustfmt --edition 2024 --check runtime/native/tests/sync.rs`,
+  `tools/check-layout.sh`, `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`,
+  `cargo metadata --locked --offline --format-version 1`, and `git diff --check` passed.
+- Separate debug runs of `tools/test-serial.sh` passed for `udev-driver` three times,
+  `udev-blk`, `udev-set`, `block`, `net`, and `boot`. `tools/test-serial.sh --release
+  udev-driver` passed. The runner checked 46 driver assertions and both file comparisons
+  in each driver run. All these QEMU boots exited with status 33.
+
+Limits:
+
+- A device that is stopped between the question of the driver and its last access to a register ends the driver by a page
+  fault. Its client gets `OutcomeUnknown` in place of a reply.
+- The driver serves one client and one request at a time, and a new client needs a new driver.
+- Nothing starts a driver again after a fault. The test case does it.
+- The times are those of an emulator in software on another architecture. They say little about hardware.
+- Nothing was run on hardware.
+
+Next: the ports of assigned devices, not started.
 
 ## M37 waits and clocks, step 9
 

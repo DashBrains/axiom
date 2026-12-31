@@ -7,6 +7,7 @@ mod reset;
 mod screen;
 mod start;
 mod survey;
+mod virtio;
 
 /// A fake function: 64 config dwords, plus the size of each BAR (0 = none),
 /// so writing all-ones to a BAR reads back its size mask. The size of a
@@ -79,7 +80,7 @@ impl FakeConfig {
     }
 }
 
-impl ConfigSpace for FakeConfig {
+impl ConfigRead for FakeConfig {
     fn read32(&mut self, register: Register) -> u32 {
         let a = register.address;
         self.reads += 1;
@@ -88,7 +89,9 @@ impl ConfigSpace for FakeConfig {
             None => u32::MAX,
         }
     }
+}
 
+impl ConfigSpace for FakeConfig {
     fn write16(&mut self, Register { address: a, offset }: Register, value: u16) {
         let Some(function) = self.functions.get_mut(&(a.bus, a.device, a.function)) else {
             return;
@@ -901,11 +904,13 @@ mod messages {
         trace: &'a RefCell<Vec<Access>>,
     }
 
-    impl ConfigSpace for TraceConfig<'_> {
+    impl ConfigRead for TraceConfig<'_> {
         fn read32(&mut self, register: Register) -> u32 {
             self.config.read32(register)
         }
+    }
 
+    impl ConfigSpace for TraceConfig<'_> {
         fn write32(&mut self, register: Register, value: u32) {
             self.trace
                 .borrow_mut()

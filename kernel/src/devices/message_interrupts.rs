@@ -144,6 +144,7 @@ impl MessageTable {
     /// The register with the mask of an entry, as the device has it (test kernels).
     #[cfg(any(
         feature = "test-udev-blk",
+        feature = "test-udev-driver",
         feature = "test-udev-negative",
         feature = "test-udev-set"
     ))]

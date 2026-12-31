@@ -93,6 +93,7 @@ pub(crate) use self::machine::message_interrupts::{
     target_arch = "x86_64",
     any(
         feature = "test-udev-blk",
+        feature = "test-udev-driver",
         feature = "test-udev-negative",
         feature = "test-udev-set"
     )

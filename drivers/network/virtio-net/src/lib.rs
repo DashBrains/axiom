@@ -33,9 +33,7 @@
 use core::fmt;
 
 use virtio_core::{Buffer, Malformed, QueueFull, QueueSetup, SplitQueue, Transport, dma};
-pub use virtio_core::{
-    Capability, DmaPage, F_VERSION_1, PAGE_SIZE, Regions, Registers, SetupError, common,
-};
+pub use virtio_core::{DmaPage, F_VERSION_1, PAGE_SIZE, Regions, Registers, SetupError, common};
 
 /// `VIRTIO_NET_F_MAC`: the device has a MAC address in its configuration.
 pub const F_MAC: u64 = 1 << 5;
@@ -421,12 +419,14 @@ impl<R: Registers> VirtioNet<R> {
             limit: RX_QUEUE_ENTRIES,
             minimum: RX_QUEUE_ENTRIES,
             page: self.rx_queue_page,
+            vector: None,
         })?;
         let (tx_size, tx_notify) = self.transport.setup_queue(&QueueSetup {
             index: TX_QUEUE,
             limit: TX_QUEUE_ENTRIES,
             minimum: TX_QUEUE_ENTRIES,
             page: self.tx_queue_page,
+            vector: None,
         })?;
         let mac = self
             .transport
