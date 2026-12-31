@@ -309,7 +309,7 @@ requests. The protocols share allocation-free encoders and
 decoders from `protocols/wire`. The network protocol is 2.0. File-only
 counting clients propose 2.0. A counting client that proposes 2.1 can
 send a read-only grant of up to 1 MiB of shared memory in a single request.
-Both services wait with one wait set, which reports ready clients in turn.
+Each service waits with its own wait set, which reports ready clients in turn.
 See [ADR 0043](adr/0043-service-message-format.md).
 Shared ABI and protocol types have an explicit representation where callers
 consume their layouts. They stay independent of private kernel structures.

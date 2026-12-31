@@ -745,8 +745,8 @@ fn busy_client(c: &mut Checks, boot: &objects::BootHandles, connect: Handle) {
             .iter()
             .all(|&channel| super::service_ipc::queued(p, channel).here == 1)
     });
-    c.check("a client that always has a request ready gets one answer for each of the others'")
-        .equals(answers <= 2, true);
+    c.check("a client that always has a request ready gets at most two answers before the others have theirs")
+        .equals(answers.is_some_and(|answers| answers <= 2), true);
 }
 
 enum UnknownCount {

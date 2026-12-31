@@ -14,9 +14,10 @@
 //!   retry, a request's timeout, or a probe of a failed device). Up to
 //!   [`MAX_CLIENTS`] clients are served at once.
 //! - **Turns:** a turn does the work that depends on time, waits once, and
-//!   handles each event of that wait: one message of each client and each
-//!   connection, one new client, and the frames that are there. So a client
-//!   that never stops asking holds up nothing for longer than a turn.
+//!   handles each event of that wait: first at most [`RECEIVE_BURST`] frames,
+//!   and then one message of each client and each connection, and one new
+//!   client. So a client that never stops asking holds up nothing for longer
+//!   than a turn.
 //! - **Requests:** one at a time per client. A ping, a lookup, or an open in
 //!   progress pauses the client's entry until it is answered, so its
 //!   further requests wait in its channel. A lookup's query uses its own
@@ -379,10 +380,13 @@ impl Service {
                 Err(error) => return Err(error),
             };
 
+            // Frames first. They can free the connection that a client asks for in
+            // the same turn.
+            if events.iter().any(|event| device.is_source_of(event)) {
+                self.receive_frames();
+            }
             for event in events {
-                if device.is_source_of(event) {
-                    self.receive_frames();
-                } else if let Some(endpoint) = &connect
+                if let Some(endpoint) = &connect
                     && endpoint.is_source_of(event)
                 {
                     if !self.accept(endpoint.handle()) {
@@ -393,7 +397,8 @@ impl Service {
                 } else if let Some(id) = self.connections.behind(event) {
                     self.read_connection(id, user_runtime::ticks());
                 }
-                // Otherwise an earlier event of this wait closed the source.
+                // Otherwise it is the device, or something earlier in this turn closed or
+                // paused the source.
             }
         }
     }
@@ -456,9 +461,13 @@ impl Service {
     }
 
     /// Reads waiting frames into the stack, and answers requests whose
-    /// replies arrived.
+    /// replies arrived. A device that has failed in this turn gives no more.
     fn receive_frames(&mut self) {
         for _ in 0..RECEIVE_BURST {
+            if self.device.is_failed() {
+                return;
+            }
+
             match user_runtime::net_receive(self.device.handle, &mut self.frame) {
                 Ok(Some(length)) => self.handle_frame(length),
                 Ok(None) => return,
