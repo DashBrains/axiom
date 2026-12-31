@@ -8,6 +8,7 @@ use x86_64::PhysAddr;
 use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::PhysFrame;
 
+use super::super::gdt;
 #[cfg(feature = "test-smp-unmap")]
 use crate::tests::smp_unmap::RootStep;
 
@@ -35,7 +36,10 @@ pub(super) fn publish_active(cpu: CpuIndex) {
 /// Whether a CPU uses `root` or is about to.
 pub(super) fn is_used(root: u64) -> bool {
     debug_assert!(
-        ROOTS.is_used(active()),
+        ROOTS.can_use(RootOn {
+            cpu: gdt::cpu_index(),
+            root: active()
+        }),
         "this CPU uses a root that it has not published (P7)"
     );
     ROOTS.is_used(root)

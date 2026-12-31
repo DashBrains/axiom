@@ -89,6 +89,7 @@ impl From<MapError> for abi::AxiomError {
             | MapError::InvalidAddress
             | MapError::AlreadyMapped
             | MapError::LargerMapping
+            | MapError::UnusableTable
             | MapError::NotMapped
             | MapError::KernelMappingsFrozen => Self::InvalidArgument,
             MapError::InUse => Self::Busy,
@@ -104,6 +105,7 @@ impl From<MapError> for MemoryError {
             | MapError::InvalidAddress
             | MapError::AlreadyMapped
             | MapError::LargerMapping
+            | MapError::UnusableTable
             | MapError::NotMapped
             | MapError::KernelMappingsFrozen
             | MapError::InUse => Self::Map(error),
@@ -302,7 +304,7 @@ pub(crate) fn stats() -> Result<MemoryStats, MemoryError> {
 }
 
 /// Hands out one unused physical frame.
-#[cfg(feature = "test-memory")]
+#[cfg(any(feature = "test-memory", feature = "test-smp-unmap"))]
 pub(crate) fn allocate_frame() -> Result<Frame, MemoryError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
@@ -406,7 +408,13 @@ pub(crate) fn create_address_space() -> Result<u64, MemoryError> {
 /// If a CPU uses the address space (P7).
 pub(crate) fn destroy_address_space(root: u64) -> Result<Reclaimed, MemoryError> {
     let mut teardown = forget_address_space(root)?;
-    while !free_page_tables(&mut teardown)? {}
+    #[cfg(feature = "test-smp-unmap")]
+    crate::tests::smp_unmap::hold_is_over();
+
+    while !free_page_tables(&mut teardown)? {
+        #[cfg(feature = "test-smp-unmap")]
+        crate::tests::smp_unmap::hold_is_over();
+    }
     Ok(teardown.reclaimed())
 }
 
@@ -648,6 +656,16 @@ pub(crate) fn change_user_page(address: UserAddress, change: PageChange) -> Opti
     memory.is_space(address.root).then_some(())?;
 
     memory.page_table.change_user_page(address, change)
+}
+
+/// Gives `work` the page tables and the frames in one hold (the case `smp-unmap`).
+#[cfg(feature = "test-smp-unmap")]
+pub(crate) fn with_page_tables<R>(
+    work: impl FnOnce(&mut KernelPageTable, &mut FrameAllocator) -> R,
+) -> Option<R> {
+    let mut memory = MEMORY.lock();
+    let memory = memory.as_mut()?;
+    Some(work(&mut memory.page_table, &mut memory.frames))
 }
 
 /// Whether the user page at `address`, in a live address space, is marked as

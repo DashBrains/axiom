@@ -111,7 +111,11 @@ cited below.
   - The page walker of a CPU reads the tables without that lock, and it sets the accessed and
     the dirty bit. So `arch::x86_64::paging::entries` changes each entry in one atomic
     operation, which fails if the walker was faster and then starts again. No bit is lost,
-    and no `&mut` covers a table that a root can reach. Checked by the `smp-unmap` case.
+    and no `&mut` covers a table that a root can reach. The `smp-unmap` case checks this for a
+    change of an entry (`Slot::change`). No check holds it for `fill` and `take`, so only a reader sees a
+    plain load and store there.
+  - An entry of the kernel's own tables that is in use never changes. A new page below one that is
+    no table, or not one that the kernel writes, is refused. Checked by the `smp-unmap` case.
 
 - **P6 — Every address space shares one kernel half.**
   - `create_address_space` copies the kernel's level-4 entries 256–511 into
@@ -137,7 +141,8 @@ cited below.
     Checked by the `smp-unmap` case between each two steps of a load. The test of the
     crate covers the step between the last two stores.
   - The root leaves the list of live address spaces in the hold that looks. Later holds free
-    at most 32 page tables each, and the root last.
+    at most 32 page tables each, and the root last. Checked by the `smp-unmap` case between the holds.
+    No check holds that the look and the removal from the list are in the same hold.
 ## Allocator initialization and failure
 
 - **A1 — Boot order.** The x86-64 boot adapter supplies the immutable memory
@@ -698,11 +703,14 @@ the `abi`/`handle-table` host tests check these rules.
   - The copy goes through the physical mapping (P1), one page at a time, and
     marks a written page as accessed and modified. A checked page that is gone
     before its round ends is a broken kernel invariant and panics.
-  - A program can change the memory during the copy. So the kernel reads or writes each byte
-    once, in relaxed atomic accesses of eight bytes and of single bytes at the two ends
-    (`paging::user_bytes`). The copy is any mix of the old and the new content, and the kernel
-    checks and uses only the copy. Checked by the `smp-unmap` case, where a hook writes in the
-    middle of a copy.
+  - A program can change the memory during the copy. So the kernel reads or writes each byte with
+    one instruction, aligned words with one `rep movsq` and single bytes at the two ends with
+    relaxed atomic accesses (`paging::user_bytes`). The copy is any mix of the old and the new
+    content, and the kernel checks and uses only the copy. Checked by the `smp-unmap` case, where a
+    hook writes in the middle of a copy.
+  - Another CPU can see the words of a copy to a program out of order, and one of them twice. Nothing
+    may depend on the order inside a copy (ADR 0062). No check shows this, and none shows that the bytes at
+    the two ends are read once.
   - File calls and `net_send` keep their device work outside the lock and on
     kernel memory (V5). A call whose effect is output checks its handle and
     buffer again in the round that delivers it. A call that has already
@@ -723,7 +731,12 @@ the `abi`/`handle-table` host tests check these rules.
   - No change covers the page, and its record and its entry both allow the access. Then
     only the translation of this CPU was old, or the change is over already. The handler drops
     the translation of this page, and the thread repeats the instruction. Checked by the
-    `smp-unmap` case, which counts one drop.
+    `smp-unmap` case, which counts one drop. No check shows that the drop reaches the CPU. The
+    emulator drops the translation at the fault, so a missing `invlpg` would pass.
+
+  Both need an error code with no other bits than present, write, user, and fetch. With any other
+  one, or without the bit for the user, the fault ends the process at once. Checked by the
+  `smp-unmap` case with each bit, and with a reserved bit in an entry.
 
   A fault of one thread ends the whole process, because that thread could hold a
   lock of the program. Checked by the `fault-wait` case, and with a second thread
@@ -1001,8 +1014,9 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
     records, references, and page tables it needs, and marks the range. The mark
     has a number and the permissions after the change, which are none for an
     unmap.
-  - The page tables are the longest part of that hold, at most 515. They stay in it, because
-    only then a refusal for a missing frame has no effect. ADR 0062 has the measured time.
+  - The page tables are the longest part of that hold, at most 514. They stay in it because the
+    hold is below the limit of ADR 0062. A split would need a promise of their frames first, so
+    that a refusal for a missing frame still has no effect.
   - It then changes at most 512 page-table entries in each hold. An unmap makes
     every CPU forget the old translations in the hold that clears the entries.
     `arch::x86_64::paging::forget_translations` is the one place that does this,

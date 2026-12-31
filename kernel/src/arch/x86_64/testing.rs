@@ -13,6 +13,13 @@ pub(crate) fn verify_interrupt_timer() {
     super::interrupts::verify_timer();
 }
 
+/// The access that a page fault of a program needed, by its raw error code. `None` if it
+/// ends the program without a look at the page tables.
+#[cfg(feature = "test-smp-unmap")]
+pub(crate) const fn needed_access(error: u64) -> Option<abi::memory::Permissions> {
+    super::interrupts::needed_access(error)
+}
+
 /// Lets every interrupt handler that returns run once, on this CPU. Returns their
 /// vectors.
 #[cfg(all(feature = "test-smp-lock", debug_assertions))]
