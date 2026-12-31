@@ -53,6 +53,12 @@ pub const USER_ROLE_BASE: u32 = 0x1000;
 
 /// Per-argument framing: 4-byte little-endian length plus 1 trailing zero byte.
 const ARGUMENT_OVERHEAD: usize = size_of::<u32>() + 1;
+/// Longest record that `spawn` places at the top of its stack.
+pub const MAX_SPAWN_LENGTH: usize = HEADER_SIZE
+    + 2 * ITEM_SIZE
+    + MAX_GRANTS * HANDLE_ENTRY_SIZE
+    + ARGUMENT_OVERHEAD
+    + crate::process::MAX_ARGS;
 
 const _: () = {
     assert!(HEADER_SIZE.is_multiple_of(ALIGNMENT));
@@ -409,6 +415,20 @@ impl<'a> StartRecord<'a> {
     }
 }
 
+/// Checks the role and argument pairs before any handles have been assigned.
+///
+/// # Errors
+///
+/// `InvalidRoleArgument` for an out-of-range argument of a known role or
+/// `DuplicateRole` for a repeated singleton role or grant place.
+pub fn check_roles(roles: impl IntoIterator<Item = (Role, u32)>) -> Result<(), StartError> {
+    let mut seen = SeenRoles::default();
+    for (role, argument) in roles {
+        seen.add(role, argument)?;
+    }
+    Ok(())
+}
+
 /// Exact encoded length of a start record with `handles` handle entries and
 /// `arguments`.
 ///
@@ -560,23 +580,29 @@ fn validate_handle_entry(entry: HandleEntry, seen: &mut SeenRoles) -> Result<(),
         return Err(StartError::ZeroHandle);
     }
 
-    let place = usize::try_from(entry.argument).map_err(|_| StartError::InvalidRoleArgument)?;
-    // The valid arguments of the role are the indexes of these.
-    let places = match entry.role {
-        Role::CONTROL => slice::from_mut(&mut seen.control),
-        Role::DIRECTORY => slice::from_mut(&mut seen.directory),
-        Role::DOMAIN => slice::from_mut(&mut seen.domain),
-        Role::GRANT => &mut seen.grants[..],
-        _ => return Ok(()),
-    };
-    let seen = places
-        .get_mut(place)
-        .ok_or(StartError::InvalidRoleArgument)?;
-    if mem::replace(seen, true) {
-        return Err(StartError::DuplicateRole);
-    }
+    seen.add(entry.role, entry.argument)
+}
 
-    Ok(())
+impl SeenRoles {
+    fn add(&mut self, role: Role, argument: u32) -> Result<(), StartError> {
+        let place = usize::try_from(argument).map_err(|_| StartError::InvalidRoleArgument)?;
+        // The valid arguments of the role are the indexes of these.
+        let places = match role {
+            Role::CONTROL => slice::from_mut(&mut self.control),
+            Role::DIRECTORY => slice::from_mut(&mut self.directory),
+            Role::DOMAIN => slice::from_mut(&mut self.domain),
+            Role::GRANT => &mut self.grants[..],
+            _ => return Ok(()),
+        };
+        let seen = places
+            .get_mut(place)
+            .ok_or(StartError::InvalidRoleArgument)?;
+        if mem::replace(seen, true) {
+            return Err(StartError::DuplicateRole);
+        }
+
+        Ok(())
+    }
 }
 
 fn check_handles(payload: &[u8], count: usize) -> Result<&[[u8; HANDLE_ENTRY_SIZE]], StartError> {

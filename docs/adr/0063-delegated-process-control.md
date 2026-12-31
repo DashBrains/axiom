@@ -524,7 +524,7 @@ Every case passes after each step, and each step is right without the later ones
 | 3 | Built. The ended address space, the state check, the shell, the reference of a change, changes that are given up, and waits at the target. A test kernel hands out a handle. | 2 | `objects/address_space.rs`, `objects/mod.rs`, `device.rs`, `page_fault.rs`, `reaper.rs`, `process/mod.rs`, `syscall/memory.rs`, `user_memory.rs`, `atomic.rs`, `tests/hooks.rs`, `processes.rs`, `stop.rs`, `stop_calls.rs`, `fault_wait.rs`, `delegate_end.rs`, `tools/test-serial.sh` |
 | 4a | Built. `process_create` with its flag, `thread_create` with a target, `process_end`, `process_exit_info`, names, the limit of 32 | 1b, 3 | `process/mod.rs`, `services.rs`, `objects/mod.rs`, `reaper.rs`, `arch/x86_64/user.rs`, `syscall/process.rs`, `threads.rs`, `mod.rs`, `protocols/kernel-abi/` with its `arch/x86_64.rs`, `runtime/native/`, `tests/threads_negative.rs`, `delegate_end.rs`, new `delegate_negative.rs`, `tools/check-layout.sh` |
 | 4b | Built. `process_install`, process and address-space handles in new messages | 4a | `syscall/process.rs`, `messages.rs`, `message_call.rs`, `objects/mod.rs`, `reaper.rs`, `process/mod.rs`, `protocols/kernel-abi/`, `runtime/native/`, `tests/msg_negative.rs`, `delegate_negative.rs`, `delegate_end.rs` |
-| 5 | A library that builds a process from an image, `elf-check`, and a list of grants, and the case `delegate-spawn` | 4b | New `system/process/process-builder/`, `tests/kernel/`, new `tests/delegate_spawn.rs`, `Cargo.toml`, `tools/build-image.sh`, `docs/ARCHITECTURE.md` |
+| 5 | Built for images with a start record. The process builder maps the image and installs its grants. The case `delegate-spawn` exercises the library. | 4b | New `system/process/process-builder/`, `tests/kernel/`, new `tests/delegate_spawn.rs`, `Cargo.toml`, `tools/build-image.sh`, `docs/ARCHITECTURE.md` |
 | 6 | The case `delegate-smp` | 5; ADR 0062 step 6 | `tests/`, `tests/kernel/`, `tools/build-image.sh` |
 
 Paths without a leading folder are in `kernel/src/`. A step with a new case also changes
@@ -552,16 +552,18 @@ For step 4b:
 - Keep last-close links in the reaper. The walk stops at a process that still has handles
   and therefore has no link of its own. Clarify this in the comment on `reaper::link`.
 
-For step 5:
+The process builder shares the kernel's ELF policy, stack region, program page limit,
+and address window. It fills each segment through a temporary writable mapping and
+unmaps it before exposing the segment in the child. It installs grants before writing
+the start record, using the returned values with `HandleEntry::from_raw`. Each batch
+of up to eight distinct source values commits on its own. Closing a stopped target
+after a later failure releases earlier moves. Copies retain their source handle.
+The builder releases its address-space and thread handles after start.
 
-- Match the kernel loader's ELF policy, including the stack region, the program page limit,
-  and the address window. Install grants before writing the start record and put the returned
-  values in it with `HandleEntry::from_raw`. Each batch of eight commits on its own. Closing a
-  stopped target after a later failure drops earlier moves without returning them.
-  Use ordinary moves and copies. The wrapper accepts the lent variants, which install refuses.
-- The runtime's `AddressSpace` owns its handle. Duplicate it through `as_handle` if
-  another owner is needed, and use an owning conversion for a move. Drop the builder's
-  address-space handle after the child starts.
+The builder keeps records up to the maximum size of a `spawn` record at the top of the
+stack. Larger records get a read-only mapping of their own. The builder refuses archived
+1.0 images because `process_create` refuses 1.0 and delegated `thread_start` supplies
+two arguments. Those images still start through `spawn` with their legacy registers.
 
 **Step 4 of ADR 0061 splits in two.** Its first half brings 256 handles, 1,024 objects, and the
 limit under `/disk`. Its second half, the end of a process in several holds, is step 2 here and is
@@ -644,6 +646,13 @@ groups of its own mapping changes and has the row with 256 channel ends.
 The case `spawn` compares the registers, the stack, the thread pointer, and each byte of the record with
 this text, for up to four grants and for arguments of 0 to 256 bytes. The bytes above the record are 0. It also changes the record of a
 program before its first instruction, and an archived 1.0 program reports its registers beside it.
+
+The `delegate-spawn` case loads an archive image without a file or directory
+handle, compares the two start paths, exercises grant batches and the maximum
+record size, and checks cleanup when the creator ends. Its between-group test
+maps the source image in a larger object because a valid program segment is
+smaller than a single mapping group. An opted-in child answers after its creator
+ends.
 
 **Not checked.** The `smp-holds` case reaches the 63-reference release bound
 with other transferable kinds. The process-handle queues in `delegate-end`

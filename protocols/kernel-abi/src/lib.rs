@@ -1198,6 +1198,18 @@ pub mod process {
     /// The guard page and the stack: no program segment may touch it.
     pub const STACK_REGION: (u64, u64) =
         (STACK_TOP - (STACK_PAGES + 1) * user::PAGE_SIZE, STACK_TOP);
+    /// First mapped byte of the stack, immediately above its guard.
+    pub const STACK_BOTTOM: u64 = STACK_REGION.0 + user::PAGE_SIZE;
+
+    /// Initial 16-byte-aligned stack pointer with room for a block of
+    /// `length` bytes above it and some stack below it.
+    pub fn stack_pointer(length: u64) -> Option<u64> {
+        length
+            .checked_next_multiple_of(16)
+            .and_then(|length| STACK_TOP.checked_sub(length))
+            .filter(|&pointer| pointer > STACK_BOTTOM)
+    }
+
     /// Most pages a program's segments may use in total: 480 KiB, room for
     /// `fetch` with P-384, RSA, and the public trust anchors (114 pages).
     /// 120, not 128, keeps the largest program file below the RAM file
@@ -1205,6 +1217,8 @@ pub mod process {
     pub const MAX_PROGRAM_PAGES: u64 = 120;
     /// Largest program file `spawn` reads.
     pub const MAX_PROGRAM_BYTES: u64 = MAX_PROGRAM_PAGES * user::PAGE_SIZE;
+    /// Number of handles in one process table.
+    pub const HANDLE_SLOTS: usize = 256;
     /// Handles `spawn` can pass (one per argument register of a 1.0 program).
     pub const MAX_GRANTS: usize = 4;
     /// Longest argument string, in bytes.

@@ -832,9 +832,8 @@ Create initial thread
 Scheduler starts execution
 ```
 
-The application-facing `ProcessBuilder` is a library abstraction. The process
-loader performs the orchestration, while the kernel handles protected objects
-and execution primitives. The memory limit becomes a quota on the job.
+The loader library coordinates these operations. The kernel owns protected
+objects and execution primitives. The memory limit becomes a quota on the job.
 
 ABI 1.20 provides `process_create` for a stopped process and an empty address
 space. The creator maps memory there, creates the first thread, and starts it.
@@ -847,8 +846,14 @@ A creator can permit a running process to outlive its handles. `process_end`
 requests an end using `ADMIN`, and `process_exit_info` reports the reason after the
 reaper frees handles, mappings, and page tables. An address-space handle can
 keep the empty object alive, and its operations return `NotFound` after argument
-validation. Production launches still use `spawn`. A loader library is planned.
-It will write the handles and arguments in the start record already used by `spawn`.
+validation. Production launches use `spawn`. The `process-builder` library
+validates an ELF image before creating a process, then fills each segment through
+a private writable mapping. It removes that mapping before mapping the segment
+in the child. At start it installs grants in batches, writes their target values
+and the arguments into the start record, and starts the first thread. The builder
+ends a stopped process on failure or drop. Each committed move belongs to the
+child, including if a later batch fails. Archived ABI 1.0 images still start
+through `spawn`.
 [Delegated process control](adr/0063-delegated-process-control.md)
 
 When a thread faults, the kernel reports the fault to a handler in user space.

@@ -852,6 +852,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "process-builder"
+version = "0.8.0"
+dependencies = [
+ "abi",
+ "elf-check",
+ "user-runtime",
+]
+
+[[package]]
 name = "program-heap"
 version = "0.8.0"
 dependencies = [
@@ -1240,6 +1249,14 @@ dependencies = [
 name = "user-date"
 version = "0.8.0"
 dependencies = [
+ "user-runtime",
+]
+
+[[package]]
+name = "user-delegate-spawn"
+version = "0.8.0"
+dependencies = [
+ "process-builder",
  "user-runtime",
 ]
 

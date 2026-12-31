@@ -840,7 +840,8 @@ the `abi`/`handle-table` host tests check these rules.
   leaves every count unchanged, and a failure after validation releases what
   was created. Checked by the `elf-check` host tests and the `abi-version`,
   `elf-malformed`, and `process` cases. A creator using `process_create` supplies and
-  validates the image itself. The kernel checks the ranges and rights of its mappings.
+  validates the image itself. The process builder applies the same ELF policy and
+  byte limit before creating a child. The kernel checks the ranges and rights of its mappings.
 - **U12 — Loaded segments keep W^X and zero-fill.**
   - Each segment and the stack is a memory object of its own, which only its
     mapping keeps alive. The most that mapping can ever allow is what it allows
@@ -851,8 +852,10 @@ the `abi`/`handle-table` host tests check these rules.
     frame is the BSS.
   - No two segments share a page, and no segment touches the stack or its
     guard page.
-  - Checked by the `elf` case, which compares the hardware-level access of
-    every mapped page with the segment's permissions.
+  - The builder fills segments in private writable mappings and removes
+    each one before mapping the segment in the child.
+  - The `elf` and `delegate-spawn` cases compare the hardware-level access
+    of every mapped segment page with the segment's permissions.
 
 ## Objects and processes
 
@@ -1826,9 +1829,10 @@ cases check these rules.
   whether its parent closes the handle or not. A console claim goes with the last
   console handle that has `READ`, at the latest in the teardown (O7).
 - **R5 — Program limits are shared, not duplicated.** The stack layout,
-  program page budget, grant count, and argument length live in
-  `abi::process`. The kernel's loading policy and the host packer both use
-  them, so a program that packs is a program that loads. `abi::start` has the only code
+  program page budget, and the grant and argument limits for `spawn` live in
+  `abi::process`. The kernel, the host packer, and the builder use the shared
+  ELF policy. The builder uses an independent read-only mapping when a record
+  exceeds the longest record `spawn` puts on the stack. `abi::start` has the only code
   that writes and reads a start record, and the kernel never reads one. The runtime
   checks the whole record before it uses a part, and ends the program with 101 if a
   rule is broken.

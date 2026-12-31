@@ -59,7 +59,7 @@ pub(crate) const CAPACITY: usize = 64;
 pub(crate) const OBJECT_CAPACITY: usize = 1024;
 /// Handle slots in each process's table. The slot of a handle is its low 16 bits
 /// (H1), so any number up to 65,536 would fit.
-pub(crate) const PROCESS_HANDLES: usize = 256;
+pub(crate) const PROCESS_HANDLES: usize = abi::process::HANDLE_SLOTS;
 /// Threads that a process has at once: created, live, and stopped until the
 /// reaper has taken them.
 pub(crate) const PROCESS_THREADS: usize = 16;

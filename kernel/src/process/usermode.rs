@@ -38,6 +38,7 @@ use crate::synchronization::{Lock, LockName};
 pub(crate) const CODE_BASE: u64 = user::WINDOW_START + 0x40_0000;
 /// Top of the user stack (read + write, no-execute), shared with user code
 /// and host tools through the ABI.
+#[cfg(any(feature = "test-sched", feature = "test-user-negative"))]
 pub(crate) const STACK_TOP: u64 = abi::process::STACK_TOP;
 /// Mapped user stack pages; the page below them stays unmapped as a guard.
 pub(crate) const STACK_PAGES: u64 = abi::process::STACK_PAGES;
@@ -162,12 +163,9 @@ impl Drop for TakenStacks {
 /// [`address_space::map_new_object`].
 pub(crate) fn map_stack(space: ObjectId, length: usize) -> Result<u64, AxiomError> {
     let (guard, _) = STACK_REGION;
-    let bottom = guard + user::PAGE_SIZE;
-    let stack_pointer = (length as u64)
-        .checked_next_multiple_of(16)
-        .and_then(|length| STACK_TOP.checked_sub(length))
-        .filter(|&pointer| pointer > bottom)
-        .ok_or(AxiomError::InvalidArgument)?;
+    let bottom = abi::process::STACK_BOTTOM;
+    let stack_pointer =
+        abi::process::stack_pointer(length as u64).ok_or(AxiomError::InvalidArgument)?;
 
     let pages = Pages::new(STACK_PAGES)?;
     address_space::reserve_page(space, guard)?;

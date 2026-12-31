@@ -1,5 +1,53 @@
 # Axiom status
 
+## M41 delegated process control, step 5
+
+Complete for programs with a start record. The native process builder loads
+a checked ELF image into a stopped child and starts it with its grants and
+arguments. It discards the stopped child on failure or drop. The release
+image still launches programs through `spawn`.
+
+Changed files
+
+- `system/process/process-builder/` validates the image, maps the child, and
+  writes its start record with target-local handle values.
+- `system/process/elf-check/`, `protocols/kernel-abi/`, the kernel loader, and
+  `tools/mkinitramfs/` share the ELF policy, segment permissions, and startup
+  layout rules.
+- `kernel/src/tests/delegate_spawn.rs` and `tests/kernel/delegate-spawn/`
+  exercise the builder from ring 3. The image and serial tools include the
+  new test case.
+
+Decisions
+
+- A record up to the `spawn` limit goes on the stack. A larger one has its
+  own read-only mapping and leaves the full 64 KiB stack available.
+- Handle installation commits in batches. Copies leave the source owner
+  intact. The stopped child's teardown releases committed moves if a later
+  operation fails. No external dependency was added.
+
+Checks on arm64 macOS with QEMU 11.1.2
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and
+  `git diff --check` passed.
+- `cargo test -p process-builder -p elf-check -p abi -p mkinitramfs -p kernel
+  -p user-delegate-spawn` passed 172 host tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed.
+  It also passed with `kernel/lint-all-cases` and every kernel test feature.
+  The `x86_64-axiom-user` program step in `tools/ci.sh` passed.
+- `cargo deny check` and `tools/build-image.sh --release` passed.
+- With `AXIOM_NET_PORT=49921`, debug `tools/test-serial.sh` passed
+  `delegate-spawn delegate-end delegate-negative spawn elf elf-malformed
+  userland threads abi-version`. Release `tools/test-serial.sh --release`
+  passed `delegate-spawn spawn`. The last `delegate-spawn` runs each passed
+  11 checks in one boot. QEMU took 4.85 s in debug and 3.28 s in release.
+
+Limits. Archived ABI 1.0 programs use `spawn`. Delegated creation requires
+a start record and supplies two entry arguments. The test case uses one CPU.
+
+Next. Delegated process control tests with several CPUs have not started.
+
 ## M41 delegated process control, step 4b
 
 Complete. ABI 1.21 adds `process_install` as call 109. A caller with `WRITE`
