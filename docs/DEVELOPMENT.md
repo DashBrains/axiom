@@ -462,6 +462,10 @@ These notes cover the implementation through 0.8.0. The
   those showed `spawn` unchanged, and up to about 330 bytes more on the other paths that copy user memory or
   change a mapping. The deepest place of `spawn` is the check of the ELF file, in
   `elf_check::SegmentHeader::parse`.
+  With debug info, the address space teardown changes were checked with a stack watermark around
+  the syscall dispatch. The deepest of 92 `spawn` calls without a tick used 13,032 bytes including
+  the probe's frame. That leaves 3,352 bytes before the guard, or 2,680 after reserving the 672 bytes
+  measured earlier for a timer interrupt.
 
   | Path | Bytes |
   | --- | --- |
@@ -521,8 +525,12 @@ These notes cover the implementation through 0.8.0. The
   on kernel memory. A call can keep heap memory or a promise on its stack while
   it gives up the CPU, because a thread that has to stop unwinds (U9).
 - `objects::address_space` makes every change to a user mapping. Prepare the
-  change under `OBJECTS`, then call `Change::complete`. Nothing else may write
-  user page-table entries, because the table of ranges must agree with them.
+  change under `OBJECTS`, then call `Change::complete` without a lock. It owns one
+  reference to the target until it returns. Look up the live address space on every
+  hold. A wait for a range registers at the target. The reaper frees any ranges of an
+  ended target, and the changer releases anything it already took out of the table.
+  Only the mapping code writes user page-table entries, because the table of ranges
+  must agree with them.
 - A program finds its grants and arguments in the start record, whose address is in `rsi`.
   `process/start.rs` writes it, and `Start` in the runtime reads it. Programs of version 1.0
   get grants in `rdi`, `rsi`, `rdx`, and `rcx`, and argument bytes through `r8` and `r9`. The small
@@ -841,6 +849,10 @@ These notes cover the implementation through 0.8.0. The
   also take what another ended program had. `fpu-preempt` waits with `yield_now`
   until its programs have stopped, and reads all their pages first. `delegate-end` runs
   `family-1.0`, a program from `tests/kernel/archived` that starts itself as its child.
+  The case also gives a proxy a handle to another address space. It checks the refusal
+  before the last thread stops, the empty object after teardown, and waits at the target.
+  It holds map, protect, and unmap between groups until a replacement has the old root.
+  A separate hook pauses an unmap after it takes an object out of the target table.
 - `spawn` starts `start-report` and the archived `start-1.0`. Their entry points are not that of the
   runtime. They store all registers first, and write them into a file. The case builds the bytes of the
   record itself, and not with `abi::start`, so a mistake there shows. For the damaged records it changes

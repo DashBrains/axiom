@@ -258,29 +258,31 @@ impl Object {
         Ok(thread)
     }
 
-    /// The address space.
+    /// The live address space.
     ///
     /// # Errors
     ///
-    /// `WrongKind` for any other object.
+    /// `WrongKind` for any other object and `NotFound` after the process ends.
     pub(crate) fn as_address_space(&self) -> Result<&AddressSpace, AxiomError> {
         let Self::AddressSpace(space) = self else {
             return Err(AxiomError::WrongKind);
         };
 
+        space.check_live()?;
         Ok(space)
     }
 
-    /// The address space, to change it.
+    /// The live address space, to change it.
     ///
     /// # Errors
     ///
-    /// `WrongKind` for any other object.
+    /// `WrongKind` for any other object and `NotFound` after the process ends.
     pub(crate) fn as_address_space_mut(&mut self) -> Result<&mut AddressSpace, AxiomError> {
         let Self::AddressSpace(space) = self else {
             return Err(AxiomError::WrongKind);
         };
 
+        space.check_live()?;
         Ok(space)
     }
 

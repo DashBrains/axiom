@@ -107,7 +107,7 @@ readonly x86_session_table=(
     'msg-negative|self|batch|-|fat|-|message validation, resource limits, and cycle rules'
     'stop|self|batch|peer|fat|-|a thread stops from every wait and from the middle of a change, and leaves nothing'
     'last-close|self|batch|-|fat|-|the close of the last handle returns when the process and all that went with it are gone'
-    'delegate-end|self|batch|-|fat|-|an ended process gives back all it has, one step in each turn, and is settled last'
+    'delegate-end|self|batch|-|fat|-|process teardown, ended address spaces, and changes and waits in another process'
     'limits|self|batch|-|fat|-|programs use 256 handles each and all 1,024 objects, and the heap has no room for a process'
     'fault-wait|self|batch|-|fat|-|a program that touches an unfinished change waits, or faults at once'
     'threads|self|batch|-|fat|-|several threads in one program start, end, wait, and work beside each other'
@@ -1633,7 +1633,7 @@ check_case() {
             case "$session" in
                 stop) stop_checks=137 ;;
                 last-close) stop_checks=22 ;;
-                delegate-end) stop_checks=63 ;;
+                delegate-end) stop_checks=146 ;;
                 limits) stop_checks=41 ;;
                 fault-wait) stop_checks=31 ;;
                 threads) stop_checks=159 ;;

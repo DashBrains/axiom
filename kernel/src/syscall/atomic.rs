@@ -76,7 +76,7 @@ impl Word {
         let region = memory
             .mappings(arena)?
             .region(address)
-            .map_err(|refusal| refused(refusal.into(), memory))?;
+            .map_err(|refusal| refused(refusal.into(), memory, memory.space()))?;
         match region.usage {
             Usage::Mapped(mapping) if mapping.permissions.contains(access) => {
                 let object = arena.get(mapping.object).map_err(arena_error)?;

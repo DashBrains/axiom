@@ -145,7 +145,7 @@ pub(super) enum Stop {
     /// A page is absent. The caller waits until it arrives or is refused.
     AbsentPage,
     /// A range is in an unfinished change. The caller waits for its end.
-    ChangingRange,
+    ChangingRange(ObjectId),
     /// The call waits for an event. The round has registered for it with
     /// [`Wait::register`], unless it is input or a time. If it has checked a
     /// buffer, it has asked for [`UserMemory::settled`] before.
@@ -326,6 +326,12 @@ impl UserMemory {
     /// Ends the round, because the call waited in vain, because a page is
     /// absent, or because a range is in an unfinished change.
     pub(super) fn wait(&self) -> Stop {
+        self.wait_for_change(self.space)
+    }
+
+    /// Ends the round to wait for a changing range in `space`. A foreign
+    /// change settles before the round asks for pages of the caller's buffer.
+    pub(super) fn wait_for_change(&self, space: ObjectId) -> Stop {
         if let Some(outcome) = self.outcome {
             return outcome.into();
         }
@@ -333,10 +339,10 @@ impl UserMemory {
             return AxiomError::TimedOut.into();
         }
 
-        if self.page_absent.get() {
+        if space == self.space && self.page_absent.get() {
             Stop::AbsentPage
         } else {
-            Stop::ChangingRange
+            Stop::ChangingRange(space)
         }
     }
 
@@ -567,7 +573,7 @@ fn run<R>(
             wait.register(arena, (space, Event::Page));
             Err(Pause::Park(Block::page(deadline)))
         }
-        Err(Stop::ChangingRange) => {
+        Err(Stop::ChangingRange(space)) => {
             wait.register(arena, (space, Event::Page));
             Err(Pause::Park(Block::page(deadline)))
         }

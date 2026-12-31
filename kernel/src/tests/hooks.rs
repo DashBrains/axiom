@@ -228,6 +228,43 @@ pub(crate) fn between_groups() {
     }
 }
 
+#[cfg(feature = "test-delegate-end")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MappingPause {
+    AfterUnmapTake,
+    BeforeFinish,
+}
+
+#[cfg(feature = "test-delegate-end")]
+static MAPPING_PAUSE: Lock<Option<(usize, MappingPause)>> = Lock::new(LockName::Test, None);
+
+#[cfg(feature = "test-delegate-end")]
+static AT_MAPPING_PAUSE: AtomicBool = AtomicBool::new(false);
+
+/// Pauses the chosen thread at one point in its change, or releases it with `None`.
+#[cfg(feature = "test-delegate-end")]
+pub(super) fn hold_mapping_at(point: Option<(usize, MappingPause)>) {
+    AT_MAPPING_PAUSE.store(false, Ordering::Relaxed);
+    *MAPPING_PAUSE.lock() = point;
+}
+
+#[cfg(feature = "test-delegate-end")]
+pub(super) fn mapping_is_held() -> bool {
+    AT_MAPPING_PAUSE.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "test-delegate-end")]
+pub(crate) fn pause_mapping(point: MappingPause) {
+    let selected = Some((scheduler::current_slot(), point));
+    let is_chosen = || *MAPPING_PAUSE.lock() == selected;
+    if is_chosen() {
+        AT_MAPPING_PAUSE.store(true, Ordering::Relaxed);
+        while is_chosen() {
+            scheduler::yield_now();
+        }
+    }
+}
+
 /// The ended process whose turns the reaper skips.
 #[cfg(feature = "thread-hooks")]
 static SKIPPED: Lock<Option<ObjectId>> = Lock::new(LockName::Test, None);
@@ -345,8 +382,9 @@ impl Space {
     #[cfg(feature = "thread-hooks")]
     pub(super) fn is_changing(self, address: u64) -> bool {
         with_objects(|arena, _| {
-            let space = arena.get(self.id).expect("a live address space");
-            let space = space.as_address_space().expect("an address space");
+            let Ok(Object::AddressSpace(space)) = arena.get(self.id) else {
+                panic!("a held address space");
+            };
             space.mappings().change_at(address).is_some()
         })
     }

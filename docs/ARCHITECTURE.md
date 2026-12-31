@@ -96,15 +96,18 @@ threads. A thread that no handle names keeps running, but one that was only crea
 stops with its last handle. Each thread has a kernel stack of 16 KiB and a save area
 of 528 bytes. Both are reserved at boot, 528.5 KiB for all 32.
 
-The end of a process only marks its threads. Each one leaves its wait, unwinds
-its system call, and stops at the return to user mode. A change of a mapping that
-has begun is finished first. All waits use one loop in `objects::wait`, which
+The end of a process marks its threads and its address space. Each marked thread
+leaves its wait, unwinds its system call, and stops at the return to user mode.
+A mapping change finishes if its target lives. It gives up at the next hold if
+its target has ended. All waits use one loop in `objects::wait`, which
 checks a condition and registers the thread in one hold of the object lock. The
 reaper in `objects::reaper` runs on the kernel thread. It frees the stacks of
 stopped threads. When the last thread of a process has stopped, the reaper takes the
 process apart, whether handles to it exist or not. First the devices that it drives are
 stopped, one in each step. Then every channel end loses the rights of the process, in one hold. Then its wait sets give up their entries. Then each step
-tells those who watch one end, or closes one other handle. The address space goes last, and then the process is settled and `wait` returns.
+tells those who watch one end, or closes one other handle. The reaper frees the
+address space's page tables and mappings last. A handle or an unfinished change
+can keep the empty object alive. Then the process is settled and `wait` returns.
 Ended processes get one step each in turn. A settled process keeps only its record, which holds
 its exit. [Threads](adr/0059-threads-thread-local-storage-and-vector-state.md)
 
@@ -139,9 +142,13 @@ A program built for ABI version 1.19 can create memory objects and map, reserve,
 protect, unmap, and query ranges of its own address space. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
-The range stays marked until the change is complete, and any other call that touches
-it waits. So does a page fault, if the finished change allows the access. A protect
-first takes the lost access away in the whole range, and then gives the new access. A memory object can be granted in a message or at spawn. Both processes
+The range stays marked until the change completes or the target is torn down.
+Another call that touches it waits at the target address space. A page fault
+also waits there if the finished change allows the access. A test kernel can
+give a program a handle to another address space so the program can use the
+same mapping calls on it.
+A protect first takes the lost access away in the whole range, and then gives
+the new access. A memory object can be granted in a message or at spawn. Both processes
 can map the same frames. The mapping's maximum permissions derive from the
 receiver's handle.
 
