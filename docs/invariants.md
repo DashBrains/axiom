@@ -1040,7 +1040,9 @@ and `handles` QEMU cases check these rules.
   - A `close` of the last handle to a process returns when that process is gone,
     with each process whose last handle went with it. Then their slots, objects,
     frames, pins, and channel ends are free. A failed `spawn` waits in the same
-    way.
+    way. Two objects can go later: a device that is being reset (D11), and a closed
+    fault port that still has reports to move outward. The reaper keeps its own
+    reference to that port.
   - A process that another one dropped has a link to it. This includes one whose last
     handle was in a queue that a teardown discards. The links form a tree,
     because the kernel makes none that would close a circle. A closer that ends

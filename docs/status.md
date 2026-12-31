@@ -14,9 +14,8 @@ Changed files
 - `kernel/src/objects/`, `kernel/src/process/`, and `kernel/src/syscall/`
   integrate the fault-port state rules with handles, process teardown, checked
   user copies, and both wait APIs. `kernel/object-arena/` adds lookup by live
-  slot for tickets. `kernel/mapping-table/` distinguishes an unmap change from
-  a no-access protect change. `kernel/src/memory/heap.rs` reserves boxed
-  storage before the thread and fault records are constructed.
+  slot for tickets. `kernel/src/memory/heap.rs` reserves boxed storage before
+  the thread and fault records are constructed.
 - `kernel/src/arch/` and `kernel/src/scheduler/` save and restore the native
   frame and both segment bases, and park the stopped thread on its stack.
 - `kernel/src/tests/`, `tests/kernel/threadtest/`, and the image and serial
@@ -72,6 +71,8 @@ Verification
   non-advancing cursor, partially drained port kept at head, process settling
   with a queued wait set, receiver move via `process_install`, and receiver
   copy via legacy `send`) each failed the tenth `exceptions` boot.
+- After the merge with the wide address spaces, `exceptions`, `fault-wait`,
+  `mem-negative`, and `delegate-end` passed again in debug.
 - Hardware, ARM64 execution, and the hosted CI run remain unverified.
 
 The next step, per-address-space user ranges, remains unstarted.
