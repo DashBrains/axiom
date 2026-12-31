@@ -1,5 +1,5 @@
-//! The calls of wait sets as a program makes them, for the cases `waitset` and
-//! `timers`. No call here gives the reaper a turn.
+//! The calls of wait sets as a program makes them, for the cases `waitset`, `timers`,
+//! and `udev-set`. No call here gives the reaper a turn.
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 use crate::scheduler::{self, Block, ThreadState};
 use crate::tests::hooks::{turns_until, waits_in};
 use crate::tests::mem_client::PAGE;
+#[cfg(any(feature = "test-timers", feature = "test-waitset"))]
 use crate::tests::processes::{Link, link};
 use crate::tests::proxy::{DATA, PATH_B, Proxy, Sibling, raw};
 use crate::tests::to_usize;
@@ -148,7 +149,7 @@ impl Waiter {
     /// The tick until which it is parked.
     #[cfg(feature = "test-timers")]
     pub(super) fn parked_until(&self) -> u64 {
-        let ThreadState::Blocked(Block::Set { deadline }) = scheduler::state(self.thread.slot)
+        let ThreadState::Blocked(Block::Set { deadline, .. }) = scheduler::state(self.thread.slot)
         else {
             panic!("the thread does not wait on a set");
         };
@@ -178,6 +179,7 @@ pub(super) fn some_turns() {
 }
 
 /// New channels between two programs. The first one watches its ends.
+#[cfg(any(feature = "test-timers", feature = "test-waitset"))]
 pub(super) fn links(p: &Proxy, other: &Proxy, count: usize) -> Vec<Link> {
     (0..count)
         .map(|_| link(p.process(), other.process()))

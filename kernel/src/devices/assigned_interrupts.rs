@@ -156,7 +156,8 @@ impl Interrupts {
     #[cfg(any(
         feature = "test-udev-blk",
         feature = "test-udev-driver",
-        feature = "test-udev-negative"
+        feature = "test-udev-negative",
+        feature = "test-udev-set"
     ))]
     pub(super) fn source(&self, entry: u16) -> Option<InterruptSource> {
         self.bindings

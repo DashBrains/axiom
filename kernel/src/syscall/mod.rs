@@ -216,12 +216,28 @@ fn user_handle(raw: u64) -> Result<Handle, AxiomError> {
         .map_err(|_| AxiomError::InvalidHandle)
 }
 
-/// Runs `f` on the calling process's handle table, under the `OBJECTS` lock.
+/// Runs `f` on the calling process's handle table, under the `OBJECTS` lock. A thread
+/// that is marked gets nothing into the table any more, and takes nothing out.
+///
+/// # Errors
+///
+/// The error of `f`, and `NotFound` if the thread is marked. Its program never sees that
+/// one, because the thread stops before it returns. The call still undoes what it has
+/// done, as for every error.
 fn with_own_handles<R>(
     process: ObjectId,
     f: impl FnOnce(&mut ObjectArena, &mut ProcessHandles) -> Result<R, AxiomError>,
 ) -> Result<R, AxiomError> {
-    objects::with_objects(|arena, _| crate::process::with_handles_taken(arena, process, f))
+    #[cfg(feature = "test-smp-holds")]
+    crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Hold);
+
+    objects::with_objects(|arena, _| {
+        if scheduler::is_marked() {
+            return Err(AxiomError::NotFound);
+        }
+
+        crate::process::with_handles_taken(arena, process, f)
+    })
 }
 
 /// `sleep(duration)`: blocks for at least that many timer ticks; 0 yields. A wake

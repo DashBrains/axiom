@@ -83,11 +83,34 @@ static ROUNDS: AtomicUsize = AtomicUsize::new(0);
     feature = "test-msg-call",
     feature = "test-threads",
     feature = "test-udev-reset",
+    feature = "test-udev-set",
     feature = "test-timers",
     feature = "test-waitset"
 ))]
 pub(super) fn rounds() -> usize {
     ROUNDS.load(Ordering::Relaxed)
+}
+
+/// An action for [`after_look`] to run.
+#[cfg(feature = "test-udev-set")]
+static IN_LOOK: Lock<Option<Box<dyn FnOnce() + Send>>> = Lock::new(LockName::Test, None);
+
+/// Runs `action` in the next look of a wait at an entry, after it has read the count.
+#[cfg(feature = "test-udev-set")]
+pub(super) fn arm_look(action: impl FnOnce() + Send + 'static) {
+    // The heap comes before a lock of the tests (A6).
+    let action: Box<dyn FnOnce() + Send> = Box::new(action);
+    let old = IN_LOOK.lock().replace(action);
+    drop(old);
+}
+
+/// Called by a wait on a set after each look at an entry, with `OBJECTS` held.
+#[cfg(feature = "test-udev-set")]
+pub(crate) fn after_look() {
+    let action = IN_LOOK.lock().take();
+    if let Some(action) = action {
+        action();
+    }
 }
 
 /// Runs `action` after the next `rounds` rounds of system calls.
@@ -277,6 +300,7 @@ impl Space {
         feature = "test-msg-call",
         feature = "test-threads-negative",
         feature = "test-udev-negative",
+        feature = "test-udev-set",
         feature = "test-timers",
         feature = "test-waitset"
     ))]
@@ -405,6 +429,7 @@ pub(super) fn turns_until(mut done: impl FnMut() -> bool) -> bool {
     feature = "test-delegate-end",
     feature = "test-futex",
     feature = "test-last-close",
+    feature = "test-smp-holds",
     feature = "test-threads",
     feature = "test-threads-negative",
     feature = "test-udev-blk",
@@ -412,6 +437,7 @@ pub(super) fn turns_until(mut done: impl FnMut() -> bool) -> bool {
     feature = "test-udev-negative",
     feature = "test-udev-reset",
     feature = "test-udev-restart",
+    feature = "test-udev-set",
     feature = "test-udev-stop",
     feature = "test-waitset"
 ))]

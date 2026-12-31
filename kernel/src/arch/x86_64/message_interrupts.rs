@@ -9,13 +9,15 @@
 //! - **Masks:** the handler masks a source at the second message that nobody has
 //!   acknowledged. It reads nothing from the device. The number of the acknowledged
 //!   messages, the flag, and the mask word change in one hold of the lock of the source.
+//! - **Signals:** after the count the handler sets the bit of the source, for threads that
+//!   wait for several sources at once ([`super::interrupt_signals`]). A new count clears it.
 //! - **The lock of a source** is the only one that a handler takes, so everyone else
 //!   takes it with interrupts off, and nothing is taken after it.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::interrupts::{COM1_VECTOR, TIMER_VECTOR, interrupt_destination, is_outstanding};
-use super::{disable_interrupts, enable_interrupts, interrupts_enabled};
+use super::{disable_interrupts, enable_interrupts, interrupt_signals, interrupts_enabled};
 use crate::memory::mmio::MmioRegion;
 use crate::synchronization::{Lock, LockName};
 
@@ -230,6 +232,26 @@ impl MessageInterrupt {
 pub(crate) struct InterruptSource(u8);
 
 impl InterruptSource {
+    /// How many sources there can be. [`Self::index`] is below this.
+    pub(crate) const COUNT: usize = SLOTS;
+
+    pub(crate) fn index(self) -> usize {
+        self.0.into()
+    }
+
+    pub(super) fn at(index: usize) -> Option<Self> {
+        u8::try_from(index).ok().map(Self)
+    }
+
+    /// The number of messages, if it is above the last acknowledgment.
+    pub(crate) fn unacknowledged(self) -> Option<u64> {
+        let slot = slot(self.0);
+        slot.hold(|source| {
+            let deliveries = slot.deliveries.load(Ordering::Relaxed);
+            (deliveries > source.acknowledged).then_some(deliveries)
+        })
+    }
+
     /// Messages since the source was opened. This takes no lock.
     pub(crate) fn deliveries(self) -> u64 {
         slot(self.0).deliveries.load(Ordering::Acquire)
@@ -239,8 +261,11 @@ impl InterruptSource {
     pub(crate) fn open(self, mask: EntryMask) {
         let slot = slot(self.0);
         slot.hold(|source| {
+            // A message can come from here on. Its handler waits for this lock, so it counts
+            // after the new start.
             mask.unmask();
             slot.begin(source, Some(mask));
+            interrupt_signals::clear(self);
         });
     }
 
@@ -285,12 +310,16 @@ impl InterruptSource {
     }
 
     /// Whether the handler takes the source for masked.
-    #[cfg(any(feature = "test-udev-blk", feature = "test-udev-negative"))]
+    #[cfg(any(
+        feature = "test-udev-blk",
+        feature = "test-udev-negative",
+        feature = "test-udev-set"
+    ))]
     pub(crate) fn is_masked(self) -> bool {
         slot(self.0).hold(|source| source.is_masked)
     }
 
-    #[cfg(feature = "device-hooks")]
+    #[cfg(any(feature = "device-hooks", feature = "test-smp-ipc"))]
     pub(super) const fn vector(self) -> u8 {
         self.0
     }
@@ -317,8 +346,9 @@ pub(crate) fn message_interrupt() -> Result<MessageInterrupt, MessageInterruptEr
     }
 }
 
-/// Counts one message, and masks its source at the second one without an acknowledgment.
-/// Runs in the final interrupt gate. Returns whether a device has ever had the vector.
+/// Counts one message, masks its source at the second one without an acknowledgment, and
+/// then sets the bit of the source. Runs in the final interrupt gate. Returns whether a
+/// device has ever had the vector.
 pub(super) fn deliver(vector: u8) -> bool {
     let slot = slot(vector);
     let mut source = slot.source.lock();
@@ -335,6 +365,7 @@ pub(super) fn deliver(vector: u8) -> bool {
         mask.mask();
         source.is_masked = true;
     }
+    interrupt_signals::raise(InterruptSource(vector));
     true
 }
 
@@ -342,7 +373,8 @@ pub(super) fn deliver(vector: u8) -> bool {
 #[cfg(any(
     feature = "test-udev-blk",
     feature = "test-udev-driver",
-    feature = "test-udev-negative"
+    feature = "test-udev-negative",
+    feature = "test-udev-set"
 ))]
 pub(crate) fn bound_vectors() -> usize {
     usable()

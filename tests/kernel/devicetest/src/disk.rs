@@ -16,20 +16,20 @@ use virtio_core::{Buffer, DmaPage, MAX_QUEUE, QueueSetup, SplitQueue, Transport,
 use super::{Failure, PAGE, Registers, check, step};
 
 /// The entry of the MSI-X table that the queue uses.
-const ENTRY: u16 = 1;
+pub(super) const ENTRY: u16 = 1;
 /// The sector that the test has written, and its size.
-const SECTOR: u64 = 5;
-const SECTOR_SIZE: u32 = 512;
+pub(super) const SECTOR: u64 = 5;
+pub(super) const SECTOR_SIZE: u32 = 512;
 /// The parts of the page behind the queue: the request, its status, and a sector.
 const HEADER: usize = 3072;
 const STATUS: usize = HEADER + 16;
-const DATA: usize = 3584;
+pub(super) const DATA: usize = 3584;
 /// Buffers of a request beside its header and its status.
 const MAX_DATA: usize = MAX_QUEUE as usize - 2;
 /// A status that no disk writes.
 const NO_STATUS: u8 = 0xff;
 /// Far more than a read takes on any host.
-const PATIENCE: Duration = Duration::from_secs(20);
+pub(super) const PATIENCE: Duration = Duration::from_secs(20);
 /// What the disk does with the memory.
 const BOTH_WAYS: u32 = PIN_DEVICE_READS | PIN_DEVICE_WRITES;
 /// The words of a report before its last one, which says that the others are there.
@@ -95,7 +95,7 @@ pub(super) fn wait_in_read(
     check("a read that never ends", end, Err(AxiomError::NotFound))
 }
 
-fn map(memory: &OwnedHandle, pages: u64) -> Result<*mut u8, Failure> {
+pub(super) fn map(memory: &OwnedHandle, pages: u64) -> Result<*mut u8, Failure> {
     let object = step("the handle", memory.as_handle())?;
     let request = MapRequest {
         object: object.to_raw().into(),
@@ -112,7 +112,11 @@ fn map(memory: &OwnedHandle, pages: u64) -> Result<*mut u8, Failure> {
 }
 
 /// Pins the first pages of `memory`, one for each address.
-fn pin(device: &OwnedHandle, memory: &OwnedHandle, addresses: &mut [u64]) -> Result<(), Failure> {
+pub(super) fn pin(
+    device: &OwnedHandle,
+    memory: &OwnedHandle,
+    addresses: &mut [u64],
+) -> Result<(), Failure> {
     let result = device_pin(device, (memory, 0, BOTH_WAYS), addresses);
     step("device_pin", result)?;
     let bytes = addresses.len() * PAGE;
@@ -170,7 +174,7 @@ fn read(
     Ok((device, interrupt, seen))
 }
 
-struct Disk {
+pub(super) struct Disk {
     transport: Transport<super::Part>,
     queue: SplitQueue,
     notify: usize,
@@ -178,7 +182,7 @@ struct Disk {
 }
 
 impl Disk {
-    fn set_up(registers: &Registers, page: DmaPage) -> Result<Self, Failure> {
+    pub(super) fn set_up(registers: &Registers, page: DmaPage) -> Result<Self, Failure> {
         let different = |_| Failure::Different("the setup of the disk");
         let transport = Transport::new(registers.regions(), 8).map_err(different)?;
         transport.reset().map_err(different)?;
@@ -205,7 +209,7 @@ impl Disk {
     }
 
     /// Starts a read of the disk from `sector` on into `data`, [`MAX_DATA`] buffers at most.
-    fn begin_read(&mut self, sector: u64, data: &[Buffer]) -> Result<(), Failure> {
+    pub(super) fn begin_read(&mut self, sector: u64, data: &[Buffer]) -> Result<(), Failure> {
         const TYPE_READ: u64 = 0;
         // SAFETY: the page is this program's, and the disk has no request.
         unsafe { dma::write64(self.page, HEADER, TYPE_READ) };
@@ -237,7 +241,7 @@ impl Disk {
     }
 
     /// Looks at the queue once, because the interrupt says that the disk is done.
-    fn end_read(&mut self) -> Result<(), Failure> {
+    pub(super) fn end_read(&mut self) -> Result<(), Failure> {
         let used = self.queue.used();
         let is_done = used.is_ok_and(|used| used.is_some());
         check("the queue after the interrupt", is_done, true)?;
@@ -247,7 +251,7 @@ impl Disk {
     }
 
     /// Compares what the disk has written to the page. It has no request.
-    fn check_sector(&self) -> Result<(), Failure> {
+    pub(super) fn check_sector(&self) -> Result<(), Failure> {
         for (offset, wanted) in (DATA..DATA + SECTOR_SIZE as usize).zip(pattern()) {
             // SAFETY: the page is this program's, and the disk is done with it.
             let found = unsafe { dma::read8(self.page, offset) };

@@ -15,10 +15,11 @@ lock. This record keeps all of that and says how.
 
 | Part | State |
 | --- | --- |
-| Ticket locks with ranks, one relax function, and the checker of debug builds, for one CPU | Decided here and built. The relax function answers no request yet. The lock of the input consumer does not exist yet and gets its rank when it is built. |
-| The lock of an interrupt source with rank 9, and the count that a handler raises before it wakes an idle CPU | Built with the interrupts of [ADR 0060](0060-device-access-from-user-space.md). The bit of a source follows with the wait sets of [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md). |
+| Ticket locks with ranks, one relax function, and the checker of debug builds, for one CPU | Decided here and built. The relax function answers no request yet. |
+| The lock of an interrupt source with rank 9, and the count that a handler raises before it wakes an idle CPU | Built with the interrupts of [ADR 0060](0060-device-access-from-user-space.md). The bit of a source is built with the wait sets of [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md). |
 | Step 2 of the [order of work](#order-of-work), for one CPU: the index of a CPU in its task register, a TSS and emergency stacks for each of 8 CPUs, `CR0.WP` and the PAT, the claim and the last step, the copy of the mark, the idle mask, and work for the kernel thread | Decided here and built |
 | Step 3a, for one CPU: atomic copies and page-table entries, the two roots and the check before tables are freed, faults on old translations, and the longest holds | Decided here and built |
+| Step 3b, for one CPU: the mark and the state of the process in holds that add something, queued endpoints, console output after the hold, and the input consumer | Decided here and built |
 | The counters of requests and answers | Built and tested in the crate `cpu-state`. The kernel does not use them yet. |
 | Everything else below, unless a row names other work | Decided here, not built |
 | Run queues for each CPU, and finer locks | Later, with the performance gate, if its measurements ask for them |
@@ -78,7 +79,7 @@ from ring 3 is in thread context, because no kernel code was interrupted.
 | --- | --- |
 | Entry to the kernel | No lock. A call first decodes its arguments. |
 | A round of a call | One hold: remove old registrations, check the mark, the handles, the buffers, and the state, then take effect or register. |
-| A hold that adds a thread, a handle, or a mapping, or starts a thread | It refuses a caller with a mark. The functions that create and start a thread also refuse a process that has ended. Else a thread could start after its process was ended, and nobody would mark it. |
+| A hold that adds a thread, a handle, or a mapping, or starts a thread | It refuses a caller with a mark. The functions that create and start a thread also refuse a process that has ended. Else a thread could start after its process was ended, and nobody would mark it. [Where each one looks](#marks-and-ends-in-a-hold) is below. |
 | Copy from and to user memory | In the hold that checked the pages, through the physical alias. Taking a page away needs the lock, and its frame is freed only after a later confirmation. |
 | Device work, console output, cleanup of destroyed objects | Without the kernel lock. `console_write` copies its bytes in the hold and prints them afterward. |
 | **Handoff: park** | The last hold registers the thread. It is released. Then the thread takes the scheduler lock once, for its last look and for the switch. |
@@ -110,7 +111,7 @@ A CPU that waits for the kernel lock also waits for whatever its holder waits fo
 | Memory for an object, under `MEMORY` | 64 frames to clear, 256 KiB | 42,000 | 90,000 |
 | Release of a large object, under `MEMORY` | 4,096 of up to 131,072 frames | 529,000. All in one hold took 18.5 million. | 3.2 million |
 | Release of an address space, under `MEMORY` | 32 of up to 515 tables, with 512 entries each | 137,000. All in one hold took 2.6 million. | 1.7 million |
-| A round of `wait_set_wait` | 128 looks, and 64 events with 2 KiB to copy | 125,000 with timers that are due, and 56,000 without | 3.1 million, and 0.9 million |
+| A round of `wait_set_wait` | 128 looks, and 64 events with 2 KiB to copy. Before that, one entry for each interrupt that has its bit set | 125,000 with timers that are due, and 56,000 with channels. 260,000 with 190 interrupts, [calculated](#a-round-with-interrupts) | 3.1 million, and 0.9 million. Not measured with interrupts |
 | A change of one object with sets, such as a send | A walk of 128 entries, and one wake of up to 32 threads | 33,000 for 112 entries and 28 threads | 400,000 |
 | A send or a call that moves 8 channel ends | Walks of 2,176 entries together | Not measured at this size. The row above says 600,000. | 8 million, in the same way |
 | The end of a process | First 15 threads that never started. Then 256 handles, without a walk. Then in each hold 64 entries of a set, or one end with 128 entries. The same for a process that never had a live thread. | 41,000 | 570,000 |
@@ -129,7 +130,12 @@ the shorter ones. These came later and are short in release too:
   device. That was not measured with 256 mappings of registers.
 - The release of one pin of a device takes fewer than 1,500, and 17,000 in debug. A device has up to 32, and
   each goes in a hold of its own. An object that goes with its last pin frees its frames in the groups of the table.
-- The look for a claim on the console walks all 1,024 objects. A walk that also counts them takes 103,000.
+- The look for a claim on the console walked all 1,024 objects. It reads one number now.
+- A `write` to the console copies up to 1 KiB in its hold. The serial port is written after it, with only the
+  lock of the console, which an empty `write` does not take. A byte takes 0.26 ms at 38,400 baud, and a
+  newline goes out as two bytes. So one `write` takes up to 0.27 s without newlines, and 0.53 s with only
+  newlines. The lock is served in turn, so a CPU that prints can wait for a `write` of each other CPU,
+  [see below](#console-output). These times are calculated.
 
 **The rule.** A hold that a program can make longer than about 1 ms in release is split, and the others stay
 as they are. `device_start` is an exception until a second CPU runs. Two others were longer. The release of
@@ -153,6 +159,34 @@ numbers:
   up to 2 ms under `PCI`. It is one write to a register, and no program can make it more.
 - In debug a group of 512 entries takes 1 to 2 ms, a group of frames or tables about 3 ms, and the 514 page
   tables about 5 ms. The limit is for release.
+
+### A round with interrupts
+
+A look at an interrupt or a device takes `PCI` and searches the list of functions, of which the kernel knows
+up to 128. An interrupt then takes the lock of its source as well. The look returns the count for the event, so
+a round looks once at each entry. A release kernel was measured with two disks and all ten interrupts that they
+can have, and with 11 functions, of which the disks were the last two:
+
+| Part of a round | Instructions |
+| --- | --- |
+| A round without entries | 1,121 |
+| One interrupt with its bit set, which goes onto the ready list | 293 |
+| One look at an interrupt | 553 |
+| One event of an interrupt, beside its look | 381 |
+| The state of a device alone, which is part of the look | 44, and 7 more for each function before it |
+| The whole round with ten messages and ten events | 13,393 |
+
+The most follows from these. There are 190 vectors for devices, so 190 bits, then 128 looks and 64 events. With
+128 functions and every device at the end of the list, a look costs 840 more. Together that is 260,000
+instructions. The wake of up to 32 threads comes on top once and is less than the 33,000 of the row on a change of
+one object. The round with ten events took at least 22 µs, so 1.6 ns for each instruction. At that speed the
+largest round takes 0.4 ms. This is below the limit, so each look takes `PCI` by itself. One hold of `PCI`
+for the whole round would save the locks and not the searches.
+
+**A wait that step 5a has to look at.** A step of a reset holds `PCI` without `OBJECTS`. On one CPU no round runs
+beside it. With a second one, a round that looks at an interrupt or a device can wait for such a step, and
+meanwhile it holds the kernel lock. One write to a register took up to 2 ms there in emulation, as said above.
+`interrupt_wait` has the same wait.
 
 ### `device_start` before a second CPU
 
@@ -575,13 +609,42 @@ ranges under ADR 0060 change the copy too.
 The ranges are read after "loading" and "has" are stored, so a CPU that a request misses reads them after
 they changed. An answer that comes while the CPU waits for the scheduler lock only sets the flag again.
 
+### Marks and ends in a hold
+
+The end of a process sets the marks of its threads in the hold that ends it. So a thread that finds no mark in a
+hold belongs to a process that has not ended, and a hold that adds something for its caller needs only this one look.
+Three functions look. A call has no look of its own for such a hold. Only `memory_create` also looks while it clears
+pages, so that a thread that has to stop does not clear the rest:
+
+| Hold | Who looks | What the call does then |
+| --- | --- | --- |
+| A round | The start of every round, before its first check | It ends, and gives back what it holds |
+| Another hold on the caller's own handle table | The one function for these holds, before the call sees the table | It undoes its work as for any refusal. The program never sees the error, because the thread stops first. |
+| The hold in which `spawn` makes the child | The function that makes a process. The kernel thread has no mark. | It releases the pages, the address space, and the stack |
+| A thread is created or started, by a call or by `spawn` | One of the above, and then the function that creates or starts a thread looks at the state of its process | It gets `NotFound`, and nothing has changed |
+
+Holds without a look only take something away, or finish what has begun: the later holds of a change of a mapping,
+the return of a call record, the store of a file's position, wakes, and every release. There is one exception.
+`spawn` makes and fills the address space of the child before the hold that makes the process, without a look. No
+other thread can reach these objects, and they are given back if that hold refuses. **A call may not clean up
+through the function for its own handle table**, because a marked thread does not get in.
+
+The mark of the caller says nothing about another process. So a hold that adds something to another process has to look
+at the state of that one. What the teardown of that process or its marked thread gives back by itself needs no look: a
+message in its queue, or a reply in its call record. The functions that create and start a thread do it already,
+although every caller names its own process or a new child today.
+
 ### Endpoints in a queue that is released
 
 An endpoint counts as queued until the hold that drops the reference its message owned, not only until
 its message leaves the queue. So X5 keeps refusing another endpoint in its queue, at most 32 handles can
 be there, and the bound of 63 in X2 stays. One place, the release of a reference, ends the count. It
-serves the queues of a closed endpoint of either kind, unread messages, and replies that a call or a send
-gives back.
+serves the queues of a closed endpoint of either kind, unread messages, and a reply that a call gives back.
+The reference carries a flag that says whether a queue has held it. A reply that a send discards has never been in
+a queue, so its endpoints were never counted.
+
+The count of the other side, how many endpoints a queue holds, falls when the queue is detached. That is right,
+because nothing can be added to that queue any more.
 
 ## File calls
 
@@ -611,6 +674,27 @@ could keep every CPU from the owner. S4, S6, and U9 name this exception.
 A new owner that was asleep runs at the latest after one round of a CPU, and all others wait behind it.
 `spawn` reads its program by the same rules. `net_send` and the network driver keep a short lock.
 
+## Console output
+
+The bytes of one `write` are printed without a break, because the lock of the console is held for all of them. The
+output of one thread keeps its order, because its call returns after the last byte. The writes of threads on two CPUs
+can come in either order, also if one hold came before the other. A program that prints a line in several writes can
+find those of others in between, as it can today. After the hold nothing stops the output: not a `close` of the handle,
+and not the end of the process. So a last line can appear after the end, but not after the process is settled, because
+its thread has not stopped before.
+
+**The kernel thread can wait here.** It takes the same lock to print a line, such as the end of a service, an echo
+of the shell, or a device that is stuck. With 8 CPUs up to 7 writes of 0.53 s can be ahead of it, which is
+3.7 s for each line. It holds no lock meanwhile, but no ended process is settled, no `close` or `wait` for one returns,
+and no device is reset. On one CPU no `write` is under way when the kernel thread runs, so nothing waits today.
+**Before the other CPUs run threads (step 6), this is settled.** Two ways are open:
+
+- Release the lock between parts of a long `write`. Then the kernel thread waits for one part of each other CPU. The
+  bytes of one `write` can have others in between.
+- The kernel thread puts its lines into a buffer, and whoever has the console empties it. Then it does not wait, and a
+  `write` stays whole. The buffer needs a limit and a rule for a line that finds it full, and a panic has to print
+  what is in it.
+
 ## Console input
 
 The interrupt handler of the boot CPU stores bytes, and one consumer at a time takes them, under the lock
@@ -618,6 +702,11 @@ of the input. A byte belongs to whoever has claimed the input. A program claims 
 back, under the kernel lock and the lock of the input. The kernel's shell looks at the claim under the
 lock of the input each time it takes a byte. A blocking `read` that finds no byte, because another thread
 took it, waits again and never returns 0 for that.
+
+The lock of the input holds the number of processes with a claim, so no look needs the kernel lock or a walk. A
+claim is a value in the process, and its drop lowers the number. A process claims the input when one of its threads
+waits in `read`, as before. So the kernel's shell can take a byte before the first wait of a program, unless the
+program is the shell's own child.
 
 ## Devices
 
@@ -713,12 +802,13 @@ These [invariants](../invariants.md) change with the step that makes them untrue
 | I2 | Bring-up of the other CPUs after the final IDT |
 | I5, C6 | A panic and a restart halt the others first |
 | I7, S2, S4 | The claim and the last step. A mark looks at every return to user mode. |
-| C1 | Input from the boot CPU's handler, one consumer at a time, and who owns a byte |
+| C1 | Input from the boot CPU's handler, one consumer at a time, and who owns a byte (built) |
 | G4 | Confirmation after the last group and without a lock, not in the hold |
 | U4 | Ports open only at the return to user mode |
 | U7, U8 | Copies of memory that changes, and faults on old translations (built) |
 | S6, U9 | The park that a mark does not end |
-| X2, X5, O4 | When an endpoint counts as queued |
+| X2, X5 | When an endpoint counts as queued (built) |
+| U9, O6, S8 | What a marked thread and an ended process still get (built) |
 | O7 | What nudges the boot CPU for the reaper |
 | S7, S8 | 8 idle contexts. Calls run at the same time. |
 | V4, V5, V15, D4, D6 | Turns, reserved slots, the undoing of an `open`, and the restart |
@@ -748,9 +838,9 @@ Every case passes with one CPU after each step, and each step is right without t
 | 3a | Atomic copies and entries, the two roots and the check before tables are freed, faults on old translations, the longest holds | `memory/`, `arch/x86_64/paging.rs`, `objects/address_space.rs`, `syscall/user_memory.rs`, `scheduler/` |
 | 3b | The mark and the state of the process in holds that add something, the mark at every return (built with ADR 0050), queued endpoints, console output after the hold, console input | `process/`, `objects/mod.rs`, `ipc/`, `syscall/`, `console/` |
 | 4 | Turns, the park that a mark does not end, reserved slots for `open`, a change and its sync in one turn, `reboot` with the turn | `filesystem/`, `syscall/fs.rs`, `devices/block.rs`, `objects/mod.rs`, `wait.rs`, `reaper.rs`, `scheduler/mod.rs`, `process/loader.rs`, `console/shell.rs`, `kernel/object-arena/` |
-| 5a | First `device_start` is split or shown to be short, see [below](#device_start-before-a-second-cpu). Then MADT entries, the five frames, start page, bring-up, comparison, nudge, the halt for a panic and for `reboot`. The other CPUs idle and run no thread. The harness sets the CPU thread mode. | `kernel/acpi-tables/`, `arch/x86_64/`, `memory/mod.rs`, `boot/mod.rs`, `console/shell.rs`, `tools/qemu-env.sh` |
+| 5a | First `device_start` is split or shown to be short, see [below](#device_start-before-a-second-cpu). The wait of a round for a step of a reset is looked at, see [A round with interrupts](#a-round-with-interrupts). Then MADT entries, the five frames, start page, bring-up, comparison, nudge, the halt for a panic and for `reboot`. The other CPUs idle and run no thread. The harness sets the CPU thread mode. | `kernel/acpi-tables/`, `arch/x86_64/`, `memory/mod.rs`, `boot/mod.rs`, `console/shell.rs`, `tools/qemu-env.sh` |
 | 5b | Confirmation, the answer in the relax function, the end of a change. A hook loads a test root on another CPU. | `arch/x86_64/paging.rs`, `memory/`, `objects/address_space.rs`, `synchronization/`, `kernel/cpu-state/` |
-| 6 | The other CPUs run threads. The five cases below, and the suite with four CPUs. CI time is measured here, and then its budget is set. | `scheduler/`, `tests/`, `tools/`, `.github/` |
+| 6 | First the wait of the kernel thread for the console is settled, see [Console output](#console-output). Then the other CPUs run threads. The five cases below, and the suite with four CPUs. CI time is measured here, and then its budget is set. | `scheduler/`, `console/`, `tests/`, `tools/`, `.github/` |
 | 7 | The run under KVM, and what it finds | `docs/`, `tools/` |
 
 The direct ports get their rule in 5b, or in step 6 of ADR 0060 if that comes later. Step 5a needs only 1
@@ -772,6 +862,7 @@ and 2, so it can come before 3 and 4. A step with new cases also changes `kernel
 
 | Decision | Owner | Deadline |
 | --- | --- | --- |
+| Whether a long `write` to the console is split, or the kernel thread prints through a buffer | Step 6 | Before the other CPUs run threads |
 | Run queues for each CPU, a queue lock, page lists in requests | Performance gate | With its measurements |
 | Affinity, and whether a wake or a device interrupt takes the CPU from a program | Jobs and quotas | Before the freeze |
 | A limit above 8, x2APIC mode, comparison of the MTRRs | First real hardware | Before that support |
@@ -837,6 +928,13 @@ see that no page is found through the root before the first table goes, that eac
 translation counts its calls. The emulator drops the translation at the fault itself, as Intel's CPUs do, so
 no case fails if only the instruction in that function is missing.
 
+Step 3b has built the case `smp-holds` for one CPU. It has the rows above on a thread that is created or started
+beside the end of its process, on the release of an endpoint, and on two threads that read the console, in place of
+`smp` and `smp-ipc`. The last step of `spawn` beside the end of the parent is checked too. Hooks mark a thread
+or end its process directly before ten kinds of hold, and stop a release between its queue and its references.
+They take a byte between the look and the read of a program, and claim the input between two bytes of the
+kernel's shell. The longest list of a release is counted, and it reaches 63.
+
 The older cases run with four CPUs too. Blocked receive, exit, faults, and teardown run with one and four.
 `acpi-tables` gets host tests with short, repeated, disabled, and too many entries.
 
@@ -871,8 +969,10 @@ missing request, but it does not show store reordering or real timing.
 
 ### Not checked
 
-- Real hardware, KVM, and an AMD CPU. Steps 1, 2, and 3a have been built in the kernel, and they ran on one
+- Real hardware, KVM, and an AMD CPU. Steps 1, 2, 3a, and 3b have been built in the kernel, and they ran on one
   CPU. What needs a second one is shown by hooks, by the models, and by host tests on real threads.
+- That the lock of the input keeps two consumers apart. Only the code shows it: on one CPU nothing runs between the
+  load and the store of the position in the ring.
 - That the copies and the entries are atomic. A case shows that a copy does not come back to a word and that a
   change keeps the bits of a walker. A torn access, or an order that only ARM64 needs, would not show. The case
   splits a copy in two to write in the middle, so that the program writes inside the instruction is not shown.

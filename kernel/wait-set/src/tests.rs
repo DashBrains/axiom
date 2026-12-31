@@ -53,6 +53,12 @@ impl World {
         Conditions::from_bits(watch.conditions?.bits() & holding)
     }
 
+    /// The same with the value of an event, which is the number of the object here.
+    fn look(&mut self, watch: Watch) -> Option<(Conditions, u64)> {
+        let conditions = self.holds(watch)?;
+        Some((conditions, watch.object.to_raw().into()))
+    }
+
     fn add(&mut self, id: ObjectId, watch: Watch) -> Option<u64> {
         let holds = self.holds(watch).is_some();
         add(self, id, (watch, holds))
@@ -78,7 +84,7 @@ impl World {
         let now = self.now;
         let mut scan = Scan::start(self, (id, now));
         while events.len() < count {
-            let Some(found) = scan.find(self, |world, watch| world.holds(watch)) else {
+            let Some(found) = scan.find(self, Self::look) else {
                 break;
             };
             events.push(found);
@@ -92,7 +98,7 @@ impl World {
     fn scan(&mut self, id: ObjectId, count: usize) -> (Vec<(u64, u32)>, usize) {
         let (events, looks) = self.scan_all(id, count);
         let events = events.into_iter().map(|found| match found.news {
-            News::Holds(conditions) => (found.entry, conditions.bits()),
+            News::Holds { conditions, .. } => (found.entry, conditions.bits()),
             News::Due(_) => panic!("no timer was added"),
         });
         (events.collect(), looks)
@@ -263,13 +269,16 @@ fn a_paused_entry_hears_nothing_and_a_change_replaces_its_conditions() {
     assert!(!world.set(SET).has_ready());
     world.raise(object(1), 2);
     let mut scan = Scan::start(&mut world, (SET, 0));
-    let found = scan.find(&mut world, |world, watch| world.holds(watch));
+    let found = scan.find(&mut world, World::look);
     assert_eq!(
         found,
         Some(Found {
             key: 7,
             entry,
-            news: News::Holds(Conditions::WRITABLE)
+            news: News::Holds {
+                conditions: Conditions::WRITABLE,
+                value: object(1).to_raw().into(),
+            }
         })
     );
 
@@ -329,6 +338,25 @@ fn an_entry_goes_with_its_handle_and_its_owner() {
     world.raise(object(1), 1);
     assert_eq!(world.entries(SET, 64), [stays]);
     assert_eq!(world.entries(other_set, 64), [others]);
+}
+
+#[test]
+fn the_only_entry_of_an_object_names_its_set() {
+    let other_set = ObjectId::from_raw(11);
+    let mut world = World::with_set(4);
+    world.make((other_set, OWNER), 4);
+    let paused = Watch {
+        conditions: None,
+        ..reading(1)
+    };
+
+    for set in [SET, other_set] {
+        assert_eq!(world.watchers(object(1)).first_set(), None);
+        let entry = world.add(set, paused).expect("room");
+        assert_eq!(world.watchers(object(1)).first_set(), Some(set));
+        assert!(remove(&mut world, (set, entry)));
+    }
+    assert_eq!(world.watchers(object(1)).first_set(), None);
 }
 
 #[test]

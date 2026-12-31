@@ -145,7 +145,8 @@ impl MessageTable {
     #[cfg(any(
         feature = "test-udev-blk",
         feature = "test-udev-driver",
-        feature = "test-udev-negative"
+        feature = "test-udev-negative",
+        feature = "test-udev-set"
     ))]
     pub(super) fn is_masked(&mut self, entry: u16) -> bool {
         self.table.read32(usize::from(entry) * 16 + 12) & 1 != 0

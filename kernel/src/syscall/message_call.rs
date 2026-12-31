@@ -22,6 +22,7 @@ use crate::ipc::{
 };
 use crate::objects::wait::{CallError, Event};
 use crate::objects::{self, arena_error, drop_reference};
+use crate::process::with_handles_taken;
 use crate::scheduler::{self, Block};
 
 const ACCESS: Access = Access::new(ObjectKind::Channel, Rights::READ.union(Rights::WRITE));
@@ -412,14 +413,20 @@ fn deliver(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Result<
     Ok(())
 }
 
+/// Takes the call back. A thread that is marked does this too, because nobody does it for
+/// a stopped one.
 #[inline(never)]
 fn finish(caller: ObjectId, thread: ObjectId) {
-    let result = with_own_handles(caller, |arena, handles| {
-        Ok(calls::take(arena, thread, handles))
+    let taken = objects::with_objects(|arena, _| {
+        with_handles_taken(arena, caller, |arena, handles| {
+            Ok::<_, AxiomError>(calls::take(arena, thread, handles))
+        })
     });
-    let Ok(Some(owner)) = result else {
+    let Ok(Some(owner)) = taken else {
         panic!("finishing thread lost its call")
     };
+    #[cfg(feature = "test-smp-holds")]
+    crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Release);
     let [call] = owner.as_ref();
     for reference in call.references() {
         objects::release_handle(reference);

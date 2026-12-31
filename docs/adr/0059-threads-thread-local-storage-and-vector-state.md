@@ -685,7 +685,9 @@ These points are right on one CPU, because kernel code is not preempted. Several
 - **Endpoints in a queue that is released.** An endpoint leaves the queue of another one in one
   hold, and its own reference is dropped in a later one. Another CPU can put handles into its queue
   in between. The bound of 63 has to hold for that order too. The same is true of the handles of a
-  reply that a call or a send gives back.
+  reply that a call gives back. A reply that a send discards was never in a queue, so there is nothing
+  to keep. [ADR 0062](0062-several-cpus.md#endpoints-in-a-queue-that-is-released) has the rule, and it
+  is built.
 
 ## Tests and evidence
 

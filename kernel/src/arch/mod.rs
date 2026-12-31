@@ -79,7 +79,10 @@ pub(crate) use self::machine::{TICK_HZ, start_interrupts};
 /// CPU still has a message of it to take. An `InterruptSource` counts the messages of one
 /// vector. The backend masks it through its `EntryMask` if nobody acknowledges them. Its
 /// operations take the lock of the source, with IRQs off, and no other one. The count is
-/// read without a lock.
+/// read without a lock. A `SourceSet` is for a wait that watches several sources. The
+/// backend has a bit for each one, which the handler sets after the count.
+#[cfg(target_arch = "x86_64")]
+pub(crate) use self::machine::interrupt_signals::SourceSet;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::message_interrupts::{
     EntryMask, InterruptMessage, InterruptSource, MessageInterrupt, MessageInterruptError,
@@ -91,7 +94,8 @@ pub(crate) use self::machine::message_interrupts::{
     any(
         feature = "test-udev-blk",
         feature = "test-udev-driver",
-        feature = "test-udev-negative"
+        feature = "test-udev-negative",
+        feature = "test-udev-set"
     )
 ))]
 pub(crate) use self::machine::message_interrupts::bound_vectors;

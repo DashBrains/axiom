@@ -102,7 +102,7 @@ impl Pages {
 
     /// Whether every byte of the pages, which no page table shows, is `byte` (test
     /// kernels).
-    #[cfg(feature = "test-udev-blk")]
+    #[cfg(any(feature = "test-udev-blk", feature = "test-udev-set"))]
     pub(crate) fn is_filled_with(&self, byte: u8) -> bool {
         let mut memory = MEMORY.lock();
         let Some(memory) = memory.as_mut() else {

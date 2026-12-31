@@ -6,7 +6,7 @@ use alloc::{boxed::Box, vec::Vec};
 use handle_table::Access;
 use object_arena::ObjectId;
 
-use super::{Payload, Transfer, endpoint, endpoint_mut};
+use super::{Payload, Transfer, count_endpoints, endpoint, endpoint_mut};
 use crate::objects::{HandleRef, ObjectArena, ProcessHandles};
 use crate::scheduler::{self, ThreadSet, clock};
 
@@ -172,7 +172,7 @@ impl Call {
             Phase::Waiting | Phase::Failed | Phase::Delivered => &[],
         };
         core::iter::once(HandleRef::new(self.end, Rights::NONE))
-            .chain(handles.iter().map(|transfer| transfer.reference()))
+            .chain(handles.iter().map(|transfer| transfer.queued_reference()))
     }
 }
 
@@ -204,7 +204,8 @@ pub(crate) fn get_mut(arena: &mut ObjectArena, thread: ObjectId) -> &mut Call {
 
 /// Takes the call from its thread, whether it has a reply or not. A reply that
 /// comes later finds an abandoned entry. The returned owner frees the payload,
-/// and gives the references to release, after the hold of `OBJECTS`.
+/// and gives the references to release, after the hold of `OBJECTS`. The endpoints in a
+/// reply count as queued until then.
 pub(crate) fn take(
     arena: &mut ObjectArena,
     thread_id: ObjectId,
@@ -222,7 +223,7 @@ pub(crate) fn take(
                 entries.abandon(call.id, thread_id);
             }
         }
-        Phase::Arrived(reply) => leave_reply(arena, call.end, reply),
+        Phase::Arrived(reply) => leave_end(arena, call.end, reply),
         Phase::Failed | Phase::Delivered => {}
     }
     for token in call.slots.iter_mut().filter_map(Option::take) {
@@ -231,16 +232,20 @@ pub(crate) fn take(
     Some(owner)
 }
 
+/// The endpoints in a reply that is delivered are in the table of the caller now.
 pub(crate) fn leave_reply(arena: &mut ObjectArena, end: ObjectId, reply: &Reply) {
-    let mut count = 0;
     for transfer in reply.handles() {
         if let Some(carried) = endpoint_mut(arena, transfer.id) {
             carried.leave_queue();
-            count += 1;
         }
     }
+    leave_end(arena, end, reply);
+}
+
+/// The endpoint `end` of the call does not hold the endpoints in the reply any more.
+fn leave_end(arena: &mut ObjectArena, end: ObjectId, reply: &Reply) {
     if let Some(end) = endpoint_mut(arena, end) {
-        end.remove_holds(count);
+        end.remove_holds(count_endpoints(reply.handles()));
     }
 }
 

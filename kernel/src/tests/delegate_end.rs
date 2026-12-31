@@ -344,14 +344,14 @@ fn console_reader(c: &mut Checks) {
     });
     let is_kept = console::input_available();
     c.check("the kernel shell leaves the input to a program that has read it")
-        .equals((is_kept, process::console_input_claimed()), (true, true));
+        .equals((is_kept, console::is_input_claimed()), (true, true));
 
     p.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
     let end = clock::ticks() + PATIENCE_TICKS;
     executor.run_until(|| !console::input_available() || clock::ticks() > end);
     c.check("and gets it after the end, although nobody has waited for that")
         .equals(
-            (console::input_available(), process::console_input_claimed()),
+            (console::input_available(), console::is_input_claimed()),
             (false, false),
         );
 }

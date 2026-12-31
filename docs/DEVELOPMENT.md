@@ -149,7 +149,7 @@ made-up device and clock, and holds the tests of every check.
 
 ### Device access cases
 
-Run `tools/test-serial.sh udev-reset udev-stop udev-restart udev-blk udev-driver udev-negative` to exercise the
+Run `tools/test-serial.sh udev-reset udev-stop udev-restart udev-blk udev-driver udev-set udev-negative` to exercise the
 calls for devices through ring 3. The cases have the two disks of `device-reset`. The first one has an
 MSI-X table of 12 entries, which is more than the 8 interrupts that a device can have.
 `udev-negative` also has a VirtIO entropy device that says it is one of several
@@ -208,6 +208,15 @@ up to the ones that a case watches, and counts how many of these are among them.
 
 `arch::testing::send_message` sends a message of a vector from the CPU to itself. It stands for one that a
 device had on its way. A device cannot be stopped at the right moment for that.
+
+`udev-set` puts the same disk and its interrupt in wait sets. The hook `arm_look` runs an action once,
+directly after a round has looked at an entry, with the kernel lock held. A message there comes after the look at the count.
+`send_in_place` in `sets.rs` sends one and spins until the handler has counted it, because nothing else can run at that point.
+The hook must not take a lock or allocate, so make everything before it is armed. Most checks wait until a thread is parked and then
+read which sources its park watches. A message that is lost leaves the thread parked, and the case fails when its
+turns run out. A check that needs the disk itself waits until the disk has finished, and gives up after a time that
+fails the case. `devicetest` with one memory object takes `set` behind the number of the disk. It pins its page as in `udev-blk`, and then waits for a channel, a timer, its disk, and the
+interrupt in one set.
 
 `udev-restart` starts the kernel shell beside a program that drives a disk, and the runner
 types `reboot`. A hook in `arch::reboot` prints whether bus mastering is on directly before the
@@ -431,7 +440,9 @@ These notes cover the implementation through 0.8.0. The
   only that checks the order. The reaper frees a user thread's ring-0 stack from the
   kernel thread after the thread has stopped. Keep syscall scratch buffers within
   the 16 KiB kernel stack budget. Current paths use at most two 256-byte paths, a
-  1,024-byte I/O buffer, or one 1,514-byte frame. Message payloads and the reply of
+  1,024-byte I/O buffer, or one 1,514-byte frame. If a call uses a buffer for one kind
+  of object only, put that part into a function that is not inlined, as `write_console`
+  is. Then the other kinds do not carry the buffer. Message payloads and the reply of
   a `channel_call` use heap memory. Work for a stopped thread or an ended process
   belongs in a step of the reaper, and never on top of a call of another process.
   These are the deepest stacks measured in debug on QEMU, from the top of the stack.
@@ -441,8 +452,12 @@ These notes cover the implementation through 0.8.0. The
   lowest changed word after it. It skipped calls in which the clock advanced, unless they had the same
   depth in each run. It also skipped calls in which a test hook ran, because a hook can run a whole
   second call on the same stack. The page fault was not measured with the others. `spawn` and the
-  timer interrupt were measured again with the start record and the common frame of all entries. The
-  other rows are older, also than the atomic copies and page-table entries. A comparison before and after
+  timer interrupt were measured again with the start record and the common frame of all entries.
+  `write` was measured again when its part for the console got a function of its own. Its deepest path
+  in debug is a file on the FAT32 volume, with the 6,920 bytes of the table and 8,416 with debug
+  info. In release that path takes 3,088 bytes. There the console is deeper, with up to 3,848, because
+  its buffer stays on the stack until the bytes are printed.
+  The other rows are older, also than the atomic copies and page-table entries. A comparison before and after
   those showed `spawn` unchanged, and up to about 330 bytes more on the other paths that copy user memory or
   change a mapping. The deepest place of `spawn` is the check of the ELF file, in
   `elf_check::SegmentHeader::parse`.
@@ -457,8 +472,8 @@ These notes cover the implementation through 0.8.0. The
   | `channel_send` that discards a reply with the last handle to such a file | 8,120 |
   | `rename` on the FAT32 volume, into a directory that has to grow | 7,960 |
   | `protect` | 7,456 |
-  | `write` | 7,032 |
   | `close` that writes a changed file to the FAT32 volume | 7,016 |
+  | `write` | 6,920 |
   | `channel_create` | 6,856 |
   | `mkdir` on the FAT32 volume | 6,712 |
   | `read` | 6,504 |
@@ -773,6 +788,11 @@ These notes cover the implementation through 0.8.0. The
   real interrupt. CPU 1 never runs. A check sets its bit in the idle mask and counts its nudges. Most
   checks stop the timer, so a lost wake hangs the case until the limit of the harness. The boot CPU never
   nudges itself for the kernel thread, so the case counts the calls of `work_for_kernel_thread`.
+- `smp-holds` has one CPU too. `at` in `kernel/src/tests/smp_holds.rs` is called before a hold of a call
+  that has no rounds, before a release, before a `write` prints, and before a reader takes a byte. A check
+  plans one action for one thread at one of these points, after a number of times there. If a call gets one
+  more hold before that point, the number in the check changes with it. Write a new hold on the caller's
+  handle table with `with_own_handles`, which refuses a marked thread, and never use it to clean up.
 - `smp-unmap` boots seven times, also with the number of a step. It has one CPU, and hooks do what another one
   would do: change a mapping between a fault and the first hold of its handler, set the accessed and the dirty
   bit between a load and a store of an entry, and write to a page after a chosen word of a copy. That write
@@ -848,7 +868,7 @@ These notes cover the implementation through 0.8.0. The
   which a thread is parked, which shows a wrong deadline before it passes. A new wait can get a
   timer that a program has just added, so add several timers that are due before a thread waits. The
   jobs of the program run while the clock does, and check nothing that depends on how fast.
-- `waitset` and `timers` share the calls in `kernel/src/tests/set_client.rs`.
+- `waitset`, `timers`, and `udev-set` share the calls in `kernel/src/tests/set_client.rs`.
 - `waitset` drives the calls through proxies in `kernel/src/tests/waitset/`. It counts the looks
   that a wait takes with a hook in `syscall/wait_set.rs`, so a scan of the whole set fails without
   a time limit. It runs the reaper one step at a time to see how many entries each hold takes out.

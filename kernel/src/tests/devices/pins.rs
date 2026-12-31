@@ -101,7 +101,7 @@ impl NewOwner {
         self.taken
     }
 
-    #[cfg(feature = "test-udev-blk")]
+    #[cfg(any(feature = "test-udev-blk", feature = "test-udev-set"))]
     pub(super) fn fill(&mut self, byte: u8) {
         let content = alloc::vec![byte; to_usize(PAGE)];
         for page in &mut self.pages {
@@ -109,7 +109,7 @@ impl NewOwner {
         }
     }
 
-    #[cfg(feature = "test-udev-blk")]
+    #[cfg(any(feature = "test-udev-blk", feature = "test-udev-set"))]
     pub(super) fn is_filled_with(&self, byte: u8) -> bool {
         self.pages.iter().all(|page| page.is_filled_with(byte))
     }

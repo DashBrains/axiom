@@ -681,6 +681,13 @@ was late gets one event with the number of times it missed, and the interval
 does not shift. Timers and channels take turns, so neither can hold up the other.
 [Timers](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#timers)
 
+A driver adds its device and the interrupts of the device to the same set as its clients. An event of an
+interrupt has the count of its messages and comes again until the driver has acknowledged that count.
+Once the use of the device has ended, the event has the count 0. A device has an event when its reset is over
+and the memory that it had pinned has been given back. One that does not confirm its reset is stuck. It has
+an event too, and keeps that memory.
+[Interrupts](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#interrupts)
+
 ABI 1.6 adds `channel_call` for request and reply protocols. The kernel
 reserves reply memory and handle slots before it queues the request.
 It assigns a request ID and restores the caller's ID on delivery. The
@@ -867,16 +874,17 @@ Axiom begins with a small collection of explicit scheduling classes.
 | Background | Low-priority maintenance |
 | Idle | Opportunistic workloads |
 
-The scheduler supports multiple CPU cores and CPU affinity. Today it runs on one core. Its
-data, its switch, the copies of user memory, and the changes of page tables are ready for up to 8. NUMA awareness and
+The scheduler supports multiple CPU cores and CPU affinity. Today it runs on one core. These parts
+are ready for up to 8: its data and its switch, the copies of user memory, the changes of page tables,
+the end of a process beside the calls of its threads, and the console input. NUMA awareness and
 priority inheritance are goals without a planned release. Axiom promises no hard real-time guarantee
 before one is proven.
 
 The kernel starts with one lock around its shared state. That lock is never
 held across a blocking path, a page fault, a wait for a pager, or a wait for
 another CPU. Measurements decide whether it is split later. Today `OBJECTS` is this
-lock, and small locks of its own guard memory, the heap, the scheduler, devices, and the
-file system, all in one order.
+lock. Memory, the heap, the scheduler, devices, the file system, the console output, and whoever
+takes the console input have small locks of their own, all in one order.
 [Several CPUs behind one kernel lock](adr/0062-several-cpus.md) describes the design.
 
 One architectural decision is **not to allow arbitrary external code to
@@ -1232,8 +1240,8 @@ The kernel provides controlled mechanisms for:
 The kernel can assign a device today, map its registers for the driver, deliver
 its interrupts, and pin memory for it. When the use ends, it takes the registers
 and interrupts away, resets the device, and only then lets go of the memory. Only
-test images use this. One of them has a driver for a VirtIO disk, a program with only its device and
-the channel of its client. Ports come next
+test images use this. One of them has a driver for a VirtIO disk. While serving its client, it holds
+its device, the interrupt, and the client channel. Ports come next
 ([ADR 0060](adr/0060-device-access-from-user-space.md)).
 
 A driver receives the authority needed to operate its assigned device.

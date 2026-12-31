@@ -136,6 +136,7 @@ readonly x86_session_table=(
     'udev-stop|self|batch|-|fat|-|one process drives a device, which ends with a stop, its last handle, or its driver'
     'udev-blk|self|batch|-|fat|-|the driver of a disk takes its interrupts and pins its memory, also if it is killed in a read'
     'udev-driver|self|batch|-|fat-rw|-|a program drives a disk for its client, through bad requests, kills, bad answers, and 50 rounds'
+    'udev-set|self|batch|-|fat|-|one wait set for a device, its interrupts, a channel, and a timer, also across the end of a use'
     'udev-restart|self|restart|-|fat|-|a restart turns bus mastering off in every device that a program had'
     'udev-negative|self|batch|-|fat|-|the device calls refuse bad arguments, busy and unsupported functions, and full tables in order'
     'fat|self|batch|-|fat|-|the read-only FAT32 volume at /disk from ring 3, with counts at baseline'
@@ -186,6 +187,7 @@ readonly x86_session_table=(
     'exceptions-7|self|step|-|-|-|boot 7: so does a double fault'
     'exceptions-8|self|step|-|-|-|boot 8: the handler of an NMI cannot go back to a program'
     'exceptions-9|self|step|-|-|-|boot 9: a debug trap at the return to a program panics'
+    'smp-holds|self|batch|-|fat-rw|-|marks and ends directly before a hold, endpoints in a queue that is released, and the bytes of the console'
     'smp-ipc|self|batch|-|-|-|wakes, marks, and ends at each point of a switch and of the idle steps'
     'smp-unmap|self|step|-|-|-|boot 1: faults on old translations, entries and memory that change meanwhile, and the roots of a CPU'
     'smp-unmap-2|self|step|-|-|-|boot 2: an entry with more access than its record panics'
@@ -1243,11 +1245,18 @@ check_case() {
         exceptions-7) expect_one_panic 'EXCEPTION: DOUBLE FAULT, ip 0x8000400[0-9a-f]{3}, .*' ;;
         exceptions-8) expect_one_panic 'a return to ring 3 from an emergency stack \(E10\)' ;;
         exceptions-9) expect_one_panic 'EXCEPTION: DEBUG, error 0x0, .*' ;;
+        smp-holds)
+            expect_status "$status_success"
+            expect_lines 'KERNEL PANIC' 0
+            expect_lines '^smp-holds: written after the end$' 1
+            expect_lines '^smp-holds: .* ok$' 27
+            expect_lines '^test smp-holds: 27 checks passed$' 1
+            ;;
         smp-ipc)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^smp-ipc: .* ok$' 21
-            expect_lines '^test smp-ipc: 21 checks passed$' 1
+            expect_lines '^smp-ipc: .* ok$' 22
+            expect_lines '^test smp-ipc: 22 checks passed$' 1
             ;;
         smp-unmap)
             expect_status "$status_success"
@@ -1549,8 +1558,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 23
             expect_lines '^test abi-version: 23 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.19, this kernel has 1\.18$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.18$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.20, this kernel has 1\.19$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.19$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1978,6 +1987,12 @@ check_case() {
             expect_lines '^panicked' 0
             host_check clean
             host_compares_copies
+            ;;
+        udev-set)
+            expect_status "$status_success"
+            expect_lines '^udev-set: .* ok$' 112
+            expect_lines '^test udev-set: 112 checks passed$' 1
+            expect_lines '^devicetest: ' 0
             ;;
         udev-restart)
             # The reset ends QEMU with -no-reboot.

@@ -69,6 +69,7 @@ mod cpu_data;
     feature = "test-threads",
     feature = "test-udev-negative",
     feature = "test-udev-reset",
+    feature = "test-udev-set",
     feature = "test-user-copy",
     feature = "test-timers",
     feature = "test-waitset"
@@ -84,6 +85,7 @@ mod device_reset;
     feature = "test-udev-reset",
     feature = "test-udev-negative",
     feature = "test-udev-restart",
+    feature = "test-udev-set",
     feature = "test-udev-stop"
 ))]
 mod devices;
@@ -170,7 +172,9 @@ mod memory;
     feature = "test-msg-negative",
     feature = "test-msg-call",
     feature = "test-shm-negative",
+    feature = "test-smp-holds",
     feature = "test-threads",
+    feature = "test-udev-set",
     feature = "test-timers",
     feature = "test-waitset"
 ))]
@@ -245,12 +249,18 @@ mod service_ipc;
 pub(crate) use service_ipc::stop::after_call_commit;
 #[cfg(feature = "test-services")]
 mod services;
-#[cfg(any(feature = "test-timers", feature = "test-waitset"))]
+#[cfg(any(
+    feature = "test-timers",
+    feature = "test-udev-set",
+    feature = "test-waitset"
+))]
 mod set_client;
 #[cfg(any(feature = "test-shm", feature = "test-shm-negative"))]
 mod shm;
 #[cfg(feature = "test-shm-negative")]
 mod shm_negative;
+#[cfg(feature = "test-smp-holds")]
+pub(crate) mod smp_holds;
 #[cfg(feature = "test-smp-ipc")]
 pub(crate) mod smp_ipc;
 #[cfg(feature = "test-smp-lock")]
@@ -446,6 +456,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-udev-driver") as usize
     + cfg!(feature = "test-udev-negative") as usize
     + cfg!(feature = "test-udev-stop") as usize
+    + cfg!(feature = "test-udev-set") as usize
     + cfg!(feature = "test-udev-restart") as usize
     + cfg!(feature = "test-fat-write") as usize
     + cfg!(feature = "test-edit") as usize
@@ -483,6 +494,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-smp-lock") as usize
     + cfg!(feature = "test-cpu-data") as usize
     + cfg!(feature = "test-exceptions") as usize
+    + cfg!(feature = "test-smp-holds") as usize
     + cfg!(feature = "test-smp-ipc") as usize
     + cfg!(feature = "test-smp-unmap") as usize;
 const _: () = match SELECTED_CASES {
@@ -592,6 +604,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     devices::negative::run();
     #[cfg(feature = "test-udev-stop")]
     devices::stop::run();
+    #[cfg(feature = "test-udev-set")]
+    devices::sets::run();
     #[cfg(feature = "test-fat")]
     fat::run();
     #[cfg(feature = "test-fat-write")]
@@ -666,6 +680,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     cpu_data::run();
     #[cfg(feature = "test-exceptions")]
     exceptions::run();
+    #[cfg(feature = "test-smp-holds")]
+    smp_holds::run();
     #[cfg(feature = "test-smp-ipc")]
     smp_ipc::run();
     #[cfg(feature = "test-smp-unmap")]

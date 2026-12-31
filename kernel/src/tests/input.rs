@@ -40,7 +40,7 @@ pub(super) fn run() -> ! {
     }
     let quiet = scheduler::switch_ins(slot) - before;
     assert_eq!(quiet, 0, "blocked reader switched in without input");
-    assert!(crate::process::console_input_claimed());
+    assert!(crate::console::is_input_claimed());
     println!("input: reader blocked, {quiet} switch-ins over {QUIET_TICKS} ticks");
 
     // The shell runs while the reader waits; the input is the reader's.

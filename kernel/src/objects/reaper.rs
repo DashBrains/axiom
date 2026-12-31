@@ -41,7 +41,8 @@ use object_arena::ObjectId;
 
 use super::{
     HandleRef, Object, ObjectArena, Process, ProcessState, Released, arena_error, assert_unwatched,
-    conditions, device, drop_reference, release_in, release_object, wait_set, with_objects,
+    conditions, device, drop_reference, release_in, release_object, update_input_claim, wait_set,
+    with_objects,
 };
 use crate::ipc::{self, Endpoint};
 use crate::process::usermode;
@@ -345,7 +346,8 @@ fn release_handle(arena: &mut ObjectArena, id: ObjectId, next: usize) -> (Releas
     };
 
     if access.kind == ObjectKind::Console {
-        process(arena, id).update_console_claim();
+        let process = process(arena, id);
+        update_input_claim(&mut process.input_claim, &process.handles);
     }
     let reference = HandleRef::new(object, access.rights);
     let part = release_in(arena, reference, Some(id));

@@ -12,7 +12,7 @@ pub struct Version {
 
 /// The version of this crate: what a kernel built with it serves, and what a
 /// program built with it records.
-pub const CURRENT: Version = Version::new(1, 18);
+pub const CURRENT: Version = Version::new(1, 19);
 
 /// The version of a program without a note, and of every program built
 /// before notes existed: the calls below [`crate::syscall::PROVISIONAL`].
@@ -116,7 +116,7 @@ mod tests {
         );
         assert_eq!((NOTE.name_size, NOTE.descriptor_size, NOTE.kind), (6, 8, 1));
         assert_eq!(NOTE.name, *b"Axiom\0\0\0");
-        assert_eq!((NOTE.major, NOTE.minor, NOTE.flags), (1, 18, 0));
+        assert_eq!((NOTE.major, NOTE.minor, NOTE.flags), (1, 19, 0));
     }
 
     #[test]
@@ -184,6 +184,6 @@ mod tests {
     fn this_crate_serves_itself_and_archived_programs() {
         assert!(CURRENT.serves(CURRENT));
         assert!(CURRENT.serves(LEGACY));
-        assert_eq!(CURRENT.to_string(), "1.18");
+        assert_eq!(CURRENT.to_string(), "1.19");
     }
 }

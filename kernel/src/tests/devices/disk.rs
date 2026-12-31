@@ -83,7 +83,8 @@ pub(super) fn bars(place: Place) -> [u32; BARS.len()] {
 #[cfg(any(
     feature = "test-udev-blk",
     feature = "test-udev-driver",
-    feature = "test-udev-negative"
+    feature = "test-udev-negative",
+    feature = "test-udev-set"
 ))]
 pub(super) fn physical(place: Place) -> u64 {
     let [.., low, high] = bars(place);
@@ -97,7 +98,11 @@ pub(super) fn activity(place: Place) -> u32 {
 }
 
 /// Whether the device sends messages, as the control word of its MSI-X capability says.
-#[cfg(any(feature = "test-udev-blk", feature = "test-udev-negative"))]
+#[cfg(any(
+    feature = "test-udev-blk",
+    feature = "test-udev-negative",
+    feature = "test-udev-set"
+))]
 pub(super) fn takes_messages(place: Place) -> bool {
     const CAPABILITIES: u8 = 0x34;
     const MSIX: u8 = 0x11;
@@ -116,7 +121,11 @@ pub(super) fn takes_messages(place: Place) -> bool {
 }
 
 /// Pages in the kernel's window for device memory.
-#[cfg(any(feature = "test-udev-blk", feature = "test-udev-driver"))]
+#[cfg(any(
+    feature = "test-udev-blk",
+    feature = "test-udev-driver",
+    feature = "test-udev-set"
+))]
 pub(super) fn mapped_pages() -> u64 {
     let stats = crate::memory::stats().expect("memory stats");
     stats.mmio_pages

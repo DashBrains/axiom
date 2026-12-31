@@ -806,7 +806,8 @@ pub(crate) fn take_pin(address: pci::Address) -> Option<Pin> {
 #[cfg(any(
     feature = "test-udev-blk",
     feature = "test-udev-driver",
-    feature = "test-udev-negative"
+    feature = "test-udev-negative",
+    feature = "test-udev-set"
 ))]
 pub(crate) fn interrupt_entry(
     address: pci::Address,
