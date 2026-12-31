@@ -134,7 +134,7 @@ instruction, and the kernel looks only at the copy, so the program can also chan
 it. File calls and frame sends do their device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.17 can create memory objects and map, reserve,
+A program built for ABI version 1.18 can create memory objects and map, reserve,
 protect, unmap, and query ranges of its own address space. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -343,11 +343,18 @@ scheduler checks, so a message between the check and the park is not lost. The v
 comes back after the reset of the device, once the CPU has no message of it left to take.
 [Interrupts](adr/0060-device-access-from-user-space.md#interrupts)
 
+ABI 1.18 adds `device_pin`. The driver names whole pages of a memory object, and gets one address for
+each page to write into its device. The registry entry of the device then holds a reference to the
+object. So the frames stay in place when the driver unmaps them, closes the handle, or ends. The kernel
+thread drops the references after a confirmed reset and its fence, one in each hold. A stuck device keeps
+its pins, and the next reset that is confirmed releases them. No call releases a pin earlier.
+[Memory for the device](adr/0060-device-access-from-user-space.md#memory-for-the-device)
+
 `device_start` also turns MSI-X and bus mastering on, and the end of the use turns both off in its first
 hold. **Without an IOMMU, a driver can then make its device read and write all memory**, that of the kernel
 included, and raise any interrupt. The kernel trusts it with the whole machine and says so in the boot
-log. No call names memory to a device yet, so nothing keeps a page of the driver while a request is under
-way. [Trust](adr/0060-device-access-from-user-space.md#trust-without-an-iommu)
+log. The pins protect the next owner of the memory from a request that is under way, and from nothing that
+the driver does with another address. [Trust](adr/0060-device-access-from-user-space.md#trust-without-an-iommu)
 
 `wait_any` watches up to eight read handles on channels or the network device. It takes
 ticks from now. The kernel keeps it for programs of version 1.0, and the runtime does not offer it.

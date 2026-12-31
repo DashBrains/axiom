@@ -108,6 +108,14 @@ impl MemoryObject {
         }
     }
 
+    /// The pages of the object itself. `None` if it shows registers.
+    pub(super) const fn pages(&self) -> Option<&Pages> {
+        match &self.backing {
+            Backing::Pages(pages) => Some(pages),
+            Backing::Registers(_) => None,
+        }
+    }
+
     pub(crate) const fn registers(&self) -> Option<&Registers> {
         match &self.backing {
             Backing::Pages(_) => None,

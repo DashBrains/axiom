@@ -1,9 +1,9 @@
-//! Devices that a program can use: the rights, states, and record of the calls
+//! Devices that a program can use: the rights, states, and records of the calls
 //! from [`crate::syscall::DEVICE_INFO`] on (ADR 0060). All of them are
 //! provisional.
 //!
-//! The numbers 92, 93, and 96 are kept for the calls that give a driver ports and
-//! memory for its device. Until they exist they answer like any unknown number.
+//! The numbers 92 and 96 are kept for the calls that give a driver ports. Until they
+//! exist they answer like any unknown number.
 
 use crate::Rights;
 use crate::record::{Reader, Writer};
@@ -39,6 +39,13 @@ pub const BAR_PREFETCHABLE: u32 = 4;
 /// Interrupts that one device can have. The kernel counts the entries of its interrupt
 /// table that ever had one in this use, so a closed interrupt still counts.
 pub const MAX_INTERRUPTS: usize = 8;
+
+/// [`PinRequest::access`]: the device reads the memory. The memory handle needs `READ`.
+pub const PIN_DEVICE_READS: u32 = 1;
+/// [`PinRequest::access`]: the device writes the memory. The memory handle needs `WRITE`.
+pub const PIN_DEVICE_WRITES: u32 = 2;
+/// Bytes that one [`PinRequest`] can name: 512 pages.
+pub const MAX_PIN_LENGTH: u64 = 512 * crate::user::PAGE_SIZE;
 
 /// Bytes of configuration space that a driver can read.
 pub const CONFIG_SIZE: u32 = 256;
@@ -116,7 +123,9 @@ pub struct DeviceInfo {
     /// A [`DeviceState`].
     pub state: u32,
     pub flags: u32,
-    /// Bytes of memory that the device may use.
+    /// Bytes that `device_pin` has pinned and that no reset has released yet. A page in
+    /// two pins counts twice. A device whose use is over shows 0, and a stuck one still has
+    /// them.
     pub pinned: u64,
     pub reserved: u64,
     pub bars: [BarInfo; BAR_COUNT],
@@ -170,6 +179,53 @@ impl DeviceInfo {
     }
 }
 
+/// The memory that `device_pin` gives to a device.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PinRequest {
+    /// The memory object's handle, widened.
+    pub memory: u64,
+    /// Where the pages start in the object, a multiple of the page size.
+    pub offset: u64,
+    /// Whole pages, at most [`MAX_PIN_LENGTH`].
+    pub length: u64,
+    /// The address of one `u64` for each page. The kernel writes there what the program
+    /// tells the device: the address of the first byte of the page, as the device sees
+    /// it. Two pages beside each other can have addresses that are not.
+    pub addresses: u64,
+    /// [`PIN_DEVICE_READS`], [`PIN_DEVICE_WRITES`], or both.
+    pub access: u32,
+    /// 0.
+    pub flags: u32,
+}
+
+impl PinRequest {
+    pub const SIZE: usize = 40;
+
+    pub fn encode(&self) -> [u8; Self::SIZE] {
+        let mut record = Writer::new();
+        record.long(self.memory);
+        record.long(self.offset);
+        record.long(self.length);
+        record.long(self.addresses);
+        record.word(self.access);
+        record.word(self.flags);
+        record.finish()
+    }
+
+    pub fn decode(bytes: &[u8; Self::SIZE]) -> Self {
+        let mut record = Reader::new(bytes);
+        Self {
+            memory: record.long(),
+            offset: record.long(),
+            length: record.long(),
+            addresses: record.long(),
+            access: record.word(),
+            flags: record.word(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::mem::offset_of;
@@ -208,6 +264,8 @@ mod tests {
         assert_eq!([FLAG_ISOLATED, FLAG_COHERENT], [1, 2]);
         assert_eq!([BAR_MEMORY, BAR_IO, BAR_PREFETCHABLE], [1, 2, 4]);
         assert_eq!(CONFIG_SIZE, 256);
+        assert_eq!([PIN_DEVICE_READS, PIN_DEVICE_WRITES], [1, 2]);
+        assert_eq!(MAX_PIN_LENGTH, 2 << 20);
     }
 
     #[test]
@@ -257,5 +315,32 @@ mod tests {
         assert_eq!(info.bars[5].flags, 0x8c8b_8a89);
         assert_eq!(info.bars[5].reserved, 0x908f_8e8d);
         assert_eq!(info.encode(), image);
+    }
+
+    #[test]
+    fn the_pin_request_layout_is_fixed() {
+        assert_eq!(size_of::<PinRequest>(), PinRequest::SIZE);
+        assert_eq!(
+            [
+                offset_of!(PinRequest, memory),
+                offset_of!(PinRequest, offset),
+                offset_of!(PinRequest, length),
+                offset_of!(PinRequest, addresses),
+                offset_of!(PinRequest, access),
+                offset_of!(PinRequest, flags),
+            ],
+            [0, 8, 16, 24, 32, 36]
+        );
+
+        // Every byte of the image counts up from 1.
+        let image: [u8; PinRequest::SIZE] =
+            core::array::from_fn(|index| u8::try_from(index + 1).expect("a small record"));
+        let request = PinRequest::decode(&image);
+        assert_eq!(request.memory, 0x0807_0605_0403_0201);
+        assert_eq!(request.offset, 0x100f_0e0d_0c0b_0a09);
+        assert_eq!(request.length, 0x1817_1615_1413_1211);
+        assert_eq!(request.addresses, 0x201f_1e1d_1c1b_1a19);
+        assert_eq!((request.access, request.flags), (0x2423_2221, 0x2827_2625));
+        assert_eq!(request.encode(), image);
     }
 }

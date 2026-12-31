@@ -18,9 +18,10 @@ When the driver ends, the kernel stops and resets the device before the pinned m
 | --- | --- |
 | The registry with its owners, the checks of groups, pages, and ports, the ranges of the firmware tables, the steps of a confirmed reset | Decided here and built. The kernel's own drivers use the registry. |
 | The devices root and the device objects, `device_info`, `device_assign`, `device_wait`, the first reset, the stuck state and its second try, the last handle | Built. Only test images hand out the root. |
-| `device_start`, `device_stop`, `device_config_read`, the teardown for a device without pins, bus mastering off at a restart | Built. `device_start` turns on memory decoding, I/O decoding if [all ports are safe](#groups), MSI-X with every entry masked, and bus mastering. |
+| `device_start`, `device_stop`, `device_config_read`, the teardown, bus mastering off at a restart | Built. `device_start` turns on memory decoding, I/O decoding if [all ports are safe](#groups), MSI-X with every entry masked, and bus mastering. |
 | `device_memory`, uncached mappings of registers, and their withdrawal | Built, with the number 91 in ABI version 1.15. |
 | Interrupt objects for the entries of a device's MSI-X table, the mask in the handler, and vectors in reuse | Built, with the numbers 94 and 95 in ABI version 1.17. A wait set does not take one yet. |
+| `device_pin`, and the release of the pins in the teardown | Built, with the number 93 in ABI version 1.18 |
 | Everything else below, unless a row names other work | Decided here, not built |
 | Translation, interrupt remapping, and the hardware fence | Later, with the IOMMU work |
 | Guards, and the charge for pinned memory | Later, with revocation domains and with jobs and quotas |
@@ -241,8 +242,9 @@ name.
 
 | Event | Effect on the pin |
 | --- | --- |
-| The driver unmaps the range or closes the memory handle | None. The pin holds a reference to the object. |
+| The driver unmaps or protects the range, or closes the memory handle | None. The pin holds a reference to the object. |
 | The driver ends, or the device is stopped | Released by the last step of the teardown |
+| The reset is not confirmed | None. The device is stuck, and the pin stays until a later reset is confirmed, also if no handle is left. |
 | The machine restarts or powers off | The kernel first turns bus mastering off for every assigned device. It leaves a device alone that has not answered since the start of its reset. The first step of that reset has turned bus mastering off already. |
 
 **There is no unpin call yet.** Without an IOMMU the kernel cannot check that the device has
@@ -250,7 +252,14 @@ finished with one buffer, only that the whole device is reset. A driver pins its
 uses them again. The IOMMU work can add the call, because it can take a translation away.
 
 **Limits**, which are not part of the interface: 32 pins for each device, 512 pages for each pin,
-4,096 pages for each device. The jobs work replaces the last one with a charge.
+4,096 pages for each device. The jobs work replaces the last one with a charge. A page counts once
+for each pin that has it, so a page in two pins counts twice, in `DeviceInfo` too. A pin of more than
+512 pages is `InvalidArgument`, like any other number that is not accepted. Whoever pins 32 times or
+4,096 pages gets `OutOfMemory` for the next pin.
+
+**A pin keeps the whole object.** Its reference is one to the memory object, so a pin of one page keeps
+all frames of that object, even if every handle and mapping has gone. A driver takes an object of its own
+for what it gives to a device.
 
 ## Interrupts
 
@@ -458,7 +467,7 @@ the steps, in the order of ADR 0049.
 | 3 Stop | Steps 1 to 3 of the reset | 1 s |
 | 4 Reset | Steps 4 to 7 of the reset | 1.12 s |
 | 5 Fence | Read configuration space once more. All earlier writes of the device are in memory when the answer arrives. With an IOMMU: remove the translations, invalidate, and drain, also if step 4 failed. | One access now. The IOMMU work sets its own. |
-| 6 Release | Give back the pins, one reference at a time, and the vectors. The state becomes ended. | 32 references |
+| 6 Release | Give back the pins, one reference in each hold, until the tick count has changed. The next turn goes on. Then the vectors come back, and the state becomes ended. | 32 references |
 
 **Memory is used again only after step 5.** A device can still write while the kernel stops it. In
 QEMU a read that was under way landed in its buffer during the stop or the reset.
@@ -541,10 +550,10 @@ It is no protection against the driver.
 | `DeviceInfo` | Flag 1 is clear. It needs translation **and** interrupt remapping, because translation alone does not stop a forged vector. |
 
 `device_start` turns bus mastering on, so all of this holds from that call to the end of the use.
-**No call names memory to a device yet.** Until `device_pin` exists, nothing keeps a page of a driver
-until the fence, and a request that is under way when the driver ends can write into memory that has a
-new owner. So a driver must not give its device an address before that step. The program and the test
-kernel that do it in `udev-blk` wait for the end of every request first.
+**The pins keep a request that is under way inside the memory of its driver.** It can write there until
+the reset, and nobody else gets these frames before the fence. That holds for every address that the
+driver has from `device_pin`. It does not hold for one that a driver made up or changed. The device then
+reads or writes that memory, whoever owns it.
 
 The strict profile will refuse `device_assign` with `Unsupported` if this flag is clear.
 
@@ -812,16 +821,16 @@ it.
 
 Of `udev-blk`, the rows about waits, the mask, the unmask, and the entry that is opened again are
 built. So are those about the recorded steps, with the return of the vectors as one of them, and
-about the next driver, with 12 rounds. The rows about `/disk`, about the driver that is killed with a
-read under way, and the 50 rounds come with pins and the first driver. Until then the test kernel
-starts most of the reads with the kernel's own code for the disk, and one program, `devicetest`, reads
-a sector by itself.
+about the next driver, with 12 rounds. The row about the driver that is killed with a read under way is
+built too. The rows about `/disk` and the 50 rounds come with the first driver. Until then the test
+kernel starts most of the reads with the kernel's own code for the disk. One program, `devicetest`, reads a
+sector by itself. It gets every address that it gives to the disk from `device_pin`.
 
 | Case | Check | Change that must fail it | What QEMU cannot show |
 | --- | --- | --- | --- |
 | `device-reset` | The kernel's disk cannot be claimed twice or reset. Two disks that nobody owns are reset. Each reset is confirmed, and the settings are back. The first disk has forgotten its queue, and it works again with its content. Nobody can claim or reset a function during its reset. With a hidden confirmation the reset has failed, and a second one succeeds. The MSI-X table is mapped once, and in one page with its pending bits. | No owner check, a reset without an owner, a BAR not restored, a time limit taken for a confirmation, or a table mapped at each use | A device that fails, or that shares a page with another one. The host tests cover them. |
 | `udev-blk` | The driver writes and reads the second disk with MSI-X while a program uses `/disk`. Afterward the image has the right content. | A pin that gives a wrong address | |
-| `udev-blk` | The disk is slowed, and the driver is killed with a read under way. The kernel fills the freed frames with a pattern at once. After 4 seconds the pattern is unchanged. | Frames free while bus mastering is on | That the reset and the fence are needed. Bus mastering off is enough there. |
+| `udev-blk` | The disk is slowed, and the driver is killed with a read under way. No handle or mapping of the memory is left, and its frames stay out of use until the fence. Then the kernel fills them with a pattern at once. After 4 seconds the pattern is unchanged. | Frames free before the fence | That the reset and the fence are needed. Bus mastering off is enough there. |
 | `udev-blk` | The kernel records each step of the teardown. The release asserts that steps 1 to 5 of the same teardown came before it, once each and in order, with a confirmed reset. | Any step left out or moved | |
 | `udev-blk` | A new driver gets the disk and works. 50 rounds leave every count as it was, the pages of the kernel's window for device memory included. | BARs not restored, a table mapped again, a vector or a reference lost | |
 | `udev-blk` | A hook raises the interrupt after the check of the count, when the thread is registered and has not parked yet. The wait returns at once. | A park that does not look at the count | |
@@ -831,10 +840,12 @@ a sector by itself.
 | `udev-blk` | A masked entry is closed and opened again 200 times. Each time it delivers and stops at 2. An old handle is closed after a new driver has opened the same entry, which still delivers. A hook sends a stray message to a free vector. | A new vector each time, an old acknowledgment or flag, a mask of the new owner's entry, or a panic | A message that is late by itself |
 | `udev-reset` | A hook hides the confirmation and clears the BARs. The device is stuck with its frames, `close` of the driver returns, and all handles go. After the hook ends, `device_assign` frees the frames and gives a working device. | A time limit taken for a confirmation, pins that only a handle can reach, or checks that read the device again | A device that fails |
 | `udev-reset` | A handle to the stuck object is kept. It reads stuck with its bytes, and ended with 0 from the second try on, also while a new driver runs. | The state or the bytes of the group on a device handle | |
+| `udev-reset` | A driver ends, and its device gets stuck with pinned pages. A second try takes them over and gets stuck too, and then every handle goes. The kernel finds none of the frames free after either. The third try, with a confirmed reset, frees them all, one in each turn, before the device is ready. | Pins released after a failed reset, forgotten by a new assignment, or left in a device that is ready | A device that writes meanwhile |
 | `udev-reset` | The last handle goes while preparing, ready, stuck, and ended, and with a dropped message. Each release returns before a reset ends, the trace shows one reset at a time, and the count of objects is as before. | A second reset, a teardown inside the release, or an object that stays | |
 | `udev-reset` | A hook keeps transactions pending until the test ends it. Meanwhile 20 processes start and end. With no program running, the kernel counts a halt in each tick. | A kernel thread that waits inside a step, or a device that counts as work | |
 | `udev-stop` | Bus mastering is on in a running device. `device_stop` by the driver and by another process, the last handle, and each end of the driver find bus mastering off when they return, with no step of a reset done. | Bus mastering left on, or a teardown that waits for a tick first | DMA under way. `udev-blk` has it. |
-| `udev-stop` | The kernel records the close, the end of the withdrawal, the start of the reset, the restored BARs, the fence, and the release. Each teardown has all six once and in this order. | Any step left out or moved | Step 6 with pins, which come later. `udev-blk` has it with vectors. |
+| `udev-stop` | The kernel records the close, the end of the withdrawal, the start of the reset, the restored BARs, the fence, and the release. Each teardown has all six once and in this order. | Any step left out or moved | Step 6 with vectors. `udev-blk` has it. |
+| `udev-stop` | A device has 32 pins of memory without a handle or a mapping, and one interrupt. After a stop, the last handle, and the end of the driver, the kernel takes every free frame before the reset is over, and none of these is among them. They are free after the fence. The kernel thread releases one pin in each turn. The device stays in its state until the last one is gone, and only then its vector comes back. | Pins released before the reset or forgotten at the end of the driver, all of them in one turn, or a device or a vector that is free before the pins are gone | A device that writes then |
 | `udev-stop` | `device_stop` while preparing, before the reset starts and after it, and while ready, stopping, stuck, and ended. The driver ends before, in, and after its `device_start`. The process has settled while its device is still stopping, and another process waits for the device. | A second reset inside the first, a device that keeps a driver that is gone, or an end that waits for the device | |
 | `udev-stop` | The reaper takes one step at a time at the end of a driver with two devices, and another process looks at its channel after each step. The first device stops, then the second one, and then the channel is closed. | Both devices in one step, or a stop after the loss of the channel | |
 | `udev-stop` | The kernel does what it does before a restart, once while the first reset has not begun and once in its silence. Bus mastering is on both times. It goes off the first time, and nothing touches the device the second time. | Every preparing device left alone, or none | A device that is hurt by an access in its silence. The host tests report one. |
@@ -842,6 +853,7 @@ a sector by itself.
 | `udev-stop` | An ordinary program uses every call through the runtime, writes and reads a register of the disk, and ends as the driver of a device with its registers mapped. | A wrapper with a wrong number or argument | |
 | `udev-restart` | The machine restarts while one device runs and another one is stuck, both with bus mastering on. A hook reads the command registers directly before the reset of the machine. Both are off, and the kernel's own disk is as before. | The step left out, only for running devices, or for every device | A device that writes during the restart |
 | `udev-negative` | Each failure row, pairs where the first wins, and each limit. A hook makes the device refuse a value of `device_start` and of `interrupt_create`. | A row or a limit left out, or rows in another order | A BAR without an address, and a firmware table that cannot be read. The host tests cover them. |
+| `udev-negative` | A pin of a part of an object gives the addresses of its frames in order, also for pages that no program has touched and for a second pin of the same pages. It outlives a protect, an unmap, and a close. While `device_pin` waits for a page, the device stops, the handle of the memory or of the device closes, or the addresses are unmapped. The next round reports that, and nothing is pinned. An object with two pins stays with its program after the end of the device, in the same pages, until the program closes it. | Another page, an effect before the last check, a handle that only the first round looks up, a pin without a reference, or one that drops two | |
 | `udev-negative` | A table that a hook puts in RAM is `Unsupported`, and one that a hook makes too long for the kernel's window has no room. Without a free object, the first assignment leaves the mapping once, and the next one takes it. After a refused `interrupt_create` the kernel takes the same vector next. | One result for both, a table mapped at each try, or a refused vector that counts as used | |
 | `udev-negative` | The page of BAR 1 with the MSI-X table is refused, and so is the page after the last one of BAR 4. | No check in the call | The other pages. This table and its pending bits share one, and the firmware gives each BAR its own. The host tests cover them. |
 | `udev-negative` | The test kernel reads the page table entries of a register range, after a map and after a protect from no access: uncached and not executable. It does the same for a part of a BAR, of an object, and of a mapping, and for a map in groups of one page. A register range as a buffer and as a word is refused, and so is its handle in a message. | A mapping with the normal mode, also after a protect, one that shows another page, or a buffer in device memory | The effect of a cached mapping |

@@ -1229,8 +1229,9 @@ The kernel provides controlled mechanisms for:
   reached only through a mediated kernel call.
 
 The kernel can assign a device today, map its registers for the driver, deliver
-its interrupts, and take all of it away before it resets the device. Only test
-images use this. Memory for the device and ports come next
+its interrupts, and pin memory for it. When the use ends, it takes the registers
+and interrupts away, resets the device, and only then lets go of the memory. Only
+test images use this. Ports come next
 ([ADR 0060](adr/0060-device-access-from-user-space.md)).
 
 A driver receives the authority needed to operate its assigned device.

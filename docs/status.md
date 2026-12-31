@@ -1,5 +1,106 @@
 # Axiom status
 
+## M40 device access, step 5
+
+Complete. The driver of a device can give memory to it. `device_pin` pins whole pages of a memory object and
+returns one address for each page, which the driver writes into its device. The memory stays with the device as
+long as the device could still write to it. An unmap, a protect, a close of the handle, and the end of the driver
+change nothing about that. The kernel releases the memory after a confirmed reset and its fence. The ABI version is
+1.18.
+
+Until now a request that was under way when a driver ended could write into memory that already had a new owner.
+That can no longer happen with memory from `device_pin`. A device that does not confirm its reset keeps its
+memory, also without a handle. The next assignment takes the memory over, and a confirmed reset frees it.
+
+**Without an IOMMU, a driver is still trusted with the whole machine.** Nothing stops it from giving its device
+another address. Only test images hand out devices.
+
+Changed files:
+
+- `protocols/kernel-abi/` has the number 93, `PinRequest`, both kinds of access, the limit of 512 pages, and version
+  1.18. `runtime/native/src/devices.rs` has the function.
+- `kernel/src/devices/pins.rs` is new and has the pins of one device. `registry.rs` keeps them in the entry of the
+  device, checks a new one, and gives them back after the reset. `information.rs` shows their bytes, and `reset.rs`
+  records the release of the last one in test kernels.
+- `kernel/src/objects/device.rs` takes a reference for each pin, and the kernel thread drops them.
+  `memory_object.rs` shows the pages of an object.
+- `kernel/src/syscall/device.rs` has the call, and `mod.rs` its number.
+- `kernel/src/tests/devices/pins.rs` and `pin_rows.rs` are new. The first has what the cases share, and the second is
+  a part of `udev-negative`. `interrupts.rs`, `reset.rs`, `stop.rs`, `negative.rs`, `mod.rs`, `memory/pages.rs`,
+  `tests/kernel/devicetest`, and `tools/test-serial.sh` follow.
+- ADRs 0060 and 0062, the invariants with the new D14, the architecture, the design, the development guide, and the
+  README describe the change.
+
+Decisions:
+
+- Each pin has one reference to its memory object, in one of 32 places of the registry entry. So a pin needs no heap
+  memory, and a stuck device keeps its pins without a handle.
+- A pin of one page keeps the whole object.
+- A page counts once for each pin that has it, in the limit of 4,096 pages and in `DeviceInfo`.
+- A pin of more than 512 pages is `InvalidArgument`, and a limit of the device is `OutOfMemory`.
+- Each reference goes in a hold of its own. The kernel thread goes on with the next one until the tick count has changed. The
+  vectors come back after the last one.
+- The record of a memory object does not show pins. Only the device shows them.
+- No dependency was added.
+
+Changed expectations:
+
+- `udev-reset`: 85 checks in place of 78, with 26 assignments in place of 23 and 7 stuck devices in place of 5.
+- `udev-stop`: 92 checks in place of 82, with 37 assignments in place of 34.
+- `udev-blk`: 67 checks in place of 60. `devicetest` gets its addresses from `device_pin` and no longer from the test
+  kernel. The runner limits the speed of the second disk, so a read stays under way.
+- Every case now fails if the kernel log says that the release of a reference failed. No case needs an exception.
+- `abi-version`: still 23 checks. The kernel names itself 1.18, and the later version that it refuses is 1.19.
+- `udev-negative`: 256 checks in place of 212, with 55 assignments in place of 45. The number 93 left its list of
+  numbers without a call, because it is `device_pin` now. The number 97 left it too, because it is `clock_read`,
+  and 107 is new there.
+
+Costs in instructions of the emulator, for one hold of the kernel lock:
+
+| Work | Release | Debug |
+| --- | --- | --- |
+| `device_pin` with 1 page | 4,600 | 71,000 |
+| `device_pin` with 512 pages | 16,600 | 377,000 |
+| Release of one pin | Below 1,500 | 17,000 |
+
+The new call uses up to 1,936 bytes of the kernel stack of its thread in release and 6,312 in debug, of 16 KiB.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p abi -p pci -p virtio-core` and `cargo test -p user-runtime` passed, with 96 tests in `abi`, 92 in
+  `pci`, and 6 in `virtio-core`.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases` and all kernel test
+  features together. It passed for the kernel with each of `test-udev-reset`, `test-udev-stop`, `test-udev-blk`,
+  `test-udev-negative`, `test-udev-restart`, and `test-device-reset` alone, for the programs on their own target, for
+  the ARM64 loader, and for the ARM64 kernel with none and with each of `qemu-test`, `test-breakpoint`, and `test-panic`.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
+  `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and `tools/check-programs.sh`
+  passed.
+- These cases passed in debug: `udev-reset`, `udev-stop`, `udev-blk`, `udev-negative`, `udev-restart`, `device-reset`,
+  `mem-objects`, `mem-negative`, `memory`, `smp-unmap`, `last-close`, `delegate-end`, `limits`, `abi-version`, `stop`,
+  `handles`, `process`, and `boot`.
+- `udev-reset`, `udev-stop`, `udev-blk`, `udev-negative`, and `mem-objects` passed in release.
+- After the last changes, which are only in tests, in the runner, and in documents, these ran again: Clippy with all
+  cases and with each of `test-udev-reset`, `test-udev-stop`, `test-udev-blk`, and `test-udev-negative` alone,
+  formatting, layout, and ShellCheck. So did `udev-reset`, `udev-stop`, `udev-blk`, `udev-negative`, `mem-objects`,
+  `spawn`, `msg-negative`, `waitset`, `limits`, and `framebuffer-boot` in debug, and `udev-reset` and `udev-negative`
+  in release.
+- `cargo deny check`, `tools/notices.sh`, the other cases, Miri, and the ext4 checks were not run here. Hosted CI runs
+  them on Ubuntu 24.04.
+
+Limits:
+
+- An address that a driver did not get from `device_pin` is not protected, because no IOMMU is in use.
+- There is no call that releases a pin. A driver that needs other memory has to stop its device first.
+- QEMU keeps no write of a device back until the reset. With bus mastering off, the read that is under way does not
+  reach memory in any case. So the cases show the order of the reset, the fence, and the release, and not that the hardware
+  needs it. In a kernel that left bus mastering on and freed the frames early, the read did overwrite the memory of the
+  next owner, and `udev-blk` failed.
+- The test of a disk that serves a client, and the 50 rounds of ADR 0060, come with the first driver.
+- Nothing was run on hardware.
+
+Next: the ports of assigned devices, not started.
+
 ## M39 several CPUs, step 3a
 
 Complete, for one CPU. The kernel no longer relies on user memory and page tables that hold still while it

@@ -19,9 +19,12 @@
 //! - **Memory and messages:** the device can use memory and send its messages from
 //!   [`start`] until [`Entry::stop`]. [`create_interrupt`] gives an entry of its MSI-X
 //!   table a vector, which [`settle`] takes back.
+//! - **Pins:** [`pin`] keeps a reference to memory that the device can write.
+//!   [`take_pin`] gives it back, only after a confirmed reset and its fence.
 //! - **Teardown:** [`Entry::stop`] is its first step. Then the registers leave the
 //!   address space of the driver ([`withdrawal`]). Only after that come the steps of
-//!   the reset with its fence ([`step_reset`]), and [`settle`] is the last one.
+//!   the reset with its fence ([`step_reset`]), then the pins go, and [`settle`] is the
+//!   last one.
 //! - **MSI-X table:** it is mapped at the first assignment or use, and that mapping
 //!   stays for the life of the kernel.
 //! - **Locking:** `PCI` serializes all access to configuration space. It is
@@ -44,6 +47,8 @@ pub(crate) use super::assigned_interrupts::InterruptError;
 use super::assigned_interrupts::{InterruptObjects, Interrupts};
 use super::information;
 use super::message_interrupts::{MessageMaps, MessageTable, SetupError};
+pub(crate) use super::pins::Pin;
+use super::pins::Pins;
 use super::reset::DeviceReset;
 #[cfg(feature = "device-hooks")]
 use super::reset::hooks;
@@ -72,6 +77,8 @@ struct Entry {
     /// Those of the driver, and the vectors that the device still has after a use whose
     /// reset has not succeeded.
     interrupts: Interrupts,
+    /// The memory that the device can still write, in the same way.
+    pins: Pins,
 }
 
 enum Owner {
@@ -196,6 +203,7 @@ pub(super) fn init() {
             owner: Owner::Nobody,
             message_maps: MessageMaps::default(),
             interrupts: Interrupts::default(),
+            pins: Pins::default(),
         })
         .collect();
     if let Some(picture) = memory::framebuffer() {
@@ -381,8 +389,8 @@ impl Entry {
     }
 
     /// Whether the device has a step to do. A withdrawal always has one, because its
-    /// reset has not begun. So does a device whose reset is over, until [`settle`] has
-    /// all its vectors back.
+    /// reset has not begun. So does a device whose reset is over, until its pins are gone
+    /// and [`settle`] has all its vectors back.
     fn is_due(&self) -> bool {
         matches!(
             &self.owner,
@@ -475,6 +483,7 @@ impl Registry {
         let mut group = information::Group {
             functions: 0,
             state: DeviceState::Free,
+            pinned: 0,
         };
         for member in self
             .entries
@@ -482,6 +491,7 @@ impl Registry {
             .filter(|other| other.shares_group(entry))
         {
             group.functions += 1;
+            group.pinned += member.pins.pages();
             if group.state == DeviceState::Free {
                 group.state = member.owner.state();
             }
@@ -530,8 +540,9 @@ pub(crate) enum AssignError {
 /// then, the mapping stays, once for each function. No program sees it, and the next
 /// assignment takes it.
 ///
-/// The object that had a stuck device before reads as ended from now on. The vectors of
-/// that device stay with it until this reset, because it may still send messages.
+/// The object that had a stuck device before reads as ended from now on. The pins and
+/// vectors of that device stay with it until this reset, because it may still write memory
+/// and send messages.
 pub(crate) fn assign(
     address: pci::Address,
     make: impl FnOnce() -> Result<ObjectId, AxiomError>,
@@ -720,6 +731,76 @@ pub(crate) fn close_interrupt(address: pci::Address, object: ObjectId, interrupt
     });
 }
 
+/// Why a driver cannot pin memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PinError {
+    Use(UseError),
+    /// Something about the memory itself.
+    Memory(AxiomError),
+    /// A limit of the device.
+    NoRoom,
+}
+
+/// Checks whether `caller`, the driver of the device `object`, can pin `pages` more pages.
+/// `check` looks at the memory, after the checks of the device and before its limits. It
+/// runs under the `PCI` lock, in a hold of `OBJECTS`.
+pub(crate) fn check_pin(
+    (address, object): (pci::Address, ObjectId),
+    (caller, pages): (ObjectId, u64),
+    check: impl FnOnce() -> Result<(), AxiomError>,
+) -> Result<(), PinError> {
+    with_assigned((address, object), |entry, _| {
+        entry.check_driver(caller).map_err(PinError::Use)?;
+        check().map_err(PinError::Memory)?;
+        if !entry.pins.has_room(pages) {
+            return Err(PinError::NoRoom);
+        }
+        Ok(())
+    })
+    .unwrap_or(Err(PinError::Use(UseError::NotRunning)))
+}
+
+/// Keeps `pin`, with its reference, until the device `object` has been reset. The caller
+/// has passed [`check_pin`] in the same hold of `OBJECTS`.
+///
+/// # Panics
+///
+/// If the device is not running for this object. Nobody would release the pin then.
+pub(crate) fn pin((address, object): (pci::Address, ObjectId), pin: Pin) {
+    let is_kept = with_assigned((address, object), |entry, _| {
+        let is_running = entry.state_of(object) == DeviceState::Running;
+        if is_running {
+            entry.pins.add(pin);
+        }
+        is_running
+    });
+    assert!(
+        is_kept == Some(true),
+        "a device that is not running gets a pin (D14)"
+    );
+}
+
+/// Takes one pin from a function whose reset is confirmed and whose fence is over, in the
+/// hold of `OBJECTS` that drops its reference. `None` if it has none, and while the device
+/// can still write.
+pub(crate) fn take_pin(address: pci::Address) -> Option<Pin> {
+    let mut registry = PCI.lock();
+    let entry = entry_in(&mut registry, address)?;
+    let Owner::Device(Assignment { reset, stage, .. }) = &entry.owner else {
+        return None;
+    };
+    if !stage.is_in_reset() || reset.end() != Some(Ok(())) {
+        return None;
+    }
+
+    let pin = entry.pins.take()?;
+    #[cfg(feature = "device-hooks")]
+    if entry.pins.is_empty() {
+        hooks::note(hooks::Event::Unpinned);
+    }
+    Some(pin)
+}
+
 /// The source of an entry that has a vector, and whether the entry is masked in the table,
 /// which answers while the device runs (test kernels).
 #[cfg(any(feature = "test-udev-blk", feature = "test-udev-negative"))]
@@ -807,8 +888,9 @@ pub(crate) struct Settled {
 /// Lets the device leave its reset, if that has ended, in the hold of `OBJECTS`
 /// that wakes those who wait for it. In a teardown this is the last step, after
 /// which the function is free or stuck. The vectors come back in it, also those of an
-/// assignment before that left the device stuck. While the CPU still has a message of one
-/// to take, the device stays as it is, and the kernel thread comes again.
+/// assignment before that left the device stuck. While the device has a pin
+/// ([`take_pin`]), or the CPU still has a message of a vector to take, the device stays as
+/// it is, and the kernel thread comes again.
 pub(crate) fn settle(address: pci::Address) -> Option<Settled> {
     let mut registry = PCI.lock();
     let entry = entry_in(&mut registry, address)?;
@@ -825,7 +907,7 @@ pub(crate) fn settle(address: pci::Address) -> Option<Settled> {
         has_reference,
         result: assignment.reset.end()?,
     };
-    if settled.result.is_ok() && !entry.interrupts.release() {
+    if settled.result.is_ok() && !(entry.pins.is_empty() && entry.interrupts.release()) {
         return None;
     }
 
@@ -947,6 +1029,12 @@ pub(crate) fn describe_object(address: pci::Address, object: ObjectId) -> Option
     let group = information::Group {
         functions: 1,
         state,
+        // A later object has what an ended one left.
+        pinned: if state == DeviceState::Ended {
+            0
+        } else {
+            entry.pins.pages()
+        },
     };
     Some(information::record(&entry.survey, group))
 }
