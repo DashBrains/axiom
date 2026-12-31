@@ -446,6 +446,7 @@ pub(super) fn turns_until(mut done: impl FnMut() -> bool) -> bool {
     feature = "test-delegate-end",
     feature = "test-futex",
     feature = "test-last-close",
+    feature = "test-smp-files",
     feature = "test-smp-holds",
     feature = "test-threads",
     feature = "test-threads-negative",
@@ -586,6 +587,7 @@ pub(super) fn page_waits() -> usize {
 /// table.
 #[cfg(any(
     feature = "test-limits",
+    feature = "test-smp-files",
     feature = "test-mem-program",
     feature = "test-spawn",
     feature = "test-stop",
@@ -600,6 +602,7 @@ pub(super) struct Fillers {
 
 #[cfg(any(
     feature = "test-limits",
+    feature = "test-smp-files",
     feature = "test-mem-program",
     feature = "test-spawn",
     feature = "test-stop",
@@ -611,6 +614,7 @@ impl Fillers {
     /// Takes every free place.
     #[cfg(any(
         feature = "test-limits",
+        feature = "test-smp-files",
         feature = "test-stop",
         feature = "test-threads-negative",
         feature = "test-udev-negative",
@@ -642,6 +646,7 @@ impl Fillers {
 
 #[cfg(any(
     feature = "test-limits",
+    feature = "test-smp-files",
     feature = "test-mem-program",
     feature = "test-spawn",
     feature = "test-stop",

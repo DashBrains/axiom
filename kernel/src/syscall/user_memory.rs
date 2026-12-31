@@ -514,11 +514,17 @@ pub(super) fn complete_before<R>(
 /// # Errors
 ///
 /// As for [`complete`].
+/// Runs `after` outside the hold before any park. A read uses it to give up
+/// the open-file turn and its reference before waiting for a page.
 pub(super) fn attempt<R>(
     caller: ObjectId,
     mut round: impl FnMut(&mut Round<'_>) -> Result<R, Stop>,
+    after: impl FnOnce(),
 ) -> Result<Option<R>, CallError> {
-    wait::once(|arena, wait| run(arena, wait, (caller, NEVER, &mut round)))
+    wait::once(
+        |arena, wait| run(arena, wait, (caller, NEVER, &mut round)),
+        after,
+    )
 }
 
 /// One round of the call of `caller`, on its own handle table and address

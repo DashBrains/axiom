@@ -22,6 +22,7 @@ use crate::synchronization::{Lock, LockName};
     feature = "test-delegate-end",
     feature = "test-last-close",
     feature = "test-threads",
+    feature = "test-smp-files",
     feature = "test-smp-holds",
     feature = "test-smp-ipc"
 ))]

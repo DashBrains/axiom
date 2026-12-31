@@ -1,5 +1,107 @@
 # Axiom status
 
+## M39 several CPUs, step 4
+
+Complete for one CPU. The kernel mounts only FAT32, so no case covers ext4. The interface is 1.19
+after the addition of device entries to wait sets.
+
+File descriptions and the mounted file system have turns in arrival order. The kernel
+hands each turn directly to the next waiter. A marked thread passes on a turn it receives
+while unwinding. The last release of a file or directory can still wait for the disk turn.
+The kernel thread waits in the same queue for reaper and shell work.
+
+Changed files:
+
+- `kernel/src/filesystem/` and `kernel/src/devices/block.rs` give the namespace and the
+  bound disk one turn and remove the `FS` and `BLOCK` locks and their ranks.
+- `kernel/src/objects/`, `kernel/src/scheduler/`, and `kernel/object-arena/` keep file
+  ownership and reservations, poll the disk owner in the kernel thread's wait, and park
+  marked closers until handover. Boot pins the root before taking the kernel lock.
+- `kernel/src/syscall/fs.rs`, `user_memory.rs`, and `process.rs` serialize file positions and
+  program reads, reserve slots for a creating or truncating open, and return file turns
+  before a read waits for a page. The shell keeps the disk turn through reset.
+- `kernel/src/tests/smp_files.rs` and `tools/test-serial.sh` add the turn case. Its user threads
+  and the reaper wait in one queue. The case also checks shared file positions, full tables,
+  marks, missing pages, and the FAT32 image after reset.
+- `kernel/src/tests/fat_write.rs` checks the clean flag after three changes fail on a full
+  volume. `system/filesystem/vfs/src/lib.rs` lets seeks ask for the file size only when needed.
+
+Decisions:
+
+- Each scheduler slot has room for one waiting ticket. The disk owner is atomic so the kernel
+  thread can check it without the kernel lock. A kernel thread waiting for the disk runs user
+  threads while another thread owns it.
+- A namespace change, standalone truncate, and the undoing of a changing open each sync in
+  the same turn. Writes and successful changing opens keep their deferred sync.
+- A creating or truncating open reserves both slots before disk work. A read-only open keeps
+  its previous error order for path and capacity failures.
+- No dependency was added.
+
+Costs before the merge with interrupt entries in wait sets, in instructions and bytes on QEMU 11.1.2.
+The probes used RAM files and measured
+512-byte reads and writes.
+
+| Call | Release instructions before | After | Release stack bytes before | After |
+| --- | ---: | ---: | ---: | ---: |
+| Read | 3,793 | 4,675 | 2,656 | 2,848 |
+| Write | 2,979 | 3,863 | 2,624 | 2,608 |
+| Open existing | 3,995 | 4,400 | 2,048 | 2,096 |
+| Last close | 1,657 | 1,963 | 1,856 | 2,032 |
+
+The longest observed hold that managed the turn queue took 718 release instructions.
+In the creating open, the longest kernel-lock hold rose from 1,348 to 4,214 release
+instructions and from 23,122 to 44,009 in debug. The largest stack measured among the
+file calls was 6,200 bytes in debug. The sample spawn used 11,512 of 16,384 bytes in debug.
+
+Checks before the merge with interrupt entries in wait sets:
+
+- `cargo test -p object-arena` passed 15 tests. `cargo clippy --workspace --all-targets -- -D warnings`
+  passed, as did the same command with `kernel/test-smp-files` alone and with
+  `kernel/lint-all-cases` and every test feature together. The programs passed Clippy
+  on their own target with the settings from `tools/ci.sh`. The ARM64 loader and
+  the ARM64 kernel passed Clippy. The kernel also passed with `qemu-test`,
+  `test-breakpoint`, and `test-panic` separately.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  `git diff --check`, `tools/build-image.sh --release`, `tools/check-vector-use.sh`,
+  and `tools/check-programs.sh` passed.
+- `AXIOM_NET_PORT=49821 tools/test-serial.sh CASE` passed in debug for `smp-files`,
+  `smp-holds`, `smp-ipc`, `smp-lock`, `fs`, `fs-negative`, `fat`, `fat-write`,
+  `persist`, `edit`, `block`, `spawn`, `stop`, `last-close`, `delegate-end`,
+  `userland`, `shell`, `threads`, `limits`, `device-reset`, `udev-blk`,
+  `udev-restart`, `boot`, and `msg-call`. The same command with `--release` passed
+  for `smp-files`, `fat-write`, `persist`, `stop`, and `boot`.
+- The new case has 18 checks. The final debug run took 30 seconds and the release run
+  took 18 seconds. The host found the disk clean and the written file present after reset.
+- Eleven wrong kernels failed the targeted checks. The two that lost progress ended at
+  the harness limit.
+- Not run: the full QEMU suites on macOS, hardware, and a second CPU. Hosted CI runs every case.
+
+After the merge, refused namespace changes, creating opens, and truncates try to sync before
+handing over the disk. Set-relative and current-relative seeks use only the file turn.
+The FAT32 case now has 84 checks. The file-turn case now has 25.
+
+Checks on the merged code:
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, and
+  `git diff --cached --check` passed.
+- `cargo test -p object-arena -p vfs -p wait-set -p abi -p user-runtime` passed 162 host tests.
+  The user runtime has no host tests of its own.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed. It also passed with
+  `kernel/test-smp-files` alone and with all test features together under `kernel/lint-all-cases`.
+  The program Clippy step from `tools/ci.sh` passed. Clippy for the ARM64 kernel passed with
+  its default features and with each of `qemu-test`, `test-breakpoint`, and `test-panic` separately.
+- `AXIOM_NET_PORT=49821 tools/test-serial.sh CASE` passed in debug for `smp-files`, `smp-holds`,
+  `smp-ipc`, `udev-set`, `waitset`, `fs`, `fat-write`, `persist`, `last-close`, `stop`,
+  `delegate-end`, and `boot`. The same runner with `--release` passed for `smp-files`, `fat-write`,
+  and `udev-set`. On QEMU 11.1.2, the runner took 27 seconds for `smp-files` in debug and 9 seconds
+  in release, including the image build and the host disk checks.
+- Ten deliberate regressions built and booted. Nine failed at the affected checks. The marked
+  cleanup regression failed at the 60-second QEMU limit after the FIFO checks.
+
+Step 5a of ADR 0062 is not started.
+- After the later merge with the first driver outside the kernel, Clippy with all test features and the debug cases
+  `udev-driver` and `smp-files` passed again.
+
 ## M40 device access, step 7
 
 Complete. A program outside the kernel drives a VirtIO disk. It has the device, its interrupt, and the channel of

@@ -81,7 +81,7 @@ pub(crate) fn serial_interrupt() {
 }
 
 /// Runs `work` without timer interrupts. The one before it can be pending no more.
-#[cfg(feature = "test-smp-ipc")]
+#[cfg(any(feature = "test-smp-files", feature = "test-smp-ipc"))]
 pub(crate) fn with_timer_stopped<R>(work: impl FnOnce() -> R) -> R {
     super::interrupts::stop_timer();
     let result = work();

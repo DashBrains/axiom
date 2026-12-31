@@ -5,8 +5,9 @@
 //! the thread's own kernel stack and are never preempted (S1). `read`,
 //! `sleep`, `wait`, `receive`, `wait_any`, `object_wait`, `channel_call`,
 //! `thread_wait`, `device_wait`, `interrupt_wait`, `atomic_wait`, and `wait_set_wait` can
-//! block. A call with a buffer can also wait for an absent page. A thread releases its locks before it
-//! waits or gives up the CPU (S2).
+//! block. File calls, including a final file close and releases of file handles, can wait
+//! for file or disk turns. A call with a buffer can also wait for an absent page. A thread
+//! releases its locks before it waits or gives up the CPU (S2).
 
 use abi::{AxiomError, Handle, Rights, syscall};
 use object_arena::ObjectId;

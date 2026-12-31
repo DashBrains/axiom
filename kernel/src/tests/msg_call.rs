@@ -136,6 +136,8 @@ fn park(p: &Proxy, blocked: Block) {
             | Block::Device { .. }
             | Block::Interrupt { .. }
             | Block::Set { .. }
+            | Block::Turn
+            | Block::CleanupTurn { .. }
             | Block::Word { .. } => state == ThreadState::Blocked(blocked),
         };
         if wanted {

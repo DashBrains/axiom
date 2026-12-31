@@ -518,10 +518,23 @@ impl OpenFile {
     /// the offset is unchanged. The backend's `stat` errors for
     /// [`Whence::End`].
     pub fn seek(&mut self, fs: &impl FileSystem, seek: Seek) -> Result<u64, AxiomError> {
+        self.seek_with_size(seek, |node| Ok(fs.stat(node)?.size))
+    }
+
+    /// Moves the offset, asking for the file size only for an end-relative seek.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::seek`].
+    pub fn seek_with_size(
+        &mut self,
+        seek: Seek,
+        size: impl FnOnce(NodeId) -> Result<u64, AxiomError>,
+    ) -> Result<u64, AxiomError> {
         let origin = match seek.whence {
             Whence::Set => 0,
             Whence::Current => self.offset,
-            Whence::End => fs.stat(self.node)?.size,
+            Whence::End => size(self.node)?,
         };
         let offset = origin
             .checked_add_signed(seek.delta)

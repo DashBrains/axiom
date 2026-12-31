@@ -876,15 +876,17 @@ Axiom begins with a small collection of explicit scheduling classes.
 
 The scheduler supports multiple CPU cores and CPU affinity. Today it runs on one core. These parts
 are ready for up to 8: its data and its switch, the copies of user memory, the changes of page tables,
-the end of a process beside the calls of its threads, and the console input. NUMA awareness and
+the end of a process beside the calls of its threads, the file turns, and the console input. NUMA awareness and
 priority inheritance are goals without a planned release. Axiom promises no hard real-time guarantee
 before one is proven.
 
 The kernel starts with one lock around its shared state. That lock is never
 held across a blocking path, a page fault, a wait for a pager, or a wait for
 another CPU. Measurements decide whether it is split later. Today `OBJECTS` is this
-lock. Memory, the heap, the scheduler, devices, the file system, the console output, and whoever
-takes the console input have small locks of their own, all in one order.
+lock. Memory, the heap, the scheduler, the device registry, the network
+driver, and the console have small locks of their own, all in one order.
+The kernel lock protects the owners and waiters of file turns. File calls
+park for those turns and poll the disk outside the kernel lock.
 [Several CPUs behind one kernel lock](adr/0062-several-cpus.md) describes the design.
 
 One architectural decision is **not to allow arbitrary external code to

@@ -28,6 +28,8 @@ pub(crate) fn wake_one_cpu() {
 pub(crate) fn work_for_kernel_thread() {
     #[cfg(feature = "test-smp-ipc")]
     crate::tests::smp_ipc::has_kernel_work();
+    #[cfg(feature = "test-smp-files")]
+    crate::tests::smp_files::has_kernel_work();
 
     if arch::cpu_index() != CpuIndex::BOOT {
         nudge_kernel_thread();
@@ -114,6 +116,28 @@ pub(crate) fn kernel_wait(mut condition: impl FnMut() -> bool) -> bool {
     }
     do_work(found);
     false
+}
+
+/// Lets user threads run while the kernel thread waits for its disk turn.
+/// The reaper can be the caller, and its next item can need the same turn.
+pub(crate) fn kernel_wait_for_disk(slot: usize) {
+    synchronization::assert_no_lock("the kernel thread waits for the disk");
+    loop {
+        arch::disable_interrupts();
+        let next = wait(|| {
+            if crate::filesystem::turn::owns_disk(slot) {
+                Some(None)
+            } else {
+                switch::choose(Leave::Ready).map(Some)
+            }
+        });
+
+        let Some(next) = next else {
+            arch::enable_interrupts();
+            return;
+        };
+        switch::perform(next);
+    }
 }
 
 /// What the kernel thread does for others.

@@ -845,7 +845,7 @@ pub(super) fn send_to_self(vector: u8) {
 }
 
 /// Masks the timer, and lets a tick that is pending arrive.
-#[cfg(feature = "test-smp-ipc")]
+#[cfg(any(feature = "test-smp-files", feature = "test-smp-ipc"))]
 pub(super) fn stop_timer() {
     local().mask_timer();
     while local().pending(TIMER_VECTOR) {
@@ -853,7 +853,7 @@ pub(super) fn stop_timer() {
     }
 }
 
-#[cfg(feature = "test-smp-ipc")]
+#[cfg(any(feature = "test-smp-files", feature = "test-smp-ipc"))]
 pub(super) fn resume_timer() {
     local().unmask_timer();
 }

@@ -10,8 +10,7 @@
 //! - **Polling:** each request waits at most `TIMEOUT_TICKS` timer ticks,
 //!   with a poll-count backstop in case the timer is not running. A
 //!   timeout resets the device (D3, D4).
-//! - **Locking:** `BLOCK` is held for the whole request. No interrupt
-//!   handler takes it, and it is never held across a switch.
+//! - **Turn:** requests to the bound disk run in the file system turn.
 
 use core::fmt;
 
@@ -19,9 +18,9 @@ use virtio_blk::{DATA_PAGES, Pages, VirtioBlk, Wait, WaitError};
 
 use super::virtio::{Region, claim, dma_page};
 pub(crate) use super::virtio::{SetupError, VIRTIO_VENDOR};
+use crate::filesystem::turn::{DiskState, Target, Turn, owns_disk};
 use crate::memory::MemoryError;
-use crate::scheduler::clock;
-use crate::synchronization::{Lock, LockName};
+use crate::scheduler::{self, clock};
 
 /// Device ID of a modern (non-transitional) virtio-blk device.
 pub(crate) const VIRTIO_BLK_MODERN: u16 = 0x1042;
@@ -71,6 +70,8 @@ pub(crate) enum BlockError {
     Setup(SetupError),
     /// The device is not the data disk; writes are refused (D5).
     NotWritable,
+    /// The caller has been marked while waiting for its turn.
+    Ended,
     Driver(virtio_blk::Error),
 }
 
@@ -134,10 +135,10 @@ struct Block {
 // SAFETY: the only non-`Send` parts are the driver's DMA page pointers.
 // They are permanent kernel-window addresses (D2), valid in every address
 // space (the kernel half is shared, P6), and the driver behind them is
-// reached only through the `BLOCK` lock, by one context at a time.
+// reached only in the disk turn, by one context at a time.
 unsafe impl Send for Block {}
 
-static BLOCK: Lock<Option<Block>> = Lock::new(LockName::Block, None);
+static BLOCK: DiskState<Option<Block>> = DiskState::new(None);
 
 /// Test kernels: every write fails as if the device reported `S_IOERR`,
 /// while reads keep working.
@@ -160,7 +161,8 @@ pub(super) fn probe() -> Result<Info, BlockError> {
 
     let block = bind(function.address)?;
     let info = describe(&block);
-    *BLOCK.lock() = Some(block);
+    let _turn = Turn::take(Target::Disk).map_err(|_| BlockError::Ended)?;
+    BLOCK.with(|bound| *bound = Some(block));
 
     Ok(info)
 }
@@ -218,12 +220,18 @@ fn describe(block: &Block) -> Info {
 
 /// The bound device, if any.
 pub(crate) fn info() -> Option<Info> {
-    BLOCK.lock().as_ref().map(describe)
+    with_block(|block| Ok(describe(block))).ok()
 }
 
 fn with_block<R>(f: impl FnOnce(&mut Block) -> Result<R, BlockError>) -> Result<R, BlockError> {
-    let mut block = BLOCK.lock();
-    f(block.as_mut().ok_or(BlockError::NoDevice)?)
+    // File-system requests already own the disk. Shell and diagnostic requests
+    // go through the same queue when they address the disk directly.
+    let _turn = if owns_disk(scheduler::current_slot()) {
+        None
+    } else {
+        Some(Turn::take(Target::Disk).map_err(|_| BlockError::Ended)?)
+    };
+    BLOCK.with(|block| f(block.as_mut().ok_or(BlockError::NoDevice)?))
 }
 
 /// Reads whole sectors (at most `virtio_blk::MAX_SECTORS`).
@@ -271,18 +279,22 @@ pub(crate) fn reinitialize() -> Result<(), BlockError> {
 /// kernels: exercises the write gate with the one device QEMU has).
 #[cfg(feature = "test-block")]
 pub(crate) fn make_read_only() {
-    if let Some(block) = BLOCK.lock().as_mut() {
+    with_block(|block| {
         block.writable = false;
-    }
+        Ok(())
+    })
+    .ok();
 }
 
 /// Makes the device accept writes, as if it were the data disk (test
 /// kernels).
 #[cfg(feature = "test-block")]
 pub(crate) fn make_writable() {
-    if let Some(block) = BLOCK.lock().as_mut() {
+    with_block(|block| {
         block.writable = true;
-    }
+        Ok(())
+    })
+    .ok();
 }
 
 /// Makes every write fail until [`restore_writes`] (test kernels).
