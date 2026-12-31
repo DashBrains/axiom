@@ -1118,7 +1118,15 @@ pub mod fs {
 /// Process contract: the user memory layout, the entry
 /// convention, and the records `spawn` and `wait` exchange (little-endian).
 ///
-/// A program starts at its ELF entry point in ring 3 with:
+/// A program starts at its ELF entry point in ring 3 with `rsp` at a multiple of 16
+/// and:
+/// - `rdi`: the address of the entry library's ELF header, 0 while there is none;
+/// - `rsi`: the address of its [start record](crate::start), which has its handles
+///   and arguments. The program can read it as long as it runs, and does not write to
+///   it. `spawn` puts it at the top of the stack;
+/// - every other general register, and the thread pointer, 0.
+///
+/// A program of version 1.0 has no start record. It starts with:
 /// - `rdi`, `rsi`, `rdx`, `rcx`: the handles its parent granted, in order
 ///   (0 where none was granted; 0 is never a valid handle);
 /// - `r8`, `r9`: the address and length of its argument bytes, copied just
@@ -1144,7 +1152,7 @@ pub mod process {
     pub const MAX_PROGRAM_PAGES: u64 = 120;
     /// Largest program file `spawn` reads.
     pub const MAX_PROGRAM_BYTES: u64 = MAX_PROGRAM_PAGES * user::PAGE_SIZE;
-    /// Handles `spawn` can pass (one per argument register).
+    /// Handles `spawn` can pass (one per argument register of a 1.0 program).
     pub const MAX_GRANTS: usize = 4;
     /// Longest argument string, in bytes.
     pub const MAX_ARGS: usize = 256;

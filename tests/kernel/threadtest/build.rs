@@ -13,4 +13,6 @@ fn main() {
     // No RELRO: nothing is relocated at run time, and a RELRO segment would
     // share a page with `.bss` (elf-check refuses overlapping pages).
     println!("cargo:rustc-link-arg-bins=-znorelro");
+    // This program stores its registers before the runtime runs.
+    println!("cargo:rustc-link-arg-bin=user-start-report=--entry=report_start");
 }

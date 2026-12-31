@@ -12,7 +12,11 @@
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-#[cfg(any(feature = "test-mem-program", feature = "thread-hooks"))]
+#[cfg(any(
+    feature = "test-mem-program",
+    feature = "test-spawn",
+    feature = "thread-hooks"
+))]
 use abi::Rights;
 use abi::memory::Permissions;
 use abi::user;
@@ -28,9 +32,17 @@ use crate::objects::address_space::{self, Change, Refused};
 #[cfg(debug_assertions)]
 use crate::objects::is_held_here;
 use crate::objects::with_objects;
-#[cfg(any(feature = "test-mem-program", feature = "thread-hooks"))]
+#[cfg(any(
+    feature = "test-mem-program",
+    feature = "test-spawn",
+    feature = "thread-hooks"
+))]
 use crate::objects::{self, Object};
-#[cfg(any(feature = "test-mem-program", feature = "thread-hooks"))]
+#[cfg(any(
+    feature = "test-mem-program",
+    feature = "test-spawn",
+    feature = "thread-hooks"
+))]
 use crate::process;
 #[cfg(feature = "thread-hooks")]
 use crate::process::UserReturn;
@@ -503,6 +515,7 @@ pub(super) fn page_waits() -> usize {
 #[cfg(any(
     feature = "test-limits",
     feature = "test-mem-program",
+    feature = "test-spawn",
     feature = "test-stop",
     feature = "test-threads-negative",
     feature = "test-udev-negative",
@@ -516,6 +529,7 @@ pub(super) struct Fillers {
 #[cfg(any(
     feature = "test-limits",
     feature = "test-mem-program",
+    feature = "test-spawn",
     feature = "test-stop",
     feature = "test-threads-negative",
     feature = "test-udev-negative",
@@ -557,6 +571,7 @@ impl Fillers {
 #[cfg(any(
     feature = "test-limits",
     feature = "test-mem-program",
+    feature = "test-spawn",
     feature = "test-stop",
     feature = "test-threads-negative",
     feature = "test-udev-negative",

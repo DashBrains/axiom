@@ -311,7 +311,11 @@ pub(crate) fn allocate_frame() -> Result<Frame, MemoryError> {
 
 /// Takes every frame that is not promised, as page tables and drivers could
 /// (the mapping tests).
-#[cfg(any(feature = "test-mem-negative", feature = "test-udev-negative"))]
+#[cfg(any(
+    feature = "test-mem-negative",
+    feature = "test-spawn",
+    feature = "test-udev-negative"
+))]
 pub(crate) fn take_every_frame() -> alloc::vec::Vec<Frame> {
     let mut taken = alloc::vec::Vec::new();
     while let Some(frame) = MEMORY
@@ -325,7 +329,11 @@ pub(crate) fn take_every_frame() -> alloc::vec::Vec<Frame> {
 }
 
 /// Gives back what [`take_every_frame`] took.
-#[cfg(any(feature = "test-mem-negative", feature = "test-udev-negative"))]
+#[cfg(any(
+    feature = "test-mem-negative",
+    feature = "test-spawn",
+    feature = "test-udev-negative"
+))]
 pub(crate) fn give_back(taken: alloc::vec::Vec<Frame>) {
     for frame in taken {
         let mut memory = MEMORY.lock();

@@ -3,10 +3,12 @@
 //!
 //! Most programs are the boot archive's `hello` with its note patched in a file.
 //! `hello-1.0` is the one of a release with ABI version 1.0
-//! (`tests/kernel/archived`), unchanged.
+//! (`tests/kernel/archived`), unchanged but for the check that gives it a note.
 //!
 //! - **Served:** a program for this kernel's version, one for 1.0, and one
 //!   without a note, as released programs are.
+//! - **Start:** the note decides how a program starts. So neither `hello` works with
+//!   the note of the other.
 //! - **Refused:** any other version is `AbiMismatch`, and the console names
 //!   both versions. A damaged or duplicate note is `InvalidImage`. Neither
 //!   leaves anything behind.
@@ -43,9 +45,17 @@ const SEGMENT_OFFSET: usize = 8;
 /// Offsets in the ABI note.
 const NOTE_VERSION: usize = 20;
 const NOTE_FLAGS: usize = 24;
+const NOTE_SIZE: usize = 28;
+/// The flags of a readable segment.
+const READABLE: u32 = 4;
 
 /// `hello` of a release with ABI version 1.0, in the boot archive.
 const ARCHIVED: &str = "hello-1.0";
+
+/// How `hello-1.0` ends without a console, and how the present runtime ends a program
+/// that it cannot start.
+const NO_CONSOLE: u64 = 100;
+const NOT_STARTED: u64 = 101;
 
 /// Where the programs are stored to start them, beneath the root.
 const PROGRAM: &str = "patched";
@@ -66,14 +76,8 @@ impl Hello {
         let image = loader::boot_program("hello")
             .expect("hello in the boot archive")
             .to_vec();
-        let header = |kind: u32| {
-            (PROGRAM_HEADERS..)
-                .step_by(PROGRAM_HEADER_SIZE)
-                .take(16)
-                .find(|&at| image[at..at + 4] == kind.to_le_bytes())
-                .expect("the program header")
-        };
-        let (note_header, stack_header) = (header(PT_NOTE), header(PT_GNU_STACK));
+        let [note_header, stack_header] =
+            [PT_NOTE, PT_GNU_STACK].map(|kind| program_header(&image, kind));
         let offset = note_header + SEGMENT_OFFSET;
         let note = u32::from_le_bytes(image[offset..offset + 4].try_into().expect("four bytes"));
         let note = usize::try_from(note).expect("a small file offset");
@@ -104,6 +108,25 @@ impl Hello {
         self.patched(self.note_header, &PT_NULL.to_le_bytes())
     }
 
+    /// The archived program, which has no note, with one for `version` at the end of
+    /// the file.
+    fn note_added_to(&self, archived: &[u8], version: Version) -> Vec<u8> {
+        let mut image = archived.to_vec();
+        image.resize(image.len().next_multiple_of(4), 0);
+        let offset = image.len() as u64;
+        image.extend_from_slice(&self.for_version(version)[self.note..][..NOTE_SIZE]);
+
+        let mut header = Vec::new();
+        header.extend_from_slice(&PT_NOTE.to_le_bytes());
+        header.extend_from_slice(&READABLE.to_le_bytes());
+        for field in [offset, 0, 0, NOTE_SIZE as u64, 0, 4] {
+            header.extend_from_slice(&field.to_le_bytes());
+        }
+        let at = program_header(&image, PT_GNU_STACK);
+        image[at..at + PROGRAM_HEADER_SIZE].copy_from_slice(&header);
+        image
+    }
+
     fn with_flags(&self) -> Vec<u8> {
         self.patched(self.note + NOTE_FLAGS, &[1])
     }
@@ -113,6 +136,15 @@ impl Hello {
         let header = &self.image[self.note_header..][..PROGRAM_HEADER_SIZE];
         self.patched(self.stack_header, header)
     }
+}
+
+/// Where the program header of the given kind starts.
+fn program_header(image: &[u8], kind: u32) -> usize {
+    (PROGRAM_HEADERS..)
+        .step_by(PROGRAM_HEADER_SIZE)
+        .take(16)
+        .find(|&at| image[at..at + 4] == kind.to_le_bytes())
+        .expect("the program header")
 }
 
 /// The proxy, and the handles it starts programs with.
@@ -190,12 +222,24 @@ pub(super) fn run() {
         .equals(b.run(&hello.image), exited);
     c.check("its note names this version")
         .equals(hello.for_version(version::CURRENT) == hello.image, true);
-    c.check("a program for 1.0 runs")
-        .equals(b.run(&hello.for_version(version::LEGACY)), exited);
-    c.check("a program without a note runs")
-        .equals(b.run(&hello.without_note()), exited);
-
     let archived = loader::boot_program(ARCHIVED).expect("the archived program");
+    c.check("a program for 1.0 runs").equals(
+        b.run(&hello.note_added_to(archived, version::LEGACY)),
+        exited,
+    );
+    c.check("a program without a note runs")
+        .equals(b.run(archived), exited);
+    c.check("with a note for this version it finds no handle in its registers")
+        .equals(
+            b.run(&hello.note_added_to(archived, version::CURRENT)),
+            Ok(ExitStatus::Exited(NO_CONSOLE)),
+        );
+    c.check("the present program does not start as one for 1.0")
+        .equals(
+            [hello.for_version(version::LEGACY), hello.without_note()].map(|image| b.run(&image)),
+            [Ok(ExitStatus::Exited(NOT_STARTED)); 2],
+        );
+
     let both = [&hello.image, archived].map(|image| b.start(image).expect("start"));
     c.check("one for this version and an archived 1.0 one run side by side")
         .equals(both.map(|child| b.end(child)), [exited, exited]);

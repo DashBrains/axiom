@@ -29,6 +29,7 @@ use handle_table::{Access, HandleTable};
 use object_arena::ObjectId;
 use wait_set::Watchers;
 
+use crate::arch::paging::UserAddress;
 use crate::arch::user::{UserEntry, UserFault};
 #[cfg(feature = "qemu-test")]
 use crate::ipc;
@@ -42,9 +43,11 @@ use crate::objects::{
 };
 use crate::scheduler::{self, NewThread, ThreadEnd, ThreadSet};
 use loader::LoadError;
+use start::Start;
 
 pub(crate) mod loader;
 pub(crate) mod services;
+mod start;
 pub(crate) mod usermode;
 
 /// How a user program ended.
@@ -152,7 +155,7 @@ pub(crate) enum GrantSource {
 /// What `create` builds a process from.
 pub(crate) struct NewProcess<'a> {
     pub image: ProgramImage<'a>,
-    /// Argument bytes for the program (`r8`, `r9`).
+    /// Argument bytes for the program.
     pub args: &'a [u8],
     pub source: GrantSource,
     /// Handles to delegate from `source`, each with the rights to grant.
@@ -180,8 +183,8 @@ impl Drop for Partial {
 /// Creates a process from `image`, delegating each `(handle, rights)` grant
 /// from the kernel's table into its handle table (the source handle needs
 /// `DUPLICATE` and every granted right; H4), and returns the kernel's handle
-/// to it. The i-th granted handle is the program's i-th entry argument. The
-/// process does not run until `start` (or `wait`).
+/// to it. The program finds each handle by its place in `grants`. The process
+/// does not run until `start` (or `wait`).
 #[cfg(feature = "qemu-test")]
 pub(crate) fn spawn(
     image: ProgramImage<'_>,
@@ -190,7 +193,7 @@ pub(crate) fn spawn(
     spawn_with_args(image, grants, &[])
 }
 
-/// `spawn`, with argument bytes for the program (entry arguments five and six).
+/// `spawn`, with argument bytes for the program.
 /// If there is no room for the handle, the process is gone when this returns.
 pub(crate) fn spawn_with_args(
     image: ProgramImage<'_>,
@@ -261,8 +264,12 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
     let space = address_space::create()?;
     partial.space = Some(space);
 
+    let start = Start {
+        version: image.version(),
+        args,
+    };
     let entry = image.map(space)?;
-    let args_address = usermode::map_stack(space, args)?;
+    let stack_pointer = usermode::map_stack(space, start.length(grants.len())?)?;
 
     let mut undo = Undo::new();
     let result = objects::with_objects(|arena, kernel| {
@@ -273,19 +280,24 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             undo: &mut undo,
         };
 
-        // Four granted handles, then the program's argument bytes and their
-        // length.
-        let mut registers = [0, 0, 0, 0, args_address, args.len() as u64];
-        for (&grant, register) in grants.iter().zip(registers.iter_mut()) {
-            let handle = registration.delegate(grant, &mut handles)?;
-            *register = u64::from(handle.to_raw());
+        let mut granted = [Handle::from_raw(0); MAX_GRANTS];
+        let granted = granted
+            .get_mut(..grants.len())
+            .ok_or(AxiomError::InvalidArgument)?;
+        for (&grant, handle) in grants.iter().zip(granted.iter_mut()) {
+            *handle = registration.delegate(grant, &mut handles)?;
         }
+        let stack = UserAddress {
+            root: space_ref(registration.arena, space)?.root(),
+            virt: stack_pointer,
+        };
+        let registers = start.write(stack, granted)?;
 
         let thread = allocate_one(Thread {
             process: ObjectId::from_raw(0),
             first_entry: Some(UserEntry {
                 instruction_pointer: entry,
-                stack_pointer: args_address,
+                stack_pointer,
                 args: registers,
                 thread_pointer: 0,
             }),
@@ -308,7 +320,7 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             address_space: Some(space),
             threads,
             state: ProcessState::Ready,
-            version: image.version(),
+            version: start.version,
             label: process_label,
             waiters: ThreadSet::EMPTY,
             watchers: Watchers::EMPTY,
@@ -327,7 +339,7 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             thread.process = process;
         }
         #[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
-        note_grants(registration.arena, process, registers)?;
+        note_grants(registration.arena, process, granted)?;
         Ok(process)
     });
 
@@ -1008,7 +1020,8 @@ fn with_process<R>(
     })
 }
 
-/// Sets where a not-yet-run process starts and its first four entry arguments.
+/// Sets where a not-yet-run process starts and its first four argument registers. The
+/// embedded test programs take what a case gives them, and no start record.
 #[cfg(feature = "qemu-test")]
 pub(crate) fn configure(process: Handle, entry: u64, args: [u64; 4]) -> Result<(), AxiomError> {
     let [a0, a1, a2, a3] = args;
@@ -1051,7 +1064,7 @@ pub(crate) fn delegate_into(
 #[derive(Clone, Copy)]
 struct StartedWith {
     process: ObjectId,
-    /// Kind and rights of each handle in its entry registers.
+    /// Kind and rights of each handle that its start names.
     grants: [Option<(ObjectKind, Rights)>; MAX_GRANTS],
     /// All handles in its table.
     handles: usize,
@@ -1064,15 +1077,12 @@ static LAST_CREATED: crate::synchronization::Lock<Option<StartedWith>> =
 
 /// Keeps what the process `id` was created with, for [`child_grants`].
 #[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
-fn note_grants(arena: &ObjectArena, id: ObjectId, registers: [u64; 6]) -> Result<(), AxiomError> {
+fn note_grants(arena: &ObjectArena, id: ObjectId, handles: &[Handle]) -> Result<(), AxiomError> {
     let table = &process_ref(arena, id)?.handles;
     let mut grants = [None; MAX_GRANTS];
-    for (grant, raw) in grants.iter_mut().zip(registers) {
-        if raw != 0 {
-            let raw = u32::try_from(raw).map_err(|_| AxiomError::InvalidHandle)?;
-            let (kind, rights, _) = table.resolve(Handle::from_raw(raw))?;
-            *grant = Some((kind, rights));
-        }
+    for (grant, &handle) in grants.iter_mut().zip(handles) {
+        let (kind, rights, _) = table.resolve(handle)?;
+        *grant = Some((kind, rights));
     }
 
     *LAST_CREATED.lock() = Some(StartedWith {

@@ -61,8 +61,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub use abi;
 use abi::fs::{DirEntry, MAX_NAME, NodeKind, Stat};
-use abi::process::{ExitStatus, Grant, MAX_ARGS, MAX_GRANTS};
-use abi::{AxiomError, Handle, Rights, syscall};
+use abi::process::{ExitStatus, Grant, MAX_GRANTS};
+use abi::start::{self, Role, StartRecord};
+use abi::{AxiomError, Handle, Rights, syscall, user};
 
 /// The ABI version this program was built for. The program's linker script
 /// keeps the section, and the loader and the image packer read it.
@@ -80,14 +81,14 @@ const PANIC_MESSAGE_BYTES: usize = 192;
 /// What the program was started with: the granted handles (by slot) and
 /// its argument bytes.
 pub struct Start {
-    handles: [Option<Handle>; MAX_GRANTS],
-    args: &'static [u8],
+    record: StartRecord<'static>,
 }
 
 impl Start {
     /// The handle granted in `slot`, if any.
     pub fn handle(&self, slot: usize) -> Option<Handle> {
-        self.handles.get(slot).copied().flatten()
+        let place = u32::try_from(slot).ok()?;
+        self.record.find(Role::GRANT, place)?.as_handle()
     }
 
     /// The console, by the shells' convention (slot 0).
@@ -100,14 +101,15 @@ impl Start {
         self.handle(abi::process::DIRECTORY_SLOT)
     }
 
-    /// The raw argument bytes.
+    /// The raw argument bytes, which are one argument of the start record. Empty if
+    /// there is none.
     pub fn arg_bytes(&self) -> &'static [u8] {
-        self.args
+        self.record.arguments().next().unwrap_or_default()
     }
 
     /// The arguments as text, or `None` if they are not UTF-8.
     pub fn args(&self) -> Option<&'static str> {
-        core::str::from_utf8(self.args).ok()
+        core::str::from_utf8(self.arg_bytes()).ok()
     }
 }
 
@@ -157,31 +159,21 @@ static CONSOLE: AtomicU32 = AtomicU32::new(0);
 /// Entry point. The kernel enters it with the stack 16-byte aligned; this
 /// realigns and `call`s, so both functions see the SysV entry alignment. The
 /// first one prepares the thread-local variables that `rust_start` and the
-/// program can use, and the six argument registers wait on the stack meanwhile.
+/// program can use, and leaves `rbx` alone, which has the address of the start record
+/// meanwhile.
 ///
 /// # Safety
 ///
 /// Only the kernel may enter it, once, at program start, with the registers
-/// set by the entry convention (granted handles, then the argument bytes'
-/// address and length). It never returns.
+/// set by the entry convention in [`abi::process`]. It never returns.
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _start() -> ! {
     naked_asm!(
         "and rsp, -16",
-        "push rdi",
-        "push rsi",
-        "push rdx",
-        "push rcx",
-        "push r8",
-        "push r9",
+        "mov rbx, rsi",
         "call {first_block}",
-        "pop r9",
-        "pop r8",
-        "pop rcx",
-        "pop rdx",
-        "pop rsi",
-        "pop rdi",
+        "mov rdi, rbx",
         "call {start}",
         "ud2",
         first_block = sym thread_local::enter_first_block,
@@ -189,11 +181,12 @@ pub unsafe extern "C" fn _start() -> ! {
     )
 }
 
-extern "C" fn rust_start(h0: u64, h1: u64, h2: u64, h3: u64, args: u64, len: u64) -> ! {
-    let start = Start {
-        handles: [granted(h0), granted(h1), granted(h2), granted(h3)],
-        args: entry_arguments(args, len),
+extern "C" fn rust_start(record: u64) -> ! {
+    // Without its record the program has no console to say so.
+    let Some(record) = start_record(record) else {
+        exit(PANIC_STATUS);
     };
+    let start = Start { record };
 
     if let Some(console) = start.console() {
         CONSOLE.store(console.to_raw(), Ordering::Relaxed);
@@ -202,33 +195,26 @@ extern "C" fn rust_start(h0: u64, h1: u64, h2: u64, h3: u64, args: u64, len: u64
     exit(axiom_main(&start))
 }
 
-/// A handle register of the entry convention; 0 means the slot is empty.
-fn granted(raw: u64) -> Option<Handle> {
-    let raw = u32::try_from(raw).ok()?;
-    if raw == 0 {
+/// The start record at `address`. `None` if no record can be there, or if it breaks a
+/// rule.
+fn start_record(address: u64) -> Option<StartRecord<'static>> {
+    let pointer = usize::try_from(address).ok()?;
+    if !pointer.is_multiple_of(start::ALIGNMENT) {
         return None;
     }
+    let pointer: *const u8 = core::ptr::with_exposed_provenance(pointer);
 
-    Some(Handle::from_raw(raw))
-}
+    user::range(address, word(start::HEADER_SIZE)).ok()?;
+    // SAFETY: by the entry convention, the creator put a record at this address, which
+    // begins with a header. It stays mapped as long as the program runs, and nobody
+    // writes to it any more.
+    let header = unsafe { &*pointer.cast::<[u8; start::HEADER_SIZE]>() };
+    let length = start::block_length(header).ok()?;
 
-/// The argument bytes the kernel copied to `pointer`; empty if there are
-/// none or the registers are out of range.
-fn entry_arguments(pointer: u64, length: u64) -> &'static [u8] {
-    let (Ok(pointer), Ok(length)) = (usize::try_from(pointer), usize::try_from(length)) else {
-        return &[];
-    };
-    if length == 0 || length > MAX_ARGS || pointer == 0 {
-        return &[];
-    }
-
-    let start: *const u8 = core::ptr::with_exposed_provenance(pointer);
-
-    // SAFETY: by the entry convention, the kernel copied `length` argument
-    // bytes to `pointer`, inside this process's stack, which stays mapped for
-    // the process's lifetime and is never written again by the kernel.
-    // Nothing here writes to it either.
-    unsafe { core::slice::from_raw_parts(start, length) }
+    user::range(address, word(length)).ok()?;
+    // SAFETY: as above, for the length that the record has by its header.
+    let block = unsafe { core::slice::from_raw_parts(pointer, length) };
+    StartRecord::parse(block).ok()
 }
 
 /// Makes a syscall with up to five arguments; returns `rdx` on success.

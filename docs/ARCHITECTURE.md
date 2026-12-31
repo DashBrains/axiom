@@ -132,7 +132,7 @@ close a handle meanwhile, and the call sees it. File calls and frame sends do th
 device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.15 can create memory objects and map, reserve,
+A program built for ABI version 1.16 can create memory objects and map, reserve,
 protect, unmap, and query ranges of its own address space. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -194,6 +194,13 @@ mutex, and callers check their predicate again after every return.
 | Without a join | A dropped handle detaches the thread. The thread keeps its handle slot until a later spawn, join, or handle drop finds it stopped. The last reference owner destroys its unused result in place. A stack stays mapped if cleanup never runs or the worker exits before releasing its result. |
 | Failure | A start fails with `OutOfMemory` without a free thread, handle slot, object, range, or address. The closure is dropped, and nothing of the thread stays. If only the heap has no memory for the closure or its value, the program ends as for every other allocation. |
 | End of the program | A panic, an `exit`, and a fault in one thread end the program, and so does the return of its first function. Nothing of the other threads is dropped. |
+
+**A new program** finds its handles and its arguments in a start record at the top of its
+stack, and the address of the record in `rsi`. The kernel writes it with `abi::start`, and
+`runtime/native` reads it with the same module before any code of the program runs. A program of
+version 1.0 finds them in its registers instead. The version in its note decides, for `spawn`, for the
+services, and for the shell. [What a program finds at its
+start](adr/0063-delegated-process-control.md#what-a-program-finds-at-its-start) has the format.
 
 **Thread-local variables** have a template in the ELF segment `PT_TLS`. The loader checks
 that segment and maps nothing for it. The linker script of each program reserves the block

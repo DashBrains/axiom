@@ -1461,10 +1461,10 @@ check_case() {
             ;;
         abi-version)
             expect_status "$status_success"
-            expect_lines '^(axiom[$>] )*abi-version: .* ok$' 21
-            expect_lines '^test abi-version: 21 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.16, this kernel has 1\.15$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.15$' 4
+            expect_lines '^(axiom[$>] )*abi-version: .* ok$' 23
+            expect_lines '^test abi-version: 23 checks passed$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.17, this kernel has 1\.16$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.16$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1896,9 +1896,9 @@ check_case() {
         spawn)
             expect_status "$status_success"
             # Shell prompts have no newline, so a check line may follow one.
-            expect_lines '^(axiom[$>] )*spawn: .* ok$' 45
-            expect_lines '^test spawn: 45 checks passed$' 1
-            expect_lines 'hello from user mode$' 24
+            expect_lines '^(axiom[$>] )*spawn: .* ok$' 117
+            expect_lines '^test spawn: 117 checks passed$' 1
+            expect_lines 'hello from user mode$' 26
             expect_lines '^sh: hello exited with 42$' 11
             expect_lines '^sh: crash terminated by page fault \(vector 14\)$' 10
             expect_lines 'Axiom user shell$' 10
