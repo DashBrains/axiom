@@ -42,10 +42,16 @@ Changed expectations:
 - `abi-version`: 23 checks in place of 21. The kernel names itself 1.16, and the later version that it
   refuses is 1.17. The checks of a 1.0 note and of no note now use the archived program, because the present
   `hello` cannot start in the old form. Two new checks give each program the form of the other.
-- `spawn`: 117 checks in place of 45, and `hello` prints its line 26 times in place of 24.
+- `spawn`: 127 checks in place of 45, and `hello` prints its line 27 times in place of 24.
 
-Measurement: the deepest kernel stack of `spawn` in a debug build is 12,600 bytes of 16,384. The same probe
-gave 12,552 before this change. The development guide had 11,528 from an earlier measurement.
+Measurements of the kernel stack of 16,384 bytes in debug, without the frames of the probe:
+
+| Build | `spawn` before | `spawn` now | Timer interrupt | Left now |
+| --- | --- | --- | --- | --- |
+| Without debug info, as in the table of the development guide | 11,480 | 11,512 | 488 | 4,384 |
+| With debug info, as in an ordinary build and in CI | 12,552 | 12,728 | 672 | 2,984 |
+
+The deepest place is the check of the ELF file, and with debug info now the length of the start record.
 
 Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 
@@ -62,8 +68,10 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
   `delegate-end`, `last-close`, `limits`, `exceptions`, `mem-program`, `boot`, `process`, `fault-wait`,
   `user-copy`, `mem-negative`, `udev-negative`, `udev-stop`, `futex`, `waitset`, and `timers`.
 - `spawn`, `abi-version`, `tls`, `services`, `userland`, and `stop` passed in release.
-- After these runs only documents changed. `cargo deny check`, `tools/notices.sh`, the other cases, Miri, and
-  the ext4 checks were not run here. Hosted CI runs them on Ubuntu 24.04.
+- After these runs `spawn` got ten more checks and its hooks changed. Then Clippy, `cargo test -p abi`, the
+  checks of format, layout, and scripts, `spawn`, `abi-version`, `shm-negative`, and `userland` in debug, and
+  `spawn` in release passed again. `cargo deny check`, `tools/notices.sh`, the other cases, Miri, and the ext4
+  checks were not run here. Hosted CI runs them on Ubuntu 24.04.
 
 Limits:
 

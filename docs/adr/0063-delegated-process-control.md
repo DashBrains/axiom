@@ -588,7 +588,7 @@ the records that the table names. The sizes of the two new records are the sums 
 and an archived 1.0 program with both changes. The case `stop` has the row with 256 channel ends. No
 call can put a process into a message yet, so the test kernel puts eight of them into a queue itself.
 The case `spawn` compares the registers, the stack, the thread pointer, and each byte of the record with
-this text, for one to four grants and for arguments of 0 to 256 bytes. It also changes the record of a
+this text, for up to four grants and for arguments of 0 to 256 bytes. The bytes above the record are 0. It also changes the record of a
 program before its first instruction, and an archived 1.0 program reports its registers beside it.
 
 **Not checked.** Only the parts that the table at the top calls built were compiled or ran. That a

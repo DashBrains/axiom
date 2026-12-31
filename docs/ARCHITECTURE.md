@@ -197,8 +197,9 @@ mutex, and callers check their predicate again after every return.
 
 **A new program** finds its handles and its arguments in a start record at the top of its
 stack, and the address of the record in `rsi`. The kernel writes it with `abi::start`, and
-`runtime/native` reads it with the same module before any code of the program runs. A program of
-version 1.0 finds them in its registers instead. The version in its note decides, for `spawn`, for the
+`runtime/native` reads it with the same module before any code of the program runs. ABI 1.16 adds
+this. A program of version 1.0 finds them in its registers instead. Programs of 1.1 to 1.15 did so too,
+and this kernel refuses them. The version in its note decides, for `spawn`, for the
 services, and for the shell. [What a program finds at its
 start](adr/0063-delegated-process-control.md#what-a-program-finds-at-its-start) has the format.
 

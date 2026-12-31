@@ -292,6 +292,8 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             virt: stack_pointer,
         };
         let registers = start.write(stack, granted)?;
+        #[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
+        let started_with = StartedWith::new(&handles, granted)?;
 
         let thread = allocate_one(Thread {
             process: ObjectId::from_raw(0),
@@ -339,7 +341,9 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             thread.process = process;
         }
         #[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
-        note_grants(registration.arena, process, granted)?;
+        {
+            *LAST_CREATED.lock() = Some((process, started_with));
+        }
         Ok(process)
     });
 
@@ -1068,35 +1072,33 @@ pub(crate) fn delegate_into(
 #[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
 #[derive(Clone, Copy)]
 struct StartedWith {
-    process: ObjectId,
     /// Kind and rights of each handle that its start names.
     grants: [Option<(ObjectKind, Rights)>; MAX_GRANTS],
     /// All handles in its table.
     handles: usize,
 }
 
-/// The process created last.
 #[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
-static LAST_CREATED: crate::synchronization::Lock<Option<StartedWith>> =
-    crate::synchronization::Lock::new(crate::synchronization::LockName::Test, None);
+impl StartedWith {
+    /// Looks up `granted`, which the start names, in the new process's `table`.
+    fn new(table: &ProcessHandles, granted: &[Handle]) -> Result<Self, AxiomError> {
+        let mut grants = [None; MAX_GRANTS];
+        for (grant, &handle) in grants.iter_mut().zip(granted) {
+            let (kind, rights, _) = table.resolve(handle)?;
+            *grant = Some((kind, rights));
+        }
 
-/// Keeps what the process `id` was created with, for [`child_grants`].
-#[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
-fn note_grants(arena: &ObjectArena, id: ObjectId, handles: &[Handle]) -> Result<(), AxiomError> {
-    let table = &process_ref(arena, id)?.handles;
-    let mut grants = [None; MAX_GRANTS];
-    for (grant, &handle) in grants.iter_mut().zip(handles) {
-        let (kind, rights, _) = table.resolve(handle)?;
-        *grant = Some((kind, rights));
+        Ok(Self {
+            grants,
+            handles: table.stats().in_use,
+        })
     }
-
-    *LAST_CREATED.lock() = Some(StartedWith {
-        process: id,
-        grants,
-        handles: table.stats().in_use,
-    });
-    Ok(())
 }
+
+/// The process created last, for [`child_grants`].
+#[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
+static LAST_CREATED: crate::synchronization::Lock<Option<(ObjectId, StartedWith)>> =
+    crate::synchronization::Lock::new(crate::synchronization::LockName::Test, None);
 
 /// The kind and rights of each handle a child was started with, and how many
 /// handles its table had then (test kernels). `child` is a handle in `parent`'s own
@@ -1106,13 +1108,13 @@ pub(crate) fn child_grants(
     parent: Handle,
     child: Handle,
 ) -> Result<(alloc::vec::Vec<(ObjectKind, Rights)>, usize), AxiomError> {
-    let started = with_process(parent, Rights::READ, |arena, _, id| {
+    let (_, started) = with_process(parent, Rights::READ, |arena, _, id| {
         let child = process_ref(arena, id)?
             .handles
             .get(child, Access::new(ObjectKind::Process, Rights::READ))?;
         LAST_CREATED
             .lock()
-            .filter(|started| started.process == child)
+            .filter(|&(process, _)| process == child)
             .ok_or(AxiomError::NotFound)
     })?;
     Ok((
