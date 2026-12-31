@@ -209,6 +209,8 @@ pub(crate) struct Stopped {
     pub is_in_reset: bool,
     /// The interrupt objects whose waits are over.
     pub interrupts: InterruptObjects,
+    /// The driver and its device object, whose port ranges must be closed.
+    pub ports: Option<(ObjectId, ObjectId)>,
 }
 
 /// Why a function cannot be used.
@@ -522,6 +524,7 @@ impl Entry {
             // The first reset goes on. A second one never starts inside it.
             Stage::Preparing => {}
             Stage::Running { driver } => {
+                stopped.ports = Some((driver, assignment.object));
                 stopped.interrupts = self.interrupts.silence();
                 self.survey.stop_sending(config);
                 assignment.reset.restart();
@@ -711,23 +714,20 @@ pub(crate) fn abandon(address: pci::Address, object: ObjectId) -> Stopped {
 }
 
 /// Stops one of the devices that the process `driver` uses, whose last thread has
-/// stopped. Only such a thread could wait for an interrupt, so there is nobody to wake.
-/// Returns whether there was one.
-pub(crate) fn stop_one_of(driver: ObjectId) -> bool {
+/// stopped. Returns the grants and interrupt objects that the caller needs
+/// to update in the same hold.
+pub(crate) fn stop_one_of(driver: ObjectId) -> Option<Stopped> {
     let mut registry = PCI.lock();
-    let Some(Registry {
+    let Registry {
         config, entries, ..
-    }) = registry.as_mut()
-    else {
-        return false;
-    };
-    let Some(entry) = entries.iter_mut().find(|entry| entry.is_driven_by(driver)) else {
-        return false;
-    };
+    } = registry.as_mut()?;
+    let entry = entries
+        .iter_mut()
+        .find(|entry| entry.is_driven_by(driver))?;
 
-    entry.stop(config);
+    let stopped = entry.stop(config);
     entry.publish();
-    true
+    Some(stopped)
 }
 
 /// Runs `f` on the entry of the device `object`. `None` if its use of the
@@ -930,6 +930,51 @@ pub(crate) fn registers(
     registry
         .check_pages(&survey, request)
         .map_err(RegistersError::Refused)
+}
+
+/// Why a driver does not get an I/O BAR.
+#[derive(Clone, Copy)]
+pub(crate) enum PortsError {
+    Use(UseError),
+    Refused(PortRefusal),
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) static HIDE_FIRMWARE_PORTS: AtomicBool = AtomicBool::new(false);
+
+/// Checks one I/O BAR for the running assignment, using the boot survey.
+pub(crate) fn ports(
+    (address, object): (pci::Address, ObjectId),
+    caller: ObjectId,
+    bar: u32,
+) -> Result<Range<u32>, PortsError> {
+    let mut registry = PCI.lock();
+    let not_running = PortsError::Use(UseError::NotRunning);
+    let registry = registry.as_mut().ok_or(not_running)?;
+    let entry = find(&mut registry.entries, address).map_err(|_| not_running)?;
+    let decoding = entry.assigned_to(object).ok_or(not_running)?.decoding;
+    entry.check_driver(caller).map_err(PortsError::Use)?;
+
+    let bar = u8::try_from(bar).map_err(|_| PortsError::Refused(PortRefusal::NoBar))?;
+    let survey = entry.survey;
+    let platform = registry.platform(());
+    #[cfg(feature = "test-udev-negative")]
+    let platform = Platform {
+        ports: if HIDE_FIRMWARE_PORTS.load(Ordering::Relaxed) {
+            None
+        } else {
+            platform.ports
+        },
+        ..platform
+    };
+    let ports = pci::check_ports(&survey, bar, platform).map_err(PortsError::Refused)?;
+    if !decoding.ports() {
+        // Even a good BAR stays off when another I/O BAR of this function
+        // prevents device_start from enabling I/O decoding.
+        return Err(PortsError::Refused(PortRefusal::Range));
+    }
+
+    Ok(ports)
 }
 
 /// Turns bus mastering off in every assigned device, also in one that is stuck,
@@ -1188,6 +1233,7 @@ pub(crate) enum Refusal<E> {
 
 /// Runs `check` on a function that nobody owns, with all that is known of the
 /// machine.
+#[cfg(feature = "test-device-reset")]
 fn check<R, E>(
     address: pci::Address,
     check: impl FnOnce(&Survey, &Registry) -> Result<R, E>,
@@ -1228,10 +1274,7 @@ pub(crate) fn check_pages(
 }
 
 /// The ports of an I/O BAR, if a program can have them.
-#[cfg_attr(
-    not(feature = "test-device-reset"),
-    expect(dead_code, reason = "no program can use a port yet")
-)]
+#[cfg(feature = "test-device-reset")]
 pub(crate) fn check_ports(
     address: pci::Address,
     index: u8,

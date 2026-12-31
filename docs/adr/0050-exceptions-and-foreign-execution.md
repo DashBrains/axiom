@@ -20,7 +20,7 @@ also fixes the exit record and the error `AuditUnavailable`.
 | The [x86-64 entry](#the-x86-64-entry) with rules E1, E2, E5, E7 to E10, and E12, without the `syscall` entry, the request of `fault_stop`, and the work on ports | Decided here and built. The case `exceptions` checks it. |
 | Fault ports for native threads and processes, reports, tickets, and the readable and closed conditions | Built on x86-64 in ABI 1.22. |
 | Address spaces with their own bounds and table charge | Built for x86-64 test kernels. The native ABI still uses its 1 GiB window. |
-| Foreign processes with `int 0x80`, start reports, and answer 3 | Built on x86-64 in ABI 1.23. `syscall` stays an invalid instruction. |
+| Foreign processes with `int 0x80`, start reports, and answer 3 | Built on x86-64 in ABI 1.24. `syscall` stays an invalid instruction. |
 | Foreign memory copies, stop requests, and the `syscall` entry | Decided here. The [order of work](#order-of-work) has the remaining steps. |
 | `process_exit_info` | Built in ABI 1.20 with [ADR 0063](0063-delegated-process-control.md). |
 | Fault ports for jobs, causes 4 and 5, the policy for foreign execution. Guards on ports and bindings, `Revoked` | Later, with jobs and quotas ([ADR 0048](0048-jobs-and-quotas.md)), and with revocation domains ([ADR 0049](0049-revocation-domains.md)) |
@@ -408,7 +408,7 @@ thread, and then sends both handles. A process that has not started does not tra
 program stands at its start report meanwhile, and the service answers when it has mapped it.
 
 On x86-64, foreign process creation, wide ranges, start reports, `int 0x80`
-forwarding, action 3, and serving-process settlement are built in ABI 1.23.
+forwarding, action 3, and serving-process settlement are built in ABI 1.24.
 The `syscall` entry, ticketed memory copies, and `fault_stop` are later work.
 
 ### Threads

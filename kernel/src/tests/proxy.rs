@@ -222,6 +222,18 @@ impl Sibling {
     }
 }
 
+/// Which port instruction the test proxy runs after its next call.
+#[cfg(feature = "test-udev-negative")]
+#[repr(u32)]
+pub(super) enum PortRead {
+    Byte = 1 << 16,
+    Word = 1 << 17,
+    Dword = 1 << 18,
+    InputString = 1 << 19,
+    OutputString = 1 << 20,
+    Loop = 1 << 31,
+}
+
 pub(super) struct Proxy {
     context: UserContext,
     first: Caller,
@@ -414,6 +426,26 @@ impl Proxy {
     /// How the proxy ended, once it has.
     pub(super) fn end(&self) -> UserReturn {
         self.context.wait().expect("the proxy ends")
+    }
+
+    /// Executes a port read immediately after the next syscall. The high bit
+    /// repeats the read until the process is stopped.
+    #[cfg(feature = "test-udev-negative")]
+    pub(super) fn read_port_after_call(&mut self, port: u16, op: PortRead) {
+        self.first
+            .set_word(28, u64::from(u32::from(port) | op as u32));
+    }
+
+    /// Requests a second read before the proxy reports the first result.
+    #[cfg(feature = "test-udev-negative")]
+    pub(super) fn follow_port_read(&mut self, port: u16) {
+        self.first.set_word(31, u64::from(port));
+    }
+
+    /// What the last direct port read returned.
+    #[cfg(feature = "test-udev-negative")]
+    pub(super) fn port_value(&self) -> u64 {
+        self.first.word(29)
     }
 
     /// Whether the posted syscall has returned.

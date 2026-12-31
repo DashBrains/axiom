@@ -73,7 +73,7 @@ or free its stack before that. A user fault stops the thread on its kernel
 stack. The kernel routes the report to its thread binding and then its process
 binding. A handler holds a ticket for one delivery. It can resume the thread
 with checked registers or pass the fault outward. With no port left, the
-kernel ends the process. ABI 1.23 adds foreign processes on x86-64. An authorized
+kernel ends the process. ABI 1.24 adds foreign processes on x86-64. An authorized
 caller passes an open fault port with `WRITE` to `process_create`. The foreign
 process starts with an empty handle table, the wide address range, and no entry
 library. Each new thread reports a start event before running user code, and
@@ -172,7 +172,7 @@ instruction, and the kernel looks only at the copy, so the program can also chan
 it. File calls and frame sends do their device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.23 can create memory objects and map, reserve,
+A program built for ABI version 1.24 can create memory objects and map, reserve,
 protect, unmap, and query ranges of the address space named by its handle. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -417,7 +417,7 @@ A creator gets separate handles to a stopped process and its address space.
 ABI 1.21 adds `process_install` and lets native channels carry a process
 that has started and an address space with `TRANSFER`.
 ABI 1.22 adds fault ports for native threads and processes.
-ABI 1.23 adds foreign processes on x86-64: `process_create` accepts a fault
+ABI 1.24 adds foreign processes on x86-64: `process_create` accepts a fault
 port from an authorized caller, `thread_create` accepts a running foreign
 process, `thread_start` accepts pointer 0 for a foreign thread, `int 0x80`
 delivers system call reports instead of native calls, and `fault_answer`
@@ -425,6 +425,15 @@ accepts action 3 to end a foreign thread.
 The first `thread_start` moves the process to running. `process_end` requests
 an end, and `process_exit_info` reads the report after settlement.
 [Delegated process control](adr/0063-delegated-process-control.md)
+
+ABI 1.23 adds `device_ports` and `port_read`. On x86-64, a running PCI driver
+can open up to eight I/O BARs. The CPU checks access through its TSS bitmap.
+A change of process replaces the open ranges and device teardown closes the
+device's ranges before reset. A mediated serial input grant lets one process
+own the receiver through an interrupt handle and read bytes with `port_read`.
+The kernel keeps output and takes input back when that interrupt closes. The
+serial grant is available in test images only.
+[Direct and mediated ports](adr/0060-device-access-from-user-space.md#ports)
 
 One test program, `disk-driver`, is a whole driver outside the kernel. It uses the library `virtio-blk` as
 the kernel does, waits for its interrupt instead of polling, and serves one client over a channel and

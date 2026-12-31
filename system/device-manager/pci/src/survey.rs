@@ -342,6 +342,11 @@ pub struct Decoding {
 }
 
 impl Decoding {
+    /// Whether the function may answer to its I/O BARs.
+    pub const fn ports(self) -> bool {
+        self.ports
+    }
+
     /// Its bits of the command register.
     const fn bits(self) -> u16 {
         let memory = if self.memory { COMMAND_MEMORY } else { 0 };

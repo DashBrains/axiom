@@ -418,7 +418,11 @@ fn count_tick() {
 
 pub(super) extern "sysv64" fn serial(_frame: &mut Frame) {
     let _handler = synchronization::enter_handler();
-    console::receive_interrupt();
+    if super::serial::input_owned() {
+        message_interrupts::InterruptSource::serial_delivery();
+    } else {
+        console::receive_interrupt();
+    }
     wake_for_device();
     local().acknowledge();
 
@@ -879,7 +883,11 @@ pub(super) fn send_to_self(vector: u8) {
 }
 
 /// Masks the timer, and lets a tick that is pending arrive.
-#[cfg(any(feature = "test-smp-files", feature = "test-smp-ipc"))]
+#[cfg(any(
+    feature = "test-smp-files",
+    feature = "test-smp-ipc",
+    feature = "test-udev-negative"
+))]
 pub(super) fn stop_timer() {
     local().mask_timer();
     while local().pending(TIMER_VECTOR) {
@@ -887,7 +895,11 @@ pub(super) fn stop_timer() {
     }
 }
 
-#[cfg(any(feature = "test-smp-files", feature = "test-smp-ipc"))]
+#[cfg(any(
+    feature = "test-smp-files",
+    feature = "test-smp-ipc",
+    feature = "test-udev-negative"
+))]
 pub(super) fn resume_timer() {
     local().unmask_timer();
 }

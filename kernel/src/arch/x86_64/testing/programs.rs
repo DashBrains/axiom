@@ -601,6 +601,62 @@ core::arch::global_asm!(
     "int 0x80",
     "mov [rbx + 64], rax",
     "mov [rbx + 72], rdx",
+    ".if {port_fixture}",
+    // Word 28 requests an I/O read immediately after the syscall. Word 29
+    // receives the register, and the high bit of the request can keep reading.
+    "mov rcx, [rbx + 224]",
+    "test ecx, ecx",
+    "jz .Lio_done",
+    "mov qword ptr [rbx + 224], 0",
+    "mov edx, ecx",
+    ".Lio_repeat:",
+    "xor eax, eax",
+    "bt ecx, 16",
+    "jnc .Lio_wide",
+    "in al, dx",
+    "jmp .Lio_value",
+    ".Lio_wide:",
+    "bt ecx, 17",
+    "jnc .Lio_string",
+    "in ax, dx",
+    "jmp .Lio_value",
+    ".Lio_string:",
+    "bt ecx, 19",
+    "jnc .Lio_out",
+    "lea rdi, [rbx + 240]",
+    "mov r11d, ecx",
+    "mov ecx, 1",
+    "rep insb",
+    "mov ecx, r11d",
+    "jmp .Lio_value",
+    ".Lio_out:",
+    "bt ecx, 20",
+    "jnc .Lio_dword",
+    "lea rsi, [rbx + 240]",
+    "mov r11d, ecx",
+    "mov ecx, 1",
+    "rep outsb",
+    "mov ecx, r11d",
+    "jmp .Lio_value",
+    ".Lio_dword:",
+    "in eax, dx",
+    ".Lio_value:",
+    "mov [rbx + 232], rax",
+    "mov edx, [rbx + 248]",
+    "test edx, edx",
+    "jz .Lio_report",
+    "mov qword ptr [rbx + 248], 0",
+    ".global axiom_user_follow_port",
+    "axiom_user_follow_port:",
+    "in al, dx",
+    ".Lio_report:",
+    "mov edx, ecx",
+    "mov rax, [rbx]",
+    "mov [rbx + 8], rax",
+    "test ecx, ecx",
+    "js .Lio_repeat",
+    ".Lio_done:",
+    ".endif",
     "mov rcx, [rbx + 88]",
     "test rcx, rcx",
     "jz 15f",
@@ -681,6 +737,7 @@ core::arch::global_asm!(
     sleep = const SLEEP,
     yield_ = const YIELD,
     thread_fixture = const cfg!(feature = "test-threads") as u8,
+    port_fixture = const cfg!(feature = "test-udev-negative") as u8,
     register_fixture = const cfg!(feature = "test-udev-negative") as u8,
     thread_exit = const THREAD_EXIT,
     set_pointer = const THREAD_SET_POINTER,
@@ -718,6 +775,8 @@ unsafe extern "C" {
     static axiom_user_xgetbv: u8;
     static axiom_user_read_base: u8;
     static axiom_user_proxy: u8;
+    #[cfg(feature = "test-udev-negative")]
+    static axiom_user_follow_port: u8;
     static axiom_user_load: u8;
     static axiom_user_store: u8;
     static axiom_user_jump: u8;
@@ -951,4 +1010,11 @@ pub(crate) fn offset(program: Program) -> u64 {
         Program::Jump => &raw const axiom_user_jump,
     };
     (symbol as usize - &raw const axiom_user_start as usize) as u64
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(super) fn follow_port_offset() -> u64 {
+    let start = &raw const axiom_user_start;
+    let follow = &raw const axiom_user_follow_port;
+    (follow as usize - start as usize) as u64
 }

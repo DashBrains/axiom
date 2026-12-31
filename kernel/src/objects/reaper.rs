@@ -321,7 +321,7 @@ fn tear_down(arena: &mut ObjectArena) -> Option<(ObjectId, Released)> {
     let stage = process(arena, id).teardown.stage;
     let (part, next) = match stage {
         Stage::Threads | Stage::Left => panic!("a process on the list is not the reaper's (O7)"),
-        Stage::Rights if device::stop_one_of(id) => (Released::NOTHING, Stage::Rights),
+        Stage::Rights if device::stop_one_of(arena, id) => (Released::NOTHING, Stage::Rights),
         Stage::Rights => {
             withdraw(arena, id);
             (Released::NOTHING, Stage::Sets { next: 0 })

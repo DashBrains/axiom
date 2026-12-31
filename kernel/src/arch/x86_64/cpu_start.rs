@@ -556,6 +556,7 @@ pub(crate) fn nudge(cpu: CpuIndex) {
 // CPU index plus one, and bit 7 distinguishes reboot from a panic.
 static STOP: AtomicU8 = AtomicU8::new(0);
 const REBOOT: u8 = 0x80;
+const REBOOT_SHOTS: u32 = 100;
 
 fn stop_here() -> ! {
     interrupts::disable();
@@ -615,9 +616,16 @@ fn stop_others(reason: u8) -> bool {
         while !testing::LATE_REJECTED.load(Ordering::Acquire) {
             core::hint::spin_loop();
         }
-        console::force_write_fmt(format_args!(
-            "cpu-start: starting CPU refused during halt\n"
-        ));
+        let late_cpu = usize::from(testing::LATE_CPU.load(Ordering::Relaxed));
+        if row_for_test(late_cpu).state() == GIVEN_UP {
+            console::force_write_fmt(format_args!(
+                "cpu-start: starting CPU refused during halt\n"
+            ));
+        } else {
+            console::force_write_fmt(format_args!(
+                "cpu-start: startup row remained valid during halt\n"
+            ));
+        }
         console::force_write_fmt(format_args!(
             "cpu-start: waiting for the boot CPU to halt\n"
         ));
@@ -632,7 +640,7 @@ fn stop_others(reason: u8) -> bool {
     #[cfg(feature = "test-cpu-start")]
     let requested = waiting;
     let limit = TIMER_COUNT.load(Ordering::Relaxed).saturating_mul(10);
-    let shots = if reason == REBOOT { 100 } else { 1 };
+    let shots = if reason == REBOOT { REBOOT_SHOTS } else { 1 };
     let mut reported = 0;
     for shot in 1..=shots {
         waiting = wait_for_stop(local, limit, waiting);
@@ -645,7 +653,10 @@ fn stop_others(reason: u8) -> bool {
         if waiting == 0 {
             break;
         }
-        unsent = send_stop(local, unsent & waiting);
+        // Every retry must have an acknowledgment shot before device shutdown.
+        if shot < shots {
+            unsent = send_stop(local, unsent & waiting);
+        }
         if shot == 10 {
             waiting = unacknowledged(waiting);
             report_unacknowledged(waiting);

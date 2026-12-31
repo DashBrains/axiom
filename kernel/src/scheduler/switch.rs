@@ -2,7 +2,8 @@
 //!
 //! 1. [`choose`] has one hold of the scheduler lock. It takes the last look at the
 //!    running thread, gives it its new state, and claims the next one.
-//! 2. [`perform`] saves and loads the registers without a lock, and switches stacks.
+//! 2. [`perform`] exchanges registers, changes the address space and port bitmap,
+//!    and switches stacks. The boot CPU takes the object lock when either process has port grants.
 //! 3. [`finish`] is the first thing on the new stack. It drops the claim on the thread
 //!    that the CPU has left, and looks whether that one can run again by now.
 //!
@@ -14,11 +15,12 @@ use core::sync::atomic::Ordering;
 
 use cpu_state::{CpuIndex, Next, Old, Turn};
 
+#[cfg(feature = "qemu-test")]
+use super::SWITCH_INS;
 use super::idle::{wake_cpus, work_for_kernel_thread};
-use super::{
-    Block, CONTEXTS, KERNEL_THREAD, SAVE_AREAS, SCHEDULER, SWITCH_INS, Scheduler, ThreadState, cpu,
-};
+use super::{Block, CONTEXTS, KERNEL_THREAD, SAVE_AREAS, SCHEDULER, Scheduler, ThreadState, cpu};
 use crate::arch::{self, user};
+use crate::objects::ports;
 use crate::process::usermode;
 use crate::synchronization;
 #[cfg(feature = "test-smp-ipc")]
@@ -150,7 +152,12 @@ pub(super) fn perform(switch: Switch) {
     // this CPU, and interrupts were off since.
     unsafe { arch::switch_address_space(cpu, root) };
 
-    cpu::of(cpu).set_running(to, process);
+    let running = cpu::of(cpu);
+    if ports::any_open() {
+        ports::switch(cpu, running.process_raw(), process);
+    }
+    running.set_running(to, process);
+    #[cfg(feature = "qemu-test")]
     if let Some(cell) = SWITCH_INS.get(to) {
         cell.fetch_add(1, Ordering::Relaxed);
     }

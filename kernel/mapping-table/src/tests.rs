@@ -609,7 +609,7 @@ fn a_mark_tells_what_the_range_allows_after_the_change() {
     };
     table.begin_map(new, Placement::InFree).expect("begin");
     let map = table.change_at(at(2)).expect("the map");
-    assert_eq!(map.permissions, Some(Permissions::READ_WRITE));
+    assert_eq!(map.permissions, Permissions::READ_WRITE);
     assert_eq!(table.change_at(at(6) - 1), Some(map), "the last byte");
     assert_eq!(
         (table.change_at(at(1)), table.change_at(at(6))),
@@ -622,7 +622,7 @@ fn a_mark_tells_what_the_range_allows_after_the_change() {
         .begin_protect(span(3, 1), Permissions::READ)
         .expect("begin");
     let protect = table.change_at(at(3)).expect("the protect");
-    assert_eq!(protect.permissions, Some(Permissions::READ));
+    assert_eq!(protect.permissions, Permissions::READ);
     assert_eq!(
         (table.change_at(at(2)), table.change_at(at(4))),
         (None, None)
@@ -631,7 +631,7 @@ fn a_mark_tells_what_the_range_allows_after_the_change() {
 
     table.begin_unmap(span(3, 1)).expect("begin");
     let unmap = table.change_at(at(3)).expect("the unmap");
-    assert_eq!(unmap.permissions, None);
+    assert_eq!(unmap.permissions, Permissions::NONE);
     assert!(map.id != protect.id && protect.id != unmap.id);
     assert_ne!(map.id, unmap.id, "a change between them hides nothing");
 }

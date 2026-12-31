@@ -23,7 +23,7 @@ When the driver ends, the kernel stops and resets the device before the pinned m
 | Interrupt objects for the entries of a device's MSI-X table, the mask in the handler, and vectors in reuse | Built, with the numbers 94 and 95 in ABI version 1.17. Wait sets take interrupts and devices since version 1.19. |
 | `device_pin`, and the release of the pins in the teardown | Built, with the number 93 in ABI version 1.18 |
 | A driver outside the kernel for a disk, its client, and the measurement | Built for a test case, see [The first driver](#the-first-driver) |
-| Everything else below, unless a row names other work | Decided here, not built. These are the ports. |
+| Direct I/O BARs and mediated serial input | Built in ABI 1.23. Call 92 opens an I/O BAR, and call 96 reads the serial input row. Test images alone hand out the serial input grant. |
 | Translation, interrupt remapping, and the hardware fence | Later, with the IOMMU work |
 | Guards, and the charge for pinned memory | Later, with revocation domains and with jobs and quotas |
 | The assignment record in the audit | Later, with the event log and audit |
@@ -370,14 +370,23 @@ FADT is missing or cannot be read, or if there are two, no BAR opens.
 
 Each CPU has one bitmap of 8,192 bytes and the closing byte of ones that [the manual asks
 for](https://cdrdv2-public.intel.com/929351/253665-093-sdm-vol-1.pdf). The segment limit of the TSS
-grows to include them. While a process without ports runs, the TSS says that there is no bitmap. At
-256 ports a change of a range writes 32 bytes. A process has at most 8 ranges.
+includes them. The CPU caches the limit when it loads the task register. When a CPU has no ports
+open, the kernel puts the bitmap offset past that limit. At 256 aligned ports a change writes 32
+bitmap bytes. A process has at most 8 ranges.
 
 **One rule for the bitmap.** Whenever the ranges of a process become active, in a switch or in
 `device_ports`, the kernel first closes every range that the bitmap still holds for another process.
 `device_ports` opens the new range on the running CPU before it returns. The first step of a
 teardown takes the ranges of this device, and of no other, from the process and closes them in the
-bitmap at once.
+bitmap at once. Ring 3 keeps IOPL at zero. The CPU checks every byte that a word or doubleword
+access covers, including string I/O. A permission failure raises a contained protection fault.
+
+On the boot CPU, the process object holds the ranges under `OBJECTS`. A CPU switch checks one
+counter and skips port work when the system has no grants. A per-process hint also lets a
+switch between two processes without grants skip the hold while another process has ports.
+If either process has ports, the switch reads both lists in a hold of `OBJECTS` with
+interrupts masked and replaces the CPU's port permissions. Secondary CPUs idle with their bitmap disabled. The multi-CPU port confirmation
+rules are in [ADR 0062](0062-several-cpus.md#direct-ports).
 
 ### Never given out
 
@@ -396,8 +405,11 @@ so it is the same on every machine. The numbers of later rows are free.
 | Serial input | 0, take the next received byte | Bits 0 to 7 the byte, bit 8 a byte was there, bit 9 bytes were lost before it, bit 10 parity error, bit 11 framing error, bit 12 break. 0 if there is none. |
 
 The kernel reads the status and the byte in one step with interrupts masked. Its own output reads
-the same status, and that clears the error bits in the hardware. So the output keeps the errors that
-it sees for the next row 0.
+the same status, which clears the error bits in the hardware. While the driver owns input, the
+output preserves any errors it observes for the next byte. A read that finds the receiver empty
+leaves those saved errors for the next byte. Claiming or returning the receiver clears the saved
+errors. A claim also discards hardware error bits if the receiver is empty. If a byte is waiting,
+it keeps the status read with that byte.
 
 **The clock and the keyboard controller have no row yet.** Both need writes that the kernel checks
 by value. The index port of the clock also holds the bit that masks the NMI, and one command of the
@@ -408,18 +420,24 @@ keyboard controller resets the machine. Their services bring the rows and a
 
 This answers the open question of [ADR 0044](0044-kernel-abi-version-and-entry-library.md). The
 kernel keeps the output and the line settings. One program at a time owns the input.
+Only the boot CPU runs programs and takes COM1, so local interrupt masking serializes the
+receiver. [ADR 0062](0062-several-cpus.md#serial-receiver-before-secondary-scheduling)
+sets the conditions for running those threads on additional CPUs.
 
 1. `interrupt_create` on the grant moves the input from the kernel to the caller. While that
    interrupt object exists, a second `interrupt_create` is `AlreadyExists`, and `port_read` refuses
    every other process. So copies of the grant exist for a restart, and there is still one owner.
 2. The kernel's handler then only counts and takes no byte. Bytes that the kernel had already read
-   stay with the old console calls, and error bits that its output had kept are cleared.
+   stay with the old console calls. If a byte is waiting at the takeover, the kernel counts one
+   delivery so the first wait can see it.
 3. The program takes bytes until there is none. Then it waits with the count it had **before** it
    started.
 4. When the interrupt object goes, also with its process, the kernel takes the input back and
    empties the receiver into its own buffer once, in the hold that frees the object and with
    interrupts masked. Otherwise an unread byte would keep the line high, no new edge would come, and
-   the input would be dead.
+   the input would be dead. The drain takes at most 32 bytes. If the receiver still has data because
+   more arrived during the drain, the kernel re-arms the receive edge. A full console ring may drop
+   a byte while the drain continues.
 
 The port has a buffer of 16 bytes. At 38,400 baud it fills in about 4 ms, which is less than one
 tick. On real hardware a busy machine can lose pasted input. Bit 9 shows it.
@@ -928,9 +946,9 @@ brings its tests.
 Each case runs in debug and in release on QEMU's software emulation. The hooks exist only in test
 kernels. The disk is `virtio-blk-pci` behind `pcie-root-port`. `udev-reset`, `udev-stop`,
 `udev-restart`, `udev-blk`, `udev-driver`, `udev-set`, and `udev-negative` have two of them, each
-behind its own root port. The checks of ports need
-`disable-legacy=off` on both, which gives an I/O BAR of 128 ports. Until then only the second one has
-it.
+behind its own root port. The second one uses `disable-legacy=off` and has an I/O BAR. The negative
+case adds another transitional disk so it can open two I/O BARs while preserving the modern
+disk for the MSI-X tests. The serial phase runs in that same negative boot.
 
 Every row of `udev-blk` and `udev-driver` is built. In `udev-blk` the test kernel starts most of the
 reads with the kernel's own code for the disk. One program, `devicetest`, reads a sector by itself. It
@@ -983,8 +1001,8 @@ interrupts without a completion.
 | `udev-negative` | A second claim and a claim of the kernel's disk are `Busy`. A bridge and a function without a reset are `Unsupported`. Use by a process that is not the driver is refused. The test kernel calls the map with another address space, which no program can name yet. | No owner check, or `Unsupported` before `Busy` | |
 | `udev-negative` | A hook makes each group of a change one page. `device_stop` runs while a sibling writes to a register, and in the middle of a map and of a protect of BAR 4. In a second run another sibling calls `exit` meanwhile. No entry is left, and step 3 comes after the change has ended. The test kernel counts the entries itself when the reset begins. | A withdrawal that does not wait for a change, or that takes an ended process for a stopped one | |
 | `udev-negative` | The kernel thread takes one step at a time after `device_stop`, and one page goes in each. The stop also works with no free frame and no free range. The withdrawn range is reserved. | More than one group in a hold, a withdrawal that needs memory, or a range that is free afterward | A range of more than 512 pages |
-| `udev-serial` | The first process passes a copy on, and the receiver takes 300 bytes that arrive at once. A second `interrupt_create`, and `port_read` by another process, are refused. The holder ends, and a second one gets the input. A hook sets a kept error bit before that, and the first value does not show it. | A handler that still takes bytes, no owner check, or old error bits | Lost bytes. QEMU holds the sender back. |
-| `udev-serial` | The holder ends with an unread byte in the receiver, put there by the port's own loopback. The test kernel asserts, before interrupts are on again, that the receiver is empty and that the old console has the byte. | No emptying | The dead line. QEMU can raise it again by itself. |
+| `udev-negative` | The first process passes a copy on, and the receiver takes 300 bytes that arrive at once. A second `interrupt_create`, and `port_read` by another process, are refused. The holder ends, and a second one gets the input. A hook sets a kept error bit before that, and the first value does not show it. | A handler that still takes bytes, no owner check, or old error bits | Lost bytes. QEMU holds the sender back. |
+| `udev-negative` | The holder ends with an unread byte in the receiver, put there by the port's own loopback. The test kernel asserts, before interrupts are on again, that the receiver is empty and that the old console has the byte. | No emptying | The dead line. QEMU can raise it again by itself. |
 | Host tests, `pci` crate | The reset against a made-up device and clock: one that ignores it, one with an ID that comes late, one that lost its BARs in a failed try, pending transactions that end late or never, and the tick on which the 100 ms end. The MSI-X table in a 32-bit BAR and in one above 4 GiB. | The command register as the only sign, a witness that is not written, the upper half of an address ignored, 11 ticks, or no wait for the pending bit | |
 | `udev-negative` | The registers of two devices lie page by page in turn. A protect of all of them takes the lock of the registry once, and it is refused after the stop of one device. A hook takes all physical addresses from the CPU, and `device_memory` is `Unsupported` before it looks at the range. | A look at the first range only, a lock for each range, or no limit | A BAR above the addresses of a real CPU |
 | Host tests, `pci` crate | Each row of the page table and each refused group, also for each kind of memory BAR and ROM without a range of its own, and the ports that stay off, with made-up functions, bridges, ROMs, and memory ranges, a cut scan, and a set multi-function bit. Pending bits on their own page. BARs of 256 bytes and without an address. A firmware table that cannot be read. Reserved ranges around a BAR and across it. Fixed decoding bits, odd addresses and sizes, and Enhanced Allocation. I/O BARs of 512 ports, at the end of the range, and on a port block of the firmware. | One of the checks left out | |

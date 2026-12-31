@@ -235,6 +235,29 @@ impl InterruptSource {
     /// How many sources there can be. [`Self::index`] is below this.
     pub(crate) const COUNT: usize = SLOTS;
 
+    pub(crate) const SERIAL: Self = Self(COM1_VECTOR);
+
+    /// Starts a new count for the serial receiver. Its handler cannot run
+    /// meanwhile, and the source never has a mask word.
+    pub(super) fn open_serial() {
+        debug_assert!(!interrupts_enabled());
+        let slot = slot(COM1_VECTOR);
+        slot.hold(|source| {
+            slot.begin(source, None);
+            interrupt_signals::clear(Self::SERIAL);
+        });
+    }
+
+    /// Counts a serial receive edge or bytes already waiting at the handoff.
+    /// Only the boot CPU writes the count, with interrupts masked.
+    pub(super) fn serial_delivery() {
+        debug_assert!(!interrupts_enabled());
+        let deliveries = &slot(COM1_VECTOR).deliveries;
+        let count = deliveries.load(Ordering::Relaxed).saturating_add(1);
+        deliveries.store(count, Ordering::Release);
+        interrupt_signals::raise(Self::SERIAL);
+    }
+
     pub(crate) fn index(self) -> usize {
         self.0.into()
     }

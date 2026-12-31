@@ -32,11 +32,15 @@ mod pin_rows;
 ))]
 mod pins;
 #[cfg(feature = "test-udev-negative")]
+mod ports;
+#[cfg(feature = "test-udev-negative")]
 mod registers;
 #[cfg(feature = "test-udev-reset")]
 pub(super) mod reset;
 #[cfg(any(feature = "test-udev-restart", feature = "test-cpu-start"))]
 pub(super) mod restart;
+#[cfg(feature = "test-udev-negative")]
+mod serial;
 #[cfg(feature = "test-udev-set")]
 mod set_ends;
 #[cfg(feature = "test-udev-set")]

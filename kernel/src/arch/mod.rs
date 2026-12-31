@@ -8,10 +8,10 @@
 //! | --- | --- | --- |
 //! | `boot::kernel_main` | Boot entry, once | Before the heap exists |
 //! | `memory::copy_firmware`, `memory::mmio::map` | Interrupt setup | IRQs masked, heap ready |
-//! | `console::receive_interrupt` | Boot drain after unmasking the serial pin | CPU IRQs masked |
+//! | `console::receive_interrupt` | Boot drain, serial receive IRQ, or return of serial ownership | CPU IRQs masked |
 //! | `scheduler::clock::tick`, then `scheduler::task::wake_here` | Timer IRQ of the boot CPU | IRQs masked |
 //! | `scheduler::charge_tick`, then `scheduler::preempt` | Timer IRQ that interrupted user code | IRQs masked, IRQ acknowledged |
-//! | `console::receive_interrupt`, then `scheduler::task::wake` and `scheduler::wake_one_cpu` | Serial IRQ | IRQs masked |
+//! | `console::receive_interrupt` for kernel input, or count and signal the serial source for driver input, then wake the kernel thread and one idle CPU | Serial IRQ on the boot CPU | IRQs masked |
 //! | `scheduler::task::wake`, then `scheduler::wake_one_cpu` | Bound device message IRQ | IRQs masked |
 //! | `syscall::handle` | Native system call from user mode, once its registers are saved | IRQs enabled, on the thread's kernel stack |
 //! | `process::page_fault` | Page fault taken in user mode | IRQs enabled, on the thread's kernel stack |
@@ -116,13 +116,18 @@ pub(crate) use self::machine::message_interrupts::bound_vectors;
 #[cfg(all(target_arch = "x86_64", feature = "test-apic"))]
 pub(crate) use self::machine::message_interrupts::verify_remaining_vectors;
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) use self::machine::without_interrupts;
 /// Entry and context switch use mapped per-thread stacks. The scheduler
 /// selects the entry stack and a live address space with IRQs off and no
 /// locks held. `user::UserEntry` decodes and checks the record of
 /// `thread_start`, and `user::THREAD_SET_POINTER` is the number of the call
 /// that sets the thread pointer. Both belong to the ABI of the architecture.
 #[cfg(target_arch = "x86_64")]
-pub(crate) use self::machine::{set_kernel_entry_stack, switch_address_space, user};
+pub(crate) use self::machine::{
+    PortMap, PortRange, replace_ports, revoke_ports, set_kernel_entry_stack, switch_address_space,
+    user,
+};
 
 /// The registers of a user thread that the kernel itself does not use, and its
 /// thread pointer. The scheduler has one area for each user thread and resets

@@ -613,6 +613,7 @@ pub(super) fn registrations() -> u32 {
                 | Object::File(_)
                 | Object::Directory(_)
                 | Object::NetDevice(_)
+                | Object::MediatedPorts
                 | Object::DevicesRoot => 0,
             })
             .sum()

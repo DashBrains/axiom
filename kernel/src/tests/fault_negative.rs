@@ -1024,6 +1024,11 @@ fn register_answers() {
         answer(&mut p, receiver, debug.ticket, RESUME, Some(exit)),
         Ok(0)
     );
+    assert_eq!(
+        victim.wait(),
+        Ok(UserReturn::Exited(0)),
+        "the thread must go on without a single step"
+    );
 }
 
 fn empty_and_reused() {
@@ -1118,7 +1123,7 @@ fn answer_input_order() {
 }
 
 fn changing_fault_cause() {
-    for (unmap, cause) in [(true, 1), (false, 2)] {
+    for unmap in [true, false] {
         let mut victim = UserContext::new().expect("victim");
         let (mut p, [_, thread]) = target(&victim);
         let receiver = port(&mut p);
@@ -1137,7 +1142,7 @@ fn changing_fault_cause() {
         space.change(FREE, PageChange::Leave);
         start_faulting(&mut victim);
         let (report, _) = receive_ready(&mut p, receiver);
-        assert_eq!((report.address, report.cause), (FREE, cause));
+        assert_eq!((report.address, report.cause), (FREE, 2));
         change.complete(|| ()).expect("finish mapping change");
     }
 }

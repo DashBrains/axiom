@@ -857,7 +857,7 @@ The receiver can repair the cause and resume the thread, or pass the report
 outward. Each delivery gets its own ticket. Closing the receiver or ending
 its process invalidates those tickets. The reaper moves pending and delivered
 reports onward, one process per hold. An unhandled fault ends the faulting
-process. Native programs have no Unix signals. ABI 1.23 adds foreign processes
+process. Native programs have no Unix signals. ABI 1.24 adds foreign processes
 on x86-64 with wide address spaces, empty handle tables, start reports,
 `int 0x80` system call forwarding, and action 3 to end a foreign thread. The
 `syscall` entry, ticketed memory copies, and `fault_stop` remain planned.
@@ -1264,8 +1264,9 @@ The kernel provides controlled mechanisms for:
 - Configuring DMA mappings through an IOMMU where available.
 - Assigning each device, or each group that cannot be isolated apart, to one
   owner.
-- Granting a device's own I/O ports on x86-64. Shared or dangerous ports are
-  reached only through a mediated kernel call.
+- Granting a device's own I/O ports on x86-64. The kernel opens each checked
+  BAR only for its running driver, through the CPU's I/O permission bitmap.
+  Shared or dangerous ports require a mediated kernel call.
 
 The kernel can assign a device today, map its registers for the driver, deliver
 its interrupts, and pin memory for it. When the use ends, it takes the registers
@@ -1383,8 +1384,11 @@ The supervisor is the exception. If it dies, the system has failed.
 
 If an essential service cannot start, or fails for good later, the supervisor
 opens an emergency console. It never restarts the machine for this reason. It is an ordinary user-space program with recovery commands. It reads
-its input through a user-space serial driver. The kernel keeps its serial
-diagnostics and emergency framebuffer output.
+its input through a user-space serial driver. The kernel already supports
+the serial ownership handoff in test images. The driver reads a mediated row
+and waits on the serial interrupt when the receiver is empty. Closing the
+interrupt returns the receiver and its unread bytes to the old console.
+The kernel keeps its serial diagnostics and emergency framebuffer output.
 
 ---
 
@@ -1428,7 +1432,7 @@ reads the program's state, does the work, and resumes it. The service's
 handlers do not depend on how calls reach them. If measurements ask for it, a
 faster route inside the same process can replace forwarding without rewriting
 them. The reports use the fault ports and tickets of [ADR
-0050](adr/0050-exceptions-and-foreign-execution.md#foreign-execution). ABI 1.23
+0050](adr/0050-exceptions-and-foreign-execution.md#foreign-execution). ABI 1.24
 builds foreign processes with `int 0x80` forwarding, start reports, and action 3
 on x86-64; the `syscall` entry, ticketed memory copies, and `fault_stop` remain
 planned.

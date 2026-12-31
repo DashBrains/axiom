@@ -2,7 +2,7 @@
 
 ## M42 exceptions, step 5a
 
-Complete. ABI 1.23 adds foreign processes on x86-64. An authorized caller
+Complete. ABI 1.24 adds foreign processes on x86-64. An authorized caller
 creates a foreign process by passing an open fault port with `WRITE` to
 `process_create`. The foreign process has an empty handle table, the wide
 address range `[0x10000, 0x3fff_ffff_f000)`, and no entry library. Every new
@@ -16,7 +16,7 @@ children settle.
 
 Changed files
 
-- `protocols/kernel-abi/` bumps the ABI version to 1.23 and adds the foreign
+- `protocols/kernel-abi/` bumps the ABI version to 1.24 and adds the foreign
   report events (`EVENT_SYSCALL`, `EVENT_START`, `EVENT_STOPPED`), report
   flags (`PROCESS_FOREIGN`, `SATISFIES_REQUEST`), and system call detail
   constants (`SYSCALL_INSTRUCTION`, `SYSCALL_INT80`). `runtime/native/` adds
@@ -37,7 +37,7 @@ Changed files
   version patterns.
 - The README, architecture, design, development guide, roadmap, invariants,
   and ADRs 0044, 0045, 0046, 0050, 0061, and 0063 describe foreign processes
-  in ABI 1.23.
+  in ABI 1.24.
 
 Decisions
 
@@ -91,6 +91,105 @@ Verification
 
 The next step, the per-CPU `syscall` entry (step 5b), remains unstarted.
 
+## M40 device access, step 6
+
+Complete. ABI 1.23 adds `device_ports` and `port_read`. A running PCI driver
+can open up to eight checked I/O ranges on x86-64. Each CPU has a TSS bitmap.
+The switch updates it for the next process, and device teardown closes that
+device's ranges. A process can take the serial receiver through one interrupt
+handle and return it by closing the handle or ending. The kernel keeps serial
+output and line settings.
+
+### Changed files
+
+- `kernel/src/arch/x86_64/`, `kernel/src/objects/ports.rs`, and the scheduler
+  manage the TSS bitmap, serial interrupt count, readiness bits, and handoff.
+- `kernel/src/devices/registry.rs`, `kernel/src/objects/`, and
+  `kernel/src/syscall/` check the running assignment and its saved BAR survey,
+  manage grant and interrupt rights, and close ranges and receiver ownership.
+- `protocols/kernel-abi/` and `runtime/native/` define and expose calls 92 and
+  96, mediated port kind 33, and the serial row's result.
+- The kernel test fixtures, `tests/kernel/devicetest/`, and
+  `tools/test-serial.sh` exercise real I/O instructions, refused grants,
+  restart with an open range, a 300-byte serial burst, and the console handoff.
+- ADRs 0044, 0060, 0061, and 0062, the invariants, the architecture and design
+  guides, the development guide, and README document the interfaces and limits.
+
+### Decisions and limits
+
+- The descriptor limit includes the bitmap's closing byte. The kernel disables
+  the map through its base. IOPL stays zero. Existing PCI survey checks and
+  the assignment's I/O decoding decision both apply to the requested BAR.
+- Without applicable port grants the switch takes no object lock for ports.
+  The process owns its grant list. The scheduler uses hints to skip the lookup.
+  Only test images collect switch-in counts.
+- Only test images hand out the serial grant. Secondary CPUs keep their
+  bitmaps disabled until user scheduling and range confirmations are built.
+  ARM64 has no user device dispatch. Clock and keyboard rows and
+  `port_write` are unstarted. No dependency was added.
+
+### Checks
+
+- `cargo test -p abi -p user-runtime -p pci` passed. ABI and PCI each ran
+  100 host tests.
+- Workspace Clippy passed with warnings denied for normal builds and with
+  `kernel/lint-all-cases` and all kernel test features. The program Clippy
+  step from `tools/ci.sh`, the ARM64 loader, and all four ARM64 kernel
+  configurations passed.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  and `git diff --check` passed. `tools/build-image.sh --release` and
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel` passed.
+- With `AXIOM_NET_PORT=49961`, `tools/test-serial.sh` passed every `udev-*`
+  case and `device-reset`, `shell`, `input`, `userland`, `services`, `cpu-data`,
+  `cpu-start`, `cpu-start-late`, `cpu-start-no-frame`, `exceptions`, `apic`,
+  `user-negative`, `smp-lock`, `sched`, `stop`, `last-close`, `spawn`,
+  `abi-version`, `delegate-negative`, `fpu-preempt`, and `smp-ipc`.
+  One debug `udev-driver` run hit the 60-second QEMU watchdog after the
+  50-driver check. A separate run passed with the same watchdog.
+- `tools/test-serial.sh --release` passed `udev-negative`, `udev-restart`,
+  `udev-stop`, `udev-driver`, `shell`, `stop`, `abi-version`, and
+  `delegate-negative`, `udev-blk`, `udev-set`, and `cpu-start`.
+- The initial `udev-negative` ran 326 checks and covered both ports and serial input in
+  one boot, in debug and release. All QEMU measurements are from QEMU 11.1.2
+  on arm64 macOS.
+
+- Eleven deliberate failures in a scratch copy were rejected. The final
+  debug and release runs of `udev-negative` and `udev-restart` passed.
+- Paired release runs measured a median change of -0.27% for port-free
+  switches with no driver and +0.26% with a driver parked. The middle half
+  of paired differences spanned zero on both workloads.
+
+Hosted CI and physical hardware were outside these checks. Scheduling
+drivers on secondary CPUs is unstarted.
+
+### Port and serial follow-up
+
+Complete. The live bitmap closes only the stopped device's ports, even when
+two devices use separate bits in one bitmap byte. A serial claim drops stale
+errors on an empty receiver and keeps the status it reads for a waiting byte.
+ADR 0062 records the port switch change for step 5b and the four serial
+conditions for step 6, before secondary CPUs schedule threads.
+
+- The existing `udev-negative` boot now runs 341 checks. The test uses the
+  emulated UART for the bytes and interrupts and injects the line-status error
+  bits. The test checks both ordinary and emergency output. The existing
+  `udev-restart` boot checks that reboot disables a live port bitmap.
+- `cargo test -p abi -p user-runtime -p pci` and the two standalone UART
+  transmitter tests passed. Workspace Clippy passed with and without
+  `kernel/lint-all-cases` and all kernel test features. ARM64 kernel Clippy
+  passed in its normal, `qemu-test`, `test-breakpoint`, and `test-panic`
+  configurations. The two changed QEMU test features also passed separately.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  and `git diff --check` passed. `tools/build-image.sh --release` and
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel` passed.
+- With `AXIOM_NET_PORT=49961`, `tools/test-serial.sh udev-negative udev-restart udev-stop udev-driver udev-reset shell input apic sched stop cpu-start`
+  passed 11 cases over 23 boots. `tools/test-serial.sh --release udev-negative udev-restart udev-stop shell`
+  passed four cases over four boots. The two strengthened cases passed
+  another focused run in both profiles. The runs used QEMU 11.1.2.
+- Fifteen deliberate kernel faults were rejected in a scratch copy. QEMU
+  8.2.2 hardware error generation remains unverified. No ABI version or
+  call number changed in this follow-up.
+
 ## M42 exceptions, step 3
 
 Complete. ABI 1.22 adds native x86-64 fault ports, thread and
@@ -105,9 +204,8 @@ Changed files
 - `kernel/src/objects/`, `kernel/src/process/`, and `kernel/src/syscall/`
   integrate the fault-port state rules with handles, process teardown, checked
   user copies, and both wait APIs. `kernel/object-arena/` adds lookup by live
-  slot for tickets. `kernel/mapping-table/` distinguishes an unmap change from
-  a no-access protect change. `kernel/src/memory/heap.rs` reserves boxed
-  storage before the thread and fault records are constructed.
+  slot for tickets. `kernel/src/memory/heap.rs` reserves boxed storage before
+  the thread and fault records are constructed.
 - `kernel/src/arch/` and `kernel/src/scheduler/` save and restore the native
   frame and both segment bases, and park the stopped thread on its stack.
 - `kernel/src/tests/`, `tests/kernel/threadtest/`, and the image and serial
@@ -163,9 +261,39 @@ Verification
   non-advancing cursor, partially drained port kept at head, process settling
   with a queued wait set, receiver move via `process_install`, and receiver
   copy via legacy `send`) each failed the tenth `exceptions` boot.
+- After the merge with the wide address spaces, `exceptions`, `fault-wait`,
+  `mem-negative`, and `delegate-end` passed again in debug.
 - Hardware, ARM64 execution, and the hosted CI run remain unverified.
 
 The next step, per-address-space user ranges, remains unstarted.
+
+## M39 several CPUs, step 5a follow-up
+
+Complete. The xAPIC sender checks that delivery is complete after writing the ICR.
+Reboot retries between timer shots, leaving a shot for the last accepted stop NMI.
+The serial test watchdog reports CPU time and elapsed time when it stops QEMU.
+
+Changed files
+
+- `kernel/src/arch/x86_64/` checks ICR completion, keeps the final acknowledgment
+  shot, and exercises startup abandonment and delayed stops in the existing boots.
+- `tools/test-serial.sh` samples process CPU and elapsed time before sending SIGTERM.
+- ADR 0062 and invariants I5 and D12 describe NMI delivery and published device state.
+
+Checks
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  and `git diff --check` passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed both normally
+  and with `kernel/lint-all-cases` and all test features.
+- With `AXIOM_NET_PORT=49881`, `tools/test-serial.sh cpu-start cpu-start-late cpu-start-no-frame cpu-data panic apic udev-restart smp-lock` passed 8 cases over 36 boots.
+- With the same port, `tools/test-serial.sh --release cpu-start cpu-start-late` passed 2 cases over 16 boots.
+- The watchdog probes passed with Bash 3.2 on macOS and Bash 5.2 on Ubuntu 24.04.
+  They exercised normal exit, exit during sampling, busy and idle timeouts, escalation,
+  and unavailable process statistics.
+
+No QEMU boots were added to the suite. The QEMU checks ran on macOS. Hosted CI, Ubuntu
+QEMU, and real hardware were outside this run.
 
 ## M42 exceptions, step 4
 

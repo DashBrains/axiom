@@ -19,7 +19,7 @@ The end of a process becomes visible when its handles and its memory are gone.
 | `process_install` and sending process and address-space handles through new channels | Built in ABI 1.21 |
 | A process in another job, and charges | Later, with jobs and quotas ([ADR 0048](0048-jobs-and-quotas.md)). The request has the field. |
 | Binding fault ports to native processes and threads | Built in ABI 1.22 with [ADR 0050](0050-exceptions-and-foreign-execution.md). |
-| Foreign execution (`process_create` port, `int 0x80`, start reports, answer 3, and server settlement) | Built in ABI 1.23 with [ADR 0050](0050-exceptions-and-foreign-execution.md). The `syscall` entry, ticketed memory copies, and `fault_stop` remain planned. |
+| Foreign execution (`process_create` port, `int 0x80`, start reports, answer 3, and server settlement) | Built in ABI 1.24 with [ADR 0050](0050-exceptions-and-foreign-execution.md). The `syscall` entry, ticketed memory copies, and `fault_stop` remain planned. |
 | Dead handles and guards | Later, with [ADR 0049](0049-revocation-domains.md). The rules are here. |
 | The entry library in a new process | Later, with the kernel interface candidate ([ADR 0044](0044-kernel-abi-version-and-entry-library.md)) |
 | All of this on ARM64 | Later, with ARM64 user mode |

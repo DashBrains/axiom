@@ -297,7 +297,7 @@ A program reads its address limits and page size from `address_space_info`. The
 limits are those of the address space the handle names, which can belong to
 another process. The loader, the stack, the entry library, and every map
 call obey the same limits. Every native process today has the 1 GiB window.
-On x86-64, foreign processes created with a fault port in `process_create` (ABI 1.23)
+On x86-64, foreign processes created with a fault port in `process_create` (ABI 1.24)
 receive the wider limits below.
 The kernel checks syscall buffers against the caller's limits and target
 operations against the named space's limits.
