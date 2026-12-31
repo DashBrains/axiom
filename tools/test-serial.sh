@@ -1875,10 +1875,10 @@ check_case() {
             ;;
         udev-negative)
             expect_status "$status_success"
-            expect_lines '^udev-negative: .* ok$' 154
-            expect_lines '^test udev-negative: 154 checks passed$' 1
+            expect_lines '^udev-negative: .* ok$' 167
+            expect_lines '^test udev-negative: 167 checks passed$' 1
             # A refused call does not log an assignment.
-            expect_lines '^devices: PCI .* is assigned and trusted$' 35
+            expect_lines '^devices: PCI .* is assigned and trusted$' 37
             ;;
         spawn)
             expect_status "$status_success"

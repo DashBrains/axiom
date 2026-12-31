@@ -3,6 +3,7 @@
 //! - **Rows:** each failure of `device_memory`, and pairs of failures.
 //! - **In use:** the driver reads and writes a register of a disk. The kernel looks
 //!   at the page-table entries, and refuses the range as a buffer and as a word.
+//! - **In parts:** a part of a BAR, of an object, and of a mapping shows its own page.
 //! - **After a stop:** the use of a register ends the program that does it, and no
 //!   later mapping shows the range.
 //! - **Beside a change:** the stop comes in the middle of a map, a protect, and an
@@ -12,27 +13,29 @@
 //! The withdrawal has no result that a program sees. So the kernel counts the
 //! entries of the range itself when a reset begins ([`left_at_start`]).
 
-use abi::channel::FOREVER;
+use abi::channel::{FOREVER, HandleTransfer, TransferOperation};
 use abi::device::{DeviceState, RIGHTS, ROOT_RIGHTS};
 use abi::memory::{
-    CACHE_UNCACHED, KIND_ANONYMOUS, KIND_DEVICE, MapRequest, MemoryInfo, Permissions, RegionInfo,
-    STATE_FREE, STATE_MAPPED, STATE_RESERVED,
+    CACHE_UNCACHED, KIND_ANONYMOUS, KIND_DEVICE, MAP_IN_RESERVED, MapRequest, MemoryInfo,
+    Permissions, RegionInfo, STATE_FREE, STATE_MAPPED, STATE_RESERVED,
 };
 use abi::{AxiomError, Handle, Rights, atomic, syscall};
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
 use super::disk::bars;
 use super::negative::{REFUSED_HANDLES, in_each_state, refused_handles, table};
 use super::{Disks, Hooked, Place, Root, device_rights_without, handle, share, start, state, stop};
 use super::{assign, wait};
-use crate::arch::paging::has_physical;
+use crate::arch::paging::physical_end;
 use crate::arch::testing::programs::Program;
 use crate::devices::reset::hooks::{
-    Event, HOLD, SMALL_GROUPS, WATCHED_PAGES, left_at_start, take_events, watch, watched_entries,
+    Event, HOLD, LOOKS, NO_ADDRESSES, SMALL_GROUPS, WATCHED_PAGES, left_at_start, take_events,
+    watch, watched_entries,
 };
 use crate::memory;
 use crate::objects::address_space::{self, NewMapping, Refused, Target};
-use crate::objects::{self, reaper, with_objects};
+use crate::objects::{self, ProcessState, reaper, with_objects};
 use crate::process::{self, UserReturn};
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{Fillers, Space, hold_changes, release_changes, settles, turns_until};
@@ -43,6 +46,7 @@ const INVALID: AxiomError = AxiomError::InvalidArgument;
 const DENIED: AxiomError = AxiomError::AccessDenied;
 const MISSING: AxiomError = AxiomError::NotFound;
 const FULL: AxiomError = AxiomError::OutOfMemory;
+const UNSUPPORTED: AxiomError = AxiomError::Unsupported;
 
 /// The BAR of a VirtIO disk with the MSI-X table, which fills one page.
 const TABLE_BAR: u64 = 1;
@@ -105,7 +109,8 @@ fn all_at(object: Handle) -> MapRequest {
 fn map_registers(p: &mut Client, device: Handle) -> Handle {
     let object = registers(p, device);
     assert_eq!(p.map(all_at(object)), Ok(AT), "map the registers");
-    watch(p.hooks().address(AT));
+    let process = process::object_id(p.proxy.process()).expect("its process");
+    watch(process, p.hooks().address(AT));
     object
 }
 
@@ -238,14 +243,6 @@ pub(super) fn refusals(c: &mut Checks, disks: Disks) {
     c.check("the last page of the other BAR can be had")
         .equals(call(device, [BAR, LENGTH - PAGE, PAGE, rw]), Ok("a handle"));
     let mut from_other = |request| device_memory(&mut other, copy, request).map(|_| "a handle");
-    // No BAR of the test machine is above this limit, which no page table can pass.
-    let limit = 1 << 52;
-    c.check("the CPU has the addresses of the disk, and none from 2^52 on")
-        .equals(
-            [physical(disks.modern), limit - PAGE / 2, limit]
-                .map(|start| has_physical(&(start..start + PAGE))),
-            [true, false, false],
-        );
     c.check("another process with every right gets no registers")
         .equals(
             [
@@ -254,6 +251,35 @@ pub(super) fn refusals(c: &mut Checks, disks: Disks) {
                 from_other([BAR, 0, 0, rw]),
             ],
             [Err(DENIED), Err(DENIED), Err(INVALID)],
+        );
+
+    // No BAR of the test machine is above the addresses of the CPU.
+    let widest = 1 << 52;
+    c.check("the CPU has the addresses of the disk, and none that no page table holds")
+        .equals(
+            (physical(disks.modern) + LENGTH..=widest).contains(&physical_end()),
+            true,
+        );
+    let out_of_reach = Hooked::on(&NO_ADDRESSES);
+    let refused = [
+        good,
+        [BAR, 0, LENGTH + PAGE, rw],
+        [TABLE_BAR, 0, PAGE, rw],
+        [2, 0, PAGE, rw],
+        [BAR, 0, 0, rw],
+    ]
+    .map(|request| device_memory(&mut p.proxy, device, request));
+    drop(out_of_reach);
+    c.check("a BAR above the addresses of the CPU, before a range and the MSI-X table")
+        .equals(
+            refused,
+            [
+                Err(UNSUPPORTED),
+                Err(UNSUPPORTED),
+                Err(UNSUPPORTED),
+                Err(MISSING),
+                Err(INVALID),
+            ],
         );
 
     let before = objects::stats().live_objects;
@@ -348,8 +374,14 @@ pub(super) fn in_use(c: &mut Checks, disks: Disks) {
     };
     c.check("a memory object of registers holds no RAM and is uncached")
         .equals(p.info(object), Ok(expected));
-    c.check("nobody else gets it, because it cannot be copied")
-        .equals(p.proxy.duplicate(object, Rights::READ), Err(DENIED));
+    c.check("nobody else gets it, because it cannot be copied or sent")
+        .equals(
+            (
+                p.proxy.duplicate(object, Rights::READ),
+                send(&mut p.proxy, object),
+            ),
+            (Err(DENIED), Err(DENIED)),
+        );
     c.check("it cannot be mapped with code").equals(
         p.map(MapRequest {
             maximum: ANY.bits(),
@@ -426,6 +458,128 @@ pub(super) fn in_use(c: &mut Checks, disks: Disks) {
             [Err(DENIED), Err(MISSING)],
         );
     drop(begun);
+}
+
+/// Moves `object` into a message.
+fn send(p: &mut Proxy, object: Handle) -> Result<u64, AxiomError> {
+    p.call(syscall::CHANNEL_CREATE, [1, 1, DATA, 0, 0])
+        .expect("channel_create");
+    let mut end = [0; 8];
+    p.read(DATA, &mut end);
+    let transfer = HandleTransfer::new(object, TransferOperation::Move, RW);
+    let record = DATA + PAGE;
+    p.write(record, &transfer.encode());
+
+    let args = [u64::from_le_bytes(end), DATA, 1, record, 1];
+    p.call(syscall::CHANNEL_SEND, args)
+}
+
+/// Registers that are not all of their BAR, object, or mapping.
+pub(super) fn in_parts(c: &mut Checks, disks: Disks) {
+    let place = disks.modern;
+    let root = Root::new();
+    let (mut p, list, device) = driver(&root, place);
+    let object = registers(&mut p, device);
+    let space = p.hooks();
+    let (writable, read_only) = (uncached(place, WRITABLE), uncached(place, 0));
+    let first_entry = || entries(space).first().copied().flatten();
+    let one_page = |object, offset| MapRequest {
+        offset,
+        length: PAGE,
+        ..all_at(object)
+    };
+
+    let mapped = p.map(one_page(object, PAGE));
+    c.check("a mapping shows the page of the object at its offset")
+        .equals((mapped, first_entry()), (Ok(AT), writable[1]));
+    p.unmap(AT, PAGE).expect("unmap");
+    let request = [BAR, PAGE, 2 * PAGE, u64::from(RW.bits())];
+    let middle = device_memory(&mut p.proxy, device, request).expect("device_memory");
+    let mapped = [0, PAGE].map(|offset| {
+        let mapped = p.map(one_page(middle, offset));
+        let entry = first_entry();
+        p.unmap(AT, PAGE).expect("unmap");
+        (mapped, entry)
+    });
+    c.check("an object shows the pages of the BAR at its offset")
+        .equals(mapped, [(Ok(AT), writable[1]), (Ok(AT), writable[2])]);
+    let request = [BAR, 0, LENGTH, u64::from(Rights::READ.bits())];
+    let readable = device_memory(&mut p.proxy, device, request).expect("device_memory");
+    c.check("a handle without WRITE gives no page to write to")
+        .equals(p.map(all_at(readable)), Err(DENIED));
+
+    let small = Hooked::on(&SMALL_GROUPS);
+    let mapped = p.map(all_at(object));
+    drop(small);
+    c.check("each group of a map shows its own page")
+        .equals((mapped, entries(space)), (Ok(AT), writable));
+    let inner = (AT + 2 * PAGE, PAGE);
+    p.protect(inner, Permissions::NONE).expect("protect");
+    let [first, second, third, last] = writable;
+    c.check("a protect of an inner page to no access takes this page")
+        .equals(entries(space), [first, second, None, last]);
+    p.protect(inner, Permissions::READ).expect("protect");
+    c.check("and one back to read access gives the same page")
+        .equals(entries(space), [first, second, read_only[2], last]);
+    p.protect(inner, Permissions::READ_WRITE).expect("protect");
+    p.protect(inner, Permissions::READ).expect("protect");
+    c.check("a page that loses only write access stays uncached")
+        .equals(entries(space), [first, second, read_only[2], last]);
+    p.protect(inner, Permissions::READ_WRITE).expect("protect");
+    c.check("and gets it back").equals(
+        (
+            entries(space),
+            p.proxy.call(syscall::RANDOM, [inner.0, 8, 0, 0, 0]),
+        ),
+        ([first, second, third, last], Err(INVALID)),
+    );
+    p.unmap(AT, LENGTH).expect("unmap");
+
+    let other = drive(&mut p.proxy, list, disks.transitional);
+    let second = registers(&mut p, other);
+    mixed(c, &mut p, [(device, object), (other, second)]);
+}
+
+/// The registers of two devices in turn, one page each.
+fn mixed(c: &mut Checks, p: &mut Client, devices: [(Handle, Handle); 2]) {
+    let [(_, first), (stopped, second)] = devices;
+    for page in 0..2 * WATCHED_PAGES {
+        let object = if page % 2 == 0 { first } else { second };
+        let request = MapRequest {
+            address: AT + page * PAGE,
+            offset: page / 2 * PAGE,
+            length: PAGE,
+            ..all_at(object)
+        };
+        p.map(request).expect("map a page");
+    }
+    let whole = (AT, 2 * LENGTH);
+
+    let before = LOOKS.load(Ordering::Relaxed);
+    let result = p.protect(whole, Permissions::READ);
+    c.check("a protect of many ranges looks at the devices in one hold")
+        .equals((result, LOOKS.load(Ordering::Relaxed) - before), (Ok(0), 1));
+    let held = Hooked::on(&HOLD);
+    stop(&mut p.proxy, stopped).expect("device_stop");
+    c.check("it is refused if any of them has stopped").equals(
+        [Permissions::READ_WRITE, Permissions::NONE]
+            .map(|permissions| p.protect(whole, permissions)),
+        [Err(MISSING); 2],
+    );
+    drop(held);
+    assert_eq!(ends_as(p, stopped), DeviceState::Ended);
+
+    let ram = p.create(PAGE, RW).expect("memory_create");
+    let into = MapRequest {
+        address: AT + PAGE,
+        flags: MAP_IN_RESERVED,
+        ..read_write(ram, PAGE)
+    };
+    c.check("a program can name a withdrawn range and map something else there")
+        .equals(
+            (p.map(into), p.query(AT + PAGE).map(|range| range.kind)),
+            (Ok(AT + PAGE), Ok(KIND_ANONYMOUS)),
+        );
 }
 
 /// Begins a map of `object`, a handle of the program, in any address space.
@@ -520,6 +674,15 @@ fn poke(p: &mut Client) {
 /// Whether a program has ended because it used the address.
 fn has_faulted_at(p: &Proxy, address: u64) -> bool {
     matches!(p.end(), UserReturn::Fault(fault) if fault.address == Some(address))
+}
+
+/// Whether a call has ended the process, although threads of it may still be live.
+fn is_marked(p: &Proxy) -> bool {
+    let id = process::object_id(p.process()).expect("its process");
+    with_objects(|arena, _| {
+        let process = arena.get(id).expect("a process").as_process();
+        process.is_ok_and(|process| matches!(process.state, ProcessState::Finished(_)))
+    })
 }
 
 pub(super) fn after_a_stop(c: &mut Checks, disks: Disks) {
@@ -745,11 +908,12 @@ pub(super) fn beside_changes(c: &mut Checks, disks: Disks) {
         take_events();
         stop(&mut p.proxy, device).expect("device_stop");
         ending.post(syscall::EXIT, [7, 0, 0, 0, 0]);
+        assert!(turns_until(|| is_marked(&p.proxy)), "the process has ended");
         let meanwhile = stays();
-        let has_ended = process::try_wait(p.proxy.process()) != Ok(None);
+        let has_settled = process::try_wait(p.proxy.process()) != Ok(None);
         release_changes();
         c.check("an exit meanwhile does not end that wait").equals(
-            (meanwhile, has_ended),
+            (meanwhile, has_settled),
             ((trace([Event::Closed]), None), false),
         );
         c.check("the reset begins after the last thread has stopped")
