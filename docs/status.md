@@ -27,11 +27,109 @@ Checks, on QEMU 11.1.2 and arm64 macOS:
 
 - `tools/test-serial.sh fat-write` failed at the new check without the fix and passed all 85 checks with it.
 - `cargo test -p fat32` passed 34 tests. The three for the failures above failed without the change.
-- `smp-files`, `persist`, `fs`, `edit`, and `last-close` passed in debug, and `fat-write` and `smp-files` in release.
+- On the final code, `fat-write`, `smp-files`, `persist`, `edit`, `last-close`, and `delegate-end` passed in debug, and
+  `fat-write` in release. `fs` in debug and `smp-files` in release passed before the last changes in `fat32`.
 - Clippy for the workspace, plain and with all test features, `cargo fmt --all --check`, `tools/check-layout.sh`, and
   `shellcheck tools/*.sh` passed.
 
 Limits: `/disk` mounts only FAT32, so no case covers the same calls on ext4.
+
+## M41 delegated process control, step 3
+
+Complete. A process marks its address space when it ends. Once its threads have stopped, the
+reaper releases the page tables and mappings before the process settles. A handle or unfinished
+change can keep the empty address space object alive. The ABI stays at 1.19.
+
+- Each hold that uses an address space to change or query its mappings checks that it is live.
+  An ended target returns `NotFound` after the earlier argument checks. The empty object keeps its
+  address limits for those checks.
+- A change takes one reference to the target when it marks the range. It finishes if only its own
+  caller ends. If the target ends, the next hold gives up the change. The reaper releases the
+  references left in the table. The changer releases any mapping reference it already took out.
+- A call waiting for a changing range registers at the target. The hold that ends the target
+  wakes those threads. An absent page of a call buffer still belongs to the caller.
+- The reaper detaches the mappings and root under `OBJECTS`. It frees page tables in the existing
+  batches and releases mapped objects outside that hold. The last reference to the shell carries
+  no page tables or frames.
+- A test kernel hands out handles to other address spaces. A handle to the empty object can
+  still supply its limits during argument checking. The checked mapping lookup refuses it.
+  No dependency was added.
+
+Changed files
+
+- `kernel/src/objects/address_space.rs` owns the end mark, the detached memory, and the reference
+  of a change. `objects/mod.rs` gates access to a live space, `objects/reaper.rs` detaches its memory,
+  and `process/mod.rs` marks it and wakes its waiters. `objects/device.rs` stops on a broken
+  withdrawal invariant while the driver has live threads. `objects/page_fault.rs` names the
+  rule that prevents a fault round from looking up an ended space.
+- `kernel/src/syscall/memory.rs`, `user_memory.rs`, and `atomic.rs` name the address space where a
+  round waits. Map inputs and query outputs still use the caller's buffers.
+- `kernel/src/tests/delegate_end.rs` and `hooks.rs` check another address space before and after
+  teardown, error ordering, waits with present and absent outputs, closed and retained handles,
+  root reuse, and both owners of the mapping references during an unmap. They also pause a
+  protect as it gives access and before it updates the marked range. `stop.rs`, `stop_calls.rs`,
+  and `fault_wait.rs` exercise the existing cases with the new lifetime. `tests/processes.rs`
+  documents when a paused map gives up. `tools/test-serial.sh` checks all 146 results of
+  `delegate-end`.
+- ADRs 0045, 0062, and 0063, the invariants, architecture, design, development guide, and README
+  describe the implemented lifetime and when the remaining process-control work applies.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57
+
+The broader run used the final kernel code before the last test-only helper
+argument change in `delegate-end`. The case and the all-case Clippy check
+were repeated after that change.
+
+- `cargo test -p object-arena -p mapping-table -p cpu-state` passed all 75 host tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed. It also passed with
+  `--features` listing `kernel/lint-all-cases` and every kernel case. The program Clippy command from
+  `tools/ci.sh` passed for `x86_64-axiom-user`.
+- `cargo clippy -p kernel --target aarch64-unknown-none-softfloat -- -D warnings` passed, also with
+  each of `--features qemu-test`, `--features test-breakpoint`, and `--features test-panic`. Cargo
+  reported the same 19 unused manifest dependencies as the base revision on ARM64.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, and
+  `git diff --check` passed.
+- At the first implementation, before the withdrawal correction, `tools/build-image.sh --release`,
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel`, and
+  `tools/check-programs.sh` with the release program list from `tools/ci.sh` passed.
+- With `AXIOM_NET_PORT=49841`, `tools/test-serial.sh CASE` passed for `delegate-end`, `last-close`,
+  `stop`, `threads`, `shm`, `mem-negative`, `mem-objects`, `futex`, `user-copy`, `smp-unmap`,
+  `smp-holds`, `fault-wait`, `udev-negative`, `udev-stop`, `udev-set`, `boot`, `mem-program`,
+  `shm-negative`, `msg-call`, `msg-negative`, `waitset`, `timers`, `thread-program`, `tls`,
+  `threads-negative`, `udev-blk`, `udev-reset`, `udev-restart`, `services`, and `limits`.
+- With the same port, `tools/test-serial.sh --release CASE` passed for `delegate-end`, `stop`,
+  and `udev-negative`.
+- `delegate-end` runs 83 more checks than before the address-space change, including 24 added
+  with the withdrawal correction. It still boots once. `stop` still runs 137 checks and
+  `fault-wait` still runs 31. The changes in those two expectations follow the new target end
+  rule. The late-reply test in `stop` now sends from a live peer and checks the same reply cleanup.
+
+Costs and limits
+
+- The largest measured `OBJECTS` hold was 464,850 guest instructions in release. It prepared
+  514 page tables for a full-window protect over 256 mappings. The combined hold took
+  0.97 ms at the median of 16 release samples, with a range of 0.97 to 1.33 ms.
+  Applying the protect took at most 54,907 instructions per hold. The end hold with
+  15 created threads and all 32 waiter bits set took 6,909. The longest object hold
+  while reaping that process took 7,931.
+- In a debug build with debug info, the `spawn` watermark including the probe was 13,032 of
+  16,384 bytes, 64 bytes above the base revision using the same probe. That leaves 2,680 bytes
+  if 672 are reserved for a timer interrupt.
+- One local comparison timed the `delegate-end` QEMU process before the address-space change
+  and after its first implementation. Debug took
+  5.39 and 4.65 seconds. Release took 3.73 and 6.23 seconds. Both builds still boot once.
+  A warm comparison across the last 24 checks measured 6.29 and 5.59 seconds in
+  debug, and 3.42 and 3.68 seconds in release. Hosted CI time has not been measured.
+- Only one CPU runs. The kernel flushes translations for the target root on that CPU.
+  Requests and acknowledgments on other CPUs, production grants of foreign address spaces,
+  and process creation and installation calls remain future work. No hardware runs or
+  full hosted suites were performed here.
+
+- After the merge with the turns for files and the first driver outside the kernel, Clippy with all test features
+  and the debug cases `delegate-end`, `stop`, `smp-files`, `fault-wait`, `spawn`, `udev-driver`, and `smp-unmap`
+  passed again.
+
+Next: process creation and control calls from ADR 0063. Not started.
 
 ## M39 several CPUs, step 4
 

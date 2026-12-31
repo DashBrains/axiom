@@ -79,8 +79,9 @@ pub(crate) fn decide(process: ObjectId, (address, access): (u64, Permissions)) -
         Ok(fault) => fault,
         // The thread stops on its way back, before it touches the page again.
         Err(CallError::Ended) => Fault::Retry,
-        // A live thread keeps its process and address space, and a wait for a
-        // change is never refused and has no deadline.
+        // A live thread keeps its process and address space. The process marks
+        // its live threads in the same hold that ends its address space (O6).
+        // The wait checks the thread's mark before this round and has no deadline.
         Err(CallError::Failed(error)) => {
             panic!("a running thread has no address space to look at (O1): {error:?}")
         }

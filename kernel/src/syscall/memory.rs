@@ -1,4 +1,4 @@
-//! Memory objects, and the mappings of the caller's address space
+//! Memory objects, and the mappings of an address space
 //! (ADR 0045). The calls are provisional, so only a program built for this
 //! ABI version reaches them.
 //!
@@ -22,7 +22,7 @@ use super::{user_handle, with_own_handles};
 use crate::memory::Pages;
 use crate::objects::address_space::{self, NewMapping, Refused, Target};
 use crate::objects::wait::{CallError, NEVER};
-use crate::objects::{self, arena_error, undo_insert};
+use crate::objects::{self, Object, arena_error, undo_insert};
 use crate::{process, scheduler};
 
 const fn space_with(rights: Rights) -> Access {
@@ -34,9 +34,9 @@ const fn object_with(rights: Rights) -> Access {
 }
 
 /// Ends the round for a refused change or query.
-pub(super) fn refused(refused: Refused, memory: &UserMemory) -> Stop {
+pub(super) fn refused(refused: Refused, memory: &UserMemory, space: ObjectId) -> Stop {
     match refused {
-        Refused::Changing => memory.wait(),
+        Refused::Changing => memory.wait_for_change(space),
         Refused::Failed(error) => error.into(),
     }
 }
@@ -181,8 +181,10 @@ const PAGE_SIZE: u32 = user::PAGE_SIZE as u32;
 fn limits(caller: ObjectId, handle: Handle, rights: Rights) -> Result<Span, AxiomError> {
     with_own_handles(caller, |arena, handles| {
         let id = handles.get(handle, space_with(rights))?;
-        let space = arena.get(id).map_err(arena_error)?.as_address_space()?;
-        Ok(space.mappings().limits())
+        let Object::AddressSpace(space) = arena.get(id).map_err(arena_error)? else {
+            return Err(AxiomError::WrongKind);
+        };
+        Ok(space.limits())
     })
 }
 
@@ -296,7 +298,7 @@ pub(super) fn map(caller: ObjectId, space: u64, pointer: u64) -> Result<u64, Cal
                 maximum: request.maximum,
             },
         };
-        address_space::begin_map(arena, space, new).map_err(|error| refused(error, memory))
+        address_space::begin_map(arena, space, new).map_err(|error| refused(error, memory, space))
     })?;
 
     let start = change.span().start();
@@ -323,7 +325,7 @@ pub(super) fn reserve(
         let space = round.handles.get(handle, space_with(Rights::WRITE))?;
         address_space::reserve(round.arena, space, (target, length))
             .map(Span::start)
-            .map_err(|error| refused(error, &round.memory))
+            .map_err(|error| refused(error, &round.memory, space))
     })
 }
 
@@ -355,7 +357,7 @@ pub(super) fn unmap(
     let change = complete(caller, |round| {
         let space = round.handles.get(handle, space_with(Rights::WRITE))?;
         address_space::begin_unmap(round.arena, space, (span, afterward))
-            .map_err(|error| refused(error, &round.memory))
+            .map_err(|error| refused(error, &round.memory, space))
     })?;
 
     change.complete(between_groups)?;
@@ -388,7 +390,7 @@ pub(super) fn protect(
     let change = complete(caller, |round| {
         let space = round.handles.get(handle, space_with(Rights::WRITE))?;
         address_space::begin_protect(round.arena, space, (span, permissions))
-            .map_err(|error| refused(error, &round.memory))
+            .map_err(|error| refused(error, &round.memory, space))
     })?;
 
     change.complete(between_groups)?;
@@ -422,7 +424,7 @@ pub(super) fn query(
             .as_address_space()?
             .mappings()
             .region(address)
-            .map_err(|error| refused(error.into(), &round.memory))?;
+            .map_err(|error| refused(error.into(), &round.memory, id))?;
         let (kind, cache_mode) = match region.usage {
             Usage::Mapped(mapping) => {
                 let object = round.arena.get(mapping.object).map_err(arena_error)?;

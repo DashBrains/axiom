@@ -39,7 +39,7 @@ use alloc::format;
 use alloc::vec::Vec;
 use handle_table::Access;
 
-use crate::arch::paging::{PageChange, UserAccess, UserAddress};
+use crate::arch::paging::{PageChange, UserAddress};
 use crate::arch::testing::programs::Program;
 use crate::devices::net;
 use crate::memory::Pages;
@@ -384,18 +384,10 @@ struct Case {
     post: fn(&mut Client),
     /// How many turns the change takes.
     turns: u64,
-    /// How a program could then use the first and the last page.
-    afterward: Option<UserAccess>,
 }
 
 /// Ends a process between the groups of each kind of change.
 fn ends_in_changes(c: &mut Checks) {
-    let pages = |writable, executable| {
-        Some(UserAccess {
-            writable,
-            executable,
-        })
-    };
     let cases = [
         Case {
             name: "a map",
@@ -408,7 +400,6 @@ fn ends_in_changes(c: &mut Checks) {
                 p.proxy.post(number, args);
             },
             turns: 3,
-            afterward: pages(true, false),
         },
         Case {
             name: "a protect",
@@ -424,7 +415,6 @@ fn ends_in_changes(c: &mut Checks) {
                 p.proxy.post(number, args);
             },
             turns: 6,
-            afterward: pages(false, true),
         },
         Case {
             name: "an unmap",
@@ -434,7 +424,6 @@ fn ends_in_changes(c: &mut Checks) {
                 p.proxy.post(number, args);
             },
             turns: 3,
-            afterward: None,
         },
     ];
 
@@ -458,24 +447,21 @@ fn ended_in(c: &mut Checks, case: &Case, after: u64) {
     }
     assert!(space.is_changing(FREE), "it is not finished");
 
-    exit_beside(id, ENDED);
-    let mut turns = after;
-    while !has_stopped(slot) && turns < 2 * case.turns {
-        turn();
-        turns += 1;
-    }
-
     let access = |page| memory::user_access(space.root, page);
+    let before = (access(FREE), access(LAST));
+    exit_beside(id, ENDED);
+    turn();
+
     c.check(&format!(
-        "an end after turn {after} of {} finishes the change",
+        "an end after turn {after} of {} gives up the change",
         case.name
     ))
     .equals(
         (space.is_changing(FREE), access(FREE), access(LAST)),
-        (false, case.afterward, case.afterward),
+        (true, before.0, before.1),
     );
-    c.check("and the thread stops in the turn of the last group")
-        .equals((has_stopped(slot), turns), (true, case.turns));
+    c.check("and the thread stops on its next turn")
+        .equals(has_stopped(slot), true);
 }
 
 /// Ends a process while the pages of a new object are cleared. Nothing has

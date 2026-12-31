@@ -64,8 +64,8 @@ pub(super) fn all_go(ids: &[ObjectId]) -> bool {
     settles(|| !ids.iter().any(|&id| process::is_live(id)))
 }
 
-/// A program in the middle of a map of `groups` groups. It stops only after the
-/// last one.
+/// A program in the middle of a map of `groups` groups. If the process ends,
+/// the map gives up in its next hold once the test lets it resume.
 #[cfg(any(feature = "test-delegate-end", feature = "test-last-close"))]
 pub(super) fn slow(groups: u64) -> Client {
     let (mut p, _) = Client::new(&[]);

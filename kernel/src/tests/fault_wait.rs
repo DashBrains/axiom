@@ -1,8 +1,8 @@
 //! `test-fault-wait`: a program touches a range that a change has not finished
 //! (P5, ADR 0059).
 //!
-//! The kernel test carries the change out, as a second thread of the program
-//! would, and gives the program a turn between two groups of pages.
+//! The kernel test carries the change out and gives the program a turn
+//! between two groups of pages. A change gives up if the program ends.
 //!
 //! - **Allowed after the change:** the program waits, and goes on at the same
 //!   instruction when the change is complete.
@@ -307,7 +307,11 @@ fn in_one_change(c: &mut Checks, case: Case) {
         );
         seen.set(now);
     };
-    change.complete(look).expect("the change");
+    let change = change.complete(look);
+    let wanted_change = match wanted {
+        During::Waits => Ok(()),
+        During::Ends => Err(AxiomError::NotFound),
+    };
 
     let end = victim.end();
     let passed = if program == Program::Jump {
@@ -317,8 +321,8 @@ fn in_one_change(c: &mut Checks, case: Case) {
     };
     let is_fault = matches!(end, UserReturn::Fault(fault) if fault.address == Some(address));
     c.check(name).equals(
-        (seen.get(), end == passed, is_fault),
-        (Some(wanted), works, !works),
+        (seen.get(), end == passed, is_fault, change),
+        (Some(wanted), works, !works, wanted_change),
     );
 }
 
@@ -337,14 +341,17 @@ fn during(victim: &Victim) -> Option<During> {
 fn in_changes(victim: &Victim, first: Change, later: &[Permissions]) -> Option<During> {
     let slot = victim.slot;
     let has_started = Cell::new(false);
-    first
-        .complete(|| {
-            if !has_started.replace(true) {
-                victim.start();
-                assert!(turns_until(|| during(victim).is_some()), "the first access");
-            }
-        })
-        .expect("the first change");
+    let first = first.complete(|| {
+        if !has_started.replace(true) {
+            victim.start();
+            assert!(turns_until(|| during(victim).is_some()), "the first access");
+        }
+    });
+    if first == Err(AxiomError::NotFound) {
+        assert_eq!(during(victim), Some(During::Ends));
+        return Some(During::Ends);
+    }
+    first.expect("the first change");
 
     let runs = scheduler::switch_ins(slot);
     let (&last, between) = later.split_last().expect("a later change");
@@ -355,16 +362,21 @@ fn in_changes(victim: &Victim, first: Change, later: &[Permissions]) -> Option<D
             .expect("a change in between");
     }
     let seen = Cell::new(None);
-    victim
-        .begin_protect(last)
-        .complete(|| {
-            if seen.get().is_none() {
-                let has_run = || has_stopped(slot) || scheduler::switch_ins(slot) > runs;
-                turns_until(|| has_run() && during(victim).is_some());
-                seen.set(during(victim));
-            }
-        })
-        .expect("the last change");
+    let change = victim.begin_protect(last).complete(|| {
+        if seen.get().is_none() {
+            let has_run = || has_stopped(slot) || scheduler::switch_ins(slot) > runs;
+            turns_until(|| has_run() && during(victim).is_some());
+            seen.set(during(victim));
+        }
+    });
+    assert_eq!(
+        change,
+        if seen.get() == Some(During::Ends) {
+            Err(AxiomError::NotFound)
+        } else {
+            Ok(())
+        },
+    );
     seen.get()
 }
 
@@ -373,7 +385,7 @@ fn later_changes(c: &mut Checks) {
     victim.map(RW);
     let first = victim.begin_protect(R);
     let seen = in_changes(&victim, first, &[RW]);
-    c.check("a later change that allows the store does not hide the fault")
+    c.check("the store faults during the first change, before a later one can allow it")
         .equals(
             (seen, matches!(victim.end(), UserReturn::Fault(_))),
             (Some(During::Ends), true),
@@ -558,22 +570,22 @@ fn stops(c: &mut Checks) {
     let victim = Victim::new((Program::Load, LAST));
     let id = process::object_id(victim.context.handle()).expect("id");
     let seen = Cell::new(None);
-    victim
-        .begin_map(R)
-        .complete(|| {
-            if seen.get().is_none() {
-                victim.start();
-                let waits = turns_until(|| is_waiting(victim.slot));
-                let runs = scheduler::switch_ins(victim.slot);
-                exit_beside(id, ENDED);
-                let stops = turns_until(|| has_stopped(victim.slot));
-                let runs = scheduler::switch_ins(victim.slot) - runs;
-                seen.set(Some((waits, stops, registrations(), runs)));
-            }
-        })
-        .expect("map");
+    let change = victim.begin_map(R).complete(|| {
+        if seen.get().is_none() {
+            victim.start();
+            let waits = turns_until(|| is_waiting(victim.slot));
+            let runs = scheduler::switch_ins(victim.slot);
+            exit_beside(id, ENDED);
+            let stops = turns_until(|| has_stopped(victim.slot));
+            let runs = scheduler::switch_ins(victim.slot) - runs;
+            seen.set(Some((waits, stops, registrations(), runs)));
+        }
+    });
     c.check("a marked thread stops before the change it waits for is complete")
-        .equals(seen.get(), Some((true, true, 0, 1)));
+        .equals(
+            (seen.get(), change),
+            (Some((true, true, 0, 1)), Err(AxiomError::NotFound)),
+        );
     c.check("without a fault")
         .equals(victim.end(), UserReturn::Exited(ENDED));
 }

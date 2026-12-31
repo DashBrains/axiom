@@ -3,7 +3,8 @@
 //!
 //! One process has both ends of the channel. A second thread ends it while the
 //! first one waits, and sends the reply before. Where the first one must not run
-//! in between, the kernel test does what the second one would.
+//! in between, the kernel test does what the second one would. The reply after
+//! the end must come from a different process that can still read its buffers.
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
@@ -22,6 +23,7 @@ use crate::scheduler::{self, Block, ThreadState, clock};
 use crate::tests::checks::Checks;
 use crate::tests::deadlines::{FAR, deadline_in};
 use crate::tests::hooks::{exit_beside, has_stopped, is_waiting, registrations, turn, turns_until};
+use crate::tests::processes::link;
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};
 use crate::tests::stop::{channel, current};
 
@@ -83,16 +85,25 @@ fn waits_for_reply(slot: usize) -> bool {
 
 fn ends_in(c: &mut Checks, (name, phase): (&str, Phase)) {
     let (mut p, _) = current(&[]);
-    let (near, far) = channel(&mut p);
-    let (_, carried) = channel(&mut p);
+    let mut responder = (phase == Phase::Marked).then(|| current(&[]).0);
+    let (near, far, carried, carrier) = if let Some(responder) = &mut responder {
+        let link = link(p.process(), responder.process());
+        let (_, carried) = channel(responder);
+        (link.near, link.far, carried, responder.process())
+    } else {
+        let (near, far) = channel(&mut p);
+        let (_, carried) = channel(&mut p);
+        (near, far, carried, p.process())
+    };
     let mut sibling = match phase {
         Phase::Request | Phase::Waiting | Phase::Delivery => Some(p.sibling()),
         Phase::Arrived | Phase::Marked => None,
     };
     let id = process::object_id(p.process()).expect("proxy id");
+    let carrier = process::object_id(carrier).expect("sender id");
     let slot = p.slot();
     // The test looks at both endpoints after the process is gone.
-    let ends = [near, carried].map(|handle| keep(id, handle));
+    let ends = [keep(id, near), keep(carrier, carried)];
     let slots = free_slots(id);
     let charged = ipc::payload_bytes();
 
@@ -129,24 +140,25 @@ fn ends_in(c: &mut Checks, (name, phase): (&str, Phase)) {
         assert!(turns_until(|| has_stopped(slot)), "the end marks both");
     } else {
         exit_beside(id, 0);
-        if phase == Phase::Marked {
-            reply(&mut p, (id, far, carried));
+        if let Some(responder) = &mut responder {
+            reply(responder, (carrier, far, carried));
         }
         turn();
     }
     // A queued request stays until the reaper closes the other end.
     let returned = ipc::payload_bytes() < charged + CAPACITY as usize;
-    let has_reply = matches!(phase, Phase::Arrived | Phase::Delivery | Phase::Marked);
+    let moved_from_caller = matches!(phase, Phase::Arrived | Phase::Delivery);
     c.check("the thread gives back the slots and the memory for the reply")
         .equals(
             (has_stopped(slot), free_slots(id), returned),
-            (true, slots + usize::from(has_reply), true),
+            (true, slots + usize::from(moved_from_caller), true),
         );
     let abandoned = usize::from(phase == Phase::Waiting);
     c.check("and leaves no caller at its endpoint")
         .equals(entries(ends[0]), (abandoned, None));
 
     drop(p);
+    drop(responder);
     c.check("the kernel has the last reference to each endpoint, and no count is left")
         .equals(ends.map(left_at), [(1, 0, 0, 0); 2]);
     c.check("every payload is free")

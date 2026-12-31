@@ -248,13 +248,21 @@ fn tear_down(arena: &mut ObjectArena) -> Option<(ObjectId, Released)> {
         Stage::Signals { next } => release_channel(arena, id, next),
         Stage::Handles { next } => release_handle(arena, id, next),
         Stage::Memory => {
-            // A handle to the address space cannot leave the process, so this is the
-            // last reference, and the object goes too.
-            let space = process(arena, id).address_space.take();
-            let part = space.map_or(Released::NOTHING, |space| {
-                release_object(arena, space, None)
+            let object = process(arena, id).address_space.take().map(|space| {
+                let Ok(Object::AddressSpace(address_space)) = arena.get_mut(space) else {
+                    panic!("the reaper lost the process's address space");
+                };
+                let memory = address_space.detach();
+                drop_reference(arena, space);
+                Object::AddressSpace(memory)
             });
-            (part, Stage::Settling)
+            (
+                Released {
+                    object,
+                    ..Released::NOTHING
+                },
+                Stage::Settling,
+            )
         }
         Stage::Settling => {
             settle(arena, id);
