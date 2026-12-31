@@ -5,8 +5,9 @@
 Prepared, not published. The workspace version is 0.8.0. The release contains shared memory and the
 program heap, threads with vector state, the new channels, waits, wait sets with timers, and clocks,
 the x86-64 interrupt controllers, the first steps of device access and of the work on several CPUs, and
-the ext4 library. The [release notes](releases/v0.8.0.md) describe it. Entries for devices and interrupts
-in wait sets need drivers outside the kernel first, so they come in a later release. No external
+the ext4 library. The [release notes](releases/v0.8.0.md) describe it. Wait sets
+cannot watch interrupts or assigned PCI devices yet. That needs kernel objects for interrupts, so it
+comes in a later release. No external
 dependency was added since 0.7.0.
 
 Checks on arm64 macOS with QEMU 11.1.2:
@@ -16,8 +17,9 @@ Checks on arm64 macOS with QEMU 11.1.2:
   the version 0.8.0, and as many objects are live after it as before.
 - The release boot archive has 1,016,640 bytes and the SHA-256
   `70133693130d5f49e29d36a10474f5a69f2fe022ede002bd4ae16262347d871c`.
-- Every change in the release passed CI, which runs the full check set, Miri, and all QEMU cases in debug
-  and release on Ubuntu 24.04. The full QEMU suites were not run on macOS for this release.
+- Every change before the release commit passed CI in its pull request. CI runs the full check set, the
+  ext4 checks, Miri, and all QEMU cases in debug and release on Ubuntu 24.04. The full QEMU suites were
+  not run on macOS for this release.
 
 The release workflow repeats the full check set and the release cases when the tag is pushed. Opening the
 image with `-serial stdio` and a QEMU window, as the notes describe, was not tried.
@@ -3883,13 +3885,16 @@ nanoseconds. The user shell and utilities use a writable RAM filesystem and a
 FAT32 data disk that can survive reboot. The editor runs in the serial terminal.
 User-space `netd` provides DHCP, DNS, ping, outbound TCP, and one default route.
 `fetch` handles HTTP and HTTPS, including public sites when a data disk supplies
-trust anchors. The kernel ABI version is provisional 1.13, keeping legacy
-syscalls 1 to 29 and adding provisional calls from 64 through 106 (with 73
-retired and 87, 88, and 90 to 96 reserved). The last contiguous error code is
-25, with 128 for `OutcomeUnknown`, and the last assigned object kind is 31
-(with 24 for `WaitSet` and 30 and 31 for devices). The last `netd` protocol
-operation is 8, its last status is 14, and 128 means an unknown outcome. The
-counting protocol is version 2.1 with last operation 3. The
+trust anchors.
+
+The kernel ABI has version 1.13, which is provisional. It keeps calls 1 to 29
+of version 1.0. The new calls have numbers from 64 to 106. Number 73 is not used
+again, and 87, 88, and 90 to 96 are reserved for later device calls. Error codes
+go from 1 to 25, and 128 means an unknown outcome. The highest object kind is 31.
+The operations of the `netd` protocol go up to 8, and its statuses up to 14. The
+counting protocol has version 2.1, and its operations go up to 3.
+
+The
 [ADR index](adr/README.md) lists the accepted records. Jobs, revocation,
 user-space fault handling, delegated process creation, drivers outside the
 kernel, scheduling on several CPUs, and system services are not built yet.
@@ -3919,8 +3924,11 @@ kernel, scheduling on several CPUs, and system services are not built yet.
   stack is 64 KiB, loaded programs take at most 120 pages, and `spawn` takes up
   to four grants. Each address space holds at most 256 ranges, memory objects
   cap at 512 MiB system-wide (leaving 1,024 frames for the kernel), physical
-  memory is tracked below 8 GiB, only the normal cache mode exists, and no live
-  pager exists. The program heap caps at 64 segments per program. User mode
+  memory is tracked below 8 GiB, only the normal cache mode exists, and no
+  live pager exists. Any program can create executable memory. No single mapping
+  is writable and executable, but two mappings of the same memory can be one of
+  each. No limit for each program exists, so one program can take almost all
+  memory, and two can take all threads. The program heap caps at 64 segments per program. User mode
   supports x87, SSE, and SSE2, while AVX stays disabled and no call exposes
   stored vector state yet. Thread-local variables have no destructors, and a
   detached thread keeps its stack until a later spawn, join, handle drop, or
@@ -3938,14 +3946,17 @@ kernel, scheduling on several CPUs, and system services are not built yet.
   cycle refusals returning `TransferBlocked`. Wait sets hold up to 1,024
   entries per set, 2,048 per process, and 8,192 system-wide (four per object
   per process and 128 per object total), return up to 64 events per wait, and
-  do not accept assigned devices or interrupts yet. The retained-reader stall
-  in `netd` and `wcd` is fixed, while the remaining resource-exhaustion issues
-  in [SECURITY.md](../SECURITY.md) stay until quotas exist.
+  do not accept assigned devices or interrupts yet. `wcd` finishes one count before it takes the next
+  request, so a client that counts a large file delays the others. The exhaustion
+  of shared resources in [SECURITY.md](../SECURITY.md) stays until quotas exist.
 - **Filesystems.** RamFs has a 2 MiB data budget. Only the whole-disk FAT32
   volume mounts at `/disk`, with at most 128 open files and directories
   together across all programs. `system/filesystem/ext4/` provides a
   host-tested `no_std` ext4 reader, writer, and journal recovery library, but
-  no service mounts or exposes it yet. Indexed directory reads rescan prior
+  no service mounts or exposes it yet. The library recovers only what Axiom itself
+  left unfinished, and refuses such a volume from another system. It does not write
+  extended attributes or access lists. No test mounts a volume that it wrote under
+  Linux. Indexed directory reads rescan prior
   entries. FAT32 updates are ordered but can leave damaged metadata after a
   crash, and ordinary file access does not detect volume-wide cross-links. The
   kernel mounts an unclean FAT32 volume read-only and does not repair it. Open
@@ -3961,9 +3972,9 @@ kernel, scheduling on several CPUs, and system services are not built yet.
   backoff. `netd` retries queued TCP deliveries each tick when message memory
   is full instead of waiting for space, and notices a closed full-buffer stream
   only when space opens or the connection ends. The kernel reads CMOS once at
-  boot and advances both clocks and wait-set timers in 10 ms ticks without
-  post-boot adjustment; dates past April 2262 (offsets above 2^63 - 1 ns) or
-  before boot report `Unavailable`. Entropy comes from RDRAND with no fallback.
+  boot. It advances both clocks and the wait-set timers in steps of 10 ms and never
+  adjusts them. If the reading is invalid or after April 2262, there is no date
+  until the next boot, and the calls return `Unavailable`. Entropy comes from RDRAND with no fallback.
   `netd` reports a predictable seed when it must fall back to MAC and ticks.
   The production image does not reinitialize a failed NIC. Internet-mode ping
   depends on the host allowing unprivileged ICMP sockets.
