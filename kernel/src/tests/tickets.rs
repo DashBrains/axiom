@@ -7,7 +7,7 @@
 use abi::conditions::Conditions;
 use abi::fault::{
     ADDRESS_VALID, END_THREAD, EVENT_FAULT, EVENT_START, EVENT_SYSCALL, FaultAnswer, FaultReport,
-    PROCESS_FOREIGN, RESUME, SYSCALL_INT80,
+    PROCESS_FOREIGN, RESUME, SYSCALL_INSTRUCTION, SYSCALL_INT80,
 };
 use abi::memory::Permissions;
 use abi::process::{ExitInfo, ExitStatus, Name, OUTLIVE_HANDLES, ProcessRequest};
@@ -17,7 +17,9 @@ use object_arena::ObjectId;
 
 use crate::arch::paging::USER_LIMITS;
 use crate::arch::testing::{
-    FOREIGN_JUMP_TARGET, FOREIGN_SYSCALL_LOOP, foreign_registers, with_jump_target,
+    FOREIGN_JUMP_TARGET, FOREIGN_SYSCALL_INSTR_LOOP, FOREIGN_SYSCALL_LOOP, ForeignSyscallTurn,
+    entry_stack_counts, foreign_registers, thread_syscall_registers,
+    verify_thread_syscall_registers, with_jump_target,
 };
 use crate::arch::user::Registers;
 use crate::memory::Pages;
@@ -50,8 +52,12 @@ pub(super) fn run() {
 
     for (name, test) in [
         (
-            "ring-3 service runs 100 calls, faults, threads, and a second child",
+            "ring-3 service runs 100 int 0x80 and 100 syscall calls, faults, threads, and a second child",
             ring3_service_direct as fn(),
+        ),
+        (
+            "two foreign threads take turns on one CPU via syscall with checked entry stacks",
+            two_foreign_threads_alternating_syscall,
         ),
         (
             "separate ring-3 launcher starts child and hands it to the service",
@@ -236,6 +242,115 @@ fn drain_reaper_recording(first: ObjectId, second: ObjectId) -> (bool, bool) {
     }
     assert!(is_settled(first) && is_settled(second), "both settled");
     (first_before_second, saw_second_first)
+}
+
+fn two_foreign_threads_alternating_syscall() {
+    const ROUNDS: u64 = 20;
+    const STACK_A: u64 = FOREIGN_STACK + user::PAGE_SIZE - 0x40;
+    const STACK_B: u64 = FOREIGN_STACK + user::PAGE_SIZE - 0x240;
+    const BASES_A: (u64, u64) = (FOREIGN_STACK + 0x10, FOREIGN_STACK + 0x20);
+    const BASES_B: (u64, u64) = (FOREIGN_STACK + 0x30, FOREIGN_STACK + 0x40);
+
+    let mut server = permitted_proxy();
+    let port = make_port(&mut server);
+    let child = create(&mut server, foreign_request(port, 0)).expect("foreign child");
+    let space = behind(&server, child.address_space);
+    map_foreign_code(space, FOREIGN_SYSCALL_INSTR_LOOP);
+
+    let thread_a = thread_create(&mut server, child.process, 0).expect("thread A");
+    let thread_b = thread_create(&mut server, child.process, 0).expect("thread B");
+    thread_start_foreign(&mut server, thread_a).expect("start A");
+    thread_start_foreign(&mut server, thread_b).expect("start B");
+
+    let (start_first, _) = receive_ready(&mut server, port);
+    let (start_second, _) = receive_ready(&mut server, port);
+    assert_eq!(
+        (start_first.event, start_second.event),
+        (EVENT_START, EVENT_START)
+    );
+    assert_ne!(start_first.thread, start_second.thread);
+
+    let id_a = start_first.thread;
+    let id_b = start_second.thread;
+    let mut ticket_a = start_first.ticket;
+    let mut ticket_b = start_second.ticket;
+
+    let (all_before, syscall_before) = entry_stack_counts();
+    for round in 0..ROUNDS {
+        let turn_a = ForeignSyscallTurn {
+            entry: FOREIGN_CODE,
+            stack: STACK_A,
+            tag: 0xa000_0000_0000_0000 | round,
+            bases: BASES_A,
+        };
+        let regs_a = thread_syscall_registers(turn_a);
+        answer(&mut server, (port, ticket_a), (RESUME, Some(regs_a))).expect("resume A");
+        let (rep_a, got_a) = receive_ready(&mut server, port);
+        assert_eq!(
+            (
+                rep_a.event,
+                rep_a.detail,
+                rep_a.thread,
+                rep_a.instruction,
+                rep_a.flags
+            ),
+            (
+                EVENT_SYSCALL,
+                SYSCALL_INSTRUCTION,
+                id_a,
+                FOREIGN_CODE + 2,
+                PROCESS_FOREIGN
+            )
+        );
+        verify_thread_syscall_registers(&got_a, FOREIGN_CODE + 2, turn_a);
+        ticket_a = rep_a.ticket;
+
+        let turn_b = ForeignSyscallTurn {
+            entry: FOREIGN_CODE,
+            stack: STACK_B,
+            tag: 0xb000_0000_0000_0000 | round,
+            bases: BASES_B,
+        };
+        let regs_b = thread_syscall_registers(turn_b);
+        answer(&mut server, (port, ticket_b), (RESUME, Some(regs_b))).expect("resume B");
+        let (rep_b, got_b) = receive_ready(&mut server, port);
+        assert_eq!(
+            (
+                rep_b.event,
+                rep_b.detail,
+                rep_b.thread,
+                rep_b.instruction,
+                rep_b.flags
+            ),
+            (
+                EVENT_SYSCALL,
+                SYSCALL_INSTRUCTION,
+                id_b,
+                FOREIGN_CODE + 2,
+                PROCESS_FOREIGN
+            )
+        );
+        verify_thread_syscall_registers(&got_b, FOREIGN_CODE + 2, turn_b);
+        ticket_b = rep_b.ticket;
+    }
+
+    let (all_after, syscall_after) = entry_stack_counts();
+    assert_eq!(syscall_after - syscall_before, 2 * ROUNDS);
+    assert!(all_after - all_before >= 2 * ROUNDS);
+
+    answer(&mut server, (port, ticket_a), (END_THREAD, None)).expect("end A");
+    answer(&mut server, (port, ticket_b), (END_THREAD, None)).expect("end B");
+    assert_eq!(
+        server.call(
+            syscall::OBJECT_WAIT,
+            wait_args(child.process, Conditions::SETTLED, u64::MAX),
+        ),
+        holds(Conditions::SETTLED),
+    );
+    assert_eq!(
+        exit_info(&mut server, child.process),
+        Ok(ExitInfo::Exited(0))
+    );
 }
 
 fn ring3_service_direct() {
@@ -649,24 +764,23 @@ fn port_close_with_held_reaper() {
         assert_eq!(exit_of(child_id), Some(UserReturn::FaultPortClosed));
     }
 
-    // Subcase B & C: Close the port directly before the child enters the report
-    // hold, with the reaper held off, and verify the child's own report path
-    // ends it with reason 5 before the reaper ever steps the closed port.
-    for is_fault in [false, true] {
+    // Subcases B, C, and D: Close the port directly before the child enters the
+    // report hold via `int 0x80`, `syscall`, or a page fault, with the reaper
+    // held off, and verify the child's own report path ends it with reason 5
+    // before the reaper ever steps the closed port.
+    for code in [
+        FOREIGN_SYSCALL_LOOP,
+        FOREIGN_SYSCALL_INSTR_LOOP,
+        FOREIGN_JUMP_TARGET,
+    ] {
+        let is_fault = code == FOREIGN_JUMP_TARGET;
         let mut server = permitted_proxy();
         let server_id = process::object_id(server.process()).expect("server id");
         let port = make_port(&mut server);
         let child = create(&mut server, foreign_request(port, 0)).expect("child");
         let child_id = behind(&server, child.process);
         let child_space = behind(&server, child.address_space);
-        map_foreign_code(
-            child_space,
-            if is_fault {
-                FOREIGN_JUMP_TARGET
-            } else {
-                FOREIGN_SYSCALL_LOOP
-            },
-        );
+        map_foreign_code(child_space, code);
         let thread = thread_create(&mut server, child.process, 0).expect("thread");
         thread_start_foreign(&mut server, thread).expect("start");
         let (start, _) = receive_ready(&mut server, port);

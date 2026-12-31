@@ -83,8 +83,13 @@ kernel ends the process. ABI 1.24 adds foreign processes on x86-64. An authorize
 caller passes an open fault port with `WRITE` to `process_create`. The foreign
 process starts with an empty handle table, the wide address range, and no entry
 library. Each new thread reports a start event before running user code, and
-every `int 0x80` enters the port as a system call event without checking native
-call numbers. Its serving process can create threads while it runs, resume
+every `int 0x80` or `syscall` enters the port as a system call event without
+checking native call numbers. On x86-64 each CPU has its own `syscall` entry
+stub in `IA32_LSTAR` and its own stack block updated beside `RSP0`, builds the
+same frame without `swapgs`, and returns through the single `iretq`; native
+threads executing `syscall` receive an invalid-instruction fault at the
+instruction address with `rcx` and `r11` left as the CPU changed them. Its
+serving process can create threads while it runs, resume
 stopped threads with checked registers, or end a stopped thread with action 3.
 ABI 1.25 also lets the receiver copy up to 8,192 bytes to or from the stopped
 foreign process with its ticket. Each round checks both address spaces under
