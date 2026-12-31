@@ -373,6 +373,8 @@ pub(super) extern "sysv64" fn timer(frame: &mut Frame) {
 
     if frame.is_from_user() {
         scheduler::charge_tick();
+        #[cfg(feature = "test-tickets-stop")]
+        crate::tests::tickets_stop::before_preempt();
         scheduler::preempt();
     }
 }

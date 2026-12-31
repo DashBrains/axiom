@@ -5,6 +5,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// The requests to one CPU. The requester publishes any work for that CPU
 /// before asking. The CPU confirms from the kernel, before its final return look.
 #[derive(Debug, Default)]
+#[repr(align(128))]
 pub struct EntryConfirmation {
     wanted: AtomicU64,
     done: AtomicU64,

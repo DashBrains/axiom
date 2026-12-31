@@ -210,7 +210,7 @@ pub(crate) fn run_one_step() {
 }
 
 /// Runs one step and reports whether any reaper queue had work.
-#[cfg(feature = "test-tickets")]
+#[cfg(any(feature = "test-tickets", feature = "test-tickets-stop"))]
 pub(crate) fn try_run_one_step() -> bool {
     step(Disk::Allowed)
 }

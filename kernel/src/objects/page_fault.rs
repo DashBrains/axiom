@@ -61,6 +61,9 @@ pub(crate) fn decide(process: ObjectId, (address, access): (u64, Permissions)) -
     #[cfg(feature = "test-smp-unmap")]
     crate::tests::smp_unmap::before_first_hold(address);
 
+    #[cfg(feature = "test-tickets-stop")]
+    crate::tests::tickets_stop::before_page_fault_hold();
+
     let mut awaited = None;
     let outcome = wait::until(|arena, wait| {
         if awaited.is_some() && crate::scheduler::report_requested() {

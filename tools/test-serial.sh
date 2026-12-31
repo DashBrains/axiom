@@ -1955,7 +1955,7 @@ check_case() {
         tickets-stop | tickets-stop-smp)
             local count=3
             if ((qemu_cpus >= 4)); then
-                count=8
+                count=11
             fi
             expect_status "$status_success"
             expect_lines '^tickets-stop: .* ok$' "$count"
