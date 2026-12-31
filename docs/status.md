@@ -2,7 +2,7 @@
 
 ## M40 device access, step 6
 
-Complete. ABI 1.21 adds `device_ports` and `port_read`. A running PCI driver
+Complete. ABI 1.23 adds `device_ports` and `port_read`. A running PCI driver
 can open up to eight checked I/O ranges on x86-64. Each CPU has a TSS bitmap.
 The switch updates it for the next process, and device teardown closes that
 device's ranges. A process can take the serial receiver through one interrupt
@@ -79,7 +79,7 @@ errors on an empty receiver and keeps the status it reads for a waiting byte.
 ADR 0062 records the port switch change for step 5b and the four serial
 conditions for step 6, before secondary CPUs schedule threads.
 
-- The existing `udev-negative` boot now runs 338 checks. The test uses the
+- The existing `udev-negative` boot now runs 341 checks. The test uses the
   emulated UART for the bytes and interrupts and injects the line-status error
   bits. The test checks both ordinary and emergency output. The existing
   `udev-restart` boot checks that reboot disables a live port bitmap.
@@ -98,6 +98,291 @@ conditions for step 6, before secondary CPUs schedule threads.
 - Fifteen deliberate kernel faults were rejected in a scratch copy. QEMU
   8.2.2 hardware error generation remains unverified. No ABI version or
   call number changed in this follow-up.
+
+## M42 exceptions, step 3
+
+Complete. ABI 1.22 adds native x86-64 fault ports, thread and
+process bindings, reports, and ticketed answers. A handler can replace saved
+registers, resume a thread, or pass its report outward. An unhandled fault ends
+the process and appears in `process_exit_info`.
+
+Changed files
+
+- `protocols/kernel-abi/` defines calls 112 to 115, object kind 22, the wire
+  records, and ABI 1.22. `runtime/native/` exposes the four calls.
+- `kernel/src/objects/`, `kernel/src/process/`, and `kernel/src/syscall/`
+  integrate the fault-port state rules with handles, process teardown, checked
+  user copies, and both wait APIs. `kernel/object-arena/` adds lookup by live
+  slot for tickets. `kernel/src/memory/heap.rs` reserves boxed storage before
+  the thread and fault records are constructed.
+- `kernel/src/arch/` and `kernel/src/scheduler/` save and restore the native
+  frame and both segment bases, and park the stopped thread on its stack.
+- `kernel/src/tests/`, `tests/kernel/threadtest/`, and the image and serial
+  tools exercise recovery, refusals, wait-set events, reaper rotation, and
+  closure in ring 3. The limits case checks allocation failure for each of a
+  thread's two records. The device case checks refusal of fault buffers in
+  register memory.
+- The README, architecture, design, development guide, roadmap, invariants,
+  and affected ADRs describe the native fault-port interface and reaper turns.
+
+Decisions
+
+- A separate 248-byte record on the kernel heap is reserved with the thread
+  and freed with its kernel stack slot. The system's 32 thread slots bound
+  this memory. The kernel allocates the fault and thread records in separate
+  construction frames. It uses the existing fault-port workspace crate.
+- Ending a receiver's process invalidates its ports immediately. The reaper
+  rotates across closed wait sets, closed fault ports, stopped threads, and
+  ended processes, keeping its cursor across ticks. A partially drained port
+  moves to the tail of its queue. A process waits before closing handles and
+  before settling until its queued wait sets finish closing. The reaper makes
+  a closed port ready for its closed condition after moving all reports away.
+  A port move, pass, or unbind needs no turn from the stopped thread.
+- Fault ports can serve native threads and processes on x86-64. Per-address-space
+  ranges, foreign execution, copying through tickets, and stop requests are
+  unstarted. Fault reports expose general registers and segment bases. Vector
+  registers remain in the thread's save area across a stop.
+
+Verification
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and `git diff --check`
+  passed.
+- `cargo clippy --workspace --all-targets -- -D warnings`, workspace Clippy
+  with `kernel/lint-all-cases` and every kernel test feature together, the
+  program Clippy step of `tools/ci.sh`, and ARM64 kernel Clippy (default,
+  `qemu-test`, `test-breakpoint`, and `test-panic`) passed.
+- `cargo test -p abi -p user-runtime -p fault-port -p object-arena -p mapping-table -p handle-table`
+  passed 229 host tests (103 ABI, 55 fault-port, 28 handle-table, 27
+  mapping-table, and 16 object-arena; `user-runtime` built with 0 host tests).
+- `tools/build-image.sh --release` and
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel` passed.
+- With `AXIOM_NET_PORT=49901` on x86-64 QEMU 11.1.2, `tools/test-serial.sh`
+  passed in debug on the first run for all 20 cases (`exceptions`,
+  `user-negative`, `fault-wait`, `fpu-preempt`, `threads`, `threads-negative`,
+  `delegate-end`, `delegate-negative`, `stop`, `last-close`, `abi-version`,
+  `waitset`, `msg`, `msg-call`, `msg-negative`, `spawn`, `limits`,
+  `smp-holds`, `smp-unmap`, and `shell`). The tenth `exceptions` boot runs
+  the 15-group negative fixture using the same image as the first nine boots.
+- With the same port, `tools/test-serial.sh --release exceptions delegate-negative delegate-end stop`
+  passed all 4 release cases on the first run.
+- Six wrong-kernel mutations in a scratch copy (fixed reaper queue order,
+  non-advancing cursor, partially drained port kept at head, process settling
+  with a queued wait set, receiver move via `process_install`, and receiver
+  copy via legacy `send`) each failed the tenth `exceptions` boot.
+- After the merge with the wide address spaces, `exceptions`, `fault-wait`,
+  `mem-negative`, and `delegate-end` passed again in debug.
+- Hardware, ARM64 execution, and the hosted CI run remain unverified.
+
+The next step, per-address-space user ranges, remains unstarted.
+
+## M39 several CPUs, step 5a follow-up
+
+Complete. The xAPIC sender checks that delivery is complete after writing the ICR.
+Reboot retries between timer shots, leaving a shot for the last accepted stop NMI.
+The serial test watchdog reports CPU time and elapsed time when it stops QEMU.
+
+Changed files
+
+- `kernel/src/arch/x86_64/` checks ICR completion, keeps the final acknowledgment
+  shot, and exercises startup abandonment and delayed stops in the existing boots.
+- `tools/test-serial.sh` samples process CPU and elapsed time before sending SIGTERM.
+- ADR 0062 and invariants I5 and D12 describe NMI delivery and published device state.
+
+Checks
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  and `git diff --check` passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed both normally
+  and with `kernel/lint-all-cases` and all test features.
+- With `AXIOM_NET_PORT=49881`, `tools/test-serial.sh cpu-start cpu-start-late cpu-start-no-frame cpu-data panic apic udev-restart smp-lock` passed 8 cases over 36 boots.
+- With the same port, `tools/test-serial.sh --release cpu-start cpu-start-late` passed 2 cases over 16 boots.
+- The watchdog probes passed with Bash 3.2 on macOS and Bash 5.2 on Ubuntu 24.04.
+  They exercised normal exit, exit during sampling, busy and idle timeouts, escalation,
+  and unavailable process statistics.
+
+No QEMU boots were added to the suite. The QEMU checks ran on macOS. Hosted CI, Ubuntu
+QEMU, and real hardware were outside this run.
+
+## M42 exceptions, step 4
+
+Complete. The x86-64 test kernel can create an address space from `0x10000` to
+`0x3fff_ffff_f000`, exclusive. Native creation still uses the 1 GiB
+window. An address space can own 515 private page tables, including its
+root. Map and protect return `OutOfMemory` before a change that needs
+more. The ABI version does not change.
+
+Changed files
+
+- `kernel/src/objects/address_space.rs` and `kernel/src/process/mod.rs`
+  choose and retain the limits at creation. The range table finds gaps
+  by record. Unmap, and the pass of protect that takes access away, skip
+  reservations and mappings without access.
+- `kernel/src/memory/mod.rs` and `kernel/src/arch/x86_64/paging.rs`
+  enforce the live root's bounds and page-table charge. Teardown checks
+  the roots that CPUs have and are loading, unlists the space, and frees
+  the private tree in bounded holds.
+- `kernel/src/syscall/`, `kernel/src/scheduler/mod.rs`, and the x86-64
+  vector adapter check buffer, word, and thread-pointer addresses against
+  the space that owns them.
+- `kernel/mapping-table/`, `kernel/src/tests/`, and
+  `tools/test-serial.sh` check wide reservations, isolation, quota
+  refusals, high execution, and resource recovery.
+- ADRs 0044, 0045, 0050, 0062, and 0063, the architecture, design,
+  invariants, development guide, and README describe the bounds and charge.
+
+Decisions
+
+- No new dependency or interface was added. Only test kernels create
+  wide spaces. A mapping's private tables stay charged until teardown.
+- Each teardown hold frees up to 32 private tables and visits at most
+  2,048 parent slots. Teardown frees the root last.
+- Foreign process creation, fault dispatch, and memory copies through
+  tickets are unstarted. Multiple CPUs using these wider ranges and
+  ARM64 user spaces remain unverified.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57
+
+- `cargo test -p mapping-table -p abi` passed 28 mapping-table tests and
+  100 ABI tests.
+- Workspace Clippy passed with default features and with
+  `kernel/lint-all-cases` and every kernel test feature together. The
+  program and ARM64 kernel Clippy commands from `tools/ci.sh` passed.
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and
+  `git diff --check` passed.
+- `tools/build-image.sh --release` and `tools/check-vector-use.sh
+  target/x86_64-unknown-none/release/kernel` passed.
+- On the final code, `tools/test-serial.sh` passed in debug for
+  `mem-negative`, `memory`, `delegate-end`, `user-copy`, `user-negative`,
+  `smp-unmap`, `smp-holds`, `shm`, `futex`, `threads`, `thread-program`,
+  `fpu-preempt`, `limits`, and `stop`. In release, `mem-negative`,
+  `delegate-end`, and `threads` passed. Before the last changes,
+  `delegate-negative`, `fault-wait`, `exceptions`, `spawn`, and
+  `threads-negative` passed in debug too.
+- One early debug boot of `mem-negative` reached the 60-second limit before
+  its last part. More than 50 later boots passed in under 25 seconds.
+  The cause is not known.
+- Tests rejected 30 deliberate changes to limits, checks, quota, and
+  teardown. The longest release hold in the 515-table teardown fixture
+  was 171,960 guest instructions. The debug stack peaked at 11,848 bytes
+  with debug info. The development guide lists measurements by operation.
+
+## CI QEMU job sharding
+
+Complete. The debug and release QEMU CI runs each split into three parallel matrix parts,
+while `QEMU tests` and `QEMU tests (release)` stay as the required gate jobs. Every x86-64
+and ARM64 case still runs once per profile in each CI run.
+
+### Changed files
+
+- `tools/test-serial.sh` adds `--shard N/M`, which runs every `M`-th case of the full
+  list starting at the `N`-th in table order, works with `--release` and `--arch`, refuses
+  invalid `N`/`M` values or named cases, and reports `PASS: shard N/M (K of T case(s))`.
+  Without `--shard`, behavior and output are unchanged.
+- `tools/ci.sh` accepts an optional `N/M` argument on `qemu` and `qemu-release` and
+  forwards `--shard N/M` to the x86-64 and ARM64 test runs. Without an argument, both
+  targets run every case as before.
+- `.github/workflows/ci.yml` splits debug and release QEMU runs into three-part matrix
+  jobs (`fail-fast: false`, 30-minute limit, per-part serial-log artifact names, one shared
+  Rust cache key per profile saved only by part 1) and keeps `QEMU tests` and
+  `QEMU tests (release)` with `if: always()`, failing unless the parts result is `success`.
+- `docs/DEVELOPMENT.md`, `README.md`, and `CONTRIBUTING.md` document `--shard N/M`,
+  `tools/ci.sh qemu [N/M]`, `tools/ci.sh qemu-release [N/M]`, and the three-part CI layout.
+
+### Decisions
+
+- `tools/ci.sh qemu N/M` and `qemu-release N/M` pass `--shard N/M` to both the x86-64 and
+  ARM64 invocations of `tools/test-serial.sh`, so each of the three ARM64 cases runs on one
+  of the three shards and empty shards (`N` past the case count) exit cleanly with 0 cases.
+- Within each profile, all three matrix parts share a `Swatinem/rust-cache` `shared-key`
+  (`qemu` or `qemu-release`) and set `save-if: ${{ matrix.shard == 1 }}`.
+- No dependency was added.
+
+### Checks
+
+- `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, `/bin/bash -n tools/test-serial.sh tools/ci.sh`
+  (GNU bash 3.2.57 on macOS), `tools/check-layout.sh`, `git diff --check`, and YAML parsing
+  of `.github/workflows/ci.yml` passed.
+- A host check script under `/bin/bash` 3.2 verified that shards cover the full x86-64
+  (89 cases) and ARM64 (3 cases) lists with each case once for `M = 1, 2, 3, 5` and `M`
+  larger than the list (`M = 95` on x86-64, `M = 5` on ARM64), verified argument forwarding
+  in `tools/ci.sh`, and verified 23 invalid-argument refusals (exit status 2).
+- With `AXIOM_NET_PORT=49981` and `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`,
+  `tools/test-serial.sh --shard 1/46` passed 2 of 89 cases (`boot`, `fs`) on QEMU 11.1.2
+  on macOS and ended with `PASS: shard 1/46 (2 of 89 case(s))`.
+
+### Known limitations
+
+- Hosted GitHub Actions execution of `.github/workflows/ci.yml` and `actionlint` were not
+  run locally (`actionlint` is not installed on this machine).
+
+## M41 delegated process control, step 4b
+
+Complete. ABI 1.21 adds `process_install` as call 109. A caller with `WRITE`
+can move or copy up to eight handles into a created process in one batch.
+The call returns the target's handle values in input order. A move removes
+the source handle from its wait sets and wakes siblings that wait on it.
+Native channels can carry a process handle after the first start and an
+address-space handle with `TRANSFER`. Legacy `send` and `spawn` refuse both
+kinds.
+
+Changed files
+
+- `kernel/src/syscall/{process,mod,messages,message_call}.rs` adds the call
+  and shares transfer source checks and move accounting with native IPC.
+  `kernel/src/process/mod.rs` and `kernel/src/objects/mod.rs` remember a
+  successful first start. `kernel/src/objects/reaper.rs` documents how a
+  close walks the existing links when a teardown discards process handles.
+- `protocols/kernel-abi/` defines the number and version. `runtime/native/`
+  adds the owning wrapper for moves and copies. The architecture and ABI
+  comments describe interrupts at a contained fault and the thread-pointer
+  check at start.
+- `kernel/src/tests/`, `tests/kernel/threadtest/`, and `tools/test-serial.sh`
+  cover failure precedence, capacity, first start, waiters, a queued handle
+  to the reader's own process, and queues discarded with and without teardown.
+  A guest installs a channel reader and its child echoes a queued byte.
+- ADRs 0044, 0046, 0061, 0062, and 0063, the architecture, design, development
+  guide, invariants, roadmap, and README describe the calls and their limits.
+
+Decisions
+
+- The first start and the install commit use the same object lock. The
+  install checks state and room before modifying either table. A process
+  that has never started cannot travel, even after it ends.
+- A moved reader keeps its queue if the move keeps `READ`. Dropping a queue
+  in teardown links processes whose last handles were in it. Ordinary
+  queue discard adds no link.
+- No dependency was added.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and `git diff --check`
+  passed.
+- `cargo test -p kernel -p abi -p user-runtime -p handle-table -p wait-set`
+  passed all 150 host tests. Workspace Clippy passed with warnings denied,
+  both by default and with `kernel/lint-all-cases` and every kernel test
+  feature.
+- With `AXIOM_NET_PORT=49921`, debug `tools/test-serial.sh` passed
+  `delegate-negative`, `delegate-end`, `msg`, `msg-call`, `msg-negative`,
+  `waitset`, `last-close`, `stop`, `spawn`, and `abi-version`.
+  Release passed `delegate-negative`, `delegate-end`, and `msg-call`.
+  These three cases run 160, 175, and 152 checks, respectively.
+- With full tables and 1,984 wait set entry visits, the longest release
+  install hold measured 287,291 instructions under QEMU instruction
+  counting. The longest elapsed sample was 1.422 ms. The ten samples after
+  the first install of each boot took 0.326 to 0.429 ms.
+- Compared with the merge head before these checks were added, the three
+  affected QEMU boots took 3.69 seconds longer in debug and 0.15 seconds
+  less in release locally.
+
+Limits. A process can keep itself or another process alive through a handle
+after start. Teardown breaks the links when a process ends. Jobs, revocation
+guards, foreign process control, and multi-CPU testing of these calls remain
+future work. Hosted CI has not run these changes.
+
+Next. The process builder library is not started.
 
 ## M39 several CPUs, step 5a
 

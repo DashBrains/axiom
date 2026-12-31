@@ -26,7 +26,7 @@ use super::msg::{
 };
 use crate::console::println;
 use crate::memory::heap::HEAP_SIZE;
-use crate::objects::{self, OBJECT_CAPACITY, PROCESS_HANDLES, reaper};
+use crate::objects::{self, OBJECT_CAPACITY, PROCESS_HANDLES, Thread, fault_port::Saved, reaper};
 use crate::process::UserReturn;
 use crate::process::usermode::UserContext;
 use crate::scheduler::{self, ThreadState};
@@ -106,6 +106,7 @@ fn handles(c: &mut Checks) {
         [
             p.duplicate(root, READ).map(raw),
             p.call(syscall::MEMORY_CREATE, [PAGE, READ.bits().into(), 0, 0, 0]),
+            p.call(syscall::FAULT_PORT_CREATE, [0; 5]),
             p.call(syscall::ADDRESS_SPACE_SELF, [0; 5]),
             p.call(syscall::THREAD_SELF, [0; 5]),
             p.create_thread().map(raw),
@@ -113,7 +114,7 @@ fn handles(c: &mut Checks) {
             p.spawn(program, &[], b"").map(raw),
             p.channel().map(|_| 0),
         ],
-        [Err(FULL); 8],
+        [Err(FULL); 9],
     );
     let last = *first.last().expect("a copy");
     p.close(last).expect("close");
@@ -305,6 +306,7 @@ fn objects(c: &mut Checks) {
     c.check("each call that makes one is refused then").equals(
         [
             p.call(syscall::MEMORY_CREATE, [PAGE, read, 0, 0, 0]),
+            p.call(syscall::FAULT_PORT_CREATE, [0; 5]),
             create_pair(&mut p, 1, 0).map(|_| 0),
             p.channel().map(|_| 0),
             p.create_thread().map(raw),
@@ -314,7 +316,7 @@ fn objects(c: &mut Checks) {
             p.open(root, "disk/hello.txt", read).map(raw),
             p.open(root, "new", create).map(raw),
         ],
-        [Err(FULL); 9],
+        [Err(FULL); 10],
     );
     c.check("a handle to an object that exists is not").equals(
         [
@@ -580,9 +582,18 @@ fn no_record(c: &mut Checks) {
     let before = resources();
     c.check("a heap without room for its record refuses a thread")
         .equals((p.create_thread(), resources()), (Err(FULL), before));
-    heap.crumbs.truncate(heap.crumbs.len() - 4);
-    let thread = p.create_thread().expect("room for one record");
-    c.check("which works with room for one record")
+    let fault_crumbs = size_of::<Saved>().div_ceil(CRUMB);
+    heap.crumbs.truncate(heap.crumbs.len() - fault_crumbs);
+    let before = resources();
+    c.check("room for only the fault allocation still refuses a thread")
+        .equals((p.create_thread(), resources()), (Err(FULL), before));
+
+    let thread_crumbs = size_of::<Thread>().div_ceil(CRUMB);
+    heap.crumbs.truncate(heap.crumbs.len() - thread_crumbs);
+    let thread = p
+        .create_thread()
+        .expect("room for a thread and its fault record");
+    c.check("room for both allocations creates a thread")
         .equals(p.close(thread), Ok(()));
 
     // Each step has room for less than half a record more than the last one. So the
@@ -600,6 +611,12 @@ fn no_record(c: &mut Checks) {
         refusals += 1;
         heap.crumbs.pop().expect("a block");
     }
+    // The process also gained the standing-thread list and its binding. One
+    // crumb covers those fields and the growth of the thread object.
+    let extra = fault_crumbs + 1;
     c.check("a process needs room for its records too, and no refusal leaves anything")
-        .equals((7..20).contains(&refusals), true);
+        .equals(
+            ((7 + extra..20 + extra).contains(&refusals), refusals),
+            (true, refusals),
+        );
 }

@@ -11,7 +11,7 @@
 use core::arch::naked_asm;
 
 use abi::AxiomError;
-pub(crate) use abi::arch::x86_64::{THREAD_SET_POINTER, ThreadStart};
+pub(crate) use abi::arch::x86_64::{Registers, THREAD_SET_POINTER, ThreadStart};
 use abi::memory::Permissions;
 use abi::process::ExitFault;
 use mapping_table::Span;
@@ -164,6 +164,15 @@ impl FaultKind {
     }
 }
 
+/// Checks the values that an answer may load on the way back to the program.
+pub(crate) fn check_answer(registers: &Registers, end: u64) -> Result<(), AxiomError> {
+    if registers.rip > end || registers.fs_base >= end || registers.gs_base >= end {
+        return Err(AxiomError::InvalidArgument);
+    }
+
+    Ok(())
+}
+
 /// A contained user fault. Only the backend interprets the machine detail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UserFault {
@@ -298,10 +307,10 @@ impl FaultSite {
 /// Handles a page fault taken at CPL 3 for `access`. The address and the error
 /// bits in `site` were read with interrupts masked. The wait for a change of the
 /// range runs with interrupts enabled, and they are masked again on return.
-pub(super) fn page_fault(site: FaultSite, access: Permissions) {
+pub(super) fn page_fault(frame: &mut Frame, site: FaultSite, access: Permissions) {
     crate::arch::enable_interrupts();
-    crate::process::page_fault(user_fault(FaultKind::PageFault, site), access);
-    crate::arch::disable_interrupts();
+    let fault = crate::process::page_fault(user_fault(FaultKind::PageFault, site), access);
+    finish_fault(frame, fault);
 }
 
 const fn user_fault(kind: FaultKind, site: FaultSite) -> UserFault {
@@ -315,19 +324,29 @@ const fn user_fault(kind: FaultKind, site: FaultSite) -> UserFault {
     }
 }
 
-/// Ends the running process after a CPU exception taken at CPL 3. The thread stops on its
-/// way back. The entry saved the general registers on the thread's stack, also for a
-/// debug trap after its frame has moved. Interrupts from this handler see ring 0 and
-/// do not schedule. The thread holds no lock on entry (S2).
-pub(super) fn contain_fault(kind: FaultKind, site: FaultSite) {
+/// Reports a CPU exception taken at CPL 3. A debug trap has moved here
+/// from its emergency stack. The handler interrupted user mode and holds no
+/// lock. It can wait on the thread stack, with interrupts enabled.
+pub(super) fn contain_fault(frame: &mut Frame, kind: FaultKind, site: FaultSite) {
     crate::arch::enable_interrupts();
-    crate::process::contain_fault(user_fault(kind, site));
-    crate::arch::disable_interrupts();
+    finish_fault(frame, Some(user_fault(kind, site)));
+}
 
-    assert!(
-        crate::scheduler::is_marked(),
-        "a thread goes on after a fault (U8)"
-    );
+fn finish_fault(frame: &mut Frame, fault: Option<UserFault>) {
+    let Some(fault) = fault else {
+        crate::arch::disable_interrupts();
+        return;
+    };
+    let mut registers = frame.registers(crate::scheduler::segment_bases());
+    let resumed = crate::objects::fault_port::report(fault, &mut registers);
+
+    crate::arch::disable_interrupts();
+    if resumed {
+        frame.set_registers(&registers);
+        // SAFETY: the bases were validated against the stopped thread's
+        // address limits or came from its own save area. IRQs are masked.
+        unsafe { crate::scheduler::restore_segment_bases((registers.fs_base, registers.gs_base)) };
+    }
 }
 
 /// Ends the running process because the CPU has refused its return to ring 3 (E5). The
@@ -342,7 +361,9 @@ pub(super) fn contain_refused_return(kind: FaultKind, error: u64) -> ! {
         address: None,
         error,
     };
-    contain_fault(kind, site);
+    crate::arch::enable_interrupts();
+    crate::process::contain_fault(user_fault(kind, site));
+    crate::arch::disable_interrupts();
     crate::scheduler::stop_if_marked();
     panic!("a thread goes on after a refused return (U8)");
 }

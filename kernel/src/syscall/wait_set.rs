@@ -216,7 +216,8 @@ const fn is_polled(object: &Object) -> Result<bool, AxiomError> {
         | Object::Process(_)
         | Object::Thread(_)
         | Object::Device(_)
-        | Object::Interrupt(_) => Ok(false),
+        | Object::Interrupt(_)
+        | Object::FaultPort(_) => Ok(false),
         Object::NetDevice(_) => Ok(true),
         Object::Console
         | Object::KernelTask

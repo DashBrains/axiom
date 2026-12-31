@@ -89,7 +89,7 @@ const MAILBOX_SIZE: u64 = 256;
 const START_RECORD: u64 = 128;
 
 /// One thread that makes the calls in its mailbox.
-struct Caller {
+pub(super) struct Caller {
     /// The address space of its process.
     root: u64,
     mailbox: u64,
@@ -97,6 +97,15 @@ struct Caller {
 }
 
 impl Caller {
+    #[cfg(feature = "test-delegate-end")]
+    pub(super) const fn in_space(root: u64, mailbox: u64) -> Self {
+        Self {
+            root,
+            mailbox,
+            sequence: 0,
+        }
+    }
+
     fn word(&self, index: u64) -> u64 {
         let mut value = [0u8; 8];
         read(self.root, (self.mailbox + index * 8, &mut value));
@@ -107,7 +116,7 @@ impl Caller {
         write(self.root, (self.mailbox + index * 8, &value.to_le_bytes()));
     }
 
-    fn post(&mut self, number: u64, args: [u64; 5]) {
+    pub(super) fn post(&mut self, number: u64, args: [u64; 5]) {
         self.sequence += 1;
         self.set_word(NUMBER, number);
         for (index, arg) in (ARGS..).zip(args) {
@@ -123,7 +132,7 @@ impl Caller {
         self.post(number, [a, b, c, d, e]);
     }
 
-    fn is_done(&self) -> bool {
+    pub(super) fn is_done(&self) -> bool {
         self.word(DONE) == self.sequence
     }
 
@@ -139,6 +148,10 @@ impl Caller {
             }
             scheduler::kernel_yield();
         }
+        self.result()
+    }
+
+    pub(super) fn result(&self) -> Result<u64, AxiomError> {
         match self.word(RAX) {
             syscall::STATUS_OK => Ok(self.word(RDX)),
             status => Err(u32::try_from(status)

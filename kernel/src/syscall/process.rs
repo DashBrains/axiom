@@ -8,6 +8,7 @@
 //! table (H4). `wait` blocks, with no lock held (S2), until the child is settled:
 //! its threads have stopped, and its handles and its memory are gone.
 
+use abi::channel::{HandleTransfer, MESSAGE_HANDLES};
 use abi::process::{
     ExitInfo, ExitStatus, Grant, MAX_ARGS, MAX_GRANTS, Name, PROCESS_RIGHTS, ProcessCreated,
     ProcessRequest,
@@ -18,10 +19,15 @@ use handle_table::Access;
 use object_arena::ObjectId;
 
 use super::fs::Held;
-use super::user_memory::{Read, Record, Stop, UserBuffer, Write, complete, copy_in};
+use super::ipc::insert_received;
+use super::messages::{
+    Request, SendEffects, Transfers, check_distinct, move_or_copy, read_requests,
+    resolve_transfer_sources, retain_copies, wake_moves,
+};
+use super::user_memory::{Read, Record, Round, Stop, UserBuffer, Write, complete, copy_in};
 use super::{check_granted_rights, user_handle, with_own_handles};
 use crate::objects::wait::{self, CallError, Event, NEVER};
-use crate::objects::{ProcessHandles, ProcessState, undo_insert};
+use crate::objects::{ProcessHandles, ProcessState, arena_error, undo_insert};
 use crate::process::loader::{self, LoadError};
 use crate::process::{
     self, EmptyProcess, GrantSource, NewProcess, ProgramImage, create, resolve_spawn_grant,
@@ -97,7 +103,7 @@ pub(super) fn spawn(
             let version = process::version(round.arena, caller)?;
             for &grant in grants {
                 let (access, id) = resolve_spawn_grant(round.handles, version, grant)?;
-                crate::ipc::check_copy(round.arena, id, access.rights)?;
+                crate::objects::check_copy(round.arena, id, access.rights)?;
             }
         }
         let present = round.memory.ready()?;
@@ -158,15 +164,24 @@ pub(super) fn wait(caller: ObjectId, process: u64, pointer: u64) -> Result<u64, 
 }
 
 /// The two optional handles are checked for existence before checking kind.
-/// Jobs and fault ports have no object kind in this version.
 fn check_context(handles: &ProcessHandles, request: ProcessRequest) -> Result<(), AxiomError> {
-    for raw in [request.job, request.fault_port] {
-        if raw != 0 {
-            handles.resolve(user_handle(raw)?)?;
-        }
+    if request.job != 0 {
+        handles.resolve(user_handle(request.job)?)?;
     }
-    if request.job != 0 || request.fault_port != 0 {
+    let port = if request.fault_port == 0 {
+        None
+    } else {
+        let handle = user_handle(request.fault_port)?;
+        handles.resolve(handle)?;
+        Some(handle)
+    };
+    if request.job != 0 {
         return Err(AxiomError::WrongKind);
+    }
+    if let Some(port) = port {
+        handles.get(port, Access::new(ObjectKind::FaultPort, Rights::WRITE))?;
+        // The kernel grants no permission to create a foreign process yet.
+        return Err(AxiomError::AccessDenied);
     }
     Ok(())
 }
@@ -217,6 +232,91 @@ pub(super) fn end(caller: ObjectId, target: u64) -> Result<u64, CallError> {
         return Err(CallError::Ended);
     }
     Ok(0)
+}
+
+const INSTALL: Access = Access::new(ObjectKind::Process, Rights::WRITE);
+
+/// Installs a batch of handles in the target before its first thread starts.
+pub(super) fn install(
+    caller: ObjectId,
+    [target, records, count, output]: [u64; 4],
+) -> Result<u64, CallError> {
+    let target = user_handle(target)?;
+    with_own_handles(caller, |_, handles| handles.get(target, INSTALL))?;
+    let count = usize::try_from(count).map_err(|_| AxiomError::InvalidArgument)?;
+    let mut requests = [Request::EMPTY; MESSAGE_HANDLES];
+    let requests = requests
+        .get_mut(..count)
+        .filter(|requests| !requests.is_empty())
+        .ok_or(AxiomError::InvalidArgument)?;
+    let records = UserBuffer::<Read>::new(records, (count * HandleTransfer::SIZE) as u64)?;
+    read_requests(caller, (records, requests, NEVER), |_, handles| {
+        handles.get(target, INSTALL).map(|_| ())
+    })?;
+    check_distinct(requests)?;
+
+    let output = UserBuffer::<Write>::new(output, (count * size_of::<u64>()) as u64)?;
+    let mut effects = SendEffects::new();
+    complete(caller, |round| {
+        install_round(round, (caller, target, &output), (requests, &mut effects))
+    })?;
+    effects.release();
+    Ok(0)
+}
+
+#[inline(never)]
+fn install_round(
+    round: &mut Round<'_>,
+    (caller, target, output): (ObjectId, Handle, &UserBuffer<Write>),
+    (requests, effects): (&[Request], &mut SendEffects),
+) -> Result<(), Stop> {
+    let target = round.handles.get(target, INSTALL)?;
+    {
+        let output = round.memory.check(round.arena, output)?;
+        round.memory.settled()?;
+        let mut transfers = Transfers::empty();
+        resolve_transfer_sources(round, None, (requests, &mut transfers))?;
+
+        let child = round.arena.get(target).map_err(arena_error)?.as_process()?;
+        match child.state {
+            ProcessState::Ready => {}
+            ProcessState::Running => return Err(AxiomError::Busy.into()),
+            ProcessState::Finished(_) | ProcessState::Killed => {
+                return Err(AxiomError::NotFound.into());
+            }
+        }
+        // A created target cannot be the caller, whose table is in the round.
+        if child.handles.free_slots() < requests.len() {
+            return Err(AxiomError::OutOfMemory.into());
+        }
+        let present = round.memory.ready()?;
+        let carried = transfers.carried(requests.len());
+        retain_copies(round.arena, requests, carried)?;
+
+        move_or_copy(
+            (round.arena, round.handles, caller),
+            requests,
+            (&transfers, effects),
+        );
+        let Ok(child) = round
+            .arena
+            .get_mut(target)
+            .map_err(arena_error)
+            .and_then(|object| object.as_process_mut())
+        else {
+            panic!("the install target disappeared during its object hold");
+        };
+        let Ok(installed) = insert_received::<MESSAGE_HANDLES>(&mut child.handles, carried) else {
+            panic!("the install target lost its checked handle slots");
+        };
+        let encoded = installed.map(|handle| u64::from(handle.to_raw()).to_le_bytes());
+        let Some(encoded) = encoded.as_flattened().get(..output.len()) else {
+            panic!("the install output exceeds its validated count");
+        };
+        output.write_validated(&present, encoded);
+    }
+    wake_moves(round, caller, requests);
+    Ok(())
 }
 
 pub(super) fn exit_info(caller: ObjectId, target: u64, pointer: u64) -> Result<u64, CallError> {

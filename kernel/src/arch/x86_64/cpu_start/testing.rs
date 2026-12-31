@@ -1,9 +1,9 @@
 //! Handshakes for testing the startup, nudge and halt paths.
 
-#[cfg(feature = "test-cpu-start")]
-use core::sync::atomic::AtomicU64;
 #[cfg(any(feature = "test-cpu-start", feature = "test-cpu-start-late"))]
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+#[cfg(feature = "test-cpu-start")]
+use core::sync::atomic::{AtomicU32, AtomicU64};
 
 use cpu_state::CpuIndex;
 
@@ -60,6 +60,10 @@ static STOP_NMI_CONTINUE: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "test-cpu-start")]
 static STOP_SEND_FAILED: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "test-cpu-start")]
+static STOP_SEND_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "test-cpu-start")]
+const REBOOT_WITH_PCI: u8 = b'7';
+#[cfg(feature = "test-cpu-start")]
 const SLOW_STOP: u8 = b'9';
 #[cfg(feature = "test-cpu-start")]
 const NO_ACK: u8 = b'a';
@@ -107,7 +111,7 @@ pub(super) fn check_entry() {
 #[cfg(feature = "test-cpu-start")]
 pub(super) fn before_stop_nmi() {
     match STOP_STEP.load(Ordering::Acquire) {
-        SLOW_STOP | NO_ACK | PANIC_FINAL_LOOK => {
+        REBOOT_WITH_PCI | SLOW_STOP | NO_ACK | NO_SEND | PANIC_FINAL_LOOK => {
             STOP_NMI_WAITING.store(true, Ordering::Release);
             while !STOP_NMI_CONTINUE.load(Ordering::Acquire) {
                 core::hint::spin_loop();
@@ -121,24 +125,42 @@ pub(super) fn before_stop_nmi() {
 pub(super) fn fail_stop_send() -> bool {
     match STOP_STEP.load(Ordering::Acquire) {
         SLOW_STOP => !STOP_SEND_FAILED.swap(true, Ordering::Relaxed),
-        NO_SEND => true,
+        // Only the last permitted attempt reaches the ICR in these cases.
+        NO_ACK | NO_SEND => {
+            STOP_SEND_ATTEMPTS.fetch_add(1, Ordering::Relaxed) + 1 < super::REBOOT_SHOTS
+        }
         _ => false,
     }
+}
+
+#[cfg(feature = "test-cpu-start")]
+pub(in crate::arch::x86_64) fn stop_delivery_pending() -> bool {
+    let pending = STOP_STEP.load(Ordering::Relaxed) == NO_SEND
+        && STOP_SEND_ATTEMPTS.load(Ordering::Relaxed) == super::REBOOT_SHOTS;
+    if pending {
+        console::force_write_fmt(format_args!(
+            "cpu-start: holding the final ICR write pending\n"
+        ));
+    }
+    pending
 }
 
 #[cfg(feature = "test-cpu-start")]
 pub(super) fn after_stop_shot(shot: u32, waiting: u64) {
     let step = STOP_STEP.load(Ordering::Acquire);
     match (step, shot) {
-        (SLOW_STOP, 2) | (NO_ACK, 2) | (PANIC_FINAL_LOOK, 1) => {
+        (REBOOT_WITH_PCI, 2) => {
+            console::force_write_fmt(format_args!(
+                "cpu-start: releasing the PCI holder after two stop shots\n"
+            ));
+            STOP_NMI_CONTINUE.store(true, Ordering::Release);
+        }
+        (SLOW_STOP, 2) | (PANIC_FINAL_LOOK, 1) => {
             console::force_write_fmt(format_args!(
                 "cpu-start: waiting for the stop NMI handler\n"
             ));
             while !STOP_NMI_WAITING.load(Ordering::Acquire) {
                 core::hint::spin_loop();
-            }
-            if step == NO_ACK {
-                return;
             }
             console::force_write_fmt(format_args!(
                 "cpu-start: waiting for the stop acknowledgment\n"
@@ -149,7 +171,7 @@ pub(super) fn after_stop_shot(shot: u32, waiting: u64) {
                 core::hint::spin_loop();
             }
         }
-        (b'5'..=b'8', 1) if waiting != 0 => {
+        (b'5' | b'6' | b'8', 1) if waiting != 0 => {
             // These cases check NMI delivery, even if QEMU has not scheduled
             // its receiver within the first shot. The harness bounds this wait.
             console::force_write_fmt(format_args!("cpu-start: waiting for the peers to halt\n"));
@@ -161,7 +183,19 @@ pub(super) fn after_stop_shot(shot: u32, waiting: u64) {
             STOP_STEP.store(0, Ordering::Relaxed);
             panic!("cpu-start: panic on the reboot owner");
         }
-        (NO_ACK | NO_SEND, 100) => {
+        (NO_ACK | NO_SEND, super::REBOOT_SHOTS) => {
+            assert_eq!(
+                STOP_SEND_ATTEMPTS.load(Ordering::Relaxed),
+                super::REBOOT_SHOTS
+            );
+            if step == NO_ACK {
+                console::force_write_fmt(format_args!(
+                    "cpu-start: waiting for the final stop NMI handler\n"
+                ));
+                while !STOP_NMI_WAITING.load(Ordering::Acquire) {
+                    core::hint::spin_loop();
+                }
+            }
             console::force_write_fmt(format_args!("cpu-start: all 100 reboot shots elapsed\n"));
         }
         _ => {}
@@ -341,7 +375,7 @@ pub(crate) fn run(step: u8) {
                 core::hint::spin_loop();
             }
         }),
-        b'7' => crate::tests::prepare_reboot_under_pci_lock(|| {
+        REBOOT_WITH_PCI => crate::tests::prepare_reboot_under_pci_lock(|| {
             STOP_STEP.store(step, Ordering::Release);
             use crate::devices::registry;
             use object_arena::ObjectId;

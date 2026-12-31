@@ -29,8 +29,8 @@ use crate::arch::paging::UserAddress;
 use crate::arch::testing::exceptions::{self, ENDED, Emergency, Event, Gates, Record, Registers};
 use crate::arch::testing::programs::{self, Program};
 use crate::memory::{self, Pages};
-use crate::process::UserReturn;
 use crate::process::usermode::{self, CODE_BASE, UserContext};
+use crate::process::{self, ProgramImage, UserReturn, loader};
 use crate::scheduler::{self, clock};
 use crate::tests::checks::Checks;
 use crate::tests::{counts, hooks, read_step};
@@ -55,6 +55,7 @@ pub(super) fn run() {
         b'7' => stop_in_program(Emergency::DoubleFault),
         b'8' => stop_in_program(Emergency::ReturningNmi),
         b'9' => stop_in_program(Emergency::DebugAtReturn),
+        b'a' => super::fault_negative::run(),
         other => panic!("no step {other}"),
     }
 }
@@ -74,6 +75,12 @@ fn programs_and_entries() {
     interrupted_call(&mut c);
     marks(&mut c);
     refused_returns(&mut c);
+    let image = loader::boot_program("fault-stack").expect("fault stack program");
+    let stack = process::spawn(ProgramImage::Elf(image), &[]).expect("load fault stack");
+    process::start(stack).expect("start fault stack");
+    c.check("a handler grows a stack and preserves all registers across stops")
+        .equals(process::wait(stack), Ok(UserReturn::Exited(0)));
+    crate::objects::close_kernel_handle(stack).expect("close fault stack");
 
     c.check("a program runs after all of them")
         .equals(usermode::run_hello(), Ok(UserReturn::Exited(7)));

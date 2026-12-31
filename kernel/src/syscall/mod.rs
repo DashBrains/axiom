@@ -23,6 +23,7 @@ mod atomic;
 mod clock;
 mod console;
 mod device;
+mod fault;
 mod fs;
 mod handles;
 mod ipc;
@@ -185,8 +186,13 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, Ca
         syscall::WAIT_SET_REMOVE => Ok(wait_set::remove(process, arg0, arg1)?),
         syscall::WAIT_SET_WAIT => wait_set::wait(process, [arg0, arg1, arg2, arg3]),
         syscall::PROCESS_CREATE => process::create_empty(process, arg0, arg1),
+        syscall::PROCESS_INSTALL => process::install(process, [arg0, arg1, arg2, arg3]),
         syscall::PROCESS_END => process::end(process, arg0),
         syscall::PROCESS_EXIT_INFO => process::exit_info(process, arg0, arg1),
+        syscall::FAULT_PORT_CREATE => Ok(fault::create(process)?),
+        syscall::FAULT_BIND => Ok(fault::bind(process, arg0, arg1)?),
+        syscall::FAULT_RECEIVE => fault::receive(process, [arg0, arg1, arg2, arg3]),
+        syscall::FAULT_ANSWER => fault::answer(process, arg0, arg1),
         _ => Err(AxiomError::InvalidArgument.into()),
     }
 }

@@ -68,6 +68,7 @@ pub(super) struct UserBuffer<D: Direction> {
     pointer: u64,
     length: u64,
     direction: PhantomData<D>,
+    ignored: bool,
 }
 
 impl<D: Direction> UserBuffer<D> {
@@ -109,15 +110,17 @@ impl<D: Direction> UserBuffer<D> {
             pointer,
             length,
             direction: PhantomData,
+            ignored: false,
         })
     }
 
     /// The buffer that names no memory.
     pub(super) const fn empty() -> Self {
         Self {
-            pointer: user::WINDOW_START,
+            pointer: 0,
             length: 0,
             direction: PhantomData,
+            ignored: true,
         }
     }
 
@@ -221,8 +224,15 @@ impl UserMemory {
         arena: &ObjectArena,
         (buffer, presence): (&UserBuffer<D>, Presence),
     ) -> Result<(), AxiomError> {
-        let end = user::range(buffer.pointer, buffer.length)?;
-        let mappings = self.mappings(arena)?;
+        if buffer.ignored {
+            return Ok(());
+        }
+        let space = arena
+            .get(self.space)
+            .map_err(arena_error)?
+            .as_address_space()?;
+        let end = space.byte_range_end(buffer.pointer, buffer.length)?;
+        let mappings = space.mappings();
 
         let mut virt = buffer.pointer & !(user::PAGE_SIZE - 1);
         while virt < end && !buffer.is_empty() {
@@ -316,9 +326,22 @@ impl UserMemory {
         Err(self.wait())
     }
 
+    /// Waits for a changing range while the caller retains the outcome of an
+    /// earlier page wait to check after the change.
+    pub(super) fn settle_before_refusal(&self) -> Result<(), Stop> {
+        if !self.range_changing.get() {
+            return Ok(());
+        }
+
+        if clock::ticks() >= self.deadline {
+            return Err(AxiomError::TimedOut.into());
+        }
+        Err(Stop::ChangingRange(self.space))
+    }
+
     /// Whether the buffers checked so far are complete, however the last wait
     /// ended.
-    fn pages_present(&self) -> Option<PagesPresent<'_>> {
+    pub(super) fn pages_present(&self) -> Option<PagesPresent<'_>> {
         let is_complete = !self.page_absent.get() && !self.range_changing.get();
         is_complete.then_some(PagesPresent { _round: self })
     }

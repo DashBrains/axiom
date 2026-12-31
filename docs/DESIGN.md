@@ -779,8 +779,8 @@ A process is primarily a container of execution resources.
 A thread is a schedulable execution context. ABI 1.7 lets a program create threads in
 its own process. No thread has a special role: the first one can leave while others
 go on, and the process ends when the last one has left. No call ends one thread from
-outside, because it could hold a lock that the others need. A fault in one thread ends
-the process for the same reason. The runtime of the programs builds threads that run a
+outside, because it could hold a lock that the others need. An unhandled fault in one
+thread ends the process for the same reason. The runtime of the programs builds threads that run a
 closure on these calls. Join can take the value and free the stack after the thread stops. A
 later spawn, join, or handle drop can free the stack of a stopped detached thread if its closure
 returned and the worker released its result. The last owner destroys the result in place. In
@@ -838,22 +838,27 @@ and execution primitives. The memory limit becomes a quota on the job.
 
 ABI 1.20 provides `process_create` for a stopped process and an empty address
 space. The creator maps memory there, creates the first thread, and starts it.
+ABI 1.21 lets the creator move or copy up to eight handles at a time with
+`process_install`. The call returns the target's handle values in input order.
+The creator can put them in the start record. Native channels can carry a
+process after its first start and an address space with `TRANSFER`.
 The kernel reads no file for it. A process ends with its last handle by default.
 A creator can permit a running process to outlive its handles. `process_end`
 requests an end using `ADMIN`, and `process_exit_info` reports the reason after the
 reaper frees handles, mappings, and page tables. An address-space handle can
 keep the empty object alive, and its operations return `NotFound` after argument
-validation. Production launches still use `spawn`. Installing handles in a created
-process and a loader library are planned. The program will find its handles and
-arguments in the start record already used by `spawn`.
+validation. Production launches still use `spawn`. A loader library is planned.
+It will write the handles and arguments in the start record already used by `spawn`.
 [Delegated process control](adr/0063-delegated-process-control.md)
 
-When a thread faults, the kernel reports the fault to a handler in user space.
-The handler receives the report from a fault port, with a ticket for one
-answer. It can repair the cause and resume the thread. If nobody handles the
-fault, the process ends. Native programs have no Unix signals. [Exceptions and
-foreign execution](adr/0050-exceptions-and-foreign-execution.md) has the design.
-It is not built yet, and every fault ends the program.
+ABI 1.22 lets a handler bind a fault port to a native thread or process it
+controls. A fault stops the thread and the first open binding gets the report.
+The receiver can repair the cause and resume the thread, or pass the report
+outward. Each delivery gets its own ticket. Closing the receiver or ending
+its process invalidates those tickets. The reaper moves pending and delivered
+reports onward, one process per hold. An unhandled fault ends the faulting
+process. Native programs have no Unix signals.
+[Exceptions and foreign execution](adr/0050-exceptions-and-foreign-execution.md)
 
 ### Jobs and quotas
 
@@ -935,7 +940,12 @@ Process Memory Mappings
 A memory object represents a collection of physical or potentially
 demand-backed pages.
 
-An address space describes the mappings visible to a process.
+An address space owns immutable address limits and describes the mappings
+visible to a process. A native program gets the 1 GiB window. The larger
+x86-64 range begins at `0x10000` and ends one page below 2^46. Test kernels
+can create a space with those bounds. A handle names the target's limits for
+mapping and queries. User copies use the limits of the process that owns the
+buffer.
 
 The two are separate.
 
@@ -1008,7 +1018,11 @@ customization requires a kernel fork.
 
 ### Paging
 
-The kernel owns page tables, faults, and copy-on-write. User-space pagers
+The kernel owns page tables, faults, and copy-on-write. Each x86-64 space
+can use up to 515 private page tables, including its root. Shared kernel
+tables have no charge against a space. An unmap keeps empty tables until
+teardown. Each teardown hold frees at most 32 tables and bounds how many
+empty entries can be examined between frees. User-space pagers
 supply the content of file-backed memory, so a filesystem service can serve a
 mapped file.
 

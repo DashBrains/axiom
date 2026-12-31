@@ -18,6 +18,7 @@
 
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use alloc::boxed::Box;
+use core::ops::{Deref, DerefMut};
 use handle_table::{Access, HandleTable, TableStats};
 use object_arena::{Arena, ArenaError, ObjectId};
 use spin::Once;
@@ -43,6 +44,7 @@ use word::WordWait;
 pub(crate) mod address_space;
 pub(crate) mod conditions;
 pub(crate) mod device;
+pub(crate) mod fault_port;
 pub(crate) mod interrupt_entries;
 pub(crate) mod memory_object;
 pub(crate) mod page_fault;
@@ -65,7 +67,25 @@ pub(crate) const PROCESS_HANDLES: usize = 256;
 /// reaper has taken them.
 pub(crate) const PROCESS_THREADS: usize = 16;
 /// The arena that owns every kernel object.
-pub(crate) type ObjectArena = Arena<Object>;
+pub(crate) struct ObjectArena {
+    objects: Arena<Object>,
+    tickets: ::fault_port::Tickets,
+}
+
+impl Deref for ObjectArena {
+    type Target = Arena<Object>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.objects
+    }
+}
+
+impl DerefMut for ObjectArena {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.objects
+    }
+}
+
 /// A process's handle table.
 pub(crate) type ProcessHandles = HandleTable<ObjectId>;
 
@@ -171,6 +191,7 @@ pub(crate) enum Object {
     Device(Device),
     /// One interrupt of an assigned device; its count is the backend's.
     Interrupt(Interrupt),
+    FaultPort(fault_port::Port),
 }
 
 // The arena has room for `OBJECT_CAPACITY` of these.
@@ -194,6 +215,7 @@ impl Object {
             Self::MediatedPorts => ObjectKind::MediatedPorts,
             Self::Device(_) => ObjectKind::Device,
             Self::Interrupt(_) => ObjectKind::Interrupt,
+            Self::FaultPort(_) => ObjectKind::FaultPort,
         }
     }
 
@@ -355,6 +377,7 @@ impl Object {
             | Self::MediatedPorts
             | Self::DevicesRoot
             | Self::Device(_)
+            | Self::FaultPort(_)
             | Self::Interrupt(_) => Err(AxiomError::WrongKind),
         }
     }
@@ -414,6 +437,7 @@ impl Object {
             Self::NetDevice(watchers) => Some(watchers),
             Self::Device(device) => Some(&mut device.watchers),
             Self::Interrupt(interrupt) => Some(&mut interrupt.watchers),
+            Self::FaultPort(port) => Some(&mut port.watchers),
             Self::Console
             | Self::KernelTask
             | Self::Heap
@@ -463,6 +487,8 @@ pub(crate) struct Process {
     pub address_space: Option<ObjectId>,
     pub threads: [Option<ObjectId>; PROCESS_THREADS],
     pub state: ProcessState,
+    /// Whether the first thread started, including after the process ends.
+    pub started: bool,
     /// The ABI version its program was built for, which decides the calls and
     /// the rights it can name.
     pub version: Version,
@@ -474,11 +500,15 @@ pub(crate) struct Process {
     pub watchers: Watchers,
     /// Entries that its wait sets have room for.
     pub set_entries: u16,
+    /// Closed wait sets of this process currently on the wait-set reaper list.
+    pub closing_sets: u16,
     /// Its claim to the console input: one of its threads has waited in a console
     /// `read`, and it still has a handle to read the console with.
     pub input_claim: Option<InputClaim>,
     pub(crate) ports: ports::Ranges,
     pub teardown: reaper::Teardown,
+    pub faults: ::fault_port::ProcessRecord,
+    pub fault_binding: Option<::fault_port::PortId>,
 }
 
 /// Gives up the `claim` of a process to the console input if none of its `handles` can
@@ -507,9 +537,13 @@ pub(crate) enum ProcessState {
 /// A thread of a process. Once started, its saved kernel context lives on the
 /// slot's kernel stack and in the scheduler.
 pub(crate) struct Thread {
-    /// The process it belongs to. This is no reference, so a thread object that a
-    /// handle keeps can outlive its process.
+    /// The owner, with no reference after this thread has stopped.
     pub process: ObjectId,
+    pub fault_binding: Option<::fault_port::PortId>,
+    pub last_receiver: Option<::fault_port::PortId>,
+    pub fault_waiters: ThreadSet,
+    /// Reserved while this thread has a kernel stack slot.
+    pub fault: Option<Box<[fault_port::Saved; 1]>>,
     /// Where the first thread of a process enters its program. `None` for every
     /// other one, which gets its entry from `thread_start`.
     pub first_entry: Option<UserEntry>,
@@ -552,7 +586,10 @@ struct Objects {
 static OBJECTS: Lock<Objects> = Lock::new(
     LockName::Objects,
     Objects {
-        arena: Arena::empty(),
+        arena: ObjectArena {
+            objects: Arena::empty(),
+            tickets: ::fault_port::Tickets::new(),
+        },
         kernel: HandleTable::empty(),
         turns: filesystem::turn::Waiters::new(),
     },
@@ -650,7 +687,10 @@ pub(crate) fn init() -> Result<(), AxiomError> {
 
 fn init_with_root(root: vfs::NodeId) -> Result<(), AxiomError> {
     let mut objects = OBJECTS.lock();
-    objects.arena = Arena::with_slots::<OBJECT_CAPACITY>().map_err(|_| AxiomError::OutOfMemory)?;
+    objects.arena = ObjectArena {
+        objects: Arena::with_slots::<OBJECT_CAPACITY>().map_err(|_| AxiomError::OutOfMemory)?,
+        tickets: ::fault_port::Tickets::new(),
+    };
     objects.kernel = HandleTable::with_slots::<CAPACITY>()?;
 
     let console = register(
@@ -794,7 +834,7 @@ pub(crate) fn delegate_resolved(
     destination: &mut HandleTable<ObjectId>,
 ) -> Result<Handle, AxiomError> {
     let (access, object) = resolved;
-    ipc::check_copy(arena, object, access.rights)?;
+    check_copy(arena, object, access.rights)?;
     let handle = destination.insert(access, object)?;
     if let Err(error) = arena.retain(object) {
         undo_insert(destination, handle);
@@ -814,6 +854,20 @@ pub(crate) fn undo_insert(handles: &mut HandleTable<ObjectId>, handle: Handle) {
             "objects: undoing a handle insert failed: {error:?}\n"
         ));
     }
+}
+
+/// A copy can neither duplicate a native channel reader nor create a second
+/// receiver of a fault port.
+pub(crate) fn check_copy(
+    arena: &ObjectArena,
+    id: ObjectId,
+    rights: Rights,
+) -> Result<(), AxiomError> {
+    if rights.contains(Rights::READ) && matches!(arena.get(id), Ok(Object::FaultPort(_))) {
+        return Err(AxiomError::AccessDenied);
+    }
+
+    ipc::check_channel_copy(arena, id, rights)
 }
 
 /// Gives back a reference that was just taken or created, to undo it when a
@@ -973,6 +1027,7 @@ pub(crate) fn release_in(
 
     device::close_if_last_handle(arena, id);
     process::stop_if_last_handle(arena, id);
+    fault_port::withdraw_receiver(arena, id, rights);
     let queue = ipc::remove_rights(arena, id, rights);
     release_object(arena, id, queue)
 }
@@ -1141,6 +1196,7 @@ fn finalize(object: Object, release: impl FnMut(HandleRef)) {
         | Object::DevicesRoot
         | Object::Device(_)
         // Its source is masked, or it is no longer the source of this object.
-        | Object::Interrupt(_) => {}
+        | Object::Interrupt(_)
+        | Object::FaultPort(_) => {}
     }
 }

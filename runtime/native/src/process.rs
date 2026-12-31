@@ -1,9 +1,11 @@
 //! Creation and control of processes through handles (ADR 0063).
 
+use abi::channel::{HandleTransfer, MESSAGE_HANDLES};
 use abi::process::{ExitInfo, ProcessCreated, ProcessRequest};
 use abi::{AxiomError, syscall as numbers};
 
 use crate::memory::AddressSpace;
+use crate::messages::{MessageTransfer, encode_transfers};
 use crate::{OwnedHandle, address, address_mut, raw, syscall};
 
 /// An empty process and the separate handle that can change its address space.
@@ -35,6 +37,44 @@ pub fn process_create(request: &ProcessRequest) -> Result<CreatedProcess, AxiomE
         address_space: AddressSpace::adopt(created.address_space),
         entry_library: created.entry_library,
     })
+}
+
+/// Installs one to eight handles in a stopped process using `WRITE`. On
+/// success, moved owners become empty and the first `transfers.len()` slots
+/// of `installed` contain the handle values in the child's table, in order.
+/// Pass these values to the child, for example in its start record.
+///
+/// # Errors
+///
+/// A short output slice or an invalid count returns `InvalidArgument`. The
+/// kernel refuses lent handles, a target that has started or ended, and a
+/// batch that does not fit. A failure leaves the owners and output intact.
+pub fn process_install(
+    process: &OwnedHandle,
+    transfers: &mut [MessageTransfer<'_>],
+    installed: &mut [u64],
+) -> Result<(), AxiomError> {
+    let target = process.as_handle()?;
+    let installed = installed
+        .get_mut(..transfers.len())
+        .filter(|installed| !installed.is_empty())
+        .ok_or(AxiomError::InvalidArgument)?;
+    let mut records = [HandleTransfer::default(); MESSAGE_HANDLES];
+    let records = encode_transfers(transfers, &mut records)?;
+    syscall(
+        numbers::PROCESS_INSTALL,
+        [
+            raw(target),
+            address(records),
+            records.len() as u64,
+            address_mut(installed),
+            0,
+        ],
+    )?;
+    for transfer in transfers {
+        transfer.sent();
+    }
+    Ok(())
 }
 
 /// Ends a process using `ADMIN`. Its threads and resources can still be in

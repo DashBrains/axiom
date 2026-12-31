@@ -19,6 +19,11 @@ arithmetic. The architecture supplies machine operations and keeps its
 registers, page-table entries, and exception encodings private. The present
 x86-64 ABI, ELF validation rules, and serial test output keep their values.
 
+The x86-64 backend reports user faults with the vector and error code and
+saves general registers for fault ports. Paging supplies the access and cause.
+The backend applies a checked register answer when the faulting thread
+resumes. See [ADR 0050](0050-exceptions-and-foreign-execution.md#reports).
+
 ## Contract
 
 Machine entries use bounded work, allocate nothing, and take no lock an

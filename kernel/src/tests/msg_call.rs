@@ -6,8 +6,9 @@
     reason = "fixed wire offsets in QEMU fixtures"
 )]
 
-use abi::channel::{CallRequest, FOREVER, MessageInfo, QUEUE_MESSAGES};
-use abi::{AxiomError, Handle, syscall, user};
+use abi::channel::{CallRequest, FOREVER, MessageInfo, QUEUE_MESSAGES, ReceivedHandle};
+use abi::process::{Name, ProcessCreated, ProcessRequest};
+use abi::{AxiomError, Handle, syscall, user, version};
 use alloc::vec::Vec;
 use object_arena::ObjectId;
 
@@ -86,6 +87,7 @@ pub(super) fn run() {
     delivery(&mut c);
     caller_end(&mut c);
     delivery_endpoint_counts(&mut c);
+    process_and_space(&mut c);
     c.check("delivery and teardown tests return resources")
         .equals((resources(), ipc::payload_bytes()), baseline);
     c.finish();
@@ -96,6 +98,96 @@ fn fixture() -> (Proxy, Handle, Proxy, Handle) {
     let (mut b, _) = current(&[]);
     let (left, right) = connect(&mut a, &mut b);
     (a, left, b, right)
+}
+
+fn process_and_space(c: &mut Checks) {
+    use abi::{ObjectKind, Rights};
+    use handle_table::Access;
+
+    let (mut a, left, mut b, right) = fixture();
+    let running = process::grant_in(
+        a.process(),
+        Access::new(ObjectKind::Process, READ | COPY),
+        b.process(),
+    )
+    .expect("a transferable running process");
+    let request = ProcessRequest {
+        job: 0,
+        fault_port: 0,
+        version: version::CURRENT,
+        flags: 0,
+        name: Name::EMPTY,
+    };
+    a.write(RECORD, &request.encode());
+    a.call(syscall::PROCESS_CREATE, [RECORD, PATH_B, 0, 0, 0])
+        .expect("create an address space");
+    let mut result = [0; ProcessCreated::SIZE];
+    a.read(PATH_B, &mut result);
+    let space = ProcessCreated::decode(&result)
+        .expect("process handles")
+        .address_space;
+
+    let rights = READ | Rights::TRANSFER;
+    for (index, source) in [running, space].into_iter().enumerate() {
+        let record = copying(source, rights).encode();
+        a.write(TRANSFERS + (index * record.len()) as u64, &record);
+    }
+    a.write(DATA, b"xy");
+    let record = CallRequest {
+        request_count: 2,
+        reply_count: 2,
+        ..shape()
+    };
+    let input = args(&mut a, left, (record, FOREVER));
+    a.post(syscall::CHANNEL_CALL, input);
+    park(&a, Block::Message { deadline: FOREVER });
+    let (bytes, received, _) = receive(&mut b, right, 2, 2).expect("receive the request");
+    let received: [ReceivedHandle; 2] = received.try_into().expect("two request handles");
+    let kinds = [ObjectKind::Process, ObjectKind::AddressSpace];
+    c.check("a call request carries a running process and an address space")
+        .equals(
+            received.map(|item| (item.kind, item.rights)),
+            kinds.map(|kind| (kind as u32, u32::from(rights.bits()))),
+        );
+
+    let moved = received.map(|item| handle(item.handle));
+    send(
+        &mut b,
+        right,
+        &bytes,
+        &moved.map(|source| moving(source, READ)),
+    )
+    .expect("reply with both");
+    assert_eq!(complete(&mut a), Ok(0));
+    let mut reply = [[0; ReceivedHandle::SIZE]; 2];
+    a.read(PATH_B, reply.as_flattened_mut());
+    let reply = reply.map(|bytes| ReceivedHandle {
+        handle: u64::from_le_bytes(bytes[..8].try_into().expect("reply handle")),
+        kind: u32::from_le_bytes(bytes[8..12].try_into().expect("reply kind")),
+        rights: u32::from_le_bytes(bytes[12..].try_into().expect("reply rights")),
+    });
+    c.check("the reply preserves both kinds and the narrowed rights")
+        .equals(
+            reply.map(|item| (item.kind, item.rights)),
+            kinds.map(|kind| (kind as u32, u32::from(READ.bits()))),
+        );
+    let caller = process_id(&a);
+    let ids = objects::with_objects(|arena, _| {
+        let table = &arena
+            .get(caller)
+            .expect("caller")
+            .as_process()
+            .expect("process")
+            .handles;
+        let originals = [running, space].map(|source| table.resolve(source).expect("original").2);
+        let delivered = reply.map(|item| table.resolve(handle(item.handle)).expect("reply").2);
+        (originals, delivered)
+    });
+    c.check("reply moves preserve object identity and consume the server's handles")
+        .equals(
+            (ids.1, moved.map(|source| query(&mut b, source).err())),
+            (ids.0, [Some(AxiomError::InvalidHandle); 2]),
+        );
 }
 
 fn shape() -> CallRequest {
@@ -133,6 +225,7 @@ fn park(p: &Proxy, blocked: Block) {
             | Block::Until(_)
             | Block::Process { .. }
             | Block::Thread { .. }
+            | Block::FaultPort { .. }
             | Block::Device { .. }
             | Block::Interrupt { .. }
             | Block::Set { .. }

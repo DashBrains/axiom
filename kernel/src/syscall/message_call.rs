@@ -109,8 +109,8 @@ fn prepare(
         .ok_or(AxiomError::InvalidArgument)?;
     read_requests(
         caller,
-        (handle, ACCESS),
         (request.records, requests, deadline),
+        |arena, handles| native_end(arena, handles, (handle, ACCESS)).map(|_| ()),
     )?;
 
     Ok((request.bytes, requests, reply))

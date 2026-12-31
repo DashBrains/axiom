@@ -23,7 +23,7 @@ When the driver ends, the kernel stops and resets the device before the pinned m
 | Interrupt objects for the entries of a device's MSI-X table, the mask in the handler, and vectors in reuse | Built, with the numbers 94 and 95 in ABI version 1.17. Wait sets take interrupts and devices since version 1.19. |
 | `device_pin`, and the release of the pins in the teardown | Built, with the number 93 in ABI version 1.18 |
 | A driver outside the kernel for a disk, its client, and the measurement | Built for a test case, see [The first driver](#the-first-driver) |
-| Direct I/O BARs and mediated serial input | Built in ABI 1.21. Call 92 opens an I/O BAR, and call 96 reads the serial input row. Test images alone hand out the serial input grant. |
+| Direct I/O BARs and mediated serial input | Built in ABI 1.23. Call 92 opens an I/O BAR, and call 96 reads the serial input row. Test images alone hand out the serial input grant. |
 | Translation, interrupt remapping, and the hardware fence | Later, with the IOMMU work |
 | Guards, and the charge for pinned memory | Later, with revocation domains and with jobs and quotas |
 | The assignment record in the audit | Later, with the event log and audit |

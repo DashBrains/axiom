@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Boot test-mode images headless and check their serial output.
 #
-# Usage: tools/test-serial.sh [--arch ARCH] [--release] [CASE...]
+# Usage: tools/test-serial.sh [--arch ARCH] [--release] [--shard N/M] [CASE...]
 #
 # The cases (default: all, in table order) and the sessions that make each
 # one up are defined once, in `session_table` below: how a session is
@@ -22,9 +22,9 @@
 # its own timeout.
 #
 # Output: per case, `PASS [CASE]: ...` on stdout, or `FAIL [CASE]: ...`
-# lines and the serial log on stderr; at the end `PASS: all N case(s)` or
-# `FAILED: ...`. Each case also prints one machine-readable line on stdout
-# when it finishes:
+# lines and the serial log on stderr; at the end `PASS: all N case(s)`
+# (or `PASS: shard N/M (K of T case(s))` with `--shard`) or `FAILED: ...`.
+# Each case also prints one machine-readable line on stdout when it finishes:
 #
 #   RESULT case=NAME result=pass|fail boots=N status=S seconds=T [reason=TEXT]
 #
@@ -189,6 +189,7 @@ readonly x86_session_table=(
     'exceptions-7|self|step|-|-|-|boot 7: so does a double fault'
     'exceptions-8|self|step|-|-|-|boot 8: the handler of an NMI cannot go back to a program'
     'exceptions-9|self|step|-|-|-|boot 9: a debug trap at the return to a program panics'
+    'exceptions-10|self|step|-|-|-|boot 10: fault-port authority, report ordering, retries, and teardown'
     'cpu-start|self|step|-|-|-|one CPU and return of unused startup frames'
     'cpu-start-2|self|step|-|-|-|two CPUs and a nudge with the secondary timer masked'
     'cpu-start-3|self|step|-|-|-|eight CPUs and return of all startup frames'
@@ -198,9 +199,9 @@ readonly x86_session_table=(
     'cpu-start-7|self|step|-|fat-rw|-|reboot halts the secondary CPU holding PCI and leaves a clean disk'
     'cpu-start-8|self|step|-|-|-|two CPUs panic together and only one reports'
     'cpu-start-9|self|step|-|-|-|reboot retries a failed send and waits for a slow halt'
-    'cpu-start-10|self|step|-|-|-|reboot proceeds after a sent NMI gets no acknowledgment'
+    'cpu-start-10|self|step|-|-|-|reboot waits one shot after the final accepted send'
     'cpu-start-11|self|step|-|-|-|a panic on the reboot owner reports once'
-    'cpu-start-12|self|step|-|-|-|reboot halts if it could never send the NMI'
+    'cpu-start-12|self|step|-|-|-|reboot halts if the last ICR write stays pending'
     'cpu-start-13|self|step|-|-|-|a panic observes a halt after its last timer shot'
     'cpu-start-late|self|batch|-|-|-|refuse a late CPU and a CPU with a different setting without losing a later CPU'
     'cpu-start-late-2|self|batch|-|-|-|a running CPU panics while another is still starting'
@@ -223,6 +224,8 @@ readonly x86_session_table=(
 arch=x86_64
 build_args=()
 cases=()
+shard=""
+shard_set=0
 while (($#)); do
     case "$1" in
         --arch)
@@ -234,6 +237,19 @@ while (($#)); do
             shift
             ;;
         --release) build_args+=(--release) ;;
+        --shard)
+            if (($# < 2)); then
+                echo "error: --shard needs N/M" >&2
+                exit 2
+            fi
+            if ((shard_set)); then
+                echo "error: --shard may be given only once" >&2
+                exit 2
+            fi
+            shard="$2"
+            shard_set=1
+            shift
+            ;;
         *) cases+=("$1") ;;
     esac
     shift
@@ -303,13 +319,34 @@ for session_row in "${session_table[@]}"; do
 done
 readonly all_cases
 
+if ((shard_set)); then
+    if ! [[ "$shard" =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]]; then
+        echo "error: --shard must be N/M with positive integers (got '$shard')" >&2
+        exit 2
+    fi
+    shard_index="${shard%%/*}"
+    shard_total="${shard#*/}"
+    if ((${#shard_index} > 9 || ${#shard_total} > 9 || shard_index > shard_total)); then
+        echo "error: --shard requires 1 <= N <= M (got '$shard')" >&2
+        exit 2
+    fi
+    if ((${#cases[@]} > 0)); then
+        echo "error: --shard cannot be combined with named cases" >&2
+        exit 2
+    fi
+fi
+
 for arg in ${cases[@]+"${cases[@]}"}; do
     if ! is_case "$arg"; then
-        echo "usage: $0 [--arch ARCH] [--release] [${all_cases[*]}]..." >&2
+        echo "usage: $0 [--arch ARCH] [--release] [--shard N/M] [${all_cases[*]}]..." >&2
         exit 2
     fi
 done
-if ((${#cases[@]} == 0)); then
+if ((shard_set)); then
+    for ((shard_i = shard_index - 1; shard_i < ${#all_cases[@]}; shard_i += shard_total)); do
+        cases+=("${all_cases[$shard_i]}")
+    done
+elif ((${#cases[@]} == 0)); then
     cases=("${all_cases[@]}")
 fi
 
@@ -325,10 +362,12 @@ if ! [[ "$step_timeout_secs" =~ ^[1-9][0-9]*$ ]]; then
 fi
 readonly shell_prompt="axiom> "
 
-resolve_qemu_env "$arch"
-if [[ "$arch" == x86_64 ]]; then
-    # The shared FAT32 volume is rebuilt once per run (attach_data_disk).
-    rm -f target/test-fat-disk.img
+if ((${#cases[@]} > 0)); then
+    resolve_qemu_env "$arch"
+    if [[ "$arch" == x86_64 ]]; then
+        # The shared FAT32 volume is rebuilt once per run (attach_data_disk).
+        rm -f target/test-fat-disk.img
+    fi
 fi
 
 qemu_pid=""
@@ -536,8 +575,22 @@ drive_screen() {
     fi
 }
 
-# Boots $image with serial captured to $log; interactive sessions are
-# driven over serial. Sets `status` and `timed_out`.
+# Formats the BSD or GNU ps time and etime fields in seconds.
+timeout_usage() {
+    LC_ALL=C awk '
+        function seconds(value, parts, count, total) {
+            count = split(value, parts, /[-:]/)
+            total = parts[count]
+            if (count >= 2) total += 60 * parts[count - 1]
+            if (count >= 3) total += 3600 * parts[count - 2]
+            if (count >= 4) total += 86400 * parts[count - 3]
+            return total
+        }
+        NF == 2 { printf " (used %gs of CPU time in %gs)", seconds($1), seconds($2) }
+    ' "$1"
+}
+
+# Boots QEMU, drives it when needed, and records its status and any timeout.
 run_qemu() {
     local image=$1 marker="$log.timed-out" pipe_base="${log%.log}"
     local serial_args=(-serial "file:$log") monitor_args=(-monitor none)
@@ -636,9 +689,21 @@ run_qemu() {
         </dev/null &
     qemu_pid=$!
     (
+        local usage watchdog_cancelled=0
         sleep "$timeout_secs"
-        touch "$marker"
-        kill "$qemu_pid" 2>/dev/null
+        usage="$(LC_ALL=C ps -p "$qemu_pid" -o time= -o etime= 2>/dev/null || true)"
+        # The waiting shell can cancel the watchdog as soon as QEMU exits.
+        # Finish publishing the sample if the signal successfully reached it.
+        trap 'watchdog_cancelled=1' TERM
+        if ! kill "$qemu_pid" 2>/dev/null; then
+            exit 0
+        fi
+        printf '%s\n' "$usage" >"$marker"
+        trap 'exit 0' TERM
+        if ((watchdog_cancelled)); then
+            exit 0
+        fi
+
         # QEMU handles SIGTERM in its main loop, which a stuck device write
         # can block for good.
         sleep 5
@@ -673,8 +738,10 @@ run_qemu() {
         rm -f "$monitor_base.in"
     fi
     timed_out=0
+    timeout_details=""
     if [[ -f "$marker" ]]; then
         timed_out=1
+        timeout_details="$(timeout_usage "$marker")"
         rm -f "$marker"
     fi
 }
@@ -1272,6 +1339,7 @@ check_case() {
         cpu-start-7)
             expect_status 0
             expect_lines '^cpu-start: idle and wait lookups completed while a secondary CPU held PCI$' 1
+            expect_lines '^cpu-start: releasing the PCI holder after two stop shots$' 1
             expect_lines '^cpu-start: CPU 0 halted 1 peers$' 1
             expect_lines '^udev-restart: before the reset: Running disk, bus mastering off$' 1
             expect_lines '^udev-restart: before the reset: Stuck disk, bus mastering off$' 1
@@ -1290,6 +1358,7 @@ check_case() {
             ;;
         cpu-start-10)
             expect_status 0
+            expect_lines '^cpu-start: waiting for the final stop NMI handler$' 1
             expect_lines '^cpu-start: all 100 reboot shots elapsed$' 1
             expect_lines '^Axiom: CPU 1 did not halt$' 1
             expect_lines 'reboot stopped|KERNEL PANIC' 0
@@ -1299,6 +1368,7 @@ check_case() {
             ;;
         cpu-start-12)
             expect_status "$status_success"
+            expect_lines '^cpu-start: holding the final ICR write pending$' 1
             expect_lines '^cpu-start: all 100 reboot shots elapsed$' 1
             expect_lines '^Axiom: CPU 1 did not halt$' 1
             expect_lines '^Axiom: reboot stopped before device shutdown: could not send a stop NMI$' 1
@@ -1374,8 +1444,15 @@ check_case() {
         exceptions)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^exceptions: .* ok$' 32
-            expect_lines '^test exceptions: 32 checks passed$' 1
+            expect_lines '^exceptions: .* ok$' 33
+            expect_lines '^test exceptions: 33 checks passed$' 1
+            expect_lines '^Axiom: fault in .*thread [0-9]+ "recoverable" .*' 0
+            ;;
+        exceptions-10)
+            expect_status "$status_success"
+            expect_lines 'KERNEL PANIC' 0
+            expect_lines '^fault-negative: .* ok$' 15
+            expect_lines '^test fault-negative: 15 checks passed$' 1
             ;;
         exceptions-2) expect_one_panic 'EXCEPTION: GENERAL PROTECTION, error 0xfff8, .*' ;;
         exceptions-3) expect_one_panic 'EXCEPTION: DEBUG, error 0x0, .*' ;;
@@ -1411,8 +1488,8 @@ check_case() {
         smp-unmap)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^smp-unmap: .* ok$' 33
-            expect_lines '^test smp-unmap: 33 checks passed$' 1
+            expect_lines '^smp-unmap: .* ok$' 34
+            expect_lines '^test smp-unmap: 34 checks passed$' 1
             ;;
         smp-unmap-2) expect_one_panic 'the page tables at 0x[0-9a-f]+ allow UserAccess \{ writable: true, executable: false \} at 0x[0-9a-f]+, whose record is Some\(ReadOnly\) \(P3\)' ;;
         smp-unmap-3) expect_one_panic 'the page tables at 0x[0-9a-f]+ allow UserAccess \{ writable: true, executable: false \} at 0x[0-9a-f]+, whose record is None \(P3\)' ;;
@@ -1708,8 +1785,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 23
             expect_lines '^test abi-version: 23 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.22, this kernel has 1\.21$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.21$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.24, this kernel has 1\.23$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.23$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1730,8 +1807,8 @@ check_case() {
             ;;
         mem-negative)
             expect_status "$status_success"
-            expect_lines '^mem-negative: .* ok$' 170
-            expect_lines '^test mem-negative: 170 checks passed$' 1
+            expect_lines '^mem-negative: .* ok$' 203
+            expect_lines '^test mem-negative: 203 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         mem-program)
@@ -1755,8 +1832,8 @@ check_case() {
             ;;
         msg-call)
             expect_status "$status_success"
-            expect_lines '^msg-call: .* ok$' 149
-            expect_lines '^test msg-call: 149 checks passed$' 1
+            expect_lines '^msg-call: .* ok$' 152
+            expect_lines '^test msg-call: 152 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         msg|msg-negative)
@@ -1774,9 +1851,9 @@ check_case() {
             case "$session" in
                 stop) stop_checks=137 ;;
                 last-close) stop_checks=22 ;;
-                delegate-end) stop_checks=167 ;;
-                delegate-negative) stop_checks=90 ;;
-                limits) stop_checks=41 ;;
+                delegate-end) stop_checks=193 ;;
+                delegate-negative) stop_checks=160 ;;
+                limits) stop_checks=42 ;;
                 fault-wait) stop_checks=31 ;;
                 threads) stop_checks=159 ;;
                 threads-negative) stop_checks=61 ;;
@@ -2160,8 +2237,8 @@ check_case() {
             ;;
         udev-negative)
             expect_status "$status_success"
-            expect_lines '^udev-negative: .* ok$' 338
-            expect_lines '^test udev-negative: 338 checks passed$' 1
+            expect_lines '^udev-negative: .* ok$' 341
+            expect_lines '^test udev-negative: 341 checks passed$' 1
             # A refused call does not log an assignment.
             expect_lines '^devices: PCI .* is assigned and trusted$' 70
             ;;
@@ -2236,7 +2313,7 @@ run_session() {
         return 0
     fi
     if ((timed_out)); then
-        fail_case "QEMU did not exit within ${timeout_secs}s"
+        fail_case "QEMU did not exit within ${timeout_secs}s$timeout_details"
         return 0
     fi
 
@@ -2305,7 +2382,7 @@ run_case() {
 }
 
 failed_cases=()
-for case in "${cases[@]}"; do
+for case in ${cases[@]+"${cases[@]}"}; do
     run_case
 done
 
@@ -2313,4 +2390,8 @@ if ((${#failed_cases[@]})); then
     echo "FAILED: ${failed_cases[*]}" >&2
     exit 1
 fi
-echo "PASS: all ${#cases[@]} case(s)"
+if ((shard_set)); then
+    echo "PASS: shard $shard (${#cases[@]} of ${#all_cases[@]} case(s))"
+else
+    echo "PASS: all ${#cases[@]} case(s)"
+fi

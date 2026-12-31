@@ -23,6 +23,7 @@ closed. A wait for room that a message on a second endpoint cancels needs a wait
 | --- | --- |
 | `channel_wait`, memory objects in messages, and `TRANSFER` on every old path, on the old channels | Shared memory and IPC readiness, Mechanisms stage |
 | New channels, move, limits, handle information, sender label, `channel_call` | Messages, Mechanisms stage |
+| Fault-port writer grants and the unique receiver | Built in ABI 1.22, see [ADR 0050](0050-exceptions-and-foreign-execution.md#fault-ports) |
 | Removal of `channel`, `send`, and `receive` | Kernel interface break, Service boundary stage |
 
 [ADR 0043](0043-service-message-format.md) defines service messages. This
@@ -70,13 +71,12 @@ endpoint loses its reader at once. The message is not lost. A moved memory objec
 does not remove the sender's mapping, so a receiver must not assume that the content is
 stable.
 
-A kind can travel in a message only when a record states that its queued references
-cannot form a cycle. Channel endpoints, memory objects, and the console can travel. So
-can files, directories, and the network device until the break. Process and address
-space handles cannot yet. [ADR
-0063](0063-delegated-process-control.md#how-handles-travel) will let a process that has
-started, and the address space of a process that somebody created, travel in new
-messages, and says why no cycle forms.
+A kind can travel when its queued references have a bounded release path.
+Channel endpoints, memory objects, and the console can travel. So can files,
+directories, and the network device until the break. Native messages can
+carry a process whose first thread started and an address space with `TRANSFER`.
+[ADR 0063](0063-delegated-process-control.md#how-handles-travel) describes
+how teardown breaks cycles that include process handles.
 
 ### One reader for each endpoint
 
@@ -218,7 +218,7 @@ If several rows of a table apply, the call returns the first. The rows follow th
 | A listed handle is stale or dead | `InvalidHandle`, `Revoked` |
 | A listed handle names the sending endpoint or the destination, through any handle value | `InvalidArgument` |
 | A listed handle lacks `TRANSFER`, `DUPLICATE` for a copy, or a requested right, asks to copy a reader or a fault port with `READ`, or asks to move the receiver of a fault port, whatever rights it names | `AccessDenied` |
-| A listed handle has a kind that cannot travel, is an endpoint made by the old `channel`, would need a fifth guard, or is lent and is not normal memory or names `EXECUTE` | `Unsupported` |
+| A listed handle has a kind that cannot travel, is a process that never started, is an endpoint made by the old `channel`, would need a fifth guard, or is lent and is not normal memory or names `EXECUTE` | `Unsupported` |
 | The other end has no reader | `PeerClosed` |
 | Ordinary message only: the queue is full | `Busy` |
 | Ordinary message, or a reply that fits: a listed endpoint cannot be queued now, see below | `TransferBlocked`, error code 24 |
@@ -343,10 +343,16 @@ and four-handle limits for an old channel. A 1.0 dispatcher still refuses
 provisional calls.
 
 The current implementation counts native channel rights in tables and queues.
-A normal exit closes these handles before switching away. A user fault
-records the ended process with interrupts masked. The next task context
-with interrupts enabled closes its native channel handles. Existing legacy
-handles still follow the process object's lifetime.
+The reaper withdraws the rights after the last thread stops. It releases an
+unread queue in the reader's teardown step. When that queue held the last
+handle to a process, the reaper links that process to the one being torn down.
+A queue discarded by an ordinary close or a dropped reply makes no such link.
+
+ABI 1.21 lets native sends, requests, and replies carry a process that has
+started and an address space that has `TRANSFER`. A creator can also use
+[`process_install`](0063-delegated-process-control.md#the-calls) to move or copy
+a batch into a stopped process. It uses the same source checks, forbids lent
+transfers, and can move the reader with its queue intact.
 
 The rows for revoked handles, a fifth guard, fault-port receivers, and job
 quotas apply when their mechanisms exist. Until then, the guard flag is clear
@@ -520,9 +526,8 @@ outcome inside a reply is separate from the result of the call.
 The two sets stay apart so that an endpoint with several readers can never arrive in a
 new message, and an old program never meets a message it cannot receive. An old `send`
 or a `spawn` grant can still carry a new endpoint with `WRITE` alone. It cannot carry a
-reader. A parent that starts its own service therefore uses an old channel until
-`process_install` of [ADR 0063](0063-delegated-process-control.md#the-calls) can move a
-handle into a new process.
+reader. A parent that starts its own service can move the new channel reader
+with [`process_install`](0063-delegated-process-control.md#the-calls).
 
 `TRANSFER` starts to count in the release that lets memory objects travel. From
 then on, the kernel names it itself in two places where no program chooses the
