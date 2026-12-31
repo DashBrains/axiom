@@ -7,13 +7,15 @@ no thread. Two readers of the console can no longer get the same byte, and the s
 under the kernel lock. No system call changed, and no second CPU starts.
 
 - Every hold that adds a handle, an object, a thread, a mapping, or a message for its caller first looks whether that
-  thread has to stop. If so, the call undoes what it has done. A program never sees this refusal.
+  thread has to stop. If so, the call undoes what it has done. A program never sees this refusal. The parts of a new
+  child that no other thread can reach are the exception. They go back if the hold that makes the child refuses.
 - No thread is created or started in a process that has ended.
 - An endpoint in a message that nobody receives counts as queued until the reference of that message is
   dropped. Until now it counted only until its message left the queue. In between, another CPU could have put
   an endpoint with a full queue into it, and the release would have needed more than its 63 places.
 - `write` to the console copies its bytes under the kernel lock, and prints them after it. The output of one thread
   keeps its order, and the bytes of one `write` stay together. The writes of two threads can come in either order.
+  An empty `write` does not wait for the console.
 - Whoever takes bytes from the console input holds a lock of its own. The number of processes with a claim is
   under that lock, and the kernel's shell looks at it for each byte. A `read` whose byte went to another reader
   waits again.
@@ -45,6 +47,8 @@ Decisions:
 - One expected value of an older case changed, in `udev-stop`. A process that ends between the call of `device_start`
   and its hold does not become the driver any more. So the device is not turned on, and stays ready for another process
   with a handle. Before, it was turned on and reset at once.
+- With several CPUs, the kernel thread can wait up to 3.7 s for the console while other CPUs write. ADR 0062 names
+  two ways to end that. One of them is chosen before other CPUs run threads (step 6).
 - No dependency was added.
 
 Costs in release, in instructions of the emulator inside the call, median of 25, before and after:
@@ -65,7 +69,13 @@ Costs in release, in instructions of the emulator inside the call, median of 25,
 So one look for the mark costs about 19 instructions. The kernel's shell no longer walks all 1,024 objects at each of its
 turns.
 
-Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+The part of `write` for the console is a function of its own, so a `write` to a file does not carry its buffer of 1 KiB.
+The deepest `write` to a file on the FAT32 volume takes 6,920 bytes of the kernel stack in debug (7,000 before),
+and 3,088 in release (3,424 before). A `write` to the console takes up to 3,848 in release (2,648 before), because the
+buffer now stays until the bytes are printed.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57. They ran before the merge with step 5 of the device access
+and before the last changes, which the second list covers:
 
 - `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases` and all
   kernel test features together, and with `kernel/test-smp-holds` alone. It passed for the programs on their own
@@ -73,7 +83,7 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 - `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
   `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and
   `tools/check-programs.sh` passed. The release kernel has 1,015,208 bytes.
-- These cases passed in debug: `smp-holds` (24 checks), `smp-ipc`, `smp-lock`, `smp-unmap`, `cpu-data`, `exceptions`,
+- These cases passed in debug: `smp-holds` (then 24 checks), `smp-ipc`, `smp-lock`, `smp-unmap`, `cpu-data`, `exceptions`,
   `stop`, `delegate-end`, `last-close`, `threads`, `threads-negative`, `thread-program`, `process`, `spawn`, `services`,
   `service`, `ipc`, `msg`, `msg-call`, `msg-negative`, `shm`, `shm-negative`, `waitset`, `timers`, `futex`, `limits`,
   `handles`, `sched`, `input`, `shell`, `userland`, `user-copy`, `fault-wait`, `mem-objects`, `mem-negative`,
@@ -82,6 +92,16 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 - `smp-holds`, `smp-ipc`, `stop`, `last-close`, `msg`, `shell`, `threads`, and `udev-stop` passed in release.
 - No library crate changed, so no host tests were run. `cargo deny check`, `tools/notices.sh`, the other cases, Miri,
   the ext4 checks, and QEMU 8.2.2 were not run here. Hosted CI runs them on Ubuntu 24.04.
+
+After the merge, `smp-holds`, `udev-stop`, `udev-negative`, and `stop` passed in debug, and Clippy with all cases. Then
+the console part of `write` moved, an empty `write` stopped taking the lock, and `smp-holds` got three more checks. After that:
+
+- `smp-holds` (27 checks), `msg-call`, `stop`, `ipc`, `fs`, `fat-write`, `sched`, `spawn`, `input`, and `boot` passed in
+  debug, and `smp-holds` in release.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed again, also with all cases and with
+  `kernel/test-smp-holds` alone. So did `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, and
+  `git diff --check`.
+- The release image was not built again, so the size above is from before the merge.
 
 Limits:
 

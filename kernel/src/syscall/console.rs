@@ -30,9 +30,7 @@ fn check_console(round: &Round<'_>, handle: Handle, right: Rights) -> Result<(),
 }
 
 /// `write(handle, pointer, length)`: everything is validated before any byte
-/// is copied (U6). The bytes are printed after the hold, because the serial port is slow.
-/// Nothing that another thread does meanwhile stops them, also not a `close` of the
-/// handle or the end of the process.
+/// is copied (U6).
 #[expect(
     clippy::too_many_arguments,
     reason = "the syscall's register arguments and the caller"
@@ -47,6 +45,21 @@ pub(super) fn write(
     if handle_kind(caller, handle)? == ObjectKind::File {
         return fs::write(caller, handle, pointer, length);
     }
+    write_console(caller, handle, (pointer, length))
+}
+
+/// `write` on the console. The bytes are printed after the hold, because the serial port is
+/// slow. Nothing that another thread does meanwhile stops them, also not a `close` of the
+/// handle or the end of the process.
+///
+/// The buffer is only on this path, because a write to a file has one of its own further
+/// down on the same stack.
+#[inline(never)]
+fn write_console(
+    caller: ObjectId,
+    handle: Handle,
+    (pointer, length): (u64, u64),
+) -> Result<u64, CallError> {
     with_own_handles(caller, |_, handles| {
         handles.get(handle, Access::new(ObjectKind::Console, Rights::WRITE))
     })?;
@@ -61,9 +74,10 @@ pub(super) fn write(
         Ok(source.read_to(&present, &mut buffer)?.len())
     })?;
 
-    #[cfg(feature = "test-smp-holds")]
-    crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Print);
-    console::write_bytes(buffer.get(..count).ok_or(AxiomError::InvalidArgument)?);
+    // An empty one does not wait for the lock of the console.
+    if count != 0 {
+        console::write_bytes(buffer.get(..count).ok_or(AxiomError::InvalidArgument)?);
+    }
     Ok(length)
 }
 

@@ -60,6 +60,9 @@ pub(crate) fn write_str(text: &str) {
 /// Writes raw bytes (for example, user program output) to the console. Nothing that
 /// another CPU writes meanwhile comes between them.
 pub(crate) fn write_bytes(bytes: &[u8]) {
+    #[cfg(feature = "test-smp-holds")]
+    crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Print);
+
     if let Some(port) = CONSOLE.lock().as_mut() {
         port.write_bytes(bytes);
     }

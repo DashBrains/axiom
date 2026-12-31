@@ -1317,9 +1317,11 @@ Established in M11 (ADR 0013). The `vfs` host tests and the `fs` and
   exactly as they were, including pins. An `open` that creates or truncates
   finds a free object slot and a free handle slot before it changes the
   volume. Nothing gives up the CPU between that check and the insertion, so
-  the slots are still free. At most 128 files and directories together are open
-  under `/disk`. `vfs::open` finds a place there before it creates or truncates, and
-  returns `OutOfMemory` if there is none. The volume counts its own pins, so the count
+  the slots are still free. An `open` whose thread has to stop meanwhile (U9) is the
+  exception. It leaves the new or the empty file, unpins it, and syncs, and no program
+  sees its result. At most 128 files and directories together are open under `/disk`.
+  `vfs::open` finds a place there before it creates or truncates, and returns
+  `OutOfMemory` if there is none. The volume counts its own pins, so the count
   is that of the open `File` and `Directory` objects. Other volumes have no such limit
   (`fat-write`). `RamFs::check` verifies the whole structure.
 - **V5 — The file system is task-context only.** `FS` is taken only from
@@ -1410,7 +1412,8 @@ randomized model check), `mkfatdisk --check`, and the `fat-write` and
     repaired in the kernel.
 - **V15 — Durable means synced, and syncs are explicit.** `sync`, the last
   close of a written description, every namespace change on the disk, and
-  the kernel shell's `reboot` flush the device and set the clean flag.
+  the kernel shell's `reboot` flush the device and set the clean flag. So does an
+  `open` that has created or truncated a file and then gets no handle (`smp-holds`).
   Nothing else is promised durable after `write` returns.
 
 ## Reading ext4
