@@ -365,9 +365,10 @@ cited below.
   that are up. A panic waits up to about 100 ms and checks the flags again before reporting
   missing acknowledgments. A panic on the reboot owner can claim the report once.
   Reboot syncs with the disk turn held and keeps it through reset. It waits for up to
-  100 shots of 100 ms, checks the flags after each shot and at the end, and retries failed
-  sends. It reports each missing acknowledgment once after about a second. A stalled
-  timer has a bound on consecutive identical reads.
+  100 shots of 100 ms and checks the flags after each shot and at the end. It retries
+  failed sends only between shots. An ICR write counts as sent once the local APIC
+  clears its delivery-pending bit. It reports each missing acknowledgment once after
+  about a second. A stalled timer has a bound on consecutive identical reads.
   If a stop NMI could never be sent to a peer still waiting to halt, reboot halts before
   accessing PCI configuration space. Otherwise it uses the published quieting decisions,
   disables bus mastering in the selected devices, reads each command back and retries
@@ -2074,9 +2075,9 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     function. If that is so for ports, their decoding stays off. `device_assign` decides
     it, and `device_start` writes only the result.
   - The object names the device object and the address space of the driver. The hold that
-    begins a map checks both. The hold that begins a protect checks the devices of all its
-    ranges, and takes `PCI` once for that. So nobody else maps the registers, and no map or
-    protect begins after the use has ended.
+    begins a map checks both. While holding `OBJECTS`, map and protect read the published
+    state of each device whose registers they check. These reads take no PCI lock. So nobody
+    else maps the registers, and no map or protect begins after the use has ended.
   - Every user mapping of a register is uncached and not executable.
     `arch::x86_64::paging::map_user_range` sets both, and no other page of a program is
     uncached. The kernel itself maps no register for a driver, and reaches

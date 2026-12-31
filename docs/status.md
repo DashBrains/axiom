@@ -1,5 +1,33 @@
 # Axiom status
 
+## M39 several CPUs, step 5a follow-up
+
+Complete. The xAPIC sender checks that delivery is complete after writing the ICR.
+Reboot retries between timer shots, leaving a shot for the last accepted stop NMI.
+The serial test watchdog reports CPU time and elapsed time when it stops QEMU.
+
+Changed files
+
+- `kernel/src/arch/x86_64/` checks ICR completion, keeps the final acknowledgment
+  shot, and exercises startup abandonment and delayed stops in the existing boots.
+- `tools/test-serial.sh` samples process CPU and elapsed time before sending SIGTERM.
+- ADR 0062 and invariants I5 and D12 describe NMI delivery and published device state.
+
+Checks
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  and `git diff --check` passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed both normally
+  and with `kernel/lint-all-cases` and all test features.
+- With `AXIOM_NET_PORT=49881`, `tools/test-serial.sh cpu-start cpu-start-late cpu-start-no-frame cpu-data panic apic udev-restart smp-lock` passed 8 cases over 36 boots.
+- With the same port, `tools/test-serial.sh --release cpu-start cpu-start-late` passed 2 cases over 16 boots.
+- The watchdog probes passed with Bash 3.2 on macOS and Bash 5.2 on Ubuntu 24.04.
+  They exercised normal exit, exit during sampling, busy and idle timeouts, escalation,
+  and unavailable process statistics.
+
+No QEMU boots were added to the suite. The QEMU checks ran on macOS. Hosted CI, Ubuntu
+QEMU, and real hardware were outside this run.
+
 ## M42 exceptions, step 4
 
 Complete. The x86-64 test kernel can create an address space from `0x10000` to
