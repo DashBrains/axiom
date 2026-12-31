@@ -88,6 +88,7 @@ pub(crate) mod delegate_spawn;
     feature = "test-delegate-negative",
     feature = "test-exceptions",
     feature = "test-tickets",
+    feature = "test-tickets-stop",
     feature = "test-tickets-negative"
 ))]
 mod delegated;
@@ -158,7 +159,12 @@ mod job_program;
 mod last_close;
 #[cfg(feature = "test-limits")]
 mod limits;
-#[cfg(feature = "test-linux-probe")]
+#[cfg(any(
+    feature = "test-linux-probe",
+    feature = "test-linux-applets",
+    feature = "test-linux-startup",
+    feature = "test-linux-io"
+))]
 mod linux_probe;
 #[cfg(any(
     feature = "test-mem-objects",
@@ -191,6 +197,7 @@ mod memory;
     feature = "test-tcp",
     feature = "test-exceptions",
     feature = "test-tickets",
+    feature = "test-tickets-stop",
     feature = "test-tickets-negative",
     feature = "test-msg",
     feature = "test-msg-negative",
@@ -328,6 +335,8 @@ mod threads_negative;
 mod tickets;
 #[cfg(feature = "test-tickets-negative")]
 mod tickets_negative;
+#[cfg(feature = "test-tickets-stop")]
+pub(crate) mod tickets_stop;
 #[cfg(feature = "test-timer")]
 mod timer;
 #[cfg(feature = "test-timers")]
@@ -531,6 +540,9 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-delegate-negative") as usize
     + cfg!(feature = "test-delegate-spawn") as usize
     + cfg!(feature = "test-linux-probe") as usize
+    + cfg!(feature = "test-linux-applets") as usize
+    + cfg!(feature = "test-linux-startup") as usize
+    + cfg!(feature = "test-linux-io") as usize
     + cfg!(feature = "test-limits") as usize
     + cfg!(feature = "test-fault-wait") as usize
     + cfg!(feature = "test-msg-call") as usize
@@ -547,6 +559,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-cpu-start-late") as usize
     + cfg!(feature = "test-cpu-start-no-frame") as usize
     + cfg!(feature = "test-exceptions") as usize
+    + cfg!(feature = "test-tickets-stop") as usize
     + cfg!(feature = "test-smp") as usize
     + cfg!(feature = "test-smp-files") as usize
     + cfg!(feature = "test-smp-holds") as usize
@@ -751,8 +764,19 @@ fn run_selected_case(acpi_root: Option<u64>) {
     exceptions::run();
     #[cfg(feature = "test-linux-probe")]
     linux_probe::run();
+    #[cfg(feature = "test-linux-applets")]
+    linux_probe::run_fixtures("linux-applets", &["echo", "ls", "cat", "missing"]);
+    #[cfg(feature = "test-linux-startup")]
+    linux_probe::run_fixtures("linux-startup", &["startup-low", "startup-high"]);
+    #[cfg(feature = "test-linux-io")]
+    linux_probe::run_fixtures(
+        "linux-io",
+        &["io-files", "io-partial", "io-memory", "io-fault"],
+    );
     #[cfg(feature = "test-tickets")]
     tickets::run();
+    #[cfg(feature = "test-tickets-stop")]
+    tickets_stop::run();
     #[cfg(feature = "test-tickets-negative")]
     tickets_negative::run();
     #[cfg(feature = "test-smp")]

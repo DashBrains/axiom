@@ -20,11 +20,13 @@
 mod access;
 mod claims;
 mod cpus;
+mod entry;
 mod idle;
 
 pub use access::{Confirmations, Request, RootOn};
 pub use claims::{Claims, Next, NotClaimed, Old, Turn};
 pub use cpus::{CpuIndex, MAX_CPUS, PerCpu};
+pub use entry::EntryConfirmation;
 pub use idle::{IdleMask, Left, Steps};
 
 #[cfg(test)]

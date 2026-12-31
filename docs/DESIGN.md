@@ -876,7 +876,9 @@ on x86-64 with wide address spaces, empty handle tables, start reports,
 the single `iretq`), and action 3 to end a foreign thread.
 ABI 1.25 lets a receiver use a live ticket to read or write up to 8,192 bytes
 in the stopped foreign process. An error leaves the destination untouched by
-the copy. `fault_stop` remains planned.
+the copy. With ABI 1.26 a receiver can request a fresh report from a live
+foreign thread using `fault_stop`. One report satisfies the requests pending
+when it is made. The receiver coordinates all callers before answering it.
 [Exceptions and foreign execution](adr/0050-exceptions-and-foreign-execution.md)
 
 ### Jobs and quotas
@@ -1463,15 +1465,17 @@ them. The reports use the fault ports and tickets of [ADR
 0050](adr/0050-exceptions-and-foreign-execution.md#foreign-execution). ABI 1.24
 builds foreign processes on x86-64 with `int 0x80` and `syscall` forwarding,
 start reports, and action 3. ABI 1.25 lets the service copy bytes through the ticket
-with `fault_memory_read` and `fault_memory_write`. `fault_stop` remains planned.
+with `fault_memory_read` and `fault_memory_write`. ABI 1.26 adds
+`fault_stop` so a service can stop a foreign thread that keeps running in user mode.
 [ADR 0064](adr/0064-forwarding-linux-system-calls.md)
 proposes how the first static programs run and how their results are compared
 with real Linux.
 
-The x86-64 test image runs the source-built Linux probe from a read-only
-volume. A launcher maps its checked image and initial stack, and a
-separate service answers the start and forwarded calls. The normal
-release image omits the test programs and their creation authority.
+The x86-64 test images run owned Linux probes and four pinned BusyBox
+applets from read-only volumes. A launcher maps each checked image and
+initial stack. A separate service builds a fresh tree from the fixture
+recipe and answers the start and forwarded calls. The normal release
+image omits the test programs and their creation authority.
 
 Only an authorized launcher can put a process in Linux mode. Nothing written
 inside an executable file can select it.

@@ -92,13 +92,28 @@ impl UserReturn {
 /// Programs started directly by the kernel that receive permission to create
 /// foreign processes until jobs exist (ADR 0050).
 const ALLOWED_FOREIGN_PROGRAMS: &[&str] = &[
-    #[cfg(any(feature = "test-tickets", feature = "test-tickets-negative"))]
+    #[cfg(any(
+        feature = "test-tickets",
+        feature = "test-tickets-negative",
+        feature = "test-tickets-stop"
+    ))]
     "foreign-service",
     #[cfg(any(feature = "test-tickets", feature = "test-tickets-negative"))]
     "foreign-launcher",
     #[cfg(feature = "test-linux-probe")]
     "linux-server",
-    #[cfg(feature = "test-linux-probe")]
+    #[cfg(any(
+        feature = "test-linux-applets",
+        feature = "test-linux-startup",
+        feature = "test-linux-io"
+    ))]
+    "linux-fixture-server",
+    #[cfg(any(
+        feature = "test-linux-probe",
+        feature = "test-linux-applets",
+        feature = "test-linux-startup",
+        feature = "test-linux-io"
+    ))]
     "linux-launcher",
 ];
 
@@ -249,7 +264,11 @@ pub(crate) fn spawn_with_args(
 }
 
 /// `spawn`, with argument bytes and a kernel-chosen name (test kernels).
-#[cfg(any(feature = "test-tickets", feature = "test-tickets-negative"))]
+#[cfg(any(
+    feature = "test-tickets",
+    feature = "test-tickets-negative",
+    feature = "test-tickets-stop"
+))]
 pub(crate) fn spawn_named(
     image: ProgramImage<'_>,
     name: Name,
@@ -265,7 +284,13 @@ pub(crate) fn spawn_named(
 }
 
 /// `spawn`, moving one kernel-owned native channel reader into the named process.
-#[cfg(any(feature = "test-tickets", feature = "test-linux-probe"))]
+#[cfg(any(
+    feature = "test-tickets",
+    feature = "test-linux-probe",
+    feature = "test-linux-applets",
+    feature = "test-linux-startup",
+    feature = "test-linux-io"
+))]
 pub(crate) fn spawn_named_moving(
     image: ProgramImage<'_>,
     name: Name,

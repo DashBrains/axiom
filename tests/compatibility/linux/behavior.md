@@ -7,12 +7,59 @@ reference harness checks applet output and exit status. The
 syscall evidence comes from the Alpine trace. The [fixture recipe](applets.recipe) and
 [expected frames](applets.expected.frames) specify the four cases.
 
-| Case | Guest calls | Observed Linux output and status |
-| --- | ---: | --- |
-| `echo axiom` | 10 | Stdout `axiom\n`, exit 0. |
-| `ls -1 /fixtures` | 21 | Stdout `hello.txt\n`, exit 0. |
-| `cat /fixtures/hello.txt /dev/null` | 12 | Stdout `hello from the fixture\n`, exit 0. |
-| `cat /fixtures/missing` | 6 | Stderr `cat: can't open '/fixtures/missing': No such file or directory\n`, exit 1. |
+| Case | Linux calls | Axiom calls | Observed output and status |
+| --- | ---: | ---: | --- |
+| `echo axiom` | 10 | 10 | Stdout `axiom\n`, exit 0. |
+| `ls -1 /fixtures` | 21 | 23 | Stdout `hello.txt\n`, exit 0. |
+| `cat /fixtures/hello.txt /dev/null` | 12 | 12 | Stdout `hello from the fixture\n`, exit 0. |
+| `cat /fixtures/missing` | 6 | 6 | Stderr `cat: can't open '/fixtures/missing': No such file or directory\n`, exit 1. |
+
+The `linux-applets` QEMU case compares every stdout, stderr and exit
+frame with the Linux reference and checks baseline resources after each
+guest settles. The Axiom call counts come from a release boot on
+QEMU 11.1.2 with one x86-64 vCPU and TCG instruction counting.
+This profile has no vDSO, so musl's time lookup in `ls` issues
+`clock_gettime` (228) and falls back to `gettimeofday` (96).
+Axiom's dispatcher returns `ENOSYS` for both. Linux's vDSO supplies
+the time without a syscall. [Linux vDSO](https://man7.org/linux/man-pages/man7/vdso.7.html)
+and [musl clock fallback](https://raw.githubusercontent.com/ifduyue/musl/v1.2.3/src/time/clock_gettime.c).
+
+## Startup probes
+
+The freestanding [startup probe](probes/startup.rs) ran in the Alpine
+x86-64 reference guest and in Axiom. The [startup frames](startup.expected.frames)
+report properties at the point of observation.
+
+| Property | Observed Linux and Axiom result |
+| --- | --- |
+| Entry stack | The stack pointer is 16-byte aligned, `rdx` is zero and `argc` is 3. The argv and environment pointers name the recipe strings in order, with a null terminator after each vector. |
+| Auxiliary vector | The program-header records and entry agree with the mapped ELF. Page size is 4,096. The base, flags, user and group IDs and secure value are zero. The stack contains the executable name and 16 random bytes disjoint from the argument, environment and executable strings, with at least one nonzero byte. The vector ends with a zero `AT_NULL` value. |
+| FS base | The base starts at zero. `ARCH_SET_FS` installs the test address. Both `ARCH_GET_FS` and a direct load using FS observe it. A second `ARCH_GET_FS` confirms that clearing the base restores zero. |
+| Static PIE | The entry and program headers agree with the live bias. Axiom runs the same image at 0x400000 and 0x800000. The first live stdout buffer addresses are 4 MiB apart. Linux selects its own addresses. |
+| Raw thread exit (60) | Argument `0x1234a5` yields exit status 165. |
+
+## I/O and memory probes
+
+The [I/O recipe](io.recipe) runs four fresh guests. The owned [probe
+source](probes/io.rs) reports named results for raw x86-64 syscalls.
+The [Linux frames](io.expected.frames) record Alpine 3.23.8 x86-64
+under QEMU. The [Axiom differences](io.axiom.tsv) list the exact stdout
+lines affected by the protection and vector validation policies.
+
+| Case | Observed Linux and Axiom behavior |
+| --- | --- |
+| `io-files` | Raw negative return values expose descriptor, access mode, pointer, length, flag and path error precedence. The probe checks relative and rooted paths, descriptor reuse, and close-on-exec flags. It compares stable mode, padding, link count, device number and file size bytes. Repeating each stat call with a complementary buffer verifies that the full record is written, including provider-dependent fields whose values stay out of the frames. |
+| `io-partial` | A read into an unmapped page stops after four bytes and the next read resumes at the committed offset. Scalar and vector writes emit only their mapped prefix. The vector checks verify rejection before output when a later descriptor has an invalid length or address. A directory read across a hole returns one whole record. The next read returns the other records, which the probe compares independently of directory order. The probe checks `sendfile` fallback, both output streams, EOF and a read that crosses the guest copy limit. |
+| `io-partial`, oversized `writev` aggregate | The first vector extends outside user memory and the total exceeds `SSIZE_MAX`. Linux returns `EFAULT` for the range. Axiom validates the signed lengths and aggregate first and returns `EINVAL`. |
+| `io-memory` | Growing and shrinking the break retains the first page and discards the released page. Anonymous maps start zero-filled, and unmapping the middle page leaves both neighboring pages intact. Protection changes span adjacent mappings, split an individual mapping and preserve its contents. Fixed none guards can reserve a free page, replace a mapped page, or stay reserved across a repeated call. Enabling a fixed guard gives zeroed backing. A mixed unmap removes both the reservation and its mapped neighbors. |
+| `io-memory`, protection across a hole | Both return `ENOMEM`. Linux already protected the first page, so a subsequent `read` into that page returns `EFAULT` and the byte remains 65. Axiom preflights complete coverage before issuing one native protection operation. The first page stays writable, the read returns 1 and changes the byte to 97. |
+| `io-fault` | Linux terminates with `SIGSEGV` and reports `SEGV_MAPERR` at 0x18000000. Axiom reports a terminal guest memory fault for a write without a mapping at the same address and settles the guest. The fixture adapter encodes that diagnosis as the matching frame. This profile has no Linux signal delivery. |
+
+The reference runner reads the child's fault address using
+[`PTRACE_GETSIGINFO`](https://man7.org/linux/man-pages/man2/ptrace.2.html).
+`SEGV_MAPERR` identifies an unmapped address.
+See [sigaction(2)](https://man7.org/linux/man-pages/man2/sigaction.2.html)
+and [getdents(2)](https://man7.org/linux/man-pages/man2/getdents.2.html).
 
 ## Measured calls
 
@@ -39,6 +86,7 @@ describe properties of the observed values.
 | `getdents64` (217) | Ls, fd 3, buffer 2,048 | 80 bytes for `.`, `..`, and `hello.txt`, then 0. | |
 | `set_tid_address` (218) | All applets, clear-child-tid pointer | Positive TID. | |
 | `exit_group` (231) | All applets, status 0 or 1 | Process exits with the given status. | |
+| `clock_gettime` (228), `gettimeofday` (96) | Ls time lookup | The vDSO lookup makes no kernel call in the Linux trace. | Both raw calls return `ENOSYS`. The measured output and status still match. |
 | `write` (1), `exit_group` (231) | Owned `write-exit` probe | Reference frames contain stdout `axiom probe\n` and exit 37. | `linux-probe` returns `EFAULT` for an unmapped buffer, then matches the reference frames in debug and release. |
 
 ## Other call and argument classes
@@ -48,13 +96,13 @@ The manual edge checks ran on 2026-12-31 using Alpine Linux
 
 | Linux x86-64 syscall or instruction ABI | Arguments and evidence | Linux result | Axiom | Follow-up |
 | --- | --- | --- | --- | --- |
-| `read` (0), `write` (1), `writev` (20) | Manual edge check, valid zero-length I/O, high raw pointers, and bad fd with zero vectors | Valid zero-length transfers give 0; bad fd or mode gives `EBADF` first; raw pointer above user range gives `EFAULT` before EOF, `EISDIR`, null discard, or zero-length return. Negative signed iovec length gives `EINVAL` before vector range checks; a high base in any vector rejects the whole `writev` with `EFAULT` before writing bytes; one valid vector larger than the transfer cap is capped at `0x7ffff000`. | Host model checks fd and mode first, validates raw user ranges arithmetically against the guest ceiling before capping or early returns, checks all signed iovec lengths before vector ranges, and commits only mapped page prefixes. | Verify against live foreign guest copies. |
+| `read` (0), `write` (1), `writev` (20) | Manual edge check, valid zero-length I/O, high raw pointers, and bad fd with zero vectors | Valid zero-length transfers give 0; bad fd or mode gives `EBADF` first; raw pointer above user range gives `EFAULT` before EOF, `EISDIR`, null discard, or zero-length return. Negative signed iovec length gives `EINVAL` before vector range checks; a high base in any vector rejects the whole `writev` with `EFAULT` before writing bytes; one valid vector larger than the transfer cap is capped at `0x7ffff000`. | Host model checks fd and mode first, validates raw user ranges arithmetically against the guest ceiling before capping or early returns, checks all signed iovec lengths before vector ranges, and commits only mapped page prefixes. | The owned I/O probes verify whole-vector validation, the raw range refusals, offset advancement and the committed read, write and writev prefixes. |
 | `write` (1), `writev` (20) | Bounded output capture sink full | Real files return a short write or `ENOSPC`; pipes block or return `EPIPE`. | `BoundedSink` returns a short write for remaining capacity and `ENOSPC` when full. | Replace `BoundedSink` with a granted native console or pipe `ByteSink` adapter. |
 | `open` (2) | Manual edge check, writable null | Open succeeds. | Permits writable opens of `/dev/null`. | Keep `/dev/null` open behavior across native providers. |
 | `open` (2) | Write or truncate flags on regular fixture files, `O_CREAT`, or `O_CREAT\|O_DIRECTORY` | Writable filesystems allow writes and creation; read-only filesystems return `EROFS`. `O_CREAT\|O_DIRECTORY` returns `EINVAL` before copying the pathname; `O_CREAT` on an existing directory (including `O_CREAT\|O_EXCL` with a trailing slash) returns `EISDIR`; empty path returns `ENOENT` before `EMFILE`. | Read-only fixture tree matches flag, empty-path, and capacity precedence, returning `EINVAL` for `O_CREAT\|O_DIRECTORY`, `EROFS` for regular-file writes/truncation/creation, `EISDIR` for directory writes/truncation or directory creation, and `EEXIST` for `O_CREAT\|O_EXCL` on an existing entry without a trailing slash. | Swap `FixtureTree` for granted writable directories when writable environments are added. |
 | `open` (2) | `O_PATH` flag | Opens a path-only descriptor that allows metadata and path operations and rejects data `read`/`write` with `EBADF`. | Narrow policy refuses `O_PATH` with `EINVAL` before copying the path or checking descriptor capacity. | Add path-only descriptors if a guest workload requires `O_PATH`. |
 | `open` (2) | Access mode 3 (`O_ACCMODE == 3`) | Opens a descriptor with neither read nor write data access (returning `EISDIR` on a directory). | Narrow policy refuses access mode 3 with `EINVAL` before copying the path or checking descriptor capacity. | Add non-data open mode if a guest workload requires access mode 3. |
-| `mmap` (9), `mprotect` (10), `munmap` (11) | Manual edge check, write-only, execute-only and W+X permissions, fixed none guard, holes | Linux accepts a write-only map. Both `mprotect(PROT_EXEC)` and `mprotect(PROT_WRITE\|PROT_EXEC)` return 0. A none guard maps and reads zero after enabling read access. Unmap across two spans and a hole succeeds. | Host ledger promotes write-only to RW and execute-only to RX, preserves fixed one-page `PROT_NONE` guards with fresh zeroed backing on enable, refuses W+X with `EACCES`, and skips holes on `munmap`. | Verify end-to-end against native foreign address spaces. |
+| `mmap` (9), `mprotect` (10), `munmap` (11) | Manual edge check, write-only, execute-only and W+X permissions, fixed none guard, holes | Linux accepts a write-only map. Both `mprotect(PROT_EXEC)` and `mprotect(PROT_WRITE\|PROT_EXEC)` return 0. A none guard maps and reads zero after enabling read access. Unmap across two spans and a hole succeeds. | Host ledger promotes write-only to RW and execute-only to RX, preserves fixed one-page `PROT_NONE` guards with fresh zeroed backing on enable, refuses W+X with `EACCES`, and skips holes on `munmap`. | The owned I/O probe verifies fixed guard reservation, replacement, fresh backing and mixed unmap in a live foreign address space. |
 | `mmap` (9) | Non-anonymous file mapping on an open descriptor | Regular files map; unreadable descriptors give `EACCES`; directories and `/dev/null` give `ENODEV`. | Unreadable or invalid descriptors return `EBADF`; readable fixture descriptors return `ENODEV`. | Add file-backed mappings when native memory-object files are supported. |
 | Protection-key calls | `pkey_alloc`, `pkey_free`, `pkey_mprotect` | The manual edge check did not exercise protection keys. | Returns `ENOSYS`. | The initial profile has no protection keys. |
 | `ioctl` (16) | Terminal and device requests beyond the measured `TIOCGWINSZ` | Returns `EBADF` for invalid descriptors and `ENOTTY` for non-TTY descriptors; terminal commands vary by device. | Checks descriptor validity (`EBADF`) and returns `ENOTTY` for valid non-TTY fixture descriptors without writing to guest memory. | Add TTY or console ioctl handling if terminal mode is added. |

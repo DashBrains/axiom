@@ -1245,7 +1245,7 @@ a reader.
 `AXIOM_CPUS` selects the number, four by default. CPU startup and fixtures that
 depend on a particular topology set their own. The harness reports the CPU count
 and TCG mode. `AXIOM_CPUS=1 tools/test-serial.sh boot sched threads` covers a
-single CPU.
+single CPU. The debug CI job runs it in its last shard.
 
 Both CI profiles keep three shards, with a budget of 15 minutes for each shard.
 The runner assigns the longest estimated case to the shard with the lowest

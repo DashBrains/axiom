@@ -10,6 +10,7 @@ pub(crate) struct ThreadSet(u32);
 
 impl ThreadSet {
     pub(crate) const EMPTY: Self = Self(0);
+    pub(crate) const ALL: Self = Self(u32::MAX >> (u32::BITS as usize - USER_THREADS));
 
     /// The set of one thread. The kernel thread is in no set.
     pub(crate) const fn only(slot: usize) -> Self {

@@ -373,6 +373,8 @@ pub(super) extern "sysv64" fn timer(frame: &mut Frame) {
 
     if frame.is_from_user() {
         scheduler::charge_tick();
+        #[cfg(feature = "test-tickets-stop")]
+        crate::tests::tickets_stop::before_preempt();
         scheduler::preempt();
     }
 }
@@ -380,6 +382,7 @@ pub(super) extern "sysv64" fn timer(frame: &mut Frame) {
 pub(super) extern "sysv64" fn nudge(_frame: &mut Frame) {
     let _handler = synchronization::enter_handler();
     local().acknowledge();
+    entry::answer_kernel_entry(gdt::cpu_index());
     super::paging::answer_confirmation();
     #[cfg(feature = "test-smp-lock")]
     crate::tests::smp_lock::in_handler(NUDGE_VECTOR);
@@ -397,6 +400,7 @@ fn count_tick() {
     let _handler = synchronization::enter_handler();
     let cpu = gdt::cpu_index();
     cpu_start::count_tick(cpu);
+    entry::answer_kernel_entry(cpu);
     super::paging::answer_confirmation();
     if cpu == CpuIndex::BOOT {
         clock::tick();

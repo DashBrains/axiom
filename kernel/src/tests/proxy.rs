@@ -304,7 +304,11 @@ impl Proxy {
 
     /// Starts a proxy spawned directly by the kernel with `name` (for
     /// fixed-list permission tests) at the current ABI version.
-    #[cfg(any(feature = "test-tickets", feature = "test-tickets-negative"))]
+    #[cfg(any(
+        feature = "test-tickets",
+        feature = "test-tickets-negative",
+        feature = "test-tickets-stop"
+    ))]
     pub(super) fn named_current(name: abi::process::Name) -> Self {
         let process = process::spawn_named(process::ProgramImage::Embedded, name, (&[], b""))
             .expect("spawn named proxy");
@@ -370,6 +374,7 @@ impl Proxy {
     #[cfg(any(
         feature = "test-smp-files",
         feature = "test-smp-ipc",
+        feature = "test-tickets-stop",
         feature = "test-udev-negative"
     ))]
     pub(super) fn sibling_on_cpu(

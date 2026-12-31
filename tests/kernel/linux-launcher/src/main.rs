@@ -1,4 +1,4 @@
-//! Launches the owned Linux test program on a fault port from the service.
+//! Launches a Linux fixture on a fault port from the test service.
 
 #![no_std]
 #![no_main]
@@ -17,7 +17,8 @@ use elf_check::LinuxImage;
 use linux_core::lifecycle::{ProcessLabel, ThreadLabel};
 use linux_core::start::{StackInput, StartPlan, plan_start};
 use linux_probe_fixture::{
-    FAULT_PROBE_ENTRY, REPEATS, STACK, check_image, read_program, read_register_probe, recipe,
+    FAULT_PROBE_ENTRY, Fixture, FixtureRecipe, REPEATS, STACK, check_image_at, read_program,
+    read_register_probe, recipe,
 };
 use linux_server::{ACCEPTED, Handoff, PORT_OFFER, REJECTED, receive};
 use user_runtime::abi::conditions::Conditions;
@@ -47,20 +48,37 @@ fn launch(start: &Start) -> Result<(), AxiomError> {
     let mode = start.arg_bytes();
     let sync = OwnedHandle::adopt(start.handle(2).ok_or(AxiomError::InvalidHandle)?);
     let supervisor = start.handle(3).map(OwnedHandle::adopt);
-    let bytes = if mode == b"fs-base" {
-        read_register_probe(&root)?
+    let (bytes, recipe, case, bias) = if let Some(fixture) = Fixture::for_mode(mode) {
+        (
+            fixture.read_program(&root)?,
+            fixture.recipe(&root)?,
+            fixture.case,
+            fixture.bias,
+        )
     } else {
-        read_program(&root)?
+        let bytes = if mode == b"fs-base" {
+            read_register_probe(&root)?
+        } else {
+            read_program(&root)?
+        };
+        (
+            bytes,
+            recipe().map_err(|_| AxiomError::InvalidImage)?,
+            "write-exit",
+            0,
+        )
     };
     drop(root);
-    let image = check_image(&bytes)?;
+    let image = check_image_at(&bytes, bias)?;
     let run = LaunchRun {
         mode,
+        case,
+        recipe: &recipe,
         sync: &sync,
         supervisor: supervisor.as_ref(),
     };
     if mode != b"repeat" {
-        return launch_guest(&channel, &image, &run);
+        return launch_guest(channel, &image, &run);
     }
 
     for _ in 0..REPEATS {
@@ -73,7 +91,7 @@ fn launch(start: &Start) -> Result<(), AxiomError> {
         if command != *b"run" || message.bytes != command.len() {
             return Err(AxiomError::InvalidArgument);
         }
-        launch_guest(&next.handle, &image, &run)?;
+        launch_guest(next.handle, &image, &run)?;
     }
     // Remain parked for the supervisor's final in-process resource sample.
     match receive(&channel, (&mut [0], &mut []), Deadline::NEVER) {
@@ -84,19 +102,29 @@ fn launch(start: &Start) -> Result<(), AxiomError> {
 
 struct LaunchRun<'a> {
     mode: &'a [u8],
+    case: &'a str,
+    recipe: &'a FixtureRecipe,
     sync: &'a OwnedHandle,
     supervisor: Option<&'a OwnedHandle>,
 }
 
 fn launch_guest(
-    channel: &OwnedHandle,
+    channel: OwnedHandle,
     image: &LinuxImage<'_>,
     run: &LaunchRun<'_>,
 ) -> Result<(), AxiomError> {
     let deadline = Deadline::after(Duration::from_secs(10));
     let mut offer = [0; 3];
     let mut received = [None];
-    let message = receive(channel, (&mut offer, &mut received), deadline)?;
+    let offer_result = receive(&channel, (&mut offer, &mut received), deadline);
+    if run.mode == b"expired-deadline" {
+        return match offer_result {
+            Err(AxiomError::PeerClosed) => Ok(()),
+            Err(error) => Err(error),
+            Ok(_) => Err(AxiomError::InvalidArgument),
+        };
+    }
+    let message = offer_result?;
     let [Some(port)] = received else {
         return Err(AxiomError::InvalidHandle);
     };
@@ -109,10 +137,10 @@ fn launch_guest(
     }
     let port = port.handle;
 
-    let plan = plan_stack(image)?;
+    let plan = plan_stack(image, run.recipe, run.case)?;
 
     let port_value = u64::from(port.as_handle()?.to_raw());
-    let guest = create_foreign("write-exit", port_value)?;
+    let guest = create_foreign(run.case, port_value)?;
     let extra = if run.mode == b"reject-extra" {
         let decoy = create_foreign("extra-process", port_value)?;
         let thread = thread_create_for(Some(&decoy.process), None)?;
@@ -137,12 +165,13 @@ fn launch_guest(
 
 fn plan_stack<'image, 'file>(
     image: &'image LinuxImage<'file>,
+    recipe: &FixtureRecipe,
+    case_id: &str,
 ) -> Result<StartPlan<'image, 'file>, AxiomError> {
-    let recipe = recipe().map_err(|_| AxiomError::InvalidImage)?;
     let case = recipe
         .cases
         .iter()
-        .find(|case| case.id == "write-exit")
+        .find(|case| case.id == case_id)
         .ok_or(AxiomError::InvalidImage)?;
     let mut argv = Vec::new();
     argv.try_reserve_exact(case.args.len() + 1)
@@ -214,7 +243,7 @@ fn prepare(guest: &CreatedProcess, plan: &StartPlan<'_, '_>) -> Result<Handoff, 
 }
 
 fn offer_guest(
-    channel: &OwnedHandle,
+    channel: OwnedHandle,
     (mut handoff, process, space): (Handoff, &OwnedHandle, AddressSpace),
     (deadline, run, extra): (Deadline, &LaunchRun<'_>, Option<&OwnedHandle>),
 ) -> Result<(), AxiomError> {
@@ -222,7 +251,7 @@ fn offer_guest(
     match mode {
         b"before-handoff" => user_runtime::exit(41),
         b"deadline" => {
-            let result = receive(channel, (&mut [0], &mut []), deadline);
+            let result = receive(&channel, (&mut [0], &mut []), deadline);
             if result == Err(AxiomError::PeerClosed) {
                 return end_guest(process);
             }
@@ -243,12 +272,16 @@ fn offer_guest(
         _ => {}
     }
 
-    send_guest(channel, (handoff, process, space), (mode, extra))?;
     if mode == b"during-handoff" {
+        // Close the reply reader before sending the handoff so ACCEPTED must fail.
+        let sender = channel.duplicate(Rights::WRITE)?;
+        drop(channel);
+        send_guest(&sender, (handoff, process, space), (mode, extra))?;
         user_runtime::exit(42);
     }
+    send_guest(&channel, (handoff, process, space), (mode, extra))?;
     let mut answer = [0; 3];
-    let message = receive(channel, (&mut answer, &mut []), deadline)?;
+    let message = receive(&channel, (&mut answer, &mut []), deadline)?;
     if mode.starts_with(b"reject-") {
         if message.bytes != REJECTED.len() || answer != REJECTED {
             return Err(AxiomError::InvalidArgument);

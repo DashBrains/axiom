@@ -73,6 +73,8 @@ pub(crate) use self::machine::cpu_start::testing::run_without_frame as test_cpu_
 pub(crate) use self::machine::cpu_start::testing::{
     note_lock_wait as test_cpu_start_lock_wait, run as test_cpu_start,
 };
+#[cfg(target_arch = "x86_64")]
+pub(crate) use self::machine::{answer_kernel_entry, confirm_kernel_entry};
 
 /// Set and read local IRQ state. The calls take no lock, allocate nothing, and
 /// do not nest as a save-and-restore pair. A caller that restores the state

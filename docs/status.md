@@ -48,6 +48,294 @@ Checks
 The hosted QEMU jobs still need a run of this change. The KVM follow-up
 has not started.
 
+## M42 step 6. Foreign stop ordering coverage
+
+Complete. The four-CPU fault-stop case now covers requests before page
+wait registration and before parking, port closure and process end with
+a pending request, scheduler slot reuse, migration after sampling the
+CPU claim, and return from a real `syscall` and a single-step debug trap.
+The one-CPU case also checks refusal of a native thread label and an ABI
+1.0 caller.
+
+- `kernel/src/tests/tickets_stop.rs` and the x86-64 test fixtures exercise
+  these orders. Test hooks in the page fault, object wait, reaper, and
+  timer paths place each event. `tools/test-serial.sh` expects 11 checks
+  with four CPUs.
+- `kernel/src/arch/x86_64/entry.rs` rechecks the debug return frame and
+  interrupt state after a requested stop. The timer can confirm kernel
+  entry if the nudge fails. `kernel/cpu-state/src/entry.rs` aligns the
+  confirmation record to 128 bytes like other per-CPU records. No new
+  dependency was added.
+
+The reciprocal stop from the two caller CPUs was omitted because a
+native caller keeps its CPU claim through the confirmation wait.
+
+Verification
+
+- `AXIOM_NET_PORT=50201 /bin/bash tools/test-serial.sh [--release] CASE`
+  passed for `tickets-stop` and `tickets-stop-smp` on QEMU 11.1.2, with
+  one and four CPUs respectively. Each boot exited 33.
+- `AXIOM_CPUS=4 AXIOM_NET_PORT=50201 /bin/bash tools/test-serial.sh tickets-stop`
+  passed ten consecutive runs. Eight deliberately broken kernels failed
+  their targeted checks.
+- `AXIOM_CPUS=1 AXIOM_NET_PORT=50201 /bin/bash tools/test-serial.sh CASE`
+  passed for `tickets`, `exceptions` (all ten boots), and `linux-probe`.
+- `cargo test -p cpu-state` passed 37 tests. `/bin/bash tools/ci.sh checks`
+  passed.
+
+## M42 step 6. Foreign thread stop requests
+
+Complete. ABI 1.26 adds syscall 118 and the native `fault_stop` wrapper. A receiver can request a new report from a live
+foreign thread of its port. A successful call means the thread made a
+new report or will do so before its next user instruction.
+
+Changed files
+
+- `protocols/kernel-abi/` and `runtime/native/` add the call and version.
+- `kernel/src/syscall/`, `objects/`, and `scheduler/` check the original
+  receiver, publish and consume the request, and wake an interrupted
+  page fault waiting for a mapping change.
+- `kernel/cpu-state/`, `kernel/src/arch/`, and `synchronization/`
+  confirm kernel entry on one claiming peer. The final return looks for
+  the request after restoring I/O port permissions.
+- `kernel/src/tests/` and `tools/test-serial.sh` add `tickets-stop` and
+  `tickets-stop-smp`. The four-CPU case places the foreign program and
+  separate callers on specific CPUs. No new dependency was added.
+
+The existing x86-64 page-fault path reports an absent page directly
+when there is no mapping change to wait for. That fault report can satisfy
+a stop request. An unclaimed thread uses its next kernel turn to report.
+The Linux service's use of the call and real-hardware verification remain
+unstarted.
+
+Verification
+
+- `/bin/bash tools/ci.sh checks` passed. The narrower `cargo test -p abi`,
+  `cargo test -p cpu-state` and `cargo test -p fault-port` runs passed
+  108, 37 and 55 tests.
+- `AXIOM_NET_PORT=50201 /bin/bash tools/test-serial.sh tickets-stop`
+  passed in debug with `AXIOM_CPUS=1` and `4`. Both boots exited 33.
+  The same case passed with four CPUs on QEMU 8.2.2. On QEMU 11.1.2,
+  twenty consecutive runs with four CPUs each exited 33.
+- `/bin/bash tools/test-serial.sh --release tickets-stop`,
+  `/bin/bash tools/test-serial.sh --release tickets-stop-smp`, and
+  `/bin/bash tools/test-serial.sh --release linux-probe` passed with
+  one, four and one CPU, respectively, on QEMU 11.1.2.
+- Debug `tickets`, `tickets-negative`, `linux-probe`, `linux-applets`
+  and `threads` passed with both `AXIOM_CPUS=1` and `AXIOM_CPUS=4`.
+  `smp` passed on four CPUs and `smp-ipc` passed its one- and four-CPU
+  boots. These used `AXIOM_NET_PORT=50201 /bin/bash tools/test-serial.sh CASE`.
+- `/bin/bash tools/test-serial.sh exceptions` passed all ten boots on
+  one CPU. With four CPUs, the first boot exited 35 at the early
+  syscall NMI assertion on this branch and on base `f357ab4`.
+  `delegate-end` passed on one CPU. With four CPUs the branch failed
+  its early exit-settlement assertion. Four base runs exited 35 at
+  different assertions about waking map or reserve waiters. Both cases
+  still need work before they run with four CPUs.
+- Eight wrong kernels failed their targeted checks in an isolated
+  source copy. In release on QEMU 11.1.2 with one CPU and single-threaded
+  TCG at `-icount shift=0,sleep=off`, the largest measured first and
+  second object-lock bodies took 1,121 and 102 instructions. The final
+  request look took 25 instructions. A four-CPU run measured 73 virtual
+  instruction units around the peer nudge.
+- `cargo fmt --all --check`, `/bin/bash tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh tests/compatibility/linux/*.sh`,
+  and `git diff --check` passed.
+
+## Free handle slot count
+
+Complete. `HandleTable` now stores the count of `Slot::Free` entries in a
+private `free` field instead of scanning the slot vector on every
+`free_slots` and `has_free_slot` call. Every slot mutation passes through
+one private helper, `set_slot`, which adjusts `free` only on transitions
+into or out of `Slot::Free` and leaves retired slots uncounted. Public
+signatures, behavior, and dependencies are unchanged.
+
+Changed files
+
+- `kernel/handle-table/src/lib.rs` adds the `free` field, routes every slot
+  write (`insert`, `reserve`, `fill_reserved`, `cancel_reserved`, `close`,
+  and `close_all`) through `set_slot`, updates `free_slots` and
+  `has_free_slot` to read `free`, and adds a deterministic pseudo-random
+  host test that compares `free_slots` and `has_free_slot` against a full
+  scan after every operation, including delegation and slot retirement
+  through `close` and `close_all`.
+
+Decisions and limits
+
+- `HandleTable::insert` and `HandleTable::reserve` still scan linearly from
+  slot 0 to locate vacant slots. Those search paths were left unchanged.
+- On QEMU 11.1.2 with one x86-64 vCPU, release, single-threaded TCG and
+  `-icount shift=0,sleep=off`, the `linux-probe` 12-byte forwarded `write`
+  dropped from 105,137 to 91,273 instructions on the first guest run and
+  from 106,177 to 92,313 instructions across all 20 steady-state runs,
+  saving 13,864 instructions per write. Both `free_slots` symbols were
+  inlined in the release kernel.
+
+Verification
+
+- `tools/check-layout.sh`, `cargo fmt --all --check`, and
+  `cargo test -p handle-table` (29 host tests) passed.
+- Twelve single-transition mutations (constructors, `reserve`,
+  `fill_reserved`, `cancel_reserved`, `insert`, `close` to free and to
+  retired, `close_all` to free and to retired, and both `set_slot` count
+  branches) each failed the pseudo-random host test.
+- `cargo clippy --workspace --all-targets -- -D warnings` and the same
+  check with `kernel/lint-all-cases` and all kernel test features passed.
+- With `AXIOM_NET_PORT=50221`, `/bin/bash tools/test-serial.sh` passed
+  `handles`, `limits`, `last-close`, `msg-call`, `smp-files` (1 and 4
+  vCPUs), and `linux-io` in debug, and the same cases plus `linux-probe`
+  with `--release` on QEMU 11.1.2.
+- `git diff --check` passed.
+
+## Linux I/O probe coverage
+
+Complete. The I/O probe now checks fixed guard reservation, replacement
+and release. It measures path and descriptor handling, complete stat
+writes, directory cursor advancement after a partial fault, short
+transfers, and split mapping protection.
+
+The expected Linux frames were recorded on x86-64 QEMU. Record
+comparisons use fixture properties and sort directory entries before
+emitting them. The Axiom comparison records one additional line for an
+oversized `writev` aggregate with an invalid first address range.
+Axiom returns `EINVAL` after checking the aggregate first. Linux returns
+`EFAULT` for the invalid range.
+
+`/bin/bash tools/ci.sh checks` and `/bin/bash tools/ci.sh linux-reference`
+passed. With `AXIOM_NET_PORT=50161` and `AXIOM_CPUS` set to 1 and 4,
+`/bin/bash tools/test-serial.sh linux-io` passed in debug and with
+`--release` on QEMU 11.1.2. All four boots exited 33. Ten mutations each
+failed at their intended measurement.
+
+## M43 Linux compatibility, step 11
+
+Complete. The owned I/O probe compares named file, transfer and memory checks
+with x86-64 Linux. Each of its four cases runs in a fresh guest.
+The kernel checks resources and wait registrations after settlement.
+
+Changed files
+
+- `tests/compatibility/linux/` adds the I/O probe, its recipe, Linux
+  reference frames and the two output lines affected by Axiom's
+  protection policy. It captures signal information from the Linux
+  fault probe.
+- `tests/kernel/linux-server/`, `kernel/` and `tools/` run the
+  `linux-io` suite through the existing fixture service and attach
+  the probe and recipe on a private read-only disk.
+- The startup probe checks entry `rdx`, distinct stack string and
+  random-byte ranges, and clearing the FS base. Axiom verifies
+  that the two live PIE placements are 4 MiB apart. The startup
+  reference frames were recorded again on Linux.
+- The fixture fetch retries transient failures within 90 seconds.
+  Hosted jobs keep the fixture cache and disks under `RUNNER_TEMP`.
+  CI keeps the applets in its required QEMU checks.
+- The README, development guide, behavior matrix and forwarding
+  ADR document the comparisons. No dependency or kernel ABI changed.
+
+Decisions and limits
+
+- Axiom checks complete mapping coverage before calling native
+  protection. Linux can protect a prefix before returning `ENOMEM`
+  for a hole. The Axiom difference list covers the resulting
+  return and byte values. The Linux frame file records Linux as run.
+- Linux terminates the unmapped-store probe with `SIGSEGV` and
+  `SEGV_MAPERR`. Axiom reports a terminal memory fault for a write
+  without a mapping. Both record address `0x18000000`. The Axiom
+  profile ends the guest without Linux signal delivery.
+
+Verification
+
+- `/bin/bash tools/ci.sh checks` passed the workspace and kernel-feature
+  lints, host tests, release image checks and notices.
+- `/bin/bash tools/ci.sh linux-reference` passed 21 harness tests and all
+  four Linux reference comparisons. The pinned Linux leg runs Alpine
+  3.23.8 on x86-64 QEMU.
+- With `AXIOM_NET_PORT=50161` and `AXIOM_CPUS` set to 1 and 4,
+  `/bin/bash tools/test-serial.sh CASE` passed for `linux-io`,
+  `linux-startup`, `linux-probe`, `linux-applets` and `tickets` on
+  QEMU 11.1.2 and 8.2.2. The same cases passed with `--release` on
+  QEMU 11.1.2. All 30 boots exited 33.
+- Four I/O mutations changed descriptor order, short-read reporting,
+  protection errors or the terminal address. Each triggered its named
+  comparison failure. Reusing the same startup bias also failed.
+- `git diff --check origin/main` passed.
+
+The stop and cost cases are unstarted.
+
+## M43 Linux compatibility, steps 9 and 10
+
+Complete. Four pinned BusyBox cases and two runs of an owned startup
+PIE match their Linux reference frames. The kernel checks resource and
+wait registration counts after every guest.
+
+Changed files
+
+- `tests/compatibility/linux/` adds the startup probe, recipe and
+  Linux frame vector. The probe reports entry stack, auxiliary vector,
+  FS base and raw exit properties. The applet and write-exit vectors
+  are unchanged.
+- `tests/kernel/linux-launcher/` selects the executable, recipe and
+  load bias. `tests/kernel/linux-server/` adds the comparison entry
+  point and shares the fixture tree, VM ledger setup and frame writer
+  with the owned probe test.
+- `system/linux/server/` offers the port after worker readiness,
+  reports an expired run deadline as a timeout and waits for
+  settlement after a successful process end request. The launcher
+  tests loss of the acceptance reader through a write-only duplicate.
+  The probe's VM case exercises reservation, mapping into a
+  reservation and unmapping.
+- `kernel/Cargo.toml` and `kernel/src/` add the two test cases and
+  constrain their foreign-process authority to the named test programs.
+- `tools/` and `.github/workflows/ci.yml` build the test programs,
+  attach read-only data disks, compare serial frames and remove the
+  private fixture before CI saves caches. The forwarding ADR,
+  behavior matrix, guides, invariants and READMEs describe the cases.
+  No new dependency or kernel ABI was added.
+
+Decisions and limits
+
+- The startup cases use PIE biases 0x400000 and 0x800000. Linux
+  chooses its own addresses. The probe compares properties of
+  addresses and entropy at the point of observation.
+- The four Axiom applet runs made 10, 23, 12 and 6 guest syscalls,
+  in recipe order. The Linux counts are 10, 21, 12 and 6. Axiom's
+  profile omits the vDSO, so `ls` tries `clock_gettime` and
+  `gettimeofday`. Both return `ENOSYS` and the frames match.
+- On QEMU 11.1.2 with one x86-64 vCPU, release, single-threaded TCG
+  and `-icount shift=0,sleep=off`, one echo run took 1,600,952
+  instructions from the foreign thread-start trap to the service
+  observing settlement. Its six-byte write took 104,878 instructions
+  from the trap to the resumed instruction.
+- BusyBox stays in private local or job scratch. CI still fetches on
+  a cache miss. Shared Rust caches and uploaded artifacts exclude
+  the binary and disk. The probe and startup comparisons execute
+  independently of that fetch.
+
+Verification
+
+- `/bin/bash tools/ci.sh checks` passed layout, formatting,
+  ShellCheck, Cargo metadata and policy, workspace and per-case
+  Clippy, host tests, release image, instruction checks and notices.
+- `AXIOM_NET_PORT=50161 /bin/bash tools/test-serial.sh linux-probe linux-applets linux-startup tickets`
+  and the same command with `--release` passed on QEMU 11.1.2.
+  All boots exited 33. The legacy Linux probe ran 35 checks.
+  `linux-applets` also passed on QEMU 8.2.2 on one vCPU.
+- The standalone frame comparator matched the extracted serial
+  streams for `probe`, `applets` and `startup`.
+  `/bin/bash tools/ci.sh linux-reference` passed all 20 Python tests
+  and matched the exact Linux frames for all three suites.
+- Fourteen wrong changes in a source copy triggered their intended
+  failures. A simulated fixture outage failed `linux-applets` before
+  boot and `linux-probe` still passed. The copy was removed.
+- The six-byte write probe replay reproduced 103,195 instructions on
+  the earlier service. The three highest instruction counts were in
+  the IPC free-handle-slot scan, user page-table lookup and wait
+  resumption. The source copy was removed.
+- `git diff --check` passed.
+
+The Linux I/O and VM probe step is unstarted.
+
 ## M43 Linux compatibility, steps 7 and 8
 
 Complete for the owned probe. A ring-3 launcher checks the Linux ELF

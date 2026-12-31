@@ -88,7 +88,7 @@ run_checks() {
     step "cargo clippy --all-targets of every program for $AXIOM_PROGRAM_TARGET"
     cargo clippy --all-targets "${AXIOM_PROGRAM_SETTINGS[@]}" "${program_args[@]}" -- -D warnings
 
-    step "clippy of the Linux probe"
+    step "Clippy for the freestanding Linux probes"
     tests/compatibility/linux/build-probe.sh lint
 
     step "cargo clippy -p axiom-loader --target aarch64-unknown-uefi"
@@ -199,6 +199,11 @@ run_miri() {
     run_runtime_lock_miri
 }
 
+run_one_cpu() {
+    step "AXIOM_CPUS=1 tools/test-serial.sh boot sched threads"
+    AXIOM_CPUS=1 tools/test-serial.sh boot sched threads
+}
+
 run_qemu() {
     if (($# > 0)); then
         step "tools/test-serial.sh --shard $1"
@@ -206,12 +211,19 @@ run_qemu() {
 
         step "tools/test-serial.sh --arch aarch64 --shard $1"
         tools/test-serial.sh --arch aarch64 --shard "$1"
+
+        # The last shard also covers a machine with one CPU.
+        if [[ "${1%/*}" == "${1#*/}" ]]; then
+            run_one_cpu
+        fi
     else
         step "tools/test-serial.sh"
         tools/test-serial.sh
 
         step "tools/test-serial.sh --arch aarch64 boot breakpoint panic"
         tools/test-serial.sh --arch aarch64 boot breakpoint panic
+
+        run_one_cpu
     fi
 }
 
@@ -252,14 +264,18 @@ run_linux_reference() {
             echo "Linux leg absent. Chroot requires root or passwordless sudo. Comparison incomplete." >&2
             return 5
         fi
-        linux=(sudo -n "${linux[@]}")
+        if [[ -n "${RUNNER_TEMP:-}" ]]; then
+            linux=(sudo -n env "RUNNER_TEMP=$RUNNER_TEMP" "${linux[@]}")
+        else
+            linux=(sudo -n "${linux[@]}")
+        fi
     fi
 
     require "install Python 3.10 or newer" python3
     step "Linux reference harness tests"
     python3 -B -m unittest discover -s "$suite" -p 'test_*.py'
 
-    step "Build the owned Linux probe"
+    step "Build the owned Linux probes"
     "$suite/build-probe.sh"
     (umask 077; mkdir -p target/tmp)
 
@@ -268,6 +284,16 @@ run_linux_reference() {
     run_linux_case_suite "${linux[@]}" run probe \
         "$output/write-exit-build" >"$output/probe.frames"
     python3 -B "$runner" compare probe "$suite/probe.expected.frames" "$output/probe.frames"
+
+    step "Run and compare the Linux startup probe"
+    run_linux_case_suite "${linux[@]}" run startup \
+        "$output/startup-build" >"$output/startup.frames"
+    python3 -B "$runner" compare startup "$suite/startup.expected.frames" "$output/startup.frames"
+
+    step "Run and compare the Linux I/O and memory probes"
+    run_linux_case_suite "${linux[@]}" run io \
+        "$output/io-probe-build" >"$output/io.frames"
+    python3 -B "$runner" compare io "$suite/io.expected.frames" "$output/io.frames"
 
     step "Fetch, run and compare the Linux applets"
     binary="$(python3 -B "$runner" fetch)"

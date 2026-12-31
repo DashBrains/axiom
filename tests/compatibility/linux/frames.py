@@ -98,9 +98,37 @@ def load(path, names):
             raise FrameError(f"{path}: {error}") from error
 
 
-def compare(reference, candidate, names):
+def apply_differences(results, path):
+    """Apply only exact, unique substitutions in an owned probe's stdout."""
+    seen = set()
+    for number, row in enumerate(path.read_bytes().splitlines(), 1):
+        fields = row.split(b"\t")
+        if len(fields) != 3:
+            raise FrameError(f"{path}:{number}: expected case, Linux line and Axiom line")
+        raw_name, before, after = fields
+        if not all(field.isascii() for field in fields):
+            raise FrameError(f"{path}:{number}: difference must be ASCII")
+        name = raw_name.decode("ascii")
+        label, separator, _ = before.partition(b" = ")
+        key = (name, label)
+        if (name not in results or key in seen or not separator or not label
+                or not after.startswith(label + separator) or before == after):
+            raise FrameError(f"{path}:{number}: invalid or duplicate difference")
+        seen.add(key)
+
+        result = results[name]
+        lines = result.out.splitlines(keepends=True)
+        match = before + b"\n"
+        if lines.count(match) != 1:
+            raise FrameError(f"{path}:{number}: expected one Linux line for {name}/{label.decode('ascii')}")
+        result.out = bytearray(b"".join(after + b"\n" if line == match else line for line in lines))
+
+
+def compare(reference, candidate, names, differences=None):
     left = load(reference, names)
     right = load(candidate, names)
+    if differences is not None:
+        apply_differences(left, differences)
     for name in names:
         expected = left[name]
         actual = right[name]
@@ -113,6 +141,10 @@ def compare(reference, candidate, names):
                 failure = want if want[0] == 2 else got
                 raise FrameError(f"{name}: transport failure {int.from_bytes(failure[1:], 'little')}")
             if want != got:
+                if differences is not None and stream != "result":
+                    for before, after in zip_longest(want.splitlines(), got.splitlines()):
+                        if before != after:
+                            raise FrameError(f"{name} {stream}: expected {before!r}, got {after!r}")
                 for offset, (before, after) in enumerate(zip_longest(want, got)):
                     if before != after:
                         left_byte = "EOF" if before is None else f"0x{before:02x}"
@@ -120,3 +152,13 @@ def compare(reference, candidate, names):
                         raise FrameError(
                             f"{name} {stream}: byte {offset} differs, expected {left_byte}, got {right_byte}"
                         )
+
+    if differences is not None:
+        canonical = b"".join(
+            frame
+            for name in names
+            for frame in encode(name, right[name].out, right[name].err, right[name].terminal)
+        )
+        with candidate.open("rb") as source:
+            if source.read(MAX_STREAM + 1) != canonical:
+                raise FrameError(f"{candidate}: frame chunks differ from the canonical encoding")

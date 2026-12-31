@@ -25,7 +25,7 @@ use core::mem::offset_of;
 #[cfg(feature = "test-tickets")]
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use cpu_state::{CpuIndex, MAX_CPUS};
+use cpu_state::{CpuIndex, EntryConfirmation, MAX_CPUS, PerCpu};
 use x86_64::registers::control::{Efer, EferFlags};
 use x86_64::registers::debug::Dr7;
 use x86_64::registers::model_specific::Msr;
@@ -708,13 +708,50 @@ extern "sysv64" fn before_user(frame: &mut Frame) {
     #[cfg(feature = "test-exceptions")]
     super::testing::exceptions::before_look(frame);
 
-    scheduler::restore_ports_for_return();
-    scheduler::stop_if_marked();
+    loop {
+        scheduler::restore_ports_for_return();
+        scheduler::stop_if_marked();
+        if !scheduler::report_requested() {
+            break;
+        }
+        user::requested_stop(frame);
+    }
 
+    #[cfg(debug_assertions)]
+    check_return(frame);
+    #[cfg(feature = "test-tickets-stop")]
+    crate::tests::tickets_stop::returning_to_user();
     #[cfg(feature = "test-exceptions")]
     super::testing::exceptions::after_look(frame);
-    #[cfg(not(feature = "test-exceptions"))]
-    let _ = frame;
+}
+
+static KERNEL_ENTRIES: PerCpu<EntryConfirmation> =
+    PerCpu::new([const { EntryConfirmation::new() }; MAX_CPUS]);
+
+/// Waits without a lock until one peer CPU has acknowledged kernel entry.
+/// If the nudge fails, the peer can still confirm on its periodic timer interrupt.
+pub(crate) fn confirm_kernel_entry(cpu: CpuIndex) {
+    crate::synchronization::assert_no_lock("kernel entry confirmation");
+    debug_assert!(crate::arch::interrupts_enabled());
+
+    let entry = KERNEL_ENTRIES.get(cpu);
+    let number = entry.ask();
+    super::cpu_start::nudge(cpu);
+    while !entry.confirmed(number) {
+        #[cfg(feature = "test-tickets-stop")]
+        crate::tests::tickets_stop::confirmation_pending(cpu);
+        core::hint::spin_loop();
+    }
+}
+
+/// Answers from a nudge, a tick or a lock wait. No answer may run between
+/// the final return look and iretq (E12).
+pub(crate) fn answer_kernel_entry(cpu: CpuIndex) {
+    #[cfg(feature = "test-tickets-stop")]
+    if crate::tests::tickets_stop::hold_confirmation(cpu) {
+        return;
+    }
+    KERNEL_ENTRIES.get(cpu).answer();
 }
 
 /// Moves the frame of a program from the stack of the CPU to that of the thread, whose

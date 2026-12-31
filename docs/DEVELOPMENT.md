@@ -91,8 +91,8 @@ succeed:
   e2fsprogs 1.47.0 or later. On macOS the check uses Docker and a pinned
   Ubuntu 24.04 image. `tools/ci.sh checks` runs the ext4 Rust tests,
   which read the committed volumes, without these tools.
-- `tools/ci.sh linux-reference` builds a freestanding Rust probe and
-  compares its result and the four pinned BusyBox cases against expected
+- `tools/ci.sh linux-reference` builds two freestanding Rust probes and
+  compares their results and the four pinned BusyBox cases against expected
   frame streams. Ubuntu 24.04 x86-64 uses native chroots. macOS uses the
   pinned Alpine x86-64 kernel in QEMU. The independent CI job has a
   four-minute limit. It stays outside `tools/ci.sh all` and never uploads
@@ -149,12 +149,12 @@ named cases and reports the number of cases in the shard.
 
 | Command | Result |
 | --- | --- |
-| `tools/ci.sh linux-reference` | Run the harness tests and both Linux suites. A fixture outage or an absent Linux leg fails the comparison. |
+| `tools/ci.sh linux-reference` | Run the harness tests and all four Linux suites. A fixture outage or an absent Linux leg fails the comparison. |
 | `python3 -B tests/compatibility/linux/reference.py fetch` | Fetch or verify the pinned executable in the private cache. |
-| `python3 -B tests/compatibility/linux/reference.py compare applets REFERENCE CANDIDATE` | Validate both complete frame streams and compare output and exit status. Use `probe` for the owned probe. |
-| `tests/compatibility/linux/build-probe.sh lint` | Run Clippy for the freestanding Linux probe. |
+| `python3 -B tests/compatibility/linux/reference.py compare applets REFERENCE CANDIDATE` | Validate both complete frame streams and compare output and exit status. Use `probe`, `startup` or `io` for the owned probes. |
+| `tests/compatibility/linux/build-probe.sh lint` | Run Clippy for the freestanding Linux probes. |
 
-### Linux probe in Axiom
+### Linux compatibility in Axiom
 
 Run `tools/test-serial.sh linux-probe` to build the owned static Linux
 probe from Rust source and boot it from a read-only FAT32 volume. The
@@ -169,12 +169,35 @@ resource and handle counts after 20 more guests in the same live service
 and launcher. A separate run holds the worker at return and checks that
 the control thread blocks in join. The test covers malformed handoff and its rejection reply,
 launcher death at each handoff phase, worker error, service death,
-deadlines during handoff and a call, setup failure after handoff,
-a reported guest fault, refused and void answers, an external end
-before address-space settlement, and ledger drift. The VM case also
-exercises map, unmap-to-reservation, protection and ticket copies. A
+an already expired deadline, deadlines during handoff and a call,
+setup failure after handoff, a reported guest fault, refused and void
+answers, an external end before address-space settlement, and ledger
+drift. The VM case exercises reserve, map, unmap-to-reservation,
+protection and ticket copies. A
 second source-built probe verifies that an `ARCH_SET_FS` result reaches
 the hardware FS base. The case uses the runner's requested CPU count.
+
+Run `tools/test-serial.sh linux-applets linux-startup linux-io` for the
+applet, startup and I/O comparisons. Each suite uses a private read-only
+FAT32 volume with its executable and recipe. The service builds a
+fresh file tree from the recipe for each guest. The startup program
+reports stack, auxv and TLS properties and exercises raw thread exit.
+The runner verifies the spacing of live stdout buffer addresses across
+the two PIE placements. The I/O probe reports named syscall outcomes,
+record fields, partial transfers, mapping contents and a terminal
+unmapped write. The runner compares the frames against Linux. The
+kernel checks resources after each guest. These cases use one CPU by
+default.
+
+The applet case checks the pinned BusyBox executable in a private cache.
+The cache and the applet disk live under `RUNNER_TEMP` in CI and under
+`target` for local runs. A cache miss requires access to
+`auth.docker.io` and `registry-1.docker.io`. Network timeouts, HTTP
+408 and 429, and server errors retry with growing pauses within a
+90-second budget. A size or digest mismatch fails immediately. The
+required QEMU checks and the release depend on that fetch. During an
+outage, rerun the failed jobs once registry access returns. Keep the
+fixture checks enabled.
 
 ### Delegated process cases
 

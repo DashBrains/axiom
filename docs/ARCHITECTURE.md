@@ -94,6 +94,11 @@ stopped threads with checked registers, or end a stopped thread with action 3.
 ABI 1.25 also lets the receiver copy up to 8,192 bytes to or from the stopped
 foreign process with its ticket. Each round checks both address spaces under
 the object lock before moving bytes.
+ABI 1.26 adds `fault_stop`. A receiver requests a report by thread label.
+On success the foreign thread has made a new report or makes one before
+its next user instruction. The kernel waits for confirmation only from the
+CPU that claimed the thread. After restoring its I/O ports, each CPU checks
+for a pending request before it returns to user mode.
 If the port closes or the serving process ends, each foreign child ends with
 reason 5 and settles before its server settles. The library `kernel/fault-port/`
 owns the report order and the ticket transitions. [Exceptions and foreign execution](adr/0050-exceptions-and-foreign-execution.md)
@@ -189,7 +194,7 @@ instruction, and the kernel looks only at the copy, so the program can also chan
 it. File calls and frame sends do their device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.25 can create memory objects and map, reserve,
+A program built for the current provisional ABI can create memory objects and map, reserve,
 protect, unmap, and query ranges of the address space named by its handle. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -448,7 +453,8 @@ process, `thread_start` accepts pointer 0 for a foreign thread, `int 0x80`
 delivers system call reports instead of native calls, and `fault_answer`
 accepts action 3 to end a foreign thread.
 ABI 1.25 adds `fault_memory_read` and `fault_memory_write` for a live ticket
-from the foreign thread's port.
+from the foreign thread's port. ABI 1.26 adds `fault_stop` to request
+a new report independent of guest system calls.
 The first `thread_start` moves the process to running. `process_end` requests
 an end, and `process_exit_info` reads the report after settlement.
 [Delegated process control](adr/0063-delegated-process-control.md)
@@ -602,15 +608,16 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   x86-64 wire records (`stat`, `linux_dirent64`, `iovec`), and x86-64
   system-call decoding and dispatch.
   `tests/compatibility/linux/recipe` owns the host-tested `no_std` parser for
-  version-1 fixture recipes shared by the compatibility replay and canary.
+  version-1 fixture recipes used by the compatibility replay and QEMU cases.
   `system/linux/server` applies the models through native process and
   address-space handles. The control thread owns the guest process handle,
   handoff, end and settlement. Its worker owns the address-space handle and
   uses the fault port, guest-memory copies and VM effects. The control thread
   retains the receiver until the worker joins. `tests/kernel/linux-launcher`
-  applies the start plan from a file in the probe volume.
-  `tests/kernel/linux-server` provides the probe program and shared fixture.
-  Both programs are packed only in the `linux-probe` test image.
+  applies the start plan using the fixture executable and recipe.
+  `tests/kernel/linux-server` owns the shared fixture code and test server
+  entry points. The launcher and service binaries are packed only in the
+  `linux-probe`, `linux-applets`, `linux-startup` and `linux-io` test images.
   `system/device-manager/pci` owns PCI enumeration, the measurement of BARs,
   the validation and programming of message capabilities, the steps of a
   confirmed reset, and the checks before a function, its registers, or its
@@ -626,9 +633,8 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
 - `tests/kernel/` owns the programs that only test cases pack. `disk-driver/` and
   `disk-client/` speak the private protocol in `disk-protocol/`, which has host tests.
 - `tests/compatibility/linux/` owns the Linux reference runner, fixture recipes,
-  BusyBox pins, frame comparator, and original probes. The recipes and frames
-  provide the reference for the Axiom probe. The applet comparison is
-  planned.
+  BusyBox pins, frame comparator, and original probes. The recipes and
+  frames provide the Linux reference for the Axiom applet and probe cases.
 - `kernel/acpi-tables/` validates copies of ACPI tables and resolves table
   selection and ISA overrides. Its host tests use captured firmware bytes.
   The x86-64 boot path uses it to read the interrupt and timer tables.

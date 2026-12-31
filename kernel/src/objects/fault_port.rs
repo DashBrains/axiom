@@ -11,7 +11,8 @@ use ::fault_port::{
 use ::wait_set::Watchers;
 use abi::conditions::Conditions;
 use abi::fault::{
-    ADDRESS_VALID, EVENT_FAULT, EVENT_START, EVENT_SYSCALL, FaultReport, PROCESS_FOREIGN,
+    ADDRESS_VALID, EVENT_FAULT, EVENT_START, EVENT_STOPPED, EVENT_SYSCALL, FaultReport,
+    PROCESS_FOREIGN, SATISFIES_REQUEST,
 };
 use abi::{AxiomError, Rights};
 use alloc::boxed::Box;
@@ -75,6 +76,7 @@ enum StopEvent {
     Fault(UserFault),
     Syscall { detail: u64, instruction: u64 },
     Start,
+    Requested { instruction: u64 },
 }
 
 /// Reserved when the thread is created. The report's ticket and labels are
@@ -83,6 +85,7 @@ pub(crate) struct Saved {
     record: Option<ThreadRecord>,
     registers: Registers,
     event: StopEvent,
+    satisfies_request: bool,
 }
 
 const _: () = assert!(size_of::<Saved>() <= 256);
@@ -97,6 +100,7 @@ impl Saved {
                 record: None,
                 registers: Registers::default(),
                 event: StopEvent::None,
+                satisfies_request: false,
             }],
         ))
     }
@@ -388,11 +392,18 @@ pub(crate) fn report_start(registers: &mut Registers) -> bool {
     report_event(StopEvent::Start, registers)
 }
 
+/// Reports a request at the final look before return to user mode.
+pub(crate) fn report_requested(instruction: u64, registers: &mut Registers) -> bool {
+    report_event(StopEvent::Requested { instruction }, registers)
+}
+
 fn report_event(event: StopEvent, registers: &mut Registers) -> bool {
     #[cfg(feature = "test-tickets")]
     crate::tests::hooks::before_fault_report();
 
     let id = thread_id(scheduler::current_thread());
+    #[cfg(feature = "test-tickets-stop")]
+    crate::tests::tickets_stop::before_report();
     let mut first = true;
     let mut diagnostic = None;
     let result = wait::until(|arena, wait| {
@@ -454,8 +465,14 @@ fn apply_stop(arena: &mut ObjectArena, id: ThreadId, stopped: Stopped) -> StopOu
         Stopped::Wait {
             port,
             became_readable,
-            ..
+            satisfies_request,
         } => {
+            saved_mut(arena, id).satisfies_request = satisfies_request;
+            if satisfies_request {
+                let thread = process::thread_ref(arena, thread_object(id))
+                    .unwrap_or_else(|_| panic!("a requested report lost its thread"));
+                scheduler::report_published(thread.slot);
+            }
             if became_readable {
                 conditions::changed(arena, object(port.get()), Conditions::READABLE);
             }
@@ -581,6 +598,9 @@ pub(crate) fn receive(
                 },
                 reserved: 0,
             };
+            if saved.satisfies_request {
+                report.flags |= SATISFIES_REQUEST;
+            }
             match event {
                 StopEvent::Fault(fault) => {
                     let fault = fault.exit_fault();
@@ -606,11 +626,56 @@ pub(crate) fn receive(
                 StopEvent::Start => {
                     report.event = EVENT_START;
                 }
+                StopEvent::Requested { instruction } => {
+                    report.event = EVENT_STOPPED;
+                    report.instruction = instruction;
+                }
                 StopEvent::None => panic!("a delivery has no event"),
             }
             Ok((report, registers))
         }
     }
+}
+
+/// Finds a live, unmarked thread by its object identity. The scheduler's mark
+/// covers the interval between ending it and reclaiming its slot.
+pub(crate) fn live_thread(arena: &ObjectArena, id: ObjectId) -> Option<&Thread> {
+    let thread = process::thread_ref(arena, id).ok()?;
+    (thread.state == ThreadLife::Live && !scheduler::is_slot_marked(thread.slot)).then_some(thread)
+}
+
+/// Requests a report from a live foreign thread bound to `port`. The running
+/// slots bound the lookup even if the arena contains many stopped threads.
+pub(crate) fn request(
+    arena: &mut ObjectArena,
+    port: ObjectId,
+    label: u64,
+) -> Result<(ObjectId, Option<cpu_state::CpuIndex>), AxiomError> {
+    if !is_open(arena, port) {
+        return Err(AxiomError::NotFound);
+    }
+
+    let (id, slot) = scheduler::members(ThreadSet::ALL)
+        .into_iter()
+        .flatten()
+        .filter(|member| !member.is_marked)
+        .find_map(|member| {
+            let thread = live_thread(arena, member.thread)?;
+            (thread.is_foreign && thread.label == label).then_some((member.thread, thread.slot))
+        })
+        .ok_or(AxiomError::NotFound)?;
+    let ::fault_port::Request::Asked { stands_at_port } =
+        ::fault_port::request(arena, port_id(port), thread_id(id))
+    else {
+        return Err(AxiomError::NotFound);
+    };
+
+    let target = if stands_at_port {
+        scheduler::ReportTarget::AtPort
+    } else {
+        scheduler::ReportTarget::MayRun
+    };
+    Ok((id, scheduler::request_report(slot, target)))
 }
 
 pub(crate) fn remember_receiver(arena: &mut ObjectArena, port: PortId) {

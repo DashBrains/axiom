@@ -640,7 +640,7 @@ pub(super) fn boot_apic_id() -> u8 {
     row(CpuIndex::BOOT).id.load(Ordering::Relaxed)
 }
 
-#[cfg(feature = "test-serial-input")]
+#[cfg(any(feature = "test-serial-input", feature = "test-tickets-stop"))]
 pub(super) fn test_cpu_is_up(cpu: CpuIndex) -> bool {
     row(cpu).state() == UP
 }

@@ -48,8 +48,10 @@ copies, and `fault_answer`) and takes each immediate native result back
 synchronously, so accepted replies and lifecycle state survive a lost
 worker.
 
-Reserve the worker before starting the guest. The control thread
-receives and validates the handoff before the worker reads the port.
+Control waits for worker readiness before offering the port. If the
+run deadline has already passed, control reports a timeout before the
+offer. The control thread receives and validates the handoff before the
+worker reads the port.
 Compare both report labels with the process handle and the handoff. An
 unexpected label fails the run. The initial start report can wait in the
 port throughout handoff. The worker receives reports and owns all uses of
@@ -67,8 +69,9 @@ handle with `READ | ADMIN` and moves the address-space handle with
 `READ | WRITE`. The service drains the full message and refuses a wrong
 record size or handle count, then checks kinds, rights, process label,
 address-space liveness and register bounds before sending acceptance.
-On rejection, control ends and observes settlement for every transferred
-process handle that grants both `READ` and `ADMIN`. It checks the reported
+On rejection, control requests an end for every transferred process
+handle that grants both `READ` and `ADMIN`. It waits for settlement after
+a successful end request. It checks the reported
 thread label on the first port report of an accepted run. The launcher
 keeps its original process handle until acceptance and ends and waits for
 the guest if the handoff fails. Both sides use the private endpoint to
@@ -198,7 +201,7 @@ protection keys.
 | `brk` | Track the byte break above the page-rounded image end. Grow with zeroed anonymous objects and shrink by releasing full pages. Keep bytes on pages still retained. A failed change returns the previous break. |
 | `mmap` | Support bounded private anonymous maps. Round length up and treat non-fixed address hints as advisory. A one-page fixed none guard uses `address_space_reserve` on a free page or unmap-to-reservation on a mapped page. A guard already reserved as anonymous none stays reserved. Use fresh zeroed backing if later enabled. An invalid descriptor is `EBADF` for a file map, a fixture file without mapping support gives `ENODEV`, and unsupported shared or fixed forms give `EINVAL`. W+X is refused with `EACCES`. |
 | `munmap` | Validate start, length and overflow, then walk the ledger and skip holes. Unmap each contiguous mapped or reserved span and update the ledger after each success. A range of holes succeeds. Preflight ledger splits. If the native range limit refuses a later span, return `ENOMEM` and retain already committed removals in the ledger. Record any observable partial update in the matrix. |
-| `mprotect` | Protect a mapped span within recorded maximums. Enable a whole anonymous guard with a new object. For mixed mapped and reserved ranges outside this profile, return `ENOMEM`. Holes give `ENOMEM`, W+X or permissions above policy give `EACCES`. |
+| `mprotect` | Protect a mapped span within recorded maximums. Enable a whole anonymous guard with a new object. For mixed mapped and reserved ranges outside this profile, return `ENOMEM`. Preflight full coverage. A hole gives `ENOMEM` without changing any protections. W+X or permissions above policy give `EACCES`. |
 
 Return `EINVAL` for invalid alignments and consumed flag or
 protection values as applicable. Bound the ledger and committed
@@ -261,10 +264,13 @@ bytes for the guest. The start planner caps the initial payload at
 128 KiB, including pointers and padding, and leaves room below the
 stack pointer for the 128-byte red zone. Host fixtures cover the ELF
 checks at two biases and the exact initial stack bytes. The test
-launcher validates the probe within a compact 1 GiB window and checks
+launcher validates the fixture within a compact 1 GiB window and checks
 that the new address space contains that window. It maps the segments
 and stack and removes the writable stack alias before starting the
-guest.
+guest. The launcher starts the same owned static PIE at two fixed load
+biases (0x400000 and 0x800000). On Linux the kernel chooses each bias.
+The probe verifies the entry and program headers against its live load
+address, without using absolute addresses in the reference frames.
 
 ## Files and crate ownership
 
@@ -305,12 +311,18 @@ The selected fixture ran on Alpine Linux 6.18.60 x86-64 under QEMU
 TCG, with stdin null and separate stdout/stderr files. The four runs
 made 18 distinct guest syscalls. The Linux launcher exec is excluded.
 
-| Arguments | Count | Stdout | Stderr and exit |
-| --- | ---: | --- | --- |
-| `echo axiom` | 10 | `axiom\n` | Empty, 0 |
-| `ls -1 /fixtures` | 21 | `hello.txt\n` | Empty, 0 |
-| `cat /fixtures/hello.txt /dev/null` | 12 | `hello from the fixture\n` | Empty, 0 |
-| `cat /fixtures/missing` | 6 | Empty | `cat: can't open '/fixtures/missing': No such file or directory\n`, 1 |
+| Arguments | Linux calls | Axiom calls | Stdout | Stderr and exit |
+| --- | ---: | ---: | --- | --- |
+| `echo axiom` | 10 | 10 | `axiom\n` | Empty, 0 |
+| `ls -1 /fixtures` | 21 | 23 | `hello.txt\n` | Empty, 0 |
+| `cat /fixtures/hello.txt /dev/null` | 12 | 12 | `hello from the fixture\n` | Empty, 0 |
+| `cat /fixtures/missing` | 6 | 6 | Empty | `cat: can't open '/fixtures/missing': No such file or directory\n`, 1 |
+
+Axiom's release trace records two extra calls in `ls`. The startup
+profile has no vDSO. Musl falls back to the raw `clock_gettime`
+and `gettimeofday` calls, which this profile returns as `ENOSYS`.
+Stdout, stderr and exit frames match Linux. See the
+[behavior matrix](../../tests/compatibility/linux/behavior.md) for evidence.
 
 | Call | Observed arguments and service behavior |
 | --- | --- |
@@ -327,6 +339,18 @@ made 18 distinct guest syscalls. The Linux launcher exec is excluded.
 | `sendfile` (40) | Fd 1 from fd 3, null offset and count 16,777,216. Return 23, then 0, for the regular file. Null input gives `EINVAL`, triggering cat's fallback. Use `EBADF` for unsuitable fd modes and `EINVAL` for unsupported endpoint and explicit-offset shapes so callers can fall back. Advance the input offset by committed bytes and cap count at Linux's maximum. |
 | `exit_group` (231), `exit` (60) | Exit-group codes 0 and 1 were observed. A raw thread exit is an owned probe. Apply the end rules. |
 | Other syscall numbers | `ENOSYS`. Name the architecture, instruction ABI, number and known Linux name in the matrix. |
+
+The owned I/O probes compare named measurements with x86-64 Linux.
+Axiom's `mprotect` checks complete coverage before issuing one native
+operation. Linux can protect a prefix before returning `ENOMEM` for
+a hole. The comparison lists the two output lines affected by that
+policy. It also records the `writev` result when the aggregate exceeds
+`SSIZE_MAX` and the first range extends outside user memory. Axiom
+validates the aggregate first and returns `EINVAL`. The Linux probe
+gets `EFAULT` for the invalid range. For the terminal unmapped write, Linux produces a
+`SIGSEGV` with `SEGV_MAPERR`. The Axiom service observes the native
+fault and ends the guest. The fixture comparison encodes the observed
+address and equivalent diagnosis in either case.
 
 The matrix lives in `tests/compatibility/linux/behavior.md`.
 Record fixture, argument class, Linux and Axiom results, evidence and
@@ -382,9 +406,12 @@ specifies cwd, argv, env, paths, bytes, modes and case order. The same
 inputs feed a Linux chroot on Ubuntu 24.04.
 Use `LC_ALL=C`, `TZ=UTC`, `PATH=/bin`, fixed umask and separate
 redirected streams. In debug and release, run
-`tools/test-serial.sh linux-canary` and compare bytes and exit codes.
-The owned comparison runs even when the applet fixture is unavailable.
-The host attaches this fixture disk only to the canary case.
+`tools/test-serial.sh linux-applets linux-startup linux-probe linux-io`.
+The applet case starts a fresh guest, launcher and service for each
+recipe entry. The serial runner compares the complete frames byte for
+byte and the kernel checks baseline resources after each guest. The
+host attaches BusyBox only to `linux-applets`. Failed fixture setup fails
+that named case, and the runner continues to the other selected cases.
 On macOS use the pinned Alpine x86-64 kernel in QEMU TCG. The guest
 runs the same recipe and chroot code. An absent reference leg is
 incomplete. Use bounded timeouts and
@@ -404,11 +431,15 @@ control messages are private and versioned under
 per handoff channel. Explicit cancellation and peer-close release
 outstanding control requests. The runner owns the test deadline.
 
-Build original probes with the pinned Rust toolchain. The first
-probe is freestanding, and probes for libc startup use static musl.
-Compare
-their raw return words, output bytes and changed memory. Normalize
-addresses, TIDs and fixture-dependent metadata by property.
+Build original probes with the pinned Rust toolchain. The write and
+startup probes are freestanding Rust. The startup probe checks stack
+alignment and vector order, required auxv values, the live FS base and
+the low exit byte of a raw thread exit. The probe checks address and
+entropy properties before emitting frames. Linux can supply optional
+auxv entries, such as a vDSO, beyond the entries compared by the probe.
+Future probes for libc startup use static musl. Compare raw return
+words, output bytes and changed memory. Report addresses, TIDs and
+fixture-dependent metadata by property.
 Cover entry stack and auxv, TLS and static PIE, unknown and raw exit
 calls, zero lengths, bad fds and pointers, vector I/O, partial copies,
 directory cursors, break changes, mixed unmap, guard replacement,

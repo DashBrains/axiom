@@ -61,8 +61,14 @@ pub(crate) fn decide(process: ObjectId, (address, access): (u64, Permissions)) -
     #[cfg(feature = "test-smp-unmap")]
     crate::tests::smp_unmap::before_first_hold(address);
 
+    #[cfg(feature = "test-tickets-stop")]
+    crate::tests::tickets_stop::before_page_fault_hold();
+
     let mut awaited = None;
     let outcome = wait::until(|arena, wait| {
+        if awaited.is_some() && crate::scheduler::report_requested() {
+            return Ok(Fault::Retry);
+        }
         let id = crate::process::address_space_id(arena, process)?;
         let space = arena.get(id).map_err(arena_error)?.as_address_space()?;
         let change = space.mappings().change_at(address);
@@ -78,6 +84,9 @@ pub(crate) fn decide(process: ObjectId, (address, access): (u64, Permissions)) -
             return Ok(Fault::Real(FaultCause::Protection));
         }
 
+        if crate::scheduler::report_requested() {
+            return Ok(Fault::Retry);
+        }
         awaited = Some(change.id);
         wait.register(arena, (id, Event::Page));
         Err(Pause::Park(Block::Page))

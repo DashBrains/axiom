@@ -199,7 +199,12 @@ readonly x86_session_table=(
     'exceptions-10|self|step|-|-|-|boot 10: fault-port authority, report ordering, retries, and teardown'
     'tickets|self|batch|-|-|-|foreign processes: start reports, 100 int 0x80 and 100 syscall calls, alternating threads, page faults, separate launcher, server teardown, and legacy wait'
     'linux-probe|self|batch|-|linux-probe|-|a ring-3 Linux launcher, service and owned guest'
+    'linux-applets|self|batch|-|linux-applets|-|four pinned BusyBox applet cases'
+    'linux-startup|self|batch|-|linux-startup|-|owned Linux entry, auxiliary vector, TLS and raw exit probe'
+    'linux-io|self|batch|-|linux-io|-|owned Linux file, partial I/O, memory and terminal fault probes'
     'tickets-negative|self|batch|-|-|-|foreign process permissions, no-handle refusals, space limits, register bounds, and trap matrix'
+    'tickets-stop|self|batch|-|-|-|foreign stop requests, report ordering, and CPU confirmation'
+    'tickets-stop-smp|tickets-stop|batch|-|-|-|the foreign stop race cases on four CPUs'
     'cpu-start|self|step|-|-|-|one CPU and return of unused startup frames'
     'cpu-start-2|self|step|-|-|-|two CPUs and a nudge with the secondary timer masked'
     'cpu-start-3|self|step|-|-|-|eight CPUs and return of all startup frames'
@@ -463,6 +468,7 @@ fi
 qemu_pid=""
 watchdog_pid=""
 peer_pid=""
+private_fixture_dir=""
 stop_background() {
     if [[ -n "$watchdog_pid" ]]; then
         pkill -P "$watchdog_pid" 2>/dev/null || true
@@ -473,6 +479,11 @@ stop_background() {
     if [[ -n "$qemu_pid" ]]; then
         kill "$qemu_pid" 2>/dev/null || true
         qemu_pid=""
+    fi
+    if [[ -n "$private_fixture_dir" ]]; then
+        rm -f "$private_fixture_dir/fixture.img"
+        rmdir "$private_fixture_dir"
+        private_fixture_dir=""
     fi
 }
 trap stop_background EXIT
@@ -490,9 +501,15 @@ has_network() {
 # Attaches the loaded session's data disk: sets `data_disk_args`.
 attach_data_disk() {
     local image=$1 disk="target/test-disk-$case.img"
-    if [[ "$session_disk" == fat ]]; then
-        disk=target/test-fat-disk.img
-    fi
+    case "$session_disk" in
+        fat) disk=target/test-fat-disk.img ;;
+        linux-*)
+            local scratch="${RUNNER_TEMP:-target/tmp}"
+            mkdir -p "$scratch" || return
+            private_fixture_dir="$(mktemp -d "$scratch/axiom-linux.XXXXXXXX")" || return
+            disk="$private_fixture_dir/fixture.img"
+            ;;
+    esac
 
     prepare_data_disk "$session_disk" "$disk" "$image"
 }
@@ -712,9 +729,23 @@ run_qemu() {
         fi
     fi
     data_disk_args=()
-    if [[ "$session_disk" != - ]]; then
-        attach_data_disk "$image"
-    fi
+    case "$session_disk" in
+        linux-*)
+            local fixture_status=0
+            attach_data_disk "$image" || fixture_status=$?
+            if ((fixture_status != 0)); then
+                stop_background
+                if [[ "$session_disk" == linux-applets ]] && ((fixture_status == 3)); then
+                    fail_case "BusyBox fixture unavailable"
+                else
+                    fail_case "could not prepare Linux fixture disk (status $fixture_status)"
+                fi
+                return 0
+            fi
+            ;;
+        -) ;;
+        *) attach_data_disk "$image" ;;
+    esac
     prepare_firmware_vars "target/test-${log_arch}ovmf-vars-$session.fd"
     prepare_boot_drive "$arch" "$image"
 
@@ -742,11 +773,14 @@ run_qemu() {
             fpu-preempt | fpu-preempt-2) cpus=1 ;;
             # The creator inspects initial child memory in its thread-start return hook.
             delegate-spawn) cpus=1 ;;
+            # `tickets-stop-smp` runs the same kernel with four CPUs.
+            tickets-stop) cpus=1 ;;
             # The debug breakpoint is set in the boot CPU's registers.
             exceptions-9) cpus=1 ;;
             cpu-start-2 | cpu-start-5 | cpu-start-7 | cpu-start-8 | cpu-start-9 | cpu-start-1[0-3] | cpu-start-no-frame | udev-negative | serial-input) cpus=2 ;;
             cpu-start-6 | serial-input-2) cpus=3 ;;
             smp-lock-15) cpus=3 ;;
+            tickets-stop-smp) cpus=4 ;;
             cpu-start-late-3) cpus=6 ;;
             cpu-start-3) cpus=8 ;;
             smp-unmap-8) cpus=8 ;;
@@ -1969,8 +2003,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 23
             expect_lines '^test abi-version: 23 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.26, this kernel has 1\.25$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.25$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.27, this kernel has 1\.26$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.26$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1980,15 +2014,49 @@ check_case() {
             expect_lines '^test tickets: 11 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
-        linux-probe)
+        linux-probe | linux-applets | linux-startup | linux-io)
+            local count
+            case "$case" in
+                linux-probe) count=35 ;;
+                linux-applets) count=4 ;;
+                linux-startup) count=2 ;;
+                linux-io) count=4 ;;
+            esac
             expect_status "$status_success"
-            expect_lines '^linux-probe: .* ok$' 34
-            expect_lines '^test linux-probe: 34 checks passed$' 1
+            expect_lines "^$case: .* ok$" "$count"
+            expect_lines "^test $case: $count checks passed$" 1
             expect_lines 'KERNEL PANIC' 0
-            if ! tr -d '\r' <"$log" | awk '/^LINUX_FRAME /' |
-                cmp -s tests/compatibility/linux/probe.expected.frames -; then
-                fail_case "Linux probe frames differ from the reference"
+            if [[ "$case" == linux-startup ]] && ! awk '
+                $1 == "linux-startup" && $2 == "placement" && $4 ~ /^[0-9]+\r?$/ {
+                    if ($3 == "startup-low") { low = $4; low_seen++ }
+                    if ($3 == "startup-high") { high = $4; high_seen++ }
+                }
+                END { exit !(low_seen == 1 && high_seen == 1 && high - low == 4194304) }
+            ' "$log"; then
+                fail_case "Linux startup writes do not show a 4 MiB PIE bias difference"
             fi
+            local fixtures=tests/compatibility/linux
+            if [[ "$case" == linux-io ]]; then
+                local candidate="${log%.log}.frames"
+                tr -d '\r' <"$log" | awk '/^LINUX_FRAME /' >"$candidate"
+                if ! python3 -B "$fixtures/reference.py" compare io --axiom \
+                    "$fixtures/io.expected.frames" "$candidate"; then
+                    fail_case "Linux I/O frames differ from the reference"
+                fi
+            elif ! tr -d '\r' <"$log" | awk '/^LINUX_FRAME /' |
+                cmp -s "$fixtures/${case#linux-}.expected.frames" -; then
+                fail_case "Linux ${case#linux-} frames differ from the reference"
+            fi
+            ;;
+        tickets-stop | tickets-stop-smp)
+            local count=3
+            if ((qemu_cpus >= 4)); then
+                count=11
+            fi
+            expect_status "$status_success"
+            expect_lines '^tickets-stop: .* ok$' "$count"
+            expect_lines "^test tickets-stop: $count checks passed$" 1
+            expect_lines 'KERNEL PANIC' 0
             ;;
         tickets-negative)
             expect_status "$status_success"
@@ -2540,7 +2608,7 @@ run_session() {
 
     echo "[$session] booting $image (timeout ${timeout_secs}s)" >&2
     run_qemu "$image"
-    if [[ "$session_drive" == screen ]] && ((case_failed)); then
+    if [[ "$session_drive" == screen || "$session_disk" == linux-* ]] && ((case_failed)); then
         return 0
     fi
     if ((timed_out)); then
