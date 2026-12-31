@@ -33,5 +33,5 @@ readonly AXIOM_PROGRAMS=(
 )
 # Packages whose programs only a test case packs.
 readonly AXIOM_TEST_PACKAGES=(
-    user-devicetest user-disk-client user-disk-driver user-memtest user-threadtest
+    user-delegate-spawn user-devicetest user-disk-client user-disk-driver user-memtest user-threadtest
 )

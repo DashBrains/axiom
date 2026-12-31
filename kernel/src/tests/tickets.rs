@@ -23,12 +23,15 @@ use crate::arch::testing::{
 };
 use crate::arch::user::Registers;
 use crate::memory::Pages;
-use crate::objects::{self, ProcessState, address_space, reaper};
+use crate::objects::{self, ProcessState, ThreadLife, address_space, reaper};
 use crate::process::{self, ProgramImage, UserReturn, loader};
 use crate::scheduler::Block;
 use crate::tests::checks::Checks;
 use crate::tests::delegated::{behind, create, end, exit_info, thread_create};
-use crate::tests::hooks::{arm, registrations, resources, turns_until, waits_in, warm_up};
+use crate::tests::hooks::{
+    arm, arm_before_fault_report, hold_fault_exit, registrations, resources, turns_until, waits_in,
+    warm_up,
+};
 use crate::tests::msg::{current, handle, holds, wait_args};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};
 
@@ -63,6 +66,14 @@ pub(super) fn run() {
         (
             "server ending at each lifecycle point ends children with reason 5 first",
             server_ends_across_lifecycle,
+        ),
+        (
+            "server teardown records reason 5 when child handle sits below empty ports",
+            server_teardown_records_reason_5_over_last_handle,
+        ),
+        (
+            "action 3 on last live thread ends process in same hold while thread is held",
+            end_thread_ends_last_live_in_same_hold,
         ),
         (
             "closed port with held reaper ends children and handles post-close start",
@@ -477,6 +488,228 @@ fn server_ends_across_lifecycle() {
     }
 }
 
+fn server_teardown_records_reason_5_over_last_handle() {
+    // Pass 1: A separate launcher drops the sole process handle after the
+    // server ends, before the server's thread stops and before the port's
+    // close bit is set. Reason 5 must still win via receiver death.
+    {
+        let mut server = permitted_proxy();
+        let mut launcher = permitted_proxy();
+        let server_id = process::object_id(server.process()).expect("server id");
+        let launcher_id = process::object_id(launcher.process()).expect("launcher id");
+        let port = make_port(&mut server);
+        let port_id = behind(&server, port);
+        let port_in_launcher = objects::with_objects(|arena, _| {
+            arena.retain(port_id).expect("retain port");
+            process::with_handles_taken(arena, launcher_id, |_, handles| {
+                handles.insert(
+                    handle_table::Access::new(ObjectKind::FaultPort, WRITE),
+                    port_id,
+                )
+            })
+            .expect("launcher handles")
+        });
+
+        let child = create(&mut launcher, foreign_request(port_in_launcher, 0)).expect("child");
+        let child_id = behind(&launcher, child.process);
+
+        reaper::hold_process(Some(child_id));
+        objects::with_objects(|arena, _| process::end(arena, server_id, ProcessState::Killed));
+
+        // Do not step the reaper: the port's close bit stays unset while the
+        // launcher closes the sole handle to `child`.
+        launcher.post(syscall::CLOSE, [raw(child.process), 0, 0, 0, 0]);
+        assert!(turns_until(|| matches!(
+            process_state(child_id),
+            Some(ProcessState::Finished(UserReturn::FaultPortClosed) | ProcessState::Killed)
+        )));
+        assert_eq!(
+            process_state(child_id),
+            Some(ProcessState::Finished(UserReturn::FaultPortClosed)),
+            "last-handle drop after server end before port close bit must record reason 5"
+        );
+
+        reaper::release_held(child_id);
+        assert_eq!(launcher.finish(), Ok(0));
+        assert!(!process::is_live(child_id));
+        drop(launcher);
+        drop(server);
+    }
+
+    // Pass 2: Server holds four empty ports in slots 1..=4, the child's
+    // serving port in slot 5, and the live child's sole process handle in
+    // slot 0 (below all five receivers). During server teardown, slot 0 closes
+    // before the reaper drains the serving port, yet reason 5 must win.
+    {
+        let mut server = permitted_proxy();
+        let server_id = process::object_id(server.process()).expect("server id");
+        let placeholder_live = make_port(&mut server);
+        let _empty1 = make_port(&mut server);
+        let _empty2 = make_port(&mut server);
+        let _empty3 = make_port(&mut server);
+        let _empty4 = make_port(&mut server);
+        let port = make_port(&mut server);
+
+        server.close(placeholder_live).expect("close slot 0");
+
+        let child = create(&mut server, foreign_request(port, 0)).expect("live foreign child");
+        let child_id = behind(&server, child.process);
+
+        reaper::hold_process(Some(child_id));
+        objects::with_objects(|arena, _| process::end(arena, server_id, ProcessState::Killed));
+        assert!(turns_until(crate::scheduler::has_stopped_thread));
+
+        let mut steps = 0usize;
+        while steps < 512 && matches!(process_state(child_id), Some(ProcessState::Ready)) {
+            assert!(reaper::try_run_one_step(), "reaper progresses");
+            steps += 1;
+        }
+        assert_eq!(
+            process_state(child_id),
+            Some(ProcessState::Finished(UserReturn::FaultPortClosed)),
+            "last-handle drop after closed port must record reason 5"
+        );
+
+        reaper::release_held(child_id);
+        let mut drain = 0usize;
+        while drain < 512 && reaper::try_run_one_step() {
+            drain += 1;
+        }
+        assert!(drain < 512, "reaper drained cleanly");
+        assert!(!process::is_live(child_id));
+        drop(server);
+    }
+
+    // Pass 3: Pin an already-ended child in the reaper instead of holding an
+    // extra process handle so server teardown actually enters the last-handle
+    // branch of `drop_handle` and still preserves the earlier reason 3.
+    {
+        let mut server = permitted_proxy();
+        let server_id = process::object_id(server.process()).expect("server id");
+        let placeholder_earlier = make_port(&mut server);
+        let _empty1 = make_port(&mut server);
+        let _empty2 = make_port(&mut server);
+        let _empty3 = make_port(&mut server);
+        let _empty4 = make_port(&mut server);
+        let port = make_port(&mut server);
+
+        server.close(placeholder_earlier).expect("close slot 0");
+
+        let earlier = create(&mut server, foreign_request(port, 0)).expect("pre-ended child");
+        let earlier_id = behind(&server, earlier.process);
+
+        reaper::hold_process(Some(earlier_id));
+        assert_eq!(end(&mut server, earlier.process), Ok(0));
+        assert_eq!(process_state(earlier_id), Some(ProcessState::Killed));
+
+        objects::with_objects(|arena, _| process::end(arena, server_id, ProcessState::Killed));
+        assert!(turns_until(crate::scheduler::has_stopped_thread));
+
+        let mut steps = 0usize;
+        while steps < 512 && reaper::try_run_one_step() {
+            steps += 1;
+        }
+        assert!(steps < 512, "reaper drained server teardown");
+        assert_eq!(
+            process_state(earlier_id),
+            Some(ProcessState::Killed),
+            "earlier reason 3 must survive last-handle drop without an extra handle"
+        );
+
+        reaper::release_held(earlier_id);
+        let mut drain = 0usize;
+        while drain < 512 && reaper::try_run_one_step() {
+            drain += 1;
+        }
+        assert!(drain < 512, "reaper drained cleanly");
+        assert!(!process::is_live(earlier_id));
+        drop(server);
+    }
+}
+
+fn end_thread_ends_last_live_in_same_hold() {
+    // Hold the last live foreign thread before it reaches stop_if_marked so a
+    // timer tick cannot let the reaper finish the process behind our back.
+    // Include an unstarted sibling thread and verify the process ends with
+    // Exited(0) in the answer hold itself.
+    let mut server = permitted_proxy();
+    let port = make_port(&mut server);
+    let child = create(&mut server, foreign_request(port, 0)).expect("child");
+    let child_id = behind(&server, child.process);
+    let t1 = thread_create(&mut server, child.process, 0).expect("t1");
+    let t2 = thread_create(&mut server, child.process, 0).expect("t2");
+    let t1_id = behind(&server, t1);
+    let t1_slot = thread_slot(&server, t1);
+
+    thread_start_foreign(&mut server, t1).expect("start t1");
+    let (start, _) = receive_ready(&mut server, port);
+    assert_eq!(start.event, EVENT_START);
+
+    hold_fault_exit(Some(t1_slot));
+    let answer_rec = FaultAnswer {
+        ticket: start.ticket,
+        action: END_THREAD,
+        registers: 0,
+        size: 0,
+        reserved: 0,
+    };
+    server.write(PATH_A, &answer_rec.encode());
+    assert_eq!(
+        call_without_reaper(
+            &mut server,
+            syscall::FAULT_ANSWER,
+            [raw(port), PATH_A, 0, 0, 0],
+        ),
+        Ok(0)
+    );
+
+    // Before t1 stops and before the reaper runs, the process is already ended
+    // with Exited(0), the unstarted sibling is stopped, and process_end cannot
+    // overwrite the exit reason.
+    assert_eq!(thread_life(t1_id), Some(ThreadLife::Live));
+    assert_eq!(
+        process_state(child_id),
+        Some(ProcessState::Finished(UserReturn::Exited(0)))
+    );
+    assert_eq!(
+        call_without_reaper(&mut server, syscall::THREAD_START, [raw(t2), 0, 0, 0, 0]),
+        Err(AxiomError::NotFound)
+    );
+    assert_eq!(
+        call_without_reaper(
+            &mut server,
+            syscall::THREAD_CREATE,
+            [raw(child.process), 0, 0, 0, 0],
+        ),
+        Err(AxiomError::NotFound)
+    );
+    assert_eq!(
+        call_without_reaper(
+            &mut server,
+            syscall::PROCESS_END,
+            [raw(child.process), 0, 0, 0, 0],
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        process_state(child_id),
+        Some(ProcessState::Finished(UserReturn::Exited(0)))
+    );
+
+    hold_fault_exit(None);
+    assert_eq!(
+        server.call(
+            syscall::OBJECT_WAIT,
+            wait_args(child.process, Conditions::SETTLED, u64::MAX),
+        ),
+        holds(Conditions::SETTLED),
+    );
+    assert_eq!(
+        exit_info(&mut server, child.process),
+        Ok(ExitInfo::Exited(0))
+    );
+}
+
 fn port_close_with_held_reaper() {
     // Subcase A: `thread_start` directly after port close (before reaper runs)
     // returns 0, and the child ends with reason 5.
@@ -513,7 +746,10 @@ fn port_close_with_held_reaper() {
         assert_eq!(exit_of(child_id), Some(UserReturn::FaultPortClosed));
     }
 
-    // Subcase B, C & D: Child faults, makes int 0x80, or makes `syscall` while reaper is held after port close.
+    // Subcases B, C, and D: Close the port directly before the child enters the
+    // report hold via `int 0x80`, `syscall`, or a page fault, with the reaper
+    // held off, and verify the child's own report path ends it with reason 5
+    // before the reaper ever steps the closed port.
     for code in [
         FOREIGN_SYSCALL_LOOP,
         FOREIGN_SYSCALL_INSTR_LOOP,
@@ -521,8 +757,10 @@ fn port_close_with_held_reaper() {
     ] {
         let is_fault = code == FOREIGN_JUMP_TARGET;
         let mut server = permitted_proxy();
+        let server_id = process::object_id(server.process()).expect("server id");
         let port = make_port(&mut server);
         let child = create(&mut server, foreign_request(port, 0)).expect("child");
+        let child_id = behind(&server, child.process);
         let child_space = behind(&server, child.address_space);
         map_foreign_code(child_space, code);
         let thread = thread_create(&mut server, child.process, 0).expect("thread");
@@ -537,8 +775,6 @@ fn port_close_with_held_reaper() {
         } else {
             foreign_registers(FOREIGN_CODE, FOREIGN_STACK + user::PAGE_SIZE)
         };
-        // Resume the child without letting the reaper run, then close the port
-        // before the reaper touches the port.
         let answer_rec = FaultAnswer {
             ticket: start.ticket,
             action: RESUME,
@@ -548,6 +784,15 @@ fn port_close_with_held_reaper() {
         };
         server.write(REGISTERS, &regs.encode());
         server.write(PATH_A, &answer_rec.encode());
+        arm_before_fault_report(move || {
+            let released = objects::with_objects(|arena, _| {
+                process::with_handles_taken(arena, server_id, |arena, handles| {
+                    objects::close_handle(arena, handles, port, Some(server_id))
+                })
+                .expect("close port in report hook")
+            });
+            let _ = released.finish();
+        });
         assert_eq!(
             call_without_reaper(
                 &mut server,
@@ -556,9 +801,16 @@ fn port_close_with_held_reaper() {
             ),
             Ok(0)
         );
-        assert_eq!(
-            call_without_reaper(&mut server, syscall::CLOSE, [raw(port), 0, 0, 0, 0]),
-            Ok(0)
+        assert!(
+            turns_until(|| matches!(
+                process_state(child_id),
+                Some(ProcessState::Finished(UserReturn::FaultPortClosed))
+            )),
+            "child report path ended process with reason 5 before reaper ran"
+        );
+        assert!(
+            reaper::has_work(),
+            "closed port stays queued until reaper runs"
         );
         assert_eq!(
             server.call(
@@ -639,9 +891,16 @@ fn server_waits_for_held_child_without_reaper_work() {
     let _port2 = make_port(&mut server);
     objects::with_objects(|arena, _| process::end(arena, server_id, ProcessState::Killed));
 
-    // Let server's thread stop, then drain all reaper work.
+    // Let server's thread stop, then drain all reaper work in bounded steps.
     assert!(turns_until(crate::scheduler::has_stopped_thread));
-    while reaper::try_run_one_step() {}
+    let mut drain_steps = 0usize;
+    while drain_steps < 256 && reaper::try_run_one_step() {
+        drain_steps += 1;
+    }
+    assert!(
+        drain_steps < 256,
+        "reaper drained in bounded steps while child is held"
+    );
 
     // While child is held, neither child nor server is settled, and the reaper
     // has ZERO work on its queues (no spinning step that only looks again).
@@ -864,6 +1123,14 @@ fn server_chains_outlive_and_legacy_wait() {
     }
 
     assert_eq!(USER_LIMITS.start(), 0x1_0000);
+}
+
+fn process_state(id: ObjectId) -> Option<ProcessState> {
+    objects::with_objects(|arena, _| process::process_ref(arena, id).ok().map(|p| p.state))
+}
+
+fn thread_life(id: ObjectId) -> Option<ThreadLife> {
+    objects::with_objects(|arena, _| process::thread_ref(arena, id).ok().map(|t| t.state))
 }
 
 fn kernel_process_handle(id: ObjectId) -> Handle {

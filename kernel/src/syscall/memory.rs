@@ -43,6 +43,8 @@ pub(super) fn refused(refused: Refused, memory: &UserMemory, space: ObjectId) ->
 
 /// Gives up the CPU between two groups of a change, with no lock held.
 fn between_groups() {
+    #[cfg(feature = "test-delegate-spawn")]
+    crate::tests::delegate_spawn::between_map_groups();
     scheduler::yield_now();
     #[cfg(feature = "thread-hooks")]
     crate::tests::hooks::between_groups();

@@ -1,4 +1,5 @@
-//! Receiving and answering native user faults (ADR 0050).
+//! Receiving and answering user faults, foreign starts, and foreign system
+//! calls (ADR 0050).
 
 use abi::arch::x86_64::Registers;
 use abi::fault::{END_THREAD, FaultAnswer, FaultReport, PASS, RESUME};
@@ -22,8 +23,9 @@ pub fn fault_port_create() -> Result<OwnedHandle, AxiomError> {
 /// # Errors
 ///
 /// `InvalidHandle`, `WrongKind`, or `AccessDenied` for a bad handle.
-/// `NotFound` if the target ended, `PeerClosed` if the port closed, or
-/// `AlreadyExists` if the target has a live binding.
+/// `NotFound` if the target ended, `Unsupported` if the target is a foreign
+/// process or thread, `PeerClosed` if the port closed, or `AlreadyExists` if
+/// the target has a live binding.
 pub fn fault_bind(
     target: Option<&OwnedHandle>,
     port: Option<&OwnedHandle>,

@@ -280,6 +280,12 @@ fn live_binding(arena: &ObjectArena, bound: Option<PortId>) -> bool {
     bound.is_some_and(|id| arena.port(id).is_some() && ::fault_port::is_open(arena, id))
 }
 
+/// Whether `process`'s bound fault port is still open.
+pub(crate) fn has_live_binding(arena: &ObjectArena, process: ObjectId) -> bool {
+    process::process_ref(arena, process)
+        .is_ok_and(|record| live_binding(arena, record.fault_binding))
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Target {
     Process(ObjectId),
@@ -297,7 +303,11 @@ impl Target {
             Self::Process(id) => (id, process::process_ref(arena, id)?.fault_binding),
             Self::Thread(id) => {
                 let thread = process::thread_ref(arena, id)?;
-                if matches!(thread.state, ThreadLife::Stopped(_)) {
+                if matches!(thread.state, ThreadLife::Stopped(_))
+                    || (thread.is_foreign
+                        && thread.state == ThreadLife::Live
+                        && scheduler::is_slot_marked(thread.slot))
+                {
                     return Err(AxiomError::NotFound);
                 }
                 (thread.process, thread.fault_binding)
@@ -379,6 +389,9 @@ pub(crate) fn report_start(registers: &mut Registers) -> bool {
 }
 
 fn report_event(event: StopEvent, registers: &mut Registers) -> bool {
+    #[cfg(feature = "test-tickets")]
+    crate::tests::hooks::before_fault_report();
+
     let id = thread_id(scheduler::current_thread());
     let mut first = true;
     let mut diagnostic = None;
@@ -414,7 +427,7 @@ fn report_event(event: StopEvent, registers: &mut Registers) -> bool {
         Err(Pause::Park(Block::FaultPort { deadline: NEVER }))
     });
 
-    match result {
+    let resumed = match result {
         Ok(resumed) => {
             if let Some(diagnostic) = diagnostic {
                 diagnostic.write();
@@ -423,7 +436,12 @@ fn report_event(event: StopEvent, registers: &mut Registers) -> bool {
         }
         Err(CallError::Ended) => false,
         Err(CallError::Failed(error)) => panic!("a fault wait failed: {error:?}"),
+    };
+    #[cfg(any(feature = "test-tickets", feature = "test-tickets-negative"))]
+    if !resumed {
+        crate::tests::hooks::pause_fault_exit();
     }
+    resumed
 }
 
 enum StopOutcome {
@@ -545,67 +563,51 @@ pub(crate) fn receive(
                 .unwrap_or_else(|_| panic!("a delivered fault lost its process"));
             let thread = process::thread_ref(arena, thread_object(thread))
                 .unwrap_or_else(|_| panic!("a delivered fault lost its thread"));
-            let foreign_flag = if thread.is_foreign {
-                PROCESS_FOREIGN
-            } else {
-                0
+            let mut report = FaultReport {
+                ticket: ticket.get(),
+                process: process.label,
+                thread: thread.label,
+                address: 0,
+                instruction: 0,
+                detail: 0,
+                event: 0,
+                class: 0,
+                cause: 0,
+                access: 0,
+                flags: if thread.is_foreign {
+                    PROCESS_FOREIGN
+                } else {
+                    0
+                },
+                reserved: 0,
             };
-            let report = match event {
+            match event {
                 StopEvent::Fault(fault) => {
                     let fault = fault.exit_fault();
-                    FaultReport {
-                        ticket: ticket.get(),
-                        process: process.label,
-                        thread: thread.label,
-                        address: fault.address.unwrap_or(0),
-                        instruction: fault.instruction,
-                        detail: fault.detail,
-                        event: EVENT_FAULT,
-                        class: fault.class,
-                        cause: fault.cause,
-                        access: fault.access,
-                        flags: foreign_flag
-                            | if fault.address.is_some() {
-                                ADDRESS_VALID
-                            } else {
-                                0
-                            },
-                        reserved: 0,
+                    report.event = EVENT_FAULT;
+                    report.address = fault.address.unwrap_or(0);
+                    report.instruction = fault.instruction;
+                    report.detail = fault.detail;
+                    report.class = fault.class;
+                    report.cause = fault.cause;
+                    report.access = fault.access;
+                    if fault.address.is_some() {
+                        report.flags |= ADDRESS_VALID;
                     }
                 }
                 StopEvent::Syscall {
                     detail,
                     instruction,
-                } => FaultReport {
-                    ticket: ticket.get(),
-                    process: process.label,
-                    thread: thread.label,
-                    address: 0,
-                    instruction,
-                    detail,
-                    event: EVENT_SYSCALL,
-                    class: 0,
-                    cause: 0,
-                    access: 0,
-                    flags: foreign_flag,
-                    reserved: 0,
-                },
-                StopEvent::Start => FaultReport {
-                    ticket: ticket.get(),
-                    process: process.label,
-                    thread: thread.label,
-                    address: 0,
-                    instruction: 0,
-                    detail: 0,
-                    event: EVENT_START,
-                    class: 0,
-                    cause: 0,
-                    access: 0,
-                    flags: foreign_flag,
-                    reserved: 0,
-                },
+                } => {
+                    report.event = EVENT_SYSCALL;
+                    report.instruction = instruction;
+                    report.detail = detail;
+                }
+                StopEvent::Start => {
+                    report.event = EVENT_START;
+                }
                 StopEvent::None => panic!("a delivery has no event"),
-            };
+            }
             Ok((report, registers))
         }
     }

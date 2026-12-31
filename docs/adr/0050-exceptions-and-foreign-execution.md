@@ -144,7 +144,9 @@ have a number, so that no ticket becomes good again when the same port is bound 
 
 **When a process ends**, its ports count as closed from that hold, because each use looks at the
 state of the receiver's process too. The reaper marks them before step 3 of [the
-end](0063-delegated-process-control.md#the-end-of-a-process). **The process settles only after each
+end](0063-delegated-process-control.md#the-end-of-a-process). When a live foreign process then ends
+in teardown after its fault port has already closed, reason 5 wins over reason 3, while any reason
+recorded earlier stays. **The process settles only after each
 foreign process that was created on its ports has settled.** So a new instance of a service that waits
 for this never meets a running program of the old one. "Ended" would be too early, because a thread on
 another CPU can still run then.

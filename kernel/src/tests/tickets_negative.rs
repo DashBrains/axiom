@@ -14,23 +14,24 @@ use abi::process::{ExitInfo, Name, ProcessRequest};
 use abi::version::Version;
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, user};
 
-use crate::arch::paging::{MAX_USER_TABLES, USER_LIMITS};
+use crate::arch::paging::USER_LIMITS;
 use crate::arch::testing::{
-    FOREIGN_JUMP_TARGET, FOREIGN_SYSCALL_LOOP, NestedTask, TrapKind, TrapMode, build_trap_page,
-    check_syscall_answered_state, check_syscall_trap_registers, foreign_registers,
-    instruction_pointer, invalid_bases, syscall_answer_clear_tf, syscall_result, trap_registers,
-    with_instruction_pointer, with_jump_target,
+    EXPECTED_TRAP_RFLAGS, FOREIGN_JUMP_TARGET, FOREIGN_SYSCALL_LOOP, NestedTask, TrapKind,
+    TrapMode, build_trap_page, check_syscall_answered_state, check_syscall_trap_registers,
+    foreign_registers, instruction_pointer, invalid_bases, saved_flags, syscall_answer_clear_tf,
+    syscall_result, trap_registers, with_instruction_pointer, with_jump_target,
 };
 use crate::arch::user::Registers;
 use crate::memory::Pages;
-use crate::objects::{self, address_space};
+use crate::objects::{self, ProcessState, ThreadLife, address_space};
 use crate::process;
 use crate::tests::checks::Checks;
 use crate::tests::delegated::{
     REQUEST, behind, create, end, exit_info, install_args, thread_create,
 };
 use crate::tests::hooks::{
-    MappingPause, hold_mapping_at, mapping_is_held, registrations, resources, turns_until, warm_up,
+    MappingPause, hold_fault_exit, hold_mapping_at, mapping_is_held, registrations, resources,
+    turns_until, warm_up,
 };
 use crate::tests::msg::{copying, current, handle, holds, moving, wait_args};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};
@@ -246,6 +247,18 @@ fn no_handles_and_refusal_order() {
     server.close(closed_port).expect("close receiver");
 
     let child = create(&mut server, foreign_request(port)).expect("foreign child");
+    let child_id = behind(&server, child.process);
+    let table_capacity = objects::with_objects(|arena, _| {
+        process::process_ref(arena, child_id)
+            .expect("foreign process")
+            .handles
+            .stats()
+            .capacity
+    });
+    assert_eq!(
+        table_capacity, 0,
+        "foreign process must allocate zero handle slots"
+    );
     let port_copy = handle(
         server
             .call(
@@ -331,13 +344,13 @@ fn no_handles_and_refusal_order() {
         answer(&mut server, (other_port, start.ticket), (RESUME, None)),
         Err(AxiomError::NotFound)
     );
-    // Void ticket with foreign-range rip -> NotFound (row 7 before row 9).
-    let foreign_regs = foreign_registers(0x2000_0000_0000, 0);
+    // Void ticket with out-of-range rip -> NotFound (row 7 before row 9).
+    let out_of_range_regs = foreign_registers(ABOVE_FOREIGN_END, 0);
     assert_eq!(
         answer(
             &mut server,
             (port, start.ticket + 1),
-            (RESUME, Some(foreign_regs))
+            (RESUME, Some(out_of_range_regs))
         ),
         Err(AxiomError::NotFound)
     );
@@ -419,7 +432,20 @@ fn no_handles_and_refusal_order() {
         );
     }
 
-    // Valid answer (END_THREAD) works, and answering the same ticket twice -> NotFound.
+    // Action 3 on one of two live foreign threads: while the answered thread is
+    // held before it stops and the second thread keeps the process live,
+    // thread_start(t, 0) and fault_bind(t, ..) return NotFound, nonzero pointer
+    // still returns InvalidArgument first, and thread_wait/object_wait still wait.
+    let sibling = thread_create(&mut server, child.process, 0).expect("sibling");
+    assert_eq!(thread_start_foreign(&mut server, sibling), Ok(0));
+    let (sibling_start, _) = receive_ready(&mut server, port);
+    assert_eq!(sibling_start.event, EVENT_START);
+
+    let thread_id = behind(&server, thread);
+    let thread_slot = objects::with_objects(|arena, _| {
+        process::thread_ref(arena, thread_id).expect("thread").slot
+    });
+    hold_fault_exit(Some(thread_slot));
     assert_eq!(
         answer(&mut server, (port, start.ticket), (END_THREAD, None)),
         Ok(0)
@@ -427,6 +453,59 @@ fn no_handles_and_refusal_order() {
     assert_eq!(
         answer(&mut server, (port, start.ticket), (END_THREAD, None)),
         Err(AxiomError::NotFound)
+    );
+    objects::with_objects(|arena, _| {
+        assert_eq!(
+            process::thread_ref(arena, thread_id).expect("thread").state,
+            ThreadLife::Live
+        );
+        assert_eq!(
+            process::process_ref(arena, child_id)
+                .expect("process")
+                .state,
+            ProcessState::Running
+        );
+    });
+    assert_eq!(
+        server.call(syscall::THREAD_START, [raw(thread), PATH_A, 0, 0, 0]),
+        Err(AxiomError::InvalidArgument)
+    );
+    assert_eq!(
+        thread_start_foreign(&mut server, thread),
+        Err(AxiomError::NotFound)
+    );
+    for bound in [raw(other_port), 0] {
+        assert_eq!(
+            server.call(syscall::FAULT_BIND, [raw(thread), bound, 0, 0, 0]),
+            Err(AxiomError::NotFound)
+        );
+    }
+    assert_eq!(
+        server.call(syscall::THREAD_WAIT, [raw(thread), 0, PATH_A, 0, 0]),
+        Err(AxiomError::TimedOut)
+    );
+    assert_eq!(
+        server.call(
+            syscall::OBJECT_WAIT,
+            wait_args(thread, Conditions::SETTLED, 0),
+        ),
+        Err(AxiomError::TimedOut)
+    );
+
+    hold_fault_exit(None);
+    assert_eq!(
+        server.call(syscall::THREAD_WAIT, [raw(thread), u64::MAX, PATH_A, 0, 0]),
+        Ok(0)
+    );
+
+    // End the remaining sibling thread so the foreign process settles with Exited(0).
+    assert_eq!(
+        answer(
+            &mut server,
+            (port, sibling_start.ticket),
+            (END_THREAD, None)
+        ),
+        Ok(0)
     );
 
     // Wait for child to settle, then check post-end refusals:
@@ -460,7 +539,6 @@ fn no_handles_and_refusal_order() {
     // handle still exists. `thread_start` with nonzero pointer must STILL return
     // InvalidArgument (the foreign mark lives on the thread), while pointer 0
     // returns NotFound.
-    let child_id = behind(&server, child.process);
     server.close(child.process).expect("close child");
     assert!(!process::is_live(child_id), "foreign process is gone");
     assert_eq!(
@@ -514,22 +592,62 @@ fn space_limits_and_register_bounds() {
         );
     }
 
-    // Fill the foreign space to 514 private tables so one more 2-table operation
-    // needs table 516 (MAX_USER_TABLES = 515) and returns OutOfMemory cleanly.
-    // Reserve a 3-page range and back its middle page with no-access mapping first.
-    let probe_base = 127u64 << 39;
+    // Independently check the documented 515-table limit: an operation taking
+    // table 515 succeeds, and one needing table 516 returns OutOfMemory cleanly.
+    const EXPECTED_MAX_TABLES: u64 = 515;
+    let fill_to_514 = |space_obj| {
+        let root = objects::with_objects(|arena, _| {
+            arena
+                .get(space_obj)
+                .expect("space")
+                .as_address_space()
+                .expect("live")
+                .root()
+        });
+        // Root (1) + PD[0][0] (L3 + L2 + L1 = 3 -> 4) + PD[1][0] (L2 + L1 = 2 -> 6)
+        // + 508 more single L1 tables in PD[0][1..=508] = 514 tables.
+        // PD[0][509], PD[0][510], and PD[0][511] each need exactly one L1 table.
+        for addr in [1u64 << 39, (1u64 << 39) + (1u64 << 30)] {
+            let span = mapping_table::Span::new(addr, PAGE).expect("span");
+            crate::memory::prepare_user_range(
+                crate::arch::paging::UserRange { root, span },
+                || Ok::<(), AxiomError>(()),
+            )
+            .expect("prepare base");
+        }
+        let mut tables = 6u64;
+        let mut l1 = 1u64;
+        while tables < EXPECTED_MAX_TABLES - 1 {
+            let addr = (1u64 << 39) + (l1 << 21);
+            let span = mapping_table::Span::new(addr, PAGE).expect("span");
+            crate::memory::prepare_user_range(
+                crate::arch::paging::UserRange { root, span },
+                || Ok::<(), AxiomError>(()),
+            )
+            .expect("prepare l1");
+            tables += 1;
+            l1 += 1;
+        }
+        assert_eq!(tables, EXPECTED_MAX_TABLES - 1);
+    };
+
+    // Case 1: map takes table 515 and succeeds; next 1-table map and 1-table
+    // protect each need table 516 and fail with unchanged resources.
+    let slot_515 = (1u64 << 39) + (509u64 << 21);
+    let slot_516_map = (1u64 << 39) + (510u64 << 21);
+    let slot_516_protect = (1u64 << 39) + (511u64 << 21);
     assert_eq!(
         server.call(
             syscall::ADDRESS_SPACE_RESERVE,
-            [raw(space), probe_base, 3 * PAGE, 0, 0],
+            [raw(space), slot_516_protect, 3 * PAGE, 0, 0],
         ),
-        Ok(probe_base)
+        Ok(slot_516_protect)
     );
     let no_access_map = MapRequest {
         object: raw(mem),
         offset: 0,
         length: PAGE,
-        address: probe_base + PAGE,
+        address: slot_516_protect + PAGE,
         permissions: Permissions::NONE.bits(),
         maximum: Permissions::READ_WRITE.bits(),
         flags: abi::memory::MAP_IN_RESERVED,
@@ -538,79 +656,42 @@ fn space_limits_and_register_bounds() {
     server.write(PATH_A, &no_access_map.encode());
     assert_eq!(
         server.call(syscall::ADDRESS_SPACE_MAP, [raw(space), PATH_A, 0, 0, 0]),
-        Ok(probe_base + PAGE)
+        Ok(slot_516_protect + PAGE)
     );
+    fill_to_514(space_id);
 
-    // Prepare 513 tables across PML4 entries 1..=126 (each fresh PML4 entry adds 3
-    // tables: PDPT + PD + PT; 1 + 126*3 = 379, then add 135 more L1/L2 tables).
-    let root = objects::with_objects(|arena, _| {
-        arena
-            .get(space_id)
-            .expect("space")
-            .as_address_space()
-            .expect("live")
-            .root()
-    });
-    let mut tables_added = 1u64; // root already counts as 1
-    let mut slot_l4 = 1u64;
-    while tables_added + 3 < MAX_USER_TABLES && slot_l4 < 126 {
-        let addr = slot_l4 << 39;
-        let span = mapping_table::Span::new(addr, PAGE).expect("span");
-        crate::memory::prepare_user_range(crate::arch::paging::UserRange { root, span }, || {
-            Ok::<(), AxiomError>(())
-        })
-        .expect("prepare l4");
-        tables_added += 3;
-        slot_l4 += 1;
-    }
-    let mut l2 = 1u64;
-    while tables_added + 2 < MAX_USER_TABLES {
-        let addr = (1u64 << 39) + (l2 << 30);
-        let span = mapping_table::Span::new(addr, PAGE).expect("span");
-        crate::memory::prepare_user_range(crate::arch::paging::UserRange { root, span }, || {
-            Ok::<(), AxiomError>(())
-        })
-        .expect("prepare l2");
-        tables_added += 2;
-        l2 += 1;
-    }
-    let mut l1 = 1u64;
-    while tables_added < MAX_USER_TABLES - 1 {
-        let addr = (1u64 << 39) + (l1 << 21);
-        let span = mapping_table::Span::new(addr, PAGE).expect("span");
-        crate::memory::prepare_user_range(crate::arch::paging::UserRange { root, span }, || {
-            Ok::<(), AxiomError>(())
-        })
-        .expect("prepare l1");
-        tables_added += 1;
-        l1 += 1;
-    }
-    assert_eq!(tables_added, MAX_USER_TABLES - 1);
-
-    let before_over = resources();
-    // Map at fresh PML4 entry 126 needs 3 tables (would reach 517 > 515) -> OutOfMemory.
-    let over_map = MapRequest {
+    let map_515 = MapRequest {
         object: raw(mem),
         offset: 0,
         length: PAGE,
-        address: 126u64 << 39,
+        address: slot_515,
         permissions: Permissions::READ_WRITE.bits(),
         maximum: Permissions::READ_WRITE.bits(),
         flags: 0,
         reserved: 0,
+    };
+    server.write(PATH_A, &map_515.encode());
+    assert_eq!(
+        server.call(syscall::ADDRESS_SPACE_MAP, [raw(space), PATH_A, 0, 0, 0]),
+        Ok(slot_515)
+    );
+
+    let before_over = resources();
+    let over_map = MapRequest {
+        address: slot_516_map,
+        ..map_515
     };
     server.write(PATH_A, &over_map.encode());
     assert_eq!(
         server.call(syscall::ADDRESS_SPACE_MAP, [raw(space), PATH_A, 0, 0, 0]),
         Err(AxiomError::OutOfMemory)
     );
-    // Protect of reserved no-access mapping at PML4 entry 127 needs 3 tables -> OutOfMemory.
     assert_eq!(
         server.call(
             syscall::ADDRESS_SPACE_PROTECT,
             [
                 raw(space),
-                probe_base + PAGE,
+                slot_516_protect + PAGE,
                 PAGE,
                 Permissions::READ.bits().into(),
                 0,
@@ -621,11 +702,61 @@ fn space_limits_and_register_bounds() {
     assert_eq!(
         resources(),
         before_over,
-        "refused table allocations leaked nothing"
+        "refused 516th table allocations leaked nothing"
     );
     assert_eq!(end(&mut server, child.process), Ok(0));
     server.close(child.process).expect("close child");
     server.close(space).expect("close space");
+
+    // Case 2: protect of a reserved no-access mapping takes table 515 and
+    // succeeds; a subsequent 1-table map needs table 516 and returns OutOfMemory.
+    let child_p = create(&mut server, foreign_request(port)).expect("child_p");
+    let space_p = child_p.address_space;
+    let space_p_id = behind(&server, space_p);
+    assert_eq!(
+        server.call(
+            syscall::ADDRESS_SPACE_RESERVE,
+            [raw(space_p), slot_515, 3 * PAGE, 0, 0],
+        ),
+        Ok(slot_515)
+    );
+    let no_access_515 = MapRequest {
+        address: slot_515 + PAGE,
+        ..no_access_map
+    };
+    server.write(PATH_A, &no_access_515.encode());
+    assert_eq!(
+        server.call(syscall::ADDRESS_SPACE_MAP, [raw(space_p), PATH_A, 0, 0, 0]),
+        Ok(slot_515 + PAGE)
+    );
+    fill_to_514(space_p_id);
+    assert_eq!(
+        server.call(
+            syscall::ADDRESS_SPACE_PROTECT,
+            [
+                raw(space_p),
+                slot_515 + PAGE,
+                PAGE,
+                Permissions::READ.bits().into(),
+                0,
+            ],
+        ),
+        Ok(0)
+    );
+    let before_over_p = resources();
+    server.write(PATH_A, &over_map.encode());
+    assert_eq!(
+        server.call(syscall::ADDRESS_SPACE_MAP, [raw(space_p), PATH_A, 0, 0, 0]),
+        Err(AxiomError::OutOfMemory)
+    );
+    assert_eq!(
+        resources(),
+        before_over_p,
+        "refused 516th table after protect leaked nothing"
+    );
+    assert_eq!(end(&mut server, child_p.process), Ok(0));
+    server.close(child_p.process).expect("close child_p");
+    server.close(space_p).expect("close space_p");
 
     // Register bounds: jump to 2^46 + 0x1000.
     let child2 = create(&mut server, foreign_request(port)).expect("child2");
@@ -732,6 +863,19 @@ fn trap_matrix_foreign_and_native() {
     }
 }
 
+/// `int1` raises a debug trap (vector 1) behind it. QEMU 8.2.2 takes it for an
+/// invalid instruction (vector 6), at its own address.
+fn is_int1(report: &FaultReport, trap: u64, next: u64) -> bool {
+    let seen = (
+        report.event,
+        report.class,
+        report.detail,
+        report.instruction,
+    );
+
+    seen == (EVENT_FAULT, 6, 1, next) || seen == (EVENT_FAULT, 3, 6, trap)
+}
+
 fn check_foreign_trap(kind: TrapKind, mode: TrapMode) {
     let mut server = permitted_proxy();
     let port = make_port(&mut server);
@@ -771,14 +915,15 @@ fn check_foreign_trap(kind: TrapKind, mode: TrapMode) {
 
     let (mut report, mut saved) = receive_ready(&mut server, port);
     // Per tests.md, QEMU 8.2.2 may deliver a single-step #DB right after `mov ss`
-    // at `trap_addr` before executing the trap instruction. Accept and continue.
-    // Resuming from that fault clears kernel-owned `NT` before `syscall` runs.
+    // at `trap_addr` before executing the trap instruction (including `int1`,
+    // whose own trap reports `next_addr`). Accept and continue. Resuming from
+    // that fault clears kernel-owned `NT` before `syscall` runs.
     let mut saw_mov_ss_step = false;
     if mode == TrapMode::MovSs
         && report.event == EVENT_FAULT
         && report.class == 6
+        && report.detail == 1
         && report.instruction == trap_addr
-        && kind != TrapKind::Int1
     {
         saw_mov_ss_step = true;
         assert_eq!(
@@ -796,6 +941,13 @@ fn check_foreign_trap(kind: TrapKind, mode: TrapMode) {
         mode
     );
     assert_eq!(report.flags & PROCESS_FOREIGN, PROCESS_FOREIGN);
+    assert_eq!(
+        saved_flags(&saved),
+        EXPECTED_TRAP_RFLAGS,
+        "foreign {} ({:?}) preserved every user flag and fixed kernel flags",
+        kind.name(),
+        mode
+    );
     match kind {
         TrapKind::Int80 => {
             assert_eq!(
@@ -865,12 +1017,13 @@ fn check_foreign_trap(kind: TrapKind, mode: TrapMode) {
                 );
                 let (step, step_regs) = receive_ready(&mut server, port);
                 assert_eq!(
-                    (step.event, step.class, step.instruction),
-                    (EVENT_FAULT, 6, next_addr + 1)
+                    (step.event, step.class, step.detail, step.instruction),
+                    (EVENT_FAULT, 6, 1, next_addr + 1)
                 );
                 // Clearing TF and answering with custom rcx/r11 runs
-                // `pushfq; pop rbx; ud2`, verifying AC/DF/IF stay set, NT/TF
-                // are clear, and the thread sees the answered rcx and r11.
+                // `pushfq; pop rbx; ud2`, verifying all nine remaining user
+                // flags stay set, NT/TF/IOPL are clear, and the thread sees
+                // the answered rcx and r11.
                 let updated = syscall_answer_clear_tf(step_regs);
                 assert_eq!(
                     answer(&mut server, (port, step.ticket), (RESUME, Some(updated))),
@@ -878,8 +1031,8 @@ fn check_foreign_trap(kind: TrapKind, mode: TrapMode) {
                 );
                 let (ud, ud_regs) = receive_ready(&mut server, port);
                 assert_eq!(
-                    (ud.event, ud.class, ud.instruction),
-                    (EVENT_FAULT, 3, next_addr + 3)
+                    (ud.event, ud.class, ud.detail, ud.instruction),
+                    (EVENT_FAULT, 3, 6, next_addr + 3)
                 );
                 check_syscall_answered_state(&ud_regs);
                 report = ud;
@@ -905,16 +1058,20 @@ fn check_foreign_trap(kind: TrapKind, mode: TrapMode) {
         }
         TrapKind::Int3 => {
             assert_eq!(
-                (report.event, report.class, report.instruction),
-                (EVENT_FAULT, 6, next_addr),
+                (
+                    report.event,
+                    report.class,
+                    report.detail,
+                    report.instruction
+                ),
+                (EVENT_FAULT, 6, 3, next_addr),
                 "foreign int3 ({mode:?})"
             );
         }
         TrapKind::Int1 => {
-            assert_eq!(
-                (report.event, report.class),
-                (EVENT_FAULT, 6),
-                "foreign int1 ({mode:?})"
+            assert!(
+                is_int1(&report, trap_addr, next_addr),
+                "foreign int1 ({mode:?}): {report:?}"
             );
         }
     }
@@ -983,7 +1140,7 @@ fn check_native_trap(kind: TrapKind, mode: TrapMode) {
         Ok(0)
     );
     let (bp, _) = receive_ready(&mut monitor, port);
-    assert_eq!((bp.event, bp.class), (EVENT_FAULT, 6));
+    assert_eq!((bp.event, bp.class, bp.detail), (EVENT_FAULT, 6, 3));
 
     let ports_before = objects::stats().live(ObjectKind::FaultPort);
     let regs = trap_registers(
@@ -1001,8 +1158,8 @@ fn check_native_trap(kind: TrapKind, mode: TrapMode) {
     if mode == TrapMode::MovSs
         && report.event == EVENT_FAULT
         && report.class == 6
+        && report.detail == 1
         && report.instruction == trap_addr
-        && kind != TrapKind::Int1
     {
         saw_mov_ss_step = true;
         assert_eq!(
@@ -1016,6 +1173,13 @@ fn check_native_trap(kind: TrapKind, mode: TrapMode) {
         report.flags & PROCESS_FOREIGN,
         0,
         "native fault lacks foreign flag"
+    );
+    assert_eq!(
+        saved_flags(&saved),
+        EXPECTED_TRAP_RFLAGS,
+        "native {} ({:?}) preserved every user flag and fixed kernel flags",
+        kind.name(),
+        mode
     );
     match kind {
         TrapKind::Int80 => {
@@ -1092,13 +1256,22 @@ fn check_native_trap(kind: TrapKind, mode: TrapMode) {
         TrapKind::Int3 => {
             assert_eq!(objects::stats().live(ObjectKind::FaultPort), ports_before);
             assert_eq!(
-                (report.event, report.class, report.instruction),
-                (EVENT_FAULT, 6, next_addr)
+                (
+                    report.event,
+                    report.class,
+                    report.detail,
+                    report.instruction
+                ),
+                (EVENT_FAULT, 6, 3, next_addr),
+                "native int3 ({mode:?})"
             );
         }
         TrapKind::Int1 => {
             assert_eq!(objects::stats().live(ObjectKind::FaultPort), ports_before);
-            assert_eq!((report.event, report.class), (EVENT_FAULT, 6));
+            assert!(
+                is_int1(&report, trap_addr, next_addr),
+                "native int1 ({mode:?}): {report:?}"
+            );
         }
     }
 
