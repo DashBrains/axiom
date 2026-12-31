@@ -42,7 +42,7 @@ lock_order! {
     Scheduler: 70,
     /// `process::usermode::KERNEL_STACKS_USED`
     KernelStacks: 70,
-    /// `objects::reaper::WORK`
+    /// `objects::reaper::WORK`, `objects::wait_set::CLOSED`, and `objects::fault_port::WORK`
     Reaper: 70,
     /// A lock that only test kernels have
     #[cfg(feature = "qemu-test")]

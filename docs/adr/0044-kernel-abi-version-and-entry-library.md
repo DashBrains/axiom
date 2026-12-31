@@ -17,6 +17,7 @@ says what exists.
 | Part | Built by |
 | --- | --- |
 | Version constant, program note, loader check, provisional numbers | Memory objects and mappings, Mechanisms stage |
+| Native fault ports, calls 112 to 115 | Built in ABI 1.22, see [ADR 0050](0050-exceptions-and-foreign-execution.md) |
 | Routing of a foreign program's traps, see [ADR 0050](0050-exceptions-and-foreign-execution.md) | First static Linux program, Mechanisms stage |
 | Entry library, `console_write`, and the candidate | Kernel interface candidate, Service boundary stage |
 | New source for `time` | Move of the clock to a service, Service boundary stage |
@@ -287,9 +288,13 @@ migrate a program.
 **Console.** The general `read` and `write` calls go at the break. The candidate
 has `console_write(console, pointer, length)`, which needs a `Console` handle
 with `WRITE`. It sends all of up to 1,024 bytes to the kernel's serial output and
-returns the length, or it returns an error and sends nothing. There is no call
-to read input. A user-space serial driver supplies input, and ordinary programs
-use channels for both directions.
+returns the length, or it returns an error and sends nothing. The candidate sends
+ordinary input through a user-space serial driver and channels. ABI 1.23 implements
+the ownership handoff. The kernel keeps output and line settings, and the process that
+holds the serial interrupt receives input through a mediated row. The existing console
+calls can still drain input that the kernel buffered, and the kernel takes the receiver
+back when that interrupt handle closes. Only test images hand out the grant today.
+[Serial input ownership](0060-device-access-from-user-space.md#the-serial-port)
 
 ## Calls that need no handle
 
@@ -368,7 +373,6 @@ Linux gives programs a kernel library with versioned symbols, see
 | Decision | Owner | Deadline |
 | --- | --- | --- |
 | Native trap instruction on x86-64 | Candidate work, from the measurements | In the candidate |
-| How the kernel and a user-space driver share one serial port | Device access from user space | Before the candidate |
 
 ADR 0061 has settled the clocks and their object, their resolution, system sleep,
 and what becomes of `wait_any` and `channel_wait`. The second one is gone.

@@ -61,8 +61,11 @@ milestone completes a release horizon.
 
 ## Regression checks
 
-Run `tools/ci.sh all` for each milestone. CI runs the same checks in
-Ubuntu 24.04 jobs, and a fourth job for the release cases:
+Run `tools/ci.sh all` for each milestone. CI runs the same checks on
+Ubuntu 24.04 and adds release QEMU runs. Both QEMU profiles run as three
+parallel parts (`1/3`, `2/3`, `3/3`), and the `QEMU tests` and
+`QEMU tests (release)` jobs fail unless all three parts of their profile
+succeed:
 
 - `tools/ci.sh checks` runs the layout and rule 8 check, `cargo fmt --all --check`,
   `shellcheck` on `tools/*.sh` and the ext4 fixture scripts,
@@ -93,10 +96,11 @@ Ubuntu 24.04 jobs, and a fourth job for the release cases:
   wrap tests use fewer requests there, the simulated block disk is smaller, and
   the heap tests use fewer sizes and rounds. `program-heap` adds about half a
   minute.
-- `tools/ci.sh qemu` runs all x86-64 cases and the three ARM64 cases.
-  Cases have guest success and failure criteria and a host timeout.
-- `tools/ci.sh qemu-release` runs the same cases against release builds.
-  `tools/ci.sh all` leaves it out.
+- `tools/ci.sh qemu [N/M]` runs all x86-64 cases and the three ARM64 cases,
+  or shard `N` of `M` when `N/M` is given. Cases have guest success and
+  failure criteria and a host timeout.
+- `tools/ci.sh qemu-release [N/M]` runs the same cases against release
+  builds, or shard `N` of `M`. `tools/ci.sh all` leaves it out.
 
 Also run `tools/ci.sh qemu-release` and repeat `tools/ci.sh all` in an
 Ubuntu 24.04 container with the CI packages `qemu-system-x86`, `ovmf`,
@@ -125,9 +129,12 @@ the release of a reference failed, because then something dropped it twice.
 The network cases use UDP ports
 47201 for QEMU and 47202 for `netpeer`. Set `AXIOM_NET_PORT` to move the pair
 to that port and the next one for parallel runs. `tools/qemu-env.sh` reads it
-for both the test runner and `tools/run-qemu.sh --net`. Use separate
-checkouts for simultaneous runs. Images, logs, and FIFOs use fixed paths
-within each checkout.
+for both the test runner and `tools/run-qemu.sh --net`. Use separate checkouts
+for simultaneous runs. Images, logs, and FIFOs use fixed paths within each
+checkout. Pass `--shard N/M` to `tools/test-serial.sh` (with `1 <= N <= M`) to
+run every `M`-th case of the full list starting at the `N`-th in table order. It
+works with `--release` and `--arch`, cannot be combined with named cases, and
+prints how many of all cases ran on the last line.
 
 ### Delegated process cases
 
@@ -138,7 +145,20 @@ precedes publication, and build a child from a shared memory object through the
 runtime. They install a channel reader with a queued byte before starting the child,
 race an install against a start, and check that a move removes wait set entries and
 wakes a sibling. The runner also checks that the kernel prints the full process and
-thread names on a fault.
+thread names when an unhandled fault ends the process.
+
+### Fault-port cases
+
+Run `tools/test-serial.sh exceptions` to exercise the fault
+calls in ring 3. The first boot of `exceptions` runs a program with a handler
+that maps 16 pages of a stopped thread's stack. The thread retries each
+store with its general registers, flags, segment bases, and vector register
+preserved. The runner checks that these faults leave no diagnostic.
+The tenth boot reuses the same kernel image and reports its checks as
+`fault-negative`. It checks refusal order, tickets, reaper work, readable
+and closed waits, process teardown with 31 stopped threads, and delivery
+across changes of a mapping. It can advance the reaper one step at a time
+to check the order of turns without concurrent CPUs.
 
 ### Wide address-space checks
 
@@ -195,6 +215,16 @@ made-up device and clock, and holds the tests of every check.
 Run `tools/test-serial.sh udev-reset udev-stop udev-restart udev-blk udev-driver udev-set udev-negative` to exercise the
 calls for devices through ring 3. The cases have the two disks of `device-reset`. The first one has an
 MSI-X table of 12 entries, which is more than the 8 interrupts that a device can have.
+`udev-negative` adds a second transitional disk for direct I/O checks. Its
+ring-3 proxy reads a real VirtIO register immediately after opening its BAR.
+It also checks isolation on a direct switch between two drivers, access widths
+at the boundary, revocation on the return from a stop, and disjoint ranges
+sharing one bitmap byte. The host sends 300 bytes through COM1 during the
+same boot. Loopback gives real bytes to the handoff tests. Injected UART
+line-status bits exercise error handling on the normal and emergency output
+paths. The restart case loads an open range immediately before the reboot
+code must disable the map.
+
 `udev-negative` also has a VirtIO entropy device that says it is one of several
 functions. It could be reset, so only its group keeps it from being assigned. Another one
 sits on the root bus, where QEMU gives it no reset. The feature

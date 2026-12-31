@@ -449,7 +449,7 @@ pub(crate) fn peer_has_reader(arena: &ObjectArena, end: &Endpoint) -> bool {
 }
 
 /// Copying an endpoint can never make a second reader.
-pub(crate) fn check_copy(
+pub(crate) fn check_channel_copy(
     arena: &ObjectArena,
     id: ObjectId,
     rights: Rights,
@@ -506,7 +506,7 @@ pub(crate) fn withdraw_rights(arena: &mut ObjectArena, id: ObjectId, rights: Rig
 /// asks for: tells those who watch for it, and detaches the queue if the handle had
 /// `READ`.
 ///
-/// A new channel end has at most one handle with `READ`. [`check_copy`] refuses a
+/// A new channel end has at most one handle with `READ`. [`check_channel_copy`] refuses a
 /// second one, and a move takes the right along. So the queue belongs to whoever
 /// closes that handle. That the end has no reader does not say so: other handles to
 /// it can close between [`withdraw_rights`] and this call.

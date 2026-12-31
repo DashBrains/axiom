@@ -43,7 +43,7 @@ pub(super) fn duplicate(process: ObjectId, handle: u64, rights: u64) -> Result<u
         check_rights(arena, process, rights)?;
         let (_, held, object) = handles.resolve(handle)?;
         let rights = process::copied_rights(process::version(arena, process)?, held, rights);
-        ipc::check_copy(arena, object, rights)?;
+        objects::check_copy(arena, object, rights)?;
         let copy = handles.duplicate(handle, rights)?;
         if let Err(error) = arena.retain(object) {
             undo_insert(handles, copy);

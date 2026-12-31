@@ -34,11 +34,11 @@
 //! [`Block::Interrupt`]: crate::scheduler::Block::Interrupt
 
 use abi::conditions::Conditions;
-use abi::device::{DeviceState, RIGHTS};
+use abi::device::{DeviceState, RIGHTS, SERIAL_INTERRUPT, SERIAL_READ};
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use handle_table::Access;
 use object_arena::ObjectId;
-use pci::PageRefusal;
+use pci::{PageRefusal, PortRefusal};
 use wait_set::Watchers;
 
 use mapping_table::Span;
@@ -47,13 +47,13 @@ use super::address_space::{self, WithdrawalStep};
 use super::memory_object::{Backing, MemoryObject, Registers};
 use super::{
     Object, ObjectArena, ProcessHandles, arena_error, conditions, drop_reference,
-    interrupt_entries, release_object, undo_insert, with_objects,
+    interrupt_entries, ports, release_object, undo_insert, with_objects,
 };
-use crate::arch::InterruptSource;
+use crate::arch::{self, InterruptSource, PortRange, serial};
 use crate::console::println;
 use crate::devices::message_interrupts::SetupError;
 use crate::devices::registry::{
-    self, AssignError, CreateError, InterruptError, OwnerError, Pin, PinError, Refusal,
+    self, AssignError, CreateError, InterruptError, OwnerError, Pin, PinError, PortsError, Refusal,
     RegistersError, Settled, StartError, Stopped, UseError,
 };
 #[cfg(feature = "device-hooks")]
@@ -70,17 +70,21 @@ pub(crate) struct Device {
     pub watchers: Watchers,
 }
 
-/// One interrupt of a device, for its driver. Its one handle never leaves the process.
+/// One interrupt source, for its driver. Its one handle never leaves the process.
 pub(crate) struct Interrupt {
-    /// The device object. This is no reference.
-    device: ObjectId,
-    address: pci::Address,
-    /// It is the source of this object as long as the device runs for `device`.
+    target: InterruptTarget,
     pub source: InterruptSource,
     /// The thread that waits, one at most, and none beside an entry.
     pub waiters: ThreadSet,
     /// The entry of a wait set, one at most ([`interrupt_entries`]).
     pub watchers: Watchers,
+}
+
+enum InterruptTarget {
+    /// The identity of the assigned device. This holds no reference.
+    Device { id: ObjectId, address: pci::Address },
+    /// Its one handle belongs to this process.
+    Serial { owner: ObjectId },
 }
 
 /// Assigns the function at `address` to a new device object, and returns a
@@ -203,7 +207,7 @@ pub(crate) fn start(arena: &ObjectArena, id: ObjectId, driver: ObjectId) -> Resu
 pub(crate) fn stop(arena: &mut ObjectArena, id: ObjectId) -> Result<(), AxiomError> {
     let device = arena.get(id).map_err(arena_error)?.as_device()?;
     let stopped = registry::stop(device.address, id);
-    end_waits(arena, &stopped);
+    close_ports_and_end_waits(arena, &stopped);
     // One look too many if no reset begins.
     scheduler::work_for_kernel_thread();
     Ok(())
@@ -211,7 +215,11 @@ pub(crate) fn stop(arena: &mut ObjectArena, id: ObjectId) -> Result<(), AxiomErr
 
 /// Tells the threads and the entries that wait for an interrupt of a device that was
 /// stopped in this hold. The sources can go to another device from now on.
-fn end_waits(arena: &mut ObjectArena, stopped: &Stopped) {
+fn close_ports_and_end_waits(arena: &mut ObjectArena, stopped: &Stopped) {
+    if let Some(assignment) = stopped.ports {
+        ports::close(arena, assignment);
+    }
+
     for &interrupt in stopped.interrupts.iter().flatten() {
         interrupt_entries::unwatch(arena, interrupt);
         conditions::changed(arena, interrupt, Conditions::READABLE);
@@ -221,8 +229,35 @@ fn end_waits(arena: &mut ObjectArena, stopped: &Stopped) {
 /// Does the same for one of the devices that the process `driver` uses. Its last
 /// thread has stopped, so it cannot start another one. Returns whether there was
 /// one. The reaper calls it, so the kernel thread is running already.
-pub(super) fn stop_one_of(driver: ObjectId) -> bool {
-    registry::stop_one_of(driver)
+pub(super) fn stop_one_of(arena: &mut ObjectArena, driver: ObjectId) -> bool {
+    let Some(stopped) = registry::stop_one_of(driver) else {
+        return false;
+    };
+    close_ports_and_end_waits(arena, &stopped);
+    true
+}
+
+/// Opens one I/O BAR for the driver in its current process.
+pub(crate) fn open_ports(
+    arena: &mut ObjectArena,
+    (id, caller): (ObjectId, ObjectId),
+    bar: u32,
+) -> Result<u16, AxiomError> {
+    let address = arena.get(id).map_err(arena_error)?.as_device()?.address;
+    let range = registry::ports((address, id), caller, bar).map_err(|error| match error {
+        PortsError::Use(error) => use_error(error),
+        PortsError::Refused(PortRefusal::NoBar) => AxiomError::NotFound,
+        PortsError::Refused(
+            PortRefusal::Range
+            | PortRefusal::UnknownPlatform
+            | PortRefusal::OtherFunction
+            | PortRefusal::Reserved,
+        ) => AxiomError::Unsupported,
+    })?;
+    let range = PortRange::new(range).ok_or(AxiomError::Unsupported)?;
+
+    ports::open(arena, (caller, id), range)?;
+    Ok(range.first())
 }
 
 /// Reads one field of configuration space for `caller`, the driver of the device
@@ -387,19 +422,11 @@ pub(crate) fn create_interrupt(
     let address = arena.get(id).map_err(arena_error)?.as_device()?.address;
     let mut made = None;
     let result = registry::create_interrupt((address, id), (caller, index), |source| {
-        let interrupt = Interrupt {
-            device: id,
-            address,
+        let (object, handle) = insert_interrupt(
+            (arena, handles),
+            InterruptTarget::Device { id, address },
             source,
-            waiters: ThreadSet::default(),
-            watchers: Watchers::EMPTY,
-        };
-        let object = arena
-            .insert(Object::Interrupt(interrupt))
-            .map_err(arena_error)?;
-        let handle = handles
-            .insert(Access::new(ObjectKind::Interrupt, Rights::READ), object)
-            .inspect_err(|_| drop_reference(arena, object))?;
+        )?;
         made = Some((source, object, handle));
         Ok(object)
     });
@@ -414,6 +441,80 @@ pub(crate) fn create_interrupt(
     // A call that fails leaves the last user of the source as it was.
     interrupt_entries::assign(source, object);
     Ok(handle)
+}
+
+fn insert_interrupt(
+    (arena, handles): (&mut ObjectArena, &mut ProcessHandles),
+    target: InterruptTarget,
+    source: InterruptSource,
+) -> Result<(ObjectId, Handle), AxiomError> {
+    let interrupt = Interrupt {
+        target,
+        source,
+        waiters: ThreadSet::default(),
+        watchers: Watchers::EMPTY,
+    };
+    let object = arena
+        .insert(Object::Interrupt(interrupt))
+        .map_err(arena_error)?;
+    let handle = handles
+        .insert(Access::new(ObjectKind::Interrupt, Rights::READ), object)
+        .inspect_err(|_| drop_reference(arena, object))?;
+
+    Ok((object, handle))
+}
+
+fn serial_owner(arena: &ObjectArena) -> Option<ObjectId> {
+    let id = interrupt_entries::user(InterruptSource::SERIAL)?;
+    let Object::Interrupt(interrupt) = arena.get(id).ok()? else {
+        return None;
+    };
+
+    match interrupt.target {
+        InterruptTarget::Serial { owner } => Some(owner),
+        InterruptTarget::Device { .. } => None,
+    }
+}
+
+/// Takes serial input from the console after the interrupt handle is installed.
+pub(crate) fn create_serial_interrupt(
+    (arena, handles): (&mut ObjectArena, &mut ProcessHandles),
+    caller: ObjectId,
+    index: u32,
+) -> Result<Handle, AxiomError> {
+    if index != SERIAL_INTERRUPT {
+        return Err(AxiomError::NotFound);
+    }
+    if serial_owner(arena).is_some() {
+        return Err(AxiomError::AlreadyExists);
+    }
+
+    let source = InterruptSource::SERIAL;
+    let (object, handle) = insert_interrupt(
+        (arena, handles),
+        InterruptTarget::Serial { owner: caller },
+        source,
+    )?;
+    interrupt_entries::assign(source, object);
+    arch::without_interrupts(serial::claim_input);
+
+    Ok(handle)
+}
+
+/// Performs one mediated read for the current owner of the serial receiver.
+pub(crate) fn read_port(
+    arena: &ObjectArena,
+    caller: ObjectId,
+    row: u32,
+) -> Result<u32, AxiomError> {
+    if serial_owner(arena) != Some(caller) {
+        return Err(AxiomError::AccessDenied);
+    }
+    if row != SERIAL_READ {
+        return Err(AxiomError::NotFound);
+    }
+
+    Ok(arch::without_interrupts(serial::read_input))
 }
 
 const fn create_error(error: CreateError) -> AxiomError {
@@ -431,7 +532,12 @@ impl Interrupt {
     /// Whether the source is still that of this object, and its mask can be written. A
     /// device leaves this state only in a hold of `OBJECTS`.
     pub(crate) fn is_running(&self) -> bool {
-        registry::state(self.address, self.device) == DeviceState::Running
+        match self.target {
+            InterruptTarget::Device { id, address } => {
+                registry::state(address, id) == DeviceState::Running
+            }
+            InterruptTarget::Serial { .. } => true,
+        }
     }
 
     /// The number of messages, if a driver has something to do: there are more than it has
@@ -474,14 +580,22 @@ pub(crate) fn acknowledge(
     Ok((source.acknowledge(seen), source))
 }
 
-/// Masks the entry of an interrupt whose last handle is about to go, if the device is
-/// still running for the same object. For any other object nothing happens. A thread that
-/// waits looks at its handle again after every close of its process.
+/// On the last interrupt handle, masks an MSI-X entry if the device still runs
+/// for that object, or returns serial input to the console. A thread that waits
+/// checks its handle again after a close in its process.
 pub(super) fn close_if_last_handle(arena: &ObjectArena, id: ObjectId) {
     if let Ok(Object::Interrupt(interrupt)) = arena.get(id)
         && arena.references(id) == Ok(1)
     {
-        registry::close_interrupt(interrupt.address, interrupt.device, id);
+        match interrupt.target {
+            InterruptTarget::Device {
+                id: device,
+                address,
+            } => {
+                registry::close_interrupt(address, device, id);
+            }
+            InterruptTarget::Serial { .. } => arch::without_interrupts(serial::return_input),
+        }
     }
 }
 
@@ -509,7 +623,7 @@ pub(super) fn drop_last_handle(arena: &mut ObjectArena, id: ObjectId) -> bool {
     }
 
     let stopped = registry::abandon(device.address, id);
-    end_waits(arena, &stopped);
+    close_ports_and_end_waits(arena, &stopped);
     if stopped.is_in_reset {
         scheduler::work_for_kernel_thread();
     }

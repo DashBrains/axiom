@@ -14,7 +14,7 @@ use super::{
     once, quick, ready,
 };
 use crate::memory;
-use crate::objects::{reaper, stats};
+use crate::objects::{reaper, stats, with_objects};
 use crate::process;
 use crate::scheduler::Block;
 use crate::tests::Counts;
@@ -293,10 +293,24 @@ pub(super) fn ended_closer(c: &mut Checks) {
             arm(1 + DONE, move || exit_beside(owner, ENDED));
             big.post_close();
             assert!(turns_until(|| has_stopped(slot)), "its thread stops");
+
+            let mut progress = alloc::vec![big.left()];
+            let mut waited_for_set = true;
+            let mut steps = 0;
+            while progress.last() != Some(&0) && steps < 100 {
+                let unsettled = with_objects(|arena, _| !process::is_settled(arena, owner));
+                waited_for_set &= unsettled && big.ends.iter().all(|&end| process::is_live(end));
+                reaper::run_one_step();
+                let left = big.left();
+                if progress.last() != Some(&left) {
+                    progress.push(left);
+                }
+                steps += 1;
+            }
             c.check("the reaper goes on where an ended thread stopped to close a set")
-                .equals(left_after_steps(big), steps_from(ENTRIES - DONE * STEP));
-            c.check("before it takes that thread")
-                .equals(has_stopped(slot), true);
+                .equals(progress, steps_from(ENTRIES - DONE * STEP));
+            c.check("before closing its watched handles or settling the process")
+                .equals(waited_for_set, true);
         },
         c,
     );

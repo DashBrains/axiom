@@ -33,6 +33,7 @@ extern crate alloc;
 mod atomic;
 mod deadline;
 mod devices;
+mod fault;
 pub mod heap;
 pub mod memory;
 mod messages;
@@ -47,6 +48,7 @@ mod wait_set;
 pub use atomic::*;
 pub use deadline::*;
 pub use devices::*;
+pub use fault::{FaultAction, fault_answer, fault_bind, fault_port_create, fault_receive};
 pub use messages::*;
 pub use objects::*;
 pub use process::{

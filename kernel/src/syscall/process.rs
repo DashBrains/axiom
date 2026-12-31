@@ -103,7 +103,7 @@ pub(super) fn spawn(
             let version = process::version(round.arena, caller)?;
             for &grant in grants {
                 let (access, id) = resolve_spawn_grant(round.handles, version, grant)?;
-                crate::ipc::check_copy(round.arena, id, access.rights)?;
+                crate::objects::check_copy(round.arena, id, access.rights)?;
             }
         }
         let present = round.memory.ready()?;
@@ -164,15 +164,24 @@ pub(super) fn wait(caller: ObjectId, process: u64, pointer: u64) -> Result<u64, 
 }
 
 /// The two optional handles are checked for existence before checking kind.
-/// Jobs and fault ports have no object kind in this version.
 fn check_context(handles: &ProcessHandles, request: ProcessRequest) -> Result<(), AxiomError> {
-    for raw in [request.job, request.fault_port] {
-        if raw != 0 {
-            handles.resolve(user_handle(raw)?)?;
-        }
+    if request.job != 0 {
+        handles.resolve(user_handle(request.job)?)?;
     }
-    if request.job != 0 || request.fault_port != 0 {
+    let port = if request.fault_port == 0 {
+        None
+    } else {
+        let handle = user_handle(request.fault_port)?;
+        handles.resolve(handle)?;
+        Some(handle)
+    };
+    if request.job != 0 {
         return Err(AxiomError::WrongKind);
+    }
+    if let Some(port) = port {
+        handles.get(port, Access::new(ObjectKind::FaultPort, Rights::WRITE))?;
+        // The kernel grants no permission to create a foreign process yet.
+        return Err(AxiomError::AccessDenied);
     }
     Ok(())
 }

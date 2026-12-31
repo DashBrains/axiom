@@ -17,8 +17,8 @@ use crate::objects::{self, PROCESS_HANDLES, reaper, with_objects};
 use crate::process::{self, UserReturn};
 use crate::scheduler::{self, ThreadState};
 use crate::tests::checks::Checks;
-use crate::tests::hooks::{has_stopped, registrations, turn, turns_until};
-use crate::tests::processes::{Link, copy_writer, hold, link};
+use crate::tests::hooks::{has_stopped, registrations, skip_turns, turn, turns_until};
+use crate::tests::processes::{Link, copy_writer, hold, id, link};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, Sibling, raw};
 use crate::tests::stop::{channel, current};
 
@@ -271,6 +271,31 @@ pub(super) fn two_in_turn(c: &mut Checks) {
         exits(victim);
     }
 
+    // Reap both stopped threads before measuring teardown turns so both
+    // processes enter the reaper list at the same stage.
+    let slots = victims.each_ref().map(Proxy::slot);
+    let [id0, id1] = victims.each_ref().map(id);
+    let mut reap_steps = 0;
+    while slots.iter().all(|&slot| has_stopped(slot)) && reap_steps < 10 {
+        reaper::run_one_step();
+        reap_steps += 1;
+    }
+    let (first, second, skipped) = if has_stopped(slots[0]) {
+        (1, 0, id1)
+    } else {
+        (0, 1, id0)
+    };
+    skip_turns(Some(skipped));
+    while slots.iter().any(|&slot| has_stopped(slot)) && reap_steps < 10 {
+        reaper::run_one_step();
+        reap_steps += 1;
+    }
+    skip_turns(None);
+    assert!(
+        slots.iter().all(|&slot| !has_stopped(slot)),
+        "both stopped threads are reaped"
+    );
+
     let mut order = Vec::new();
     let mut steps = 0;
     while order.len() < waiting.len() && steps < 100 {
@@ -285,7 +310,14 @@ pub(super) fn two_in_turn(c: &mut Checks) {
     c.check("the signals of two processes that end together alternate")
         .equals(
             order,
-            alloc::vec![(0, 0), (1, 0), (0, 1), (1, 1), (0, 2), (1, 2)],
+            alloc::vec![
+                (first, 0),
+                (second, 0),
+                (first, 1),
+                (second, 1),
+                (first, 2),
+                (second, 2),
+            ],
         );
     for (_, sibling) in &mut waiting {
         sibling.finish().expect("closed");

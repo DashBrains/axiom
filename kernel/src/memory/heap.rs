@@ -9,7 +9,9 @@
     reason = "`#[global_allocator]` generates `__rust_realloc`, whose four parameters the allocator ABI fixes"
 )]
 
+use alloc::{alloc::alloc, boxed::Box};
 use core::alloc::{GlobalAlloc, Layout};
+use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
 
 use linked_list_allocator::{Heap, hole::HoleList};
@@ -18,6 +20,7 @@ use super::frame::{FRAME_SIZE, FrameAllocator};
 use super::{MemoryError, to_usize};
 use crate::arch::paging::{KERNEL_MANAGED_START, KernelPage, KernelPageTable};
 use crate::synchronization::{Lock, LockName};
+use abi::AxiomError;
 
 /// Virtual base of the heap: the start of the kernel-managed region
 /// which the boot adapter reserves for kernel mappings. A
@@ -82,6 +85,22 @@ pub(super) fn init(
 pub(super) fn usage() -> (usize, usize) {
     let heap = ALLOCATOR.0.lock();
     (heap.size(), heap.used())
+}
+
+/// Reserves a value's heap allocation before constructing the value on the stack.
+pub(crate) fn allocate_uninit<T>() -> Result<Box<MaybeUninit<T>>, AxiomError> {
+    let layout = Layout::new::<MaybeUninit<T>>();
+    if layout.size() == 0 {
+        return Ok(Box::new_uninit());
+    }
+
+    // SAFETY: the layout has nonzero size.
+    let ptr = unsafe { alloc(layout) };
+    let ptr = NonNull::new(ptr.cast::<MaybeUninit<T>>()).ok_or(AxiomError::OutOfMemory)?;
+
+    // SAFETY: the global allocator returned this uniquely owned allocation
+    // with the layout required by the box. MaybeUninit permits its contents.
+    Ok(unsafe { Box::from_raw(ptr.as_ptr()) })
 }
 
 /// The bytes charged by the heap for a nonempty byte allocation.

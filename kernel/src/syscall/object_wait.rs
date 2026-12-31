@@ -70,6 +70,7 @@ fn block(object: &Object, deadline: u64) -> Result<Block, AxiomError> {
         Object::Channel(_) => Ok(Block::Message { deadline }),
         Object::Process(_) => Ok(Block::Process { deadline }),
         Object::Thread(_) => Ok(Block::Thread { deadline }),
+        Object::FaultPort(_) => Ok(Block::FaultPort { deadline }),
         Object::Device(_) => Ok(Block::Device { deadline }),
         Object::Console
         | Object::KernelTask
@@ -80,6 +81,7 @@ fn block(object: &Object, deadline: u64) -> Result<Block, AxiomError> {
         | Object::Directory(_)
         | Object::NetDevice(_)
         | Object::WaitSet(_)
+        | Object::MediatedPorts
         | Object::DevicesRoot
         | Object::Interrupt(_) => Err(AxiomError::WrongKind),
     }

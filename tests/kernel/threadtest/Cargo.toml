@@ -53,3 +53,9 @@ user-runtime = { path = "../../../runtime/native" }
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "user-fault-stack"
+path = "src/bin/fault_stack.rs"
+test = false
+bench = false

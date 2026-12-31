@@ -779,8 +779,8 @@ A process is primarily a container of execution resources.
 A thread is a schedulable execution context. ABI 1.7 lets a program create threads in
 its own process. No thread has a special role: the first one can leave while others
 go on, and the process ends when the last one has left. No call ends one thread from
-outside, because it could hold a lock that the others need. A fault in one thread ends
-the process for the same reason. The runtime of the programs builds threads that run a
+outside, because it could hold a lock that the others need. An unhandled fault in one
+thread ends the process for the same reason. The runtime of the programs builds threads that run a
 closure on these calls. Join can take the value and free the stack after the thread stops. A
 later spawn, join, or handle drop can free the stack of a stopped detached thread if its closure
 returned and the worker released its result. The last owner destroys the result in place. In
@@ -851,12 +851,14 @@ validation. Production launches still use `spawn`. A loader library is planned.
 It will write the handles and arguments in the start record already used by `spawn`.
 [Delegated process control](adr/0063-delegated-process-control.md)
 
-When a thread faults, the kernel reports the fault to a handler in user space.
-The handler receives the report from a fault port, with a ticket for one
-answer. It can repair the cause and resume the thread. If nobody handles the
-fault, the process ends. Native programs have no Unix signals. [Exceptions and
-foreign execution](adr/0050-exceptions-and-foreign-execution.md) has the design.
-It is not built yet, and every fault ends the program.
+ABI 1.22 lets a handler bind a fault port to a native thread or process it
+controls. A fault stops the thread and the first open binding gets the report.
+The receiver can repair the cause and resume the thread, or pass the report
+outward. Each delivery gets its own ticket. Closing the receiver or ending
+its process invalidates those tickets. The reaper moves pending and delivered
+reports onward, one process per hold. An unhandled fault ends the faulting
+process. Native programs have no Unix signals.
+[Exceptions and foreign execution](adr/0050-exceptions-and-foreign-execution.md)
 
 ### Jobs and quotas
 
@@ -1262,8 +1264,9 @@ The kernel provides controlled mechanisms for:
 - Configuring DMA mappings through an IOMMU where available.
 - Assigning each device, or each group that cannot be isolated apart, to one
   owner.
-- Granting a device's own I/O ports on x86-64. Shared or dangerous ports are
-  reached only through a mediated kernel call.
+- Granting a device's own I/O ports on x86-64. The kernel opens each checked
+  BAR only for its running driver, through the CPU's I/O permission bitmap.
+  Shared or dangerous ports require a mediated kernel call.
 
 The kernel can assign a device today, map its registers for the driver, deliver
 its interrupts, and pin memory for it. When the use ends, it takes the registers
@@ -1381,8 +1384,11 @@ The supervisor is the exception. If it dies, the system has failed.
 
 If an essential service cannot start, or fails for good later, the supervisor
 opens an emergency console. It never restarts the machine for this reason. It is an ordinary user-space program with recovery commands. It reads
-its input through a user-space serial driver. The kernel keeps its serial
-diagnostics and emergency framebuffer output.
+its input through a user-space serial driver. The kernel already supports
+the serial ownership handoff in test images. The driver reads a mediated row
+and waits on the serial interrupt when the receiver is empty. Closing the
+interrupt returns the receiver and its unread bytes to the old console.
+The kernel keeps its serial diagnostics and emergency framebuffer output.
 
 ---
 

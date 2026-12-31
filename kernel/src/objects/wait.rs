@@ -82,6 +82,12 @@ pub(crate) enum Event {
     Process,
     /// A thread stopped.
     Thread,
+    /// The receiver has a report to take.
+    FaultReadable,
+    /// The closed port has passed its stopped threads on.
+    FaultClosed,
+    /// The stopped thread was answered and can resume.
+    FaultResume,
     /// The reset of a device ended.
     Device,
     /// The use of a device ended. A message wakes nobody. It raises the count that
@@ -215,6 +221,7 @@ impl Wait {
                 | Block::Message { .. }
                 | Block::Process { .. }
                 | Block::Thread { .. }
+                | Block::FaultPort { .. }
                 | Block::Device { .. }
                 | Block::Interrupt { .. }
                 | Block::Set { .. }
@@ -253,6 +260,12 @@ pub(super) fn waiters(
             let [thread] = thread.as_mut();
             Some(&mut thread.waiters)
         }
+        (Object::Thread(thread), Event::FaultResume) => {
+            let [thread] = thread.as_mut();
+            Some(&mut thread.fault_waiters)
+        }
+        (Object::FaultPort(port), Event::FaultReadable) => Some(&mut port.readable),
+        (Object::FaultPort(port), Event::FaultClosed) => Some(&mut port.closed),
         (Object::Device(device), Event::Device) => Some(&mut device.waiters),
         (Object::Interrupt(interrupt), Event::Interrupt) => Some(&mut interrupt.waiters),
         (Object::WaitSet(set), Event::Set) => {

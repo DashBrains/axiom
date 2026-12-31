@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Boot test-mode images headless and check their serial output.
 #
-# Usage: tools/test-serial.sh [--arch ARCH] [--release] [CASE...]
+# Usage: tools/test-serial.sh [--arch ARCH] [--release] [--shard N/M] [CASE...]
 #
 # The cases (default: all, in table order) and the sessions that make each
 # one up are defined once, in `session_table` below: how a session is
@@ -22,9 +22,9 @@
 # its own timeout.
 #
 # Output: per case, `PASS [CASE]: ...` on stdout, or `FAIL [CASE]: ...`
-# lines and the serial log on stderr; at the end `PASS: all N case(s)` or
-# `FAILED: ...`. Each case also prints one machine-readable line on stdout
-# when it finishes:
+# lines and the serial log on stderr; at the end `PASS: all N case(s)`
+# (or `PASS: shard N/M (K of T case(s))` with `--shard`) or `FAILED: ...`.
+# Each case also prints one machine-readable line on stdout when it finishes:
 #
 #   RESULT case=NAME result=pass|fail boots=N status=S seconds=T [reason=TEXT]
 #
@@ -140,7 +140,7 @@ readonly x86_session_table=(
     'udev-driver|self|batch|-|fat-rw|-|a program drives a disk for its client, through bad requests, kills, bad answers, and 50 rounds'
     'udev-set|self|batch|-|fat|-|one wait set for a device, its interrupts, a channel, and a timer, also across the end of a use'
     'udev-restart|self|restart|-|fat|-|a restart turns bus mastering off in every device that a program had'
-    'udev-negative|self|batch|-|fat|-|the device calls refuse bad arguments, busy and unsupported functions, and full tables in order'
+    'udev-negative|self|serial_burst|-|fat|-|device refusals, direct port access and revocation, and serial input ownership'
     'fat|self|batch|-|fat|-|the read-only FAT32 volume at /disk from ring 3, with counts at baseline'
     'disk|self|disk|-|fat|-|ls, cat, and stat on the FAT32 volume through sh, and the host listing it'
     'fat-write|self|batch|-|fat-full|-|boot 1: a nearly-full writable FAT32 volume from ring 3, left unsynced'
@@ -191,6 +191,7 @@ readonly x86_session_table=(
     'exceptions-7|self|step|-|-|-|boot 7: so does a double fault'
     'exceptions-8|self|step|-|-|-|boot 8: the handler of an NMI cannot go back to a program'
     'exceptions-9|self|step|-|-|-|boot 9: a debug trap at the return to a program panics'
+    'exceptions-10|self|step|-|-|-|boot 10: fault-port authority, report ordering, retries, and teardown'
     'cpu-start|self|step|-|-|-|one CPU and return of unused startup frames'
     'cpu-start-2|self|step|-|-|-|two CPUs and a nudge with the secondary timer masked'
     'cpu-start-3|self|step|-|-|-|eight CPUs and return of all startup frames'
@@ -226,6 +227,8 @@ readonly x86_session_table=(
 arch=x86_64
 build_args=()
 cases=()
+shard=""
+shard_set=0
 while (($#)); do
     case "$1" in
         --arch)
@@ -237,6 +240,19 @@ while (($#)); do
             shift
             ;;
         --release) build_args+=(--release) ;;
+        --shard)
+            if (($# < 2)); then
+                echo "error: --shard needs N/M" >&2
+                exit 2
+            fi
+            if ((shard_set)); then
+                echo "error: --shard may be given only once" >&2
+                exit 2
+            fi
+            shard="$2"
+            shard_set=1
+            shift
+            ;;
         *) cases+=("$1") ;;
     esac
     shift
@@ -306,13 +322,34 @@ for session_row in "${session_table[@]}"; do
 done
 readonly all_cases
 
+if ((shard_set)); then
+    if ! [[ "$shard" =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]]; then
+        echo "error: --shard must be N/M with positive integers (got '$shard')" >&2
+        exit 2
+    fi
+    shard_index="${shard%%/*}"
+    shard_total="${shard#*/}"
+    if ((${#shard_index} > 9 || ${#shard_total} > 9 || shard_index > shard_total)); then
+        echo "error: --shard requires 1 <= N <= M (got '$shard')" >&2
+        exit 2
+    fi
+    if ((${#cases[@]} > 0)); then
+        echo "error: --shard cannot be combined with named cases" >&2
+        exit 2
+    fi
+fi
+
 for arg in ${cases[@]+"${cases[@]}"}; do
     if ! is_case "$arg"; then
-        echo "usage: $0 [--arch ARCH] [--release] [${all_cases[*]}]..." >&2
+        echo "usage: $0 [--arch ARCH] [--release] [--shard N/M] [${all_cases[*]}]..." >&2
         exit 2
     fi
 done
-if ((${#cases[@]} == 0)); then
+if ((shard_set)); then
+    for ((shard_i = shard_index - 1; shard_i < ${#all_cases[@]}; shard_i += shard_total)); do
+        cases+=("${all_cases[$shard_i]}")
+    done
+elif ((${#cases[@]} == 0)); then
     cases=("${all_cases[@]}")
 fi
 
@@ -328,10 +365,12 @@ if ! [[ "$step_timeout_secs" =~ ^[1-9][0-9]*$ ]]; then
 fi
 readonly shell_prompt="axiom> "
 
-resolve_qemu_env "$arch"
-if [[ "$arch" == x86_64 ]]; then
-    # The shared FAT32 volume is rebuilt once per run (attach_data_disk).
-    rm -f target/test-fat-disk.img
+if ((${#cases[@]} > 0)); then
+    resolve_qemu_env "$arch"
+    if [[ "$arch" == x86_64 ]]; then
+        # The shared FAT32 volume is rebuilt once per run (attach_data_disk).
+        rm -f target/test-fat-disk.img
+    fi
 fi
 
 qemu_pid=""
@@ -411,6 +450,7 @@ drive_guest() {
         shell) drive_shell ;;
         input) drive_input ;;
         apic) drive_apic ;;
+        serial_burst) drive_serial_burst ;;
         step) drive_step ;;
         userland) drive_session "${userland_steps[@]}" ;;
         disk) drive_session "${disk_steps[@]}" ;;
@@ -429,12 +469,26 @@ drive_guest() {
     esac
 }
 
-# Puts two empty disks behind root ports, where QEMU gives them a
+drive_serial_burst() {
+    local step_timeout_secs=$timeout_secs
+    wait_for_text 'udev-negative: send serial burst' || return 0
+    local i burst=''
+    for ((i = 0; i < 30; i++)); do
+        burst+="0123456789"
+    done
+    printf '%s' "$burst" >&4
+}
+
+# Puts the test disks behind root ports, where QEMU gives them a
 # function-level reset. The second one also has an I/O BAR. Sets
 # `device_args`.
 attach_port_disks() {
     local number legacy vectors disk limit
-    for number in 1 2; do
+    local disks=(1 2)
+    if [[ "$session" == udev-negative ]]; then
+        disks+=(4)
+    fi
+    for number in "${disks[@]}"; do
         disk="target/test-port-disk-$number.img"
         rm -f "$disk"
         dd if=/dev/zero of="$disk" bs=1024 count=1024 2>/dev/null
@@ -443,7 +497,7 @@ attach_port_disks() {
         legacy=on
         vectors=12
         limit=
-        if ((number == 2)); then
+        if ((number != 1)); then
             legacy=off
             vectors=2
         fi
@@ -1396,8 +1450,15 @@ check_case() {
         exceptions)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^exceptions: .* ok$' 32
-            expect_lines '^test exceptions: 32 checks passed$' 1
+            expect_lines '^exceptions: .* ok$' 33
+            expect_lines '^test exceptions: 33 checks passed$' 1
+            expect_lines '^Axiom: fault in .*thread [0-9]+ "recoverable" .*' 0
+            ;;
+        exceptions-10)
+            expect_status "$status_success"
+            expect_lines 'KERNEL PANIC' 0
+            expect_lines '^fault-negative: .* ok$' 15
+            expect_lines '^test fault-negative: 15 checks passed$' 1
             ;;
         exceptions-2) expect_one_panic 'EXCEPTION: GENERAL PROTECTION, error 0xfff8, .*' ;;
         exceptions-3) expect_one_panic 'EXCEPTION: DEBUG, error 0x0, .*' ;;
@@ -1736,8 +1797,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 23
             expect_lines '^test abi-version: 23 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.22, this kernel has 1\.21$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.21$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.24, this kernel has 1\.23$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.23$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1804,7 +1865,7 @@ check_case() {
                 last-close) stop_checks=22 ;;
                 delegate-end) stop_checks=193 ;;
                 delegate-negative) stop_checks=160 ;;
-                limits) stop_checks=41 ;;
+                limits) stop_checks=42 ;;
                 fault-wait) stop_checks=31 ;;
                 threads) stop_checks=159 ;;
                 threads-negative) stop_checks=61 ;;
@@ -2179,6 +2240,8 @@ check_case() {
         udev-restart)
             # The reset ends QEMU with -no-reboot.
             expect_status 0
+            expect_lines '^udev-restart: the running driver opened its I/O BAR$' 1
+            expect_lines '^udev-restart: before the reset: port bitmap disabled$' 1
             expect_lines '^udev-restart: with the shell: (Running|Stuck|Kernel) disk, bus mastering on$' 3
             # Nobody stopped these two before.
             expect_lines '^udev-restart: before the reset: (Running|Stuck) disk, bus mastering off$' 2
@@ -2186,10 +2249,10 @@ check_case() {
             ;;
         udev-negative)
             expect_status "$status_success"
-            expect_lines '^udev-negative: .* ok$' 256
-            expect_lines '^test udev-negative: 256 checks passed$' 1
+            expect_lines '^udev-negative: .* ok$' 341
+            expect_lines '^test udev-negative: 341 checks passed$' 1
             # A refused call does not log an assignment.
-            expect_lines '^devices: PCI .* is assigned and trusted$' 55
+            expect_lines '^devices: PCI .* is assigned and trusted$' 70
             ;;
         spawn)
             expect_status "$status_success"
@@ -2331,7 +2394,7 @@ run_case() {
 }
 
 failed_cases=()
-for case in "${cases[@]}"; do
+for case in ${cases[@]+"${cases[@]}"}; do
     run_case
 done
 
@@ -2339,4 +2402,8 @@ if ((${#failed_cases[@]})); then
     echo "FAILED: ${failed_cases[*]}" >&2
     exit 1
 fi
-echo "PASS: all ${#cases[@]} case(s)"
+if ((shard_set)); then
+    echo "PASS: shard $shard (${#cases[@]} of ${#all_cases[@]} case(s))"
+else
+    echo "PASS: all ${#cases[@]} case(s)"
+fi

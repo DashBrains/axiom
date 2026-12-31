@@ -177,6 +177,24 @@ pub fn device_memory(
     .map(OwnedHandle::adopt)
 }
 
+/// Opens I/O BAR `bar` and returns its first port. Only the driver can open it
+/// and the handle needs `WRITE`. The process can access the range directly
+/// until the device stops.
+///
+/// # Errors
+///
+/// `NotFound` if the device is not running or has no such I/O BAR,
+/// `AccessDenied` for another process, `Unsupported` if the BAR cannot be given
+/// out, `AlreadyExists` if open, and `OutOfMemory` at the range limit.
+pub fn device_ports(device: &OwnedHandle, bar: u32) -> Result<u16, AxiomError> {
+    let first = syscall(
+        numbers::DEVICE_PORTS,
+        [raw(device.as_handle()?), bar.into(), 0, 0, 0],
+    )?;
+
+    u16::try_from(first).map_err(|_| AxiomError::InvalidArgument)
+}
+
 /// Lets the device use whole pages of the anonymous object `memory`, from `offset` on, one
 /// for each element of `addresses`. The program must be the driver, and the handle of the
 /// device needs `WRITE`. `access` says what the device does with the pages. With
@@ -230,7 +248,9 @@ pub fn device_pin(
 /// Makes one interrupt of the device, for its driver. The handle of the device needs
 /// `WRITE`. `index` is the function times 65,536 plus the entry of its MSI-X table, and
 /// the program tells the device which entry to use for what. Closing the interrupt turns
-/// the entry off, and it can be made again.
+/// the entry off, and it can be made again. For a serial input grant with `READ`,
+/// [`abi::device::SERIAL_INTERRUPT`] takes input from the kernel until the interrupt
+/// is closed.
 ///
 /// # Errors
 ///
@@ -255,7 +275,7 @@ pub fn interrupt_create(device: &OwnedHandle, index: u32) -> Result<OwnedHandle,
 /// - No delivery is lost. One that comes in between ends the next call at once.
 /// - One delivery can stand for several events, and one can come without an event. So the
 ///   driver looks at the device each time.
-/// - The kernel stops the interrupt at the second delivery that is not acknowledged. The
+/// - The kernel masks an MSI-X interrupt at the second delivery that is not acknowledged. The
 ///   call that acknowledges all of them lets it go on, also one with
 ///   [`Deadline::PASSED`], which does not wait.
 ///
@@ -275,4 +295,20 @@ pub fn interrupt_wait(
         numbers::INTERRUPT_WAIT,
         [raw(interrupt.as_handle()?), seen, deadline.to_raw(), 0, 0],
     )
+}
+
+/// Performs a read from a mediated port set. For serial input use
+/// [`abi::device::SERIAL_READ`]. A zero value means no byte is ready.
+///
+/// # Errors
+///
+/// `AccessDenied` without `READ` or if the caller does not own the interrupt.
+/// `NotFound` for an unknown row.
+pub fn port_read(ports: &OwnedHandle, row: u32) -> Result<u32, AxiomError> {
+    let value = syscall(
+        numbers::PORT_READ,
+        [raw(ports.as_handle()?), row.into(), 0, 0, 0],
+    )?;
+
+    u32::try_from(value).map_err(|_| AxiomError::InvalidArgument)
 }

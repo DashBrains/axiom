@@ -136,7 +136,7 @@ fn resolve_transfers(
         if !held.contains(Rights::DUPLICATE | Rights::TRANSFER | grant.rights) {
             return Err(AxiomError::AccessDenied);
         }
-        ipc::check_copy(arena, object, grant.rights)?;
+        crate::objects::check_copy(arena, object, grant.rights)?;
         check_can_leave(kind)?;
         *transfer = Transfer {
             id: object,
@@ -423,8 +423,10 @@ fn is_ready(arena: &ObjectArena, object: &Object) -> Result<bool, AxiomError> {
         | Object::File(_)
         | Object::Directory(_)
         | Object::WaitSet(_)
+        | Object::MediatedPorts
         | Object::DevicesRoot
         | Object::Device(_)
+        | Object::FaultPort(_)
         | Object::Interrupt(_) => Err(AxiomError::WrongKind),
     }
 }
