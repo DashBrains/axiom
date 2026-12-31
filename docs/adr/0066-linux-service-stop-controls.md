@@ -6,8 +6,10 @@ The Linux service uses the stop boundary from [ADR
 0050](0050-exceptions-and-foreign-execution.md#stopping-a-running-thread)
 and the lifecycle from [ADR
 0064](0064-forwarding-linux-system-calls.md#stopping-and-ending). The
-worker verifies the launcher labels against a report before using the
-thread label to request a stop. An earlier request waits for that check.
+worker verifies both launcher labels against the first report. The
+leader calls `fault_stop` directly with the verified thread label. If
+the leader admitted a request earlier, the worker waits for it to
+publish the native stop before proceeding with that report.
 
 ## Control and ownership
 
@@ -18,8 +20,11 @@ end until the request fails, is cancelled, or the hold ends. The client
 gets one reply for that ID and may get one later revocation. The reply
 channel has room for both messages. Release takes effect once the caller
 has a hold. Cancel also removes a request that is still pending. Closing
-a reply end cancels that ID. Losing the control peer cancels all its IDs.
-An empty pending hold still drains its matching marked report.
+a reply end cancels that ID. The leader drains queued commands before
+canceling remaining IDs on loss of the control peer. An empty pending
+hold still drains its matching marked report. The leader rejects requests
+already queued at teardown with the handoff or settlement status. A send
+racing that final drain can observe closure before the leader admits it.
 
 Both ends of the version 1 channel come from the same library build.
 Commands have one operation byte and one little-endian 64-bit ID.
@@ -28,23 +33,35 @@ same layout with a ticket, zero or a failure code. Reply tags 1 to 4
 mean held, cancelled, failed and revoked. A native channel has room for
 four messages. A send that returns `Busy` leaves the operation with its
 sender. The leader admits at most 16 callers in each run.
+The leader drops malformed commands and duplicate active IDs along with
+their transferred handles. A reply endpoint that cannot accept `Held`
+loses its hold. Other callers keep theirs.
 
-The leader owns the lifecycle, process handle and replies. The worker
-owns fault-port operations, the delivered registers and the ticket. One
-mailbox slot in each direction carries ticket work. A second slot in
-each direction carries a stop request and its result. The channel orders
-the slots. The leader can take requests during a handler. The worker sees
-those requests before the answer command. A marked report acknowledges
-the callers on that hold and waits for their release before processing
-its event. An older report follows its own disposition.
+The leader and worker apply decisions under one lifecycle lock. The
+leader owns the process, stop publication, replies, administrative end
+and settlement. The worker owns the delivered registers and ticket. No
+native call, channel send, wait or handler runs under the lock. A marked
+report holds its event before dispatch. The worker publishes the `Held`
+notices and waits for the callers to release or cancel. The leader sends
+the notices and wakes the worker when the shared phase permits dispatch
+again. An ordinary report runs through classification, dispatch and
+answer without messaging the leader.
 
 The leader watches guest settlement and worker loss and checks the run
 deadline while the worker handles or answers a report. An outside end
 withdraws the ticket in the kernel. The leader fails or revokes all
-holds when it sees a void operation or settlement. For a staged exit,
-it processes the answer result before settlement. If the worker leaves,
-the native exit reason confirms a staged exit that committed. The leader
-keeps the receiver until the guest has settled and the worker has joined.
+holds when it sees a void operation or settlement. The native exit
+reason can confirm a staged exit while the answer result is in flight.
+The leader keeps the receiver until the guest has settled and the worker
+has joined.
+
+| Window outside the lock | Stop or end behavior |
+| --- | --- |
+| After report classification | A marked report with callers stays held. A request after delivery opens the next hold while the older event follows its own disposition. An end invalidates the ticket. |
+| During the handler | The leader can issue a stop or end the guest. The worker checks the lifecycle again with the handler result. Only a live ticket can proceed to an answer. |
+| Between staging an exit and answering | The lifecycle rejects new stops and fails existing holds. The native settlement reason selects the staged exit or the cause that ended the guest. |
+| During the native answer | The kernel decides whether answer or end wins. A resume lets the kernel deliver a pending marked report before the next user instruction. An end that wins leaves the answer with a void ticket. |
+| After the answer | The worker records its result before receiving another report. Settlement can already have confirmed an exit and consumed the outcome. A late answer result adds no effects. |
 
 ## Alternatives
 
@@ -54,6 +71,7 @@ let the wait set observe an individual caller's loss. Each active request
 uses two endpoints and one wait registration. An uncontrolled run avoids
 those resources.
 
-Giving all lifecycle state to the worker would put deadlines, end and
-replies on the thread that can stop responding. The leader keeps those
-effects and uses the second mailbox slot for stop requests.
+Giving the worker exclusive ownership of lifecycle state would require
+another path to end the guest while the worker waits in a native call.
+Sharing the lifecycle lets the leader apply administrative events while
+the worker handles tickets.

@@ -2,7 +2,7 @@
 //! with room for both its acknowledgement and a later revocation.
 
 use linux_core::lifecycle::{MAX_STOP_CALLERS, RequestId, StopFailure, StopOutcome, Ticket};
-use user_runtime::abi::{AxiomError, Rights};
+use user_runtime::abi::{AxiomError, ObjectKind, Rights};
 use user_runtime::{
     Deadline, MessageTransfer, OwnedHandle, WaitEntry, channel_create, channel_receive,
     channel_send,
@@ -113,24 +113,51 @@ pub(crate) enum StopCommand {
 }
 
 impl StopControl {
-    pub(crate) fn next(&self) -> Result<StopCommand, AxiomError> {
+    /// Adopts the read end of a version 1 stop channel made with limits (9, 1).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unreadable endpoint or different channel limits.
+    pub fn bind(endpoint: OwnedHandle) -> Result<Self, AxiomError> {
+        let info = endpoint.info()?;
+        if info.kind() != Some(ObjectKind::Channel)
+            || !info
+                .rights()
+                .is_some_and(|rights| rights.contains(Rights::READ))
+            || info.max_bytes != CHANNEL_BYTES
+            || info.max_handles != 1
+        {
+            return Err(AxiomError::InvalidArgument);
+        }
+        Ok(Self(endpoint))
+    }
+
+    pub(crate) fn next(&self) -> Result<Option<StopCommand>, AxiomError> {
         let mut bytes = Packet::default();
         let mut handles = [None];
         let message = channel_receive(&self.0, &mut bytes, &mut handles)?;
         if message.bytes != bytes.len() {
-            return Err(AxiomError::InvalidArgument);
+            return Ok(None);
         }
 
         let (tag, id) = fields(bytes);
         let id = RequestId::new(id);
-        match (tag, handles) {
-            (REQUEST, [Some(reply)]) if reply.rights() == Some(Rights::WRITE) => {
-                Ok(StopCommand::Request(id, reply.handle))
+        let command = match (tag, handles) {
+            (REQUEST, [Some(reply)])
+                if reply.kind() == Some(ObjectKind::Channel)
+                    && reply.rights() == Some(Rights::WRITE)
+                    && reply
+                        .handle
+                        .info()
+                        .is_ok_and(|info| info.max_bytes >= CHANNEL_BYTES) =>
+            {
+                Some(StopCommand::Request(id, reply.handle))
             }
-            (CANCEL, [None]) => Ok(StopCommand::Cancel(id)),
-            (RELEASE, [None]) => Ok(StopCommand::Release(id)),
-            _ => Err(AxiomError::InvalidArgument),
-        }
+            (CANCEL, [None]) => Some(StopCommand::Cancel(id)),
+            (RELEASE, [None]) => Some(StopCommand::Release(id)),
+            _ => None,
+        };
+        Ok(command)
     }
 }
 

@@ -106,7 +106,7 @@ const ALLOWED_FOREIGN_PROGRAMS: &[&str] = &[
         feature = "test-linux-applets",
         feature = "test-linux-startup",
         feature = "test-linux-io",
-        feature = "test-linux-stop"
+        feature = "linux-cost-hooks"
     ))]
     "linux-fixture-server",
     #[cfg(any(
@@ -114,7 +114,7 @@ const ALLOWED_FOREIGN_PROGRAMS: &[&str] = &[
         feature = "test-linux-applets",
         feature = "test-linux-startup",
         feature = "test-linux-io",
-        feature = "test-linux-stop"
+        feature = "linux-cost-hooks"
     ))]
     "linux-launcher",
 ];
@@ -292,7 +292,7 @@ pub(crate) fn spawn_named(
     feature = "test-linux-applets",
     feature = "test-linux-startup",
     feature = "test-linux-io",
-    feature = "test-linux-stop"
+    feature = "linux-cost-hooks"
 ))]
 pub(crate) fn spawn_named_moving(
     image: ProgramImage<'_>,

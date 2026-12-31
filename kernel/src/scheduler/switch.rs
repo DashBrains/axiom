@@ -158,7 +158,7 @@ pub(super) fn perform(switch: Switch) {
         root,
     } = switch;
 
-    #[cfg(feature = "test-linux-stop")]
+    #[cfg(feature = "linux-cost-hooks")]
     crate::tests::linux_cost::switched(from, to);
 
     if comes_back && let Some(area) = SAVE_AREAS.get(from) {

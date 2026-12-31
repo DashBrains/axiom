@@ -2,6 +2,7 @@
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use core::time::Duration;
 use linux_core::calls::{AbortReason, CallOutcome, LinuxCall};
 use linux_core::lifecycle::{
     EndCause, ExitStatus, GuestOutcome, RequestId, StopFailure, StopOutcome, Ticket,
@@ -15,6 +16,8 @@ use user_runtime::abi::{AxiomError, memory::AddressSpaceInfo};
 use user_runtime::{Deadline, OwnedHandle, channel_create, channel_send, thread};
 
 use super::{await_signal, signal};
+
+mod negative;
 
 const FIRST: RequestId = RequestId::new(1);
 const SECOND: RequestId = RequestId::new(2);
@@ -31,12 +34,29 @@ pub(super) fn run(
     if mode == b"stop-cost" {
         return check(serve(launcher, handler, options)? == exited);
     }
+    if mode == b"stop-invalid-control" {
+        return negative::run(launcher, handler, deadline);
+    }
 
     let (client, control) = stop_control()?;
+    if mode == b"stop-before-handoff" {
+        let reply = client.request(FIRST)?;
+        let result = serve_controlled(launcher, handler, (options, control))?;
+        let failed = StopNotice::Reply(StopOutcome::Failed(StopFailure::BeforeHandoff));
+        return check(
+            result == GuestOutcome::Ended(EndCause::Timeout)
+                && reply.wait(Deadline::PASSED)? == failed,
+        );
+    }
     let (worker, driver) = channel_create(3, 0)?;
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&calls);
     let driver = thread::spawn(move || {
+        let deadline = if mode == b"stop-held-deadline" {
+            Deadline::after(Duration::from_secs(8))
+        } else {
+            deadline
+        };
         exercise(
             client,
             (&driver, sync.as_deref()),
@@ -55,6 +75,7 @@ pub(super) fn run(
     let expected = match mode {
         b"stop-outside" | b"stop-running" => GuestOutcome::Ended(EndCause::External),
         b"stop-worker" => GuestOutcome::TransportFailed(TransportFailure::WorkerLost),
+        b"stop-held-deadline" => GuestOutcome::Ended(EndCause::Timeout),
         _ => exited,
     };
     check(outcome? == expected)
@@ -76,8 +97,10 @@ impl<H: Handler> Gated<H> {
 
 impl<H: Handler> Handler for Gated<H> {
     fn accepted(&mut self, bounds: AddressSpaceInfo) -> Result<(), AxiomError> {
-        if self.mode == b"stop-worker" {
+        if matches!(self.mode, b"stop-worker" | b"stop-before-first") {
             self.gate()?;
+        }
+        if self.mode == b"stop-worker" {
             return Err(AxiomError::OutOfMemory);
         }
         self.handler.accepted(bounds)
@@ -86,7 +109,11 @@ impl<H: Handler> Handler for Gated<H> {
     fn syscall(&mut self, call: LinuxCall, access: GuestAccess<'_, '_>) -> CallOutcome {
         let gate = if matches!(call, LinuxCall::Getuid) {
             let previous = self.calls.fetch_add(1, Ordering::Release);
-            previous == 0 && !matches!(self.mode, b"stop-exit" | b"stop-marked")
+            previous == 0
+                && !matches!(
+                    self.mode,
+                    b"stop-exit" | b"stop-marked" | b"stop-before-first"
+                )
         } else {
             matches!(call, LinuxCall::ExitGroup(_)) && self.mode == b"stop-exit"
         };
@@ -122,6 +149,19 @@ fn exercise(
 
     gate_message(worker, b"at", deadline)?;
     let first = client.request(FIRST)?;
+    if mode == b"stop-queue-close" {
+        drop(client);
+        check(first.wait(deadline)? == StopNotice::Reply(StopOutcome::Cancelled))?;
+        return channel_send(worker, b"go", &mut []);
+    }
+    if mode == b"stop-before-first" {
+        fence(&client, deadline)?;
+        channel_send(worker, b"go", &mut [])?;
+        let _ticket = held(&first, deadline)?;
+        check(calls.load(Ordering::Acquire) == 0)?;
+        client.release(FIRST)?;
+        return closed(&first, deadline);
+    }
     if mode == b"stop-delivered" {
         fence(&client, deadline)?;
         channel_send(worker, b"go", &mut [])?;
@@ -150,6 +190,17 @@ fn exercise(
 
     let ticket = held(&first, deadline)?;
     check(held(&second, deadline)? == ticket)?;
+    if mode == b"stop-held-deadline" {
+        let next = client.request(NEXT)?;
+        fence(&client, deadline)?;
+        let revoked = StopNotice::Revoked(StopFailure::GuestEnding);
+        let failed = StopNotice::Reply(StopOutcome::Failed(StopFailure::GuestEnding));
+        return check(
+            first.wait(deadline)? == revoked
+                && second.wait(deadline)? == revoked
+                && next.wait(deadline)? == failed,
+        );
+    }
     if mode == b"stop-outside" {
         let next = client.request(NEXT)?;
         fence(&client, deadline)?;
@@ -164,10 +215,14 @@ fn exercise(
         );
     }
 
-    client.release(FIRST)?;
-    closed(&first, deadline)?;
+    if mode == b"stop-lost-caller" {
+        drop(first);
+    } else {
+        client.release(FIRST)?;
+        closed(&first, deadline)?;
+    }
     check(calls.load(Ordering::Acquire) == 1)?;
-    if mode == b"stop-release" {
+    if matches!(mode, b"stop-release" | b"stop-lost-caller") {
         let next = client.request(NEXT)?;
         fence(&client, deadline)?;
         client.release(SECOND)?;

@@ -117,7 +117,7 @@ fn launch_guest(
     let mut offer = [0; 3];
     let mut received = [None];
     let offer_result = receive(&channel, (&mut offer, &mut received), deadline);
-    if run.mode == b"expired-deadline" {
+    if matches!(run.mode, b"expired-deadline" | b"stop-before-handoff") {
         return match offer_result {
             Err(AxiomError::PeerClosed) => Ok(()),
             Err(error) => Err(error),
@@ -174,12 +174,15 @@ fn plan_stack<'image, 'file>(
         .find(|case| case.id == case_id)
         .ok_or(AxiomError::InvalidImage)?;
     let mut argv = Vec::new();
-    argv.try_reserve_exact(case.args.len() + 2)
+    argv.try_reserve_exact(case.args.len() + 3)
         .map_err(|_| AxiomError::OutOfMemory)?;
     argv.push(recipe.executable.as_bytes());
     argv.extend(case.args.iter().map(|argument| argument.as_bytes()));
     if mode == b"stop-running" {
         argv.push(b"spin");
+    }
+    if mode == b"stop-batch" {
+        argv.extend([b"batch".as_slice(), b"getuid".as_slice()]);
     }
 
     let mut environment = Vec::new();

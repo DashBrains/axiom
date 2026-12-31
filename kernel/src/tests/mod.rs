@@ -159,14 +159,14 @@ mod job_program;
 mod last_close;
 #[cfg(feature = "test-limits")]
 mod limits;
-#[cfg(feature = "test-linux-stop")]
+#[cfg(feature = "linux-cost-hooks")]
 pub(crate) mod linux_cost;
 #[cfg(any(
     feature = "test-linux-probe",
     feature = "test-linux-applets",
     feature = "test-linux-startup",
     feature = "test-linux-io",
-    feature = "test-linux-stop"
+    feature = "linux-cost-hooks"
 ))]
 pub(crate) mod linux_probe;
 #[cfg(any(
@@ -545,6 +545,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-linux-startup") as usize
     + cfg!(feature = "test-linux-io") as usize
     + cfg!(feature = "test-linux-stop") as usize
+    + cfg!(feature = "test-linux-batch") as usize
     + cfg!(feature = "test-limits") as usize
     + cfg!(feature = "test-fault-wait") as usize
     + cfg!(feature = "test-msg-call") as usize
@@ -581,7 +582,8 @@ const _: () = match SELECTED_CASES {
     feature = "test-tickets",
     feature = "test-tickets-negative",
     feature = "test-smp-lock",
-    feature = "test-smp-unmap"
+    feature = "test-smp-unmap",
+    feature = "test-linux-batch"
 ))]
 fn read_step(case: &str) -> u8 {
     crate::console::println!("test {case}: which step?");
@@ -776,6 +778,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     );
     #[cfg(feature = "test-linux-stop")]
     linux_probe::run_stop();
+    #[cfg(feature = "test-linux-batch")]
+    linux_probe::run_batch(read_step("linux-batch"));
     #[cfg(feature = "test-tickets")]
     tickets::run();
     #[cfg(feature = "test-tickets-stop")]

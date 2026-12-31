@@ -203,6 +203,10 @@ readonly x86_session_table=(
     'linux-startup|self|batch|-|linux-startup|-|owned Linux entry, auxiliary vector, TLS and raw exit probe'
     'linux-io|self|batch|-|linux-io|-|owned Linux file, partial I/O, memory and terminal fault probes'
     'linux-stop|self|batch|-|linux-stop|-|Linux service stops and empty getuid counts'
+    'linux-batch|self|step|-|linux-stop|-|timing and counting runs with one and four simultaneous Linux guests'
+    'linux-batch-2|self|step|-|linux-stop|-|time four guests'
+    'linux-batch-3|self|step|-|linux-stop|-|count one guest'
+    'linux-batch-4|self|step|-|linux-stop|-|count four guests'
     'tickets-negative|self|batch|-|-|-|foreign process permissions, no-handle refusals, space limits, register bounds, and trap matrix'
     'tickets-stop|self|batch|-|-|-|foreign stop requests, report ordering, and CPU confirmation'
     'tickets-stop-smp|tickets-stop|batch|-|-|-|the foreign stop race cases on four CPUs'
@@ -1955,8 +1959,18 @@ check_case() {
             ;;
         linux-stop)
             expect_status "$status_success"
-            expect_lines '^linux-stop: .* ok$' 9
-            expect_lines '^test linux-stop: 9 checks passed$' 1
+            expect_lines '^linux-stop: .* ok$' 15
+            expect_lines '^test linux-stop: 15 checks passed$' 1
+            expect_lines 'KERNEL PANIC' 0
+            ;;
+        linux-batch)
+            local guests=1 counting=0
+            if [[ "$session" == linux-batch-2 || "$session" == linux-batch-4 ]]; then guests=4; fi
+            if [[ "$session" == linux-batch-3 || "$session" == linux-batch-4 ]]; then counting=1; fi
+            expect_status "$status_success"
+            expect_lines '^test linux-batch: 1 checks passed$' 1
+            expect_lines '^linux-batch-timing batches=20 size=256 .*unit=virtual-tsc-tick$' "$guests"
+            expect_lines "^linux-batch-count guests=$guests getuid=$((guests * 5120)) .*messages=0 " "$counting"
             expect_lines 'KERNEL PANIC' 0
             ;;
         tickets-stop | tickets-stop-smp)
@@ -2494,7 +2508,8 @@ set_image_args() {
 
 # Builds, boots, and checks the session `$session` of `$case`.
 run_session() {
-    local image
+    local image timeout_secs=$timeout_secs
+    if [[ "$case" == linux-batch ]] && ((timeout_secs > 60)); then timeout_secs=60; fi
     load_session "$session"
     set_image_args
     log="target/test-serial-${log_arch}$session.log"

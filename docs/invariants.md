@@ -1353,10 +1353,12 @@ rules.
     instruction. A successful request promises a new report or no user instruction
     before one. The second hold checks the original port and thread for closure or end.
   - In the single-thread Linux service, the worker owns the delivered ticket.
-    The leader admits stop callers and completes their replies before dispatching
-    the held event. Releasing one caller leaves the other holds in effect.
+    The leader requests stops on the verified port and replies to each caller.
+    Both update one lifecycle under a lock and perform effects outside it.
+    The worker dispatches a held event only after all callers release or cancel.
     Worker loss, a void ticket or guest settlement fails or revokes every
-    remaining hold. The native exit reason confirms a staged guest exit.
+    remaining hold. The native exit reason confirms a staged guest exit even
+    if settlement arrives before the answer result.
 - **S5 — A process is taken apart after its threads have stopped.** The end of a
   process marks them, also when its last handle goes. The address space and the handles go only when no
   thread is left, so CR3 never points at a destroyed

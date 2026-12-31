@@ -62,7 +62,12 @@ fn start_pair(server: &str, mode: &[u8], observer: Option<abi::Handle>) -> Pair 
     let rights = abi::channel::ENDPOINT_RIGHTS;
     let service_sync_grant = if matches!(
         mode,
-        b"repeat" | b"join-worker" | b"stop-running" | b"stop-outside" | b"stop-marked"
+        b"repeat"
+            | b"join-worker"
+            | b"stop-running"
+            | b"stop-outside"
+            | b"stop-marked"
+            | b"stop-batch"
     ) {
         observer.expect("service observer")
     } else {
@@ -98,9 +103,87 @@ fn start_pair(server: &str, mode: &[u8], observer: Option<abi::Handle>) -> Pair 
     objects::close_kernel_handle(service_sync).expect("close service sync");
     objects::close_kernel_handle(launcher_sync).expect("close launcher sync");
 
+    #[cfg(feature = "test-linux-stop")]
+    if mode == b"stop-cost" {
+        crate::tests::linux_cost::arm(service_id(service));
+    }
     process::start(service).expect("start Linux service");
     process::start(launcher).expect("start Linux launcher");
     Pair { service, launcher }
+}
+
+#[cfg(feature = "linux-cost-hooks")]
+fn service_id(handle: abi::Handle) -> object_arena::ObjectId {
+    objects::with_objects(|_, kernel| kernel.resolve(handle).expect("service handle").2)
+}
+
+#[cfg(feature = "test-linux-batch")]
+pub(super) fn run_batch(step: u8) {
+    use crate::tests::hooks::PATIENCE_TICKS;
+    use crate::tests::linux_cost;
+    use crate::tests::proxy::Proxy;
+
+    let guests = match step {
+        b'1' | b'3' => 1,
+        b'2' | b'4' => 4,
+        _ => panic!("unknown Linux batch step"),
+    };
+    let counting = matches!(step, b'3' | b'4');
+    warm_up();
+    let baseline = resources();
+
+    let channels: alloc::vec::Vec<_> = (0..guests)
+        .map(|_| ipc::kernel_pair().expect("batch gate"))
+        .collect();
+    let grants: alloc::vec::Vec<_> = channels.iter().map(|&(test, _)| (test, SYNC)).collect();
+    let (mut observer, endpoints) = Proxy::new(&grants);
+    let pairs: alloc::vec::Vec<_> = channels
+        .into_iter()
+        .map(|(test, program)| {
+            let pair = start_pair("linux-server", b"stop-batch", Some(program));
+            objects::close_kernel_handle(test).expect("close test endpoint");
+            objects::close_kernel_handle(program).expect("close program endpoint");
+            pair
+        })
+        .collect();
+    drop(grants);
+
+    for endpoint in &endpoints {
+        observer
+            .wait_any(&[*endpoint], PATIENCE_TICKS)
+            .expect("warm guest batch");
+        let (bytes, handles) = observer.receive(*endpoint, 2, 0).expect("batch ready");
+        assert_eq!(bytes, b"at");
+        assert!(handles.is_empty());
+    }
+
+    if counting {
+        linux_cost::begin(pairs.iter().map(|pair| service_id(pair.service)));
+    }
+    for endpoint in endpoints {
+        observer
+            .send(endpoint, b"go", &[])
+            .expect("release batch together");
+    }
+
+    for pair in pairs {
+        assert_eq!(
+            join_pair(pair),
+            (UserReturn::Exited(0), UserReturn::Exited(0))
+        );
+    }
+    if counting {
+        linux_cost::end(guests);
+    }
+    drop(observer);
+    assert_eq!(
+        (resources(), registrations()),
+        (baseline, 0),
+        "batch resource counts"
+    );
+    let mut checks = Checks::new("linux-batch");
+    checks.pass("all guests finished with resources back at baseline");
+    checks.finish();
 }
 
 fn join_pair(pair: Pair) -> (UserReturn, UserReturn) {
@@ -128,11 +211,16 @@ pub(super) fn run_stop() {
         "stop-outside",
         "stop-worker",
         "stop-cost",
+        "stop-before-first",
+        "stop-queue-close",
+        "stop-lost-caller",
+        "stop-held-deadline",
+        "stop-invalid-control",
+        "stop-before-handoff",
     ] {
         let result = match mode {
             "stop-running" | "stop-outside" | "stop-marked" => stop_with_observer(mode.as_bytes()),
             "stop-cost" => {
-                linux_cost::arm();
                 let result = join_pair(start_pair("linux-server", mode.as_bytes(), None));
                 linux_cost::print();
                 result

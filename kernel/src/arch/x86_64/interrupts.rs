@@ -369,7 +369,7 @@ pub(super) extern "sysv64" fn double_fault(frame: &mut Frame) {
 /// code is no longer part of a handler, so it can take the scheduler lock: no
 /// kernel code was interrupted.
 pub(super) extern "sysv64" fn timer(frame: &mut Frame) {
-    #[cfg(feature = "test-linux-stop")]
+    #[cfg(feature = "linux-cost-hooks")]
     crate::tests::linux_cost::interrupt(if frame.is_from_user() { 3 } else { 0 });
     count_tick();
 
@@ -380,7 +380,7 @@ pub(super) extern "sysv64" fn timer(frame: &mut Frame) {
 }
 
 pub(super) extern "sysv64" fn nudge(_frame: &mut Frame) {
-    #[cfg(feature = "test-linux-stop")]
+    #[cfg(feature = "linux-cost-hooks")]
     crate::tests::linux_cost::interrupt(if _frame.is_from_user() { 3 } else { 0 });
     let _handler = synchronization::enter_handler();
     local().acknowledge();

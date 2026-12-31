@@ -1,25 +1,24 @@
 use alloc::sync::Arc;
 use linux_core::calls::{CallOutcome, LinuxCall};
 use linux_core::lifecycle::{
-    AdminEndCause, Effects, GuestLifecycle, GuestOutcome, GuestPresence, LifecycleEffect,
-    LifecycleError, LifecycleEvent, MAX_STOP_CALLERS, RequestId, StopFailure, StopOutcome,
-    ThreadLabel,
+    AdminEndCause, Effects, GuestOutcome, GuestPresence, LifecycleEffect, LifecycleError,
+    LifecycleEvent, MAX_STOP_CALLERS, RequestId, StopFailure, StopOutcome,
 };
-use user_runtime::abi::channel::{MESSAGE_BYTES, MESSAGE_HANDLES};
+use user_runtime::abi::channel::{MESSAGE_BYTES, MESSAGE_HANDLES, QUEUE_MESSAGES};
 use user_runtime::abi::conditions::Conditions;
 use user_runtime::abi::memory::AddressSpaceInfo;
 use user_runtime::abi::{AxiomError, ObjectKind, Rights};
 use user_runtime::memory::AddressSpace;
 use user_runtime::{
     Deadline, Event, MessageTransfer, Mutex, OwnedHandle, Received, WaitEntry, WaitSet,
-    channel_create, channel_send, fault_port_create, object_wait, process_end, process_exit_info,
-    thread,
+    channel_create, channel_send, fault_port_create, fault_stop, object_wait, process_end,
+    process_exit_info, thread,
 };
 
 use crate::handoff::{ACCEPTED, Handoff, PORT_OFFER, REJECTED, receive};
 use crate::native::{NativeVm, TicketMemory};
 use crate::stops::{Caller, StopCommand, StopControl, StopNotice, Stops, send_notice};
-use crate::worker::{self, Command, Link, Mailbox, Signal, interest};
+use crate::worker::{self, Link, Prepared, Shared, Startup, interest};
 
 /// Native effects available while the only guest thread is stopped.
 pub struct GuestAccess<'a, 'ticket> {
@@ -97,33 +96,28 @@ fn run(
     let port = Arc::new(fault_port_create()?);
     let receiver = Arc::clone(&port);
     let (local, remote) = channel_create(1, 0)?;
-    let mailbox = Arc::new(Mutex::new(Mailbox::default()));
+    let shared = Arc::new(Mutex::new(Shared::new()));
     let worker_link = Link {
         channel: remote,
-        mailbox: Arc::clone(&mailbox),
+        shared: Arc::clone(&shared),
     };
     let worker = thread::spawn(move || worker::run(worker_link, &receiver, handler))?;
     let mut control = Control {
-        state: GuestLifecycle::new(),
+        port: &port,
         link: Link {
             channel: local,
-            mailbox,
+            shared,
         },
         targets: [const { None }; MESSAGE_HANDLES],
         stops: stops.map(Stops::new),
-        handoff: None,
-        stop_target: None,
-        unissued_stop: false,
-        in_flight: false,
-        outcome: None,
-    };
-
-    let launcher = Launcher {
-        endpoint: launcher,
-        port: port.as_ref(),
+        accepted: false,
     };
     let result = control.run(launcher, options.deadline);
+    if result.is_err() {
+        let _end = control.step(LifecycleEvent::AdminEnd(AdminEndCause::Cancelled));
+    }
     let settlement = control.settle_targets();
+    control.reject_queued_stops();
     drop(control);
     let joined = worker.join();
     // Control holds the unique receiver open until the guest and worker settle.
@@ -139,59 +133,45 @@ fn run(
     Ok(outcome)
 }
 
-struct Launcher<'a> {
-    endpoint: OwnedHandle,
+struct Control<'a> {
     port: &'a OwnedHandle,
-}
-
-struct Control {
-    state: GuestLifecycle,
     link: Link,
     targets: [Option<OwnedHandle>; MESSAGE_HANDLES],
     stops: Option<Stops>,
-    handoff: Option<Handoff>,
-    stop_target: Option<ThreadLabel>,
-    unissued_stop: bool,
-    in_flight: bool,
-    outcome: Option<GuestOutcome>,
+    accepted: bool,
 }
 
 struct Watches {
     set: WaitSet,
     work: WaitEntry,
     worker: WaitEntry,
-    guest: WaitEntry,
     stops: Option<WaitEntry>,
 }
 
-impl Control {
+impl Control<'_> {
     fn run(
         &mut self,
-        Launcher { endpoint, port }: Launcher<'_>,
+        launcher: OwnedHandle,
         deadline: Deadline,
     ) -> Result<GuestOutcome, AxiomError> {
         // Reserve the worker and its waitable handle before the launcher can start.
-        receive(&self.link.channel, (&mut [0], &mut []), Deadline::NEVER)?;
-        let thread = self
-            .link
-            .mailbox
-            .lock()
-            .thread
-            .take()
-            .ok_or(AxiomError::InvalidHandle)?;
+        self.link.wait()?;
+        let Startup::Ready(thread) = self.link.take_startup() else {
+            return Err(AxiomError::InvalidHandle);
+        };
         if deadline.has_passed() {
             self.timeout_handoff()?;
-            return self.outcome.ok_or(AxiomError::InvalidArgument);
+            return self.outcome();
         }
-        match send_port(port, &endpoint) {
+        match send_port(self.port, &launcher) {
             Err(AxiomError::PeerClosed) => {
                 self.step(LifecycleEvent::LauncherLost)?;
-                return self.outcome.ok_or(AxiomError::InvalidArgument);
+                return self.outcome();
             }
             result => result?,
         }
 
-        self.handoff(endpoint, deadline)?;
+        self.handoff(launcher, deadline)?;
         if let Ok(guest) = self.process() {
             let capacity = if self.stops.is_some() {
                 STOP_WATCHES
@@ -204,7 +184,7 @@ impl Control {
                 self.link.channel.as_handle()?,
                 interest(WORK, Conditions::READABLE),
             )?;
-            let guest = set.add(guest.as_handle()?, interest(GUEST, Conditions::SETTLED))?;
+            set.add(guest.as_handle()?, interest(GUEST, Conditions::SETTLED))?;
 
             let worker = set.add(thread.as_handle()?, interest(WORKER, Conditions::SETTLED))?;
             let stops = self
@@ -213,7 +193,7 @@ impl Control {
                 .map(|stops| {
                     set.add(
                         stops.control.0.as_handle()?,
-                        interest(STOP_CONTROL, Conditions::READABLE | Conditions::CLOSED),
+                        interest(STOP_CONTROL, Conditions::READABLE),
                     )
                 })
                 .transpose()?;
@@ -221,12 +201,11 @@ impl Control {
                 set,
                 work,
                 worker,
-                guest,
                 stops,
             };
             self.drive(&watches, deadline)?;
         }
-        self.outcome.ok_or(AxiomError::InvalidArgument)
+        self.outcome()
     }
 
     fn timeout_handoff(&mut self) -> Result<(), AxiomError> {
@@ -268,8 +247,13 @@ impl Control {
             process: record.process,
             thread: record.thread,
         })?;
-        self.handoff = Some(record);
-        self.send(Command::Start(record, vm, bounds))
+        self.accepted = true;
+        self.link.publish_startup(Startup::Accepted(Prepared {
+            handoff: record,
+            vm,
+            bounds,
+        }))?;
+        self.wake_worker()
     }
 
     fn reject(
@@ -304,15 +288,7 @@ impl Control {
         } else {
             basic_events.as_mut_slice()
         };
-        let mut worker_lost = false;
-        let mut settlement = None;
-        while !self.state.is_settled() {
-            if !self.in_flight
-                && let Some(end) = settlement.take()
-            {
-                self.step(LifecycleEvent::ProcessSettled(end))?;
-                continue;
-            }
+        while !self.link.shared.lock().lifecycle.is_settled() {
             if deadline.has_passed() {
                 self.step(LifecycleEvent::AdminEnd(AdminEndCause::Timeout))?;
                 deadline = Deadline::NEVER;
@@ -323,59 +299,26 @@ impl Control {
             };
 
             if events.iter().any(|event| event.key() == GUEST) {
-                settlement = Some(process_exit_info(self.process()?)?.into());
-                watches.set.remove(watches.guest)?;
-                if !self.in_flight {
-                    // A queued report cannot grant a hold after observed settlement.
-                    continue;
-                }
+                let end = process_exit_info(self.process()?)?.into();
+                self.step(LifecycleEvent::ProcessSettled(end))?;
+                break;
             }
 
-            let (worker_closed, worker_reported) =
-                if !worker_lost && events.iter().any(|event| event.key() == WORK) {
-                    match self.link.drain() {
-                        Ok(Signal::Work) => {
-                            self.worker_event()?;
-                            (false, true)
-                        }
-                        Ok(Signal::Stop) => {
-                            let result = self
-                                .link
-                                .mailbox
-                                .lock()
-                                .stop_result
-                                .take()
-                                .ok_or(AxiomError::InvalidArgument)?;
-                            match result {
-                                Err(AxiomError::NotFound) => {
-                                    self.step(LifecycleEvent::StopRequestFailed)?
-                                }
-                                result => result?,
-                            }
-                            (false, true)
-                        }
-                        Err(AxiomError::Busy) => (false, false),
-                        Err(AxiomError::PeerClosed) => (true, false),
-                        Err(error) => return Err(error),
-                    }
-                } else {
-                    (false, false)
-                };
-
-            if !worker_lost
-                && !worker_reported
-                && (worker_closed || events.iter().any(|event| event.key() == WORKER))
-            {
-                worker_lost = true;
+            let mut worker_lost = events.iter().any(|event| event.key() == WORKER);
+            if !worker_lost && events.iter().any(|event| event.key() == WORK) {
+                match self.link.drain() {
+                    Ok(()) | Err(AxiomError::Busy) => self.flush()?,
+                    Err(AxiomError::PeerClosed) => worker_lost = true,
+                    Err(error) => return Err(error),
+                }
+            }
+            if worker_lost {
                 watches.set.remove(watches.work)?;
                 watches.set.remove(watches.worker)?;
-                self.in_flight = false;
                 self.step(LifecycleEvent::WorkerLost)?;
             }
 
-            if settlement.is_none()
-                && let Some(entry) = watches.stops
-            {
+            if let Some(entry) = watches.stops {
                 for event in events {
                     self.stop_event((&watches.set, entry), *event)?;
                 }
@@ -384,41 +327,20 @@ impl Control {
         Ok(())
     }
 
-    fn worker_event(&mut self) -> Result<(), AxiomError> {
-        let event = self
-            .link
-            .mailbox
+    fn outcome(&self) -> Result<GuestOutcome, AxiomError> {
+        self.link
+            .shared
             .lock()
-            .event
-            .take()
-            .ok_or(AxiomError::InvalidArgument)?;
-        // This result retires the previous command. The model may issue the next one.
-        self.in_flight = false;
-        if let LifecycleEvent::ReportReceived(report) = event
-            && self.stop_target.is_none()
-            && self.handoff.is_some_and(|handoff| {
-                (handoff.process, handoff.thread) == (report.process, report.thread)
-            })
-        {
-            // Until both labels match a report, the handoff's thread is unverified.
-            self.stop_target = Some(report.thread);
-            if core::mem::take(&mut self.unissued_stop) {
-                self.request_stop()?;
-            }
-        }
-        self.step(event)?;
-        if matches!(event, LifecycleEvent::AnswerResult { .. }) {
-            // The worker cannot publish its next report until control drains this result.
-            self.send(Command::Receive)?;
-        }
-        Ok(())
+            .lifecycle
+            .outcome()
+            .ok_or(AxiomError::InvalidArgument)
     }
 
     fn settle_targets(&self) -> Result<(), AxiomError> {
         let mut result = Ok(());
         for (index, process) in self.targets.iter().enumerate() {
             let Some(process) = process else { continue };
-            if index == 0 && self.state.is_settled() {
+            if index == 0 && self.link.shared.lock().lifecycle.is_settled() {
                 continue;
             }
 
@@ -428,58 +350,115 @@ impl Control {
         result
     }
 
-    fn step(&mut self, event: LifecycleEvent) -> Result<(), AxiomError> {
-        let effects = self
-            .state
-            .step(event)
-            .map_err(|_| AxiomError::InvalidArgument)?;
-        self.apply(&effects)
+    fn reject_queued_stops(&self) {
+        let Some(stops) = &self.stops else { return };
+        let reason = if self.accepted {
+            StopFailure::AlreadySettled
+        } else {
+            StopFailure::BeforeHandoff
+        };
+        // FIFO bounds the requests queued at teardown even if a writer stays open.
+        for _ in 0..QUEUE_MESSAGES {
+            match stops.control.next() {
+                Ok(Some(StopCommand::Request(_, reply))) => {
+                    let _reply =
+                        send_notice(&reply, StopNotice::Reply(StopOutcome::Failed(reason)));
+                }
+                Ok(Some(StopCommand::Cancel(_) | StopCommand::Release(_)) | None) => {}
+                Err(_) => break,
+            }
+        }
     }
 
-    fn apply(&mut self, effects: &Effects) -> Result<(), AxiomError> {
+    fn step(&mut self, event: LifecycleEvent) -> Result<(), AxiomError> {
+        let (effects, defer_request) = {
+            let mut shared = self.link.shared.lock();
+            let effects = shared
+                .lifecycle
+                .step(event)
+                .map_err(|_| AxiomError::InvalidArgument)?;
+            let defer_request = shared.verified.is_none()
+                && effects
+                    .iter()
+                    .any(|effect| effect == LifecycleEffect::RequestStop);
+            if defer_request {
+                shared.deferred_stop = true;
+            }
+            if shared.lifecycle.pending_stop_thread().is_none() {
+                shared.deferred_stop = false;
+            }
+            (effects, defer_request)
+        };
+        self.flush()?;
         for effect in effects.iter() {
-            match effect {
-                LifecycleEffect::EndProcess => process_end(self.process()?)?,
-                // The common teardown releases the native handle after settlement.
-                LifecycleEffect::ReleaseResources => {}
-                LifecycleEffect::ReportOutcome(outcome) => self.outcome = Some(outcome),
-                LifecycleEffect::DispatchEvent { ticket, event } => {
-                    self.in_flight = true;
-                    self.send(Command::Dispatch(ticket, event))?;
-                }
-                LifecycleEffect::Answer { ticket, action } => {
-                    self.in_flight = true;
-                    self.send(Command::Answer(ticket, action))?;
-                }
-                LifecycleEffect::RequestStop => self.request_stop()?,
-                LifecycleEffect::StopReply { id, outcome } => {
-                    self.notice(id, StopNotice::Reply(outcome))?;
-                }
-                LifecycleEffect::HoldRevoked { id, reason } => {
-                    self.notice(id, StopNotice::Revoked(reason))?;
-                }
+            if !defer_request || effect != LifecycleEffect::RequestStop {
+                self.apply_effect(effect)?;
             }
         }
         Ok(())
     }
 
-    fn send(&self, command: Command) -> Result<(), AxiomError> {
-        self.link.mailbox.lock().command = Some(command);
-        self.signal(Signal::Work)
+    fn flush(&mut self) -> Result<(), AxiomError> {
+        loop {
+            let effect = self.link.shared.lock().notices.pop_front();
+            let Some(effect) = effect else { break };
+            self.apply_effect(effect)?;
+        }
+        let stop = {
+            let shared = self.link.shared.lock();
+            shared.verified.is_some() && shared.deferred_stop
+        };
+        if stop {
+            self.request_stop()?;
+            self.link.shared.lock().deferred_stop = false;
+            self.wake_worker()?;
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, effects: &Effects) -> Result<(), AxiomError> {
+        for effect in effects.iter() {
+            self.apply_effect(effect)?;
+        }
+        Ok(())
+    }
+
+    fn apply_effect(&mut self, effect: LifecycleEffect) -> Result<(), AxiomError> {
+        match effect {
+            LifecycleEffect::EndProcess => process_end(self.process()?),
+            LifecycleEffect::ReleaseResources | LifecycleEffect::ReportOutcome(_) => Ok(()),
+            LifecycleEffect::DispatchEvent { .. } | LifecycleEffect::Answer { .. } => {
+                self.wake_worker()
+            }
+            LifecycleEffect::RequestStop => self.request_stop(),
+            LifecycleEffect::StopReply { id, outcome } => {
+                self.notice(id, StopNotice::Reply(outcome))
+            }
+            LifecycleEffect::HoldRevoked { id, reason } => {
+                self.notice(id, StopNotice::Revoked(reason))
+            }
+        }
     }
 
     fn request_stop(&mut self) -> Result<(), AxiomError> {
-        let Some(thread) = self.stop_target else {
-            self.unissued_stop = true;
-            return Ok(());
+        let thread = {
+            let shared = self.link.shared.lock();
+            let Some(thread) = shared.lifecycle.pending_stop_thread() else {
+                return Ok(());
+            };
+            if shared.verified != Some(thread) {
+                return Ok(());
+            }
+            thread
         };
-        self.link.mailbox.lock().stop = Some(thread);
-        self.signal(Signal::Stop)
+        match fault_stop(self.port, thread.raw()) {
+            Err(AxiomError::NotFound) => self.step(LifecycleEvent::StopRequestFailed),
+            result => result,
+        }
     }
 
-    fn signal(&self, signal: Signal) -> Result<(), AxiomError> {
-        match self.link.signal(signal) {
-            // The wait set reports a dead receiver as worker loss.
+    fn wake_worker(&self) -> Result<(), AxiomError> {
+        match self.link.wake() {
             Err(AxiomError::PeerClosed) => Ok(()),
             result => result,
         }
@@ -509,48 +488,51 @@ impl Control {
         if event.key() != STOP_CONTROL {
             return Ok(());
         }
-        let command = if event.holds(Conditions::CLOSED) {
-            Err(AxiomError::PeerClosed)
-        } else {
-            stops.control.next()
-        };
-        match command {
-            Ok(StopCommand::Request(id, reply)) => {
+        match stops.control.next() {
+            Ok(Some(StopCommand::Request(id, reply))) => {
                 if stops.caller(id).is_some() {
                     return Ok(());
                 }
                 let Some(slot) = stops.callers.iter_mut().find(|caller| caller.is_none()) else {
-                    return notice_to(
+                    let _reply = send_notice(
                         &reply,
                         StopNotice::Reply(StopOutcome::Failed(StopFailure::CapacityReached)),
                     );
+                    return Ok(());
                 };
-                let watch = set.add(
+                let Ok(watch) = set.add(
                     reply.as_handle()?,
                     interest(STOP_CALLER, Conditions::CLOSED),
-                )?;
+                ) else {
+                    return Ok(());
+                };
                 *slot = Some(Caller { id, reply, watch });
                 self.step(LifecycleEvent::StopRequested(id))
             }
-            Ok(StopCommand::Cancel(id)) => self.finish_stop(LifecycleEvent::CancelStop(id), id),
-            Ok(StopCommand::Release(id)) => self.finish_stop(LifecycleEvent::ReleaseStop(id), id),
-            Err(AxiomError::Busy) => Ok(()),
-            Err(AxiomError::PeerClosed) => {
+            Ok(Some(StopCommand::Cancel(id))) => {
+                self.finish_stop(LifecycleEvent::CancelStop(id), id)
+            }
+            Ok(Some(StopCommand::Release(id))) => {
+                self.finish_stop(LifecycleEvent::ReleaseStop(id), id)
+            }
+            Ok(None) | Err(AxiomError::Busy) => Ok(()),
+            Err(_) => {
                 set.remove(entry)?;
                 self.step(LifecycleEvent::CancelAllStops)?;
                 self.stops = None;
                 Ok(())
             }
-            Err(error) => Err(error),
         }
     }
 
     fn finish_stop(&mut self, event: LifecycleEvent, id: RequestId) -> Result<(), AxiomError> {
-        let effects = match self.state.step(event) {
+        let effects = self.link.shared.lock().lifecycle.step(event);
+        let effects = match effects {
             Ok(effects) => effects,
             Err(LifecycleError::NotYetHeld(_)) => return Ok(()),
             Err(_) => return Err(AxiomError::InvalidArgument),
         };
+        self.flush()?;
         self.apply(&effects)?;
         if let Some(slot) = self.stops.as_mut().and_then(|stops| stops.caller(id)) {
             *slot = None;
@@ -562,11 +544,23 @@ impl Control {
         let Some(slot) = self.stops.as_mut().and_then(|stops| stops.caller(id)) else {
             return Ok(());
         };
-        if let Some(caller) = slot.as_ref() {
-            notice_to(&caller.reply, notice)?;
-        }
-        if !matches!(notice, StopNotice::Reply(StopOutcome::Held(_))) {
+        let Some(caller) = slot.as_ref() else {
+            return Ok(());
+        };
+        let held = matches!(notice, StopNotice::Reply(StopOutcome::Held(_)));
+        let delivered = send_notice(&caller.reply, notice).is_ok();
+        if !held || !delivered {
             *slot = None;
+        }
+        if held && !delivered {
+            let effects = self
+                .link
+                .shared
+                .lock()
+                .lifecycle
+                .step(LifecycleEvent::CancelStop(id))
+                .map_err(|_| AxiomError::InvalidArgument)?;
+            self.apply(&effects)?;
         }
         Ok(())
     }
@@ -574,14 +568,6 @@ impl Control {
     fn process(&self) -> Result<&OwnedHandle, AxiomError> {
         let [primary, ..] = &self.targets;
         primary.as_ref().ok_or(AxiomError::InvalidHandle)
-    }
-}
-
-fn notice_to(reply: &OwnedHandle, notice: StopNotice) -> Result<(), AxiomError> {
-    match send_notice(reply, notice) {
-        // The wait set also observes closure for any hold still in the model.
-        Err(AxiomError::PeerClosed) => Ok(()),
-        result => result,
     }
 }
 

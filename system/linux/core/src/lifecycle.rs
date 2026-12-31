@@ -1,6 +1,6 @@
 //! Single-thread guest lifecycle and stop-hold arbitration.
 //!
-//! # Ownership and synchronous control/worker contract
+//! # Ownership and control/worker contract
 //!
 //! Until the service accepts the guest, the launcher keeps a process handle
 //! with `ADMIN` and `READ` and sends a duplicate with the rights the service
@@ -18,16 +18,14 @@
 //! settlement waits for its foreign children, and that is what a supervisor
 //! waits for.
 //!
-//! Inside the service, a control thread owns [`GuestLifecycle`], the guest
-//! process handle, and all surviving effects: [`LifecycleEffect::StopReply`],
-//! [`LifecycleEffect::HoldRevoked`], [`LifecycleEffect::EndProcess`],
-//! [`LifecycleEffect::ReleaseResources`], and
-//! [`LifecycleEffect::ReportOutcome`]. Every [`Effects`] batch places all
-//! control-thread effects before at most one worker effect, so the control
-//! thread delivers every accepted reply and revocation itself before handing
-//! ticket or port work to the worker thread:
+//! The control thread and worker apply transitions under one lock on
+//! [`GuestLifecycle`]. They run all native calls, handler code and notification
+//! sends after unlocking. The control thread owns the process handle, stop
+//! replies, revocations, process end and settlement. The worker owns delivered
+//! tickets and registers. Only setup, a held report and effects that need the
+//! other thread require a notification.
 //!
-//! - [`LifecycleEffect::RequestStop`]: worker calls `fault_stop`; on
+//! - [`LifecycleEffect::RequestStop`]: control calls `fault_stop`; on
 //!   `NotFound`, feed [`LifecycleEvent::StopRequestFailed`].
 //! - [`LifecycleEffect::DispatchEvent`]: worker runs the handler (including VM
 //!   effects and guest copies), then feeds [`LifecycleEvent::Disposition`],
@@ -35,22 +33,17 @@
 //!   [`Disposition::Abort`] when the VM ledger returns `LedgerBroken` so the
 //!   control thread ends a live guest.
 //! - [`LifecycleEffect::Answer`]: worker calls `fault_answer` and feeds
-//!   [`LifecycleEvent::AnswerResult`] before reading the next port report or
-//!   settlement wake.
+//!   [`LifecycleEvent::AnswerResult`] before reading the next port report.
 //!
 //! While a handler or an answer is in flight, control can end the guest
 //! administratively. Its late response cannot resume the guest. Settlement
-//! waits for the worker's response or loss. Axiom ends the whole process
-//! when any of its threads faults or panics because that thread could hold a
-//! shared lock (ADR 0059), and no native call kills another thread. A worker
-//! is therefore lost only at a point it chooses itself, outside every shared
-//! lock: it gives up and reports [`LifecycleEvent::WorkerLost`]. A native call
-//! that hangs is ended by ending the guest (`process_end`), and the worker
-//! returns from its native call with an error. State that must survive
-//! ([`GuestLifecycle`], the guest process handle, and control-thread effects)
-//! belongs to the control thread. [`LifecycleEvent::WorkerLost`] may arrive
-//! from the control thread at any point; if an `EndThread` answer was in
-//! flight, its exit status stays staged so native reason 1 code 0 confirms it.
+//! can arrive before the worker's response or loss. The service joins the
+//! worker after settlement. Axiom ends the whole process when any of its
+//! threads faults or panics because that thread could hold a shared lock
+//! (ADR 0059). A worker may return an error outside the lock and control
+//! feeds [`LifecycleEvent::WorkerLost`]. The staged `EndThread` status survives
+//! worker loss, administrative end and settlement. Native reason 1 code 0
+//! can confirm the exit before the worker publishes an answer result.
 //!
 //! # Guarantees
 //!
@@ -670,10 +663,15 @@ enum PendingAnswer {
     EndThread(ExitStatus),
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "allocation-free Copy state machine; HeldReport carries the bounded caller set"
-)]
+impl PendingAnswer {
+    const fn native(self) -> AnswerAction {
+        match self {
+            Self::Resume => AnswerAction::Resume,
+            Self::EndThread(_) => AnswerAction::EndThread,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ThreadPhase {
     Running,
@@ -683,6 +681,7 @@ enum ThreadPhase {
     },
     InHandler {
         ticket: Ticket,
+        event: DispatchableEvent,
     },
     Answering {
         ticket: Ticket,
@@ -699,6 +698,21 @@ struct ActiveState {
 }
 
 impl ActiveState {
+    fn external_cause(self) -> EndingCause {
+        if let ThreadPhase::Answering {
+            action: PendingAnswer::EndThread(status),
+            ..
+        } = self.thread_phase
+        {
+            EndingCause::ConfirmedExit {
+                status,
+                fallback: Some(GuestOutcome::Ended(EndCause::External)),
+            }
+        } else {
+            EndingCause::External
+        }
+    }
+
     fn held_callers(&self) -> Option<&CallerSet> {
         match self.thread_phase {
             ThreadPhase::HeldReport { ref holders, .. } => Some(holders),
@@ -843,14 +857,52 @@ impl GuestLifecycle {
         }
     }
 
+    /// The worker's current ticket work. Only the worker performs it.
+    pub const fn ticket_work(&self) -> Option<LifecycleEffect> {
+        let Phase::Active(active) = self.phase else {
+            return None;
+        };
+        match active.thread_phase {
+            ThreadPhase::InHandler { ticket, event } => {
+                Some(LifecycleEffect::DispatchEvent { ticket, event })
+            }
+            ThreadPhase::Answering { ticket, action } => Some(LifecycleEffect::Answer {
+                ticket,
+                action: action.native(),
+            }),
+            ThreadPhase::Running | ThreadPhase::HeldReport { .. } => None,
+        }
+    }
+
+    /// A delivered report is waiting for the last caller to release it.
+    pub const fn has_held_report(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Active(ActiveState {
+                thread_phase: ThreadPhase::HeldReport { .. },
+                ..
+            })
+        )
+    }
+
+    /// The thread whose pending hold needs a marked report, even if all callers cancelled.
+    pub const fn pending_stop_thread(&self) -> Option<ThreadLabel> {
+        match self.phase {
+            Phase::Active(active) if active.pending_hold.is_some() => Some(active.thread),
+            Phase::AwaitingHandoff | Phase::Active(_) | Phase::Ending(_) | Phase::Settled(_) => {
+                None
+            }
+        }
+    }
+
     /// Advances the state machine by one [`LifecycleEvent`].
     ///
     /// # Errors
     ///
     /// Returns [`LifecycleError`] without modifying state if the event
-    /// violates the synchronous worker contract.
+    /// arrives out of order for the current lifecycle phase.
     pub fn step(&mut self, event: LifecycleEvent) -> Result<Effects, LifecycleError> {
-        self.check_synchronous_guard(event)?;
+        self.check_event_order(event)?;
         let mut effects = Effects::new();
 
         match event {
@@ -894,7 +946,7 @@ impl GuestLifecycle {
             }
             LifecycleEvent::TicketVoid(ticket) => {
                 if let Phase::Active(active) = self.phase
-                    && matches!(active.thread_phase, ThreadPhase::InHandler { ticket: t } if t == ticket)
+                    && matches!(active.thread_phase, ThreadPhase::InHandler { ticket: t, .. } if t == ticket)
                 {
                     self.enter_external_end(&mut effects);
                 }
@@ -908,7 +960,7 @@ impl GuestLifecycle {
         Ok(effects)
     }
 
-    fn check_synchronous_guard(&self, event: LifecycleEvent) -> Result<(), LifecycleError> {
+    fn check_event_order(&self, event: LifecycleEvent) -> Result<(), LifecycleError> {
         let Phase::Active(active) = self.phase else {
             return Ok(());
         };
@@ -919,6 +971,7 @@ impl GuestLifecycle {
                 | LifecycleEvent::CancelAllStops
                 | LifecycleEvent::ReleaseStop(_)
                 | LifecycleEvent::StopRequestFailed
+                | LifecycleEvent::ProcessSettled(_)
         ) {
             return Ok(());
         }
@@ -1126,6 +1179,17 @@ impl GuestLifecycle {
             Phase::AwaitingHandoff => Some(StopFailure::BeforeHandoff),
             Phase::Ending(_) => Some(StopFailure::GuestEnding),
             Phase::Settled(_) => Some(StopFailure::AlreadySettled),
+            Phase::Active(active)
+                if matches!(
+                    active.thread_phase,
+                    ThreadPhase::Answering {
+                        action: PendingAnswer::EndThread(_),
+                        ..
+                    }
+                ) =>
+            {
+                Some(StopFailure::GuestEnding)
+            }
             Phase::Active(active) => {
                 if active.contains_caller(id) {
                     return Err(LifecycleError::DuplicateRequestId(id));
@@ -1227,11 +1291,19 @@ impl GuestLifecycle {
     }
 
     fn enter_external_end(&mut self, effects: &mut Effects) {
-        let Phase::Active(mut active) = self.phase else {
+        let Phase::Active(active) = self.phase else {
             return;
         };
+        self.record_external_end((active, active.external_cause()), effects);
+    }
+
+    fn record_external_end(
+        &mut self,
+        (mut active, cause): (ActiveState, EndingCause),
+        effects: &mut Effects,
+    ) {
         active.teardown_all_holds(StopFailure::GuestEnding, effects);
-        self.phase = Phase::Ending(EndingState::passive(EndingCause::External));
+        self.phase = Phase::Ending(EndingState::passive(cause));
     }
 
     fn abort_active_protocol(
@@ -1255,16 +1327,15 @@ impl GuestLifecycle {
 
     fn start_answer(&mut self, input: (ActiveState, Ticket, PendingAnswer), effects: &mut Effects) {
         let (mut active, ticket, pending) = input;
-        let action = match pending {
-            PendingAnswer::Resume => AnswerAction::Resume,
-            PendingAnswer::EndThread(_) => AnswerAction::EndThread,
-        };
         active.thread_phase = ThreadPhase::Answering {
             ticket,
             action: pending,
         };
         self.phase = Phase::Active(active);
-        effects.push(LifecycleEffect::Answer { ticket, action });
+        effects.push(LifecycleEffect::Answer {
+            ticket,
+            action: pending.native(),
+        });
     }
 
     fn on_report_received(
@@ -1330,6 +1401,7 @@ impl GuestLifecycle {
                 };
                 active.thread_phase = ThreadPhase::InHandler {
                     ticket: report.ticket,
+                    event,
                 };
                 self.phase = Phase::Active(active);
                 effects.push(LifecycleEffect::DispatchEvent {
@@ -1358,7 +1430,7 @@ impl GuestLifecycle {
         let Some(mut active) = self.active_or_done(LifecycleError::UnexpectedDisposition)? else {
             return Ok(());
         };
-        if !matches!(active.thread_phase, ThreadPhase::InHandler { ticket: t } if t == ticket) {
+        if !matches!(active.thread_phase, ThreadPhase::InHandler { ticket: t, .. } if t == ticket) {
             return Err(LifecycleError::UnexpectedDisposition);
         }
 
@@ -1411,7 +1483,9 @@ impl GuestLifecycle {
                     }));
                 }
             },
-            AnswerOutcome::TicketVoid => self.enter_external_end(effects),
+            AnswerOutcome::TicketVoid => {
+                self.record_external_end((active, EndingCause::External), effects);
+            }
             AnswerOutcome::Rejected => {
                 self.abort_active_protocol((active, TransportFailure::AnswerRejected), effects);
             }
@@ -1448,7 +1522,7 @@ impl GuestLifecycle {
                     StopFailure::GuestEnding
                 };
                 active.teardown_all_holds(stop_reason, effects);
-                EndingCause::External
+                active.external_cause()
             }
             Phase::Ending(ending) => ending.cause,
         };

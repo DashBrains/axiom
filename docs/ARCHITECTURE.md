@@ -612,13 +612,15 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   `system/linux/server` applies the models through native process and
   address-space handles. The control thread owns the guest process handle,
   handoff, end and settlement. Its worker owns the address-space handle and
-  uses the fault port, guest-memory copies and VM effects. The control thread
-  retains the receiver until the worker joins. It arbitrates stop requests
-  and sends each caller its reply. `tests/kernel/linux-launcher`
+  uses the fault port, guest-memory copies and VM effects. Both threads apply
+  decisions under one lifecycle lock and execute native operations outside it.
+  The control thread retains the receiver until the worker joins, issues stops
+  and sends each caller its reply. Ordinary calls stay in the worker.
+  `tests/kernel/linux-launcher`
   applies the start plan using the fixture executable and recipe.
   `tests/kernel/linux-server` owns the shared fixture code and test server
   entry points. The launcher and service binaries are packed only in the
-  `linux-probe`, `linux-applets`, `linux-startup`, `linux-io` and `linux-stop`
+  `linux-probe`, `linux-applets`, `linux-startup`, `linux-io`, `linux-stop` and `linux-batch`
   test images.
   `system/device-manager/pci` owns PCI enumeration, the measurement of BARs,
   the validation and programming of message capabilities, the steps of a

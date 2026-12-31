@@ -451,10 +451,9 @@ pub(super) extern "sysv64" fn syscall_instruction(frame: &mut Frame) {
     if crate::scheduler::is_foreign_thread() {
         crate::arch::enable_interrupts();
         #[cfg(feature = "test-linux-stop")]
-        {
-            crate::tests::linux_probe::before_guest_report(frame.call().0);
-            crate::tests::linux_cost::foreign(frame.call().0);
-        }
+        crate::tests::linux_probe::before_guest_report(frame.call().0);
+        #[cfg(feature = "linux-cost-hooks")]
+        crate::tests::linux_cost::foreign(frame.call().0);
         let mut registers = frame.registers(crate::scheduler::segment_bases());
         let resumed = crate::objects::fault_port::report_syscall(
             abi::fault::SYSCALL_INSTRUCTION,

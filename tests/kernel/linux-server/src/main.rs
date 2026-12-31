@@ -100,14 +100,25 @@ fn serve_probe(
     };
     let duration = if matches!(mode, b"deadline" | b"call-deadline") {
         Duration::from_secs(1)
+    } else if mode == b"stop-held-deadline" {
+        Duration::from_secs(3)
+    } else if mode == b"stop-batch" {
+        Duration::from_secs(45)
     } else {
         Duration::from_secs(10)
     };
-    let deadline = if mode == b"expired-deadline" {
+    let deadline = if matches!(mode, b"expired-deadline" | b"stop-before-handoff") {
         Deadline::PASSED
     } else {
         Deadline::after(duration)
     };
+    if mode == b"stop-batch" {
+        let status = ExitStatus::new(37);
+        if serve(launcher, handler, RunOptions { deadline })? != GuestOutcome::Exited(status) {
+            return Err(AxiomError::InvalidArgument);
+        }
+        return output.emit_batch(console);
+    }
     if mode.starts_with(b"stop-") {
         return stops::run(launcher, handler, (mode, sync, deadline));
     }
@@ -210,6 +221,19 @@ impl Handler for Probe {
         mut call: LinuxCall,
         GuestAccess { memory, vm }: GuestAccess<'_, '_>,
     ) -> CallOutcome {
+        if self.mode == b"stop-batch"
+            && matches!(call, LinuxCall::Getuid)
+            && let Some(sync) = self.sync.take()
+            && sync
+                .as_handle()
+                .and_then(|handle| {
+                    signal(handle, b"at")?;
+                    await_signal(handle, b"go")
+                })
+                .is_err()
+        {
+            return CallOutcome::Abort(AbortReason::CopyBroken);
+        }
         let Some(ledger) = &mut self.ledger else {
             return CallOutcome::Abort(AbortReason::LedgerBroken);
         };

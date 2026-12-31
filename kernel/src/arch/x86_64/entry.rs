@@ -703,7 +703,7 @@ extern "sysv64" fn begin_first_turn() {
 /// mark does not come back from the look. After it the CPU takes no lock and answers no
 /// other CPU, so nothing else may come behind it.
 extern "sysv64" fn before_user(frame: &mut Frame) {
-    #[cfg(feature = "test-linux-stop")]
+    #[cfg(feature = "linux-cost-hooks")]
     crate::tests::linux_cost::returning();
     #[cfg(debug_assertions)]
     check_return(frame);
