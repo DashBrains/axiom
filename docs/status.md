@@ -1,5 +1,54 @@
 # Axiom status
 
+## CI QEMU job sharding
+
+Complete. The debug and release QEMU CI runs each split into three parallel matrix parts,
+while `QEMU tests` and `QEMU tests (release)` stay as the required gate jobs. Every x86-64
+and ARM64 case still runs once per profile in each CI run.
+
+### Changed files
+
+- `tools/test-serial.sh` adds `--shard N/M`, which runs every `M`-th case of the full
+  list starting at the `N`-th in table order, works with `--release` and `--arch`, refuses
+  invalid `N`/`M` values or named cases, and reports `PASS: shard N/M (K of T case(s))`.
+  Without `--shard`, behavior and output are unchanged.
+- `tools/ci.sh` accepts an optional `N/M` argument on `qemu` and `qemu-release` and
+  forwards `--shard N/M` to the x86-64 and ARM64 test runs. Without an argument, both
+  targets run every case as before.
+- `.github/workflows/ci.yml` splits debug and release QEMU runs into three-part matrix
+  jobs (`fail-fast: false`, 30-minute limit, per-part serial-log artifact names, one shared
+  Rust cache key per profile saved only by part 1) and keeps `QEMU tests` and
+  `QEMU tests (release)` with `if: always()`, failing unless the parts result is `success`.
+- `docs/DEVELOPMENT.md`, `README.md`, and `CONTRIBUTING.md` document `--shard N/M`,
+  `tools/ci.sh qemu [N/M]`, `tools/ci.sh qemu-release [N/M]`, and the three-part CI layout.
+
+### Decisions
+
+- `tools/ci.sh qemu N/M` and `qemu-release N/M` pass `--shard N/M` to both the x86-64 and
+  ARM64 invocations of `tools/test-serial.sh`, so each of the three ARM64 cases runs on one
+  of the three shards and empty shards (`N` past the case count) exit cleanly with 0 cases.
+- Within each profile, all three matrix parts share a `Swatinem/rust-cache` `shared-key`
+  (`qemu` or `qemu-release`) and set `save-if: ${{ matrix.shard == 1 }}`.
+- No dependency was added.
+
+### Checks
+
+- `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, `/bin/bash -n tools/test-serial.sh tools/ci.sh`
+  (GNU bash 3.2.57 on macOS), `tools/check-layout.sh`, `git diff --check`, and YAML parsing
+  of `.github/workflows/ci.yml` passed.
+- A host check script under `/bin/bash` 3.2 verified that shards cover the full x86-64
+  (89 cases) and ARM64 (3 cases) lists with each case once for `M = 1, 2, 3, 5` and `M`
+  larger than the list (`M = 95` on x86-64, `M = 5` on ARM64), verified argument forwarding
+  in `tools/ci.sh`, and verified 23 invalid-argument refusals (exit status 2).
+- With `AXIOM_NET_PORT=49981` and `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`,
+  `tools/test-serial.sh --shard 1/46` passed 2 of 89 cases (`boot`, `fs`) on QEMU 11.1.2
+  on macOS and ended with `PASS: shard 1/46 (2 of 89 case(s))`.
+
+### Known limitations
+
+- Hosted GitHub Actions execution of `.github/workflows/ci.yml` and `actionlint` were not
+  run locally (`actionlint` is not installed on this machine).
+
 ## M39 several CPUs, step 5a
 
 Complete. The x86-64 kernel starts up to seven secondary CPUs and compares their CPU

@@ -61,8 +61,11 @@ milestone completes a release horizon.
 
 ## Regression checks
 
-Run `tools/ci.sh all` for each milestone. CI runs the same checks in
-Ubuntu 24.04 jobs, and a fourth job for the release cases:
+Run `tools/ci.sh all` for each milestone. CI runs the same checks on
+Ubuntu 24.04 and adds release QEMU runs. Both QEMU profiles run as three
+parallel parts (`1/3`, `2/3`, `3/3`), and the `QEMU tests` and
+`QEMU tests (release)` jobs fail unless all three parts of their profile
+succeed:
 
 - `tools/ci.sh checks` runs the layout and rule 8 check, `cargo fmt --all --check`,
   `shellcheck` on `tools/*.sh` and the ext4 fixture scripts,
@@ -93,10 +96,11 @@ Ubuntu 24.04 jobs, and a fourth job for the release cases:
   wrap tests use fewer requests there, the simulated block disk is smaller, and
   the heap tests use fewer sizes and rounds. `program-heap` adds about half a
   minute.
-- `tools/ci.sh qemu` runs all x86-64 cases and the three ARM64 cases.
-  Cases have guest success and failure criteria and a host timeout.
-- `tools/ci.sh qemu-release` runs the same cases against release builds.
-  `tools/ci.sh all` leaves it out.
+- `tools/ci.sh qemu [N/M]` runs all x86-64 cases and the three ARM64 cases,
+  or shard `N` of `M` when `N/M` is given. Cases have guest success and
+  failure criteria and a host timeout.
+- `tools/ci.sh qemu-release [N/M]` runs the same cases against release
+  builds, or shard `N` of `M`. `tools/ci.sh all` leaves it out.
 
 Also run `tools/ci.sh qemu-release` and repeat `tools/ci.sh all` in an
 Ubuntu 24.04 container with the CI packages `qemu-system-x86`, `ovmf`,
@@ -125,9 +129,12 @@ the release of a reference failed, because then something dropped it twice.
 The network cases use UDP ports
 47201 for QEMU and 47202 for `netpeer`. Set `AXIOM_NET_PORT` to move the pair
 to that port and the next one for parallel runs. `tools/qemu-env.sh` reads it
-for both the test runner and `tools/run-qemu.sh --net`. Use separate
-checkouts for simultaneous runs. Images, logs, and FIFOs use fixed paths
-within each checkout.
+for both the test runner and `tools/run-qemu.sh --net`. Use separate checkouts
+for simultaneous runs. Images, logs, and FIFOs use fixed paths within each
+checkout. Pass `--shard N/M` to `tools/test-serial.sh` (with `1 <= N <= M`) to
+run every `M`-th case of the full list starting at the `N`-th in table order. It
+works with `--release` and `--arch`, cannot be combined with named cases, and
+prints how many of all cases ran on the last line.
 
 ### Delegated process cases
 
