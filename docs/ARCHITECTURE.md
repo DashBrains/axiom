@@ -66,7 +66,7 @@ loop. The 100 Hz local APIC timer preempts only ring 3. Blocking kernel paths sw
 explicitly and release their locks before switching. The kernel contains
 user faults by ending the offending program. [Exceptions and foreign
 execution](adr/0050-exceptions-and-foreign-execution.md) has the design of handlers in user
-space that can repair a fault. None of it exists yet.
+space that can repair a fault. Its library `kernel/fault-port/` exists, and nothing calls it yet.
 
 Kernel locks are ticket locks, which CPUs get in the order in which they asked. Each lock
 has a rank, and a CPU takes them only in rising order. A debug build panics if a lock is taken
@@ -318,7 +318,7 @@ requests. The protocols share allocation-free encoders and
 decoders from `protocols/wire`. The network protocol is 2.0. File-only
 counting clients propose 2.0. A counting client that proposes 2.1 can
 send a read-only grant of up to 1 MiB of shared memory in a single request.
-Both services wait with one wait set, which reports ready clients in turn.
+Each service waits with its own wait set, which reports ready clients in turn.
 See [ADR 0043](adr/0043-service-message-format.md).
 Shared ABI and protocol types have an explicit representation where callers
 consume their layouts. They stay independent of private kernel structures.
@@ -363,7 +363,7 @@ areas, including directories that only appear when they gain code.
 
 | Area | Allowed directories |
 | --- | --- |
-| `kernel/` | `src/`, `handle-table/`, `object-arena/`, `wait-set/`, `mapping-table/`, `message-queue/`, `cmos-rtc/`, `acpi-tables/`, `boot-handoff/`, `loader/` with `loader/core/` |
+| `kernel/` | `src/`, `handle-table/`, `object-arena/`, `wait-set/`, `mapping-table/`, `message-queue/`, `fault-port/`, `cmos-rtc/`, `acpi-tables/`, `boot-handoff/`, `loader/` with `loader/core/` |
 | `system/` | `supervisor/`, `process/`, `filesystem/`, `networking/`, `identity/`, `device-manager/`, `logging/`, `shell/`, `utilities/`, `linux/` for the Linux service |
 | `drivers/` | `storage/`, `network/`, `usb/`, `display/`, `virtio/` |
 | `runtime/` | `native/`, `targets/` for the target files of programs, `libc/`, `posix/` |

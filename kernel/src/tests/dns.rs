@@ -12,7 +12,7 @@
 //!   server that never answers (three sends, then `TimedOut`). Invalid
 //!   names are refused without a query.
 //! - **Clients:** a lookup waiting on a silent server does not hold up
-//!   another client's.
+//!   another client's, and a request behind it waits.
 //! - **Counters:** every DHCP and DNS counter has its exact value.
 //! - **Leaks:** stopping the service closes its clients' channels, and
 //!   every count returns to its baseline.
@@ -26,6 +26,7 @@
 use abi::{AxiomError, Handle, Rights};
 use net_protocol::{
     DhcpCounters, DhcpState, DnsCounters, Problem, Reply, Request, ResolveReply, Status,
+    StatusReply,
 };
 
 use crate::process::services::{self, Service};
@@ -229,6 +230,8 @@ fn clients(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     };
 
     p.send_native(ch, &encode(&slow), &[]).expect("send");
+    p.send_native(ch, &encode(&Request::Status), &[])
+        .expect("send without waiting");
 
     c.check("a lookup waiting on a silent server does not hold up another client's")
         .equals(
@@ -246,6 +249,11 @@ fn clients(c: &mut Checks, p: &mut Proxy, ch: Handle) {
             .map(|reply| reply.status),
         Some(Status::TimedOut),
     );
+    c.check("the request behind it is answered after it")
+        .equals(
+            reply(p, ch).map(|bytes| StatusReply::decode(&bytes, 0).is_ok()),
+            Ok(true),
+        );
 
     p2.close(ch2).expect("close");
     drop(p2);

@@ -536,16 +536,19 @@ deadline.
 
 **Services.** `netd` has one set with the network device, its connect endpoint, its clients, and
 its connections. A client with a request in progress is paused instead of left out. So is a connection
-that has no room for more data, and a device that has failed. The nearest of
-its own deadlines is that of the wait. Its protocols already keep their own times, so timers in the set
+that is not open, or whose send buffer has no room for a full message, and a device that has failed. The
+nearest of its own deadlines is that of the wait. Its protocols already keep their own times, so timers in the set
 would be a second copy of these. `wcd` has no rotation of clients of its own, because the set has
 one. `wait_service` uses `object_wait`.
 
 **One turn of `netd`** does the work that depends on time, waits once, and handles each event of that
-wait: one message of each client and each connection, one new client, and at most 16 frames. So nothing
-that is ready waits longer than a turn. An earlier event of a turn can end the client or the connection
-of a later one, and even give its place to a new one. The service finds the source of an event by its
-entry number, so an event whose source is gone finds nobody. `wcd` takes one event from each wait, and one
+wait. It takes the frames first, at most 16, and then one message of each client and each connection,
+and one new client. So nothing that is ready waits longer than a turn. The set lists the device behind the
+clients that are ready, but a frame can change what a client finds. The last ACK of a connection, for
+example, frees the place that an `OPEN` of the same turn needs. A frame or an earlier event of a turn can
+end or pause the client or the connection of a later one, and even give its place to a new one. The
+service finds the source of an event by its entry number and passes over a paused one, so an event whose
+source is gone finds nobody. `wcd` takes one event from each wait, and one
 event is never out of date.
 
 ## The runtime
@@ -796,7 +799,7 @@ Every case passes after each step, and each step is right without the later ones
 | 5 | `object_wait` in place of `channel_wait`, with all callers and tests | 1 | new `syscall/object_wait.rs`, `syscall/ipc.rs`, `syscall/mod.rs`, `device.rs`, `messages.rs`, `process.rs`, `objects/wait.rs`, `objects/device.rs`, `ipc/mod.rs`, `process/mod.rs`, `scheduler/mod.rs`, `protocols/kernel-abi/`, `runtime/native/`, `tests/msg.rs`, `msg_negative.rs`, `shm.rs`, `shm_negative.rs`, `stop.rs`, `threads.rs`, `threads_beside.rs`, `user_copy.rs`, `deadlines.rs`, `last_close.rs`, `msg_call.rs`, `futex/mappings.rs`, `devices/`, `tools/test-serial.sh`, `docs/` |
 | 6 | Wait sets with channels, processes, threads, and the network device, and the case `waitset` | 4, 5; step 2 of ADR 0063 | new crate `kernel/wait-set/` for the lists, new `objects/wait_set.rs`, new `objects/conditions.rs`, `objects/wait.rs`, `objects/mod.rs`, `device.rs`, `reaper.rs`, `process/mod.rs`, `ipc/mod.rs`, `scheduler/`, new `syscall/wait_set.rs`, `syscall/mod.rs`, `object_wait.rs`, `handles.rs`, `ipc.rs`, `messages.rs`, `message_call.rs`, `user_memory.rs`, `protocols/kernel-abi/`, `runtime/native/`, `kernel/Cargo.toml`, new `tests/waitset/`, `tools/check-layout.sh`, `tools/build-image.sh`, `tools/test-serial.sh`, a program in `tests/kernel/threadtest/` |
 | 7 | Timers in sets with their heap of deadlines, and the case `timers` | 6 | `kernel/wait-set/`, `objects/wait_set.rs`, `syscall/wait_set.rs`, `protocols/kernel-abi/`, `runtime/native/`, `kernel/Cargo.toml`, `tools/test-serial.sh`, the test program |
-| 8 | `netd` and `wcd` move, and the runtime loses `wait_any` | 6 | `system/networking/netd/`, `system/utilities/wcd/`, `runtime/native/`, `tests/kernel/threadtest/src/floats.rs`, `kernel/Cargo.toml`, `tests/netd.rs`, `services.rs`, `tcp.rs`, new `tests/held_service.rs`, `tests/hooks.rs`, `service_ipc.rs` |
+| 8 | `netd` and `wcd` move, and the runtime loses `wait_any` | 6 | `system/networking/netd/`, `system/utilities/wcd/`, `runtime/native/`, `tests/kernel/threadtest/src/floats.rs`, `kernel/Cargo.toml`, new `tests/held_service.rs`, `tests/hooks.rs`, `mod.rs`, `service_ipc.rs`, `netclient.rs`, `netd.rs`, `tcp.rs`, `dns.rs`, `services.rs`, `ipc.rs`, `shm.rs`, `tools/test-serial.sh`, `docs/` |
 | 9 | Interrupts and devices in sets, and the conditions of interrupts | 6; steps 2a and 4 of ADR 0060 | `objects/device.rs`, `objects/wait_set.rs`, `scheduler/mod.rs`, `devices/message_interrupts.rs`, `arch/x86_64/serial.rs`, `arch/x86_64/interrupts.rs`, `syscall/device.rs` |
 
 Paths without a leading folder are in `kernel/src/`. The crate has no `unsafe` code and has host
@@ -885,8 +888,10 @@ failure rows of its calls, with pairs where the first row wins.
 | `timers` | Several threads wait on one set with one timer. Each time is an event for one of them, and the others wait for the next one. One thread finds the timer due and fails, because its page cannot be supplied, and the other one gets the event. | A thread that sleeps past a timer because another one has moved it |
 | `timers` | A set with 900 timers closes while a thread waits on it. A process with such a set ends by an exit, in a wait, and in the middle of the close. | A hold that takes out more than 64 timers |
 | `timers` | Deadlines 1 ns before, at, and after a tick. 0 and all ones. A period whose next time does not fit is reported once and never again. A page that cannot be supplied leaves a due timer due. | Rounding down. A time that wraps |
-| `netd` | The existing cases, in which the services now hold one handle more. The first client always has a request ready. Three others, two connections, a frame, and a timeout get their turn before it gets a third answer. The kernel stops the service after each round of a call, so the count does not depend on the host. | The old fixed order. A loop that empties one queue before it goes on. Work that depends on time only after a wait without an event |
-| `netd` | A client sends two requests without waiting, and another one goes while its request is in progress. The service sleeps meanwhile. One wait returns three events. The first ends a client with its connection, the second opens a connection in the same place, and the third is for the data of the old one. The new connection keeps its data. | A client that is not paused, or whose events are only skipped. A source found by its place |
+| `netd` | The existing cases, in which the services now hold one handle more. The first client always has a request ready. Three others, two connections, a frame, and a timeout get their turn before it gets a third answer. The kernel stops the service after each round of a call. For the frame it holds the service until the answer of the host is there, so no count depends on the host. A new client is accepted beside the first one. | The old fixed order. A loop that empties one queue before it goes on. Work that depends on time only after a wait without an event |
+| `netd` | A client sends two requests without waiting, and another one goes while its request is in progress. The service sleeps meanwhile. One wait returns three events. The first ends a client with its connection, the second opens a connection in the same place, and the third is for the data of the old one. The new connection keeps its data. | A client that is not paused, or whose events are only skipped. A source found by its place alone |
+| `netd` | A RST is there before the wait that also returns a client. The `OPEN` of this client gets the place of the connection that the RST ends. If the CLOSE after the RST has no room, the data that the client of that connection sent stays in its channel. | Frames after the clients. An event of a paused entry that is still handled |
+| `tcp`, `dns` | An upload larger than the send buffer goes on after the peer has acknowledged. With a closed window the service sleeps. A request behind an `OPEN` or a lookup is answered after it, and data for a connection that is not open stays in its channel. | A connection that is never armed again, or armed too early. One that is only skipped. A client that is read while its request is in progress |
 | `services` | The first client of `wcd` always has a request ready, and three others are answered. | A fixed order |
 | Later, with the clock object and system sleep | A new offset, a jump back, the largest offset and one more, a full audit queue. `ticks` is unaffected. After a sleep between the computation of an offset and `clock_set` the date is right, and the number of changes has grown. | An offset that waits, or a rate. An offset computed from clock 1 |
 | Later, with revocation | A revoked handle is reported once as lost, also when its set is full, when the entry is paused, and after the dead handle was closed. | A lost report that needs a free place |

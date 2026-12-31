@@ -60,8 +60,8 @@ impl Watched {
         Ok(())
     }
 
-    /// Whether the event is still one for this handle. It is not if an earlier event
-    /// of the same wait closed the handle that it was for, or paused this entry. The
+    /// Whether the event is still one for this handle. It is not if a frame or an
+    /// earlier event of the same turn closed the handle, or paused this entry. The
     /// set never uses a number twice, so a new handle in the place of an old one is
     /// not mistaken for it.
     pub(super) fn is_source_of(&self, event: &Event) -> bool {
