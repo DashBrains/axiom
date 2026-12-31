@@ -670,7 +670,7 @@ the `abi`/`handle-table` host tests check these rules.
   caller's own table), then the numbers with every length bound, then the
   records and arrays that an argument points to. Each record is copied once,
   and every later check uses that copy. The call itself then checks the
-  handles, the window range, mapping, and access of every buffer, the handles
+  handles, the address-space limits, mapping, and access of each caller buffer, the handles
   in the records, the objects, and the resources, in that order. Only then is
   anything copied or changed (ADR 0045). Unknown syscall numbers return
   `InvalidArgument`. So do numbers from 64 on, if the program's ABI version has
@@ -1086,8 +1086,8 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
     do is left out. So no page of the range is executable while another one can
     still be written through it. The record
     shows the old permissions until the whole range has the new ones.
-  - An unmap skips reserved ranges and mappings without access, which have
-    no leaf entries. It gives back its objects only when all entries are gone. The
+  - Unmap and the removal pass of protect skip ranges without leaf entries.
+    Each removal group ends at the last contiguous page it changes. It gives back its objects only when all entries are gone. The
     last step removes the mark and wakes the calls that wait for the range. If the
     program cannot read the range any more, it also ends the waits for the words in
     it (W1).

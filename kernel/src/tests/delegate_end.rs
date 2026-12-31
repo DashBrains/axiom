@@ -22,6 +22,7 @@ use abi::process::{
 };
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, user};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use handle_table::Access;
 use mapping_table::Usage;
 use object_arena::ObjectId;
@@ -1662,6 +1663,18 @@ fn stopped_creator(c: &mut Checks) {
         .equals(p.end(), UserReturn::Exited(ENDED));
 }
 
+static BOUNDS_PROBE_ROOT: AtomicU64 = AtomicU64::new(0);
+static OUTSIDE_LEAF_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts page walks for requests that the caller's bounds should reject first.
+pub(crate) fn observe_user_leaf(address: UserAddress) {
+    if BOUNDS_PROBE_ROOT.load(Relaxed) == address.root
+        && !(USER_LIMITS.start()..USER_LIMITS.end()).contains(&address.virt)
+    {
+        OUTSIDE_LEAF_LOOKUPS.fetch_add(1, Relaxed);
+    }
+}
+
 fn wide_process(c: &mut Checks) {
     const CODE: u64 = 1 << 44;
     const MAILBOX: u64 = 1 << 45;
@@ -1681,6 +1694,18 @@ fn wide_process(c: &mut Checks) {
     .expect("publish the wide process");
 
     let space = delegated::behind(&parent, created.address_space);
+    let child = delegated::behind(&parent, created.process);
+    let console = objects::boot_handles().expect("boot handles").console;
+    let console = with_objects(|arena, kernel| {
+        let console = kernel.resolve(console)?.2;
+        process::with_handles_taken(arena, child, |arena, handles| {
+            let handle =
+                handles.insert(Access::new(ObjectKind::Console, Rights::WRITE), console)?;
+            arena.retain(console).expect("console reference");
+            Ok::<_, AxiomError>(raw(handle))
+        })
+    })
+    .expect("give the wide process a console");
     let root = with_objects(|arena, _| {
         arena
             .get(space)
@@ -1705,14 +1730,55 @@ fn wide_process(c: &mut Checks) {
         args: [MAILBOX, 0],
         ..ThreadStart::default()
     };
+    for (name, record) in [
+        (
+            "the entry cannot be the wide exclusive end",
+            ThreadStart {
+                entry: END,
+                ..start
+            },
+        ),
+        (
+            "the stack cannot go above the wide exclusive end",
+            ThreadStart {
+                stack: END + 16,
+                ..start
+            },
+        ),
+    ] {
+        let before = resources();
+        c.check(name).equals(
+            (
+                delegated::thread_start(&mut parent, thread, record),
+                resources(),
+            ),
+            (Err(AxiomError::InvalidArgument), before),
+        );
+    }
     c.check("thread start accepts code and stack outside the native window")
         .equals(delegated::thread_start(&mut parent, thread, start), Ok(0));
 
+    let assert_running = || {
+        let state = with_objects(|arena, _| {
+            arena
+                .get(child)
+                .expect("child")
+                .as_process()
+                .expect("a process")
+                .state
+        });
+        assert!(
+            matches!(state, ProcessState::Running),
+            "the wide process stopped before answering: {state:?}"
+        );
+    };
     let mut caller = Caller::in_space(root, MAILBOX);
     let mut call = |number, args| {
+        assert_running();
         caller.post(number, args);
         while !caller.is_done() {
             turn();
+            assert_running();
         }
         caller.result()
     };
@@ -1745,6 +1811,43 @@ fn wide_process(c: &mut Checks) {
             ),
             (Ok(0), Ok(0)),
         );
+
+    OUTSIDE_LEAF_LOOKUPS.store(0, Relaxed);
+    BOUNDS_PROBE_ROOT.store(root, Relaxed);
+    let before = resources();
+    for (address, length, expected) in [
+        (0x1_0000 - 1, 0, Err(AxiomError::InvalidArgument)),
+        (0x1_0000 - 1, 1, Err(AxiomError::InvalidArgument)),
+        (END, 0, Ok(0)),
+        (END, 1, Err(AxiomError::InvalidArgument)),
+        (END + 1, 0, Err(AxiomError::InvalidArgument)),
+    ] {
+        c.check("a wide buffer uses its own bounds, including an empty buffer")
+            .equals(
+                (
+                    call(syscall::WRITE, [console, address, length, 0, 0]),
+                    resources(),
+                ),
+                (expected, before.clone()),
+            );
+    }
+    for address in [0x1_0000 - 4, END] {
+        let private = u64::from(abi::atomic::PRIVATE);
+        let results = [
+            call(syscall::ATOMIC_WAIT, [address, 0, 0, 0, 0]),
+            call(syscall::ATOMIC_WAIT, [address, 0, private, 0, 0]),
+            call(syscall::ATOMIC_WAKE, [address, 1, 0, 0, 0]),
+            call(syscall::ATOMIC_WAKE, [address, 1, private, 0, 0]),
+        ];
+        c.check("wait and both wake scopes refuse words outside the wide limits")
+            .equals(
+                (results, resources()),
+                ([Err(AxiomError::InvalidArgument); 4], before.clone()),
+            );
+    }
+    c.check("out-of-range buffer and word checks never reach the page walker")
+        .equals(OUTSIDE_LEAF_LOOKUPS.load(Relaxed), 0);
+    BOUNDS_PROBE_ROOT.store(0, Relaxed);
 
     let before = resources();
     c.check("the thread pointer can be high and must stay below the wide limit")

@@ -48,17 +48,17 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57
   `git diff --check` passed.
 - `tools/build-image.sh --release` and `tools/check-vector-use.sh
   target/x86_64-unknown-none/release/kernel` passed.
-- `tools/test-serial.sh` passed in debug for `mem-negative`, `memory`,
-  `delegate-end`, `delegate-negative`, `fault-wait`, `user-copy`,
-  `user-negative`, `smp-unmap`, `smp-holds`, `exceptions`, `spawn`,
-  `stop`, `limits`, `shm`, `futex`, `thread-program`, `threads`,
-  `threads-negative`, and `fpu-preempt`. In release, `mem-negative`,
-  `delegate-end`, `stop`, and `memory` passed. Both sets used
-  `AXIOM_NET_PORT=49941 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`.
-- The first debug `mem-negative` boot passed the new wide checks, then
-  reached the 60-second QEMU timeout. The same timeout applied on retry,
-  when all 196 checks passed. `delegate-end` passed all 175 checks.
-- Tests rejected 17 deliberate changes to limits, checks, quota, and
+- On the final code, `tools/test-serial.sh` passed in debug for
+  `mem-negative`, `memory`, `delegate-end`, `user-copy`, `user-negative`,
+  `smp-unmap`, `smp-holds`, `shm`, `futex`, `threads`, `thread-program`,
+  `fpu-preempt`, `limits`, and `stop`. In release, `mem-negative`,
+  `delegate-end`, and `threads` passed. Before the last changes,
+  `delegate-negative`, `fault-wait`, `exceptions`, `spawn`, and
+  `threads-negative` passed in debug too.
+- One early debug boot of `mem-negative` reached the 60-second limit before
+  its last part. More than 50 later boots passed in under 25 seconds.
+  The cause is not known.
+- Tests rejected 30 deliberate changes to limits, checks, quota, and
   teardown. The longest release hold in the 515-table teardown fixture
   was 171,960 guest instructions. The debug stack peaked at 11,848 bytes
   with debug info. The development guide lists measurements by operation.

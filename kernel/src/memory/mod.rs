@@ -465,7 +465,11 @@ fn free_page_tables(teardown: &mut Teardown) -> Result<bool, MemoryError> {
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
 
     let before = teardown.reclaimed().pages;
+    #[cfg(feature = "test-smp-unmap")]
+    let visited = teardown.visited();
     let is_done = memory.page_table.free_tables(teardown, &mut memory.frames);
+    #[cfg(feature = "test-smp-unmap")]
+    crate::tests::smp_unmap::record_parent_slots(teardown.visited() - visited);
     let unmapped = teardown.reclaimed().pages - before;
     memory.user_pages = memory.user_pages.saturating_sub(unmapped);
     Ok(is_done)
@@ -635,6 +639,8 @@ pub(crate) fn unmap_user_range(range: UserRange) -> Result<(), MemoryError> {
 /// The page mapped at `address`, present or absent. The root is a live address
 /// space or the kernel's own table.
 pub(crate) fn user_leaf(address: UserAddress) -> Option<UserLeaf> {
+    #[cfg(feature = "test-delegate-end")]
+    crate::tests::delegate_end::observe_user_leaf(address);
     let memory = MEMORY.lock();
     let memory = memory.as_ref()?;
     if address.root != memory.page_table.kernel_root() && !memory.is_space(address.root) {

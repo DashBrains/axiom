@@ -76,7 +76,7 @@ mod cpu_data;
 ))]
 mod deadlines;
 #[cfg(feature = "test-delegate-end")]
-mod delegate_end;
+pub(crate) mod delegate_end;
 #[cfg(feature = "test-delegate-negative")]
 mod delegate_negative;
 #[cfg(any(feature = "test-delegate-end", feature = "test-delegate-negative"))]
@@ -152,7 +152,7 @@ mod limits;
 ))]
 mod mem_client;
 #[cfg(feature = "test-mem-negative")]
-mod mem_negative;
+pub(crate) mod mem_negative;
 #[cfg(feature = "test-mem-objects")]
 mod mem_objects;
 #[cfg(feature = "test-mem-program")]

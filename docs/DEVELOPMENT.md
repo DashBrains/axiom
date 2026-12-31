@@ -141,19 +141,24 @@ thread names on a fault.
 ### Wide address-space checks
 
 Run `tools/test-serial.sh mem-negative delegate-end smp-unmap` to check
-bounds, the 515-table limit, and teardown. The wide fixture places mappings
+bounds, the 515-table limit, and teardown. The wide fixture prepares tables
 in all 128 usable top-level entries and tries to exceed the budget through
-both map and protect. It checks visible mappings, frames, tables, objects,
-heap allocations, handles, and references on refusal. The delegated fixture
-starts a thread with high code, stack, and buffers. The root checks exercise
-both the root a CPU uses and the one it is loading.
+both map and protect. It checks mappings, frames, tables, objects, heap
+allocations, handles, and references on refusal. The delegated fixture
+starts a thread with high code, stack, and buffers. The root-in-use panic
+checks use native roots. Sparse teardown uses the same root check and
+verifies both per-hold limits on a wide root.
 
-In the wide fixture, QEMU 11.1.2 counted guest instructions with
-`-icount shift=0,sleep=off`. The map uses a series of sparse requests.
-Protect changes two distant pages in separate calls. Unmap takes those
-pages and the reservation between them in one call.
+The figures below were measured with the original wide fixture in QEMU
+11.1.2 with `-icount shift=0,sleep=off`. Its map and protect requests changed
+one or two pages at a time. Its unmap still examined up to 511 slots past
+the end of a mapping. The current fixture checks that each removal group
+stops at the end of contiguous pages with entries to change. A map or
+protect can still prepare up to 514 tables in one hold. See
+[ADR 0062](adr/0062-several-cpus.md#the-longest-holds) for those measurements.
+A preflight that would exceed the quota examines at most 515 parent entries.
 
-| Operation | Longest release hold, guest instructions | Release stack bytes | Debug stack bytes without debug info | Debug stack bytes with debug info |
+| Operation | Fixture's longest release hold, guest instructions | Release stack bytes | Debug stack bytes without debug info | Debug stack bytes with debug info |
 | --- | ---: | ---: | ---: | ---: |
 | Map | 5,548 | 2,624 | 8,872 | 11,848 |
 | Protect | 2,090 | 2,416 | 8,128 | 10,128 |

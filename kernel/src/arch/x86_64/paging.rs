@@ -261,6 +261,8 @@ pub(crate) struct Teardown {
     depth: usize,
     tables: u64,
     reclaimed: Reclaimed,
+    #[cfg(feature = "test-smp-unmap")]
+    visited: usize,
 }
 
 impl Teardown {
@@ -278,7 +280,14 @@ impl Teardown {
             depth: 0,
             tables,
             reclaimed: Reclaimed::default(),
+            #[cfg(feature = "test-smp-unmap")]
+            visited: 0,
         }
+    }
+
+    #[cfg(feature = "test-smp-unmap")]
+    pub(crate) const fn visited(&self) -> usize {
+        self.visited
     }
 
     pub(crate) const fn reclaimed(&self) -> Reclaimed {
@@ -1063,6 +1072,10 @@ impl KernelPageTable {
                 .unwrap_or_else(|| panic!("a teardown cursor must name an entry"));
 
             cursor.next += 1;
+            #[cfg(feature = "test-smp-unmap")]
+            {
+                teardown.visited += 1;
+            }
             if slot.load().is_unused() {
                 continue;
             }

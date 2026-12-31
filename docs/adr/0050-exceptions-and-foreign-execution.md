@@ -417,8 +417,9 @@ routing are later work.
 service and not by itself. `thread_start` takes the pointer 0, since there is nothing to state. The
 thread itself keeps the mark that it is foreign, so this check stays the same when its process is gone.
 The first start makes the process running. Every new thread first makes a report with the event start.
-Its registers are 0, except for the fixed values above, and its vector state is the initial one. The
-serving process answers with registers. For a `fork` or `clone` it uses those of the parent, with the
+Its registers are 0, except for the fixed values above, and its vector state is the initial one. Deliver
+the start report before the native stack preparation or a return to user mode. The serving process
+answers with registers. Check their address fields against the stopped thread's own limits. For a `fork` or `clone` it uses those of the parent, with the
 result changed.
 
 A foreign thread ends with the answer 3. `thread_wait` shows it as exited with code 0. The exit code
@@ -442,6 +443,7 @@ changed them. A foreign thread waits inside the kernel only for a page or for th
 
 `fault_memory_read` and `fault_memory_write` copy up to 8,192 bytes, all or nothing. The kernel
 copies, through its own mapping of physical memory, by the loop of ADR 0045. Every round is one hold.
+Check the two buffers against their respective address spaces, including when the same object backs both.
 It checks the receiver, the own buffer, the ticket with its binding, and the range in the stopped
 process with its permissions, and either copies everything or waits for one page without the lock.
 

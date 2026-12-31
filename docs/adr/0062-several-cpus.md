@@ -527,6 +527,10 @@ One function loads every root after boot. It does nothing if the CPU has the roo
 publishes a root that it does not load. The boot CPU publishes the kernel's root once, before the first address
 space exists.
 
+Only a pass that changed entries needs a cross-CPU request. Keep one request per
+removal pass even when its groups jump across gaps. Use the target's root, including
+for an address-space handle held by a different process.
+
 **The answer.** A CPU reads its wanted number, reloads `CR3`, closes its ports, and raises its done
 number with an atomic maximum. Done only grows, so an answer in the relax function that a nudge
 interrupts cannot take a later one back. Requests of several threads merge into one answer.
