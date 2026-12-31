@@ -1448,7 +1448,8 @@ them. The reports use the fault ports and tickets of [ADR
 0050](adr/0050-exceptions-and-foreign-execution.md#foreign-execution). ABI 1.24
 builds foreign processes with `int 0x80` forwarding, start reports, and action 3
 on x86-64; the `syscall` entry, ticketed memory copies, and `fault_stop` remain
-planned.
+planned. [ADR 0064](adr/0064-forwarding-linux-system-calls.md) proposes how the first
+static programs run and how their results are compared with real Linux.
 
 Only an authorized launcher can put a process in Linux mode. Nothing written
 inside an executable file can select it.

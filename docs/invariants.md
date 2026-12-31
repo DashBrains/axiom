@@ -965,7 +965,7 @@ and `handles` QEMU cases check these rules.
     even if other handles keep the endpoint alive (X2).
 
   A process is not destroyed this way. The reaper takes it apart in steps, and
-  each step ends with at most one release outside the lock (O7). Its 448-byte
+  each step ends with at most one release outside the lock (O7). Its process
   record and its handle table of 3 KiB (empty for foreign processes) lie on the kernel heap. Whoever drops the last
   reference frees them under the lock (A6). That is the reaper after its last step, or
   the last handle if it closes later. The thread object owns a heap record as well.

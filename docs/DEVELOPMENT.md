@@ -186,8 +186,8 @@ foreign address limits and the 515-table budget, and the trap matrix across
 call in both foreign and native processes with `TF`, `NT`, `AC`, and `DF` set,
 after `mov ss`, and from the last mapped bytes.
 
-Measured on x86-64 QEMU 11.1.2 for the foreign-process paths in `tickets`
-(16,384-byte kernel stack):
+Measured at revision `85d64cd` on x86-64 QEMU 11.1.2 for the foreign-process
+paths in `tickets` (16,384-byte kernel stack):
 
 | Path | Debug stack bytes with debug info | Release stack bytes |
 | --- | ---: | ---: |
