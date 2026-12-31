@@ -43,7 +43,7 @@ use pci::{
 pub(crate) use super::assigned_interrupts::InterruptError;
 use super::assigned_interrupts::{InterruptObjects, Interrupts};
 use super::information;
-use super::message_interrupts::{MessageMaps, MessageTable};
+use super::message_interrupts::{MessageMaps, MessageTable, SetupError};
 use super::reset::DeviceReset;
 #[cfg(feature = "device-hooks")]
 use super::reset::hooks;
@@ -370,9 +370,9 @@ impl Entry {
         }
     }
 
-    /// The MSI-X table, which the first call maps for good. `None` without room for that.
-    fn message_table(&mut self) -> Option<MessageTable> {
-        self.message_maps.message_table(&self.survey).ok()
+    /// The MSI-X table, which the first call maps for good.
+    fn message_table(&mut self) -> Result<MessageTable, SetupError> {
+        self.message_maps.message_table(&self.survey)
     }
 
     fn state_of(&mut self, object: ObjectId) -> DeviceState {
@@ -516,14 +516,19 @@ impl Registry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AssignError {
     Refused(Refusal<GroupRefusal>),
+    /// The MSI-X table could not be mapped.
+    NoTable(SetupError),
     /// The object or its handle could not be made.
     NoObject(AxiomError),
 }
 
 /// Gives a function that is free or stuck to a new device object, and lets its
-/// reset begin. `make` makes the object after every check, so there is nothing
-/// to undo. It runs under the `PCI` lock, in a hold of `OBJECTS`. The first assignment
-/// maps the MSI-X table, so a start needs no room.
+/// reset begin. `make` makes the object after every check, so there is no object
+/// to undo. It runs under the `PCI` lock, in a hold of `OBJECTS`.
+///
+/// The first assignment maps the MSI-X table, so a start needs no room. If `make` fails
+/// then, the mapping stays, once for each function. No program sees it, and the next
+/// assignment takes it.
 ///
 /// The object that had a stuck device before reads as ended from now on. The vectors of
 /// that device stay with it until this reset, because it may still send messages.
@@ -541,9 +546,7 @@ pub(crate) fn assign(
     let reset = DeviceReset::new(&entry.survey)
         .ok_or(AssignError::Refused(Refusal::Check(GroupRefusal::NoReset)))?;
 
-    entry
-        .message_table()
-        .ok_or(AssignError::NoObject(AxiomError::OutOfMemory))?;
+    entry.message_table().map_err(AssignError::NoTable)?;
     let object = make().map_err(AssignError::NoObject)?;
     entry.owner = Owner::Device(Assignment {
         object,
@@ -587,7 +590,7 @@ pub(crate) fn start(
     let config = &mut hooks::Answers(config);
     let survey = entry.survey;
     // The assignment has mapped it.
-    let mut table = entry.message_table().ok_or(StartError::Refused)?;
+    let mut table = entry.message_table().map_err(|_| StartError::Refused)?;
     let assignment = entry.assigned_to(object).ok_or(ended)?;
     if !survey.start_decoding(config, assignment.decoding)
         || !survey.start_sending(config, &mut table.table)
@@ -697,7 +700,7 @@ pub(crate) fn create_interrupt(
     let not_running = CreateError::Use(UseError::NotRunning);
     with_assigned((address, object), |entry, _| {
         entry.check_driver(caller).map_err(CreateError::Use)?;
-        let mut table = entry.message_table().ok_or(not_running)?;
+        let mut table = entry.message_table().map_err(|_| not_running)?;
         entry
             .interrupts
             .create((&mut table, index), make)
@@ -727,7 +730,7 @@ pub(crate) fn interrupt_entry(
     let mut registry = PCI.lock();
     let function = entry_in(&mut registry, address)?;
     let source = function.interrupts.source(entry)?;
-    Some((source, function.message_table()?.is_masked(entry)))
+    Some((source, function.message_table().ok()?.is_masked(entry)))
 }
 
 /// Why a driver does not get registers.

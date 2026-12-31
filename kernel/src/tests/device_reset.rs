@@ -64,6 +64,7 @@ impl DeviceReset {
         registry::assign(address, || Ok(nobody)).map_err(|error| match error {
             AssignError::Refused(Refusal::Owner(error)) => StartError::Owner(error),
             AssignError::Refused(Refusal::Check(error)) => StartError::Refused(error),
+            AssignError::NoTable(error) => panic!("the table of a disk: {error:?}"),
             AssignError::NoObject(error) => panic!("the case makes no object: {error:?}"),
         })?;
         Ok(Self(address))

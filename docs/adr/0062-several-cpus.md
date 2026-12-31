@@ -107,6 +107,7 @@ A CPU that waits for the kernel lock also waits for whatever its holder waits fo
 | Memory for an object, under `MEMORY` | 64 frames to clear, 256 KiB |
 | Release of a large object, under `MEMORY` | Up to 131,072 frames |
 | Release of an address space, under `MEMORY` | Up to 515 tables with 262,144 entries |
+| `device_start`, also under `PCI` | One read of the device for each entry of its MSI-X table, up to 2,048. The program does not choose the number, but whoever assigns the device chooses the device. |
 | A round of `wait_set_wait` | 128 looks, and 64 events with 2 KiB to copy |
 | A change of one object with sets, such as a send | A walk of 128 entries, and one wake of up to 32 threads |
 | A send or a call that moves 8 channel ends | Walks of 2,176 entries together |
@@ -116,6 +117,12 @@ The last four rows are from
 [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#together-with-several-cpus), which also lists
 the shorter ones. Step 3a of the [order of work](#order-of-work) measures them all on the test machine.
 One that a program can make longer than about 1 ms is split there. The others stay.
+
+`device_start` was measured around the two steps that turn the device on, 27 starts each. A table of 12
+entries took 0.50 ms at least, 0.53 ms in the median, and 1.15 ms at most. One of 2,048 entries took 1.93,
+2.02, and 3.01 ms. This was a debug kernel in emulation on another kind of CPU, and the times take the time
+stamp counter for one of nanoseconds, which nobody checked. So they say that the hold grows with the table
+and belongs in this list, and not how long it is on hardware.
 
 ### Lock order
 

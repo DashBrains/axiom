@@ -214,7 +214,10 @@ cited below.
   - Every call on a device, the close of its last handle, the end of its driver, and the
     end of a reset hold `OBJECTS` and `PCI` (D9). A step of a reset holds only `PCI`, and
     so does the step that quiets the devices before a restart. `PCI` is held over
-    `MEMORY` to map BARs, to set up messages, and to check a page range.
+    `MEMORY` to map BARs, to set up messages, and to check a page range. It is held over the lock of
+    an interrupt source when an interrupt is made or closed, when a use ends, and when the vectors
+    come back. `interrupt_wait` holds `OBJECTS`, takes `PCI` for the state of the device, and takes
+    the lock of the source after it has released `PCI`.
   - Code holding `FS` takes only what V5 names. File syscalls take `FS` without `OBJECTS`,
     because the disk can be slow. `BLOCK` is taken after the probe releases `PCI`, and
     requests take no other lock while it is held (D4). `NET` is taken alone or after
@@ -277,7 +280,8 @@ cited below.
     message vector takes it from ring 0. So every other hold has interrupts off from before
     the lock until after its release, and takes no lock inside. The handler on another CPU
     waits for a few steps at most. `Slot::hold` in `arch/x86_64/message_interrupts.rs` is the
-    only other place that takes it. The checker lets a handler take no lock of rank 1 to 8.
+    only other place that takes it. The checker lets a handler take no lock of rank 1 to 8, and it
+    panics if this lock is asked for or released with interrupts on. Checked by the `smp-lock` case.
   - Another lock that a handler must take from ring 0 needs the same rule, and an update here
     first.
 - **I4 — The idle path cannot lose a wake.** A bit mask names the idle CPUs
@@ -772,9 +776,11 @@ and `handles` QEMU cases check these rules.
   process marks its threads, and a stopped thread holds nothing, so that circle
   always opens. The registry entry of a device names its object and its driver without a
   reference. A memory object of registers names the device object and the address space of
-  the driver in the same way (D12). The reaper stops the device before the identity of its
-  driver goes stale (O7). Only if the last handle ends the use of the device, or closes
-  during a reset, the reference of that handle moves to the entry until the reset has ended
+  the driver in the same way (D12). An interrupt object names its device object, and
+  the entry of the registry names the interrupt objects of its device, both without a
+  reference (D13). The reaper stops the device before the identity of its driver goes
+  stale (O7). Only if the last handle ends the use of the device, or closes during a
+  reset, the reference of that handle moves to the entry until the reset has ended
   (D11).
 - **O2 — The last reference destroys; ids then go stale.** `Arena::release`
   returns the object when its count reaches zero and bumps the slot's
@@ -810,6 +816,10 @@ and `handles` QEMU cases check these rules.
   A device object holds nothing, so its end has no work outside the lock. If its last
   handle ends the use of the device, or goes during a reset, the reference of that
   handle moves to the registry entry, and the end of the reset drops it (D11).
+
+  An interrupt object holds nothing either. The hold of `OBJECTS` that closes its handle masks its
+  entry under `PCI`, if the device still runs for the same device object, and then takes the object out
+  of the arena (D13).
 
   An insertion that finds no free slot destroys nothing under the lock either.
   `objects::insert_memory` takes the pages only once it has found a slot, and
@@ -1897,8 +1907,8 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     itself (S6), so no wake can come too early.
   - The handler masks an entry at the second message without an acknowledgment. The
     acknowledged count, the flag, and the mask word change in one hold of the lock of the
-    source, with interrupts off (I3). So the flag and the word never disagree, and a masked entry
-    delivers again once the driver has seen every message.
+    source, with interrupts off (I3). So the flag and the word never disagree while the source has its
+    mask word, and a masked entry delivers again once the driver has seen every message.
   - The end of the use masks every entry and takes the mask word away from the handler, because
     the table stops answering soon after. It wakes whoever waits, and those calls return
     `NotFound`. The close of the only handle masks its entry alone.

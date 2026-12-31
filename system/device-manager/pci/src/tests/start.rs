@@ -89,6 +89,8 @@ struct Table {
     /// Writes to this word are lost.
     lost: Option<usize>,
     reads: usize,
+    /// The words of all writes, also of those that are lost.
+    written: Vec<usize>,
 }
 
 impl Table {
@@ -99,6 +101,7 @@ impl Table {
             words,
             lost: None,
             reads: 0,
+            written: Vec::new(),
         }
     }
 
@@ -114,6 +117,7 @@ impl MsixTable for Table {
     }
 
     fn write32(&mut self, offset: usize, value: u32) {
+        self.written.push(offset / 4);
         if self.lost != Some(offset / 4) {
             self.words[offset / 4] = value;
         }
@@ -237,4 +241,18 @@ fn a_refused_message_leaves_the_old_one() {
         assert_eq!(result, Err(MessageError::TableReadback), "word {lost}");
         assert_eq!(table.words[..3], [4, 5, 6], "word {lost}");
     }
+}
+
+#[test]
+fn an_entry_that_does_not_keep_its_mask_gets_no_message() {
+    let mut table = Table::new();
+    table.words[7] = OTHER_BITS;
+    table.lost = Some(7);
+    let before = table.words;
+
+    let result = program(&mut table, 1);
+    assert_eq!(result, Err(MessageError::TableReadback));
+    assert_eq!(table.words, before);
+    // The function could have used a word that was written and put back.
+    assert_eq!(table.written, [7], "only the mask was written");
 }

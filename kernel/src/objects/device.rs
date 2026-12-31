@@ -45,12 +45,14 @@ use super::{
 };
 use crate::arch::InterruptSource;
 use crate::console::println;
+use crate::devices::message_interrupts::SetupError;
 use crate::devices::registry::{
     self, AssignError, CreateError, InterruptError, OwnerError, Refusal, RegistersError, Settled,
     StartError, Stopped, UseError,
 };
 #[cfg(feature = "device-hooks")]
 use crate::devices::reset::hooks;
+use crate::memory::MemoryError;
 use crate::process;
 use crate::scheduler::{self, ThreadSet};
 
@@ -78,7 +80,7 @@ pub(crate) struct Interrupt {
 ///
 /// `NotFound` if there is no such function, `Busy` if it has an owner,
 /// `Unsupported` if it cannot be given out, and `OutOfMemory` without room for
-/// the object or its handle.
+/// the kernel's mapping of its MSI-X table, the object, or its handle.
 pub(crate) fn assign(
     arena: &mut ObjectArena,
     handles: &mut ProcessHandles,
@@ -119,7 +121,30 @@ const fn assign_error(error: AssignError) -> AxiomError {
             AxiomError::Busy
         }
         AssignError::Refused(Refusal::Check(_)) => AxiomError::Unsupported,
+        AssignError::NoTable(error) => table_error(error),
         AssignError::NoObject(error) => error,
+    }
+}
+
+/// Only a lack of room can be over at the next try. Every other error is about where the
+/// device has its table.
+const fn table_error(error: SetupError) -> AxiomError {
+    match error {
+        SetupError::Memory(
+            MemoryError::WindowFull | MemoryError::OutOfFrames | MemoryError::OutOfHeap,
+        ) => AxiomError::OutOfMemory,
+        SetupError::Memory(
+            MemoryError::NotDeviceMemory
+            | MemoryError::Map(_)
+            | MemoryError::AlreadyInitialized
+            | MemoryError::NotInitialized
+            | MemoryError::MissingPhysicalMemoryMapping
+            | MemoryError::InvalidFramebufferMapping,
+        )
+        | SetupError::Pci(_)
+        | SetupError::Owner(_)
+        | SetupError::MissingCapability
+        | SetupError::Bind(_) => AxiomError::Unsupported,
     }
 }
 

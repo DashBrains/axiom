@@ -505,7 +505,9 @@ impl Msix {
     /// # Errors
     ///
     /// `InvalidEntry` when the index falls outside the table, and `TableReadback` if the
-    /// function does not keep the message or the mask. The entry has its old message then.
+    /// function does not keep the mask or the message. The entry has its old message then.
+    /// Without the mask nothing of the new one was written, because the function could
+    /// already use it.
     pub fn program(
         &self,
         table: &mut impl MsixTable,
@@ -515,6 +517,10 @@ impl Msix {
         let offset = start + MSIX_VECTOR_CONTROL;
         let words = [start, start + 4, start + 8];
         Self::write_mask(table, start, Mask::Masked);
+        let control = table.read32(offset);
+        if control & MSIX_ENTRY_MASK == 0 {
+            return Err(MessageError::TableReadback);
+        }
 
         let before = words.map(|word| table.read32(word));
         let [low, high] = address_words(message.address);
@@ -522,8 +528,7 @@ impl Msix {
         for (word, value) in words.into_iter().zip(wanted) {
             table.write32(word, value);
         }
-        let control = table.read32(offset);
-        if words.map(|word| table.read32(word)) != wanted || control & MSIX_ENTRY_MASK == 0 {
+        if words.map(|word| table.read32(word)) != wanted {
             for (word, value) in words.into_iter().zip(before) {
                 table.write32(word, value);
             }

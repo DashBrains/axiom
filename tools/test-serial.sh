@@ -169,6 +169,9 @@ readonly x86_session_table=(
     'smp-lock-7|self|step|-|-|-|boot 7: a lock in an interrupt handler panics'
     'smp-lock-8|self|step|-|-|-|boot 8: the same while the console is locked, with a whole report'
     'smp-lock-9|self|step|-|-|-|boot 9: a CPU that asks again for its own lock panics and does not wait'
+    'smp-lock-10|self|step|-|-|-|boot 10: the lock of an interrupt source with interrupts on panics'
+    'smp-lock-11|self|step|-|-|-|boot 11: so do interrupts that are on when it is released'
+    'smp-lock-12|self|step|-|-|-|boot 12: a message on a vector that no device has had stops every kernel'
     'cpu-data|self|step|-|-|-|boot 1: the kernel sets the registers of a CPU itself, and each CPU has its own stacks'
     'cpu-data-2|self|step|-|-|-|boot 2: the kernel cannot write to a read-only page'
     'cpu-data-3|self|step|-|-|-|boot 3: an NMI has a stack of its own'
@@ -250,7 +253,7 @@ load_session() {
 
 # Whether $1 names a case, as opposed to a later boot (`CASE-N`) or nothing.
 is_case() {
-    has_session "$1" && [[ "$1" != *-[2-9] ]]
+    has_session "$1" && [[ "$1" != *-[2-9] && "$1" != *-1[0-9] ]]
 }
 
 # How many boots case $1 takes.
@@ -707,11 +710,14 @@ drive_apic() {
 }
 
 # For a case that boots once for each step: the first boot does step 1, and
-# `CASE-N` does step N.
+# `CASE-N` does step N. A step is one character, so a, b, and so on follow 9.
 drive_step() {
-    local step=1
+    local step=1 letters=abcdefghij
     if [[ "$session" != "$case" ]]; then
         step="${session##*-}"
+    fi
+    if ((step > 9)); then
+        step="${letters:step-10:1}"
     fi
     wait_for_text "test $case: which step?" || return 0
     printf '%s' "$step" >&4
@@ -1157,6 +1163,12 @@ check_case() {
         smp-lock-7) expect_lock_panic 'a handler asks for lock Test \(I3\)' ;;
         smp-lock-8) expect_lock_panic 'a handler asks for lock Test while this CPU holds Console \(I3\)' ;;
         smp-lock-9) expect_lock_panic 'lock Test asked for while this CPU holds Test \(A6\)' ;;
+        smp-lock-10) expect_lock_panic 'lock InterruptSource asked for with interrupts on \(I3\)' ;;
+        smp-lock-11) expect_lock_panic 'lock InterruptSource released with interrupts on \(I3\)' ;;
+        smp-lock-12)
+            expect_one_panic 'unexpected interrupt vector 239'
+            expect_lines '^test smp-lock: went on$' 0
+            ;;
         cpu-data)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
@@ -1896,8 +1908,8 @@ check_case() {
             ;;
         udev-blk)
             expect_status "$status_success"
-            expect_lines '^udev-blk: .* ok$' 59
-            expect_lines '^test udev-blk: 59 checks passed$' 1
+            expect_lines '^udev-blk: .* ok$' 60
+            expect_lines '^test udev-blk: 60 checks passed$' 1
             expect_lines '^devicetest: ' 0
             ;;
         udev-restart)
@@ -1910,10 +1922,10 @@ check_case() {
             ;;
         udev-negative)
             expect_status "$status_success"
-            expect_lines '^udev-negative: .* ok$' 207
-            expect_lines '^test udev-negative: 207 checks passed$' 1
+            expect_lines '^udev-negative: .* ok$' 212
+            expect_lines '^test udev-negative: 212 checks passed$' 1
             # A refused call does not log an assignment.
-            expect_lines '^devices: PCI .* is assigned and trusted$' 44
+            expect_lines '^devices: PCI .* is assigned and trusted$' 45
             ;;
         spawn)
             expect_status "$status_success"

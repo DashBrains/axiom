@@ -21,13 +21,15 @@ Changed files:
 - `protocols/kernel-abi/` has the numbers 94 and 95, the kind 32, the limit of 8 interrupts, and version
   1.17. `runtime/native/src/devices.rs` has both functions.
 - `system/device-manager/pci/` turns MSI-X and bus mastering on and off, and writes the message of one entry.
-  The function puts back what a device does not take. `src/tests/start.rs` is new.
+  The function puts back what a device does not take. It writes no word of a message before the device has
+  kept the mask. `src/tests/start.rs` is new.
 - `kernel/src/arch/x86_64/message_interrupts.rs` has the owner, the count, the acknowledgment, and the mask of
   each vector, and gives vectors back. `interrupts.rs`, `local_apic.rs`, and `testing.rs` follow.
 - `kernel/src/devices/assigned_interrupts.rs` is new. It has the entries and vectors of one device.
-  `registry.rs`, `message_interrupts.rs`, and `reset.rs` use it, and `reset.rs` has five new hooks.
+  `registry.rs`, `message_interrupts.rs`, and `reset.rs` use it, and `reset.rs` has seven new hooks.
 - `kernel/src/objects/device.rs` makes the interrupt objects and ends their waits. `scheduler/mod.rs` has the
-  count as a condition of a wait, and `synchronization/` has the rank of the new lock.
+  count as a condition of a wait, and `synchronization/` has the rank of the new lock and checks that
+  interrupts are off when it is asked for and released. `tests/smp_lock.rs` has three more boots.
 - `kernel/src/syscall/device.rs` has the calls. The other files there name the new kind.
 - `kernel/src/tests/devices/interrupts.rs` is the new case `udev-blk`, and `interrupt_rows.rs` is a new part of
   `udev-negative`. `tests/kernel/devicetest` reads a sector with interrupts. The other tests of devices,
@@ -38,7 +40,9 @@ Changed files:
 Decisions:
 
 - The first assignment of a device maps its MSI-X table for good. ADR 0060 has no failure row for a lack of
-  room in `device_start`, and `device_assign` has one.
+  room in `device_start`, and `device_assign` has one. If the object or its handle finds no room, the mapping
+  stays, once for each function, and the next assignment takes it. A table that is not in device memory makes
+  the device `Unsupported`, and only a lack of room is `OutOfMemory`.
 - A handler takes one lock, that of the source. Everyone else takes it with interrupts off and nothing after
   it.
 - The handler wakes one idle CPU and looks for no thread, as ADR 0062 says.
@@ -54,14 +58,15 @@ Changed expectations:
 - `abi-version`: the kernel names itself 1.17, and the later version that it refuses is 1.18.
 - `udev-stop`: bus mastering is on after `device_start`, and the test no longer turns it on. It still has 82
   checks.
-- `udev-negative`: 207 checks in place of 167, and 44 assignments in place of 37. A program of version 1.0
+- `udev-negative`: 212 checks in place of 167, and 45 assignments in place of 37. A program of version 1.0
   finds none of nine calls, and the numbers 94 and 95 left the list of unknown ones.
 - `device-reset`: the MSI-X table is mapped by the first assignment and no longer by the first message. It
   still has 37 checks.
+- `smp-lock`: twelve boots in place of nine.
 
 Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 
-- `cargo test -p abi -p pci` passed 95 and 91 tests.
+- `cargo test -p abi -p pci` passed 95 and 92 tests.
 - `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases` and all
   kernel test features together. It passed with each of `test-udev-blk`, `test-udev-negative`,
   `test-udev-stop`, `test-udev-reset`, `test-udev-restart`, `test-device-reset`, `test-apic`,
@@ -80,6 +85,11 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
   host tests, Clippy with all cases, formatting, layout, and ShellCheck ran again. So did `udev-blk`,
   `udev-negative`, `udev-stop`, `udev-restart`, `udev-reset`, `device-reset`, `abi-version`, `spawn`, and
   `exceptions` in debug, and `udev-blk` and `udev-negative` in release.
+- After the last corrections, which are the look at the mask before a message, the results of a table that
+  cannot be mapped, and the checks of the new lock, these ran again: the host tests, Clippy with all cases and
+  with `test-udev-blk`, `test-udev-negative`, `test-smp-lock`, `test-apic`, and `test-device-reset` alone,
+  formatting, layout, and ShellCheck. So did `udev-blk` (60 checks), `udev-negative` (212 checks),
+  `udev-stop`, `device-reset`, `smp-lock`, and `apic` in debug, and `udev-blk`, `udev-negative`, and `smp-lock` in release.
 - `tools/notices.sh` did not run, because `cargo-about` is not installed here. The other cases, Miri, and the
   ext4 checks were not run either. Hosted CI runs them on Ubuntu 24.04.
 

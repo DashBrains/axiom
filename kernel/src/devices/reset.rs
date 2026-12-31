@@ -128,6 +128,7 @@ fn fence(config: &mut impl ConfigSpace, address: Address) {
 /// What the tests let a device do wrong in its reset.
 #[cfg(feature = "device-hooks")]
 pub(crate) mod hooks {
+    use core::ops::Range;
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use object_arena::ObjectId;
@@ -136,6 +137,8 @@ pub(crate) mod hooks {
     use crate::arch::paging::UserAddress;
     use crate::arch::{self, ConfigAccess, InterruptSource};
     use crate::memory;
+    use crate::memory::frame::FRAME_SIZE;
+    use crate::memory::mmio::MMIO_PAGES;
     use crate::objects::ObjectArena;
     use crate::process;
     use crate::scheduler::clock;
@@ -167,6 +170,10 @@ pub(crate) mod hooks {
     /// Every MSI-X table looks as if it did not keep the message that
     /// `interrupt_create` writes.
     pub(crate) static REFUSE_ENTRY: AtomicBool = AtomicBool::new(false);
+    /// The next MSI-X tables that the kernel maps look as if they lay in RAM, or as if they
+    /// did not fit its window for device memory.
+    pub(crate) static TABLE_IN_RAM: AtomicBool = AtomicBool::new(false);
+    pub(crate) static TABLE_TOO_LONG: AtomicBool = AtomicBool::new(false);
     /// Two messages come in the middle of the next unmask of a source.
     pub(crate) static INTO_UNMASK: AtomicBool = AtomicBool::new(false);
     /// A message of the next vector that comes back is still pending then.
@@ -343,6 +350,19 @@ pub(crate) mod hooks {
         fn write32(&mut self, offset: usize, value: u32) {
             self.0.write32(offset, value);
         }
+    }
+
+    /// Where the pages of a table are, for the first mapping of them.
+    pub(in crate::devices) fn table_pages(pages: Range<u64>) -> Range<u64> {
+        const RAM: u64 = 0x10_0000;
+        const FAR_ABOVE_RAM: u64 = 1 << 40;
+        if TABLE_IN_RAM.load(Ordering::Relaxed) {
+            return RAM..RAM + FRAME_SIZE;
+        }
+        if TABLE_TOO_LONG.load(Ordering::Relaxed) {
+            return FAR_ABOVE_RAM..FAR_ABOVE_RAM + MMIO_PAGES * FRAME_SIZE;
+        }
+        pages
     }
 
     /// Called between the flag and the mask word of an unmask.

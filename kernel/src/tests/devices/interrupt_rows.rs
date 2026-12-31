@@ -73,6 +73,14 @@ fn entry(place: Place, index: u16) -> Option<(InterruptSource, bool)> {
     registry::interrupt_entry(place.address, index)
 }
 
+/// The source behind the vector that the kernel would take next.
+fn next_source() -> InterruptSource {
+    let vector = arch::message_interrupt().expect("a free vector");
+    let source = vector.source();
+    vector.undo();
+    source
+}
+
 /// Sends messages to the CPU until the source has counted `count`.
 fn send_until(source: InterruptSource, count: u64) {
     while source.deliveries() < count {
@@ -135,6 +143,7 @@ pub(super) fn creating(c: &mut Checks, disks: Disks) {
 
     let vectors = arch::bound_vectors();
     let before = objects::stats().live_objects;
+    let next = next_source();
     let refusing = Hooked::on(&REFUSE_ENTRY);
     let result = try_create(&mut p, device, 3);
     drop(refusing);
@@ -148,6 +157,8 @@ pub(super) fn creating(c: &mut Checks, disks: Disks) {
             ),
             (Err(AxiomError::Unavailable), vectors, before, None),
         );
+    c.check("and its vector counts as never used, so it is the next one again")
+        .equals(next_source(), next);
     let last = create(&mut p, device, ENTRIES - 1).expect("the last entry");
     c.check("the last entry can be had, once").equals(
         (

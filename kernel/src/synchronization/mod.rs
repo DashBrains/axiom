@@ -11,7 +11,7 @@
 //! release build `unchecked.rs` takes its place, which does nothing.
 //!
 //! The lock of an interrupt source is the one that a handler does take. So the
-//! checker panics if anyone asks for it with interrupts on.
+//! checker panics if anyone asks for it, or releases it, with interrupts on.
 
 #[cfg(debug_assertions)]
 mod checked;

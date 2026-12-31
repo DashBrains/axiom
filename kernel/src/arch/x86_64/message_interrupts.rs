@@ -20,7 +20,8 @@ use crate::memory::mmio::MmioRegion;
 use crate::synchronization::{Lock, LockName};
 
 const FIRST: u8 = COM1_VECTOR + 1;
-const LAST: u8 = TIMER_VECTOR - 1;
+/// Devices get this vector last.
+pub(super) const LAST: u8 = TIMER_VECTOR - 1;
 const SLOTS: usize = 256;
 /// Messages without an acknowledgment at which the handler masks a source.
 const STORM: u64 = 2;
@@ -208,8 +209,8 @@ impl MessageInterrupt {
         Ok(())
     }
 
-    /// Gives back a vector that no device has been told about, as if it had never been
-    /// taken.
+    /// Gives back a vector that no device could use, as if it had never been taken. Its
+    /// message was in no entry, or in one that the device had masked before.
     pub(crate) fn undo(self) {
         let place = self.place;
         self.free(place);

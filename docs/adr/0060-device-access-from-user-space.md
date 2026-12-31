@@ -326,7 +326,9 @@ comes again. Interrupts are on between its turns, so the CPU has taken the messa
 owner then sees one hint too many, which the contract allows. A vector that was never bound still
 stops the kernel. The kernel takes one that was never bound first, and then the vector that has been
 free longest. If `interrupt_create` fails after it has taken a vector, the vector counts as never
-taken, because no device was told to use it. A stuck device keeps its vectors. A device has at most 8.
+taken, because the device could not use it: the entry was masked before the first word of the message
+was written. The kernel reads the mask back first, and if the device has not kept it, writes no word. A
+stuck device keeps its vectors. A device has at most 8.
 
 **Several CPUs** add three things and change no call. The handler and the calls share a lock for
 each source, always taken with interrupts masked and with no lock after it. The handler raises the
@@ -650,8 +652,8 @@ The first row that applies wins. These are the rows of every call, in order:
 | 10 | A page of an output cannot be supplied. | `PageUnavailable` |
 | 11 | The device does not take the values that `device_start` or `interrupt_create` writes. | `Unavailable`. The kernel undoes them. |
 
-Row 2 includes a `u32` argument that does not fit 32 bits. A failure has no effect, with one
-exception: `interrupt_wait` that ends with `TimedOut` has acknowledged `seen`.
+Row 2 includes a `u32` argument that does not fit 32 bits. A failure has no effect that a program
+sees, with one exception: `interrupt_wait` that ends with `TimedOut` has acknowledged `seen`.
 
 | Call | Numbers not accepted, row 2 | No room, row 9 |
 | --- | --- | --- |
@@ -663,7 +665,9 @@ exception: `interrupt_wait` that ends with `TimedOut` has acknowledged `seen`.
 | `interrupt_create` | | 8 interrupts of the device, vector, object, handle slot |
 
 The first assignment of a device maps its MSI-X table for good, because `device_start` needs the
-table and has no row for a lack of room.
+table and has no row for a lack of room. The mapping comes before the object and its handle. So a first
+`device_assign` that finds no room for these can leave the mapping, once for each function. No program
+sees it, and the next assignment takes it.
 
 Row 8, for the calls that use a device (`device_config_read`, `device_memory`, `device_ports`,
 `device_pin`, and `interrupt_create` on a device), begins with these two:
@@ -678,7 +682,7 @@ Row 8, for the calls that use a device (`device_config_read`, `device_memory`, `
 | `device_info` | No function with this index | `NotFound` |
 | `device_assign` | No function with this number | `NotFound` |
 | | The state is kernel, preparing, ready, running, or stopping. | `Busy` |
-| | The function cannot be given out, see [Groups](#groups). That includes a memory BAR without a range of its own. | `Unsupported` |
+| | The function cannot be given out, see [Groups](#groups). That includes a memory BAR without a range of its own, and an MSI-X table that overlaps RAM or the framebuffer. | `Unsupported` |
 | `device_start` | Preparing | `Busy` |
 | | Running | `AlreadyExists` |
 | | Stopping, ended, or stuck | `NotFound` |
@@ -820,7 +824,7 @@ a sector by itself.
 | `udev-blk` | The disk is slowed, and the driver is killed with a read under way. The kernel fills the freed frames with a pattern at once. After 4 seconds the pattern is unchanged. | Frames free while bus mastering is on | That the reset and the fence are needed. Bus mastering off is enough there. |
 | `udev-blk` | The kernel records each step of the teardown. The release asserts that steps 1 to 5 of the same teardown came before it, once each and in order, with a confirmed reset. | Any step left out or moved | |
 | `udev-blk` | A new driver gets the disk and works. 50 rounds leave every count as it was, the pages of the kernel's window for device memory included. | BARs not restored, a table mapped again, a vector or a reference lost | |
-| `udev-blk` | A hook raises the interrupt after the check of the count and before the thread is registered. The wait returns at once. | A wake of registered threads in place of the count, or a park that does not look at the count | |
+| `udev-blk` | A hook raises the interrupt after the check of the count, when the thread is registered and has not parked yet. The wait returns at once. | A park that does not look at the count | |
 | `udev-blk` | The driver completes 100 reads by looking at the queue and never waits. The count stops at 2. Other programs go on. One wait with the count delivers again. | No mask in the handler | Messages on their way when the mask is written |
 | `udev-blk` | A hook raises two deliveries between the flag and the mask word of an unmask. Afterward the flag equals the mask bit in the table, and a source that is never acknowledged stops again. | Interrupts on in that step, in either order of the two writes | |
 | `udev-blk` | Waits with an older `seen`, and with a deadline of 0. The first leaves the mask. The second returns `TimedOut` and unmasks. | Unmask for every `seen` | |
@@ -838,6 +842,7 @@ a sector by itself.
 | `udev-stop` | An ordinary program uses every call through the runtime, writes and reads a register of the disk, and ends as the driver of a device with its registers mapped. | A wrapper with a wrong number or argument | |
 | `udev-restart` | The machine restarts while one device runs and another one is stuck, both with bus mastering on. A hook reads the command registers directly before the reset of the machine. Both are off, and the kernel's own disk is as before. | The step left out, only for running devices, or for every device | A device that writes during the restart |
 | `udev-negative` | Each failure row, pairs where the first wins, and each limit. A hook makes the device refuse a value of `device_start` and of `interrupt_create`. | A row or a limit left out, or rows in another order | A BAR without an address, and a firmware table that cannot be read. The host tests cover them. |
+| `udev-negative` | A table that a hook puts in RAM is `Unsupported`, and one that a hook makes too long for the kernel's window has no room. Without a free object, the first assignment leaves the mapping once, and the next one takes it. After a refused `interrupt_create` the kernel takes the same vector next. | One result for both, a table mapped at each try, or a refused vector that counts as used | |
 | `udev-negative` | The page of BAR 1 with the MSI-X table is refused, and so is the page after the last one of BAR 4. | No check in the call | The other pages. This table and its pending bits share one, and the firmware gives each BAR its own. The host tests cover them. |
 | `udev-negative` | The test kernel reads the page table entries of a register range, after a map and after a protect from no access: uncached and not executable. It does the same for a part of a BAR, of an object, and of a mapping, and for a map in groups of one page. A register range as a buffer and as a word is refused, and so is its handle in a message. | A mapping with the normal mode, also after a protect, one that shows another page, or a buffer in device memory | The effect of a cached mapping |
 | `udev-negative` | A driver reads its own port directly after `device_ports`. In a run each, a port of the other disk, a word across the end of its range, 0xCF8, and 0x3F8 end the program. So does its port in a process without ports that runs next. | The bitmap changed only at a switch or left on for the next process, a range one port too long, or all ports open | A CPU that keeps the bitmap |

@@ -77,6 +77,8 @@ struct Pages {
 
 impl Pages {
     fn map(range: Range<u64>) -> Result<Self, SetupError> {
+        #[cfg(feature = "device-hooks")]
+        let range = hooks::table_pages(range);
         let mapping =
             mmio::map(range.start, range.end - range.start).map_err(SetupError::Memory)?;
         Ok(Self {

@@ -795,11 +795,7 @@ pub(super) fn enter_each_handler(device: u8) -> [u8; 6] {
     unsafe { core::arch::asm!("int {vector}", vector = const SPURIOUS_VECTOR) };
     let sent = [TIMER_VECTOR, COM1_VECTOR, ERROR_VECTOR, device];
     for vector in sent {
-        local().send_to_self(vector);
-        // The request ends when the CPU enters the handler.
-        while local().pending(vector) {
-            core::hint::spin_loop();
-        }
+        enter_handler_of(vector);
     }
 
     let [timer, serial, error, device] = sent;
@@ -811,6 +807,16 @@ pub(super) fn enter_each_handler(device: u8) -> [u8; 6] {
         error,
         device,
     ]
+}
+
+/// Sends `vector` to this CPU, which has interrupts on, and waits for its handler.
+#[cfg(feature = "test-smp-lock")]
+pub(super) fn enter_handler_of(vector: u8) {
+    local().send_to_self(vector);
+    // The request ends when the CPU enters the handler.
+    while local().pending(vector) {
+        core::hint::spin_loop();
+    }
 }
 
 /// Sends `vector` to this CPU. The handler runs once interrupts are on.

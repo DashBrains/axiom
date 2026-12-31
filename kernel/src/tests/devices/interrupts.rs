@@ -30,6 +30,7 @@ use crate::devices::registry;
 use crate::devices::reset::hooks::{
     BEFORE_RELEASE, Event, HIDE_CONFIRMATION, HOLD, INTO_UNMASK, take_events,
 };
+use crate::memory;
 use crate::memory::mmio::{self, MmioRegion};
 use crate::objects;
 use crate::scheduler::{Block, clock};
@@ -61,7 +62,7 @@ pub(in crate::tests) fn run() {
     drop(Use::begin(&Root::new(), &mut disk));
     assert!(disks.modern.settles_as(DeviceState::Free), "it ends");
     let baseline = resources();
-    let vectors = arch::bound_vectors();
+    let kept = (arch::bound_vectors(), mapped_pages());
 
     for (name, group) in [
         ("a wait leaves nothing", waits as fn(&mut Checks, &mut Disk)),
@@ -77,10 +78,15 @@ pub(in crate::tests) fn run() {
     ] {
         group(&mut c, &mut disk);
         settled(&mut c, disks, &baseline, name);
-        c.check("and every vector is back")
-            .equals(arch::bound_vectors(), vectors);
+        c.check("and every vector is back, and no page of a device was mapped again")
+            .equals((arch::bound_vectors(), mapped_pages()), kept);
     }
     c.finish();
+}
+
+/// Pages in the kernel's window for device memory.
+fn mapped_pages() -> u64 {
+    memory::stats().expect("memory stats").mmio_pages
 }
 
 /// The disk behind the kernel's driver, and the registers that tie it to an entry.
@@ -410,6 +416,16 @@ fn ended_waits(c: &mut Checks, disk: &mut Disk) {
     drop(held);
     assert!(disk.place.settles_as(DeviceState::Free), "it ends");
 
+    // Nobody else wakes the driver then, because the close is one of another process.
+    let mut user = Use::begin(&root, disk);
+    let last = share(&user.p, (user.device, RIGHTS), &other);
+    user.p.close(user.device).expect("close");
+    user.park(0);
+    other.close(last).expect("close");
+    c.check("the last device handle goes in another process, which ends the wait")
+        .equals((user.woken(), registrations()), (Err(GONE), 0));
+    assert!(disk.place.settles_as(DeviceState::Free), "it ends");
+
     // The driver ends in its wait.
     let mut user = Use::begin(&root, disk);
     user.park(0);
@@ -528,7 +544,7 @@ fn program(c: &mut Checks, disk: &mut Disk) {
     let object = p.create(PAGE, RW | COPY).expect("a page");
     let address = p.map(read_write(object, PAGE)).expect("map it");
     p.proxy.write(address, &[1]);
-    let entry = crate::memory::user_entry_bits(p.hooks().address(address));
+    let entry = memory::user_entry_bits(p.hooks().address(address));
     let frame = entry.expect("a present page") & 0x000f_ffff_ffff_f000;
     let file = p
         .proxy

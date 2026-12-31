@@ -29,8 +29,10 @@ use crate::arch::paging::PageChange;
 use crate::devices::block::{self, VIRTIO_VENDOR};
 use crate::devices::registry;
 use crate::devices::reset::hooks::{
-    HIDE_CONFIRMATION, HOLD, REFUSE_BUS_MASTER, REFUSE_MESSAGES, REFUSE_START,
+    HIDE_CONFIRMATION, HOLD, REFUSE_BUS_MASTER, REFUSE_MESSAGES, REFUSE_START, TABLE_IN_RAM,
+    TABLE_TOO_LONG,
 };
+use crate::memory;
 use crate::objects;
 use crate::process::usermode::CODE_BASE;
 use crate::scheduler::clock;
@@ -76,6 +78,7 @@ pub(in crate::tests) fn run() {
         ),
         ("nor does device_info", information),
         ("nor does device_assign", assignment),
+        ("nor does the first mapping of a table", mapping),
         ("nor do its limits", limits),
         ("nor does device_wait", waiting),
         ("nor does device_start", starting),
@@ -352,6 +355,39 @@ fn assignment(c: &mut Checks, disks: Disks) {
             read(&mut p, device, [0, 0, 4]),
         ),
         (Err(BUSY), DeviceState::Running, Ok(0x1042_1af4)),
+    );
+}
+
+/// The kernel's mapping of an MSI-X table. The second disk has had no assignment yet, so
+/// its table is not mapped.
+fn mapping(c: &mut Checks, disks: Disks) {
+    let root = Root::new();
+    let (mut p, list) = root.program();
+    let number = disks.transitional.number();
+    let mapped_pages = || memory::stats().expect("memory stats").mmio_pages;
+    let before = mapped_pages();
+
+    let refused = [&TABLE_IN_RAM, &TABLE_TOO_LONG].map(|hook| {
+        let _hooked = Hooked::on(hook);
+        assign(&mut p, list, number)
+    });
+    c.check("a table in RAM is unsupported, and one without room in the window has no room")
+        .equals(
+            (refused, mapped_pages()),
+            ([Err(UNSUPPORTED), Err(FULL)], before),
+        );
+
+    // The table shares its page with the pending bits.
+    let mapped = before + 1;
+    let fillers = Fillers::new();
+    let refused = [(); 2].map(|()| (assign(&mut p, list, number), mapped_pages()));
+    drop(fillers);
+    c.check("without a free object the first assignment leaves its mapping, once")
+        .equals(refused, [(Err(FULL), mapped); 2]);
+    let device = assign(&mut p, list, number).expect("device_assign");
+    c.check("which the next one takes").equals(
+        (wait(&mut p, device, FOREVER), mapped_pages()),
+        (Ok(DeviceState::Ready), mapped),
     );
 }
 

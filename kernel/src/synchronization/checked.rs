@@ -9,8 +9,9 @@ use super::order::LockName;
 use crate::arch;
 use crate::scheduler::cpu;
 
-/// What the checker knows about one CPU. Only that CPU uses it, and its handlers
-/// leave `held` as it is, so no access needs an ordering.
+/// What the checker knows about one CPU. Only that CPU uses it. A handler can set and
+/// clear the bit of the lock of an interrupt source in `held`, and has put back the old
+/// value when it returns. So no access needs an ordering.
 pub(crate) struct CpuLocks {
     /// The locks that the CPU holds: a [`bit`] for each.
     held: AtomicU32,
@@ -106,7 +107,11 @@ pub(super) struct Held {
 }
 
 impl Drop for Held {
+    /// Interrupts that are on now were on when the lock was released.
     fn drop(&mut self) {
+        if self.bit == bit(LockName::InterruptSource) && arch::interrupts_enabled() {
+            panic!("lock InterruptSource released with interrupts on (I3)");
+        }
         this_cpu().held.fetch_and(!self.bit, Ordering::Relaxed);
     }
 }
