@@ -193,6 +193,22 @@ struct Scheduler {
     claims: Claims<THREADS>,
 }
 
+impl Scheduler {
+    /// A thread that has stopped and that no CPU claims. A CPU with a claim can still
+    /// stand on the stack of the thread.
+    fn stopped(&self) -> Option<(usize, ThreadEnd)> {
+        let is_stopped = |(slot, entry): (usize, &Slot)| {
+            matches!(entry.state, ThreadState::Stopped(_)) && self.claims.holder(slot).is_none()
+        };
+
+        let slot = self.slots.iter().enumerate().position(is_stopped)?;
+        let ThreadState::Stopped(end) = self.slots.get(slot)?.state else {
+            return None;
+        };
+        Some((slot, end))
+    }
+}
+
 static SCHEDULER: Lock<Scheduler> = Lock::new(
     LockName::Scheduler,
     Scheduler {
@@ -341,37 +357,24 @@ pub(crate) struct StoppedThread {
     pub end: ThreadEnd,
 }
 
-/// Takes a stopped thread out of the scheduler and frees its slot. A thread that a CPU
-/// still claims is not among them, because that CPU can stand on its stack.
+/// Takes a stopped thread out of the scheduler and frees its slot.
 pub(crate) fn take_stopped() -> Option<StoppedThread> {
     let mut scheduler = SCHEDULER.lock();
-    let Scheduler { slots, claims } = &mut *scheduler;
-    slots
-        .iter_mut()
-        .enumerate()
-        .filter(|&(slot, _)| claims.holder(slot).is_none())
-        .find_map(|(slot, entry)| {
-            let ThreadState::Stopped(end) = entry.state else {
-                return None;
-            };
-            let Slot {
-                thread, process, ..
-            } = core::mem::replace(entry, FREE);
-            Some(StoppedThread {
-                slot,
-                thread: ObjectId::from_raw(thread),
-                process: ObjectId::from_raw(process),
-                end,
-            })
-        })
+    let (slot, end) = scheduler.stopped()?;
+    let Slot {
+        thread, process, ..
+    } = core::mem::replace(scheduler.slots.get_mut(slot)?, FREE);
+    Some(StoppedThread {
+        slot,
+        thread: ObjectId::from_raw(thread),
+        process: ObjectId::from_raw(process),
+        end,
+    })
 }
 
 /// Whether [`take_stopped`] would find a thread.
 pub(crate) fn has_stopped_thread() -> bool {
-    let scheduler = SCHEDULER.lock();
-    scheduler.slots.iter().enumerate().any(|(slot, entry)| {
-        matches!(entry.state, ThreadState::Stopped(_)) && scheduler.claims.holder(slot).is_none()
-    })
+    SCHEDULER.lock().stopped().is_some()
 }
 
 /// Counts a timer tick against the running user thread. Lock-free; called by
@@ -552,6 +555,9 @@ pub(crate) fn mark(slot: usize, end: ThreadEnd) {
         };
         entry.mark.get_or_insert(end);
         copy.fetch_or(IS_MARKED, Ordering::Release);
+        if matches!(entry.state, ThreadState::Stopped(_)) {
+            return;
+        }
         scheduler.claims.holder(slot)
     };
 

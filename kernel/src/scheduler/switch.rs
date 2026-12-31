@@ -12,7 +12,7 @@
 
 use core::sync::atomic::Ordering;
 
-use cpu_state::{Next, Old, Turn};
+use cpu_state::{CpuIndex, Next, Old, Turn};
 
 use super::idle::{wake_cpus, work_for_kernel_thread};
 use super::{
@@ -38,6 +38,8 @@ pub(super) enum Leave {
 /// A thread that this CPU has claimed, and the one that it leaves for it.
 #[must_use = "the next thread is claimed, and this CPU has to switch to it"]
 pub(super) struct Switch {
+    /// The CPU that switches. It stays the same until the stack changes.
+    cpu: CpuIndex,
     from: usize,
     /// Whether the old thread comes back and needs its registers.
     comes_back: bool,
@@ -102,6 +104,7 @@ pub(super) fn choose(leave: Leave) -> Option<Switch> {
     next.state = ThreadState::Running;
     cpu.leave(from);
     Some(Switch {
+        cpu: index,
         from,
         comes_back: leave != Leave::Stops,
         to,
@@ -115,6 +118,7 @@ pub(super) fn choose(leave: Leave) -> Option<Switch> {
 /// steps is part of I7.
 pub(super) fn perform(switch: Switch) {
     let Switch {
+        cpu,
         from,
         comes_back,
         to,
@@ -135,8 +139,9 @@ pub(super) fn perform(switch: Switch) {
         // the last user thread are saved: above, or when that one was switched out.
         unsafe { area.load() };
         // SAFETY: the slot's kernel stack is mapped and belongs to the thread
-        // being switched in; no user code runs until that thread resumes.
-        unsafe { arch::set_kernel_entry_stack(usermode::kernel_stack_top(to)) };
+        // being switched in; no user code runs until that thread resumes. `choose`
+        // has read the index of this CPU, and interrupts were off since.
+        unsafe { arch::set_kernel_entry_stack(cpu, usermode::kernel_stack_top(to)) };
     }
     // SAFETY: `root` is the kernel's table or the live address space of the
     // thread's process: a live thread keeps its process, and with it the
@@ -144,7 +149,7 @@ pub(super) fn perform(switch: Switch) {
     // kernel half (P6), so this code stays mapped.
     unsafe { arch::switch_address_space(root) };
 
-    cpu::this().set_running(to, process);
+    cpu::of(cpu).set_running(to, process);
     if let Some(cell) = SWITCH_INS.get(to) {
         cell.fetch_add(1, Ordering::Relaxed);
     }

@@ -28,6 +28,7 @@ mod vector;
 
 use core::arch::asm;
 
+use cpu_state::CpuIndex;
 use x86_64::VirtAddr;
 use x86_64::instructions::interrupts as cpu_interrupts;
 use x86_64::instructions::port::Port;
@@ -77,17 +78,17 @@ pub(crate) unsafe fn switch_address_space(root: u64) {
     unsafe { paging::switch_root(root) };
 }
 
-/// Sets `RSP0` of the running CPU, the stack used when ring-3 code enters the
-/// kernel.
+/// Sets `RSP0` of `cpu`, the running one: the stack used when ring-3 code enters
+/// the kernel.
 ///
 /// # Safety
 ///
 /// `top` must be the 16-byte-aligned top of a mapped kernel stack used for
-/// nothing else, this CPU may not be running ring-3 code, and interrupts must be
-/// masked.
-pub(crate) unsafe fn set_kernel_entry_stack(top: u64) {
+/// nothing else, `cpu` must be the CPU that runs this and may not be running
+/// ring-3 code, and interrupts must be masked.
+pub(crate) unsafe fn set_kernel_entry_stack(cpu: CpuIndex, top: u64) {
     // SAFETY: forwarded from this function's contract.
-    unsafe { gdt::set_kernel_entry_stack(top) };
+    unsafe { gdt::set_kernel_entry_stack(cpu, top) };
 }
 
 /// Masks maskable interrupts.

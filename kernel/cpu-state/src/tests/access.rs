@@ -1,8 +1,10 @@
 //! Requests and answers, one after the other and on real threads.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::channel;
 use std::thread;
 
 use super::cpu;
@@ -10,6 +12,28 @@ use crate::{Confirmations, CpuIndex, RootOn};
 
 const ROOT: u64 = 0x1000;
 const OTHER: u64 = 0x2000;
+
+thread_local! {
+    static AFTER_ROOT: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
+/// Called after each read and each store of a root.
+pub(crate) fn after_root() {
+    // The hook is out of its place while it runs, so it can use the roots itself.
+    let Some(mut hook) = AFTER_ROOT.take() else {
+        return;
+    };
+    hook();
+    AFTER_ROOT.set(Some(hook));
+}
+
+/// Runs `work`, with `hook` after each root that this thread reads or stores in it.
+fn after_each_root<R>(hook: impl FnMut() + 'static, work: impl FnOnce() -> R) -> R {
+    AFTER_ROOT.set(Some(Box::new(hook)));
+    let result = work();
+    AFTER_ROOT.set(None);
+    result
+}
 
 fn on(index: usize, root: u64) -> RootOn {
     RootOn {
@@ -102,35 +126,82 @@ fn a_request_during_an_answer_needs_another_one() {
     assert_eq!(waited_for(&all, second.get()), [1]);
 }
 
-/// One CPU loads one root after another, and another CPU looks for the root that is in
-/// use. It finds it at each moment, also between the last two stores.
+/// The CPU loads the new root between any two reads of another CPU, which still finds it.
+/// Read the other way round, `has` would show the old root and `loading` nothing.
 #[test]
-fn a_root_in_use_is_always_found() {
-    const ROOTS: u64 = 200_000;
+fn a_root_is_found_while_its_load_ends() {
     let all = Confirmations::new();
-    let in_use = AtomicU64::new(0);
-    let missed = thread::scope(|scope| {
-        scope.spawn(|| {
-            for root in 1..=ROOTS {
-                all.load_root(on(0, root), || in_use.store(root, Ordering::SeqCst));
-            }
+    all.load_root(on(0, ROOT), || ());
+    let (is_loading, loading) = channel();
+    let (go_on, may_go_on) = channel();
+    let (is_loaded, loaded) = channel();
+
+    let is_found = thread::scope(|scope| {
+        let all = &all;
+        scope.spawn(move || {
+            all.load_root(on(0, OTHER), || {
+                is_loading.send(()).expect("the other thread waits");
+                // It has gone on already if it needed only one read.
+                may_go_on.recv().ok();
+            });
+            is_loaded.send(()).ok();
         });
 
-        let mut missed = 0;
-        loop {
-            let root = in_use.load(Ordering::SeqCst);
-            let is_found = all.is_used(root);
-            // Otherwise the CPU has left the root meanwhile.
-            let is_same = in_use.load(Ordering::SeqCst) == root;
-            if root != 0 && is_same && !is_found {
-                missed += 1;
-            }
-            if root == ROOTS {
-                return missed;
-            }
+        loading.recv().expect("the CPU is about to load the root");
+        let mut end = Some((go_on, loaded));
+        after_each_root(
+            move || {
+                if let Some((go_on, loaded)) = end.take() {
+                    go_on.send(()).expect("the CPU waits");
+                    loaded.recv().expect("the load ends");
+                }
+            },
+            || all.is_used(OTHER),
+        )
+    });
+    assert!(is_found);
+}
+
+/// From the start of the load on, each store leaves the new root in one of the two places.
+/// The old root is in the other one until the new one is loaded.
+#[test]
+fn a_root_in_use_is_found_after_each_store() {
+    let all = Rc::new(Confirmations::new());
+    all.load_root(on(1, ROOT), || ());
+    let found = Rc::new(RefCell::new(Vec::new()));
+    let look = {
+        let (all, found) = (Rc::clone(&all), Rc::clone(&found));
+        move || {
+            let roots = (all.is_used(ROOT), all.is_used(OTHER));
+            found.borrow_mut().push(roots);
+        }
+    };
+    after_each_root(look, || all.load_root(on(1, OTHER), || ()));
+    assert_eq!(
+        *found.borrow(),
+        [(true, true), (false, true), (false, true)]
+    );
+}
+
+/// A later request overtakes an earlier one, which must not take its number back.
+#[test]
+fn a_request_inside_another_one_stays() {
+    let all = Confirmations::new();
+    for index in 1..=2 {
+        all.load_root(on(index, ROOT), || ());
+    }
+    let mut later = None;
+    let first = all.ask(on(0, ROOT), |cpu| {
+        if cpu.get() == 1 {
+            later = Some(ask(&all, 3, ROOT).0);
         }
     });
-    assert_eq!(missed, 0);
+    // The number of CPU 2 is raised by the later request first.
+    for index in 1..=2 {
+        all.answer(cpu(index), || ());
+    }
+    assert_eq!(waited_for(&all, first), []);
+    assert_eq!(waited_for(&all, later.expect("CPU 1 is nudged")), []);
 }
 
 /// Four CPUs ask each other, and answer while they wait. An entry with the number of the
@@ -183,4 +254,24 @@ fn the_numbers_agree_at_the_end() {
     assert_eq!(old.into_inner(), 0, "a CPU confirmed and kept old access");
     assert!((0..CPUS).all(|own| all.has_confirmed_all(cpu(own))));
     assert!(!all.is_used(ROOT) && all.is_used(OTHER));
+}
+
+#[test]
+#[should_panic(expected = "no root")]
+fn the_address_0_is_not_loaded() {
+    Confirmations::new().load_root(on(1, 0), || ());
+}
+
+#[test]
+#[should_panic(expected = "no root")]
+fn nobody_asks_for_the_address_0() {
+    let (_, nudged) = ask(&Confirmations::new(), 1, 0);
+    assert!(nudged.is_empty());
+}
+
+/// Every CPU that has no root yet would seem to use it.
+#[test]
+#[should_panic(expected = "no root")]
+fn the_address_0_is_not_in_use() {
+    assert!(!Confirmations::new().is_used(0));
 }

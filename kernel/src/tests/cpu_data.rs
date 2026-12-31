@@ -24,7 +24,7 @@ pub(super) fn run() {
 fn registers() {
     let mut c = Checks::new("cpu-data");
     c.check("the kernel sets its own index, write protection, and memory types")
-        .equals(cpu_data::registers(), (0, true, true));
+        .equals(cpu_data::registers(), (0, true, true, true));
 
     let (stacks, size) = cpu_data::emergency_stacks();
     let all = || CpuIndex::all().flat_map(|cpu| *stacks.get(cpu));

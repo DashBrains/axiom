@@ -168,9 +168,10 @@ wrong there, it halts.
 Kernel code is not preempted, so the index stays valid until the thread gives up the CPU.
 
 Today the block holds the current thread and process, the slot of the thread that the CPU is leaving, and
-in debug builds the locks that it holds. The APIC ID, the TSS, and the claims are in tables of their own
-with the same index. The other fields come with the step that reads them: the roots and counters with 3a
-and 5b, the port ranges with the ports of ADR 0060, and the count of ticks and the idle stacks with 5a.
+in debug builds the locks that it holds. The APIC ID and the TSS are in tables of their own with the same
+index. The claims are under the scheduler lock, with a place for each thread. The other fields come with
+the step that reads them: the roots and counters with 3a and 5b, the port ranges with the ports of ADR
+0060, and the count of ticks and the idle stacks with 5a.
 
 | Item | Rule |
 | --- | --- |
@@ -305,8 +306,9 @@ and step 4 sees it.
 
 ### Idle CPUs
 
-A bit mask says which CPUs are idle. With interrupts off, an idle CPU does this. After a switch it starts
-at 2, because the switch has looked.
+A bit mask says which CPUs are idle. With interrupts off, an idle CPU does this. After a switch it can
+start at 2 if interrupts stay off, because the switch has looked. The kernel thread always starts at 1. When
+its turn comes, it turns interrupts on and lets the reaper run, so an earlier look says nothing any more.
 
 1. It looks for work. If there is some, it leaves.
 2. It sets its bit, notes whether the bit was clear, makes a full fence, and looks again. If there is
@@ -339,13 +341,26 @@ The kernel thread halts in three places. Each follows the steps above with the b
 | Place | Looks for |
 | --- | --- |
 | Idle step | The wake flag, which the look clears in one operation; user threads; the reaper's work |
-| Wait for the end of a process, or for the reaper | Its own condition; user threads; the reaper's work |
+| Wait for the end of a process, or for the reaper | User threads; the reaper's work |
 | Wait for the turn of the file system | Whether it is the owner; user threads |
 
-**The wake flag belongs to the idle step alone.** Every interrupt of the boot CPU sets it, so a wait that
-looked at it would never halt. The idle step no longer clears it after the halt, which could wipe out a
-wake from another CPU. A wait looks at its condition inside the steps, with interrupts off. The last wait
-does not look at the reaper's work, because the reaper can need the same turn.
+**A look does not take the kernel lock.** Interrupts are off, and the boot CPU counts the time. Its APIC
+keeps one tick meanwhile and loses the next one, so two looks in a row have to end within the 10 ms between
+two ticks. The relax function does not help here, because it answers confirmations and not interrupts. With 8
+CPUs a look can wait for 7 holds. At 1 ms each, which is what step 3a allows, two looks could take 14 ms.
+So the kernel thread looks for the end of a process between two waits, with interrupts on. Only the reaper
+can settle a process or drop its last reference, and that is the kernel thread itself, so nothing is missed.
+Whether it owns the turn of the file system has to be readable without the kernel lock too (step 4).
+
+The other locks of a look are those of the scheduler, the reaper's list, and the closed wait sets, which are
+held for a few steps, and `PCI`. A hold of `PCI` reads or writes a few registers. The longest one gives out a
+device and makes its object, which can wait for `MEMORY`. Step 3a measures this hold with the others and
+moves the object out of it if it is too long.
+
+**The wake flag belongs to the idle step alone.** Every tick and every device interrupt of the boot CPU
+sets it, so a wait that looked at it would never halt. The idle step no longer clears it after the halt, which
+could wipe out a wake from another CPU. The last wait does not look at the reaper's work, because the reaper
+can need the same turn.
 
 ### Ending threads on other CPUs
 
@@ -722,8 +737,9 @@ crate `cpu-state` has three models as host tests, without a dependency. They run
   passing on, and what step 2 sees.
 
 - **Switches:** a thread that parks or stops, beside a CPU that wakes or marks it, another one that takes
-  threads, and the reaper. It fails if the claim is dropped before the save, if the last step wakes nobody
-  or looks only at the state, if a park takes two holds, and if the reaper takes a claimed thread.
+  threads, and the reaper, which sleeps until it is told. It fails if the claim is dropped before the save,
+  if the last step wakes nobody, looks only at the state, or does not tell the reaper, if a park takes two
+  holds, and if the reaper takes a claimed thread.
 
 They run in about 2 seconds together, and a test expects that each wrong variant named here fails. They
 check the rules, and only the order of x86-64. The code of the crate has tests of its own. The rest needs

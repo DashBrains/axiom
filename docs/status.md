@@ -108,8 +108,10 @@ work first and then takes the bit. The kernel thread follows the same steps in e
 flag belongs to the idle step of the executor alone. A thread reads a copy of its mark without a lock on
 the way to user mode.
 
-The kernel now sets `CR0.WP` and the memory types of the PAT itself. The handlers of a double fault and of
-an NMI have a stack each, for each of 8 CPUs. No system call changed, and the ABI version stays 1.14.
+The kernel now sets `CR0.WP` and the memory types of the PAT itself. For the PAT it follows the short
+sequence of Intel's manual: the register, all translations with the global ones, and then the caches. The
+handlers of a double fault and of an NMI have a stack each, for each of 8 CPUs. No system call changed, and
+the ABI version stays 1.14.
 
 Changed files:
 
@@ -143,8 +145,15 @@ Decisions:
 - Only the handlers of devices wake an idle CPU. A tick of the boot CPU ends the halt of that CPU, which
   then looks for threads whose time has come.
 - A device whose reset begins is work for the kernel thread too. ADR 0062 now says so.
-- The kernel thread looks once more than it has to after a switch. The shorter way of ADR 0062 saves a
-  look and changes nothing else.
+- The kernel thread always looks for work before it sets its idle bit, also after a switch. When its turn
+  comes, it turns interrupts on and lets the reaper run, so it cannot use the look of the switch. An idle
+  CPU that keeps interrupts off can.
+- No look with interrupts off takes the kernel lock. Several CPUs could hold it one after the other for
+  longer than a tick, and the APIC keeps only one tick meanwhile. So the kernel thread looks for the end of a
+  process between two waits. ADR 0062 has the numbers. Its step 3a still has to measure the longest hold of
+  `PCI`, which a look also takes.
+- A mark of a thread that has stopped wakes nobody. A device that ends without a reset still tells the
+  kernel thread, which costs it one look and does no harm.
 - No dependency was added.
 
 Measurements under emulation, where the time stamp counter counted instructions (`-icount shift=0`), with
@@ -152,14 +161,15 @@ the least of seven runs:
 
 | Path | Release before | Release now | Debug before | Debug now |
 | --- | --- | --- | --- | --- |
-| Timer interrupt in the kernel | 72 | 97 | 806 | 1,220 |
-| System call with a number that does not exist | 168 | 181 | 6,238 | 4,971 |
-| `yield`, with a turn of the kernel thread: two switches and a system call | 1,613 | 1,994 | 40,852 | 57,252 |
+| Timer interrupt in the kernel | 72 | 84 | 806 | 1,155 |
+| System call with a number that does not exist | 168 | 184 | 6,238 | 5,049 |
+| `yield`, with a turn of the kernel thread: two switches and a system call | 1,613 | 1,673 | 40,852 | 51,904 |
 
-- The index of the CPU takes about 10 instructions each time. The rest of a switch is the second hold of
-  the scheduler lock and the claims. The debug build saves a lock in each system call. Emulation says
-  nothing about the time of `str` or of a locked instruction on hardware.
-- The release kernel has 1,031,848 bytes and had 1,029,648 when built the same way. Its zeroed memory grew
+- The index of the CPU takes about 10 instructions each time. A switch also holds the scheduler lock a
+  second time and looks at the claims. A round over the slots without a remainder saves about 100
+  instructions of a `yield` in release. The debug build saves a lock in each system call. Emulation
+  says nothing about the time of `str` or of a locked instruction on hardware.
+- The release kernel has 1,030,128 bytes and had 1,029,736 when built the same way. Its zeroed memory grew
   from 51 KiB to 351 KiB, almost all of it for 16 emergency stacks of 20 KiB.
 - A double fault used 1,992 bytes of its stack in debug and 1,064 in release, with the report on the serial
   port and on the screen. An NMI used 1,872 and 992.
@@ -169,14 +179,14 @@ so its driver `lock` is now called `step`.
 
 Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 
-- `cargo test -p cpu-state` passed 28 tests.
+- `cargo test -p cpu-state` passed 33 tests.
 - `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases`
   and all kernel test features together, and for the kernel with each test feature alone. Clippy passed for
   the programs on their own target and for the ARM64 kernel.
 - `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
   `cargo deny check`, `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel,
   and `tools/check-programs.sh` passed.
-- These cases passed in debug: `cpu-data`, `smp-ipc` (16 checks), `smp-lock`, `sched`, `fpu-preempt`,
+- These cases passed in debug: `cpu-data`, `smp-ipc` (21 checks), `smp-lock`, `sched`, `fpu-preempt`,
   `threads`, `threads-negative`, `futex`, `stop`, `delegate-end`, `last-close`, `waitset`, `timers`,
   `udev-stop`, `udev-reset`, `udev-restart`, `udev-negative`, `device-reset`, `limits`, `shell`, `userland`,
   `process`, `user-copy`, `spawn`, `edit`, `input`, `mem-program`, `thread-program`, `tls`, `netd`,
@@ -185,6 +195,10 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
   `framebuffer-boot`.
 - `cpu-data`, `smp-ipc`, `sched`, `fpu-preempt`, `stop`, `threads`, `boot`, and `double-fault` passed in
   release.
+- After the last changes to this step, these ran again and passed: in debug `cpu-data`, `smp-ipc`, `sched`,
+  `stop`, `timer`, `udev-stop`, `boot`, `shell`, `last-close`, `delegate-end`, `waitset`, `timers`,
+  `threads`, `udev-reset`, `userland`, `smp-lock`, `double-fault`, `spawn`, and `fault-wait`, and in release
+  `cpu-data`, `smp-ipc`, and `sched`.
 - `tools/notices.sh` did not run, because `cargo-about` is not installed here. The other cases were not run
   here either. Hosted CI runs both on Ubuntu 24.04.
 
@@ -193,9 +207,12 @@ Limits:
 - One CPU runs. A hook does what another CPU would do, and a CPU that never runs only counts its nudges.
   The models check the rules and only the order of memory on x86-64.
 - The kernel does not use the roots and counters of the new crate. Only its tests do.
+- The boot CPU never nudges itself for the kernel thread, so `smp-ipc` counts the calls that would do it on
+  another CPU. The three calls for the reset of a device are not among them.
 - The case `cpu-data` raises an NMI with an instruction, not with a signal from hardware.
-- Nothing was run on hardware. No CPU without a PAT was tried, and QEMU does not show whether caches kept
-  a line with an old memory type.
+- Nothing was run on hardware. No CPU without a PAT was tried. QEMU does not show whether caches kept a line
+  with an old memory type, so no case can check the order in which the PAT is changed.
+- Step 3a of ADR 0062 is not started.
 
 ## 0.8.0 release
 

@@ -5,7 +5,7 @@
 use core::arch::asm;
 use core::arch::x86_64::__cpuid;
 
-use x86_64::registers::control::{Cr0, Cr0Flags, Cr3};
+use x86_64::registers::control::{Cr0, Cr0Flags, Cr3, Cr4, Cr4Flags};
 use x86_64::registers::model_specific::Msr;
 
 use super::entry;
@@ -30,6 +30,14 @@ pub(super) fn init() {
     entry::set_registers();
 }
 
+/// The register comes first, then the translations, and then the caches. In another order
+/// an access through an old translation could fill a line with its old type after the
+/// caches were emptied.
+///
+/// This is the short sequence that section 14.12.4 of Intel's manual (volume 3A) gives
+/// for a change of the PAT. The long one of section 14.11.8 also turns the caches off
+/// and keeps several CPUs together. The manual accepts either. Here one CPU runs, with
+/// interrupts off, and each later CPU does this before it uses anything else.
 fn set_memory_types() {
     if read_memory_types() == MEMORY_TYPES {
         return;
@@ -38,13 +46,24 @@ fn set_memory_types() {
     let mut register = Msr::new(IA32_PAT);
     // SAFETY: the CPU has the register, and every byte of the value is a valid type.
     unsafe { register.write(MEMORY_TYPES) };
-    // SAFETY: this writes the caches back and empties them, so no line stays with an old
-    // type. It changes no content of memory.
+
+    let control = Cr4::read();
+    if control.contains(Cr4Flags::PAGE_GLOBAL) {
+        // SAFETY: this drops every translation, also the global ones, which a load of the
+        // root would keep. The kernel relies on none of them.
+        unsafe { Cr4::write(control - Cr4Flags::PAGE_GLOBAL) };
+    } else {
+        let (root, flags) = Cr3::read();
+        // SAFETY: this loads the root that is in use already, and so drops every
+        // translation. There are no global ones, and nothing here turns PCIDs on.
+        unsafe { Cr3::write(root, flags) };
+    }
+
+    // SAFETY: this writes the caches back and empties them, and changes no content of
+    // memory. New lines get the new types, because no old translation is left.
     unsafe { asm!("wbinvd", options(nostack, preserves_flags)) };
-    let (root, flags) = Cr3::read();
-    // SAFETY: this loads the root that is in use already, and so drops the translations
-    // with the old types.
-    unsafe { Cr3::write(root, flags) };
+    // SAFETY: this puts back the flag that was cleared above, if it was.
+    unsafe { Cr4::write(control) };
 }
 
 pub(super) fn read_memory_types() -> u64 {

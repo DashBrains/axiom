@@ -1,6 +1,6 @@
 //! The protocols in every order of their steps, and the functions themselves.
 
-mod access;
+pub(crate) mod access;
 mod claims;
 mod fences;
 mod idle;

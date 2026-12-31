@@ -133,6 +133,7 @@ pub(crate) fn start(arena: &ObjectArena, id: ObjectId, driver: ObjectId) -> Resu
 pub(crate) fn stop(arena: &ObjectArena, id: ObjectId) -> Result<(), AxiomError> {
     let device = arena.get(id).map_err(arena_error)?.as_device()?;
     registry::stop(device.address, id);
+    // One look too many if no reset begins.
     scheduler::work_for_kernel_thread();
     Ok(())
 }

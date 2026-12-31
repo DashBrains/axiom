@@ -12,8 +12,31 @@ use crate::{CpuIndex, MAX_CPUS, PerCpu};
 /// No page table has the address 0.
 const NO_ROOT: u64 = 0;
 
-/// What one CPU has published, and what others want from it.
+/// Reads one of the two roots. A test acts between two reads.
+fn read(root: &AtomicU64) -> u64 {
+    let root = root.load(Ordering::Acquire);
+    #[cfg(test)]
+    crate::tests::access::after_root();
+    root
+}
+
+/// Stores one of the two roots. A test looks after each store.
+fn publish(place: &AtomicU64, root: u64) {
+    place.store(root, Ordering::Release);
+    #[cfg(test)]
+    crate::tests::access::after_root();
+}
+
+/// Refuses the mark for no root, which every CPU without one has.
+fn assert_root(root: u64) {
+    assert!(root != NO_ROOT, "the address 0 is no root");
+}
+
+/// What one CPU has published, and what others want from it. It is written at each
+/// switch, so two of them never share a cache line, or a pair of lines that the CPU
+/// fetches together.
 #[derive(Debug)]
+#[repr(align(128))]
 struct Access {
     /// The root that the CPU uses.
     has: AtomicU64,
@@ -39,7 +62,7 @@ impl Access {
     /// matters: read the other way round, `has` could still show the old root, and
     /// `loading` nothing any more.
     fn can_use(&self, root: u64) -> bool {
-        self.loading.load(Ordering::Acquire) == root || self.has.load(Ordering::Acquire) == root
+        read(&self.loading) == root || read(&self.has) == root
     }
 }
 
@@ -82,14 +105,19 @@ impl Confirmations {
     }
 
     /// Publishes that the CPU uses the root, around `load`, which loads it.
+    ///
+    /// # Panics
+    ///
+    /// If the root is 0, as in the other functions with a root.
     pub fn load_root(&self, new: RootOn, load: impl FnOnce()) {
         let RootOn { cpu, root } = new;
+        assert_root(root);
         let access = self.cpus.get(cpu);
-        access.loading.store(root, Ordering::Release);
+        publish(&access.loading, root);
         fence(Ordering::SeqCst);
         load();
-        access.has.store(root, Ordering::Release);
-        access.loading.store(NO_ROOT, Ordering::Release);
+        publish(&access.has, root);
+        publish(&access.loading, NO_ROOT);
     }
 
     /// Asks every other CPU that can use the root to drop its translations. The caller
@@ -97,6 +125,7 @@ impl Confirmations {
     /// interrupts one CPU.
     pub fn ask(&self, changed: RootOn, mut nudge: impl FnMut(CpuIndex)) -> Request {
         let RootOn { cpu: own, root } = changed;
+        assert_root(root);
         fence(Ordering::SeqCst);
         let number = self.last.fetch_add(1, Ordering::AcqRel) + 1;
 
@@ -115,6 +144,7 @@ impl Confirmations {
     /// Whether any CPU can use `root`. Its tables can go only if none does.
     #[must_use]
     pub fn is_used(&self, root: u64) -> bool {
+        assert_root(root);
         fence(Ordering::SeqCst);
         CpuIndex::all().any(|cpu| self.cpus.get(cpu).can_use(root))
     }

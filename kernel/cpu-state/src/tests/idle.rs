@@ -117,7 +117,6 @@ fn a_wake_takes_one_cpu_for_each_thread() {
     assert_eq!(wake(1), []);
 }
 
-/// Work for one CPU does not take its bit.
 /// Several wakers choose the same CPU at the same time. Only the one that changes its bit
 /// sends a nudge, and the others choose again.
 #[test]
@@ -152,6 +151,7 @@ fn wakers_at_once_nudge_each_cpu_once() {
     assert_eq!(nudges.map(AtomicUsize::into_inner), [ROUNDS; MAX_CPUS]);
 }
 
+/// Work for one CPU does not take its bit.
 #[test]
 fn a_nudge_for_one_cpu_leaves_its_bit() {
     let mask = IdleMask::new();
