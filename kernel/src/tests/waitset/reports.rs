@@ -2,7 +2,7 @@
 
 use abi::channel::{FOREVER, QUEUE_MESSAGES};
 use abi::memory::Permissions;
-use abi::wait_set::SetEvent;
+use abi::wait_set::{SetEntry, SetEvent, TIMER};
 use abi::{AxiomError, Rights, syscall};
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
@@ -279,7 +279,7 @@ pub(super) fn around_a_round(c: &mut Checks) {
         .equals((before, ready(&mut p, set)), (message(5), Vec::new()));
 }
 
-fn paused_for(link: &Link) -> abi::wait_set::SetEntry {
+fn paused_for(link: &Link) -> SetEntry {
     paused(entry(link.near, 9, READABLE))
 }
 
@@ -648,6 +648,14 @@ fn frame(payload: &[u8]) -> Vec<u8> {
 }
 
 /// The network device gives no signal, so the wait looks at it again and again.
+fn far_timer() -> SetEntry {
+    SetEntry {
+        conditions: TIMER,
+        deadline: deadline_in(FAR),
+        ..SetEntry::default()
+    }
+}
+
 pub(super) fn network(c: &mut Checks) {
     let device = objects::net_device().expect("a network device is bound");
     let (mut p, handles) = current(&[(device, Rights::READ | Rights::WRITE)]);
@@ -658,6 +666,8 @@ pub(super) fn network(c: &mut Checks) {
     add(&mut p, set, entry(links[0].near, 1, READABLE));
     let mut received = [0; 64];
 
+    // It does not keep a thread from its looks at the device.
+    let far = add(&mut p, set, far_timer());
     let mut waiter = Waiter::new(&mut p, 1);
     waiter.park(set, 4);
     // This thread waits without a deadline until it knows of the device.
@@ -673,6 +683,7 @@ pub(super) fn network(c: &mut Checks) {
             waiter.finish(&p).map(|events| found(&events)),
             Ok(alloc::vec![(2, HAS_MESSAGE)]),
         );
+    remove(&mut p, (set, far)).expect("remove the timer");
     say(&mut other, &links[0]);
     c.check("it is reported beside a message, for as long as it is there")
         .equals(

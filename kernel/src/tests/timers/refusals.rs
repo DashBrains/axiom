@@ -192,8 +192,8 @@ pub(super) fn pairs(c: &mut Checks) {
         .equals(try_add(&mut b.p, set, good), FULL);
     c.check("a missing entry comes before its form").equals(
         [
-            b.change(number + 1024, good),
-            b.change(channel + 1024, entry(near, 1, READABLE)),
+            b.change(number + 1024, entry(near, 1, READABLE)),
+            b.change(channel + 1024, good),
         ],
         [NOT_FOUND; 2],
     );

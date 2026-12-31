@@ -293,7 +293,7 @@ ABI 1.13 adds timers to the sets. A timer is an entry that names a time of the m
 period instead of an object. Its event says how many times it was due since the last one. Each set has a
 heap of its timers by deadline, in memory that it takes when it is made. A thread that waits parks
 until the first timer at the latest, and then moves the timers that are due to the back of the ready
-list itself. So the kernel has no list of all timers, and the timer interrupt only counts a tick.
+list itself. So the kernel has no list of all timers, and the timer interrupt does nothing for them.
 [Timers](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#timers)
 
 `wait_any` watches up to eight read handles on channels or the network device. It takes

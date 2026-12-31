@@ -407,8 +407,8 @@ These notes cover the implementation through 0.7.0. The
   | `atomic_wake` | 4,728 |
   | `wait_set_add` | 4,664 |
   | `thread_start` | 4,616 |
-  | `thread_create` | 4,552 |
   | `wait_set_create` | 4,584 |
+  | `thread_create` | 4,552 |
   | `object_wait` | 4,496 |
   | `atomic_wait` | 4,376 |
   | `thread_wait` | 4,344 |

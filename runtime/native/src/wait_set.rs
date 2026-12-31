@@ -57,7 +57,9 @@ pub struct Timer {
     /// Any value. Each event of the timer has it.
     pub key: u64,
     /// The first time. With [`Deadline::PASSED`] it is due at once, and with
-    /// [`Deadline::NEVER`] only after a change.
+    /// [`Deadline::NEVER`] only after a change. The times of a period count from here, so
+    /// with [`Deadline::PASSED`] they count from the start of the clock. Use
+    /// [`Deadline::after`] for one that starts now.
     pub first: Deadline,
     /// The time from one to the next. They stay on this grid, so an event that comes
     /// late does not move those after it. [`Duration::ZERO`] is a timer that is due
