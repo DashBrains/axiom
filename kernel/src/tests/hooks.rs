@@ -356,6 +356,8 @@ pub(crate) fn pause_fault_exit() {
 pub(crate) fn pages_dropped() {
     #[cfg(debug_assertions)]
     assert!(!is_held_here(), "pages freed under OBJECTS (O3)");
+    #[cfg(feature = "test-delegate-smp")]
+    super::delegate_smp::pages_dropped();
 }
 
 /// The address space of a proxy.

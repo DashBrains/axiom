@@ -148,13 +148,15 @@ core::arch::global_asm!(
     "int 0x80",
     ".Ldelegate_count_fault:",
     "ud2",
-    // delegate_touch(status): load one word from status[0..3], store the sum at
-    // status[4], set status[3] = 1, then spin until status[5] != 0 and exit(0).
+    // delegate_touch(status): read status[0], write 44 to status[1] and read it
+    // back, read status[2], store the sum at status[4], set status[3] = 1, then
+    // spin until status[5] != 0. Command 1 exits(0); command 2 writes status[1].
     ".global axiom_user_delegate_touch",
     "axiom_user_delegate_touch:",
     "mov rcx, [rdi]",
     "mov rax, [rcx]",
     "mov rcx, [rdi + 8]",
+    "mov qword ptr [rcx], 44",
     "add rax, [rcx]",
     "mov rcx, [rdi + 16]",
     "add rax, [rcx]",
@@ -162,9 +164,18 @@ core::arch::global_asm!(
     "mov qword ptr [rdi + 24], 1",
     ".Ldelegate_touch_spin:",
     "pause",
-    "cmp qword ptr [rdi + 40], 0",
-    "je .Ldelegate_touch_spin",
+    "mov rax, [rdi + 40]",
+    "test rax, rax",
+    "jz .Ldelegate_touch_spin",
+    "cmp rax, 2",
+    "jne .Ldelegate_touch_exit",
+    "mov rcx, [rdi + 8]",
+    "mov qword ptr [rcx], 99",
+    "mov edi, 99",
+    "jmp .Ldelegate_touch_do_exit",
+    ".Ldelegate_touch_exit:",
     "xor edi, edi",
+    ".Ldelegate_touch_do_exit:",
     "mov eax, {exit}",
     "int 0x80",
     "ud2",

@@ -14,16 +14,23 @@ Changed files
   `InvalidInstruction` fault, and `process_end` while a test hook keeps the
   third thread from stopping; the peer on CPU 0 verifies its channel stays open
   until the held thread stops, then sees closure, clears the counter, and
-  confirms it stays 0 through settlement. Four checks run a ring-3 loader on
-  CPU 2 unmapping and protecting (`RW` to `R` and `RW` to `RX`) pages of a
-  child running on CPU 1 while a test hook records the confirmation root and
-  holds back CPU 1's answer, verifying the request names the child root, the
-  call waits and the unmapped frame stays allocated until answered, and that
-  ending the child from CPU 3 during a held unmap or protect lets teardown
-  settle while the loader still waits for confirmation and then returns
-  `NotFound`.
+  confirms it stays 0 through settlement. Event sequence stamps also verify that
+  CPU 3 drops its scheduler claim on the last worker thread before the child's
+  channel endpoint loses its rights. Four checks run a ring-3 loader on CPU 2
+  unmapping and protecting (`RW` to `R` and `RW` to `RX`) pages of a child
+  running on CPU 1 while test hooks record the confirmation root, requester-side
+  ticket polls, page permissions at request time, and transition sequence order
+  across CPU 1's confirmation answer, frame release, execute grant, and syscall
+  return. For the read-only protect check, the child writes the page in ring 3
+  before protection, the test checks that write permission is cleared at request
+  time and after confirmation, and a post-confirmation ring-3 store faults on
+  that page with a protection write fault. Ending the child from CPU 3 during a
+  held unmap or protect lets teardown settle while CPU 2 keeps polling its
+  ticket until CPU 1 confirms, after which the loader returns `NotFound`.
 - `kernel/Cargo.toml`, `kernel/src/tests/mod.rs`, `kernel/src/tests/proxy.rs`,
   `kernel/src/tests/hooks.rs`, `kernel/src/scheduler/mod.rs`,
+  `kernel/src/scheduler/switch.rs`, `kernel/src/ipc/mod.rs`,
+  `kernel/src/objects/address_space.rs`, `kernel/src/syscall/mod.rs`,
   `kernel/src/arch/x86_64/paging/roots.rs`,
   `kernel/src/arch/x86_64/testing/programs.rs`,
   `kernel/src/arch/x86_64/testing.rs`, and
@@ -43,20 +50,23 @@ Limitations
 Verification
 
 - `AXIOM_NET_PORT=50281 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh delegate-smp`
-  passed on QEMU 11.1.2 (4 CPUs, 7 checks, exit status 33).
+  passed on QEMU 11.1.2 (4 CPUs, 7 checks, exit status 33, 8 s).
 - `AXIOM_NET_PORT=50281 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh --release delegate-smp`
-  passed on QEMU 11.1.2 (4 CPUs, 7 checks, exit status 33).
+  passed on QEMU 11.1.2 (4 CPUs, 7 checks, exit status 33, 11 s).
 - Twenty consecutive debug runs of `delegate-smp` on QEMU 11.1.2 with 4 CPUs
   all passed (20/20, exit status 33, 5 to 6 s each).
 - Debug `delegate-smp` on QEMU 8.2.2 in the `axiom-qemu822` container passed
-  (4 CPUs, 7 checks, exit status 33, 12 s).
+  (4 CPUs, 7 checks, exit status 33, 18 s).
 - `AXIOM_NET_PORT=50281 AXIOM_CPUS=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh delegate-spawn delegate-negative delegate-end mem-objects fault-wait`
   passed all five 1-CPU neighbour cases on QEMU 11.1.2 (exit status 33 each).
-- Four wrong-kernel mutations (withdrawing channel rights when threads are
-  marked, confirming the caller's root instead of the target's, skipping
-  confirmation on `protect`, and releasing an unmapped object's frame before
-  confirmation) each failed `delegate-smp` with exit status 35 at their
-  targeted assertions and were reverted.
+- Six wrong-kernel mutations each failed `delegate-smp` with exit status 35 at
+  their targeted assertions and were reverted: withdrawing channel rights when
+  threads are marked, confirming the caller's root instead of the target's,
+  skipping confirmation on `protect`, releasing an unmapped object's frame
+  before confirmation, publishing a confirmation ticket before flushing
+  translations, and withdrawing channel rights on the last thread's stop before
+  CPU 3 drops its scheduler claim. The last two passed the earlier snapshot-only
+  test and fail the sequence-ordered checks.
 - `tools/ci.sh checks` passed (layout, formatting, shellcheck, metadata,
   cargo-deny, workspace and all kernel test feature Clippy builds including
   `lint-all-cases`, user program Clippy, ARM64 Clippy, all host tests, release

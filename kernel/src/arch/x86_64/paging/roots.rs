@@ -154,6 +154,8 @@ impl Confirmation {
         }
         #[cfg(feature = "test-smp-unmap")]
         crate::tests::smp_unmap::confirmation::polled(self.cpu, now);
+        #[cfg(feature = "test-delegate-smp")]
+        crate::tests::delegate_smp::polled(self.cpu);
         false
     }
 

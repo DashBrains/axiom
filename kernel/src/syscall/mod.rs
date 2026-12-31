@@ -71,6 +71,8 @@ pub(crate) fn handle(number: u64, args: [u64; 6]) -> (u64, u64) {
     if result.is_ok() {
         crate::tests::delegate_spawn::after_call(number, args);
     }
+    #[cfg(feature = "test-delegate-smp")]
+    crate::tests::delegate_smp::after_syscall(number);
     match result {
         Ok(value) => (syscall::STATUS_OK, value),
         Err(CallError::Failed(error)) => (u64::from(error.code()), 0),

@@ -16,7 +16,7 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use abi::channel::FOREVER;
 use abi::conditions::Conditions;
@@ -54,7 +54,17 @@ const STACK_BASE: u64 = SHARED + 0x10_0000;
 const CHILD_START_RECORD: u64 = MAILBOX + 128;
 
 const ENDED_CODE: u64 = 7;
+const MEMORY_ACCESS_CLASS: u32 = 1;
 const INVALID_INSTRUCTION_CLASS: u32 = 3;
+const PROTECTION_CAUSE: u32 = 2;
+const WRITE_ACCESS: u32 = Permissions::WRITE.bits();
+
+const ACCESS_UNSET: u8 = 0;
+const ACCESS_NONE: u8 = 1;
+const ACCESS_R: u8 = 2;
+const ACCESS_RW: u8 = 3;
+const ACCESS_RX: u8 = 4;
+const ACCESS_RWX: u8 = 5;
 
 const OBJECT_RWX: Rights = Rights::READ
     .union(Rights::WRITE)
@@ -62,19 +72,58 @@ const OBJECT_RWX: Rights = Rights::READ
     .union(Rights::TRANSFER);
 const OBJECT_RW: Rights = Rights::READ.union(Rights::WRITE).union(Rights::TRANSFER);
 
+static EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
+
 static HOLD_STOP_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
 static STOP_HELD: AtomicBool = AtomicBool::new(false);
+static WATCH_TEARDOWN: AtomicBool = AtomicBool::new(false);
+static WATCHED_STOP_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
+static WATCHED_ENDPOINT: AtomicU64 = AtomicU64::new(0);
+static CLAIM_RELEASED_SEQ: AtomicU64 = AtomicU64::new(0);
+static RIGHTS_LOST_SEQ: AtomicU64 = AtomicU64::new(0);
 
 static WATCH_CONFIRM: AtomicBool = AtomicBool::new(false);
+static LOADER_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
 static HOLD_ANSWER_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
+static WATCHED_ROOT: AtomicU64 = AtomicU64::new(0);
+static WATCHED_PAGE: AtomicU64 = AtomicU64::new(0);
 static REQUESTED_MASK: AtomicU64 = AtomicU64::new(0);
 static ANSWERED_MASK: AtomicU64 = AtomicU64::new(0);
 static REQUEST_COUNT: AtomicUsize = AtomicUsize::new(0);
+static REQUESTER_POLLS: AtomicUsize = AtomicUsize::new(0);
 static RECORDED_ROOT: AtomicU64 = AtomicU64::new(0);
+static ACCESS_AT_ASK: AtomicU8 = AtomicU8::new(ACCESS_UNSET);
 static HELD_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ANSWERED_SEQ: AtomicU64 = AtomicU64::new(0);
+static FRAME_RELEASE_SEQ: AtomicU64 = AtomicU64::new(0);
+static EXECUTE_GRANT_SEQ: AtomicU64 = AtomicU64::new(0);
+static SYSCALL_RETURN_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const fn bit(cpu: CpuIndex) -> u64 {
     1 << cpu.get()
+}
+
+fn next_seq() -> u64 {
+    EVENT_SEQ.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+fn stamp_first(cell: &AtomicU64) {
+    let seq = next_seq();
+    match cell.compare_exchange(0, seq, Ordering::AcqRel, Ordering::Relaxed) {
+        Ok(_) | Err(_) => {}
+    }
+}
+
+fn encode_access(root: u64, page: u64) -> u8 {
+    match memory::user_access(root, page) {
+        None => ACCESS_NONE,
+        Some(access) => match (access.writable, access.executable) {
+            (false, false) => ACCESS_R,
+            (true, false) => ACCESS_RW,
+            (false, true) => ACCESS_RX,
+            (true, true) => ACCESS_RWX,
+        },
+    }
 }
 
 pub(crate) fn hold_stop(slot: usize) -> bool {
@@ -85,6 +134,20 @@ pub(crate) fn hold_stop(slot: usize) -> bool {
     false
 }
 
+pub(crate) fn claim_released(slot: usize) {
+    if WATCH_TEARDOWN.load(Ordering::Acquire) && WATCHED_STOP_SLOT.load(Ordering::Acquire) == slot {
+        stamp_first(&CLAIM_RELEASED_SEQ);
+    }
+}
+
+pub(crate) fn endpoint_rights_lost(endpoint: ObjectId) {
+    if WATCH_TEARDOWN.load(Ordering::Acquire)
+        && WATCHED_ENDPOINT.load(Ordering::Acquire) == u64::from(endpoint.to_raw())
+    {
+        stamp_first(&RIGHTS_LOST_SEQ);
+    }
+}
+
 pub(crate) fn requested(peer: CpuIndex) {
     if WATCH_CONFIRM.load(Ordering::Acquire) {
         REQUESTED_MASK.fetch_or(bit(peer), Ordering::Release);
@@ -93,8 +156,18 @@ pub(crate) fn requested(peer: CpuIndex) {
 
 pub(crate) fn asked(_cpu: CpuIndex, root: u64) {
     if WATCH_CONFIRM.load(Ordering::Acquire) {
+        let page = WATCHED_PAGE.load(Ordering::Acquire);
+        if page != 0 {
+            ACCESS_AT_ASK.store(encode_access(root, page), Ordering::Release);
+        }
         RECORDED_ROOT.store(root, Ordering::Release);
         REQUEST_COUNT.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn polled(requester: CpuIndex) {
+    if WATCH_CONFIRM.load(Ordering::Acquire) && requester == cpu(2) {
+        REQUESTER_POLLS.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -111,6 +184,38 @@ pub(crate) fn answer_held(target: CpuIndex) -> bool {
 pub(crate) fn answered(target: CpuIndex) {
     if WATCH_CONFIRM.load(Ordering::Acquire) {
         ANSWERED_MASK.fetch_or(bit(target), Ordering::Release);
+        if target == cpu(1) {
+            stamp_first(&ANSWERED_SEQ);
+        }
+    }
+}
+
+pub(crate) fn pages_dropped() {
+    if WATCH_CONFIRM.load(Ordering::Acquire)
+        && scheduler::current_slot() == LOADER_SLOT.load(Ordering::Acquire)
+    {
+        stamp_first(&FRAME_RELEASE_SEQ);
+    }
+}
+
+pub(crate) fn execute_granted(root: u64, page: u64) {
+    if WATCH_CONFIRM.load(Ordering::Acquire)
+        && root == WATCHED_ROOT.load(Ordering::Acquire)
+        && page == WATCHED_PAGE.load(Ordering::Acquire)
+    {
+        stamp_first(&EXECUTE_GRANT_SEQ);
+    }
+}
+
+pub(crate) fn after_syscall(number: u64) {
+    if WATCH_CONFIRM.load(Ordering::Acquire)
+        && scheduler::current_slot() == LOADER_SLOT.load(Ordering::Acquire)
+        && matches!(
+            number,
+            syscall::ADDRESS_SPACE_UNMAP | syscall::ADDRESS_SPACE_PROTECT
+        )
+    {
+        stamp_first(&SYSCALL_RETURN_SEQ);
     }
 }
 
@@ -134,18 +239,49 @@ impl Drop for StopHoldGuard {
     }
 }
 
+struct TeardownWatchGuard;
+
+impl TeardownWatchGuard {
+    fn watch(slot: usize, endpoint: ObjectId) -> Self {
+        WATCH_TEARDOWN.store(false, Ordering::Release);
+        CLAIM_RELEASED_SEQ.store(0, Ordering::Relaxed);
+        RIGHTS_LOST_SEQ.store(0, Ordering::Relaxed);
+        WATCHED_STOP_SLOT.store(slot, Ordering::Release);
+        WATCHED_ENDPOINT.store(u64::from(endpoint.to_raw()), Ordering::Release);
+        WATCH_TEARDOWN.store(true, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for TeardownWatchGuard {
+    fn drop(&mut self) {
+        WATCH_TEARDOWN.store(false, Ordering::Release);
+        WATCHED_STOP_SLOT.store(usize::MAX, Ordering::Release);
+        WATCHED_ENDPOINT.store(0, Ordering::Release);
+    }
+}
+
 struct ConfirmGuard {
     held: Option<CpuIndex>,
 }
 
 impl ConfirmGuard {
-    fn hold(target: CpuIndex) -> Self {
+    fn hold(loader_slot: usize, target: CpuIndex, (root, page): (u64, u64)) -> Self {
         WATCH_CONFIRM.store(false, Ordering::Release);
+        LOADER_SLOT.store(loader_slot, Ordering::Release);
+        WATCHED_ROOT.store(root, Ordering::Release);
+        WATCHED_PAGE.store(page, Ordering::Release);
         REQUESTED_MASK.store(0, Ordering::Relaxed);
         ANSWERED_MASK.store(0, Ordering::Relaxed);
         REQUEST_COUNT.store(0, Ordering::Relaxed);
+        REQUESTER_POLLS.store(0, Ordering::Relaxed);
         RECORDED_ROOT.store(0, Ordering::Relaxed);
+        ACCESS_AT_ASK.store(ACCESS_UNSET, Ordering::Relaxed);
         HELD_COUNT.store(0, Ordering::Relaxed);
+        ANSWERED_SEQ.store(0, Ordering::Relaxed);
+        FRAME_RELEASE_SEQ.store(0, Ordering::Relaxed);
+        EXECUTE_GRANT_SEQ.store(0, Ordering::Relaxed);
+        SYSCALL_RETURN_SEQ.store(0, Ordering::Relaxed);
         HOLD_ANSWER_CPU.store(target.get(), Ordering::Release);
         WATCH_CONFIRM.store(true, Ordering::Release);
         Self { held: Some(target) }
@@ -163,6 +299,9 @@ impl Drop for ConfirmGuard {
     fn drop(&mut self) {
         self.release_answer();
         WATCH_CONFIRM.store(false, Ordering::Release);
+        LOADER_SLOT.store(usize::MAX, Ordering::Release);
+        WATCHED_ROOT.store(0, Ordering::Release);
+        WATCHED_PAGE.store(0, Ordering::Release);
     }
 }
 
@@ -414,6 +553,7 @@ fn three_threads_end(cause: EndCause) {
     peer.write(SHARED, &[0u8; 48]);
 
     let (peer_end, child_end) = pair(&mut peer, 64, 0);
+    let child_end_id = behind(&peer, child_end);
     let child = create(&mut peer, REQUEST).expect("create child");
     let child_id = behind(&peer, child.process);
     let child_root = root_of(behind(&peer, child.address_space));
@@ -528,6 +668,7 @@ fn three_threads_end(cause: EndCause) {
         "peer waiter blocks on closed"
     );
 
+    let _teardown_watch = TeardownWatchGuard::watch(slot2, child_end_id);
     let hold = StopHoldGuard::hold(slot2);
     match cause {
         EndCause::Exit => write_u64(&mut peer, SHARED + 8, 1),
@@ -548,6 +689,12 @@ fn three_threads_end(cause: EndCause) {
     // While the hook keeps the third thread running in ring 3, it continues
     // incrementing the shared counter and the peer must not observe closure.
     assert_eq!(scheduler::claimed_on(slot2), Some(cpu(3)));
+    assert_eq!(CLAIM_RELEASED_SEQ.load(Ordering::Acquire), 0);
+    assert_eq!(
+        RIGHTS_LOST_SEQ.load(Ordering::Acquire),
+        0,
+        "channel rights were withdrawn before all threads stopped"
+    );
     let count_while_held = read_u64(&peer, SHARED);
     let thread2_while_held = read_u64(&peer, SHARED + 32);
     spin_until(|| {
@@ -578,6 +725,13 @@ fn three_threads_end(cause: EndCause) {
             wait_args(child.process, Conditions::SETTLED, FOREVER)
         ),
         holds(Conditions::SETTLED)
+    );
+    let claim_released = CLAIM_RELEASED_SEQ.load(Ordering::Acquire);
+    let rights_lost = RIGHTS_LOST_SEQ.load(Ordering::Acquire);
+    assert!(
+        claim_released != 0 && rights_lost != 0 && claim_released < rights_lost,
+        "channel rights were withdrawn before CPU 3 dropped its claim on the last thread \
+         (claim_released={claim_released}, rights_lost={rights_lost})"
     );
     let info = exit_info(&mut peer, child.process).expect("settled exit info");
     match cause {
@@ -705,7 +859,7 @@ impl RemoteChild {
         loader.close(thread).expect("close child thread handle");
 
         spin_until(|| read_u64(&loader, SHARED + 24) == 1);
-        assert_eq!(read_u64(&loader, SHARED + 32), 66);
+        assert_eq!(read_u64(&loader, SHARED + 32), 88);
         assert_eq!(scheduler::claimed_on(child_slot), Some(cpu(1)));
 
         Self {
@@ -723,7 +877,10 @@ impl RemoteChild {
 
 fn wait_for_held_request(loader: &Proxy) {
     spin_until(|| {
-        (REQUEST_COUNT.load(Ordering::Acquire) > 0 && HELD_COUNT.load(Ordering::Acquire) >= 2)
+        (REQUEST_COUNT.load(Ordering::Acquire) > 0
+            && REQUESTER_POLLS.load(Ordering::Acquire) > 0
+            && HELD_COUNT.load(Ordering::Acquire) > 0)
+            || SYSCALL_RETURN_SEQ.load(Ordering::Acquire) != 0
             || loader.is_done()
     });
 }
@@ -738,18 +895,28 @@ fn remote_unmap_and_protect(checks: &mut Checks, baseline: &(super::Counts, usiz
         // Unmap PAGE_A: sole reference to its memory object, so the frame must
         // stay allocated until CPU 1 confirms the child's root.
         {
-            let mut guard = ConfirmGuard::hold(cpu(1));
+            let mut guard =
+                ConfirmGuard::hold(fixture.loader.slot(), cpu(1), (fixture.child_root, PAGE_A));
             fixture.loader.post(
                 syscall::ADDRESS_SPACE_UNMAP,
                 [raw(fixture.child.address_space), PAGE_A, PAGE, 0, 0],
             );
             wait_for_held_request(&fixture.loader);
 
+            assert_eq!(
+                SYSCALL_RETURN_SEQ.load(Ordering::Acquire),
+                0,
+                "unmap syscall returned before CPU 1 confirmed"
+            );
             assert!(
                 !fixture.loader.is_done(),
                 "unmap returned before CPU 1 confirmed"
             );
             assert_eq!(REQUEST_COUNT.load(Ordering::Acquire), 1);
+            assert!(
+                REQUESTER_POLLS.load(Ordering::Acquire) > 0,
+                "loader did not poll its pending confirmation ticket"
+            );
             assert_eq!(
                 RECORDED_ROOT.load(Ordering::Acquire),
                 fixture.child_root,
@@ -758,17 +925,35 @@ fn remote_unmap_and_protect(checks: &mut Checks, baseline: &(super::Counts, usiz
             assert_ne!(RECORDED_ROOT.load(Ordering::Acquire), fixture.loader_root);
             assert_eq!(REQUESTED_MASK.load(Ordering::Acquire), bit(cpu(1)));
             assert_eq!(ANSWERED_MASK.load(Ordering::Acquire), 0);
+            assert_eq!(ANSWERED_SEQ.load(Ordering::Acquire), 0);
+            assert_eq!(
+                FRAME_RELEASE_SEQ.load(Ordering::Acquire),
+                0,
+                "unmapped frame was released before confirmation"
+            );
             assert_eq!(
                 frames(),
                 (frames_before, objects_before),
                 "unmapped frame was freed before confirmation"
             );
+            assert_eq!(ACCESS_AT_ASK.load(Ordering::Acquire), ACCESS_NONE);
             assert!(memory::user_access(fixture.child_root, PAGE_A).is_none());
             assert!(is_changing(fixture.child_space_id, PAGE_A));
 
             guard.release_answer();
             assert_eq!(fixture.loader.finish(), Ok(0));
             assert_eq!(ANSWERED_MASK.load(Ordering::Acquire), bit(cpu(1)));
+            let answered = ANSWERED_SEQ.load(Ordering::Acquire);
+            let freed = FRAME_RELEASE_SEQ.load(Ordering::Acquire);
+            let returned = SYSCALL_RETURN_SEQ.load(Ordering::Acquire);
+            assert!(
+                answered != 0
+                    && freed != 0
+                    && returned != 0
+                    && answered < freed
+                    && freed < returned,
+                "unmap order violated (answered={answered}, freed={freed}, returned={returned})"
+            );
             assert_eq!(frames(), (frames_before - 1, objects_before - 1));
             assert!(!is_changing(fixture.child_space_id, PAGE_A));
         }
@@ -794,9 +979,24 @@ fn remote_unmap_and_protect(checks: &mut Checks, baseline: &(super::Counts, usiz
     {
         let mut fixture = RemoteChild::start();
 
+        // Confirm PAGE_B is writable before protecting it to read-only, and
+        // that the child's pre-protect ring-3 write landed in it.
+        assert_eq!(encode_access(fixture.child_root, PAGE_B), ACCESS_RW);
+        let mut word = [0u8; 8];
+        memory::read_user(
+            UserAddress {
+                root: fixture.child_root,
+                virt: PAGE_B,
+            },
+            &mut word,
+        )
+        .expect("read PAGE_B before protect");
+        assert_eq!(u64::from_le_bytes(word), 44);
+
         // Protect PAGE_B from RW to R (restriction without a giving pass).
         {
-            let mut guard = ConfirmGuard::hold(cpu(1));
+            let mut guard =
+                ConfirmGuard::hold(fixture.loader.slot(), cpu(1), (fixture.child_root, PAGE_B));
             fixture.loader.post(
                 syscall::ADDRESS_SPACE_PROTECT,
                 [
@@ -809,11 +1009,17 @@ fn remote_unmap_and_protect(checks: &mut Checks, baseline: &(super::Counts, usiz
             );
             wait_for_held_request(&fixture.loader);
 
+            assert_eq!(
+                SYSCALL_RETURN_SEQ.load(Ordering::Acquire),
+                0,
+                "protect (RW -> R) syscall returned before CPU 1 confirmed"
+            );
             assert!(
                 !fixture.loader.is_done(),
                 "protect (RW -> R) returned before CPU 1 confirmed"
             );
             assert_eq!(REQUEST_COUNT.load(Ordering::Acquire), 1);
+            assert!(REQUESTER_POLLS.load(Ordering::Acquire) > 0);
             assert_eq!(
                 RECORDED_ROOT.load(Ordering::Acquire),
                 fixture.child_root,
@@ -822,19 +1028,36 @@ fn remote_unmap_and_protect(checks: &mut Checks, baseline: &(super::Counts, usiz
             assert_ne!(RECORDED_ROOT.load(Ordering::Acquire), fixture.loader_root);
             assert_eq!(REQUESTED_MASK.load(Ordering::Acquire), bit(cpu(1)));
             assert_eq!(ANSWERED_MASK.load(Ordering::Acquire), 0);
+            assert_eq!(
+                ACCESS_AT_ASK.load(Ordering::Acquire),
+                ACCESS_R,
+                "write permission was not cleared before requesting confirmation (G4)"
+            );
+            assert_eq!(
+                encode_access(fixture.child_root, PAGE_B),
+                ACCESS_R,
+                "write permission remained set while waiting for confirmation"
+            );
             assert!(is_changing(fixture.child_space_id, PAGE_B));
 
             guard.release_answer();
             assert_eq!(fixture.loader.finish(), Ok(0));
             assert_eq!(ANSWERED_MASK.load(Ordering::Acquire), bit(cpu(1)));
-            let access = memory::user_access(fixture.child_root, PAGE_B).expect("PAGE_B mapped");
-            assert!(!access.writable && !access.executable);
+            let answered = ANSWERED_SEQ.load(Ordering::Acquire);
+            let returned = SYSCALL_RETURN_SEQ.load(Ordering::Acquire);
+            assert!(
+                answered != 0 && returned != 0 && answered < returned,
+                "protect (RW -> R) returned before CPU 1 confirmed \
+                 (answered={answered}, returned={returned})"
+            );
+            assert_eq!(encode_access(fixture.child_root, PAGE_B), ACCESS_R);
             assert!(!is_changing(fixture.child_space_id, PAGE_B));
         }
 
         // Protect PAGE_C from RW to RX (must confirm before giving execute).
         {
-            let mut guard = ConfirmGuard::hold(cpu(1));
+            let mut guard =
+                ConfirmGuard::hold(fixture.loader.slot(), cpu(1), (fixture.child_root, PAGE_C));
             fixture.loader.post(
                 syscall::ADDRESS_SPACE_PROTECT,
                 [
@@ -847,11 +1070,17 @@ fn remote_unmap_and_protect(checks: &mut Checks, baseline: &(super::Counts, usiz
             );
             wait_for_held_request(&fixture.loader);
 
+            assert_eq!(
+                SYSCALL_RETURN_SEQ.load(Ordering::Acquire),
+                0,
+                "protect (RW -> RX) syscall returned before CPU 1 confirmed"
+            );
             assert!(
                 !fixture.loader.is_done(),
                 "protect (RW -> RX) returned before CPU 1 confirmed"
             );
             assert_eq!(REQUEST_COUNT.load(Ordering::Acquire), 1);
+            assert!(REQUESTER_POLLS.load(Ordering::Acquire) > 0);
             assert_eq!(
                 RECORDED_ROOT.load(Ordering::Acquire),
                 fixture.child_root,
@@ -859,22 +1088,39 @@ fn remote_unmap_and_protect(checks: &mut Checks, baseline: &(super::Counts, usiz
             );
             assert_eq!(REQUESTED_MASK.load(Ordering::Acquire), bit(cpu(1)));
             assert_eq!(ANSWERED_MASK.load(Ordering::Acquire), 0);
-            let intermediate =
-                memory::user_access(fixture.child_root, PAGE_C).expect("PAGE_C intermediate");
-            assert!(
-                !intermediate.writable && !intermediate.executable,
-                "execute access was given before confirmation"
+            assert_eq!(
+                ACCESS_AT_ASK.load(Ordering::Acquire),
+                ACCESS_R,
+                "PAGE_C did not drop write without granting execute before confirmation"
             );
+            assert_eq!(
+                EXECUTE_GRANT_SEQ.load(Ordering::Acquire),
+                0,
+                "execute access was granted before confirmation"
+            );
+            assert_eq!(encode_access(fixture.child_root, PAGE_C), ACCESS_R);
 
             guard.release_answer();
             assert_eq!(fixture.loader.finish(), Ok(0));
             assert_eq!(ANSWERED_MASK.load(Ordering::Acquire), bit(cpu(1)));
-            let final_access =
-                memory::user_access(fixture.child_root, PAGE_C).expect("PAGE_C executable");
-            assert!(!final_access.writable && final_access.executable);
+            let answered = ANSWERED_SEQ.load(Ordering::Acquire);
+            let granted = EXECUTE_GRANT_SEQ.load(Ordering::Acquire);
+            let returned = SYSCALL_RETURN_SEQ.load(Ordering::Acquire);
+            assert!(
+                answered != 0
+                    && granted != 0
+                    && returned != 0
+                    && answered < granted
+                    && granted < returned,
+                "protect (RW -> RX) order violated \
+                 (answered={answered}, granted={granted}, returned={returned})"
+            );
+            assert_eq!(encode_access(fixture.child_root, PAGE_C), ACCESS_RX);
         }
 
-        write_u64(&mut fixture.loader, SHARED + 40, 1);
+        // Command the child on CPU 1 to attempt a ring-3 store to read-only
+        // PAGE_B, proving its CPU dropped the writable translation.
+        write_u64(&mut fixture.loader, SHARED + 40, 2);
         assert_eq!(
             fixture.loader.call(
                 syscall::OBJECT_WAIT,
@@ -882,9 +1128,19 @@ fn remote_unmap_and_protect(checks: &mut Checks, baseline: &(super::Counts, usiz
             ),
             holds(Conditions::SETTLED)
         );
-        assert_eq!(
-            exit_info(&mut fixture.loader, fixture.child.process),
-            Ok(ExitInfo::Exited(0))
+        let info = exit_info(&mut fixture.loader, fixture.child.process).expect("fault exit info");
+        assert!(
+            matches!(
+                info,
+                ExitInfo::Faulted(ExitFault {
+                    address: Some(PAGE_B),
+                    class: MEMORY_ACCESS_CLASS,
+                    cause: PROTECTION_CAUSE,
+                    access: WRITE_ACCESS,
+                    ..
+                })
+            ),
+            "ring-3 write to read-only PAGE_B did not fault as expected: {info:?}"
         );
     }
     checks
@@ -899,8 +1155,12 @@ fn child_ends_during_confirmation(op: RemoteOp) {
     let mut fixture = RemoteChild::start();
     let (mut killer, _killer_place) = fixture.loader.sibling_on_cpu(cpu(3));
     let (frames_before, objects_before) = frames();
+    let page = match op {
+        RemoteOp::Unmap => PAGE_A,
+        RemoteOp::Protect => PAGE_C,
+    };
 
-    let mut guard = ConfirmGuard::hold(cpu(1));
+    let mut guard = ConfirmGuard::hold(fixture.loader.slot(), cpu(1), (fixture.child_root, page));
     match op {
         RemoteOp::Unmap => fixture.loader.post(
             syscall::ADDRESS_SPACE_UNMAP,
@@ -919,13 +1179,18 @@ fn child_ends_during_confirmation(op: RemoteOp) {
     }
     wait_for_held_request(&fixture.loader);
 
+    assert_eq!(SYSCALL_RETURN_SEQ.load(Ordering::Acquire), 0);
     assert!(!fixture.loader.is_done());
     assert_eq!(REQUEST_COUNT.load(Ordering::Acquire), 1);
+    assert!(REQUESTER_POLLS.load(Ordering::Acquire) > 0);
     assert_eq!(RECORDED_ROOT.load(Ordering::Acquire), fixture.child_root);
     assert_eq!(REQUESTED_MASK.load(Ordering::Acquire), bit(cpu(1)));
     assert_eq!(ANSWERED_MASK.load(Ordering::Acquire), 0);
     if matches!(op, RemoteOp::Unmap) {
+        assert_eq!(FRAME_RELEASE_SEQ.load(Ordering::Acquire), 0);
         assert_eq!(frames(), (frames_before, objects_before));
+    } else {
+        assert_eq!(EXECUTE_GRANT_SEQ.load(Ordering::Acquire), 0);
     }
 
     // End the child from CPU 3 while CPU 1's answer is still held back.
@@ -940,11 +1205,26 @@ fn child_ends_during_confirmation(op: RemoteOp) {
         settles(|| is_settled(fixture.child_id)),
         "child settles while the confirmation answer is held back"
     );
+
+    // Confirm CPU 2 is still polling its pending confirmation ticket even after
+    // the child has settled.
+    let polls_after_settle = REQUESTER_POLLS.load(Ordering::Acquire);
+    spin_until(|| {
+        REQUESTER_POLLS.load(Ordering::Acquire) > polls_after_settle
+            || SYSCALL_RETURN_SEQ.load(Ordering::Acquire) != 0
+            || fixture.loader.is_done()
+    });
+    assert_eq!(
+        SYSCALL_RETURN_SEQ.load(Ordering::Acquire),
+        0,
+        "loader syscall returned before CPU 1 confirmed after target settlement"
+    );
     assert!(
         !fixture.loader.is_done(),
         "loader must still wait for its confirmation answer after target settlement"
     );
     assert_eq!(ANSWERED_MASK.load(Ordering::Acquire), 0);
+    assert_eq!(ANSWERED_SEQ.load(Ordering::Acquire), 0);
 
     guard.release_answer();
     assert_eq!(
@@ -953,4 +1233,17 @@ fn child_ends_during_confirmation(op: RemoteOp) {
         "changer must find the ended shell after confirmation"
     );
     assert_eq!(ANSWERED_MASK.load(Ordering::Acquire), bit(cpu(1)));
+    let answered = ANSWERED_SEQ.load(Ordering::Acquire);
+    let returned = SYSCALL_RETURN_SEQ.load(Ordering::Acquire);
+    assert!(
+        answered != 0 && returned != 0 && answered < returned,
+        "loader returned before CPU 1 confirmed (answered={answered}, returned={returned})"
+    );
+    if matches!(op, RemoteOp::Protect) {
+        assert_eq!(
+            EXECUTE_GRANT_SEQ.load(Ordering::Acquire),
+            0,
+            "ended child must never receive execute access"
+        );
+    }
 }
