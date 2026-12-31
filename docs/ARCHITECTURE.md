@@ -594,8 +594,23 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   the native runtime to materialize checked segments in a stopped native or
   foreign address space. Kernel starts use the kernel loader.
   `system/linux/core` owns host-tested `no_std` models for the Linux
-  compatibility service, including single-thread lifecycle and stop holds,
-  the guest memory ledger, and the initial stack and auxiliary vector.
+  compatibility service: single-thread guest lifecycle and stop-hold
+  arbitration, the guest virtual-memory ledger and native effect planner,
+  the initial stack and auxiliary vector planner,
+  the `FileProvider` boundary and read-only in-memory tree, open-file
+  descriptions and descriptor tables, the bounded guest-memory copy trait,
+  x86-64 wire records (`stat`, `linux_dirent64`, `iovec`), and x86-64
+  system-call decoding and dispatch.
+  `tests/compatibility/linux/recipe` owns the host-tested `no_std` parser for
+  version-1 fixture recipes shared by the compatibility replay and canary.
+  `system/linux/server` applies the models through native process and
+  address-space handles. The control thread owns the guest process handle,
+  handoff, end and settlement. Its worker owns the address-space handle and
+  uses the fault port, guest-memory copies and VM effects. The control thread
+  retains the receiver until the worker joins. `tests/kernel/linux-launcher`
+  applies the start plan from a file in the probe volume.
+  `tests/kernel/linux-server` provides the probe program and shared fixture.
+  Both programs are packed only in the `linux-probe` test image.
   `system/device-manager/pci` owns PCI enumeration, the measurement of BARs,
   the validation and programming of message capabilities, the steps of a
   confirmed reset, and the checks before a function, its registers, or its
@@ -612,7 +627,8 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   `disk-client/` speak the private protocol in `disk-protocol/`, which has host tests.
 - `tests/compatibility/linux/` owns the Linux reference runner, fixture recipes,
   BusyBox pins, frame comparator, and original probes. The recipes and frames
-  are shared inputs to the future Axiom comparison.
+  provide the reference for the Axiom probe. The applet comparison is
+  planned.
 - `kernel/acpi-tables/` validates copies of ACPI tables and resolves table
   selection and ISA overrides. Its host tests use captured firmware bytes.
   The x86-64 boot path uses it to read the interrupt and timer tables.

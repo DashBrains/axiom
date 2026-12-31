@@ -38,11 +38,19 @@
 //!   [`LifecycleEvent::AnswerResult`] before reading the next port report or
 //!   settlement wake.
 //!
-//! External events while a handler or native answer is in flight return
-//! [`LifecycleError`] without modifying state. [`LifecycleEvent::WorkerLost`]
-//! may arrive from the control thread at any point; if an `EndThread` answer
-//! was in flight, its exit status stays staged so native reason 1 code 0
-//! confirms it.
+//! While a handler or an answer is in flight, control can end the guest
+//! administratively. Its late response cannot resume the guest. Settlement
+//! waits for the worker's response or loss. Axiom ends the whole process
+//! when any of its threads faults or panics because that thread could hold a
+//! shared lock (ADR 0059), and no native call kills another thread. A worker
+//! is therefore lost only at a point it chooses itself, outside every shared
+//! lock: it gives up and reports [`LifecycleEvent::WorkerLost`]. A native call
+//! that hangs is ended by ending the guest (`process_end`), and the worker
+//! returns from its native call with an error. State that must survive
+//! ([`GuestLifecycle`], the guest process handle, and control-thread effects)
+//! belongs to the control thread. [`LifecycleEvent::WorkerLost`] may arrive
+//! from the control thread at any point; if an `EndThread` answer was in
+//! flight, its exit status stays staged so native reason 1 code 0 confirms it.
 //!
 //! # Guarantees
 //!
@@ -909,6 +917,7 @@ impl GuestLifecycle {
                     LifecycleEvent::Disposition { .. }
                         | LifecycleEvent::TicketVoid(_)
                         | LifecycleEvent::TargetEnded
+                        | LifecycleEvent::AdminEnd(_)
                         | LifecycleEvent::WorkerLost
                 ) =>
             {
@@ -918,7 +927,9 @@ impl GuestLifecycle {
             ThreadPhase::Answering { .. }
                 if matches!(
                     event,
-                    LifecycleEvent::AnswerResult { .. } | LifecycleEvent::WorkerLost
+                    LifecycleEvent::AnswerResult { .. }
+                        | LifecycleEvent::AdminEnd(_)
+                        | LifecycleEvent::WorkerLost
                 ) =>
             {
                 Ok(())
@@ -1054,11 +1065,10 @@ impl GuestLifecycle {
             Phase::Active(mut active) => {
                 active.teardown_all_holds(stop_reason, effects);
                 effects.push(LifecycleEffect::EndProcess);
-                let ending_cause = if is_worker_loss
-                    && let ThreadPhase::Answering {
-                        action: PendingAnswer::EndThread(status),
-                        ..
-                    } = active.thread_phase
+                let ending_cause = if let ThreadPhase::Answering {
+                    action: PendingAnswer::EndThread(status),
+                    ..
+                } = active.thread_phase
                 {
                     EndingCause::ConfirmedExit {
                         status,

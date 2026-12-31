@@ -234,6 +234,11 @@ impl MemoryLedger {
         }
     }
 
+    /// Valid guest virtual-address bounds for this address space.
+    pub const fn bounds(&self) -> PageSpan {
+        self.config.bounds
+    }
+
     /// Current guest byte break.
     pub const fn current_brk(&self) -> GuestAddr {
         self.brk_current

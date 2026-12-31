@@ -384,13 +384,13 @@ fn ring3_launcher_and_service() {
     let service = process::spawn_named_moving(
         ProgramImage::Elf(service_img),
         Name::new("foreign-service").expect("service name"),
-        (end_a, rights, b"launcher"),
+        (end_a, &[(end_a, rights)], b"launcher"),
     )
     .expect("spawn service");
     let launcher = process::spawn_named_moving(
         ProgramImage::Elf(launcher_img),
         Name::new("foreign-launcher").expect("launcher name"),
-        (end_b, rights, b""),
+        (end_b, &[(end_b, rights)], b""),
     )
     .expect("spawn launcher");
 

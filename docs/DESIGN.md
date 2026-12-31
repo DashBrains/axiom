@@ -1468,6 +1468,11 @@ with `fault_memory_read` and `fault_memory_write`. `fault_stop` remains planned.
 proposes how the first static programs run and how their results are compared
 with real Linux.
 
+The x86-64 test image runs the source-built Linux probe from a read-only
+volume. A launcher maps its checked image and initial stack, and a
+separate service answers the start and forwarded calls. The normal
+release image omits the test programs and their creation authority.
+
 Only an authorized launcher can put a process in Linux mode. Nothing written
 inside an executable file can select it.
 

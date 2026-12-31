@@ -52,11 +52,44 @@ Reserve the worker before starting the guest. The control thread
 receives and validates the handoff before the worker reads the port.
 Compare both report labels with the process handle and the handoff. An
 unexpected label fails the run. The initial start report can wait in the
-port throughout handoff. The worker owns receive, all uses of the
-ticket, and the answer. The wait set watches the port, process
-settlement and the internal control channel. A wake can lead to `Busy`.
-Wait again, and give control and terminal events a turn even while the
-port is readable.
+port throughout handoff. The worker receives reports and owns all uses of
+the delivered ticket, including its answer. Control and worker share the
+one receiver handle. Control retains it through guest settlement and worker
+join, so an ordinary worker error leaves the port open for control to
+record worker loss. The worker gives its control channel priority when the
+port is also readable, and waits again after `Busy`.
+
+The first implementation uses a private version 1 channel. The service
+moves a write-only port copy to the launcher. The launcher sends one
+40-byte record containing a version tag, the process and thread labels,
+entry address and stack pointer. The same message carries a process
+handle with `READ | ADMIN` and moves the address-space handle with
+`READ | WRITE`. The service drains the full message and refuses a wrong
+record size or handle count, then checks kinds, rights, process label,
+address-space liveness and register bounds before sending acceptance.
+On rejection, control ends and observes settlement for every transferred
+process handle that grants both `READ` and `ADMIN`. It checks the reported
+thread label on the first port report of an accepted run. The launcher
+keeps its original process handle until acceptance and ends and waits for
+the guest if the handoff fails. Both sides use the private endpoint to
+detect peer closure and place a deadline on the handshake.
+
+The worker uses one wait set for the port and control channel. Control
+uses a second wait set for the guest, worker and worker channel. The worker publishes a separate handle from
+`thread_self` because the runtime's join handle exposes only a blocking
+join. One typed slot in each direction and one channel wake per slot
+serialize worker requests and results. Control processes an answer
+result before using a settlement it has already observed. A common
+cleanup path handles setup and transport errors as well as completed
+runs. It ends any owned guest whose settlement control has yet to observe,
+waits for settlement, closes the worker channel, then joins the worker
+before releasing the receiver.
+
+The native process label is available through `handle_info`. The
+address-space handle has no process label, so its association with
+the process depends on the private launcher channel. The first
+implementation uses the fault operations already available.
+Explicit stop requests await `fault_stop`.
 
 The x86-64 decoder takes the number from `rax`, and arguments from
 `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`. Decode field widths per syscall.
@@ -87,13 +120,22 @@ can instead end with native reason 2. There is no signal delivery here.
 One owner serializes administrative ends because `process_end` also
 succeeds on an ended process. A reason of 3 alone cannot identify the
 winning caller. An incomplete handoff, lost worker or timeout ends the
-guest. Service death closes its receivers and voids tickets. The
-kernel ends its guests with reason 5 when that cause wins, and waits
-for their settlement before settling the service. An external end
-or invalid ticket cancels every held or pending request. Keep the
-handles needed to observe settlement, then release the worker and
-guest resources. The supervisor waits for settlement before replacing
-the service.
+guest. A deadline also applies during a handler or an answer. Control
+issues the end immediately and receives the worker's result before
+finishing. A late result cannot resume the guest. If an exit answer
+committed first, native reason 1 code 0 confirms the staged exit. Axiom ends the whole service process when any thread faults or
+panics because that thread could hold a shared lock (ADR 0059), and no
+native call kills another thread. A worker is therefore lost only at a
+point it chooses itself, outside every shared lock: it gives up and
+reports loss. A native call that hangs is ended by ending the guest, so
+the worker returns from its native call with an error. State that must
+survive stays on the control thread. Service death closes its receivers
+and voids tickets. The kernel ends its guests with reason 5 when that
+cause wins, and waits for their settlement before settling the service.
+An external end or invalid ticket cancels every held or pending request.
+Keep the handles needed to observe settlement, then release the worker
+and guest resources. The supervisor waits for settlement before
+replacing the service.
 
 For one guest thread, the worker drives both port and stop controls.
 The first caller issues one kernel stop through the worker. Further
@@ -162,7 +204,11 @@ Return `EINVAL` for invalid alignments and consumed flag or
 protection values as applicable. Bound the ledger and committed
 pages. Count retained backing even after a partial unmap and
 page tables until settlement. Exhaustion of the service VM budget
-is `ENOMEM`. Record supported-call policy differences separately
+is `ENOMEM`. After a failed native VM operation, the owned address-space
+handle reports `NotFound` from `address_space_info` as soon as the target
+ends. The service classifies that as target end even before settlement.
+For a live space, it uses the VM operation's error to distinguish an
+ordinary refusal from a broken ledger. Record supported-call policy differences separately
 from missing calls. See [ADR 0045](0045-memory-objects-and-user-copy.md)
 for map limits and native failure rules.
 
@@ -214,8 +260,11 @@ destinations fit in writable loads. It leaves the tables and target
 bytes for the guest. The start planner caps the initial payload at
 128 KiB, including pointers and padding, and leaves room below the
 stack pointer for the 128-byte red zone. Host fixtures cover the ELF
-checks at two biases and the exact initial stack bytes. A launcher
-still needs to apply the plan and boot a Linux image.
+checks at two biases and the exact initial stack bytes. The test
+launcher validates the probe within a compact 1 GiB window and checks
+that the new address space contains that window. It maps the segments
+and stack and removes the writable stack alias before starting the
+guest.
 
 ## Files and crate ownership
 
@@ -229,6 +278,15 @@ behind narrow boundaries with native and in-memory test implementations.
 `system/linux/server` executes native operations and owns their
 handles. It returns effects to core so the ledger only records
 committed work. Do not duplicate ELF parsing or segment mapping.
+
+The owned probe uses the shared version-1 recipe for its executable
+path, arguments, environment and read-only tree. The launcher and test
+service read the same executable from the read-only probe volume.
+The service uses the checked load plan and known stack and guard ranges
+to seed the ledger after it receives the actual native address bounds.
+The worker decodes through the core dispatcher and applies the returned
+register values and lifecycle disposition. The test entry point captures
+output separately by stream and emits frames once the guest settles.
 
 The fixture builds a bounded read-only tree with `/fixtures/hello.txt`,
 directories and `/dev/null`. Paths are byte strings in that tree with
@@ -262,7 +320,7 @@ made 18 distinct guest syscalls. The Linux launcher exec is excluded.
 | `mprotect` (10) | Owned probe only. Change permissions or enable an anonymous guard as above. |
 | `open` (2), `close` (3) | Open readonly with `O_LARGEFILE`, plus `O_DIRECTORY` and `O_CLOEXEC` for ls. Accept inert `O_NOCTTY`, `O_NOFOLLOW`, `O_NONBLOCK` and ignore unknown bits as applicable to raw `open`. Permit write opens of null. Directory writes give `EISDIR`, regular-file writes and creation give `EROFS`. Missing path gives `ENOENT`, wrong path type `ENOTDIR`, bad pointers `EFAULT`, length `ENAMETOOLONG`, and table exhaustion `EMFILE`. Close frees the slot or gives `EBADF`. |
 | `read` (0), `write` (1) | Cat reads 4,096 from null and gets EOF. Echo writes six bytes to fd 1, and the missing-path case writes 63 to fd 2. Return the transferred count. Check fd and mode, including for zero lengths. A directory read gives `EISDIR`. A zero-length transfer uses no ticket copy. A first bad data page gives `EFAULT` where bytes are consumed. |
-| `writev` (20) | Ls writes lengths 9 and 1 to fd 1. Check fd and count 0 through 1,024. Zero count returns 0 for a writable fd. Snapshot up to 16,384 bytes of descriptors in at most two copies and skip zero-length bases. Reject invalid signed lengths or totals exceeding `SSIZE_MAX` with `EINVAL` and cap a valid transfer at `0x7ffff000`. Bad pointers yield `EFAULT` or the committed short count. |
+| `writev` (20) | Ls writes lengths 9 and 1 to fd 1. Check fd and count 0 through 1,024. Zero count returns 0 for a writable fd. Snapshot up to 16,384 bytes of descriptors in at most two copies. Reject invalid signed lengths or totals exceeding `SSIZE_MAX` with `EINVAL`, validate every vector's raw user address range (including zero-length bases) with `EFAULT` before writing, skip reading payload bytes for zero-length bases, and cap a valid transfer at `0x7ffff000`. Bad pointers yield `EFAULT` or the committed short count. |
 | `stat` (4), `lstat` (6) | `/fixtures` and `/fixtures/hello.txt`. Encode the x86-64 record with zeroed padding and copy it whole. Return `ENOENT` or `EFAULT` where applicable. The fixture has no symlinks. |
 | `getdents64` (217) | Fd 3 and count 2,048. Return 80 bytes for dot, dot-dot and hello.txt, then EOF. Return whole aligned records with opaque cookies. Bad fd or type gives `EBADF` or `ENOTDIR`. A too-small buffer gives `EINVAL`. Advance only for records copied. |
 | `fcntl` (72), `ioctl` (16) | Accept `F_SETFD, FD_CLOEXEC` and `F_GETFD` for the probe. Unknown fcntl commands give `EINVAL`, and bad fds give `EBADF`. `TIOCGWINSZ` on fd 0 and 1 gives `ENOTTY` without writing the output. |

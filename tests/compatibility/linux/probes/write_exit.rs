@@ -21,24 +21,34 @@ extern "C" fn _start() -> ! {
 }
 
 extern "C" fn main() -> ! {
+    let bad = write(0x3000_0000, 1);
+    if bad.cast_signed() != -14 {
+        exit(110);
+    }
+
+    let written = write(LINE.as_ptr() as usize, LINE.len());
+    let status = if written == LINE.len() { 37 } else { 111 };
+    exit(status)
+}
+
+fn write(address: usize, length: usize) -> usize {
     let written: usize;
 
-    // SAFETY: LINE is readable for its full length and fd 1 is the output sink.
+    // SAFETY: the syscall validates the raw guest address without Rust dereferencing it.
     unsafe {
         asm!(
             "syscall",
             inlateout("rax") 1_usize => written,
             in("rdi") 1_usize,
-            in("rsi") LINE.as_ptr(),
-            in("rdx") LINE.len(),
+            in("rsi") address,
+            in("rdx") length,
             lateout("rcx") _,
             lateout("r11") _,
             options(nostack, readonly),
         );
     }
 
-    let status = if written == LINE.len() { 37 } else { 111 };
-    exit(status)
+    written
 }
 
 #[panic_handler]
@@ -47,11 +57,11 @@ fn panic(_: &PanicInfo<'_>) -> ! {
 }
 
 fn exit(status: usize) -> ! {
-    // SAFETY: x86-64 Linux syscall 60 terminates this single-thread process.
+    // SAFETY: x86-64 Linux syscall 231 terminates the process.
     unsafe {
         asm!(
             "syscall",
-            in("rax") 60_usize,
+            in("rax") 231_usize,
             in("rdi") status,
             options(noreturn, nostack),
         );
