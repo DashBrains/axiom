@@ -1,5 +1,96 @@
 # Axiom status
 
+## M43 Linux compatibility, steps 2 and 3
+
+Complete. Added the host-tested `no_std` crate `system/linux/core` (`linux-core`)
+with the single-thread guest lifecycle model and the guest virtual-memory ledger,
+both operating under one synchronous control/worker path. Inside the service, a
+control thread owns `GuestLifecycle`, the guest process handle, and all
+surviving effects (stop replies, revocations, `EndProcess`, resource release,
+and final outcome reporting) while a worker thread runs only port and ticket
+operations; before acceptance, the launcher keeps an `ADMIN | READ` handle and
+drops it once the service accepts ownership. `GuestLifecycle` handles open
+pre-handoff creation (deferring `EndProcess` until a guest is confirmed to exist
+and finalizing immediately if none was created), `LauncherLost` (finalizing at
+once while keeping any earlier cause when the handoff channel closes with no
+handle, relying on last-handle and fault-port teardown and service settlement),
+bounded stop holds, caller joining and cancellation, empty pending-hold
+drainage, marked-report holding, next-hold chaining, serialized administrative
+ends, staged exit confirmation (preserving an in-flight `EndThread` exit byte
+across `WorkerLost` so native reason 1 code 0 still confirms it), target-ended
+and abort teardown, port closure, and terminal settlement without holding native
+handles or allocating heap memory. `MemoryLedger` drives `brk`, `mmap`,
+`munmap`, and `mprotect` synchronously through `VmExecutor`, recording only
+confirmed native effects without allocating after native success and closing
+with `TargetEnded` (confirmed end) or `LedgerBroken` (drift or unknown liveness,
+causing handler abort and an idempotent `EndProcess`). It enforces W+X refusal,
+read promotion, `mmap` validation order, one-page fixed `PROT_NONE` guards,
+exact split preflight, retained backing accounting, deferred monotone four-level
+page-table accounting charged on first access, and shared partial unmap handling
+for `munmap` and shrinking `brk`.
+
+Changed files
+
+- `system/linux/core/Cargo.toml`, `system/linux/core/src/lib.rs`, and
+  `system/linux/core/src/errno.rs` define the workspace crate, `no_std` and
+  untrusted-input lints, and shared Linux error numbers.
+- `system/linux/core/src/lifecycle.rs` and `system/linux/core/src/lifecycle/tests.rs`
+  implement `GuestLifecycle`, ABI fault-report decoding, bounded caller sets,
+  named lifecycle tests, and fixed-seed randomized tests against an independent
+  native-port fixture with fixture-side expected outcomes and control-before-worker
+  batch ordering checks.
+- `system/linux/core/src/memory.rs`, `system/linux/core/src/memory/types.rs`,
+  `system/linux/core/src/memory/page_tables.rs`, `system/linux/core/src/memory/tests.rs`,
+  and `system/linux/core/tests/commit_alloc.rs` implement `MemoryLedger`, typed
+  addresses, spans, permissions, deferred monotone page-table accounting, named
+  VM tests, counting-allocator post-ack commit checks, and fixed-seed
+  differential checks against an independent page-array oracle comparing native
+  requests and bidirectional backing identities.
+- `Cargo.toml`, `Cargo.lock`, `docs/ARCHITECTURE.md`, and
+  `docs/adr/0064-forwarding-linux-system-calls.md` register the crate, document
+  its ownership, and specify pre-handoff `ADMIN | READ` launcher retention,
+  `LauncherLost` teardown safety, and in-service control-thread effect delivery.
+
+Decisions
+
+- No external dependency was added (`linux-core` depends only on `abi`).
+- Every `Effects` batch places all control-thread effects before at most one
+  worker-thread effect (`RequestStop`, `DispatchEvent`, or `Answer`) so accepted
+  replies and revocations survive worker loss.
+- `MemoryLedger` pre-reserves all vector capacity before invoking `VmExecutor`
+  and commits via in-place `drain` and `insert` with zero post-ack allocations.
+- Page-table frames are charged when access is first granted (accessible maps or
+  accessible `mprotect`) and stay charged until teardown, matching kernel
+  `prepare_user_range`.
+- `VmExecError` and `VmOutcome` separate `TargetEnded` (confirmed end, passive
+  settlement) from `LedgerBroken` (drift or unknown liveness, handler abort that
+  emits an idempotent `EndProcess`), with unexpected `AxiomError` values mapping
+  to `LedgerBroken`.
+
+Verification
+
+- `tools/check-layout.sh`, `cargo fmt --all --check`,
+  `cargo metadata --format-version 1 --no-deps`, `cargo deny check`, and
+  `git diff --check` passed.
+- `cargo clippy -p linux-core --all-targets -- -D warnings`,
+  `cargo clippy -p linux-core --target x86_64-unknown-none -- -D warnings`, and
+  `RUSTDOCFLAGS="-D warnings" cargo doc -p linux-core --no-deps` passed with
+  zero warnings.
+- `cargo test -p linux-core` passed all 27 host tests (24 unit tests plus 3
+  counting-allocator integration tests) in 0.05 s on arm64 macOS.
+- `cargo miri test -p linux-core` passed all 27 tests in 21 s wall time (with
+  reduced randomized counts under `cfg(miri)`).
+- 5 targeted wrong-code mutations covering post-ack commit allocation,
+  `LauncherLost` settlement and first-cause retention, held-reply emission, and
+  control-before-worker batch order each caused the expected tests to fail in
+  temporary copies that were then deleted.
+- Syscall dispatch, fixture files, initial stack planning, native server
+  integration, multi-thread guest routing, file-backed mappings, and QEMU runs
+  remain unverified and out of scope for this step.
+
+The next step, syscall dispatch and fixture files in `system/linux/core`,
+remains unstarted.
+
 ## M42 exceptions, step 5b
 
 Complete. On x86-64, foreign processes can now enter the kernel through the
