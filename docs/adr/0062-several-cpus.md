@@ -16,7 +16,7 @@ lock. This record keeps all of that and says how.
 | Part | State |
 | --- | --- |
 | Ticket locks with ranks, one relax function, and the checker of debug builds, for one CPU | Decided here and built. The relax function answers no request yet. The lock of the input consumer and that of an interrupt source do not exist yet and get their ranks when they are built. |
-| Step 2 of the [order of work](#order-of-work), for one CPU: the index of a CPU in its task register, a TSS and two emergency stacks for each of 8 CPUs, `CR0.WP` and the PAT, the claim and the last step, the copy of the mark, the idle mask, and work for the kernel thread | Decided here and built |
+| Step 2 of the [order of work](#order-of-work), for one CPU: the index of a CPU in its task register, a TSS and emergency stacks for each of 8 CPUs, `CR0.WP` and the PAT, the claim and the last step, the copy of the mark, the idle mask, and work for the kernel thread | Decided here and built |
 | The two roots and the counters | Built and tested in the crate `cpu-state`. The kernel does not use them yet. |
 | Everything else below, unless a row names other work | Decided here, not built |
 | Run queues for each CPU, and finer locks | Later, with the performance gate, if its measurements ask for them |
@@ -176,12 +176,11 @@ and 5b, the port ranges with the ports of ADR 0060, and the count of ticks and t
 | --- | --- |
 | GDT and IDT | One of each, shared, not changed after boot except for the busy bits. The GDT needs 22 places, because a TSS descriptor takes two. |
 | TSS | One for each CPU, with `RSP0`, the emergency stacks, and the port bitmap of ADR 0060 |
-| Emergency stacks | 20 KiB for a double fault and 20 KiB for an NMI, on each CPU. An NMI during a double fault would otherwise overwrite its stack. [ADR 0050](0050-exceptions-and-foreign-execution.md#the-x86-64-entry) adds one more for a debug trap and a machine check. |
+| Emergency stacks | 20 KiB for a double fault and 20 KiB for an NMI, on each CPU. An NMI during a double fault would otherwise overwrite its stack. 20 KiB more for a debug trap and a machine check, which [ADR 0050](0050-exceptions-and-foreign-execution.md#the-x86-64-entry) has added. |
 | Idle stack | 16 KiB with a guard page for each CPU but the first, mapped before the kernel half freezes |
 
-For 8 CPUs these stacks and the bitmaps take 496 KiB, and 656 KiB with the third one of ADR 0050. One CPU
-needs 20 KiB of it today. **The limit of 8** bounds this memory and the loops over all CPUs. It is one
-constant.
+For 8 CPUs these stacks and the bitmaps take 656 KiB. **The limit of 8** bounds this memory and the loops
+over all CPUs. It is one constant.
 
 ## Starting the CPUs
 
@@ -209,7 +208,7 @@ constant.
 6. **Win its row.** It reads its ID from its local APIC, finds the row with that ID, and changes the
    state to "entered". If there is no such row, or the change fails, it halts. Only then does it use its
    stack. It loads the kernel's own tables, the GDT, the task register, and **after that** the IDT, whose
-   gates for a double fault and an NMI need the TSS.
+   gates for a double fault, an NMI, a debug trap, and a machine check need the TSS.
 7. **Compare.** It sets up its registers, local APIC, and timer, and compares itself with the boot CPU.
    It writes the result to its row, and the boot CPU prints it.
 8. **Report.** It looks at the [panic word](#panic) and changes its state to "up" or "differs". If it is
@@ -357,7 +356,9 @@ Every return to user mode, after a call, a fault, and every interrupt from ring 
 **after** it has turned interrupts off, and after the work on [direct ports](#direct-ports). It reads an
 atomic copy of the mark. From this look to the return the CPU takes no lock and answers no other CPU. A
 mark that comes later finds the nudge pending, and it is taken right after `iretq`. So a thread leaves
-user mode within one interrupt, and at its next tick if the nudge is lost.
+user mode within one interrupt, and at its next tick if the nudge is lost. The look at every return is
+built with [ADR 0050](0050-exceptions-and-foreign-execution.md#the-x86-64-entry), in
+`arch/x86_64/entry.rs`.
 
 A thread in the kernel goes on until it waits or returns, as today. `fault_stop` of [ADR
 0050](0050-exceptions-and-foreign-execution.md#stopping-a-running-thread) sets a second bit beside this
@@ -627,7 +628,7 @@ Every case passes with one CPU after each step, and each step is right without t
 | 1 | Ticket locks with ranks, the checker, "this CPU holds it" in the test hooks. `FS` and `BLOCK` get ranks until step 4. The module is built only for x86-64, like most of the kernel. ARM64 gets it with its user mode. | New `synchronization/`, `main.rs`, every file with a lock, `tests/hooks.rs`, `kernel/Cargo.toml`, `tools/check-layout.sh` |
 | 2 | Data of each CPU, `str`, the larger GDT, separate emergency stacks, `CR0.WP` and PAT, the claim and its last step, the atomic copy of the mark, idle contexts, the idle mask, work for the kernel thread. One CPU uses them. A new crate `cpu-state` holds the mask, the roots, and the counters, with host tests and the models below. | `arch/x86_64/gdt.rs`, `interrupts.rs`, `user.rs`, `vector.rs`, `scheduler/`, `objects/reaper.rs`, `process/mod.rs`, `syscall/mod.rs`, new `kernel/cpu-state/`, `Cargo.toml`, `kernel/Cargo.toml`, `tools/check-layout.sh`, `docs/ARCHITECTURE.md` |
 | 3a | Atomic copies and entries, the two roots and the check before tables are freed, faults on old translations, the longest holds | `memory/`, `arch/x86_64/paging.rs`, `objects/address_space.rs`, `syscall/user_memory.rs`, `scheduler/` |
-| 3b | The mark and the state of the process in holds that add something, the mark at every return, queued endpoints, console output after the hold, console input | `process/`, `objects/mod.rs`, `ipc/`, `syscall/`, `console/`, `arch/x86_64/user.rs`, `interrupts.rs` |
+| 3b | The mark and the state of the process in holds that add something, the mark at every return (built with ADR 0050), queued endpoints, console output after the hold, console input | `process/`, `objects/mod.rs`, `ipc/`, `syscall/`, `console/`, `arch/x86_64/user.rs`, `interrupts.rs` |
 | 4 | Turns, the park that a mark does not end, reserved slots for `open`, a change and its sync in one turn, `reboot` with the turn | `filesystem/`, `syscall/fs.rs`, `devices/block.rs`, `objects/mod.rs`, `wait.rs`, `reaper.rs`, `scheduler/mod.rs`, `process/loader.rs`, `console/shell.rs`, `kernel/object-arena/` |
 | 5a | MADT entries, the five frames, start page, bring-up, comparison, nudge, the halt for a panic and for `reboot`. The other CPUs idle and run no thread. The harness sets the CPU thread mode. | `kernel/acpi-tables/`, `arch/x86_64/`, `memory/mod.rs`, `boot/mod.rs`, `console/shell.rs`, `tools/qemu-env.sh` |
 | 5b | Confirmation, the answer in the relax function, the end of a change. A hook loads a test root on another CPU. | `arch/x86_64/paging.rs`, `memory/`, `objects/address_space.rs`, `synchronization/`, `kernel/cpu-state/` |

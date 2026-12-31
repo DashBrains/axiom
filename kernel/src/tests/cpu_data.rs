@@ -32,7 +32,7 @@ fn registers() {
         let near = |&other: &u64| usize::try_from(one.abs_diff(other)).is_ok_and(|gap| gap < size);
         all().filter(near).count() == 1
     };
-    c.check("each CPU has two emergency stacks of its own")
-        .equals((all().count(), all().all(is_apart)), (16, true));
+    c.check("each CPU has three emergency stacks of its own")
+        .equals((all().count(), all().all(is_apart)), (24, true));
     c.finish();
 }

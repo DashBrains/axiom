@@ -2,6 +2,8 @@
 
 #[cfg(feature = "test-cpu-data")]
 pub(crate) mod cpu_data;
+#[cfg(feature = "test-exceptions")]
+pub(crate) mod exceptions;
 pub(crate) mod programs;
 #[cfg(feature = "test-fpu-preempt")]
 pub(crate) mod vector;

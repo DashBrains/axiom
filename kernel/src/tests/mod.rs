@@ -42,6 +42,7 @@ mod block;
     feature = "test-user-copy",
     feature = "test-user-negative",
     feature = "test-cpu-data",
+    feature = "test-exceptions",
     feature = "thread-hooks"
 ))]
 mod checks;
@@ -92,6 +93,8 @@ mod edit;
 mod elf;
 #[cfg(feature = "test-elf-malformed")]
 mod elf_malformed;
+#[cfg(feature = "test-exceptions")]
+mod exceptions;
 #[cfg(feature = "test-fat")]
 mod fat;
 #[cfg(feature = "test-fat-write")]
@@ -471,6 +474,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-timers") as usize
     + cfg!(feature = "test-smp-lock") as usize
     + cfg!(feature = "test-cpu-data") as usize
+    + cfg!(feature = "test-exceptions") as usize
     + cfg!(feature = "test-smp-ipc") as usize;
 const _: () = match SELECTED_CASES {
     _ if cfg!(feature = "lint-all-cases") => (),
@@ -479,7 +483,11 @@ const _: () = match SELECTED_CASES {
 };
 
 /// Asks the harness for the step of this boot, for a case with one boot for each step.
-#[cfg(any(feature = "test-cpu-data", feature = "test-smp-lock"))]
+#[cfg(any(
+    feature = "test-cpu-data",
+    feature = "test-exceptions",
+    feature = "test-smp-lock"
+))]
 fn read_step(case: &str) -> u8 {
     crate::console::println!("test {case}: which step?");
     loop {
@@ -642,6 +650,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     smp_lock::run();
     #[cfg(feature = "test-cpu-data")]
     cpu_data::run();
+    #[cfg(feature = "test-exceptions")]
+    exceptions::run();
     #[cfg(feature = "test-smp-ipc")]
     smp_ipc::run();
 

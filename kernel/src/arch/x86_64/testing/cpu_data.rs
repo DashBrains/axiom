@@ -37,8 +37,8 @@ pub(crate) fn registers() -> (usize, bool, bool) {
     )
 }
 
-/// The tops of the two emergency stacks of each CPU, and the size of each.
-pub(crate) fn emergency_stacks() -> (PerCpu<[u64; 2]>, usize) {
+/// The tops of the three emergency stacks of each CPU, and the size of each.
+pub(crate) fn emergency_stacks() -> (PerCpu<[u64; 3]>, usize) {
     gdt::emergency_stacks()
 }
 
@@ -88,7 +88,7 @@ pub(crate) fn nmi_in_double_fault() {
         return;
     }
 
-    let [top, _] = *gdt::emergency_stacks().0.get(CpuIndex::BOOT);
+    let [top, ..] = *gdt::emergency_stacks().0.get(CpuIndex::BOOT);
     let before = words_below(top);
     // SAFETY: the handler of the NMI only sets a flag and returns.
     unsafe { asm!("int 2") };

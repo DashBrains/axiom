@@ -180,14 +180,7 @@ if ((${#kernel_sources[@]})); then
                 return matches(i-1, "mod apic ;") || matches(i, "apic :: run ( ) ;")
 
             if (path == "kernel/src/main.rs") {
-                # Only x86-64 needs the interrupt ABI feature.
-                if (symbol == "abi_x86_interrupt")
-                    return matches(i-11, "# ! [ cfg_attr ( target_arch = \"x86_64\" , feature ( abi_x86_interrupt ) ) ]")
-
                 if (symbol == "target_arch") {
-                    if (matches(i-5, "# ! [ cfg_attr ( target_arch = \"x86_64\" , feature ( abi_x86_interrupt ) ) ]"))
-                        return 1
-
                     # The common boot modules and QEMU test fixtures need the
                     # architecture operations that ARM64 memory work will add.
                     if (matches(i-4, "# [ cfg ( target_arch = \"x86_64\" ) ]")) {

@@ -6,6 +6,11 @@ use abi::arch::x86_64::THREAD_SET_POINTER;
 use abi::channel::{MAX_BYTES, QUEUE_MESSAGES};
 use abi::syscall::{CLOSE, DUPLICATE, EXIT, READ, SLEEP, THREAD_EXIT, WAIT_ANY, WRITE, YIELD};
 
+/// IF, which a program cannot change, and what `steady` sets: AC, NT, and DF.
+const STEADY_FLAGS: u32 = 1 << 18 | 1 << 14 | 1 << 10 | 0x202;
+/// The same with TF.
+const ALL_FLAGS: u32 = STEADY_FLAGS | 1 << 8;
+
 core::arch::global_asm!(
     ".pushsection .rodata.axiom_user_code, \"a\"",
     ".balign 16",
@@ -452,6 +457,102 @@ core::arch::global_asm!(
     "mov edi, 1",
     "jmp .Lpointer_exit",
     ".endif",
+    ".if {entry_fixture}",
+    // Each of these sets AC, NT, DF, and TF, and the next instruction faults. TF asks for a
+    // trap after an instruction that ends. A jump ends, and its target faults, so there TF
+    // stays clear.
+    ".macro axiom_flagged name:req, flags:req, instruction:vararg",
+    ".global axiom_user_flagged_\\name",
+    "axiom_user_flagged_\\name:",
+    "push \\flags",
+    "popfq",
+    "\\instruction",
+    "ud2",
+    ".endm",
+    "axiom_flagged step, {all_flags}, nop",
+    "axiom_flagged icebp, {all_flags}, .byte 0xf1",
+    "axiom_flagged breakpoint, {all_flags}, .byte 0xcc",
+    "axiom_flagged divide, {all_flags}, div ecx",
+    "axiom_flagged invalid, {all_flags}, ud2",
+    "axiom_flagged privileged, {all_flags}, hlt",
+    "axiom_flagged interrupt, {all_flags}, int 0x21",
+    "axiom_flagged syscall, {all_flags}, syscall",
+    "axiom_flagged sysenter, {all_flags}, sysenter",
+    "axiom_flagged load, {all_flags}, mov rax, qword ptr [rdi]",
+    "axiom_flagged store, {all_flags}, mov qword ptr [rdi], rax",
+    "axiom_flagged jump, {steady_flags}, jmp rdi",
+    ".purgem axiom_flagged",
+    // steady(page, call): loads a value into each general register, sets AC, NT, and DF,
+    // and looks at all of them until word 0 is set. If `call` is not 0 it also yields in
+    // each round. Word 1 counts the rounds, word 2 has the address of the page, and word 3
+    // the stack pointer. Then exit(0), or exit(1) if something has changed.
+    ".global axiom_user_steady",
+    "axiom_user_steady:",
+    "mov rbx, rdi",
+    "mov [rbx + 32], rsi",
+    "mov [rbx + 16], rbx",
+    "mov [rbx + 24], rsp",
+    "mov rax, -0x11110001",
+    "mov rcx, -0x11110002",
+    "mov rdx, -0x11110003",
+    "mov rsi, -0x11110004",
+    "mov rdi, -0x11110005",
+    "mov rbp, -0x11110006",
+    ".irp number, 8, 9, 10, 11, 12, 13, 14, 15",
+    "mov r\\number, -0x11110000 - \\number",
+    ".endr",
+    "push {steady_flags}",
+    "popfq",
+    ".Lsteady:",
+    "cmp rax, -0x11110001",
+    "jne .Lunsteady",
+    "cmp rcx, -0x11110002",
+    "jne .Lunsteady",
+    "cmp rdx, -0x11110003",
+    "jne .Lunsteady",
+    "cmp rsi, -0x11110004",
+    "jne .Lunsteady",
+    "cmp rdi, -0x11110005",
+    "jne .Lunsteady",
+    "cmp rbp, -0x11110006",
+    "jne .Lunsteady",
+    ".irp number, 8, 9, 10, 11, 12, 13, 14, 15",
+    "cmp r\\number, -0x11110000 - \\number",
+    "jne .Lunsteady",
+    ".endr",
+    "cmp [rbx + 16], rbx",
+    "jne .Lunsteady",
+    "cmp [rbx + 24], rsp",
+    "jne .Lunsteady",
+    // The last comparison has set ZF and PF.
+    "pushfq",
+    "cmp qword ptr [rsp], {steady_flags} + 0x44",
+    "lea rsp, [rsp + 8]",
+    "jne .Lunsteady",
+    "inc qword ptr [rbx + 8]",
+    "cmp qword ptr [rbx], 0",
+    "jne .Lsteady_end",
+    "cmp qword ptr [rbx + 32], 0",
+    "je .Lsteady",
+    "mov eax, {yield_}",
+    "int 0x80",
+    "test rax, rax",
+    "jnz .Lunsteady",
+    "test rdx, rdx",
+    "jnz .Lunsteady",
+    "mov rax, -0x11110001",
+    "mov rdx, -0x11110003",
+    "jmp .Lsteady",
+    ".Lsteady_end:",
+    "xor edi, edi",
+    "jmp .Lsteady_exit",
+    ".Lunsteady:",
+    "mov edi, 1",
+    ".Lsteady_exit:",
+    "mov eax, {exit}",
+    "int 0x80",
+    "ud2",
+    ".endif",
     // proxy(mailbox): runs syscalls on request (test kernels drive it).
     // Mailbox words: 0 request sequence (written by the kernel), 1 done
     // sequence, 2 number, 3-7 rdi, rsi, rdx, r10, r8, 8 rax, 9 rdx.
@@ -575,6 +676,9 @@ core::arch::global_asm!(
     set_pointer = const THREAD_SET_POINTER,
     vector_fixture = const cfg!(feature = "test-fpu-preempt") as u8,
     busy_fixture = const cfg!(feature = "test-shm") as u8,
+    entry_fixture = const cfg!(feature = "test-exceptions") as u8,
+    all_flags = const ALL_FLAGS,
+    steady_flags = const STEADY_FLAGS,
     send = const abi::syscall::CHANNEL_SEND,
     receive = const abi::syscall::CHANNEL_RECEIVE,
     wait_any = const WAIT_ANY,
@@ -619,10 +723,76 @@ unsafe extern "C" {
     static axiom_user_read_selectors: u8;
 }
 
+#[cfg(feature = "test-exceptions")]
+unsafe extern "C" {
+    static axiom_user_flagged_step: u8;
+    static axiom_user_flagged_icebp: u8;
+    static axiom_user_flagged_breakpoint: u8;
+    static axiom_user_flagged_divide: u8;
+    static axiom_user_flagged_invalid: u8;
+    static axiom_user_flagged_privileged: u8;
+    static axiom_user_flagged_interrupt: u8;
+    static axiom_user_flagged_syscall: u8;
+    static axiom_user_flagged_sysenter: u8;
+    static axiom_user_flagged_load: u8;
+    static axiom_user_flagged_store: u8;
+    static axiom_user_flagged_jump: u8;
+    static axiom_user_steady: u8;
+}
+
 #[cfg(feature = "test-threads")]
 unsafe extern "C" {
     static axiom_user_arrive: u8;
     static axiom_user_pointer: u8;
+}
+
+/// An instruction that faults with AC, NT, and DF set, and with TF apart from the jump.
+#[cfg(feature = "test-exceptions")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Flagged {
+    /// `nop`, after which TF takes effect.
+    Step,
+    /// The one byte `int1`, which any ring may use.
+    Icebp,
+    Breakpoint,
+    /// Divides by the fourth argument.
+    Divide,
+    Invalid,
+    /// `hlt`.
+    Privileged,
+    /// `int 0x21`, whose gate is only for the kernel.
+    Interrupt,
+    Syscall,
+    Sysenter,
+    /// Reads at the first argument.
+    Load,
+    /// Writes there.
+    Store,
+    /// Jumps there.
+    Jump,
+}
+
+#[cfg(feature = "test-exceptions")]
+impl Flagged {
+    /// Bytes in front of the instruction: a push of four bytes and `popfq`.
+    pub(crate) const FLAGS_BYTES: u64 = 6;
+
+    fn symbol(self) -> *const u8 {
+        match self {
+            Self::Step => &raw const axiom_user_flagged_step,
+            Self::Icebp => &raw const axiom_user_flagged_icebp,
+            Self::Breakpoint => &raw const axiom_user_flagged_breakpoint,
+            Self::Divide => &raw const axiom_user_flagged_divide,
+            Self::Invalid => &raw const axiom_user_flagged_invalid,
+            Self::Privileged => &raw const axiom_user_flagged_privileged,
+            Self::Interrupt => &raw const axiom_user_flagged_interrupt,
+            Self::Syscall => &raw const axiom_user_flagged_syscall,
+            Self::Sysenter => &raw const axiom_user_flagged_sysenter,
+            Self::Load => &raw const axiom_user_flagged_load,
+            Self::Store => &raw const axiom_user_flagged_store,
+            Self::Jump => &raw const axiom_user_flagged_jump,
+        }
+    }
 }
 
 /// An entry point in the program image.
@@ -680,6 +850,12 @@ pub(crate) enum Program {
     /// Exits with the selectors it starts with.
     #[cfg(feature = "test-fpu-preempt")]
     ReadSelectors,
+    /// Sets flags, and faults.
+    #[cfg(feature = "test-exceptions")]
+    Flagged(Flagged),
+    /// `steady(page, call)`: keeps every general register and the flags until told to end.
+    #[cfg(feature = "test-exceptions")]
+    Steady,
     /// `arrive(record, value)`: stores the registers it starts with.
     #[cfg(feature = "test-threads")]
     Arrive,
@@ -739,6 +915,10 @@ pub(crate) fn offset(program: Program) -> u64 {
         Program::Selectors => &raw const axiom_user_selectors,
         #[cfg(feature = "test-fpu-preempt")]
         Program::ReadSelectors => &raw const axiom_user_read_selectors,
+        #[cfg(feature = "test-exceptions")]
+        Program::Flagged(flagged) => flagged.symbol(),
+        #[cfg(feature = "test-exceptions")]
+        Program::Steady => &raw const axiom_user_steady,
         #[cfg(feature = "test-threads")]
         Program::Arrive => &raw const axiom_user_arrive,
         #[cfg(feature = "test-threads")]

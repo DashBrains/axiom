@@ -1,13 +1,12 @@
-//! Ring-3 support: user entry frames, thread context switches, the
-//! `int 0x80` entry stub, and contained user faults (invariants U4, U8,
-//! S1–S6).
+//! Ring-3 support: how a thread starts, thread context switches, system calls, and
+//! contained user faults (invariants U4, U8, S1–S6). `entry.rs` has the code that enters
+//! the kernel and returns to ring 3.
 //!
 //! Every thread has its own ring-0 stack. `switch_context` saves the current
 //! kernel context (callee-saved registers and `RFLAGS`) on the current stack,
 //! and resumes the context saved on the next one. A new user thread's stack is
-//! prepared by `prepare_user_stack`, so the first switch to it `iretq`s into
-//! ring 3. Every way back to ring 3 first asks the scheduler whether the thread
-//! has to stop, with interrupts masked until the `iretq`.
+//! prepared by `prepare_user_stack` as if the thread had entered the kernel before, so
+//! the first switch to it ends in the return to ring 3 that all threads use.
 
 use core::arch::naked_asm;
 
@@ -16,11 +15,8 @@ use abi::memory::Permissions;
 use abi::{AxiomError, user};
 use x86_64::VirtAddr;
 
-use super::gdt;
+use super::entry::{self, Frame};
 use crate::arch::FaultClass;
-
-/// User `RFLAGS`: IF=1 and the reserved bit 1; IOPL=0; AC, NT, TF, DF clear.
-const USER_RFLAGS: u64 = 0x202;
 
 /// Register state for entering user code.
 #[derive(Debug, Clone, Copy)]
@@ -62,6 +58,7 @@ impl UserEntry {
 pub(super) enum FaultKind {
     DivideError,
     Debug,
+    Breakpoint,
     Overflow,
     BoundRange,
     InvalidOpcode,
@@ -77,6 +74,28 @@ pub(super) enum FaultKind {
 }
 
 impl FaultKind {
+    /// The kind for the vector of an exception that a program can cause.
+    pub(super) const fn from_vector(vector: u8) -> Option<Self> {
+        Some(match vector {
+            0 => Self::DivideError,
+            1 => Self::Debug,
+            3 => Self::Breakpoint,
+            4 => Self::Overflow,
+            5 => Self::BoundRange,
+            6 => Self::InvalidOpcode,
+            7 => Self::DeviceNotAvailable,
+            10 => Self::InvalidTss,
+            11 => Self::SegmentNotPresent,
+            12 => Self::StackSegment,
+            13 => Self::GeneralProtection,
+            14 => Self::PageFault,
+            16 => Self::X87FloatingPoint,
+            17 => Self::AlignmentCheck,
+            19 => Self::SimdFloatingPoint,
+            _ => return None,
+        })
+    }
+
     const fn class(self) -> FaultClass {
         match self {
             Self::PageFault => FaultClass::MemoryAccess,
@@ -91,7 +110,7 @@ impl FaultKind {
             | Self::Overflow
             | Self::X87FloatingPoint
             | Self::SimdFloatingPoint => FaultClass::Arithmetic,
-            Self::Debug => FaultClass::Debug,
+            Self::Debug | Self::Breakpoint => FaultClass::Debug,
             Self::AlignmentCheck => FaultClass::Alignment,
         }
     }
@@ -101,6 +120,7 @@ impl FaultKind {
         match self {
             Self::DivideError => 0,
             Self::Debug => 1,
+            Self::Breakpoint => 3,
             Self::Overflow => 4,
             Self::BoundRange => 5,
             Self::InvalidOpcode => 6,
@@ -121,6 +141,7 @@ impl FaultKind {
         match self {
             Self::DivideError => "DIVIDE ERROR",
             Self::Debug => "DEBUG",
+            Self::Breakpoint => "BREAKPOINT",
             Self::Overflow => "OVERFLOW",
             Self::BoundRange => "BOUND RANGE EXCEEDED",
             Self::InvalidOpcode => "INVALID OPCODE",
@@ -153,54 +174,32 @@ impl UserFault {
         &self.kind
     }
 
-    /// The record `wait` reports today, which carries the CPU vector.
+    /// The record `wait` reports today, which carries the CPU vector. A breakpoint keeps
+    /// 13, which it had while its gate refused ring 3.
     pub(crate) const fn wait_status(self) -> abi::process::ExitStatus {
-        abi::process::ExitStatus::Faulted(self.kind.vector())
+        let kind = if matches!(self.kind, FaultKind::Breakpoint) {
+            FaultKind::GeneralProtection
+        } else {
+            self.kind
+        };
+        abi::process::ExitStatus::Faulted(kind.vector())
     }
 
     #[cfg(any(feature = "test-fpu-preempt", feature = "test-user-negative"))]
     pub(super) const fn machine_kind(self) -> FaultKind {
         self.kind
     }
-}
 
-/// Registers saved by `syscall_entry`, followed by the CPU's interrupt frame.
-#[repr(C)]
-#[derive(Debug)]
-pub(super) struct SyscallFrame {
-    r15: u64,
-    r14: u64,
-    r13: u64,
-    r12: u64,
-    r11: u64,
-    r10: u64,
-    r9: u64,
-    r8: u64,
-    rbp: u64,
-    rdi: u64,
-    rsi: u64,
-    rdx: u64,
-    rcx: u64,
-    rbx: u64,
-    rax: u64,
-    instruction_pointer: u64,
-    cs: u64,
-    rflags: u64,
-    stack_pointer: u64,
-    ss: u64,
-}
-
-impl SyscallFrame {
-    /// Whether the syscall came from ring 3.
-    pub(super) fn is_from_user(&self) -> bool {
-        self.cs & 3 == 3
+    /// The CPU's vector and the error that it stored.
+    #[cfg(feature = "test-exceptions")]
+    pub(super) const fn machine_detail(self) -> (u8, u64) {
+        (self.kind.vector(), self.error)
     }
 }
 
-/// Words `prepare_user_stack` writes: the kernel context `switch_context`
-/// pops, the return into `user_start`, six argument registers, and an
-/// `iretq` frame.
-const INITIAL_FRAME_WORDS: usize = 19;
+/// What `switch_context` takes from the stack of a thread that is not running: the flags
+/// with IF clear, r15, r14, r13, r12, rbx, rbp, and where the thread goes on.
+const SWITCH_WORDS: usize = 8;
 
 /// Prepares a fresh ring-0 stack so that switching to it enters user code at
 /// `entry`. Returns the saved stack pointer to hand to `switch_context`.
@@ -213,45 +212,24 @@ pub(crate) unsafe fn prepare_user_stack(
     stack_top: u64,
     entry: &UserEntry,
 ) -> Result<u64, AxiomError> {
-    let (code_selector, data_selector) = gdt::user_selectors().ok_or(AxiomError::Busy)?;
     user::range(entry.instruction_pointer, 1)?;
     user::range(entry.stack_pointer.wrapping_sub(8), 8)?;
+    let frame = Frame::first(entry).ok_or(AxiomError::Busy)?;
 
-    let [rdi, rsi, rdx, rcx, r8, r9] = entry.args;
-    let frame: [u64; INITIAL_FRAME_WORDS] = [
-        // Kernel context popped by `switch_context` (lowest address first):
-        // RFLAGS with IF clear until the `iretq`, then r15, r14, r13, r12,
-        // rbx, rbp, and the return address.
-        0x2,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        user_start as unsafe extern "sysv64" fn() as usize as u64,
-        // Popped by `user_start` into rdi, rsi, rdx, rcx, r8, r9.
-        rdi,
-        rsi,
-        rdx,
-        rcx,
-        r8,
-        r9,
-        // The `iretq` frame: rip, cs, rflags, rsp, ss (U4).
-        entry.instruction_pointer,
-        u64::from(code_selector),
-        USER_RFLAGS,
-        entry.stack_pointer,
-        u64::from(data_selector),
-    ];
-    let base = stack_top - (INITIAL_FRAME_WORDS * 8) as u64;
-    let destination = VirtAddr::new_truncate(base).as_mut_ptr::<u64>();
+    let place = VirtAddr::new_truncate(stack_top)
+        .as_mut_ptr::<Frame>()
+        .wrapping_sub(1);
+    // SAFETY: the caller guarantees that this is mapped, writable kernel memory owned by
+    // the new thread and not otherwise in use.
+    unsafe { place.write(frame) };
 
-    // SAFETY: the caller guarantees `[base, stack_top)` is mapped, writable
-    // kernel memory owned by the new thread and not otherwise in use.
-    unsafe { core::ptr::copy_nonoverlapping(frame.as_ptr(), destination, INITIAL_FRAME_WORDS) };
+    let first_turn = entry::first_turn as unsafe extern "sysv64" fn() as usize as u64;
+    let context: [u64; SWITCH_WORDS] = [0x2, 0, 0, 0, 0, 0, 0, first_turn];
+    let saved = place.cast::<[u64; SWITCH_WORDS]>().wrapping_sub(1);
+    // SAFETY: as above, directly below the frame.
+    unsafe { saved.write(context) };
 
-    Ok(base)
+    Ok(saved as u64)
 }
 
 /// Where and why a CPU exception happened, besides its kind.
@@ -262,15 +240,24 @@ pub(super) struct FaultSite {
     pub(super) error: u64,
 }
 
+impl FaultSite {
+    /// The site of an exception for which the CPU gives no address.
+    pub(super) fn of(frame: &Frame) -> Self {
+        Self {
+            rip: frame.instruction_pointer(),
+            address: None,
+            error: frame.error(),
+        }
+    }
+}
+
 /// Handles a page fault taken at CPL 3 for `access`. The address and the error
 /// bits in `site` were read with interrupts masked. The wait for a change of the
-/// range runs with interrupts enabled, and they are masked again on return, up
-/// to the `iretq` that runs the instruction again.
+/// range runs with interrupts enabled, and they are masked again on return.
 pub(super) fn page_fault(site: FaultSite, access: Permissions) {
     crate::arch::enable_interrupts();
     crate::process::page_fault(user_fault(FaultKind::PageFault, site), access);
     crate::arch::disable_interrupts();
-    crate::scheduler::stop_if_marked();
 }
 
 const fn user_fault(kind: FaultKind, site: FaultSite) -> UserFault {
@@ -283,39 +270,41 @@ const fn user_fault(kind: FaultKind, site: FaultSite) -> UserFault {
     }
 }
 
-/// Ends the running process after a CPU exception taken at CPL 3. No kernel
-/// code can hold a lock while ring 3 runs, so every lock is free here (S2);
-/// nothing is allocated (U8).
-pub(super) fn contain_fault(kind: FaultKind, site: FaultSite) -> ! {
+/// Ends the running process after a CPU exception taken at CPL 3. The thread stops on its
+/// way back. No kernel code can hold a lock while ring 3 runs, so every lock is free here
+/// (S2); nothing is allocated (U8).
+pub(super) fn contain_fault(kind: FaultKind, site: FaultSite) {
     crate::process::contain_fault(user_fault(kind, site));
+    assert!(
+        crate::scheduler::is_marked(),
+        "a thread goes on after a fault (U8)"
+    );
+}
+
+/// Ends the running process because the CPU has refused its return to ring 3 (E5). The
+/// thread cannot go back that way, so it stops here. Like [`contain_fault`], this happens
+/// where the thread holds nothing.
+pub(super) fn contain_refused_return(kind: FaultKind, error: u64) -> ! {
+    let site = FaultSite {
+        rip: entry::refused_instruction_pointer(),
+        address: None,
+        error,
+    };
+    contain_fault(kind, site);
     crate::scheduler::stop_if_marked();
-    panic!("a thread goes on after a fault (U8)");
+    panic!("a thread goes on after a refused return (U8)");
 }
 
-/// Address of the `int 0x80` entry stub, for the IDT.
-pub(super) fn syscall_entry_address() -> u64 {
-    syscall_entry as unsafe extern "sysv64" fn() as usize as u64
-}
-
-extern "sysv64" fn syscall_trampoline(frame: &mut SyscallFrame) {
+/// A system call. It runs with interrupts on.
+pub(super) extern "sysv64" fn system_call(frame: &mut Frame) {
     if !frame.is_from_user() {
         panic!("unexpected interrupt vector {}", abi::syscall::VECTOR);
     }
 
-    let args = [
-        frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
-    ];
-    let (status, value) = crate::syscall::handle(frame.rax, args);
-    frame.rax = status;
-    frame.rdx = value;
-
+    crate::arch::enable_interrupts();
+    let (number, args) = frame.call();
+    frame.set_result(crate::syscall::handle(number, args));
     crate::arch::disable_interrupts();
-    crate::scheduler::stop_if_marked();
-}
-
-/// The first turn of a thread, before it has been in user mode.
-extern "sysv64" fn before_first_entry() {
-    crate::scheduler::begin_first_turn();
 }
 
 /// Saves the current kernel context on the current stack and its stack
@@ -347,80 +336,5 @@ pub(crate) unsafe extern "sysv64" fn switch_context(save: *mut u64, load: u64) {
         "pop rbx",
         "pop rbp",
         "ret",
-    )
-}
-
-/// First code of a new user thread, reached by `switch_context`'s `ret` with
-/// interrupts masked: ends the switch, checks whether the thread has to stop, loads the argument
-/// registers, clears the rest, and `iretq`s to ring 3. The 11 words above `rsp`
-/// leave it 8 bytes off the alignment that a `call` needs.
-#[unsafe(naked)]
-unsafe extern "sysv64" fn user_start() {
-    naked_asm!(
-        "sub rsp, 8",
-        "call {before_first_entry}",
-        "add rsp, 8",
-        "pop rdi",
-        "pop rsi",
-        "pop rdx",
-        "pop rcx",
-        "pop r8",
-        "pop r9",
-        "xor eax, eax",
-        "xor ebx, ebx",
-        "xor ebp, ebp",
-        "xor r10d, r10d",
-        "xor r11d, r11d",
-        "xor r12d, r12d",
-        "xor r13d, r13d",
-        "xor r14d, r14d",
-        "xor r15d, r15d",
-        "iretq",
-        before_first_entry = sym before_first_entry,
-    )
-}
-
-/// `int 0x80` entry (trap gate, DPL 3): saves every general register as a
-/// `SyscallFrame`, calls the dispatcher, restores, and returns to user code.
-/// Entered from ring 3 on the 16-byte-aligned `RSP0` stack: the CPU pushes
-/// 5 qwords and the stub 15, so the `call` is 16-byte aligned.
-#[unsafe(naked)]
-unsafe extern "sysv64" fn syscall_entry() {
-    naked_asm!(
-        "cld",
-        "push rax",
-        "push rbx",
-        "push rcx",
-        "push rdx",
-        "push rsi",
-        "push rdi",
-        "push rbp",
-        "push r8",
-        "push r9",
-        "push r10",
-        "push r11",
-        "push r12",
-        "push r13",
-        "push r14",
-        "push r15",
-        "mov rdi, rsp",
-        "call {dispatch}",
-        "pop r15",
-        "pop r14",
-        "pop r13",
-        "pop r12",
-        "pop r11",
-        "pop r10",
-        "pop r9",
-        "pop r8",
-        "pop rbp",
-        "pop rdi",
-        "pop rsi",
-        "pop rdx",
-        "pop rcx",
-        "pop rbx",
-        "pop rax",
-        "iretq",
-        dispatch = sym syscall_trampoline,
     )
 }
