@@ -1245,9 +1245,12 @@ impl<D: Disk> Fat32<D> {
         // On a damaged volume the cleared cluster can be one that a directory
         // above still uses, so the way to this directory may be gone. It was there
         // before the change.
-        let parent_start = self.directory(dir).map_err(|error| match error {
-            AxiomError::Io => error,
-            _ => AxiomError::Corrupted,
+        let parent_start = self.directory(dir).map_err(|error| {
+            if error == AxiomError::Io {
+                error
+            } else {
+                AxiomError::Corrupted
+            }
         });
         let added = parent_start.and_then(|dir_start| {
             let new = NewEntry {
