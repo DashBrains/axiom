@@ -4,6 +4,8 @@
 
 use abi::Rights;
 use abi::process::Name;
+#[cfg(feature = "test-linux-stop")]
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ipc::{self, Limits};
 use crate::objects;
@@ -58,7 +60,15 @@ fn start_pair(server: &str, mode: &[u8], observer: Option<abi::Handle>) -> Pair 
     .expect("handoff channel");
     let (service_sync, launcher_sync) = ipc::kernel_pair().expect("test sync channel");
     let rights = abi::channel::ENDPOINT_RIGHTS;
-    let service_sync_grant = if matches!(mode, b"repeat" | b"join-worker") {
+    let service_sync_grant = if matches!(
+        mode,
+        b"repeat"
+            | b"join-worker"
+            | b"stop-running"
+            | b"stop-outside"
+            | b"stop-marked"
+            | b"stop-batch"
+    ) {
         observer.expect("service observer")
     } else {
         service_sync
@@ -93,9 +103,87 @@ fn start_pair(server: &str, mode: &[u8], observer: Option<abi::Handle>) -> Pair 
     objects::close_kernel_handle(service_sync).expect("close service sync");
     objects::close_kernel_handle(launcher_sync).expect("close launcher sync");
 
+    #[cfg(feature = "test-linux-stop")]
+    if mode == b"stop-cost" {
+        crate::tests::linux_cost::arm(service_id(service));
+    }
     process::start(service).expect("start Linux service");
     process::start(launcher).expect("start Linux launcher");
     Pair { service, launcher }
+}
+
+#[cfg(feature = "linux-cost-hooks")]
+fn service_id(handle: abi::Handle) -> object_arena::ObjectId {
+    objects::with_objects(|_, kernel| kernel.resolve(handle).expect("service handle").2)
+}
+
+#[cfg(feature = "test-linux-batch")]
+pub(super) fn run_batch(step: u8) {
+    use crate::tests::hooks::PATIENCE_TICKS;
+    use crate::tests::linux_cost;
+    use crate::tests::proxy::Proxy;
+
+    let guests = match step {
+        b'1' | b'3' => 1,
+        b'2' | b'4' => 4,
+        _ => panic!("unknown Linux batch step"),
+    };
+    let counting = matches!(step, b'3' | b'4');
+    warm_up();
+    let baseline = resources();
+
+    let channels: alloc::vec::Vec<_> = (0..guests)
+        .map(|_| ipc::kernel_pair().expect("batch gate"))
+        .collect();
+    let grants: alloc::vec::Vec<_> = channels.iter().map(|&(test, _)| (test, SYNC)).collect();
+    let (mut observer, endpoints) = Proxy::new(&grants);
+    let pairs: alloc::vec::Vec<_> = channels
+        .into_iter()
+        .map(|(test, program)| {
+            let pair = start_pair("linux-server", b"stop-batch", Some(program));
+            objects::close_kernel_handle(test).expect("close test endpoint");
+            objects::close_kernel_handle(program).expect("close program endpoint");
+            pair
+        })
+        .collect();
+    drop(grants);
+
+    for endpoint in &endpoints {
+        observer
+            .wait_any(&[*endpoint], PATIENCE_TICKS)
+            .expect("warm guest batch");
+        let (bytes, handles) = observer.receive(*endpoint, 2, 0).expect("batch ready");
+        assert_eq!(bytes, b"at");
+        assert!(handles.is_empty());
+    }
+
+    if counting {
+        linux_cost::begin(pairs.iter().map(|pair| service_id(pair.service)));
+    }
+    for endpoint in endpoints {
+        observer
+            .send(endpoint, b"go", &[])
+            .expect("release batch together");
+    }
+
+    for pair in pairs {
+        assert_eq!(
+            join_pair(pair),
+            (UserReturn::Exited(0), UserReturn::Exited(0))
+        );
+    }
+    if counting {
+        linux_cost::end(guests);
+    }
+    drop(observer);
+    assert_eq!(
+        (resources(), registrations()),
+        (baseline, 0),
+        "batch resource counts"
+    );
+    let mut checks = Checks::new("linux-batch");
+    checks.pass("all guests finished with resources back at baseline");
+    checks.finish();
 }
 
 fn join_pair(pair: Pair) -> (UserReturn, UserReturn) {
@@ -104,6 +192,216 @@ fn join_pair(pair: Pair) -> (UserReturn, UserReturn) {
     process::close(pair.launcher).expect("close Linux launcher");
     process::close(pair.service).expect("close Linux service");
     (launcher, service)
+}
+
+#[cfg(feature = "test-linux-stop")]
+pub(super) fn run_stop() {
+    use crate::tests::linux_cost;
+
+    warm_up();
+    let baseline = resources();
+    let mut checks = Checks::new("linux-stop");
+    for mode in [
+        "stop-two",
+        "stop-release",
+        "stop-delivered",
+        "stop-marked",
+        "stop-running",
+        "stop-exit",
+        "stop-outside",
+        "stop-worker",
+        "stop-cost",
+        "stop-before-first",
+        "stop-queue-close",
+        "stop-lost-caller",
+        "stop-held-deadline",
+        "stop-invalid-control",
+        "stop-before-handoff",
+        "stop-setup-error",
+    ] {
+        let result = match mode {
+            "stop-running" | "stop-outside" | "stop-marked" => stop_with_observer(mode.as_bytes()),
+            "stop-cost" => {
+                let result = join_pair(start_pair("linux-server", mode.as_bytes(), None));
+                linux_cost::print();
+                result
+            }
+            _ => join_pair(start_pair("linux-server", mode.as_bytes(), None)),
+        };
+        checks
+            .check(mode)
+            .equals(result, (UserReturn::Exited(0), UserReturn::Exited(0)));
+        assert_eq!(
+            (resources(), registrations()),
+            (baseline.clone(), 0),
+            "{mode} resource counts"
+        );
+    }
+    checks.finish();
+}
+
+#[cfg(feature = "test-linux-stop")]
+fn stop_with_observer(mode: &[u8]) -> (UserReturn, UserReturn) {
+    use crate::tests::hooks::{PATIENCE_TICKS, turns_until};
+    use crate::tests::proxy::Proxy;
+
+    let (test, program) = ipc::kernel_pair().expect("observer channel");
+    let ((mut proxy, handles), _observer_placement) =
+        if mode == b"stop-running" && spinner_cpu().is_some() {
+            let (proxy, placement) = Proxy::on_cpu(cpu_state::CpuIndex::BOOT, &[(test, SYNC)]);
+            (proxy, Some(placement))
+        } else {
+            (Proxy::new(&[(test, SYNC)]), None)
+        };
+    let endpoint = *handles.first().expect("observer endpoint");
+    let marked = mode == b"stop-marked";
+    MARK_NEXT_GETUID.store(marked, Ordering::Release);
+    PLACE_SPINNER.store(mode == b"stop-running", Ordering::Release);
+    let pair = start_pair("linux-server", mode, Some(program));
+    objects::close_kernel_handle(test).expect("close test endpoint");
+    objects::close_kernel_handle(program).expect("close service endpoint");
+    let mut placements = alloc::vec::Vec::with_capacity(4);
+    if mode == b"stop-running" {
+        assert_eq!(process::wait(pair.launcher), Ok(UserReturn::Exited(0)));
+        place_spinner(&pair, &mut placements);
+        proxy
+            .send(endpoint, b"go", &[])
+            .expect("stop the running guest");
+    }
+    if marked {
+        assert!(
+            turns_until(|| GETUID_AT_PORT.load(Ordering::Acquire)),
+            "getuid did not reach its report hook"
+        );
+        proxy
+            .send(endpoint, b"go", &[])
+            .expect("mark the getuid report");
+        drop(proxy);
+        return join_pair(pair);
+    }
+
+    proxy
+        .wait_any(&[endpoint], PATIENCE_TICKS)
+        .expect("stop observer ready");
+    let (message, handles) = proxy
+        .receive(endpoint, 3, 0)
+        .expect("stop observer message");
+    assert_eq!(message, b"end");
+    assert!(handles.is_empty());
+    if !placements.is_empty() {
+        assert!(
+            PEER_CONFIRMED.load(Ordering::Acquire),
+            "the worker did not stop a guest on a peer CPU"
+        );
+    }
+    objects::with_objects(|arena, _| {
+        let guest = arena
+            .iter()
+            .find_map(|(id, object)| {
+                object
+                    .as_process()
+                    .ok()
+                    .filter(|process| process.is_foreign)
+                    .map(|_| id)
+            })
+            .expect("foreign guest");
+        process::end(arena, guest, objects::ProcessState::Killed);
+    });
+    drop(proxy);
+    let result = join_pair(pair);
+    for slot in placements {
+        crate::scheduler::place_test_thread(slot, None);
+    }
+    result
+}
+
+#[cfg(feature = "test-linux-stop")]
+fn place_spinner(pair: &Pair, placements: &mut alloc::vec::Vec<usize>) {
+    use crate::scheduler;
+    use crate::tests::hooks::turns_until;
+    use cpu_state::CpuIndex;
+
+    let mut guest = None;
+    assert!(
+        turns_until(|| {
+            guest = objects::with_objects(|arena, _| {
+                arena.iter().find_map(|(_, object)| {
+                    let thread = object.as_thread().ok()?;
+                    (thread.is_foreign && scheduler::ticks_charged(thread.slot) > 0)
+                        .then_some(thread.slot)
+                })
+            });
+            guest.is_some()
+        }),
+        "guest never used a timer tick in user mode"
+    );
+
+    let Some(peer) = spinner_cpu() else {
+        return;
+    };
+
+    let guest = guest.expect("running foreign thread");
+    PEER_CONFIRMED.store(false, Ordering::Release);
+    objects::with_objects(|arena, handles| {
+        let (_, _, service) = handles.resolve(pair.service).expect("service process");
+        let service = process::process_ref(arena, service).expect("live service");
+        for id in service.threads.iter().flatten() {
+            let slot = process::thread_ref(arena, *id)
+                .expect("native service thread")
+                .slot;
+            scheduler::place_test_thread(slot, Some(CpuIndex::BOOT));
+            placements.push(slot);
+        }
+    });
+    placements.push(guest);
+    assert_eq!(scheduler::claimed_on(guest), Some(peer));
+}
+
+#[cfg(feature = "test-linux-stop")]
+static MARK_NEXT_GETUID: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "test-linux-stop")]
+static GETUID_AT_PORT: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "test-linux-stop")]
+static PEER_CONFIRMED: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "test-linux-stop")]
+static PLACE_SPINNER: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "test-linux-stop")]
+fn spinner_cpu() -> Option<cpu_state::CpuIndex> {
+    cpu_state::CpuIndex::new(1).filter(|&cpu| crate::arch::testing::cpu_is_up(cpu))
+}
+
+#[cfg(feature = "test-linux-stop")]
+pub(crate) fn before_foreign_start(slot: usize) {
+    if PLACE_SPINNER.swap(false, Ordering::AcqRel)
+        && let Some(cpu) = spinner_cpu()
+    {
+        crate::scheduler::place_test_thread(slot, Some(cpu));
+    }
+}
+
+#[cfg(feature = "test-linux-stop")]
+pub(crate) fn before_guest_report(number: u64) {
+    use crate::scheduler::{self, clock};
+    use crate::tests::hooks::PATIENCE_TICKS;
+
+    if number != 102 || !MARK_NEXT_GETUID.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let deadline = clock::ticks() + PATIENCE_TICKS;
+    GETUID_AT_PORT.store(true, Ordering::Release);
+    while !scheduler::report_requested() {
+        assert!(
+            clock::ticks() < deadline,
+            "getuid never received a stop request"
+        );
+        scheduler::yield_now();
+    }
+}
+
+#[cfg(feature = "test-linux-stop")]
+pub(crate) fn confirmed_peer_stop() {
+    PEER_CONFIRMED.store(true, Ordering::Release);
 }
 
 #[cfg(feature = "test-linux-probe")]
