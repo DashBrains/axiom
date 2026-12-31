@@ -2,6 +2,7 @@
 //! message, and what is left when it refuses something.
 
 use super::*;
+use crate::checks::check_decoding;
 
 const AT: Address = Address {
     bus: 1,
@@ -121,7 +122,8 @@ impl MsixTable for Table {
 
 /// Turns the function on as `device_start` does.
 fn start(survey: Survey, device: &mut Device, table: &mut Table) -> bool {
-    survey.start_decoding(device) && survey.start_sending(device, table)
+    let decoding = check_decoding(&survey, &[survey]).unwrap();
+    survey.start_decoding(device, decoding) && survey.start_sending(device, table)
 }
 
 const ON: (u16, u16) = (

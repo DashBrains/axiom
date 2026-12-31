@@ -153,16 +153,16 @@ MSI-X table of 12 entries, which is more than the 8 interrupts that a device can
 `udev-negative` also has a VirtIO entropy device that says it is one of several
 functions. It could be reset, so only its group keeps it from being assigned. Another one
 sits on the root bus, where QEMU gives it no reset. The feature
-`device-hooks` adds eleven switches. One stops all steps of the resets, so a test can look at a
+`device-hooks` adds twelve switches. One stops all steps of the resets, so a test can look at a
 device that is preparing or stopping. One holds `device_start` before it looks at the device, so a
 test can end the process there. One hides the confirmation. One keeps transactions pending and
 stops the clock of the reset, so the wait lasts as long as the test needs. One makes a device
 refuse the command that lets it answer, and two more do that for MSI-X and for bus mastering. One
 hides that an entry of the MSI-X table has kept its message. One sends two messages in the middle
-of an unmask, and one sends a message directly before a vector comes back. One makes each group of
-a change to an address space one page, so a change of four pages can be stopped in the middle. No
-check depends on the speed of the host. The runner also counts the log lines about devices that
-are assigned or stuck.
+of an unmask, and one sends a message directly before a vector comes back. One takes all physical
+addresses from the CPU for `device_memory`. One makes each group of a change to an address space
+one page, so a change of four pages can be stopped in the middle. No check depends on the speed of
+the host. The runner also counts the log lines about devices that are assigned or stuck.
 
 `device_start` turns bus mastering on, so a test that starts a device has one that can write to
 memory. The hook `note` records the close, the end of the withdrawal, the start of the reset, the
@@ -313,7 +313,7 @@ These notes cover the implementation through 0.8.0. The
   the RAM filesystem's data budget. `mkinitramfs` refuses a program whose
   version note is missing or not the present version, also 1.0. `--archived NAME`
   accepts one program without a note or with version 1.0, for a binary kept from a
-  release or built from the sources of one. `tests/kernel/archived` has two. A change to the version in `abi::version` needs a rebuild
+  release or built from the sources of one. `tests/kernel/archived` has three. A change to the version in `abi::version` needs a rebuild
   of every program, because a 1.n note must match the kernel exactly.
 - Build reproducible archives through `tools/build-image.sh`. rustc can
   translate `/rustc/<commit>/...` panic locations into a machine-local
@@ -410,11 +410,12 @@ These notes cover the implementation through 0.8.0. The
   probe filled the free part of the stack with a pattern before each call, and looked for the
   lowest changed word after it. It skipped calls in which the clock advanced, unless they had the same
   depth in each run. It also skipped calls in which a test hook ran, because a hook can run a whole
-  second call on the same stack. The page fault was not measured with the others.
+  second call on the same stack. The page fault was not measured with the others. `spawn` was measured
+  again for the start record, which takes 48 of its bytes.
 
   | Path | Bytes |
   | --- | --- |
-  | `spawn` | 11,528 |
+  | `spawn` | 12,600 |
   | `channel_call` without a file in a queue | 8,616 |
   | `channel_call` that moves a reader, with a changed file on the FAT32 volume in its queue, or gives back a reply with one | 8,600 |
   | `open` that creates a file on the FAT32 volume | 8,408 |
@@ -471,8 +472,11 @@ These notes cover the implementation through 0.8.0. The
 - `objects::address_space` makes every change to a user mapping. Prepare the
   change under `OBJECTS`, then call `Change::complete`. Nothing else may write
   user page-table entries, because the table of ranges must agree with them.
-- Process grants occupy `rdi`, `rsi`, `rdx`, and `rcx`. Argument bytes use
-  `r8` and `r9`. The shells use slot 0 for console and slot 1 for the base
+- A program finds its grants and arguments in the start record, whose address is in `rsi`.
+  `process/start.rs` writes it, and `Start` in the runtime reads it. Programs of version 1.0
+  get grants in `rdi`, `rsi`, `rdx`, and `rcx`, and argument bytes through `r8` and `r9`. The small
+  test programs inside a test kernel have no note and no record. `process::configure` gives them
+  the registers that their case names. The shells use slot 0 for console and slot 1 for the base
   directory. The two service endpoints fill the remaining slots.
   `process::services::Service` lists a service's program, availability,
   and grants. A new service also needs a way for clients to reach it.
@@ -708,20 +712,26 @@ These notes cover the implementation through 0.8.0. The
   makes one mistake with a lock, and a debug kernel has to panic with the names. The same mistakes do
   no harm in a release kernel, which has no checker, so there the case expects the boot to go on.
 - `cpu-data` boots four times, also with the number of a step. Before the kernel sets up the CPU,
-  a hook clears write protection, changes the memory types, turns global pages on, and loads the task
+  a hook clears write protection, turns machine checks off, changes the memory types, turns global pages on, and loads the task
   register of another CPU. So the case shows what the kernel sets itself and not what the loader left.
 - Every entry and both returns are in `arch/x86_64/entry.rs`. A new vector gets its code from `entry!`
   or `vectors!` there and a handler that takes the frame. The handler starts with interrupts off and has
   to return with interrupts off. A handler with a stack of the CPU must not wait or stop its thread, so
-  a new one of these moves its frame first, as that of the debug trap does. A test image for
+  a new one of these moves its frame first, as that of the debug trap does, or ends in
+  `leave_emergency_stack`, which goes back only to the kernel. A test image for
   `exceptions` has two more things in each entry: a look at the frame and, in a system call, an NMI
   before the first instruction. Do not measure that image.
-- `exceptions` boots four times, also with the number of a step. Before the kernel sets up the CPU, a
+- `exceptions` boots nine times, also with the number of a step. Before the kernel sets up the CPU, a
   hook sets the registers that would let a program in through `sysenter`, `syscall`, a local
   descriptor, or a debug trap. The hooks in `arch/x86_64/testing/exceptions.rs` see every entry, and
   each return to ring 3 directly before and after its look at the mark. They send the interrupts of
   devices while a program runs, end a process at that point, or damage the frame of one return. A
   program whose name starts with `axiom_user_flagged` sets AC, NT, DF, and TF before the instruction that faults.
+  The later boots change a gate or a debug register, so that a program causes an NMI, a machine check, a
+  double fault, or a debug trap at its return.
+- QEMU 8.2.2, which Ubuntu 24.04 has, takes `int1` for an invalid instruction, and returns to an address
+  that is not canonical and then finds no page there. Newer versions raise a debug trap and #GP, as CPUs
+  do. For these two, `exceptions` accepts exactly the record of either.
 - `smp-ipc` has one CPU. `at` in `kernel/src/tests/smp_ipc.rs` is called at each point of a switch
   and of the idle steps, and a check plans what happens at one of them. A nudge of this CPU becomes a
   real interrupt. CPU 1 never runs. A check sets its bit in the idle mask and counts its nudges. Most
@@ -755,6 +765,11 @@ These notes cover the implementation through 0.8.0. The
   also take what another ended program had. `fpu-preempt` waits with `yield_now`
   until its programs have stopped, and reads all their pages first. `delegate-end` runs
   `family-1.0`, a program from `tests/kernel/archived` that starts itself as its child.
+- `spawn` starts `start-report` and the archived `start-1.0`. Their entry points are not that of the
+  runtime. They store all registers first, and write them into a file. The case builds the bytes of the
+  record itself, and not with `abi::start`, so a mistake there shows. For the damaged records it changes
+  the stack of `hello` between its creation and its start. A refused start grants a file that has no
+  other handle, because a lost reference to a long-lived object changes no count.
 - `futex` drives `atomic_wait` and `atomic_wake`. `wake_as` wakes as a thread of a program would,
   from the kernel thread, so no program runs between two steps of a check. Use it where a check says
   what holds before the woken thread runs. `Waiter::result` waits until the call has begun, moves the
@@ -769,7 +784,7 @@ These notes cover the implementation through 0.8.0. The
   and compare resource counts while the program is still live.
 - `mem-program`, `thread-program`, `tls`, and a group of `futex`, of `waitset`, and of `timers` drive ordinary programs through
   `kernel/src/tests/job_program.rs`. The program does one job for each message and
-  replies `ok` or what went wrong. `tests/kernel/threadtest` builds five programs, and
+  replies `ok` or what went wrong. `tests/kernel/threadtest` builds six programs, and
   `tools/build-image.sh` packs each one only into the image of its case. If a
   program ends without a reply, its end of the channel closes in the teardown, and the
   harness gets `PeerClosed`, although it keeps the handle to the program. The variables of

@@ -10,10 +10,11 @@ checks these for the cases that need a program, and packs the file with
 | --- | --- | --- |
 | `hello-1.0` | `abi-version` | `hello` in the boot archive of `axiom-v0.7.0-x86_64-uefi.img`. The image of 0.6.0 has the same bytes. |
 | `family-1.0` | `delegate-end` | Built from the sources of the tag `v0.7.0`, with `family-1.0.rs` as the program |
+| `start-1.0` | `spawn` | Built from the same sources, with `start-1.0.rs` as the program |
 
-Both are programs of ABI version 1.0. They have no version note and use no vector
+All are programs of ABI version 1.0. They have no version note and use no vector
 register. The source of `hello-1.0` is `system/utilities/hello` at the tag `v0.7.0`.
-That and `family-1.0.rs` are under MPL-2.0. The runtime and the ABI crate in the
+That, `family-1.0.rs`, and `start-1.0.rs` are under MPL-2.0. The runtime and the ABI crate in the
 programs are under MIT or Apache-2.0, as is Rust's `core`.
 
 No release has a program that closes a running child or ends before it, so
@@ -29,3 +30,8 @@ RUSTC_WRAPPER="$PWD/tools/rustc-stable-metadata.sh" \
 ```
 
 With the program of the tag itself, the same command gives the bytes of `hello-1.0`.
+
+No released program tells how the kernel started it, so `start-1.0` was made for that. It
+was built in the same way from `start-1.0.rs`. Its `rustflags` also have
+`\"-Clink-arg=--entry=report_start\"`, because it stores the registers before the runtime
+runs.

@@ -68,7 +68,9 @@ cited below.
   ready. A copy requires continuous coverage by firmware RAM and refuses
   overflow and overlap with other memory kinds or the framebuffer. The same mapping
   can cover device memory. The kernel never uses it for that, and it gives no program
-  an address in it (D12).
+  an address in it (D12). It is cached, and a CPU can read ahead through it. So it
+  relies on the firmware's memory type registers to make device ranges uncached, as
+  [ADR 0055](adr/0055-x86-64-interrupts-and-acpi.md) says.
   Test images also use it to reach the syscall proxy's mailbox.
 - **P2 — Bootloader mappings are never modified.** The kernel image, stack
   (including its guard page), boot info, framebuffer, GDT, and physical-memory
@@ -145,10 +147,11 @@ cited below.
   - The boot CPU sets `CR0.WP` and the memory types of the PAT itself and does not take
     over what the loader left. From then on a write of the kernel to a read-only page
     faults. The PAT has its value after a reset, which the page tables rely on. A CPU
-    without a PAT stops the boot. It also sets the registers that decide how a program
-    can enter the kernel (I8).
-  - Checked by the `cpu-data` case. Its hook first clears `CR0.WP`, changes the PAT, turns
-    global pages on, and loads a task register that belongs to another CPU.
+    without a PAT stops the boot. It turns machine checks on (`CR4.MCE`) if the CPU has
+    them (I6). It also sets the registers that decide how a program can enter the kernel
+    (I8).
+  - Checked by the `cpu-data` case. Its hook first clears `CR0.WP` and `CR4.MCE`, changes the
+    PAT, turns global pages on, and loads a task register that belongs to another CPU.
 - **A2 — Initialization runs once.** A second `memory::init` returns
   `MemoryError::AlreadyInitialized`. If initialization fails, `kernel_main`
   panics with the `MemoryError` (fatal path below).
@@ -264,12 +267,12 @@ cited below.
   atomic operation (I4). The scheduler lock is taken by the timer only from
   ring 3, and by kernel code otherwise. It does so after it has acknowledged the
   interrupt, when the handler is over and its CPU is in thread context. In a debug
-  build every interrupt handler that returns, and that of a breakpoint, tells the
+  build every interrupt handler that returns, and that of a breakpoint of the kernel, tells the
   checker (A6) from its start until then,
   and a lock that is asked for meanwhile is a panic with its name and that of a lock
   that the CPU holds. Checked by the `smp-lock` case, which enters each of them but
-  those for the start of the APIC, because they are gone by then. A page fault of a program that
-  waits also returns, but it is in thread context (U8) and does not tell the checker.
+  those for the start of the APIC, because they are gone by then. A fault of a program runs
+  in thread context (U8) and does not tell the checker.
   - **The one exception is the lock of an interrupt source** (rank 9). The handler of a
     message vector takes it from ring 0. So every other hold has interrupts off from before
     the lock until after its release, and takes no lock inside. The handler on another CPU
@@ -322,8 +325,15 @@ cited below.
     the kernel stack is used up, and an NMI during a double fault does not overwrite its
     stack. A debug trap from ring 3 moves its frame to the stack of the thread before its
     handler starts. One from ring 0 and a machine check are fatal, so the two never need
-    the stack at once. Checked by the `double-fault`, `cpu-data`, and `exceptions` cases.
-  - The kernel does not turn machine checks on. Its gate only names one that comes.
+    the stack at once.
+  - An NMI, a double fault, and a machine check report by name also when they interrupt a
+    program. Their frame stays on the emergency stack. Their way out leads only to the
+    kernel, and a return to a program is a panic there (E10 of
+    [ADR 0050](adr/0050-exceptions-and-foreign-execution.md)). Checked, with the stacks, by
+    the `double-fault`, `cpu-data`, and `exceptions` cases.
+  - `arch::init` turns machine checks on if the CPU has them, and does not rely on the
+    firmware. The kernel recovers from none, so the gate only names one that comes. With
+    machine checks off, the CPU would shut down without a report.
   - The final IDT handles COM1, timer, APIC error, spurious, and message
     vectors. An external vector that no device ever had panics by number. All other
     I/O APIC pins and both PICs are masked. A vector of a kernel driver stays reserved
@@ -410,13 +420,16 @@ cited below.
 - **I8 — Ring 3 enters the kernel on its own stack.** Interrupts and
   exceptions taken in ring 3, and `int 0x80`, switch to `RSP0`:
   the running thread's own guarded ring-0 stack, set on every switch in the TSS of
-  the running CPU.
+  the running CPU. Only the four exceptions with an emergency stack do not (I6).
   - Every entry saves all general registers in one frame, which from ring 3 lies at the
-    top of this stack. A debug build checks the place. Then the entry loads the flags with
-    a constant, because no gate clears AC and DF. It does this from any ring, because it
-    can interrupt an entry that has not done so yet.
+    top of this stack. That of a debug trap moves there first. That of an NMI, a double
+    fault, or a machine check stays on the emergency stack, because none of them goes back
+    to the program. A debug build checks the place of every other frame. Then the entry
+    loads the flags with a constant, because no gate clears AC and DF. It does this from any
+    ring, because it can interrupt an entry that has not done so yet.
   - Every gate turns interrupts off. A system call and a page fault that may wait turn
-    them on again, and off before they return.
+    them on again, and off before they return. A debug build checks that such a page fault
+    runs with interrupts on, and the `exceptions` case checks it for a system call.
   - `sysenter` and `syscall` are only faults, no selector names a local descriptor, and
     no address raises a debug trap. `arch::init` sets
     `IA32_SYSENTER_CS` to 0, turns `syscall` off in `EFER`, loads a null selector for the
@@ -569,7 +582,9 @@ the `abi`/`handle-table` host tests check these rules.
   so nothing is mapped there unless the program asks for that page.
 - **U3 — User frames are initialized before mapping.** The kernel clears every
   frame of a memory object, and copies the program into those of a segment,
-  through the physical alias before any page table can show them. User code
+  through the physical alias before any page table can show them. What a program
+  finds at the top of its stack is written once the handles have their numbers, after
+  the stack is mapped and before the process can run. User code
   never sees what a frame held before. Checked by the `mem-objects` case.
 - **U4 — Entering ring 3 grants no privilege.** One `iretq` in
   `arch/x86_64/entry.rs` is the only way to ring 3, also for a thread that has not been
@@ -578,9 +593,11 @@ the `abi`/`handle-table` host tests check these rules.
   debug build checks the selectors, IF, IOPL, and VM of each frame. The first frame of a
   thread (from `prepare_user_stack`) has RPL-3 selectors
   and `RFLAGS = 0x202` (IF=1, IOPL=0, and AC, NT, DF, and TF clear). General
-  registers are cleared, except the entry arguments: granted handles in
+  registers are cleared, except one: the first thread of a program has the address of its
+  start record in `rsi`, which is also its stack pointer and a multiple of 16 (ADR 0063). A
+  program of version 1.0 has no record. It finds the granted handles in
   `rdi`..`rcx` and the argument bytes' address and length in `r8`/`r9`
-  (ADR 0015). A thread that `thread_start` starts gets its two arguments in `rdi`
+  (ADR 0015). Checked by the `spawn` case for both. A thread that `thread_start` starts gets its two arguments in `rdi`
   and `rsi`, and every other general register is 0. Its entry address lies in the
   window, and its stack is a multiple of 16 that ends inside it. The kernel does
   not check that anything is mapped there. The vector registers have their initial
@@ -676,12 +693,15 @@ the `abi`/`handle-table` host tests check these rules.
   A fault of one thread ends the whole process, because that thread could hold a
   lock of the program. Checked by the `fault-wait` case, and with a second thread
   of the same process by the `threads` case.
-  If the CPU refuses the return to ring 3, the fault comes from CPL 0, at the address of
-  the `iretq` that only this return uses. That also ends only the process. Its record has
-  the address at which the thread would have gone on. The return to interrupted kernel
-  code has another `iretq`, and a fault there is fatal. So is a page fault at either one,
-  because it says nothing about the frame. Checked by the `exceptions` case, which also
-  reads the record of twelve instructions that fault in different ways.
+  If the CPU refuses the return to ring 3, a #GP, #NP, or #SS comes from CPL 0, at the
+  address of the `iretq` that only this return uses. That also ends only the process. Its
+  record has the address at which the thread would have gone on. The return to interrupted
+  kernel code has another `iretq`, and a fault there is fatal. Checked by the `exceptions`
+  case for a selector that does not exist, a segment that is not there, and an address that
+  is not canonical, and in the kernel for the selector. The case also reads the record of twelve
+  instructions that fault in different ways. Any other exception at the first `iretq` is
+  fatal too, because it says nothing about the frame. The case checks that for a debug
+  trap. No case has a page fault there.
 - **U9 — A thread that has to stop unwinds.** The end of a process only marks
   its threads. A marked thread leaves every wait, and each call that it is in
   returns `CallError::Ended` upward and gives back what it holds: references,
@@ -903,7 +923,8 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
 `mem-objects`, `mem-negative`, and `mem-program` QEMU cases check them.
 
 - **G1 — A memory object owns its frames until the last reference goes.** Its
-  size never changes, and it has all its frames from the start. Each handle and
+  size never changes, and it has all its frames from the start. Only an object of
+  registers has none (D12). Each handle and
   each mapping holds one reference (O1), so a mapping outlives the handle that
   made it, and a mapping of one page keeps the whole object. A queued grant
   holds a reference too. Each process needs the object rights for the maximum
@@ -955,7 +976,8 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   - Checked by the `stop` and `fault-wait` cases.
 - **G5 — Page tables stay until the address space goes.** An unmap leaves empty
   page tables in place, at most 515 for each address space.
-- **G6 — The cache mode belongs to the object.** Every object has the normal mode.
+- **G6 — The cache mode belongs to the object.** An object of RAM has the normal mode,
+  and one of registers is uncached (D12).
   `memory_create` refuses any flag, which covers the reserved modes too.
 - **G7 — The heap of a program gives back what is free.** A segment with nothing in
   use goes back at once, except one spare that is not larger than the next growth.
@@ -1603,8 +1625,10 @@ cases check these rules.
   and delegates each grant from the caller's own table: the source needs
   `DUPLICATE`, `TRANSFER`, and every granted right (H4). A grant cannot
   copy the reader of a new channel. U6 gives the order of the errors.
-  The child's table holds the grants in argument-register order and has
-  no ambient root (V1).
+  The child's table holds the grants alone and has no ambient root (V1). The start
+  record names each one with its place, also if two are equal. A start that fails, at
+  whichever step, leaves no frame, object, kernel stack, or handle, and the grants keep
+  the references they had. Checked by the `spawn` case.
 - **R4 — A child lives only as long as a handle to it.** The `Process` handle
   `spawn` returns holds only `READ` (no `DUPLICATE`), so it cannot be passed
   on, and no process can hold a handle to itself or its ancestors. Closing
@@ -1616,7 +1640,10 @@ cases check these rules.
 - **R5 — Program limits are shared, not duplicated.** The stack layout,
   program page budget, grant count, and argument length live in
   `abi::process`. The kernel's loading policy and the host packer both use
-  them, so a program that packs is a program that loads.
+  them, so a program that packs is a program that loads. `abi::start` has the only code
+  that writes and reads a start record, and the kernel never reads one. The runtime
+  checks the whole record before it uses a part, and ends the program with 101 if a
+  rule is broken.
 - **R6 — A save never damages the file it replaces (M16, ADR 0019).**
   - `edit` reads a file whole and closes it, then writes every save to a
     temporary file created exclusively beside the target (never an
@@ -1808,7 +1835,7 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     release, goes when the reset has ended.
   - A program reads of a device what the boot has saved, and its state. The driver also
     reads the first 256 bytes of configuration space, and no program writes them.
-  - `device_start` lets the device answer to its BARs, turns MSI-X on with every entry masked,
+  - `device_start` lets the device answer to its BARs (D12), turns MSI-X on with every entry masked,
     and turns bus mastering on, in this order. It reads each of them back, and undoes them all
     if the device does not take one. The device answers until its reset.
   - **From `device_start` on, a driver without an IOMMU is trusted with the whole machine.** Its
@@ -1831,13 +1858,21 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     running driver alone. `pci::check_pages` refuses a page with a part of the MSI-X
     table, of another function, or of anything that the memory map or a firmware table
     names. The object has no frame, and its handle cannot be copied or sent.
+  - A device in use answers with all of its memory BARs, so `pci::check_group` refuses a
+    function if one of them has no address, was not measured, or overlaps another
+    function. If that is so for ports, their decoding stays off. `device_assign` decides
+    it, and `device_start` writes only the result.
   - The object names the device object and the address space of the driver. The hold that
-    begins a map checks both, and the hold that begins a protect checks the device. So
-    nobody else maps the registers, and no map or protect begins after the use has ended.
+    begins a map checks both. The hold that begins a protect checks the devices of all its
+    ranges, and takes `PCI` once for that. So nobody else maps the registers, and no map or
+    protect begins after the use has ended.
   - Every user mapping of a register is uncached and not executable.
     `arch::x86_64::paging::map_user_range` sets both, and no other page of a program is
     uncached. The kernel itself maps no register for a driver, and reaches
     none through a user pointer (U7).
+  - The kernel's cached mapping of physical memory can cover the same registers (P1). This
+    is right only where the firmware's memory type registers make the range uncached, as
+    [ADR 0055](adr/0055-x86-64-interrupts-and-acpi.md) says.
   - The withdrawal takes every such mapping out of the address space of the driver. The
     kernel thread runs it, with at most 512 entries in each hold, and every CPU forgets
     the old translations in the hold that clears them. It takes whole ranges, so it needs
@@ -1845,8 +1880,9 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     end of that change.
   - The reset does not begin before the last entry is gone, or the address space is, or
     the last thread of the driver has stopped. The mark of an ended process is not enough.
-  - A withdrawn range stays reserved until the program unmaps it. So a late access faults
-    and ends the program that makes it, and never reaches something new.
+  - A withdrawn range is reserved. The kernel never chooses an address in it, and a mapping
+    gets it only if the program unmaps it first, or names the address and asks for a
+    reserved range. Otherwise a late access faults and ends the program that makes it.
   - Checked by the `udev-negative` and `udev-stop` cases.
 - **D13. An interrupt of a device belongs to its driver, and no message is lost between a check
   and a wait (ADR 0060).**

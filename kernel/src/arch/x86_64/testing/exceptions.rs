@@ -8,15 +8,19 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering}
 
 use abi::process::ExitStatus;
 use spin::Once;
-use x86_64::instructions::tables::sidt;
+use x86_64::instructions::tables::{sgdt, sidt};
 use x86_64::registers::control::{Efer, EferFlags};
-use x86_64::registers::debug::Dr7;
+use x86_64::registers::debug::{DebugAddressRegister, Dr0, Dr7};
 use x86_64::registers::model_specific::Msr;
 use x86_64::registers::rflags;
 use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable};
 
-use super::super::entry::{DEBUG_CONTROL, Frame, IA32_SYSENTER_CS};
-use super::super::interrupts::{COM1_VECTOR, ERROR_VECTOR, TIMER_VECTOR, send_to_self};
+use super::super::entry::{self, DEBUG_CONTROL, Frame, IA32_SYSENTER_CS};
+use super::super::gdt;
+use super::super::interrupts::{
+    COM1_VECTOR, ERROR_VECTOR, MACHINE_CHECK_VECTOR, NMI_VECTOR, PAGE_FAULT_VECTOR, TIMER_VECTOR,
+    send_to_self,
+};
 use super::super::message_interrupts;
 use super::super::user::UserFault;
 use super::programs::{self, Flagged, Program};
@@ -29,6 +33,9 @@ const NOBODY: usize = usize::MAX;
 const FOREIGN_FLAGS: u64 = 1 << 18 | 1 << 14 | 3 << 12 | 1 << 10 | 1 << 9 | 1 << 8;
 /// The bits that `steady` sets and that no gate clears: AC and DF.
 const KEPT_FLAGS: u64 = 1 << 18 | 1 << 10;
+
+/// `DR7` with a breakpoint for the instruction at the address in `DR0`.
+const BREAK_AT_DR0: u64 = DEBUG_CONTROL | 1 << 1;
 
 /// Called before the kernel sets up the CPU. It sets each register that decides how a
 /// program can enter the kernel to a value that a firmware could leave.
@@ -54,8 +61,9 @@ pub(in crate::arch::x86_64) fn before_init() {
     unsafe { Msr::new(IA32_SYSENTER_CS).write(8) };
     // SAFETY: as above, for `syscall`.
     unsafe { Efer::update(|flags| flags.insert(EferFlags::SYSTEM_CALL_EXTENSIONS)) };
-    // A breakpoint for an instruction at the address in `DR0`, which is 0 after a reset.
-    Dr7::write_raw(DEBUG_CONTROL | 1 << 1);
+    // A breakpoint for an instruction, at an address where the kernel has none.
+    Dr0::write(0);
+    Dr7::write_raw(BREAK_AT_DR0);
 
     assert_ne!(registers(), Registers::WANTED, "the kernel has to set them");
 }
@@ -96,6 +104,10 @@ pub(crate) fn registers() -> Registers {
 /// Bytes and bits of a gate in the table of the CPU.
 const GATE_BYTES: u64 = 16;
 const INTERRUPT_GATE: u8 = 0xe;
+/// Bits of a descriptor, and of the first word of a gate: that it is there, and that ring 3
+/// may use it.
+const PRESENT: u64 = 1 << 47;
+const FOR_PROGRAMS: u64 = 3 << 45;
 
 /// The exceptions 0 to 8, 10 to 14, and 16 to 19, and every vector from 32.
 const PRESENT_GATES: usize = 9 + 5 + 4 + 224;
@@ -121,9 +133,13 @@ impl Gates {
     };
 }
 
+/// The place of a gate in the table that the CPU uses.
+fn gate(vector: u8) -> *mut [u64; 2] {
+    (sidt().base + GATE_BYTES * u64::from(vector)).as_mut_ptr()
+}
+
 pub(crate) fn gates() -> Gates {
-    let table = sidt();
-    assert_eq!(table.limit, 0xfff, "a gate for each vector");
+    assert_eq!(sidt().limit, 0xfff, "a gate for each vector");
     let mut gates = Gates {
         present: 0,
         others: 0,
@@ -134,10 +150,10 @@ pub(crate) fn gates() -> Gates {
     let mut own_stacks = gates.own_stacks.iter_mut();
 
     for vector in 0..=u8::MAX {
-        let place = (table.base + GATE_BYTES * u64::from(vector)).as_ptr::<u64>();
         // SAFETY: the CPU uses this table, whose limit covers every vector, and nothing
-        // writes to it any more.
-        let [_, _, _, _, stack, kind, _, _] = unsafe { place.read() }.to_le_bytes();
+        // writes to it meanwhile.
+        let [word, _] = unsafe { gate(vector).read() };
+        let [_, _, _, _, stack, kind, _, _] = word.to_le_bytes();
         if kind & 0x80 == 0 {
             continue;
         }
@@ -156,13 +172,20 @@ pub(crate) fn gates() -> Gates {
     gates
 }
 
-/// The vector that the CPU gave for `fault`, and the error that it stored.
-pub(crate) fn detail(fault: UserFault) -> (u8, u64) {
-    fault.machine_detail()
+fn user_code() -> u16 {
+    let (code, _) = gdt::user_selectors().expect("the descriptors exist");
+    code
 }
 
-/// The detail of the fault when a return finds the selector of [`Event::BadSelector`].
-pub(crate) const REFUSED_SELECTOR: (u8, u64) = (13, BAD_SELECTOR as u64);
+/// Changes the descriptor for the code of programs.
+fn change_user_segment(change: impl FnOnce(u64) -> u64) {
+    let place = (sgdt().base + u64::from(user_code() & !7)).as_mut_ptr::<u64>();
+    // SAFETY: the selector names a descriptor of the table that the CPU uses.
+    let descriptor = unsafe { place.read_volatile() };
+    // SAFETY: the table is a static with interior mutability, so it is writable. Interrupts
+    // are off or no program runs, so only the return that the test means reads it.
+    unsafe { place.write_volatile(change(descriptor)) };
+}
 
 /// All that the kernel keeps of a fault, and the value that `wait` shows for it.
 #[derive(Debug, PartialEq, Eq)]
@@ -188,6 +211,37 @@ impl Record {
         }
     }
 }
+
+/// The record of the fault that ends a program after `event`. Only the test knows the
+/// address where its thread would have gone on, unless the event has changed it.
+pub(crate) fn refusal(event: Event, fault: UserFault) -> Record {
+    let (class, (vector, error)) = match event {
+        Event::BadSelector => (FaultClass::Protection, (13, u64::from(BAD_SELECTOR))),
+        Event::NoSegment => (FaultClass::Protection, (11, u64::from(user_code() & !3))),
+        // Older versions of QEMU load the address and find no page there.
+        Event::BadAddress if fault.machine_detail().0 == 14 => {
+            (FaultClass::MemoryAccess, (14, FETCH_WITHOUT_PAGE))
+        }
+        Event::BadAddress => (FaultClass::Protection, (13, 0)),
+        Event::End => unreachable!("the CPU takes that frame"),
+    };
+    let instruction_pointer = if event == Event::BadAddress {
+        BAD_ADDRESS
+    } else {
+        fault.instruction_pointer
+    };
+    Record {
+        class,
+        vector,
+        error,
+        instruction_pointer,
+        address: (vector == 14).then_some(instruction_pointer),
+        status: ExitStatus::Faulted(vector),
+    }
+}
+
+/// The error of a page fault when a program jumps to an address without a page.
+const FETCH_WITHOUT_PAGE: u64 = 0b1_0100;
 
 /// An address without a page.
 const NOTHING: u64 = abi::user::WINDOW_START + 0x70_0000;
@@ -238,29 +292,28 @@ impl ExpectedFault {
         }
     }
 
-    /// The record that `fault` has to have.
+    /// The record that `fault` has to have. Two instructions are invalid to some CPUs, which
+    /// report that as for any other one: vector 6, and the address of the instruction.
     pub(crate) fn record(&self, fault: UserFault) -> Record {
+        // In 64-bit mode only a CPU of Intel has `sysenter`. Every CPU has `int1`, but older
+        // versions of QEMU do not.
+        let is_invalid = [Flagged::Sysenter, Flagged::Icebp].contains(&self.program)
+            && fault.machine_detail().0 == 6;
+        let invalid = Self::new(self.program, FaultClass::InvalidInstruction, 6);
+        let expected = if is_invalid { &invalid } else { self };
+
         let program = CODE_BASE + programs::offset(Program::Flagged(self.program));
-        let (class, vector) = match (self.program, fault.machine_detail()) {
-            // To a CPU of AMD the instruction is invalid, and one of Intel refuses the call.
-            (Flagged::Sysenter, (6, _)) => (FaultClass::InvalidInstruction, 6),
-            _ => (self.class, self.vector),
-        };
         Record {
-            class,
-            vector,
-            error: self.error,
+            class: expected.class,
+            vector: expected.vector,
+            error: expected.error,
             instruction_pointer: if self.program == Flagged::Jump {
                 NOTHING
             } else {
-                program + Flagged::FLAGS_BYTES + self.behind
+                program + Flagged::FLAGS_BYTES + expected.behind
             },
-            address: self.address,
-            status: ExitStatus::Faulted(if self.program == Flagged::Sysenter {
-                vector
-            } else {
-                self.status
-            }),
+            address: expected.address,
+            status: ExitStatus::Faulted(expected.status),
         }
     }
 }
@@ -279,15 +332,15 @@ pub(crate) fn faults() -> [ExpectedFault; 12] {
         ExpectedFault::new(Flagged::Invalid, InvalidInstruction, 6),
         ExpectedFault::new(Flagged::Privileged, Protection, 13),
         ExpectedFault {
-            // The gate of vector 0x21 in the interrupt table.
-            error: 0x21 << 3 | 2,
+            // The gate of the vector in the interrupt table.
+            error: u64::from(Flagged::INTERRUPT_VECTOR) << 3 | 2,
             ..ExpectedFault::new(Flagged::Interrupt, Protection, 13)
         },
         ExpectedFault::new(Flagged::Syscall, InvalidInstruction, 6),
         ExpectedFault::new(Flagged::Sysenter, Protection, 13),
         ExpectedFault::page(Flagged::Load, 0b0_0100),
         ExpectedFault::page(Flagged::Store, 0b0_0110),
-        ExpectedFault::page(Flagged::Jump, 0b1_0100),
+        ExpectedFault::page(Flagged::Jump, FETCH_WITHOUT_PAGE),
     ]
 }
 
@@ -330,11 +383,17 @@ pub(crate) fn early_nmis() -> u32 {
     EARLY_NMIS.load(Ordering::Relaxed)
 }
 
+/// Whether the handler of an NMI returns also to a program, as it must not.
+static RETURNS_TO_PROGRAM: AtomicBool = AtomicBool::new(false);
+
 /// Called by the handler of an NMI, which the first instruction of a system call raises.
 /// Whether it has: the interrupted code was in the kernel, with interrupts off.
 pub(in crate::arch::x86_64) fn takes_nmi(frame: &Frame) -> bool {
     const INTERRUPTS: u64 = 1 << 9;
-    if frame.is_from_user() || frame.flags() & INTERRUPTS != 0 {
+    if frame.is_from_user() {
+        return RETURNS_TO_PROGRAM.load(Ordering::Relaxed);
+    }
+    if frame.flags() & INTERRUPTS != 0 {
         return false;
     }
 
@@ -380,12 +439,14 @@ pub(crate) enum Event {
     End,
     /// The frame gets a code selector behind the end of the table.
     BadSelector,
+    /// The descriptor for the code of programs says that there is no segment.
+    NoSegment,
     /// The frame gets [`BAD_ADDRESS`] for the next instruction.
     BadAddress,
 }
 
 /// An address that is not canonical.
-pub(crate) const BAD_ADDRESS: u64 = 0x1234_0000_0000_0000;
+const BAD_ADDRESS: u64 = 0x1234_0000_0000_0000;
 /// The code that a process ends with at [`Event::End`].
 pub(crate) const ENDED: u64 = 9;
 /// Behind the last descriptor, for ring 0.
@@ -412,6 +473,7 @@ pub(crate) fn arm(slot: usize, vector: u8, event: Event) {
 /// it. Nothing happens any more then.
 pub(crate) fn disarm() -> (bool, u32) {
     TARGET.store(NOBODY, Ordering::Relaxed);
+    change_user_segment(|descriptor| descriptor | PRESENT);
     (
         HAS_HAPPENED.load(Ordering::Relaxed),
         LATER_RETURNS.load(Ordering::Relaxed),
@@ -456,6 +518,9 @@ pub(in crate::arch::x86_64) fn after_look(frame: &mut Frame) {
     if is_due(frame, &[Event::BadSelector]) {
         frame.set_code_selector(BAD_SELECTOR | 3);
     }
+    if is_due(frame, &[Event::NoSegment]) {
+        change_user_segment(|descriptor| descriptor & !PRESENT);
+    }
     if is_due(frame, &[Event::BadAddress]) {
         frame.set_instruction_pointer(BAD_ADDRESS);
     }
@@ -491,4 +556,50 @@ pub(crate) fn debug_without_stack() -> ! {
 pub(crate) fn machine_check_without_stack() -> ! {
     // SAFETY: as in `debug_without_stack`.
     unsafe { asm!("mov rsp, {0}", "int 18", "ud2", in(reg) NOWHERE, options(noreturn)) };
+}
+
+/// How the kernel gets on an emergency stack because of a program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Emergency {
+    Nmi,
+    /// An NMI whose handler goes back to the program.
+    ReturningNmi,
+    MachineCheck,
+    DoubleFault,
+    /// A debug trap at the `iretq` to the program.
+    DebugAtReturn,
+}
+
+/// Prepares `emergency`, and returns the program that causes it, with its argument. The CPU
+/// stores the same frame as for the real event, which no program can cause by itself.
+pub(crate) fn emergency_program(emergency: Emergency) -> (Program, u64) {
+    let vector = match emergency {
+        // The page fault finds no gate. That is a second fault, which the CPU reports as a
+        // double fault, with the frame of the program.
+        Emergency::DoubleFault => {
+            // SAFETY: as in `gates`.
+            let [word, address] = unsafe { gate(PAGE_FAULT_VECTOR).read() };
+            // SAFETY: the table is a static with interior mutability, so it is writable, and
+            // the kernel itself takes no page fault before its end.
+            unsafe { gate(PAGE_FAULT_VECTOR).write([word & !PRESENT, address]) };
+            return (Program::Load, NOTHING);
+        }
+        Emergency::DebugAtReturn => {
+            Dr0::write(entry::return_to_user());
+            Dr7::write_raw(BREAK_AT_DR0);
+            return (Program::Steady, 0);
+        }
+        Emergency::MachineCheck => MACHINE_CHECK_VECTOR,
+        Emergency::Nmi => NMI_VECTOR,
+        Emergency::ReturningNmi => {
+            RETURNS_TO_PROGRAM.store(true, Ordering::Relaxed);
+            NMI_VECTOR
+        }
+    };
+
+    // SAFETY: as in `gates`.
+    let [word, address] = unsafe { gate(vector).read() };
+    // SAFETY: the table is writable, as above, and no device has the vector in these boots.
+    unsafe { gate(Flagged::INTERRUPT_VECTOR).write([word | FOR_PROGRAMS, address]) };
+    (Program::Flagged(Flagged::Interrupt), 0)
 }

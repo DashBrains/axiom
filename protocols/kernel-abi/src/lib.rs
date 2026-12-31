@@ -642,15 +642,16 @@ pub mod syscall {
     /// [`crate::device::RIGHTS`] (the root needs `ADMIN`). The kernel resets
     /// the device meanwhile, see `device_wait`. `NotFound` if there is no such
     /// function, `Busy` if it has an owner, and `Unsupported` if the kernel
-    /// cannot give it out. A stuck device can be assigned again.
+    /// cannot give it out, for example because one of its memory BARs has no
+    /// address of its own. A stuck device can be assigned again.
     pub const DEVICE_ASSIGN: u64 = PROVISIONAL + 22;
     /// `device_start(device)`: makes the caller's process the driver of a device
     /// that is ready (the handle needs `WRITE`). Only the driver can use the
-    /// device. From now on it answers to its addresses, can use memory, and
-    /// can send the interrupts of `interrupt_create`. `Busy` while the device is
-    /// preparing, `AlreadyExists` if it has a driver, `NotFound` once it is
-    /// stopping, ended, or stuck, and `Unavailable` if the device does not take
-    /// what the kernel writes.
+    /// device. From now on it answers to its memory addresses, can use memory, and
+    /// can send the interrupts of `interrupt_create`. It answers to its ports too, if
+    /// no other device can have one of them. `Busy` while the device is preparing,
+    /// `AlreadyExists` if it has a driver, `NotFound` once it is stopping, ended, or
+    /// stuck, and `Unavailable` if the device does not take what the kernel writes.
     pub const DEVICE_START: u64 = PROVISIONAL + 23;
     /// `device_stop(device)`: ends the use of the device, for any process with
     /// the handle (it needs `ADMIN`). The kernel resets the device, see
@@ -1145,7 +1146,15 @@ pub mod fs {
 /// Process contract: the user memory layout, the entry
 /// convention, and the records `spawn` and `wait` exchange (little-endian).
 ///
-/// A program starts at its ELF entry point in ring 3 with:
+/// A program starts at its ELF entry point in ring 3 with `rsp` at a multiple of 16
+/// and:
+/// - `rdi`: the address of the entry library's ELF header, 0 while there is none;
+/// - `rsi`: the address of its [start record](crate::start), which has its handles
+///   and arguments. The program can read it as long as it runs, and does not write to
+///   it. `spawn` puts it at the top of the stack;
+/// - every other general register, and the thread pointer, 0.
+///
+/// A program of version 1.0 has no start record. It starts with:
 /// - `rdi`, `rsi`, `rdx`, `rcx`: the handles its parent granted, in order
 ///   (0 where none was granted; 0 is never a valid handle);
 /// - `r8`, `r9`: the address and length of its argument bytes, copied just
@@ -1171,7 +1180,7 @@ pub mod process {
     pub const MAX_PROGRAM_PAGES: u64 = 120;
     /// Largest program file `spawn` reads.
     pub const MAX_PROGRAM_BYTES: u64 = MAX_PROGRAM_PAGES * user::PAGE_SIZE;
-    /// Handles `spawn` can pass (one per argument register).
+    /// Handles `spawn` can pass (one per argument register of a 1.0 program).
     pub const MAX_GRANTS: usize = 4;
     /// Longest argument string, in bytes.
     pub const MAX_ARGS: usize = 256;
@@ -1228,7 +1237,8 @@ pub mod process {
     pub enum ExitStatus {
         /// It called `exit(code)`.
         Exited(u64),
-        /// It raised the CPU exception with this vector and was terminated.
+        /// It raised the CPU exception with this vector and was terminated. A breakpoint
+        /// has 13 instead of 3.
         Faulted(u8),
     }
 

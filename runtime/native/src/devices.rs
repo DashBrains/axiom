@@ -43,8 +43,9 @@ pub fn device_info(source: &OwnedHandle, index: u32) -> Result<DeviceInfo, Axiom
 /// # Errors
 ///
 /// `NotFound` if there is no such function, `Busy` if it has an owner,
-/// `Unsupported` if the kernel cannot give it out, and `OutOfMemory` without
-/// room for the device or its handle.
+/// `Unsupported` if the kernel cannot give it out, for example because one of its
+/// memory BARs has no address of its own, and `OutOfMemory` without room for the
+/// device or its handle.
 pub fn device_assign(root: &OwnedHandle, number: u64) -> Result<OwnedHandle, AxiomError> {
     syscall(
         numbers::DEVICE_ASSIGN,
@@ -139,8 +140,9 @@ pub fn device_config_read(
 /// The program maps the object with
 /// [`AddressSpace::map`](crate::memory::AddressSpace::map), and uses it only with
 /// volatile accesses. A mapping ends when the device is stopped, and an access after
-/// that is a page fault. Its range stays reserved then, so nothing else gets the
-/// addresses, and [`unmap`](crate::memory::AddressSpace::unmap) frees it as before.
+/// that is a page fault. Its range stays reserved then, and the kernel chooses no
+/// address in it. It keeps its place among the ranges of the address space, of which
+/// there are 256, until [`unmap`](crate::memory::AddressSpace::unmap) frees it.
 ///
 /// # Errors
 ///

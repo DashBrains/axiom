@@ -7,6 +7,8 @@
 //!   rights never grow, and a child without `WRITE` cannot write.
 //! - **Validation:** every malformed request, and every non-program file,
 //!   is refused before anything is built.
+//! - **Starts:** what a child finds in its registers and at the top of its stack, see
+//!   `spawn_start`.
 //! - **Leaks:** repeated spawn/wait/crash cycles, from the proxy and from a
 //!   scripted `sh`, leave every count at its baseline, including file-system
 //!   usage.
@@ -34,6 +36,7 @@ use crate::scheduler::task::Executor;
 use crate::tests::checks::Checks;
 use crate::tests::counts;
 use crate::tests::proxy::{DATA, PATH_A, Proxy};
+use crate::tests::spawn_start::{self, Parent};
 use crate::{console, objects, scheduler};
 
 const READ: u64 = Rights::READ.bits() as u64;
@@ -97,6 +100,16 @@ pub(super) fn run() {
     cycles(&mut c, &mut p, handles);
     refusals(&mut c, &mut p, handles);
     lifetimes(&mut c, &mut p, handles);
+    let mut parent = Parent {
+        proxy: &mut p,
+        root: handles.root,
+        grants: [
+            (handles.console, ObjectKind::Console),
+            (handles.root, ObjectKind::Directory),
+            (handles.read_only_root, ObjectKind::Directory),
+        ],
+    };
+    spawn_start::run(&mut c, &mut parent);
 
     // Destroying the parent kills every child it still holds.
     let taken = TakenStacks::all_but(FREE_STACKS);

@@ -828,9 +828,9 @@ creates a thread, and starts it. The kernel reads no file for it. The program
 finds its handles and arguments in a start record. A process ends with its last
 handle, unless its creator asked that it outlive them. Its end becomes visible
 when its handles and its memory are gone. [Delegated process
-control](adr/0063-delegated-process-control.md) has the design. The end of a
-process already works this way. The calls are not built yet, and `spawn` still
-loads programs inside the kernel.
+control](adr/0063-delegated-process-control.md) has the design. The start record
+and the end of a process already work this way. The calls are not built yet, and
+`spawn` still loads programs inside the kernel.
 
 When a thread faults, the kernel reports the fault to a handler in user space.
 The handler receives the report from a fault port, with a ticket for one

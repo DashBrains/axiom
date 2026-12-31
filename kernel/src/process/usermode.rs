@@ -144,25 +144,27 @@ impl Drop for TakenStacks {
 }
 
 /// Maps the user stack (read + write, no-execute) below `STACK_TOP` in the
-/// address space `space`, and reserves the page below it as a guard (U2),
-/// with `args` copied to its top. Returns the arguments' address, which is
-/// 16-byte aligned and is also the initial stack pointer.
-pub(crate) fn map_stack(space: ObjectId, args: &[u8]) -> Result<u64, AxiomError> {
-    if args.len() > abi::process::MAX_ARGS {
-        return Err(AxiomError::InvalidArgument);
-    }
-
+/// address space `space`, and reserves the page below it as a guard (U2).
+/// Returns the initial stack pointer, a multiple of 16 with room for `length`
+/// bytes above it. All of the stack is 0.
+///
+/// # Errors
+///
+/// `InvalidArgument` if `length` bytes do not fit, and as for
+/// [`address_space::map_new_object`].
+pub(crate) fn map_stack(space: ObjectId, length: usize) -> Result<u64, AxiomError> {
     let (guard, _) = STACK_REGION;
     let bottom = guard + user::PAGE_SIZE;
-    let address = STACK_TOP - args.len().next_multiple_of(16) as u64;
-    let mut pages = Pages::new(STACK_PAGES)?;
-    pages
-        .write(address - bottom, args)
+    let stack_pointer = (length as u64)
+        .checked_next_multiple_of(16)
+        .and_then(|length| STACK_TOP.checked_sub(length))
+        .filter(|&pointer| pointer > bottom)
         .ok_or(AxiomError::InvalidArgument)?;
 
+    let pages = Pages::new(STACK_PAGES)?;
     address_space::reserve_page(space, guard)?;
     address_space::map_new_object(space, bottom, Permissions::READ_WRITE, pages)?;
-    Ok(address)
+    Ok(stack_pointer)
 }
 
 /// Maps the embedded test-program image at `CODE_BASE` (test kernels only)

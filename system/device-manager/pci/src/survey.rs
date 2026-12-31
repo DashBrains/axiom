@@ -334,6 +334,22 @@ impl Settings {
     };
 }
 
+/// The kinds of BARs that a function in use answers to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Decoding {
+    pub(crate) memory: bool,
+    pub(crate) ports: bool,
+}
+
+impl Decoding {
+    /// Its bits of the command register.
+    const fn bits(self) -> u16 {
+        let memory = if self.memory { COMMAND_MEMORY } else { 0 };
+        let ports = if self.ports { COMMAND_IO } else { 0 };
+        memory | ports
+    }
+}
+
 /// The product that the function is part of, as its maker numbers it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Subsystem {
@@ -426,30 +442,26 @@ impl Survey {
         });
     }
 
-    /// Lets the function answer to its BARs: to memory, to ports, or to both, as it
-    /// has them. Bus mastering and everything else stay as they are.
+    /// Every BAR and the enabled ROM, with whether it is for ports. The register says
+    /// that also for a BAR that was not measured.
+    pub(crate) fn kinds(&self) -> impl Iterator<Item = (Result<Bar, BarError>, bool)> + '_ {
+        let is_io = self.settings.bars.iter().map(|value| value & 1 == 1);
+        self.bars.all().zip(is_io.chain(core::iter::once(false)))
+    }
+
+    /// Lets the function answer to what `decoding` has, which
+    /// [`check_group`](crate::check_group) returned for it. Bus mastering and
+    /// everything else stay as they are.
     ///
     /// Returns whether the function took the command. If not, the register has its
     /// old value again.
     #[must_use]
-    pub fn start_decoding(&self, config: &mut impl ConfigSpace) -> bool {
-        let mut decoding = 0;
-        for index in 0..BAR_COUNT {
-            let Ok(bar) = self.bars.get(index) else {
-                continue;
-            };
-            if bar.memory().is_some() {
-                decoding |= COMMAND_MEMORY;
-            }
-            if bar.ports().is_some() {
-                decoding |= COMMAND_IO;
-            }
-        }
-
+    pub fn start_decoding(&self, config: &mut impl ConfigSpace, decoding: Decoding) -> bool {
+        let bits = decoding.bits();
         let address = self.function.address;
         let before = command(config, address);
-        set_command(config, address, before | decoding);
-        let is_taken = command(config, address) & decoding == decoding;
+        set_command(config, address, before | bits);
+        let is_taken = command(config, address) & bits == bits;
         if !is_taken {
             set_command(config, address, before);
         }

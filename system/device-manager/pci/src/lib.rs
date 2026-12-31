@@ -7,8 +7,9 @@
 //! - [`check_group`], [`check_pages`] and [`check_ports`] decide from surveys
 //!   alone, so an answer does not change when a device does.
 //! - [`Reset`] is a function-level reset in steps that never wait, and
-//!   [`Survey::start`] turns the function on after it. [`Survey::stop`] takes its
-//!   messages and its use of memory away again.
+//!   [`Survey::start_decoding`] lets the function answer again after it, to what
+//!   [`check_group`] allowed, and [`Survey::start_sending`] lets it use memory and send
+//!   messages. [`Survey::stop_sending`] takes the last two away again.
 //! - [`ConfigField`] is a part of configuration space that a driver can read.
 //!
 //! Everything a device reports is untrusted:
@@ -44,7 +45,7 @@ pub use message::{
 };
 pub use reset::{Progress, Reset, ResetError, TICKS_PER_SECOND};
 pub use screen::Screen;
-pub use survey::{Bars, Settings, Subsystem, Survey};
+pub use survey::{Bars, Decoding, Settings, Subsystem, Survey};
 
 /// Location of one PCI function.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

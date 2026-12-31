@@ -87,11 +87,8 @@ pub(crate) extern "C" fn enter_first_block() {
         unsafe { thread_set_pointer(pointer) }
     });
 
-    // The kernel accepts every address that a program can have, but refuses the
-    // call to a program for 1.0. That one has no thread-local variables, because
-    // the loader refuses them there, and cannot start threads. So nothing uses its
-    // thread pointer, and it runs without one.
-    if set.is_err() && TEMPLATE.size != 0 {
+    // The kernel accepts every address that a program can have.
+    if set.is_err() {
         exit(PANIC_STATUS);
     }
 }

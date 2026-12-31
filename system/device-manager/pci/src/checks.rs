@@ -5,6 +5,7 @@
 use core::fmt;
 use core::ops::Range;
 
+use crate::survey::Decoding;
 use crate::{Bar, BarError, PAGE, Scan, Survey};
 
 /// The first port that direct access may include.
@@ -26,6 +27,8 @@ pub enum GroupRefusal {
     Power,
     NoMsix,
     NoReset,
+    /// If it answered to memory, it could answer to an address that is not its own.
+    Addresses,
 }
 
 impl fmt::Display for GroupRefusal {
@@ -38,6 +41,7 @@ impl fmt::Display for GroupRefusal {
             Self::Power => "device is not at full power",
             Self::NoMsix => "no usable MSI-X table",
             Self::NoReset => "no reset that can be confirmed",
+            Self::Addresses => "memory BARs without a range of their own",
         })
     }
 }
@@ -47,10 +51,17 @@ impl core::error::Error for GroupRefusal {}
 /// Whether the function can be given out. Its device number is the smallest
 /// group that an IOMMU could later demand, so it has to be the only function.
 ///
+/// `functions` are the surveys of all functions, and the one in question may be
+/// among them. Returns what the function can answer to while it is in use.
+///
 /// # Errors
 ///
 /// Returns the first reason against it.
-pub fn check_group(survey: &Survey, scan: Scan) -> Result<(), GroupRefusal> {
+pub fn check_group<'a>(
+    survey: &Survey,
+    scan: Scan,
+    functions: impl IntoIterator<Item = &'a Survey>,
+) -> Result<Decoding, GroupRefusal> {
     let function = survey.function;
     if scan.cut {
         return Err(GroupRefusal::ScanCut);
@@ -74,7 +85,57 @@ pub fn check_group(survey: &Survey, scan: Scan) -> Result<(), GroupRefusal> {
     if !survey.can_reset() {
         return Err(GroupRefusal::NoReset);
     }
-    Ok(())
+    check_decoding(survey, functions).ok_or(GroupRefusal::Addresses)
+}
+
+/// What the function can answer to. The command register has one bit for all memory
+/// BARs of a function, with an enabled ROM, and one for all of its I/O BARs. So a bit
+/// can come on only if every BAR of its kind has a known range that no other function
+/// has.
+///
+/// `None` if that is not so for memory, which every function needs for its MSI-X
+/// table. For ports, the bit stays off.
+pub(crate) fn check_decoding<'a>(
+    survey: &Survey,
+    functions: impl IntoIterator<Item = &'a Survey>,
+) -> Option<Decoding> {
+    let mut decoding = Decoding::default();
+    let mut has_clear_ports = true;
+    for (bar, is_io) in survey.kinds() {
+        match bar {
+            Ok(Bar::None) => {}
+            Ok(bar @ Bar::Memory { .. }) => {
+                bar.memory()?;
+                decoding.memory = true;
+            }
+            Ok(bar @ Bar::Io { .. }) => {
+                has_clear_ports &= bar.ports().is_some();
+                decoding.ports = true;
+            }
+            Err(_) if is_io => has_clear_ports = false,
+            Err(_) => return None,
+        }
+    }
+
+    let own = |bar: Result<Bar, BarError>| bar.unwrap_or(Bar::None);
+    for other in others(survey, functions) {
+        // A function with unknown ranges could be anywhere.
+        let other = other?;
+        for bar in survey.bars.all().map(own) {
+            if share(bar.memory(), other.memory()) {
+                return None;
+            }
+            has_clear_ports &= !share(bar.ports(), other.ports());
+        }
+    }
+
+    decoding.ports &= has_clear_ports;
+    Some(decoding)
+}
+
+/// Whether both ranges exist and contain the same address.
+fn share<T: Ord + Copy>(a: Option<Range<T>>, b: Option<Range<T>>) -> bool {
+    a.zip(b).is_some_and(|(a, b)| overlaps(&a, &b))
 }
 
 /// Memory controllers, bridges, system peripherals except SD host
@@ -132,6 +193,8 @@ pub struct Platform<'a, F, M> {
     pub controllers: Option<&'a [Range<u64>]>,
     /// The ports that the firmware names as its own, in the same way.
     pub ports: Option<&'a [Range<u32>]>,
+    /// The end of the physical addresses that the CPU has.
+    pub physical_end: u64,
 }
 
 /// Why pages of a BAR cannot be given out.
@@ -139,7 +202,8 @@ pub struct Platform<'a, F, M> {
 pub enum PageRefusal {
     /// No memory BAR has this number.
     NoBar,
-    /// The BAR has no address, does not start on a page, or was not measured.
+    /// The BAR has no address, does not start on a page, was not measured, or lies
+    /// above the addresses of the CPU.
     NoAddress,
     /// The firmware does not say where configuration space and the interrupt
     /// controllers are.
@@ -200,6 +264,7 @@ pub fn check_pages<'a>(
     let whole_bar = size
         .checked_next_multiple_of(PAGE)
         .and_then(|bytes| Some(base..base.checked_add(bytes)?))
+        .filter(|pages| pages.end <= platform.physical_end)
         .ok_or(PageRefusal::NoAddress)?;
     let controllers = platform.controllers.ok_or(PageRefusal::UnknownPlatform)?;
 

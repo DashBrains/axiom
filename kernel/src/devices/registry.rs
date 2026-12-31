@@ -36,8 +36,8 @@ use abi::AxiomError;
 use abi::device::{DeviceInfo, DeviceState};
 use object_arena::ObjectId;
 use pci::{
-    GroupRefusal, Occupied, PageRefusal, PageRequest, Platform, PortRefusal, Progress, ResetError,
-    Screen, Survey,
+    Decoding, GroupRefusal, Occupied, PageRefusal, PageRequest, Platform, PortRefusal, Progress,
+    ResetError, Screen, Survey,
 };
 
 pub(crate) use super::assigned_interrupts::InterruptError;
@@ -52,7 +52,7 @@ use crate::boot::MemoryRegionKind;
 use crate::console::boot_log;
 use crate::memory;
 use crate::objects::address_space::Withdrawn;
-use crate::synchronization::{Lock, LockName};
+use crate::synchronization::{Lock, LockGuard, LockName};
 
 /// Most PCI functions recorded.
 pub(crate) const MAX_FUNCTIONS: usize = 128;
@@ -87,6 +87,9 @@ struct Assignment {
     object: ObjectId,
     /// The reset before the use, and then the one after it.
     reset: DeviceReset,
+    /// What the device answers to while it is in use. The surveys never change, so
+    /// this was decided before the assignment.
+    decoding: Decoding,
     stage: Stage,
     /// Set while the driver can still have registers of the stopped device. The
     /// reset does not begin before that is over.
@@ -94,7 +97,7 @@ struct Assignment {
 }
 
 /// How far the registers have left the address space of the last driver.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Withdrawal {
     /// The device object.
     pub object: ObjectId,
@@ -488,7 +491,8 @@ impl Registry {
 
     /// Whether a program can get the function. A group that is stuck has an
     /// owner and can still be assigned again.
-    fn check_group(&self, address: pci::Address) -> Result<(), Refusal<GroupRefusal>> {
+    /// Returns what it may answer to.
+    fn check_group(&self, address: pci::Address) -> Result<Decoding, Refusal<GroupRefusal>> {
         let entry = self
             .entries
             .iter()
@@ -496,7 +500,7 @@ impl Registry {
             .ok_or(Refusal::Owner(OwnerError::Unknown))?;
         match self.group_of(entry).state {
             DeviceState::Free | DeviceState::Stuck => {
-                pci::check_group(&entry.survey, self.scan).map_err(Refusal::Check)
+                pci::check_group(&entry.survey, self.scan, self.surveys()).map_err(Refusal::Check)
             }
             DeviceState::Kernel
             | DeviceState::Preparing
@@ -530,7 +534,7 @@ pub(crate) fn assign(
     let unknown = AssignError::Refused(Refusal::Owner(OwnerError::Unknown));
     let mut registry = PCI.lock();
     let registry = registry.as_mut().ok_or(unknown)?;
-    registry
+    let decoding = registry
         .check_group(address)
         .map_err(AssignError::Refused)?;
     let entry = find(&mut registry.entries, address).map_err(|_| unknown)?;
@@ -544,6 +548,7 @@ pub(crate) fn assign(
     entry.owner = Owner::Device(Assignment {
         object,
         reset,
+        decoding,
         stage: Stage::Preparing,
         withdrawal: None,
     });
@@ -584,7 +589,9 @@ pub(crate) fn start(
     // The assignment has mapped it.
     let mut table = entry.message_table().ok_or(StartError::Refused)?;
     let assignment = entry.assigned_to(object).ok_or(ended)?;
-    if !survey.start_decoding(config) || !survey.start_sending(config, &mut table.table) {
+    if !survey.start_decoding(config, assignment.decoding)
+        || !survey.start_sending(config, &mut table.table)
+    {
         return Err(StartError::Refused);
     }
     assignment.stage = Stage::Running { driver };
@@ -728,8 +735,6 @@ pub(crate) fn interrupt_entry(
 pub(crate) enum RegistersError {
     Use(UseError),
     Refused(PageRefusal),
-    /// The CPU has no such physical address.
-    OutOfReach,
 }
 
 /// The physical range of whole pages of a BAR, for `caller`, the driver of the
@@ -755,13 +760,9 @@ pub(crate) fn registers(
         length,
     };
     let survey = entry.survey;
-    let pages = registry
+    registry
         .check_pages(&survey, request)
-        .map_err(RegistersError::Refused)?;
-    if !arch::paging::has_physical(&pages) {
-        return Err(RegistersError::OutOfReach);
-    }
-    Ok(pages)
+        .map_err(RegistersError::Refused)
 }
 
 /// Turns bus mastering off in every assigned device, also in one that is stuck,
@@ -903,8 +904,24 @@ pub(crate) fn step_reset(address: pci::Address) -> Option<Progress> {
 
 /// The state of the device `object`, which had this function.
 pub(crate) fn state(address: pci::Address, object: ObjectId) -> DeviceState {
-    let mut registry = PCI.lock();
-    entry_in(&mut registry, address).map_or(DeviceState::Ended, |entry| entry.state_of(object))
+    States::lock().of(address, object)
+}
+
+/// The states of all devices, in one hold of `PCI`. A program chooses how many ranges
+/// it has in a row and what they show, so a look at all of them takes the lock once.
+pub(crate) struct States(LockGuard<'static, Option<Registry>>);
+
+impl States {
+    pub(crate) fn lock() -> Self {
+        #[cfg(feature = "device-hooks")]
+        hooks::LOOKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        Self(PCI.lock())
+    }
+
+    /// The state of the device `object`, which had this function.
+    pub(crate) fn of(&mut self, address: pci::Address, object: ObjectId) -> DeviceState {
+        entry_in(&mut self.0, address).map_or(DeviceState::Ended, |entry| entry.state_of(object))
+    }
 }
 
 /// The record of function `index` of the boot scan, with the state of its
@@ -980,6 +997,7 @@ pub(crate) fn check_group(address: pci::Address) -> Result<(), Refusal<GroupRefu
         .as_ref()
         .ok_or(Refusal::Owner(OwnerError::Unknown))?
         .check_group(address)
+        .map(|_| ())
 }
 
 /// The physical range of whole pages of a BAR of a function that nobody owns, if a
@@ -1006,6 +1024,15 @@ pub(crate) fn check_ports(
     check(address, |survey, registry| {
         pci::check_ports(survey, index, registry.platform(()))
     })
+}
+
+/// The end of the physical addresses of the CPU.
+fn physical_end() -> u64 {
+    #[cfg(feature = "device-hooks")]
+    if hooks::NO_ADDRESSES.load(core::sync::atomic::Ordering::Relaxed) {
+        return 0;
+    }
+    arch::paging::physical_end()
 }
 
 impl Registry {
@@ -1035,10 +1062,15 @@ impl Registry {
     fn platform<M>(&self, memory: M) -> Platform<'_, impl Iterator<Item = &Survey>, M> {
         let ranges = arch::firmware_ranges();
         Platform {
-            functions: self.entries.iter().map(|entry| &entry.survey),
+            functions: self.surveys(),
             memory,
             controllers: ranges.controllers.as_deref(),
             ports: ranges.ports.as_deref(),
+            physical_end: physical_end(),
         }
+    }
+
+    fn surveys(&self) -> impl Iterator<Item = &Survey> {
+        self.entries.iter().map(|entry| &entry.survey)
     }
 }

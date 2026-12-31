@@ -177,6 +177,11 @@ readonly x86_session_table=(
     'exceptions-2|self|step|-|-|-|boot 2: a return to the kernel with a bad frame panics'
     'exceptions-3|self|step|-|-|-|boot 3: a debug trap in the kernel has a stack of its own and panics'
     'exceptions-4|self|step|-|-|-|boot 4: so does a machine check'
+    'exceptions-5|self|step|-|-|-|boot 5: an NMI while a program runs panics by name'
+    'exceptions-6|self|step|-|-|-|boot 6: so does a machine check'
+    'exceptions-7|self|step|-|-|-|boot 7: so does a double fault'
+    'exceptions-8|self|step|-|-|-|boot 8: the handler of an NMI cannot go back to a program'
+    'exceptions-9|self|step|-|-|-|boot 9: a debug trap at the return to a program panics'
     'smp-ipc|self|batch|-|-|-|wakes, marks, and ends at each point of a switch and of the idle steps'
     'framebuffer-panic|self|screen|-|-|-|a panic interrupts a framebuffer write and appears below the boot log'
     'framebuffer-boot|normal|screen|-|-|-|the production image shows its boot log through shell startup without a serial port'
@@ -1167,12 +1172,18 @@ check_case() {
         exceptions)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^exceptions: .* ok$' 30
-            expect_lines '^test exceptions: 30 checks passed$' 1
+            expect_lines '^exceptions: .* ok$' 32
+            expect_lines '^test exceptions: 32 checks passed$' 1
             ;;
         exceptions-2) expect_one_panic 'EXCEPTION: GENERAL PROTECTION, error 0xfff8, .*' ;;
         exceptions-3) expect_one_panic 'EXCEPTION: DEBUG, error 0x0, .*' ;;
         exceptions-4) expect_one_panic 'EXCEPTION: MACHINE CHECK, .*' ;;
+        exceptions-5) expect_one_panic 'EXCEPTION: NMI' ;;
+        # The address is in the page of the test programs.
+        exceptions-6) expect_one_panic 'EXCEPTION: MACHINE CHECK, ip 0x8000400[0-9a-f]{3}, .*' ;;
+        exceptions-7) expect_one_panic 'EXCEPTION: DOUBLE FAULT, ip 0x8000400[0-9a-f]{3}, .*' ;;
+        exceptions-8) expect_one_panic 'a return to ring 3 from an emergency stack \(E10\)' ;;
+        exceptions-9) expect_one_panic 'EXCEPTION: DEBUG, error 0x0, .*' ;;
         smp-ipc)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
@@ -1466,10 +1477,10 @@ check_case() {
             ;;
         abi-version)
             expect_status "$status_success"
-            expect_lines '^(axiom[$>] )*abi-version: .* ok$' 21
-            expect_lines '^test abi-version: 21 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.17, this kernel has 1\.16$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.16$' 4
+            expect_lines '^(axiom[$>] )*abi-version: .* ok$' 23
+            expect_lines '^test abi-version: 23 checks passed$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.18, this kernel has 1\.17$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.17$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1899,17 +1910,17 @@ check_case() {
             ;;
         udev-negative)
             expect_status "$status_success"
-            expect_lines '^udev-negative: .* ok$' 194
-            expect_lines '^test udev-negative: 194 checks passed$' 1
+            expect_lines '^udev-negative: .* ok$' 207
+            expect_lines '^test udev-negative: 207 checks passed$' 1
             # A refused call does not log an assignment.
-            expect_lines '^devices: PCI .* is assigned and trusted$' 42
+            expect_lines '^devices: PCI .* is assigned and trusted$' 44
             ;;
         spawn)
             expect_status "$status_success"
             # Shell prompts have no newline, so a check line may follow one.
-            expect_lines '^(axiom[$>] )*spawn: .* ok$' 45
-            expect_lines '^test spawn: 45 checks passed$' 1
-            expect_lines 'hello from user mode$' 24
+            expect_lines '^(axiom[$>] )*spawn: .* ok$' 117
+            expect_lines '^test spawn: 117 checks passed$' 1
+            expect_lines 'hello from user mode$' 26
             expect_lines '^sh: hello exited with 42$' 11
             expect_lines '^sh: crash terminated by page fault \(vector 14\)$' 10
             expect_lines 'Axiom user shell$' 10

@@ -2,7 +2,8 @@
 //!
 //! 1. The code of a vector stores two words, the vector and the error, and then every
 //!    general register. With what the CPU stored that is a [`Frame`]. From ring 3 it lies
-//!    at the top of the kernel stack of the thread.
+//!    at the top of the kernel stack of the thread, except in the entries of
+//!    [`ON_EMERGENCY_STACK`].
 //! 2. It loads the flags with a constant, because no gate clears AC and DF. The code can
 //!    have interrupted another entry that has not done so yet, so this holds for an entry
 //!    from ring 0 too.
@@ -11,6 +12,7 @@
 //! 4. [`leave_to_user`] looks at the mark of the thread and returns to ring 3, also for a
 //!    thread that has not been there. [`leave`] returns to interrupted kernel code. Each
 //!    of the two has an `iretq` of its own, so a fault there says whose frame was bad.
+//!    An entry on an emergency stack goes back only to the kernel.
 //!
 //! No other code in the kernel returns to ring 3. The fields of a frame are private, so
 //! the CPU, [`Frame::first`], and [`Frame::set_result`] are all that decide what it loads.
@@ -264,22 +266,31 @@ entry! {
     => interrupts::exception => leave
 }
 
+/// The entries whose frame stays on an emergency stack of the CPU, also from ring 3. They
+/// end in [`leave_emergency_stack`].
+#[cfg(any(debug_assertions, feature = "test-exceptions"))]
+const ON_EMERGENCY_STACK: [u8; 3] = [
+    interrupts::NMI_VECTOR,
+    interrupts::DOUBLE_FAULT_VECTOR,
+    interrupts::MACHINE_CHECK_VECTOR,
+];
+
 entry! {
     /// On a stack of its own.
     nmi ["push 0", "push {vector}"] [] [vector = const interrupts::NMI_VECTOR,]
-    => interrupts::nmi => leave
+    => interrupts::nmi => leave_emergency_stack
 }
 
 entry! {
     /// On a stack of its own. The CPU stores an error.
     double_fault ["push {vector}"] [] [vector = const interrupts::DOUBLE_FAULT_VECTOR,]
-    => interrupts::double_fault => leave
+    => interrupts::double_fault => leave_emergency_stack
 }
 
 entry! {
     /// On the stack of the debug trap. It never returns, so the two can share it.
     machine_check ["push 0", "push {vector}"] [] [vector = const interrupts::MACHINE_CHECK_VECTOR,]
-    => interrupts::machine_check => leave
+    => interrupts::machine_check => leave_emergency_stack
 }
 
 entry! {
@@ -380,6 +391,25 @@ way_out! {
     "axiom_return_to_user"
 }
 
+/// The way out on an emergency stack, only for ring 0. The look at the mark can switch to
+/// another thread, and the next event would then overwrite this stack (E10).
+#[unsafe(naked)]
+unsafe extern "sysv64" fn leave_emergency_stack() {
+    naked_asm!(
+        "test byte ptr [rsp + {cs}], 3",
+        "jz {leave}",
+        "call {refuse}",
+        "ud2",
+        cs = const offset_of!(Frame, cs),
+        leave = sym leave,
+        refuse = sym refuse_return,
+    )
+}
+
+extern "sysv64" fn refuse_return() -> ! {
+    panic!("a return to ring 3 from an emergency stack (E10)");
+}
+
 /// The first code of a new thread, on its own stack, where its frame lies directly above.
 /// It ends the switch and then leaves the kernel as every other thread does.
 ///
@@ -435,7 +465,7 @@ extern "sysv64" fn move_to_thread_stack(frame: &Frame) -> *const Frame {
 /// Looks at the frame of an entry, before its handler. A release build does not call it.
 extern "sysv64" fn check_entry(frame: &Frame) {
     #[cfg(any(debug_assertions, feature = "test-exceptions"))]
-    if frame.is_from_user() {
+    if frame.is_from_user() && !ON_EMERGENCY_STACK.contains(&frame.vector()) {
         check_place(frame);
     }
     #[cfg(feature = "test-exceptions")]
@@ -477,23 +507,25 @@ fn check_return(frame: &Frame) {
     );
 }
 
-/// Whether the `iretq` at `address` is the one to ring 3.
-pub(super) fn is_return_to_user(address: u64) -> bool {
+/// The address of the `iretq` to ring 3.
+pub(super) fn return_to_user() -> u64 {
     unsafe extern "C" {
         static axiom_return_to_user: u8;
     }
 
-    (&raw const axiom_return_to_user) as u64 == address
+    (&raw const axiom_return_to_user) as u64
 }
 
-/// Where the last return to ring 3 would have gone, after its `iretq` has faulted. The CPU
-/// has stored the frame of that fault below these words.
+/// Where the last return to ring 3 would have gone, after its `iretq` has faulted.
 pub(super) fn refused_instruction_pointer() -> u64 {
-    let frame = frame_of_thread();
-    // SAFETY: the kernel stack of the running thread is mapped, and the thread is on it.
-    // Nothing writes there meanwhile, and a frame is valid with any content.
-    let frame = unsafe { frame.read() };
-    frame.instruction_pointer
+    let address = frame_of_thread()
+        .cast::<u64>()
+        .wrapping_add(offset_of!(Frame, instruction_pointer) / size_of::<u64>());
+    // SAFETY: the kernel stack of the running thread is mapped, and the thread is on it. At
+    // the `iretq` the stack pointer was the address of this word, and the CPU stored the
+    // frame of the fault below it. So no reference covers the word, and nothing has written
+    // to it. The words before it in the old frame can be part of the new one.
+    unsafe { address.read() }
 }
 
 /// Bit of `EDX` in `CPUID` leaf 1.

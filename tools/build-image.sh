@@ -162,6 +162,10 @@ case "$suffix" in
         packages+=(user-threadtest)
         programs+=(user-wait-sets)
         ;;
+    -test-spawn)
+        packages+=(user-threadtest)
+        programs+=(user-start-report)
+        ;;
     -test-tls)
         packages+=(user-threadtest)
         programs+=(user-tls-mixed user-tls-zeros user-tls-pages)
@@ -174,6 +178,7 @@ archived=
 case "$suffix" in
     -test-abi-version) archived=hello-1.0 ;;
     -test-delegate-end) archived=family-1.0 ;;
+    -test-spawn) archived=start-1.0 ;;
 esac
 if [[ -n "$archived" ]]; then
     # A 1.0 program from the sources of a release, never built again.

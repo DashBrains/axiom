@@ -169,19 +169,13 @@ is delivered.
 
 | Program | Argument registers at entry | Entry library |
 | --- | --- | --- |
-| 1.0, and 1.n from before the candidate | The four grants, then the address and length of the argument bytes, as today | None |
-| Built for the candidate or later | First the library's ELF header, then the address of a `StartData` record. The others are 0. | Mapped |
+| 1.0 | The four grants, then the address and length of the argument bytes | None |
+| 1.n from before the candidate | First 0, then the address of the start record. The others are 0. | None |
+| Built for the candidate or later | First the library's ELF header, then the address of the start record. The others are 0. | Mapped |
 
-`StartData` is 48 bytes on the new program's stack. **[ADR
-0063](0063-delegated-process-control.md#the-start-record) replaces it with a start
-record** before any program uses it. The record and its registers will then hold for
-every program after 1.0, also from before the candidate. That is not built yet.
-
-| Offset | Field | Size |
-| --- | --- | --- |
-| 0 | Four grants, 0 for each one not given | 4 `Handle` |
-| 32 | Address of the argument bytes | `u64` |
-| 40 | Length of the argument bytes | `u64` |
+[ADR 0063](0063-delegated-process-control.md#the-start-record) has the start record. It
+replaced a fixed record of 48 bytes that this ADR had, before any program used that one.
+The first two rows are built.
 
 An archived 1.0 program therefore starts the same way on every release until the
 break. `spawn` fills in either form, whatever the version of its caller.
@@ -374,7 +368,7 @@ Linux gives programs a kernel library with versioned symbols, see
 ADR 0061 has settled the clocks and their object, their resolution, system sleep,
 and what becomes of `wait_any` and `channel_wait`. The second one is gone.
 `object_wait` has replaced it in ABI version 1.11, and no later call gets its number
-73. [ADR 0063](0063-delegated-process-control.md) has settled the start data.
+73. [ADR 0063](0063-delegated-process-control.md) has settled what a program finds at its start.
 
 ## Invariants, tests, and evidence
 
@@ -405,7 +399,7 @@ Before the freeze, the ABI document names the test that exercised each
 frozen guarantee on each architecture.
 
 A compile check on the pinned toolchain confirmed the size and offsets of the
-note and of `StartData`, and that the two-value result uses `rax` and `rdx` on
+note, and that the two-value result uses `rax` and `rdx` on
 `x86_64-unknown-none` and `x0` and `x1` on `aarch64-apple-darwin`. The
 freestanding ARM64 target is unchecked. Nothing else here has been built or run.
 

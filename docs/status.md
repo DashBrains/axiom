@@ -6,7 +6,7 @@ Complete. The driver of a device can wait for its interrupts. `interrupt_create`
 entry of the device's MSI-X table, and `interrupt_wait` acknowledges the messages that the driver has seen
 and returns the count once there are more. The scheduler checks the count itself, so a message between the
 check and the wait is not lost. The interrupt handler masks an entry at the second message that nobody has
-acknowledged. So a device or a driver that misbehaves stops only its own source. The ABI version is 1.16.
+acknowledged. So a device or a driver that misbehaves stops only its own source. The ABI version is 1.17.
 
 `device_start` now also turns on MSI-X, with every entry masked, and bus mastering. The end of the use turns
 both off in its first hold and wakes the thread that waits. The vectors of the device come back after its
@@ -19,7 +19,7 @@ Only test images hand out devices.
 Changed files:
 
 - `protocols/kernel-abi/` has the numbers 94 and 95, the kind 32, the limit of 8 interrupts, and version
-  1.16. `runtime/native/src/devices.rs` has both functions.
+  1.17. `runtime/native/src/devices.rs` has both functions.
 - `system/device-manager/pci/` turns MSI-X and bus mastering on and off, and writes the message of one entry.
   The function puts back what a device does not take. `src/tests/start.rs` is new.
 - `kernel/src/arch/x86_64/message_interrupts.rs` has the owner, the count, the acknowledgment, and the mask of
@@ -51,17 +51,17 @@ Decisions:
 Changed expectations:
 
 - The boot log line about the IOMMU has its second half.
-- `abi-version`: the kernel names itself 1.16, and the later version that it refuses is 1.17.
+- `abi-version`: the kernel names itself 1.17, and the later version that it refuses is 1.18.
 - `udev-stop`: bus mastering is on after `device_start`, and the test no longer turns it on. It still has 82
   checks.
-- `udev-negative`: 194 checks in place of 154, and 42 assignments in place of 35. A program of version 1.0
+- `udev-negative`: 207 checks in place of 167, and 44 assignments in place of 37. A program of version 1.0
   finds none of nine calls, and the numbers 94 and 95 left the list of unknown ones.
 - `device-reset`: the MSI-X table is mapped by the first assignment and no longer by the first message. It
   still has 37 checks.
 
 Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 
-- `cargo test -p abi -p pci` passed 95 and 86 tests.
+- `cargo test -p abi -p pci` passed 95 and 91 tests.
 - `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases` and all
   kernel test features together. It passed with each of `test-udev-blk`, `test-udev-negative`,
   `test-udev-stop`, `test-udev-reset`, `test-udev-restart`, `test-device-reset`, `test-apic`,
@@ -76,6 +76,10 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 - `udev-blk`, `udev-stop`, `udev-negative`, `apic`, `netd`, and `stop` passed in release.
 - After most of the debug runs, a second wake at the close of an interrupt was removed, because `close`
   already wakes the calls of its process. Then the `udev-` cases, `device-reset`, and `last-close` ran again.
+- After the start record of every program and the last changes to the registers and exceptions came in, the
+  host tests, Clippy with all cases, formatting, layout, and ShellCheck ran again. So did `udev-blk`,
+  `udev-negative`, `udev-stop`, `udev-restart`, `udev-reset`, `device-reset`, `abi-version`, `spawn`, and
+  `exceptions` in debug, and `udev-blk` and `udev-negative` in release.
 - `tools/notices.sh` did not run, because `cargo-about` is not installed here. The other cases, Miri, and the
   ext4 checks were not run either. Hosted CI runs them on Ubuntu 24.04.
 
@@ -92,6 +96,80 @@ Limits:
 
 Next: pinned memory for assigned devices, not started.
 
+## M41 delegated process control, step 1b
+
+Complete. A new program finds its handles and its arguments in the start record, at the top of its stack.
+Its address is in `rsi`, and every other general register is 0. The kernel writes the record for `spawn`,
+for the two services, for the shell, and for the programs that a test kernel starts. The runtime checks the
+whole record before any code of the program runs, and gives handles and arguments through the same functions
+as before. It ends the program with 101 if the record breaks a rule. The ABI version is 1.16.
+
+A program of version 1.0 starts as before, with its handles and its arguments in registers. The version in
+the note decides, and no program gets both forms. No system call changed or was added.
+
+Changed files:
+
+- `kernel/src/process/start.rs` is new and has both forms. `mod.rs` writes the start once each handle has
+  its number, and `usermode.rs` leaves room for it at the top of the stack.
+- `protocols/kernel-abi/` has version 1.16 and describes both forms.
+- `runtime/native/src/lib.rs` reads the record. `thread_local.rs` no longer lets a program go on whose thread
+  pointer is refused, because only a program that says 1.0 got there.
+- `tests/kernel/threadtest/src/bin/start.rs` and `tests/kernel/archived/start-1.0` are new programs that
+  report what they find, one for this version and one built from the sources of 0.7.0. `Cargo.toml` and
+  `build.rs` of `threadtest`, and the list of digests and the README of `archived`, follow.
+- `kernel/src/tests/spawn_start.rs` is new and part of `spawn`. `spawn.rs`, `abi_version.rs`, `mod.rs`,
+  `hooks.rs`, `memory/mod.rs`, `kernel/Cargo.toml`, `tools/build-image.sh`, and `tools/test-serial.sh`
+  follow. The test hooks that take frames and objects away are now also in the image of `spawn`.
+- ADRs 0044 and 0063, the invariants, the architecture, the design, the development guide, and the README
+  describe the change.
+
+Decisions:
+
+- All argument bytes of `spawn` are one argument. No bytes are no argument, as ADR 0063 says.
+- The runtime offers the grants by place and the first argument. The roles 1 to 3 and further arguments have
+  no function yet, because no creator writes them.
+- The small programs inside a test kernel have no note and get their registers from the case, as before.
+- A program that is built for this version and marked as 1.0 does not start. It would find no record, and a
+  1.0 program cannot set its thread pointer.
+- No dependency was added.
+
+Changed expectations:
+
+- `abi-version`: 23 checks in place of 21. The kernel names itself 1.16, and the later version that it
+  refuses is 1.17. The checks of a 1.0 note and of no note now use the archived program, because the present
+  `hello` cannot start in the old form. Two new checks give each program the form of the other.
+- `spawn`: 117 checks in place of 45, and `hello` prints its line 26 times in place of 24.
+
+Measurement: the deepest kernel stack of `spawn` in a debug build is 12,600 bytes of 16,384. The same probe
+gave 12,552 before this change. The development guide had 11,528 from an earlier measurement.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p abi` passed 95 tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases` and all
+  kernel test features together. It passed for the kernel with each of `test-spawn`, `test-abi-version`,
+  `test-shm-negative`, `test-mem-program`, `test-mem-negative`, and `test-udev-negative` alone, for the
+  programs on their own target, and for the ARM64 kernel with and without `qemu-test`.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
+  `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and
+  `tools/check-programs.sh` passed. The release kernel has 964,592 bytes.
+- These cases passed in debug: `spawn`, `abi-version`, `shm-negative`, `shm`, `tls`, `thread-program`,
+  `userland`, `shell`, `service`, `services`, `ping`, `elf`, `elf-malformed`, `threads`, `stop`,
+  `delegate-end`, `last-close`, `limits`, `exceptions`, `mem-program`, `boot`, `process`, `fault-wait`,
+  `user-copy`, `mem-negative`, `udev-negative`, `udev-stop`, `futex`, `waitset`, and `timers`.
+- `spawn`, `abi-version`, `tls`, `services`, `userland`, and `stop` passed in release.
+- After these runs only documents changed. `cargo deny check`, `tools/notices.sh`, the other cases, Miri, and
+  the ext4 checks were not run here. Hosted CI runs them on Ubuntu 24.04.
+
+Limits:
+
+- The runtime cannot ask whether anything is mapped at the address of the record. A wrong address inside the
+  range of a program can end it with a page fault instead of 101.
+- Only the kernel writes a record so far, and nothing maps an entry library yet.
+- ARM64 has no user mode, so its column in ADR 0063 has not run. Nothing was run on hardware.
+
+Next: step 3 of ADR 0063, changes in another address space. Not started.
+
 ## M40 device access, step 3
 
 Complete. The driver of a device can map its registers. `device_memory` returns a memory object for whole
@@ -99,6 +177,10 @@ pages of one memory BAR, and `address_space_map` maps it like any other object. 
 never executable. Nobody else can have it, the page with the MSI-X table is refused, and no system call
 reads or writes a register for a program. `device_start` now lets the device answer to its BARs. The ABI
 version is 1.15.
+
+A device answers with all of its memory BARs at once. So `device_assign` refuses a function with a memory
+BAR that has no address, was not measured, or overlaps another function. If that is so for its ports, they
+stay off.
 
 When the use of a device ends, the kernel thread takes its registers away before the reset begins. It
 takes at most 512 pages in each turn, and first lets another thread finish a change of the range. A thread
@@ -111,8 +193,8 @@ Changed files:
 
 - `protocols/kernel-abi/` has the number 91, the kind and the cache mode of registers, and version 1.15.
   `runtime/native/src/devices.rs` has the function.
-- `system/device-manager/pci/` turns on the decoding that the BARs of a function need, reads it back, and
-  undoes it if the function does not take it.
+- `system/device-manager/pci/` decides what a function may answer to, turns that on, reads it back, and
+  undoes it if the function does not take it. It refuses pages above the addresses of the CPU.
 - `kernel/mapping-table/` lists the ranges with their marks.
 - `kernel/src/objects/memory_object.rs` is new. A memory object has either pages of its own or registers of
   a device. `address_space.rs` checks the device before a map and a protect, and has the withdrawal.
@@ -135,7 +217,13 @@ Decisions:
   So a handle or a mapping holds up no end.
 - A private `atomic_wake` looks at no mapping, as before, so it returns 0 for a register. Every other call
   for a word refuses one.
-- A BAR above the physical addresses of the CPU is `Unsupported`, like one without an address.
+- A BAR above the physical addresses of the CPU is `Unsupported`, like one that does not start on a page. A
+  CPU that does not name its limit counts as one with 36 bits.
+- One bit of the device covers all of its memory BARs, and it comes on before the driver asks for a page. So
+  the check of these BARs is part of `device_assign`. A function beside one with unknown ranges is refused
+  too, because an overlap cannot be ruled out. It got no page before either.
+- A protect looks at the devices of all its ranges in one hold of `PCI`, so a program cannot choose how
+  often this lock is taken.
 - The device answers to its addresses until the reset begins, because its registers can still be mapped.
 - No dependency was added.
 
@@ -144,12 +232,12 @@ Changed expectations:
 - `abi-version`: the kernel names itself 1.15, and the later version that it refuses is 1.16.
 - `udev-stop`: a started device answers to its addresses. The disk with an I/O BAR also answers to ports,
   until its reset. A teardown has the end of the withdrawal as a sixth event. It still has 82 checks.
-- `udev-negative`: 154 checks in place of 74, and 35 assignments in place of 15. A program of version 1.0
+- `udev-negative`: 167 checks in place of 74, and 37 assignments in place of 15. A program of version 1.0
   finds none of seven calls, and the number 91 left the list of unknown ones.
 
 Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 
-- `cargo test -p abi -p pci -p mapping-table` passed 95, 81, and 27 tests.
+- `cargo test -p abi -p pci -p mapping-table` passed 95, 86, and 27 tests.
 - `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases` and all
   kernel test features together. It passed for the kernel with each of `test-udev-negative`,
   `test-udev-stop`, `test-udev-restart`, `test-udev-reset`, `test-device-reset`, `test-mem-negative`,
@@ -163,8 +251,10 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
   `delegate-end`, `last-close`, `limits`, `abi-version`, `memory`, `threads`, `msg`, `ipc`, `shm-negative`,
   and `fault-wait`.
 - `udev-negative`, `udev-stop`, `udev-restart`, `device-reset`, `user-copy`, and `stop` passed in release.
-- After these runs one type got another name, and `udev-negative` got one more check. Then only
-  `udev-negative` and `udev-stop` ran again, in debug and in release.
+- After these runs the check of the memory BARs, the look at the devices in a protect, the limit of the CPU,
+  and the tests changed. Then the host tests, Clippy, the format and layout checks, and `shellcheck` passed
+  again. `udev-negative`, `udev-stop`, `udev-restart`, `udev-reset`, `device-reset`, and `mem-objects` passed
+  again in debug, and `udev-negative` and `udev-stop` in release. The rest was not repeated.
 - The other cases, Miri, and the ext4 checks were not run here. Hosted CI runs them on Ubuntu 24.04.
 
 Limits:
@@ -172,10 +262,20 @@ Limits:
 - The test disks have registers of 4 pages. A test hook makes each group one page. A range of more than 512
   pages was not mapped.
 - No test device has a BAR without an address, a BAR above the physical addresses of the CPU, or a page that
-  it shares with another device. The host tests of `pci` cover the first and the last of them. For the second
-  one, the case checks only the function that the call asks.
+  it shares with another device. The host tests of `pci` cover all three. For the second one, a hook also
+  takes all addresses from the CPU, and the call refuses. That `device_assign` passes the ranges of the other
+  functions to its check was only read.
+- `device_assign` compares the BARs of a device only with those of other functions. A BAR that lies over RAM
+  or an interrupt controller does not refuse the device. `device_memory` refuses its pages.
+- The kernel's own mapping of physical memory is cached and can cover the same registers. The kernel does
+  not use it for them, but a CPU can read ahead through it. Registers outside of the ranges that the firmware
+  marks as uncached are therefore not safe on real hardware, until the kernel has its own mapping of physical
+  memory without device ranges.
+- A withdrawn range takes one of the 256 places of the address space until the program unmaps it.
 - QEMU does not show what a cached mapping of a register would do. The case reads the page-table entries.
-- One CPU runs. A withdrawal on several CPUs has to wait until each of them has forgotten the range.
+- One CPU runs. A withdrawal on several CPUs has to wait until each of them has forgotten the range. While it
+  waits for the change of a thread on another CPU, the kernel thread would also look again in every turn and
+  not halt.
 - A driver cannot get interrupts, give memory to its device, or use ports yet.
 - Nothing was run on hardware.
 
@@ -190,11 +290,14 @@ thread. Before this, only system calls and the timer did both.
 
 If the CPU refuses such a return, only the process ends, and its record has the address at which the thread
 would have gone on. A return to interrupted kernel code is a different instruction, and a fault there still
-stops the kernel. Every entry loads its flags with a constant, because a program can leave AC and DF set.
+stops the kernel. So does an exception at the return to a program that is not about its frame, such as a
+debug trap. Every entry loads its flags with a constant, because a program can leave AC and DF set.
 
 A program can now use the breakpoint instruction. That is a debug fault, and `wait` still shows 13 for it. A
-debug trap and a machine check share a third emergency stack on each CPU. The kernel turns `sysenter`,
-`syscall`, local descriptors, and hardware breakpoints off itself, and no longer relies on the firmware. No
+debug trap and a machine check share a third emergency stack on each CPU. An NMI, a double fault, and a
+machine check report by name also when they interrupt a program, and none of them has a way back to it. The
+kernel now turns machine checks on itself, if the CPU has them. It turns `sysenter`,
+`syscall`, local descriptors, and hardware breakpoints off, and no longer relies on the firmware. No
 system call changed, and the ABI version stays 1.14.
 
 Changed files:
@@ -202,17 +305,19 @@ Changed files:
 - `kernel/src/arch/x86_64/entry.rs` is new. It has the frame, the code of every entry, both returns, the
   first code of a new thread, and the registers that decide how a program can enter the kernel.
 - `kernel/src/arch/x86_64/interrupts.rs` and `user.rs` have the handlers, which take the frame, and the end
-  of a process after a refused return. `gdt.rs` has the third stack. `protection.rs`, `mod.rs`, and
-  `arch/mod.rs` follow.
+  of a process after a refused return. `gdt.rs` has the third stack. `protection.rs` turns machine
+  checks on. `mod.rs` and `arch/mod.rs` follow.
 - `kernel/src/scheduler/mod.rs` leaves the look at the mark of a new thread to the common return.
 - `kernel/src/tests/exceptions.rs` and `arch/x86_64/testing/exceptions.rs` are the new case `exceptions`.
-  `testing/programs.rs` has its programs. `testing.rs`, `local_apic.rs`, `tests/mod.rs`, and
-  `tests/cpu_data.rs` follow.
+  `testing/programs.rs` has its programs. `testing.rs`, `local_apic.rs`, `tests/mod.rs`, and both files of
+  `cpu-data` follow.
+- `kernel/src/process/mod.rs` checks in a debug build that a page fault that may wait runs with interrupts
+  on.
+- `protocols/kernel-abi/src/lib.rs` says at `ExitStatus::Faulted` that a breakpoint has 13.
 - `kernel/src/main.rs`, `kernel/Cargo.toml`, and `tools/check-layout.sh` no longer have the unstable
-  interrupt ABI of the compiler, which nothing uses now. `tools/test-serial.sh` has the case. `Cargo.lock`
-  has version 0.8.0 for `cpu-state` and `user-devicetest`, which it still listed with 0.7.0.
-- ADR 0050, ADR 0062, the invariants, the architecture, the development guide, and the README describe the
-  change.
+  interrupt ABI of the compiler, which nothing uses now. `tools/test-serial.sh` has the case.
+- ADR 0050, ADR 0054, ADR 0062, the invariants, the architecture, the development guide, and the README
+  describe the change.
 
 Decisions:
 
@@ -220,10 +325,16 @@ Decisions:
   than two, and costs a few instructions in an interrupt of the kernel.
 - The return looks at the mark after every interrupt, not only after a tick. One CPU does not need this yet.
 - The kernel also turns `syscall` off, which ADR 0050 took for granted.
-- A page fault at the return to a program stays fatal. It says nothing about the frame, but that the kernel
-  has lost its own stack or descriptors.
+- Only #GP, #NP, and #SS at the return to a program end its process. A page fault there stays fatal. It says
+  nothing about the frame, but that the kernel has lost its own stack or descriptors. A debug trap there is
+  fatal too, because its handler is on an emergency stack, where no thread may stop.
+- The way out on an emergency stack asks for the ring in every build and panics if it is 3. So a later
+  handler cannot switch threads there by mistake.
+- The breakpoint keeps its two names in the shells, `general protection` in `sh` and `Breakpoint` in the
+  kernel shell. `sh` only sees the 13, and the kernel shell would lose what it knows.
 - The look of a debug build at each frame checks its place, the selectors, and the flags that a program
-  cannot change. It accepts an address that is not canonical, because the CPU refuses it.
+  cannot change. It does not look at the place of a frame that stays on an emergency stack. It accepts an
+  address that is not canonical, because the CPU refuses it.
 - No dependency was added.
 
 Measurements under emulation, where the time stamp counter counted instructions (`-icount shift=0`), with
@@ -246,7 +357,8 @@ the least of seven runs. One routine measured both trees:
   160 KiB, which is the third emergency stack for 8 CPUs.
 
 Changed expectations: `cpu-data` expects 24 emergency stacks instead of 16, because each of the 8 CPUs has a
-third one. A breakpoint of a program is now named `Breakpoint` in the report of the kernel shell.
+third one. It also expects that machine checks are on, after its hook has turned them off. A breakpoint of a
+program is now named `Breakpoint` in the report of the kernel shell.
 
 Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 
@@ -256,20 +368,29 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 - `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
   `cargo deny check`, `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel,
   and `tools/check-programs.sh` passed.
-- These cases passed in debug: `exceptions` (30 checks in the first of four boots), `user-negative`,
+- These cases passed in debug: `exceptions` (32 checks in the first of nine boots), `user-negative`,
   `cpu-data`, `smp-ipc`, `smp-lock`, `sched`, `fpu-preempt`, `threads`, `threads-negative`, `stop`,
   `delegate-end`, `process`, `userland`, `shell`, `tls`, `abi-version`, `breakpoint`, `panic`, `page-fault`,
   `double-fault`, `bad-root`, `framebuffer-panic`, `heap-oom`, `fault-wait`, `apic`, `apic-pit`,
   `apic-no-reference`, `apic-no-acpi`, `timer`, `boot`, `user`, and `spawn`.
 - `exceptions`, `user-negative`, `sched`, `fpu-preempt`, `stop`, `cpu-data`, and `boot` passed in release.
-- No library with host tests changed, so none of these tests ran. `tools/notices.sh`, Miri, the ARM64 cases,
-  and the other QEMU cases were not run here. Hosted CI runs them on Ubuntu 24.04.
+- `exceptions` also passed with QEMU 8.2.2 and its firmware in an Ubuntu 24.04 container, with the debug
+  image and the release image from macOS. That version takes `int1` for an invalid instruction, and raises a
+  page fault instead of #GP after a return to an address that is not canonical. The case accepts exactly
+  these two records beside those of newer versions.
+- `cargo test -p abi` passed. No other library with host tests changed. `tools/notices.sh`, Miri, the
+  ARM64 cases, and the other QEMU cases were not run here. Hosted CI runs them on Ubuntu 24.04.
 
 Limits:
 
 - QEMU does not show some of this: `sysenter` on an Intel CPU, a saved address that is not canonical, SMAP,
   and a trap after `mov ss`. ADR 0050 has the list for real machines.
 - An NMI in the first instructions of a system call is raised by `int 2` in the test, not by hardware.
+- The NMI, the machine check, and the double fault of a running program come from a gate that the test has
+  changed. The CPU stores the same frame, but no hardware event has been seen.
+- No case has a page fault at the return to a program.
+- The check that a waiting page fault runs with interrupts on is only in debug builds.
+- The two shells name a breakpoint of a program differently, as described above.
 - The case has no fault for an alignment check, a missing FPU, or an SSE exception. Emulation does not raise
   all of them, and their code is the same as for the others.
 - There are no fault ports yet, so every fault still ends its process.

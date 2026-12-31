@@ -2,8 +2,8 @@
 //! the kernel sets for its own memory accesses (ADR 0062).
 //!
 //! The harness boots the image once for each step and sends its number. Before the
-//! kernel sets up the CPU, a hook clears write protection, changes the memory types,
-//! and loads the task register with the place of another CPU.
+//! kernel sets up the CPU, a hook clears write protection, turns machine checks off,
+//! changes the memory types, and loads the task register with the place of another CPU.
 
 use cpu_state::CpuIndex;
 
@@ -23,8 +23,8 @@ pub(super) fn run() {
 
 fn registers() {
     let mut c = Checks::new("cpu-data");
-    c.check("the kernel sets its own index, write protection, and memory types")
-        .equals(cpu_data::registers(), (0, true, true, true));
+    c.check("the kernel sets its own index, write protection, memory types, and machine checks")
+        .equals(cpu_data::registers(), (0, true, true, true, true));
 
     let (stacks, size) = cpu_data::emergency_stacks();
     let all = || CpuIndex::all().flat_map(|cpu| *stacks.get(cpu));
