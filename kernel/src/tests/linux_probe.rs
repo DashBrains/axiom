@@ -1,25 +1,33 @@
-//! Runs a source-built Linux probe through the native launcher and service.
+//! Runs Linux fixtures through the native launcher and service.
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
 use abi::Rights;
+#[cfg(feature = "test-linux-probe")]
 use abi::channel::FOREVER;
 use abi::process::Name;
+#[cfg(feature = "test-linux-probe")]
 use object_arena::ObjectId;
 
 use crate::ipc::{self, Limits};
-use crate::objects::{self, reaper};
+use crate::objects;
+#[cfg(feature = "test-linux-probe")]
+use crate::objects::reaper;
 use crate::process::{self, ProgramImage, UserReturn, loader};
+#[cfg(feature = "test-linux-probe")]
 use crate::scheduler::Block;
 use crate::tests::checks::Checks;
-use crate::tests::hooks::{
-    PATIENCE_TICKS, registrations, resources, skip_turns, turns_until, waits_in, warm_up,
-};
+#[cfg(feature = "test-linux-probe")]
+use crate::tests::hooks::{PATIENCE_TICKS, skip_turns, turns_until, waits_in};
+use crate::tests::hooks::{registrations, resources, warm_up};
+#[cfg(feature = "test-linux-probe")]
 use crate::tests::proxy::Proxy;
 
+#[cfg(feature = "test-linux-probe")]
 const REPEATS: usize = 21;
 const SYNC: Rights = Rights::READ.union(Rights::WRITE);
 
+#[cfg(feature = "test-linux-probe")]
 pub(super) fn run() {
     warm_up();
     let baseline = resources();
@@ -48,6 +56,7 @@ pub(super) fn run() {
         (b"service-death", 0, 44),
         (b"external-end", 0, 0),
         (b"deadline", 0, 0),
+        (b"expired-deadline", 0, 0),
         (b"call-deadline", 0, 0),
         (b"ledger-broken", 0, 0),
         (b"guest-fault", 0, 0),
@@ -63,7 +72,7 @@ pub(super) fn run() {
             core::str::from_utf8(mode).expect("test name")
         };
         checks.check(name).equals(
-            join_pair(start_pair(mode, None)),
+            join_pair(start_pair("linux-server", mode, None)),
             (UserReturn::Exited(launcher), UserReturn::Exited(service)),
         );
         assert_eq!(
@@ -86,6 +95,26 @@ pub(super) fn run() {
     checks.finish();
 }
 
+#[cfg(any(feature = "test-linux-applets", feature = "test-linux-startup"))]
+pub(super) fn run_fixtures(suite: &'static str, cases: &[&str]) {
+    warm_up();
+    let baseline = resources();
+    let mut checks = Checks::new(suite);
+    for case in cases {
+        checks.check(case).equals(
+            join_pair(start_pair("linux-fixture-server", case.as_bytes(), None)),
+            (UserReturn::Exited(0), UserReturn::Exited(0)),
+        );
+        assert_eq!(
+            (resources(), registrations()),
+            (baseline.clone(), 0),
+            "{case} resource counts"
+        );
+    }
+    checks.finish();
+}
+
+#[cfg(feature = "test-linux-probe")]
 fn denied() -> u64 {
     u64::from(abi::AxiomError::AccessDenied.code())
 }
@@ -95,8 +124,8 @@ struct Pair {
     launcher: abi::Handle,
 }
 
-fn start_pair(mode: &[u8], observer: Option<abi::Handle>) -> Pair {
-    let service = loader::boot_program("linux-server").expect("Linux service in initramfs");
+fn start_pair(server: &str, mode: &[u8], observer: Option<abi::Handle>) -> Pair {
+    let service = loader::boot_program(server).expect("Linux service in initramfs");
     let launcher = loader::boot_program("linux-launcher").expect("Linux launcher in initramfs");
     let boot = objects::boot_handles().expect("boot handles");
     let (service_channel, launcher_channel) = objects::with_objects(|arena, kernel| {
@@ -133,7 +162,7 @@ fn start_pair(mode: &[u8], observer: Option<abi::Handle>) -> Pair {
     }
     let service = process::spawn_named_moving(
         ProgramImage::Elf(service),
-        Name::new("linux-server").expect("service name"),
+        Name::new(server).expect("service name"),
         (service_channel, &service_grants, mode),
     )
     .expect("spawn Linux service");
@@ -160,16 +189,18 @@ fn join_pair(pair: Pair) -> (UserReturn, UserReturn) {
     (launcher, service)
 }
 
+#[cfg(feature = "test-linux-probe")]
 fn observer(mode: &[u8]) -> (Pair, Proxy, abi::Handle) {
     let (test, program) = ipc::kernel_pair().expect("observer channel");
     let (proxy, handles) = Proxy::new(&[(test, SYNC)]);
     let endpoint = *handles.first().expect("observer endpoint");
-    let pair = start_pair(mode, Some(program));
+    let pair = start_pair("linux-server", mode, Some(program));
     objects::close_kernel_handle(test).expect("close kernel test endpoint");
     objects::close_kernel_handle(program).expect("close kernel program endpoint");
     (pair, proxy, endpoint)
 }
 
+#[cfg(feature = "test-linux-probe")]
 fn check_ended_vm() {
     let (pair, mut proxy, monitor) = observer(b"vm-ended");
     let mut guest = None;
@@ -200,6 +231,7 @@ fn check_ended_vm() {
     );
 }
 
+#[cfg(feature = "test-linux-probe")]
 fn check_worker_join() {
     let (pair, mut proxy, monitor) = observer(b"join-worker");
     let service_slot = process::thread_slot(pair.service).expect("service thread");
@@ -220,6 +252,7 @@ fn check_worker_join() {
     );
 }
 
+#[cfg(feature = "test-linux-probe")]
 fn check_repeats() {
     let (pair, mut proxy, monitor) = observer(b"repeat");
     let service = behind(pair.service);
@@ -263,14 +296,17 @@ fn check_repeats() {
     );
 }
 
+#[cfg(feature = "test-linux-probe")]
 fn is_channel_wait(block: Block) -> bool {
     matches!(block, Block::Message { .. })
 }
 
+#[cfg(feature = "test-linux-probe")]
 fn behind(handle: abi::Handle) -> ObjectId {
     objects::with_objects(|_, kernel| kernel.resolve(handle).expect("process handle").2)
 }
 
+#[cfg(feature = "test-linux-probe")]
 fn handle_count(id: ObjectId) -> usize {
     objects::with_objects(|arena, _| {
         process::process_ref(arena, id)

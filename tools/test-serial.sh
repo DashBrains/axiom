@@ -197,6 +197,8 @@ readonly x86_session_table=(
     'exceptions-10|self|step|-|-|-|boot 10: fault-port authority, report ordering, retries, and teardown'
     'tickets|self|batch|-|-|-|foreign processes: start reports, 100 int 0x80 and 100 syscall calls, alternating threads, page faults, separate launcher, server teardown, and legacy wait'
     'linux-probe|self|batch|-|linux-probe|-|a ring-3 Linux launcher, service and owned guest'
+    'linux-applets|self|batch|-|linux-applets|-|four pinned BusyBox applet cases'
+    'linux-startup|self|batch|-|linux-startup|-|owned Linux entry, auxiliary vector, TLS and raw exit probe'
     'tickets-negative|self|batch|-|-|-|foreign process permissions, no-handle refusals, space limits, register bounds, and trap matrix'
     'cpu-start|self|step|-|-|-|one CPU and return of unused startup frames'
     'cpu-start-2|self|step|-|-|-|two CPUs and a nudge with the secondary timer masked'
@@ -382,6 +384,7 @@ fi
 qemu_pid=""
 watchdog_pid=""
 peer_pid=""
+private_fixture_disk=""
 stop_background() {
     if [[ -n "$watchdog_pid" ]]; then
         pkill -P "$watchdog_pid" 2>/dev/null || true
@@ -392,6 +395,10 @@ stop_background() {
     if [[ -n "$qemu_pid" ]]; then
         kill "$qemu_pid" 2>/dev/null || true
         qemu_pid=""
+    fi
+    if [[ -n "$private_fixture_disk" ]]; then
+        rm -f "$private_fixture_disk"
+        private_fixture_disk=""
     fi
 }
 trap stop_background EXIT
@@ -631,9 +638,25 @@ run_qemu() {
         fi
     fi
     data_disk_args=()
-    if [[ "$session_disk" != - ]]; then
-        attach_data_disk "$image"
-    fi
+    case "$session_disk" in
+        linux-*)
+            local fixture_status=0
+            private_fixture_disk="target/test-disk-$case.img"
+            rm -f "$private_fixture_disk"
+            attach_data_disk "$image" || fixture_status=$?
+            if ((fixture_status != 0)); then
+                stop_background
+                if [[ "$session_disk" == linux-applets ]] && ((fixture_status == 3)); then
+                    fail_case "BusyBox fixture unavailable"
+                else
+                    fail_case "could not prepare Linux fixture disk (status $fixture_status)"
+                fi
+                return 0
+            fi
+            ;;
+        -) ;;
+        *) attach_data_disk "$image" ;;
+    esac
     prepare_firmware_vars "target/test-${log_arch}ovmf-vars-$session.fd"
     prepare_boot_drive "$arch" "$image"
 
@@ -1851,14 +1874,20 @@ check_case() {
             expect_lines '^test tickets: 11 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
-        linux-probe)
+        linux-probe | linux-applets | linux-startup)
+            local count
+            case "$case" in
+                linux-probe) count=35 ;;
+                linux-applets) count=4 ;;
+                linux-startup) count=2 ;;
+            esac
             expect_status "$status_success"
-            expect_lines '^linux-probe: .* ok$' 34
-            expect_lines '^test linux-probe: 34 checks passed$' 1
+            expect_lines "^$case: .* ok$" "$count"
+            expect_lines "^test $case: $count checks passed$" 1
             expect_lines 'KERNEL PANIC' 0
             if ! tr -d '\r' <"$log" | awk '/^LINUX_FRAME /' |
-                cmp -s tests/compatibility/linux/probe.expected.frames -; then
-                fail_case "Linux probe frames differ from the reference"
+                cmp -s "tests/compatibility/linux/${case#linux-}.expected.frames" -; then
+                fail_case "Linux ${case#linux-} frames differ from the reference"
             fi
             ;;
         tickets-negative)
@@ -2403,7 +2432,7 @@ run_session() {
 
     echo "[$session] booting $image (timeout ${timeout_secs}s)" >&2
     run_qemu "$image"
-    if [[ "$session_drive" == screen ]] && ((case_failed)); then
+    if [[ "$session_drive" == screen || "$session_disk" == linux-* ]] && ((case_failed)); then
         return 0
     fi
     if ((timed_out)); then

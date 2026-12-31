@@ -45,28 +45,13 @@ pub struct RunOptions {
     pub deadline: Deadline,
 }
 
-/// A private launcher channel whose write-only fault-port copy has been sent.
-pub struct Offered {
-    port: OwnedHandle,
-    launcher: OwnedHandle,
-}
-
-impl Offered {
-    /// Offers a port before the service is ready to receive. One start report
-    /// can wait on the port until the handoff is accepted.
-    ///
-    /// # Errors
-    ///
-    /// Returns the fault-port creation or channel send error.
-    pub fn send(launcher: OwnedHandle) -> Result<Self, AxiomError> {
-        let port = fault_port_create()?;
-        send_port(&port, &launcher)?;
-        Ok(Self { port, launcher })
-    }
-
-    pub const fn launcher(&self) -> &OwnedHandle {
-        &self.launcher
-    }
+fn send_port(port: &OwnedHandle, launcher: &OwnedHandle) -> Result<(), AxiomError> {
+    let mut offer = port.duplicate(Rights::WRITE | Rights::TRANSFER)?;
+    channel_send(
+        launcher,
+        PORT_OFFER,
+        &mut [MessageTransfer::Move(&mut offer, Rights::WRITE)],
+    )
 }
 
 /// Serves one guest, releasing its resources and observing its final outcome
@@ -81,51 +66,7 @@ pub fn serve(
     handler: impl Handler,
     options: RunOptions,
 ) -> Result<GuestOutcome, AxiomError> {
-    let port = fault_port_create()?;
-    run(
-        Launch::Offer(Offered { port, launcher }),
-        handler,
-        options.deadline,
-    )
-}
-
-/// Serves a guest whose port has already been offered.
-///
-/// # Errors
-///
-/// Returns the native setup, wait, or transport error if the run cannot be
-/// started or driven to settlement.
-pub fn serve_offered(
-    offered: Offered,
-    handler: impl Handler,
-    options: RunOptions,
-) -> Result<GuestOutcome, AxiomError> {
-    run(Launch::Offered(offered), handler, options.deadline)
-}
-
-enum Launch {
-    Offer(Offered),
-    Offered(Offered),
-}
-
-fn send_port(port: &OwnedHandle, launcher: &OwnedHandle) -> Result<(), AxiomError> {
-    let mut offer = port.duplicate(Rights::WRITE | Rights::TRANSFER)?;
-    channel_send(
-        launcher,
-        PORT_OFFER,
-        &mut [MessageTransfer::Move(&mut offer, Rights::WRITE)],
-    )
-}
-
-fn run(
-    launch: Launch,
-    handler: impl Handler,
-    deadline: Deadline,
-) -> Result<GuestOutcome, AxiomError> {
-    let send_offer = matches!(launch, Launch::Offer(_));
-    let (Launch::Offer(Offered { port, launcher }) | Launch::Offered(Offered { port, launcher })) =
-        launch;
-    let port = Arc::new(port);
+    let port = Arc::new(fault_port_create()?);
     let receiver = Arc::clone(&port);
     let (local, remote) = channel_create(1, 0)?;
     let mailbox = Arc::new(Mutex::new(Mailbox::default()));
@@ -147,9 +88,9 @@ fn run(
 
     let launcher = Launcher {
         endpoint: launcher,
-        offer: send_offer.then_some(port.as_ref()),
+        port: port.as_ref(),
     };
-    let result = control.run(launcher, deadline);
+    let result = control.run(launcher, options.deadline);
     let settlement = control.settle_targets();
     drop(control);
     let joined = worker.join();
@@ -168,7 +109,7 @@ fn run(
 
 struct Launcher<'a> {
     endpoint: OwnedHandle,
-    offer: Option<&'a OwnedHandle>,
+    port: &'a OwnedHandle,
 }
 
 struct Control {
@@ -189,11 +130,11 @@ struct Watches {
 impl Control {
     fn run(
         &mut self,
-        Launcher { endpoint, offer }: Launcher<'_>,
+        Launcher { endpoint, port }: Launcher<'_>,
         deadline: Deadline,
     ) -> Result<GuestOutcome, AxiomError> {
         // Reserve the worker and its waitable handle before the launcher can start.
-        receive(&self.link.channel, (&mut [0], &mut []), deadline)?;
+        receive(&self.link.channel, (&mut [0], &mut []), Deadline::NEVER)?;
         let thread = self
             .link
             .mailbox
@@ -201,14 +142,16 @@ impl Control {
             .thread
             .take()
             .ok_or(AxiomError::InvalidHandle)?;
-        if let Some(port) = offer {
-            match send_port(port, &endpoint) {
-                Err(AxiomError::PeerClosed) => {
-                    self.step(LifecycleEvent::LauncherLost)?;
-                    return self.outcome.ok_or(AxiomError::InvalidArgument);
-                }
-                result => result?,
+        if deadline.has_passed() {
+            self.timeout_handoff()?;
+            return self.outcome.ok_or(AxiomError::InvalidArgument);
+        }
+        match send_port(port, &endpoint) {
+            Err(AxiomError::PeerClosed) => {
+                self.step(LifecycleEvent::LauncherLost)?;
+                return self.outcome.ok_or(AxiomError::InvalidArgument);
             }
+            result => result?,
         }
 
         self.handoff(endpoint, deadline)?;
@@ -232,16 +175,18 @@ impl Control {
         self.outcome.ok_or(AxiomError::InvalidArgument)
     }
 
+    fn timeout_handoff(&mut self) -> Result<(), AxiomError> {
+        self.step(LifecycleEvent::AdminEnd(AdminEndCause::Timeout))?;
+        self.step(LifecycleEvent::LauncherLost)
+    }
+
     fn handoff(&mut self, launcher: OwnedHandle, deadline: Deadline) -> Result<(), AxiomError> {
         // Drain a whole ABI message so even malformed offers reveal their handles.
         let mut bytes = [0; MESSAGE_BYTES];
         let mut received = [const { None }; MESSAGE_HANDLES];
         let message = match receive(&launcher, (&mut bytes, &mut received), deadline) {
             Err(AxiomError::PeerClosed) => return self.step(LifecycleEvent::LauncherLost),
-            Err(AxiomError::TimedOut) => {
-                self.step(LifecycleEvent::AdminEnd(AdminEndCause::Timeout))?;
-                return self.step(LifecycleEvent::LauncherLost);
-            }
+            Err(AxiomError::TimedOut) => return self.timeout_handoff(),
             result => result?,
         };
         let prepared = if message.handles == 2 {
@@ -371,9 +316,8 @@ impl Control {
                 continue;
             }
 
-            let end = process_end(process);
-            let settled = wait_settled(process);
-            result = result.and(end).and(settled);
+            let settled = process_end(process).and_then(|()| wait_settled(process));
+            result = result.and(settled);
         }
         result
     }

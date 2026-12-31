@@ -105,6 +105,11 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
         run: tools/ci.sh qemu "$SHARD/3"
+      - name: Remove private Linux fixtures before saving caches
+        if: always()
+        run: |
+          rm -rf target/linux-reference
+          rm -f target/test-disk-linux-applets.img
       - name: Upload serial logs
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -153,6 +158,11 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
         run: tools/ci.sh qemu-release "$SHARD/3"
+      - name: Remove private Linux fixtures before saving caches
+        if: always()
+        run: |
+          rm -rf target/linux-reference
+          rm -f target/test-disk-linux-applets.img
       - name: Upload serial logs
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

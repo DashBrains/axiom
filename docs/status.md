@@ -1,5 +1,78 @@
 # Axiom status
 
+## M43 Linux compatibility, steps 9 and 10
+
+Complete. Four pinned BusyBox cases and two runs of an owned startup
+PIE match their Linux reference frames. The kernel checks resource and
+wait registration counts after every guest.
+
+Changed files
+
+- `tests/compatibility/linux/` adds the startup probe, recipe and
+  Linux frame vector. The probe reports entry stack, auxiliary vector,
+  FS base and raw exit properties. The applet and write-exit vectors
+  are unchanged.
+- `tests/kernel/linux-launcher/` selects the executable, recipe and
+  load bias. `tests/kernel/linux-server/` adds the comparison entry
+  point and shares the fixture tree, VM ledger setup and frame writer
+  with the owned probe test.
+- `system/linux/server/` offers the port after worker readiness,
+  reports an expired run deadline as a timeout and waits for
+  settlement after a successful process end request. The launcher
+  tests loss of the acceptance reader through a write-only duplicate.
+  The probe's VM case exercises reservation, mapping into a
+  reservation and unmapping.
+- `kernel/Cargo.toml` and `kernel/src/` add the two test cases and
+  constrain their foreign-process authority to the named test programs.
+- `tools/` and `.github/workflows/ci.yml` build the test programs,
+  attach read-only data disks, compare serial frames and remove the
+  private fixture before CI saves caches. The forwarding ADR,
+  behavior matrix, guides, invariants and READMEs describe the cases.
+  No new dependency or kernel ABI was added.
+
+Decisions and limits
+
+- The startup cases use PIE biases 0x400000 and 0x800000. Linux
+  chooses its own addresses. The probe compares properties of
+  addresses and entropy at the point of observation.
+- The four Axiom applet runs made 10, 23, 12 and 6 guest syscalls,
+  in recipe order. The Linux counts are 10, 21, 12 and 6. Axiom's
+  profile omits the vDSO, so `ls` tries `clock_gettime` and
+  `gettimeofday`. Both return `ENOSYS` and the frames match.
+- On QEMU 11.1.2 with one x86-64 vCPU, release, single-threaded TCG
+  and `-icount shift=0,sleep=off`, one echo run took 1,600,952
+  instructions from the foreign thread-start trap to the service
+  observing settlement. Its six-byte write took 104,878 instructions
+  from the trap to the resumed instruction.
+- BusyBox stays in private local or job scratch. CI still fetches on
+  a cache miss. Shared Rust caches and uploaded artifacts exclude
+  the binary and disk. The probe and startup comparisons execute
+  independently of that fetch.
+
+Verification
+
+- `/bin/bash tools/ci.sh checks` passed layout, formatting,
+  ShellCheck, Cargo metadata and policy, workspace and per-case
+  Clippy, host tests, release image, instruction checks and notices.
+- `AXIOM_NET_PORT=50161 /bin/bash tools/test-serial.sh linux-probe linux-applets linux-startup tickets`
+  and the same command with `--release` passed on QEMU 11.1.2.
+  All boots exited 33. The legacy Linux probe ran 35 checks.
+  `linux-applets` also passed on QEMU 8.2.2 on one vCPU.
+- The standalone frame comparator matched the extracted serial
+  streams for `probe`, `applets` and `startup`.
+  `/bin/bash tools/ci.sh linux-reference` passed all 20 Python tests
+  and matched the exact Linux frames for all three suites.
+- Fourteen wrong changes in a source copy triggered their intended
+  failures. A simulated fixture outage failed `linux-applets` before
+  boot and `linux-probe` still passed. The copy was removed.
+- The six-byte write probe replay reproduced 103,195 instructions on
+  the earlier service. The three highest instruction counts were in
+  the IPC free-handle-slot scan, user page-table lookup and wait
+  resumption. The source copy was removed.
+- `git diff --check` passed.
+
+The Linux I/O and VM probe step is unstarted.
+
 ## M43 Linux compatibility, steps 7 and 8
 
 Complete for the owned probe. A ring-3 launcher checks the Linux ELF

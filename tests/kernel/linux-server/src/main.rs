@@ -8,7 +8,6 @@ extern crate alloc;
 use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 use core::time::Duration;
 use linux_core::Errno;
 use linux_core::calls::{
@@ -18,8 +17,11 @@ use linux_core::files::{ByteSink, CaptureSinks, FixtureTree, OutputStream};
 use linux_core::guest_memory::{GuestCopyError, GuestMemory};
 use linux_core::lifecycle::{EndCause, ExitStatus, FaultSource, GuestOutcome, TransportFailure};
 use linux_core::memory::{GuestAddr, MemoryLedger, VmEffect, VmExecError, VmExecutor};
-use linux_probe_fixture::{FAULT_PROBE_ENTRY, REPEATS, read_program, read_register_probe, recipe};
-use linux_server::{GuestAccess, Handler, Offered, RunOptions, serve, serve_offered};
+use linux_probe_fixture::{
+    FAULT_PROBE_ENTRY, REPEATS, check_image, emit, ledger, read_program, read_register_probe,
+    recipe, tree,
+};
+use linux_server::{GuestAccess, Handler, RunOptions, serve};
 use user_runtime::abi::channel::ENDPOINT_RIGHTS;
 use user_runtime::abi::conditions::Conditions;
 use user_runtime::abi::memory::AddressSpaceInfo;
@@ -75,7 +77,7 @@ fn serve_probe(
     } else {
         read_program(root)?
     };
-    let files = probe::tree(&recipe().map_err(|_| AxiomError::InvalidImage)?, &image)?;
+    let files = tree(&recipe().map_err(|_| AxiomError::InvalidImage)?, &image)?;
     let state = GuestState::new(GuestConfig::new(files.initial_cwd()))
         .map_err(|_| AxiomError::OutOfMemory)?;
     let output = Arc::new(Mutex::new(CaptureSinks::new(16_384, 16_384)));
@@ -100,20 +102,12 @@ fn serve_probe(
     } else {
         Duration::from_secs(10)
     };
-    let options = RunOptions {
-        deadline: Deadline::after(duration),
-    };
-    let result = if mode == b"during-handoff" {
-        let offered = Offered::send(launcher)?;
-        object_wait(
-            offered.launcher().as_handle()?,
-            Conditions::CLOSED,
-            options.deadline,
-        )?;
-        serve_offered(offered, handler, options)
+    let deadline = if mode == b"expired-deadline" {
+        Deadline::PASSED
     } else {
-        serve(launcher, handler, options)
+        Deadline::after(duration)
     };
+    let result = serve(launcher, handler, RunOptions { deadline });
     if mode == b"guest-fault"
         && matches!(
             result,
@@ -145,7 +139,9 @@ fn serve_probe(
         b"wrong-label" => GuestOutcome::TransportFailed(TransportFailure::LabelMismatch),
         b"worker-lost" => GuestOutcome::TransportFailed(TransportFailure::WorkerLost),
         b"external-end" | b"vm-ended" | b"void-answer" => GuestOutcome::Ended(EndCause::External),
-        b"deadline" | b"call-deadline" => GuestOutcome::Ended(EndCause::Timeout),
+        b"deadline" | b"expired-deadline" | b"call-deadline" => {
+            GuestOutcome::Ended(EndCause::Timeout)
+        }
         b"ledger-broken" => GuestOutcome::TransportFailed(TransportFailure::HandlerAbort),
         b"answer-rejected" => GuestOutcome::TransportFailed(TransportFailure::AnswerRejected),
         _ => GuestOutcome::Exited(ExitStatus::new(37)),
@@ -157,36 +153,9 @@ fn serve_probe(
     if mode.is_empty()
         && let Ok(GuestOutcome::Exited(status)) = result
     {
-        emit(console, &output.lock(), status)?;
+        emit(console, ("write-exit", status), &output.lock())?;
     }
     Ok(())
-}
-
-fn emit(console: Handle, output: &CaptureSinks, status: ExitStatus) -> Result<(), AxiomError> {
-    let mut sequence = 0;
-    for (stream, bytes) in [
-        ("out", output.stdout.bytes()),
-        ("err", output.stderr.bytes()),
-    ] {
-        for chunk in bytes.chunks(128) {
-            let mut frame =
-                format!("LINUX_FRAME case=write-exit stream={stream} seq={sequence} hex=");
-            for byte in chunk {
-                write!(frame, "{byte:02x}").map_err(|_| AxiomError::Io)?;
-            }
-            frame.push('\n');
-            write_all(console, frame.as_bytes())?;
-            sequence += 1;
-        }
-    }
-    write_all(
-        console,
-        format!(
-            "LINUX_FRAME case=write-exit stream=result seq={sequence} hex=00{:02x}\n",
-            status.code()
-        )
-        .as_bytes(),
-    )
 }
 
 struct Capture(Arc<Mutex<CaptureSinks>>);
@@ -236,7 +205,7 @@ impl Handler for Probe {
             return Err(AxiomError::OutOfMemory);
         }
         let bytes = core::mem::take(&mut self.image);
-        self.ledger = Some(probe::ledger(&bytes, bounds)?);
+        self.ledger = Some(ledger(&check_image(&bytes)?, bounds)?);
         Ok(())
     }
 
