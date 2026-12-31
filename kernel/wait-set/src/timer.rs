@@ -23,8 +23,7 @@ pub struct Timer {
 impl Timer {
     /// How many times a timer that is due has been due at the time `now`.
     pub(crate) const fn times(self, now: u64) -> u64 {
-        // Only a clock that has reached its last value can have one time more.
-        self.passed_periods(now).saturating_add(1)
+        self.passed_periods(now) + 1
     }
 
     /// The timer after a report at the time `now`. Its next time is on the grid of
@@ -44,8 +43,10 @@ impl Timer {
         }
     }
 
-    /// The whole periods from the time at which it was due until `now`.
+    /// The whole periods from the time at which it was due until `now`. All ones is no
+    /// time of a timer, also not when the clock has reached it.
     const fn passed_periods(self, now: u64) -> u64 {
+        let now = if now == NEVER { NEVER - 1 } else { now };
         match now.saturating_sub(self.due).checked_div(self.period) {
             Some(periods) => periods,
             None => 0,

@@ -705,33 +705,6 @@ pub fn receive(
     Ok((length, count))
 }
 
-/// Blocks until one of `endpoints` (at most `abi::channel::MAX_WAIT`) has
-/// a message or has lost its peer, and returns its index.
-///
-/// `timeout` is in ticks: `abi::channel::FOREVER` for none, 0 to poll.
-///
-/// # Errors
-///
-/// `TimedOut` after `timeout` ticks; `InvalidArgument` for no endpoints or
-/// more than `MAX_WAIT`.
-pub fn wait_any(endpoints: &[Handle], timeout: u64) -> Result<usize, AxiomError> {
-    if endpoints.is_empty() || endpoints.len() > abi::channel::MAX_WAIT {
-        return Err(AxiomError::InvalidArgument);
-    }
-
-    let mut raw_handles = [0u32; abi::channel::MAX_WAIT];
-    for (slot, handle) in raw_handles.iter_mut().zip(endpoints) {
-        *slot = handle.to_raw();
-    }
-
-    let index = syscall(
-        syscall::WAIT_ANY,
-        [address(&raw_handles), word(endpoints.len()), timeout, 0, 0],
-    )?;
-
-    count_from(index)
-}
-
 /// Hands one Ethernet frame to the network device.
 ///
 /// # Errors
@@ -747,7 +720,7 @@ pub fn net_send(device: Handle, frame: &[u8]) -> Result<(), AxiomError> {
 }
 
 /// Copies the oldest received frame into `buffer`; returns its length, or
-/// `None` if none has arrived (wait with [`wait_any`]).
+/// `None` if none has arrived (wait with a [`WaitSet`]).
 ///
 /// # Errors
 ///
@@ -783,8 +756,8 @@ pub fn net_info(device: Handle) -> Result<abi::net::Info, AxiomError> {
 }
 
 /// Timer ticks since boot (100 per second), for the program's own deadlines.
-/// The times for [`sleep`] and [`wait_any`] are relative, and the other calls
-/// that wait take a [`Deadline`].
+/// The time for [`sleep`] is relative, and the other calls that wait take a
+/// [`Deadline`].
 pub fn ticks() -> u64 {
     syscall(syscall::TICKS, [0; 5]).unwrap_or(0)
 }

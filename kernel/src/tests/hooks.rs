@@ -4,7 +4,11 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
-#[cfg(feature = "thread-hooks")]
+#[cfg(any(
+    feature = "test-netd",
+    feature = "test-services",
+    feature = "thread-hooks"
+))]
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -30,7 +34,11 @@ use crate::objects::{self, Object};
 use crate::process;
 #[cfg(feature = "thread-hooks")]
 use crate::process::UserReturn;
-#[cfg(feature = "thread-hooks")]
+#[cfg(any(
+    feature = "test-netd",
+    feature = "test-services",
+    feature = "thread-hooks"
+))]
 use crate::scheduler::clock;
 use crate::scheduler::{self, Block, ThreadState};
 use crate::synchronization::{Lock, LockName};
@@ -82,6 +90,8 @@ pub(super) fn arm(rounds: usize, action: impl FnOnce() + Send + 'static) {
 /// Called by the copy loop after each round, with no lock held.
 pub(crate) fn after_round() {
     ROUNDS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(any(feature = "test-netd", feature = "test-services"))]
+    HeldThread::hold();
     let due = {
         let mut hook = HOOK.lock();
         if let Some(hook) = hook.as_mut() {
@@ -91,6 +101,57 @@ pub(crate) fn after_round() {
     };
     if let Some(hook) = due {
         (hook.action)();
+    }
+}
+
+#[cfg(any(feature = "test-netd", feature = "test-services"))]
+static HELD_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// Whether that thread is between two rounds now.
+#[cfg(any(feature = "test-netd", feature = "test-services"))]
+static IS_HELD: AtomicBool = AtomicBool::new(false);
+
+/// A user thread that stops after each round of its system calls. A drop lets it
+/// run again.
+#[cfg(any(feature = "test-netd", feature = "test-services"))]
+pub(super) struct HeldThread(());
+
+#[cfg(any(feature = "test-netd", feature = "test-services"))]
+impl HeldThread {
+    /// The thread in `slot` stops after its next round, which can be a while.
+    pub(super) fn new(slot: usize) -> Self {
+        IS_HELD.store(false, Ordering::Relaxed);
+        HELD_SLOT.store(slot, Ordering::Relaxed);
+        Self(())
+    }
+
+    /// Lets the thread go on until it is after its next round.
+    pub(super) fn step(&self) {
+        IS_HELD.store(false, Ordering::Relaxed);
+        let end = clock::ticks() + 500;
+        while !IS_HELD.load(Ordering::Relaxed) {
+            assert!(clock::ticks() < end, "the thread makes no call");
+            scheduler::kernel_yield();
+        }
+    }
+
+    /// Stops the current thread if it is the chosen one.
+    fn hold() {
+        let is_chosen = || HELD_SLOT.load(Ordering::Relaxed) == scheduler::current_slot();
+        if !is_chosen() {
+            return;
+        }
+
+        IS_HELD.store(true, Ordering::Relaxed);
+        while is_chosen() && IS_HELD.load(Ordering::Relaxed) {
+            scheduler::yield_now();
+        }
+    }
+}
+
+#[cfg(any(feature = "test-netd", feature = "test-services"))]
+impl Drop for HeldThread {
+    fn drop(&mut self) {
+        HELD_SLOT.store(usize::MAX, Ordering::Relaxed);
     }
 }
 

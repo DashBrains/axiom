@@ -105,6 +105,8 @@ mod fs_negative;
 pub(crate) mod futex;
 #[cfg(feature = "test-handles")]
 mod handles;
+#[cfg(any(feature = "test-netd", feature = "test-services"))]
+mod held_service;
 #[cfg(feature = "user-page-hooks")]
 pub(crate) mod hooks;
 #[cfg(any(feature = "test-http", feature = "test-https"))]

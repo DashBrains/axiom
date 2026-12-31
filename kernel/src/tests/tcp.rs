@@ -477,10 +477,10 @@ fn open_status(p: &mut Proxy, control: Handle) -> Status {
         .status
 }
 
-/// Waits until the service holds only its connect endpoint, the device,
-/// and the channel of the case's own client.
+/// Waits until the service holds only its connect endpoint, the device, its
+/// wait set, and the channel of the case's own client.
 fn await_visitor_gone() {
-    await_handle_count(services::process(Service::Network).expect("netd"), 3);
+    await_handle_count(services::process(Service::Network).expect("netd"), 4);
 }
 
 /// A program opens two streams with the two ends of one channel, to a
@@ -514,8 +514,9 @@ fn both_ends(c: &mut Checks, p: &mut Proxy, session: Session) {
 fn two_services(c: &mut Checks, p: &mut Proxy, session: Session) {
     assert!(matches!(services::start(Service::Counting), Ok(true)));
     let counting = services::process(Service::Counting).expect("wcd");
-    // The service holds its connect endpoint and its address space.
-    let idle_handles = 2;
+    // The service holds its connect endpoint, its address space, and its wait
+    // set.
+    let idle_handles = 3;
     await_handle_count(counting, idle_handles);
 
     let Visitor {

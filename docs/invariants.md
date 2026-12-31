@@ -1724,8 +1724,19 @@ host tests check N7.
   attempts one correlated reply for each valid request by its deadline.
   If the reply cannot be queued, it drops that client. A failed device
   normally answers `DeviceFailed`. If an interrupted OPEN may have already
-  reached the remote host, it answers `OutcomeUnknown`. The failed device
-  leaves the wait set and the service probes it once a second.
+  reached the remote host, it answers `OutcomeUnknown`.
+  - The service has one wait set for as long as it runs. A source that must not be read
+    now has a paused entry: a client with a request in progress, a connection whose send
+    buffer has no room for a full message, and a failed device, which the service probes
+    once a second. The change of the state changes the entry. A client or a connection that
+    is dropped closes its channel, and the entry goes with the handle (W2). So nothing that
+    the service does not handle keeps it awake.
+  - Each turn does the work that depends on time and then handles each source that is ready
+    once: one message of a client or a connection, one new client, and at most 16 frames. So a
+    client that always has a request ready holds up the others for a turn at most.
+  - An event counts only for the entry number that it names. If an earlier event of the
+    same wait has ended its client or connection, it is ignored, also if a new one has the
+    place already.
 - **N4 — Configuration and names come only from matching, valid
   answers.**
   - A DHCP reply counts only for the current transaction ID and our

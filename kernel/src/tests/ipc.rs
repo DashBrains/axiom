@@ -47,6 +47,9 @@ const READ: u64 = Rights::READ.bits() as u64;
 const DUP: u64 = Rights::DUPLICATE.bits() as u64;
 /// Ticks a blocked receiver must stay off the CPU.
 const QUIET_TICKS: u64 = 10;
+/// Handles of the service without a client: its connect endpoint, its address space,
+/// and its wait set.
+const IDLE_HANDLES: usize = 3;
 
 fn channels() -> usize {
     objects::stats().live(ObjectKind::Channel)
@@ -350,9 +353,9 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
 
     let owner = services::process(Service::Counting).expect("service process");
     p.close(client).expect("close client");
-    super::service_ipc::await_handle_count(owner, 2);
+    super::service_ipc::await_handle_count(owner, IDLE_HANDLES);
     c.check("the service releases its connection when the client closes")
-        .equals(super::service_ipc::handle_count(owner), 2);
+        .equals(super::service_ipc::handle_count(owner), IDLE_HANDLES);
 
     let leaving = connect(&mut p, entry);
     let file = p
@@ -361,9 +364,9 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
     p.send_native(leaving, &request, &[moving(file, Rights::READ)])
         .expect("request");
     p.close(leaving).expect("close before taking reply");
-    super::service_ipc::await_handle_count(owner, 2);
+    super::service_ipc::await_handle_count(owner, IDLE_HANDLES);
     c.check("the service releases the request when the client leaves early")
-        .equals(super::service_ipc::handle_count(owner), 2);
+        .equals(super::service_ipc::handle_count(owner), IDLE_HANDLES);
 
     let (mut faulting, handles) = current(&[(
         services::connect(Service::Counting).expect("entry"),
@@ -377,9 +380,9 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
         abi::process::ExitStatus::Faulted(14),
     );
     drop(faulting);
-    super::service_ipc::await_handle_count(owner, 2);
+    super::service_ipc::await_handle_count(owner, IDLE_HANDLES);
     c.check("the service releases a faulted client's connection")
-        .equals(super::service_ipc::handle_count(owner), 2);
+        .equals(super::service_ipc::handle_count(owner), IDLE_HANDLES);
 
     let client = connect(&mut p, entry);
     c.check("service death ends a committed request with OutcomeUnknown")

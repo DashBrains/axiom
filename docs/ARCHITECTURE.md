@@ -292,7 +292,7 @@ ABI 1.13 adds timers to the sets. A timer is an entry that names a time of the m
 period instead of an object. Its event says how many times it was due since the last one. Each set has a
 heap of its timers by deadline, in memory that it takes when it is made. A thread that waits parks
 until the first timer at the latest, and then moves the timers that are due to the back of the ready
-list itself. So the kernel has no list of all timers, and the timer interrupt only counts a tick.
+list itself. So the kernel has no list of all timers, and the timer interrupt does nothing for them.
 [Timers](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#timers)
 
 ABI 1.14 adds `device_start`, `device_stop`, and `device_config_read`. The process that starts a
@@ -306,7 +306,7 @@ get interrupts yet, so decoding and bus mastering stay off.
 [Teardown](adr/0060-device-access-from-user-space.md#teardown)
 
 `wait_any` watches up to eight read handles on channels or the network device. It takes
-ticks from now.
+ticks from now. The kernel keeps it for programs of version 1.0, and the runtime does not offer it.
 [Handles and messages](adr/0046-handles-and-messages.md)
 
 `protocols/kernel-abi` defines the raw ABI. `runtime/native` wraps it for
@@ -318,7 +318,7 @@ requests. The protocols share allocation-free encoders and
 decoders from `protocols/wire`. The network protocol is 2.0. File-only
 counting clients propose 2.0. A counting client that proposes 2.1 can
 send a read-only grant of up to 1 MiB of shared memory in a single request.
-The counting service rotates among ready client channels.
+Both services wait with one wait set, which reports ready clients in turn.
 See [ADR 0043](adr/0043-service-message-format.md).
 Shared ABI and protocol types have an explicit representation where callers
 consume their layouts. They stay independent of private kernel structures.
