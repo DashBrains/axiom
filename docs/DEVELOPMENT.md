@@ -186,11 +186,12 @@ process. `cargo test -p process-builder` checks the ELF plan, validation order,
 and how the record fits in memory.
 
 Run `tools/test-serial.sh tickets tickets-negative` to exercise foreign
-processes in ABI 1.24. `tickets` runs ring-3 programs (`foreign-service` and
+processes and ticketed memory copies in ABI 1.25. `tickets` runs ring-3 programs (`foreign-service` and
 `foreign-launcher`, binaries of `user-threadtest`) to serve a foreign child's
 start, 100 `int 0x80` system calls, a page fault, vector and base preservation,
 a second thread in the running child, a second child started from the first's
-registers, and separate launcher-to-service handoff. It also checks server
+registers, and separate launcher-to-service handoff. The service reads a child's
+write buffer through the ticket and writes back a result the child checks. It also checks server
 death across six lifecycle stages, a closed port with a held reaper, a server
 waiting for a held foreign child with zero reaper steps, server or port closure
 between the two holds of `process_create`, server chains, `OUTLIVE_HANDLES`,
@@ -200,12 +201,18 @@ for `process_install`, `fault_bind`, `thread_start`, and `fault_answer`, wide
 foreign address limits and the 515-table budget, and the trap matrix across
 `syscall`, `int 0x80`, `sysenter`, `int3`, `int1`, another `int`, and a far
 call in both foreign and native processes with `TF`, `NT`, `AC`, and `DF` set,
-after `mov ss`, and from the last mapped bytes.
+after `mov ss`, and from the last mapped bytes. It checks copy refusal order,
+the 8,192-byte bound, all-or-nothing writes, overlapping aliases, changes in
+either address space, and invalidation of a ticket during a wait. Mapping changes
+settle before an absent-page request or refusal. The case checks refusal scope,
+the end of a waiting sibling, and two siblings copying in opposite directions.
 
-Measured at revision `85d64cd` on x86-64 QEMU 11.1.2 for the foreign-process
-paths in `tickets` (16,384-byte kernel stack):
+Measured on x86-64 QEMU 11.1.2 for foreign-process paths in `tickets`, at
+revision `85d64cd`, and in `tickets-negative` for the two copies, at revision
+`2a21297` (16,384-byte kernel stack). Debug figures include debug info
+unless noted.
 
-| Path | Debug stack bytes with debug info | Release stack bytes |
+| Path | Debug stack bytes | Release stack bytes |
 | --- | ---: | ---: |
 | `process_create` (foreign) | 9,720 | 2,416 |
 | `thread_create` (foreign) | 10,168 | 2,064 |
@@ -215,6 +222,8 @@ paths in `tickets` (16,384-byte kernel stack):
 | `report` (foreign fault) | 5,816 | 2,320 |
 | `fault_receive` | 9,928 | 2,384 |
 | `fault_answer` | 11,080 | 3,024 |
+| `fault_memory_read`, unaligned 8 KiB | 7,352 without debug info | 2,032 |
+| `fault_memory_write`, unaligned 8 KiB | 7,368 without debug info | 2,016 |
 
 ### Wide address-space checks
 

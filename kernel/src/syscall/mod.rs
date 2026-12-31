@@ -198,6 +198,8 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, Ca
         syscall::FAULT_BIND => Ok(fault::bind(process, arg0, arg1)?),
         syscall::FAULT_RECEIVE => fault::receive(process, [arg0, arg1, arg2, arg3]),
         syscall::FAULT_ANSWER => fault::answer(process, arg0, arg1),
+        syscall::FAULT_MEMORY_READ => fault::read_memory(process, [arg0, arg1, arg2, arg3, arg4]),
+        syscall::FAULT_MEMORY_WRITE => fault::write_memory(process, [arg0, arg1, arg2, arg3, arg4]),
         _ => Err(AxiomError::InvalidArgument.into()),
     }
 }
