@@ -566,7 +566,11 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   process handle. Kernel starts still use the kernel loader.
   `system/linux/core` owns host-tested `no_std` models for the Linux
   compatibility service: single-thread guest lifecycle and stop-hold
-  arbitration, and the guest virtual-memory ledger and native effect planner.
+  arbitration, the guest virtual-memory ledger and native effect planner,
+  version-1 fixture recipe validation and the read-only in-memory
+  `FileProvider`, open-file descriptions and descriptor tables, the bounded
+  guest-memory copy trait, x86-64 wire records (`stat`, `linux_dirent64`,
+  `iovec`), and x86-64 system-call decoding and dispatch.
   `system/device-manager/pci` owns PCI enumeration, the measurement of BARs,
   the validation and programming of message capabilities, the steps of a
   confirmed reset, and the checks before a function, its registers, or its

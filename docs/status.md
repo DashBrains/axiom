@@ -1,5 +1,87 @@
 # Axiom status
 
+## M43 Linux compatibility, step 4
+
+Complete. Extended `system/linux/core` (`linux-core`) with version-1 fixture
+recipe parsing, the `FileProvider` boundary and in-memory read-only
+`FixtureTree`, byte-path resolution with rooted `..`, open-file descriptions
+with access mode, byte offset and directory cursor, bounded descriptor and
+open-file tables with `FD_CLOEXEC`, the null device, stdout and stderr byte
+sinks, the 8,192-byte all-or-nothing `GuestMemory` copy trait, x86-64 Linux
+wire records (`stat`, `linux_dirent64`, `iovec`) with zeroed padding, and
+x86-64 Linux system-call decoding and synchronous dispatch for the first guest
+profile. `decode_syscall` enforces x86-64 register widths and rejects `int 0x80`,
+x32 numbers (bit 30), and unassigned numbers with `ENOSYS`. Both `GuestCopyError`
+and `CallOutcome` distinguish guest access refusal (`EFAULT`), confirmed target
+end (`TargetEnded`), and unconfirmed or broken ledger/copy state
+(`Abort(AbortReason)`).
+
+Changed files
+
+- `system/linux/core/src/errno.rs` expands `Errno` with the Linux x86-64 error
+  numbers returned by file and I/O calls.
+- `system/linux/core/src/memory.rs` adds `MemoryLedger::bounds` so
+  `arch_prctl(ARCH_SET_FS)` validates against the ledger's guest address limit
+  without duplicating bounds state.
+- `system/linux/core/src/guest_memory.rs` defines `GuestMemory` (1 to 8,192
+  bytes, all or nothing), `GuestCopyError`, page-boundary partial copy helpers,
+  and page-by-page guest C-string reading up to `PATH_MAX`.
+- `system/linux/core/src/records.rs` defines explicit-layout x86-64 `LinuxStat`
+  (144 bytes), `LinuxDirent64` (8-byte aligned), `LinuxIovec` (16 bytes), and
+  Linux ABI constants with zeroed padding.
+- `system/linux/core/src/recipe.rs` and `system/linux/core/src/recipe/tests.rs`
+  implement and test the bounded version-1 fixture recipe parser and validator.
+- `system/linux/core/src/files.rs` implements `FileProvider`, `FixtureTree`,
+  `resolve_path`, `FdTable`, `OpenFileDescription`, `ByteSink`, and
+  `BoundedSink`.
+- `system/linux/core/src/calls.rs`, `system/linux/core/src/calls/tests.rs`, and
+  `system/linux/core/src/lib.rs` implement syscall decoding, `GuestState`,
+  `CallContext`, `dispatch_syscall`, BusyBox applet replays against the expected
+  frame bytes and exit codes, per-call error precedence and table limit tests,
+  missing-page partial transfer tests, and a fixed-seed randomized differential
+  test against an independent simple I/O model.
+- `docs/ARCHITECTURE.md` and `docs/status.md` update crate ownership and record
+  verification.
+
+Decisions and limits
+
+- No external dependency was added (`linux-core` still depends only on `abi`).
+- `GuestState` owns one reusable 8,192-byte heap scratch buffer so 1,024-entry
+  `writev` descriptor snapshots finish in at most two guest copies without
+  large stack arrays.
+- `sendfile` rejects non-null explicit offsets and non-regular inputs with
+  `EINVAL` so callers fall back to `read`; `mmap` treats unreadable descriptors
+  as `EBADF` and readable fixture descriptors as `ENODEV`; `ioctl` returns
+  `ENOTTY` for valid non-TTY descriptors without writing to guest memory.
+- The environments follow-up replaces `FixtureTree` with a `FileProvider` backed
+  by granted native directories and replaces `BoundedSink` with a granted native
+  console or pipe `ByteSink` adapter.
+- Initial stack planning, ELF policy extension, native server integration,
+  real Linux probes, and QEMU runs are outside this step.
+
+Verification
+
+- `tools/check-layout.sh`, `cargo fmt --all --check`, and `git diff --check`
+  passed.
+- `cargo clippy -p linux-core --all-targets -- -D warnings`,
+  `cargo clippy -p linux-core --target x86_64-unknown-none -- -D warnings`, and
+  `RUSTDOCFLAGS="-D warnings" cargo doc -p linux-core --no-deps` passed with
+  zero warnings.
+- `cargo test -p linux-core` passed all 34 unit tests and 3 allocation tests in
+  0.05 s on arm64 macOS, including all four BusyBox applet replays and the
+  randomized differential I/O model.
+- `cargo miri test -p linux-core` passed all 34 unit tests and 3 allocation
+  tests with zero errors.
+- Twelve targeted wrong-code mutations covering wire padding, dirent alignment,
+  recipe hex and empty-file rules, x32 and `int 0x80` ABI checks, `open` error
+  precedence, `writev` `SSIZE_MAX` overflow, partial `read` across two mapped
+  pages before a hole, `getdents64` cursor advancement on fault, `LedgerBroken`
+  abort mapping, and relative-path `cwd` resolution each caused the expected
+  tests to fail in temporary copies under `target/tmp`, which were then deleted.
+
+The next step, start planning and native server integration, remains unstarted
+on this branch.
+
 ## M43 Linux compatibility, steps 2 and 3
 
 Complete. Added the host-tested `no_std` crate `system/linux/core` (`linux-core`)

@@ -313,7 +313,7 @@ fn prot_none_mapping_defers_page_tables_until_accessible_mprotect() {
 }
 
 #[test]
-fn target_gone_closes_ledger_and_stops_further_effects() {
+fn target_ended_and_ledger_broken_close_ledger_and_stop_further_effects() {
     assert_eq!(
         VmExecError::from(AxiomError::OutOfMemory),
         VmExecError::Refused(NativeRefusal::OutOfMemory)
@@ -322,13 +322,15 @@ fn target_gone_closes_ledger_and_stops_further_effects() {
         VmExecError::from(AxiomError::AccessDenied),
         VmExecError::Refused(NativeRefusal::AccessDenied)
     );
+    // Unexpected native errors (including NotFound on live drift) map to
+    // LedgerBroken so the service ends a live guest before awaiting settlement.
     assert_eq!(
         VmExecError::from(AxiomError::NotFound),
-        VmExecError::TargetGone
+        VmExecError::LedgerBroken
     );
     assert_eq!(
         VmExecError::from(AxiomError::PeerClosed),
-        VmExecError::TargetGone
+        VmExecError::LedgerBroken
     );
 
     let mut ledger = MemoryLedger::new(default_config(ExecPolicy::RefuseAnonExec)).expect("ledger");
@@ -357,8 +359,8 @@ fn target_gone_closes_ledger_and_stops_further_effects() {
         &mut ok_exec,
     );
 
-    // Span 1 unmaps; span 2 hits TargetGone (e.g. target ended mid-unmap).
-    let mut dying = ScriptedExecutor::fail_at(1, VmExecError::TargetGone);
+    // 1. Confirmed target end mid-unmap closes with TargetEnded.
+    let mut dying = ScriptedExecutor::fail_at(1, VmExecError::TargetEnded);
     let outcome = ledger.munmap(
         MunmapRequest {
             addr: page(64).as_guest_addr(),
@@ -366,14 +368,14 @@ fn target_gone_closes_ledger_and_stops_further_effects() {
         },
         &mut dying,
     );
-    assert_eq!(outcome, VmOutcome::TargetGone);
+    assert_eq!(outcome, VmOutcome::TargetEnded);
     assert!(ledger.is_closed());
 
-    // Every subsequent VM call returns TargetGone with zero native effects.
+    // Every subsequent VM call returns TargetEnded with zero native effects.
     ok_exec.effects.clear();
     assert_eq!(
         ledger.brk(GuestAddr::new(0), &mut ok_exec),
-        VmOutcome::TargetGone
+        VmOutcome::TargetEnded
     );
     assert_eq!(
         ledger.mmap(
@@ -387,7 +389,7 @@ fn target_gone_closes_ledger_and_stops_further_effects() {
             },
             &mut ok_exec,
         ),
-        VmOutcome::TargetGone
+        VmOutcome::TargetEnded
     );
     assert_eq!(
         ledger.munmap(
@@ -397,7 +399,7 @@ fn target_gone_closes_ledger_and_stops_further_effects() {
             },
             &mut ok_exec,
         ),
-        VmOutcome::TargetGone
+        VmOutcome::TargetEnded
     );
     assert_eq!(
         ledger.mprotect(
@@ -408,7 +410,42 @@ fn target_gone_closes_ledger_and_stops_further_effects() {
             },
             &mut ok_exec,
         ),
-        VmOutcome::TargetGone
+        VmOutcome::TargetEnded
+    );
+    assert!(ok_exec.effects.is_empty());
+
+    // 2. Live ledger drift (NotFound -> LedgerBroken) closes with LedgerBroken
+    //    so the worker feeds Disposition::Abort instead of passive TargetEnded.
+    let mut drifted =
+        MemoryLedger::new(default_config(ExecPolicy::RefuseAnonExec)).expect("ledger");
+    let _ = drifted.mmap(
+        MmapRequest {
+            addr: page(64).as_guest_addr(),
+            length: PAGE_SIZE,
+            prot: PROT_READ | PROT_WRITE,
+            flags: MAP_PRIVATE | MAP_ANONYMOUS,
+            backing: MmapBacking::Anonymous,
+            offset: 0,
+        },
+        &mut ok_exec,
+    );
+    let mut drift_exec = ScriptedExecutor::fail_at(0, VmExecError::from(AxiomError::NotFound));
+    assert_eq!(
+        drifted.mprotect(
+            MprotectRequest {
+                addr: page(64).as_guest_addr(),
+                length: PAGE_SIZE,
+                prot: PROT_READ,
+            },
+            &mut drift_exec,
+        ),
+        VmOutcome::LedgerBroken
+    );
+    assert!(drifted.is_closed());
+    ok_exec.effects.clear();
+    assert_eq!(
+        drifted.brk(GuestAddr::new(0), &mut ok_exec),
+        VmOutcome::LedgerBroken
     );
     assert!(ok_exec.effects.is_empty());
 }
@@ -1187,22 +1224,29 @@ impl OraclePage {
 enum FaultPlan {
     None,
     RefuseAt(usize),
-    TargetGoneAt(usize),
+    TargetEndedAt(usize),
+    LedgerBrokenAt(usize),
 }
 
 struct ArmedExecutor {
     plan: FaultPlan,
     step: usize,
+    recorded: Vec<VmEffect>,
 }
 
 impl ArmedExecutor {
     fn new(plan: FaultPlan) -> Self {
-        Self { plan, step: 0 }
+        Self {
+            plan,
+            step: 0,
+            recorded: Vec::new(),
+        }
     }
 }
 
 impl VmExecutor for ArmedExecutor {
-    fn execute(&mut self, _effect: VmEffect) -> Result<(), VmExecError> {
+    fn execute(&mut self, effect: VmEffect) -> Result<(), VmExecError> {
+        self.recorded.push(effect);
         let cur = self.step;
         self.step += 1;
         match self.plan {
@@ -1210,22 +1254,32 @@ impl VmExecutor for ArmedExecutor {
             FaultPlan::RefuseAt(at) if at == cur => {
                 Err(VmExecError::Refused(NativeRefusal::OutOfMemory))
             }
-            FaultPlan::TargetGoneAt(at) if at == cur => Err(VmExecError::TargetGone),
-            FaultPlan::RefuseAt(_) | FaultPlan::TargetGoneAt(_) => Ok(()),
+            FaultPlan::TargetEndedAt(at) if at == cur => Err(VmExecError::TargetEnded),
+            FaultPlan::LedgerBrokenAt(at) if at == cur => Err(VmExecError::LedgerBroken),
+            FaultPlan::RefuseAt(_) | FaultPlan::TargetEndedAt(_) | FaultPlan::LedgerBrokenAt(_) => {
+                Ok(())
+            }
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OracleClosed {
+    Ended,
+    Broken,
 }
 
 struct IndependentVmOracle {
     base: u64,
     config: VmConfig,
-    closed: bool,
+    closed: Option<OracleClosed>,
     brk_current: GuestAddr,
     pages: Vec<OraclePage>,
     objects: BTreeMap<u64, u64>,
     tables: BTreeSet<u32>,
     next_range: u64,
     next_obj: u64,
+    last_effects: Vec<VmEffect>,
 }
 
 impl IndependentVmOracle {
@@ -1233,14 +1287,47 @@ impl IndependentVmOracle {
         Self {
             base: base.raw(),
             config,
-            closed: false,
+            closed: None,
             brk_current: config.brk_base.as_guest_addr(),
             pages: vec![OraclePage::Free; num_pages],
             objects: BTreeMap::new(),
             tables: BTreeSet::new(),
             next_range: 1,
             next_obj: 1,
+            last_effects: Vec::new(),
         }
+    }
+
+    fn closed_outcome<T>(&self) -> Option<VmOutcome<T>> {
+        match self.closed {
+            None => None,
+            Some(OracleClosed::Ended) => Some(VmOutcome::TargetEnded),
+            Some(OracleClosed::Broken) => Some(VmOutcome::LedgerBroken),
+        }
+    }
+
+    fn run_effect(&mut self, effect: VmEffect, plan: FaultPlan) -> VmOutcome<Result<(), Errno>> {
+        let step = self.last_effects.len();
+        self.last_effects.push(effect);
+        match plan {
+            FaultPlan::RefuseAt(at) if at == step => VmOutcome::Guest(Err(Errno::Enomem)),
+            FaultPlan::TargetEndedAt(at) if at == step => {
+                self.closed = Some(OracleClosed::Ended);
+                VmOutcome::TargetEnded
+            }
+            FaultPlan::LedgerBrokenAt(at) if at == step => {
+                self.closed = Some(OracleClosed::Broken);
+                VmOutcome::LedgerBroken
+            }
+            FaultPlan::None
+            | FaultPlan::RefuseAt(_)
+            | FaultPlan::TargetEndedAt(_)
+            | FaultPlan::LedgerBrokenAt(_) => VmOutcome::Guest(Ok(())),
+        }
+    }
+
+    fn page_at(&self, index: usize) -> PageAddr {
+        PageAddr::new(self.base + u64::try_from(index).expect("u64") * PAGE_SIZE).expect("aligned")
     }
 
     fn idx(&self, addr: PageAddr) -> usize {
@@ -1420,16 +1507,14 @@ impl IndependentVmOracle {
         }
 
         let mut committed = 0usize;
-        for (step, &(sub_s, sub_e)) in subs.iter().enumerate() {
-            match plan {
-                FaultPlan::RefuseAt(at) if at == step => {
-                    return (VmOutcome::Guest(Err(Errno::Enomem)), committed);
-                }
-                FaultPlan::TargetGoneAt(at) if at == step => {
-                    self.closed = true;
-                    return (VmOutcome::TargetGone, committed);
-                }
-                FaultPlan::None | FaultPlan::RefuseAt(_) | FaultPlan::TargetGoneAt(_) => {}
+        for &(sub_s, sub_e) in &subs {
+            let sub_span = PageSpan::from_bounds(self.page_at(sub_s), self.page_at(sub_e))
+                .expect("non-empty sub");
+            match self.run_effect(VmEffect::Unmap { span: sub_span }, plan) {
+                VmOutcome::Guest(Ok(())) => {}
+                VmOutcome::Guest(Err(err)) => return (VmOutcome::Guest(Err(err)), committed),
+                VmOutcome::TargetEnded => return (VmOutcome::TargetEnded, committed),
+                VmOutcome::LedgerBroken => return (VmOutcome::LedgerBroken, committed),
             }
             self.reassign_right_overhang(sub_e);
             for slot in &mut self.pages[sub_s..sub_e] {
@@ -1441,9 +1526,18 @@ impl IndependentVmOracle {
         (VmOutcome::Guest(Ok(())), committed)
     }
 
+    fn munmap(&mut self, span: PageSpan, plan: FaultPlan) -> (VmOutcome<Result<(), Errno>>, usize) {
+        self.last_effects.clear();
+        if let Some(closed) = self.closed_outcome() {
+            return (closed, 0);
+        }
+        self.unmap_range(span, plan)
+    }
+
     fn brk(&mut self, requested: GuestAddr, plan: FaultPlan) -> VmOutcome<GuestAddr> {
-        if self.closed {
-            return VmOutcome::TargetGone;
+        self.last_effects.clear();
+        if let Some(closed) = self.closed_outcome() {
+            return closed;
         }
         let current = self.brk_current;
         if requested.raw() == 0
@@ -1473,13 +1567,16 @@ impl IndependentVmOracle {
             {
                 return VmOutcome::Guest(current);
             }
-            match plan {
-                FaultPlan::RefuseAt(0) => return VmOutcome::Guest(current),
-                FaultPlan::TargetGoneAt(0) => {
-                    self.closed = true;
-                    return VmOutcome::TargetGone;
-                }
-                FaultPlan::None | FaultPlan::RefuseAt(_) | FaultPlan::TargetGoneAt(_) => {}
+            let effect = VmEffect::CreateAndMap {
+                span,
+                permissions: NativePermissions::ReadWrite,
+                maximum: MaxPermissions::ReadWrite,
+            };
+            match self.run_effect(effect, plan) {
+                VmOutcome::Guest(Ok(())) => {}
+                VmOutcome::Guest(Err(_)) => return VmOutcome::Guest(current),
+                VmOutcome::TargetEnded => return VmOutcome::TargetEnded,
+                VmOutcome::LedgerBroken => return VmOutcome::LedgerBroken,
             }
             self.record_initial_mapping(InitialMappingRequest {
                 span,
@@ -1497,13 +1594,15 @@ impl IndependentVmOracle {
                 VmOutcome::Guest(requested)
             }
             VmOutcome::Guest(Err(_)) => VmOutcome::Guest(current),
-            VmOutcome::TargetGone => VmOutcome::TargetGone,
+            VmOutcome::TargetEnded => VmOutcome::TargetEnded,
+            VmOutcome::LedgerBroken => VmOutcome::LedgerBroken,
         }
     }
 
     fn mmap(&mut self, req: MmapRequest, plan: FaultPlan) -> VmOutcome<Result<PageAddr, Errno>> {
-        if self.closed {
-            return VmOutcome::TargetGone;
+        self.last_effects.clear();
+        if let Some(closed) = self.closed_outcome() {
+            return closed;
         }
         let Some(pages) = NonZeroPageCount::from_bytes_ceil(req.length) else {
             return VmOutcome::Guest(Err(if req.length == 0 {
@@ -1529,13 +1628,11 @@ impl IndependentVmOracle {
                     if self.range_count() >= self.config.budget.max_ranges {
                         return VmOutcome::Guest(Err(Errno::Enomem));
                     }
-                    match plan {
-                        FaultPlan::RefuseAt(0) => return VmOutcome::Guest(Err(Errno::Enomem)),
-                        FaultPlan::TargetGoneAt(0) => {
-                            self.closed = true;
-                            return VmOutcome::TargetGone;
-                        }
-                        FaultPlan::None | FaultPlan::RefuseAt(_) | FaultPlan::TargetGoneAt(_) => {}
+                    match self.run_effect(VmEffect::Reserve { span }, plan) {
+                        VmOutcome::Guest(Ok(())) => {}
+                        VmOutcome::Guest(Err(err)) => return VmOutcome::Guest(Err(err)),
+                        VmOutcome::TargetEnded => return VmOutcome::TargetEnded,
+                        VmOutcome::LedgerBroken => return VmOutcome::LedgerBroken,
                     }
                     self.record_initial_reservation(span, ReservationKind::AnonymousGuard);
                     return VmOutcome::Guest(Ok(page_addr));
@@ -1553,13 +1650,11 @@ impl IndependentVmOracle {
                     if self.range_count() + cut > self.config.budget.max_ranges {
                         return VmOutcome::Guest(Err(Errno::Enomem));
                     }
-                    match plan {
-                        FaultPlan::RefuseAt(0) => return VmOutcome::Guest(Err(Errno::Enomem)),
-                        FaultPlan::TargetGoneAt(0) => {
-                            self.closed = true;
-                            return VmOutcome::TargetGone;
-                        }
-                        FaultPlan::None | FaultPlan::RefuseAt(_) | FaultPlan::TargetGoneAt(_) => {}
+                    match self.run_effect(VmEffect::UnmapToReserved { span }, plan) {
+                        VmOutcome::Guest(Ok(())) => {}
+                        VmOutcome::Guest(Err(err)) => return VmOutcome::Guest(Err(err)),
+                        VmOutcome::TargetEnded => return VmOutcome::TargetEnded,
+                        VmOutcome::LedgerBroken => return VmOutcome::LedgerBroken,
                     }
                     self.reassign_right_overhang(i + 1);
                     let rid = self.next_range;
@@ -1616,9 +1711,7 @@ impl IndependentVmOracle {
                     cur += 1;
                 }
                 if cur - gap_s >= len_p {
-                    let start =
-                        PageAddr::new(self.base + u64::try_from(gap_s).expect("u64") * PAGE_SIZE)
-                            .expect("aligned");
+                    let start = self.page_at(gap_s);
                     let cand = PageSpan::new(start, pages).expect("span");
                     if self.tables_fit(cand, perm) {
                         chosen = Some(cand);
@@ -1631,18 +1724,21 @@ impl IndependentVmOracle {
         let Some(span) = chosen else {
             return VmOutcome::Guest(Err(Errno::Enomem));
         };
-        match plan {
-            FaultPlan::RefuseAt(0) => return VmOutcome::Guest(Err(Errno::Enomem)),
-            FaultPlan::TargetGoneAt(0) => {
-                self.closed = true;
-                return VmOutcome::TargetGone;
-            }
-            FaultPlan::None | FaultPlan::RefuseAt(_) | FaultPlan::TargetGoneAt(_) => {}
-        }
         let max = match self.config.exec_policy {
             ExecPolicy::RefuseAnonExec => MaxPermissions::ReadWrite,
             ExecPolicy::AllowAnonExec => MaxPermissions::ReadWriteExecute,
         };
+        let effect = VmEffect::CreateAndMap {
+            span,
+            permissions: perm,
+            maximum: max,
+        };
+        match self.run_effect(effect, plan) {
+            VmOutcome::Guest(Ok(())) => {}
+            VmOutcome::Guest(Err(err)) => return VmOutcome::Guest(Err(err)),
+            VmOutcome::TargetEnded => return VmOutcome::TargetEnded,
+            VmOutcome::LedgerBroken => return VmOutcome::LedgerBroken,
+        }
         self.record_initial_mapping(InitialMappingRequest {
             span,
             permissions: perm,
@@ -1652,8 +1748,9 @@ impl IndependentVmOracle {
     }
 
     fn mprotect(&mut self, req: MprotectRequest, plan: FaultPlan) -> VmOutcome<Result<(), Errno>> {
-        if self.closed {
-            return VmOutcome::TargetGone;
+        self.last_effects.clear();
+        if let Some(closed) = self.closed_outcome() {
+            return closed;
         }
         let Ok(lp) = LinuxProt::from_raw(req.prot) else {
             return VmOutcome::Guest(Err(Errno::Einval));
@@ -1700,18 +1797,21 @@ impl IndependentVmOracle {
                 {
                     return VmOutcome::Guest(Err(Errno::Enomem));
                 }
-                match plan {
-                    FaultPlan::RefuseAt(0) => return VmOutcome::Guest(Err(Errno::Enomem)),
-                    FaultPlan::TargetGoneAt(0) => {
-                        self.closed = true;
-                        return VmOutcome::TargetGone;
-                    }
-                    FaultPlan::None | FaultPlan::RefuseAt(_) | FaultPlan::TargetGoneAt(_) => {}
-                }
                 let max = match self.config.exec_policy {
                     ExecPolicy::RefuseAnonExec => MaxPermissions::ReadWrite,
                     ExecPolicy::AllowAnonExec => MaxPermissions::ReadWriteExecute,
                 };
+                let effect = VmEffect::CreateAndMapInReserved {
+                    span,
+                    permissions: perm,
+                    maximum: max,
+                };
+                match self.run_effect(effect, plan) {
+                    VmOutcome::Guest(Ok(())) => {}
+                    VmOutcome::Guest(Err(err)) => return VmOutcome::Guest(Err(err)),
+                    VmOutcome::TargetEnded => return VmOutcome::TargetEnded,
+                    VmOutcome::LedgerBroken => return VmOutcome::LedgerBroken,
+                }
                 self.record_initial_mapping(InitialMappingRequest {
                     span,
                     permissions: perm,
@@ -1741,13 +1841,15 @@ impl IndependentVmOracle {
         {
             return VmOutcome::Guest(Err(Errno::Enomem));
         }
-        match plan {
-            FaultPlan::RefuseAt(0) => return VmOutcome::Guest(Err(Errno::Enomem)),
-            FaultPlan::TargetGoneAt(0) => {
-                self.closed = true;
-                return VmOutcome::TargetGone;
-            }
-            FaultPlan::None | FaultPlan::RefuseAt(_) | FaultPlan::TargetGoneAt(_) => {}
+        let effect = VmEffect::Protect {
+            span,
+            permissions: perm,
+        };
+        match self.run_effect(effect, plan) {
+            VmOutcome::Guest(Ok(())) => {}
+            VmOutcome::Guest(Err(err)) => return VmOutcome::Guest(Err(err)),
+            VmOutcome::TargetEnded => return VmOutcome::TargetEnded,
+            VmOutcome::LedgerBroken => return VmOutcome::LedgerBroken,
         }
 
         self.charge_tables(span, perm);
@@ -1799,8 +1901,8 @@ impl Rng {
 }
 
 fn assert_ledger_equals_oracle(ledger: &MemoryLedger, oracle: &IndependentVmOracle) {
-    assert_eq!(ledger.is_closed(), oracle.closed);
-    if oracle.closed {
+    assert_eq!(ledger.is_closed(), oracle.closed.is_some());
+    if oracle.closed.is_some() {
         return;
     }
     assert_eq!(ledger.current_brk(), oracle.brk_current);
@@ -1813,9 +1915,9 @@ fn assert_ledger_equals_oracle(ledger: &MemoryLedger, oracle: &IndependentVmOrac
     assert_eq!(ledger.page_table_count(), oracle.page_table_count());
 
     let mut backing_to_oracle: BTreeMap<BackingId, u64> = BTreeMap::new();
+    let mut oracle_to_backing: BTreeMap<u64, BackingId> = BTreeMap::new();
     for (idx, &expected) in oracle.pages.iter().enumerate() {
-        let addr = PageAddr::new(oracle.base + u64::try_from(idx).expect("u64") * PAGE_SIZE)
-            .expect("aligned");
+        let addr = oracle.page_at(idx);
         let actual = region_at(ledger, addr.as_guest_addr());
         match (actual, expected) {
             (None, OraclePage::Free) => {}
@@ -1845,7 +1947,12 @@ fn assert_ledger_equals_oracle(ledger: &MemoryLedger, oracle: &IndependentVmOrac
                     + span.start().pages_until(addr).expect("within span").raw();
                 assert_eq!(page_off, obj_offset, "page {idx} object offset");
                 let expected_id = *backing_to_oracle.entry(am.backing).or_insert(obj_id);
-                assert_eq!(expected_id, obj_id, "page {idx} backing identity");
+                assert_eq!(expected_id, obj_id, "page {idx} backing->oracle identity");
+                let expected_backing = *oracle_to_backing.entry(obj_id).or_insert(am.backing);
+                assert_eq!(
+                    expected_backing, am.backing,
+                    "page {idx} oracle->backing identity"
+                );
                 let actual_backing_pages = ledger
                     .backings
                     .binary_search_by_key(&am.backing, |r| r.id)
@@ -1879,7 +1986,8 @@ fn random_requests_match_independent_page_oracle() {
     let seed_count: usize = if cfg!(miri) { 4 } else { SEEDS.len() };
 
     let mut partial_unmap_failures = 0usize;
-    let mut target_gone_hits = 0usize;
+    let mut target_ended_hits = 0usize;
+    let mut ledger_broken_hits = 0usize;
     let mut deferred_table_allocs = 0usize;
     let mut retained_exceeded_mapped = 0usize;
 
@@ -1938,11 +2046,16 @@ fn random_requests_match_independent_page_oracle() {
             ledger.mmap(deferred, &mut init_exec),
             oracle.mmap(deferred, FaultPlan::None)
         );
+        assert_eq!(init_exec.recorded, oracle.last_effects);
         assert_eq!(ledger.page_table_count(), 4);
 
         for op_idx in 0..ops_per_seed {
-            let plan = if op_idx == ops_per_seed - 1 && !oracle.closed {
-                FaultPlan::TargetGoneAt(0)
+            let plan = if op_idx >= ops_per_seed - 5 && oracle.closed.is_none() {
+                if seed % 2 == 0 {
+                    FaultPlan::TargetEndedAt(0)
+                } else {
+                    FaultPlan::LedgerBrokenAt(0)
+                }
             } else if rng.next_usize(10) == 0 {
                 FaultPlan::RefuseAt(1)
             } else if rng.next_usize(10) == 0 {
@@ -1965,8 +2078,10 @@ fn random_requests_match_independent_page_oracle() {
                     let actual = ledger.brk(target, &mut exec);
                     let expected = oracle.brk(target, plan);
                     assert_eq!(actual, expected, "seed {seed} op {op_idx} brk");
-                    if matches!(actual, VmOutcome::TargetGone) {
-                        target_gone_hits += 1;
+                    if matches!(actual, VmOutcome::TargetEnded) {
+                        target_ended_hits += 1;
+                    } else if matches!(actual, VmOutcome::LedgerBroken) {
+                        ledger_broken_hits += 1;
                     }
                 }
                 // non-fixed anonymous mmap (including PROT_NONE in chunk 1!)
@@ -1995,8 +2110,10 @@ fn random_requests_match_independent_page_oracle() {
                     let actual = ledger.mmap(req, &mut exec);
                     let expected = oracle.mmap(req, plan);
                     assert_eq!(actual, expected, "seed {seed} op {op_idx} mmap");
-                    if matches!(actual, VmOutcome::TargetGone) {
-                        target_gone_hits += 1;
+                    if matches!(actual, VmOutcome::TargetEnded) {
+                        target_ended_hits += 1;
+                    } else if matches!(actual, VmOutcome::LedgerBroken) {
+                        ledger_broken_hits += 1;
                     }
                 }
                 // fixed 1-page PROT_NONE guard
@@ -2013,8 +2130,10 @@ fn random_requests_match_independent_page_oracle() {
                     let actual = ledger.mmap(req, &mut exec);
                     let expected = oracle.mmap(req, plan);
                     assert_eq!(actual, expected, "seed {seed} op {op_idx} fixed guard");
-                    if matches!(actual, VmOutcome::TargetGone) {
-                        target_gone_hits += 1;
+                    if matches!(actual, VmOutcome::TargetEnded) {
+                        target_ended_hits += 1;
+                    } else if matches!(actual, VmOutcome::LedgerBroken) {
+                        ledger_broken_hits += 1;
                     }
                 }
                 // munmap
@@ -2026,25 +2145,20 @@ fn random_requests_match_independent_page_oracle() {
                         length: u64::try_from(len_pages).expect("u64") * PAGE_SIZE,
                     };
                     let actual = ledger.munmap(req, &mut exec);
-                    let (expected, committed) = if oracle.closed {
-                        (VmOutcome::TargetGone, 0)
-                    } else {
-                        oracle.unmap_range(
-                            PageSpan::new(
-                                arena_page(start),
-                                NonZeroPageCount::new(u64::try_from(len_pages).expect("u64"))
-                                    .expect("nz"),
-                            )
-                            .expect("span"),
-                            plan,
-                        )
-                    };
+                    let span = PageSpan::new(
+                        arena_page(start),
+                        NonZeroPageCount::new(u64::try_from(len_pages).expect("u64")).expect("nz"),
+                    )
+                    .expect("span");
+                    let (expected, committed) = oracle.munmap(span, plan);
                     assert_eq!(actual, expected, "seed {seed} op {op_idx} munmap");
                     if matches!(actual, VmOutcome::Guest(Err(Errno::Enomem))) && committed > 0 {
                         partial_unmap_failures += 1;
                     }
-                    if matches!(actual, VmOutcome::TargetGone) {
-                        target_gone_hits += 1;
+                    if matches!(actual, VmOutcome::TargetEnded) {
+                        target_ended_hits += 1;
+                    } else if matches!(actual, VmOutcome::LedgerBroken) {
+                        ledger_broken_hits += 1;
                     }
                 }
                 // mprotect
@@ -2063,12 +2177,18 @@ fn random_requests_match_independent_page_oracle() {
                     if ledger.page_table_count() > prev_tables {
                         deferred_table_allocs += 1;
                     }
-                    if matches!(actual, VmOutcome::TargetGone) {
-                        target_gone_hits += 1;
+                    if matches!(actual, VmOutcome::TargetEnded) {
+                        target_ended_hits += 1;
+                    } else if matches!(actual, VmOutcome::LedgerBroken) {
+                        ledger_broken_hits += 1;
                     }
                 }
             }
 
+            assert_eq!(
+                exec.recorded, oracle.last_effects,
+                "seed {seed} op {op_idx} native effects"
+            );
             if !ledger.is_closed() && ledger.retained_committed_pages() > ledger.mapped_pages() {
                 retained_exceeded_mapped += 1;
             }
@@ -2082,8 +2202,12 @@ fn random_requests_match_independent_page_oracle() {
             "random runs must reach a failure after a committed unmap span"
         );
         assert!(
-            target_gone_hits > 0,
-            "random runs must exercise TargetGone closure"
+            target_ended_hits > 0,
+            "random runs must exercise TargetEnded closure"
+        );
+        assert!(
+            ledger_broken_hits > 0,
+            "random runs must exercise LedgerBroken closure"
         );
         assert!(
             deferred_table_allocs > 0,

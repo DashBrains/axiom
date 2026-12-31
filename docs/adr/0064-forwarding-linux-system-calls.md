@@ -20,28 +20,43 @@ follow-up work.
 Use one fault port per guest process and one service worker per guest
 thread. The service keeps the receiver and gives its launcher a
 `WRITE` copy without `READ`. The test image starts the launcher from
-the kernel's foreign-creation allowlist. The launcher creates the guest
-and first thread, reads the thread's label, and starts it with a null
-start pointer. It sends the label and moves only the process and
-address-space handles in one handoff. It drops the thread handle and its
-port copy. Until the worker accepts the guest, the launcher keeps a way
-to observe settlement of the process it created (holding the process
-handle until handoff and a read-only copy until acceptance). If handoff
-fails or the worker is lost after guest creation, the launcher or
-supervisor ends the guest if needed and waits for settlement before
-releasing guest resources. Once the worker accepts ownership, the
-launcher drops its read-only copy so the worker's process handle carries
-the sole `ADMIN` right and uses last-close cleanup. Thread handles
-cannot travel.
+the kernel's foreign-creation allowlist. The launcher creates the guest and first thread, reads the thread's
+label, and starts it with a null start pointer. Until the service
+accepts the guest, the launcher keeps a process handle with `ADMIN` and
+`READ`, and sends the label, a duplicate process handle with the rights
+the service needs, and the address-space handle in one handoff. It drops
+the thread handle and its port copy. If the handoff fails, the launcher
+ends the guest and waits for its settlement before releasing guest
+resources. Once the service accepts the guest, the launcher drops its
+process handle so the service holds the only one and the last close ends
+the guest if the whole service dies. If the launcher dies before sending
+the process handle and the handoff channel is drained and closed with no
+handle received, the service finalizes the guest run at once (keeping
+any earlier cause) without claiming a guest existed or settled. That is
+safe because the kernel ends a process on the drop of its last handle,
+and releasing the guest's resources closes its fault port, which ends
+every guest bound to it so nothing can run on. The service's own
+settlement waits for its foreign children, and that is what a supervisor
+waits for. Thread handles cannot travel.
 
-Reserve the worker before starting the guest. It receives and validates
-the handoff before it reads the port. Compare both report labels with
-the process handle and the handoff. An unexpected label fails the run.
-The initial start report can wait in the port throughout handoff.
-The worker owns receive, all uses of the ticket, and the answer.
-Its wait set watches the port, process settlement and its internal
-control channel. A wake can lead to `Busy`. Wait again, and give
-control and terminal events a turn even while the port is readable.
+Inside the service, a control thread owns the lifecycle state, the
+process handle, and all surviving effects: stop replies, revocations,
+`EndProcess`, resource release, and final outcome reporting. It gives a
+worker thread only operations that need the fault port or a delivered
+ticket (port receive, `fault_stop`, handler dispatch, VM effects, guest
+copies, and `fault_answer`) and takes each immediate native result back
+synchronously, so accepted replies and lifecycle state survive a lost
+worker.
+
+Reserve the worker before starting the guest. The control thread
+receives and validates the handoff before the worker reads the port.
+Compare both report labels with the process handle and the handoff. An
+unexpected label fails the run. The initial start report can wait in the
+port throughout handoff. The worker owns receive, all uses of the
+ticket, and the answer. The wait set watches the port, process
+settlement and the internal control channel. A wake can lead to `Busy`.
+Wait again, and give control and terminal events a turn even while the
+port is readable.
 
 The x86-64 decoder takes the number from `rax`, and arguments from
 `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`. Decode field widths per syscall.
@@ -292,15 +307,17 @@ fixture disk built with `tools/mkfatdisk`, mounted read-only as
 `/disk`. Pass a directory grant to the service. The service reads and
 bounds the recipe and stages the guest executable and RAM tree.
 The test disk needs no boot archive or RAM filesystem changes.
-The recipe and versioned case list specify cwd, argv, env, paths,
-bytes and modes. The same inputs feed a Linux chroot on Ubuntu 24.04.
+The [versioned recipe](../../tests/compatibility/linux/README.md#recipe-version-1)
+specifies cwd, argv, env, paths, bytes, modes and case order. The same
+inputs feed a Linux chroot on Ubuntu 24.04.
 Use `LC_ALL=C`, `TZ=UTC`, `PATH=/bin`, fixed umask and separate
 redirected streams. In debug and release, run
 `tools/test-serial.sh linux-canary` and compare bytes and exit codes.
 The owned comparison runs even when the applet fixture is unavailable.
 The host attaches this fixture disk only to the canary case.
-On macOS use a real x86-64 Linux kernel in a VM if necessary.
-An absent reference leg is incomplete. Use bounded timeouts and
+On macOS use the pinned Alpine x86-64 kernel in QEMU TCG. The guest
+runs the same recipe and chroot code. An absent reference leg is
+incomplete. Use bounded timeouts and
 remove temporary fixture disks.
 
 Emit serial lines `LINUX_FRAME case=<id> stream=<out|err|result> seq=<n> hex=<bytes>`.
@@ -308,15 +325,18 @@ The fields are exact, hexadecimal is lowercase and even-length,
 and each case starts at sequence zero. Hex-encode at most 128 guest
 bytes per output line. The final result starts with a one-byte
 tag. Tag 0 carries the Linux exit byte, tag 1 the fault record and
-tag 2 the transport failure code. The versioned fixture schema fixes
-the widths of the two records. Reject unknown IDs, duplicate
+tag 2 the transport failure code. The [frame schema](../../tests/compatibility/linux/README.md#frame-version-1)
+fixes their widths. The fault record carries a Linux signal, its
+`si_code` and the normalized fault address. Reject unknown IDs, duplicate
 or out-of-order sequences and absent terminal frames. Service
 control messages are private and versioned under
 [ADR 0043](0043-service-message-format.md). One setup runs at a time
 per handoff channel. Explicit cancellation and peer-close release
 outstanding control requests. The runner owns the test deadline.
 
-Build original static musl probes with a pinned toolchain. Compare
+Build original probes with the pinned Rust toolchain. The first
+probe is freestanding, and probes for libc startup use static musl.
+Compare
 their raw return words, output bytes and changed memory. Normalize
 addresses, TIDs and fixture-dependent metadata by property.
 Cover entry stack and auxv, TLS and static PIE, unknown and raw exit
