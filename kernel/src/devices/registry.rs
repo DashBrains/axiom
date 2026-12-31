@@ -16,11 +16,14 @@
 //!   resets it again, can take it.
 //! - **Registers:** [`registers`] checks the pages of a BAR for the driver. The
 //!   device answers to its addresses from [`start`] until its reset.
+//! - **Memory and messages:** the device can use memory and send its messages from
+//!   [`start`] until [`Entry::stop`]. [`create_interrupt`] gives an entry of its MSI-X
+//!   table a vector, which [`settle`] takes back.
 //! - **Teardown:** [`Entry::stop`] is its first step. Then the registers leave the
 //!   address space of the driver ([`withdrawal`]). Only after that come the steps of
 //!   the reset with its fence ([`step_reset`]), and [`settle`] is the last one.
-//! - **MSI-X table:** it is mapped at its first use, and that mapping stays
-//!   for the life of the kernel.
+//! - **MSI-X table:** it is mapped at the first assignment or use, and that mapping
+//!   stays for the life of the kernel.
 //! - **Locking:** `PCI` serializes all access to configuration space. It is
 //!   taken after `OBJECTS` and before `MEMORY` (A6), and no interrupt handler
 //!   takes it.
@@ -37,12 +40,14 @@ use pci::{
     ResetError, Screen, Survey,
 };
 
+pub(crate) use super::assigned_interrupts::InterruptError;
+use super::assigned_interrupts::{InterruptObjects, Interrupts};
 use super::information;
-use super::message_interrupts::MessageMaps;
+use super::message_interrupts::{MessageMaps, MessageTable, SetupError};
 use super::reset::DeviceReset;
 #[cfg(feature = "device-hooks")]
 use super::reset::hooks;
-use crate::arch::{self, ConfigAccess};
+use crate::arch::{self, ConfigAccess, InterruptSource};
 use crate::boot::MemoryRegionKind;
 use crate::console::boot_log;
 use crate::memory;
@@ -64,6 +69,9 @@ struct Entry {
     survey: Survey,
     owner: Owner,
     message_maps: MessageMaps,
+    /// Those of the driver, and the vectors that the device still has after a use whose
+    /// reset has not succeeded.
+    interrupts: Interrupts,
 }
 
 enum Owner {
@@ -146,6 +154,15 @@ impl Stage {
     }
 }
 
+/// What the end of a use leaves to the caller.
+#[derive(Default)]
+pub(crate) struct Stopped {
+    /// A reset runs now that ends the assignment.
+    pub is_in_reset: bool,
+    /// The interrupt objects whose waits are over.
+    pub interrupts: InterruptObjects,
+}
+
 /// Why a function cannot be used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OwnerError {
@@ -178,6 +195,7 @@ pub(super) fn init() {
             survey: survey(&mut config, function),
             owner: Owner::Nobody,
             message_maps: MessageMaps::default(),
+            interrupts: Interrupts::default(),
         })
         .collect();
     if let Some(picture) = memory::framebuffer() {
@@ -189,7 +207,7 @@ pub(super) fn init() {
         boot_log!("Axiom: devices: more than {MAX_FUNCTIONS} PCI functions, the rest are unknown");
     }
     log_unknown_ranges(&entries);
-    boot_log!("Axiom: devices: no IOMMU in use");
+    boot_log!("Axiom: devices: no IOMMU in use, drivers are trusted with all memory");
     *PCI.lock() = Some(Registry {
         config,
         entries,
@@ -305,8 +323,7 @@ pub(crate) fn read_config(address: pci::Address, offset: u8) -> Result<u32, Owne
 }
 
 /// Lets a function do what these command bits allow, and neither answer nor use
-/// memory otherwise, whoever owns it. No call lets a device use memory yet (test
-/// kernels).
+/// memory otherwise, whoever owns it (test kernels).
 #[cfg(feature = "device-hooks")]
 pub(crate) fn set_activity(address: pci::Address, active: u16) -> Result<(), OwnerError> {
     let mut registry = PCI.lock();
@@ -353,18 +370,24 @@ impl Entry {
         }
     }
 
+    /// The MSI-X table, which the first call maps for good.
+    fn message_table(&mut self) -> Result<MessageTable, SetupError> {
+        self.message_maps.message_table(&self.survey)
+    }
+
     fn state_of(&mut self, object: ObjectId) -> DeviceState {
         self.assigned_to(object)
             .map_or(DeviceState::Ended, |assignment| assignment.stage.state())
     }
 
     /// Whether the device has a step to do. A withdrawal always has one, because its
-    /// reset has not begun.
+    /// reset has not begun. So does a device whose reset is over, until [`settle`] has
+    /// all its vectors back.
     fn is_due(&self) -> bool {
         matches!(
             &self.owner,
             Owner::Device(Assignment { reset, stage, .. })
-                if stage.is_in_reset() && reset.is_due()
+                if stage.is_in_reset() && (reset.is_due() || reset.end().is_some())
         )
     }
 
@@ -391,29 +414,35 @@ impl Entry {
     }
 
     /// Begins the end of an assignment, whatever the reason. From here on nobody
-    /// can use the device, and a driver's device begins no DMA. Writes that it has
-    /// begun can still land until the fence. It still answers to its addresses,
-    /// because the driver can have its registers until they are withdrawn. The reset
-    /// turns that off.
+    /// can use the device, and a driver's device begins no DMA and sends no message.
+    /// Writes that it has begun can still land until the fence. It still answers to
+    /// its addresses, because the driver can have its registers until they are
+    /// withdrawn. The reset turns that off.
     ///
-    /// Returns whether a reset runs now that ends the assignment. A device that is
-    /// ready ends at once, because nothing has used it since its reset.
-    fn stop(&mut self, config: &mut ConfigAccess) -> bool {
+    /// The caller wakes the threads that wait for one of the interrupts, in the same
+    /// hold of `OBJECTS`. A device that is ready ends at once, because nothing has used
+    /// it since its reset.
+    fn stop(&mut self, config: &mut ConfigAccess) -> Stopped {
+        let mut stopped = Stopped::default();
         let Owner::Device(assignment) = &mut self.owner else {
-            return false;
+            return stopped;
         };
 
         match assignment.stage {
             Stage::Ready => {
                 self.owner = Owner::Nobody;
-                return false;
+                return stopped;
             }
-            Stage::Stuck => return false,
-            Stage::Stopping { .. } => return true,
+            Stage::Stuck => return stopped,
+            Stage::Stopping { .. } => {
+                stopped.is_in_reset = true;
+                return stopped;
+            }
             // The first reset goes on. A second one never starts inside it.
             Stage::Preparing => {}
             Stage::Running { driver } => {
-                pci::stop_bus_master(config, self.survey.function.address);
+                stopped.interrupts = self.interrupts.silence();
+                self.survey.stop_sending(config);
                 assignment.reset.restart();
                 assignment.withdrawal = Some(Withdrawal {
                     object: assignment.object,
@@ -427,7 +456,8 @@ impl Entry {
         assignment.stage = Stage::Stopping {
             has_reference: false,
         };
-        true
+        stopped.is_in_reset = true;
+        stopped
     }
 
     /// Whether both functions have one device number, so that they could only
@@ -486,15 +516,22 @@ impl Registry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AssignError {
     Refused(Refusal<GroupRefusal>),
+    /// The MSI-X table could not be mapped.
+    NoTable(SetupError),
     /// The object or its handle could not be made.
     NoObject(AxiomError),
 }
 
 /// Gives a function that is free or stuck to a new device object, and lets its
-/// reset begin. `make` makes the object after every check, so there is nothing
+/// reset begin. `make` makes the object after every check, so there is no object
 /// to undo. It runs under the `PCI` lock, in a hold of `OBJECTS`.
 ///
-/// The object that had a stuck device before reads as ended from now on.
+/// The first assignment maps the MSI-X table, so a start needs no room. If `make` fails
+/// then, the mapping stays, once for each function. No program sees it, and the next
+/// assignment takes it.
+///
+/// The object that had a stuck device before reads as ended from now on. The vectors of
+/// that device stay with it until this reset, because it may still send messages.
 pub(crate) fn assign(
     address: pci::Address,
     make: impl FnOnce() -> Result<ObjectId, AxiomError>,
@@ -509,6 +546,7 @@ pub(crate) fn assign(
     let reset = DeviceReset::new(&entry.survey)
         .ok_or(AssignError::Refused(Refusal::Check(GroupRefusal::NoReset)))?;
 
+    entry.message_table().map_err(AssignError::NoTable)?;
     let object = make().map_err(AssignError::NoObject)?;
     entry.owner = Owner::Device(Assignment {
         object,
@@ -525,13 +563,14 @@ pub(crate) fn assign(
 pub(crate) enum StartError {
     /// Its state, which is not ready.
     State(DeviceState),
-    /// It does not take the command that lets it answer. It is ready as before.
+    /// It does not take one of the values that turn it on. It is ready as before.
     Refused,
 }
 
 /// Makes the process `driver` the one that uses the device `object`. A thread of
-/// it makes the call, so it has not ended, and [`stop_one_of`] comes later. The
-/// device answers to its addresses from now on. Bus mastering stays off.
+/// it makes the call, so it has not ended, and [`stop_one_of`] comes later. From now on
+/// the device answers to its addresses and can use memory. Its messages are on, and every
+/// entry of its table is masked.
 pub(crate) fn start(
     (address, object): (pci::Address, ObjectId),
     driver: ObjectId,
@@ -547,11 +586,15 @@ pub(crate) fn start(
         return Err(StartError::State(state));
     }
 
-    let survey = entry.survey;
-    let assignment = entry.assigned_to(object).ok_or(ended)?;
     #[cfg(feature = "device-hooks")]
     let config = &mut hooks::Answers(config);
-    if !survey.start_decoding(config, assignment.decoding) {
+    let survey = entry.survey;
+    // The assignment has mapped it.
+    let mut table = entry.message_table().map_err(|_| StartError::Refused)?;
+    let assignment = entry.assigned_to(object).ok_or(ended)?;
+    if !survey.start_decoding(config, assignment.decoding)
+        || !survey.start_sending(config, &mut table.table)
+    {
         return Err(StartError::Refused);
     }
     assignment.stage = Stage::Running { driver };
@@ -559,28 +602,31 @@ pub(crate) fn start(
 }
 
 /// Ends the use of the device `object`, unless it is over or the device is stuck.
-pub(crate) fn stop(address: pci::Address, object: ObjectId) {
-    with_assigned((address, object), Entry::stop);
+pub(crate) fn stop(address: pci::Address, object: ObjectId) -> Stopped {
+    with_assigned((address, object), Entry::stop).unwrap_or_default()
 }
 
 /// Takes note that the last handle to the device `object` goes, in the hold of
-/// `OBJECTS` that closes it. Returns whether a reset keeps the reference of
-/// that handle, until [`settle`].
-pub(crate) fn abandon(address: pci::Address, object: ObjectId) -> bool {
-    let is_stopping = with_assigned((address, object), |entry, config| {
-        let is_stopping = entry.stop(config);
-        if is_stopping && let Owner::Device(assignment) = &mut entry.owner {
+/// `OBJECTS` that closes it. If a reset runs then, it keeps the reference of that
+/// handle, until [`settle`].
+pub(crate) fn abandon(address: pci::Address, object: ObjectId) -> Stopped {
+    let stopped = with_assigned((address, object), |entry, config| {
+        let stopped = entry.stop(config);
+        if stopped.is_in_reset
+            && let Owner::Device(assignment) = &mut entry.owner
+        {
             assignment.stage = Stage::Stopping {
                 has_reference: true,
             };
         }
-        is_stopping
+        stopped
     });
-    is_stopping == Some(true)
+    stopped.unwrap_or_default()
 }
 
 /// Stops one of the devices that the process `driver` uses, whose last thread has
-/// stopped. Returns whether there was one.
+/// stopped. Only such a thread could wait for an interrupt, so there is nobody to wake.
+/// Returns whether there was one.
 pub(crate) fn stop_one_of(driver: ObjectId) -> bool {
     let mut registry = PCI.lock();
     let Some(Registry {
@@ -633,6 +679,58 @@ pub(crate) fn with_running<R>(
         Ok(f(config))
     })
     .unwrap_or(Err(UseError::NotRunning))
+}
+
+/// Why [`create_interrupt`] makes none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CreateError {
+    Use(UseError),
+    Interrupt(InterruptError),
+}
+
+/// Makes an interrupt of entry `index` of the MSI-X table for `caller`, the driver of the
+/// device `object`. `make` makes the interrupt object after every other check. It runs
+/// under the `PCI` lock, in a hold of `OBJECTS`. If the device refuses its message, the
+/// caller takes the object back.
+pub(crate) fn create_interrupt(
+    (address, object): (pci::Address, ObjectId),
+    (caller, index): (ObjectId, u32),
+    make: impl FnOnce(InterruptSource) -> Result<ObjectId, AxiomError>,
+) -> Result<(), CreateError> {
+    let not_running = CreateError::Use(UseError::NotRunning);
+    with_assigned((address, object), |entry, _| {
+        entry.check_driver(caller).map_err(CreateError::Use)?;
+        let mut table = entry.message_table().map_err(|_| not_running)?;
+        entry
+            .interrupts
+            .create((&mut table, index), make)
+            .map_err(CreateError::Interrupt)
+    })
+    .unwrap_or(Err(not_running))
+}
+
+/// Takes note that the interrupt object `interrupt` of the device `object` goes, in the
+/// hold of `OBJECTS` that frees it. If the device is still running for the same object,
+/// the entry is masked.
+pub(crate) fn close_interrupt(address: pci::Address, object: ObjectId, interrupt: ObjectId) {
+    with_assigned((address, object), |entry, _| {
+        if entry.state_of(object) == DeviceState::Running {
+            entry.interrupts.close(interrupt);
+        }
+    });
+}
+
+/// The source of an entry that has a vector, and whether the entry is masked in the table,
+/// which answers while the device runs (test kernels).
+#[cfg(any(feature = "test-udev-blk", feature = "test-udev-negative"))]
+pub(crate) fn interrupt_entry(
+    address: pci::Address,
+    entry: u16,
+) -> Option<(InterruptSource, bool)> {
+    let mut registry = PCI.lock();
+    let function = entry_in(&mut registry, address)?;
+    let source = function.interrupts.source(entry)?;
+    Some((source, function.message_table().ok()?.is_masked(entry)))
 }
 
 /// Why a driver does not get registers.
@@ -708,7 +806,9 @@ pub(crate) struct Settled {
 
 /// Lets the device leave its reset, if that has ended, in the hold of `OBJECTS`
 /// that wakes those who wait for it. In a teardown this is the last step, after
-/// which the function is free or stuck.
+/// which the function is free or stuck. The vectors come back in it, also those of an
+/// assignment before that left the device stuck. While the CPU still has a message of one
+/// to take, the device stays as it is, and the kernel thread comes again.
 pub(crate) fn settle(address: pci::Address) -> Option<Settled> {
     let mut registry = PCI.lock();
     let entry = entry_in(&mut registry, address)?;
@@ -725,6 +825,9 @@ pub(crate) fn settle(address: pci::Address) -> Option<Settled> {
         has_reference,
         result: assignment.reset.end()?,
     };
+    if settled.result.is_ok() && !entry.interrupts.release() {
+        return None;
+    }
 
     if settled.result.is_err() {
         assignment.stage = Stage::Stuck;

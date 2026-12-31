@@ -370,6 +370,16 @@ pub struct MsixSetup<'a, C, T> {
     pub message: Message,
 }
 
+/// The register of an entry that has its mask, and its whole values with the message off
+/// and on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryControl {
+    /// From the start of the table.
+    pub offset: usize,
+    pub masked: u32,
+    pub unmasked: u32,
+}
+
 /// Validated MSI-X offsets and entry count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Msix {
@@ -453,6 +463,88 @@ impl Msix {
 
     fn control(&self, config: &mut impl ConfigSpace) -> u16 {
         read16(config, self.location.address, self.location.pointer + 2)
+    }
+
+    /// Turns messages on with every entry masked. The function answers to its table and
+    /// cannot use memory yet.
+    ///
+    /// Returns whether the function took it. If not, the caller calls [`Self::stop`].
+    pub(crate) fn start(&self, config: &mut impl ConfigSpace, table: &mut impl MsixTable) -> bool {
+        self.stop(config);
+        if !(0..self.entries).all(|index| Self::is_kept_masked(table, index * MSIX_ENTRY_BYTES)) {
+            return false;
+        }
+
+        self.location.update(config, |bits| bits | MSIX_ENABLE);
+        self.location
+            .update(config, |bits| bits & !MSIX_FUNCTION_MASK);
+        self.control(config) & (MSIX_ENABLE | MSIX_FUNCTION_MASK) == MSIX_ENABLE
+    }
+
+    /// Turns messages off. One that is on its way can still arrive.
+    pub(crate) fn stop(&self, config: &mut impl ConfigSpace) {
+        self.location
+            .update(config, |bits| (bits & !MSIX_ENABLE) | MSIX_FUNCTION_MASK);
+    }
+
+    /// Whether the entry is masked, as after a reset, or takes the mask now. One read is
+    /// enough for each entry of a function that was reset.
+    fn is_kept_masked(table: &mut impl MsixTable, entry_offset: usize) -> bool {
+        let offset = entry_offset + MSIX_VECTOR_CONTROL;
+        if table.read32(offset) & MSIX_ENTRY_MASK != 0 {
+            return true;
+        }
+
+        Self::write_mask(table, entry_offset, Mask::Masked);
+        table.read32(offset) & MSIX_ENTRY_MASK != 0
+    }
+
+    /// Writes the message of one entry and leaves the entry masked. The function answers to
+    /// its table. The caller unmasks the entry with the values that this returns.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidEntry` when the index falls outside the table, and `TableReadback` if the
+    /// function does not keep the mask or the message. The entry has its old message then.
+    /// Without the mask nothing of the new one was written, because the function could
+    /// already use it.
+    pub fn program(
+        &self,
+        table: &mut impl MsixTable,
+        (index, message): (usize, Message),
+    ) -> Result<EntryControl, MessageError> {
+        let start = self.entry_offset(index)?;
+        let offset = start + MSIX_VECTOR_CONTROL;
+        let words = [start, start + 4, start + 8];
+        Self::write_mask(table, start, Mask::Masked);
+        let control = table.read32(offset);
+        if control & MSIX_ENTRY_MASK == 0 {
+            return Err(MessageError::TableReadback);
+        }
+
+        let before = words.map(|word| table.read32(word));
+        let [low, high] = address_words(message.address);
+        let wanted = [low, high, message.data];
+        for (word, value) in words.into_iter().zip(wanted) {
+            table.write32(word, value);
+        }
+        if words.map(|word| table.read32(word)) != wanted {
+            for (word, value) in words.into_iter().zip(before) {
+                table.write32(word, value);
+            }
+            return Err(MessageError::TableReadback);
+        }
+
+        Ok(EntryControl {
+            offset,
+            masked: control,
+            unmasked: control & !MSIX_ENTRY_MASK,
+        })
+    }
+
+    /// Whether the table has an entry with this index.
+    pub const fn has_entry(&self, index: usize) -> bool {
+        index < self.entries
     }
 
     /// Programs entry zero on a quiet endpoint, after masking every entry.

@@ -178,3 +178,49 @@ pub(super) fn wait(caller: ObjectId, device: u64, deadline: u64) -> Result<u64, 
         Err(Stop::Event(Block::Device { deadline }))
     })
 }
+
+/// `interrupt_create(device, index)`. The handle can only wait, and stays in the process.
+pub(super) fn create_interrupt(
+    caller: ObjectId,
+    device: u64,
+    index: u64,
+) -> Result<u64, AxiomError> {
+    let handle = user_handle(device)?;
+    with_own_handles(caller, |arena, handles| {
+        let id = handles.get(handle, Access::new(ObjectKind::Device, Rights::WRITE))?;
+        let [index] = narrow([index])?;
+        let interrupt = device::create_interrupt((arena, handles), (id, caller), index)?;
+        Ok(u64::from(interrupt.to_raw()))
+    })
+}
+
+/// `interrupt_wait(interrupt, seen, deadline)`: acknowledges `seen` messages and returns the
+/// number of messages once it is higher. That number is reported even if the deadline has
+/// passed. Every round acknowledges, which changes nothing after the first one.
+pub(super) fn wait_for_interrupt(
+    caller: ObjectId,
+    [interrupt, seen, deadline]: [u64; 3],
+) -> Result<u64, CallError> {
+    let handle = user_handle(interrupt)?;
+    let deadline = tick_of_deadline(deadline);
+
+    complete(caller, |round| {
+        let id = round
+            .handles
+            .get(handle, Access::new(ObjectKind::Interrupt, Rights::READ))?;
+        let (deliveries, source) = device::acknowledge(round.arena, id, seen)?;
+        if deliveries > seen {
+            return Ok(deliveries);
+        }
+
+        if deadline != NEVER && clock::ticks() >= deadline {
+            return Err(AxiomError::TimedOut.into());
+        }
+        round.wait.register(round.arena, (id, Event::Interrupt));
+        Err(Stop::Event(Block::Interrupt {
+            source,
+            seen,
+            deadline,
+        }))
+    })
+}

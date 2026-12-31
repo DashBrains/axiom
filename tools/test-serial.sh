@@ -134,6 +134,7 @@ readonly x86_session_table=(
     'device-reset|self|batch|-|fat|-|two disks behind root ports that no driver owns: owners, checks, resets, and a failed one'
     'udev-reset|self|batch|-|fat|-|a program gets a device: its first reset, a stuck one, last handles, and waits'
     'udev-stop|self|batch|-|fat|-|one process drives a device, which ends with a stop, its last handle, or its driver'
+    'udev-blk|self|batch|-|fat|-|the driver of a disk takes its interrupts, which stop without an acknowledgment'
     'udev-restart|self|restart|-|fat|-|a restart turns bus mastering off in every device that a program had'
     'udev-negative|self|batch|-|fat|-|the device calls refuse bad arguments, busy and unsupported functions, and full tables in order'
     'fat|self|batch|-|fat|-|the read-only FAT32 volume at /disk from ring 3, with counts at baseline'
@@ -168,6 +169,9 @@ readonly x86_session_table=(
     'smp-lock-7|self|step|-|-|-|boot 7: a lock in an interrupt handler panics'
     'smp-lock-8|self|step|-|-|-|boot 8: the same while the console is locked, with a whole report'
     'smp-lock-9|self|step|-|-|-|boot 9: a CPU that asks again for its own lock panics and does not wait'
+    'smp-lock-10|self|step|-|-|-|boot 10: the lock of an interrupt source with interrupts on panics'
+    'smp-lock-11|self|step|-|-|-|boot 11: so do interrupts that are on when it is released'
+    'smp-lock-12|self|step|-|-|-|boot 12: a message on a vector that no device has had stops every kernel'
     'cpu-data|self|step|-|-|-|boot 1: the kernel sets the registers of a CPU itself, and each CPU has its own stacks'
     'cpu-data-2|self|step|-|-|-|boot 2: the kernel cannot write to a read-only page'
     'cpu-data-3|self|step|-|-|-|boot 3: an NMI has a stack of its own'
@@ -249,7 +253,7 @@ load_session() {
 
 # Whether $1 names a case, as opposed to a later boot (`CASE-N`) or nothing.
 is_case() {
-    has_session "$1" && [[ "$1" != *-[2-9] ]]
+    has_session "$1" && [[ "$1" != *-[2-9] && "$1" != *-1[0-9] ]]
 }
 
 # How many boots case $1 takes.
@@ -396,19 +400,23 @@ drive_guest() {
 # function-level reset. The second one also has an I/O BAR. Sets
 # `device_args`.
 attach_port_disks() {
-    local number legacy disk
+    local number legacy vectors disk
     for number in 1 2; do
         disk="target/test-port-disk-$number.img"
         rm -f "$disk"
         dd if=/dev/zero of="$disk" bs=1024 count=1024 2>/dev/null
+        # The first one has more entries in its MSI-X table than a driver can have
+        # interrupts.
         legacy=on
+        vectors=12
         if ((number == 2)); then
             legacy=off
+            vectors=2
         fi
         device_args+=(
             -device "pcie-root-port,id=port$number,chassis=$number,slot=$number"
             -drive "if=none,id=spare$number,format=raw,file=$disk"
-            -device "virtio-blk-pci,drive=spare$number,bus=port$number,serial=axiom-port$number,disable-legacy=$legacy"
+            -device "virtio-blk-pci,drive=spare$number,bus=port$number,serial=axiom-port$number,disable-legacy=$legacy,vectors=$vectors"
         )
     done
 }
@@ -702,11 +710,14 @@ drive_apic() {
 }
 
 # For a case that boots once for each step: the first boot does step 1, and
-# `CASE-N` does step N.
+# `CASE-N` does step N. A step is one character, so a, b, and so on follow 9.
 drive_step() {
-    local step=1
+    local step=1 letters=abcdefghij
     if [[ "$session" != "$case" ]]; then
         step="${session##*-}"
+    fi
+    if ((step > 9)); then
+        step="${letters:step-10:1}"
     fi
     wait_for_text "test $case: which step?" || return 0
     printf '%s' "$step" >&4
@@ -1109,7 +1120,7 @@ check_case() {
         boot)
             expect_status "$status_success"
             if [[ "$arch" == x86_64 ]]; then
-                expect_lines '^Axiom: devices: no IOMMU in use$' 1
+                expect_lines '^Axiom: devices: no IOMMU in use, drivers are trusted with all memory$' 1
             fi
             ;;
         apic)
@@ -1152,6 +1163,12 @@ check_case() {
         smp-lock-7) expect_lock_panic 'a handler asks for lock Test \(I3\)' ;;
         smp-lock-8) expect_lock_panic 'a handler asks for lock Test while this CPU holds Console \(I3\)' ;;
         smp-lock-9) expect_lock_panic 'lock Test asked for while this CPU holds Test \(A6\)' ;;
+        smp-lock-10) expect_lock_panic 'lock InterruptSource asked for with interrupts on \(I3\)' ;;
+        smp-lock-11) expect_lock_panic 'lock InterruptSource released with interrupts on \(I3\)' ;;
+        smp-lock-12)
+            expect_one_panic 'unexpected interrupt vector 239'
+            expect_lines '^test smp-lock: went on$' 0
+            ;;
         cpu-data)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
@@ -1474,8 +1491,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 23
             expect_lines '^test abi-version: 23 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.17, this kernel has 1\.16$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.16$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.18, this kernel has 1\.17$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.17$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1889,6 +1906,12 @@ check_case() {
             expect_lines '^devices: PCI 01:00\.0 is assigned and trusted$' 34
             expect_lines '^devices: PCI 01:00\.0 is stuck and stays out of use: device kept its state through the reset$' 3
             ;;
+        udev-blk)
+            expect_status "$status_success"
+            expect_lines '^udev-blk: .* ok$' 60
+            expect_lines '^test udev-blk: 60 checks passed$' 1
+            expect_lines '^devicetest: ' 0
+            ;;
         udev-restart)
             # The reset ends QEMU with -no-reboot.
             expect_status 0
@@ -1899,10 +1922,10 @@ check_case() {
             ;;
         udev-negative)
             expect_status "$status_success"
-            expect_lines '^udev-negative: .* ok$' 167
-            expect_lines '^test udev-negative: 167 checks passed$' 1
+            expect_lines '^udev-negative: .* ok$' 212
+            expect_lines '^test udev-negative: 212 checks passed$' 1
             # A refused call does not log an assignment.
-            expect_lines '^devices: PCI .* is assigned and trusted$' 37
+            expect_lines '^devices: PCI .* is assigned and trusted$' 45
             ;;
         spawn)
             expect_status "$status_success"

@@ -93,8 +93,10 @@ enum Found {
 ///
 /// `condition` may not take the kernel lock. The boot CPU counts the time, and its APIC
 /// keeps one tick while interrupts are off, so two looks in a row have to end within a
-/// tick. Every other CPU can hold that lock for about 1 ms before this one gets it. The
-/// locks of [`other_work`] are held for much less.
+/// tick. Every other CPU can hold that lock for about 1 ms before this one gets it. Of the
+/// locks that [`other_work`] takes, that of the scheduler is held for much less. `PCI` is
+/// not: a `device_start` reads up to 2,048 entries of a table in one hold, which took 2 ms
+/// in emulation (ADR 0062). Only the boot CPU runs so far, so it never waits for that.
 pub(crate) fn kernel_wait(mut condition: impl FnMut() -> bool) -> bool {
     synchronization::assert_no_lock("a wait of the kernel thread");
     arch::disable_interrupts();

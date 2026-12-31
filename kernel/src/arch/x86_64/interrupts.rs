@@ -199,7 +199,7 @@ pub(super) extern "sysv64" fn message(frame: &mut Frame) {
     let vector = frame.vector();
     let _handler = synchronization::enter_handler();
     if vector != SPURIOUS_VECTOR {
-        if !message_interrupts::count_delivery(vector) {
+        if !message_interrupts::deliver(vector) {
             panic!("unexpected interrupt vector {vector}");
         }
         wake_for_device();
@@ -399,6 +399,19 @@ pub(super) extern "sysv64" fn apic_error(_frame: &mut Frame) {
 
     #[cfg(feature = "test-smp-lock")]
     crate::tests::smp_lock::in_handler(ERROR_VECTOR);
+}
+
+/// Whether this CPU, which the messages of all devices name, still has a message of
+/// `vector` to take, or is in its handler.
+pub(super) fn is_outstanding(vector: u8) -> bool {
+    assert_eq!(
+        gdt::cpu_index(),
+        CpuIndex::BOOT,
+        "another CPU looks for a message to the boot CPU (I6)"
+    );
+
+    // In this order: a message goes from the first state to the second one.
+    local().pending(vector) || local().in_service(vector)
 }
 
 fn local() -> &'static LocalApic {
@@ -782,11 +795,7 @@ pub(super) fn enter_each_handler(device: u8) -> [u8; 6] {
     unsafe { core::arch::asm!("int {vector}", vector = const SPURIOUS_VECTOR) };
     let sent = [TIMER_VECTOR, COM1_VECTOR, ERROR_VECTOR, device];
     for vector in sent {
-        local().send_to_self(vector);
-        // The request ends when the CPU enters the handler.
-        while local().pending(vector) {
-            core::hint::spin_loop();
-        }
+        enter_handler_of(vector);
     }
 
     let [timer, serial, error, device] = sent;
@@ -800,8 +809,22 @@ pub(super) fn enter_each_handler(device: u8) -> [u8; 6] {
     ]
 }
 
+/// Sends `vector` to this CPU, which has interrupts on, and waits for its handler.
+#[cfg(feature = "test-smp-lock")]
+pub(super) fn enter_handler_of(vector: u8) {
+    local().send_to_self(vector);
+    // The request ends when the CPU enters the handler.
+    while local().pending(vector) {
+        core::hint::spin_loop();
+    }
+}
+
 /// Sends `vector` to this CPU. The handler runs once interrupts are on.
-#[cfg(any(feature = "test-exceptions", feature = "test-smp-ipc"))]
+#[cfg(any(
+    feature = "test-exceptions",
+    feature = "test-smp-ipc",
+    feature = "device-hooks"
+))]
 pub(super) fn send_to_self(vector: u8) {
     local().send_to_self(vector);
 }

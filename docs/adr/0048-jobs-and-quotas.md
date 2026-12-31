@@ -341,7 +341,7 @@ manage, the environment's manager uses `job_kill`. Programs outside are never a 
 
 | Path | Reserve |
 | --- | --- |
-| Interrupts, exceptions, context switches | State for each CPU, made when it starts. A device interrupt sets a bit in its object. |
+| Interrupts, exceptions, context switches | State for each CPU, made when it starts. A device interrupt raises a count outside its object ([ADR 0060](0060-device-access-from-user-space.md#interrupts)). |
 | A fault of a user thread | Report, registers, and links are part of the thread object. |
 | Ending a thread, process, or job, and revocation | Links inside the objects. The workers exist from boot. |
 | The kernel's own structures | Frames set aside at boot. No call for a program uses them. If they run out, kernel work stops before its next change, and the worker tries it again. |

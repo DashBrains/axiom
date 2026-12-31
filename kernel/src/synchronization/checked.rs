@@ -6,10 +6,12 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::order::LockName;
+use crate::arch;
 use crate::scheduler::cpu;
 
-/// What the checker knows about one CPU. Only that CPU uses it, and its handlers
-/// leave `held` as it is, so no access needs an ordering.
+/// What the checker knows about one CPU. Only that CPU uses it. A handler can set and
+/// clear the bit of the lock of an interrupt source in `held`, and has put back the old
+/// value when it returns. So no access needs an ordering.
 pub(crate) struct CpuLocks {
     /// The locks that the CPU holds: a [`bit`] for each.
     held: AtomicU32,
@@ -69,8 +71,12 @@ impl Place {
     pub(super) fn check(&self) {
         let cpu = this_cpu();
         let name = self.name;
+        let is_for_handlers = matches!(name, LockName::InterruptSource);
 
-        if cpu.handlers.load(Ordering::Relaxed) != 0 {
+        if is_for_handlers && arch::interrupts_enabled() {
+            panic!("lock {name:?} asked for with interrupts on (I3)");
+        }
+        if !is_for_handlers && cpu.handlers.load(Ordering::Relaxed) != 0 {
             match cpu.held_from(0) {
                 Some(held) => {
                     panic!("a handler asks for lock {name:?} while this CPU holds {held:?} (I3)")
@@ -101,7 +107,11 @@ pub(super) struct Held {
 }
 
 impl Drop for Held {
+    /// Interrupts that are on now were on when the lock was released.
     fn drop(&mut self) {
+        if self.bit == bit(LockName::InterruptSource) && arch::interrupts_enabled() {
+            panic!("lock InterruptSource released with interrupts on (I3)");
+        }
         this_cpu().held.fetch_and(!self.bit, Ordering::Relaxed);
     }
 }
@@ -115,7 +125,8 @@ pub(crate) fn assert_no_lock(point: &str) {
 }
 
 /// Every interrupt handler that returns has one of these from its start until
-/// it has acknowledged the interrupt. No lock can be taken meanwhile.
+/// it has acknowledged the interrupt. Meanwhile it can take only the lock of an
+/// interrupt source.
 #[must_use = "the handler ends for the checker when this is dropped"]
 pub(crate) struct Handler(());
 

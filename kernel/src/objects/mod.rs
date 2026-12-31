@@ -35,7 +35,7 @@ use crate::scheduler::{ThreadEnd, ThreadSet};
 use crate::synchronization::{Lock, LockName};
 use abi::version::Version;
 use address_space::AddressSpace;
-use device::Device;
+use device::{Device, Interrupt};
 use memory_object::{Backing, MemoryObject};
 use wait_set::WaitSet;
 use word::WordWait;
@@ -124,6 +124,7 @@ pub(crate) enum Object {
     /// The list of all devices. It names no state of its own.
     #[cfg_attr(
         not(any(
+            feature = "test-udev-blk",
             feature = "test-udev-reset",
             feature = "test-udev-negative",
             feature = "test-udev-restart",
@@ -134,6 +135,8 @@ pub(crate) enum Object {
     DevicesRoot,
     /// One assigned device; its state is the registry's.
     Device(Device),
+    /// One interrupt of an assigned device; its count is the backend's.
+    Interrupt(Interrupt),
 }
 
 // The arena has room for `OBJECT_CAPACITY` of these.
@@ -155,6 +158,7 @@ impl Object {
             Self::WaitSet(_) => ObjectKind::WaitSet,
             Self::DevicesRoot => ObjectKind::DevicesRoot,
             Self::Device(_) => ObjectKind::Device,
+            Self::Interrupt(_) => ObjectKind::Interrupt,
         }
     }
 
@@ -312,7 +316,8 @@ impl Object {
             | Self::NetDevice(_)
             | Self::WaitSet(_)
             | Self::DevicesRoot
-            | Self::Device(_) => Err(AxiomError::WrongKind),
+            | Self::Device(_)
+            | Self::Interrupt(_) => Err(AxiomError::WrongKind),
         }
     }
 
@@ -327,6 +332,19 @@ impl Object {
         };
 
         Ok(device)
+    }
+
+    /// The interrupt of a device.
+    ///
+    /// # Errors
+    ///
+    /// `WrongKind` for any other object.
+    pub(crate) fn as_interrupt(&self) -> Result<&Interrupt, AxiomError> {
+        let Self::Interrupt(interrupt) = self else {
+            return Err(AxiomError::WrongKind);
+        };
+
+        Ok(interrupt)
     }
 
     /// The wait set, to change it.
@@ -365,7 +383,8 @@ impl Object {
             | Self::Directory(_)
             | Self::WaitSet(_)
             | Self::DevicesRoot
-            | Self::Device(_) => None,
+            | Self::Device(_)
+            | Self::Interrupt(_) => None,
         }
     }
 
@@ -879,6 +898,7 @@ pub(crate) fn release_in(
         return Released::NOTHING;
     }
 
+    device::close_if_last_handle(arena, id);
     process::stop_if_last_handle(arena, id);
     let queue = ipc::remove_rights(arena, id, rights);
     release_object(arena, id, queue)
@@ -1033,6 +1053,8 @@ fn finalize(object: Object, release: impl FnMut(HandleRef)) {
         | Object::Heap
         | Object::NetDevice(_)
         | Object::DevicesRoot
-        | Object::Device(_) => {}
+        | Object::Device(_)
+        // Its source is masked, or it is no longer the source of this object.
+        | Object::Interrupt(_) => {}
     }
 }

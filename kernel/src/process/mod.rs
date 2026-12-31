@@ -781,7 +781,8 @@ pub(crate) const fn check_can_leave(kind: ObjectKind) -> Result<(), AxiomError> 
         | ObjectKind::Process
         | ObjectKind::Thread
         | ObjectKind::AddressSpace
-        | ObjectKind::WaitSet => Err(AxiomError::Unsupported),
+        | ObjectKind::WaitSet
+        | ObjectKind::Interrupt => Err(AxiomError::Unsupported),
     }
 }
 

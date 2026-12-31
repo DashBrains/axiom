@@ -209,11 +209,18 @@ Only the kernel writes an MSI capability or an MSI-X table.
 The address is `0xFEE0_0000` with the boot CPU's ID in bits 12 to 19. The data is the vector. That means
 physical, fixed, edge. [SDM 13.11] The handler adds one to the vector's counter with release
 ordering, wakes the executor, and writes the EOI. A reader uses acquire ordering to sample the
-count. The handler touches no device and takes no lock.
+count. For a kernel driver the handler touches no device.
 
-A vector belongs to one source until the next boot. A device can still have a message on its way after the
-kernel masked it, and no register shows that. So nothing gives a vector back. An error after binding
-leaves the source masked or disabled, and its vector keeps counting. User-space device access decides on reuse.
+A vector of a kernel driver belongs to one source until the next boot. A device can still have a message on
+its way after the kernel masked it, and no register shows that. So nothing gives such a vector back. An error
+after binding leaves the source masked or disabled, and its vector keeps counting.
+
+**The vectors of an assigned device come back**, after its reset has been confirmed. For all sources
+[ADR 0060](0060-device-access-from-user-space.md#interrupts) has changed four things since: a vector can be
+used again, a stray message on a vector that was used once is counted, the handler takes the lock of the
+source and masks one of a program at the second message, and MSI-X of an assigned device is turned on once,
+with every entry masked. The mask is one write to the table of the device, and the handler still reads
+nothing from it.
 
 The caller quiesces the device's own interrupt sources and DMA before setup. The kernel refuses
 other header types without writes. For a PCI endpoint, it sets INTx Disable and clears Bus Master

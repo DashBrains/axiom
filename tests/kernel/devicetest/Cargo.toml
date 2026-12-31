@@ -6,7 +6,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "devicetest: uses the calls for devices as an ordinary program, for the udev-stop test case"
+description = "devicetest: uses the calls for devices as an ordinary program, for the udev-stop and udev-blk test cases"
 # The target of a plain Cargo command. The image build uses that of programs
 # (tools/programs.sh). Either way, this is a non-PIE ET_EXEC placed in the user
 # window (see link.ld and build.rs).
@@ -20,6 +20,7 @@ bench = false
 
 [dependencies]
 user-runtime = { path = "../../../runtime/native" }
+virtio-core = { path = "../../../drivers/virtio/core" }
 
 [lints]
 workspace = true

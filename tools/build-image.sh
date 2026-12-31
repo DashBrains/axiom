@@ -146,7 +146,7 @@ fi
 packages=("${AXIOM_PROGRAMS[@]}")
 programs=("${AXIOM_PROGRAMS[@]}")
 case "$suffix" in
-    -test-udev-stop)
+    -test-udev-stop | -test-udev-blk)
         packages+=(user-devicetest)
         programs+=(user-devicetest)
         ;;

@@ -1,5 +1,111 @@
 # Axiom status
 
+## M40 device access, step 4
+
+Complete. The driver of a device can wait for its interrupts. `interrupt_create` makes an object for one
+entry of the device's MSI-X table, and `interrupt_wait` acknowledges the messages that the driver has seen
+and returns the count once there are more. The scheduler checks the count itself, so a message between the
+check and the wait is not lost. The interrupt handler masks an entry at the second message that nobody has
+acknowledged. So a device or a driver that misbehaves stops only its own source. The ABI version is 1.17.
+
+`device_start` now also turns on MSI-X, with every entry masked, and bus mastering. The end of the use turns
+both off in its first hold and wakes the thread that waits. The vectors of the device come back after its
+reset, once the CPU has no message of them left to take. A device that is stuck keeps them.
+
+**Without an IOMMU, a driver is now trusted with the whole machine.** Its device can read and write all
+memory and raise any interrupt. The boot log says `no IOMMU in use, drivers are trusted with all memory`.
+Only test images hand out devices.
+
+Changed files:
+
+- `protocols/kernel-abi/` has the numbers 94 and 95, the kind 32, the limit of 8 interrupts, and version
+  1.17. `runtime/native/src/devices.rs` has both functions.
+- `system/device-manager/pci/` turns MSI-X and bus mastering on and off, and writes the message of one entry.
+  The function puts back what a device does not take. It writes no word of a message before the device has
+  kept the mask. `src/tests/start.rs` is new.
+- `kernel/src/arch/x86_64/message_interrupts.rs` has the owner, the count, the acknowledgment, and the mask of
+  each vector, and gives vectors back. `interrupts.rs`, `local_apic.rs`, and `testing.rs` follow.
+- `kernel/src/devices/assigned_interrupts.rs` is new. It has the entries and vectors of one device.
+  `registry.rs`, `message_interrupts.rs`, and `reset.rs` use it, and `reset.rs` has seven new hooks.
+- `kernel/src/objects/device.rs` makes the interrupt objects and ends their waits. `scheduler/mod.rs` has the
+  count as a condition of a wait, and `synchronization/` has the rank of the new lock and checks that
+  interrupts are off when it is asked for and released. `tests/smp_lock.rs` has three more boots.
+- `kernel/src/syscall/device.rs` has the calls. The other files there name the new kind.
+- `kernel/src/tests/devices/interrupts.rs` is the new case `udev-blk`, and `interrupt_rows.rs` is a new part of
+  `udev-negative`. `tests/kernel/devicetest` reads a sector with interrupts. The other tests of devices,
+  `tools/build-image.sh`, and `tools/test-serial.sh` follow.
+- ADRs 0048, 0055, 0060, and 0062, the invariants, the architecture, the design, the development guide, and
+  the README describe the change.
+
+Decisions:
+
+- The first assignment of a device maps its MSI-X table for good. ADR 0060 has no failure row for a lack of
+  room in `device_start`, and `device_assign` has one. If the object or its handle finds no room, the mapping
+  stays, once for each function, and the next assignment takes it. A table that is not in device memory makes
+  the device `Unsupported`, and only a lack of room is `OutOfMemory`.
+- A handler takes one lock, that of the source. Everyone else takes it with interrupts off and nothing after
+  it.
+- The handler wakes one idle CPU and looks for no thread, as ADR 0062 says.
+- If `interrupt_create` fails after it has taken a new vector, the vector counts as never used.
+- A device whose reset is over waits for its vectors in the state that it had, so nobody can assign it
+  meanwhile.
+- `wait_set_add` returns `Unsupported` for an interrupt, and `object_wait` returns `WrongKind`.
+- The test program uses the workspace crate `virtio-core`. No external dependency was added.
+
+Changed expectations:
+
+- The boot log line about the IOMMU has its second half.
+- `abi-version`: the kernel names itself 1.17, and the later version that it refuses is 1.18.
+- `udev-stop`: bus mastering is on after `device_start`, and the test no longer turns it on. It still has 82
+  checks.
+- `udev-negative`: 212 checks in place of 167, and 45 assignments in place of 37. A program of version 1.0
+  finds none of nine calls, and the numbers 94 and 95 left the list of unknown ones.
+- `device-reset`: the MSI-X table is mapped by the first assignment and no longer by the first message. It
+  still has 37 checks.
+- `smp-lock`: twelve boots in place of nine.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p abi -p pci` passed 95 and 92 tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases` and all
+  kernel test features together. It passed with each of `test-udev-blk`, `test-udev-negative`,
+  `test-udev-stop`, `test-udev-reset`, `test-udev-restart`, `test-device-reset`, `test-apic`,
+  `test-smp-ipc`, and `test-msg-call` alone, for the programs on their own target, and for the ARM64 kernel.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
+  `cargo deny check`, `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and
+  `tools/check-programs.sh` passed.
+- These cases passed in debug: `boot`, `udev-blk`, `udev-negative`, `udev-stop`, `udev-restart`,
+  `udev-reset`, `device-reset`, `apic`, `apic-pit`, `apic-no-acpi`, `block`, `net`, `netd`, `exceptions`,
+  `smp-ipc`, `cpu-data`, `smp-lock`, `stop`, `last-close`, `limits`, `waitset`, `abi-version`, `msg`,
+  `msg-call`, `msg-negative`, `ipc`, `timers`, and `threads`.
+- `udev-blk`, `udev-stop`, `udev-negative`, `apic`, `netd`, and `stop` passed in release.
+- After most of the debug runs, a second wake at the close of an interrupt was removed, because `close`
+  already wakes the calls of its process. Then the `udev-` cases, `device-reset`, and `last-close` ran again.
+- After the start record of every program and the last changes to the registers and exceptions came in, the
+  host tests, Clippy with all cases, formatting, layout, and ShellCheck ran again. So did `udev-blk`,
+  `udev-negative`, `udev-stop`, `udev-restart`, `udev-reset`, `device-reset`, `abi-version`, `spawn`, and
+  `exceptions` in debug, and `udev-blk` and `udev-negative` in release.
+- After the last corrections, which are the look at the mask before a message, the results of a table that
+  cannot be mapped, and the checks of the new lock, these ran again: the host tests, Clippy with all cases and
+  with `test-udev-blk`, `test-udev-negative`, `test-smp-lock`, `test-apic`, and `test-device-reset` alone,
+  formatting, layout, and ShellCheck. So did `udev-blk` (60 checks), `udev-negative` (212 checks),
+  `udev-stop`, `device-reset`, `smp-lock`, and `apic` in debug, and `udev-blk`, `udev-negative`, and `smp-lock` in release.
+- `tools/notices.sh` did not run, because `cargo-about` is not installed here. The other cases, Miri, and the
+  ext4 checks were not run either. Hosted CI runs them on Ubuntu 24.04.
+
+Limits:
+
+- A driver still cannot give memory to its device by a call, and nothing keeps a page while a request is
+  under way. The tests tell the device an address themselves and wait for each request before they end.
+- An interrupt cannot be in a wait set yet, so a thread waits for one interrupt at a time.
+- The test kernel sends the late messages itself. QEMU shows no message that is late by its own, and none on
+  its way when the mask is written.
+- One CPU runs. The lock of a source and the order of the wake are written for several, and no test has two.
+- The case uses the device 12 times in a row. The 50 rounds of ADR 0060 come with its first driver.
+- Nothing was run on hardware.
+
+Next: pinned memory for assigned devices, not started.
+
 ## M41 delegated process control, step 1b
 
 Complete. A new program finds its handles and its arguments in the start record, at the top of its stack.

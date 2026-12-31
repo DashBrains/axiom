@@ -15,7 +15,8 @@ lock. This record keeps all of that and says how.
 
 | Part | State |
 | --- | --- |
-| Ticket locks with ranks, one relax function, and the checker of debug builds, for one CPU | Decided here and built. The relax function answers no request yet. The lock of the input consumer and that of an interrupt source do not exist yet and get their ranks when they are built. |
+| Ticket locks with ranks, one relax function, and the checker of debug builds, for one CPU | Decided here and built. The relax function answers no request yet. The lock of the input consumer does not exist yet and gets its rank when it is built. |
+| The lock of an interrupt source with rank 9, and the count that a handler raises before it wakes an idle CPU | Built with the interrupts of [ADR 0060](0060-device-access-from-user-space.md). The bit of a source follows with the wait sets of [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md). |
 | Step 2 of the [order of work](#order-of-work), for one CPU: the index of a CPU in its task register, a TSS and emergency stacks for each of 8 CPUs, `CR0.WP` and the PAT, the claim and the last step, the copy of the mark, the idle mask, and work for the kernel thread | Decided here and built |
 | The two roots and the counters | Built and tested in the crate `cpu-state`. The kernel does not use them yet. |
 | Everything else below, unless a row names other work | Decided here, not built |
@@ -106,6 +107,7 @@ A CPU that waits for the kernel lock also waits for whatever its holder waits fo
 | Memory for an object, under `MEMORY` | 64 frames to clear, 256 KiB |
 | Release of a large object, under `MEMORY` | Up to 131,072 frames |
 | Release of an address space, under `MEMORY` | Up to 515 tables with 262,144 entries |
+| `device_start`, also under `PCI` | One read of the device for each entry of its MSI-X table, up to 2,048. The program does not choose the number, but whoever assigns the device chooses the device. |
 | A round of `wait_set_wait` | 128 looks, and 64 events with 2 KiB to copy |
 | A change of one object with sets, such as a send | A walk of 128 entries, and one wake of up to 32 threads |
 | A send or a call that moves 8 channel ends | Walks of 2,176 entries together |
@@ -115,6 +117,12 @@ The last four rows are from
 [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#together-with-several-cpus), which also lists
 the shorter ones. Step 3a of the [order of work](#order-of-work) measures them all on the test machine.
 One that a program can make longer than about 1 ms is split there. The others stay.
+
+`device_start` was measured around the two steps that turn the device on, 27 starts each. A table of 12
+entries took 0.50 ms at least, 0.53 ms in the median, and 1.15 ms at most. One of 2,048 entries took 1.93,
+2.02, and 3.01 ms. This was a debug kernel in emulation on another kind of CPU, and the times take the time
+stamp counter for one of nanoseconds, which nobody checked. So they say that the hold grows with the table
+and belongs in this list, and not how long it is on hardware.
 
 ### Lock order
 
@@ -326,8 +334,8 @@ otherwise chooses again, until the mask is empty. **A wake of *n* threads takes 
 this way.** An interrupt handler takes one, because it stores a byte, or a count and then the bit of its
 source (ADR 0061), and does not know who waits. If that makes several threads ready, the CPUs that leave
 pass the nudge on until one finds nothing. The handler needs no lock, because the scheduler checks the
-byte, the count, or the bit as the condition of the wait. ADR 0060 says that a handler interrupts the CPU
-on which the thread is parked. That goes, because a parked thread has no CPU here.
+byte, the count, or the bit as the condition of the wait. A parked thread has no CPU here, so the handler
+looks for none.
 
 ### Work for the kernel thread
 
