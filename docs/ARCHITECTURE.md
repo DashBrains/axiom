@@ -613,11 +613,13 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   address-space handles. The control thread owns the guest process handle,
   handoff, end and settlement. Its worker owns the address-space handle and
   uses the fault port, guest-memory copies and VM effects. The control thread
-  retains the receiver until the worker joins. `tests/kernel/linux-launcher`
+  retains the receiver until the worker joins. It arbitrates stop requests
+  and sends each caller its reply. `tests/kernel/linux-launcher`
   applies the start plan using the fixture executable and recipe.
   `tests/kernel/linux-server` owns the shared fixture code and test server
   entry points. The launcher and service binaries are packed only in the
-  `linux-probe`, `linux-applets`, `linux-startup` and `linux-io` test images.
+  `linux-probe`, `linux-applets`, `linux-startup`, `linux-io` and `linux-stop`
+  test images.
   `system/device-manager/pci` owns PCI enumeration, the measurement of BARs,
   the validation and programming of message capabilities, the steps of a
   confirmed reset, and the checks before a function, its registers, or its

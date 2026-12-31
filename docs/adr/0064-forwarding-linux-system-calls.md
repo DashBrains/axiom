@@ -81,7 +81,8 @@ The worker uses one wait set for the port and control channel. Control
 uses a second wait set for the guest, worker and worker channel. The worker publishes a separate handle from
 `thread_self` because the runtime's join handle exposes only a blocking
 join. One typed slot in each direction and one channel wake per slot
-serialize worker requests and results. Control processes an answer
+serialize ticket work. Stop requests and results use a separate slot in
+each direction on the same ordered channel. Control processes an answer
 result before using a settlement it has already observed. A common
 cleanup path handles setup and transport errors as well as completed
 runs. It ends any owned guest whose settlement control has yet to observe,
@@ -90,9 +91,9 @@ before releasing the receiver.
 
 The native process label is available through `handle_info`. The
 address-space handle has no process label, so its association with
-the process depends on the private launcher channel. The first
-implementation uses the fault operations already available.
-Explicit stop requests await `fault_stop`.
+the process depends on the private launcher channel. The service uses
+`fault_stop` for explicit stops through the private control channel of
+[ADR 0066](0066-linux-service-stop-controls.md).
 
 The x86-64 decoder takes the number from `rax`, and arguments from
 `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`. Decode field widths per syscall.
@@ -449,11 +450,18 @@ keep the original sources and notices.
 
 ## Forwarding cost and limits
 
-On one CPU with a sleeping worker, an empty guest `getuid` has four
-entries and two scheduler and address-space switches. The entries
-are trap, receive, answer, and the worker's wait for the next report.
-Combining answer and receive could save two entries and no switches.
-Count extra copies, wakes, router dispatch and retries separately.
+With a worker that handles the call locally, an empty guest `getuid`
+would need four call entries: the trap, receive, answer and wait for
+the next report. The guest and worker need two direct scheduling and
+address-space switches. The kernel thread can add turns on the boot CPU.
+
+The current service sends three messages in each direction for a
+forwarded call. The worker sends the report, disposition and answer
+result. The leader sends dispatch, answer and permission to receive
+again. The `linux-stop` trace counts entries, switches and wake requests
+from the built service. Count extra copies, timer entries and retries
+separately from the calls. Combining answer and receive could save two
+entries once an ordinary call stays in the worker.
 
 Run batches of 100,000 raw calls and an empty-loop baseline. Verify
 the returned values. Measure elapsed time and report median and p95
@@ -462,8 +470,8 @@ four guests on one or four CPUs. Keep counting and latency runs
 separate. Record host CPU, affinity, kernel and QEMU versions,
 clock source, accelerator and build mode. Compare with native
 Linux on the same performance host. TCG timings apply to that
-emulator and host. The KVM gate sets the budget. The forwarding
-path and its latency remain unverified.
+emulator and host. The KVM gate sets the budget. Batches and forwarding
+latency remain unverified.
 
 The x86-64 limits are 32 user stack slots of 16 KiB each, 248 bytes
 per stop record, 16 threads per process, 32 unsettled processes,

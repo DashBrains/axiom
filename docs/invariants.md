@@ -1352,6 +1352,11 @@ rules.
     ticket intact. Resuming the thread makes it report again before the next user
     instruction. A successful request promises a new report or no user instruction
     before one. The second hold checks the original port and thread for closure or end.
+  - In the single-thread Linux service, the worker owns the delivered ticket.
+    The leader admits stop callers and completes their replies before dispatching
+    the held event. Releasing one caller leaves the other holds in effect.
+    Worker loss, a void ticket or guest settlement fails or revokes every
+    remaining hold. The native exit reason confirms a staged guest exit.
 - **S5 — A process is taken apart after its threads have stopped.** The end of a
   process marks them, also when its last handle goes. The address space and the handles go only when no
   thread is left, so CR3 never points at a destroyed

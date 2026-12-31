@@ -105,14 +105,16 @@ const ALLOWED_FOREIGN_PROGRAMS: &[&str] = &[
     #[cfg(any(
         feature = "test-linux-applets",
         feature = "test-linux-startup",
-        feature = "test-linux-io"
+        feature = "test-linux-io",
+        feature = "test-linux-stop"
     ))]
     "linux-fixture-server",
     #[cfg(any(
         feature = "test-linux-probe",
         feature = "test-linux-applets",
         feature = "test-linux-startup",
-        feature = "test-linux-io"
+        feature = "test-linux-io",
+        feature = "test-linux-stop"
     ))]
     "linux-launcher",
 ];
@@ -289,7 +291,8 @@ pub(crate) fn spawn_named(
     feature = "test-linux-probe",
     feature = "test-linux-applets",
     feature = "test-linux-startup",
-    feature = "test-linux-io"
+    feature = "test-linux-io",
+    feature = "test-linux-stop"
 ))]
 pub(crate) fn spawn_named_moving(
     image: ProgramImage<'_>,
@@ -1279,6 +1282,10 @@ fn start_thread_with(
     let root = address_space(arena, process)?.root();
 
     arena.retain(process).map_err(arena_error)?;
+    #[cfg(feature = "test-linux-stop")]
+    if is_foreign {
+        crate::tests::linux_probe::before_foreign_start(slot);
+    }
     let started = scheduler::start(NewThread {
         slot,
         process,

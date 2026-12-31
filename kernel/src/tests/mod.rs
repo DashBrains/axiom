@@ -159,13 +159,16 @@ mod job_program;
 mod last_close;
 #[cfg(feature = "test-limits")]
 mod limits;
+#[cfg(feature = "test-linux-stop")]
+pub(crate) mod linux_cost;
 #[cfg(any(
     feature = "test-linux-probe",
     feature = "test-linux-applets",
     feature = "test-linux-startup",
-    feature = "test-linux-io"
+    feature = "test-linux-io",
+    feature = "test-linux-stop"
 ))]
-mod linux_probe;
+pub(crate) mod linux_probe;
 #[cfg(any(
     feature = "test-mem-objects",
     feature = "test-mem-negative",
@@ -541,6 +544,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-linux-applets") as usize
     + cfg!(feature = "test-linux-startup") as usize
     + cfg!(feature = "test-linux-io") as usize
+    + cfg!(feature = "test-linux-stop") as usize
     + cfg!(feature = "test-limits") as usize
     + cfg!(feature = "test-fault-wait") as usize
     + cfg!(feature = "test-msg-call") as usize
@@ -770,6 +774,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
         "linux-io",
         &["io-files", "io-partial", "io-memory", "io-fault"],
     );
+    #[cfg(feature = "test-linux-stop")]
+    linux_probe::run_stop();
     #[cfg(feature = "test-tickets")]
     tickets::run();
     #[cfg(feature = "test-tickets-stop")]

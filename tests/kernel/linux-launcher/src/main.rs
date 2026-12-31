@@ -18,7 +18,7 @@ use linux_core::lifecycle::{ProcessLabel, ThreadLabel};
 use linux_core::start::{StackInput, StartPlan, plan_start};
 use linux_probe_fixture::{
     FAULT_PROBE_ENTRY, Fixture, FixtureRecipe, REPEATS, STACK, check_image_at, read_program,
-    read_register_probe, recipe,
+    read_register_probe, read_stop_probe, recipe,
 };
 use linux_server::{ACCEPTED, Handoff, PORT_OFFER, REJECTED, receive};
 use user_runtime::abi::conditions::Conditions;
@@ -56,10 +56,10 @@ fn launch(start: &Start) -> Result<(), AxiomError> {
             fixture.bias,
         )
     } else {
-        let bytes = if mode == b"fs-base" {
-            read_register_probe(&root)?
-        } else {
-            read_program(&root)?
+        let bytes = match mode {
+            b"fs-base" => read_register_probe(&root)?,
+            mode if mode.starts_with(b"stop-") => read_stop_probe(&root)?,
+            _ => read_program(&root)?,
         };
         (
             bytes,
@@ -137,7 +137,7 @@ fn launch_guest(
     }
     let port = port.handle;
 
-    let plan = plan_stack(image, run.recipe, run.case)?;
+    let plan = plan_stack(image, run.recipe, (run.case, run.mode))?;
 
     let port_value = u64::from(port.as_handle()?.to_raw());
     let guest = create_foreign(run.case, port_value)?;
@@ -166,7 +166,7 @@ fn launch_guest(
 fn plan_stack<'image, 'file>(
     image: &'image LinuxImage<'file>,
     recipe: &FixtureRecipe,
-    case_id: &str,
+    (case_id, mode): (&str, &[u8]),
 ) -> Result<StartPlan<'image, 'file>, AxiomError> {
     let case = recipe
         .cases
@@ -174,10 +174,13 @@ fn plan_stack<'image, 'file>(
         .find(|case| case.id == case_id)
         .ok_or(AxiomError::InvalidImage)?;
     let mut argv = Vec::new();
-    argv.try_reserve_exact(case.args.len() + 1)
+    argv.try_reserve_exact(case.args.len() + 2)
         .map_err(|_| AxiomError::OutOfMemory)?;
     argv.push(recipe.executable.as_bytes());
     argv.extend(case.args.iter().map(|argument| argument.as_bytes()));
+    if mode == b"stop-running" {
+        argv.push(b"spin");
+    }
 
     let mut environment = Vec::new();
     environment

@@ -202,6 +202,7 @@ readonly x86_session_table=(
     'linux-applets|self|batch|-|linux-applets|-|four pinned BusyBox applet cases'
     'linux-startup|self|batch|-|linux-startup|-|owned Linux entry, auxiliary vector, TLS and raw exit probe'
     'linux-io|self|batch|-|linux-io|-|owned Linux file, partial I/O, memory and terminal fault probes'
+    'linux-stop|self|batch|-|linux-stop|-|Linux service stops and empty getuid counts'
     'tickets-negative|self|batch|-|-|-|foreign process permissions, no-handle refusals, space limits, register bounds, and trap matrix'
     'tickets-stop|self|batch|-|-|-|foreign stop requests, report ordering, and CPU confirmation'
     'tickets-stop-smp|tickets-stop|batch|-|-|-|the foreign stop race cases on four CPUs'
@@ -1951,6 +1952,12 @@ check_case() {
                 cmp -s "$fixtures/${case#linux-}.expected.frames" -; then
                 fail_case "Linux ${case#linux-} frames differ from the reference"
             fi
+            ;;
+        linux-stop)
+            expect_status "$status_success"
+            expect_lines '^linux-stop: .* ok$' 9
+            expect_lines '^test linux-stop: 9 checks passed$' 1
+            expect_lines 'KERNEL PANIC' 0
             ;;
         tickets-stop | tickets-stop-smp)
             local count=3

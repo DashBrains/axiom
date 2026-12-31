@@ -158,6 +158,9 @@ pub(super) fn perform(switch: Switch) {
         root,
     } = switch;
 
+    #[cfg(feature = "test-linux-stop")]
+    crate::tests::linux_cost::switched(from, to);
+
     if comes_back && let Some(area) = SAVE_AREAS.get(from) {
         // SAFETY: interrupts are disabled. The area belongs to the thread
         // that is switched out, which no CPU runs before the last step.

@@ -484,6 +484,8 @@ pub enum LifecycleEvent {
     StopRequested(RequestId),
     /// A stop caller cancels its request (pending or already held).
     CancelStop(RequestId),
+    /// The stop controller disconnected and owns no remaining holds.
+    CancelAllStops,
     /// A held caller releases its hold so the underlying event may proceed.
     ReleaseStop(RequestId),
     /// Native `fault_stop` returned `NotFound` because the thread or port ended.
@@ -875,6 +877,7 @@ impl GuestLifecycle {
             }
             LifecycleEvent::StopRequested(id) => self.on_stop_requested(id, &mut effects)?,
             LifecycleEvent::CancelStop(id) => self.on_cancel_stop(id, &mut effects),
+            LifecycleEvent::CancelAllStops => self.on_cancel_all_stops(&mut effects),
             LifecycleEvent::ReleaseStop(id) => self.on_release_stop(id, &mut effects)?,
             LifecycleEvent::StopRequestFailed | LifecycleEvent::TargetEnded => {
                 self.enter_external_end(&mut effects);
@@ -909,6 +912,16 @@ impl GuestLifecycle {
         let Phase::Active(active) = self.phase else {
             return Ok(());
         };
+        if matches!(
+            event,
+            LifecycleEvent::StopRequested(_)
+                | LifecycleEvent::CancelStop(_)
+                | LifecycleEvent::CancelAllStops
+                | LifecycleEvent::ReleaseStop(_)
+                | LifecycleEvent::StopRequestFailed
+        ) {
+            return Ok(());
+        }
         match active.thread_phase {
             ThreadPhase::Running | ThreadPhase::HeldReport { .. } => Ok(()),
             ThreadPhase::InHandler { .. }
@@ -1156,6 +1169,27 @@ impl GuestLifecycle {
             return;
         }
         self.remove_held_caller((active, id), effects);
+    }
+
+    fn on_cancel_all_stops(&mut self, effects: &mut Effects) {
+        let Phase::Active(mut active) = self.phase else {
+            return;
+        };
+        if let Some(hold) = &mut active.pending_hold {
+            for id in hold.iter() {
+                effects.push(LifecycleEffect::StopReply {
+                    id,
+                    outcome: StopOutcome::Cancelled,
+                });
+            }
+            *hold = CallerSet::new();
+        }
+
+        if let ThreadPhase::HeldReport { report, .. } = active.thread_phase {
+            self.dispatch_report_event((active, report), effects);
+        } else {
+            self.phase = Phase::Active(active);
+        }
     }
 
     fn on_release_stop(

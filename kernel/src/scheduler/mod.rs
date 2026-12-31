@@ -624,6 +624,9 @@ pub(crate) fn wake(threads: ThreadSet) {
         return;
     }
 
+    #[cfg(feature = "test-linux-stop")]
+    crate::tests::linux_cost::wakes(threads);
+
     let mut scheduler = SCHEDULER.lock();
     for (index, slot) in scheduler.slots.iter_mut().enumerate() {
         if threads.contains(index) {

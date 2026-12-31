@@ -1,5 +1,57 @@
 # Axiom status
 
+## M43 step 12. Linux service stop controls and forwarding count
+
+Part A complete. The Linux service requests a marked stop through its
+worker for one guest thread. The leader acknowledges each caller and
+releases the event after all callers release or cancel. A terminal
+outcome fails pending requests and revokes held requests. The leader
+retains administrative control and verifies settlement before teardown.
+
+Changed files
+
+- `system/linux/core/` and `system/linux/server/` drive stop requests,
+  cancellations and revocations across the existing worker and leader.
+  Each request has its own bounded reply channel. The worker verifies
+  the guest labels before issuing a stop.
+- `tests/kernel/linux-launcher/`, `tests/kernel/linux-server/`,
+  `kernel/` and `tools/` add the `linux-stop` QEMU case and a forwarding
+  trace. Each order checks resource and wait-registration counts. The
+  four-CPU spinner verifies a stop confirmed by a peer.
+- The architecture, design, invariants, development guide, README and
+  stop-control ADR describe the transport and the test. No dependency
+  was added.
+
+On QEMU 11.1.2 with one vCPU, two release `getuid` samples each took
+25 syscall entries, seven wake requests and six worker–leader messages.
+They used 10 thread switches and seven address-space switches each.
+An earlier run recorded two extra switches of each kind after a timer
+preempted the leader. The
+four-entry figure describes a worker-local path. The current service
+uses three exchanges with the leader for each forwarded call.
+
+Verification
+
+- With `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`,
+  `/bin/bash tools/ci.sh checks` passed layout, formatting, ShellCheck,
+  dependency policy, Clippy, host tests, release image, instruction
+  checks and notices.
+- With `AXIOM_NET_PORT=50241` and `AXIOM_CPUS=1` and `4`,
+  `/bin/bash tools/test-serial.sh linux-probe linux-applets linux-startup linux-io linux-stop`
+  passed in debug and with `--release` on QEMU 11.1.2. The debug command
+  also passed on QEMU 8.2.2 for both CPU counts. After fixing a fixture
+  CPU-placement race, `linux-stop` passed again in each configuration.
+  All accepted runs exited 33.
+- Four isolated wrong changes failed their expected assertions. They
+  omitted a joining caller, dispatched a marked syscall early, omitted
+  revocation or omitted fault-answer trace entries. Each boot exited 35.
+- `cargo test -p linux-core` passed 37 unit tests and three allocation
+  tests. `git diff --check` passed.
+
+The trace counts two calls per boot under TCG. It records scheduler wake
+requests and actual root loads. KVM latency remains unmeasured. Part B,
+including any shorter path and the multi-guest batches, is unstarted.
+
 ## M42 step 6. Foreign thread stop requests
 
 Complete. ABI 1.26 adds syscall 118 and the native `fault_stop` wrapper. A receiver can request a new report from a live

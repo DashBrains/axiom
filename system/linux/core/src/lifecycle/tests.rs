@@ -535,6 +535,7 @@ impl NativeFixture {
                 LifecycleEvent::HandoffCompleted { .. }
                 | LifecycleEvent::NoGuestToSettle
                 | LifecycleEvent::StopRequested(_)
+                | LifecycleEvent::CancelAllStops
                 | LifecycleEvent::Disposition { .. }
                 | LifecycleEvent::AnswerResult { .. } => {}
             }
@@ -1050,10 +1051,10 @@ fn synchronous_driver_handles_waiting_settlement_and_report_and_refuses_interlea
         machine.step(LifecycleEvent::ProcessSettled(KernelEnd::EndedByHandle)),
         Err(LifecycleError::HandlerInFlight)
     );
-    assert_eq!(
-        machine.step(LifecycleEvent::StopRequested(req(1))),
-        Err(LifecycleError::HandlerInFlight)
-    );
+    let stop = machine
+        .step(LifecycleEvent::StopRequested(req(1)))
+        .expect("a stop during a delivered report opens the next hold");
+    assert!(stop.iter().eq([LifecycleEffect::RequestStop]));
 
     let ans: Vec<_> = machine
         .step(LifecycleEvent::Disposition {
@@ -1065,10 +1066,16 @@ fn synchronous_driver_handles_waiting_settlement_and_report_and_refuses_interlea
         .collect();
     assert_eq!(
         ans,
-        [LifecycleEffect::Answer {
-            ticket: ticket(1),
-            action: AnswerAction::EndThread,
-        }]
+        [
+            LifecycleEffect::StopReply {
+                id: req(1),
+                outcome: StopOutcome::Failed(StopFailure::GuestEnding),
+            },
+            LifecycleEffect::Answer {
+                ticket: ticket(1),
+                action: AnswerAction::EndThread,
+            },
+        ]
     );
 
     // While Answering, settlement must wait for the answer result.

@@ -1467,6 +1467,9 @@ builds foreign processes on x86-64 with `int 0x80` and `syscall` forwarding,
 start reports, and action 3. ABI 1.25 lets the service copy bytes through the ticket
 with `fault_memory_read` and `fault_memory_write`. ABI 1.26 adds
 `fault_stop` so a service can stop a foreign thread that keeps running in user mode.
+For one guest thread, the service leader tracks each stop caller and the
+worker holds the marked report until the callers release it. The leader
+owns deadlines, process end and stop replies.
 [ADR 0064](adr/0064-forwarding-linux-system-calls.md)
 proposes how the first static programs run and how their results are compared
 with real Linux.
