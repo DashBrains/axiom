@@ -30,7 +30,8 @@ use cpu_state::Claims;
 use object_arena::ObjectId;
 
 use crate::arch::user::{self, UserEntry};
-use crate::arch::{InterruptSource, SaveArea, SourceSet};
+use crate::arch::{InterruptSource, PortRanges, SaveArea, SourceSet};
+use crate::objects::OBJECT_CAPACITY;
 use crate::process::usermode;
 use crate::synchronization::{self, Lock, LockName};
 use crate::{arch, console};
@@ -218,6 +219,7 @@ impl Slot {
 struct Scheduler {
     slots: [Slot; THREADS],
     claims: Claims<THREADS>,
+    ports: [PortRanges; OBJECT_CAPACITY],
 }
 
 impl Scheduler {
@@ -241,8 +243,44 @@ static SCHEDULER: Lock<Scheduler> = Lock::new(
     Scheduler {
         slots: [FREE; THREADS],
         claims: Claims::new(KERNEL_THREAD),
+        ports: [[None; 8]; OBJECT_CAPACITY],
     },
 );
+
+/// Publishes the ranges of a process in the same OBJECTS hold that changed them.
+pub(crate) fn set_ports(process: ObjectId, ranges: PortRanges) {
+    let mut scheduler = SCHEDULER.lock();
+    let Some(copy) = scheduler.ports.get_mut(usize::from(process.index())) else {
+        panic!("a driver has an object slot");
+    };
+    *copy = ranges;
+}
+
+/// Refreshes the active process's bitmap after its root was published.
+#[inline]
+pub(crate) fn restore_ports_for_return() {
+    if arch::port_refresh_pending() {
+        let cpu = arch::cpu_index();
+        restore_ports(cpu, running_process());
+    }
+}
+
+/// Refreshes this CPU if a switch or confirmation closed its bitmap.
+pub(crate) fn restore_ports(cpu: cpu_state::CpuIndex, process: Option<ObjectId>) {
+    if !arch::ports_need_refresh(cpu) {
+        return;
+    }
+
+    let ranges = process.map_or([None; 8], |process| {
+        let scheduler = SCHEDULER.lock();
+        scheduler
+            .ports
+            .get(usize::from(process.index()))
+            .copied()
+            .unwrap_or([None; 8])
+    });
+    arch::restore_ports(cpu, ranges);
+}
 
 /// Saved kernel stack pointer of each thread that is not running.
 static CONTEXTS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];

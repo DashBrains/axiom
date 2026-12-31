@@ -122,7 +122,7 @@ impl SerialPort {
     }
 
     /// Writes an emergency diagnostic with a fixed output budget.
-    pub(crate) fn write_emergency_args(&mut self, args: fmt::Arguments<'_>) {
+    pub(crate) fn write_bounded_args(&mut self, args: fmt::Arguments<'_>) {
         let mut writer = EmergencyWriter {
             port: self,
             remaining: EMERGENCY_BYTES,
@@ -173,6 +173,13 @@ impl SerialPort {
         // uses (the constructors' contracts). A register write touches no
         // memory.
         unsafe { Port::<u8>::new(self.base + register).write(value) };
+        #[cfg(feature = "test-udev-negative")]
+        if register == REG_INTERRUPT_ENABLE {
+            let trace = TEST_REARM_TRACE.load(Ordering::Relaxed);
+            if trace != 0 {
+                TEST_REARM_TRACE.store((trace << 2) | value, Ordering::Relaxed);
+            }
+        }
     }
 
     fn read_reg(&self, register: u16) -> u8 {
@@ -245,7 +252,17 @@ pub(crate) fn return_input() {
     debug_assert!(!interrupts_enabled());
     INPUT_OWNED.store(false, Ordering::Relaxed);
     INPUT_ERRORS.store(0, Ordering::Relaxed);
+    #[cfg(feature = "test-udev-negative")]
+    let short_drain = TEST_REARM.swap(false, Ordering::Relaxed);
+    #[cfg(feature = "test-udev-negative")]
+    if short_drain {
+        crate::console::receive_one_for_test();
+    } else {
+        crate::console::receive_interrupt();
+    }
+    #[cfg(not(feature = "test-udev-negative"))]
     crate::console::receive_interrupt();
+
     #[cfg(feature = "test-udev-negative")]
     if CHECK_RETURN.swap(false, Ordering::Relaxed) {
         assert!(
@@ -257,9 +274,20 @@ pub(crate) fn return_input() {
     // SAFETY: the console already initialized the port. Only the boot CPU
     // programs the receive interrupt, and its interrupts are masked.
     let port = unsafe { SerialPort::unlocked() };
-    #[cfg(feature = "test-udev-negative")]
-    prepare_test_rearm(&port);
     let status = port.read_reg(REG_LINE_STATUS);
+    #[cfg(feature = "test-udev-negative")]
+    if short_drain {
+        assert_ne!(
+            status & LINE_STATUS_DATA_READY,
+            0,
+            "a byte remains after the short drain"
+        );
+        assert!(
+            test_receive_irq_enabled(),
+            "the UART already has receive IRQs on"
+        );
+        TEST_REARM_TRACE.store(INTERRUPT_RECEIVED_DATA, Ordering::Relaxed);
+    }
     if status != UART_ABSENT && status & LINE_STATUS_DATA_READY != 0 {
         port.write_reg(REG_INTERRUPT_ENABLE, 0);
         port.write_reg(REG_INTERRUPT_ENABLE, INTERRUPT_RECEIVED_DATA);
@@ -306,7 +334,7 @@ impl fmt::Write for EmergencyWriter<'_> {
             let wire_bytes = if byte == b'\n' { 2 } else { 1 };
             self.remaining = self.remaining.checked_sub(wire_bytes).ok_or(fmt::Error)?;
             write_text_byte(byte, |wire_byte| {
-                if !emergency_ready(|| self.port.read_input_status()) {
+                if !emergency_ready(|| without_interrupts(|| self.port.read_input_status())) {
                     return Err(fmt::Error);
                 }
 
@@ -345,7 +373,16 @@ static TEST_STATUS_ERRORS: AtomicU8 = AtomicU8::new(0);
 #[cfg(feature = "test-udev-negative")]
 pub(super) static TEST_CLAIM: AtomicU16 = AtomicU16::new(0);
 #[cfg(feature = "test-udev-negative")]
-pub(super) static TEST_REARM: AtomicU16 = AtomicU16::new(0);
+pub(super) static TEST_REARM: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "test-udev-negative")]
+static TEST_REARM_TRACE: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(feature = "test-udev-negative")]
+pub(super) fn test_receive_rearmed() -> bool {
+    // The trace starts with IER enabled. Each actual IER write appends
+    // two bits, so a full pulse is 01_00_01.
+    TEST_REARM_TRACE.swap(0, Ordering::Relaxed) == 0b01_00_01 && test_receive_irq_enabled()
+}
 
 #[cfg(feature = "test-udev-negative")]
 fn prepare_test_claim(port: &SerialPort) {
@@ -361,16 +398,6 @@ fn prepare_test_claim(port: &SerialPort) {
         queue_loopback_byte(byte);
     }
     TEST_STATUS_ERRORS.store(LINE_STATUS_ERRORS, Ordering::Relaxed);
-}
-
-#[cfg(feature = "test-udev-negative")]
-fn prepare_test_rearm(port: &SerialPort) {
-    let [byte, queued] = TEST_REARM.swap(0, Ordering::Relaxed).to_le_bytes();
-    if queued != 0 {
-        // Simulate input arriving after the drain with no receive edge pending.
-        port.write_reg(REG_INTERRUPT_ENABLE, 0);
-        queue_loopback_byte(byte);
-    }
 }
 
 #[cfg(feature = "test-udev-negative")]

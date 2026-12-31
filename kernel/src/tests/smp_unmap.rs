@@ -20,6 +20,8 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
+pub(crate) mod confirmation;
+
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use abi::memory::Permissions;
@@ -125,6 +127,10 @@ pub(crate) enum RootStep {
 
 /// Called between the steps of a load of the root `to`, with interrupts off.
 pub(crate) fn at_root(step: RootStep, from: u64, to: u64) {
+    if confirmation::active() {
+        confirmation::at_root(step);
+        return;
+    }
     let (uses, old_counts) = match step {
         RootStep::Loading => (from, true),
         RootStep::Loaded => (to, true),
@@ -237,6 +243,7 @@ pub(super) fn run() {
         b'5' => destroy_active_space(),
         b'6' => destroy_space_that_is_loaded(),
         b'7' => entry_that_is_executable(),
+        b'8' => confirmation::run(),
         other => panic!("no step {other}"),
     }
 }

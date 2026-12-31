@@ -942,8 +942,10 @@ pub(crate) fn close_handle(
 /// `InvalidHandle` if the handle is stale.
 pub(crate) fn close_kernel_handle(handle: Handle) -> Result<(), AxiomError> {
     let released = with_objects(|arena, handles| close_handle(arena, handles, handle, None))?;
-    if let Some(Ending::Process(process)) = released.finish() {
-        reaper::drive_until_gone(process);
+    match released.finish() {
+        Some(Ending::Process(process)) => reaper::drive_until_gone(process),
+        Some(Ending::DevicePorts(ports)) => ports.complete(),
+        Some(Ending::WaitSet(_)) | None => {}
     }
     Ok(())
 }
@@ -954,6 +956,8 @@ pub(crate) enum Ending {
     Process(ObjectId),
     /// A wait set, which is on the list of the closed ones.
     WaitSet(ObjectId),
+    /// Port withdrawal can finish on a closing thread outside the object lock.
+    DevicePorts(device::PortWithdrawal),
 }
 
 /// What a released reference kept alive. It is destroyed after the hold (O3).
@@ -1030,8 +1034,8 @@ pub(crate) fn release_in(
         };
     }
 
-    if device::drop_last_handle(arena, id) {
-        return Released::NOTHING;
+    if let Some(released) = device::drop_last_handle(arena, id) {
+        return released;
     }
 
     device::close_if_last_handle(arena, id);
