@@ -1,6 +1,7 @@
 //! The measurement of BARs and ROMs, and what a survey keeps.
 
 use super::*;
+use crate::checks::check_decoding;
 use crate::survey::{HEADER_CARDBUS, ResetMethod};
 
 const BRIDGE: Address = Address {
@@ -562,4 +563,82 @@ fn a_survey_changes_no_register() {
     );
     assert!(survey.bars.contain(&(0xc0_0000_1000..0xc0_0000_4000)));
     assert!(!survey.bars.contain(&(0xc0_0000_1000..0xc0_0000_4001)));
+}
+
+/// A function that never takes some of the command bits.
+struct Refusing {
+    config: FakeConfig,
+    refused: u16,
+}
+
+impl ConfigSpace for Refusing {
+    fn read32(&mut self, register: Register) -> u32 {
+        self.config.read32(register)
+    }
+
+    fn write32(&mut self, register: Register, value: u32) {
+        let mut value = value;
+        if register.offset == COMMAND {
+            value &= !u32::from(self.refused);
+        }
+        self.config.write32(register, value);
+    }
+
+    fn write16(&mut self, register: Register, value: u16) {
+        self.config.write16(register, value);
+    }
+}
+
+const MEMORY_BAR: (u32, u64) = (0x8000_0000, 0x100);
+const PORT_BAR: (u32, u64) = (0xc001, 0x100);
+
+/// Lets a function with these BARs, each a register and a size, answer, and returns whether it took
+/// that, and its command register afterward.
+fn started(bars: [(u32, u64); 2], refused: u16) -> (bool, u16) {
+    let mut config = FakeConfig::default();
+    let at = addr(0, 3, 0);
+    let endpoint = config.add(at, ident(0x1234, 1, 0x02_00_00));
+    endpoint.regs[1] = u32::from(COMMAND_INTX_DISABLE);
+    for (index, (value, size)) in bars.into_iter().enumerate() {
+        endpoint.regs[4 + index] = value;
+        endpoint.bar_sizes[index] = size;
+    }
+    let function = function_at(&mut config, at);
+    let survey = Survey::take(&mut config, function);
+
+    let mut config = Refusing { config, refused };
+    let decoding = check_decoding(&survey, &[survey]).unwrap();
+    let is_taken = survey.start_decoding(&mut config, decoding);
+    (is_taken, command(&mut config, at))
+}
+
+#[test]
+fn a_function_answers_to_the_kinds_of_bars_that_it_has() {
+    const NONE: (u32, u64) = (0, 0);
+    let quiet = COMMAND_INTX_DISABLE;
+
+    for (bars, decoding) in [
+        ([MEMORY_BAR, PORT_BAR], COMMAND_MEMORY | COMMAND_IO),
+        ([MEMORY_BAR, NONE], COMMAND_MEMORY),
+        ([PORT_BAR, NONE], COMMAND_IO),
+        // Ports without an address, alone and beside others.
+        ([(1, 0x100), NONE], 0),
+        ([PORT_BAR, (1, 0x100)], 0),
+        ([NONE, NONE], 0),
+    ] {
+        assert_eq!(started(bars, 0), (true, quiet | decoding), "{bars:x?}");
+        // A bit that the function does not need may be fixed.
+        let others = !decoding & (COMMAND_MEMORY | COMMAND_IO);
+        assert_eq!(started(bars, others), (true, quiet | decoding), "{bars:x?}");
+    }
+}
+
+#[test]
+fn a_function_that_refuses_to_answer_is_left_as_it_was() {
+    for refused in [COMMAND_MEMORY, COMMAND_IO, COMMAND_MEMORY | COMMAND_IO] {
+        assert_eq!(
+            started([MEMORY_BAR, PORT_BAR], refused),
+            (false, COMMAND_INTX_DISABLE)
+        );
+    }
 }

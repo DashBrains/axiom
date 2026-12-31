@@ -8,8 +8,10 @@
 //! - **Assignment** makes the object and gives it the function in one hold.
 //! - **Use:** [`start`] makes a process the driver. Only this process can use the
 //!   device until it ends.
+//! - **Registers:** [`map_registers`] makes a memory object of them for the driver.
 //! - **Teardown:** [`stop`], the last handle, and the end of the driver each take
-//!   the device away in one hold. It is reset afterward, and free or stuck then.
+//!   the device away in one hold. Then the driver loses the registers ([`withdraw`]).
+//!   The device is reset after that, and free or stuck then.
 //! - **Reset:** the kernel thread does one short step for each device in a turn,
 //!   after the ends of processes. A step takes only the registry's lock.
 //! - **The last handle:** nothing long runs in its `close`. If a reset runs then
@@ -19,19 +21,27 @@
 //!
 //! Every change of the state has its one function here, in one hold of
 //! `OBJECTS`: [`assign`], [`start`], [`stop`], [`drop_last_handle`],
-//! [`stop_one_of`], and [`settle`].
+//! [`stop_one_of`], [`withdraw`], and [`settle`].
 
 use abi::conditions::Conditions;
 use abi::device::{DeviceState, RIGHTS};
-use abi::{AxiomError, Handle, ObjectKind};
+use abi::{AxiomError, Handle, ObjectKind, Rights};
 use handle_table::Access;
 use object_arena::ObjectId;
+use pci::PageRefusal;
 
+use super::address_space::{self, WithdrawalStep};
+use super::memory_object::{Backing, MemoryObject, Registers};
 use super::{
     Object, ObjectArena, ProcessHandles, arena_error, conditions, drop_reference, with_objects,
 };
 use crate::console::println;
-use crate::devices::registry::{self, AssignError, OwnerError, Refusal, Settled, UseError};
+use crate::devices::registry::{
+    self, AssignError, OwnerError, Refusal, RegistersError, Settled, StartError, UseError,
+};
+#[cfg(feature = "device-hooks")]
+use crate::devices::reset::hooks;
+use crate::process;
 use crate::scheduler::{self, ThreadSet};
 
 pub(crate) struct Device {
@@ -108,19 +118,22 @@ pub(crate) fn state(arena: &ObjectArena, id: ObjectId) -> Result<DeviceState, Ax
 /// # Errors
 ///
 /// `WrongKind` for any other object, `Busy` if the device is not ready yet,
-/// `AlreadyExists` if it has a driver, and `NotFound` if its use is over or it is
-/// stuck.
+/// `AlreadyExists` if it has a driver, `NotFound` if its use is over or it is
+/// stuck, and `Unavailable` if it does not let the kernel turn it on.
 pub(crate) fn start(arena: &ObjectArena, id: ObjectId, driver: ObjectId) -> Result<(), AxiomError> {
     let device = arena.get(id).map_err(arena_error)?.as_device()?;
-    registry::start((device.address, id), driver).map_err(|state| match state {
-        DeviceState::Preparing => AxiomError::Busy,
-        DeviceState::Running => AxiomError::AlreadyExists,
-        DeviceState::Free
-        | DeviceState::Kernel
-        | DeviceState::Ready
-        | DeviceState::Stopping
-        | DeviceState::Ended
-        | DeviceState::Stuck => AxiomError::NotFound,
+    registry::start((device.address, id), driver).map_err(|error| match error {
+        StartError::Refused => AxiomError::Unavailable,
+        StartError::State(DeviceState::Preparing) => AxiomError::Busy,
+        StartError::State(DeviceState::Running) => AxiomError::AlreadyExists,
+        StartError::State(
+            DeviceState::Free
+            | DeviceState::Kernel
+            | DeviceState::Ready
+            | DeviceState::Stopping
+            | DeviceState::Ended
+            | DeviceState::Stuck,
+        ) => AxiomError::NotFound,
     })
 }
 
@@ -162,11 +175,63 @@ pub(crate) fn read_config(
         // A device is one function until the kernel can assign several.
         (function == 0).then(|| field.read(config, address))
     })
-    .map_err(|error| match error {
+    .map_err(use_error)?
+    .ok_or(AxiomError::NotFound)
+}
+
+const fn use_error(error: UseError) -> AxiomError {
+    match error {
         UseError::NotRunning => AxiomError::NotFound,
         UseError::NotDriver => AxiomError::AccessDenied,
-    })?
-    .ok_or(AxiomError::NotFound)
+    }
+}
+
+/// Makes a memory object of whole pages of a BAR for `caller`, the driver of the
+/// device `id`, and returns a handle to it with `rights`. The pages are `length`
+/// bytes from `offset` on, both multiples of the page size.
+///
+/// # Errors
+///
+/// `WrongKind` for any other object, `NotFound` if the device is not running or has
+/// no such BAR, `AccessDenied` for any other process and for the page of the MSI-X
+/// table, `InvalidArgument` for a range that leaves the BAR, `Unsupported` for pages
+/// that cannot be given out, and `OutOfMemory` without room for the object or its
+/// handle.
+pub(crate) fn map_registers(
+    (arena, handles): (&mut ObjectArena, &mut ProcessHandles),
+    (id, caller): (ObjectId, ObjectId),
+    (pages, rights): ((u32, u64, u64), Rights),
+) -> Result<Handle, AxiomError> {
+    let address = arena.get(id).map_err(arena_error)?.as_device()?.address;
+    let pages = registry::registers((address, id), caller, pages).map_err(registers_error)?;
+    let registers = Registers {
+        device: id,
+        address,
+        space: process::address_space_id(arena, caller)?,
+        start: pages.start,
+        length: pages.end - pages.start,
+    };
+
+    let memory = MemoryObject::new(Backing::Registers(registers));
+    let object = arena.insert(Object::Memory(memory)).map_err(arena_error)?;
+    handles
+        .insert(Access::new(ObjectKind::MemoryRegion, rights), object)
+        .inspect_err(|_| drop_reference(arena, object))
+}
+
+const fn registers_error(error: RegistersError) -> AxiomError {
+    match error {
+        RegistersError::Use(error) => use_error(error),
+        RegistersError::Refused(PageRefusal::NoBar) => AxiomError::NotFound,
+        RegistersError::Refused(PageRefusal::Range) => AxiomError::InvalidArgument,
+        RegistersError::Refused(PageRefusal::MessageTable) => AxiomError::AccessDenied,
+        RegistersError::Refused(
+            PageRefusal::NoAddress
+            | PageRefusal::UnknownPlatform
+            | PageRefusal::OtherFunction
+            | PageRefusal::Reserved,
+        ) => AxiomError::Unsupported,
+    }
 }
 
 /// Whether no reset of the device `id` is running, so that `device_wait` returns.
@@ -202,18 +267,63 @@ pub(super) fn has_work() -> bool {
     registry::has_due_reset()
 }
 
-/// Gives every device one short step. For the kernel thread, with no lock held.
+/// Gives every device one short step, of its withdrawal or of its reset. For the
+/// kernel thread, with no lock held.
 pub(super) fn run() {
     if !has_work() {
         return;
     }
 
     for address in registry::due_resets() {
+        if with_objects(|arena, _| withdraw(arena, address)) {
+            continue;
+        }
+        #[cfg(feature = "device-hooks")]
+        with_objects(|arena, _| hooks::look(arena));
         registry::step_reset(address);
         if let Some(settled) = with_objects(|arena, _| settle(arena, address)) {
             log_stuck(address, &settled);
         }
     }
+}
+
+/// Does one step of the withdrawal of a stopped device: takes at most one group of
+/// its registers out of the address space of its driver. Returns whether there was a
+/// step to do. The reset waits for the last one.
+///
+/// No page shows the registers any more once no thread can use the address space. The
+/// mark that ends a process is not enough, because a marked thread still finishes the
+/// change of a mapping.
+fn withdraw(arena: &mut ObjectArena, address: pci::Address) -> bool {
+    let Some(withdrawal) = registry::withdrawal(address) else {
+        return false;
+    };
+    let registry::Withdrawal {
+        object,
+        driver,
+        current,
+    } = withdrawal;
+
+    let step = if process::live_threads(arena, driver).is_empty() {
+        WithdrawalStep::Done
+    } else {
+        process::address_space_id(arena, driver)
+            .and_then(|space| address_space::withdraw(arena, (space, object), current))
+            // The address space is gone, and with it every mapping.
+            .unwrap_or(WithdrawalStep::Done)
+    };
+    let next = match step {
+        WithdrawalStep::Next(current) => Some(registry::Withdrawal {
+            current,
+            ..withdrawal
+        }),
+        WithdrawalStep::Done => None,
+    };
+    // A range in the change of another thread leaves the withdrawal as it was.
+    if next != Some(withdrawal) {
+        registry::set_withdrawal(address, next);
+    }
+    true
 }
 
 /// Takes the device out of its reset, if that has ended. It is ready, ended, or

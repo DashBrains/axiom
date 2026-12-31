@@ -199,7 +199,8 @@ impl UserMemory {
     /// # Errors
     ///
     /// `InvalidArgument` if the range leaves the user window or overflows, or
-    /// if a page is unmapped or (for [`Write`]) read-only.
+    /// if a page is unmapped, shows registers of a device (D12), or (for [`Write`])
+    /// is read-only.
     pub(super) fn check<D: Direction>(
         &self,
         arena: &ObjectArena,
@@ -233,7 +234,7 @@ impl UserMemory {
             }
 
             let leaf = memory::user_leaf(self.address(virt))
-                .filter(|leaf| D::permits(leaf.access))
+                .filter(|leaf| D::permits(leaf.access) && !leaf.has_registers)
                 .ok_or(AxiomError::InvalidArgument)?;
             if !leaf.is_present && matches!(presence, Presence::Required) {
                 self.page_absent.set(true);

@@ -50,13 +50,13 @@ a handle does not remove a mapping.
 | Anonymous | 1 | Built first. Creation commits every page or fails. |
 | Copy-on-write child | 2 | Reserved |
 | Pager-backed | 3 | Reserved |
-| Device memory | 4 | Reserved |
+| Device memory | 4 | Built. `device_memory` of [ADR 0060](0060-device-access-from-user-space.md) makes it, for the driver of a device. |
 | Entry library | 5 | Only the kernel maps it, see ADR 0044. No handle to it exists. |
 
 | Cache mode | Value | State |
 | --- | --- | --- |
 | Normal, write-back | 0 | Built first |
-| Uncached | 1 | Reserved for device memory |
+| Uncached | 1 | Built, for device memory only |
 | Write-combining | 2 | Reserved for device memory |
 
 The cache mode belongs to the object, so two mappings of one page never
@@ -476,7 +476,7 @@ give it another way to use that memory, such as an object that is never swapped.
 ## What the first version leaves out
 
 Copy-on-write, pagers, swap, lazy commit, resizing, atomic replacement of a mapping,
-large pages, device memory, and mapping into another process, which [ADR
+large pages, and mapping into another process, which [ADR
 0063](0063-delegated-process-control.md) adds. Each has an additive path: a reserved
 kind, cache mode, or flag, or a new call.
 

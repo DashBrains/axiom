@@ -5,6 +5,7 @@ use abi::clock::tick_of_deadline;
 use abi::device::DeviceInfo;
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use handle_table::Access;
+use mapping_table::Span;
 use object_arena::ObjectId;
 
 use super::user_memory::{Stop, UserBuffer, Write, complete, complete_before};
@@ -119,6 +120,32 @@ pub(super) fn config_read(
         Ok(value.into())
     })
 }
+
+/// `device_memory(device, bar, offset, length, rights)`. The handle has only the
+/// rights that the caller asks for, so it stays in the process.
+pub(super) fn memory(
+    caller: ObjectId,
+    [device, bar, offset, length, rights]: [u64; 5],
+) -> Result<u64, AxiomError> {
+    let handle = user_handle(device)?;
+    with_own_handles(caller, |arena, handles| {
+        let id = handles.get(handle, Access::new(ObjectKind::Device, Rights::WRITE))?;
+        let [bar, rights] = narrow([bar, rights])?;
+        Span::new(offset, length).ok_or(AxiomError::InvalidArgument)?;
+        let rights = u16::try_from(rights)
+            .ok()
+            .and_then(Rights::from_bits)
+            .filter(|&rights| rights != Rights::NONE && REGISTER_RIGHTS.contains(rights))
+            .ok_or(AxiomError::InvalidArgument)?;
+
+        let pages = (bar, offset, length);
+        let object = device::map_registers((arena, handles), (id, caller), (pages, rights))?;
+        Ok(u64::from(object.to_raw()))
+    })
+}
+
+/// What a driver can do with registers.
+const REGISTER_RIGHTS: Rights = Rights::READ.union(Rights::WRITE);
 
 /// Arguments that are 32 bits wide.
 fn narrow<const N: usize>(values: [u64; N]) -> Result<[u32; N], AxiomError> {

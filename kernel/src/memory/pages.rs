@@ -1,7 +1,6 @@
 //! The pages of a memory object: frames that the object owns, cleared before
 //! anything can map them.
 
-use abi::memory::CACHE_NORMAL;
 use alloc::vec::Vec;
 
 use super::frame::{FRAME_BYTES, FRAME_SIZE};
@@ -102,13 +101,6 @@ impl Pages {
     /// Bytes in all pages.
     pub(crate) const fn size(&self) -> u64 {
         self.count * FRAME_SIZE
-    }
-
-    /// How the CPU caches the pages, in every mapping of them: one of the
-    /// `CACHE_*` values of [`abi::memory`]. Ordinary RAM has one mode.
-    #[expect(clippy::unused_self, reason = "the mode belongs to the object")]
-    pub(crate) const fn cache_mode(&self) -> u32 {
-        CACHE_NORMAL
     }
 
     /// The frames of `length` bytes from `offset`, both whole pages. `None` if

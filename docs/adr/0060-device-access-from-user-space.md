@@ -18,7 +18,8 @@ When the driver ends, the kernel stops and resets the device before the pinned m
 | --- | --- |
 | The registry with its owners, the checks of groups, pages, and ports, the ranges of the firmware tables, the steps of a confirmed reset | Decided here and built. The kernel's own drivers use the registry. |
 | The devices root and the device objects, `device_info`, `device_assign`, `device_wait`, the first reset, the stuck state and its second try, the last handle | Built. Only test images hand out the root. |
-| `device_start`, `device_stop`, `device_config_read`, the teardown for a device without register mappings, pins, and vectors, bus mastering off at a restart | Built. `device_start` leaves decoding and bus mastering off, so a driver can only read configuration space. |
+| `device_start`, `device_stop`, `device_config_read`, the teardown for a device without pins and vectors, bus mastering off at a restart | Built. `device_start` turns on memory decoding, and I/O decoding if [all ports are safe](#groups). It leaves bus mastering and MSI-X off. |
+| `device_memory`, uncached mappings of registers, and their withdrawal | Built, with the number 91 in ABI version 1.15. |
 | Everything else below, unless a row names other work | Decided here, not built |
 | Translation, interrupt remapping, and the hardware fence | Later, with the IOMMU work |
 | Guards, and the charge for pinned memory | Later, with revocation domains and with jobs and quotas |
@@ -117,9 +118,23 @@ passes them. `device_assign` also refuses:
   processors, and 0C 05 system management buses,
 - functions without a [reset](#reset) the kernel can confirm, without MSI-X, or not in power state
   D0,
+- functions with a memory BAR, or an enabled expansion ROM, that has a size and no address, that was
+  not measured, or that overlaps a range of another function,
 - **everything, if the scan of the bus was cut** because the registry was full. The kernel then does
   not know who shares a page or a device number. The boot log says so. The registry has room for 128
   functions.
+
+**Why one bad BAR refuses the whole function.** The command register has one bit for all memory BARs
+of a function, and `device_start` turns it on. A BAR that the firmware left at 0 would then answer
+there, and one that overlaps another function would answer in its place, which can be the disk of the
+kernel. The check of each page comes too late for that, because the device answers before the driver
+asks for a page. If the ranges of any other function are not known, an overlap cannot be ruled out,
+so this refuses too. Such a function would get no page and no port anyway.
+
+I/O BARs have one bit as well. If one of them has a size and no address, was not measured, or overlaps
+the ports of another function, `device_start` leaves I/O decoding off, and the function is given out.
+Its driver can still use the memory BARs. The surveys do not change after the boot, so `device_assign`
+decides both, and `device_start` only writes the result.
 
 A function that has an owner is `Busy`, before any of these checks. The kernel owns the disk and
 the network card that it drives, and the function whose BAR holds the boot screen, so nobody can
@@ -133,9 +148,18 @@ it with `address_space_map`.
 - **Only into the driver's own address space.** Another one is `AccessDenied`.
 - **Uncached, always**, also for a prefetchable BAR. Write-combining stays reserved.
 - **Never executable**, never a buffer of a system call, and never pinned. `memory_info` shows 0
-  committed bytes.
-- **The kernel does not move a BAR.** One that the firmware left without an address, or that does
-  not start on a page, is refused with `Unsupported`.
+  committed bytes. A register is also no word for `atomic_wait` and `atomic_wake`, as [ADR
+  0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#failures) says. A private wake still looks
+  at no mapping and finds nobody there.
+- **The kernel does not move a BAR.** One that does not start on a page, or that lies above the
+  physical addresses of the CPU even in part, is refused with `Unsupported`. A function with one that
+  the firmware left without an address is [not given out](#groups) at all.
+- **The kernel's own mapping of physical memory is cached** and can cover the same registers. No
+  instruction of the kernel uses it for them, but a CPU can read ahead through a cached mapping. As
+  [ADR 0055](0055-x86-64-interrupts-and-acpi.md) does for the kernel's drivers, this relies on
+  the memory type registers of the CPU, in which the firmware marks device ranges as uncached.
+  Registers outside of such ranges are not safe on real hardware until the kernel has a mapping of
+  physical memory without device ranges.
 
 The device manager hands out a device and never a BAR, so it cannot give away a wrong range. The
 kernel checks each page before it makes the object:
@@ -159,7 +183,7 @@ something else in that page. The consequence is that a BAR which the firmware it
 system runs is not found by this row.
 
 **Lengths.** The kernel measures every BAR once, at boot, with the decoding of its function off. If
-the ranges of one function are not known, no page of any other function is given out. That is so for
+the ranges of one function are not known, no other function is given out. That is so for
 a function that names its ranges in an Enhanced Allocation capability, for a host bridge with a BAR
 in use, and for registers that the function answers to although its decoding should be off. Two
 limits remain:
@@ -431,6 +455,13 @@ the steps, in the order of ADR 0049.
 **Memory is used again only after step 5.** A device can still write while the kernel stops it. In
 QEMU a read that was under way landed in its buffer during the stop or the reset.
 
+**What step 2 leaves.** A withdrawn range is reserved, as after an unmap that asks for it. The kernel
+never chooses an address in it. A mapping gets it only if the program unmaps it first, or names the
+address and asks for a reserved range. So a thread that still uses a register faults, unless its own
+program has put something else there. Each of these ranges keeps its place among the 256 of the
+address space until the program unmaps it. The device answers to its addresses until step 3, because
+a sibling can use a register until its page is gone.
+
 **Step 2 and other changes.** A sibling can be in the middle of a map or a protect of a register
 range. The withdrawal then looks again in its next turn, and step 3 does not start before. From step
 1 on, a new map or protect of a register range of this device is `NotFound`, so nothing can overtake
@@ -634,7 +665,7 @@ Row 8, for the calls that use a device (`device_config_read`, `device_memory`, `
 | `device_info` | No function with this index | `NotFound` |
 | `device_assign` | No function with this number | `NotFound` |
 | | The state is kernel, preparing, ready, running, or stopping. | `Busy` |
-| | The function cannot be given out, see [Groups](#groups). | `Unsupported` |
+| | The function cannot be given out, see [Groups](#groups). That includes a memory BAR without a range of its own. | `Unsupported` |
 | `device_start` | Preparing | `Busy` |
 | | Running | `AlreadyExists` |
 | | Stopping, ended, or stuck | `NotFound` |
@@ -643,7 +674,7 @@ Row 8, for the calls that use a device (`device_config_read`, `device_memory`, `
 | | The deadline has passed. | `TimedOut` |
 | `device_config_read` | No such function in the group | `NotFound` |
 | `device_memory` | No memory BAR with this number | `NotFound` |
-| | The BAR has no address or does not start on a page, or a firmware table cannot be read. | `Unsupported` |
+| | The BAR has no address, does not start on a page, or lies above the physical addresses of the CPU, or a firmware table cannot be read. | `Unsupported` |
 | | The range leaves the last page of the BAR. | `InvalidArgument` |
 | | A page of the [table](#registers) | As it says |
 | `device_ports` | No I/O BAR with this number | `NotFound` |
@@ -776,27 +807,29 @@ it.
 | `udev-reset` | A handle to the stuck object is kept. It reads stuck with its bytes, and ended with 0 from the second try on, also while a new driver runs. | The state or the bytes of the group on a device handle | |
 | `udev-reset` | The last handle goes while preparing, ready, stuck, and ended, and with a dropped message. Each release returns before a reset ends, the trace shows one reset at a time, and the count of objects is as before. | A second reset, a teardown inside the release, or an object that stays | |
 | `udev-reset` | A hook keeps transactions pending until the test ends it. Meanwhile 20 processes start and end. With no program running, the kernel counts a halt in each tick. | A kernel thread that waits inside a step, or a device that counts as work | |
-| `udev-stop` | Until `device_start` turns them on, the test kernel turns decoding and bus mastering on in a running device. `device_stop` by the driver and by another process, the last handle, and each end of the driver find bus mastering off when they return, with no step of a reset done. | Bus mastering left on, or a teardown that waits for a tick first | DMA under way. `udev-blk` has it. |
-| `udev-stop` | The kernel records the close, the start of the reset, the restored BARs, the fence, and the release. Each teardown has all five once and in this order. | Any step left out or moved | Steps 2 and 6 with registers, pins, and vectors, which come later |
+| `udev-stop` | Until `device_start` turns it on, the test kernel turns bus mastering on in a running device. `device_stop` by the driver and by another process, the last handle, and each end of the driver find bus mastering off when they return, with no step of a reset done. | Bus mastering left on, or a teardown that waits for a tick first | DMA under way. `udev-blk` has it. |
+| `udev-stop` | The kernel records the close, the end of the withdrawal, the start of the reset, the restored BARs, the fence, and the release. Each teardown has all six once and in this order. | Any step left out or moved | Step 6 with pins and vectors, which come later |
 | `udev-stop` | `device_stop` while preparing, before the reset starts and after it, and while ready, stopping, stuck, and ended. The driver ends before, in, and after its `device_start`. The process has settled while its device is still stopping, and another process waits for the device. | A second reset inside the first, a device that keeps a driver that is gone, or an end that waits for the device | |
 | `udev-stop` | The reaper takes one step at a time at the end of a driver with two devices, and another process looks at its channel after each step. The first device stops, then the second one, and then the channel is closed. | Both devices in one step, or a stop after the loss of the channel | |
 | `udev-stop` | The kernel does what it does before a restart, once while the first reset has not begun and once in its silence. Bus mastering is on both times. It goes off the first time, and nothing touches the device the second time. | Every preparing device left alone, or none | A device that is hurt by an access in its silence. The host tests report one. |
 | `udev-stop` | A hidden confirmation in the teardown leaves the device stuck, without a fence and without a release. A new assignment gives a working device. | A stuck device that is free | A device that fails |
-| `udev-stop` | An ordinary program uses every call through the runtime, and ends as the driver of a device. | A wrapper with a wrong number or argument | |
+| `udev-stop` | An ordinary program uses every call through the runtime, writes and reads a register of the disk, and ends as the driver of a device with its registers mapped. | A wrapper with a wrong number or argument | |
 | `udev-restart` | The machine restarts while one device runs and another one is stuck, both with bus mastering on. A hook reads the command registers directly before the reset of the machine. Both are off, and the kernel's own disk is as before. | The step left out, only for running devices, or for every device | A device that writes during the restart |
 | `udev-negative` | Each failure row, pairs where the first wins, and each limit. A hook makes the device refuse a value of `device_start` and of `interrupt_create`. | A row or a limit left out, or rows in another order | A BAR without an address, and a firmware table that cannot be read. The host tests cover them. |
 | `udev-negative` | The page of BAR 1 with the MSI-X table is refused, and so is the page after the last one of BAR 4. | No check in the call | The other pages. This table and its pending bits share one, and the firmware gives each BAR its own. The host tests cover them. |
-| `udev-negative` | The test kernel reads the page table entries of a register range, after a map and after a protect from no access: uncached and not executable. A register range as a buffer is refused. | A mapping with the normal mode, or a buffer in device memory | The effect of a cached mapping |
+| `udev-negative` | The test kernel reads the page table entries of a register range, after a map and after a protect from no access: uncached and not executable. It does the same for a part of a BAR, of an object, and of a mapping, and for a map in groups of one page. A register range as a buffer and as a word is refused, and so is its handle in a message. | A mapping with the normal mode, also after a protect, one that shows another page, or a buffer in device memory | The effect of a cached mapping |
 | `udev-negative` | A driver reads its own port directly after `device_ports`. In a run each, a port of the other disk, a word across the end of its range, 0xCF8, and 0x3F8 end the program. So does its port in a process without ports that runs next. | The bitmap changed only at a switch or left on for the next process, a range one port too long, or all ports open | A CPU that keeps the bitmap |
 | `udev-negative` | Process A has opened its ports and stays. Process B opens ports of the other disk and, before any switch, reads a port of A, which ends it. In a second run B reads it after a switch from A, with its own ports open since before. | Ranges of another process left open at one of the two places | As above |
 | `udev-negative` | The test kernel asserts the segment limit of the TSS and the closing byte. | Either one missing | A wrong access. No port of a test device lies at the end of the range. |
 | `udev-negative` | A driver with both disks stops one. Without a switch, a port of the other one still works, and then a port of the stopped one ends the program. | Ports closed only at a switch, or all of them | As above |
 | `udev-negative` | A second claim and a claim of the kernel's disk are `Busy`. A bridge and a function without a reset are `Unsupported`. Use by a process that is not the driver is refused. The test kernel calls the map with another address space, which no program can name yet. | No owner check, or `Unsupported` before `Busy` | |
-| `udev-negative` | A hook makes each group of a change one page. `device_stop` runs while a sibling writes to a register, and in the middle of a map and of a protect of BAR 4. In a second run another sibling calls `exit` meanwhile. No entry is left, and step 3 comes after the change has ended. | A withdrawal that does not wait for a change, or that takes an ended process for a stopped one | |
+| `udev-negative` | A hook makes each group of a change one page. `device_stop` runs while a sibling writes to a register, and in the middle of a map and of a protect of BAR 4. In a second run another sibling calls `exit` meanwhile. No entry is left, and step 3 comes after the change has ended. The test kernel counts the entries itself when the reset begins. | A withdrawal that does not wait for a change, or that takes an ended process for a stopped one | |
+| `udev-negative` | The kernel thread takes one step at a time after `device_stop`, and one page goes in each. The stop also works with no free frame and no free range. The withdrawn range is reserved. | More than one group in a hold, a withdrawal that needs memory, or a range that is free afterward | A range of more than 512 pages |
 | `udev-serial` | The first process passes a copy on, and the receiver takes 300 bytes that arrive at once. A second `interrupt_create`, and `port_read` by another process, are refused. The holder ends, and a second one gets the input. A hook sets a kept error bit before that, and the first value does not show it. | A handler that still takes bytes, no owner check, or old error bits | Lost bytes. QEMU holds the sender back. |
 | `udev-serial` | The holder ends with an unread byte in the receiver, put there by the port's own loopback. The test kernel asserts, before interrupts are on again, that the receiver is empty and that the old console has the byte. | No emptying | The dead line. QEMU can raise it again by itself. |
 | Host tests, `pci` crate | The reset against a made-up device and clock: one that ignores it, one with an ID that comes late, one that lost its BARs in a failed try, pending transactions that end late or never, and the tick on which the 100 ms end. The MSI-X table in a 32-bit BAR and in one above 4 GiB. | The command register as the only sign, a witness that is not written, the upper half of an address ignored, 11 ticks, or no wait for the pending bit | |
-| Host tests, `pci` crate | Each row of the page table and each refused group, with made-up functions, bridges, ROMs, and memory ranges, a cut scan, and a set multi-function bit. Pending bits on their own page. BARs of 256 bytes and without an address. A firmware table that cannot be read. Reserved ranges around a BAR and across it. Fixed decoding bits, odd addresses and sizes, and Enhanced Allocation. I/O BARs of 512 ports, at the end of the range, and on a port block of the firmware. | One of the checks left out | |
+| `udev-negative` | The registers of two devices lie page by page in turn. A protect of all of them takes the lock of the registry once, and it is refused after the stop of one device. A hook takes all physical addresses from the CPU, and `device_memory` is `Unsupported` before it looks at the range. | A look at the first range only, a lock for each range, or no limit | A BAR above the addresses of a real CPU |
+| Host tests, `pci` crate | Each row of the page table and each refused group, also for each kind of memory BAR and ROM without a range of its own, and the ports that stay off, with made-up functions, bridges, ROMs, and memory ranges, a cut scan, and a set multi-function bit. Pending bits on their own page. BARs of 256 bytes and without an address. A firmware table that cannot be read. Reserved ranges around a BAR and across it. Fixed decoding bits, odd addresses and sizes, and Enhanced Allocation. I/O BARs of 512 ports, at the end of the range, and on a port block of the firmware. | One of the checks left out | |
 | Host tests, `kernel-abi` | Both record layouts | A field at another offset | |
 
 **Checked for this record**, with QEMU 11.1.2 and without Axiom code: data under way lands during

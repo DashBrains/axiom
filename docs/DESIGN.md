@@ -943,7 +943,9 @@ all. It holds no page while it waits for one, so a pager that never answers
 cannot delay a revocation. The kernel's system calls follow this rule today.
 A program can create anonymous objects, map them in its own address space,
 change the permissions of its mappings, and share an object with another
-program through a message or at spawn. Copy-on-write is not implemented yet.
+program through a message or at spawn. The driver of a device can also map its
+registers, as uncached memory that no system call reads or writes. Copy-on-write
+is not implemented yet.
 [ADR 0045](adr/0045-memory-objects-and-user-copy.md)
 defines memory objects, mappings, and these rules. It also says
 [in what order a mapping changes](adr/0045-memory-objects-and-user-copy.md#changing-a-mapping),
@@ -1223,6 +1225,11 @@ The kernel provides controlled mechanisms for:
   owner.
 - Granting a device's own I/O ports on x86-64. Shared or dangerous ports are
   reached only through a mediated kernel call.
+
+The kernel can assign a device today, map its registers for the driver, and take
+them away before it resets the device. Only test images use this. Interrupts,
+memory for the device, and ports come next
+([ADR 0060](adr/0060-device-access-from-user-space.md)).
 
 A driver receives the authority needed to operate its assigned device.
 

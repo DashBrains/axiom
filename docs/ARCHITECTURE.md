@@ -132,7 +132,7 @@ close a handle meanwhile, and the call sees it. File calls and frame sends do th
 device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.14 can create memory objects and map, reserve,
+A program built for ABI version 1.15 can create memory objects and map, reserve,
 protect, unmap, and query ranges of its own address space. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -315,9 +315,16 @@ stop, the last handle, or the end of the driver ends the use. In one hold the re
 device as stopping and turns its bus mastering off. The kernel thread then resets it, reads
 configuration space once more as a fence, and frees it. A device that does not confirm this reset is
 stuck. Nothing waits for these steps but `device_wait` and `object_wait`. The kernel shell turns bus
-mastering off in every assigned device before `reboot`. A driver cannot map registers, use memory, or
-get interrupts yet, so decoding and bus mastering stay off.
+mastering off in every assigned device before `reboot`.
 [Teardown](adr/0060-device-access-from-user-space.md#teardown)
+
+ABI 1.15 adds `device_memory`. It returns a memory object for whole pages of one memory BAR, which the
+driver maps like any other object. The mapping is uncached and never executable, no other process can
+have it, and no call takes a pointer into it. `device_start` therefore lets the device answer to its
+BARs. When the use ends, the kernel thread takes the mappings away before the reset, at most 512 pages
+in each turn. It first lets a change of another thread end. A driver that still uses a register faults.
+A driver cannot give memory to its device or get interrupts yet, so bus mastering stays off.
+[Registers](adr/0060-device-access-from-user-space.md#registers)
 
 `wait_any` watches up to eight read handles on channels or the network device. It takes
 ticks from now. The kernel keeps it for programs of version 1.0, and the runtime does not offer it.

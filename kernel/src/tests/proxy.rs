@@ -59,7 +59,8 @@ const FOUND: u64 = 12;
     feature = "test-ipc",
     feature = "test-shm-negative",
     feature = "test-msg",
-    feature = "test-threads"
+    feature = "test-threads",
+    feature = "test-udev-negative"
 ))]
 const WRITE_AFTER: u64 = 13;
 #[cfg(feature = "test-shm")]
@@ -677,7 +678,8 @@ impl Proxy {
     #[cfg(any(
         feature = "test-ipc",
         feature = "test-shm-negative",
-        feature = "test-msg"
+        feature = "test-msg",
+        feature = "test-udev-negative"
     ))]
     pub(super) fn write_after(&mut self, address: u64) {
         self.first.set_word(WRITE_AFTER, address);

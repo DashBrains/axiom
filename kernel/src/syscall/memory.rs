@@ -7,9 +7,8 @@
 //! page.
 
 use abi::memory::{
-    AddressSpaceInfo, KIND_ANONYMOUS, MAP_IN_RESERVED, MapRequest, MemoryInfo, OBJECT_RIGHTS,
-    Permissions, RegionInfo, SPACE_RIGHTS, STATE_FREE, STATE_MAPPED, STATE_RESERVED,
-    UNMAP_TO_RESERVED,
+    AddressSpaceInfo, MAP_IN_RESERVED, MapRequest, MemoryInfo, OBJECT_RIGHTS, Permissions,
+    RegionInfo, SPACE_RIGHTS, STATE_FREE, STATE_MAPPED, STATE_RESERVED, UNMAP_TO_RESERVED,
 };
 use abi::{AxiomError, Handle, ObjectKind, Rights, user};
 use handle_table::Access;
@@ -115,18 +114,17 @@ pub(super) fn info(caller: ObjectId, object: u64, pointer: u64) -> Result<u64, C
         let id = round.handles.get(handle, object_with(Rights::READ))?;
         let destination = round.memory.check(round.arena, &destination)?;
         let object = round.arena.get(id).map_err(arena_error)?;
-        let pages = object.as_memory()?;
-        let (size, cache_mode) = (pages.size(), pages.cache_mode());
-        let present = round.memory.ready()?;
-
+        let object = object.as_memory()?;
         let info = MemoryInfo {
-            size,
-            committed: size,
-            kind: KIND_ANONYMOUS,
-            cache_mode,
+            size: object.size(),
+            committed: object.committed(),
+            kind: object.kind(),
+            cache_mode: object.cache_mode(),
             flags: 0,
             reserved: 0,
         };
+        let present = round.memory.ready()?;
+
         destination.write_from(&present, &info.encode())?;
         Ok(0)
     })
@@ -425,16 +423,18 @@ pub(super) fn query(
             .mappings()
             .region(address)
             .map_err(|error| refused(error.into(), &round.memory))?;
-        let cache_mode = match region.usage {
+        let (kind, cache_mode) = match region.usage {
             Usage::Mapped(mapping) => {
                 let object = round.arena.get(mapping.object).map_err(arena_error)?;
-                object.as_memory()?.cache_mode()
+                let object = object.as_memory()?;
+                (object.kind(), object.cache_mode())
             }
-            Usage::Free | Usage::Reserved => 0,
+            Usage::Free | Usage::Reserved => (0, 0),
         };
         let present = round.memory.ready()?;
 
         let info = RegionInfo {
+            kind,
             cache_mode,
             ..region_info(region)
         };
@@ -443,7 +443,8 @@ pub(super) fn query(
     })
 }
 
-/// The record of `region`, without the cache mode, which the object knows.
+/// The record of `region`, without the kind and the cache mode, which the object
+/// knows.
 fn region_info(region: Region<ObjectId>) -> RegionInfo {
     let range = RegionInfo {
         start: region.span.start(),
@@ -464,7 +465,6 @@ fn region_info(region: Region<ObjectId>) -> RegionInfo {
             state: STATE_MAPPED,
             permissions: mapping.permissions.bits(),
             maximum: mapping.maximum.bits(),
-            kind: KIND_ANONYMOUS,
             ..range
         },
     }

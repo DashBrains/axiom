@@ -1474,8 +1474,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 21
             expect_lines '^test abi-version: 21 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.15, this kernel has 1\.14$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.14$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.16, this kernel has 1\.15$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.15$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1899,10 +1899,10 @@ check_case() {
             ;;
         udev-negative)
             expect_status "$status_success"
-            expect_lines '^udev-negative: .* ok$' 74
-            expect_lines '^test udev-negative: 74 checks passed$' 1
+            expect_lines '^udev-negative: .* ok$' 167
+            expect_lines '^test udev-negative: 167 checks passed$' 1
             # A refused call does not log an assignment.
-            expect_lines '^devices: PCI .* is assigned and trusted$' 15
+            expect_lines '^devices: PCI .* is assigned and trusted$' 37
             ;;
         spawn)
             expect_status "$status_success"

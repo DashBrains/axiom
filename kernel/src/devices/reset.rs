@@ -130,9 +130,14 @@ fn fence(config: &mut impl ConfigSpace, address: Address) {
 pub(crate) mod hooks {
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+    use object_arena::ObjectId;
     use pci::{ConfigSpace, Register};
 
     use crate::arch::ConfigAccess;
+    use crate::arch::paging::UserAddress;
+    use crate::memory;
+    use crate::objects::ObjectArena;
+    use crate::process;
     use crate::scheduler::clock;
 
     const BAR0: u8 = 0x10;
@@ -154,6 +159,16 @@ pub(crate) mod hooks {
     /// that never comes. So a reset stays in this wait for as long as a test
     /// needs, and looks at the device again at each tick.
     pub(crate) static KEEP_PENDING: AtomicBool = AtomicBool::new(false);
+    /// Every device looks as if it did not take the command that `device_start`
+    /// writes.
+    pub(crate) static REFUSE_START: AtomicBool = AtomicBool::new(false);
+    /// The CPU looks as if it had no physical address at all, for `device_memory`.
+    pub(crate) static NO_ADDRESSES: AtomicBool = AtomicBool::new(false);
+    /// Counts the holds of `PCI` that look at the state of devices for a change of a
+    /// mapping.
+    pub(crate) static LOOKS: AtomicU64 = AtomicU64::new(0);
+    /// Each group of a change to an address space is one page.
+    pub(crate) static SMALL_GROUPS: AtomicBool = AtomicBool::new(false);
     /// Counts the steps of all resets.
     pub(crate) static STEPS: AtomicU64 = AtomicU64::new(0);
     /// Counts the writes that start a reset.
@@ -183,6 +198,8 @@ pub(crate) mod hooks {
     pub(crate) enum Event {
         /// Bus mastering is off, and nobody can use the device.
         Closed = 1,
+        /// No page of the driver shows its registers.
+        Withdrawn,
         /// The reset has begun.
         Started,
         /// Its BARs are written for the first time after the start.
@@ -195,7 +212,60 @@ pub(crate) mod hooks {
     /// The last 16 events of all devices, 4 bits each and the newest one lowest.
     static EVENTS: AtomicU64 = AtomicU64::new(0);
 
+    /// The page-table root and the address of the range that a case watches, and the
+    /// process that has it.
+    static WATCHED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    /// How many of its pages a live thread could reach before the last step of a reset.
+    static REACHABLE: AtomicU64 = AtomicU64::new(0);
+    /// The same, when the last reset began.
+    static LEFT: AtomicU64 = AtomicU64::new(NOT_STARTED);
+    const NOT_STARTED: u64 = u64::MAX;
+    /// Pages of the range.
+    pub(crate) const WATCHED_PAGES: u64 = 4;
+
+    /// Looks at the pages from `start` of `process` when the next reset begins.
+    pub(crate) fn watch(process: ObjectId, start: UserAddress) {
+        let process = u64::from(process.to_raw());
+        for (word, value) in WATCHED.iter().zip([start.root, start.virt, process]) {
+            word.store(value, Ordering::Relaxed);
+        }
+        LEFT.store(NOT_STARTED, Ordering::Relaxed);
+    }
+
+    /// How many of the watched pages a live thread could reach when a reset began.
+    /// `None` if none has begun.
+    pub(crate) fn left_at_start() -> Option<u64> {
+        let left = LEFT.load(Ordering::Relaxed);
+        (left != NOT_STARTED).then_some(left)
+    }
+
+    /// How many of the watched pages are mapped, as the page tables say.
+    pub(crate) fn watched_entries() -> u64 {
+        let [root, start, _] = WATCHED.each_ref().map(|word| word.load(Ordering::Relaxed));
+        let mut entries = 0;
+        for page in 0..WATCHED_PAGES {
+            let virt = start + page * abi::user::PAGE_SIZE;
+            let entry = memory::user_entry_bits(UserAddress { root, virt });
+            entries += u64::from(entry.is_some());
+        }
+        entries
+    }
+
+    /// Called before each step of a reset, by the kernel thread, which does not give
+    /// up the CPU in between. The page tables of a process without a live thread say
+    /// nothing. They can be there still, or be gone.
+    pub(crate) fn look(arena: &ObjectArena) {
+        let [.., process] = &WATCHED;
+        let process = u32::try_from(process.load(Ordering::Relaxed)).unwrap_or(u32::MAX);
+        let is_live = !process::live_threads(arena, ObjectId::from_raw(process)).is_empty();
+        let entries = if is_live { watched_entries() } else { 0 };
+        REACHABLE.store(entries, Ordering::Relaxed);
+    }
+
     pub(crate) fn note(event: Event) {
+        if event == Event::Started {
+            LEFT.store(REACHABLE.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
         let events = EVENTS.load(Ordering::Relaxed);
         EVENTS.store(events << 4 | event as u64, Ordering::Relaxed);
     }
@@ -211,6 +281,28 @@ pub(crate) mod hooks {
             0
         } else {
             clock::ticks()
+        }
+    }
+
+    /// Configuration space for `device_start`.
+    pub(in crate::devices) struct Answers<'a>(pub(in crate::devices) &'a mut ConfigAccess);
+
+    impl ConfigSpace for Answers<'_> {
+        fn read32(&mut self, register: Register) -> u32 {
+            const COMMAND: u8 = 0x04;
+            let value = self.0.read32(register);
+            if register.offset == COMMAND && REFUSE_START.load(Ordering::Relaxed) {
+                return value & !u32::from(pci::COMMAND_MEMORY);
+            }
+            value
+        }
+
+        fn write32(&mut self, register: Register, value: u32) {
+            self.0.write32(register, value);
+        }
+
+        fn write16(&mut self, register: Register, value: u16) {
+            self.0.write16(register, value);
         }
     }
 

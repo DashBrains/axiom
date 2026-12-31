@@ -5,6 +5,7 @@ use crate::checks::{
     GroupRefusal, Occupied, PageRefusal, PageRequest, Platform, PortRefusal, check_group,
     check_pages, check_ports,
 };
+use crate::survey::Decoding;
 
 const DRIVEN: Address = Address {
     bus: 1,
@@ -59,7 +60,11 @@ fn driven(all: &[Survey]) -> &Survey {
 fn group_after(change: impl FnOnce(&mut FakeFunction)) -> Result<(), GroupRefusal> {
     let mut config = FakeConfig::default();
     change(disk(&mut config));
-    check_group(driven(&surveys(&mut config)), WHOLE)
+    check(&surveys(&mut config), WHOLE).map(|_| ())
+}
+
+fn check(all: &[Survey], scan: Scan) -> Result<Decoding, GroupRefusal> {
+    check_group(driven(all), scan, all)
 }
 
 #[test]
@@ -73,7 +78,7 @@ fn a_cut_scan_refuses_everything() {
     disk(&mut config);
     let all = surveys(&mut config);
     assert_eq!(
-        check_group(driven(&all), Scan { cut: true, ..WHOLE }),
+        check(&all, Scan { cut: true, ..WHOLE }),
         Err(GroupRefusal::ScanCut)
     );
 }
@@ -154,7 +159,7 @@ fn a_function_beside_another_one_is_refused_in_both_places() {
     assert_eq!(all.len(), 2);
     for survey in &all {
         assert_eq!(
-            check_group(survey, WHOLE),
+            check_group(survey, WHOLE, &all),
             Err(GroupRefusal::SeveralFunctions)
         );
     }
@@ -165,6 +170,7 @@ struct Machine {
     config: FakeConfig,
     memory: Vec<Occupied>,
     controllers: Option<Vec<Range<u64>>>,
+    physical_end: u64,
 }
 
 impl Machine {
@@ -178,6 +184,7 @@ impl Machine {
                 Occupied::Memory(0x10_0000..0x1000_0000),
             ],
             controllers: Some(vec![0xe000_0000..0xf000_0000, 0xfee0_0000..0xfee0_1000]),
+            physical_end: 1 << 40,
         }
     }
 
@@ -193,6 +200,7 @@ impl Machine {
             memory: self.memory.iter().cloned(),
             controllers: self.controllers.as_deref(),
             ports: Some(&[]),
+            physical_end: self.physical_end,
         };
         check_pages(driven(&all), request, platform)
     }
@@ -463,11 +471,133 @@ fn a_reserved_range_around_the_whole_bar_is_the_window_of_the_bus() {
 #[test]
 fn a_last_page_that_ends_behind_the_address_space_is_refused() {
     let mut machine = Machine::new();
+    machine.physical_end = u64::MAX;
     let disk = machine.config.functions.get_mut(&(1, 0, 0)).unwrap();
     disk.regs[8] = 0xffff_f00c;
     disk.regs[9] = u32::MAX;
     disk.bar_sizes[4] = 0x100;
     assert_eq!(machine.pages(4, (0, 0x1000)), Err(PageRefusal::NoAddress));
+}
+
+#[test]
+fn a_bar_above_the_addresses_of_the_cpu_is_refused_as_a_whole() {
+    let mut machine = Machine::new();
+    machine.physical_end = REGISTERS + 0x4000;
+    assert!(machine.registers().is_ok());
+
+    // The last page is above them, and none of the others is given out either.
+    machine.physical_end -= 1;
+    for request in [(0, 0x1000), (0x4000, 0x1000), (0, 0)] {
+        assert_eq!(machine.pages(4, request), Err(PageRefusal::NoAddress));
+    }
+    assert_eq!(
+        machine.pages(1, (0x1000, 0x1000)),
+        Err(PageRefusal::MessageTable),
+        "another BAR lies below"
+    );
+}
+
+/// What the disk may answer to after `change`, with the network card at 02:00.0 beside
+/// it. The card has memory in BAR 0 and ports in BAR 1.
+fn decoding_after(
+    change: impl FnOnce(&mut FakeFunction, &mut FakeFunction),
+) -> Result<Decoding, GroupRefusal> {
+    let mut config = FakeConfig::default();
+    disk(&mut config);
+    let mut card = config
+        .add(addr(2, 0, 0), ident(0x1234, 1, 0x02_00_00))
+        .clone();
+    card.regs[4] = 0x9000_0000;
+    card.bar_sizes[0] = 0x1000;
+    card.regs[5] = 0x7001;
+    card.bar_sizes[1] = 0x100;
+    change(config.functions.get_mut(&(1, 0, 0)).unwrap(), &mut card);
+    config.functions.insert((2, 0, 0), card);
+    check(&surveys(&mut config), WHOLE)
+}
+
+const BOTH: Decoding = Decoding {
+    memory: true,
+    ports: true,
+};
+
+#[test]
+fn a_function_with_a_memory_bar_in_a_wrong_place_is_refused() {
+    use GroupRefusal::Addresses;
+    assert_eq!(decoding_after(|_, _| ()), Ok(BOTH));
+    // BAR 2 is free in the disk, and so is BAR 3.
+    let with_bar = |value: u32, size: u64| {
+        decoding_after(|disk, _| {
+            disk.regs[6] = value;
+            disk.bar_sizes[2] = size;
+        })
+    };
+    assert_eq!(with_bar(0, 0x100), Err(Addresses), "no address");
+    assert_eq!(with_bar(0x4, 0x100), Err(Addresses), "none in 64 bits");
+    assert_eq!(with_bar(0, 0), Ok(BOTH), "no BAR");
+    assert_eq!(with_bar(0x2, 0x100), Err(Addresses), "a reserved type");
+    assert_eq!(with_bar(0x9100_0080, 0x100), Err(Addresses), "a bad size");
+    assert_eq!(with_bar(0x9100_0000, 0x100), Ok(BOTH), "of its own");
+    assert_eq!(with_bar(0x9000_0f00, 0x100), Err(Addresses), "the card");
+    assert_eq!(with_bar(0x9000_1000, 0x100), Ok(BOTH), "behind the card");
+    assert_eq!(with_bar(0x8f00_0000, 0x200_0000), Err(Addresses), "around");
+}
+
+#[test]
+fn an_enabled_rom_answers_with_the_memory_bars() {
+    use GroupRefusal::Addresses;
+    for (value, expected) in [
+        (0x9000_0000 | 1, Err(Addresses)),
+        (0x9100_0000 | 1, Ok(BOTH)),
+        (1, Err(Addresses)),
+        (0x9000_0000, Ok(BOTH)),
+    ] {
+        let of_the_disk = decoding_after(|disk, _| {
+            disk.regs[0x30 / 4] = value;
+            disk.rom_size = 0x800;
+        });
+        assert_eq!(of_the_disk, expected, "{value:#x}");
+    }
+
+    let of_the_card = decoding_after(|_, card| {
+        card.regs[0x30 / 4] = TABLE | 1;
+        card.rom_size = 0x800;
+    });
+    assert_eq!(of_the_card, Err(Addresses));
+}
+
+#[test]
+fn a_function_beside_unknown_ranges_is_refused() {
+    let unknown = decoding_after(|_, card| card.regs[4] = 0x2);
+    assert_eq!(unknown, Err(GroupRefusal::Addresses));
+    // One without an address answers to nothing that anybody has.
+    let without = decoding_after(|_, card| card.regs[4] = 0);
+    assert_eq!(without, Ok(BOTH));
+}
+
+#[test]
+fn ports_in_a_wrong_place_stay_off() {
+    const NO_PORTS: Decoding = Decoding {
+        memory: true,
+        ports: false,
+    };
+    let with_ports = |value: u32, size: u64| {
+        decoding_after(|disk, _| {
+            disk.regs[6] = value;
+            disk.bar_sizes[2] = size;
+        })
+    };
+    assert_eq!(with_ports(0x6101, 0x20), Ok(BOTH), "of their own");
+    assert_eq!(with_ports(1, 0x20), Ok(NO_PORTS), "no address");
+    assert_eq!(with_ports(0x6111, 0x20), Ok(NO_PORTS), "a bad size");
+    assert_eq!(with_ports(0x70e1, 0x20), Ok(NO_PORTS), "the card");
+    assert_eq!(with_ports(0x7101, 0x20), Ok(BOTH), "behind the card");
+
+    let none = decoding_after(|disk, _| {
+        disk.regs[4] = 0;
+        disk.bar_sizes[0] = 0;
+    });
+    assert_eq!(none, Ok(NO_PORTS), "no ports at all");
 }
 
 #[test]
@@ -547,10 +677,14 @@ fn the_first_reason_for_ports_wins() {
 
 #[test]
 fn the_first_reason_against_a_function_wins() {
-    use GroupRefusal::{Class, Header, NoMsix, NoReset, Power, ScanCut, SeveralFunctions};
+    use GroupRefusal::{
+        Addresses, Class, Header, NoMsix, NoReset, Power, ScanCut, SeveralFunctions,
+    };
     let mut config = FakeConfig::default();
-    disk(&mut config);
+    // BAR 2 has no address.
+    disk(&mut config).bar_sizes[2] = 0x100;
     for (index, value, expected) in [
+        (6, 0, Addresses),
         (0x44 / 4, 0, NoReset),
         (0x84 / 4, 0x4001, NoMsix),
         (0xa4 / 4, 3, Power),
@@ -559,13 +693,10 @@ fn the_first_reason_against_a_function_wins() {
         (3, 0x81 << 16, Header),
     ] {
         config.functions.get_mut(&(1, 0, 0)).unwrap().regs[index] = value;
-        assert_eq!(
-            check_group(driven(&surveys(&mut config)), WHOLE),
-            Err(expected)
-        );
+        assert_eq!(check(&surveys(&mut config), WHOLE), Err(expected));
     }
     assert_eq!(
-        check_group(driven(&surveys(&mut config)), Scan { cut: true, ..WHOLE }),
+        check(&surveys(&mut config), Scan { cut: true, ..WHOLE }),
         Err(ScanCut)
     );
 }
@@ -590,6 +721,7 @@ fn ports_in(
         memory: (),
         controllers: None,
         ports: firmware,
+        physical_end: 0,
     };
     check_ports(driven(all), bar, platform)
 }
