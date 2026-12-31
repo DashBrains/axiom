@@ -1427,8 +1427,8 @@ check_case() {
         smp-unmap)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^smp-unmap: .* ok$' 33
-            expect_lines '^test smp-unmap: 33 checks passed$' 1
+            expect_lines '^smp-unmap: .* ok$' 34
+            expect_lines '^test smp-unmap: 34 checks passed$' 1
             ;;
         smp-unmap-2) expect_one_panic 'the page tables at 0x[0-9a-f]+ allow UserAccess \{ writable: true, executable: false \} at 0x[0-9a-f]+, whose record is Some\(ReadOnly\) \(P3\)' ;;
         smp-unmap-3) expect_one_panic 'the page tables at 0x[0-9a-f]+ allow UserAccess \{ writable: true, executable: false \} at 0x[0-9a-f]+, whose record is None \(P3\)' ;;
@@ -1724,8 +1724,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 23
             expect_lines '^test abi-version: 23 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.21, this kernel has 1\.20$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.20$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.22, this kernel has 1\.21$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.21$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1746,8 +1746,8 @@ check_case() {
             ;;
         mem-negative)
             expect_status "$status_success"
-            expect_lines '^mem-negative: .* ok$' 170
-            expect_lines '^test mem-negative: 170 checks passed$' 1
+            expect_lines '^mem-negative: .* ok$' 203
+            expect_lines '^test mem-negative: 203 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         mem-program)
@@ -1771,8 +1771,8 @@ check_case() {
             ;;
         msg-call)
             expect_status "$status_success"
-            expect_lines '^msg-call: .* ok$' 149
-            expect_lines '^test msg-call: 149 checks passed$' 1
+            expect_lines '^msg-call: .* ok$' 152
+            expect_lines '^test msg-call: 152 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         msg|msg-negative)
@@ -1790,8 +1790,8 @@ check_case() {
             case "$session" in
                 stop) stop_checks=137 ;;
                 last-close) stop_checks=22 ;;
-                delegate-end) stop_checks=167 ;;
-                delegate-negative) stop_checks=90 ;;
+                delegate-end) stop_checks=193 ;;
+                delegate-negative) stop_checks=160 ;;
                 limits) stop_checks=41 ;;
                 fault-wait) stop_checks=31 ;;
                 threads) stop_checks=159 ;;

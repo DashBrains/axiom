@@ -8,7 +8,7 @@
 //!
 //! Each address space has its own level-4 table. Its kernel half (entries
 //! 256–511) is a copy of the kernel's entries, which point at the same
-//! lower-level tables. Its user half holds only the user window. Once the
+//! lower-level tables. Its lower half holds only the private user tables. Once the
 //! first address space exists, the kernel half is frozen: new kernel
 //! mappings may only go under level-4 entries that already exist, so every
 //! address space keeps seeing every kernel mapping (invariant P6).
@@ -212,16 +212,22 @@ struct EntryName {
 /// Address bits below an entry of a level-4, 3, 2, and 1 table.
 const LEVEL_SHIFTS: [u32; 4] = [39, 30, 21, PAGE_SHIFT];
 const PAGE_SHIFT: u32 = PAGE_SIZE.trailing_zeros();
-/// Address bits that choose an entry in a table of any level.
-const TABLE_BITS: u32 = ENTRIES.trailing_zeros();
 /// From this many pages on, dropping every translation costs less than
 /// dropping them one by one.
 const FLUSH_ALL_FROM: u64 = 64;
-/// The whole user window. No program has a page outside it (U1).
-const WINDOW: Span = match Span::new(user::WINDOW_START, user::WINDOW_END - user::WINDOW_START) {
-    Some(window) => window,
-    None => panic!("the user window is whole pages"),
+/// The largest user range on x86-64. The low 64 KiB and the last page of
+/// the lower quarter of the canonical address space are outside it.
+pub(crate) const USER_LIMITS: Span = {
+    const START: u64 = 0x1_0000;
+    const END: u64 = (1 << 46) - PAGE_SIZE;
+    match Span::new(START, END - START) {
+        Some(limits) => limits,
+        None => panic!("the user limits are whole pages"),
+    }
 };
+
+/// Private page-table frames, including the root (G5).
+pub(crate) const MAX_USER_TABLES: u64 = 515;
 
 /// What destroying an address space gave back.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -237,26 +243,51 @@ pub(crate) struct Reclaimed {
 /// Page tables that one hold of the memory lock frees at most.
 const TABLES_IN_A_HOLD: usize = 32;
 
+/// Parent slots inspected in one hold, including empty slots in sparse trees.
+const SLOTS_IN_A_HOLD: usize = 2048;
+
+/// One level of the postorder walk. Only the walk owns these tables.
+#[derive(Debug, Default)]
+struct TableCursor {
+    phys: u64,
+    next: usize,
+}
+
 /// How far the page tables of an address space are freed.
 #[derive(Debug)]
 pub(crate) struct Teardown {
-    root: u64,
-    /// How many of the tables that point at others are done, and how many entries of the
-    /// next one.
-    tables_done: usize,
-    slots_done: usize,
+    /// Root, then the current level-3 and level-2 tables.
+    path: [TableCursor; 3],
+    depth: usize,
+    tables: u64,
     reclaimed: Reclaimed,
+    #[cfg(feature = "test-smp-unmap")]
+    visited: usize,
 }
 
 impl Teardown {
     /// Nothing is freed yet.
-    pub(crate) fn new(root: u64) -> Self {
+    pub(crate) fn new(root: u64, tables: u64) -> Self {
         Self {
-            root,
-            tables_done: 0,
-            slots_done: 0,
+            path: [
+                TableCursor {
+                    phys: root,
+                    next: 0,
+                },
+                TableCursor::default(),
+                TableCursor::default(),
+            ],
+            depth: 0,
+            tables,
             reclaimed: Reclaimed::default(),
+            #[cfg(feature = "test-smp-unmap")]
+            visited: 0,
         }
+    }
+
+    #[cfg(feature = "test-smp-unmap")]
+    pub(crate) const fn visited(&self) -> usize {
+        self.visited
     }
 
     pub(crate) const fn reclaimed(&self) -> Reclaimed {
@@ -278,7 +309,7 @@ pub enum MapError {
     /// An entry above the page is in use, but it is no huge page and points at no
     /// writable table.
     UnusableTable,
-    /// No frame was left for an intermediate page table.
+    /// No frame or space in the table budget was left for an intermediate page table.
     OutOfFrames,
     /// The page to unmap is not mapped.
     NotMapped,
@@ -611,46 +642,53 @@ impl KernelPageTable {
         Ok(root)
     }
 
-    /// Adds the page tables that mappings in `range` need, all or none. They
-    /// stay until the address space goes.
-    ///
-    /// # Errors
-    ///
-    /// [`MapError::InUse`] for the kernel's own table;
-    /// [`MapError::InvalidAddress`] outside the user window;
-    /// [`MapError::OutOfFrames`] or [`MapError::LargerMapping`].
-    pub(crate) fn prepare_user_range(
+    /// Counts the private tables a change needs. Stops as soon as the change
+    /// exceeds its remaining table or frame budget. Every entry examined is
+    /// either a table already charged to this root or a table it would need.
+    pub(crate) fn needed_user_tables(&self, range: UserRange, spare: u64) -> Result<u64, MapError> {
+        self.check_user_range(range)?;
+        let missing = parent_entries(range)
+            .filter(|&name| self.slot(name).is_none_or(|slot| slot.load().is_unused()))
+            .take(crate::memory::to_usize(spare + 1))
+            .count() as u64;
+        if missing > spare {
+            return Err(MapError::OutOfFrames);
+        }
+        Ok(missing)
+    }
+
+    /// Installs the tables counted by `needed_user_tables` in the same hold.
+    /// The frame budget and hierarchy cannot change between the two calls.
+    pub(crate) fn install_user_tables(
         &mut self,
         range: UserRange,
         frames: &mut FrameAllocator,
-    ) -> Result<(), MapError> {
-        self.check_user_range(range)?;
-        let parents = LEVEL_SHIFTS.iter().take(LEVEL_SHIFTS.len() - 1);
-
-        let missing = parents
-            .clone()
-            .flat_map(|&shift| entries_in(range, shift))
-            .filter(|&name| self.slot(name).is_none_or(|slot| slot.load().is_unused()))
-            .count();
-        if missing as u64 > frames.available() {
-            return Err(MapError::OutOfFrames);
+    ) -> u64 {
+        let mut added = 0;
+        for name in parent_entries(range) {
+            match self.add_table(name, frames) {
+                Ok(was_added) => added += u64::from(was_added),
+                Err(error) => {
+                    panic!("a checked page-table budget or hierarchy changed (G4): {error:?}")
+                }
+            }
         }
-
-        for name in parents.flat_map(|&shift| entries_in(range, shift)) {
-            self.add_table(name, frames)?;
-        }
-        Ok(())
+        added
     }
 
     /// Makes the entry point at a table, a new and empty one if there is none.
-    fn add_table(&mut self, name: EntryName, frames: &mut FrameAllocator) -> Result<(), MapError> {
+    fn add_table(
+        &mut self,
+        name: EntryName,
+        frames: &mut FrameAllocator,
+    ) -> Result<bool, MapError> {
         const PARENT: PageTableFlags = PageTableFlags::PRESENT
             .union(PageTableFlags::USER_ACCESSIBLE)
             .union(PageTableFlags::WRITABLE);
 
         let slot = self.slot(name).ok_or(MapError::LargerMapping)?;
         if !slot.load().is_unused() {
-            return Ok(());
+            return Ok(false);
         }
 
         // The table then belongs to the address space, which gives it back when it goes.
@@ -658,7 +696,7 @@ impl KernelPageTable {
         if let Some(slot) = self.slot(name) {
             fill_checked(slot, table);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Maps pages whose tables exist (U1, U2). The frames stay with the memory
@@ -667,7 +705,7 @@ impl KernelPageTable {
     ///
     /// # Errors
     ///
-    /// As for [`Self::prepare_user_range`];
+    /// As for [`Self::check_user_range`];
     /// [`MapError::AlreadyMapped`] for a page in use;
     /// [`MapError::NotMapped`] if a page has no table or no frame. Pages
     /// before it are mapped.
@@ -706,7 +744,7 @@ impl KernelPageTable {
     /// # Errors
     ///
     /// [`MapError::InUse`] and [`MapError::InvalidAddress`], as for
-    /// [`Self::prepare_user_range`].
+    /// [`Self::check_user_range`].
     pub(crate) fn unmap_user_range(&mut self, range: UserRange) -> Result<u64, MapError> {
         self.check_user_range(range)?;
 
@@ -730,7 +768,7 @@ impl KernelPageTable {
     /// # Errors
     ///
     /// [`MapError::InUse`] and [`MapError::InvalidAddress`], as for
-    /// [`Self::prepare_user_range`]; [`MapError::NotMapped`]. Pages before it
+    /// [`Self::check_user_range`]; [`MapError::NotMapped`]. Pages before it
     /// have changed.
     pub(crate) fn take_user_access(
         &mut self,
@@ -784,12 +822,12 @@ impl KernelPageTable {
         Ok(())
     }
 
-    /// Refuses the kernel's own table and a range outside the user window.
+    /// Refuses the kernel's own table and a range outside the x86-64 user limits.
     fn check_user_range(&self, range: UserRange) -> Result<(), MapError> {
         if range.root == self.kernel_root {
             return Err(MapError::InUse);
         }
-        if range.span.start() < user::WINDOW_START || range.span.end() > user::WINDOW_END {
+        if !USER_LIMITS.contains(range.span) {
             return Err(MapError::InvalidAddress);
         }
         Ok(())
@@ -822,7 +860,9 @@ impl KernelPageTable {
     /// page, present or absent (U6).
     pub(crate) fn user_leaf(&self, address: UserAddress) -> Option<UserLeaf> {
         let UserAddress { root, virt } = address;
-        VirtAddr::try_new(virt).ok()?;
+        if !(USER_LIMITS.start()..USER_LIMITS.end()).contains(&virt) {
+            return None;
+        }
         let mut access = UserAccess {
             writable: true,
             executable: true,
@@ -1041,61 +1081,68 @@ impl KernelPageTable {
         teardown: &mut Teardown,
         frames: &mut FrameAllocator,
     ) -> bool {
-        let window = UserRange {
-            root: teardown.root,
-            span: WINDOW,
-        };
-        // The entries that point at level-1 tables first, then those above them. So a
-        // table is empty when it goes.
-        let parents = LEVEL_SHIFTS.into_iter().rev().skip(1);
-        let tables = parents
-            .flat_map(|shift| entries_in(window, shift + TABLE_BITS).map(move |of| (of, shift)));
-
-        // `slots` belongs to a table that goes only when a later turn of the outer loop, or
-        // the end, takes the entry that points at it. A reference to the table that goes
-        // ends in the line that counts its pages.
         let mut freed = 0;
-        for (EntryName { address, .. }, shift) in tables.skip(teardown.tables_done) {
-            let slots = self.user_slots(EntryName { address, shift });
-            for slot in slots.iter().skip(teardown.slots_done) {
-                if freed == TABLES_IN_A_HOLD {
-                    return false;
-                }
-                teardown.slots_done += 1;
-                if slot.load().is_unused() {
-                    continue;
-                }
-                let Some(table) = slot.take().next_table() else {
-                    // Never created in the user window; leave it rather than guess.
-                    teardown.reclaimed.refused += 1;
-                    continue;
-                };
-
-                if shift == PAGE_SHIFT + TABLE_BITS {
-                    teardown.reclaimed.pages += self.table(table).used();
-                }
-                free_table(table, teardown, frames);
-                freed += 1;
+        for _ in 0..SLOTS_IN_A_HOLD {
+            if freed == TABLES_IN_A_HOLD {
+                break;
             }
-            teardown.tables_done += 1;
-            teardown.slots_done = 0;
+            let [root, level_3, level_2] = &mut teardown.path;
+            let (cursor, limit) = match teardown.depth {
+                0 => (&mut *root, KERNEL_HALF),
+                1 => (&mut *level_3, ENTRIES),
+                2 => (&mut *level_2, ENTRIES),
+                _ => panic!("the user page-table walk has three parent levels"),
+            };
+
+            if cursor.next == limit {
+                let phys = cursor.phys;
+                if teardown.depth == 0 {
+                    free_table(phys, teardown, frames);
+                    let reclaimed = teardown.reclaimed;
+                    assert_eq!(
+                        reclaimed.tables + reclaimed.refused,
+                        teardown.tables,
+                        "the charged and detached page tables agree (G5)"
+                    );
+                    return true;
+                }
+                teardown.depth -= 1;
+                free_table(phys, teardown, frames);
+                freed += 1;
+                continue;
+            }
+
+            let slot = self
+                .table(cursor.phys)
+                .slots()
+                .get(cursor.next)
+                .unwrap_or_else(|| panic!("a teardown cursor must name an entry"));
+
+            cursor.next += 1;
+            #[cfg(feature = "test-smp-unmap")]
+            {
+                teardown.visited += 1;
+            }
+            if slot.load().is_unused() {
+                continue;
+            }
+            let Some(phys) = slot.take().next_table() else {
+                panic!("a private parent entry must point at a table (P6)");
+            };
+
+            match teardown.depth {
+                0 => *level_3 = TableCursor { phys, next: 0 },
+                1 => *level_2 = TableCursor { phys, next: 0 },
+                _ => {
+                    teardown.reclaimed.pages += self.table(phys).used();
+                    free_table(phys, teardown, frames);
+                    freed += 1;
+                    continue;
+                }
+            }
+            teardown.depth += 1;
         }
-
-        free_table(teardown.root, teardown, frames);
-        true
-    }
-
-    /// The places for user addresses in the table that has the one of `name`. None if
-    /// there is no such table.
-    fn user_slots(&self, name: EntryName) -> &[Slot] {
-        let [level_4, ..] = LEVEL_SHIFTS;
-        let slots = self.table_of(name).map_or(&[][..], |table| table.slots());
-        let user = if name.shift == level_4 {
-            KERNEL_HALF
-        } else {
-            ENTRIES
-        };
-        slots.get(..user).unwrap_or(slots)
+        false
     }
 }
 
@@ -1118,6 +1165,14 @@ fn fill_checked(slot: &Slot, entry: Entry) {
     if let Err(found) = slot.fill(entry) {
         panic!("an unused page-table entry is in use (P2): {found:?}");
     }
+}
+
+/// The parent entries that cover a span, from the root down.
+fn parent_entries(range: UserRange) -> impl Iterator<Item = EntryName> {
+    LEVEL_SHIFTS
+        .into_iter()
+        .take_while(|&shift| shift > PAGE_SHIFT)
+        .flat_map(move |shift| entries_in(range, shift))
 }
 
 /// Every entry with `shift` address bits below it that covers a page of

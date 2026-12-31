@@ -286,6 +286,7 @@ fn make_process(
         address_space: None,
         threads: [None; PROCESS_THREADS],
         state: ProcessState::Ready,
+        started: false,
         version: request.version,
         label: new_label()?,
         name: request.name,
@@ -321,9 +322,13 @@ pub(crate) struct EmptyProcess {
 
 impl EmptyProcess {
     pub(crate) fn new(request: ProcessRequest) -> Result<Self, AxiomError> {
+        Self::with_limits(request, address_space::NATIVE_LIMITS)
+    }
+
+    pub(crate) fn with_limits(request: ProcessRequest, limits: Span) -> Result<Self, AxiomError> {
         let handles = HandleTable::with_slots::<PROCESS_HANDLES>()?;
         let process = make_process(request, handles)?;
-        let space = address_space::Unpublished::new()?;
+        let space = address_space::Unpublished::with_limits(limits)?;
         Ok(Self {
             process: Some(process),
             space,
@@ -960,8 +965,9 @@ pub(crate) fn resolve_spawn_grant(
     ))
 }
 
-/// Only kinds whose outgoing references cannot form a cycle can travel.
-/// Channel references also need the queue checks in X5.
+/// Kinds shared by the legacy and native transfer paths. Native transfers
+/// and installs also accept started processes and transferable address
+/// spaces. Channel references in messages follow the queue checks in X5.
 pub(crate) const fn check_can_leave(kind: ObjectKind) -> Result<(), AxiomError> {
     match kind {
         ObjectKind::Channel
@@ -1069,7 +1075,9 @@ pub(crate) fn start_thread(
     }
 
     thread_mut(arena, id)?.state = ThreadLife::Live;
-    process_mut(arena, process)?.state = ProcessState::Running;
+    let process = process_mut(arena, process)?;
+    process.state = ProcessState::Running;
+    process.started = true;
     Ok(())
 }
 

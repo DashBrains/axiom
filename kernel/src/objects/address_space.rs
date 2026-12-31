@@ -55,10 +55,11 @@ fn next_group(left: u64) -> u64 {
 }
 
 /// The addresses a process can use.
-const WINDOW: Span = match Span::new(user::WINDOW_START, user::WINDOW_END - user::WINDOW_START) {
-    Some(window) => window,
-    None => panic!("the user window is whole pages"),
-};
+pub(crate) const NATIVE_LIMITS: Span =
+    match Span::new(user::WINDOW_START, user::WINDOW_END - user::WINDOW_START) {
+        Some(window) => window,
+        None => panic!("the user window is whole pages"),
+    };
 
 /// The root of the page tables, and the ranges in use.
 pub(crate) struct AddressSpace {
@@ -86,6 +87,15 @@ impl AddressSpace {
 
     pub(crate) const fn limits(&self) -> Span {
         self.mappings.limits()
+    }
+
+    /// Checks a byte range, including an empty range at the exclusive end.
+    pub(crate) fn byte_range_end(&self, start: u64, length: u64) -> Result<u64, AxiomError> {
+        let limits = self.limits();
+        start
+            .checked_add(length)
+            .filter(|&end| start >= limits.start() && end <= limits.end())
+            .ok_or(AxiomError::InvalidArgument)
     }
 
     /// Checks whether this address space can be read or changed.
@@ -187,6 +197,12 @@ impl From<AxiomError> for Refused {
     }
 }
 
+impl From<MemoryError> for Refused {
+    fn from(error: MemoryError) -> Self {
+        AxiomError::from(error).into()
+    }
+}
+
 impl From<Refusal> for Refused {
     fn from(refusal: Refusal) -> Self {
         Self::Failed(match refusal {
@@ -222,10 +238,14 @@ pub(crate) struct Unpublished(Option<AddressSpace>);
 
 impl Unpublished {
     pub(crate) fn new() -> Result<Self, AxiomError> {
-        let root = memory::create_address_space()?;
+        Self::with_limits(NATIVE_LIMITS)
+    }
+
+    pub(crate) fn with_limits(limits: Span) -> Result<Self, AxiomError> {
+        let root = memory::create_address_space(limits)?;
         Ok(Self(Some(AddressSpace {
             root: Some(root),
-            mappings: MappingTable::new(WINDOW),
+            mappings: MappingTable::new(limits),
             ended: false,
             waiters: ThreadSet::EMPTY,
             word_waiters: ThreadSet::EMPTY,
@@ -254,7 +274,15 @@ impl Drop for Unpublished {
 
 /// Creates an address space with no ranges. The caller owns its reference.
 pub(crate) fn create() -> Result<ObjectId, AxiomError> {
-    let mut space = Unpublished::new()?;
+    publish(Unpublished::new()?)
+}
+
+#[cfg(feature = "test-mem-negative")]
+pub(crate) fn create_wide() -> Result<ObjectId, AxiomError> {
+    publish(Unpublished::with_limits(crate::arch::paging::USER_LIMITS)?)
+}
+
+fn publish(mut space: Unpublished) -> Result<ObjectId, AxiomError> {
     with_objects(|arena, _| {
         if !arena.has_free_slot() {
             return Err(AxiomError::OutOfMemory);
@@ -316,28 +344,31 @@ pub(crate) fn begin_map(
     };
     let place_in = space_mut(arena, space)?;
     let span = place(place_in, target, length)?;
-    place_in.mappings.check_map(span, placement)?;
+    place_in.mappings.validate_map(span, placement)?;
     let root = place_in.root();
 
     arena.retain(mapping.object).map_err(arena_error)?;
     let page = UserPage::new(mapping.permissions);
-    let prepared = match page {
-        Some(_) => memory::prepare_user_range(UserRange { root, span }),
-        None => Ok(()),
-    };
-    if let Err(error) = prepared {
-        // The caller's handle still holds the object.
-        drop_reference(arena, mapping.object);
-        return Err(AxiomError::from(error).into());
-    }
-
     let region = Region {
         span,
         usage: Usage::Mapped(mapping),
     };
-    space_mut(arena, space)?
-        .mappings
-        .begin_map(region, placement)?;
+    let mut mark = || {
+        space_mut(arena, space)?
+            .mappings
+            .begin_map(region, placement)
+            .map_err(Refused::from)
+    };
+    let prepared = match page {
+        Some(_) => memory::prepare_user_range(UserRange { root, span }, mark),
+        None => mark(),
+    };
+    if let Err(error) = prepared {
+        // The caller's handle still holds the object.
+        drop_reference(arena, mapping.object);
+        return Err(error);
+    }
+
     Ok(Change::new(
         arena,
         Change {
@@ -379,7 +410,7 @@ pub(crate) fn begin_unmap(
     (span, afterward): (Span, Afterward),
 ) -> Result<Change, Refused> {
     let split = space_mut(arena, space)?.mappings.check_unmap(span)?;
-    retain_split(arena, split)?;
+    retain_split(arena, split);
 
     space_mut(arena, space)?.mappings.begin_unmap(span)?;
     Ok(Change::new(
@@ -409,16 +440,23 @@ pub(crate) fn begin_protect(
 ) -> Result<Change, Refused> {
     check_registers_in(arena, space, span)?;
     let place_in = space_mut(arena, space)?;
-    let split = place_in.mappings.check_protect(span, permissions)?;
+    let split = place_in.mappings.validate_protect(span, permissions)?;
+    let root = place_in.root();
+    let mut mark = || {
+        place_in
+            .mappings
+            .begin_protect(span, permissions)
+            .map_err(Refused::from)
+    };
     if UserPage::new(permissions).is_some() {
         // A mapping that had no permissions may have no page tables yet.
-        let root = place_in.root();
-        memory::prepare_user_range(UserRange { root, span }).map_err(AxiomError::from)?;
+        memory::prepare_user_range(UserRange { root, span }, mark)?;
+    } else {
+        mark()?;
     }
-    retain_split(arena, split)?;
+    retain_split(arena, split);
 
-    let mappings = &mut space_mut(arena, space)?.mappings;
-    mappings.begin_protect(span, permissions)?;
+    let mappings = &space_mut(arena, space)?.mappings;
     let old = || {
         mappings
             .changing_mappings(span)
@@ -452,13 +490,17 @@ fn check_registers_in(arena: &ObjectArena, space: ObjectId, span: Span) -> Resul
 }
 
 /// Takes a reference for each new part of a mapping that a change splits.
-fn retain_split(arena: &mut ObjectArena, split: [Option<ObjectId>; 2]) -> Result<(), AxiomError> {
+fn retain_split(arena: &mut ObjectArena, split: [Option<ObjectId>; 2]) {
     for object in split.into_iter().flatten() {
-        // The mapping holds a reference, and a count of 32 bits has room for
-        // every mapping there can be, so this cannot fail.
-        arena.retain(object).map_err(arena_error)?;
+        // The original mapping keeps the object live under OBJECTS. There are
+        // at most 32 live spaces with 256 ranges each. Handle tables are
+        // bounded too, and ipc bounds queued and detached grants by u16::MAX.
+        // These and the references held by active calls fit in a u32.
+        assert!(
+            arena.retain(object).is_ok(),
+            "a split mapping must have room for its references"
+        );
     }
-    Ok(())
 }
 
 /// The permissions in both sets. If both are mappable, so is the result.
@@ -591,16 +633,31 @@ impl Change {
     }
 
     fn change_entries(&mut self, part: Span) -> Result<(), AxiomError> {
-        let changed = with_objects(|arena, _| -> Result<_, AxiomError> {
+        let end = with_objects(|arena, _| -> Result<_, AxiomError> {
             let space = arena
                 .get(self.space)
                 .map_err(arena_error)?
                 .as_address_space()?;
+            let taking = match (self.kind, self.pass) {
+                (ChangeKind::Protect { permissions, .. }, Pass::Take) => Some(permissions),
+                (ChangeKind::Unmap(_), _) => Some(Permissions::NONE),
+                _ => None,
+            };
+            let part = if let Some(permissions) = taking {
+                let Some(group) = self.removal_group(space, permissions) else {
+                    return Ok(self.span.end());
+                };
+                group
+            } else {
+                part
+            };
+            #[cfg(feature = "test-mem-negative")]
+            crate::tests::mem_negative::record_change_hold(part.length());
             let range = UserRange {
                 root: space.root(),
                 span: part,
             };
-            match self.kind {
+            let changed = match self.kind {
                 ChangeKind::Map {
                     mapping,
                     page: Some(page),
@@ -610,13 +667,13 @@ impl Change {
                         (mapping.object, mapping.offset + self.done),
                         part.length(),
                     )?;
-                    Ok(memory::map_user_range(UserMapping {
+                    memory::map_user_range(UserMapping {
                         range,
                         source,
                         kind: page,
-                    }))
+                    })
                 }
-                ChangeKind::Map { page: None, .. } => Ok(Ok(())),
+                ChangeKind::Map { page: None, .. } => Ok(()),
                 ChangeKind::Protect { permissions, .. } => {
                     for (span, mapping) in space.mappings().changing_mappings(part) {
                         let part = ProtectPart {
@@ -625,25 +682,51 @@ impl Change {
                             permissions,
                         };
                         if let Err(error) = protect_part(arena, part, &mapping)? {
-                            return Ok(Err(error));
+                            entries_differ(error);
                         }
                     }
-                    Ok(Ok(()))
+                    Ok(())
                 }
-                ChangeKind::Unmap(_) => Ok(memory::unmap_user_range(range)),
+                ChangeKind::Unmap(_) => memory::unmap_user_range(range),
+            };
+            if let Err(error) = changed {
+                entries_differ(error);
             }
+            Ok(part.end())
         })?;
-        if let Err(error) = changed {
-            entries_differ(error);
-        }
 
-        self.done += part.length();
+        self.done = end - self.span.start();
         let is_protect = matches!(self.kind, ChangeKind::Protect { .. });
         if is_protect && self.pass == Pass::Take && self.done == self.span.length() {
             self.pass = Pass::Give;
             self.done = 0;
         }
         Ok(())
+    }
+
+    /// Finds the next contiguous group of pages that lose access. Pages
+    /// with no old access, including reservations, have no entry. Pages
+    /// whose access only grows are left for the give pass.
+    fn removal_group(&self, space: &AddressSpace, permissions: Permissions) -> Option<Span> {
+        let remaining = Span::new(
+            self.span.start() + self.done,
+            self.span.length() - self.done,
+        )?;
+        let mut changing = space
+            .mappings
+            .changing_mappings(remaining)
+            .filter(|(_, mapping)| !permissions.contains(mapping.permissions));
+        let (first, _) = changing.next()?;
+        let limit = first.start() + next_group(self.span.end() - first.start());
+
+        let mut end = first.end().min(limit);
+        for (next, _) in changing {
+            if end == limit || next.start() != end {
+                break;
+            }
+            end = next.end().min(limit);
+        }
+        Span::new(first.start(), end - first.start())
     }
 
     fn take_object(&self) -> Result<Option<ObjectId>, AxiomError> {

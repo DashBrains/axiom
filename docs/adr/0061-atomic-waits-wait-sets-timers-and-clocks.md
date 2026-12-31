@@ -401,7 +401,7 @@ cannot be supplied.
 
 | What happened to the handle in the entry | The entry |
 | --- | --- |
-| The program closed it, moved it in a message or a reply, or used `handle_replace` | Is removed in the same hold, without a report. This also holds in a set that is being closed. |
+| The program closed it, moved it in a message, reply, or `process_install`, or used `handle_replace` | Is removed in the same hold, without a report. This also holds in a set that is being closed. |
 | A guard of the handle was revoked | Is reported once as lost, with its key, and is then gone. A paused entry too |
 | Another handle to the same object was closed or revoked | Stays |
 | A send with this handle failed, and the handle stays | Stays |

@@ -137,7 +137,8 @@ writable data, no relocations, no thread-local storage, and no state.
   in two registers.
 - **Mapping.** The note decides. The kernel maps the whole library into each
   process whose program was built for the candidate or a later version, at an
-  address it chooses near the top of the native range. No handle to the library
+  address it chooses near the top of the native range. The native range still
+  governs executable images and entry records built by the native loader. No handle to the library
   exists, so no program can ask for another mapping of it. Unmap and permission
   changes return `AccessDenied`.
 - **Kernel version.** The library carries the version note above. A program
@@ -203,6 +204,8 @@ These rules apply to every new call.
   call. The record tables of ADR 0045 and [ADR 0046](0046-handles-and-messages.md)
   write this type as `Handle`. Until the break the kernel issues only values
   that fit in 32 bits, so the old calls and records keep working.
+  The result array of `process_install` uses the same width. Each entry names
+  a handle in the stopped target process, for use in its start record.
 - **Records.** Fields have fixed widths, little-endian order, and natural
   alignment inside the record. The type is `#[repr(C)]` with no hidden padding.
   A layout test pins its size and offsets. The kernel copies bytes, so a

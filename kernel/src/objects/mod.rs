@@ -453,6 +453,8 @@ pub(crate) struct Process {
     pub address_space: Option<ObjectId>,
     pub threads: [Option<ObjectId>; PROCESS_THREADS],
     pub state: ProcessState,
+    /// Whether the first thread started, including after the process ends.
+    pub started: bool,
     /// The ABI version its program was built for, which decides the calls and
     /// the rights it can name.
     pub version: Version,

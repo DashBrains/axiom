@@ -14,8 +14,8 @@ use core::mem::offset_of;
 use crate::{AxiomError, syscall, user};
 
 /// `thread_set_pointer(value)`: sets the thread pointer of the calling thread,
-/// which is the base of `fs`. The value is 0 or below [`user::WINDOW_END`], and
-/// otherwise the call is `InvalidArgument`.
+/// which is the base of `fs`. The value must be below the calling address
+/// space's exclusive limit, or the call returns `InvalidArgument`.
 pub const THREAD_SET_POINTER: u64 = syscall::PROVISIONAL + 20;
 
 /// Size of the image, which has the offsets of `FXSAVE64`.
@@ -27,7 +27,7 @@ pub const COMPONENT_X87: u64 = 1 << 0;
 /// [`VectorState::components`]: the XMM registers and `MXCSR`.
 pub const COMPONENT_SSE: u64 = 1 << 1;
 
-/// Whether a thread can have this thread pointer. It need not name memory.
+/// Whether a native thread can have this thread pointer. It need not name memory.
 pub const fn is_thread_pointer(value: u64) -> bool {
     value < user::WINDOW_END
 }
@@ -67,7 +67,8 @@ impl ThreadStart {
         self.check_in(user::WINDOW_START..user::WINDOW_END)
     }
 
-    /// Checks the entry and stack against the limits of the target space.
+    /// Checks the entry, stack, and thread pointer against the limits of the
+    /// target space.
     ///
     /// # Errors
     ///

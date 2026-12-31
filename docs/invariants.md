@@ -130,8 +130,8 @@ cited below.
     mappings added under existing entries appear everywhere.
   - Once the first address space exists, `map_data_page` refuses to create a
     new kernel-half level-4 entry (`KernelMappingsFrozen`).
-  - Address spaces do not receive entry 0 (the bootloader's identity
-    mappings) or any other user-half kernel entry.
+  - Each lower-half table is private to its address space. This includes
+    entry 0, where the bootloader's own root has identity mappings.
   - Checked by the `process` case (`kernel_mappings_match`).
 - **P7 — Only known roots are activated.** The scheduler loads CR3 only with
   the kernel's own table (for the kernel thread) or the live address space
@@ -149,7 +149,10 @@ cited below.
     Checked by the `smp-unmap` case between each two steps of a load. The test of the
     crate covers the step between the last two stores.
   - The root leaves the list of live address spaces in the hold that looks. Later holds free
-    at most 32 page tables each, and the root last. Checked by the `smp-unmap` case between the holds.
+    at most 32 page tables each. Each hold examines at most 2,048 parent
+    slots, including empty ones. The root goes last. The `smp-unmap` case
+    checks the dense walk between holds, and `mem-negative` checks that all
+    tables in a sparse wide space come back.
     The reaper detaches the root from the address space object before this. A later
     change through that object cannot reach a root that has been reused.
     No test checks that the root check and removal from the list occur in the same hold.
@@ -591,15 +594,16 @@ cited below.
   Unknown rights bits in a syscall are `InvalidArgument`. So are `EXECUTE` and
   `TRANSFER` when a 1.0 program names them. Every user grant across a process
   boundary also needs `TRANSFER` on the source. A 1.0 caller naming `DUPLICATE`
-  preserves `TRANSFER` only if the source holds it. Objects such as address
-  spaces which can hold references to other objects cannot travel in grants.
+  preserves `TRANSFER` only if the source holds it. A process that has started
+  and an address-space handle with `TRANSFER` can travel in a native message
+  or an install. Legacy `send` and `spawn` refuse both kinds.
   The devices root and a device can, with `DUPLICATE` and `TRANSFER` like a file. An
   interrupt cannot. Its one handle has only `READ` and stays with the driver.
   A thread created through a process handle receives the intersection of that
   handle's rights and the rights of a thread handle.
   Moving requires `TRANSFER` and preserves the owning reference. Only a
   move can transfer a reader of a new channel. The source handle becomes
-  stale at send commit. A delegated handle is valid only in its destination
+  stale at send or install commit. A delegated handle is valid only in its destination
   table. Checked by the `handle-table` host tests and the `user-negative`,
   `process`, `handles`, `mem-negative`, `shm-negative`, `msg-negative`,
   and `delegate-negative` cases.
@@ -628,14 +632,17 @@ cited below.
 Established in M7 (ADR 0009). The `user` and `user-negative` QEMU cases and
 the `abi`/`handle-table` host tests check these rules.
 
-- **U1 — The user window is the only user-accessible memory.**
-  - The window is `[0x0000_0080_0000_0000, 0x0000_0080_4000_0000)`, all in
-    level-4 entry 1.
-  - User pages exist only in address spaces, never in the kernel's own table,
-    whose entry 1 stays empty.
-  - Only pages inside the window are ever mapped `USER_ACCESSIBLE`. Every
+- **U1. The address space owns its immutable user limits.**
+  - The native window is `[0x0000_0080_0000_0000, 0x0000_0080_4000_0000)`, all
+    in level-4 entry 1. An x86-64 test space can use
+    `[0x10000, 0x3fff_ffff_f000)`. Addresses below `0x10000` and the last
+    page below 2^46 are unmappable.
+  - User pages exist only in address spaces. Their private page tables map
+    `USER_ACCESSIBLE` pages only in the limits of their own space. Every
     kernel mapping, the heap, and the physical alias stay supervisor-only.
-  - `abi::user::range` is the single overflow-safe window check.
+  - Address-space operations check the target's limits. Syscall buffers
+    and atomic words check the caller's. The range calculation checks for
+    overflow and permits an empty buffer at the exclusive end.
 - **U2 — W^X holds for each user mapping.** User code pages are present,
   user, and executable, with no write permission. Registers of a device are
   never executable, whatever a program asks for (D12). Read-only ELF data has
@@ -660,7 +667,8 @@ the `abi`/`handle-table` host tests check these rules.
   there. It loads the frame of the last entry, whose selectors, flags, and address come
   from the CPU. The kernel writes only the result registers of a system call into it. A
   debug build checks the selectors, IF, IOPL, and VM of each frame. The first frame of a
-  thread (from `prepare_user_stack`) has RPL-3 selectors
+  thread (from `prepare_user_stack`) checks entry and stack against its own
+  address space's limits and has RPL-3 selectors
   and `RFLAGS = 0x202` (IF=1, IOPL=0, and AC, NT, DF, and TF clear). General
   registers are cleared, except `rsi` and `rsp`: the first thread of a program has the address
   of its start record in both, a multiple of 16 (ADR 0063). A
@@ -684,7 +692,7 @@ the `abi`/`handle-table` host tests check these rules.
   caller's own table), then the numbers with every length bound, then the
   records and arrays that an argument points to. Each record is copied once,
   and every later check uses that copy. The call itself then checks the
-  handles, the window range, mapping, and access of every buffer, the handles
+  handles, the address-space limits, mapping, and access of each caller buffer, the handles
   in the records, the objects, and the resources, in that order. Only then is
   anything copied or changed (ADR 0045). Unknown syscall numbers return
   `InvalidArgument`. So do numbers from 64 on, if the program's ABI version has
@@ -693,7 +701,7 @@ the `abi`/`handle-table` host tests check these rules.
   caller may not give. If a page is absent, it checks the grants before it
   waits. The tables of the calls for threads are in ADR 0059, and the
   `threads-negative` case checks each row and which of two rows wins. ADR 0063
-  specifies `process_create`, `process_end`, `process_exit_info`, and the additional
+  specifies `process_create`, `process_install`, `process_end`, `process_exit_info`, and the additional
   target and name checks for thread calls. `delegate-negative` checks their order.
   The calls for devices are in ADR 0060, and `udev-negative` checks them. Those of the two calls for
   a word are in ADR 0061, and `futex` checks them. `object_wait` has the other exception.
@@ -934,10 +942,10 @@ and `handles` QEMU cases check these rules.
   with the record of its thread and its handle table. That also frees only heap memory.
   The hooked cases (`user-copy`, `mem-objects`, and `mem-negative`) fail in a debug
   build if the pages of an object ever go while the lock is held.
-- **O4 — A process is reachable only through handles.** Its kernel handle
-  (READ to start or wait, ADMIN to configure or delegate), a user parent's
-  handle (READ only: wait; ADR 0015), and, for its live threads, the
-  `CURRENT_PROCESS` id used by syscalls. Syscalls resolve handles only in the
+- **O4. A process is reachable only through handles.** A process handle can
+  be in the kernel table, a user table, or a native message if the process has
+  started. The scheduler supplies the caller's process id to its live threads.
+  Syscalls resolve handles only in the
   running process's own table ([DEVELOPMENT.md](DEVELOPMENT.md#non-negotiable-rules), rule 5).
   Outside a hold of `OBJECTS`, the references to a process are its handles, its
   live threads, and one of the reaper. The reaper takes it in the hold in
@@ -955,6 +963,10 @@ and `handles` QEMU cases check these rules.
   gone. `process_create` prepares a private handle table, process record, and
   address space outside the hold that publishes both handles. A refused call
   releases those resources without publishing either handle.
+  `process_install` checks source handles, target state, and room for the whole
+  batch before changing either table. It publishes all entries and the output
+  in the same hold as these checks. A refused install leaves both tables and
+  the output intact.
 - **O6 — A process ends once.** `process::end` is the only way. It stores the
   first result, marks the live threads and the address space, and wakes its page
   and change waiters. It allocates nothing, so it works with every table full.
@@ -964,7 +976,9 @@ and `handles` QEMU cases check these rules.
   same hold. `process::ended` and `process::is_settled` are the one place that
   decides this. An ended process gets no thread, and none of its threads can start:
   `process::create_thread` and `process::start_thread` look at its state, because nothing would
-  stop such a thread. Checked by the `smp-holds` case. A send before the last thread has
+  stop such a thread. An install into the process also needs it to be created.
+  The first start and a competing install serialize under `OBJECTS`. Checked by
+  the `delegate-negative` case. A send before the last thread has
   stopped is a send to a process that is about to end. It succeeds, and the message is dropped
   with the queue. The first reason to stop stays with each thread. `process::end` also stops the created threads. A process whose last
   live thread leaves with `thread_exit` ends as if by `exit` with code 0.
@@ -983,8 +997,8 @@ and `handles` QEMU cases check these rules.
     to the address space. It frees the memory outside `OBJECTS`. The address space
     stays empty with its limits if a handle or a change holds it. Then the process
     is settled, and those who wait for it wake.
-  - A settled process has only its exit record, label, and name. It is gone when no handle is left and
-    every process that it dropped is gone.
+  - A settled process keeps its exit record, label, name, and whether its first thread started.
+    It is gone when no handle is left and every process that it dropped is gone.
   - The ended processes get one step each in turn. The place of each walk is in
     the process. A step that waits for the disk turn delays the next steps.
   - Whoever gives it work on another CPU nudges the boot CPU, where it runs (I4). It takes
@@ -1012,7 +1026,8 @@ and `handles` QEMU cases check these rules.
     handle was in a queue that a teardown discards. The links form a tree,
     because the kernel makes none that would close a circle. A closer that ends
     during its wait leaves the link, and the reaper goes on. A process with a handle
-    has no link of its own.
+    has no link of its own. Settled processes can stay in the chain, so the
+    walk visits at most the arena capacity of 1,024 objects.
   - After these steps, each turn gives every device that is due one short step of its
     withdrawal (D12) or its reset (D10). After a confirmed reset its pins go in the same turn, one
     reference in each hold, until the tick count has changed (D14). A reset waiting for a
@@ -1062,8 +1077,8 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   promises all of them in one step or fails with `OutOfMemory`. The kernel then
   takes and clears 64 at a time and gives up the CPU between two groups. No other
   allocation can take a promised frame. Objects can never take the last 1,024
-  frames, so page tables and drivers still find some. One address space needs 515
-  page tables at most. All objects together hold at most 131,072 frames
+  frames, so page tables and drivers still find some. One address space can
+  own up to 515 private page tables, including the root. All objects together hold at most 131,072 frames
   (512 MiB), which keeps the lists of their frames below 1 MiB of kernel heap. An object that
   goes gives back 4,096 frames in each hold of `MEMORY`. Its list goes before its frames
   stop to count.
@@ -1075,17 +1090,20 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   changing. A change makes room for the ranges it adds before it begins, so a
   change that adds none, such as the unmap of whole ranges, needs no heap memory.
   A protect splits the mappings at its two ends before it begins, so another call
-  cannot take that room while the protect is unfinished. A program
-  names its own address space only through the handle of `address_space_self`,
-  which has `READ` and `WRITE` alone.
+  cannot take that room while the protect is unfinished. `address_space_self`
+  gives a program a handle with `READ` and `WRITE` alone. A creator can also
+  pass the transferable address-space handle from `process_create` to the
+  program that owns the space.
 - **G4 — A mapping changes in steps, and a refused change has no effect.**
   - In one hold of `OBJECTS` the kernel checks the whole range, takes the
     records, references, and page tables it needs, and marks the range. The mark
     has a number and the permissions after the change, which are none for an
     unmap.
-  - The page tables are the longest part of that hold, at most 514. They stay in it because the
-    hold is below the limit of ADR 0062. A split would need a promise of their frames first, so
-    that a refusal for a missing frame still has no effect.
+  - Map and protect count needed tables against the live root's charge and
+    available frames before taking range records. If a budget would be
+    exceeded, the count stops and the call returns `OutOfMemory`. The
+    same memory hold installs up to 514 new tables once the range is marked.
+    A split would first need a promise of the frames, as a memory object has.
   - It then changes at most 512 page-table entries in each hold. An unmap makes
     every CPU forget the old translations in the hold that clears the entries.
     `arch::x86_64::paging::forget_translations` is the one place that does this,
@@ -1098,7 +1116,8 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
     do is left out. So no page of the range is executable while another one can
     still be written through it. The record
     shows the old permissions until the whole range has the new ones.
-  - An unmap gives back its objects only when all its entries are gone. The
+  - Unmap and the removal pass of protect skip ranges without leaf entries.
+    Each removal group ends at the last contiguous page it changes. It gives back its objects only when all entries are gone. The
     last step removes the mark and wakes the calls that wait for the range. If the
     program cannot read the range any more, it also ends the waits for the words in
     it (W1).
@@ -1110,9 +1129,11 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
     the target ends, its teardown frees what remains. If only the caller ends, the
     changer finishes and then stops (U9).
   - Checked by the `stop`, `fault-wait`, and `delegate-end` cases.
-- **G5. Page tables stay until the process is torn down.** An unmap leaves empty
-  page tables in place, at most 515 for each address space. An empty address space
-  object can outlive its page tables.
+- **G5. Page tables stay until the address space is torn down.** Unmap and
+  protect keep empty tables charged, at most 515 including the root. The
+  charge excludes the shared kernel tables. Teardown checks the count of
+  tables it detached against the charge. An empty address-space object can
+  outlive its page tables.
 - **G6 — The cache mode belongs to the object.** An object of RAM has the normal mode,
   and one of registers is uncached (D12).
   `memory_create` refuses any flag, which covers the reserved modes too.
@@ -1288,7 +1309,7 @@ rules.
     a remove or with its set. No change makes one form of the other.
   - Any other entry names a handle of the process that made the set, and the object
     behind it. It has no reference. The hold that takes the handle out of the table removes
-    the entry (`objects::take_handle`): a `close`, a move in a message or a reply, and the teardown.
+    the entry (`objects::take_handle`): a `close`, a move in a message, reply, or install, and the teardown.
     This also holds in a set that is closed and not empty yet. So the object outlives every
     entry, and a new handle in the same slot has no entry.
   - A set belongs to its process. Its handle has no `TRANSFER`, and no message and no grant
@@ -1642,16 +1663,16 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
 `message-queue` and `abi` host tests and the `ipc`, `services`, `service`,
 `shm`, and `shm-negative` QEMU cases check these rules.
 
-- **X1 — Endpoints never keep each other alive, and nothing keeps itself
-  alive.**
+- **X1. Endpoint references in queues are acyclic.**
   - An endpoint's link to its peer is a generation-checked id, not a
     reference; a stale id means `PeerClosed`.
-  - An endpoint enters a queue only under X5's rules, which keep the
-    "queue holds endpoint" references acyclic, and no other transferable
-    kind holds references, so reference counting reclaims everything no
-    handle reaches.
-  - Endpoints reach another process at `spawn` (H4, R3) or in a message
-    (X5), with the rights sent and never more.
+  - An endpoint enters a queue only under X5's rules. A process handle can
+    complete a cycle through a table or a queue. Once a process ends, its
+    teardown breaks those links whether or not its handles are still held.
+    A process that never started cannot travel, so its creator retains the
+    ability to start it or let its last handle end it.
+  - Endpoints reach another process through a grant, a message, or an install,
+    with the rights sent and never more (H4, R3, X5).
 - **X2 — Queued handles are owned, bounded, and released.**
   - A queued message owns one arena reference per handle. Receive moves
     those references into the receiver's table. Destroying a legacy end or
@@ -1667,7 +1688,9 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     handles in its own, but no endpoint among them (X5). A reference leaves the
     list before those it held join. So 31 of the first queue can wait beside 32 of
     a second one. The `smp-holds` case reaches this bound. A process adds nothing to this list,
-    because its last reference goes to the reaper, and its teardown releases one handle in each step (O7). The release of a device
+    because its last reference goes to the reaper, and its teardown releases one handle in each step (O7).
+    An address space adds nothing either. Its process retains it until the reaper has
+    detached the root and mappings. The release of a device
     adds nothing to the list and does no step of a reset (D11).
   - A `channel_call` that ends without delivery gives back nine references at
     most: its endpoint and the eight handles of a reply. A send that discards a
@@ -1808,10 +1831,9 @@ cases check these rules.
   record names each one with its place, also if two are equal. A start that fails, at
   whichever step, leaves no frame, object, kernel stack, handle, or heap memory, and the grants keep
   the references they had. Checked by the `spawn` case.
-- **R4 — A child lives only as long as a handle to it.** The `Process` handle
+- **R4. A child of `spawn` lives only as long as a handle to it.** The `Process` handle
   `spawn` returns holds only `READ` (no `DUPLICATE`), so it cannot be passed
-  on, and no process can hold a handle to itself or its ancestors. Closing
-  it ends the child, and `close` returns when the child is gone (O7).
+  on. Closing it ends the child, and `close` returns when the child is gone (O7).
   Destroying the parent closes the parent's table, which ends the child in the
   same way. A child that ends closes its own table, which ends its children too,
   whether its parent closes the handle or not. A console claim goes with the last

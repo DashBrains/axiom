@@ -114,10 +114,13 @@ A CPU that waits for the kernel lock also waits for whatever its holder waits fo
 | The load of one segment of a program, under `MEMORY` | Up to 120 pages, 480 KiB, in one copy | 67,000 | 153,000 |
 | Memory for an object, under `MEMORY` | 64 frames to clear, 256 KiB | 42,000 | 90,000 |
 | Release of a large object, under `MEMORY` | 4,096 of up to 131,072 frames | 529,000. All in one hold took 18.5 million. | 3.2 million |
-| Release of an address space, under `MEMORY` | 32 of up to 515 tables, with 512 entries each | 137,000. All in one hold took 2.6 million. | 1.7 million |
+| Release of a dense native address space, under `MEMORY` | 32 of up to 515 tables, with 512 entries each | 137,000 on the original walk. All in one hold took 2.6 million. | 1.7 million |
+| Release of a sparse wide address space, under `MEMORY` | 32 private tables and at most 2,048 parent slot visits per hold | 171,960 in the 515-table fixture | 1,963,132 without debug info, 2,394,677 with debug info |
 | A round of `wait_set_wait` | 128 looks, and 64 events with 2 KiB to copy. Before that, one entry for each interrupt that has its bit set | 125,000 with timers that are due, and 56,000 with channels. 260,000 with 190 interrupts, [calculated](#a-round-with-interrupts) | 3.1 million, and 0.9 million. Not measured with interrupts |
 | A change of one object with sets, such as a send | A walk of 128 entries, and one wake of up to 32 threads | 33,000 for 112 entries and 28 threads | 400,000 |
 | A send or a call that moves 8 channel ends | Walks of 2,176 entries together | Not measured at this size. The row above says 600,000. | 8 million, in the same way |
+| A `process_install` that fills the last eight slots | Eight moves from a full caller table, with no wait set entries | 49,061 | Not counted |
+| The same install with eight watched readers losing `READ` | 1,984 wait set entry visits across both ends, with a full caller table | 287,291 | Not counted |
 | The end of a process | First 15 threads that never started. Then 256 handles, without a walk. Then in each hold 64 entries of a set, or one end with 128 entries. The same for a process that never had a live thread. | 41,000 | 570,000 |
 | A `close` or another call on one handle | A set or a process that goes onto the list of the reaper, or one end with its entries | 64,000 | 510,000 |
 | An `open` with create | The longest hold in a RAM file create, including reservation and publication of the slots | 4,214 | 44,009 |
@@ -128,8 +131,14 @@ A CPU that waits for the kernel lock also waits for whatever its holder waits fo
 
 The rows on wait sets and on the end of a process are from
 [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#together-with-several-cpus), which also lists
-the shorter ones. These came later and are short in release too:
+the shorter ones. These came later:
 
+- The install rows use QEMU instruction counting. With a created target, at most 31
+  processes can have wait set entries. Eight moved readers visit up to 992 entries
+  during removal and 992 on their peers during notification.
+- Two ordinary QEMU boots, measured with the ACPI timer, sampled six such installs each.
+  Their first samples took 1.254 ms and 1.422 ms. The other samples took 0.326 to
+  0.429 ms.
 - One step of the withdrawal of registers and one step of the reset of a device stayed below 30,000
   instructions in the cases that use them.
 - The first hold of a protect over 256 mappings takes 38,000. For registers it also reads the state of their
@@ -545,6 +554,10 @@ One function loads every root after boot. It does nothing if the CPU has the roo
 publishes a root that it does not load. The boot CPU publishes the kernel's root once, before the first address
 space exists.
 
+Only a pass that changed entries needs a cross-CPU request. Keep one request per
+removal pass even when its groups jump across gaps. Use the target's root, including
+for an address-space handle held by a different process.
+
 **The answer.** A CPU reads its wanted number, reloads `CR3`, closes its ports, and raises its done
 number with an atomic maximum. Done only grows, so an answer in the relax function that a nudge
 interrupts cannot take a later one back. Requests of several threads merge into one answer.
@@ -558,8 +571,8 @@ builds the wait panics if it starts with interrupts off or with a lock.
 | --- | --- |
 | Batching | One request for each pass over the range, not for each group. The answer drops everything instead of single pages. The own CPU still drops up to 64 single pages. |
 | The caller or target ends meanwhile | Built for one CPU. The changer finishes if only the caller ends. If the target ends, the changer gives up at the next hold. The target owns the mappings and reserves, and the changer keeps a reference to the address space object until the call returns. On several CPUs it will finish any outstanding request before that hold. |
-| The change is in the address space of another process | Built for one CPU with a test handle. Each group works on its target root. The request for several CPUs will name that same root. |
-| Destroying an address space | No request. Its threads have stopped and are unclaimed, and no idle context keeps a program's root. The kernel checks "loading" and then "has" of every CPU before it frees the tables. A root that is still there is a panic that names it. In the same hold the address space leaves the list of live ones, and later holds free the tables. |
+| The change is in the address space of another process | Built for one CPU with a test handle. Each group works on its target root and limits, including addresses outside the native window. The request for several CPUs will name that same root. |
+| Destroying an address space | No request. Its threads have stopped and are unclaimed, and no idle context keeps a program's root. The kernel checks "loading" and then "has" of every CPU before it frees the tables. A root that is still there is a panic that names it. In the same hold the address space leaves the list of live ones, and later holds free the tables. Each hold of a sparse user tree visits at most 2,048 parent slots and frees at most 32 private tables. The root is last, and the final count is checked against the charge. |
 | Kernel mappings | They are only added (P3), and a CPU never keeps an entry that is not present. So on x86-64 there is nothing to drop and no fault. The kernel publishes an address only after its entry is written, through a lock or an atomic. |
 | PCID | Not used. A CPU that leaves an address space forgets it, which keeps the list of CPUs short. |
 
@@ -662,8 +675,9 @@ through the function for its own handle table**, because a marked thread does no
 
 The mark of the caller says nothing about another process. So a hold that adds something to another process has to look
 at the state of that one. What the teardown of that process or its marked thread gives back by itself needs no look: a
-message in its queue, or a reply in its call record. The functions that create and start a thread do it already,
-although every caller names its own process or a new child today. The mapping operations check
+message in its queue, or a reply in its call record. The functions that create and start a thread check the target.
+`process_install` checks that the target is still created in the same hold that moves or copies
+every entry and writes the result. The mapping operations check
 their target through the address space state check, including when the kernel loads a program.
 
 ### Endpoints in a queue that is released

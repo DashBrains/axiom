@@ -135,8 +135,42 @@ Run `tools/test-serial.sh delegate-end delegate-negative` to check process teard
 and direct creation through ring 3. The tests park waiters and step the reaper
 explicitly. They verify the per-process and system limits, check that validation
 precedes publication, and build a child from a shared memory object through the
-runtime. The runner also checks that the kernel prints the full process and
+runtime. They install a channel reader with a queued byte before starting the child,
+race an install against a start, and check that a move removes wait set entries and
+wakes a sibling. The runner also checks that the kernel prints the full process and
 thread names on a fault.
+
+### Wide address-space checks
+
+Run `tools/test-serial.sh mem-negative delegate-end smp-unmap` to check
+bounds, the 515-table limit, and teardown. The wide fixture prepares tables
+in all 128 usable top-level entries and tries to exceed the budget through
+both map and protect. It checks mappings, frames, tables, objects, heap
+allocations, handles, and references on refusal. The delegated fixture
+starts a thread with high code, stack, and buffers. The root-in-use panic
+checks use native roots. Sparse teardown uses the same root check and
+verifies both per-hold limits on a wide root.
+
+The figures below were measured with the original wide fixture in QEMU
+11.1.2 with `-icount shift=0,sleep=off`. Its map and protect requests changed
+one or two pages at a time. Its unmap still examined up to 511 slots past
+the end of a mapping. The current fixture checks that each removal group
+stops at the end of contiguous pages with entries to change. A map or
+protect can still prepare up to 514 tables in one hold. See
+[ADR 0062](adr/0062-several-cpus.md#the-longest-holds) for those measurements.
+A preflight that would exceed the quota examines at most 515 parent entries.
+
+| Operation | Fixture's longest release hold, guest instructions | Release stack bytes | Debug stack bytes without debug info | Debug stack bytes with debug info |
+| --- | ---: | ---: | ---: | ---: |
+| Map | 5,548 | 2,624 | 8,872 | 11,848 |
+| Protect | 2,090 | 2,416 | 8,128 | 10,128 |
+| Unmap | 49,741 | 1,896 | 6,048 | 7,408 |
+| Teardown of 515 private tables | 171,960 | 2,168 | 3,936 | 4,488 |
+
+The stack watermark includes syscall dispatch and the probe. The deepest
+sample leaves 3,864 bytes of the 16 KiB kernel stack after reserving
+672 bytes for a timer interrupt. See [ADR 0062](adr/0062-several-cpus.md#the-longest-holds)
+for the measurement method.
 
 ### PCI message interrupt case
 
@@ -502,21 +536,27 @@ These notes cover the implementation through 0.8.0. The
 
   The process and thread calls below were measured again with a stack watermark
   around syscall dispatch in `delegate-negative`, `delegate-end`, and `spawn`.
-  The table includes the probe's frame and uses calls during which the clock
-  did not advance.
+  The table includes the probe's frame. The clock stayed put except in the
+  debug-info samples for install and send, which can include a timer interrupt.
 
   | Path | Bytes without debug info | Bytes with debug info |
   | --- | --- | --- |
   | `process_create` | 7,464 | 8,936 |
+  | `process_install`, eight moves into the last eight slots | 7,600 | 9,064 |
+  | `channel_send`, 8 KiB and eight moves from a full table | 8,904 | 11,704 |
   | `process_end` | 3,376 | 4,312 |
   | `process_exit_info` | 6,424 | 7,832 |
   | `thread_create` | 7,784 | 10,424 |
   | `thread_start` | 7,184 | 8,608 |
   | `spawn` | 11,592 | 12,680 |
 
+  The install and send rows used a caller with 256 handles. The install sample
+  did not detach a reader's queue, so it does not measure releasing a queue
+  with a modified file.
+
   **An ordinary debug build and CI include debug info.** Reserving the 672 bytes
   measured earlier for a timer interrupt leaves 3,032 bytes on the deepest path
-  measured with debug info. Measure both builds again after a change on one of
+  in this table. Measure both builds again after a change on one of
   these paths. Each value move in debug takes its size again. A large record in
   `Object` or in a process deepens every path that releases a reference.
 - The end of a process does not remove its threads. It sets a mark, and each
