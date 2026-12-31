@@ -23,11 +23,13 @@ use super::msg::{handle, holds, wait_args};
 use super::proxy::{DATA, PATH_A, Proxy, raw};
 use super::smp_fixture::{Placement, cpu, spin_until};
 use crate::arch::paging::UserAddress;
-use crate::arch::testing::tickets_stop::{BREAKPOINT, CALL, SPIN, instruction, registers_at};
+use crate::arch::testing::tickets_stop::{
+    BREAKPOINT, CALL, SINGLE_STEP, SPIN, SYSCALL, instruction, registers_at, single_step,
+};
 use crate::arch::user::Registers;
 use crate::memory::{self, Pages};
 use crate::objects::address_space::{self, Change, NewMapping, Target};
-use crate::objects::{self, insert_memory};
+use crate::objects::{self, insert_memory, reaper};
 use crate::process;
 use crate::scheduler::{self, Block};
 
@@ -40,8 +42,12 @@ const REGISTERS: u64 = DATA + PAGE;
 const BEFORE_REPORT: usize = 1;
 const AFTER_REPORT: usize = 2;
 const PORTS_LOCK: usize = 3;
+const BEFORE_PAGE_HOLD: usize = 4;
+const BEFORE_PAGE_PARK: usize = 5;
+const BEFORE_PREEMPT: usize = 6;
 static WATCHED_SLOT: AtomicUsize = AtomicUsize::new(0);
 static RETURNS: AtomicUsize = AtomicUsize::new(0);
+static REPORT_CPU: AtomicUsize = AtomicUsize::new(0);
 static GATE: AtomicUsize = AtomicUsize::new(0);
 static AT_GATE: AtomicBool = AtomicBool::new(false);
 static HOLD_CONFIRMATION: AtomicBool = AtomicBool::new(false);
@@ -62,6 +68,9 @@ fn pause(point: usize) {
 }
 
 pub(crate) fn before_report() {
+    if watched() {
+        REPORT_CPU.store(crate::arch::cpu_index().get() + 1, Ordering::Release);
+    }
     pause(BEFORE_REPORT);
 }
 
@@ -71,6 +80,18 @@ pub(crate) fn after_report() {
 
 pub(crate) fn before_ports_lock() {
     pause(PORTS_LOCK);
+}
+
+pub(crate) fn before_page_fault_hold() {
+    pause(BEFORE_PAGE_HOLD);
+}
+
+pub(crate) fn before_page_park() {
+    pause(BEFORE_PAGE_PARK);
+}
+
+pub(crate) fn before_preempt() {
+    pause(BEFORE_PREEMPT);
 }
 
 pub(crate) fn returning_to_user() {
@@ -171,6 +192,7 @@ impl Child {
         });
 
         RETURNS.store(0, Ordering::Relaxed);
+        REPORT_CPU.store(0, Ordering::Relaxed);
         WATCHED_SLOT.store(slot + 1, Ordering::Release);
         Self {
             server,
@@ -389,6 +411,18 @@ pub(super) fn run() {
             "end and port close win the last hold even after a report",
             recheck,
         ),
+        (
+            "stop requests before a page registration and before parking",
+            page_wait_orders,
+        ),
+        (
+            "port close and process end win an unconsumed request and the slot is reused",
+            end_before_report,
+        ),
+        (
+            "a claimed thread migrates between its stop request and report",
+            migrate_requested,
+        ),
     ];
 
     for (name, test) in local.into_iter().chain(
@@ -439,6 +473,31 @@ fn new_and_ready() {
             .call(syscall::FAULT_STOP, [raw(fixture.port), 0, 0, 0, 0]),
         Err(AxiomError::NotFound)
     );
+    let native = handle(
+        fixture
+            .server
+            .call(syscall::THREAD_SELF, [0; 5])
+            .expect("native thread"),
+    );
+    let native = behind(&fixture.server, native);
+    let label = objects::with_objects(|arena, _| {
+        process::thread_ref(arena, native)
+            .expect("native thread")
+            .label
+    });
+    assert_eq!(
+        fixture
+            .server
+            .call(syscall::FAULT_STOP, [raw(fixture.port), label, 0, 0, 0]),
+        Err(AxiomError::NotFound)
+    );
+    let (mut legacy, _) = Proxy::new(&[]);
+    assert_eq!(
+        legacy.call(syscall::FAULT_STOP, [0; 5]),
+        Err(AxiomError::InvalidArgument)
+    );
+    drop(legacy);
+
     assert_eq!(fixture.stop(), Err(AxiomError::NotFound), "created thread");
     fixture.start();
     let writer = fixture
@@ -567,7 +626,13 @@ fn ports_lock() {
 }
 
 fn report_order() {
-    for (program, event) in [(CALL, EVENT_SYSCALL), (BREAKPOINT, EVENT_FAULT)] {
+    let cases = [
+        (CALL, EVENT_SYSCALL, 1, registers()),
+        (SYSCALL, EVENT_SYSCALL, 0, registers()),
+        (BREAKPOINT, EVENT_FAULT, 3, registers()),
+        (SINGLE_STEP, EVENT_FAULT, 1, single_step(registers())),
+    ];
+    for (program, event, detail, initial) in cases {
         for gate in [BEFORE_REPORT, AFTER_REPORT] {
             let mut fixture = Child::new(program);
             let start = fixture.start_on(cpu(1));
@@ -577,13 +642,13 @@ fn report_order() {
             )));
 
             arm_gate(gate);
-            fixture.answer(start, (RESUME, Some(registers())));
+            fixture.answer(start, (RESUME, Some(initial)));
             spin_until(|| AT_GATE.load(Ordering::Acquire));
             assert_eq!(fixture.stop(), Ok(0));
             disarm_gate();
 
             let (report, saved) = fixture.receive();
-            assert_eq!(report.event, event);
+            assert_eq!((report.event, report.detail), (event, detail));
             assert_eq!(
                 instruction(saved),
                 CODE + if event == EVENT_SYSCALL { 2 } else { 1 }
@@ -591,9 +656,9 @@ fn report_order() {
             if gate == BEFORE_REPORT {
                 assert_ne!(report.flags & SATISFIES_REQUEST, 0);
                 // A later trap is unmarked once the requested report was answered.
-                fixture.answer(report, (RESUME, Some(registers())));
+                fixture.answer(report, (RESUME, Some(initial)));
                 let (next, _) = fixture.receive();
-                assert_eq!(next.event, event);
+                assert_eq!((next.event, next.detail), (event, detail));
                 assert_eq!(next.flags & SATISFIES_REQUEST, 0);
                 fixture.end_at(next);
             } else {
@@ -660,4 +725,115 @@ fn recheck() {
         crate::arch::nudge(cpu(1));
         assert_eq!(caller.finish(), Err(AxiomError::NotFound));
     }
+}
+
+fn page_wait_orders() {
+    for gate in [BEFORE_PAGE_HOLD, BEFORE_PAGE_PARK] {
+        let mut fixture = Child::new(SPIN);
+        let pending = fixture.map_pending();
+        let start = fixture.start_on(cpu(1));
+
+        arm_gate(gate);
+        fixture.answer(start, (RESUME, Some(registers())));
+        spin_until(|| AT_GATE.load(Ordering::Acquire));
+        assert_eq!(scheduler::claimed_on(fixture.slot), Some(cpu(1)));
+        assert_eq!(fixture.stop(), Ok(0));
+        disarm_gate();
+
+        let stopped = fixture.stop_report(registers());
+        assert_eq!(RETURNS.load(Ordering::Acquire), 1);
+        pending.complete(|| ()).expect("finish the mapping");
+        fixture.answer(stopped, (RESUME, None));
+        assert!(turns_until(|| fixture.ran()));
+        assert_eq!(end(&mut fixture.server, fixture.child.process), Ok(0));
+    }
+}
+
+fn end_before_report() {
+    for close in [false, true] {
+        let slot;
+        {
+            let mut fixture = Child::spinning_on_peer();
+            slot = fixture.slot;
+            let (mut caller, _placed) = fixture.server.sibling_on_cpu(cpu(2));
+
+            arm_gate(PORTS_LOCK);
+            crate::arch::mark_ports_dirty(cpu(1));
+            crate::arch::nudge(cpu(1));
+            spin_until(|| AT_GATE.load(Ordering::Acquire));
+            let returned = RETURNS.load(Ordering::Acquire);
+            REPORT_CPU.store(0, Ordering::Release);
+            reset_pollers();
+            caller.post(syscall::FAULT_STOP, fixture.stop_args());
+            spin_until(|| POLLERS.load(Ordering::Acquire) != 0 || caller.is_done());
+            assert!(
+                !caller.is_done(),
+                "target is still in the masked return path"
+            );
+
+            if close {
+                fixture
+                    .server
+                    .close(fixture.port)
+                    .expect("close the receiver");
+                while !scheduler::is_slot_marked(slot) {
+                    assert!(reaper::try_run_one_step(), "port closure has reaper work");
+                }
+            } else {
+                assert_eq!(end(&mut fixture.server, fixture.child.process), Ok(0));
+            }
+            assert!(scheduler::is_slot_marked(slot));
+            disarm_gate();
+
+            assert_eq!(caller.finish(), Err(AxiomError::NotFound));
+            assert_eq!(
+                fixture.server.call(
+                    syscall::OBJECT_WAIT,
+                    wait_args(fixture.child.process, Conditions::SETTLED, u64::MAX)
+                ),
+                holds(Conditions::SETTLED)
+            );
+            assert_eq!(RETURNS.load(Ordering::Acquire), returned);
+            assert_eq!(
+                REPORT_CPU.load(Ordering::Acquire),
+                0,
+                "a marked thread tried to report"
+            );
+        }
+
+        let mut replacement = Child::new(CALL);
+        assert_eq!(replacement.slot, slot);
+        let start = replacement.start_on(cpu(1));
+        replacement.answer(start, (RESUME, Some(registers())));
+        let (report, _) = replacement.receive();
+        assert_eq!(
+            (report.event, report.flags),
+            (EVENT_SYSCALL, PROCESS_FOREIGN)
+        );
+        replacement.end_at(report);
+    }
+}
+
+fn migrate_requested() {
+    let mut fixture = Child::spinning_on_peer();
+    let (_next, _next_place) = fixture.server.sibling_on_cpu(cpu(1));
+    let (mut caller, _placed) = fixture.server.sibling_on_cpu(cpu(2));
+
+    arm_gate(BEFORE_PREEMPT);
+    spin_until(|| AT_GATE.load(Ordering::Acquire));
+    assert_eq!(scheduler::claimed_on(fixture.slot), Some(cpu(1)));
+    let returned = RETURNS.load(Ordering::Acquire);
+
+    reset_pollers();
+    caller.post(syscall::FAULT_STOP, fixture.stop_args());
+    spin_until(|| POLLERS.load(Ordering::Acquire) != 0 || caller.is_done());
+    assert!(!caller.is_done());
+    fixture.place(cpu(3));
+    disarm_gate();
+
+    assert_eq!(caller.finish(), Ok(0));
+    let report = fixture.stop_report(spin_registers());
+    assert_eq!(REPORT_CPU.load(Ordering::Acquire), cpu(3).get() + 1);
+    assert_eq!(RETURNS.load(Ordering::Acquire), returned);
+    fixture.end_at(report);
 }

@@ -90,7 +90,7 @@ kernel paths active.
 | Map and unmap | Time each call separately at 1 and 512 pages. Axiom maps a retained object writable at a fixed free address and unmaps it to free. Linux maps a retained, prepopulated memfd with `MAP_SHARED\|MAP_FIXED_NOREPLACE`, then calls `MADV_POPULATE_WRITE` before the map end stamp, and separately times `munmap`. Linux's extra prefault syscall and possible PTE-table release and reallocation favor Axiom. Use aligned ranges with free neighbors. | 256 / 4,096 per size and operation | **Stop:** p50/p99 ≤8/30 µs for either one-page operation, ≤80/250 µs for the 512-page map, ≤60/200 µs for the 512-page unmap. |
 | Recoverable page fault | Time an initial store to an absent reserved 4 KiB page through the end of the resumed store. A same-process handler checks the write fault, maps an already zeroed retained page in the reservation and answers the fault. Verify one fault and the stored value. Reset outside the interval. Linux times the first write to a fresh private anonymous page. In-kernel resolution favors Linux. Allocating and zeroing in the interval favors Axiom. | 256 / 4,096 | **Stop:** p50 ≤15 µs, p99 ≤60 µs. |
 | Futex wake | The waiter announces a fresh generation immediately before its private wait on an unchanged word. The waker yields, then stamps around `atomic_wake(address, 1, PRIVATE)`. After a zero return it yields and retries, up to 16 attempts per generation. Fail the workload if none wakes a waiter. Count zero returns separately and invalidate the pair if they exceed 1% of attempts. A return of one supplies the sample. Require one waiter acknowledgement before reuse. Linux uses the same protocol and `FUTEX_WAKE_PRIVATE`. Both time the waker's return. The kernels can reschedule at different points. | 512 / 4,096 successful wakes | **Stop:** p50 ≤2 µs, p99 ≤8 µs. |
-| Forwarded Linux syscall | Time a raw x86-64 `getuid` from the foreign trap to user return through the normal Axiom Linux service. Check the UID each time. Linux uses the same raw call and UID. Linux resolves it in kernel. Axiom's fixed UID and lack of copies make this a light service call. | 512 / 4,096 | **Stop:** p50 ≤40 µs, p99 ≤160 µs. |
+| Forwarded Linux syscall | Time a raw x86-64 `getuid` from the foreign trap to user return through the normal Axiom Linux service. Check the UID each time. Linux uses the same raw call and UID. Linux resolves it in kernel. Axiom's fixed UID and lack of copies make this a light service call. | 512 / 4,096 | **Stop:** p50 ≤15 µs, p99 ≤60 µs. |
 | Four-CPU lock contention | In the four-vCPU VM use one or four independent client/server pairs, each pair on its own vCPU. Each client does 64 of the 32-byte RPCs. After every 16 RPCs it duplicates and closes a retained one-page MemoryRegion handle with read, write and duplicate rights, then maps and unmaps that object. Pin and start the pairs together. The CPU 0 client stamps before release of the start flag and after all pairs acknowledge completion. Linux uses the same mix with distinct processes, sockets and retained memfds. Independent Linux descriptor tables avoid the shared object lock. | 16 / 256 blocks per pair count | **Stop:** median aggregate ≥25,000 RPC/s for one pair and ≥100,000 RPC/s for four. Four must also deliver ≥1.25× the one-pair rate. Publish the Linux ratios and p99 block time. |
 | Empty native call | Stamp around native `int 0x80` with unassigned legacy number 0 and verify `InvalidArgument`. This takes the existing entry and empty dispatch path. Linux uses raw x86-64 syscall number −1 and verifies `ENOSYS`. Linux can use a different return path. | 512 / 4,096 | **Publish:** p50/p99 target 1/4 µs and ratio to Linux. |
 
@@ -129,12 +129,10 @@ tests measured the same tail.
   [CapBuddy, Table 5 and Figure 12](https://arxiv.org/pdf/2611.13036#page=21),
   [Axiom instruction counts](../status.md).
 - L4Linux measured 3.95 µs for a minimal forwarded syscall with a single
-  server. Axiom adds two worker/control round trips before the fault
-  answer, roughly six user-thread handoffs including trap and resume on a
-  quiet CPU. A third worker/control round trip re-arms the worker. It can
-  overlap resumption or delay the next sample. Budget for four exchanges at
-  the native IPC allowance of 10 µs each. The exact switch count may vary
-  with scheduling. The empty-call target likewise allows headroom above
+  server. Axiom's worker answers an ordinary call alone, with four syscall
+  entries and two switches between guest and worker. A native message round
+  trip has about the same work, so the budget is its 10 µs plus half for the
+  fault report and the saved registers. The empty-call target likewise allows headroom above
   L4Linux's 82-cycle bare entry and return comparison.
   [L4Linux Table 2](https://os.inf.tu-dresden.de/pubs/sosp97/),
   [Axiom forwarding design](0064-forwarding-linux-system-calls.md#routing-and-ownership).
