@@ -39,35 +39,24 @@ pub const MAP_ANONYMOUS: u64 = 0x20;
 pub struct GuestAddr(u64);
 
 impl GuestAddr {
-    /// Wraps a raw guest virtual address.
     pub const fn new(raw: u64) -> Self {
         Self(raw)
     }
-
-    /// Raw byte address.
     pub const fn raw(self) -> u64 {
         self.0
     }
-
-    /// Whether the address is aligned to [`PAGE_SIZE`].
     pub const fn is_page_aligned(self) -> bool {
         self.0.is_multiple_of(PAGE_SIZE)
     }
-
-    /// Rounds down to the enclosing page start.
     pub const fn page_down(self) -> PageAddr {
         PageAddr(self.0 & !(PAGE_SIZE - 1))
     }
-
-    /// Rounds up to the next page boundary, or `None` on overflow.
     pub const fn checked_page_up(self) -> Option<PageAddr> {
         let Some(rounded) = self.0.checked_add(PAGE_SIZE - 1) else {
             return None;
         };
         Some(PageAddr(rounded & !(PAGE_SIZE - 1)))
     }
-
-    /// Adds a byte offset with overflow checking.
     pub const fn checked_add(self, bytes: u64) -> Option<Self> {
         match self.0.checked_add(bytes) {
             Some(next) => Some(Self(next)),
@@ -81,7 +70,6 @@ impl GuestAddr {
 pub struct PageAddr(u64);
 
 impl PageAddr {
-    /// Validates page alignment and wraps `raw`.
     pub const fn new(raw: u64) -> Option<Self> {
         if raw.is_multiple_of(PAGE_SIZE) {
             Some(Self(raw))
@@ -89,18 +77,12 @@ impl PageAddr {
             None
         }
     }
-
-    /// Raw byte address.
     pub const fn raw(self) -> u64 {
         self.0
     }
-
-    /// Converts to a byte [`GuestAddr`].
     pub const fn as_guest_addr(self) -> GuestAddr {
         GuestAddr(self.0)
     }
-
-    /// Advances by `pages`, returning `None` on overflow.
     pub const fn checked_add_pages(self, pages: PageCount) -> Option<Self> {
         let Some(bytes) = pages.checked_bytes() else {
             return None;
@@ -110,13 +92,9 @@ impl PageAddr {
         };
         Some(Self(end))
     }
-
-    /// Advances by a non-zero page count, returning `None` on overflow.
     pub const fn checked_add_nonzero(self, pages: NonZeroPageCount) -> Option<Self> {
         self.checked_add_pages(pages.as_page_count())
     }
-
-    /// Number of pages in `[self, end)`, or `None` if `end < self`.
     pub const fn pages_until(self, end: Self) -> Option<PageCount> {
         let Some(diff) = end.0.checked_sub(self.0) else {
             return None;
@@ -130,41 +108,28 @@ impl PageAddr {
 pub struct PageCount(u64);
 
 impl PageCount {
-    /// Zero pages.
     pub const ZERO: Self = Self(0);
-
-    /// Wraps a page count.
     pub const fn new(pages: u64) -> Self {
         Self(pages)
     }
-
-    /// Raw page count.
     pub const fn raw(self) -> u64 {
         self.0
     }
-
-    /// Rounds a byte length up to whole pages, returning `None` on overflow.
     pub const fn from_bytes_ceil(bytes: u64) -> Option<Self> {
         let Some(rounded) = bytes.checked_add(PAGE_SIZE - 1) else {
             return None;
         };
         Some(Self(rounded / PAGE_SIZE))
     }
-
-    /// Byte length of this page count, or `None` on overflow.
     pub const fn checked_bytes(self) -> Option<u64> {
         self.0.checked_mul(PAGE_SIZE)
     }
-
-    /// Checked addition of two page counts.
     pub const fn checked_add(self, other: Self) -> Option<Self> {
         match self.0.checked_add(other.0) {
             Some(total) => Some(Self(total)),
             None => None,
         }
     }
-
-    /// Checked subtraction of two page counts.
     pub const fn checked_sub(self, other: Self) -> Option<Self> {
         match self.0.checked_sub(other.0) {
             Some(rem) => Some(Self(rem)),
@@ -178,29 +143,19 @@ impl PageCount {
 pub struct NonZeroPageCount(NonZeroU64);
 
 impl NonZeroPageCount {
-    /// One page.
     pub const ONE: Self = Self(NonZeroU64::MIN);
-
-    /// Wraps a non-zero page count.
     pub const fn new(pages: u64) -> Option<Self> {
         match NonZeroU64::new(pages) {
             Some(value) => Some(Self(value)),
             None => None,
         }
     }
-
-    /// Raw page count.
     pub const fn raw(self) -> u64 {
         self.0.get()
     }
-
-    /// Widens to [`PageCount`].
     pub const fn as_page_count(self) -> PageCount {
         PageCount(self.0.get())
     }
-
-    /// Rounds a positive byte length up to whole pages, returning `None` if
-    /// `bytes == 0` or the rounding overflows.
     pub const fn from_bytes_ceil(bytes: u64) -> Option<Self> {
         if bytes == 0 {
             return None;
@@ -210,8 +165,6 @@ impl NonZeroPageCount {
         };
         Self::new(count.raw())
     }
-
-    /// Byte length of this page count, or `None` on overflow.
     pub const fn checked_bytes(self) -> Option<u64> {
         self.as_page_count().checked_bytes()
     }
@@ -222,66 +175,45 @@ impl NonZeroPageCount {
 pub struct PageSpan {
     start: PageAddr,
     end: PageAddr,
-    pages: NonZeroPageCount,
 }
 
 impl PageSpan {
-    /// Constructs `[start, start + pages * PAGE_SIZE)`, returning `None` on
-    /// overflow.
     pub const fn new(start: PageAddr, pages: NonZeroPageCount) -> Option<Self> {
         let Some(end) = start.checked_add_nonzero(pages) else {
             return None;
         };
-        Some(Self { start, end, pages })
+        Some(Self { start, end })
     }
-
-    /// Constructs `[start, end)`, returning `None` if `end <= start`.
     pub const fn from_bounds(start: PageAddr, end: PageAddr) -> Option<Self> {
-        let Some(count) = start.pages_until(end) else {
+        if end.raw() <= start.raw() {
             return None;
-        };
-        let Some(pages) = NonZeroPageCount::new(count.raw()) else {
-            return None;
-        };
-        Some(Self { start, end, pages })
+        }
+        Some(Self { start, end })
     }
-
-    /// Inclusive start address.
     pub const fn start(self) -> PageAddr {
         self.start
     }
-
-    /// Exclusive end address.
     pub const fn end(self) -> PageAddr {
         self.end
     }
-
-    /// Length in pages.
     pub const fn pages(self) -> NonZeroPageCount {
-        self.pages
+        match NonZeroPageCount::new((self.end.raw() - self.start.raw()) / PAGE_SIZE) {
+            Some(pages) => pages,
+            None => NonZeroPageCount::ONE,
+        }
     }
-
-    /// Length in bytes.
     pub const fn byte_len(self) -> u64 {
         self.end.raw() - self.start.raw()
     }
-
-    /// Whether `other` lies completely inside `self`.
     pub const fn contains(self, other: Self) -> bool {
         self.start.raw() <= other.start.raw() && other.end.raw() <= self.end.raw()
     }
-
-    /// Whether byte address `addr` lies inside `[start, end)`.
     pub const fn contains_addr(self, addr: GuestAddr) -> bool {
         self.start.raw() <= addr.raw() && addr.raw() < self.end.raw()
     }
-
-    /// Whether `self` and `other` share at least one page.
     pub const fn overlaps(self, other: Self) -> bool {
         self.start.raw() < other.end.raw() && other.start.raw() < self.end.raw()
     }
-
-    /// Shared pages of `self` and `other`, if any.
     pub const fn intersection(self, other: Self) -> Option<Self> {
         let start = if self.start.raw() >= other.start.raw() {
             self.start
@@ -350,7 +282,6 @@ pub enum NativePermissions {
 }
 
 impl NativePermissions {
-    /// Converts to the raw kernel ABI [`Permissions`] bitset.
     pub const fn to_abi(self) -> Permissions {
         match self {
             Self::None => Permissions::NONE,
@@ -359,13 +290,12 @@ impl NativePermissions {
             Self::ReadExecute => Permissions::READ_EXECUTE,
         }
     }
-
-    /// Whether these permissions include execute access.
+    pub const fn is_accessible(self) -> bool {
+        !matches!(self, Self::None)
+    }
     pub const fn is_executable(self) -> bool {
         matches!(self, Self::ReadExecute)
     }
-
-    /// Whether `self` does not exceed `maximum`.
     pub const fn is_within(self, maximum: MaxPermissions) -> bool {
         maximum.to_abi().contains(self.to_abi())
     }
@@ -382,24 +312,18 @@ pub enum MaxPermissions {
 }
 
 impl MaxPermissions {
-    /// Converts to the raw kernel ABI [`Permissions`] bitset.
     pub const fn to_abi(self) -> Permissions {
         match self {
             Self::None => Permissions::NONE,
             Self::Read => Permissions::READ,
             Self::ReadWrite => Permissions::READ_WRITE,
             Self::ReadExecute => Permissions::READ_EXECUTE,
-            Self::ReadWriteExecute => {
-                // `Permissions` stores R=1, W=2, X=4.
-                match Permissions::from_bits(1 | 2 | 4) {
-                    Some(all) => all,
-                    None => Permissions::NONE,
-                }
-            }
+            Self::ReadWriteExecute => match Permissions::from_bits(1 | 2 | 4) {
+                Some(all) => all,
+                None => Permissions::NONE,
+            },
         }
     }
-
-    /// Kernel memory-object handle rights required to map with this maximum.
     pub const fn rights(self) -> Rights {
         self.to_abi().rights()
     }
@@ -456,45 +380,6 @@ pub struct MprotectRequest {
     pub prot: u64,
 }
 
-/// Why a `brk` request kept the previous break.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum BrkRefusal {
-    /// Guest queried the current break with address 0.
-    Query,
-    /// Requested address lies below the initial break base.
-    BelowBase,
-    /// Requested address exceeds the configured break limit or overflows.
-    AboveLimit,
-    /// Growth span overlaps an existing mapping or reservation.
-    Overlap,
-    /// Growth or shrink split exceeds the configured VM budget.
-    BudgetExceeded,
-    /// A native VM operation failed.
-    NativeFailed(NativeVmError),
-}
-
-/// Result of a Linux `brk` operation.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum BrkResult {
-    /// Break moved to the requested byte address.
-    Updated(GuestAddr),
-    /// Break stayed at the previous address.
-    Unchanged {
-        current: GuestAddr,
-        reason: BrkRefusal,
-    },
-}
-
-impl BrkResult {
-    /// Value returned to the guest in `rax` (the current break).
-    pub const fn returned_addr(self) -> GuestAddr {
-        match self {
-            Self::Updated(addr) => addr,
-            Self::Unchanged { current, .. } => current,
-        }
-    }
-}
-
 /// Kind of reserved (unbacked) address range.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ReservationKind {
@@ -502,15 +387,6 @@ pub enum ReservationKind {
     AnonymousGuard,
     /// Non-anonymous guard (such as the stack guard) that `mprotect` cannot enable.
     FixedGuard,
-}
-
-/// Provenance of a mapped ledger entry.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum MappingOrigin {
-    Image,
-    Stack,
-    Heap,
-    Anonymous,
 }
 
 /// Monotonic identifier for one underlying native memory object in the ledger.
@@ -533,26 +409,25 @@ impl BackingId {
 
 /// Details of a mapped address range in the ledger.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct MappedRegion {
-    pub backing: BackingId,
-    pub offset_pages: PageCount,
-    pub permissions: NativePermissions,
-    pub maximum: MaxPermissions,
-    pub origin: MappingOrigin,
+pub(crate) struct MappedRegion {
+    pub(crate) backing: BackingId,
+    pub(crate) offset_pages: PageCount,
+    pub(crate) permissions: NativePermissions,
+    pub(crate) maximum: MaxPermissions,
 }
 
 /// State of one non-free ledger range.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum RegionKind {
+pub(crate) enum RegionKind {
     Reserved(ReservationKind),
     Mapped(MappedRegion),
 }
 
 /// One contiguous range recorded in the VM ledger.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct LedgerRegion {
-    pub span: PageSpan,
-    pub kind: RegionKind,
+pub(crate) struct LedgerRegion {
+    pub(crate) span: PageSpan,
+    pub(crate) kind: RegionKind,
 }
 
 /// Initial pre-mapped segment recorded before guest execution begins.
@@ -561,50 +436,45 @@ pub struct InitialMappingRequest {
     pub span: PageSpan,
     pub permissions: NativePermissions,
     pub maximum: MaxPermissions,
-    pub origin: MappingOrigin,
 }
 
-/// Native VM failure reported by the executor when carrying out a [`super::VmEffect`].
+/// Live-target refusal from a native VM call whose effect did not take place.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum NativeVmError {
+pub enum NativeRefusal {
     OutOfMemory,
     AccessDenied,
-    NotFound,
-    AlreadyExists,
-    InvalidArgument,
-    ProcessEnded,
 }
 
-impl From<AxiomError> for NativeVmError {
+/// Failure reported by [`super::VmExecutor::execute`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VmExecError {
+    /// Live target refused the effect cleanly without changing mappings.
+    Refused(NativeRefusal),
+    /// Target address space ended (or drifted from the ledger). Stop using the
+    /// ledger and proceed to terminal settlement.
+    TargetGone,
+}
+
+impl From<AxiomError> for VmExecError {
     fn from(error: AxiomError) -> Self {
-        match error {
-            AxiomError::OutOfMemory | AxiomError::NoSpace => Self::OutOfMemory,
-            AxiomError::AccessDenied => Self::AccessDenied,
-            AxiomError::NotFound => Self::NotFound,
-            AxiomError::AlreadyExists => Self::AlreadyExists,
-            AxiomError::PeerClosed => Self::ProcessEnded,
-            AxiomError::InvalidHandle
-            | AxiomError::Busy
-            | AxiomError::InvalidArgument
-            | AxiomError::WrongKind
-            | AxiomError::NotDirectory
-            | AxiomError::IsDirectory
-            | AxiomError::NotEmpty
-            | AxiomError::InvalidPath
-            | AxiomError::Unsupported
-            | AxiomError::InvalidImage
-            | AxiomError::Io
-            | AxiomError::Corrupted
-            | AxiomError::TimedOut
-            | AxiomError::Unavailable
-            | AxiomError::AbiMismatch
-            | AxiomError::PageUnavailable
-            | AxiomError::BufferTooSmall
-            | AxiomError::TransferBlocked
-            | AxiomError::TooManyCalls
-            | AxiomError::OutcomeUnknown => Self::InvalidArgument,
+        if matches!(error, AxiomError::OutOfMemory | AxiomError::NoSpace) {
+            Self::Refused(NativeRefusal::OutOfMemory)
+        } else if matches!(error, AxiomError::AccessDenied) {
+            Self::Refused(NativeRefusal::AccessDenied)
+        } else {
+            Self::TargetGone
         }
     }
+}
+
+/// Outcome of a synchronous VM operation on [`super::MemoryLedger`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VmOutcome<T> {
+    /// Live guest result to return in `rax`.
+    Guest(T),
+    /// Target address space is gone; the ledger is closed and the worker must
+    /// proceed to terminal settlement without answering a Linux result.
+    TargetGone,
 }
 
 /// Resource limits enforced by [`super::MemoryLedger`].

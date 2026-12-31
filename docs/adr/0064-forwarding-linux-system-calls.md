@@ -24,8 +24,15 @@ the kernel's foreign-creation allowlist. The launcher creates the guest
 and first thread, reads the thread's label, and starts it with a null
 start pointer. It sends the label and moves only the process and
 address-space handles in one handoff. It drops the thread handle and its
-port copy. The process handle carries the sole `ADMIN` right after
-handoff and uses last-close cleanup. Thread handles cannot travel.
+port copy. Until the worker accepts the guest, the launcher keeps a way
+to observe settlement of the process it created (holding the process
+handle until handoff and a read-only copy until acceptance). If handoff
+fails or the worker is lost after guest creation, the launcher or
+supervisor ends the guest if needed and waits for settlement before
+releasing guest resources. Once the worker accepts ownership, the
+launcher drops its read-only copy so the worker's process handle carries
+the sole `ADMIN` right and uses last-close cleanup. Thread handles
+cannot travel.
 
 Reserve the worker before starting the guest. It receives and validates
 the handoff before it reads the port. Compare both report labels with

@@ -7,7 +7,7 @@
 //! - [`lifecycle`]: Single-thread guest lifecycle, stop-hold arbitration,
 //!   staged exit confirmation, and terminal settlement.
 //! - [`memory`]: Guest virtual-memory ledger, permission policy, retained
-//!   backing and page-table accounting, and step-by-step native effect plans.
+//!   backing and page-table accounting, and synchronous native effect execution.
 //!
 //! Later modules for syscall dispatch, fixture files, and initial stack
 //! planning plug in alongside these modules and share [`Errno`] and the
