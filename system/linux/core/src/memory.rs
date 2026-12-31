@@ -1060,8 +1060,11 @@ impl MemoryLedger {
                 self.dec_backing_ref(mapped.backing);
             }
         }
-        self.regions
-            .splice(first..end, [left, replacement, right].into_iter().flatten());
+        self.regions.drain(first..end);
+
+        for (insert_at, region) in (first..).zip([left, replacement, right].into_iter().flatten()) {
+            self.regions.insert(insert_at, region);
+        }
     }
 }
 

@@ -1,6 +1,6 @@
 //! Single-thread guest lifecycle and stop-hold arbitration.
 //!
-//! # Ownership and synchronous worker contract
+//! # Ownership and synchronous control/worker contract
 //!
 //! Until the service accepts the guest, the launcher keeps a process handle
 //! with `ADMIN` and `READ` and sends a duplicate with the rights the service
@@ -8,24 +8,35 @@
 //! settlement; on acceptance it drops its handle so the service holds the only
 //! one and last-close cleanup ends the guest if the whole service dies.
 //!
-//! Inside the service, a control thread owns [`GuestLifecycle`] and the guest
-//! process handle. A worker thread only runs events for it, so the lifecycle
-//! state and handle survive a lost worker. One synchronous path processes one
-//! external event at a time, carries out every emitted [`LifecycleEffect`] in
-//! order, and feeds back immediate native results before taking the next
-//! external event:
+//! If the launcher dies before sending a process handle and the handoff
+//! channel is drained and closed with no handle received, feeding
+//! [`LifecycleEvent::LauncherLost`] finalizes the run at once (keeping any
+//! earlier cause) without claiming a guest existed or settled. That is safe
+//! because the kernel ends a process on the drop of its last handle, and
+//! [`LifecycleEffect::ReleaseResources`] closes the guest's fault port, which
+//! ends every guest bound to it so nothing can run on. The service's own
+//! settlement waits for its foreign children, and that is what a supervisor
+//! waits for.
 //!
-//! - [`LifecycleEffect::RequestStop`]: call `fault_stop`; on `NotFound`, feed
-//!   [`LifecycleEvent::StopRequestFailed`].
-//! - [`LifecycleEffect::DispatchEvent`]: run the handler, then feed
-//!   [`LifecycleEvent::Disposition`], [`LifecycleEvent::TicketVoid`], or
-//!   [`LifecycleEvent::TargetEnded`]. Feed [`Disposition::Abort`] when the VM
-//!   ledger returns `LedgerBroken` so the control thread ends a live guest.
-//! - [`LifecycleEffect::Answer`]: call `fault_answer` and feed
+//! Inside the service, a control thread owns [`GuestLifecycle`], the guest
+//! process handle, and all surviving effects: [`LifecycleEffect::StopReply`],
+//! [`LifecycleEffect::HoldRevoked`], [`LifecycleEffect::EndProcess`],
+//! [`LifecycleEffect::ReleaseResources`], and
+//! [`LifecycleEffect::ReportOutcome`]. Every [`Effects`] batch places all
+//! control-thread effects before at most one worker effect, so the control
+//! thread delivers every accepted reply and revocation itself before handing
+//! ticket or port work to the worker thread:
+//!
+//! - [`LifecycleEffect::RequestStop`]: worker calls `fault_stop`; on
+//!   `NotFound`, feed [`LifecycleEvent::StopRequestFailed`].
+//! - [`LifecycleEffect::DispatchEvent`]: worker runs the handler (including VM
+//!   effects and guest copies), then feeds [`LifecycleEvent::Disposition`],
+//!   [`LifecycleEvent::TicketVoid`], or [`LifecycleEvent::TargetEnded`]. Feed
+//!   [`Disposition::Abort`] when the VM ledger returns `LedgerBroken` so the
+//!   control thread ends a live guest.
+//! - [`LifecycleEffect::Answer`]: worker calls `fault_answer` and feeds
 //!   [`LifecycleEvent::AnswerResult`] before reading the next port report or
 //!   settlement wake.
-//! - [`LifecycleEffect::EndProcess`]: the control thread (or launcher before
-//!   acceptance) calls `process_end`.
 //!
 //! External events while a handler or native answer is in flight return
 //! [`LifecycleError`] without modifying state. [`LifecycleEvent::WorkerLost`]
@@ -42,8 +53,8 @@
 //!   release or cancel, or a terminal event revokes the hold.
 //! - Any delivered ticket receives at most one [`LifecycleEffect::Answer`].
 //! - Final effects ([`LifecycleEffect::ReleaseResources`] and
-//!   [`LifecycleEffect::ReportOutcome`]) fire once, only after settlement or
-//!   confirmation that no guest was created.
+//!   [`LifecycleEffect::ReportOutcome`]) fire once, only after settlement,
+//!   confirmation that no guest was created, or [`LifecycleEvent::LauncherLost`].
 
 use core::fmt;
 use core::num::NonZeroU64;
@@ -400,6 +411,7 @@ pub enum EndCause {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TransportFailure {
     IncompleteHandoff,
+    LauncherLost,
     WorkerLost,
     LabelMismatch,
     ProtocolError,
@@ -455,7 +467,10 @@ pub enum LifecycleEvent {
     HandoffIncomplete(GuestPresence),
     /// Surviving launcher confirms no guest was created after a pre-handoff end.
     NoGuestToSettle,
-    /// Worker thread died or disconnected (reported by the surviving owner).
+    /// Handoff channel drained and closed with no process handle received
+    /// (launcher died before completing handoff; creation is unconfirmed).
+    LauncherLost,
+    /// Worker thread died or disconnected (reported by the control thread).
     WorkerLost,
     /// A stop caller asks to hold the guest at a marked boundary.
     StopRequested(RequestId),
@@ -489,7 +504,9 @@ pub enum LifecycleEvent {
     ProcessSettled(KernelEnd),
 }
 
-/// Effects returned by [`GuestLifecycle::step`] for the worker to carry out.
+/// Effects returned by [`GuestLifecycle::step`]: control-thread effects
+/// always precede at most one worker-thread effect (`RequestStop`,
+/// `DispatchEvent`, or `Answer`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LifecycleEffect {
     /// Issue one native `fault_stop` for the guest thread.
@@ -802,7 +819,8 @@ impl GuestLifecycle {
         }
     }
 
-    /// Whether the guest has reached terminal settlement (or confirmed no guest).
+    /// Whether the lifecycle reached a final outcome (settled, confirmed no
+    /// guest, or launcher lost).
     pub const fn is_settled(&self) -> bool {
         matches!(self.phase, Phase::Settled(_))
     }
@@ -833,6 +851,7 @@ impl GuestLifecycle {
                 self.on_handoff_incomplete(presence, &mut effects)?;
             }
             LifecycleEvent::NoGuestToSettle => self.on_no_guest_to_settle(&mut effects)?,
+            LifecycleEvent::LauncherLost => self.on_launcher_lost(&mut effects)?,
             LifecycleEvent::WorkerLost => {
                 self.on_owner_end(
                     EndingCause::Transport(TransportFailure::WorkerLost),
@@ -997,6 +1016,21 @@ impl GuestLifecycle {
             return Err(LifecycleError::UnexpectedHandoff);
         };
         self.settle(cause.to_outcome(), effects);
+        Ok(())
+    }
+
+    fn on_launcher_lost(&mut self, effects: &mut Effects) -> Result<(), LifecycleError> {
+        let outcome = match self.phase {
+            Phase::AwaitingHandoff => GuestOutcome::TransportFailed(TransportFailure::LauncherLost),
+            Phase::Ending(EndingState {
+                cause,
+                target: EndingTarget::AwaitingCreation { .. },
+            }) => cause.to_outcome(),
+            Phase::Active(_) | Phase::Ending(_) | Phase::Settled(_) => {
+                return Err(LifecycleError::UnexpectedHandoff);
+            }
+        };
+        self.settle(outcome, effects);
         Ok(())
     }
 

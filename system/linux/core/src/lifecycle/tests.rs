@@ -103,6 +103,7 @@ enum HandlerReply {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FixtureCause {
     IncompleteHandoff,
+    LauncherLost,
     WorkerLost,
     Timeout,
     Cancelled,
@@ -125,6 +126,7 @@ impl FixtureCause {
             Self::IncompleteHandoff => {
                 GuestOutcome::TransportFailed(TransportFailure::IncompleteHandoff)
             }
+            Self::LauncherLost => GuestOutcome::TransportFailed(TransportFailure::LauncherLost),
             Self::WorkerLost => GuestOutcome::TransportFailed(TransportFailure::WorkerLost),
             Self::Timeout => GuestOutcome::Ended(EndCause::Timeout),
             Self::Cancelled => GuestOutcome::Ended(EndCause::Cancelled),
@@ -169,6 +171,7 @@ struct NativeFixture {
     held_fault: Option<FaultDetails>,
     staged_exit: Option<(Ticket, ExitStatus)>,
     pending_stop_outstanding: bool,
+    launcher_lost: bool,
 }
 
 impl NativeFixture {
@@ -204,6 +207,7 @@ impl NativeFixture {
             held_fault: None,
             staged_exit: None,
             pending_stop_outstanding: false,
+            launcher_lost: false,
         }
     }
 
@@ -227,7 +231,7 @@ impl NativeFixture {
 
     fn expected_outcome(&self) -> GuestOutcome {
         let cause = self.expected_cause.unwrap_or(FixtureCause::External);
-        if !self.guest_exists {
+        if !self.guest_exists || self.launcher_lost {
             return cause.as_outcome();
         }
         match self.end_reason.expect("settled guest has kernel end") {
@@ -239,6 +243,7 @@ impl NativeFixture {
             KernelEnd::JobEnded => match cause {
                 FixtureCause::ReportedFault(_) => cause.as_outcome(),
                 FixtureCause::IncompleteHandoff
+                | FixtureCause::LauncherLost
                 | FixtureCause::WorkerLost
                 | FixtureCause::Timeout
                 | FixtureCause::Cancelled
@@ -255,6 +260,7 @@ impl NativeFixture {
                 (_, FixtureCause::ReportedFault(_)) => cause.as_outcome(),
                 (_, FixtureCause::CommittedExit { .. })
                 | (_, FixtureCause::IncompleteHandoff)
+                | (_, FixtureCause::LauncherLost)
                 | (_, FixtureCause::WorkerLost)
                 | (_, FixtureCause::Timeout)
                 | (_, FixtureCause::Cancelled)
@@ -276,6 +282,7 @@ impl NativeFixture {
                     GuestOutcome::Ended(EndCause::External)
                 }
                 FixtureCause::IncompleteHandoff
+                | FixtureCause::LauncherLost
                 | FixtureCause::WorkerLost
                 | FixtureCause::Timeout
                 | FixtureCause::Cancelled
@@ -451,6 +458,10 @@ impl NativeFixture {
                 LifecycleEvent::HandoffIncomplete(_) => {
                     self.record_cause(FixtureCause::IncompleteHandoff);
                 }
+                LifecycleEvent::LauncherLost => {
+                    self.launcher_lost = true;
+                    self.record_cause(FixtureCause::LauncherLost);
+                }
                 LifecycleEvent::WorkerLost => {
                     self.held_fault = None;
                     self.record_cause(FixtureCause::WorkerLost);
@@ -532,6 +543,25 @@ impl NativeFixture {
                 .lifecycle
                 .step(next_event)
                 .expect("synchronous fixture transition");
+
+            // Control-thread contract: every batch places all control-thread
+            // effects before at most one worker-thread effect.
+            let mut saw_worker_effect = false;
+            for effect in effects.iter() {
+                let is_worker = matches!(
+                    effect,
+                    LifecycleEffect::RequestStop
+                        | LifecycleEffect::DispatchEvent { .. }
+                        | LifecycleEffect::Answer { .. }
+                );
+                assert!(
+                    !saw_worker_effect,
+                    "batch emitted {effect:?} after a worker effect"
+                );
+                if is_worker {
+                    saw_worker_effect = true;
+                }
+            }
 
             for effect in effects.iter() {
                 match effect {
@@ -630,7 +660,7 @@ impl NativeFixture {
                     }
                     LifecycleEffect::ReleaseResources => {
                         assert!(
-                            !self.guest_exists || self.settlement_observed,
+                            !self.guest_exists || self.settlement_observed || self.launcher_lost,
                             "resources released before guest settlement was observed"
                         );
                         assert!(!self.released_resources, "duplicate ReleaseResources");
@@ -638,7 +668,7 @@ impl NativeFixture {
                     }
                     LifecycleEffect::ReportOutcome(outcome) => {
                         assert!(
-                            !self.guest_exists || self.settlement_observed,
+                            !self.guest_exists || self.settlement_observed || self.launcher_lost,
                             "outcome reported before guest settlement was observed"
                         );
                         self.outcome_count += 1;
@@ -1629,6 +1659,256 @@ fn worker_lost_between_native_answer_and_its_result() {
 }
 
 #[test]
+fn launcher_lost_finalizes_immediately_preserves_first_cause_and_refuses_late_handoff() {
+    // 1. Direct LauncherLost before handoff finalizes immediately with
+    //    TransportFailure::LauncherLost and zero EndProcess calls.
+    let mut direct = GuestLifecycle::new();
+    let e: Vec<_> = direct
+        .step(LifecycleEvent::LauncherLost)
+        .expect("launcher lost")
+        .iter()
+        .collect();
+    assert_eq!(
+        e,
+        [
+            LifecycleEffect::ReleaseResources,
+            LifecycleEffect::ReportOutcome(GuestOutcome::TransportFailed(
+                TransportFailure::LauncherLost,
+            )),
+        ]
+    );
+    assert!(direct.is_settled());
+
+    // Any late handoff event after LauncherLost is refused.
+    assert_eq!(
+        direct.step(LifecycleEvent::HandoffCompleted {
+            process: process(10),
+            thread: thread(20),
+        }),
+        Err(LifecycleError::UnexpectedHandoff)
+    );
+    assert_eq!(
+        direct.step(LifecycleEvent::HandoffIncomplete(GuestPresence::NoGuest)),
+        Err(LifecycleError::UnexpectedHandoff)
+    );
+    assert_eq!(
+        direct.step(LifecycleEvent::HandoffIncomplete(
+            GuestPresence::GuestExists
+        )),
+        Err(LifecycleError::UnexpectedHandoff)
+    );
+    assert_eq!(
+        direct.step(LifecycleEvent::NoGuestToSettle),
+        Err(LifecycleError::UnexpectedHandoff)
+    );
+    assert_eq!(
+        direct.step(LifecycleEvent::LauncherLost),
+        Err(LifecycleError::UnexpectedHandoff)
+    );
+
+    // 2. Pre-handoff Timeout followed by LauncherLost finalizes immediately
+    //    and preserves Timeout as the first cause.
+    let mut timed_out = GuestLifecycle::new();
+    let e1: Vec<_> = timed_out
+        .step(LifecycleEvent::AdminEnd(AdminEndCause::Timeout))
+        .expect("timeout")
+        .iter()
+        .collect();
+    assert!(e1.is_empty());
+    assert!(!timed_out.is_settled());
+
+    let e2: Vec<_> = timed_out
+        .step(LifecycleEvent::LauncherLost)
+        .expect("launcher lost after timeout")
+        .iter()
+        .collect();
+    assert_eq!(
+        e2,
+        [
+            LifecycleEffect::ReleaseResources,
+            LifecycleEffect::ReportOutcome(GuestOutcome::Ended(EndCause::Timeout)),
+        ]
+    );
+    assert_eq!(
+        timed_out.step(LifecycleEvent::HandoffCompleted {
+            process: process(10),
+            thread: thread(20),
+        }),
+        Err(LifecycleError::UnexpectedHandoff)
+    );
+
+    // 3. Pre-handoff WorkerLost followed by LauncherLost preserves WorkerLost.
+    let mut worker_then_launcher = GuestLifecycle::new();
+    assert!(
+        worker_then_launcher
+            .step(LifecycleEvent::WorkerLost)
+            .expect("worker lost")
+            .is_empty()
+    );
+    let e3: Vec<_> = worker_then_launcher
+        .step(LifecycleEvent::LauncherLost)
+        .expect("launcher lost")
+        .iter()
+        .collect();
+    assert_eq!(
+        e3,
+        [
+            LifecycleEffect::ReleaseResources,
+            LifecycleEffect::ReportOutcome(GuestOutcome::TransportFailed(
+                TransportFailure::WorkerLost,
+            )),
+        ]
+    );
+
+    // 4. LauncherLost is rejected once handoff completed or GuestExists was confirmed.
+    let mut active = GuestLifecycle::new();
+    let _ = active
+        .step(LifecycleEvent::HandoffCompleted {
+            process: process(10),
+            thread: thread(20),
+        })
+        .expect("handoff");
+    assert_eq!(
+        active.step(LifecycleEvent::LauncherLost),
+        Err(LifecycleError::UnexpectedHandoff)
+    );
+
+    let mut confirmed = GuestLifecycle::new();
+    let _ = confirmed
+        .step(LifecycleEvent::HandoffIncomplete(
+            GuestPresence::GuestExists,
+        ))
+        .expect("guest exists");
+    assert_eq!(
+        confirmed.step(LifecycleEvent::LauncherLost),
+        Err(LifecycleError::UnexpectedHandoff)
+    );
+}
+
+#[test]
+fn worker_lost_after_marked_report_still_delivers_first_reply_then_revocation() {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum CallerNotice {
+        FirstReply(StopOutcome),
+        Revoked(StopFailure),
+    }
+
+    struct ControlOwner {
+        machine: GuestLifecycle,
+        notices: BTreeMap<RequestId, Vec<CallerNotice>>,
+        end_process_calls: usize,
+        worker_effects: Vec<LifecycleEffect>,
+        final_outcomes: Vec<GuestOutcome>,
+    }
+
+    impl ControlOwner {
+        fn new() -> Self {
+            Self {
+                machine: GuestLifecycle::new(),
+                notices: BTreeMap::new(),
+                end_process_calls: 0,
+                worker_effects: Vec::new(),
+                final_outcomes: Vec::new(),
+            }
+        }
+
+        fn step(&mut self, event: LifecycleEvent) {
+            let batch = self.machine.step(event).expect("control step");
+            let mut saw_worker = false;
+            for effect in batch.iter() {
+                match effect {
+                    LifecycleEffect::StopReply { id, outcome } => {
+                        assert!(!saw_worker, "control effect after worker effect");
+                        self.notices
+                            .entry(id)
+                            .or_default()
+                            .push(CallerNotice::FirstReply(outcome));
+                    }
+                    LifecycleEffect::HoldRevoked { id, reason } => {
+                        assert!(!saw_worker, "control effect after worker effect");
+                        self.notices
+                            .entry(id)
+                            .or_default()
+                            .push(CallerNotice::Revoked(reason));
+                    }
+                    LifecycleEffect::EndProcess => {
+                        assert!(!saw_worker, "control effect after worker effect");
+                        self.end_process_calls += 1;
+                    }
+                    LifecycleEffect::ReleaseResources => {
+                        assert!(!saw_worker, "control effect after worker effect");
+                    }
+                    LifecycleEffect::ReportOutcome(outcome) => {
+                        assert!(!saw_worker, "control effect after worker effect");
+                        self.final_outcomes.push(outcome);
+                    }
+                    LifecycleEffect::RequestStop
+                    | LifecycleEffect::DispatchEvent { .. }
+                    | LifecycleEffect::Answer { .. } => {
+                        assert!(!saw_worker, "multiple worker effects in one batch");
+                        saw_worker = true;
+                        self.worker_effects.push(effect);
+                    }
+                }
+            }
+        }
+    }
+
+    // Control thread owns GuestLifecycle and delivers every control-thread
+    // effect in each step batch itself before delegating worker work.
+    let mut owner = ControlOwner::new();
+    owner.step(LifecycleEvent::HandoffCompleted {
+        process: process(10),
+        thread: thread(20),
+    });
+
+    // Three stop callers join the same pending hold.
+    for id in [req(1), req(2), req(3)] {
+        owner.step(LifecycleEvent::StopRequested(id));
+    }
+    assert_eq!(owner.worker_effects, [LifecycleEffect::RequestStop]);
+    owner.worker_effects.clear();
+
+    // Marked report arrives: control thread classifies it and delivers all
+    // three Held replies immediately (zero worker effects in this batch).
+    owner.step(LifecycleEvent::ReportReceived(make_report(
+        55,
+        ReportKind::Syscall {
+            instruction: 0x401000,
+            abi: SyscallAbi::Syscall,
+        },
+        StopMark::SatisfiesRequest,
+    )));
+    assert!(owner.worker_effects.is_empty());
+
+    // Worker dies immediately after the marked-report classification step.
+    owner.step(LifecycleEvent::WorkerLost);
+    assert_eq!(owner.end_process_calls, 1);
+    assert!(owner.worker_effects.is_empty());
+
+    owner.step(LifecycleEvent::ProcessSettled(KernelEnd::EndedByHandle));
+    assert_eq!(
+        owner.final_outcomes,
+        [GuestOutcome::TransportFailed(TransportFailure::WorkerLost)]
+    );
+
+    // Every accepted caller received its first Held reply and then its
+    // HoldRevoked notice, once each, in order.
+    for id in [req(1), req(2), req(3)] {
+        assert_eq!(
+            owner.notices.get(&id).map(Vec::as_slice),
+            Some(
+                &[
+                    CallerNotice::FirstReply(StopOutcome::Held(ticket(55))),
+                    CallerNotice::Revoked(StopFailure::WorkerLost),
+                ][..]
+            ),
+            "caller {id:?} notice sequence"
+        );
+    }
+}
+
+#[test]
 fn bounded_callers_and_contract_errors() {
     let mut machine = GuestLifecycle::new();
     let _ = machine
@@ -1740,9 +2020,10 @@ fn random_native_fixture_preserves_all_lifecycle_promises() {
                 let _ = fixture.request_stop();
             }
 
-            // Handoff phase: normal completion, incomplete handoff, or early
-            // timeout/worker loss while creation is still open.
-            match rng.next_usize(10) {
+            // Handoff phase: normal completion, incomplete handoff, launcher
+            // death before handoff, or early timeout/worker loss while creation
+            // is still open.
+            match rng.next_usize(11) {
                 0 => {
                     fixture.drive(LifecycleEvent::HandoffIncomplete(presence));
                     if guest_exists {
@@ -1759,11 +2040,18 @@ fn random_native_fixture_preserves_all_lifecycle_promises() {
                         fixture.end_process_calls, 0,
                         "no EndProcess while creation is still open"
                     );
-                    fixture.drive(LifecycleEvent::HandoffIncomplete(presence));
-                    if guest_exists {
-                        assert_eq!(fixture.end_process_calls, 1);
-                        saw_pre_handoff_settle += 1;
+                    if rng.next_usize(3) == 0 {
+                        fixture.drive(LifecycleEvent::LauncherLost);
+                    } else {
+                        fixture.drive(LifecycleEvent::HandoffIncomplete(presence));
+                        if guest_exists {
+                            assert_eq!(fixture.end_process_calls, 1);
+                            saw_pre_handoff_settle += 1;
+                        }
                     }
+                }
+                2 => {
+                    fixture.drive(LifecycleEvent::LauncherLost);
                 }
                 _ if guest_exists => {
                     fixture.complete_handoff();
