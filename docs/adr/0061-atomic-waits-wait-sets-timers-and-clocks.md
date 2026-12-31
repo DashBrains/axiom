@@ -23,7 +23,8 @@ deadlines of provisional calls are points on the monotonic clock, in nanoseconds
 | [Interrupts](#interrupts) and devices in sets | Decided here and built, in ABI version 1.19. No call and no record is new. The runtime has `Event::deliveries`. |
 | Everything else below, unless a row names other work | Decided here, not built |
 | The clock object, `clock_set`, and reading clock 3 | Later, with the move of the clock to a service in the Service boundary stage |
-| The conditions of jobs, domains, fault ports, and record queues | Later, with the work that builds each object |
+| Readable and closed for a fault port, in `object_wait` and wait sets | Built in ABI 1.22 with [ADR 0050](0050-exceptions-and-foreign-execution.md). |
+| The conditions of jobs, domains, and record queues | Later, with the work that builds each object |
 | The policy bit for the date, and the charge for entries | Later, with jobs and quotas in the Service boundary stage |
 | Counting the time asleep | Later, with system sleep |
 | All of this on ARM64 | Later, with ARM64 user mode in the Service boundary stage |
@@ -257,12 +258,12 @@ faster.
 | Bit | Name | Object | Right | Holds while |
 | --- | --- | --- | --- | --- |
 | 1 | readable | Channel | `READ` | A message is queued, or the other end has no writer left. |
-| | | Fault port | `READ` | A report waits. |
+| | | Fault port | `READ` | The port is open and a report waits. |
 | | | Record queue | `READ` | It has a record that is not confirmed. |
 | | | Interrupt, in a set only | `READ` | The count is above the last acknowledgment, or the device is not running any more. |
 | 2 | writable | Channel | `WRITE` | The other queue has room, or the other end has no reader left. |
 | 4 | closed | Channel made by `channel_create` | `WRITE` | The other end has no reader left. |
-| | | Fault port | `WRITE` | The port is closed. |
+| | | Fault port | `WRITE` | The receiver is gone and the reaper has moved all reports away. |
 | 8 | settled | Process | `READ` | It has ended, its exit can be read, and [everyone who watches its new channels](#when-a-process-ends) has been told. Its handles and its memory are gone ([ADR 0063](0063-delegated-process-control.md)). Later also every foreign process that was created on its ports has settled ([ADR 0050](0050-exceptions-and-foreign-execution.md#when-a-port-closes)). |
 | | | Thread | `READ` | It has stopped. |
 | | | Job | `READ` | It has ended. |
@@ -430,10 +431,10 @@ The hold that drops the last handle marks the set as closed and puts it at the e
 sets. The list is linked through the sets, so it needs no memory. The `close` then takes the sets apart,
 from the first one to its own: it takes the entries out of the lists of their objects, 64 in each hold,
 and returns when its own set is gone. So the program can use the room and its interrupts again at once.
-If the thread is ended in the middle, it has nothing to hand over. The reaper goes on with the list
-before it takes another thread, so also before it takes this one. So these entries are out too before
-the process counts as settled. A thread that waits on a set whose handle another thread closes gets
-`InvalidHandle`.
+If the thread is ended in the middle, it has nothing to hand over. The reaper goes on with the list,
+and the process waits before closing its handles and before settling while any closed set of its own
+remains on the list. So these entries are out too before the process counts as settled. A thread that
+waits on a set whose handle another thread closes gets `InvalidHandle`.
 
 Two threads that close two sets at once work on one list, and the later one can take steps for the
 earlier one. A `close` leaves the sets behind its own alone, so programs that go on closing sets do not

@@ -240,7 +240,7 @@ A CPU takes a lock only if it comes later in this list than every lock it holds.
 | 4 | `NET` | |
 | 5 | `MEMORY` | |
 | 6 | The kernel heap | |
-| 7 | Scheduler, kernel stack slots, reaper's list, locks of test kernels | One at a time |
+| 7 | Scheduler, kernel stack slots, reaper lists, the fault-port ticket counter, locks of test kernels | One at a time |
 | 8 | Input consumer, console, screen | One at a time |
 | 9 | The lock of an interrupt source | Always with interrupts off, and the only one a handler takes from ring 0 |
 
@@ -679,6 +679,12 @@ message in its queue, or a reply in its call record. The functions that create a
 `process_install` checks that the target is still created in the same hold that moves or copies
 every entry and writes the result. The mapping operations check
 their target through the address space state check, including when the kernel loads a program.
+
+A user fault enters the same wait loop and checks the mark before joining a port.
+The hold that ends a process removes its reports and makes each port that it
+receives on count as closed. A resume checks and consumes the ticket under the
+object lock, sets the wake before dropping the lock, and leaves the frame to
+its owner. Only that thread loads its two bases on the CPU. See [ADR 0050](0050-exceptions-and-foreign-execution.md#which-lock-covers-what).
 
 ### Endpoints in a queue that is released
 

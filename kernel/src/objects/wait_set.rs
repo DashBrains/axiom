@@ -10,8 +10,8 @@
 //!   end of the list here. The `close` then takes entries out of the lists of their
 //!   objects, [`STEP`] in each hold and the first set first, until its own set is gone.
 //!   Each later set has a `close` of its own. If the thread of one has to stop, the
-//!   reaper goes on with the list before it takes that thread, so before the process has
-//!   ended.
+//!   reaper goes on with the list, and the process waits before closing its handles
+//!   and before settling while any closed set of its own remains on the list.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -198,6 +198,15 @@ pub(super) fn drop_last_handle(arena: &mut ObjectArena, id: ObjectId) -> bool {
 
 /// Puts a set at the end of the list of closed ones.
 fn enqueue(arena: &mut ObjectArena, id: ObjectId) {
+    let owner = set_at(arena, id).entries.owner();
+    if let Ok(process) = arena
+        .get_mut(owner)
+        .map_err(arena_error)
+        .and_then(Object::as_process_mut)
+    {
+        process.closing_sets += 1;
+    }
+
     let last = {
         let mut closed = CLOSED.lock();
         if closed.first.is_none() {
@@ -257,6 +266,7 @@ pub(super) fn step(arena: &mut ObjectArena) -> Option<Remains> {
         .and_then(Object::as_process_mut)
     {
         process.set_entries -= capacity;
+        process.closing_sets -= 1;
     }
     match arena.release(id) {
         Ok(Some(Object::WaitSet(set))) => Some(Some(set)),

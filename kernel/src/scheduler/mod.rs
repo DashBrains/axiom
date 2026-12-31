@@ -78,6 +78,8 @@ pub(crate) enum Block {
     /// Until a thread stops, or the tick count reaches `deadline` (`u64::MAX`:
     /// never).
     Thread { deadline: u64 },
+    /// Until a fault wait is signaled, or its deadline passes.
+    FaultPort { deadline: u64 },
     /// Until the reset of a device ends, or the tick count reaches `deadline`
     /// (`u64::MAX`: never).
     Device { deadline: u64 },
@@ -126,6 +128,7 @@ impl Block {
             | Self::Process { deadline }
             | Self::PageUntil(deadline)
             | Self::Thread { deadline }
+            | Self::FaultPort { deadline }
             | Self::Device { deadline }
             | Self::Word { deadline } => clock::ticks() >= deadline,
             Self::CleanupTurn { slot } => crate::filesystem::turn::owns_disk(slot),
@@ -472,6 +475,29 @@ pub(crate) fn set_thread_pointer(value: u64) -> Result<(), AxiomError> {
     })
 }
 
+/// The two stored bases of the current user thread.
+pub(crate) fn segment_bases() -> (u64, u64) {
+    SAVE_AREAS
+        .get(current_slot())
+        .unwrap_or_else(|| panic!("a user thread has no register save area"))
+        .bases()
+}
+
+/// Loads the answered bases on the CPU of the resuming thread.
+///
+/// # Safety
+///
+/// Interrupts must be masked. Both bases must have been checked for the
+/// current thread, or taken from its stored bases.
+pub(crate) unsafe fn restore_segment_bases(bases: (u64, u64)) {
+    let area = SAVE_AREAS
+        .get(current_slot())
+        .unwrap_or_else(|| panic!("a user thread has no register save area"));
+    // SAFETY: the caller provides checked bases and a masked local CPU. The
+    // current slot claims this area until the next switch.
+    unsafe { area.restore_bases(bases) };
+}
+
 /// Whether the kernel thread runs, and not a user thread.
 pub(crate) fn is_kernel_thread() -> bool {
     current_slot() == KERNEL_THREAD
@@ -546,6 +572,7 @@ pub(crate) fn members(threads: ThreadSet) -> [Option<Member>; USER_THREADS] {
 /// change of a mapping looks again.
 #[cfg(any(
     feature = "test-futex",
+    feature = "test-exceptions",
     feature = "test-delegate-negative",
     feature = "test-user-copy",
     feature = "test-msg-negative",

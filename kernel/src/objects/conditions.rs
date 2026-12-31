@@ -10,7 +10,7 @@ use abi::{AxiomError, Rights};
 use object_arena::ObjectId;
 
 use super::wait::{self, Event};
-use super::{Object, ObjectArena, ThreadLife, arena_error, device, wait_set};
+use super::{Object, ObjectArena, ThreadLife, arena_error, device, fault_port, wait_set};
 use crate::devices;
 use crate::ipc::{self, Endpoint, Interest};
 use crate::process;
@@ -103,6 +103,13 @@ fn look(arena: &ObjectArena, id: ObjectId, condition: Conditions) -> Result<Watc
                 matches!(thread.state, ThreadLife::Stopped(_)),
                 Some((id, Event::Thread)),
             )
+        }
+        (Object::FaultPort(_), Conditions::READABLE) => (
+            fault_port::is_readable(arena, id),
+            Some((id, Event::FaultReadable)),
+        ),
+        (Object::FaultPort(port), Conditions::CLOSED) => {
+            (port.is_drained(), Some((id, Event::FaultClosed)))
         }
         (Object::Device(_), Conditions::SETTLED) => {
             (device::is_settled(arena, id)?, Some((id, Event::Device)))

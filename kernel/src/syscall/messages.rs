@@ -520,7 +520,13 @@ pub(super) fn resolve_transfer_sources(
         let mut required = Rights::TRANSFER | request.rights;
         if request.operation.is_copy() {
             required = required | Rights::DUPLICATE;
-            ipc::check_copy(arena, transfer.id, request.rights)?;
+            objects::check_copy(arena, transfer.id, request.rights)?;
+        }
+        if transfer.kind == abi::ObjectKind::FaultPort
+            && !request.operation.is_copy()
+            && source.held.contains(Rights::READ)
+        {
+            return Err(AxiomError::AccessDenied);
         }
         if !source.held.contains(required) {
             return Err(AxiomError::AccessDenied);
@@ -777,6 +783,7 @@ pub(super) fn handle_info(caller: ObjectId, raw: u64, pointer: u64) -> Result<u6
             | Object::File(_)
             | Object::Directory(_)
             | Object::NetDevice(_)
+            | Object::FaultPort(_)
             | Object::WaitSet(_)
             | Object::DevicesRoot
             | Object::Device(_)

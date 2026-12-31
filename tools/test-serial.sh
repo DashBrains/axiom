@@ -189,6 +189,7 @@ readonly x86_session_table=(
     'exceptions-7|self|step|-|-|-|boot 7: so does a double fault'
     'exceptions-8|self|step|-|-|-|boot 8: the handler of an NMI cannot go back to a program'
     'exceptions-9|self|step|-|-|-|boot 9: a debug trap at the return to a program panics'
+    'exceptions-10|self|step|-|-|-|boot 10: fault-port authority, report ordering, retries, and teardown'
     'cpu-start|self|step|-|-|-|one CPU and return of unused startup frames'
     'cpu-start-2|self|step|-|-|-|two CPUs and a nudge with the secondary timer masked'
     'cpu-start-3|self|step|-|-|-|eight CPUs and return of all startup frames'
@@ -1428,8 +1429,15 @@ check_case() {
         exceptions)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^exceptions: .* ok$' 32
-            expect_lines '^test exceptions: 32 checks passed$' 1
+            expect_lines '^exceptions: .* ok$' 33
+            expect_lines '^test exceptions: 33 checks passed$' 1
+            expect_lines '^Axiom: fault in .*thread [0-9]+ "recoverable" .*' 0
+            ;;
+        exceptions-10)
+            expect_status "$status_success"
+            expect_lines 'KERNEL PANIC' 0
+            expect_lines '^fault-negative: .* ok$' 15
+            expect_lines '^test fault-negative: 15 checks passed$' 1
             ;;
         exceptions-2) expect_one_panic 'EXCEPTION: GENERAL PROTECTION, error 0xfff8, .*' ;;
         exceptions-3) expect_one_panic 'EXCEPTION: DEBUG, error 0x0, .*' ;;
@@ -1762,8 +1770,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 23
             expect_lines '^test abi-version: 23 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.22, this kernel has 1\.21$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.21$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.23, this kernel has 1\.22$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.22$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1830,7 +1838,7 @@ check_case() {
                 last-close) stop_checks=22 ;;
                 delegate-end) stop_checks=193 ;;
                 delegate-negative) stop_checks=160 ;;
-                limits) stop_checks=41 ;;
+                limits) stop_checks=42 ;;
                 fault-wait) stop_checks=31 ;;
                 threads) stop_checks=159 ;;
                 threads-negative) stop_checks=61 ;;
@@ -2212,8 +2220,8 @@ check_case() {
             ;;
         udev-negative)
             expect_status "$status_success"
-            expect_lines '^udev-negative: .* ok$' 256
-            expect_lines '^test udev-negative: 256 checks passed$' 1
+            expect_lines '^udev-negative: .* ok$' 259
+            expect_lines '^test udev-negative: 259 checks passed$' 1
             # A refused call does not log an assignment.
             expect_lines '^devices: PCI .* is assigned and trusted$' 55
             ;;

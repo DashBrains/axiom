@@ -145,7 +145,20 @@ precedes publication, and build a child from a shared memory object through the
 runtime. They install a channel reader with a queued byte before starting the child,
 race an install against a start, and check that a move removes wait set entries and
 wakes a sibling. The runner also checks that the kernel prints the full process and
-thread names on a fault.
+thread names when an unhandled fault ends the process.
+
+### Fault-port cases
+
+Run `tools/test-serial.sh exceptions` to exercise the fault
+calls in ring 3. The first boot of `exceptions` runs a program with a handler
+that maps 16 pages of a stopped thread's stack. The thread retries each
+store with its general registers, flags, segment bases, and vector register
+preserved. The runner checks that these faults leave no diagnostic.
+The tenth boot reuses the same kernel image and reports its checks as
+`fault-negative`. It checks refusal order, tickets, reaper work, readable
+and closed waits, process teardown with 31 stopped threads, and delivery
+across changes of a mapping. It can advance the reaper one step at a time
+to check the order of turns without concurrent CPUs.
 
 ### Wide address-space checks
 

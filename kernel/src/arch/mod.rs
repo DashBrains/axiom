@@ -15,7 +15,8 @@
 //! | `scheduler::task::wake`, then `scheduler::wake_one_cpu` | Bound device message IRQ | IRQs masked |
 //! | `syscall::handle` | System call from user mode, once its registers are saved | IRQs enabled, on the thread's kernel stack |
 //! | `process::page_fault` | Page fault taken in user mode | IRQs enabled, on the thread's kernel stack |
-//! | `process::contain_fault` | Any other fault taken in user mode, and a return to it that the CPU refuses | IRQs enabled, on the thread's kernel stack, no lock held |
+//! | `objects::fault_port::report` | A user fault that paging could not resolve, or any other user exception | IRQs enabled, on the thread's kernel stack |
+//! | `process::contain_fault` | A return to user mode that the CPU refuses | IRQs enabled, no lock held |
 //! | `scheduler::begin_first_turn` | First code of a new thread, on its stack | IRQs masked, no lock held |
 //! | `scheduler::stop_if_marked` | Every entry to user mode, also the first one, directly before it, and a refused one | IRQs masked, no lock held |
 //! | `console::force_write_fmt`, or a panic | Fault taken in the kernel | Any |

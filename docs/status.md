@@ -1,5 +1,82 @@
 # Axiom status
 
+## M42 exceptions, step 3
+
+Complete. ABI 1.22 adds native x86-64 fault ports, thread and
+process bindings, reports, and ticketed answers. A handler can replace saved
+registers, resume a thread, or pass its report outward. An unhandled fault ends
+the process and appears in `process_exit_info`.
+
+Changed files
+
+- `protocols/kernel-abi/` defines calls 112 to 115, object kind 22, the wire
+  records, and ABI 1.22. `runtime/native/` exposes the four calls.
+- `kernel/src/objects/`, `kernel/src/process/`, and `kernel/src/syscall/`
+  integrate the fault-port state rules with handles, process teardown, checked
+  user copies, and both wait APIs. `kernel/object-arena/` adds lookup by live
+  slot for tickets. `kernel/src/memory/heap.rs` reserves boxed storage before
+  the thread and fault records are constructed.
+- `kernel/src/arch/` and `kernel/src/scheduler/` save and restore the native
+  frame and both segment bases, and park the stopped thread on its stack.
+- `kernel/src/tests/`, `tests/kernel/threadtest/`, and the image and serial
+  tools exercise recovery, refusals, wait-set events, reaper rotation, and
+  closure in ring 3. The limits case checks allocation failure for each of a
+  thread's two records. The device case checks refusal of fault buffers in
+  register memory.
+- The README, architecture, design, development guide, roadmap, invariants,
+  and affected ADRs describe the native fault-port interface and reaper turns.
+
+Decisions
+
+- A separate 248-byte record on the kernel heap is reserved with the thread
+  and freed with its kernel stack slot. The system's 32 thread slots bound
+  this memory. The kernel allocates the fault and thread records in separate
+  construction frames. It uses the existing fault-port workspace crate.
+- Ending a receiver's process invalidates its ports immediately. The reaper
+  rotates across closed wait sets, closed fault ports, stopped threads, and
+  ended processes, keeping its cursor across ticks. A partially drained port
+  moves to the tail of its queue. A process waits before closing handles and
+  before settling until its queued wait sets finish closing. The reaper makes
+  a closed port ready for its closed condition after moving all reports away.
+  A port move, pass, or unbind needs no turn from the stopped thread.
+- Fault ports can serve native threads and processes on x86-64. Per-address-space
+  ranges, foreign execution, copying through tickets, and stop requests are
+  unstarted. Fault reports expose general registers and segment bases. Vector
+  registers remain in the thread's save area across a stop.
+
+Verification
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and `git diff --check`
+  passed.
+- `cargo clippy --workspace --all-targets -- -D warnings`, workspace Clippy
+  with `kernel/lint-all-cases` and every kernel test feature together, the
+  program Clippy step of `tools/ci.sh`, and ARM64 kernel Clippy (default,
+  `qemu-test`, `test-breakpoint`, and `test-panic`) passed.
+- `cargo test -p abi -p user-runtime -p fault-port -p object-arena -p mapping-table -p handle-table`
+  passed 229 host tests (103 ABI, 55 fault-port, 28 handle-table, 27
+  mapping-table, and 16 object-arena; `user-runtime` built with 0 host tests).
+- `tools/build-image.sh --release` and
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel` passed.
+- With `AXIOM_NET_PORT=49901` on x86-64 QEMU 11.1.2, `tools/test-serial.sh`
+  passed in debug on the first run for all 20 cases (`exceptions`,
+  `user-negative`, `fault-wait`, `fpu-preempt`, `threads`, `threads-negative`,
+  `delegate-end`, `delegate-negative`, `stop`, `last-close`, `abi-version`,
+  `waitset`, `msg`, `msg-call`, `msg-negative`, `spawn`, `limits`,
+  `smp-holds`, `smp-unmap`, and `shell`). The tenth `exceptions` boot runs
+  the 15-group negative fixture using the same image as the first nine boots.
+- With the same port, `tools/test-serial.sh --release exceptions delegate-negative delegate-end stop`
+  passed all 4 release cases on the first run.
+- Six wrong-kernel mutations in a scratch copy (fixed reaper queue order,
+  non-advancing cursor, partially drained port kept at head, process settling
+  with a queued wait set, receiver move via `process_install`, and receiver
+  copy via legacy `send`) each failed the tenth `exceptions` boot.
+- After the merge with the wide address spaces, `exceptions`, `fault-wait`,
+  `mem-negative`, and `delegate-end` passed again in debug.
+- Hardware, ARM64 execution, and the hosted CI run remain unverified.
+
+The next step, per-address-space user ranges, remains unstarted.
+
 ## M39 several CPUs, step 5a follow-up
 
 Complete. The xAPIC sender checks that delivery is complete after writing the ICR.

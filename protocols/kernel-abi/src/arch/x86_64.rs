@@ -11,12 +11,97 @@
 
 use core::mem::offset_of;
 
+use crate::record::{Reader, Writer};
 use crate::{AxiomError, syscall, user};
 
 /// `thread_set_pointer(value)`: sets the thread pointer of the calling thread,
 /// which is the base of `fs`. The value must be below the calling address
 /// space's exclusive limit, or the call returns `InvalidArgument`.
 pub const THREAD_SET_POINTER: u64 = syscall::PROVISIONAL + 20;
+
+/// The general registers and segment bases of a stopped thread.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Registers {
+    pub rax: u64,
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rbp: u64,
+    pub rsp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rip: u64,
+    pub rflags: u64,
+    pub fs_base: u64,
+    pub gs_base: u64,
+}
+
+const _: () = assert!(size_of::<Registers>() == Registers::SIZE);
+
+impl Registers {
+    pub const WIRE_SIZE: u32 = 160;
+    pub const SIZE: usize = Self::WIRE_SIZE as usize;
+
+    pub fn encode(self) -> [u8; Self::SIZE] {
+        let mut record = Writer::new();
+        record.long(self.rax);
+        record.long(self.rbx);
+        record.long(self.rcx);
+        record.long(self.rdx);
+        record.long(self.rsi);
+        record.long(self.rdi);
+        record.long(self.rbp);
+        record.long(self.rsp);
+        record.long(self.r8);
+        record.long(self.r9);
+        record.long(self.r10);
+        record.long(self.r11);
+        record.long(self.r12);
+        record.long(self.r13);
+        record.long(self.r14);
+        record.long(self.r15);
+        record.long(self.rip);
+        record.long(self.rflags);
+        record.long(self.fs_base);
+        record.long(self.gs_base);
+        record.finish()
+    }
+
+    pub fn decode(bytes: &[u8; Self::SIZE]) -> Self {
+        let mut record = Reader::new(bytes);
+        Self {
+            rax: record.long(),
+            rbx: record.long(),
+            rcx: record.long(),
+            rdx: record.long(),
+            rsi: record.long(),
+            rdi: record.long(),
+            rbp: record.long(),
+            rsp: record.long(),
+            r8: record.long(),
+            r9: record.long(),
+            r10: record.long(),
+            r11: record.long(),
+            r12: record.long(),
+            r13: record.long(),
+            r14: record.long(),
+            r15: record.long(),
+            rip: record.long(),
+            rflags: record.long(),
+            fs_base: record.long(),
+            gs_base: record.long(),
+        }
+    }
+}
 
 /// Size of the image, which has the offsets of `FXSAVE64`.
 pub const IMAGE_SIZE: usize = 512;
