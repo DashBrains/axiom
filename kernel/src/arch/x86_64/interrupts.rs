@@ -294,29 +294,44 @@ pub(super) extern "sysv64" fn exception(frame: &mut Frame) {
     );
 }
 
+/// What a page fault of a program needed, by its raw error code. `None` if the reason is
+/// not only the access: another bit is set, such as the one for a reserved bit in an entry,
+/// or the CPU did not access the page for the program. No change of the page tables by the
+/// kernel answers such a fault, so nobody compares them, and the program does not repeat it.
+pub(super) const fn needed_access(error: u64) -> Option<Permissions> {
+    const USER: u64 = PageFaultErrorCode::USER_MODE.bits();
+    const WRITE: u64 = PageFaultErrorCode::CAUSED_BY_WRITE.bits();
+    const FETCH: u64 = PageFaultErrorCode::INSTRUCTION_FETCH.bits();
+    const KNOWN: u64 = PageFaultErrorCode::PROTECTION_VIOLATION.bits() | USER | WRITE | FETCH;
+
+    if error & !KNOWN != 0 || error & USER == 0 {
+        return None;
+    }
+    Some(if error & FETCH != 0 {
+        Permissions::EXECUTE
+    } else if error & WRITE != 0 {
+        Permissions::WRITE
+    } else {
+        Permissions::READ
+    })
+}
+
 /// A page fault of the kernel is always fatal, also at the return to ring 3: it says
 /// nothing about the frame there, but that the stack or the GDT is not mapped.
 pub(super) extern "sysv64" fn page_fault(frame: &mut Frame) {
-    let error = PageFaultErrorCode::from_bits_truncate(frame.error());
     if frame.is_from_user() {
         let site = FaultSite {
             address: Some(Cr2::read_raw()),
             ..FaultSite::of(frame)
         };
-        if error.contains(PageFaultErrorCode::MALFORMED_TABLE) {
-            user::contain_fault(FaultKind::PageFault, site);
-            return;
+        match needed_access(frame.error()) {
+            Some(access) => user::page_fault(site, access),
+            None => user::contain_fault(FaultKind::PageFault, site),
         }
-        let access = if error.contains(PageFaultErrorCode::INSTRUCTION_FETCH) {
-            Permissions::EXECUTE
-        } else if error.contains(PageFaultErrorCode::CAUSED_BY_WRITE) {
-            Permissions::WRITE
-        } else {
-            Permissions::READ
-        };
-        user::page_fault(site, access);
         return;
     }
+
+    let error = PageFaultErrorCode::from_bits_truncate(frame.error());
 
     match Cr2::read() {
         Ok(addr) => panic!(

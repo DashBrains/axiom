@@ -1,5 +1,108 @@
 # Axiom status
 
+## M39 several CPUs, step 3a
+
+Complete, for one CPU. The kernel no longer relies on user memory and page tables that hold still while it
+works on them, and it knows which CPU can still use an address space. No system call changed. No second CPU
+starts, and nothing asks another CPU to drop a translation yet.
+
+- The kernel copies the memory of a program with one instruction for each byte: a string instruction for
+  whole words, and atomic loads and stores for the bytes at the ends. It never looks at the original again. No
+  Rust reference covers memory that a program can write, also not in a test kernel.
+- Every page-table entry changes in one atomic operation. A bit that the page walker of a CPU sets
+  meanwhile stays.
+- A CPU publishes the page tables that it is about to load and those that it has. The kernel looks at
+  both for every CPU before it frees the tables of an address space. Tables that are still used are a panic.
+- A page fault can come from a translation that is older than the page tables. The handler compares the record
+  of the mapping with the entry. If both allow the access, it drops the old translation, and the program goes
+  on. If the page tables are damaged, the kernel panics. A fault with any reason that is not only the access,
+  such as a reserved bit in an entry, ends the program without this comparison.
+- A new page of the kernel is refused below an entry that is no table, or not one that the kernel writes. No entry in
+  use changes for it.
+- Two holds of a lock could take longer than 1 ms in release, and are split. An object of 512 MiB
+  goes back in 32 holds of 0.3 ms in place of one of 9.8 ms. The page tables of a full address space go back in 17 holds
+  of about 0.1 ms in place of one of up to 1.8 ms.
+
+Changed files:
+
+- `kernel/src/arch/x86_64/paging/` is new. `entries.rs` has the page tables, `user_bytes.rs` the copies,
+  `roots.rs` the load of a root, and `testing.rs` the entries that only the test case writes. `paging.rs` uses
+  them in place of `OffsetPageTable` of the `x86_64` crate. `arch/x86_64/mod.rs` and `scheduler/switch.rs`
+  pass the index of the CPU to the load of a root.
+- `kernel/cpu-state/src/access.rs` can say whether one CPU has published a root, with a host test.
+- `kernel/src/arch/x86_64/interrupts.rs` reads the raw error code of a page fault.
+- `kernel/src/objects/page_fault.rs` is new and decides what a page fault means. `address_space.rs`, `mod.rs`,
+  and `process/mod.rs` follow.
+- `kernel/src/memory/mod.rs` frees page tables in several holds, and `pages.rs` frees the frames of an object so.
+- `kernel/src/tests/smp_unmap.rs` is the new case `smp-unmap`. `hooks.rs`, `mod.rs`, `proxy.rs`, `stop.rs`,
+  `user_copy.rs`, `futex/mod.rs`, `arch/x86_64/testing.rs`, `kernel/Cargo.toml`, and `tools/test-serial.sh` follow.
+- ADRs 0045, 0059, and 0062, the invariants, the architecture, the design, the development guide, and the README
+  describe the change.
+
+Decisions:
+
+- The roots stay in the table of `cpu-state` and are not in the block of a CPU, because other CPUs read them.
+- A mapping without permissions has no entry in the page tables. So the panic for a missing entry is only for a
+  mapping that allows some access.
+- The page tables for a whole range are still made in one hold, which takes 0.7 to 1 ms for the largest range. That is
+  below the limit. A split would first need a promise of their frames.
+- `device_start` stays one hold of two locks. With a table of 2,048 entries it took 1.3 ms in the median here.
+  It has to be split, or shown to be short, before a second CPU runs. ADR 0062 has this in its order of work.
+- Whole words are copied with `rep movsq`. Intel lets another CPU see its stores out of order or twice, so the kernel
+  promises no order inside a copy. Nothing depends on one.
+- In a debug kernel some holds take 1 to 5 ms. The limit of 1 ms is for release.
+- No dependency was added, and no expected value of an older case changed.
+
+Costs in release, in instructions of the emulator, before and after:
+
+| Operation | Before | After |
+| --- | --- | --- |
+| System call | 166 | 180 |
+| Copy from a program, 8 bytes, 4 KiB, 8 KiB | 248, 759, 1,452 | 256, 767, 1,472 |
+| Copy to a program, 8 bytes, 4 KiB, 8 KiB | 287, 798, 1,534 | 278, 789, 1,518 |
+| Map, protect, unmap 512 pages | 50,889, 53,524, 48,799 | 50,848, 56,089, 48,236 |
+| Yield with a switch | 1,205 | 1,143 |
+
+In time these showed no difference: 1 µs for a copy of 4 KiB, 2 µs for 8 KiB, 30 µs for 512 pages, 1 µs for a
+system call, and 14.5 µs for a yield with a switch. In debug a copy of 4 KiB takes 7,638 instructions in place
+of 6,553. The deepest kernel stack, that of `spawn`, did not change. Other paths that copy or change a mapping
+are up to about 330 bytes deeper in debug. [ADR 0062](adr/0062-several-cpus.md#the-longest-holds) has the longest
+holds and the method.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p cpu-state` passed 34 tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases` and all
+  kernel test features together, and with `kernel/test-smp-unmap` alone. It passed for the kernel with each of
+  `test-user-copy`, `test-futex`, `test-stop`, `test-fault-wait`, `test-memory`, `test-bad-root`,
+  `test-threads`, `test-udev-negative`, and `test-mem-negative` alone, for the programs on their own target,
+  and for the ARM64 kernel with and without `qemu-test`.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
+  `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and
+  `tools/check-programs.sh` passed. The release kernel has 1,017,632 bytes.
+- These cases passed in debug: `smp-unmap` (33 checks and six panics), `user-copy`, `fault-wait`, `futex`,
+  `threads`, `mem-objects`, `mem-negative`, `memory`, `bad-root`, `process`, `stop`, `delegate-end`,
+  `last-close`, `waitset`, `smp-ipc`, `cpu-data`, `sched`, `udev-stop`, `udev-negative`, `exceptions`,
+  `limits`, `spawn`, `shm`, `msg`, `udev-blk`, `boot`, and `timers`.
+- `smp-unmap`, `user-copy`, `spawn`, `fault-wait`, `stop`, `threads`, and `boot` passed in release.
+- `smp-unmap` also passed in debug with QEMU 8.2.2 of Ubuntu 24.04 in a container, all seven boots.
+- After these runs only documents changed. `cargo deny check`, `tools/notices.sh`, the other cases, Miri, and
+  the ext4 checks were not run here. Hosted CI runs them on Ubuntu 24.04.
+
+Limits:
+
+- One CPU runs, so hooks do what another one would do. No torn access and no missing fence can show here. The
+  models in `cpu-state` cover the fences.
+- No check holds that an entry is filled or taken in one operation, or that the bytes at the ends of a copy are read
+  once. A plain load and store there would pass.
+- QEMU drops the old translation at a page fault, as Intel's CPUs do. A case counts that the handler drops it too, but
+  does not show that it has to.
+- All measurements are from QEMU's software emulation. Nothing was run on hardware.
+- A register write that turns on the memory of a device takes up to 2 ms in QEMU under a lock.
+- Another CPU can see the stores of one copy out of order or twice. No check shows this.
+
+Next: step 3b of ADR 0062, marks and ended processes in holds that add something. Not started.
+
 ## M40 device access, step 4
 
 Complete. The driver of a device can wait for its interrupts. `interrupt_create` makes an object for one

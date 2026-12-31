@@ -22,15 +22,14 @@
 //! The registers of a device leave its driver with the same steps ([`withdraw`]),
 //! but the kernel thread runs them, and nothing in them can fail.
 //!
-//! A program can touch a page of a marked range. [`wait_for_change`] decides
-//! whether that fault is real.
+//! A program can touch a page of a marked range. [`page_fault`](super::page_fault)
+//! decides whether that fault is real.
 
 use abi::memory::Permissions;
 use abi::{AxiomError, user};
 use mapping_table::{Afterward, Mapping, MappingTable, Placement, Refusal, Region, Span, Usage};
 use object_arena::ObjectId;
 
-use super::wait::{self, CallError, Event, Pause};
 use super::word;
 use super::{
     Object, ObjectArena, arena_error, drop_reference, insert_memory, release, release_mapped,
@@ -40,7 +39,7 @@ use crate::arch::paging::{UserMapping, UserPage, UserRange, UserSource};
 use crate::console;
 use crate::devices::registry::States;
 use crate::memory::{self, MemoryError, Pages};
-use crate::scheduler::{self, Block, ThreadSet};
+use crate::scheduler::{self, ThreadSet};
 
 /// Page-table entries that a change writes in one hold of the lock.
 pub(crate) const CHANGE_GROUP: u64 = 512;
@@ -256,7 +255,7 @@ pub(crate) fn begin_map(
     let root = place_in.root;
 
     arena.retain(mapping.object).map_err(arena_error)?;
-    let page = user_page(mapping.permissions);
+    let page = UserPage::new(mapping.permissions);
     let prepared = match page {
         Some(_) => memory::prepare_user_range(UserRange { root, span }),
         None => Ok(()),
@@ -340,7 +339,7 @@ pub(crate) fn begin_protect(
     check_registers_in(arena, space, span)?;
     let place_in = space_mut(arena, space)?;
     let split = place_in.mappings.check_protect(span, permissions)?;
-    if user_page(permissions).is_some() {
+    if UserPage::new(permissions).is_some() {
         // A mapping that had no permissions may have no page tables yet.
         let root = place_in.root;
         memory::prepare_user_range(UserRange { root, span }).map_err(AxiomError::from)?;
@@ -392,20 +391,6 @@ fn retain_split(arena: &mut ObjectArena, split: [Option<ObjectId>; 2]) -> Result
 /// The permissions in both sets. If both are mappable, so is the result.
 fn common(first: Permissions, second: Permissions) -> Permissions {
     Permissions::from_bits(first.bits() & second.bits()).unwrap_or(Permissions::NONE)
-}
-
-/// How pages with `permissions`, which are mappable, are mapped. `None` if the
-/// program cannot use them at all.
-fn user_page(permissions: Permissions) -> Option<UserPage> {
-    if permissions.contains(Permissions::EXECUTE) {
-        Some(UserPage::Code)
-    } else if permissions.contains(Permissions::WRITE) {
-        Some(UserPage::Data)
-    } else if permissions.contains(Permissions::READ) {
-        Some(UserPage::ReadOnly)
-    } else {
-        None
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -596,16 +581,16 @@ fn protect_part(
         permissions,
     } = part;
     let old = mapping.permissions;
-    let kept = user_page(common(old, permissions));
+    let kept = UserPage::new(common(old, permissions));
     if pass == Pass::Take {
-        return Ok(match (user_page(old), kept) {
+        return Ok(match (UserPage::new(old), kept) {
             (None, _) => Ok(()),
             (Some(_), None) => memory::unmap_user_range(range),
             (Some(_), Some(kind)) => memory::take_user_access(range, kind),
         });
     }
 
-    let Some(kind) = user_page(permissions) else {
+    let Some(kind) = UserPage::new(permissions) else {
         return Ok(Ok(()));
     };
     let new = UserMapping {
@@ -740,56 +725,6 @@ fn next_registers(
 /// done, and a page may show a frame of another object.
 fn entries_differ(error: MemoryError) -> ! {
     panic!("the page tables of a marked range differ from its record (P3): {error:?}");
-}
-
-/// What a page fault of a program means.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Fault {
-    /// The program goes on at the same instruction, unless its thread is marked.
-    Retry,
-    /// The program may not use the page so.
-    Real,
-}
-
-/// Decides about a fault of the running thread, which needed `access` at
-/// `address`.
-///
-/// If an unfinished change covers the address, the permissions after that
-/// change decide at once. If they allow the access, the thread waits for the
-/// end of that change, and of no later one, and then tries again. So a later
-/// change can hide no fault.
-///
-/// On one CPU no change can end between the fault and the first hold, because
-/// kernel code is not preempted (S1). With several CPUs it can, and then the
-/// absence of a change does not make the fault real (ADR 0059).
-pub(crate) fn wait_for_change(process: ObjectId, (address, access): (u64, Permissions)) -> Fault {
-    let mut awaited = None;
-    let outcome = wait::until(|arena, wait| {
-        let id = crate::process::address_space_id(arena, process)?;
-        let change = space_mut(arena, id)?.mappings.change_at(address);
-        if let Some(awaited) = awaited
-            && change.map(|change| change.id) != Some(awaited)
-        {
-            return Ok(Fault::Retry);
-        }
-        let Some(change) = change.filter(|change| change.permissions.contains(access)) else {
-            return Ok(Fault::Real);
-        };
-
-        awaited = Some(change.id);
-        wait.register(arena, (id, Event::Page));
-        Err(Pause::Park(Block::Page))
-    });
-    match outcome {
-        Ok(fault) => fault,
-        // The thread stops on its way back, before it touches the page again.
-        Err(CallError::Ended) => Fault::Retry,
-        // A live thread keeps its process and address space, and a wait for a
-        // change is never refused and has no deadline.
-        Err(CallError::Failed(error)) => {
-            panic!("a running thread has no address space to look at (O1): {error:?}")
-        }
-    }
 }
 
 /// Maps a new object that shows `pages`, and that only the mapping keeps

@@ -39,7 +39,7 @@ use alloc::format;
 use alloc::vec::Vec;
 use handle_table::Access;
 
-use crate::arch::paging::{PageChange, UserAccess};
+use crate::arch::paging::{PageChange, UserAccess, UserAddress};
 use crate::arch::testing::programs::Program;
 use crate::devices::net;
 use crate::memory::Pages;
@@ -517,8 +517,7 @@ fn ends_outside_calls(c: &mut Checks) {
     exit_beside(process::object_id(victim.handle()).expect("id"), ENDED);
     turn();
     let mut found = [0; 8];
-    memory::with_user_page(root, FREE, |page| found.copy_from_slice(&page[..8]))
-        .expect("a mapped page");
+    memory::peek_user(UserAddress { root, virt: FREE }, &mut found).expect("a mapped page");
     c.check("a thread marked before its first entry runs no instruction")
         .equals((found, has_stopped(slot)), (PATTERN, true));
     c.check("its process has ended")

@@ -66,16 +66,16 @@ pub(crate) fn pointer_at<T>(address: u64) -> *mut T {
     VirtAddr::new_truncate(address).as_mut_ptr()
 }
 
-/// Loads `root` into CR3.
+/// Loads `root` into CR3 of `cpu`, the running one, and publishes it.
 ///
 /// # Safety
 ///
 /// As for [`paging::switch_root`]: a frame-aligned `root` must be the
 /// kernel's own table or a live address space whose kernel half matches
-/// the kernel's; any other `root` panics.
-pub(crate) unsafe fn switch_address_space(root: u64) {
+/// the kernel's; any other `root` panics. `cpu` must be the CPU that runs this.
+pub(crate) unsafe fn switch_address_space(cpu: CpuIndex, root: u64) {
     // SAFETY: forwarded from this function's contract.
-    unsafe { paging::switch_root(root) };
+    unsafe { paging::switch_root(cpu, root) };
 }
 
 /// Sets `RSP0` of `cpu`, the running one: the stack used when ring-3 code enters

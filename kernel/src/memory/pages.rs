@@ -8,6 +8,8 @@ use super::{Frame, MEMORY, MemoryError, to_usize};
 
 /// Pages cleared in one hold of the memory lock.
 pub(crate) const CLEAR_GROUP: u64 = 64;
+/// Frames given back in one hold of the memory lock.
+const RELEASE_GROUP: usize = 4096;
 
 /// A fixed number of pages, all promised by the frame allocator from the
 /// start. The frames go back when this is dropped, so no page table may still
@@ -116,20 +118,17 @@ impl Pages {
     fn missing(&self) -> u64 {
         self.count - self.frames.len() as u64
     }
-}
 
-impl Drop for Pages {
-    fn drop(&mut self) {
-        #[cfg(feature = "user-page-hooks")]
-        crate::tests::hooks::pages_dropped();
-
+    /// Gives the next [`RELEASE_GROUP`] frames back, and with the last ones the promise,
+    /// of which `missing` frames were never taken. Returns whether all are gone.
+    fn release_group(&mut self, missing: u64) -> bool {
         let mut memory = MEMORY.lock();
         let Some(memory) = memory.as_mut() else {
-            return;
+            return true;
         };
 
-        memory.frames.end_promise(self.count, self.missing());
-        for frame in self.frames.drain(..) {
+        let kept = self.frames.len().saturating_sub(RELEASE_GROUP);
+        for frame in self.frames.drain(kept..) {
             // The allocator refuses only a frame that it did not hand out,
             // and then keeps it out of use (F6).
             #[expect(
@@ -137,6 +136,28 @@ impl Drop for Pages {
                 reason = "a drop cannot act on a refused frame, which stays in use"
             )]
             let _ = memory.frames.free(frame);
+        }
+        if kept > 0 {
+            return false;
+        }
+
+        // The list goes first, so the lists of all objects stay as small as
+        // the number of their frames says (G2).
+        self.frames = Vec::new();
+        memory.frames.end_promise(self.count, missing);
+        true
+    }
+}
+
+impl Drop for Pages {
+    fn drop(&mut self) {
+        #[cfg(feature = "user-page-hooks")]
+        crate::tests::hooks::pages_dropped();
+
+        let missing = self.missing();
+        while !self.release_group(missing) {
+            #[cfg(feature = "test-smp-unmap")]
+            crate::tests::smp_unmap::hold_is_over();
         }
     }
 }

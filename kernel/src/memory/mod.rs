@@ -17,8 +17,8 @@ use crate::arch::paging::PageChange;
 #[cfg(feature = "qemu-test")]
 use crate::arch::paging::UserAccess;
 use crate::arch::paging::{
-    KernelPage, KernelPageTable, MapError, Reclaimed, UserAddress, UserLeaf, UserMapping, UserPage,
-    UserRange, UserSource,
+    KernelPage, KernelPageTable, MapError, Reclaimed, Teardown, UserAddress, UserLeaf, UserMapping,
+    UserPage, UserRange, UserSource,
 };
 use crate::arch::{self, RegionMap};
 use crate::boot::{BootData, MemoryRegionKind};
@@ -89,6 +89,7 @@ impl From<MapError> for abi::AxiomError {
             | MapError::InvalidAddress
             | MapError::AlreadyMapped
             | MapError::LargerMapping
+            | MapError::UnusableTable
             | MapError::NotMapped
             | MapError::KernelMappingsFrozen => Self::InvalidArgument,
             MapError::InUse => Self::Busy,
@@ -104,6 +105,7 @@ impl From<MapError> for MemoryError {
             | MapError::InvalidAddress
             | MapError::AlreadyMapped
             | MapError::LargerMapping
+            | MapError::UnusableTable
             | MapError::NotMapped
             | MapError::KernelMappingsFrozen
             | MapError::InUse => Self::Map(error),
@@ -302,7 +304,7 @@ pub(crate) fn stats() -> Result<MemoryStats, MemoryError> {
 }
 
 /// Hands out one unused physical frame.
-#[cfg(feature = "test-memory")]
+#[cfg(any(feature = "test-memory", feature = "test-smp-unmap"))]
 pub(crate) fn allocate_frame() -> Result<Frame, MemoryError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
@@ -398,9 +400,27 @@ pub(crate) fn create_address_space() -> Result<u64, MemoryError> {
     Ok(root)
 }
 
-/// Destroys an inactive address space and frees its page tables. The owners of
-/// its pages can free them afterward (F2).
+/// Destroys an address space that no CPU uses and frees its page tables, in several
+/// holds of the memory lock. The owners of its pages can free them afterward (F2).
+///
+/// # Panics
+///
+/// If a CPU uses the address space (P7).
 pub(crate) fn destroy_address_space(root: u64) -> Result<Reclaimed, MemoryError> {
+    let mut teardown = forget_address_space(root)?;
+    #[cfg(feature = "test-smp-unmap")]
+    crate::tests::smp_unmap::hold_is_over();
+
+    while !free_page_tables(&mut teardown)? {
+        #[cfg(feature = "test-smp-unmap")]
+        crate::tests::smp_unmap::hold_is_over();
+    }
+    Ok(teardown.reclaimed())
+}
+
+/// Takes `root` out of the live address spaces, so nothing finds a page through it any
+/// more. The caller frees its tables.
+fn forget_address_space(root: u64) -> Result<Teardown, MemoryError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
     let count = memory.space_count;
@@ -410,13 +430,22 @@ pub(crate) fn destroy_address_space(root: u64) -> Result<Reclaimed, MemoryError>
         .and_then(|spaces| spaces.iter().position(|&space| space == root))
         .ok_or(MemoryError::Map(MapError::InvalidAddress))?;
 
-    let reclaimed = memory
-        .page_table
-        .destroy_address_space(root, &mut memory.frames)?;
+    memory.page_table.check_unused(root)?;
     memory.spaces.swap(index, count - 1);
     memory.space_count -= 1;
-    memory.user_pages = memory.user_pages.saturating_sub(reclaimed.pages);
-    Ok(reclaimed)
+    Ok(Teardown::new(root))
+}
+
+/// Frees the next page tables of `teardown`. Returns whether they are all gone.
+fn free_page_tables(teardown: &mut Teardown) -> Result<bool, MemoryError> {
+    let mut memory = MEMORY.lock();
+    let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
+
+    let before = teardown.reclaimed().pages;
+    let is_done = memory.page_table.free_tables(teardown, &mut memory.frames);
+    let unmapped = teardown.reclaimed().pages - before;
+    memory.user_pages = memory.user_pages.saturating_sub(unmapped);
+    Ok(is_done)
 }
 
 /// Root of the kernel's own address space.
@@ -442,24 +471,30 @@ pub(crate) fn user_frame(root: u64, virt: u64) -> Option<u64> {
 /// (the cases with registers).
 #[cfg(feature = "device-hooks")]
 pub(crate) fn user_entry_bits(address: UserAddress) -> Option<u64> {
-    let mut memory = MEMORY.lock();
-    let memory = memory.as_mut()?;
+    let memory = MEMORY.lock();
+    let memory = memory.as_ref()?;
     memory.is_space(address.root).then_some(())?;
     memory.page_table.user_entry_bits(address)
 }
 
-/// Runs `f` on the user page at `virt` in the live address space `root`
+/// Copies from one page at `from`, in a live address space, whether it is present or not
 /// (test kernels).
 #[cfg(feature = "qemu-test")]
-pub(crate) fn with_user_page(
-    root: u64,
-    virt: u64,
-    f: impl FnOnce(&mut [u8; FRAME_BYTES]),
-) -> Option<()> {
+pub(crate) fn peek_user(from: UserAddress, destination: &mut [u8]) -> Option<()> {
+    let memory = MEMORY.lock();
+    let memory = memory.as_ref()?;
+    memory.is_space(from.root).then_some(())?;
+    memory.page_table.peek_user(from, destination)
+}
+
+/// Copies to one page at `to`, in a live address space, whether it is present and
+/// writable or not (test kernels).
+#[cfg(feature = "qemu-test")]
+pub(crate) fn poke_user(to: UserAddress, source: &[u8]) -> Option<()> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut()?;
-    memory.is_space(root).then_some(())?;
-    memory.page_table.user_page_mut(root, virt).map(f)
+    memory.is_space(to.root).then_some(())?;
+    memory.page_table.poke_user(to, source)
 }
 
 /// Whether the live address space shares the required kernel mappings.
@@ -623,12 +658,22 @@ pub(crate) fn change_user_page(address: UserAddress, change: PageChange) -> Opti
     memory.page_table.change_user_page(address, change)
 }
 
-/// Whether the user page at `address`, in a live address space, is marked as
-/// modified (the copy tests).
-#[cfg(feature = "test-user-copy")]
-pub(crate) fn user_page_modified(address: UserAddress) -> Option<bool> {
+/// Gives `work` the page tables and the frames in one hold (the case `smp-unmap`).
+#[cfg(feature = "test-smp-unmap")]
+pub(crate) fn with_page_tables<R>(
+    work: impl FnOnce(&mut KernelPageTable, &mut FrameAllocator) -> R,
+) -> Option<R> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut()?;
+    Some(work(&mut memory.page_table, &mut memory.frames))
+}
+
+/// Whether the user page at `address`, in a live address space, is marked as
+/// modified (the copy tests).
+#[cfg(any(feature = "test-smp-unmap", feature = "test-user-copy"))]
+pub(crate) fn user_page_modified(address: UserAddress) -> Option<bool> {
+    let memory = MEMORY.lock();
+    let memory = memory.as_ref()?;
     memory.is_space(address.root).then_some(())?;
     memory.page_table.user_page_modified(address)
 }

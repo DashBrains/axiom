@@ -314,10 +314,8 @@ fn around_a_round(c: &mut Checks) {
         let mut waiter = Waiter::new(&mut client);
         let scope = scope(flags);
         let store_and_wake = move |value: u32| {
-            crate::memory::with_user_page(space.root, FREE, |page| {
-                page[..4].copy_from_slice(&value.to_le_bytes());
-            })
-            .expect("the page of the word");
+            crate::memory::poke_user(space.address(FREE), &value.to_le_bytes())
+                .expect("the page of the word");
             WOKEN_BY_HOOK.store(wake_as(id, [FREE, 1, flags]));
         };
 

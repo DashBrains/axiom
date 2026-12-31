@@ -18,6 +18,7 @@
 use abi::version::{LEGACY, Version};
 use abi::{AxiomError, Handle, Rights, syscall, user};
 
+use crate::arch::paging::UserAddress;
 #[cfg(feature = "proxy-siblings")]
 use crate::arch::testing::programs;
 use crate::arch::testing::programs::Program;
@@ -793,13 +794,9 @@ impl Proxy {
 /// Copies `bytes` to `virt` in the address space `root`.
 fn write(root: u64, (mut virt, mut bytes): (u64, &[u8])) {
     while !bytes.is_empty() {
-        let within = page_offset(virt);
-        let take = bytes.len().min(to_usize(user::PAGE_SIZE) - within);
+        let take = bytes.len().min(left_in_page(virt));
         let (now, rest) = bytes.split_at(take);
-        memory::with_user_page(root, virt, |page| {
-            page[within..within + take].copy_from_slice(now);
-        })
-        .expect("proxy page mapped");
+        memory::poke_user(UserAddress { root, virt }, now).expect("proxy page mapped");
         virt += take as u64;
         bytes = rest;
     }
@@ -808,13 +805,9 @@ fn write(root: u64, (mut virt, mut bytes): (u64, &[u8])) {
 /// Copies the memory at `virt` in the address space `root` into `out`.
 fn read(root: u64, (mut virt, mut out): (u64, &mut [u8])) {
     while !out.is_empty() {
-        let within = page_offset(virt);
-        let take = out.len().min(to_usize(user::PAGE_SIZE) - within);
+        let take = out.len().min(left_in_page(virt));
         let (now, rest) = out.split_at_mut(take);
-        memory::with_user_page(root, virt, |page| {
-            now.copy_from_slice(&page[within..within + take]);
-        })
-        .expect("proxy page mapped");
+        memory::peek_user(UserAddress { root, virt }, now).expect("proxy page mapped");
         virt += take as u64;
         out = rest;
     }
@@ -829,8 +822,9 @@ fn handle_from(value: u64) -> Handle {
     Handle::from_raw(u32::try_from(value).expect("32-bit handle"))
 }
 
-fn page_offset(virt: u64) -> usize {
-    to_usize(virt % user::PAGE_SIZE)
+/// Bytes from `virt` to the end of its page.
+fn left_in_page(virt: u64) -> usize {
+    to_usize(user::PAGE_SIZE - virt % user::PAGE_SIZE)
 }
 
 /// A deterministic byte pattern.

@@ -62,8 +62,9 @@ cited below.
   supervisor-only, and never changed by the kernel. It aliases all RAM, and
   a normal build uses it (inside `arch::paging`) only to reach page-table
   frames, to initialize a freshly allocated frame before it is mapped (U3),
-  and to copy between user pages and kernel buffers (U7). The kernel never
-  reads or writes user memory through a user address. Initial setup may also
+  and to copy between user pages and kernel buffers (U7). A page that a program can use is
+  reached only with atomic accesses, and no Rust reference to its bytes exists. The kernel
+  never reads or writes user memory through a user address. Initial setup may also
   copy firmware tables through `memory::copy_firmware` once the heap is
   ready. A copy requires continuous coverage by firmware RAM and refuses
   overflow and overlap with other memory kinds or the framebuffer. The same mapping
@@ -86,7 +87,9 @@ cited below.
   permission, and writes them again when the pages get one. Outside a marked
   range the page tables agree with the record. In one, each page has either its
   old or its new state, and the change knows which (G4). If a change finds an
-  entry in neither state, the kernel panics. A user page can be
+  entry in neither state, the kernel panics. A page fault compares both too, outside a
+  marked range. An entry that allows more than its record is a panic, and so is a mapping
+  with some permission and no entry (`objects::page_fault`). Checked by the `smp-unmap` case. A user page can be
   absent. Its entry keeps the frame and the permissions, a software bit marks
   it, and the hardware sees no page. A protect that takes every permission removes
   the entry and the mark, so a pager will need its own record of absent pages. An unmap and the teardown handle absent
@@ -103,6 +106,14 @@ cited below.
 - **P5 — One page-table owner.** `KernelPageTable::active` is `unsafe` and is
   called only from `memory::init` when no other `KernelPageTable` exists. All
   later page-table changes go through the instance stored in `MEMORY`.
+  - The page walker of a CPU reads the tables without that lock, and it sets the accessed and
+    the dirty bit. So `arch::x86_64::paging::entries` changes each entry in one atomic
+    operation, which fails if the walker was faster and then starts again. No bit is lost,
+    and no `&mut` covers a table that a root can reach. The `smp-unmap` case checks this for a
+    change of an entry (`Slot::change`). No check holds it for `fill` and `take`, so only a reader sees a
+    plain load and store there.
+  - An entry of the kernel's own tables that is in use never changes. A new page below one that is
+    no table, or not one that the kernel writes, is refused. Checked by the `smp-unmap` case.
 
 - **P6 — Every address space shares one kernel half.**
   - `create_address_space` copies the kernel's level-4 entries 256–511 into
@@ -116,9 +127,20 @@ cited below.
 - **P7 — Only known roots are activated.** The scheduler loads CR3 only with
   the kernel's own table (for the kernel thread) or the live address space
   of a scheduled thread's process. A process leaves the scheduler before its
-  address space is destroyed (S5), and teardown refuses the active root.
-  A root that is not a page-table frame panics before CR3 is written (the
-  `bad-root` case).
+  address space is destroyed (S5).
+  - A root that is not a page-table frame panics before CR3 is written (the
+    `bad-root` case).
+  - A CPU publishes a root as "loading" before it loads it, and as the one that it has
+    afterward (`cpu_state::Confirmations`). `paging::switch_root` is the only place that
+    loads one after boot. It skips a root that the CPU already uses.
+  - A root is active while any CPU has it or loads it. The kernel looks at both of every CPU
+    before it frees the first page table of an address space. An active root there is a panic
+    that names it, because S5 rules it out. The kernel's own root is refused with an error.
+    Checked by the `smp-unmap` case between each two steps of a load. The test of the
+    crate covers the step between the last two stores.
+  - The root leaves the list of live address spaces in the hold that looks. Later holds free
+    at most 32 page tables each, and the root last. Checked by the `smp-unmap` case between the holds.
+    No check holds that the look and the removal from the list are in the same hold.
 ## Allocator initialization and failure
 
 - **A1 — Boot order.** The x86-64 boot adapter supplies the immutable memory
@@ -679,6 +701,14 @@ the `abi`/`handle-table` host tests check these rules.
   - The copy goes through the physical mapping (P1), one page at a time, and
     marks a written page as accessed and modified. A checked page that is gone
     before its round ends is a broken kernel invariant and panics.
+  - A program can change the memory during the copy. So the kernel reads or writes each byte with
+    one instruction, aligned words with one `rep movsq` and single bytes at the two ends with
+    relaxed atomic accesses (`paging::user_bytes`). The copy is any mix of the old and the new
+    content, and the kernel checks and uses only the copy. Checked by the `smp-unmap` case, where a
+    hook writes in the middle of a copy.
+  - Another CPU can see the words of a copy to a program out of order, and one of them twice. Nothing
+    may depend on the order inside a copy (ADR 0062). No check shows this, and none shows that the bytes at
+    the two ends are read once.
   - File calls and `net_send` keep their device work outside the lock and on
     kernel memory (V5). A call whose effect is output checks its handle and
     buffer again in the round that delivers it. A call that has already
@@ -690,11 +720,22 @@ the `abi`/`handle-table` host tests check these rules.
   (`process::contain_fault`). The handler marks the thread in a hold of
   `OBJECTS`. It allocates nothing, and the thread stops before it would return
   to its program (S4). The same exceptions from CPL 0 stay fatal, and a double
-  fault is always fatal. One page fault does not end the process: the access is
-  in a range that is changing, and the permissions after that change allow it.
-  Then the thread waits for the end of this one change, on its own kernel stack
-  and without a lock, and repeats the instruction. A later change of the same
-  range cannot hide a fault, because the thread waits for a change by its number.
+  fault is always fatal. Two kinds of page fault do not end the process. The first hold of the
+  handler tells them from the others (`objects::page_fault`, ADR 0062).
+  - The access is in a range that is changing, and the permissions after that change allow it.
+    Then the thread waits for the end of this one change, on its own kernel stack
+    and without a lock, and repeats the instruction. It never waits for a later change,
+    because it knows a change by its number.
+  - No change covers the page, and its record and its entry both allow the access. Then
+    only the translation of this CPU was old, or the change is over already. The handler drops
+    the translation of this page, and the thread repeats the instruction. Checked by the
+    `smp-unmap` case, which counts one drop. No check shows that the drop reaches the CPU. The
+    emulator drops the translation at the fault, so a missing `invlpg` would pass.
+
+  Both need an error code with no other bits than present, write, user, and fetch. With any other
+  one, or without the bit for the user, the fault ends the process at once. Checked by the
+  `smp-unmap` case with each bit, and with a reserved bit in an entry.
+
   A fault of one thread ends the whole process, because that thread could hold a
   lock of the program. Checked by the `fault-wait` case, and with a second thread
   of the same process by the `threads` case.
@@ -946,7 +987,9 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   allocation can take a promised frame. Objects can never take the last 1,024
   frames, so page tables and drivers still find some. One address space needs 515
   page tables at most. All objects together hold at most 131,072 frames
-  (512 MiB), which keeps the lists of their frames below 1 MiB of kernel heap.
+  (512 MiB), which keeps the lists of their frames below 1 MiB of kernel heap. An object that
+  goes gives back 4,096 frames in each hold of `MEMORY`. Its list goes before its frames
+  stop to count.
 - **G3 — Each address is free, reserved, or in one mapping.** `MappingTable`
   holds the ranges of one address space, 256 at most, in order and without
   overlap. Every range lies inside the limits of the address space, which the
@@ -963,6 +1006,9 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
     records, references, and page tables it needs, and marks the range. The mark
     has a number and the permissions after the change, which are none for an
     unmap.
+  - The page tables are the longest part of that hold, at most 514. They stay in it because the
+    hold is below the limit of ADR 0062. A split would need a promise of their frames first, so
+    that a refusal for a missing frame still has no effect.
   - It then changes at most 512 page-table entries in each hold. An unmap makes
     every CPU forget the old translations in the hold that clears the entries.
     `arch::x86_64::paging::forget_translations` is the one place that does this,
@@ -1059,7 +1105,8 @@ rules.
 - **S5 — A process is taken apart after its threads have stopped.** The end of a
   process marks them, also when its last handle goes. The address space and the handles go only when no
   thread is left, so CR3 never points at a destroyed
-  address space. Checked by the `sched` case (kills of a runnable spinner and
+  address space. The kernel looks at the published roots of every CPU before it frees the page
+  tables (P7). Checked by the `sched` case (kills of a runnable spinner and
   of a blocked sleeper return every count to baseline) and by the `stop` case.
 - **S6 — Every wait has one form, and blocked threads are not scheduled.**
   A thread waits only in the loop of `objects::wait`.

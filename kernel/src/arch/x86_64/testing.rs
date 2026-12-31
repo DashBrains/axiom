@@ -13,6 +13,13 @@ pub(crate) fn verify_interrupt_timer() {
     super::interrupts::verify_timer();
 }
 
+/// The access that a page fault of a program needed, by its raw error code. `None` if it
+/// ends the program without a look at the page tables.
+#[cfg(feature = "test-smp-unmap")]
+pub(crate) const fn needed_access(error: u64) -> Option<abi::memory::Permissions> {
+    super::interrupts::needed_access(error)
+}
+
 /// Lets every interrupt handler that returns run once, on this CPU. Returns their
 /// vectors.
 #[cfg(all(feature = "test-smp-lock", debug_assertions))]
@@ -197,6 +204,6 @@ pub(crate) fn overflow_stack() -> ! {
 pub(crate) fn activate_bad_root() -> ! {
     // SAFETY: the root is not frame-aligned, so `switch_root` refuses it
     // before writing CR3.
-    unsafe { super::switch_address_space(0x1001) };
+    unsafe { super::switch_address_space(super::cpu_index(), 0x1001) };
     unreachable!("switch_root returned from a root that is not a frame");
 }

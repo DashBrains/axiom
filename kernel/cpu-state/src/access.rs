@@ -141,6 +141,13 @@ impl Confirmations {
         Request { number, cpus }
     }
 
+    /// Whether this one CPU has published the root, as the one that it has or loads.
+    pub fn can_use(&self, asked: RootOn) -> bool {
+        let RootOn { cpu, root } = asked;
+        assert_root(root);
+        self.cpus.get(cpu).can_use(root)
+    }
+
     /// Whether any CPU can use `root`. Its tables can go only if none does.
     #[must_use]
     pub fn is_used(&self, root: u64) -> bool {

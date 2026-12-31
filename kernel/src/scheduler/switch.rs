@@ -146,8 +146,9 @@ pub(super) fn perform(switch: Switch) {
     // SAFETY: `root` is the kernel's table or the live address space of the
     // thread's process: a live thread keeps its process, and with it the
     // address space (S5), and every address space shares the
-    // kernel half (P6), so this code stays mapped.
-    unsafe { arch::switch_address_space(root) };
+    // kernel half (P6), so this code stays mapped. `choose` has read the index of
+    // this CPU, and interrupts were off since.
+    unsafe { arch::switch_address_space(cpu, root) };
 
     cpu::of(cpu).set_running(to, process);
     if let Some(cell) = SWITCH_INS.get(to) {
