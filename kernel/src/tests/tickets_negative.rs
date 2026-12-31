@@ -862,12 +862,17 @@ fn trap_matrix_foreign_and_native() {
     }
 }
 
-/// `int1` raises a debug trap behind it. QEMU 8.2.2 takes it for an invalid
-/// instruction, at its own address.
+/// `int1` raises a debug trap (vector 1) behind it. QEMU 8.2.2 takes it for an
+/// invalid instruction (vector 6), at its own address.
 fn is_int1(report: &FaultReport, trap: u64, next: u64) -> bool {
-    let seen = (report.event, report.class, report.instruction);
+    let seen = (
+        report.event,
+        report.class,
+        report.detail,
+        report.instruction,
+    );
 
-    seen == (EVENT_FAULT, 6, next) || seen == (EVENT_FAULT, 3, trap)
+    seen == (EVENT_FAULT, 6, 1, next) || seen == (EVENT_FAULT, 3, 6, trap)
 }
 
 fn check_foreign_trap(kind: TrapKind, mode: TrapMode) {
@@ -914,6 +919,7 @@ fn check_foreign_trap(kind: TrapKind, mode: TrapMode) {
     if mode == TrapMode::MovSs
         && report.event == EVENT_FAULT
         && report.class == 6
+        && report.detail == 1
         && report.instruction == trap_addr
     {
         assert_eq!(
@@ -974,8 +980,13 @@ fn check_foreign_trap(kind: TrapKind, mode: TrapMode) {
         }
         TrapKind::Int3 => {
             assert_eq!(
-                (report.event, report.class, report.instruction),
-                (EVENT_FAULT, 6, next_addr),
+                (
+                    report.event,
+                    report.class,
+                    report.detail,
+                    report.instruction
+                ),
+                (EVENT_FAULT, 6, 3, next_addr),
                 "foreign int3 ({mode:?})"
             );
         }
@@ -1051,7 +1062,7 @@ fn check_native_trap(kind: TrapKind, mode: TrapMode) {
         Ok(0)
     );
     let (bp, _) = receive_ready(&mut monitor, port);
-    assert_eq!((bp.event, bp.class), (EVENT_FAULT, 6));
+    assert_eq!((bp.event, bp.class, bp.detail), (EVENT_FAULT, 6, 3));
 
     let ports_before = objects::stats().live(ObjectKind::FaultPort);
     let regs = trap_registers(
@@ -1068,6 +1079,7 @@ fn check_native_trap(kind: TrapKind, mode: TrapMode) {
     if mode == TrapMode::MovSs
         && report.event == EVENT_FAULT
         && report.class == 6
+        && report.detail == 1
         && report.instruction == trap_addr
     {
         assert_eq!(
@@ -1130,8 +1142,14 @@ fn check_native_trap(kind: TrapKind, mode: TrapMode) {
         TrapKind::Int3 => {
             assert_eq!(objects::stats().live(ObjectKind::FaultPort), ports_before);
             assert_eq!(
-                (report.event, report.class, report.instruction),
-                (EVENT_FAULT, 6, next_addr)
+                (
+                    report.event,
+                    report.class,
+                    report.detail,
+                    report.instruction
+                ),
+                (EVENT_FAULT, 6, 3, next_addr),
+                "native int3 ({mode:?})"
             );
         }
         TrapKind::Int1 => {
