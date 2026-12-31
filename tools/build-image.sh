@@ -154,6 +154,10 @@ case "$suffix" in
         packages+=(user-threadtest)
         programs+=(user-threadtest)
         ;;
+    -test-waitset)
+        packages+=(user-threadtest)
+        programs+=(user-wait-sets)
+        ;;
     -test-tls)
         packages+=(user-threadtest)
         programs+=(user-tls-mixed user-tls-zeros user-tls-pages)

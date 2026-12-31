@@ -16,6 +16,7 @@ members = [
     "kernel/mapping-table",
     "kernel/message-queue",
     "kernel/object-arena",
+    "kernel/wait-set",
     "protocols/kernel-abi",
     "protocols/network",
     "protocols/wire",

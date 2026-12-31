@@ -42,6 +42,7 @@ mod sync;
 pub mod thread;
 mod thread_local;
 mod threads;
+mod wait_set;
 pub use atomic::*;
 pub use deadline::*;
 pub use devices::*;
@@ -50,6 +51,7 @@ pub use objects::*;
 pub use service::*;
 pub use sync::{Condvar, Mutex, MutexGuard, Once, WaitOutcome};
 pub use threads::*;
+pub use wait_set::{Event, Interest, WaitEntry, WaitSet};
 
 use core::arch::{asm, naked_asm};
 use core::cell::UnsafeCell;

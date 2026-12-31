@@ -29,7 +29,7 @@ fail() {
 # with "Source layout" in docs/ARCHITECTURE.md.
 allowed_in() {
     case "$1" in
-        kernel) echo "src acpi-tables boot-handoff fault-port handle-table loader mapping-table object-arena message-queue cmos-rtc" ;;
+        kernel) echo "src acpi-tables boot-handoff fault-port handle-table loader mapping-table object-arena wait-set message-queue cmos-rtc" ;;
         system) echo "supervisor process filesystem networking identity device-manager logging shell utilities linux" ;;
         drivers) echo "storage network usb display virtio" ;;
         runtime) echo "native targets libc posix" ;;

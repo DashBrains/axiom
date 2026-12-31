@@ -23,6 +23,7 @@ mod record;
 pub mod start;
 pub mod thread;
 pub mod version;
+pub mod wait_set;
 
 /// An opaque handle: bits 0–15 hold a slot index, bits 16–31 the slot's
 /// generation. Generation 0 is never issued, so the raw value 0 is never a
@@ -170,6 +171,8 @@ pub enum ObjectKind {
     Directory = 9,
     /// The network device: raw Ethernet frames in and out.
     NetDevice = 10,
+    /// A set of objects to wait for together ([`crate::wait_set`]).
+    WaitSet = 24,
     /// The list of all devices, from which they are assigned
     /// ([`crate::device`]).
     DevicesRoot = 30,
@@ -178,7 +181,7 @@ pub enum ObjectKind {
 }
 
 impl ObjectKind {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Task,
         Self::Channel,
         Self::MemoryRegion,
@@ -189,6 +192,7 @@ impl ObjectKind {
         Self::File,
         Self::Directory,
         Self::NetDevice,
+        Self::WaitSet,
         Self::DevicesRoot,
         Self::Device,
     ];
@@ -205,6 +209,7 @@ impl ObjectKind {
             8 => Some(Self::File),
             9 => Some(Self::Directory),
             10 => Some(Self::NetDevice),
+            24 => Some(Self::WaitSet),
             30 => Some(Self::DevicesRoot),
             31 => Some(Self::Device),
             _ => None,
@@ -224,8 +229,9 @@ impl ObjectKind {
             Self::File => 7,
             Self::Directory => 8,
             Self::NetDevice => 9,
-            Self::DevicesRoot => 10,
-            Self::Device => 11,
+            Self::WaitSet => 10,
+            Self::DevicesRoot => 11,
+            Self::Device => 12,
         }
     }
 }
@@ -663,6 +669,33 @@ pub mod syscall {
     /// an object without conditions, `Unsupported` for a condition that the
     /// object does not have, and `InvalidArgument` for the calling thread itself.
     pub const OBJECT_WAIT: u64 = PROVISIONAL + 37;
+    /// `wait_set_create(capacity, flags)`: returns a handle to a new wait set
+    /// with room for `capacity` entries, from 1 to
+    /// [`crate::wait_set::MAX_CAPACITY`], and with [`crate::wait_set::RIGHTS`].
+    /// `flags` is 0. The memory for all entries is taken here, so `OutOfMemory`
+    /// also for more than [`crate::wait_set::PROCESS_ENTRIES`] in one process.
+    pub const WAIT_SET_CREATE: u64 = PROVISIONAL + 38;
+    /// `wait_set_add(set, pointer)`: adds the object in the
+    /// [`crate::wait_set::SetEntry`] record and returns the number of the entry,
+    /// which the set never gives out again (the set needs `WRITE`). Each
+    /// condition needs the right that it needs for `object_wait`. The network
+    /// device has [`crate::conditions::Conditions::READABLE`] here. The entry goes
+    /// with its handle, without a report. `OutOfMemory` if the set is full or has
+    /// [`crate::wait_set::OBJECT_ENTRIES`] for the object.
+    pub const WAIT_SET_ADD: u64 = PROVISIONAL + 39;
+    /// `wait_set_change(set, entry, pointer)`: replaces everything in an entry
+    /// except its handle, which has to be the same, and arms it (the set needs
+    /// `WRITE`). `NotFound` if there is no such entry.
+    pub const WAIT_SET_CHANGE: u64 = PROVISIONAL + 40;
+    /// `wait_set_remove(set, entry)`: removes an entry (the set needs `WRITE`).
+    /// `NotFound` if there is no such entry.
+    pub const WAIT_SET_REMOVE: u64 = PROVISIONAL + 41;
+    /// `wait_set_wait(set, pointer, count, deadline)`: blocks until an entry has a
+    /// condition that holds, writes a [`crate::wait_set::SetEvent`] for at most
+    /// `count` of them, from 1 to [`crate::wait_set::MAX_EVENTS`], and returns
+    /// their number (the set needs `READ`). They are returned also after the
+    /// deadline (see [`crate::clock`]).
+    pub const WAIT_SET_WAIT: u64 = PROVISIONAL + 42;
     /// Largest `length` accepted by `random`.
     pub const MAX_RANDOM: u64 = 256;
     /// Largest `length` accepted by `write` and `read`.
@@ -1291,6 +1324,16 @@ mod tests {
         assert_eq!([syscall::CLOCK_READ, syscall::CLOCK_INFO], [97, 98]);
         assert_eq!([syscall::ATOMIC_WAIT, syscall::ATOMIC_WAKE], [99, 100]);
         assert_eq!(syscall::OBJECT_WAIT, 101);
+        assert_eq!(
+            [
+                syscall::WAIT_SET_CREATE,
+                syscall::WAIT_SET_ADD,
+                syscall::WAIT_SET_CHANGE,
+                syscall::WAIT_SET_REMOVE,
+                syscall::WAIT_SET_WAIT,
+            ],
+            [102, 103, 104, 105, 106]
+        );
         assert_eq!(syscall::MAX_RANDOM, 256);
         assert_eq!(syscall::VECTOR, 0x80);
         assert_eq!(syscall::STATUS_OK, 0);
@@ -1360,9 +1403,9 @@ mod tests {
         for retired in RETIRED {
             assert!(!numbers.contains(&retired), "{retired} is used again");
         }
-        assert_eq!(numbers.len(), 57);
+        assert_eq!(numbers.len(), 62);
         assert_eq!(numbers.first(), Some(&syscall::WRITE));
-        assert_eq!(numbers.last(), Some(&syscall::OBJECT_WAIT));
+        assert_eq!(numbers.last(), Some(&syscall::WAIT_SET_WAIT));
     }
 
     #[test]
@@ -1410,11 +1453,17 @@ mod tests {
 
         assert_eq!(ObjectKind::from_u8(0), None);
         assert_eq!(ObjectKind::from_u8(11), None);
+        assert_eq!(ObjectKind::from_u8(23), None);
+        assert_eq!(ObjectKind::from_u8(25), None);
         assert_eq!(ObjectKind::from_u8(29), None);
         assert_eq!(ObjectKind::from_u8(32), None);
         assert_eq!(
-            [ObjectKind::DevicesRoot as u8, ObjectKind::Device as u8],
-            [30, 31]
+            [
+                ObjectKind::WaitSet as u8,
+                ObjectKind::DevicesRoot as u8,
+                ObjectKind::Device as u8,
+            ],
+            [24, 30, 31]
         );
     }
 

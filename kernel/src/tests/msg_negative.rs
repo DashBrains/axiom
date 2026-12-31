@@ -247,7 +247,9 @@ fn waits(c: &mut Checks) {
 
     let boot = objects::boot_handles().expect("boot handles");
     let net = objects::with_objects(|arena, handles| {
-        let id = arena.insert(Object::NetDevice).expect("an object");
+        let id = arena
+            .insert(Object::NetDevice(wait_set::Watchers::EMPTY))
+            .expect("an object");
         handles
             .insert(Access::new(ObjectKind::NetDevice, READ | COPY), id)
             .expect("a handle")

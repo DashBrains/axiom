@@ -4,7 +4,7 @@
 //! The scheduler records the running process here on every switch. Syscalls run
 //! on the thread's own kernel stack and are never preempted (S1). `read`,
 //! `sleep`, `wait`, `receive`, `wait_any`, `object_wait`, `channel_call`,
-//! `thread_wait`, `device_wait`, and `atomic_wait` can block. A call with a
+//! `thread_wait`, `device_wait`, `atomic_wait`, and `wait_set_wait` can block. A call with a
 //! buffer can also wait for an absent page. A thread releases its locks before it
 //! waits or gives up the CPU (S2).
 
@@ -35,12 +35,14 @@ mod object_wait;
 mod process;
 mod threads;
 mod user_memory;
+mod wait_set;
 
 /// Closes a handle as another thread of `process` would (the copy tests).
 #[cfg(any(
     feature = "test-user-copy",
     feature = "test-stop",
-    feature = "test-msg-call"
+    feature = "test-msg-call",
+    feature = "test-waitset"
 ))]
 pub(crate) use handles::close as close_handle;
 
@@ -184,6 +186,11 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, Ca
         syscall::ATOMIC_WAIT => atomic::wait(process, arg0, arg1, arg2, arg3),
         syscall::ATOMIC_WAKE => atomic::wake(process, arg0, arg1, arg2),
         syscall::OBJECT_WAIT => object_wait::wait(process, [arg0, arg1, arg2]),
+        syscall::WAIT_SET_CREATE => Ok(wait_set::create(process, arg0, arg1)?),
+        syscall::WAIT_SET_ADD => wait_set::add(process, arg0, arg1),
+        syscall::WAIT_SET_CHANGE => wait_set::change(process, (arg0, arg1), arg2),
+        syscall::WAIT_SET_REMOVE => Ok(wait_set::remove(process, arg0, arg1)?),
+        syscall::WAIT_SET_WAIT => wait_set::wait(process, [arg0, arg1, arg2, arg3]),
         _ => Err(AxiomError::InvalidArgument.into()),
     }
 }

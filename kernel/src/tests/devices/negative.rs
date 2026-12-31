@@ -12,6 +12,7 @@
 use abi::channel::FOREVER;
 use abi::conditions::Conditions;
 use abi::device::{DeviceState, ROOT_RIGHTS};
+use abi::wait_set::SetEntry;
 use abi::{AxiomError, Handle, Rights, syscall, user, version};
 use alloc::vec::Vec;
 
@@ -179,6 +180,22 @@ fn information(c: &mut Checks, disks: Disks) {
         [0, 1, u64::from(u32::MAX)].map(|index| call(device, index, RECORD)),
         [Ok(0), Err(MISSING), Err(MISSING)],
     );
+
+    let set = p.call(syscall::WAIT_SET_CREATE, [1, 0, 0, 0, 0]);
+    let set = set.expect("wait_set_create");
+    let settled = Conditions::SETTLED.bits();
+    let added = [(list, settled), (device, settled), (device, 0)].map(|(object, conditions)| {
+        let entry = SetEntry {
+            handle: raw(object),
+            conditions,
+            ..SetEntry::default()
+        };
+        p.write(DATA, &entry.encode());
+        p.call(syscall::WAIT_SET_ADD, [set, DATA, 0, 0, 0])
+    });
+    let unsupported = Err(AxiomError::Unsupported);
+    c.check("no wait set watches a device yet, or ever the root")
+        .equals(added, [Err(KIND), unsupported, unsupported]);
 
     c.check("an output that cannot be supplied").equals(
         [list, device].map(|source| info_without_page(&mut p, (source, 0), |_| ())),

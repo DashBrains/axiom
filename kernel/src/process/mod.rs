@@ -19,6 +19,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use abi::conditions::Conditions;
 use abi::memory::Permissions;
 use abi::process::{ExitStatus, MAX_ARGS, MAX_GRANTS, PROCESS_RIGHTS};
 use abi::version::{self, Version};
@@ -26,6 +27,7 @@ use abi::{AxiomError, Handle, ObjectKind, Rights};
 use elf_check::LoadPlan;
 use handle_table::{Access, HandleTable};
 use object_arena::ObjectId;
+use wait_set::Watchers;
 
 use crate::arch::user::{UserEntry, UserFault};
 #[cfg(feature = "qemu-test")]
@@ -35,7 +37,7 @@ use crate::objects::address_space::{self, AddressSpace, Fault};
 use crate::objects::reaper::{self, Teardown};
 use crate::objects::{
     self, Delegation, HandleRef, Object, ObjectArena, PROCESS_HANDLES, PROCESS_THREADS, Process,
-    ProcessHandles, ProcessState, Thread, ThreadLife, arena_error, drop_reference,
+    ProcessHandles, ProcessState, Thread, ThreadLife, arena_error, conditions, drop_reference,
     has_console_reader,
 };
 use crate::scheduler::{self, NewThread, ThreadEnd, ThreadSet};
@@ -291,6 +293,7 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             state: ThreadLife::Created,
             label: thread_label,
             waiters: ThreadSet::EMPTY,
+            watchers: Watchers::EMPTY,
             call: None,
             word: None,
         })?;
@@ -308,7 +311,9 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             version: image.version(),
             label: process_label,
             waiters: ThreadSet::EMPTY,
+            watchers: Watchers::EMPTY,
             reads_console: false,
+            set_entries: 0,
             teardown: Teardown::default(),
         })?;
         let process = registration
@@ -499,6 +504,7 @@ pub(crate) fn create_thread(arena: &mut ObjectArena, id: ObjectId) -> Result<Obj
             state: ThreadLife::Created,
             label,
             waiters: ThreadSet::EMPTY,
+            watchers: Watchers::EMPTY,
             call: None,
             word: None,
         })?;
@@ -643,14 +649,14 @@ pub(crate) fn forget_thread(
     id: ObjectId,
     (thread, end): (ObjectId, ThreadEnd),
 ) {
-    if let Ok(thread) = thread_mut(arena, thread) {
+    if let Ok(stopped) = thread_mut(arena, thread) {
         assert!(
-            thread.call.is_none() && thread.word.is_none(),
+            stopped.call.is_none() && stopped.word.is_none(),
             "a thread stopped inside a call"
         );
-        thread.state = ThreadLife::Stopped(end);
-        scheduler::wake(core::mem::take(&mut thread.waiters));
+        stopped.state = ThreadLife::Stopped(end);
     }
+    conditions::changed(arena, thread, Conditions::SETTLED);
     if let Ok(process) = process_mut(arena, id)
         && let Some(entry) = process
             .threads
@@ -750,9 +756,11 @@ pub(crate) const fn check_can_leave(kind: ObjectKind) -> Result<(), AxiomError> 
         | ObjectKind::NetDevice
         | ObjectKind::DevicesRoot
         | ObjectKind::Device => Ok(()),
-        ObjectKind::Task | ObjectKind::Process | ObjectKind::Thread | ObjectKind::AddressSpace => {
-            Err(AxiomError::Unsupported)
-        }
+        ObjectKind::Task
+        | ObjectKind::Process
+        | ObjectKind::Thread
+        | ObjectKind::AddressSpace
+        | ObjectKind::WaitSet => Err(AxiomError::Unsupported),
     }
 }
 
@@ -1157,7 +1165,7 @@ pub(crate) fn is_live(id: ObjectId) -> bool {
 pub(crate) fn close_in(process: Handle, handle: Handle) -> Result<(), AxiomError> {
     let released = with_process(process, Rights::ADMIN, |arena, _, pid| {
         with_handles_taken(arena, pid, |arena, handles| {
-            objects::close_handle(arena, handles, handle, None)
+            objects::close_handle(arena, handles, handle, Some(pid))
         })
     })?;
     released.finish();
