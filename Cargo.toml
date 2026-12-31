@@ -9,6 +9,7 @@ members = [
     "kernel/acpi-tables",
     "kernel/boot-handoff",
     "kernel/cmos-rtc",
+    "kernel/cpu-state",
     "kernel/handle-table",
     "kernel/loader",
     "kernel/loader/core",

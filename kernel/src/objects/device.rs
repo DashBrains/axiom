@@ -32,7 +32,7 @@ use super::{
 };
 use crate::console::println;
 use crate::devices::registry::{self, AssignError, OwnerError, Refusal, Settled, UseError};
-use crate::scheduler::ThreadSet;
+use crate::scheduler::{self, ThreadSet};
 
 pub(crate) struct Device {
     pub address: pci::Address,
@@ -60,6 +60,7 @@ pub(crate) fn assign(
         Ok(object)
     })
     .map_err(assign_error)?;
+    scheduler::work_for_kernel_thread();
 
     assigned.ok_or(AxiomError::OutOfMemory)
 }
@@ -132,12 +133,13 @@ pub(crate) fn start(arena: &ObjectArena, id: ObjectId, driver: ObjectId) -> Resu
 pub(crate) fn stop(arena: &ObjectArena, id: ObjectId) -> Result<(), AxiomError> {
     let device = arena.get(id).map_err(arena_error)?.as_device()?;
     registry::stop(device.address, id);
+    scheduler::work_for_kernel_thread();
     Ok(())
 }
 
 /// Does the same for one of the devices that the process `driver` uses. Its last
 /// thread has stopped, so it cannot start another one. Returns whether there was
-/// one.
+/// one. The reaper calls it, so the kernel thread is running already.
 pub(super) fn stop_one_of(driver: ObjectId) -> bool {
     registry::stop_one_of(driver)
 }
@@ -186,7 +188,11 @@ pub(super) fn drop_last_handle(arena: &ObjectArena, id: ObjectId) -> bool {
         return false;
     };
 
-    arena.references(id) == Ok(1) && registry::abandon(device.address, id)
+    let is_stopping = arena.references(id) == Ok(1) && registry::abandon(device.address, id);
+    if is_stopping {
+        scheduler::work_for_kernel_thread();
+    }
+    is_stopping
 }
 
 /// Whether a device has a step to do now. One that waits for a tick is no work,

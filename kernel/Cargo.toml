@@ -27,6 +27,7 @@ message-queue = { path = "message-queue" }
 mapping-table = { path = "mapping-table" }
 wait-set = { path = "wait-set" }
 cmos-rtc = { path = "cmos-rtc" }
+cpu-state = { path = "cpu-state" }
 pci = { path = "../system/device-manager/pci" }
 virtio-blk = { path = "../drivers/storage/virtio-blk" }
 virtio-core = { path = "../drivers/virtio/core" }
@@ -130,6 +131,8 @@ test-udev-stop = ["thread-hooks", "proxy-siblings", "device-hooks"]
 test-udev-restart = ["thread-hooks", "proxy-siblings", "device-hooks"]
 test-futex = ["thread-hooks", "proxy-siblings"]
 test-smp-lock = ["thread-hooks"]
+test-cpu-data = ["qemu-test"]
+test-smp-ipc = ["thread-hooks", "proxy-siblings"]
 test-waitset = ["thread-hooks", "proxy-siblings"]
 test-timers = ["thread-hooks", "proxy-siblings"]
 test-delegate-end = ["thread-hooks", "proxy-siblings"]

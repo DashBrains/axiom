@@ -16,6 +16,7 @@ pub(super) mod message_interrupts;
 pub(crate) mod paging;
 pub(super) mod pci_config;
 mod pic;
+mod protection;
 #[cfg(feature = "qemu-test")]
 mod qemu;
 pub(crate) mod serial;
@@ -33,6 +34,7 @@ use x86_64::instructions::tables::lidt;
 use x86_64::structures::DescriptorTablePointer;
 
 pub(crate) use calibration::TICK_HZ;
+pub(crate) use gdt::cpu_index;
 pub(crate) use interrupts::{firmware_ranges, start_interrupts};
 pub(crate) use vector::SaveArea;
 
@@ -41,12 +43,15 @@ pub(crate) use vector::SaveArea;
 pub(crate) const HAS_COHERENT_DEVICES: bool = true;
 
 /// Installs the GDT/TSS and the IDT (exceptions and IRQ vectors), with
-/// interrupts disabled, and enables x87 and SSE for programs. Call once, early
-/// in boot.
+/// interrupts disabled, sets write protection and the memory types, and enables
+/// x87 and SSE for programs. Call once, early in boot.
 pub(crate) fn init() {
     cpu_interrupts::disable();
+    #[cfg(feature = "test-cpu-data")]
+    testing::cpu_data::before_init();
     gdt::init();
     interrupts::init();
+    protection::init();
     vector::init();
 }
 
@@ -69,12 +74,14 @@ pub(crate) unsafe fn switch_address_space(root: u64) {
     unsafe { paging::switch_root(root) };
 }
 
-/// Sets `RSP0`, the stack used when ring-3 code enters the kernel.
+/// Sets `RSP0` of the running CPU, the stack used when ring-3 code enters the
+/// kernel.
 ///
 /// # Safety
 ///
 /// `top` must be the 16-byte-aligned top of a mapped kernel stack used for
-/// nothing else, and no ring-3 code may be running.
+/// nothing else, this CPU may not be running ring-3 code, and interrupts must be
+/// masked.
 pub(crate) unsafe fn set_kernel_entry_stack(top: u64) {
     // SAFETY: forwarded from this function's contract.
     unsafe { gdt::set_kernel_entry_stack(top) };

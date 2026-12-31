@@ -9,14 +9,15 @@
 //! | `boot::kernel_main` | Boot entry, once | Before the heap exists |
 //! | `memory::copy_firmware`, `memory::mmio::map` | Interrupt setup | IRQs masked, heap ready |
 //! | `console::receive_interrupt` | Boot drain after unmasking the serial pin | CPU IRQs masked |
-//! | `scheduler::clock::tick`, then `scheduler::task::wake` | Timer IRQ | IRQs masked |
+//! | `scheduler::clock::tick`, then `scheduler::task::wake` | Timer IRQ of the boot CPU | IRQs masked |
 //! | `scheduler::charge_tick`, then `scheduler::preempt` | Timer IRQ that interrupted user code | IRQs masked, IRQ acknowledged |
-//! | `console::receive_interrupt`, then `scheduler::task::wake` | Serial IRQ | IRQs masked |
-//! | `scheduler::task::wake` | Bound device message IRQ | IRQs masked |
+//! | `console::receive_interrupt`, then `scheduler::task::wake` and `scheduler::wake_one_cpu` | Serial IRQ | IRQs masked |
+//! | `scheduler::task::wake`, then `scheduler::wake_one_cpu` | Bound device message IRQ | IRQs masked |
 //! | `syscall::handle` | System call entry from user mode | IRQs enabled, on the thread's kernel stack |
 //! | `process::page_fault` | Page fault taken in user mode | IRQs enabled, on the thread's kernel stack |
 //! | `process::contain_fault` | Any other fault taken in user mode | IRQs masked, no lock held |
-//! | `scheduler::stop_if_marked` | Every entry to user mode, directly before it | IRQs masked, no lock held |
+//! | `scheduler::begin_first_turn` | First code of a new thread, on its stack | IRQs masked, no lock held |
+//! | `scheduler::stop_if_marked` | Every other entry to user mode, directly before it | IRQs masked, no lock held |
 //! | `console::force_write_fmt`, or a panic | Fault taken in the kernel | Any |
 //!
 //! The initial ARM64 kernel uses only emergency serial, exception and test
@@ -49,9 +50,14 @@ compile_error!("the kernel has no architecture backend for this target");
 pub(crate) use self::machine::boot::RegionMap;
 
 /// Boot calls this once, before the heap. It masks IRQs, sets up privileged
-/// execution, and leaves IRQs masked.
+/// execution, write protection and memory types, and leaves IRQs masked.
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::init;
+
+/// The index of the running CPU, which is right until the thread gives up the CPU. It
+/// takes no lock and is right in every handler. Before `init` it is the boot CPU.
+#[cfg(target_arch = "x86_64")]
+pub(crate) use self::machine::cpu_index;
 
 /// Set and read local IRQ state. The calls take no lock, allocate nothing, and
 /// do not nest as a save-and-restore pair. A caller that restores the state

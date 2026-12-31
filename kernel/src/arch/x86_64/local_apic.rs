@@ -1,4 +1,5 @@
-//! Boot CPU local APIC register access in xAPIC mode.
+//! Local APIC register access in xAPIC mode. The registers of every CPU have the same
+//! address, and each CPU reaches its own.
 
 mod config;
 
@@ -22,7 +23,11 @@ const ISR: usize = 0x100;
 const IRR: usize = 0x200;
 const ESR: usize = 0x280;
 const CMCI: usize = 0x2f0;
-#[cfg(any(feature = "test-apic", feature = "test-smp-lock"))]
+#[cfg(any(
+    feature = "test-apic",
+    feature = "test-smp-lock",
+    feature = "test-smp-ipc"
+))]
 const ICR: usize = 0x300;
 const LVT_TIMER: usize = 0x320;
 const LVT_THERMAL: usize = 0x330;
@@ -51,7 +56,6 @@ const LVT_REGISTERS: [usize; 7] = [
 pub(super) struct LocalApic {
     registers: MmioRegion,
     pub(super) physical: u64,
-    pub(super) id: u8,
     lvt_count: usize,
 }
 
@@ -71,15 +75,18 @@ impl LocalApic {
         })?;
 
         let registers = map_controller(physical)?;
-        let id = config::controller_id(registers.read32(ID)).ok_or(InterruptError::BadApicId)?;
         let lvt_count = config::lvt_count(registers.read32(VERSION), LVT_REGISTERS.len())
             .ok_or(InterruptError::BadControllerPage)?;
         Ok(Self {
             registers,
             physical,
-            id,
             lvt_count,
         })
+    }
+
+    /// The ID of the local APIC of the running CPU.
+    pub(super) fn id(&self) -> Result<u8, InterruptError> {
+        config::controller_id(self.registers.read32(ID)).ok_or(InterruptError::BadApicId)
     }
 
     pub(super) fn prepare(&self) {
@@ -145,6 +152,18 @@ impl LocalApic {
         self.registers.write32(INITIAL_COUNT, count);
     }
 
+    #[cfg(feature = "test-smp-ipc")]
+    pub(super) fn mask_timer(&self) {
+        self.registers
+            .write32(LVT_TIMER, MASKED | PERIODIC | u32::from(TIMER_VECTOR));
+    }
+
+    #[cfg(feature = "test-smp-ipc")]
+    pub(super) fn unmask_timer(&self) {
+        self.registers
+            .write32(LVT_TIMER, PERIODIC | u32::from(TIMER_VECTOR));
+    }
+
     #[cfg(feature = "test-apic")]
     pub(super) fn seed_extint(&self) {
         self.registers.write32(LVT_LINT0, 7 << 8);
@@ -155,14 +174,22 @@ impl LocalApic {
         assert_eq!(self.registers.read32(LVT_LINT0), MASKED_ENTRY);
     }
 
-    #[cfg(any(feature = "test-apic", feature = "test-smp-lock"))]
+    #[cfg(any(
+        feature = "test-apic",
+        feature = "test-smp-lock",
+        feature = "test-smp-ipc"
+    ))]
     pub(super) fn send_to_self(&self, vector: u8) {
         const DELIVERY_PENDING: u32 = 1 << 12;
         self.registers.write32(ICR, (1 << 18) | u32::from(vector));
         assert!((0..100_000).any(|_| self.registers.read32(ICR) & DELIVERY_PENDING == 0));
     }
 
-    #[cfg(any(feature = "test-apic", feature = "test-smp-lock"))]
+    #[cfg(any(
+        feature = "test-apic",
+        feature = "test-smp-lock",
+        feature = "test-smp-ipc"
+    ))]
     pub(super) fn pending(&self, vector: u8) -> bool {
         let bank = usize::from(vector / 32);
         self.registers.read32(IRR + 0x10 * bank) & (1 << (vector % 32)) != 0

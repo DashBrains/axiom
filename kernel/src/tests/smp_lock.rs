@@ -17,9 +17,10 @@ use abi::Rights;
 
 use super::hooks;
 use super::proxy::Proxy;
+use super::read_step;
 #[cfg(debug_assertions)]
 use crate::arch;
-use crate::console::{self, println};
+use crate::console::println;
 use crate::scheduler::{self, Block};
 use crate::synchronization::{Lock, LockName};
 use crate::{memory, objects};
@@ -28,8 +29,7 @@ static EARLY: Lock<()> = Lock::new(LockName::Net, ());
 static LATE: Lock<()> = Lock::new(LockName::Test, ());
 
 pub(super) fn run() {
-    println!("test smp-lock: which step?");
-    match read_byte() {
+    match read_step("smp-lock") {
         b'1' => allowed(),
         b'2' => wrong_order(),
         b'3' => same_rank(),
@@ -42,15 +42,6 @@ pub(super) fn run() {
         other => panic!("no step {other}"),
     }
     println!("test smp-lock: went on");
-}
-
-fn read_byte() -> u8 {
-    loop {
-        if let Some(byte) = console::try_read_byte() {
-            return byte;
-        }
-        scheduler::kernel_yield();
-    }
 }
 
 fn allowed() {

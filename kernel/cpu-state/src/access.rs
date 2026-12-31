@@ -1,0 +1,150 @@
+//! Which CPUs can use an address space, and how they confirm that they have dropped
+//! their old translations of it.
+//!
+//! Whoever takes access away clears the page-table entries first and then asks. A CPU
+//! that loads a root publishes it before, so it is asked, or it loads the root after
+//! the entries were cleared and never sees them.
+
+use core::sync::atomic::{AtomicU64, Ordering, fence};
+
+use crate::{CpuIndex, MAX_CPUS, PerCpu};
+
+/// No page table has the address 0.
+const NO_ROOT: u64 = 0;
+
+/// What one CPU has published, and what others want from it.
+#[derive(Debug)]
+struct Access {
+    /// The root that the CPU uses.
+    has: AtomicU64,
+    /// The root that it is about to use.
+    loading: AtomicU64,
+    /// The highest number that somebody wants confirmed.
+    wanted: AtomicU64,
+    /// The highest number that the CPU has confirmed. It only grows.
+    done: AtomicU64,
+}
+
+impl Access {
+    const fn new() -> Self {
+        Self {
+            has: AtomicU64::new(NO_ROOT),
+            loading: AtomicU64::new(NO_ROOT),
+            wanted: AtomicU64::new(0),
+            done: AtomicU64::new(0),
+        }
+    }
+
+    /// Whether the CPU can have translations of `root`. The order of the two loads
+    /// matters: read the other way round, `has` could still show the old root, and
+    /// `loading` nothing any more.
+    fn can_use(&self, root: u64) -> bool {
+        self.loading.load(Ordering::Acquire) == root || self.has.load(Ordering::Acquire) == root
+    }
+}
+
+/// The access of every CPU, and the number of the last request.
+#[derive(Debug)]
+pub struct Confirmations {
+    last: AtomicU64,
+    cpus: PerCpu<Access>,
+}
+
+/// A root on the CPU of the caller.
+#[derive(Clone, Copy, Debug)]
+pub struct RootOn {
+    pub cpu: CpuIndex,
+    pub root: u64,
+}
+
+/// CPUs that have to confirm.
+#[derive(Clone, Copy, Debug)]
+#[must_use = "access ends when no CPU of the request is waited for"]
+pub struct Request {
+    number: u64,
+    /// A bit for each CPU.
+    cpus: u64,
+}
+
+impl Default for Confirmations {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Confirmations {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            last: AtomicU64::new(0),
+            cpus: PerCpu::new([const { Access::new() }; MAX_CPUS]),
+        }
+    }
+
+    /// Publishes that the CPU uses the root, around `load`, which loads it.
+    pub fn load_root(&self, new: RootOn, load: impl FnOnce()) {
+        let RootOn { cpu, root } = new;
+        let access = self.cpus.get(cpu);
+        access.loading.store(root, Ordering::Release);
+        fence(Ordering::SeqCst);
+        load();
+        access.has.store(root, Ordering::Release);
+        access.loading.store(NO_ROOT, Ordering::Release);
+    }
+
+    /// Asks every other CPU that can use the root to drop its translations. The caller
+    /// has changed the entries, and drops those of its own CPU itself. `nudge`
+    /// interrupts one CPU.
+    pub fn ask(&self, changed: RootOn, mut nudge: impl FnMut(CpuIndex)) -> Request {
+        let RootOn { cpu: own, root } = changed;
+        fence(Ordering::SeqCst);
+        let number = self.last.fetch_add(1, Ordering::AcqRel) + 1;
+
+        let mut cpus = 0;
+        for cpu in CpuIndex::all().filter(|&cpu| cpu != own) {
+            let access = self.cpus.get(cpu);
+            if access.can_use(root) {
+                access.wanted.fetch_max(number, Ordering::Release);
+                cpus |= cpu.bit();
+                nudge(cpu);
+            }
+        }
+        Request { number, cpus }
+    }
+
+    /// Whether any CPU can use `root`. Its tables can go only if none does.
+    #[must_use]
+    pub fn is_used(&self, root: u64) -> bool {
+        fence(Ordering::SeqCst);
+        CpuIndex::all().any(|cpu| self.cpus.get(cpu).can_use(root))
+    }
+
+    /// Confirms every request to `cpu`, the caller, after `drop_translations` has dropped
+    /// all that it has. An answer can interrupt another one of the same CPU, because the
+    /// number never goes back.
+    pub fn answer(&self, cpu: CpuIndex, drop_translations: impl FnOnce()) {
+        let access = self.cpus.get(cpu);
+        let wanted = access.wanted.load(Ordering::Acquire);
+        if access.done.load(Ordering::Acquire) >= wanted {
+            return;
+        }
+
+        drop_translations();
+        access.done.fetch_max(wanted, Ordering::Release);
+    }
+
+    /// The CPUs that have not confirmed `request` yet. It is over when there is none.
+    pub fn waited_for(&self, request: Request) -> impl Iterator<Item = CpuIndex> {
+        CpuIndex::all().filter(move |&cpu| {
+            request.cpus & cpu.bit() != 0
+                && self.cpus.get(cpu).done.load(Ordering::Acquire) < request.number
+        })
+    }
+
+    /// Whether `cpu` has confirmed all that anybody asked it for.
+    #[cfg(test)]
+    pub(crate) fn has_confirmed_all(&self, cpu: CpuIndex) -> bool {
+        let access = self.cpus.get(cpu);
+        access.wanted.load(Ordering::Acquire) == access.done.load(Ordering::Acquire)
+    }
+}

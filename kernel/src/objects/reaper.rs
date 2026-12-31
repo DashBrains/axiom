@@ -156,9 +156,8 @@ pub(crate) fn drive_until_gone(id: ObjectId) {
         return;
     }
 
-    while with_objects(|arena, _| arena.get(id).is_ok()) {
-        scheduler::kernel_yield();
-    }
+    let is_gone = || with_objects(|arena, _| arena.get(id).is_err());
+    while !scheduler::kernel_wait(is_gone) {}
 }
 
 /// One step: goes on with a closed wait set, or else takes one stopped thread, or
@@ -462,6 +461,7 @@ fn enqueue(arena: &mut ObjectArena, id: ObjectId) {
     if let Some(last) = last {
         process(arena, last).teardown.next = Some(id);
     }
+    scheduler::work_for_kernel_thread();
 }
 
 /// Takes the first process off the list.

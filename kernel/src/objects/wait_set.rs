@@ -26,7 +26,7 @@ use wait_set::{Set, Store, Watchers};
 use super::wait::{self, CallError, Event};
 use super::{Object, ObjectArena, ProcessHandles, arena_error, drop_reference};
 use crate::ipc::calls::allocate_one;
-use crate::scheduler::ThreadSet;
+use crate::scheduler::{self, ThreadSet};
 use crate::synchronization::{Lock, LockName};
 
 /// The most entries that all sets together have room for: 528 KiB of the heap.
@@ -178,6 +178,7 @@ fn enqueue(arena: &mut ObjectArena, id: ObjectId) {
     if let Some(last) = last {
         set_at(arena, last).next = Some(id);
     }
+    scheduler::work_for_kernel_thread();
 }
 
 /// Takes the first set off the list. `next` is the one behind it.

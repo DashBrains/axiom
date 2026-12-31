@@ -1,5 +1,107 @@
 # Axiom status
 
+## M39 several CPUs, step 2
+
+Complete. The kernel still uses one CPU, but its data, its switch, and its idle steps are now right for
+several. A CPU finds its data by the index in its task register. It claims the thread that it runs, and
+drops the claim in the last step of the switch away from it, on the next stack. Until then nobody else can
+take the thread or free its stack. That step also sees a wake, a mark, or a byte that came during the
+switch.
+
+An idle CPU sets a bit, looks for work once more, and only then halts. Whoever has work for it stores the
+work first and then takes the bit. The kernel thread follows the same steps in each of its waits. Its wake
+flag belongs to the idle step of the executor alone. A thread reads a copy of its mark without a lock on
+the way to user mode.
+
+The kernel now sets `CR0.WP` and the memory types of the PAT itself. The handlers of a double fault and of
+an NMI have a stack each, for each of 8 CPUs. No system call changed, and the ABI version stays 1.14.
+
+Changed files:
+
+- `kernel/cpu-state/` is a new crate without `unsafe`: the claims, the idle mask with its steps, and the
+  roots and counters with which CPUs later confirm that they have dropped old translations. Its host
+  tests also run three models in every order of their steps.
+- `kernel/src/scheduler/` has `cpu.rs` (the data of a CPU), `switch.rs` (the choice, the switch, and the
+  last step), and `idle.rs` (idle steps, wakes, and the waits of the kernel thread). `mod.rs` and `task.rs`
+  use them.
+- `kernel/src/arch/x86_64/gdt.rs` has a TSS and two emergency stacks for each CPU, and the index.
+  `protection.rs` is new and sets write protection and the PAT. `interrupts.rs`, `local_apic.rs`,
+  `user.rs`, `mod.rs`, and `arch/mod.rs` follow.
+- `kernel/src/synchronization/` keeps the locks of each CPU. `kernel/src/objects/`, `process/`, and
+  `syscall/` tell the kernel thread about its work, wait with the new steps, and ask the scheduler for the
+  running process.
+- `kernel/src/tests/cpu_data.rs`, `smp_ipc.rs`, and `arch/x86_64/testing/cpu_data.rs` are the new cases
+  `cpu-data` and `smp-ipc`. `smp_lock.rs` and `job_program.rs` use the new functions. `console/mod.rs`
+  leaves the interrupts as they were when a test puts in a byte.
+- `Cargo.toml`, `Cargo.lock`, `kernel/Cargo.toml`, `tools/check-layout.sh`, and `tools/test-serial.sh` have
+  the crate and the cases.
+- ADR 0062, the invariants, the architecture, the design, the development guide, and the README describe
+  the change.
+
+Decisions:
+
+- The roots, the counters, the open port ranges, and the count of ticks are not in the data of a CPU yet,
+  because nothing reads them. They come with the step that does.
+- The idle stacks of the other CPUs do not exist yet either. The step that starts these CPUs has to map
+  them before the kernel half of the page tables is fixed.
+- A nudge of another CPU is a panic until other CPUs run.
+- Only the handlers of devices wake an idle CPU. A tick of the boot CPU ends the halt of that CPU, which
+  then looks for threads whose time has come.
+- A device whose reset begins is work for the kernel thread too. ADR 0062 now says so.
+- The kernel thread looks once more than it has to after a switch. The shorter way of ADR 0062 saves a
+  look and changes nothing else.
+- No dependency was added.
+
+Measurements under emulation, where the time stamp counter counted instructions (`-icount shift=0`), with
+the least of seven runs:
+
+| Path | Release before | Release now | Debug before | Debug now |
+| --- | --- | --- | --- | --- |
+| Timer interrupt in the kernel | 72 | 97 | 806 | 1,220 |
+| System call with a number that does not exist | 168 | 181 | 6,238 | 4,971 |
+| `yield`, with a turn of the kernel thread: two switches and a system call | 1,613 | 1,994 | 40,852 | 57,252 |
+
+- The index of the CPU takes about 10 instructions each time. The rest of a switch is the second hold of
+  the scheduler lock and the claims. The debug build saves a lock in each system call. Emulation says
+  nothing about the time of `str` or of a locked instruction on hardware.
+- The release kernel has 1,031,848 bytes and had 1,029,648 when built the same way. Its zeroed memory grew
+  from 51 KiB to 351 KiB, almost all of it for 16 emergency stacks of 20 KiB.
+- A double fault used 1,992 bytes of its stack in debug and 1,064 in release, with the report on the serial
+  port and on the screen. An NMI used 1,872 and 992.
+
+Changed expectations: none. The harness sends the step of a boot to `cpu-data` as it does to `smp-lock`,
+so its driver `lock` is now called `step`.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p cpu-state` passed 28 tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases`
+  and all kernel test features together, and for the kernel with each test feature alone. Clippy passed for
+  the programs on their own target and for the ARM64 kernel.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
+  `cargo deny check`, `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel,
+  and `tools/check-programs.sh` passed.
+- These cases passed in debug: `cpu-data`, `smp-ipc` (16 checks), `smp-lock`, `sched`, `fpu-preempt`,
+  `threads`, `threads-negative`, `futex`, `stop`, `delegate-end`, `last-close`, `waitset`, `timers`,
+  `udev-stop`, `udev-reset`, `udev-restart`, `udev-negative`, `device-reset`, `limits`, `shell`, `userland`,
+  `process`, `user-copy`, `spawn`, `edit`, `input`, `mem-program`, `thread-program`, `tls`, `netd`,
+  `breakpoint`, `panic`, `page-fault`, `double-fault`, `user-negative`, `bad-root`, `fault-wait`, `boot`,
+  `apic`, `apic-pit`, `apic-no-reference`, `apic-no-acpi`, `timer`, `heap-oom`, `framebuffer-panic`, and
+  `framebuffer-boot`.
+- `cpu-data`, `smp-ipc`, `sched`, `fpu-preempt`, `stop`, `threads`, `boot`, and `double-fault` passed in
+  release.
+- `tools/notices.sh` did not run, because `cargo-about` is not installed here. The other cases were not run
+  here either. Hosted CI runs both on Ubuntu 24.04.
+
+Limits:
+
+- One CPU runs. A hook does what another CPU would do, and a CPU that never runs only counts its nudges.
+  The models check the rules and only the order of memory on x86-64.
+- The kernel does not use the roots and counters of the new crate. Only its tests do.
+- The case `cpu-data` raises an NMI with an instruction, not with a signal from hardware.
+- Nothing was run on hardware. No CPU without a PAT was tried, and QEMU does not show whether caches kept
+  a line with an old memory type.
+
 ## M40 device access, step 2b
 
 Complete. A program can start a device, read its configuration space, and stop it. The process that

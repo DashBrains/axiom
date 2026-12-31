@@ -159,15 +159,20 @@ readonly x86_session_table=(
     'https-2|self|batch|peer|keep|qemu64|boot 2, without RDRAND: HTTPS refused, HTTP works'
     'route|self|batch|peer dns=192.0.2.80|fat|-|routing: netpeer is the router, with a host behind it'
     'ping|disk|ping|peer|fat-tls|-|ping, net, host, nc, and fetch through sh and the network service'
-    'smp-lock|self|lock|-|-|-|boot 1: locks in their order, what the CPU holds, and which code is a handler'
-    'smp-lock-2|self|lock|-|-|-|boot 2: a lock out of order panics with both names'
-    'smp-lock-3|self|lock|-|-|-|boot 3: so do two locks of one rank'
-    'smp-lock-4|self|lock|-|-|-|boot 4: a park with a lock panics'
-    'smp-lock-5|self|lock|-|-|-|boot 5: so does a switch'
-    'smp-lock-6|self|lock|-|-|-|boot 6: so does the return to a program'
-    'smp-lock-7|self|lock|-|-|-|boot 7: a lock in an interrupt handler panics'
-    'smp-lock-8|self|lock|-|-|-|boot 8: the same while the console is locked, with a whole report'
-    'smp-lock-9|self|lock|-|-|-|boot 9: a CPU that asks again for its own lock panics and does not wait'
+    'smp-lock|self|step|-|-|-|boot 1: locks in their order, what the CPU holds, and which code is a handler'
+    'smp-lock-2|self|step|-|-|-|boot 2: a lock out of order panics with both names'
+    'smp-lock-3|self|step|-|-|-|boot 3: so do two locks of one rank'
+    'smp-lock-4|self|step|-|-|-|boot 4: a park with a lock panics'
+    'smp-lock-5|self|step|-|-|-|boot 5: so does a switch'
+    'smp-lock-6|self|step|-|-|-|boot 6: so does the return to a program'
+    'smp-lock-7|self|step|-|-|-|boot 7: a lock in an interrupt handler panics'
+    'smp-lock-8|self|step|-|-|-|boot 8: the same while the console is locked, with a whole report'
+    'smp-lock-9|self|step|-|-|-|boot 9: a CPU that asks again for its own lock panics and does not wait'
+    'cpu-data|self|step|-|-|-|boot 1: the kernel sets the registers of a CPU itself, and each CPU has its own stacks'
+    'cpu-data-2|self|step|-|-|-|boot 2: the kernel cannot write to a read-only page'
+    'cpu-data-3|self|step|-|-|-|boot 3: an NMI has a stack of its own'
+    'cpu-data-4|self|step|-|-|-|boot 4: also during a double fault, which it leaves alone'
+    'smp-ipc|self|batch|-|-|-|wakes, marks, and ends at each point of a switch and of the idle steps'
     'framebuffer-panic|self|screen|-|-|-|a panic interrupts a framebuffer write and appears below the boot log'
     'framebuffer-boot|normal|screen|-|-|-|the production image shows its boot log through shell startup without a serial port'
 )
@@ -360,7 +365,7 @@ drive_guest() {
         shell) drive_shell ;;
         input) drive_input ;;
         apic) drive_apic ;;
-        lock) drive_lock ;;
+        step) drive_step ;;
         userland) drive_session "${userland_steps[@]}" ;;
         disk) drive_session "${disk_steps[@]}" ;;
         persist) drive_session "${persist_steps[@]}" ;;
@@ -687,13 +692,14 @@ drive_apic() {
     printf 'route\n' >&4
 }
 
-# The first boot of the case does step 1, and `CASE-N` does step N.
-drive_lock() {
+# For a case that boots once for each step: the first boot does step 1, and
+# `CASE-N` does step N.
+drive_step() {
     local step=1
     if [[ "$session" != "$case" ]]; then
         step="${session##*-}"
     fi
-    wait_for_text "test smp-lock: which step?" || return 0
+    wait_for_text "test $case: which step?" || return 0
     printf '%s' "$step" >&4
 }
 
@@ -1034,6 +1040,13 @@ is_release() {
     [[ " ${build_args[*]+${build_args[*]}} " == *" --release "* ]]
 }
 
+# expect_one_panic ERE: the kernel panics once, with a message that matches.
+expect_one_panic() {
+    expect_status "$status_failure"
+    expect_lines 'KERNEL PANIC' 1
+    expect_lines "KERNEL PANIC at .+: $1\$" 1
+}
+
 # expect_lock_panic ERE: a debug kernel panics once with a message that matches,
 # and a release kernel, which has no checker, goes on.
 expect_lock_panic() {
@@ -1042,9 +1055,7 @@ expect_lock_panic() {
         expect_lines 'KERNEL PANIC' 0
         expect_lines '^test smp-lock: went on$' 1
     else
-        expect_status "$status_failure"
-        expect_lines 'KERNEL PANIC' 1
-        expect_lines "KERNEL PANIC at .+: $1\$" 1
+        expect_one_panic "$1"
         expect_lines '^test smp-lock: went on$' 0
     fi
 }
@@ -1116,6 +1127,24 @@ check_case() {
         smp-lock-7) expect_lock_panic 'a handler asks for lock Test \(I3\)' ;;
         smp-lock-8) expect_lock_panic 'a handler asks for lock Test while this CPU holds Console \(I3\)' ;;
         smp-lock-9) expect_lock_panic 'lock Test asked for while this CPU holds Test \(A6\)' ;;
+        cpu-data)
+            expect_status "$status_success"
+            expect_lines 'KERNEL PANIC' 0
+            expect_lines '^cpu-data: .* ok$' 2
+            expect_lines '^test cpu-data: 2 checks passed$' 1
+            ;;
+        cpu-data-2) expect_one_panic 'EXCEPTION: PAGE FAULT accessing 0x[0-9a-f]+, error PageFaultErrorCode\(PROTECTION_VIOLATION \| CAUSED_BY_WRITE\), .*' ;;
+        cpu-data-3) expect_one_panic 'EXCEPTION: NMI' ;;
+        cpu-data-4)
+            expect_one_panic 'EXCEPTION: DOUBLE FAULT, .*'
+            expect_lines '^cpu-data: an NMI leaves the stack of a double fault alone ok$' 1
+            ;;
+        smp-ipc)
+            expect_status "$status_success"
+            expect_lines 'KERNEL PANIC' 0
+            expect_lines '^smp-ipc: .* ok$' 16
+            expect_lines '^test smp-ipc: 16 checks passed$' 1
+            ;;
         breakpoint)
             expect_status "$status_success"
             expect_lines '^EXCEPTION: BREAKPOINT at 0x[0-9a-f]+$' 1

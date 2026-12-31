@@ -5,7 +5,7 @@
 //! `clippy.toml` refuses the lock types of `spin` in the rest of the kernel.
 //! `spin::Once` has no rank, so only the boot CPU may initialize one, during boot.
 //!
-//! In a debug build a checker (`checked.rs`) knows the locks that this CPU
+//! In a debug build a checker (`checked.rs`) knows the locks that each CPU
 //! holds. It panics, with the names, for a lock that is taken out of order or
 //! in an interrupt handler, and for one that is held where none may be. In a
 //! release build `unchecked.rs` takes its place, which does nothing.
@@ -24,6 +24,8 @@ use checked as checker;
 #[cfg(not(debug_assertions))]
 use unchecked as checker;
 
+#[cfg(debug_assertions)]
+pub(crate) use checker::CpuLocks;
 #[cfg(all(debug_assertions, feature = "test-smp-lock"))]
 pub(crate) use checker::is_in_handler;
 pub(crate) use checker::{assert_no_lock, enter_handler};

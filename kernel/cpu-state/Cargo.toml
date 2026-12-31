@@ -1,0 +1,10 @@
+[package]
+name = "cpu-state"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "What several CPUs share without a lock, and which CPU has which thread"
+
+[lints]
+workspace = true

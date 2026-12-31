@@ -10,31 +10,44 @@
 //!   interrupted user mode (S1). Kernel code, including every syscall, is never
 //!   preempted; it gives up the CPU only at explicit points (`yield`, a
 //!   blocking syscall, exit, or the idle loop), holding no lock (S2).
+//! - **CPUs:** a CPU claims the thread that it runs, and no other CPU takes it or
+//!   frees its stack before the last step of the switch away from it (`switch.rs`).
+//!   The other CPUs do not run yet.
 //! - **The kernel thread:** it is always runnable, so every round-robin cycle
-//!   reaches it. When it has nothing to do, it runs user threads before
-//!   halting (S3).
+//!   of the boot CPU reaches it. When it has nothing to do, it runs user threads
+//!   before halting (S3, `idle.rs`).
 //! - **Blocked threads:** they are never switched in until something wakes them,
 //!   they are marked, or their condition holds: input or a time (S6).
 //! - **Stops:** a mark tells a thread to stop, and is never cleared. The switch
 //!   does not look at it. A thread stops only in [`stop_if_marked`], on its way
 //!   to user mode, when its kernel stack is unwound (S4, S5).
 
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use abi::AxiomError;
+use cpu_state::Claims;
 use object_arena::ObjectId;
 
 use crate::arch::SaveArea;
 use crate::arch::user::{self, UserEntry};
-use crate::objects::reaper;
 use crate::process::usermode;
 use crate::synchronization::{self, Lock, LockName};
 use crate::{arch, console};
 
 pub(crate) mod clock;
+pub(crate) mod cpu;
+mod idle;
+mod switch;
 pub(crate) mod task;
 mod thread_set;
 
+use self::switch::Leave;
+pub(crate) use cpu::running_process;
+#[cfg(any(feature = "test-futex", feature = "test-smp-ipc"))]
+pub(crate) use idle::run_ready;
+#[cfg(feature = "test-smp-ipc")]
+pub(crate) use idle::{idle_mask, nudge_kernel_thread};
+pub(crate) use idle::{kernel_wait, wake_one_cpu, work_for_kernel_thread};
 pub(crate) use thread_set::ThreadSet;
 
 pub(crate) const USER_THREADS: usize = usermode::KERNEL_STACK_SLOTS;
@@ -164,18 +177,27 @@ impl Slot {
     fn is_over(&self, block: Block) -> bool {
         self.is_woken || self.mark.is_some() || block.holds()
     }
+
+    /// Whether a CPU without a claim on the thread can take it.
+    fn can_run(&self) -> bool {
+        match self.state {
+            ThreadState::Runnable => true,
+            ThreadState::Blocked(block) => self.is_over(block),
+            ThreadState::Free | ThreadState::Running | ThreadState::Stopped(_) => false,
+        }
+    }
 }
 
 struct Scheduler {
     slots: [Slot; THREADS],
-    current: usize,
+    claims: Claims<THREADS>,
 }
 
 static SCHEDULER: Lock<Scheduler> = Lock::new(
     LockName::Scheduler,
     Scheduler {
         slots: [FREE; THREADS],
-        current: KERNEL_THREAD,
+        claims: Claims::new(KERNEL_THREAD),
     },
 );
 
@@ -184,12 +206,16 @@ static CONTEXTS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
 /// The registers that only programs use, of each user thread that is not
 /// running, and the thread pointer of each (I7). The kernel thread has none.
 static SAVE_AREAS: [SaveArea; USER_THREADS] = [const { SaveArea::new() }; USER_THREADS];
-/// The running thread, readable without the lock (from the timer).
-static CURRENT: AtomicUsize = AtomicUsize::new(KERNEL_THREAD);
+/// A copy of the mark of each user thread, for its look on the way to user mode. It
+/// takes no lock. Whoever sets the mark sets [`IS_MARKED`] in the same hold.
+static MARKS: [AtomicU8; USER_THREADS] = [const { AtomicU8::new(0) }; USER_THREADS];
+/// The thread has to stop.
+const IS_MARKED: u8 = 1 << 0;
 /// Timer ticks taken while each user thread was in user mode.
 static TICKS_CHARGED: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
 /// How many times each thread was switched in.
 static SWITCH_INS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
+
 /// Registers the running boot context as the kernel thread.
 pub(crate) fn init(kernel_root: u64) {
     let mut scheduler = SCHEDULER.lock();
@@ -246,6 +272,9 @@ pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
     }
     store(&TICKS_CHARGED, slot, 0);
     store(&SWITCH_INS, slot, 0);
+    if let Some(copy) = MARKS.get(slot) {
+        copy.store(0, Ordering::Release);
+    }
     *target = Slot {
         state: ThreadState::Runnable,
         process: process.to_raw(),
@@ -253,6 +282,8 @@ pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
         root,
         ..FREE
     };
+    drop(scheduler);
+    idle::wake_cpus(1);
     Ok(())
 }
 
@@ -266,6 +297,30 @@ fn load(cells: &[AtomicU64; THREADS], index: usize) -> u64 {
     cells
         .get(index)
         .map_or(0, |cell| cell.load(Ordering::Acquire))
+}
+
+/// The thread that `cpu` would take now if it were idle.
+#[cfg(feature = "test-smp-ipc")]
+pub(crate) fn next_on(cpu: cpu_state::CpuIndex) -> Option<usize> {
+    use cpu_state::{Next, Old, Turn};
+
+    let scheduler = SCHEDULER.lock();
+    let turn = Turn {
+        cpu,
+        last: KERNEL_THREAD,
+        old: Old::IsLeft,
+    };
+    let can_run = |slot| scheduler.slots.get(slot).is_some_and(Slot::can_run);
+    match scheduler.claims.clone().choose(turn, can_run) {
+        Next::Thread(slot) => Some(slot),
+        Next::Same | Next::Idle => None,
+    }
+}
+
+/// How many threads a CPU has claimed.
+#[cfg(feature = "test-smp-ipc")]
+pub(crate) fn claimed_threads() -> usize {
+    SCHEDULER.lock().claims.count()
 }
 
 /// State of a user thread slot.
@@ -286,13 +341,15 @@ pub(crate) struct StoppedThread {
     pub end: ThreadEnd,
 }
 
-/// Takes a stopped thread out of the scheduler and frees its slot.
+/// Takes a stopped thread out of the scheduler and frees its slot. A thread that a CPU
+/// still claims is not among them, because that CPU can stand on its stack.
 pub(crate) fn take_stopped() -> Option<StoppedThread> {
     let mut scheduler = SCHEDULER.lock();
-    scheduler
-        .slots
+    let Scheduler { slots, claims } = &mut *scheduler;
+    slots
         .iter_mut()
         .enumerate()
+        .filter(|&(slot, _)| claims.holder(slot).is_none())
         .find_map(|(slot, entry)| {
             let ThreadState::Stopped(end) = entry.state else {
                 return None;
@@ -311,17 +368,16 @@ pub(crate) fn take_stopped() -> Option<StoppedThread> {
 
 /// Whether [`take_stopped`] would find a thread.
 pub(crate) fn has_stopped_thread() -> bool {
-    SCHEDULER
-        .lock()
-        .slots
-        .iter()
-        .any(|slot| matches!(slot.state, ThreadState::Stopped(_)))
+    let scheduler = SCHEDULER.lock();
+    scheduler.slots.iter().enumerate().any(|(slot, entry)| {
+        matches!(entry.state, ThreadState::Stopped(_)) && scheduler.claims.holder(slot).is_none()
+    })
 }
 
 /// Counts a timer tick against the running user thread. Lock-free; called by
 /// the timer interrupt handler.
 pub(crate) fn charge_tick() {
-    let current = CURRENT.load(Ordering::Acquire);
+    let current = current_slot();
     if current < USER_THREADS
         && let Some(cell) = TICKS_CHARGED.get(current)
     {
@@ -355,7 +411,7 @@ pub(crate) fn save_area(slot: usize) -> Option<&'static SaveArea> {
 
 /// The running thread's slot (a user thread's, in syscall context).
 pub(crate) fn current_slot() -> usize {
-    CURRENT.load(Ordering::Acquire)
+    cpu::this().current()
 }
 
 /// The object of the running user thread.
@@ -385,9 +441,8 @@ pub(crate) fn is_kernel_thread() -> bool {
 
 /// Runs `f` on the running thread's slot.
 fn with_current<R>(f: impl FnOnce(&mut Slot) -> R) -> Option<R> {
-    let mut scheduler = SCHEDULER.lock();
-    let current = scheduler.current;
-    scheduler.slots.get_mut(current).map(f)
+    let current = current_slot();
+    SCHEDULER.lock().slots.get_mut(current).map(f)
 }
 
 /// Clears the running thread's wake flag, in the hold of `OBJECTS` in which it
@@ -409,12 +464,19 @@ pub(crate) fn expect_page(deadline: u64) {
 /// Wakes `threads`: something changed that they wait for. Each checks its call
 /// again, so one wake too many does no harm.
 pub(crate) fn wake(threads: ThreadSet) {
+    if threads.is_empty() {
+        return;
+    }
+
     let mut scheduler = SCHEDULER.lock();
     for (index, slot) in scheduler.slots.iter_mut().enumerate() {
         if threads.contains(index) {
             slot.is_woken = true;
         }
     }
+    drop(scheduler);
+
+    idle::wake_cpus(threads.len() as usize);
 }
 
 /// A thread of a [`ThreadSet`].
@@ -464,6 +526,9 @@ pub(crate) fn refuse_page(threads: ThreadSet) {
             slot.is_woken = true;
         }
     }
+    drop(scheduler);
+
+    idle::wake_cpus(threads.len() as usize);
 }
 
 /// Whether the page the running thread waited for was refused.
@@ -474,15 +539,35 @@ pub(crate) fn is_page_refused() -> bool {
 /// Tells the live thread in `slot` to stop. The first reason stays. A thread
 /// that is parked goes on, so that it can unwind.
 pub(crate) fn mark(slot: usize, end: ThreadEnd) {
-    let mut scheduler = SCHEDULER.lock();
-    if let Some(slot) = scheduler.slots.get_mut(slot) {
-        slot.mark.get_or_insert(end);
+    let holder = {
+        let mut scheduler = SCHEDULER.lock();
+        let (Some(entry), Some(copy)) = (scheduler.slots.get_mut(slot), MARKS.get(slot)) else {
+            return;
+        };
+        entry.mark.get_or_insert(end);
+        copy.fetch_or(IS_MARKED, Ordering::Release);
+        scheduler.claims.holder(slot)
+    };
+
+    match holder {
+        // It can be in user mode, where only an interrupt makes it look.
+        Some(cpu) => idle::nudge(cpu),
+        None => idle::wake_cpus(1),
     }
 }
 
-/// Whether the running thread has to stop.
+/// Whether the running thread has to stop. This takes no lock.
 pub(crate) fn is_marked() -> bool {
-    with_current(|slot| slot.mark.is_some()).unwrap_or(false)
+    MARKS
+        .get(current_slot())
+        .is_some_and(|copy| copy.load(Ordering::Acquire) & IS_MARKED != 0)
+}
+
+/// The first code of a new thread, on its own stack. The switch to it ends here, before
+/// the thread can stop and leave the CPU again.
+pub(crate) fn begin_first_turn() {
+    switch::finish();
+    stop_if_marked();
 }
 
 /// The only place where a thread stops. The backend calls it, with interrupts
@@ -492,55 +577,45 @@ pub(crate) fn is_marked() -> bool {
 /// from the kernel thread (S4).
 pub(crate) fn stop_if_marked() {
     synchronization::assert_no_lock("the return to user mode");
-
-    let has_stopped = with_current(|slot| {
-        let Some(end) = slot.mark else {
-            return false;
-        };
-        slot.state = ThreadState::Stopped(end);
-        true
-    });
-    if has_stopped != Some(true) {
+    if !is_marked() {
         return;
     }
 
-    switch_to_next();
+    if let Some(switch) = switch::choose(Leave::Stops) {
+        switch::perform(switch);
+    }
     panic!("a stopped thread was resumed (S4)");
 }
 
 /// Timer preemption of a user thread that was interrupted in user mode (S1).
 /// Called with interrupts disabled from the timer entry.
 pub(crate) fn preempt() {
-    switch_to_next();
+    leave(Leave::Ready);
 }
 
 /// Gives up the CPU (the `yield` syscall); returns when scheduled again, with
 /// interrupts as they were (I8).
 pub(crate) fn yield_now() {
-    with_interrupts_masked(|| {
-        switch_to_next();
-    });
+    with_interrupts_masked(|| leave(Leave::Ready));
+}
+
+/// Lets another thread run, if the running one does not go on at once. Interrupts must
+/// be masked.
+fn leave(how: Leave) {
+    if let Some(switch) = switch::choose(how) {
+        switch::perform(switch);
+    }
 }
 
 /// Gives up the CPU until something wakes the running thread or the condition
-/// of `block` holds. Returns at once if that is so already. With interrupts
-/// masked, no input and no tick can come between this check and the switch.
+/// of `block` holds. Returns at once if that is so already. This check and the
+/// choice of the next thread are one hold of the scheduler lock, and what comes
+/// after it is seen by the last step of the switch.
 /// Interrupts are as they were on return (I8). The caller holds no lock (S2).
 pub(crate) fn park(block: Block) {
     synchronization::assert_no_lock("a park");
 
-    with_interrupts_masked(|| {
-        let parks = with_current(|slot| {
-            if slot.is_over(block) {
-                return false;
-            }
-            slot.state = ThreadState::Blocked(block);
-            true
-        });
-        if parks == Some(true) {
-            switch_to_next();
-        }
-    });
+    with_interrupts_masked(|| leave(Leave::Parks(block)));
 }
 
 /// Runs `f`, which needs interrupts masked, and puts their state back. If `f`
@@ -558,120 +633,21 @@ fn with_interrupts_masked<R>(f: impl FnOnce() -> R) -> R {
     result
 }
 
-/// Lets the kernel thread's turn go round: runs the user threads, and then the
-/// reaper. Returns `false`, with interrupts still disabled, if there was
-/// nothing to do. Called with interrupts disabled and no lock held.
-pub(crate) fn run_user_threads() -> bool {
-    if !is_kernel_thread() {
-        return false;
-    }
-    if !switch_to_next() && !reaper::has_work() {
-        return false;
-    }
-
-    arch::enable_interrupts();
-    reaper::run();
-    true
-}
-
-/// For the kernel thread: lets user threads run, or halts until the next
-/// interrupt if none can. A kernel call that waits for a process uses it.
+/// For the kernel thread in tests: lets the user threads and the reaper run, or halts
+/// until the next interrupt if they have nothing to do. On the stack of a user thread,
+/// from a hook, it only halts.
+#[cfg(feature = "qemu-test")]
 pub(crate) fn kernel_yield() {
-    arch::disable_interrupts();
-    if !run_user_threads() {
+    if !is_kernel_thread() {
+        arch::disable_interrupts();
         arch::enable_interrupts_and_wait();
+        return;
     }
-}
 
-/// Whether the thread in `index` can run now; wakes a blocked thread whose
-/// wait is over.
-fn ready(slot: &mut Slot, index: usize) -> bool {
-    match slot.state {
-        ThreadState::Runnable => true,
-        ThreadState::Blocked(block) => {
-            let is_over = slot.is_over(block);
-            if is_over {
-                slot.state = ThreadState::Runnable;
-            }
-            is_over
-        }
-        // The kernel thread is always runnable when it is not running.
-        ThreadState::Running => index == KERNEL_THREAD,
-        ThreadState::Free | ThreadState::Stopped(_) => false,
-    }
-}
-
-/// Switches to the next ready thread after the current one, in round-robin
-/// order. Returns `false` without switching if none is ready. Interrupts
-/// must be disabled until the new thread is back in its own code. Only the
-/// choice takes the scheduler lock, and it is released before the switch
-/// (S2). The order of the steps is part of I7.
-fn switch_to_next() -> bool {
-    synchronization::assert_no_lock("a switch");
-
-    let (from, to, has_stopped, process, root) = {
-        let mut scheduler = SCHEDULER.lock();
-        let from = scheduler.current;
-        let next = (1..THREADS)
-            .map(|step| (from + step) % THREADS)
-            .find(|&index| {
-                scheduler
-                    .slots
-                    .get_mut(index)
-                    .is_some_and(|slot| ready(slot, index))
-            });
-        let Some(to) = next else {
-            return false;
-        };
-        let mut has_stopped = false;
-        if let Some(slot) = scheduler.slots.get_mut(from) {
-            has_stopped = matches!(slot.state, ThreadState::Stopped(_));
-            if slot.state == ThreadState::Running {
-                slot.state = ThreadState::Runnable;
-            }
-        }
-        let Some(target) = scheduler.slots.get_mut(to) else {
-            return false;
-        };
-        target.state = ThreadState::Running;
-        let (process, root) = (target.process, target.root);
-        scheduler.current = to;
-        (from, to, has_stopped, process, root)
-    };
-
-    if !has_stopped && let Some(area) = SAVE_AREAS.get(from) {
-        // SAFETY: interrupts are disabled. The area belongs to the thread
-        // that is switched out, which cannot run before the save is complete.
-        unsafe { area.save() };
-    }
-    if let Some(area) = SAVE_AREAS.get(to) {
-        // SAFETY: interrupts are disabled. The area belongs to the thread
-        // that is switched in, and the registers of the last user thread are
-        // saved: above, or when that thread was switched out.
-        unsafe { area.load() };
-        // SAFETY: the slot's kernel stack is mapped and belongs to the thread
-        // being switched in; no user code runs until that thread resumes.
-        unsafe { arch::set_kernel_entry_stack(usermode::kernel_stack_top(to)) };
-    }
-    // SAFETY: `root` is the kernel's table or the live address space of the
-    // thread's process: a live thread keeps its process, and with it the
-    // address space (S5), and every address space shares the
-    // kernel half (P6), so this code stays mapped.
-    unsafe { arch::switch_address_space(root) };
-
-    CURRENT.store(to, Ordering::Release);
-    if let Some(cell) = SWITCH_INS.get(to) {
-        cell.fetch_add(1, Ordering::Relaxed);
-    }
-    crate::syscall::set_running(process);
-
-    let (Some(save), Some(next)) = (CONTEXTS.get(from), CONTEXTS.get(to)) else {
-        return false;
-    };
-    // SAFETY: interrupts are disabled; `save` is the current thread's cell,
-    // and `next` holds a stack pointer saved by `switch_context` or prepared
-    // by `prepare_user_stack` for a thread that is not running. The kernel
-    // entry stack and address space are set for it above.
-    unsafe { user::switch_context(save.as_ptr(), next.load(Ordering::Acquire)) };
-    true
+    // One look before the bit is set, one after it, and the third one after the halt.
+    let mut looks = 0;
+    kernel_wait(|| {
+        looks += 1;
+        looks > 2
+    });
 }

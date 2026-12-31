@@ -1,0 +1,92 @@
+//! What the scheduler and the lock checker keep for each CPU (ADR 0062).
+//!
+//! A CPU finds its own data by its index, and no other CPU writes it. Kernel code is
+//! not preempted, so a reference stays right until the thread gives up the CPU, and
+//! nobody may keep one across a switch.
+
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+use cpu_state::{CpuIndex, MAX_CPUS, PerCpu};
+use object_arena::ObjectId;
+
+use super::KERNEL_THREAD;
+use crate::arch;
+#[cfg(debug_assertions)]
+use crate::synchronization::CpuLocks;
+
+/// No thread, in [`Cpu::left`].
+const NOBODY: usize = usize::MAX;
+
+/// The data of one CPU. Two of them never share a cache line, or a pair of lines that
+/// the CPU fetches together.
+#[repr(align(128))]
+pub(crate) struct Cpu {
+    /// The slot of the running thread, also for the handler of the timer.
+    current: AtomicUsize,
+    /// The process of that thread (raw `ObjectId`, 0 for the kernel thread).
+    process: AtomicU32,
+    /// The slot of the thread that the CPU has switched away from, until the last step
+    /// of that switch.
+    left: AtomicUsize,
+    #[cfg(debug_assertions)]
+    pub(crate) locks: CpuLocks,
+}
+
+static CPUS: PerCpu<Cpu> = PerCpu::new(
+    [const {
+        Cpu {
+            current: AtomicUsize::new(KERNEL_THREAD),
+            process: AtomicU32::new(0),
+            left: AtomicUsize::new(NOBODY),
+            #[cfg(debug_assertions)]
+            locks: CpuLocks::new(),
+        }
+    }; MAX_CPUS],
+);
+
+/// The data of the running CPU.
+#[inline]
+pub(crate) fn this() -> &'static Cpu {
+    here().1
+}
+
+/// The index of the running CPU and its data.
+#[inline]
+pub(super) fn here() -> (CpuIndex, &'static Cpu) {
+    let index = arch::cpu_index();
+    (index, CPUS.get(index))
+}
+
+impl Cpu {
+    pub(super) fn current(&self) -> usize {
+        self.current.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_running(&self, slot: usize, process: u32) {
+        self.current.store(slot, Ordering::Release);
+        self.process.store(process, Ordering::Release);
+    }
+
+    /// Notes that the CPU switches away from the thread in `slot`.
+    pub(super) fn leave(&self, slot: usize) {
+        let before = self.left.swap(slot, Ordering::Relaxed);
+        assert_eq!(
+            before, NOBODY,
+            "a switch before the end of the last one (S4)"
+        );
+    }
+
+    /// Takes the slot that the last switch has left.
+    pub(super) fn take_left(&self) -> Option<usize> {
+        let slot = self.left.swap(NOBODY, Ordering::Relaxed);
+        (slot != NOBODY).then_some(slot)
+    }
+}
+
+/// The process whose thread runs on this CPU. `None` on the kernel thread.
+pub(crate) fn running_process() -> Option<ObjectId> {
+    match this().process.load(Ordering::Acquire) {
+        0 => None,
+        raw => Some(ObjectId::from_raw(raw)),
+    }
+}

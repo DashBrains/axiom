@@ -864,7 +864,8 @@ Axiom begins with a small collection of explicit scheduling classes.
 | Background | Low-priority maintenance |
 | Idle | Opportunistic workloads |
 
-The scheduler supports multiple CPU cores and CPU affinity. NUMA awareness and
+The scheduler supports multiple CPU cores and CPU affinity. Today it runs on one core, and its
+data and its switch are ready for up to 8. NUMA awareness and
 priority inheritance are goals without a planned release. Axiom promises no hard real-time guarantee
 before one is proven.
 
