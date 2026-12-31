@@ -1,8 +1,9 @@
+use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use linux_core::calls::{CallOutcome, SyscallRegs, decode_syscall};
 use linux_core::lifecycle::{
-    AnswerAction, AnswerOutcome, DeliveredReport, DispatchableEvent, Disposition, LifecycleEvent,
-    Ticket,
+    AnswerAction, AnswerOutcome, DeliveredReport, DispatchableEvent, Disposition, GuestLifecycle,
+    LifecycleEffect, LifecycleEvent, MAX_EFFECTS, ThreadLabel, Ticket,
 };
 use user_runtime::abi::AxiomError;
 use user_runtime::abi::arch::x86_64::Registers;
@@ -18,48 +19,127 @@ use crate::control::{GuestAccess, Handler};
 use crate::handoff::{Handoff, receive};
 use crate::native::{NativeVm, TicketMemory};
 
-pub(crate) enum Command {
-    Start(Handoff, NativeVm, AddressSpaceInfo),
-    Dispatch(Ticket, DispatchableEvent),
-    Answer(Ticket, AnswerAction),
-    Receive,
+pub(crate) struct Prepared {
+    pub handoff: Handoff,
+    pub vm: NativeVm,
+    pub bounds: AddressSpaceInfo,
 }
 
 #[derive(Default)]
-pub(crate) struct Mailbox {
-    pub thread: Option<OwnedHandle>,
-    pub command: Option<Command>,
-    pub event: Option<LifecycleEvent>,
+pub(crate) enum Startup {
+    #[default]
+    Waiting,
+    Ready(OwnedHandle),
+    Accepted(Prepared),
 }
 
-/// The channel carries wakeups. A single typed slot in each direction carries
-/// the data, so a kernel message never contains a Rust layout or a pointer.
+pub(crate) struct Shared {
+    pub lifecycle: GuestLifecycle,
+    pub startup: Startup,
+    pub verified: Option<ThreadLabel>,
+    pub deferred_stop: bool,
+    pub notices: VecDeque<LifecycleEffect>,
+}
+
+impl Shared {
+    pub(crate) fn new() -> Self {
+        Self {
+            lifecycle: GuestLifecycle::new(),
+            startup: Startup::Waiting,
+            verified: None,
+            deferred_stop: false,
+            notices: VecDeque::with_capacity(MAX_EFFECTS),
+        }
+    }
+}
+
+/// Only setup and exceptional work use the channel. Each call to the model
+/// completes under the lifecycle lock, and every native effect runs after it.
 pub(crate) struct Link {
     pub channel: OwnedHandle,
-    pub mailbox: Arc<Mutex<Mailbox>>,
+    pub shared: Arc<Mutex<Shared>>,
 }
 
 impl Link {
-    pub(crate) fn signal(&self) -> Result<(), AxiomError> {
-        channel_send(&self.channel, &[1], &mut [])
+    pub(crate) fn wake(&self) -> Result<(), AxiomError> {
+        match channel_send(&self.channel, &[1], &mut []) {
+            Err(AxiomError::Busy) => Ok(()),
+            result => result,
+        }
     }
 
     pub(crate) fn drain(&self) -> Result<(), AxiomError> {
         channel_receive(&self.channel, &mut [0], &mut []).map(|_| ())
     }
 
-    fn command(&self) -> Result<Command, AxiomError> {
-        receive(&self.channel, (&mut [0], &mut []), Deadline::NEVER)?;
-        self.mailbox
-            .lock()
-            .command
-            .take()
-            .ok_or(AxiomError::InvalidArgument)
+    pub(crate) fn wait(&self) -> Result<(), AxiomError> {
+        receive(&self.channel, (&mut [0], &mut []), Deadline::NEVER).map(|_| ())
     }
 
-    fn tell(&self, event: LifecycleEvent) -> Result<(), AxiomError> {
-        self.mailbox.lock().event = Some(event);
-        self.signal()
+    pub(crate) fn take_startup(&self) -> Startup {
+        core::mem::take(&mut self.shared.lock().startup)
+    }
+
+    pub(crate) fn publish_startup(&self, startup: Startup) -> Result<(), AxiomError> {
+        let previous = core::mem::replace(&mut self.shared.lock().startup, startup);
+        match previous {
+            Startup::Waiting => Ok(()),
+            Startup::Ready(_) | Startup::Accepted(_) => Err(AxiomError::InvalidArgument),
+        }
+    }
+
+    fn advance(
+        &self,
+        event: LifecycleEvent,
+        verified: Option<ThreadLabel>,
+    ) -> Result<Option<LifecycleEffect>, AxiomError> {
+        let (mut work, mut waiting, notify) = {
+            let mut shared = self.shared.lock();
+            let effects = shared
+                .lifecycle
+                .step(event)
+                .map_err(|_| AxiomError::InvalidArgument)?;
+            if shared.lifecycle.pending_stop_thread().is_none() {
+                shared.deferred_stop = false;
+            }
+            let verified_now = shared.verified.is_none() && verified.is_some();
+            if verified_now {
+                shared.verified = verified;
+            }
+            let was_empty = shared.notices.is_empty();
+            for effect in effects.iter() {
+                if matches!(
+                    effect,
+                    LifecycleEffect::StopReply { .. }
+                        | LifecycleEffect::HoldRevoked { .. }
+                        | LifecycleEffect::EndProcess
+                ) {
+                    assert!(
+                        shared.notices.len() < MAX_EFFECTS,
+                        "worker notices exceed active callers and end"
+                    );
+                    shared.notices.push_back(effect);
+                }
+            }
+            (
+                shared.lifecycle.ticket_work(),
+                shared.lifecycle.has_held_report() || shared.deferred_stop,
+                (was_empty && !shared.notices.is_empty()) || (verified_now && shared.deferred_stop),
+            )
+        };
+        if notify {
+            self.wake()?;
+        }
+
+        while waiting {
+            self.wait()?;
+            let shared = self.shared.lock();
+            (work, waiting) = (
+                shared.lifecycle.ticket_work(),
+                shared.lifecycle.has_held_report() || shared.deferred_stop,
+            );
+        }
+        Ok(work)
     }
 }
 
@@ -79,14 +159,19 @@ pub(crate) fn run(
     port: &OwnedHandle,
     mut handler: impl Handler,
 ) -> Result<(), AxiomError> {
-    // The join handle has no waitable thread handle. Publish one for control.
     let thread = thread_self()?;
-    link.mailbox.lock().thread = Some(thread);
-    link.signal()?;
-
-    let Command::Start(handoff, mut vm, bounds) = link.command()? else {
+    link.publish_startup(Startup::Ready(thread))?;
+    link.wake()?;
+    link.wait()?;
+    let Startup::Accepted(Prepared {
+        handoff,
+        mut vm,
+        bounds,
+    }) = link.take_startup()
+    else {
         return Err(AxiomError::InvalidArgument);
     };
+
     handler.accepted(bounds)?;
     let set = WaitSet::new(2)?;
     set.add(
@@ -99,92 +184,97 @@ pub(crate) fn run(
     loop {
         let events = set.wait(&mut ready, Deadline::NEVER)?;
         if events.iter().any(|event| event.key() == CONTROL) {
-            // Control owns settlement and cleanup. Stay alive until it closes
-            // the channel so an ordinary guest exit never looks like worker loss.
-            return match link.command() {
-                Err(AxiomError::PeerClosed) => Ok(()),
-                Err(error) => Err(error),
-                Ok(_) => Err(AxiomError::InvalidArgument),
-            };
+            match link.drain() {
+                Err(AxiomError::PeerClosed) => return Ok(()),
+                result => result?,
+            }
         }
+        if !events.iter().any(|event| event.key() == PORT) {
+            continue;
+        }
+
         let mut registers = Registers::default();
         let report = match fault_receive(port, Some(&mut registers)) {
             Err(AxiomError::Busy) => continue,
             result => result?,
         };
         let report = DeliveredReport::from_abi(&report).map_err(|_| AxiomError::InvalidArgument)?;
-        link.tell(LifecycleEvent::ReportReceived(report))?;
-
-        let Command::Dispatch(ticket, event) = link.command()? else {
-            return Err(AxiomError::InvalidArgument);
-        };
-        let result = match event {
-            DispatchableEvent::Start => {
-                registers = Registers {
-                    rip: handoff.entry,
-                    rsp: handoff.stack,
-                    rflags: 0x202,
-                    ..Registers::default()
-                };
-                CallOutcome::Return {
-                    rax: 0,
-                    fs_base: None,
-                }
-            }
-            DispatchableEvent::Syscall { abi, .. } => {
-                let mut memory = TicketMemory {
+        let verified = ((report.process, report.thread) == (handoff.process, handoff.thread))
+            .then_some(report.thread);
+        let mut work = link.advance(LifecycleEvent::ReportReceived(report), verified)?;
+        if let Some(LifecycleEffect::DispatchEvent { ticket, event }) = work {
+            let access = GuestAccess {
+                memory: &mut TicketMemory {
                     port,
                     ticket,
                     bounds,
-                };
-                let call = decode_syscall(abi, SyscallRegs::from(&registers));
-                handler.syscall(
-                    call,
-                    GuestAccess {
-                        memory: &mut memory,
-                        vm: &mut vm,
-                    },
-                )
-            }
-        };
-        let event = match result {
-            CallOutcome::Return { rax, fs_base } => {
-                registers.rax = rax;
-                if let Some(base) = fs_base {
-                    registers.fs_base = base;
-                }
-                LifecycleEvent::Disposition {
-                    ticket,
-                    disposition: Disposition::Resume,
-                }
-            }
-            CallOutcome::Exit { status, .. } => LifecycleEvent::Disposition {
-                ticket,
-                disposition: Disposition::Exit(status),
-            },
-            CallOutcome::Abort(_) => LifecycleEvent::Disposition {
-                ticket,
-                disposition: Disposition::Abort,
-            },
-            CallOutcome::TargetEnded => LifecycleEvent::TargetEnded,
-        };
-        link.tell(event)?;
-
-        let Command::Answer(ticket, action) = link.command()? else {
-            return Err(AxiomError::InvalidArgument);
-        };
-        let answer = match action {
-            AnswerAction::Resume => FaultAction::Resume(Some(&registers)),
-            AnswerAction::EndThread => FaultAction::EndThread,
-        };
-        let outcome = match fault_answer(port, ticket.raw(), answer) {
-            Ok(()) => AnswerOutcome::Committed,
-            Err(AxiomError::NotFound) => AnswerOutcome::TicketVoid,
-            Err(_) => AnswerOutcome::Rejected,
-        };
-        link.tell(LifecycleEvent::AnswerResult { ticket, outcome })?;
-        if !matches!(link.command()?, Command::Receive) {
-            return Err(AxiomError::InvalidArgument);
+                },
+                vm: &mut vm,
+            };
+            let result = dispatch(
+                &mut handler,
+                (handoff, ticket, event),
+                (access, &mut registers),
+            );
+            work = link.advance(result, None)?;
         }
+        if let Some(LifecycleEffect::Answer { ticket, action }) = work {
+            let answer = match action {
+                AnswerAction::Resume => FaultAction::Resume(Some(&registers)),
+                AnswerAction::EndThread => FaultAction::EndThread,
+            };
+            let outcome = match fault_answer(port, ticket.raw(), answer) {
+                Ok(()) => AnswerOutcome::Committed,
+                Err(AxiomError::NotFound) => AnswerOutcome::TicketVoid,
+                Err(_) => AnswerOutcome::Rejected,
+            };
+            let _ = link.advance(LifecycleEvent::AnswerResult { ticket, outcome }, None)?;
+        }
+    }
+}
+
+fn dispatch(
+    handler: &mut impl Handler,
+    (handoff, ticket, event): (Handoff, Ticket, DispatchableEvent),
+    (access, registers): (GuestAccess<'_, '_>, &mut Registers),
+) -> LifecycleEvent {
+    let result = match event {
+        DispatchableEvent::Start => {
+            *registers = Registers {
+                rip: handoff.entry,
+                rsp: handoff.stack,
+                rflags: 0x202,
+                ..Registers::default()
+            };
+            CallOutcome::Return {
+                rax: 0,
+                fs_base: None,
+            }
+        }
+        DispatchableEvent::Syscall { abi, .. } => {
+            let call = decode_syscall(abi, SyscallRegs::from(&*registers));
+            handler.syscall(call, access)
+        }
+    };
+    match result {
+        CallOutcome::Return { rax, fs_base } => {
+            registers.rax = rax;
+            if let Some(base) = fs_base {
+                registers.fs_base = base;
+            }
+            LifecycleEvent::Disposition {
+                ticket,
+                disposition: Disposition::Resume,
+            }
+        }
+        CallOutcome::Exit { status, .. } => LifecycleEvent::Disposition {
+            ticket,
+            disposition: Disposition::Exit(status),
+        },
+        CallOutcome::Abort(_) => LifecycleEvent::Disposition {
+            ticket,
+            disposition: Disposition::Abort,
+        },
+        CallOutcome::TargetEnded => LifecycleEvent::TargetEnded,
     }
 }

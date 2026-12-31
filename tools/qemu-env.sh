@@ -297,6 +297,16 @@ prepare_data_disk() {
                 write-exit=target/linux-probes/write-exit-build fs-base=target/linux-probes/fs-base) || return
             readonly=",readonly=on"
             ;;
+        linux-stop)
+            mkdir -p target/linux-probes || return
+            rustc --edition 2024 --target x86_64-unknown-none --emit link \
+                -C opt-level=s -C panic=abort -C relocation-model=static \
+                -C link-arg=--no-dynamic-linker -C link-arg=-e -C link-arg=_start \
+                --deny warnings tests/kernel/linux-launcher/probes/stop.rs \
+                -o target/linux-probes/stop || return
+            (umask 077; cargo run -q -p mkfatdisk -- "$disk" stop=target/linux-probes/stop) || return
+            readonly=",readonly=on"
+            ;;
         linux-startup | linux-applets | linux-io)
             local suite="${kind#linux-}" binary program fixtures=tests/compatibility/linux
             case "$suite" in

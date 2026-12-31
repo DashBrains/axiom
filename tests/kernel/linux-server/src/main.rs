@@ -19,7 +19,7 @@ use linux_core::lifecycle::{EndCause, ExitStatus, FaultSource, GuestOutcome, Tra
 use linux_core::memory::{GuestAddr, MemoryLedger, VmEffect, VmExecError, VmExecutor};
 use linux_probe_fixture::{
     Capture, FAULT_PROBE_ENTRY, REPEATS, Terminal, check_image, ledger, read_program,
-    read_register_probe, recipe, tree,
+    read_register_probe, read_stop_probe, recipe, tree,
 };
 use linux_server::{GuestAccess, Handler, RunOptions, serve};
 use user_runtime::abi::channel::ENDPOINT_RIGHTS;
@@ -32,6 +32,7 @@ use user_runtime::{
 };
 
 mod probe;
+mod stops;
 
 user_runtime::main!(run);
 
@@ -72,10 +73,10 @@ fn serve_probe(
     root: &OwnedHandle,
     (console, sync, mode): (Handle, Option<OwnedHandle>, &'static [u8]),
 ) -> Result<(), AxiomError> {
-    let image = if mode == b"fs-base" {
-        read_register_probe(root)?
-    } else {
-        read_program(root)?
+    let image = match mode {
+        b"fs-base" => read_register_probe(root)?,
+        mode if mode.starts_with(b"stop-") => read_stop_probe(root)?,
+        _ => read_program(root)?,
     };
     let files = tree(&recipe().map_err(|_| AxiomError::InvalidImage)?, &image)?;
     let state = GuestState::new(GuestConfig::new(files.initial_cwd()))
@@ -99,14 +100,28 @@ fn serve_probe(
     };
     let duration = if matches!(mode, b"deadline" | b"call-deadline") {
         Duration::from_secs(1)
+    } else if mode == b"stop-held-deadline" {
+        Duration::from_secs(3)
+    } else if mode == b"stop-batch" {
+        Duration::from_secs(45)
     } else {
         Duration::from_secs(10)
     };
-    let deadline = if mode == b"expired-deadline" {
+    let deadline = if matches!(mode, b"expired-deadline" | b"stop-before-handoff") {
         Deadline::PASSED
     } else {
         Deadline::after(duration)
     };
+    if mode == b"stop-batch" {
+        let status = ExitStatus::new(37);
+        if serve(launcher, handler, RunOptions { deadline })? != GuestOutcome::Exited(status) {
+            return Err(AxiomError::InvalidArgument);
+        }
+        return output.emit_batch(console);
+    }
+    if mode.starts_with(b"stop-") {
+        return stops::run(launcher, handler, (mode, sync, deadline));
+    }
     let result = serve(launcher, handler, RunOptions { deadline });
     if mode == b"guest-fault"
         && matches!(
@@ -206,6 +221,19 @@ impl Handler for Probe {
         mut call: LinuxCall,
         GuestAccess { memory, vm }: GuestAccess<'_, '_>,
     ) -> CallOutcome {
+        if self.mode == b"stop-batch"
+            && matches!(call, LinuxCall::Getuid)
+            && let Some(sync) = self.sync.take()
+            && sync
+                .as_handle()
+                .and_then(|handle| {
+                    signal(handle, b"at")?;
+                    await_signal(handle, b"go")
+                })
+                .is_err()
+        {
+            return CallOutcome::Abort(AbortReason::CopyBroken);
+        }
         let Some(ledger) = &mut self.ledger else {
             return CallOutcome::Abort(AbortReason::LedgerBroken);
         };

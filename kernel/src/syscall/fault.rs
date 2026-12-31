@@ -238,6 +238,8 @@ pub(super) fn stop(caller: ObjectId, receiver: u64, label: u64) -> Result<u64, A
 
     if let Some(cpu) = claimed.filter(|&cpu| cpu != crate::arch::cpu_index()) {
         crate::arch::confirm_kernel_entry(cpu);
+        #[cfg(feature = "test-linux-stop")]
+        crate::tests::linux_probe::confirmed_peer_stop();
     }
 
     #[cfg(feature = "test-tickets-stop")]
