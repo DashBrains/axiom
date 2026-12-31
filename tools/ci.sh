@@ -50,11 +50,11 @@ run_checks() {
 
     step "cargo fmt --all --check"
     cargo fmt --all --check
-    rustfmt --edition 2024 --check runtime/native/tests/sync.rs
+    rustfmt --edition 2024 --check runtime/native/tests/sync.rs tests/compatibility/linux/probes/*.rs
 
-    step "shellcheck tools/*.sh tools/mkext4/fixtures/*.sh"
+    step "shellcheck tools/*.sh tools/mkext4/fixtures/*.sh tests/compatibility/linux/*.sh"
     require "brew install shellcheck, or apt-get install shellcheck" shellcheck
-    shellcheck tools/*.sh tools/mkext4/fixtures/*.sh
+    shellcheck tools/*.sh tools/mkext4/fixtures/*.sh tests/compatibility/linux/*.sh
 
     step "cargo metadata"
     cargo metadata --format-version 1 --no-deps >/dev/null
@@ -87,6 +87,9 @@ run_checks() {
     done
     step "cargo clippy --all-targets of every program for $AXIOM_PROGRAM_TARGET"
     cargo clippy --all-targets "${AXIOM_PROGRAM_SETTINGS[@]}" "${program_args[@]}" -- -D warnings
+
+    step "clippy of the Linux probe"
+    tests/compatibility/linux/build-probe.sh lint
 
     step "cargo clippy -p axiom-loader --target aarch64-unknown-uefi"
     cargo clippy -p axiom-loader --target aarch64-unknown-uefi -- -D warnings
