@@ -114,3 +114,64 @@ pub fn fault_answer(
     )
     .map(|_| ())
 }
+
+/// An address in the stopped process named by a fault ticket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FaultAddress {
+    pub ticket: u64,
+    pub address: u64,
+}
+
+/// Reads 1 to 8,192 bytes from the stopped foreign process of a live ticket.
+/// If the call fails, it writes no bytes. Other threads can still write to
+/// either buffer while the copy runs.
+///
+/// # Errors
+///
+/// `InvalidHandle`, `WrongKind`, or `AccessDenied` for a bad receiver.
+/// `InvalidArgument` for a bad length, overflowing range, or unusable local
+/// buffer. `NotFound` for a ticket this port no longer holds. `Unsupported`
+/// for a native thread. `AccessDenied` for unreadable target memory, and
+/// `PageUnavailable` if a page cannot be supplied.
+pub fn fault_memory_read(
+    port: &OwnedHandle,
+    remote: FaultAddress,
+    output: &mut [u8],
+) -> Result<(), AxiomError> {
+    syscall(
+        numbers::FAULT_MEMORY_READ,
+        [
+            raw(port.as_handle()?),
+            remote.ticket,
+            remote.address,
+            address_mut(output),
+            output.len() as u64,
+        ],
+    )
+    .map(|_| ())
+}
+
+/// Writes 1 to 8,192 bytes to the stopped foreign process of a live ticket.
+/// If the call fails, it writes no bytes. Other threads can still write to
+/// either buffer while the copy runs.
+///
+/// # Errors
+///
+/// As for [`fault_memory_read`], with `AccessDenied` for unwritable target memory.
+pub fn fault_memory_write(
+    port: &OwnedHandle,
+    remote: FaultAddress,
+    input: &[u8],
+) -> Result<(), AxiomError> {
+    syscall(
+        numbers::FAULT_MEMORY_WRITE,
+        [
+            raw(port.as_handle()?),
+            remote.ticket,
+            remote.address,
+            address(input),
+            input.len() as u64,
+        ],
+    )
+    .map(|_| ())
+}

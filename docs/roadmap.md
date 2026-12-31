@@ -24,7 +24,7 @@ ABI 1.21 supports creating and controlling stopped processes, mapping their addr
 and installing handles before the first start. ABI 1.22 adds fault ports and register answers
 for native x86-64 processes. ABI 1.24 adds foreign x86-64 processes with wide address spaces,
 empty handle tables, start reports, `int 0x80` forwarding, action 3, and serving-process
-settlement. The `syscall` entry, ticketed memory copies, `fault_stop`, a loader library, jobs,
+settlement. ABI 1.25 adds ticketed memory copies. The `syscall` entry, `fault_stop`, a loader library, jobs,
 revocation, the manifest, the service lifecycle, and audit remain planned.
 
 Axiom also has its own ARM64 UEFI loader and a minimal ARM64 kernel, built

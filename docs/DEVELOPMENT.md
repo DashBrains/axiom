@@ -170,12 +170,13 @@ process. `cargo test -p process-builder` checks the ELF plan, validation order,
 and how the record fits in memory.
 
 Run `tools/test-serial.sh tickets tickets-negative` to exercise foreign
-processes in ABI 1.24. `tickets` runs ring-3 programs (`foreign-service` and
+processes and ticketed memory copies in ABI 1.25. `tickets` runs ring-3 programs (`foreign-service` and
 `foreign-launcher`, binaries of `user-threadtest`) to serve a foreign child's
 start, 100 `int 0x80` calls, 100 `syscall` calls (verifying `rcx` and `r11`
 reports and answered values), a page fault, vector and base preservation,
 a second thread in the running child, a second child started from the first's
-registers, and separate launcher-to-service handoff. It also checks two foreign
+registers, and separate launcher-to-service handoff. The service reads a child's
+write buffer through the ticket and writes back a result the child checks. It also checks two foreign
 threads taking turns on one CPU through `syscall` with exact per-thread
 registers and checked entry stacks, server death across six lifecycle stages, a
 closed port with a held reaper (across `int 0x80`, `syscall`, and page fault),
@@ -193,12 +194,18 @@ foreign threads, single-step and direct-answer flag and `rcx`/`r11` checks
 after `syscall`, resume at the unmapped range end, and native `#UD` naming
 the two-byte `0f 05` opcode for both unprefixed and `48 0f 05` prefixed
 `syscall` with `rcx`/`r11` preserved and re-fault on resume without registers).
+It checks copy refusal order,
+the 8,192-byte bound, all-or-nothing writes, overlapping aliases, changes in
+either address space, and invalidation of a ticket during a wait. Mapping changes
+settle before an absent-page request or refusal. The case checks refusal scope,
+the end of a waiting sibling, and two siblings copying in opposite directions.
 
 Measured on x86-64 QEMU 11.1.2 (16,384-byte kernel stack): foreign-process
-paths in `tickets` at revision `85d64cd`, and the `syscall_instruction`
-paths at revision `bdd033c`:
+paths in `tickets` at revision `85d64cd`, the `syscall_instruction` paths at
+revision `bdd033c`, and the two copies in `tickets-negative` at revision
+`2a21297`. Debug figures include debug info unless noted.
 
-| Path | Revision | Debug stack bytes with debug info | Release stack bytes |
+| Path | Revision | Debug stack bytes | Release stack bytes |
 | --- | --- | ---: | ---: |
 | `process_create` (foreign) | `85d64cd` | 9,720 | 2,416 |
 | `thread_create` (foreign) | `85d64cd` | 10,168 | 2,064 |
@@ -211,6 +218,8 @@ paths at revision `bdd033c`:
 | `report` (foreign fault) | `85d64cd` | 5,816 | 2,320 |
 | `fault_receive` | `85d64cd` | 9,928 | 2,384 |
 | `fault_answer` | `85d64cd` | 11,080 | 3,024 |
+| `fault_memory_read`, unaligned 8 KiB | `2a21297` | 7,352 without debug info | 2,032 |
+| `fault_memory_write`, unaligned 8 KiB | `2a21297` | 7,368 without debug info | 2,016 |
 
 Under QEMU `-icount shift=0,sleep=off` (release build, 99 complete forwarded
 round trips, measuring emulator instruction and entry counts rather than

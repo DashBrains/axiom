@@ -14,6 +14,8 @@ pub const SYSCALL_INT80: u64 = 1;
 pub const RESUME: u32 = 1;
 pub const PASS: u32 = 2;
 pub const END_THREAD: u32 = 3;
+/// The largest transfer through a fault ticket, in bytes.
+pub const MAX_MEMORY_COPY: u32 = 8192;
 
 /// A fault reported to the receiver of a port. A ticket names just this delivery.
 #[repr(C)]

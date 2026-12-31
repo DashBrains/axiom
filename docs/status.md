@@ -96,8 +96,66 @@ Verification
   via `-serial stdio` (VirtioFS host FIFOs do not cross the container boundary).
 - Deliberate wrong-kernel mutations in deleted scratch copies under
   `target/tmp` were each rejected by their targeted cases.
-- Next steps: M42 step 5c (ticketed memory copies) and step 6 (`fault_stop`),
-  not started.
+- Next step: M42 step 6 (`fault_stop`), not started.
+
+## M42 exceptions, step 5c
+
+Complete for foreign x86-64 threads. ABI 1.25 adds `fault_memory_read`
+(116) and `fault_memory_write` (117). A receiver can copy 1 to 8,192 bytes
+through a live ticket. Each round checks both address spaces and the ticket
+before it transfers any bytes. A refused copy stores no bytes. A native
+ticket returns `Unsupported`.
+
+Changed files
+
+- `protocols/kernel-abi/` defines the two calls and the copy bound.
+  `runtime/native/` exposes safe wrappers that take slices.
+- `kernel/src/syscall/` checks both ranges under `OBJECTS`. The round waits
+  at both address spaces and at the stopped thread. `kernel/src/objects/`
+  owns the staging buffer and the stopped-thread wake event.
+- `kernel/src/tests/`, the thread test programs, and `tools/test-serial.sh`
+  check the ABI, refusal order, overlapping aliases, mapping changes, and
+  ticket invalidation. The ring-3 service reads a child's write buffer and
+  writes back a result the child checks.
+- The README, architecture, design, development guide, roadmap, invariants,
+  and ADRs 0044, 0045, 0050 and 0063 describe the interface.
+
+Decisions and limits
+
+- One 8 KiB kernel buffer under `OBJECTS` stages the source before any store.
+  Neither the stack nor an allocation supplies the staging bytes. An unaligned
+  transfer can touch three pages in each space. A running thread may see part
+  of a successful copy or write to the same memory while it runs.
+- Each wake starts a new round. The caller's handle, the ticket, and both
+  mappings are checked again. A copy retains no pages across a wait.
+- No dependency was added. The `syscall` entry, `fault_stop`, production
+  paging, and ARM64 user mode are outside this change.
+
+Verification
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and `git diff --check` passed.
+- `cargo test -p abi -p user-runtime -p kernel -p user-threadtest` passed
+  108 host tests. Workspace Clippy passed with warnings denied for the default
+  build and `kernel/lint-all-cases` with every case. The programs step of
+  `tools/ci.sh`, the ARM64 loader, and all four ARM64 kernel Clippy builds passed.
+- `tools/build-image.sh --release` and
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel` passed.
+- With `AXIOM_NET_PORT=50061`, `tools/test-serial.sh tickets tickets-negative
+  exceptions user-negative mem-negative mem-objects msg msg-negative delegate-end
+  abi-version limits smp-unmap` passed 12 cases on QEMU 11.1.2. The same runner
+  passed `--release tickets tickets-negative`. A later debug and release run
+  of `tickets-negative` passed with the cancelled-write check.
+- QEMU 8.2.2 passed `tickets` and `tickets-negative` with the `int1`
+  compatibility check from `main`.
+- A follow-up checks changing mappings before page requests or refusals.
+  The page wait records its address space, so a refusal elsewhere wakes the
+  copy to retry. Twenty-two debug cases covering the page-wait paths passed.
+  Three deliberate faults were rejected by the added tests.
+- QEMU instruction counting measured at most 5,941 instructions per release
+  hold and 82,052 per debug hold without debug info for an unaligned 8 KiB copy.
+  The stack used at most 2,032 bytes in release and 7,368 in debug without
+  debug info.
 
 ## M39 several CPUs, step 5b
 

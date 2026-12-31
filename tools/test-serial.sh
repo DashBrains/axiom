@@ -1801,8 +1801,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 23
             expect_lines '^test abi-version: 23 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.25, this kernel has 1\.24$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.24$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.26, this kernel has 1\.25$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.25$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1814,8 +1814,8 @@ check_case() {
             ;;
         tickets-negative)
             expect_status "$status_success"
-            expect_lines '^tickets-negative: .* ok$' 4
-            expect_lines '^test tickets-negative: 4 checks passed$' 1
+            expect_lines '^tickets-negative: .* ok$' 12
+            expect_lines '^test tickets-negative: 12 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         user-copy)

@@ -1,6 +1,6 @@
 //! Ring-3 serving program for the `tickets` QEMU test case (ADR 0050).
 //!
-//! Runs in two modes selected by its start argument:
+//! Runs in three modes selected by its start argument:
 //! - `direct`: creates a foreign child itself, maps code and data in the wide
 //!   foreign range, serves its start, 100 `int 0x80` calls, a page fault, and a
 //!   second thread in the running child, checks vector and base preservation,
@@ -8,6 +8,7 @@
 //! - `launcher`: sends a `WRITE`-only port copy to `foreign-launcher`, receives
 //!   the started child and address space handles, maps the code, serves the
 //!   child, and checks its exit record.
+//! - `copy`: reads a forwarded write buffer and writes a result the child checks.
 
 #![no_std]
 #![no_main]
@@ -30,10 +31,10 @@ use user_runtime::abi::version::Version;
 use user_runtime::abi::{AxiomError, Rights};
 use user_runtime::memory::{self, AddressSpace, Afterward};
 use user_runtime::{
-    Deadline, FaultAction, MessageTransfer, OwnedHandle, Received, Start, channel_receive,
-    channel_send, fault_answer, fault_port_create, fault_receive, object_wait, process_create,
-    process_end, process_exit_info, process_install, thread_create_for, thread_start_foreign,
-    thread_wait,
+    Deadline, FaultAction, FaultAddress, MessageTransfer, OwnedHandle, Received, Start,
+    channel_receive, channel_send, fault_answer, fault_memory_read, fault_memory_write,
+    fault_port_create, fault_receive, object_wait, process_create, process_end, process_exit_info,
+    process_install, thread_create_for, thread_start_foreign, thread_wait,
 };
 
 const FOREIGN_START: u64 = 0x1_0000;
@@ -167,12 +168,119 @@ user_runtime::main!(run);
 fn run(start: &Start) -> u64 {
     let result = match start.args() {
         Some("launcher") => run_launcher_mode(start),
+        Some("copy") => run_copy_mode(),
         _ => run_direct_mode(),
     };
     match result {
         Ok(()) => 0,
         Err(error) => u64::from(error.code()),
     }
+}
+
+fn run_copy_mode() -> Result<(), AxiomError> {
+    const WRITE_CALL: u64 = 4;
+    const MESSAGE: &[u8] = b"hello from the child";
+    // mov eax, 4; int 0x80; cmp [rdi], rdx; jne fail;
+    // mov eax, 0x9999; int 0x80; fail: ud2
+    const CODE: &[u8] = &[
+        0xb8, 0x04, 0x00, 0x00, 0x00, 0xcd, 0x80, 0x48, 0x39, 0x17, 0x75, 0x07, 0xb8, 0x99, 0x99,
+        0x00, 0x00, 0xcd, 0x80, 0x0f, 0x0b,
+    ];
+    let port = fault_port_create()?;
+    let child = process_create(&ProcessRequest {
+        job: 0,
+        fault_port: u64::from(port.as_handle()?.to_raw()),
+        version: Version::new(0, 0),
+        flags: 0,
+        name: Name::new("foreign-copy")?,
+    })?;
+
+    let own = AddressSpace::own()?;
+    let code = OwnedHandle::adopt(memory::create(
+        PAGE_SIZE,
+        Rights::READ | Rights::WRITE | Rights::EXECUTE,
+    )?);
+    let temporary = map_anywhere((&own, &code), PAGE_SIZE, Permissions::READ_WRITE)?;
+    let base = usize::try_from(temporary).map_err(|_| AxiomError::InvalidArgument)?;
+    // SAFETY: this thread owns the new writable page and both byte ranges fit inside it.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            CODE.as_ptr(),
+            core::ptr::with_exposed_provenance_mut(base),
+            CODE.len(),
+        );
+    }
+    // SAFETY: this thread owns the new writable page and the string follows the code.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            MESSAGE.as_ptr(),
+            core::ptr::with_exposed_provenance_mut(base + CODE.len()),
+            MESSAGE.len(),
+        );
+    }
+    // SAFETY: this thread keeps no references to the temporary mapping.
+    unsafe { own.unmap(temporary, PAGE_SIZE, Afterward::Free) }?;
+    map_object(
+        (&child.address_space, &code),
+        (0, PAGE_SIZE, CODE_ADDR),
+        Permissions::READ_EXECUTE,
+    )?;
+
+    let data = OwnedHandle::adopt(memory::create(PAGE_SIZE, Rights::READ | Rights::WRITE)?);
+    map_object(
+        (&child.address_space, &data),
+        (0, PAGE_SIZE, DATA_ADDR),
+        Permissions::READ_WRITE,
+    )?;
+    let thread = thread_create_for(Some(&child.process), None)?;
+    thread_start_foreign(&thread)?;
+    let mut regs = Registers::default();
+    let start = receive_next(&port, &mut regs)?;
+    assert_eq!(start.event, EVENT_START);
+    let entry = Registers {
+        rip: CODE_ADDR,
+        rsi: CODE_ADDR + CODE.len() as u64,
+        rdi: DATA_ADDR,
+        rdx: MESSAGE.len() as u64,
+        rsp: STACK_TOP,
+        rflags: INITIAL_FLAGS,
+        ..Registers::default()
+    };
+    fault_answer(&port, start.ticket, FaultAction::Resume(Some(&entry)))?;
+
+    let report = receive_next(&port, &mut regs)?;
+    assert_eq!(
+        (report.event, report.detail, regs.rax),
+        (EVENT_SYSCALL, SYSCALL_INT80, WRITE_CALL)
+    );
+    assert_eq!(regs.rdx, MESSAGE.len() as u64);
+    let mut buffer = [0u8; MESSAGE.len()];
+    let source = FaultAddress {
+        ticket: report.ticket,
+        address: regs.rsi,
+    };
+    fault_memory_read(&port, source, &mut buffer)?;
+    assert_eq!(&buffer, MESSAGE);
+    let destination = FaultAddress {
+        ticket: report.ticket,
+        address: regs.rdi,
+    };
+    fault_memory_write(&port, destination, &regs.rdx.to_le_bytes())?;
+    fault_answer(&port, report.ticket, FaultAction::Resume(None))?;
+    let done = receive_next(&port, &mut regs)?;
+    assert_eq!(
+        (done.event, regs.rax),
+        (EVENT_SYSCALL, DONE_CALL),
+        "child completion report {done:?}"
+    );
+    fault_answer(&port, done.ticket, FaultAction::EndThread)?;
+    object_wait(
+        child.process.as_handle()?,
+        Conditions::SETTLED,
+        Deadline::NEVER,
+    )?;
+    assert_eq!(process_exit_info(&child.process)?, ExitInfo::Exited(0));
+    Ok(())
 }
 
 fn run_direct_mode() -> Result<(), AxiomError> {
