@@ -18,7 +18,8 @@ When the driver ends, the kernel stops and resets the device before the pinned m
 | --- | --- |
 | The registry with its owners, the checks of groups, pages, and ports, the ranges of the firmware tables, the steps of a confirmed reset | Decided here and built. The kernel's own drivers use the registry. |
 | The devices root and the device objects, `device_info`, `device_assign`, `device_wait`, the first reset, the stuck state and its second try, the last handle | Built. Only test images hand out the root. |
-| `device_start`, `device_stop`, `device_config_read`, the teardown for a device without register mappings, pins, and vectors, bus mastering off at a restart | Built. `device_start` leaves decoding and bus mastering off, so a driver can only read configuration space. |
+| `device_start`, `device_stop`, `device_config_read`, the teardown for a device without pins and vectors, bus mastering off at a restart | Built. `device_start` turns on memory and I/O decoding and leaves bus mastering and MSI-X off. |
+| `device_memory`, uncached mappings of registers, and their withdrawal | Built, with the number 91 in ABI version 1.15. |
 | Everything else below, unless a row names other work | Decided here, not built |
 | Translation, interrupt remapping, and the hardware fence | Later, with the IOMMU work |
 | Guards, and the charge for pinned memory | Later, with revocation domains and with jobs and quotas |
@@ -133,9 +134,12 @@ it with `address_space_map`.
 - **Only into the driver's own address space.** Another one is `AccessDenied`.
 - **Uncached, always**, also for a prefetchable BAR. Write-combining stays reserved.
 - **Never executable**, never a buffer of a system call, and never pinned. `memory_info` shows 0
-  committed bytes.
-- **The kernel does not move a BAR.** One that the firmware left without an address, or that does
-  not start on a page, is refused with `Unsupported`.
+  committed bytes. A register is also no word for `atomic_wait` and `atomic_wake`, as [ADR
+  0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#failures) says. A private wake still looks
+  at no mapping and finds nobody there.
+- **The kernel does not move a BAR.** One that the firmware left without an address, that does
+  not start on a page, or that lies above the physical addresses of the CPU is refused with
+  `Unsupported`.
 
 The device manager hands out a device and never a BAR, so it cannot give away a wrong range. The
 kernel checks each page before it makes the object:
@@ -430,6 +434,11 @@ the steps, in the order of ADR 0049.
 
 **Memory is used again only after step 5.** A device can still write while the kernel stops it. In
 QEMU a read that was under way landed in its buffer during the stop or the reset.
+
+**What step 2 leaves.** A withdrawn range is reserved, as after an unmap that asks for it. The kernel
+chooses no address in it, and a later mapping of a sibling does not get it unless it unmaps the range
+first. So a thread that still uses a register faults and never reaches other memory. The device
+answers to its addresses until step 3, because a sibling can use a register until its page is gone.
 
 **Step 2 and other changes.** A sibling can be in the middle of a map or a protect of a register
 range. The withdrawal then looks again in its next turn, and step 3 does not start before. From step
@@ -776,23 +785,24 @@ it.
 | `udev-reset` | A handle to the stuck object is kept. It reads stuck with its bytes, and ended with 0 from the second try on, also while a new driver runs. | The state or the bytes of the group on a device handle | |
 | `udev-reset` | The last handle goes while preparing, ready, stuck, and ended, and with a dropped message. Each release returns before a reset ends, the trace shows one reset at a time, and the count of objects is as before. | A second reset, a teardown inside the release, or an object that stays | |
 | `udev-reset` | A hook keeps transactions pending until the test ends it. Meanwhile 20 processes start and end. With no program running, the kernel counts a halt in each tick. | A kernel thread that waits inside a step, or a device that counts as work | |
-| `udev-stop` | Until `device_start` turns them on, the test kernel turns decoding and bus mastering on in a running device. `device_stop` by the driver and by another process, the last handle, and each end of the driver find bus mastering off when they return, with no step of a reset done. | Bus mastering left on, or a teardown that waits for a tick first | DMA under way. `udev-blk` has it. |
-| `udev-stop` | The kernel records the close, the start of the reset, the restored BARs, the fence, and the release. Each teardown has all five once and in this order. | Any step left out or moved | Steps 2 and 6 with registers, pins, and vectors, which come later |
+| `udev-stop` | Until `device_start` turns it on, the test kernel turns bus mastering on in a running device. `device_stop` by the driver and by another process, the last handle, and each end of the driver find bus mastering off when they return, with no step of a reset done. | Bus mastering left on, or a teardown that waits for a tick first | DMA under way. `udev-blk` has it. |
+| `udev-stop` | The kernel records the close, the end of the withdrawal, the start of the reset, the restored BARs, the fence, and the release. Each teardown has all six once and in this order. | Any step left out or moved | Step 6 with pins and vectors, which come later |
 | `udev-stop` | `device_stop` while preparing, before the reset starts and after it, and while ready, stopping, stuck, and ended. The driver ends before, in, and after its `device_start`. The process has settled while its device is still stopping, and another process waits for the device. | A second reset inside the first, a device that keeps a driver that is gone, or an end that waits for the device | |
 | `udev-stop` | The reaper takes one step at a time at the end of a driver with two devices, and another process looks at its channel after each step. The first device stops, then the second one, and then the channel is closed. | Both devices in one step, or a stop after the loss of the channel | |
 | `udev-stop` | The kernel does what it does before a restart, once while the first reset has not begun and once in its silence. Bus mastering is on both times. It goes off the first time, and nothing touches the device the second time. | Every preparing device left alone, or none | A device that is hurt by an access in its silence. The host tests report one. |
 | `udev-stop` | A hidden confirmation in the teardown leaves the device stuck, without a fence and without a release. A new assignment gives a working device. | A stuck device that is free | A device that fails |
-| `udev-stop` | An ordinary program uses every call through the runtime, and ends as the driver of a device. | A wrapper with a wrong number or argument | |
+| `udev-stop` | An ordinary program uses every call through the runtime, writes and reads a register of the disk, and ends as the driver of a device with its registers mapped. | A wrapper with a wrong number or argument | |
 | `udev-restart` | The machine restarts while one device runs and another one is stuck, both with bus mastering on. A hook reads the command registers directly before the reset of the machine. Both are off, and the kernel's own disk is as before. | The step left out, only for running devices, or for every device | A device that writes during the restart |
 | `udev-negative` | Each failure row, pairs where the first wins, and each limit. A hook makes the device refuse a value of `device_start` and of `interrupt_create`. | A row or a limit left out, or rows in another order | A BAR without an address, and a firmware table that cannot be read. The host tests cover them. |
 | `udev-negative` | The page of BAR 1 with the MSI-X table is refused, and so is the page after the last one of BAR 4. | No check in the call | The other pages. This table and its pending bits share one, and the firmware gives each BAR its own. The host tests cover them. |
-| `udev-negative` | The test kernel reads the page table entries of a register range, after a map and after a protect from no access: uncached and not executable. A register range as a buffer is refused. | A mapping with the normal mode, or a buffer in device memory | The effect of a cached mapping |
+| `udev-negative` | The test kernel reads the page table entries of a register range, after a map and after a protect from no access: uncached and not executable. A register range as a buffer and as a word is refused. | A mapping with the normal mode, or a buffer in device memory | The effect of a cached mapping |
 | `udev-negative` | A driver reads its own port directly after `device_ports`. In a run each, a port of the other disk, a word across the end of its range, 0xCF8, and 0x3F8 end the program. So does its port in a process without ports that runs next. | The bitmap changed only at a switch or left on for the next process, a range one port too long, or all ports open | A CPU that keeps the bitmap |
 | `udev-negative` | Process A has opened its ports and stays. Process B opens ports of the other disk and, before any switch, reads a port of A, which ends it. In a second run B reads it after a switch from A, with its own ports open since before. | Ranges of another process left open at one of the two places | As above |
 | `udev-negative` | The test kernel asserts the segment limit of the TSS and the closing byte. | Either one missing | A wrong access. No port of a test device lies at the end of the range. |
 | `udev-negative` | A driver with both disks stops one. Without a switch, a port of the other one still works, and then a port of the stopped one ends the program. | Ports closed only at a switch, or all of them | As above |
 | `udev-negative` | A second claim and a claim of the kernel's disk are `Busy`. A bridge and a function without a reset are `Unsupported`. Use by a process that is not the driver is refused. The test kernel calls the map with another address space, which no program can name yet. | No owner check, or `Unsupported` before `Busy` | |
-| `udev-negative` | A hook makes each group of a change one page. `device_stop` runs while a sibling writes to a register, and in the middle of a map and of a protect of BAR 4. In a second run another sibling calls `exit` meanwhile. No entry is left, and step 3 comes after the change has ended. | A withdrawal that does not wait for a change, or that takes an ended process for a stopped one | |
+| `udev-negative` | A hook makes each group of a change one page. `device_stop` runs while a sibling writes to a register, and in the middle of a map and of a protect of BAR 4. In a second run another sibling calls `exit` meanwhile. No entry is left, and step 3 comes after the change has ended. The test kernel counts the entries itself when the reset begins. | A withdrawal that does not wait for a change, or that takes an ended process for a stopped one | |
+| `udev-negative` | The kernel thread takes one step at a time after `device_stop`, and one page goes in each. The stop also works with no free frame and no free range. The withdrawn range is reserved. | More than one group in a hold, a withdrawal that needs memory, or a range that is free afterward | A range of more than 512 pages |
 | `udev-serial` | The first process passes a copy on, and the receiver takes 300 bytes that arrive at once. A second `interrupt_create`, and `port_read` by another process, are refused. The holder ends, and a second one gets the input. A hook sets a kept error bit before that, and the first value does not show it. | A handler that still takes bytes, no owner check, or old error bits | Lost bytes. QEMU holds the sender back. |
 | `udev-serial` | The holder ends with an unread byte in the receiver, put there by the port's own loopback. The test kernel asserts, before interrupts are on again, that the receiver is empty and that the old console has the byte. | No emptying | The dead line. QEMU can raise it again by itself. |
 | Host tests, `pci` crate | The reset against a made-up device and clock: one that ignores it, one with an ID that comes late, one that lost its BARs in a failed try, pending transactions that end late or never, and the tick on which the 100 ms end. The MSI-X table in a 32-bit BAR and in one above 4 GiB. | The command register as the only sign, a witness that is not written, the upper half of an address ignored, 11 ticks, or no wait for the pending bit | |

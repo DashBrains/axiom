@@ -2,8 +2,8 @@
 //! from [`crate::syscall::DEVICE_INFO`] on (ADR 0060). All of them are
 //! provisional.
 //!
-//! The numbers 91 to 96 are kept for the calls that give a driver the registers,
-//! ports, memory, and interrupts of its device. Until they exist they answer like
+//! The numbers 92 to 96 are kept for the calls that give a driver the ports,
+//! memory, and interrupts of its device. Until they exist they answer like
 //! any unknown number.
 
 use crate::Rights;

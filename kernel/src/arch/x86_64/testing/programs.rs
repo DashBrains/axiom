@@ -452,6 +452,15 @@ core::arch::global_asm!(
     "mov edi, 1",
     "jmp .Lpointer_exit",
     ".endif",
+    ".if {register_fixture}",
+    // poke(register, rounds): stores to a register of a device until that
+    // faults, and counts the stores.
+    ".global axiom_user_poke",
+    "axiom_user_poke:",
+    "mov dword ptr [rdi], 1",
+    "inc qword ptr [rsi]",
+    "jmp axiom_user_poke",
+    ".endif",
     // proxy(mailbox): runs syscalls on request (test kernels drive it).
     // Mailbox words: 0 request sequence (written by the kernel), 1 done
     // sequence, 2 number, 3-7 rdi, rsi, rdx, r10, r8, 8 rax, 9 rdx.
@@ -571,6 +580,7 @@ core::arch::global_asm!(
     sleep = const SLEEP,
     yield_ = const YIELD,
     thread_fixture = const cfg!(feature = "test-threads") as u8,
+    register_fixture = const cfg!(feature = "test-udev-negative") as u8,
     thread_exit = const THREAD_EXIT,
     set_pointer = const THREAD_SET_POINTER,
     vector_fixture = const cfg!(feature = "test-fpu-preempt") as u8,
@@ -623,6 +633,11 @@ unsafe extern "C" {
 unsafe extern "C" {
     static axiom_user_arrive: u8;
     static axiom_user_pointer: u8;
+}
+
+#[cfg(feature = "test-udev-negative")]
+unsafe extern "C" {
+    static axiom_user_poke: u8;
 }
 
 /// An entry point in the program image.
@@ -687,6 +702,9 @@ pub(crate) enum Program {
     /// then sets another one.
     #[cfg(feature = "test-threads")]
     Pointer,
+    /// `poke(register, rounds)`: stores to a register until that faults.
+    #[cfg(feature = "test-udev-negative")]
+    Poke,
     /// `proxy(mailbox)`: makes the syscalls the kernel posts to the
     /// mailbox page, forever.
     Proxy,
@@ -743,6 +761,8 @@ pub(crate) fn offset(program: Program) -> u64 {
         Program::Arrive => &raw const axiom_user_arrive,
         #[cfg(feature = "test-threads")]
         Program::Pointer => &raw const axiom_user_pointer,
+        #[cfg(feature = "test-udev-negative")]
+        Program::Poke => &raw const axiom_user_poke,
         Program::Proxy => &raw const axiom_user_proxy,
         Program::Load => &raw const axiom_user_load,
         Program::Store => &raw const axiom_user_store,

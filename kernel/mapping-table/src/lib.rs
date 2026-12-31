@@ -509,6 +509,20 @@ impl<T: Copy> MappingTable<T> {
         Ok(())
     }
 
+    /// Every mapping, in order, and whether a page of it is in an unfinished
+    /// change.
+    pub fn mappings(&self) -> impl Iterator<Item = (Span, Mapping<T>, bool)> {
+        self.entries
+            .iter()
+            .filter_map(|entry| Some((entry.span, entry.mapping?, entry.change.is_some())))
+    }
+
+    /// Every mapping that shares a page with `span`, in order, also one in an
+    /// unfinished change.
+    pub fn mappings_in(&self, span: Span) -> impl Iterator<Item = Mapping<T>> {
+        self.touched(span).iter().filter_map(|entry| entry.mapping)
+    }
+
     /// The part of each mapping in `span` that is in a change, in order, with
     /// what that part shows.
     pub fn changing_mappings(&self, span: Span) -> impl Iterator<Item = (Span, Mapping<T>)> {

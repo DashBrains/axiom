@@ -152,19 +152,22 @@ calls for devices through ring 3. The cases have the two disks of `device-reset`
 `udev-negative` also has a VirtIO entropy device that says it is one of several
 functions. It could be reset, so only its group keeps it from being assigned. Another one
 sits on the root bus, where QEMU gives it no reset. The feature
-`device-hooks` adds four switches. One stops all steps of the resets, so a test can look
+`device-hooks` adds six switches. One stops all steps of the resets, so a test can look
 at a device that is preparing or stopping. One holds `device_start` before it looks at the
 device, so a test can end the process there. One hides the confirmation. One keeps transactions
-pending and stops the clock of the reset, so the wait lasts as long as the test needs.
-No check depends on the speed of the host. The runner also counts the log lines about
+pending and stops the clock of the reset, so the wait lasts as long as the test needs. One makes
+a device refuse the command that lets it answer. One makes each group of a change to an address
+space one page, so a change of four pages can be stopped in the middle. No check depends on the speed of the host. The runner also counts the log lines about
 devices that are assigned or stuck.
 
-No call turns decoding or bus mastering on yet. `drive` in `kernel/src/tests/devices/mod.rs`
+No call turns bus mastering on yet. `drive` in `kernel/src/tests/devices/mod.rs`
 does it after `device_start`, so that `udev-stop` finds a device that could write to memory.
-The hook `note` records the close, the start of the reset, the restored BARs, the fence, and
-the release. `take_events` returns them as one number, with 4 bits for each and the newest one
-lowest, so `0x12345` is a whole teardown. `udev-stop` also runs `tests/kernel/devicetest`,
-which exits with 0 or prints the step that failed.
+The hook `note` records the close, the end of the withdrawal, the start of the reset, the
+restored BARs, the fence, and the release. `take_events` returns them as one number, with 4 bits
+for each and the newest one lowest, so `0x123456` is a whole teardown. `watch` names four pages,
+and `left_at_start` tells how many of them the page tables still showed when the next reset
+began. `udev-stop` also runs `tests/kernel/devicetest`, which exits with 0 or prints the step that
+failed.
 
 `udev-restart` starts the kernel shell beside a program that drives a disk, and the runner
 types `reboot`. A hook in `arch::reboot` prints whether bus mastering is on directly before the

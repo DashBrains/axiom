@@ -425,6 +425,36 @@ impl Survey {
         });
     }
 
+    /// Lets the function answer to its BARs: to memory, to ports, or to both, as it
+    /// has them. Bus mastering and everything else stay as they are.
+    ///
+    /// Returns whether the function took the command. If not, the register has its
+    /// old value again.
+    #[must_use]
+    pub fn start_decoding(&self, config: &mut impl ConfigSpace) -> bool {
+        let mut decoding = 0;
+        for index in 0..BAR_COUNT {
+            let Ok(bar) = self.bars.get(index) else {
+                continue;
+            };
+            if bar.memory().is_some() {
+                decoding |= COMMAND_MEMORY;
+            }
+            if bar.ports().is_some() {
+                decoding |= COMMAND_IO;
+            }
+        }
+
+        let address = self.function.address;
+        let before = command(config, address);
+        set_command(config, address, before | decoding);
+        let is_taken = command(config, address) & decoding == decoding;
+        if !is_taken {
+            set_command(config, address, before);
+        }
+        is_taken
+    }
+
     /// The MSI-X capability and where its table and pending bits lie, if both
     /// lie in memory BARs that have an address.
     pub fn msix(&self) -> Option<(Msix, MsixLayout)> {

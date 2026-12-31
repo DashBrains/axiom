@@ -27,7 +27,8 @@ cited below.
   lowest address first. It returns to the free map only through
   `FrameAllocator::free`, called by its owner once no mapping refers to it and
   no TLB entry can. A memory object owns every frame that a program can use
-  (G1), and an address space owns only its page tables. Checked by the
+  (G1), and an address space owns only its page tables. The registers of a device are
+  no frames, and no frame allocator knows them (D12). Checked by the
   `memory` case (no duplicates while exhausting the allocator), the `process`
   case (frames in use return to baseline after every cycle), and the
   `mem-objects` case (a frame is free only after its last mapping is gone).
@@ -65,7 +66,9 @@ cited below.
   reads or writes user memory through a user address. Initial setup may also
   copy firmware tables through `memory::copy_firmware` once the heap is
   ready. A copy requires continuous coverage by firmware RAM and refuses
-  overflow and overlap with other memory kinds or the framebuffer.
+  overflow and overlap with other memory kinds or the framebuffer. The same mapping
+  can cover device memory. The kernel never uses it for that, and it gives no program
+  an address in it (D12).
   Test images also use it to reach the syscall proxy's mailbox.
 - **P2 — Bootloader mappings are never modified.** The kernel image, stack
   (including its guard page), boot info, framebuffer, GDT, and physical-memory
@@ -75,7 +78,8 @@ cited below.
   instead of overwriting, so no live page changes its backing frame. Kernel
   mappings are kernel-only, writable, and no-execute, and are never removed.
   User mappings live only in address spaces. They are removed by an unmap (G4)
-  or with their address space (U9). A protect changes only what ring 3 may do
+  or with their address space (U9), and those of registers also by a withdrawal (D12).
+  A protect changes only what ring 3 may do
   with a page, never its frame. It removes the entries of pages that lose every
   permission, and writes them again when the pages get one. Outside a marked
   range the page tables agree with the record. In one, each page has either its
@@ -508,7 +512,8 @@ the `abi`/`handle-table` host tests check these rules.
     kernel mapping, the heap, and the physical alias stay supervisor-only.
   - `abi::user::range` is the single overflow-safe window check.
 - **U2 — W^X holds for each user mapping.** User code pages are present,
-  user, and executable, with no write permission. Read-only ELF data has
+  user, and executable, with no write permission. Registers of a device are
+  never executable, whatever a program asks for (D12). Read-only ELF data has
   neither write nor execute permission. User data and stack pages allow
   writes and disallow execution. `address_space_map` and
   `address_space_protect` refuse write with execute in one mapping. A protect
@@ -601,6 +606,8 @@ the `abi`/`handle-table` host tests check these rules.
     page is absent, and without a wait. With its pages present, a call that would
     have to wait ends too. `channel_call` then returns `TimedOut` after every
     other failure and queues nothing.
+  - A page that shows registers of a device is no buffer. The check refuses it in
+    every call that takes a pointer (D12).
   - The copy goes through the physical mapping (P1), one page at a time, and
     marks a written page as accessed and modified. A checked page that is gone
     before its round ends is a broken kernel invariant and panics.
@@ -692,9 +699,11 @@ and `handles` QEMU cases check these rules.
   reference. A process and its live threads hold each other. Every end of a
   process marks its threads, and a stopped thread holds nothing, so that circle
   always opens. The registry entry of a device names its object and its driver without a
-  reference. The reaper stops the device before the identity of its driver goes stale (O7).
-  Only if the last handle ends the use of the device, or closes during a reset, the
-  reference of that handle moves to the entry until the reset has ended (D11).
+  reference. A memory object of registers names the device object and the address space of
+  the driver in the same way (D12). The reaper stops the device before the identity of its
+  driver goes stale (O7). Only if the last handle ends the use of the device, or closes
+  during a reset, the reference of that handle moves to the entry until the reset has ended
+  (D11).
 - **O2 — The last reference destroys; ids then go stale.** `Arena::release`
   returns the object when its count reaches zero and bumps the slot's
   generation, so every outstanding `ObjectId` fails with `Stale`. A slot whose
@@ -810,8 +819,8 @@ and `handles` QEMU cases check these rules.
     during its wait leaves the link, and the reaper goes on. A process with a handle
     has no link of its own.
   - After these steps, each turn gives every device that is due one short step of its
-    reset (D10). So a slow device does not hold up the end of a process, and `close`
-    does not wait for a device.
+    withdrawal (D12) or its reset (D10). So a slow device does not hold up the end of a
+    process, and `close` does not wait for a device.
   - Checked by the `delegate-end`, `last-close`, and `stop` cases, beside a device
     by `udev-reset`, as the driver of one by `udev-stop`, and with wait sets by `waitset`.
 - **O8. A thread takes a slot until it has stopped, and an object while it is
@@ -1023,7 +1032,8 @@ rules.
   - A wait has one key: the address space and the address if it is private, and
     otherwise the memory object and the place in it. A wake meets exactly the waits
     with its own key. A private wake looks at no mapping. Any other wake needs write
-    access. Neither needs the page.
+    access. Neither needs the page. A register of a device is no word: every wait and
+    every wake through the object refuses one. A private wake finds nobody there.
   - The thread object has the record of the wait. The address space has a set of all
     threads that wait for a word in it, and a memory object one of those that wait
     through it. A private wait is only in the first one. Any other is in both or in none,
@@ -1728,25 +1738,51 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
   - `device_start` makes the caller's process the driver, and only the driver can use the
     device. The use ends with `device_stop`, with the last handle, or with the last
     thread of the driver, whichever comes first. All of them go through `Entry::stop` in
-    the registry. In the same hold nobody can use the device any more, and its bus
+    the registry. In the same hold no call can use the device any more, and its bus
     mastering is off.
-  - The kernel thread then resets the device, and it is free or stuck afterward. A
-    device that was never started ends at once if it is ready, and with its first reset
-    if it is preparing. A reset never starts inside another one.
+  - The kernel thread then withdraws the registers (D12) and resets the device, and it is
+    free or stuck afterward. A device that was never started ends at once if it is ready,
+    and with its first reset if it is preparing. A reset never starts inside another one.
   - No call and no end of a process waits for this. A process settles while its device is
     still stopping, and `device_wait` tells when the device has ended.
   - The release of the last handle does no step of a reset. A ready, stuck, or ended
     object goes at once. An object in a reset, or whose teardown begins with this
     release, goes when the reset has ended.
   - A program reads of a device what the boot has saved, and its state. The driver also
-    reads the first 256 bytes of configuration space, and no program writes them. No call
-    turns decoding or bus mastering on yet.
+    reads the first 256 bytes of configuration space, and no program writes them.
+  - `device_start` lets the device answer to its BARs, reads that back, and undoes it if
+    the device does not take it. The device answers until its reset. No call turns bus
+    mastering on yet.
   - Before a restart, bus mastering goes off in every assigned device, also in one that is
     stuck, and in one whose reset has not begun. A device that has not answered since the
     start of its reset is left alone, because the reset has turned bus mastering off
     before. The devices of the kernel stay as they are.
   - No handle to the devices root exists in a normal boot. Only test images make one.
   - Checked by the `udev-reset`, `udev-stop`, `udev-restart`, and `udev-negative` cases.
+
+- **D12. Only the driver reaches the registers of a device, and only until its reset
+  (ADR 0060).**
+  - `device_memory` makes a memory object of whole pages of one memory BAR, for the
+    running driver alone. `pci::check_pages` refuses a page with a part of the MSI-X
+    table, of another function, or of anything that the memory map or a firmware table
+    names. The object has no frame, and its handle cannot be copied or sent.
+  - The object names the device object and the address space of the driver. The hold that
+    begins a map checks both, and the hold that begins a protect checks the device. So
+    nobody else maps the registers, and no map or protect begins after the use has ended.
+  - Every user mapping of a register is uncached and not executable.
+    `arch::x86_64::paging::map_user_range` sets both, and no other page of a program is
+    uncached. The kernel itself maps no register for a driver, and reaches
+    none through a user pointer (U7).
+  - The withdrawal takes every such mapping out of the address space of the driver. The
+    kernel thread runs it, with at most 512 entries in each hold, and every CPU forgets
+    the old translations in the hold that clears them. It takes whole ranges, so it needs
+    no memory and cannot fail. If another thread is changing a range, it waits for the
+    end of that change.
+  - The reset does not begin before the last entry is gone, or the address space is, or
+    the last thread of the driver has stopped. The mark of an ended process is not enough.
+  - A withdrawn range stays reserved until the program unmaps it. So a late access faults
+    and ends the program that makes it, and never reaches something new.
+  - Checked by the `udev-negative` and `udev-stop` cases.
 
 ## The network service
 

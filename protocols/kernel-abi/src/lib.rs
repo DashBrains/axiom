@@ -641,8 +641,9 @@ pub mod syscall {
     pub const DEVICE_ASSIGN: u64 = PROVISIONAL + 22;
     /// `device_start(device)`: makes the caller's process the driver of a device
     /// that is ready (the handle needs `WRITE`). Only the driver can use the
-    /// device. `Busy` while the device is preparing, `AlreadyExists` if it has
-    /// a driver, and `NotFound` once it is stopping, ended, or stuck.
+    /// device, which answers to its addresses from now on. `Busy` while the device is preparing, `AlreadyExists` if it has
+    /// a driver, `NotFound` once it is stopping, ended, or stuck, and
+    /// `Unavailable` if the device does not take what the kernel writes.
     pub const DEVICE_START: u64 = PROVISIONAL + 23;
     /// `device_stop(device)`: ends the use of the device, for any process with
     /// the handle (it needs `ADMIN`). The kernel resets the device, see
@@ -661,6 +662,18 @@ pub mod syscall {
     /// that is not a multiple of it, `NotFound` if the device is not running
     /// or has no such function, and `AccessDenied` for another process.
     pub const DEVICE_CONFIG_READ: u64 = PROVISIONAL + 26;
+    /// `device_memory(device, bar, offset, length, rights)`: returns a handle to
+    /// a memory object that shows whole pages of a memory BAR (the handle needs
+    /// `WRITE`, and the caller's process must be the driver). `bar` is the
+    /// function times 256 plus the number of the BAR, and `rights` is `READ`,
+    /// `WRITE`, or both. The object has the kind
+    /// [`crate::memory::KIND_DEVICE`]. Only the driver can map it, uncached and
+    /// never executable, and its handle can be neither copied nor sent.
+    /// `NotFound` if the device is not running or has no such BAR,
+    /// `AccessDenied` for another process and for pages with the interrupt
+    /// table of the device, and `Unsupported` for pages that the kernel cannot
+    /// give out.
+    pub const DEVICE_MEMORY: u64 = PROVISIONAL + 27;
     /// `clock_read(clock)`: returns the value of [`crate::clock::MONOTONIC`]
     /// or [`crate::clock::UTC`] in nanoseconds. `Unavailable` if the wall clock
     /// has no date, and `InvalidArgument` for any other clock.
@@ -1339,8 +1352,9 @@ mod tests {
                 syscall::DEVICE_STOP,
                 syscall::DEVICE_WAIT,
                 syscall::DEVICE_CONFIG_READ,
+                syscall::DEVICE_MEMORY,
             ],
-            [85, 86, 87, 88, 89, 90]
+            [85, 86, 87, 88, 89, 90, 91]
         );
         assert_eq!([syscall::CLOCK_READ, syscall::CLOCK_INFO], [97, 98]);
         assert_eq!([syscall::ATOMIC_WAIT, syscall::ATOMIC_WAKE], [99, 100]);
@@ -1424,7 +1438,7 @@ mod tests {
         for retired in RETIRED {
             assert!(!numbers.contains(&retired), "{retired} is used again");
         }
-        assert_eq!(numbers.len(), 65);
+        assert_eq!(numbers.len(), 66);
         assert_eq!(numbers.first(), Some(&syscall::WRITE));
         assert_eq!(numbers.last(), Some(&syscall::WAIT_SET_WAIT));
     }

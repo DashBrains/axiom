@@ -674,8 +674,8 @@ applies wins, and no failure has an effect. These rows are the same everywhere a
 | `clock_set` | An offset above 2^63 - 1 | `InvalidArgument` |
 | | No room in the audit queue ([ADR 0053](0053-event-log-and-audit.md)) | `AuditUnavailable` |
 
-No program can map device memory yet, so nothing refuses a word there. The step that adds such mappings
-has to refuse it in both calls.
+The driver of a device can map its registers, and these rows refuse a word there. A private wake looks at
+no mapping, so it returns 0 there: no thread can wait at such a word.
 
 A wake through the object waits while the range is changing. It does not need the page. All of the
 array of `wait_set_wait` has to be writable, and only as many events as the result counts are

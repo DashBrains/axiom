@@ -133,6 +133,8 @@ pub(crate) mod hooks {
     use pci::{ConfigSpace, Register};
 
     use crate::arch::ConfigAccess;
+    use crate::arch::paging::UserAddress;
+    use crate::memory;
     use crate::scheduler::clock;
 
     const BAR0: u8 = 0x10;
@@ -154,6 +156,11 @@ pub(crate) mod hooks {
     /// that never comes. So a reset stays in this wait for as long as a test
     /// needs, and looks at the device again at each tick.
     pub(crate) static KEEP_PENDING: AtomicBool = AtomicBool::new(false);
+    /// Every device looks as if it did not take the command that `device_start`
+    /// writes.
+    pub(crate) static REFUSE_START: AtomicBool = AtomicBool::new(false);
+    /// Each group of a change to an address space is one page.
+    pub(crate) static SMALL_GROUPS: AtomicBool = AtomicBool::new(false);
     /// Counts the steps of all resets.
     pub(crate) static STEPS: AtomicU64 = AtomicU64::new(0);
     /// Counts the writes that start a reset.
@@ -183,6 +190,8 @@ pub(crate) mod hooks {
     pub(crate) enum Event {
         /// Bus mastering is off, and nobody can use the device.
         Closed = 1,
+        /// No page of the driver shows its registers.
+        Withdrawn,
         /// The reset has begun.
         Started,
         /// Its BARs are written for the first time after the start.
@@ -195,7 +204,45 @@ pub(crate) mod hooks {
     /// The last 16 events of all devices, 4 bits each and the newest one lowest.
     static EVENTS: AtomicU64 = AtomicU64::new(0);
 
+    /// The page-table root and the address of the range that a case watches.
+    static WATCHED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// How many of its pages were mapped when the last reset began.
+    static LEFT: AtomicU64 = AtomicU64::new(NOT_STARTED);
+    const NOT_STARTED: u64 = u64::MAX;
+    /// Pages of the range.
+    pub(crate) const WATCHED_PAGES: u64 = 4;
+
+    /// Looks at the pages from `start` when the next reset begins.
+    pub(crate) fn watch(start: UserAddress) {
+        for (word, value) in WATCHED.iter().zip([start.root, start.virt]) {
+            word.store(value, Ordering::Relaxed);
+        }
+        LEFT.store(NOT_STARTED, Ordering::Relaxed);
+    }
+
+    /// How many of the watched pages were mapped when a reset began. `None` if none
+    /// has begun.
+    pub(crate) fn left_at_start() -> Option<u64> {
+        let left = LEFT.load(Ordering::Relaxed);
+        (left != NOT_STARTED).then_some(left)
+    }
+
+    /// How many of the watched pages are mapped, as the page tables say.
+    pub(crate) fn watched_entries() -> u64 {
+        let [root, start] = WATCHED.each_ref().map(|word| word.load(Ordering::Relaxed));
+        let mut entries = 0;
+        for page in 0..WATCHED_PAGES {
+            let virt = start + page * abi::user::PAGE_SIZE;
+            let entry = memory::user_entry_bits(UserAddress { root, virt });
+            entries += u64::from(entry.is_some());
+        }
+        entries
+    }
+
     pub(crate) fn note(event: Event) {
+        if event == Event::Started {
+            LEFT.store(watched_entries(), Ordering::Relaxed);
+        }
         let events = EVENTS.load(Ordering::Relaxed);
         EVENTS.store(events << 4 | event as u64, Ordering::Relaxed);
     }
@@ -211,6 +258,28 @@ pub(crate) mod hooks {
             0
         } else {
             clock::ticks()
+        }
+    }
+
+    /// Configuration space for `device_start`.
+    pub(in crate::devices) struct Answers<'a>(pub(in crate::devices) &'a mut ConfigAccess);
+
+    impl ConfigSpace for Answers<'_> {
+        fn read32(&mut self, register: Register) -> u32 {
+            const COMMAND: u8 = 0x04;
+            let value = self.0.read32(register);
+            if register.offset == COMMAND && REFUSE_START.load(Ordering::Relaxed) {
+                return value & !u32::from(pci::COMMAND_MEMORY);
+            }
+            value
+        }
+
+        fn write32(&mut self, register: Register, value: u32) {
+            self.0.write32(register, value);
+        }
+
+        fn write16(&mut self, register: Register, value: u16) {
+            self.0.write16(register, value);
         }
     }
 

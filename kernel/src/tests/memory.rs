@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use abi::user;
 use mapping_table::Span;
 
-use crate::arch::paging::{MapError, UserMapping, UserPage, UserRange};
+use crate::arch::paging::{MapError, UserMapping, UserPage, UserRange, UserSource};
 use crate::arch::{RegionMap, testing};
 use crate::boot::MemoryRegionKind;
 use crate::console::println;
@@ -141,7 +141,7 @@ fn refused_mappings() {
     let map = |range| {
         memory::map_user_range(UserMapping {
             range,
-            frames: frame,
+            source: UserSource::Frames(frame),
             kind: UserPage::Data,
         })
     };

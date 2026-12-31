@@ -36,12 +36,14 @@ use crate::synchronization::{Lock, LockName};
 use abi::version::Version;
 use address_space::AddressSpace;
 use device::Device;
+use memory_object::{Backing, MemoryObject};
 use wait_set::WaitSet;
 use word::WordWait;
 
 pub(crate) mod address_space;
 pub(crate) mod conditions;
 pub(crate) mod device;
+pub(crate) mod memory_object;
 pub(crate) mod reaper;
 pub(crate) mod wait;
 pub(crate) mod wait_set;
@@ -251,17 +253,17 @@ impl Object {
         Ok(space)
     }
 
-    /// The pages of a memory object.
+    /// The memory object.
     ///
     /// # Errors
     ///
     /// `WrongKind` for any other object, the kernel heap included.
-    pub(crate) fn as_memory(&self) -> Result<&Pages, AxiomError> {
+    pub(crate) fn as_memory(&self) -> Result<&MemoryObject, AxiomError> {
         let Self::Memory(memory) = self else {
             return Err(AxiomError::WrongKind);
         };
 
-        Ok(&memory.pages)
+        Ok(memory)
     }
 
     /// The open-file description.
@@ -392,15 +394,6 @@ impl Object {
 
         Ok(endpoint)
     }
-}
-
-/// The state of a memory object.
-pub(crate) struct MemoryObject {
-    /// Cleared pages, all committed.
-    pages: Pages,
-    /// Threads of any process that wait for a word of the object. Those that
-    /// wait for their own process alone are not here.
-    pub word_waiters: ThreadSet,
 }
 
 /// A user process: its own handle table, and one reference each to its address
@@ -565,10 +558,7 @@ pub(crate) fn insert_memory(
     let pages = pages
         .take_if(|_| arena.has_free_slot())
         .ok_or(AxiomError::OutOfMemory)?;
-    let memory = MemoryObject {
-        pages,
-        word_waiters: ThreadSet::EMPTY,
-    };
+    let memory = MemoryObject::new(Backing::Pages(pages));
     arena.insert(Object::Memory(memory)).map_err(arena_error)
 }
 

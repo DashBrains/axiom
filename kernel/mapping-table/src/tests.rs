@@ -464,6 +464,41 @@ fn a_full_table_refuses_and_stays_as_it_was() {
 }
 
 #[test]
+fn every_mapping_is_listed_with_its_mark() {
+    let mut table = table();
+    map(&mut table, span(1, 4), 1).expect("map");
+    table.reserve(span(5, 2)).expect("reserve");
+    map(&mut table, span(8, 2), 2).expect("map");
+    table.begin_unmap(span(2, 1)).expect("begin");
+
+    let moved = |pages| Mapping {
+        offset: pages * PAGE_SIZE,
+        ..show(1, 0)
+    };
+    let listed: Vec<_> = table.mappings().collect();
+    assert_eq!(
+        listed,
+        [
+            (span(1, 1), show(1, 0), false),
+            (span(2, 1), moved(1), true),
+            (span(3, 2), moved(2), false),
+            (span(8, 2), show(2, 0), false),
+        ]
+    );
+    let within = |at| -> Vec<_> {
+        table
+            .mappings_in(at)
+            .map(|mapping| mapping.offset)
+            .collect()
+    };
+    assert_eq!(within(span(2, 2)), [PAGE_SIZE, 2 * PAGE_SIZE]);
+    assert!(within(span(5, 3)).is_empty());
+
+    assert_eq!(table.take_object(span(2, 1)), Some(1));
+    assert_eq!(table.mappings().count(), 3, "without the one that has gone");
+}
+
+#[test]
 fn teardown_gives_back_every_reference() {
     let mut table = table();
     map(&mut table, span(0, 4), 1).expect("map");

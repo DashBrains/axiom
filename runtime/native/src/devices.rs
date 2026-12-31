@@ -7,7 +7,7 @@
 //! the device from [`device_start`] on.
 
 use abi::device::{DeviceInfo, DeviceState};
-use abi::{AxiomError, syscall as numbers};
+use abi::{AxiomError, Rights, syscall as numbers};
 
 use crate::{Deadline, OwnedHandle, address_mut, handle_from, raw, syscall};
 
@@ -76,7 +76,8 @@ pub fn device_wait(device: &OwnedHandle, deadline: Deadline) -> Result<DeviceSta
 /// # Errors
 ///
 /// `Busy` while the kernel still resets the device, `AlreadyExists` if it has a
-/// driver, and `NotFound` once its use is over or if it is stuck.
+/// driver, `NotFound` once its use is over or if it is stuck, and `Unavailable` if
+/// the device does not take what the kernel writes.
 pub fn device_start(device: &OwnedHandle) -> Result<(), AxiomError> {
     syscall(
         numbers::DEVICE_START,
@@ -127,4 +128,46 @@ pub fn device_config_read(
     )?;
 
     u32::try_from(value).map_err(|_| AxiomError::InvalidArgument)
+}
+
+/// Makes a memory object of `length` bytes at `offset` of BAR `bar`, for the driver
+/// of the device. The handle needs `WRITE`. `bar` is the function times 256 plus the
+/// number of the BAR, and `rights` is `READ`, `WRITE`, or both.
+///
+/// The program maps the object with
+/// [`AddressSpace::map`](crate::memory::AddressSpace::map), and uses it only with
+/// volatile accesses. A mapping ends when the device is stopped, and an access after
+/// that is a page fault. Its range stays reserved then, so nothing else gets the
+/// addresses, and [`unmap`](crate::memory::AddressSpace::unmap) frees it as before.
+///
+/// # Errors
+///
+/// `InvalidArgument` for a range that is not whole pages of the BAR or for other
+/// rights. `NotFound` if the device is not running or has no such memory BAR.
+/// `AccessDenied` if another program is the driver, and for pages that hold the
+/// interrupt table of the device. `Unsupported` for pages that the kernel cannot give
+/// out, and `OutOfMemory` without room for the object or its handle.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the arguments of the call"
+)]
+pub fn device_memory(
+    device: &OwnedHandle,
+    bar: u32,
+    offset: u64,
+    length: u64,
+    rights: Rights,
+) -> Result<OwnedHandle, AxiomError> {
+    syscall(
+        numbers::DEVICE_MEMORY,
+        [
+            raw(device.as_handle()?),
+            bar.into(),
+            offset,
+            length,
+            rights.bits().into(),
+        ],
+    )
+    .and_then(handle_from)
+    .map(OwnedHandle::adopt)
 }

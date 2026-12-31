@@ -15,7 +15,7 @@ use super::memory::refused;
 use super::user_memory::{Read, Stop, UserBuffer, UserMemory, complete, complete_before};
 use crate::objects::wait::{CallError, NEVER};
 use crate::objects::word::{self, Key, WordEnd};
-use crate::objects::{ObjectArena, with_objects};
+use crate::objects::{ObjectArena, arena_error, with_objects};
 use crate::process;
 use crate::scheduler::{Block, clock};
 
@@ -60,8 +60,8 @@ impl Word {
     ///
     /// # Errors
     ///
-    /// `InvalidArgument` if the word is not mapped with `access`. If its range is
-    /// changing, the round ends to wait.
+    /// `InvalidArgument` if the word is not mapped with `access`, or if it is a
+    /// register of a device. If its range is changing, the round ends to wait.
     fn key(
         self,
         arena: &ObjectArena,
@@ -78,10 +78,16 @@ impl Word {
             .region(address)
             .map_err(|refusal| refused(refusal.into(), memory))?;
         match region.usage {
-            Usage::Mapped(mapping) if mapping.permissions.contains(access) => Ok(Key::Object {
-                object: mapping.object,
-                offset: mapping.offset + (address - region.span.start()),
-            }),
+            Usage::Mapped(mapping) if mapping.permissions.contains(access) => {
+                let object = arena.get(mapping.object).map_err(arena_error)?;
+                if object.as_memory()?.registers().is_some() {
+                    return Err(AxiomError::InvalidArgument.into());
+                }
+                Ok(Key::Object {
+                    object: mapping.object,
+                    offset: mapping.offset + (address - region.span.start()),
+                })
+            }
             Usage::Mapped(_) | Usage::Reserved | Usage::Free => {
                 Err(AxiomError::InvalidArgument.into())
             }
@@ -135,7 +141,8 @@ pub(super) fn wait(
 }
 
 /// `atomic_wake(address, count, flags)`. The word itself is not looked at, so its
-/// page can be absent. A private wake does not look at the mapping either.
+/// page can be absent. A private wake does not look at the mapping either, so it
+/// finds nobody at a register, where no thread can wait.
 #[expect(
     clippy::too_many_arguments,
     reason = "the syscall's register arguments and the caller"

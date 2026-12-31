@@ -13,6 +13,8 @@
 //! mappings may only go under level-4 entries that already exist, so every
 //! address space keeps seeing every kernel mapping (invariant P6).
 
+use core::arch::x86_64::__cpuid;
+use core::ops::Range;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use x86_64::registers::control::Cr3;
@@ -76,6 +78,10 @@ pub(crate) struct UserLeaf {
     /// Whether an access can use the page now. If not, a system call that
     /// needs the page waits for it (U7).
     pub(crate) is_present: bool,
+    /// Whether the page shows registers of a device. The kernel never reads or
+    /// writes one for a program, because its own mapping of the address is
+    /// cached (D12).
+    pub(crate) has_registers: bool,
     /// Physical address of the level-1 table that maps the page, and the
     /// page's entry in it.
     table: u64,
@@ -120,11 +126,21 @@ pub(crate) struct UserRange {
     pub(crate) span: Span,
 }
 
-/// Pages to map: `frames` in order at the pages of `range`.
+/// What the pages of a mapping show, in order.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum UserSource<'a> {
+    /// Frames of RAM, which a memory object owns.
+    Frames(&'a [Frame]),
+    /// Registers of a device from this physical address on. They are mapped
+    /// uncached and never executable (D12).
+    Registers(u64),
+}
+
+/// Pages to map: `source` at the pages of `range`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct UserMapping<'a> {
     pub(crate) range: UserRange,
-    pub(crate) frames: &'a [Frame],
+    pub(crate) source: UserSource<'a>,
     pub(crate) kind: UserPage,
 }
 
@@ -312,14 +328,11 @@ impl KernelPageTable {
         frames: &mut FrameAllocator,
     ) -> Result<(), MapError> {
         let virt = self.kernel_page(page.virt)?;
-        let phys = PhysAddr::try_new(page.phys).map_err(|_| MapError::InvalidAddress)?;
-        let frame = PhysFrame::<Size4KiB>::from_start_address(phys)
-            .map_err(|_| MapError::InvalidAddress)?;
+        let frame = device_frame(page.phys)?;
         let flags = PageTableFlags::PRESENT
             | PageTableFlags::WRITABLE
             | PageTableFlags::NO_EXECUTE
-            | PageTableFlags::NO_CACHE
-            | PageTableFlags::WRITE_THROUGH;
+            | UNCACHED;
 
         // SAFETY: `phys` is device memory outside every RAM region, so the
         // mapping aliases no memory Rust code owns; `map_to` refuses to
@@ -473,15 +486,23 @@ impl KernelPageTable {
     pub(crate) fn map_user_range(&mut self, mapping: UserMapping<'_>) -> Result<(), MapError> {
         let UserMapping {
             range,
-            frames,
+            source,
             kind,
         } = mapping;
         self.check_user_range(range)?;
         let flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | access_flags(kind);
+        let flags = match source {
+            UserSource::Frames(_) => flags,
+            UserSource::Registers(_) => flags | UNCACHED | PageTableFlags::NO_EXECUTE,
+        };
 
-        let mut frames = frames.iter();
-        for name in entries_in(range, PAGE_SHIFT) {
-            let frame = physical_frame(frames.next().ok_or(MapError::NotMapped)?)?;
+        for (index, name) in entries_in(range, PAGE_SHIFT).enumerate() {
+            let frame = match source {
+                UserSource::Frames(frames) => {
+                    physical_frame(frames.get(index).ok_or(MapError::NotMapped)?)?
+                }
+                UserSource::Registers(start) => device_frame(start + index as u64 * PAGE_SIZE)?,
+            };
             let entry = self.user_entry(name).ok_or(MapError::NotMapped)?;
             if !entry.is_unused() {
                 return Err(MapError::AlreadyMapped);
@@ -661,6 +682,7 @@ impl KernelPageTable {
         Some(UserLeaf {
             access: narrow(access, entry.flags())?,
             is_present,
+            has_registers: entry.flags().intersects(UNCACHED),
             table,
             index,
             frame: entry.addr().as_u64(),
@@ -741,10 +763,11 @@ impl KernelPageTable {
 
     /// The physical alias of `length` bytes from the address that `leaf` was
     /// found for.
-    /// `None` if the page is absent or the bytes do not fit in it.
+    /// `None` if the page is absent or shows registers, or if the bytes do not fit
+    /// in it.
     fn present_bytes(&self, leaf: &UserLeaf, length: usize) -> Option<VirtAddr> {
         let end = leaf.within.checked_add(u64::try_from(length).ok()?)?;
-        if !leaf.is_present || end > PAGE_SIZE {
+        if !leaf.is_present || leaf.has_registers || end > PAGE_SIZE {
             return None;
         }
 
@@ -802,6 +825,15 @@ impl KernelPageTable {
         Some(flags.contains(PageTableFlags::DIRTY))
     }
 
+    /// The page-table entry of the page at `address`, present or absent, as the
+    /// CPU reads it (test kernels).
+    #[cfg(feature = "device-hooks")]
+    pub(crate) fn user_entry_bits(&mut self, address: UserAddress) -> Option<u64> {
+        let leaf = self.user_leaf(address)?;
+        let entry = self.user_leaf_entry(&leaf);
+        Some(entry.addr().as_u64() | entry.flags().bits())
+    }
+
     /// Physical frame of the user page mapped at `virt` in `root`, present or
     /// absent (test kernels: shows address spaces don't share user frames).
     #[cfg(feature = "qemu-test")]
@@ -816,10 +848,13 @@ impl KernelPageTable {
     /// mapped user-accessible.
     #[cfg(feature = "qemu-test")]
     pub(crate) fn user_page_mut(&mut self, root: u64, virt: u64) -> Option<&mut [u8; FRAME_BYTES]> {
-        let frame = self.user_frame(root, virt)?;
-        let alias = self.mapper.phys_offset() + frame;
+        let leaf = self.user_leaf(UserAddress { root, virt })?;
+        if leaf.has_registers {
+            return None;
+        }
+        let alias = self.mapper.phys_offset() + leaf.frame;
 
-        // SAFETY: `frame` backs a mapped user page, and the physical alias
+        // SAFETY: `leaf.frame` backs a mapped user page, and the physical alias
         // maps all RAM. The only other access is from ring 3 in the page's
         // address space, and on one CPU no user thread runs while kernel
         // code does; `&mut self` excludes concurrent page-table changes for
@@ -928,6 +963,10 @@ fn table_index(virt: u64, shift: u32) -> usize {
     to_usize(virt >> shift) % ENTRIES
 }
 
+/// The cache mode UC, which both bits select with the types that the kernel sets
+/// (`protection`). Only pages of device memory have it.
+const UNCACHED: PageTableFlags = PageTableFlags::NO_CACHE.union(PageTableFlags::WRITE_THROUGH);
+
 /// The flags that say what a program can do with a page.
 const ACCESS: PageTableFlags = PageTableFlags::WRITABLE.union(PageTableFlags::NO_EXECUTE);
 
@@ -1033,6 +1072,22 @@ fn free_unmapped(frame: Frame, frames: &mut FrameAllocator) {
 fn physical_frame(frame: &Frame) -> Result<PhysFrame, MapError> {
     let phys = PhysAddr::try_new(frame.start_address()).map_err(|_| MapError::InvalidAddress)?;
     PhysFrame::from_start_address(phys).map_err(|_| MapError::InvalidAddress)
+}
+
+/// The page of device memory at `phys`.
+fn device_frame(phys: u64) -> Result<PhysFrame, MapError> {
+    let phys = PhysAddr::try_new(phys).map_err(|_| MapError::InvalidAddress)?;
+    PhysFrame::from_start_address(phys).map_err(|_| MapError::InvalidAddress)
+}
+
+/// Whether this CPU has physical addresses for all of `range`. A device can name
+/// a base above them, and a page table cannot hold that.
+pub(crate) fn has_physical(range: &Range<u64>) -> bool {
+    /// The widest address that an entry of a page table holds.
+    const ENTRY_BITS: u32 = 52;
+    let bits = __cpuid(0x8000_0008).eax & 0xff;
+
+    range.end <= 1 << bits.min(ENTRY_BITS)
 }
 
 /// Supplies intermediate page-table frames from the kernel frame allocator.

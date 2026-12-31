@@ -6,7 +6,8 @@
 //!   one of them from the boot.
 //! - [`check_group`], [`check_pages`] and [`check_ports`] decide from surveys
 //!   alone, so an answer does not change when a device does.
-//! - [`Reset`] is a function-level reset in steps that never wait.
+//! - [`Reset`] is a function-level reset in steps that never wait, and
+//!   [`Survey::start_decoding`] lets the function answer again after it.
 //! - [`ConfigField`] is a part of configuration space that a driver can read.
 //!
 //! Everything a device reports is untrusted:

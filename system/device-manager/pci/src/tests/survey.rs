@@ -563,3 +563,75 @@ fn a_survey_changes_no_register() {
     assert!(survey.bars.contain(&(0xc0_0000_1000..0xc0_0000_4000)));
     assert!(!survey.bars.contain(&(0xc0_0000_1000..0xc0_0000_4001)));
 }
+
+/// A function that never takes some of the command bits.
+struct Refusing {
+    config: FakeConfig,
+    refused: u16,
+}
+
+impl ConfigSpace for Refusing {
+    fn read32(&mut self, register: Register) -> u32 {
+        self.config.read32(register)
+    }
+
+    fn write32(&mut self, register: Register, value: u32) {
+        let mut value = value;
+        if register.offset == COMMAND {
+            value &= !u32::from(self.refused);
+        }
+        self.config.write32(register, value);
+    }
+
+    fn write16(&mut self, register: Register, value: u16) {
+        self.config.write16(register, value);
+    }
+}
+
+/// Lets a function with these BARs of 256 bytes answer, and returns whether it took
+/// that, and its command register afterward.
+fn started([first, second]: [u32; 2], refused: u16) -> (bool, u16) {
+    let mut config = FakeConfig::default();
+    let at = addr(0, 3, 0);
+    let endpoint = config.add(at, ident(0x1234, 1, 0x02_00_00));
+    endpoint.regs[1] = u32::from(COMMAND_INTX_DISABLE);
+    endpoint.regs[4] = first;
+    endpoint.regs[5] = second;
+    endpoint.bar_sizes[..2].fill(0x100);
+    let function = function_at(&mut config, at);
+    let survey = Survey::take(&mut config, function);
+
+    let mut config = Refusing { config, refused };
+    let is_taken = survey.start_decoding(&mut config);
+    (is_taken, command(&mut config, at))
+}
+
+#[test]
+fn a_function_answers_to_the_kinds_of_bars_that_it_has() {
+    const MEMORY_BAR: u32 = 0x8000_0000;
+    const PORT_BAR: u32 = 0xc001;
+    let quiet = COMMAND_INTX_DISABLE;
+
+    for (bars, decoding) in [
+        ([MEMORY_BAR, PORT_BAR], COMMAND_MEMORY | COMMAND_IO),
+        ([MEMORY_BAR, 0], COMMAND_MEMORY),
+        ([PORT_BAR, 0], COMMAND_IO),
+        // Neither has an address.
+        ([0, 1], 0),
+    ] {
+        assert_eq!(started(bars, 0), (true, quiet | decoding), "{bars:x?}");
+        // A bit that the function does not need may be fixed.
+        let others = !decoding & (COMMAND_MEMORY | COMMAND_IO);
+        assert_eq!(started(bars, others), (true, quiet | decoding), "{bars:x?}");
+    }
+}
+
+#[test]
+fn a_function_that_refuses_to_answer_is_left_as_it_was() {
+    for refused in [COMMAND_MEMORY, COMMAND_IO, COMMAND_MEMORY | COMMAND_IO] {
+        assert_eq!(
+            started([0x8000_0000, 0xc001], refused),
+            (false, COMMAND_INTX_DISABLE)
+        );
+    }
+}

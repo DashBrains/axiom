@@ -11,8 +11,8 @@
 //! - **Stuck:** a hidden confirmation in the teardown.
 //! - **A program** that uses the runtime.
 //!
-//! The case turns decoding and bus mastering on, because no call does that yet.
-//! So each end of a use finds a device that could write to memory.
+//! The case turns bus mastering on, because no call does that yet. So each end of a
+//! use finds a device that could write to memory.
 
 use core::sync::atomic::Ordering;
 
@@ -27,8 +27,8 @@ use super::disk::{
     spare_disk, works,
 };
 use super::{
-    Disks, Hooked, IN_USE, Place, Root, assign, drive, handle, settled_args, share, start, state,
-    stop, wait, wait_args,
+    Disks, Hooked, IN_USE, Root, assign, drive, handle, settled_args, share, start, state, stop,
+    turn_bus_master_on, wait, wait_args,
 };
 use crate::devices::block::SpareDisk;
 use crate::devices::registry::{self, OwnerError};
@@ -46,13 +46,16 @@ use crate::tests::proxy::{DATA, Proxy, raw};
 
 const READ: Rights = Rights::READ;
 const GONE: AxiomError = AxiomError::NotFound;
-/// The command bits after the first step of a teardown: the device answers until
-/// its reset, and cannot use memory.
+/// The command bits of a disk that answers to its addresses and cannot use memory:
+/// after `device_start`, and in a teardown until the reset.
 const ANSWERS_ONLY: u32 = pci::COMMAND_MEMORY as u32;
+/// The same for the disk with an I/O BAR as well.
+const PORTS_TOO: u32 = ANSWERS_ONLY | pci::COMMAND_IO as u32;
 const ACTIVE: u32 = IN_USE as u32;
 /// A teardown in the order of its steps.
-const TEARDOWN: [Event; 5] = [
+const TEARDOWN: [Event; 6] = [
     Event::Closed,
+    Event::Withdrawn,
     Event::Started,
     Event::Restored,
     Event::Fenced,
@@ -153,8 +156,8 @@ fn first_use(c: &mut Checks, disks: Disks, spare: &mut SpareDisk) {
                 Ok(DeviceState::Running),
             ),
         );
-    c.check("it answers to no address and cannot use memory")
-        .equals(activity(place), 0);
+    c.check("it answers to its addresses and cannot use memory")
+        .equals(activity(place), ANSWERS_ONLY);
     c.check("a second start is refused, and it goes on").equals(
         (start(&mut p, device), state(&mut p, device)),
         (Err(AxiomError::AlreadyExists), DeviceState::Running),
@@ -183,13 +186,13 @@ fn first_use(c: &mut Checks, disks: Disks, spare: &mut SpareDisk) {
         .equals(STEPS.load(Ordering::Relaxed), steps);
 
     let addresses = bars(place);
-    registry::set_activity(place.address, IN_USE).expect("a known function");
+    turn_bus_master_on(place);
     take_events();
     c.check("its driver can stop it")
         .equals(stop(&mut p, device), Ok(0));
     c.check("then it ends")
         .equals(wait(&mut p, device, FOREVER), Ok(DeviceState::Ended));
-    c.check("it is closed, reset, restored, and fenced before it is free")
+    c.check("it is closed, withdrawn, reset, restored, and fenced before it is free")
         .equals(
             (take_events(), place.state()),
             (trace(&TEARDOWN), DeviceState::Free),
@@ -528,23 +531,25 @@ fn ended_drivers(c: &mut Checks, disks: Disks) {
 /// The driver of two devices has a channel to another process. The reaper takes one
 /// step at a time, and the other process looks after each one.
 fn ended_peer(c: &mut Checks, disks: Disks) {
-    let places = [disks.modern, disks.transitional];
+    let places = [
+        (disks.modern, ANSWERS_ONLY),
+        (disks.transitional, PORTS_TOO),
+    ];
     let root = Root::new();
     let (mut other, _) = root.program();
     let (mut p, list) = root.program();
-    for place in places {
+    for (place, _) in places {
         drive(&mut p, list, place);
     }
     let own = channel(&mut p);
     // Only one handle can read, and the right to write is enough to see the end.
     let end = share(&p, (own, Rights::WRITE), &other);
     let stopped = || {
-        let is_stopped = |place: Place| {
-            (place.state(), activity(place)) == (DeviceState::Stopping, ANSWERS_ONLY)
-        };
         places
             .into_iter()
-            .filter(|&place| is_stopped(place))
+            .filter(|&(place, answers)| {
+                (place.state(), activity(place)) == (DeviceState::Stopping, answers)
+            })
             .count()
     };
     let mut has_closed = || {
@@ -663,7 +668,7 @@ fn two_devices(c: &mut Checks, disks: Disks) {
     c.check("a driver that ends gives up both of its devices")
         .equals(
             (disks.states(), places.map(activity)),
-            ([DeviceState::Stopping; 2], [ANSWERS_ONLY; 2]),
+            ([DeviceState::Stopping; 2], [ANSWERS_ONLY, PORTS_TOO]),
         );
     drop(held);
     c.check("each has its own reset").equals(
@@ -684,7 +689,11 @@ fn two_devices(c: &mut Checks, disks: Disks) {
             state(&mut p, second),
             activity(disks.transitional),
         ),
-        (Ok(DeviceState::Ended), DeviceState::Running, ACTIVE),
+        (
+            Ok(DeviceState::Ended),
+            DeviceState::Running,
+            ACTIVE | PORTS_TOO,
+        ),
     );
 }
 
@@ -747,7 +756,7 @@ fn stuck(c: &mut Checks, disks: Disks, spare: &mut SpareDisk) {
     c.check("it has no addresses, no fence, and no release")
         .equals(
             (bars(place).map(|bar| bar & !0xf), take_events()),
-            ([0; BARS.len()], trace(&[Event::Closed, Event::Started])),
+            ([0; BARS.len()], trace(&TEARDOWN[..3])),
         );
     c.check("nobody can use it or claim it").equals(
         (

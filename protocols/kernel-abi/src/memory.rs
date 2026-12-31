@@ -26,12 +26,17 @@ pub const MAP_IN_RESERVED: u32 = 1;
 pub const UNMAP_TO_RESERVED: u32 = 1;
 
 /// The kind of an ordinary memory object, whose pages are all committed when
-/// it is created. Other values are reserved.
+/// it is created. The values 2 and 3 are reserved.
 pub const KIND_ANONYMOUS: u32 = 1;
-/// The cache mode of ordinary memory, which every object has. The mode belongs
-/// to the object, so all mappings of a page agree on it.
+/// The kind of an object that shows registers of a device, from
+/// [`crate::syscall::DEVICE_MEMORY`]. It has no committed pages, and no system
+/// call accepts a buffer in it.
+pub const KIND_DEVICE: u32 = 4;
+/// The cache mode of ordinary memory. The mode belongs to the object, so all
+/// mappings of a page agree on it.
 pub const CACHE_NORMAL: u32 = 0;
-/// Reserved for device memory. No call accepts or returns it.
+/// The cache mode of registers of a device: each access reaches the device, in
+/// the order of the program. No call accepts it.
 pub const CACHE_UNCACHED: u32 = 1;
 /// Reserved for device memory. No call accepts or returns it.
 pub const CACHE_WRITE_COMBINING: u32 = 2;

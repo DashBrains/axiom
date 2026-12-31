@@ -1,5 +1,94 @@
 # Axiom status
 
+## M40 device access, step 3
+
+Complete. The driver of a device can map its registers. `device_memory` returns a memory object for whole
+pages of one memory BAR, and `address_space_map` maps it like any other object. The mapping is uncached and
+never executable. Nobody else can have it, the page with the MSI-X table is refused, and no system call
+reads or writes a register for a program. `device_start` now lets the device answer to its BARs. The ABI
+version is 1.15.
+
+When the use of a device ends, the kernel thread takes its registers away before the reset begins. It
+takes at most 512 pages in each turn, and first lets another thread finish a change of the range. A thread
+that still uses a register faults, which ends its program. The range stays reserved, so nothing new
+appears there. This needs no memory, so it also works when none is left.
+
+Bus mastering stays off, so a device cannot reach memory yet. Only test images hand out devices.
+
+Changed files:
+
+- `protocols/kernel-abi/` has the number 91, the kind and the cache mode of registers, and version 1.15.
+  `runtime/native/src/devices.rs` has the function.
+- `system/device-manager/pci/` turns on the decoding that the BARs of a function need, reads it back, and
+  undoes it if the function does not take it.
+- `kernel/mapping-table/` lists the ranges with their marks.
+- `kernel/src/objects/memory_object.rs` is new. A memory object has either pages of its own or registers of
+  a device. `address_space.rs` checks the device before a map and a protect, and has the withdrawal.
+  `device.rs` makes the object and runs the withdrawal, and `mod.rs` follows.
+- `kernel/src/devices/registry.rs` checks the pages for the driver and keeps the state of the withdrawal.
+  `reset.rs` has new hooks for the tests.
+- `kernel/src/arch/x86_64/paging.rs` and `memory/` map registers and tell them from frames.
+- `kernel/src/syscall/` has the call. The check of a buffer, and the calls for a word, refuse a register.
+- `kernel/src/tests/devices/registers.rs` is new and part of `udev-negative`. `tests/kernel/devicetest` writes
+  and reads a register. The other tests of devices, their helpers, and `tools/test-serial.sh` follow.
+- `Cargo.lock` gives two packages of this workspace the version that they already have.
+- ADRs 0045, 0060, and 0061, the invariants, the architecture, the design, the development guide, and the
+  README describe the change.
+
+Decisions:
+
+- A withdrawn range is reserved, not free. ADR 0060 did not say what becomes of it. The program can unmap
+  the range and use its addresses again.
+- A register object names the address space of the driver and the device object, and keeps neither of them.
+  So a handle or a mapping holds up no end.
+- A private `atomic_wake` looks at no mapping, as before, so it returns 0 for a register. Every other call
+  for a word refuses one.
+- A BAR above the physical addresses of the CPU is `Unsupported`, like one without an address.
+- The device answers to its addresses until the reset begins, because its registers can still be mapped.
+- No dependency was added.
+
+Changed expectations:
+
+- `abi-version`: the kernel names itself 1.15, and the later version that it refuses is 1.16.
+- `udev-stop`: a started device answers to its addresses. The disk with an I/O BAR also answers to ports,
+  until its reset. A teardown has the end of the withdrawal as a sixth event. It still has 82 checks.
+- `udev-negative`: 154 checks in place of 74, and 35 assignments in place of 15. A program of version 1.0
+  finds none of seven calls, and the number 91 left the list of unknown ones.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p abi -p pci -p mapping-table` passed 95, 81, and 27 tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases` and all
+  kernel test features together. It passed for the kernel with each of `test-udev-negative`,
+  `test-udev-stop`, `test-udev-restart`, `test-udev-reset`, `test-device-reset`, `test-mem-negative`,
+  `test-mem-objects`, `test-threads`, `test-msg`, and `test-memory` alone, for the programs on their own
+  target, and for the ARM64 kernel.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
+  `cargo deny check`, `tools/notices.sh`, `tools/build-image.sh --release`, `tools/check-vector-use.sh` on
+  the release kernel, and `tools/check-programs.sh` passed. The release kernel has 1,048,704 bytes.
+- These cases passed in debug: `udev-negative`, `udev-stop`, `udev-restart`, `udev-reset`, `device-reset`,
+  `mem-objects`, `mem-negative`, `mem-program`, `futex`, `user-copy`, `user-negative`, `stop`,
+  `delegate-end`, `last-close`, `limits`, `abi-version`, `memory`, `threads`, `msg`, `ipc`, `shm-negative`,
+  and `fault-wait`.
+- `udev-negative`, `udev-stop`, `udev-restart`, `device-reset`, `user-copy`, and `stop` passed in release.
+- After these runs one type got another name, and `udev-negative` got one more check. Then only
+  `udev-negative` and `udev-stop` ran again, in debug and in release.
+- The other cases, Miri, and the ext4 checks were not run here. Hosted CI runs them on Ubuntu 24.04.
+
+Limits:
+
+- The test disks have registers of 4 pages. A test hook makes each group one page. A range of more than 512
+  pages was not mapped.
+- No test device has a BAR without an address, a BAR above the physical addresses of the CPU, or a page that
+  it shares with another device. The host tests of `pci` cover the first and the last of them. For the second
+  one, the case checks only the function that the call asks.
+- QEMU does not show what a cached mapping of a register would do. The case reads the page-table entries.
+- One CPU runs. A withdrawal on several CPUs has to wait until each of them has forgotten the range.
+- A driver cannot get interrupts, give memory to its device, or use ports yet.
+- Nothing was run on hardware.
+
+Next: interrupts of assigned devices, not started.
+
 ## M39 several CPUs, step 2
 
 Complete. The kernel still uses one CPU, but its data, its switch, and its idle steps are now right for

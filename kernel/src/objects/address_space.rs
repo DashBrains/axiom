@@ -19,6 +19,9 @@
 //! every other call that touches the range waits. A change that has begun is
 //! always finished: the thread that runs it looks at its mark only afterward.
 //!
+//! The registers of a device leave its driver with the same steps ([`withdraw`]),
+//! but the kernel thread runs them, and nothing in them can fail.
+//!
 //! A program can touch a page of a marked range. [`wait_for_change`] decides
 //! whether that fault is real.
 
@@ -33,13 +36,23 @@ use super::{
     Object, ObjectArena, arena_error, drop_reference, insert_memory, release, release_mapped,
     with_objects,
 };
-use crate::arch::paging::{UserMapping, UserPage, UserRange};
+use crate::arch::paging::{UserMapping, UserPage, UserRange, UserSource};
 use crate::console;
 use crate::memory::{self, MemoryError, Pages};
 use crate::scheduler::{self, Block, ThreadSet};
 
 /// Page-table entries that a change writes in one hold of the lock.
 pub(crate) const CHANGE_GROUP: u64 = 512;
+
+/// The bytes of the next group of a change that has `left` to do.
+fn next_group(left: u64) -> u64 {
+    #[cfg(feature = "device-hooks")]
+    if crate::devices::reset::hooks::SMALL_GROUPS.load(core::sync::atomic::Ordering::Relaxed) {
+        return left.min(user::PAGE_SIZE);
+    }
+
+    left.min(CHANGE_GROUP * user::PAGE_SIZE)
+}
 
 /// The addresses a process can use.
 const WINDOW: Span = match Span::new(user::WINDOW_START, user::WINDOW_END - user::WINDOW_START) {
@@ -209,8 +222,9 @@ fn place(space: &AddressSpace, target: Target, length: u64) -> Result<Span, Axio
 ///
 /// # Errors
 ///
-/// `InvalidArgument` for a range outside the object or the address space,
-/// `AlreadyExists` if the range touches a mapping, or a reservation that the
+/// For registers `AccessDenied` in another address space than the driver's, and
+/// `NotFound` if the device is not running. `InvalidArgument` for a range outside
+/// the object or the address space, `AlreadyExists` if the range touches a mapping, or a reservation that the
 /// placement does not ask for, `NotFound` if a page is not reserved and has to
 /// be, and `OutOfMemory` for a missing frame, range, or record.
 pub(crate) fn begin_map(
@@ -224,7 +238,11 @@ pub(crate) fn begin_map(
         mapping,
     } = new;
     let object = arena.get(mapping.object).map_err(arena_error)?;
-    if object.as_memory()?.frames(mapping.offset, length).is_none() {
+    let object = object.as_memory()?;
+    if let Some(registers) = object.registers() {
+        registers.check_space(space)?;
+    }
+    if object.source(mapping.offset, length).is_none() {
         return Err(AxiomError::InvalidArgument.into());
     }
     let placement = match target {
@@ -310,14 +328,15 @@ pub(crate) fn begin_unmap(
 ///
 /// # Errors
 ///
-/// `NotFound` if a page of the range is not mapped, `AccessDenied` for
-/// permissions above the maximum of a mapping, and `OutOfMemory` for a missing
-/// frame or range.
+/// `NotFound` if a page of the range is not mapped, or shows registers of a device
+/// that is not running, `AccessDenied` for permissions above the maximum of a
+/// mapping, and `OutOfMemory` for a missing frame or range.
 pub(crate) fn begin_protect(
     arena: &mut ObjectArena,
     space: ObjectId,
     (span, permissions): (Span, Permissions),
 ) -> Result<Change, Refused> {
+    check_registers_in(arena, space, span)?;
     let place_in = space_mut(arena, space)?;
     let split = place_in.mappings.check_protect(span, permissions)?;
     if user_page(permissions).is_some() {
@@ -343,6 +362,23 @@ pub(crate) fn begin_protect(
         pass: if takes { Pass::Take } else { Pass::Give },
         kind: ChangeKind::Protect { permissions, gives },
     })
+}
+
+/// Checks that the devices whose registers `span` shows are running, also in a part
+/// that is changing. So no new change can hold up a withdrawal.
+fn check_registers_in(arena: &ObjectArena, space: ObjectId, span: Span) -> Result<(), AxiomError> {
+    let space = arena.get(space).map_err(arena_error)?.as_address_space()?;
+    let mut last = None;
+    for mapping in space.mappings.mappings_in(span) {
+        let object = arena.get(mapping.object).map_err(arena_error)?;
+        // Many ranges in a row can show one device, and its state is the same.
+        if let Some(registers) = object.as_memory()?.registers()
+            && last.replace(registers.device) != Some(registers.device)
+        {
+            registers.check_running()?;
+        }
+    }
+    Ok(())
 }
 
 /// Takes a reference for each new part of a mapping that a change splits.
@@ -474,10 +510,7 @@ impl Change {
         }
 
         let left = self.span.length() - self.done;
-        Span::new(
-            self.span.start() + self.done,
-            left.min(CHANGE_GROUP * user::PAGE_SIZE),
-        )
+        Span::new(self.span.start() + self.done, next_group(left))
     }
 
     fn change_entries(&mut self, part: Span) -> Result<(), AxiomError> {
@@ -491,14 +524,14 @@ impl Change {
                     mapping,
                     page: Some(page),
                 } => {
-                    let object = arena.get(mapping.object).map_err(arena_error)?;
-                    let frames = object
-                        .as_memory()?
-                        .frames(mapping.offset + self.done, part.length())
-                        .unwrap_or_default();
+                    let source = shown(
+                        arena,
+                        (mapping.object, mapping.offset + self.done),
+                        part.length(),
+                    )?;
                     Ok(memory::map_user_range(UserMapping {
                         range,
-                        frames,
+                        source,
                         kind: page,
                     }))
                 }
@@ -577,19 +610,132 @@ fn protect_part(
     let Some(kind) = user_page(permissions) else {
         return Ok(Ok(()));
     };
-    let object = arena.get(mapping.object).map_err(arena_error)?;
     let new = UserMapping {
         range,
-        frames: object
-            .as_memory()?
-            .frames(mapping.offset, range.span.length())
-            .unwrap_or_default(),
+        source: shown(arena, (mapping.object, mapping.offset), range.span.length())?,
         kind,
     };
     Ok(match kept {
         None => memory::map_user_range(new),
         Some(_) => memory::give_user_access(new),
     })
+}
+
+/// What `length` bytes of `object` from `offset` show. The range was checked when
+/// the change began, so an empty source stands for a table that is wrong.
+fn shown(
+    arena: &ObjectArena,
+    (object, offset): (ObjectId, u64),
+    length: u64,
+) -> Result<UserSource<'_>, AxiomError> {
+    let object = arena.get(object).map_err(arena_error)?.as_memory()?;
+    Ok(object
+        .source(offset, length)
+        .unwrap_or(UserSource::Frames(&[])))
+}
+
+/// A range that a withdrawal takes away, and the bytes from its start that are
+/// gone.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Withdrawn {
+    span: Span,
+    done: u64,
+}
+
+/// What a step of [`withdraw`] leaves to do.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum WithdrawalStep {
+    /// The next step goes on with this range, or looks for one.
+    Next(Option<Withdrawn>),
+    /// No page shows the registers any more.
+    Done,
+}
+
+/// Does one step of taking the registers of `device` out of the address space
+/// `space`, at most one group of pages. `current` is the range that the step before
+/// left.
+///
+/// Each range goes as a whole, so it needs no memory and no room in the table. It is
+/// a reservation afterward. So the kernel gives its addresses to nothing else, and a
+/// program that still uses them faults. A range in the change of another thread is
+/// left for a later step. That change ends, and no new one begins, because the
+/// device is not running any more.
+///
+/// # Errors
+///
+/// `InvalidHandle` if the address space is gone, and with it the mappings.
+pub(super) fn withdraw(
+    arena: &mut ObjectArena,
+    (space, device): (ObjectId, ObjectId),
+    current: Option<Withdrawn>,
+) -> Result<WithdrawalStep, AxiomError> {
+    let Withdrawn { span, done } = match current {
+        Some(current) => current,
+        None => match next_registers(arena, space, device)? {
+            Registers::None => return Ok(WithdrawalStep::Done),
+            Registers::Changing => return Ok(WithdrawalStep::Next(None)),
+            Registers::At(span) => {
+                let begun = space_mut(arena, space)?.mappings.begin_unmap(span);
+                if let Err(refusal) = begun {
+                    panic!("a whole range that no change has cannot be taken (D12): {refusal:?}");
+                }
+                Withdrawn { span, done: 0 }
+            }
+        },
+    };
+
+    let root = space_mut(arena, space)?.root;
+    let length = next_group(span.length() - done);
+    if let Some(part) = Span::new(span.start() + done, length)
+        && let Err(error) = memory::unmap_user_range(UserRange { root, span: part })
+    {
+        entries_differ(error);
+    }
+    let done = done + length;
+    if done < span.length() {
+        return Ok(WithdrawalStep::Next(Some(Withdrawn { span, done })));
+    }
+
+    let place_in = space_mut(arena, space)?;
+    let object = place_in.mappings.take_object(span);
+    place_in.mappings.finish_unmap(span, Afterward::Reserved);
+    // No thread waits for a word there, because a register is none (D12).
+    place_in.wake();
+    if let Some(object) = object {
+        // An object with registers holds nothing, so there is no more to destroy.
+        drop_reference(arena, object);
+    }
+    Ok(WithdrawalStep::Next(None))
+}
+
+/// The registers of a device in an address space.
+enum Registers {
+    None,
+    /// A range of them that no change has.
+    At(Span),
+    /// All that are left are in the changes of other threads.
+    Changing,
+}
+
+fn next_registers(
+    arena: &ObjectArena,
+    space: ObjectId,
+    device: ObjectId,
+) -> Result<Registers, AxiomError> {
+    let space = arena.get(space).map_err(arena_error)?.as_address_space()?;
+    let mut found = Registers::None;
+    for (span, mapping, is_changing) in space.mappings.mappings() {
+        let object = arena.get(mapping.object).map_err(arena_error)?;
+        let registers = object.as_memory()?.registers();
+        if registers.is_none_or(|registers| registers.device != device) {
+            continue;
+        }
+        if !is_changing {
+            return Ok(Registers::At(span));
+        }
+        found = Registers::Changing;
+    }
+    Ok(found)
 }
 
 /// The page tables do not agree with the table of ranges. The change is half

@@ -14,8 +14,11 @@
 //!   [`Entry::stop`], which every way to end a use goes through. A device that
 //!   did not confirm a reset keeps its entry, so only another assignment, which
 //!   resets it again, can take it.
-//! - **Teardown:** [`Entry::stop`] is its first step. Then come the steps of the
-//!   reset with its fence ([`step_reset`]), and [`settle`] is the last one.
+//! - **Registers:** [`registers`] checks the pages of a BAR for the driver. The
+//!   device answers to its addresses from [`start`] until its reset.
+//! - **Teardown:** [`Entry::stop`] is its first step. Then the registers leave the
+//!   address space of the driver ([`withdrawal`]). Only after that come the steps of
+//!   the reset with its fence ([`step_reset`]), and [`settle`] is the last one.
 //! - **MSI-X table:** it is mapped at its first use, and that mapping stays
 //!   for the life of the kernel.
 //! - **Locking:** `PCI` serializes all access to configuration space. It is
@@ -43,6 +46,7 @@ use crate::arch::{self, ConfigAccess};
 use crate::boot::MemoryRegionKind;
 use crate::console::boot_log;
 use crate::memory;
+use crate::objects::address_space::Withdrawn;
 use crate::synchronization::{Lock, LockName};
 
 /// Most PCI functions recorded.
@@ -76,6 +80,19 @@ struct Assignment {
     /// The reset before the use, and then the one after it.
     reset: DeviceReset,
     stage: Stage,
+    /// Set while the driver can still have registers of the stopped device. The
+    /// reset does not begin before that is over.
+    withdrawal: Option<Withdrawal>,
+}
+
+/// How far the registers have left the address space of the last driver.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Withdrawal {
+    /// The device object.
+    pub object: ObjectId,
+    /// This is no reference, and the process can be gone.
+    pub driver: ObjectId,
+    pub current: Option<Withdrawn>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -285,7 +302,8 @@ pub(crate) fn read_config(address: pci::Address, offset: u8) -> Result<u32, Owne
 }
 
 /// Lets a function do what these command bits allow, and neither answer nor use
-/// memory otherwise, whoever owns it. No call does that yet (test kernels).
+/// memory otherwise, whoever owns it. No call lets a device use memory yet (test
+/// kernels).
 #[cfg(feature = "device-hooks")]
 pub(crate) fn set_activity(address: pci::Address, active: u16) -> Result<(), OwnerError> {
     let mut registry = PCI.lock();
@@ -337,12 +355,29 @@ impl Entry {
             .map_or(DeviceState::Ended, |assignment| assignment.stage.state())
     }
 
+    /// Whether the device has a step to do. A withdrawal always has one, because its
+    /// reset has not begun.
     fn is_due(&self) -> bool {
         matches!(
             &self.owner,
             Owner::Device(Assignment { reset, stage, .. })
                 if stage.is_in_reset() && reset.is_due()
         )
+    }
+
+    /// Whether the process `caller` drives the device of the assignment.
+    fn check_driver(&self, caller: ObjectId) -> Result<(), UseError> {
+        match &self.owner {
+            Owner::Device(Assignment {
+                stage: Stage::Running { driver },
+                ..
+            }) if *driver == caller => Ok(()),
+            Owner::Device(Assignment {
+                stage: Stage::Running { .. },
+                ..
+            }) => Err(UseError::NotDriver),
+            Owner::Device(_) | Owner::Nobody | Owner::Kernel => Err(UseError::NotRunning),
+        }
     }
 
     fn is_driven_by(&self, process: ObjectId) -> bool {
@@ -355,7 +390,8 @@ impl Entry {
     /// Begins the end of an assignment, whatever the reason. From here on nobody
     /// can use the device, and a driver's device begins no DMA. Writes that it has
     /// begun can still land until the fence. It still answers to its addresses,
-    /// because the reset turns that off.
+    /// because the driver can have its registers until they are withdrawn. The reset
+    /// turns that off.
     ///
     /// Returns whether a reset runs now that ends the assignment. A device that is
     /// ready ends at once, because nothing has used it since its reset.
@@ -373,9 +409,14 @@ impl Entry {
             Stage::Stopping { .. } => return true,
             // The first reset goes on. A second one never starts inside it.
             Stage::Preparing => {}
-            Stage::Running { .. } => {
+            Stage::Running { driver } => {
                 pci::stop_bus_master(config, self.survey.function.address);
                 assignment.reset.restart();
+                assignment.withdrawal = Some(Withdrawal {
+                    object: assignment.object,
+                    driver,
+                    current: None,
+                });
                 #[cfg(feature = "device-hooks")]
                 hooks::note(hooks::Event::Closed);
             }
@@ -469,29 +510,46 @@ pub(crate) fn assign(
         object,
         reset,
         stage: Stage::Preparing,
+        withdrawal: None,
     });
     Ok(())
 }
 
+/// Why a device is not started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartError {
+    /// Its state, which is not ready.
+    State(DeviceState),
+    /// It does not take the command that lets it answer. It is ready as before.
+    Refused,
+}
+
 /// Makes the process `driver` the one that uses the device `object`. A thread of
-/// it makes the call, so it has not ended, and [`stop_one_of`] comes later.
-/// Decoding and bus mastering stay off.
-///
-/// # Errors
-///
-/// The state of a device that is not ready.
+/// it makes the call, so it has not ended, and [`stop_one_of`] comes later. The
+/// device answers to its addresses from now on. Bus mastering stays off.
 pub(crate) fn start(
     (address, object): (pci::Address, ObjectId),
     driver: ObjectId,
-) -> Result<(), DeviceState> {
+) -> Result<(), StartError> {
+    let ended = StartError::State(DeviceState::Ended);
     let mut registry = PCI.lock();
-    let entry = entry_in(&mut registry, address).ok_or(DeviceState::Ended)?;
-    let assignment = entry.assigned_to(object).ok_or(DeviceState::Ended)?;
-    let Stage::Ready = assignment.stage else {
-        return Err(assignment.stage.state());
-    };
+    let Registry {
+        config, entries, ..
+    } = registry.as_mut().ok_or(ended)?;
+    let entry = find(entries, address).map_err(|_| ended)?;
+    let state = entry.state_of(object);
+    if state != DeviceState::Ready {
+        return Err(StartError::State(state));
+    }
 
-    assignment.stage = Stage::Running { driver };
+    #[cfg(feature = "device-hooks")]
+    let config = &mut hooks::Answers(config);
+    if !entry.survey.start_decoding(config) {
+        return Err(StartError::Refused);
+    }
+    if let Some(assignment) = entry.assigned_to(object) {
+        assignment.stage = Stage::Running { driver };
+    }
     Ok(())
 }
 
@@ -565,18 +623,52 @@ pub(crate) fn with_running<R>(
     caller: ObjectId,
     f: impl FnOnce(&mut ConfigAccess) -> R,
 ) -> Result<R, UseError> {
-    with_assigned((address, object), |entry, config| match &entry.owner {
-        Owner::Device(Assignment {
-            stage: Stage::Running { driver },
-            ..
-        }) if *driver == caller => Ok(f(config)),
-        Owner::Device(Assignment {
-            stage: Stage::Running { .. },
-            ..
-        }) => Err(UseError::NotDriver),
-        Owner::Device(_) | Owner::Nobody | Owner::Kernel => Err(UseError::NotRunning),
+    with_assigned((address, object), |entry, config| {
+        entry.check_driver(caller)?;
+        Ok(f(config))
     })
     .unwrap_or(Err(UseError::NotRunning))
+}
+
+/// Why a driver does not get registers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RegistersError {
+    Use(UseError),
+    Refused(PageRefusal),
+    /// The CPU has no such physical address.
+    OutOfReach,
+}
+
+/// The physical range of whole pages of a BAR, for `caller`, the driver of the
+/// device `object`. `bar` is the function times 256 plus the number of the BAR.
+pub(crate) fn registers(
+    (address, object): (pci::Address, ObjectId),
+    caller: ObjectId,
+    (bar, offset, length): (u32, u64, u64),
+) -> Result<Range<u64>, RegistersError> {
+    let mut registry = PCI.lock();
+    let not_running = RegistersError::Use(UseError::NotRunning);
+    let registry = registry.as_mut().ok_or(not_running)?;
+    let entry = find(&mut registry.entries, address).map_err(|_| not_running)?;
+    entry.assigned_to(object).ok_or(not_running)?;
+    entry.check_driver(caller).map_err(RegistersError::Use)?;
+
+    // A device is one function until the kernel can assign several, so a number
+    // above 255 names no BAR of it.
+    let bar = u8::try_from(bar).map_err(|_| RegistersError::Refused(PageRefusal::NoBar))?;
+    let request = PageRequest {
+        bar,
+        offset,
+        length,
+    };
+    let survey = entry.survey;
+    let pages = registry
+        .check_pages(&survey, request)
+        .map_err(RegistersError::Refused)?;
+    if !arch::paging::has_physical(&pages) {
+        return Err(RegistersError::OutOfReach);
+    }
+    Ok(pages)
 }
 
 /// Turns bus mastering off in every assigned device, also in one that is stuck,
@@ -647,14 +739,39 @@ pub(crate) fn settle(address: pci::Address) -> Option<Settled> {
     Some(settled)
 }
 
-/// Whether the reset of any device has something to do now.
+/// The withdrawal of the registers of a function, if it is not over.
+pub(crate) fn withdrawal(address: pci::Address) -> Option<Withdrawal> {
+    let mut registry = PCI.lock();
+    let entry = entry_in(&mut registry, address)?;
+    let Owner::Device(assignment) = &entry.owner else {
+        return None;
+    };
+    assignment.withdrawal
+}
+
+/// Stores how far the withdrawal is, in the hold of `OBJECTS` that has done a step
+/// of it. With `None` the reset can begin.
+pub(crate) fn set_withdrawal(address: pci::Address, next: Option<Withdrawal>) {
+    let mut registry = PCI.lock();
+    if let Some(entry) = entry_in(&mut registry, address)
+        && let Owner::Device(assignment) = &mut entry.owner
+    {
+        assignment.withdrawal = next;
+        #[cfg(feature = "device-hooks")]
+        if next.is_none() {
+            hooks::note(hooks::Event::Withdrawn);
+        }
+    }
+}
+
+/// Whether the teardown or the reset of any device has something to do now.
 pub(crate) fn has_due_reset() -> bool {
     PCI.lock()
         .as_ref()
         .is_some_and(|registry| registry.entries.iter().any(Entry::is_due))
 }
 
-/// The functions whose reset has something to do now. The lock is taken for
+/// The functions whose teardown or reset has something to do now. The lock is taken for
 /// each one and not held between them.
 pub(crate) fn due_resets() -> impl Iterator<Item = pci::Address> {
     (0..MAX_FUNCTIONS)
@@ -666,19 +783,24 @@ pub(crate) fn due_resets() -> impl Iterator<Item = pci::Address> {
         .flatten()
 }
 
-/// Does one short step of the reset of a function. `None` if there is none.
+/// Does one short step of the reset of a function. `None` if there is none, or if
+/// the driver can still have registers of the device.
 /// The state of the device stays until [`settle`].
 pub(crate) fn step_reset(address: pci::Address) -> Option<Progress> {
     let mut registry = PCI.lock();
     let registry = registry.as_mut()?;
     let entry = find(&mut registry.entries, address).ok()?;
-    let Owner::Device(Assignment { reset, stage, .. }) = &mut entry.owner else {
+    let Owner::Device(Assignment {
+        reset,
+        stage,
+        withdrawal,
+        ..
+    }) = &mut entry.owner
+    else {
         return None;
     };
 
-    stage
-        .is_in_reset()
-        .then(|| reset.step(&mut registry.config))
+    (stage.is_in_reset() && withdrawal.is_none()).then(|| reset.step(&mut registry.config))
 }
 
 /// The state of the device `object`, which had this function.
@@ -762,16 +884,40 @@ pub(crate) fn check_group(address: pci::Address) -> Result<(), Refusal<GroupRefu
         .check_group(address)
 }
 
-/// The physical range of whole pages of a BAR, if a program can have them.
-#[cfg_attr(
-    not(feature = "test-device-reset"),
-    expect(dead_code, reason = "no program can use a device yet")
-)]
+/// The physical range of whole pages of a BAR of a function that nobody owns, if a
+/// driver can have them (test kernels).
+#[cfg(feature = "test-device-reset")]
 pub(crate) fn check_pages(
     address: pci::Address,
     request: PageRequest,
 ) -> Result<Range<u64>, Refusal<PageRefusal>> {
     check(address, |survey, registry| {
+        registry.check_pages(survey, request)
+    })
+}
+
+/// The ports of an I/O BAR, if a program can have them.
+#[cfg_attr(
+    not(feature = "test-device-reset"),
+    expect(dead_code, reason = "no program can use a port yet")
+)]
+pub(crate) fn check_ports(
+    address: pci::Address,
+    index: u8,
+) -> Result<Range<u32>, Refusal<PortRefusal>> {
+    check(address, |survey, registry| {
+        pci::check_ports(survey, index, registry.platform(()))
+    })
+}
+
+impl Registry {
+    /// The physical range of whole pages of a BAR of the function that `survey`
+    /// describes, if a driver can have them.
+    fn check_pages(
+        &self,
+        survey: &Survey,
+        request: PageRequest,
+    ) -> Result<Range<u64>, PageRefusal> {
         let regions = memory::regions().map_err(|_| PageRefusal::UnknownPlatform)?;
         let memory = regions.iter().map(|region| {
             let range = region.start..region.end;
@@ -785,25 +931,9 @@ pub(crate) fn check_pages(
             }
         });
         let screen = memory::framebuffer().map(Occupied::Memory);
-        pci::check_pages(survey, request, registry.platform(memory.chain(screen)))
-    })
-}
+        pci::check_pages(survey, request, self.platform(memory.chain(screen)))
+    }
 
-/// The ports of an I/O BAR, if a program can have them.
-#[cfg_attr(
-    not(feature = "test-device-reset"),
-    expect(dead_code, reason = "no program can use a device yet")
-)]
-pub(crate) fn check_ports(
-    address: pci::Address,
-    index: u8,
-) -> Result<Range<u32>, Refusal<PortRefusal>> {
-    check(address, |survey, registry| {
-        pci::check_ports(survey, index, registry.platform(()))
-    })
-}
-
-impl Registry {
     fn platform<M>(&self, memory: M) -> Platform<'_, impl Iterator<Item = &Survey>, M> {
         let ranges = arch::firmware_ranges();
         Platform {

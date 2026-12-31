@@ -163,7 +163,8 @@ static ARE_CHANGES_HELD: AtomicBool = AtomicBool::new(false);
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-last-close",
-    feature = "test-threads"
+    feature = "test-threads",
+    feature = "test-udev-negative"
 ))]
 pub(super) fn hold_changes() {
     ARE_CHANGES_HELD.store(true, Ordering::Relaxed);
@@ -173,7 +174,8 @@ pub(super) fn hold_changes() {
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-last-close",
-    feature = "test-threads"
+    feature = "test-threads",
+    feature = "test-udev-negative"
 ))]
 pub(super) fn release_changes() {
     ARE_CHANGES_HELD.store(false, Ordering::Relaxed);

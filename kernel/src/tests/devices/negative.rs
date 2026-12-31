@@ -6,6 +6,7 @@
 //! - **Rows:** each failure of each call, and pairs of failures in which the
 //!   first row of the table wins.
 //! - **Limits:** the objects of the kernel and the handles of the process.
+//! - **Registers:** what [`registers`] checks.
 //!
 //! No reset does a step during most of the checks, so that a device is
 //! preparing or stopping for as long as they need.
@@ -17,6 +18,8 @@ use abi::wait_set::SetEntry;
 use abi::{AxiomError, Handle, Rights, syscall, user, version};
 use alloc::vec::Vec;
 
+use super::disk::activity;
+use super::registers;
 use super::{
     Disks, Hooked, Place, Root, assign, device_rights_without, info, settled_args, share, start,
     state, stop, wait, wait_args,
@@ -24,7 +27,7 @@ use super::{
 use crate::arch::paging::PageChange;
 use crate::devices::block::{self, VIRTIO_VENDOR};
 use crate::devices::registry;
-use crate::devices::reset::hooks::{HIDE_CONFIRMATION, HOLD};
+use crate::devices::reset::hooks::{HIDE_CONFIRMATION, HOLD, REFUSE_START};
 use crate::objects;
 use crate::process::usermode::CODE_BASE;
 use crate::scheduler::clock;
@@ -75,6 +78,11 @@ pub(in crate::tests) fn run() {
         ("nor does device_start", starting),
         ("nor does device_stop", stopping),
         ("nor does device_config_read", reading),
+        ("nor does device_memory", registers::refusals),
+        ("nor do registers in use", registers::in_use),
+        ("nor do registers after a stop", registers::after_a_stop),
+        ("nor does a stop beside a change", registers::beside_changes),
+        ("nor does a stop without memory", registers::without_memory),
     ] {
         group(&mut c, disks);
         assert!(disks.modern.settles_as(DeviceState::Free), "{name}");
@@ -99,25 +107,27 @@ fn versions(c: &mut Checks, disks: Disks) {
         (syscall::DEVICE_START, [list, 0, 0, 0, 0]),
         (syscall::DEVICE_STOP, [list, 0, 0, 0, 0]),
         (syscall::DEVICE_CONFIG_READ, [list, 0, 0, 4, 0]),
+        (syscall::DEVICE_MEMORY, [list, 4, 0, user::PAGE_SIZE, 1]),
     ];
-    c.check("a 1.0 program finds none of the six calls").equals(
-        calls.map(|(number, args)| p.call(number, args)),
-        [Err(INVALID); 6],
-    );
+    c.check("a 1.0 program finds none of the seven calls")
+        .equals(
+            calls.map(|(number, args)| p.call(number, args)),
+            [Err(INVALID); 7],
+        );
     c.check("and none has an effect")
         .equals(disks.modern.state(), DeviceState::Free);
 
     let (mut p, list) = root.program();
-    let later = [91, 92, 93, 94, 95, 96, 97];
+    let later = [92, 93, 94, 95, 96, 97];
     c.check("the numbers of later calls are unknown").equals(
         later.map(|number| p.call(number, [raw(list), 0, DATA, 0, 0])),
-        [Err(INVALID); 7],
+        [Err(INVALID); 6],
     );
 }
 
 /// Handles that a call refuses: a closed one, a directory, and one to `good`
 /// with every right but `right`.
-fn refused_handles(p: &mut Proxy, (good, without): (Handle, Rights)) -> [Handle; 3] {
+pub(super) fn refused_handles(p: &mut Proxy, (good, without): (Handle, Rights)) -> [Handle; 3] {
     let stale = p.duplicate(good, Rights::DUPLICATE).expect("duplicate");
     p.close(stale).expect("close");
     let boot = objects::boot_handles().expect("boot handles");
@@ -126,7 +136,8 @@ fn refused_handles(p: &mut Proxy, (good, without): (Handle, Rights)) -> [Handle;
     [stale, other, weak]
 }
 
-const REFUSED_HANDLES: [Result<u64, AxiomError>; 3] = [Err(STALE), Err(KIND), Err(DENIED)];
+pub(super) const REFUSED_HANDLES: [Result<u64, AxiomError>; 3] =
+    [Err(STALE), Err(KIND), Err(DENIED)];
 
 /// `device_info` whose output page cannot be supplied. `beside` runs while the
 /// call waits.
@@ -439,7 +450,7 @@ fn waiting(c: &mut Checks, disks: Disks) {
 
 /// A device in each state in which it can stay, and what a call returns then.
 /// `call` gets the program and the handle.
-fn in_each_state<R>(
+pub(super) fn in_each_state<R>(
     disks: Disks,
     mut call: impl FnMut(&mut Proxy, Handle) -> R,
 ) -> [(DeviceState, R); 6] {
@@ -482,7 +493,9 @@ fn in_each_state<R>(
 }
 
 /// The six states in the order of [`in_each_state`], with the results.
-fn table<R>([preparing, ready, running, stopping, ended, stuck]: [R; 6]) -> [(DeviceState, R); 6] {
+pub(super) fn table<R>(
+    [preparing, ready, running, stopping, ended, stuck]: [R; 6],
+) -> [(DeviceState, R); 6] {
     [
         (DeviceState::Preparing, preparing),
         (DeviceState::Ready, ready),
@@ -507,8 +520,21 @@ fn starting(c: &mut Checks, disks: Disks) {
         .equals(start(&mut p, list), Err(KIND));
     c.check("none of them has started the device")
         .equals(state(&mut p, device), DeviceState::Ready);
+    let refusing = Hooked::on(&REFUSE_START);
+    let result = start(&mut p, device);
+    drop(refusing);
+    c.check("a device that does not let the kernel turn it on is not started")
+        .equals(
+            (result, state(&mut p, device), activity(disks.modern)),
+            (Err(AxiomError::Unavailable), DeviceState::Ready, 0),
+        );
+    c.check("a later start of it succeeds").equals(
+        (start(&mut p, device), activity(disks.modern)),
+        (Ok(0), u32::from(pci::COMMAND_MEMORY)),
+    );
     stop(&mut p, device).expect("device_stop");
-    assert_eq!(state(&mut p, device), DeviceState::Ended);
+    let end = wait(&mut p, device, FOREVER);
+    assert_eq!(end, Ok(DeviceState::Ended), "the reset ends");
     c.check("a missing right comes before the end of the device")
         .equals(start(&mut p, refused[2]), Err(DENIED));
     drop(p);

@@ -199,7 +199,7 @@ checksum = "413d67b29ef1021b4d60f4aa1e925ca031751e213832b4b1d588fae623c05c60"
 
 [[package]]
 name = "cpu-state"
-version = "0.7.0"
+version = "0.8.0"
 
 [[package]]
 name = "cpufeatures"
@@ -1237,7 +1237,7 @@ dependencies = [
 
 [[package]]
 name = "user-devicetest"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "user-runtime",
 ]

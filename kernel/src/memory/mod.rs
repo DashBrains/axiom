@@ -18,7 +18,7 @@ use crate::arch::paging::PageChange;
 use crate::arch::paging::UserAccess;
 use crate::arch::paging::{
     KernelPage, KernelPageTable, MapError, Reclaimed, UserAddress, UserLeaf, UserMapping, UserPage,
-    UserRange,
+    UserRange, UserSource,
 };
 use crate::arch::{self, RegionMap};
 use crate::boot::{BootData, MemoryRegionKind};
@@ -311,7 +311,7 @@ pub(crate) fn allocate_frame() -> Result<Frame, MemoryError> {
 
 /// Takes every frame that is not promised, as page tables and drivers could
 /// (the mapping tests).
-#[cfg(feature = "test-mem-negative")]
+#[cfg(any(feature = "test-mem-negative", feature = "test-udev-negative"))]
 pub(crate) fn take_every_frame() -> alloc::vec::Vec<Frame> {
     let mut taken = alloc::vec::Vec::new();
     while let Some(frame) = MEMORY
@@ -325,7 +325,7 @@ pub(crate) fn take_every_frame() -> alloc::vec::Vec<Frame> {
 }
 
 /// Gives back what [`take_every_frame`] took.
-#[cfg(feature = "test-mem-negative")]
+#[cfg(any(feature = "test-mem-negative", feature = "test-udev-negative"))]
 pub(crate) fn give_back(taken: alloc::vec::Vec<Frame>) {
     for frame in taken {
         let mut memory = MEMORY.lock();
@@ -430,6 +430,16 @@ pub(crate) fn user_frame(root: u64, virt: u64) -> Option<u64> {
     memory.page_table.user_frame(root, virt)
 }
 
+/// The page-table entry of the user page at `address`, in a live address space
+/// (the cases with registers).
+#[cfg(feature = "device-hooks")]
+pub(crate) fn user_entry_bits(address: UserAddress) -> Option<u64> {
+    let mut memory = MEMORY.lock();
+    let memory = memory.as_mut()?;
+    memory.is_space(address.root).then_some(())?;
+    memory.page_table.user_entry_bits(address)
+}
+
 /// Runs `f` on the user page at `virt` in the live address space `root`
 /// (test kernels).
 #[cfg(feature = "qemu-test")]
@@ -478,7 +488,8 @@ pub(crate) fn prepare_user_range(range: UserRange) -> Result<(), MemoryError> {
 }
 
 /// Maps pages that [`prepare_user_range`] prepared. A memory object owns the
-/// frames, and it outlives the mapping (F2).
+/// frames, and it outlives the mapping (F2). Registers of a device count as user
+/// pages too.
 pub(crate) fn map_user_range(mapping: UserMapping<'_>) -> Result<(), MemoryError> {
     with_space(mapping.range.root, |memory| {
         synchronize(&mapping);
@@ -497,7 +508,7 @@ pub(crate) fn take_user_access(range: UserRange, kind: UserPage) -> Result<(), M
 }
 
 /// Gives mapped pages the access of `mapping.kind`, which allows all that they
-/// allow now. They show `mapping.frames` before and after.
+/// allow now. They show `mapping.source` before and after.
 pub(crate) fn give_user_access(mapping: UserMapping<'_>) -> Result<(), MemoryError> {
     with_space(mapping.range.root, |memory| {
         synchronize(&mapping);
@@ -509,9 +520,8 @@ pub(crate) fn give_user_access(mapping: UserMapping<'_>) -> Result<(), MemoryErr
 
 /// Prepares the frames of `mapping` if its pages become executable.
 fn synchronize(mapping: &UserMapping<'_>) {
-    match mapping.kind {
-        UserPage::Code => arch::synchronize_code(mapping.frames),
-        UserPage::Data | UserPage::ReadOnly => {}
+    if let (UserPage::Code, UserSource::Frames(frames)) = (mapping.kind, mapping.source) {
+        arch::synchronize_code(frames);
     }
 }
 
@@ -544,7 +554,7 @@ pub(crate) fn user_access(root: u64, virt: u64) -> Option<UserAccess> {
 
 /// Copies the user memory at `from`, in a live address space, into
 /// `destination`, through the physical alias (U7). `None` if a page of the
-/// range is unmapped or absent.
+/// range is unmapped or absent, or shows registers.
 pub(crate) fn read_user(mut from: UserAddress, mut destination: &mut [u8]) -> Option<()> {
     let memory = MEMORY.lock();
     let memory = memory.as_ref()?;
@@ -561,8 +571,8 @@ pub(crate) fn read_user(mut from: UserAddress, mut destination: &mut [u8]) -> Op
 }
 
 /// Loads the word at `from`, in a live address space, in one atomic access through
-/// the physical alias (U7). `None` if its page is unmapped or absent, or if the
-/// address is no multiple of 4.
+/// the physical alias (U7). `None` if its page is unmapped or absent or shows
+/// registers, or if the address is no multiple of 4.
 pub(crate) fn load_user_word(from: UserAddress) -> Option<u32> {
     let memory = MEMORY.lock();
     let memory = memory.as_ref()?;
@@ -573,7 +583,7 @@ pub(crate) fn load_user_word(from: UserAddress) -> Option<u32> {
 
 /// Copies `source` to the user memory at `to`, in a live address space,
 /// through the physical alias, and marks each page as modified (U7). `None` if
-/// a page of the range is unmapped, absent, or read-only.
+/// a page of the range is unmapped, absent, or read-only, or shows registers.
 pub(crate) fn write_user(mut to: UserAddress, mut source: &[u8]) -> Option<()> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut()?;
