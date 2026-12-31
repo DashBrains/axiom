@@ -4,11 +4,11 @@
 mod firmware;
 
 use core::ops::Range;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use abi::memory::Permissions;
 use acpi_tables::{Error as AcpiError, IoApicRoute, Madt, Trigger};
-use cpu_state::{CpuIndex, MAX_CPUS, PerCpu};
+use cpu_state::CpuIndex;
 use spin::Once;
 use x86_64::instructions::interrupts as cpu_interrupts;
 use x86_64::registers::control::Cr2;
@@ -16,6 +16,7 @@ use x86_64::structures::idt::{InterruptDescriptorTable, PageFaultErrorCode};
 use x86_64::{PrivilegeLevel, VirtAddr};
 
 use super::calibration::{self, Device};
+use super::cpu_start;
 use super::entry::{self, Frame};
 use super::gdt::{self, DEBUG_IST_INDEX, DOUBLE_FAULT_IST_INDEX, NMI_IST_INDEX};
 use super::io_apic::Controller;
@@ -39,6 +40,7 @@ pub(super) const MACHINE_CHECK_VECTOR: u8 = 18;
 pub(super) const COM1_VECTOR: u8 = 48;
 pub(super) const TIMER_VECTOR: u8 = 240;
 pub(super) const ERROR_VECTOR: u8 = 241;
+pub(super) const NUDGE_VECTOR: u8 = 242;
 pub(super) const SPURIOUS_VECTOR: u8 = 255;
 const COM1_SOURCE: u8 = 4;
 const MAX_CONTROLLERS: usize = 8;
@@ -46,8 +48,6 @@ const MAX_CONTROLLERS: usize = 8;
 static TAKEOVER_IDT: Once<InterruptDescriptorTable> = Once::new();
 static FINAL_IDT: Once<InterruptDescriptorTable> = Once::new();
 static LOCAL: Once<LocalApic> = Once::new();
-/// The ID of the local APIC of each CPU, once its interrupts are set up.
-static APIC_IDS: PerCpu<AtomicU8> = PerCpu::new([const { AtomicU8::new(0) }; MAX_CPUS]);
 static STARTED: AtomicBool = AtomicBool::new(false);
 static FIRMWARE_RANGES: Once<FirmwareRanges> = Once::new();
 static TAKEOVER_COUNTS: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
@@ -174,6 +174,7 @@ fn install_runtime_gates(idt: &mut InterruptDescriptorTable) {
         TIMER_VECTOR => entry::timer;
         COM1_VECTOR => entry::serial;
         ERROR_VECTOR => entry::apic_error;
+        NUDGE_VECTOR => entry::nudge;
     }
 }
 
@@ -220,6 +221,9 @@ fn wake_for_device() {
 }
 
 pub(super) extern "sysv64" fn nmi(frame: &mut Frame) {
+    if cpu_start::on_nmi() {
+        return;
+    }
     #[cfg(feature = "test-cpu-data")]
     if super::testing::cpu_data::takes_nmi() {
         return;
@@ -372,10 +376,24 @@ pub(super) extern "sysv64" fn timer(frame: &mut Frame) {
     }
 }
 
+pub(super) extern "sysv64" fn nudge(_frame: &mut Frame) {
+    let _handler = synchronization::enter_handler();
+    local().acknowledge();
+    #[cfg(any(feature = "test-cpu-start", feature = "test-cpu-start-late"))]
+    {
+        assert!(
+            !local().in_service(NUDGE_VECTOR),
+            "the nudge was not acknowledged"
+        );
+        cpu_start::testing::note_nudge();
+    }
+}
+
 fn count_tick() {
     let _handler = synchronization::enter_handler();
-    // The other CPUs have a tick of their own, which ends only their time slices.
-    if gdt::cpu_index() == CpuIndex::BOOT {
+    let cpu = gdt::cpu_index();
+    cpu_start::count_tick(cpu);
+    if cpu == CpuIndex::BOOT {
         clock::tick();
         task::wake_here();
     }
@@ -392,6 +410,8 @@ fn count_tick() {
 
     #[cfg(feature = "test-smp-lock")]
     crate::tests::smp_lock::in_handler(TIMER_VECTOR);
+    #[cfg(feature = "test-cpu-start")]
+    cpu_start::testing::note_tick(cpu, local);
 }
 
 pub(super) extern "sysv64" fn serial(_frame: &mut Frame) {
@@ -429,6 +449,18 @@ pub(super) fn is_outstanding(vector: u8) -> bool {
     local().pending(vector) || local().in_service(vector)
 }
 
+pub(super) fn mapped_local() -> Option<&'static LocalApic> {
+    LOCAL.get()
+}
+
+pub(super) fn load_final_idt() {
+    if let Some(idt) = FINAL_IDT.get() {
+        idt.load();
+    } else {
+        super::halt_forever();
+    }
+}
+
 fn local() -> &'static LocalApic {
     match LOCAL.get() {
         Some(local) => local,
@@ -461,7 +493,7 @@ pub(super) fn map_controller(physical: u64) -> Result<mmio::MmioRegion, Interrup
 pub(super) fn interrupt_destination() -> Option<u8> {
     STARTED
         .load(Ordering::Acquire)
-        .then(|| APIC_IDS.get(CpuIndex::BOOT).load(Ordering::Relaxed))
+        .then(cpu_start::boot_apic_id)
 }
 
 /// Runs once with IRQs masked after the heap and scheduler are ready.
@@ -482,7 +514,6 @@ pub(crate) fn start_interrupts(root: Option<u64>) -> Result<(), InterruptError> 
     let tables = firmware::read(root)?;
     let local_apic = LocalApic::map()?;
     let id = local_apic.id()?;
-    APIC_IDS.get(CpuIndex::BOOT).store(id, Ordering::Relaxed);
     let wiring = Wiring::map(&tables.madt, local_apic.physical)?;
     let controllers = tables.config_space.map(|mut memory| {
         memory.extend(wiring.pages());
@@ -501,6 +532,7 @@ pub(crate) fn start_interrupts(root: Option<u64>) -> Result<(), InterruptError> 
     let rate = calibrate(local, tables.pm_timer_port)?;
     let count = calibration::periodic_count(rate);
     wiring.route_serial(id);
+    cpu_start::start(&tables.madt, local, (id, count));
     local.start_periodic(count);
 
     #[cfg(any(feature = "test-apic", feature = "test-apic-pit"))]

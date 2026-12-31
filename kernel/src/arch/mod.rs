@@ -15,7 +15,7 @@
 //! | `scheduler::task::wake`, then `scheduler::wake_one_cpu` | Bound device message IRQ | IRQs masked |
 //! | `syscall::handle` | System call from user mode, once its registers are saved | IRQs enabled, on the thread's kernel stack |
 //! | `process::page_fault` | Page fault taken in user mode | IRQs enabled, on the thread's kernel stack |
-//! | `process::contain_fault` | Any other fault taken in user mode, and a return to it that the CPU refuses | IRQs masked, no lock held |
+//! | `process::contain_fault` | Any other fault taken in user mode, and a return to it that the CPU refuses | IRQs enabled, on the thread's kernel stack, no lock held |
 //! | `scheduler::begin_first_turn` | First code of a new thread, on its stack | IRQs masked, no lock held |
 //! | `scheduler::stop_if_marked` | Every entry to user mode, also the first one, directly before it, and a refused one | IRQs masked, no lock held |
 //! | `console::force_write_fmt`, or a panic | Fault taken in the kernel | Any |
@@ -35,6 +35,9 @@ mod aarch64;
 use self::aarch64 as machine;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use self::machine::force_write_fmt;
+pub(crate) use self::machine::stop_for_panic;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use crate::console::force_write_fmt;
 
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
@@ -58,6 +61,16 @@ pub(crate) use self::machine::init;
 /// takes no lock and is right in every handler. Before `init` it is the boot CPU.
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::cpu_index;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use self::machine::cpu_start::nudge;
+#[cfg(all(target_arch = "x86_64", feature = "test-cpu-start-late"))]
+pub(crate) use self::machine::cpu_start::testing::run_late as test_cpu_start_late;
+#[cfg(all(target_arch = "x86_64", feature = "test-cpu-start-no-frame"))]
+pub(crate) use self::machine::cpu_start::testing::run_without_frame as test_cpu_start_no_frame;
+#[cfg(all(target_arch = "x86_64", feature = "test-cpu-start"))]
+pub(crate) use self::machine::cpu_start::testing::{
+    note_lock_wait as test_cpu_start_lock_wait, run as test_cpu_start,
+};
 
 /// Set and read local IRQ state. The calls take no lock, allocate nothing, and
 /// do not nest as a save-and-restore pair. A caller that restores the state

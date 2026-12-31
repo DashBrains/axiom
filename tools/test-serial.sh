@@ -37,6 +37,7 @@
 #   AXIOM_TEST_TIMEOUT  seconds before QEMU is killed, per case (default: 60)
 #   AXIOM_STEP_TIMEOUT  seconds to wait for each shell prompt or expected text
 #                       (default: 30)
+#   AXIOM_CPUS          x86-64 CPUs for cases without a fixed topology (default: 1)
 #   AXIOM_NET_PORT      UDP port of QEMU's end of the test network; netpeer
 #                       uses the next one (default: 47201). Use a different
 #                       value for each of several runs at once.
@@ -188,6 +189,23 @@ readonly x86_session_table=(
     'exceptions-7|self|step|-|-|-|boot 7: so does a double fault'
     'exceptions-8|self|step|-|-|-|boot 8: the handler of an NMI cannot go back to a program'
     'exceptions-9|self|step|-|-|-|boot 9: a debug trap at the return to a program panics'
+    'cpu-start|self|step|-|-|-|one CPU and return of unused startup frames'
+    'cpu-start-2|self|step|-|-|-|two CPUs and a nudge with the secondary timer masked'
+    'cpu-start-3|self|step|-|-|-|eight CPUs and return of all startup frames'
+    'cpu-start-4|self|step|-|-|-|ignore a ninth CPU'
+    'cpu-start-5|self|step|-|-|-|the boot CPU stops its peer and reports a panic'
+    'cpu-start-6|self|step|-|-|-|a panic halts the boot CPU holding the console and a secondary waiting to print'
+    'cpu-start-7|self|step|-|fat-rw|-|reboot halts the secondary CPU holding PCI and leaves a clean disk'
+    'cpu-start-8|self|step|-|-|-|two CPUs panic together and only one reports'
+    'cpu-start-9|self|step|-|-|-|reboot retries a failed send and waits for a slow halt'
+    'cpu-start-10|self|step|-|-|-|reboot proceeds after a sent NMI gets no acknowledgment'
+    'cpu-start-11|self|step|-|-|-|a panic on the reboot owner reports once'
+    'cpu-start-12|self|step|-|-|-|reboot halts if it could never send the NMI'
+    'cpu-start-13|self|step|-|-|-|a panic observes a halt after its last timer shot'
+    'cpu-start-late|self|batch|-|-|-|refuse a late CPU and a CPU with a different setting without losing a later CPU'
+    'cpu-start-late-2|self|batch|-|-|-|a running CPU panics while another is still starting'
+    'cpu-start-late-3|self|batch|-|-|-|mismatching CPUs that answered leave no startup frames reserved'
+    'cpu-start-no-frame|self|batch|-|-|-|one CPU boots when there is no free startup frame below 1 MiB'
     'smp-files|self|batch|-|fat-rw|-|ordered file and disk turns, marks, reserved open slots, and reboot'
     'smp-holds|self|batch|-|fat-rw|-|marks and ends directly before a hold, endpoints in a queue that is released, and the bytes of the console'
     'smp-ipc|self|batch|-|-|-|wakes, marks, and ends at each point of a switch and of the idle steps'
@@ -551,11 +569,27 @@ run_qemu() {
 
     # Every session sees the same date, and its RTC follows QEMU's virtual
     # clock like the kernel's ticks, not the host's.
-    local cpu_args=("${qemu_cpu_args[@]}")
+    local cpu_args=("${qemu_cpu_args[@]}") topology_args=()
+    if [[ "$arch" == x86_64 ]]; then
+        local cpus
+        case "$session" in
+            cpu-start) cpus=1 ;;
+            cpu-start-2 | cpu-start-5 | cpu-start-7 | cpu-start-8 | cpu-start-9 | cpu-start-1[0-3] | cpu-start-no-frame) cpus=2 ;;
+            cpu-start-6) cpus=3 ;;
+            cpu-start-late-3) cpus=6 ;;
+            cpu-start-3) cpus=8 ;;
+            cpu-start-4) cpus=9 ;;
+            cpu-start-late) cpus=4 ;;
+            cpu-start-late-2) cpus=5 ;;
+            *) cpus="${AXIOM_CPUS:-1}" ;;
+        esac
+        resolve_cpu_topology "$cpus"
+        topology_args=("${qemu_topology_args[@]}")
+    fi
     local device_args=()
     if [[ "$session" == apic ]]; then
         device_args=(-nic none -device edu -device e1000e)
-    elif [[ "$session" == device-reset || "$session" == udev-* ]]; then
+    elif [[ "$session" == device-reset || "$session" == udev-* || "$session" == cpu-start-7 ]]; then
         attach_port_disks
     fi
     if [[ "$session" == udev-negative ]]; then
@@ -572,6 +606,7 @@ run_qemu() {
     fi
     "$qemu" \
         "${qemu_machine_args[@]}" \
+        ${topology_args[@]+"${topology_args[@]}"} \
         "${cpu_args[@]}" \
         -rtc base=2024-02-29T12:00:00,clock=vm \
         "${firmware_vars_args[@]}" \
@@ -1195,6 +1230,96 @@ check_case() {
             expect_status "$status_failure"
             expect_lines '^KERNEL PANIC at .+: interrupt setup failed: NoAcpiRoot$' 1
             ;;
+        cpu-start | cpu-start-[2-4])
+            local active="$qemu_cpus" skipped=0
+            if ((active == 9)); then
+                active=8
+                skipped=1
+            fi
+            expect_status "$status_success"
+            expect_lines "^Axiom: CPUs: $qemu_cpus entries, $active up, $skipped skipped$" 1
+            expect_lines "^Axiom: CPU [1-7] APIC [0-9]+: up$" "$((active - 1))"
+            expect_lines "^cpu-start: $active CPUs, startup frames returned, nudges seen$" 1
+            if [[ "$session" == cpu-start-2 ]]; then
+                expect_lines '^cpu-start: the secondary timer did not advance the system clock$' 1
+            fi
+            ;;
+        cpu-start-5)
+            expect_one_panic 'cpu-start: panic on the boot CPU'
+            expect_lines '^cpu-start: CPU 0 halted 1 peers$' 1
+            expect_lines 'did not halt' 0
+            ;;
+        cpu-start-6)
+            expect_one_panic 'cpu-start: panic on a secondary CPU'
+            expect_lines '^cpu-start: CPU 1 halted 2 peers$' 1
+            expect_lines 'did not halt|waiting writer returned' 0
+            ;;
+        cpu-start-7)
+            expect_status 0
+            expect_lines '^cpu-start: idle and wait lookups completed while a secondary CPU held PCI$' 1
+            expect_lines '^cpu-start: CPU 0 halted 1 peers$' 1
+            expect_lines '^udev-restart: before the reset: Running disk, bus mastering off$' 1
+            expect_lines '^udev-restart: before the reset: Stuck disk, bus mastering off$' 1
+            expect_lines '^udev-restart: before the reset: Kernel disk, bus mastering on$' 1
+            expect_lines 'did not halt|KERNEL PANIC|reboot: /disk sync failed' 0
+            host_check clean
+            ;;
+        cpu-start-8)
+            expect_one_panic 'cpu-start: simultaneous panic'
+            expect_lines 'did not halt' 0
+            ;;
+        cpu-start-9)
+            expect_status 0
+            expect_lines '^cpu-start: CPU 0 halted 1 peers$' 1
+            expect_lines 'did not halt|KERNEL PANIC' 0
+            ;;
+        cpu-start-10)
+            expect_status 0
+            expect_lines '^cpu-start: all 100 reboot shots elapsed$' 1
+            expect_lines '^Axiom: CPU 1 did not halt$' 1
+            expect_lines 'reboot stopped|KERNEL PANIC' 0
+            ;;
+        cpu-start-11)
+            expect_one_panic 'cpu-start: panic on the reboot owner'
+            ;;
+        cpu-start-12)
+            expect_status "$status_success"
+            expect_lines '^cpu-start: all 100 reboot shots elapsed$' 1
+            expect_lines '^Axiom: CPU 1 did not halt$' 1
+            expect_lines '^Axiom: reboot stopped before device shutdown: could not send a stop NMI$' 1
+            ;;
+        cpu-start-13)
+            expect_one_panic 'cpu-start: panic at the last halt check'
+            expect_lines '^cpu-start: CPU 0 halted 1 peers$' 1
+            expect_lines 'did not halt' 0
+            ;;
+        cpu-start-late-2)
+            expect_one_panic 'cpu-start: panic while a CPU is starting'
+            expect_lines '^cpu-start: starting CPU refused during halt$' 1
+            expect_lines 'did not halt' 0
+            ;;
+        cpu-start-late)
+            expect_status "$status_success"
+            expect_lines '^Axiom: CPU 1 APIC [0-9]+: no report$' 1
+            expect_lines '^Axiom: CPU 2 APIC [0-9]+: differs \(MXCSR\)$' 1
+            expect_lines '^Axiom: CPU 3 APIC [0-9]+: up$' 1
+            expect_lines '^Axiom: CPUs: 4 entries, 2 up, 2 skipped$' 1
+            expect_lines '^cpu-start: late CPU refused before its stack, startup frames retained$' 1
+            ;;
+        cpu-start-late-3)
+            expect_status "$status_success"
+            expect_lines '^Axiom: CPU 1 APIC [0-9]+: differs \(APIC version\)$' 1
+            expect_lines '^Axiom: CPU 2 APIC [0-9]+: differs \(MXCSR\)$' 1
+            expect_lines '^Axiom: CPU 3 APIC [0-9]+: differs \(features\)$' 1
+            expect_lines '^Axiom: CPUs: 6 entries, 3 up, 3 skipped$' 1
+            expect_lines '^cpu-start: only differences, startup frames returned$' 1
+            ;;
+        cpu-start-no-frame)
+            expect_status "$status_success"
+            expect_lines '^Axiom: CPUs: startup frames unavailable$' 1
+            expect_lines '^Axiom: CPUs: 2 entries, 1 up, 1 skipped$' 1
+            expect_lines '^cpu-start: no CPU started without a low frame$' 1
+            ;;
         smp-lock)
             expect_status "$status_success"
             expect_lines '^test smp-lock: went on$' 1
@@ -1568,8 +1693,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 23
             expect_lines '^test abi-version: 23 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.21, this kernel has 1\.20$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.20$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.22, this kernel has 1\.21$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.21$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1615,8 +1740,8 @@ check_case() {
             ;;
         msg-call)
             expect_status "$status_success"
-            expect_lines '^msg-call: .* ok$' 149
-            expect_lines '^test msg-call: 149 checks passed$' 1
+            expect_lines '^msg-call: .* ok$' 152
+            expect_lines '^test msg-call: 152 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         msg|msg-negative)
@@ -1634,8 +1759,8 @@ check_case() {
             case "$session" in
                 stop) stop_checks=137 ;;
                 last-close) stop_checks=22 ;;
-                delegate-end) stop_checks=185 ;;
-                delegate-negative) stop_checks=90 ;;
+                delegate-end) stop_checks=193 ;;
+                delegate-negative) stop_checks=160 ;;
                 limits) stop_checks=41 ;;
                 fault-wait) stop_checks=31 ;;
                 threads) stop_checks=159 ;;
@@ -2074,9 +2199,13 @@ run_session() {
     log="target/test-serial-${log_arch}$session.log"
     status=none
 
-    if ! image="$(tools/build-image.sh ${build_args[@]+"${build_args[@]}"} ${image_args[@]+"${image_args[@]}"} | tail -n 1)"; then
+    if [[ "$case" == cpu-start* && -n "$cpu_start_image" ]]; then
+        image="$cpu_start_image"
+    elif ! image="$(tools/build-image.sh ${build_args[@]+"${build_args[@]}"} ${image_args[@]+"${image_args[@]}"} | tail -n 1)"; then
         fail_case "image build failed"
         return 0
+    elif [[ "$case" == cpu-start* ]]; then
+        cpu_start_image="$image"
     fi
 
     if [[ "$session_drive" == screen ]] && ! cargo build -q -p framebuffer-dump; then
@@ -2120,6 +2249,9 @@ finish_case() {
     fi
 
     line="RESULT case=$case result=$result boots=$boots_run status=$status seconds=$SECONDS"
+    if [[ "$arch" == x86_64 ]]; then
+        line="$line cpus=${case_cpus:-$qemu_cpus} cpu_thread=multi"
+    fi
     if ((case_failed)); then
         reason="${first_failure//$'\r'/}"
         line="$line reason=${reason//$'\n'/ }"
@@ -2129,7 +2261,7 @@ finish_case() {
 
 # Runs every boot of `$case`, stopping at the first failing one.
 run_case() {
-    local boots boot boots_run=0
+    local boots boot boots_run=0 cpu_start_image="" case_cpus=""
     SECONDS=0
     case_failed=0
     first_failure=""
@@ -2143,6 +2275,9 @@ run_case() {
 
         boots_run=$boot
         run_session
+        if [[ "$arch" == x86_64 && "$status" != none ]]; then
+            case_cpus="${case_cpus:+$case_cpus,}$qemu_cpus"
+        fi
         if ((case_failed)); then
             show_serial_log
             break

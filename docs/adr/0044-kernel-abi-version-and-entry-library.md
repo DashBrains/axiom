@@ -204,6 +204,8 @@ These rules apply to every new call.
   call. The record tables of ADR 0045 and [ADR 0046](0046-handles-and-messages.md)
   write this type as `Handle`. Until the break the kernel issues only values
   that fit in 32 bits, so the old calls and records keep working.
+  The result array of `process_install` uses the same width. Each entry names
+  a handle in the stopped target process, for use in its start record.
 - **Records.** Fields have fixed widths, little-endian order, and natural
   alignment inside the record. The type is `#[repr(C)]` with no hidden padding.
   A layout test pins its size and offsets. The kernel copies bytes, so a

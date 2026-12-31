@@ -145,6 +145,12 @@ uses both modes. An assigned device can have up to 8 MSI-X messages, and their
 vectors are used again after its reset. The block and network drivers of the
 kernel poll for completions. The disk driver of a test case is a program and sleeps until its
 interrupt.
+
+The boot CPU and secondaries use the same defined control-register settings. Secondary
+CPUs validate their local APIC version before configuring it. On reboot the kernel holds
+the disk turn through reset and reads the published device state to shut down DMA without
+taking the PCI lock. See [ADR 0062](adr/0062-several-cpus.md).
+
 [x86-64 interrupt design](adr/0055-x86-64-interrupts-and-acpi.md)
 
 The first ARM64 kernel uses its own UEFI loader, an interim EL1 handoff, and
@@ -832,14 +838,17 @@ and execution primitives. The memory limit becomes a quota on the job.
 
 ABI 1.20 provides `process_create` for a stopped process and an empty address
 space. The creator maps memory there, creates the first thread, and starts it.
+ABI 1.21 lets the creator move or copy up to eight handles at a time with
+`process_install`. The call returns the target's handle values in input order.
+The creator can put them in the start record. Native channels can carry a
+process after its first start and an address space with `TRANSFER`.
 The kernel reads no file for it. A process ends with its last handle by default.
 A creator can permit a running process to outlive its handles. `process_end`
 requests an end using `ADMIN`, and `process_exit_info` reports the reason after the
 reaper frees handles, mappings, and page tables. An address-space handle can
 keep the empty object alive, and its operations return `NotFound` after argument
-validation. Production launches still use `spawn`. Installing handles in a created
-process and a loader library are planned. The program will find its handles and
-arguments in the start record already used by `spawn`.
+validation. Production launches still use `spawn`. A loader library is planned.
+It will write the handles and arguments in the start record already used by `spawn`.
 [Delegated process control](adr/0063-delegated-process-control.md)
 
 When a thread faults, the kernel reports the fault to a handler in user space.
@@ -876,11 +885,12 @@ Axiom begins with a small collection of explicit scheduling classes.
 | Background | Low-priority maintenance |
 | Idle | Opportunistic workloads |
 
-The scheduler supports multiple CPU cores and CPU affinity. Today it runs on one core. These parts
-are ready for up to 8: its data and its switch, the copies of user memory, the changes of page tables,
-the end of a process beside the calls of its threads, the file turns, and the console input. NUMA awareness and
-priority inheritance are goals without a planned release. Axiom promises no hard real-time guarantee
-before one is proven.
+The x86-64 kernel starts up to eight CPUs. Secondary CPUs use their own stacks, page-table
+root records and local timers, then idle. The boot CPU runs all scheduled threads and advances
+the clock. Scheduling user threads on other CPUs and CPU affinity are future work. The
+design also covers user memory copies, page-table changes, process teardown, file turns,
+and console input with several CPUs. NUMA awareness and priority inheritance are goals
+without a planned release. Axiom promises no hard real-time guarantee before one is proven.
 
 The kernel starts with one lock around its shared state. That lock is never
 held across a blocking path, a page fault, a wait for a pager, or a wait for

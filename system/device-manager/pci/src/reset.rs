@@ -135,6 +135,11 @@ impl Reset {
         )
     }
 
+    /// Whether the next step writes the reset bit.
+    pub const fn starts_reset(&self) -> bool {
+        matches!(self.step, Step::Start)
+    }
+
     /// Does the next step. `clock` counts [`TICKS_PER_SECOND`] and never goes
     /// back.
     ///

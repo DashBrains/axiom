@@ -67,7 +67,8 @@ impl ThreadStart {
         self.check_in(user::WINDOW_START..user::WINDOW_END)
     }
 
-    /// Checks the entry and stack against the limits of the target space.
+    /// Checks the entry, stack, and thread pointer against the limits of the
+    /// target space.
     ///
     /// # Errors
     ///

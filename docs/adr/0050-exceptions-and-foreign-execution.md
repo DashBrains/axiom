@@ -390,7 +390,7 @@ a report. A copy whose ticket is gone writes nothing, so it never reaches a resu
 `process_create` of ADR 0063 creates a process for foreign execution if the request has a port with
 `WRITE`. The choice is fixed for the life of the process. No mark in a program file makes it.
 
-- The process never has a handle, an entry library, or a start record.
+- The process has no handles in its own table, no entry library, and no start record.
 - **Its range starts at 0x10000 and ends one page below the end of the lower half**, which is 2^46 on
   x86-64 and 2^47 on ARM64. `address_space_info` shows these two addresses. So the instruction after
   any system call has an address that an answer may contain. The upper half stays free, as ADR 0045
@@ -757,6 +757,14 @@ ADR 0061 step 6 comes after step 3, it adds the conditions to sets.
 - In step 5a, validate the port in both holds of `process_create` and verify it is open
   before publication and before counting the foreign process against its server.
   Map reason 5 to the legacy ended status, as for reason 4 when jobs can end a process.
+- Refuse an install into a foreign target with `Unsupported` after checking sources
+  and before checking target state. A foreign process can use an empty table without
+  allocating the native table. In the transfer rights check, refuse copies that ask
+  for a fault-port receiver's `READ` and all moves of a receiver. Record a foreign
+  process's first successful start so its process handle can travel.
+- Settlement of a foreign process decrements its server's foreign-process count and
+  lets the server resume settling. If teardown also made a last-handle link, freeing
+  that foreign process decrements the server's drop count separately.
 
 ## Tests and evidence
 

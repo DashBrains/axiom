@@ -135,7 +135,9 @@ Run `tools/test-serial.sh delegate-end delegate-negative` to check process teard
 and direct creation through ring 3. The tests park waiters and step the reaper
 explicitly. They verify the per-process and system limits, check that validation
 precedes publication, and build a child from a shared memory object through the
-runtime. The runner also checks that the kernel prints the full process and
+runtime. They install a channel reader with a queued byte before starting the child,
+race an install against a start, and check that a move removes wait set entries and
+wakes a sibling. The runner also checks that the kernel prints the full process and
 thread names on a fault.
 
 ### Wide address-space checks
@@ -534,21 +536,27 @@ These notes cover the implementation through 0.8.0. The
 
   The process and thread calls below were measured again with a stack watermark
   around syscall dispatch in `delegate-negative`, `delegate-end`, and `spawn`.
-  The table includes the probe's frame and uses calls during which the clock
-  did not advance.
+  The table includes the probe's frame. The clock stayed put except in the
+  debug-info samples for install and send, which can include a timer interrupt.
 
   | Path | Bytes without debug info | Bytes with debug info |
   | --- | --- | --- |
   | `process_create` | 7,464 | 8,936 |
+  | `process_install`, eight moves into the last eight slots | 7,600 | 9,064 |
+  | `channel_send`, 8 KiB and eight moves from a full table | 8,904 | 11,704 |
   | `process_end` | 3,376 | 4,312 |
   | `process_exit_info` | 6,424 | 7,832 |
   | `thread_create` | 7,784 | 10,424 |
   | `thread_start` | 7,184 | 8,608 |
   | `spawn` | 11,592 | 12,680 |
 
+  The install and send rows used a caller with 256 handles. The install sample
+  did not detach a reader's queue, so it does not measure releasing a queue
+  with a modified file.
+
   **An ordinary debug build and CI include debug info.** Reserving the 672 bytes
   measured earlier for a timer interrupt leaves 3,032 bytes on the deepest path
-  measured with debug info. Measure both builds again after a change on one of
+  in this table. Measure both builds again after a change on one of
   these paths. Each value move in debug takes its size again. A large record in
   `Object` or in a process deepens every path that releases a reference.
 - The end of a process does not remove its threads. It sets a mark, and each
@@ -844,6 +852,18 @@ These notes cover the implementation through 0.8.0. The
 - QEMU 8.2.2, which Ubuntu 24.04 has, takes `int1` for an invalid instruction, and returns to an address
   that is not canonical and then finds no page there. Newer versions raise a debug trap and #GP, as CPUs
   do. For these two, `exceptions` accepts exactly the record of either.
+- `cpu-start` boots x86-64 with one, two, eight, and nine virtual CPUs. It checks the
+  number that reports, return of startup frames, stack guards, and nudges with secondary
+  timers masked. It then enables a secondary timer and checks that it leaves the system clock alone.
+  It also checks panic on the boot CPU and on a secondary while a third CPU waits to print,
+  simultaneous panics, and reboot while a halted CPU owns `PCI`. The host checks the disk
+  after reboot.
+- `cpu-start-late` holds a CPU in the startup page until its report is abandoned, rejects a
+  different MXCSR mask, then starts another CPU. A second boot panics while a CPU is still
+  in the startup page. `cpu-start-no-frame` makes the allocator decline the low page.
+- The x86-64 harness uses one TCG thread per virtual CPU. `AXIOM_CPUS` overrides the
+  default of one for cases without a fixed topology. The same default applies to
+  `tools/run-qemu.sh`.
 - `smp-ipc` has one CPU. `at` in `kernel/src/tests/smp_ipc.rs` is called at each point of a switch
   and of the idle steps, and a check plans what happens at one of them. A nudge of this CPU becomes a
   real interrupt. CPU 1 never runs. A check sets its bit in the idle mask and counts its nudges. Most

@@ -8,6 +8,7 @@
 #              ARM64 emulator, firmware code, and variable-store template.
 #              Defaults are qemu-system-<architecture> and the installed
 #              firmware with its matching variable store.
+#   AXIOM_CPUS   x86-64 virtual CPUs (default: 1).
 #   AXIOM_NET_PORT
 #              UDP port of QEMU's end of the test network; netpeer uses the
 #              next one (default: 47201). Use a different value for each of
@@ -100,6 +101,17 @@ resolve_net_ports() {
     net_peer_port=$((port + 1))
 }
 
+# Selects the x86-64 topology, with one emulation thread per virtual CPU.
+resolve_cpu_topology() {
+    qemu_cpus="$1"
+    if ! [[ "$qemu_cpus" =~ ^[1-9][0-9]{0,2}$ ]] || ((qemu_cpus > 255)); then
+        echo "error: AXIOM_CPUS must be a CPU count from 1 to 255" >&2
+        exit 2
+    fi
+    # shellcheck disable=SC2034 # read by the scripts that source this file
+    qemu_topology_args=(-smp "$qemu_cpus" -accel "tcg,thread=multi")
+}
+
 # Sets `qemu`, `ovmf_code`, `ovmf_vars`, `qemu_machine_args`,
 # `qemu_cpu_args`, `net_guest_port`, and `net_peer_port`, or exits with an
 # error. The CPU is QEMU's default model with RDRAND added: the kernel's
@@ -145,11 +157,14 @@ resolve_qemu_env() {
         exit 1
     fi
 
+    # shellcheck disable=SC2034 # read by the scripts that source this file
+    qemu_topology_args=()
     if [[ "$arch" == aarch64 ]]; then
         qemu_machine_args=(-machine "virt-8.2,virtualization=off" -accel tcg -nic none)
         cpu=cortex-a72
     else
         qemu_machine_args=(-machine q35)
+        resolve_cpu_topology "${AXIOM_CPUS:-1}"
         cpu="qemu64,+rdrand"
     fi
     # shellcheck disable=SC2034 # read by the scripts that source this file

@@ -98,12 +98,18 @@ cited below.
   the entry and the mark, so a pager will need its own record of absent pages. An unmap and the teardown handle absent
   pages like present ones. No production path makes a page absent yet. The
   `user-copy` and `mem-objects` tests do.
+  The temporary startup tables are a separate root. Their only low mapping is
+  the read-only executable startup page, whose writable physical alias cannot execute.
+  The five frames are cleared and freed once every selected secondary has reported.
+  A CPU whose startup was given up keeps these frames reserved until restart.
 - **P4 — The heap mapping is permanent.** `[HEAP_START, HEAP_START +
   HEAP_SIZE)` (`0xffff_ff00_0000_0000`, the start of the kernel-managed
   level-4 entry 510, 4 MiB) is mapped once in `memory::init` to 1,024 fresh
   frames and never unmapped. Entry 510 also holds the ring-0 stack pool: 32
-  stacks of 4 pages (512 KiB), each with an unmapped guard page. The pool is mapped once
-  by `usermode::init` and never unmapped; slots are reused. Since M13, entry
+  stacks of 4 pages (512 KiB), each with an unmapped guard page. Seven more 4-page idle
+  stacks follow, also with guards. `usermode::init` maps all the stacks before the kernel
+  half freezes. User-thread slots can be reused, and idle stacks belong to their CPUs.
+  Since M13, entry
   510 also holds the MMIO window (2 GiB in, 64 MiB; D1) and the DMA window
   (3 GiB in, 1 MiB; D2). Both only grow, and are never unmapped.
 - **P5 — One page-table owner.** `KernelPageTable::active` is `unsafe` and is
@@ -134,8 +140,9 @@ cited below.
   - A root that is not a page-table frame panics before CR3 is written (the
     `bad-root` case).
   - A CPU publishes a root as "loading" before it loads it, and as the one that it has
-    afterward (`cpu_state::Confirmations`). `paging::switch_root` is the only place that
-    loads one after boot. It skips a root that the CPU already uses.
+    afterward (`cpu_state::Confirmations`). A secondary CPU loads the kernel root in
+    its stackless entry and publishes it before it reports ready. `paging::switch_root`
+    is the only place that loads a root after CPU bring-up. It skips one the CPU already uses.
   - A root is active while any CPU has it or loads it. The kernel looks at both of every CPU
     before it frees the first page table of an address space. An active root there is a panic
     that names it, because S5 rules it out. The kernel's own root is refused with an error.
@@ -242,14 +249,14 @@ cited below.
     other lock. It is the only lock that a handler takes from ring 0 (I3).
   - `spin::Once` has no rank, and a CPU that waits for one checks nothing. Each is
     initialized during boot by the only CPU that runs, and only read later.
-  - Every call on a device, the close of its last handle, the end of its driver, and the
-    end of a reset hold `OBJECTS` and `PCI` (D9). A step of a reset holds only `PCI`, and
-    so does the step that quiets the devices before a restart. `PCI` is held over
+  - Calls that change a device assignment, the close of its last handle, the end of its
+    driver, and the end of a reset hold `OBJECTS` and `PCI` (D9). A step of a reset holds only `PCI`.
+    Reboot quiets devices without taking a lock (I5). `PCI` is held over
     `MEMORY` to map BARs, to set up messages, and to check a page range. It is held over the lock of
     an interrupt source when an interrupt is made or closed, when a use ends, and when the vectors
-    come back. `interrupt_wait` holds `OBJECTS`, takes `PCI` for the state of the device, and takes
-    the lock of the source after it has released `PCI`. So does each look at an interrupt that a wait
-    set watches, in `wait_set_add`, `wait_set_change`, and `wait_set_wait`.
+    come back. While holding `OBJECTS`, interrupt waits, wait sets, and register mappings read the
+    published device state. When an interrupt wait or wait set needs the source, it takes the
+    source lock. Every transition into or out of Running holds `OBJECTS`.
   - The file system and block driver share the disk turn (V5). A thread waits for
     a turn with no lock held. `NET` is taken alone or after `OBJECTS` (D6).
 
@@ -268,8 +275,8 @@ cited below.
 - **I1. Runtime IRQ handlers touch atomics, the local APIC, and the UART.**
   - The code of an entry, before and after its handler, uses only the stack, and in the
     end the mark of the thread (S4). `arch/x86_64/entry.rs` has it for every vector.
-  - The timer handler (vector 240) counts a tick and wakes the executor, both only on
-    the boot CPU, and sends EOI. If it interrupted ring 3, it then charges the tick and can
+  - The timer handler (vector 240) counts a local tick and sends EOI. Only the boot CPU
+    advances the system clock and wakes the executor. If the timer interrupted ring 3, it then charges the tick and can
     switch threads (S1). Test images check that its in-service bit is clear
     before the scheduler can switch.
   - The COM1 handler (vector 48) moves at most 32 received bytes into the
@@ -280,7 +287,7 @@ cited below.
     the kernel's mapping. The handler reads nothing from a device and touches no
     configuration space.
   - The local APIC error handler (vector 241) records the error bits and
-    sends EOI. Spurious vector 255 returns without EOI.
+    sends EOI. The nudge handler (vector 242) sends EOI. Spurious vector 255 returns without EOI.
   - These handlers allocate nothing and run no task code. The timer takes
     only the scheduler lock when it preempts ring 3, where no kernel code
     holds it (S2). A message vector takes only the lock of its source (I3).
@@ -291,9 +298,11 @@ cited below.
     vectors. It temporarily enables interrupts to deliver pending vectors
     through gates that count and acknowledge them. Both sets must be empty
     before it loads the final IDT.
-  - It measures the timer rate, routes COM1, starts the periodic timer, then
-    enables interrupts. A successful start makes later calls do nothing
-    and allows message vector bindings.
+  - It measures the timer rate and routes COM1. It starts each selected secondary CPU with
+    INIT and up to two startup interrupts. A secondary claims its row before using a
+    stack, loads its TSS before the final IDT, and enables interrupts after comparing its
+    settings and reporting ready. The boot CPU starts its periodic timer and enables
+    interrupts. A successful start allows message vector bindings.
 - **I3 — No lock is shared with an interrupt handler that can interrupt its
   holder.** Because of I1, interrupts may arrive while kernel code holds any lock
   without risking a deadlock. A handler that wakes an idle CPU changes a mask with one
@@ -315,7 +324,8 @@ cited below.
   - Another lock that a handler must take from ring 0 needs the same rule, and an update here
     first.
 - **I4 — The idle path cannot lose a wake.** A bit mask names the idle CPUs
-  (`kernel/cpu-state/`). One CPU runs so far, and the steps are right for several.
+  (`kernel/cpu-state/`). Only the boot CPU joins the scheduler's idle mask. Secondary
+  CPUs idle with interrupts on and take no threads from the scheduler yet.
   - An idle CPU has interrupts off. It looks for work, sets its bit, makes a full fence,
     looks again, and halts with `sti; hlt`. `sti` takes effect only once `hlt` has begun,
     so an interrupt that is already pending still ends the halt. After the halt it looks
@@ -351,11 +361,21 @@ cited below.
 - **I5 — Terminal paths run with interrupts disabled.** The panic handler
   and `arch::reboot` disable interrupts first, and `halt_forever` is
   `cli; hlt`, so timer interrupts cannot wake or disturb a stopping kernel.
-  Before `reboot` the kernel shell turns bus mastering off in the assigned devices
-  (D11), because that takes the `PCI` lock. A panic halts and does not touch them.
+  One CPU claims the stop. It abandons pending starts and sends NMIs to the other CPUs
+  that are up. A panic waits up to about 100 ms and checks the flags again before reporting
+  missing acknowledgments. A panic on the reboot owner can claim the report once.
+  Reboot syncs with the disk turn held and keeps it through reset. It waits for up to
+  100 shots of 100 ms, checks the flags after each shot and at the end, and retries failed
+  sends. It reports each missing acknowledgment once after about a second. A stalled
+  timer has a bound on consecutive identical reads.
+  If a stop NMI could never be sent to a peer still waiting to halt, reboot halts before
+  accessing PCI configuration space. Otherwise it uses the published quieting decisions,
+  disables bus mastering in the selected devices, reads each command back and retries
+  when needed, then resets (D11). This part of reboot takes no lock.
 - **I6. Unexpected vectors fail loudly.**
-  - Both IDTs provide the exception gates. The NMI gate panics by name
-    throughout boot and runtime.
+  - Both IDTs provide the exception gates. An unexpected NMI panics by name. During a
+    stop, an NMI on a peer acknowledges and halts that CPU. The owner can continue
+    if an NMI reaches it.
   - The handlers of a double fault and of an NMI each have a stack of 20 KiB, on each
     CPU. A debug trap and a machine check share a third one. So all four report also when
     the kernel stack is used up, and an NMI during a double fault does not overwrite its
@@ -371,7 +391,7 @@ cited below.
     firmware. The kernel recovers from none, so the gate only names one that comes. With
     machine checks off, the CPU would shut down without a report.
   - The final IDT handles COM1, timer, APIC error, spurious, and message
-    vectors. An external vector that no device ever had panics by number. All other
+    vectors. Vector 242 is a nudge that acknowledges its delivery without scheduling. An external vector that no device ever had panics by number. All other
     I/O APIC pins and both PICs are masked. A vector of a kernel driver stays reserved
     until reboot so a delivery already in flight can still be counted after
     the source is disabled.
@@ -573,15 +593,16 @@ cited below.
   Unknown rights bits in a syscall are `InvalidArgument`. So are `EXECUTE` and
   `TRANSFER` when a 1.0 program names them. Every user grant across a process
   boundary also needs `TRANSFER` on the source. A 1.0 caller naming `DUPLICATE`
-  preserves `TRANSFER` only if the source holds it. Objects such as address
-  spaces which can hold references to other objects cannot travel in grants.
+  preserves `TRANSFER` only if the source holds it. A process that has started
+  and an address-space handle with `TRANSFER` can travel in a native message
+  or an install. Legacy `send` and `spawn` refuse both kinds.
   The devices root and a device can, with `DUPLICATE` and `TRANSFER` like a file. An
   interrupt cannot. Its one handle has only `READ` and stays with the driver.
   A thread created through a process handle receives the intersection of that
   handle's rights and the rights of a thread handle.
   Moving requires `TRANSFER` and preserves the owning reference. Only a
   move can transfer a reader of a new channel. The source handle becomes
-  stale at send commit. A delegated handle is valid only in its destination
+  stale at send or install commit. A delegated handle is valid only in its destination
   table. Checked by the `handle-table` host tests and the `user-negative`,
   `process`, `handles`, `mem-negative`, `shm-negative`, `msg-negative`,
   and `delegate-negative` cases.
@@ -679,7 +700,7 @@ the `abi`/`handle-table` host tests check these rules.
   caller may not give. If a page is absent, it checks the grants before it
   waits. The tables of the calls for threads are in ADR 0059, and the
   `threads-negative` case checks each row and which of two rows wins. ADR 0063
-  specifies `process_create`, `process_end`, `process_exit_info`, and the additional
+  specifies `process_create`, `process_install`, `process_end`, `process_exit_info`, and the additional
   target and name checks for thread calls. `delegate-negative` checks their order.
   The calls for devices are in ADR 0060, and `udev-negative` checks them. Those of the two calls for
   a word are in ADR 0061, and `futex` checks them. `object_wait` has the other exception.
@@ -920,10 +941,10 @@ and `handles` QEMU cases check these rules.
   with the record of its thread and its handle table. That also frees only heap memory.
   The hooked cases (`user-copy`, `mem-objects`, and `mem-negative`) fail in a debug
   build if the pages of an object ever go while the lock is held.
-- **O4 — A process is reachable only through handles.** Its kernel handle
-  (READ to start or wait, ADMIN to configure or delegate), a user parent's
-  handle (READ only: wait; ADR 0015), and, for its live threads, the
-  `CURRENT_PROCESS` id used by syscalls. Syscalls resolve handles only in the
+- **O4. A process is reachable only through handles.** A process handle can
+  be in the kernel table, a user table, or a native message if the process has
+  started. The scheduler supplies the caller's process id to its live threads.
+  Syscalls resolve handles only in the
   running process's own table ([DEVELOPMENT.md](DEVELOPMENT.md#non-negotiable-rules), rule 5).
   Outside a hold of `OBJECTS`, the references to a process are its handles, its
   live threads, and one of the reaper. The reaper takes it in the hold in
@@ -941,6 +962,10 @@ and `handles` QEMU cases check these rules.
   gone. `process_create` prepares a private handle table, process record, and
   address space outside the hold that publishes both handles. A refused call
   releases those resources without publishing either handle.
+  `process_install` checks source handles, target state, and room for the whole
+  batch before changing either table. It publishes all entries and the output
+  in the same hold as these checks. A refused install leaves both tables and
+  the output intact.
 - **O6 — A process ends once.** `process::end` is the only way. It stores the
   first result, marks the live threads and the address space, and wakes its page
   and change waiters. It allocates nothing, so it works with every table full.
@@ -950,7 +975,9 @@ and `handles` QEMU cases check these rules.
   same hold. `process::ended` and `process::is_settled` are the one place that
   decides this. An ended process gets no thread, and none of its threads can start:
   `process::create_thread` and `process::start_thread` look at its state, because nothing would
-  stop such a thread. Checked by the `smp-holds` case. A send before the last thread has
+  stop such a thread. An install into the process also needs it to be created.
+  The first start and a competing install serialize under `OBJECTS`. Checked by
+  the `delegate-negative` case. A send before the last thread has
   stopped is a send to a process that is about to end. It succeeds, and the message is dropped
   with the queue. The first reason to stop stays with each thread. `process::end` also stops the created threads. A process whose last
   live thread leaves with `thread_exit` ends as if by `exit` with code 0.
@@ -969,8 +996,8 @@ and `handles` QEMU cases check these rules.
     to the address space. It frees the memory outside `OBJECTS`. The address space
     stays empty with its limits if a handle or a change holds it. Then the process
     is settled, and those who wait for it wake.
-  - A settled process has only its exit record, label, and name. It is gone when no handle is left and
-    every process that it dropped is gone.
+  - A settled process keeps its exit record, label, name, and whether its first thread started.
+    It is gone when no handle is left and every process that it dropped is gone.
   - The ended processes get one step each in turn. The place of each walk is in
     the process. A step that waits for the disk turn delays the next steps.
   - Whoever gives it work on another CPU nudges the boot CPU, where it runs (I4). It takes
@@ -998,7 +1025,8 @@ and `handles` QEMU cases check these rules.
     handle was in a queue that a teardown discards. The links form a tree,
     because the kernel makes none that would close a circle. A closer that ends
     during its wait leaves the link, and the reaper goes on. A process with a handle
-    has no link of its own.
+    has no link of its own. Settled processes can stay in the chain, so the
+    walk visits at most the arena capacity of 1,024 objects.
   - After these steps, each turn gives every device that is due one short step of its
     withdrawal (D12) or its reset (D10). After a confirmed reset its pins go in the same turn, one
     reference in each hold, until the tick count has changed (D14). A reset waiting for a
@@ -1061,9 +1089,10 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   changing. A change makes room for the ranges it adds before it begins, so a
   change that adds none, such as the unmap of whole ranges, needs no heap memory.
   A protect splits the mappings at its two ends before it begins, so another call
-  cannot take that room while the protect is unfinished. A program
-  names its own address space only through the handle of `address_space_self`,
-  which has `READ` and `WRITE` alone.
+  cannot take that room while the protect is unfinished. `address_space_self`
+  gives a program a handle with `READ` and `WRITE` alone. A creator can also
+  pass the transferable address-space handle from `process_create` to the
+  program that owns the space.
 - **G4 — A mapping changes in steps, and a refused change has no effect.**
   - In one hold of `OBJECTS` the kernel checks the whole range, takes the
     records, references, and page tables it needs, and marks the range. The mark
@@ -1238,7 +1267,9 @@ rules.
     kind of deadline.
 - **S7 — Bounded structures.** 32 user threads (one per ring-0 stack, each with
   a save area of 528 bytes) plus the
-  kernel thread, and the data of 8 CPUs, in fixed arrays; no scheduler path allocates. `ThreadSet`, one
+  kernel thread, and the data of 8 CPUs, in fixed arrays; no scheduler path allocates.
+  Each secondary has an idle stack and a current slot distinct from all threads and
+  from the disk turn's no-owner value. `ThreadSet`, one
   `u32`, holds each set of slots. So the end of a mapping looks
   at 32 records of waits at most, and a wake for a word at 32 for each thread that it wakes.
   Up to 32 processes can be created, running, or ending. `process_create` and
@@ -1277,7 +1308,7 @@ rules.
     a remove or with its set. No change makes one form of the other.
   - Any other entry names a handle of the process that made the set, and the object
     behind it. It has no reference. The hold that takes the handle out of the table removes
-    the entry (`objects::take_handle`): a `close`, a move in a message or a reply, and the teardown.
+    the entry (`objects::take_handle`): a `close`, a move in a message, reply, or install, and the teardown.
     This also holds in a set that is closed and not empty yet. So the object outlives every
     entry, and a new handle in the same slot has no entry.
   - A set belongs to its process. Its handle has no `TRANSFER`, and no message and no grant
@@ -1346,7 +1377,7 @@ rules.
   - W2 to W4 are checked by the `waitset`, `timers`, and `udev-set` cases and the host tests of
     `wait-set`.
 - **S8. A call belongs to its thread, and not to its process.** Several threads
-  of one process can be inside calls at once. One CPU runs, and only ring 3 is
+  of one process can be inside calls at once. The boot CPU runs all threads, and only ring 3 is
   preempted (S1). So another thread runs beside a call only where that call waits or
   yields.
   - What a call holds across such a point is on its own kernel stack, in the
@@ -1405,6 +1436,7 @@ Established in M11 (ADR 0013). The `vfs` host tests and the `fs` and
   waiter and wakes it in the same hold. A marked caller leaves the queue or
   passes on a turn it has just received. Cleanup waits for handover even after
   a mark (U9). A read releases its turns before waiting for an output page.
+  The shell holds the disk turn through sync, the secondary CPU halt, and reset.
 - **V6 — Directories stay a tree.** A directory cannot be renamed beneath
   itself, and only an empty directory can be removed. Every linked node
   except the root is named by exactly one entry.
@@ -1630,16 +1662,16 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
 `message-queue` and `abi` host tests and the `ipc`, `services`, `service`,
 `shm`, and `shm-negative` QEMU cases check these rules.
 
-- **X1 — Endpoints never keep each other alive, and nothing keeps itself
-  alive.**
+- **X1. Endpoint references in queues are acyclic.**
   - An endpoint's link to its peer is a generation-checked id, not a
     reference; a stale id means `PeerClosed`.
-  - An endpoint enters a queue only under X5's rules, which keep the
-    "queue holds endpoint" references acyclic, and no other transferable
-    kind holds references, so reference counting reclaims everything no
-    handle reaches.
-  - Endpoints reach another process at `spawn` (H4, R3) or in a message
-    (X5), with the rights sent and never more.
+  - An endpoint enters a queue only under X5's rules. A process handle can
+    complete a cycle through a table or a queue. Once a process ends, its
+    teardown breaks those links whether or not its handles are still held.
+    A process that never started cannot travel, so its creator retains the
+    ability to start it or let its last handle end it.
+  - Endpoints reach another process through a grant, a message, or an install,
+    with the rights sent and never more (H4, R3, X5).
 - **X2 — Queued handles are owned, bounded, and released.**
   - A queued message owns one arena reference per handle. Receive moves
     those references into the receiver's table. Destroying a legacy end or
@@ -1655,7 +1687,9 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     handles in its own, but no endpoint among them (X5). A reference leaves the
     list before those it held join. So 31 of the first queue can wait beside 32 of
     a second one. The `smp-holds` case reaches this bound. A process adds nothing to this list,
-    because its last reference goes to the reaper, and its teardown releases one handle in each step (O7). The release of a device
+    because its last reference goes to the reaper, and its teardown releases one handle in each step (O7).
+    An address space adds nothing either. Its process retains it until the reaper has
+    detached the root and mappings. The release of a device
     adds nothing to the list and does no step of a reset (D11).
   - A `channel_call` that ends without delivery gives back nine references at
     most: its endpoint and the eight handles of a reply. A send that discards a
@@ -1796,10 +1830,9 @@ cases check these rules.
   record names each one with its place, also if two are equal. A start that fails, at
   whichever step, leaves no frame, object, kernel stack, handle, or heap memory, and the grants keep
   the references they had. Checked by the `spawn` case.
-- **R4 — A child lives only as long as a handle to it.** The `Process` handle
+- **R4. A child of `spawn` lives only as long as a handle to it.** The `Process` handle
   `spawn` returns holds only `READ` (no `DUPLICATE`), so it cannot be passed
-  on, and no process can hold a handle to itself or its ancestors. Closing
-  it ends the child, and `close` returns when the child is gone (O7).
+  on. Closing it ends the child, and `close` returns when the child is gone (O7).
   Destroying the parent closes the parent's table, which ends the child in the
   same way. A child that ends closes its own table, which ends its children too,
   whether its parent closes the handle or not. A console claim goes with the last
@@ -1957,7 +1990,8 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     and a second claim is `Busy`. The kernel keeps a function whose setup
     failed.
   - `device_assign` gives a free function to a new device object, in the hold that
-    has checked it. The entry then has the only copy of the state of the device.
+    has checked it. The entry owns the device state. It publishes the assignment identity
+    and state in one atomic value for wait rounds and a reset deadline for the kernel thread.
     A function with an owner is `Busy`, before any check whether it can be given out.
   - The function stays with the device object until the end of its use (D11). The hold
     that ends a confirmed reset makes the device ready, or free if its use has ended.
@@ -2022,7 +2056,9 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
   - Before a restart, bus mastering goes off in every assigned device, also in one that is
     stuck, and in one whose reset has not begun. A device that has not answered since the
     start of its reset is left alone, because the reset has turned bus mastering off
-    before. The devices of the kernel stay as they are.
+    before. The kernel publishes that decision before issuing the reset write. Reboot uses
+    the published decisions without taking `PCI` after its stop protocol (I5). It leaves its
+    own devices alone.
   - No handle to the devices root exists in a normal boot. Only test images make one.
   - Checked by the `udev-reset`, `udev-stop`, `udev-restart`, `udev-blk`, and `udev-negative`
     cases.

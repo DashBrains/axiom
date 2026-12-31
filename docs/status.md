@@ -63,6 +63,132 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57
   was 171,960 guest instructions. The debug stack peaked at 11,848 bytes
   with debug info. The development guide lists measurements by operation.
 
+## M41 delegated process control, step 4b
+
+Complete. ABI 1.21 adds `process_install` as call 109. A caller with `WRITE`
+can move or copy up to eight handles into a created process in one batch.
+The call returns the target's handle values in input order. A move removes
+the source handle from its wait sets and wakes siblings that wait on it.
+Native channels can carry a process handle after the first start and an
+address-space handle with `TRANSFER`. Legacy `send` and `spawn` refuse both
+kinds.
+
+Changed files
+
+- `kernel/src/syscall/{process,mod,messages,message_call}.rs` adds the call
+  and shares transfer source checks and move accounting with native IPC.
+  `kernel/src/process/mod.rs` and `kernel/src/objects/mod.rs` remember a
+  successful first start. `kernel/src/objects/reaper.rs` documents how a
+  close walks the existing links when a teardown discards process handles.
+- `protocols/kernel-abi/` defines the number and version. `runtime/native/`
+  adds the owning wrapper for moves and copies. The architecture and ABI
+  comments describe interrupts at a contained fault and the thread-pointer
+  check at start.
+- `kernel/src/tests/`, `tests/kernel/threadtest/`, and `tools/test-serial.sh`
+  cover failure precedence, capacity, first start, waiters, a queued handle
+  to the reader's own process, and queues discarded with and without teardown.
+  A guest installs a channel reader and its child echoes a queued byte.
+- ADRs 0044, 0046, 0061, 0062, and 0063, the architecture, design, development
+  guide, invariants, roadmap, and README describe the calls and their limits.
+
+Decisions
+
+- The first start and the install commit use the same object lock. The
+  install checks state and room before modifying either table. A process
+  that has never started cannot travel, even after it ends.
+- A moved reader keeps its queue if the move keeps `READ`. Dropping a queue
+  in teardown links processes whose last handles were in it. Ordinary
+  queue discard adds no link.
+- No dependency was added.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and `git diff --check`
+  passed.
+- `cargo test -p kernel -p abi -p user-runtime -p handle-table -p wait-set`
+  passed all 150 host tests. Workspace Clippy passed with warnings denied,
+  both by default and with `kernel/lint-all-cases` and every kernel test
+  feature.
+- With `AXIOM_NET_PORT=49921`, debug `tools/test-serial.sh` passed
+  `delegate-negative`, `delegate-end`, `msg`, `msg-call`, `msg-negative`,
+  `waitset`, `last-close`, `stop`, `spawn`, and `abi-version`.
+  Release passed `delegate-negative`, `delegate-end`, and `msg-call`.
+  These three cases run 160, 175, and 152 checks, respectively.
+- With full tables and 1,984 wait set entry visits, the longest release
+  install hold measured 287,291 instructions under QEMU instruction
+  counting. The longest elapsed sample was 1.422 ms. The ten samples after
+  the first install of each boot took 0.326 to 0.429 ms.
+- Compared with the merge head before these checks were added, the three
+  affected QEMU boots took 3.69 seconds longer in debug and 0.15 seconds
+  less in release locally.
+
+Limits. A process can keep itself or another process alive through a handle
+after start. Teardown breaks the links when a process ends. Jobs, revocation
+guards, foreign process control, and multi-CPU testing of these calls remain
+future work. Hosted CI has not run these changes.
+
+Next. The process builder library is not started.
+
+## M39 several CPUs, step 5a
+
+Complete. The x86-64 kernel starts up to seven secondary CPUs and compares their CPU
+settings and APIC version before accepting them. The secondaries idle on guarded stacks.
+The boot CPU runs all scheduled threads and advances the clock. Reboot keeps the disk
+turn through reset and shuts down assigned devices without taking the PCI lock.
+
+### Changed files
+
+- `kernel/acpi-tables/`, `kernel/src/memory/`, and `kernel/src/process/usermode.rs`
+  select MADT processors, reserve startup frames, and provide guarded idle stacks.
+- `kernel/src/arch/x86_64/` starts and stops peers, writes each CPU's defined CR0 and
+  CR4, checks APIC versions before enabling local entries, and sends nudges.
+- `kernel/src/devices/`, `kernel/src/objects/`, and `system/device-manager/pci/`
+  publish device state and reset deadlines, check register mappings against that state,
+  publish before FLR, and read back bus-master shutdown.
+- `kernel/src/scheduler/`, the kernel test fixtures, and `tools/test-serial.sh`
+  initialize idle slots and exercise startup, reboot, and panic with fixed CPU topologies.
+- ADR 0062, the architecture and design guides, and the invariants describe the stop
+  policy, lock-free device looks, and which CPU runs threads.
+
+### Decisions
+
+- Panic waits up to about 100 ms. Reboot retries failed NMI sends over up to 100 shots
+  of the same timer and reports each unacknowledged CPU once after about a second.
+  It halts before device shutdown only if a needed NMI could never be sent.
+- Reboot leaves a function alone from before the FLR write until the reset permits
+  configuration access again. Other assigned functions have bus mastering cleared
+  with command read-back and a retry if needed.
+- Global pages stay disabled. A CPU entering with LA57 enabled fails explicitly.
+- A startup that reports a difference has already switched to the permanent root.
+  A startup that is given up keeps all five startup frames reserved until reboot.
+- No dependency was added.
+
+### Checks
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  and `git diff --check` passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed both normally
+  and with `kernel/lint-all-cases` plus all kernel test features. The programs
+  passed the target-specific Clippy command in `tools/ci.sh`. ARM64 Clippy passed
+  for the UEFI loader and for the kernel with no feature, `qemu-test`,
+  `test-breakpoint`, and `test-panic`.
+- `cargo test -p pci -p acpi-tables -p cpu-state` passed 174 host tests.
+- `tools/build-image.sh --release` and
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel` passed.
+- With `AXIOM_NET_PORT=49881`, `tools/test-serial.sh cpu-start cpu-start-late cpu-start-no-frame cpu-data apic apic-pit boot panic double-fault exceptions smp-lock smp-holds smp-files delegate-end udev-reset udev-restart udev-stop udev-set udev-driver persist shell stop udev-negative` passed 23 cases over
+  60 boots.
+- With the same port, `tools/test-serial.sh --release cpu-start cpu-start-late cpu-start-no-frame cpu-data udev-restart boot` passed 6 cases over
+  23 boots.
+- `tools/test-serial.sh cpu-start cpu-start-late cpu-start-no-frame` passed
+  17 boots on the same port with 24 busy loops on 12 logical cores. The three startup
+  cases took 117 s in debug, 119 s in release, and 567 s
+  under load on QEMU 11.1.2 on macOS. The six added boots accounted for about
+  50.4 s in debug and 43.9 s in release, measured between serial-log writes.
+
+Hosted CI, real hardware, and ARM64 QEMU were outside these runs. Confirmation and
+user-thread scheduling on secondary CPUs have not started.
+
 ## M41 delegated process control, step 4a
 
 Complete. ABI 1.20 adds `process_create`, `process_end`, `process_exit_info`,
