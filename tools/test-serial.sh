@@ -1534,8 +1534,8 @@ check_case() {
         netd)
             expect_status "$status_success"
             expect_lines '^Axiom: net: virtio-net at [0-9a-f]{2}:[0-9a-f]{2}\.[0-7], mac 52:54:00:12:34:56, ' 1
-            expect_lines '^(axiom[$>] )*netd: .* ok$' 62
-            expect_lines '^test netd: 62 checks passed$' 1
+            expect_lines '^(axiom[$>] )*netd: .* ok$' 65
+            expect_lines '^test netd: 65 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             # The peer's side: what it answered, what it saw, and nothing
             # malformed or unexpected from the guest.
@@ -1548,6 +1548,7 @@ check_case() {
             expect_peer_lines 'arp reply: 10.0.2.15 is at 52:54:00:12:34:56' 1
             expect_peer_lines 'icmp echo reply from 10.0.2.15 seq 1 len 13: ok' 1
             expect_peer_lines 'icmp echo request seq 8 len 12: silent' 1
+            expect_peer_lines 'tcp reset: sent rst' 2
             expect_peer_lines 'quit' 1
             expect_clean_peer
             ;;
@@ -1713,8 +1714,8 @@ check_case() {
             ;;
         tcp)
             expect_status "$status_success"
-            expect_lines '^(axiom[$>] )*tcp: .* ok$' 37
-            expect_lines '^test tcp: 37 checks passed$' 1
+            expect_lines '^(axiom[$>] )*tcp: .* ok$' 40
+            expect_lines '^test tcp: 40 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             # The peer's side of every connection.
             expect_peer_lines 'tcp syn to 7 from [0-9]+ -> syn-ack \(guest mss 1460\)' 9
@@ -1736,8 +1737,8 @@ check_case() {
             ;;
         dns)
             expect_status "$status_success"
-            expect_lines '^(axiom[$>] )*dns: .* ok$' 21
-            expect_lines '^test dns: 21 checks passed$' 1
+            expect_lines '^(axiom[$>] )*dns: .* ok$' 22
+            expect_lines '^test dns: 22 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             expect_peer_lines 'dhcp discover -> offer 10.0.2.15' 1
             expect_peer_lines 'dhcp request 10.0.2.15 \(selecting\) -> ack' 1
@@ -1842,10 +1843,10 @@ check_case() {
             ;;
         udev-stop)
             expect_status "$status_success"
-            expect_lines '^udev-stop: .* ok$' 77
-            expect_lines '^test udev-stop: 77 checks passed$' 1
+            expect_lines '^udev-stop: .* ok$' 82
+            expect_lines '^test udev-stop: 82 checks passed$' 1
             expect_lines '^devicetest: ' 0
-            expect_lines '^devices: PCI 01:00\.0 is assigned and trusted$' 32
+            expect_lines '^devices: PCI 01:00\.0 is assigned and trusted$' 34
             expect_lines '^devices: PCI 01:00\.0 is stuck and stays out of use: device kept its state through the reset$' 3
             ;;
         udev-restart)
@@ -1858,8 +1859,8 @@ check_case() {
             ;;
         udev-negative)
             expect_status "$status_success"
-            expect_lines '^udev-negative: .* ok$' 73
-            expect_lines '^test udev-negative: 73 checks passed$' 1
+            expect_lines '^udev-negative: .* ok$' 74
+            expect_lines '^test udev-negative: 74 checks passed$' 1
             # A refused call does not log an assignment.
             expect_lines '^devices: PCI .* is assigned and trusted$' 15
             ;;

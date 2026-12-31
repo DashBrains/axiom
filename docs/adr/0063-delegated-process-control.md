@@ -358,28 +358,31 @@ The first cause that takes effect stays. Threads that never started do not keep 
    space as ended. From here on the process takes no handle, no mapping, and no thread.
 2. Each thread unwinds and stops. **No handle closes and no channel end loses a right before the
    last thread has stopped and no CPU claims one** (ADR 0062).
-3. One hold withdraws the rights of its channel ends. Then the reaper tells those who watch them,
+3. The reaper stops the devices that the process drives, one in each step ([ADR
+   0060](0060-device-access-from-user-space.md)). Their bus mastering is off from then on.
+4. One hold withdraws the rights of its channel ends. Then the reaper tells those who watch them,
    one end in each step. The queue of an end goes in its step, if the process had the reader. No
    other handle to the end can take the queue before that, so every process in it gets its link.
-4. The reaper closes the other handles, one reference in each step. The claim to the console input
+5. The reaper closes the other handles, one reference in each step. The claim to the console input
    goes with the console handle.
-5. The reaper takes the mappings and the root out of the address space in one hold and frees them
+6. The reaper takes the mappings and the root out of the address space in one hold and frees them
    outside it. The shell stays for whoever has a handle.
-6. **One hold makes the process settled.**
+7. **One hold makes the process settled.**
 
 With the ports of [ADR 0050](0050-exceptions-and-foreign-execution.md#when-a-port-closes), the reaper
-closes those of the process before step 3. Step 6 comes only after each foreign process that was created
+closes those of the process before step 4. Step 7 comes only after each foreign process that was created
 on them has settled. A count in the process says how many are left, also for a port that closed earlier.
 
 This runs for every process that has ended, also if handles to it exist. The reaper takes **one step
-for each ended process in turn**, and the signals of step 3 are such steps. So a process with many
+for each ended process in turn**, and the signals of step 4 are such steps. So a process with many
 files to close does not hold back one that has none. One step can still last as long as the last
 close of a changed file.
 
-- **Nothing of the process writes after a peer has seen `closed`.** Step 3 follows the last return
-  of every thread to the kernel. The exception is a device that the process had started. Its frames
-  stay taken until its reset has ended, and settled does not wait for that (ADR 0060).
-- **One hold** does one reference, one process, or the 256 handles of step 3, also for a process
+- **Nothing of the process writes after a peer has seen `closed`.** Step 4 follows the last return
+  of every thread to the kernel. The exception is a device that the process had started. It begins
+  no write after step 3, but one that it has begun can still land. Its frames stay taken until its
+  reset has ended, and settled does not wait for that (ADR 0060).
+- **One hold** does one reference, one process, or the 256 handles of step 4, also for a process
   that never had a live thread. Freeing one address space is one step outside the hold, as today
   (O7).
 - **A message that carries the handle stays.** Its receiver can read the exit.

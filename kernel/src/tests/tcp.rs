@@ -6,7 +6,8 @@
 //! - **Exchange:** 3,000 bytes (several segments) echoed back exactly,
 //!   and a clean close both ways.
 //! - **Loss:** the peer drops the first data segment once; the guest
-//!   retransmits it, and the data arrives whole.
+//!   retransmits it, and the data arrives whole, also if it is more than the
+//!   send buffer holds.
 //! - **Backpressure:** a 10,000-byte transfer not read fills the
 //!   channel and the receive buffer, the window closes, and reading lets
 //!   it all through in order; a peer with a zero window fills the send
@@ -40,7 +41,7 @@
 use abi::{AxiomError, Handle, Rights};
 use alloc::vec::Vec;
 use core::num::NonZeroU16;
-use net_protocol::{Hello, OpenReply, Reply, Request, RequestHeader, Status, stream};
+use net_protocol::{Hello, OpenReply, Reply, Request, RequestHeader, Status, StatusReply, stream};
 
 use crate::ipc::{PAYLOAD_LIMIT, Payload};
 use crate::objects;
@@ -54,7 +55,7 @@ use crate::tests::netclient::{
     read_data, reply, send_data, status, stream_channel, wait_configured,
 };
 use crate::tests::proxy::Proxy;
-use crate::tests::service_ipc::{await_handle_count, handle_count};
+use crate::tests::service_ipc::{await_asleep, await_handle_count, handle_count, queued};
 
 use super::low_byte;
 
@@ -101,6 +102,7 @@ pub(super) fn run() {
 
         exchange(&mut c, &mut p, ch);
         loss(&mut c, &mut p, ch);
+        long_upload(&mut c, &mut p, ch);
         backpressure(&mut c, &mut p, ch);
         failures(&mut c, &mut p, ch);
         let session = Session {
@@ -195,6 +197,19 @@ fn loss(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     p.close(conn).expect("close");
 }
 
+/// The peer acknowledges nothing until the first segment comes again, so more data
+/// than the send buffer and the channel hold has to wait for room in both.
+fn long_upload(c: &mut Checks, p: &mut Proxy, ch: Handle) {
+    let (opened, conn) = open(p, ch, Destination::new(PEER, LOSSY, TIMEOUT));
+    assert_eq!(opened.status, Status::Ok);
+    let sent: Vec<u8> = (0..6_000).map(|i| low_byte(i % 251)).collect();
+    send_data(p, conn, &sent);
+    let (echoed, _) = read_data(p, conn, sent.len());
+    c.check("an upload larger than the send buffer goes on once there is room")
+        .equals(echoed == sent, true);
+    p.close(conn).expect("close");
+}
+
 fn backpressure(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     let (opened, conn) = open(p, ch, Destination::new(PEER, BULK, TIMEOUT));
     assert_eq!(opened.status, Status::Ok);
@@ -231,15 +246,30 @@ fn failures(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         );
 
     let start = clock::ticks();
-    let (opened, conn) = open(p, ch, Destination::new(PEER, SILENT, 300));
+    let (conn, theirs) = stream_channel(p);
+    let request = encode(&Request::Open {
+        to: PEER,
+        port: SILENT,
+        timeout: 300,
+    });
+    p.send_native(ch, &request, &[moving(theirs, RW)])
+        .expect("open");
+    p.send_native(ch, &encode(&Request::Status), &[])
+        .expect("send without waiting");
+    send_data(p, conn, b"early");
+    await_asleep(Service::Network);
+    c.check("data sent before the connection is open stays in its channel")
+        .equals((queued(p, ch).there, queued(p, conn).there), (1, 1));
+    let opened = reply(p, ch).map(|bytes| OpenReply::decode(&bytes, 0).map(|r| r.status));
     c.check("a silent port times out by the request's deadline")
         .equals(
-            (
-                opened.status,
-                clock::ticks() - start >= 300,
-                reply_closed(p, conn),
-            ),
-            (Status::TimedOut, true, true),
+            (opened, clock::ticks() - start >= 300, reply_closed(p, conn)),
+            (Ok(Ok(Status::TimedOut)), true, true),
+        );
+    c.check("a request behind the OPEN is answered after it")
+        .equals(
+            reply(p, ch).map(|bytes| StatusReply::decode(&bytes, 0).is_ok()),
+            Ok(true),
         );
 
     let (opened, conn) = open(p, ch, Destination::new(PEER, RESET, TIMEOUT));
@@ -704,6 +734,8 @@ fn zero_window(c: &mut Checks, p: &mut Proxy, ch: Handle) {
 
     c.check("a closed window fills the 4,096-byte buffer and the channel: sends become Busy")
         .equals((accepted, busy), (4096 / 250 + 4, AxiomError::Busy));
+    // The messages stay in the channel, and they do not keep the service awake.
+    await_asleep(Service::Network);
 
     // The service cannot see this channel close while its send buffer is
     // full: the probes of the closed window end the connection (TimedOut)

@@ -247,7 +247,12 @@ pub(super) fn connect_reader_refs(service: crate::process::services::Service) ->
     })
 }
 
-#[cfg(any(feature = "test-netd", feature = "test-services", feature = "test-shm"))]
+#[cfg(any(
+    feature = "test-netd",
+    feature = "test-services",
+    feature = "test-shm",
+    feature = "test-tcp"
+))]
 pub(super) fn thread_slot(service: crate::process::services::Service) -> usize {
     let process = crate::process::services::process(service).expect("a running service");
     crate::process::thread_slot(process).expect("the thread of the service")
@@ -255,10 +260,13 @@ pub(super) fn thread_slot(service: crate::process::services::Service) -> usize {
 
 /// Waits until the service has nothing to do and sleeps in its wait set. A service
 /// that comes back for an event that it does not handle never does.
-#[cfg(any(feature = "test-netd", feature = "test-shm"))]
+#[cfg(any(feature = "test-netd", feature = "test-shm", feature = "test-tcp"))]
 pub(super) fn await_asleep(service: crate::process::services::Service) {
     use crate::scheduler::{Block, ThreadState};
 
+    // A woken thread still counts as blocked until its next turn. A yield of the
+    // kernel thread gives each thread that is ready one.
+    crate::scheduler::kernel_yield();
     let slot = thread_slot(service);
     let deadline = crate::scheduler::clock::ticks() + 500;
     while !matches!(
@@ -279,7 +287,6 @@ pub(super) struct Queued {
     /// Those for the program itself.
     pub(super) here: usize,
     /// Those that the other side has not taken.
-    #[cfg(any(feature = "test-netd", feature = "test-services"))]
     pub(super) there: usize,
 }
 
@@ -299,7 +306,6 @@ pub(super) fn queued(proxy: &Proxy, handle: Handle) -> Queued {
         };
         Queued {
             here: length(end),
-            #[cfg(any(feature = "test-netd", feature = "test-services"))]
             there: length(crate::ipc::endpoint(arena, end).expect("client end").peer()),
         }
     })

@@ -10,8 +10,8 @@ use super::proxy::Proxy;
 use super::service_ipc::{queued, thread_slot};
 use crate::process::services;
 
-/// The most answers for a busy client. Far more than a fair service gives before
-/// it turns to another one.
+/// The most answers for a busy client, and the most calls for one step of a case.
+/// Far more than a fair service gives before it turns to another client.
 const PLENTY: usize = 20;
 
 /// It stops after the next round of a call, at the latest when it is woken.
@@ -33,20 +33,37 @@ impl HeldService {
 
     /// Lets the service go on, one call at a time, until `is_done` holds. The
     /// client behind `busy` always has a `request` waiting. Returns how many more
-    /// answers it got, and at most [`PLENTY`].
+    /// answers it got, or `None` if it got [`PLENTY`] before `is_done` held. So only
+    /// the service may decide when that is, and not a frame from the host.
     pub(super) fn answers_until(
         &self,
         (p, busy, request): (&mut Proxy, Handle, &[u8]),
         mut is_done: impl FnMut(&Proxy) -> bool,
-    ) -> usize {
+    ) -> Option<usize> {
         let mut answers = 0;
         keep_busy(p, busy, request);
-        while !is_done(p) && answers < PLENTY {
+        while !is_done(p) {
+            if answers >= PLENTY {
+                return None;
+            }
             self.step();
             answers += keep_busy(p, busy, request);
         }
 
-        answers
+        Some(answers)
+    }
+
+    /// Lets the service go on, one call at a time, until `is_done` holds. The case
+    /// fails if that takes more than [`PLENTY`] calls.
+    #[cfg(feature = "test-netd")]
+    pub(super) fn step_until(&self, mut is_done: impl FnMut() -> bool) {
+        for _ in 0..PLENTY {
+            if is_done() {
+                return;
+            }
+            self.step();
+        }
+        panic!("the service does not come that far");
     }
 }
 

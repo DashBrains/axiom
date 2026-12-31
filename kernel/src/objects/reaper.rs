@@ -141,6 +141,7 @@ pub(crate) fn run() {
     feature = "test-limits",
     feature = "test-stop",
     feature = "test-timers",
+    feature = "test-udev-stop",
     feature = "test-waitset"
 ))]
 pub(crate) fn run_one_step() {

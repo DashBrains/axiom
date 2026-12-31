@@ -102,98 +102,6 @@ Limits:
 - Nothing was run on hardware. No CPU without a PAT was tried, and QEMU does not show whether caches kept
   a line with an old memory type.
 
-## M40 device access, step 2b
-
-Complete. A program can start a device, read its configuration space, and stop it. The process that
-starts a device is its driver, and only the driver can use the device. The use ends with
-`device_stop`, with the last handle to the device, or with the driver, whichever comes first. The
-kernel then resets the device before anyone else gets it. ABI version 1.14 has the three new calls,
-and they are provisional.
-
-The first step of an end is one hold. From then on nobody can use the device, and its bus mastering
-is off. The kernel thread does the rest in short steps: the reset, one more read of configuration
-space as a fence, and the release. A device that does not confirm the reset is stuck. Neither a call
-nor the end of a process waits for this. `device_wait` does.
-
-`reboot` turns bus mastering off in every assigned device before the machine resets.
-
-Decoding and bus mastering stay off after `device_start`, because a driver cannot map registers, pin
-memory, or get interrupts yet. No program of an ordinary boot has a handle to the devices root.
-
-Changed files:
-
-- `protocols/kernel-abi/` has the calls 87, 88, and 90, the constant `CONFIG_SIZE`, and the version.
-  `runtime/native/src/devices.rs` has thin wrappers for the calls.
-- `system/device-manager/pci/` has `ConfigField`, which is a checked offset and width, the step that
-  turns off only bus mastering, and a reset that can run again.
-- `kernel/src/devices/registry.rs` has the running and the stopping stage and the one function that
-  begins every end. `reset.rs` has the fence and the hooks of the tests.
-- `kernel/src/objects/device.rs` has the start, the stop, and the read. `reaper.rs` stops the devices
-  of an ended process, and `kernel/src/syscall/` has the calls.
-- `kernel/src/console/shell.rs` quiets the devices before `reboot`. `kernel/src/arch/` has a hook for
-  the case that looks at them.
-- `kernel/src/tests/devices/` has the new cases `udev-stop` and `udev-restart`, more rows in
-  `udev-negative`, and `disk.rs` with what the cases share. `tests/kernel/devicetest/` is a new
-  program that uses all six calls. `Cargo.toml`, `kernel/Cargo.toml`, `tools/programs.sh`,
-  `tools/build-image.sh`, and `tools/test-serial.sh` have both.
-- ADR 0060, the invariants, the architecture, the development guide, and the README describe the
-  change. The design says nothing that changes with it.
-
-Decisions:
-
-- The first step turns off bus mastering and leaves decoding on until the reset. A register that a
-  driver has mapped then still answers while its mapping is taken away in a later step of the work.
-- The devices of an ended process are stopped before its channel ends are withdrawn, one in each step.
-- A stop while the first reset runs lets that reset finish, and the device ends with it. A device that
-  is ready ends at once, because nothing has used it.
-- `reboot` also quiets a device that is stuck or preparing. It leaves the kernel's own devices alone,
-  as ADR 0060 says. A panic halts the machine and does not touch a device.
-- `device_start` writes nothing to the device yet, so it cannot return `Unavailable`.
-- The boot log line stays `no IOMMU in use` until a driver's device can do DMA.
-- No dependency was added.
-
-Measurements under emulation, in one run of `udev-stop` each:
-
-- The release kernel has 1,026,808 bytes. It had 1,021,384 before.
-- In debug, `device_start` took 2,888 bytes of kernel stack, `device_stop` 2,792, and
-  `device_config_read` 3,608. In release they took 808, 808, and 976.
-- The longest holds of `OBJECTS` that begin an end took 0.87 ms in debug and 0.64 ms in release, with
-  the interrupts that came meanwhile. The longest step of a reset, which holds only `PCI`, took
-  1.4 ms and 1.0 ms. The means are below 0.15 ms.
-
-Changed expectations:
-
-- `abi-version` reads version 1.14 in the refusals of the loader.
-- `udev-negative` expects 73 checks and 15 assignments (51 and 6 before). A program of version 1.0 now
-  finds none of six calls, and the numbers 87, 88, and 90 are no longer unknown to others.
-- The test of `abi` that reads the call numbers expects 65 of them.
-
-Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
-
-- `cargo test -p abi` passed 95 tests, and `cargo test -p pci` 78. The runtime has no host test for its
-  wrappers. `devicetest` runs them.
-- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases`
-  and all kernel test features together, and for the kernel with each feature of a device case alone.
-  Clippy passed for the programs on their own target and for the ARM64 kernel.
-- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
-  `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and
-  `tools/check-programs.sh` passed.
-- `udev-stop` (77 checks), `udev-restart`, `udev-negative`, `udev-reset`, `device-reset`, `stop`,
-  `delegate-end`, `last-close`, `limits`, `waitset`, `timers`, `threads`, `process`, `sched`, `spawn`,
-  `boot`, `shell`, `userland`, `abi-version`, `panic`, `page-fault`, `double-fault`, and
-  `framebuffer-panic` passed in debug. `udev-stop`, `udev-restart`, `udev-negative`, `udev-reset`,
-  `stop`, and `boot` passed in release.
-- The other cases were not run here. Hosted CI runs them on Ubuntu 24.04.
-
-Limits:
-
-- A driver can only read configuration space. The test kernel turns decoding and bus mastering on by
-  itself, so that the cases find a device that could write to memory.
-- The teardown has no registers to withdraw and no pins or vectors to give back yet.
-- Nothing was run on hardware. QEMU's disk always confirms its reset, so a hook stands in for a device
-  that fails. No case has DMA under way during a stop.
-- A wait set cannot have a device yet.
-
 ## M37 waits and clocks, step 8
 
 Complete. `netd` and `wcd` each wait with one wait set for as long as they run. `netd` has the network
@@ -216,19 +124,23 @@ Changed files:
   service that keeps its times in ticks.
 - `tests/kernel/threadtest/src/floats.rs` looks for its message with `object_wait`.
 - `kernel/src/tests/held_service.rs` is new and stops a service after each round of its calls.
-  `hooks.rs` and `service_ipc.rs` there have what it needs, and `netd.rs` and `services.rs` have the new
-  checks. `ipc.rs`, `shm.rs`, and `tcp.rs` follow the set. `netclient.rs` offers its streams to `netd`
-  too. `kernel/Cargo.toml` gives both cases the hooks. `tools/test-serial.sh` has the new numbers of
-  checks and objects.
+  `hooks.rs` and `service_ipc.rs` there have what it needs, and `netd.rs`, `tcp.rs`, `dns.rs`, and
+  `services.rs` have the new checks. `ipc.rs` and `shm.rs` follow the set. `netclient.rs` offers its
+  streams to `netd` too. `kernel/Cargo.toml` gives `netd` and `services` the hooks.
+  `tools/test-serial.sh` has the new numbers of checks and objects.
 - ADR 0061, the invariant N3, the architecture, the development guide, and the README follow the change.
 
 Decisions:
 
 - `netd` takes all events that are ready with one wait and then does the work that depends on time. So a
-  turn handles one message of each client and each connection, one new client, and at most 16 frames.
+  turn handles at most 16 frames, one message of each client and each connection, and one new client.
+- The frames come first in a turn, wherever the set lists the device. The last ACK of a connection frees
+  the place that an `OPEN` of the same turn needs. In the order of the set the `OPEN` came first and got
+  `Busy`, and `tcp` failed in some runs. A device that fails in a turn gives no more frames in it.
 - An event is matched by its entry number and not by the place of the client. An earlier event of the
   same wait can end a client or a connection and give its place to a new one, and then the late event
-  finds nobody.
+  finds nobody. An event of an entry that was paused in the same turn is ignored too. A RST pauses a
+  connection while its CLOSE waits for room, and a message read then would be lost.
 - `netd` has one deadline for each wait and no timers in the set. DHCP, ARP, DNS, TCP, and the pings keep
   their own times already, and timers would be a second copy of them.
 - `wcd` takes one event from each wait. It has no other work between two requests, and one event is never
@@ -239,7 +151,7 @@ Decisions:
 
 Measurements:
 
-- `netd` has 1,513 lines without comments and blank lines, and had 1,470. `wcd` has 230, and had 261.
+- `netd` has 1,517 lines without comments and blank lines, and had 1,470. `wcd` has 230, and had 261.
 - A turn of `netd` makes one call for the time and one wait, for all sources that are ready together.
   Before, each source took two calls for the time and one wait with up to eight handles. A change of
   an entry costs one more call: two for each ping, lookup, or open that is not answered at once.
@@ -252,6 +164,8 @@ Changed expectations:
   count" compares with 4. `ipc` waits for 3 handles in `wcd` instead of 2.
 - The set is also one object more for each service. So `shell`, `userland`, and `service` count 14 live
   objects instead of 13, and `ping` 25 instead of 23.
+- A check of `services` has a new text: a client that always has a request ready gets at most two answers
+  before the others have theirs. Its limit was two before too.
 - `shm` waits until `wcd` sleeps in its set, and no longer until it sleeps in a wait for a message.
 
 Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
@@ -262,12 +176,13 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 - `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
   `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and
   `tools/check-programs.sh` passed.
-- These cases passed in debug: `netd`, `services`, `tcp`, `dns`, `http`, `https` with both boots,
-  `tls`, `route`, `clock`, `net`, `ipc`, `shm`, `shell`, `userland`, `service`, `ping`, and
-  `fpu-preempt`. `netd` and `services` passed in release.
-- 22 changes were tried in a copy, one at a time. A case failed for each of the 20 mistakes among them.
-  One was a correct variant, one event for each wait in `netd`, and passed. One removed the guard that
-  drops an event of a paused entry. It passed too, so no test needs that guard.
+- These cases passed in debug: `netd`, `services`, `tcp`, `dns`, `ipc`, `shm`, `http`, `https` with both
+  boots, `route`, `ping`, `tls`, `clock`, `net`, `shell`, `userland`, `service`, and `fpu-preempt`. The last
+  seven ran before the frames came first in a turn, and the others after that. `tcp` passed in eight debug
+  runs in a row with the final code. `netd`, `services`, and `tcp` passed in release.
+- 28 changes were tried in a copy, one at a time, and a case failed for 27 of them. The one that passes is
+  one event for each wait in `netd`. It is not right: the set can then return a client before a frame that
+  is there already, and no test decides that order for it.
 - The full QEMU suites were not run here.
 
 Limits:
@@ -275,9 +190,111 @@ Limits:
 - `netd` still tries each tick to deliver data that found no room, and does not wait for room with its set.
 - A client that closes a connection whose send buffer is full is noticed only when the buffer has room
   again or the connection ends, as before.
+- A client that gets no entry would be accepted first and then find its channel closed. That cannot happen
+  while the set has a place for each handle that the service can have.
+- No test shows that a device that fails to send gives no more frames in the same turn, because no fault
+  of the test driver stops only the sends.
 - One CPU ran.
 
 The next step, interrupts and devices in wait sets, has not started.
+
+## M40 device access, step 2b
+
+Complete. A program can start a device, read its configuration space, and stop it. The process that
+starts a device is its driver, and only the driver can use the device. The use ends with
+`device_stop`, with the last handle to the device, or with the driver, whichever comes first. The
+kernel then resets the device before anyone else gets it. ABI version 1.14 has the three new calls,
+and they are provisional.
+
+The first step of an end is one hold. From then on nobody can use the device, and its bus mastering
+is off. The kernel thread does the rest in short steps: the reset, one more read of configuration
+space as a fence, and the release. A device that does not confirm the reset is stuck. Neither a call
+nor the end of a process waits for this. `device_wait` does.
+
+`reboot` turns bus mastering off in every assigned device before the machine resets. A device that has
+not answered since the start of its reset is left alone. That reset has turned bus mastering off before.
+
+Decoding and bus mastering stay off after `device_start`, because a driver cannot map registers, pin
+memory, or get interrupts yet. No program of an ordinary boot has a handle to the devices root.
+
+Changed files:
+
+- `protocols/kernel-abi/` has the calls 87, 88, and 90, the constant `CONFIG_SIZE`, and the version.
+  `runtime/native/src/devices.rs` has thin wrappers for the calls.
+- `system/device-manager/pci/` has `ConfigField`, which is a checked offset and width, the step that
+  turns off only bus mastering, and a reset that can run again and says when its device needs silence.
+- `kernel/src/devices/registry.rs` has the running and the stopping stage and the one function that
+  begins every end. `reset.rs` has the fence and the hooks of the tests.
+- `kernel/src/objects/device.rs` has the start, the stop, and the read. `reaper.rs` stops the devices
+  of an ended process, and `kernel/src/syscall/` has the calls.
+- `kernel/src/console/shell.rs` quiets the devices before `reboot`. `kernel/src/arch/` has a hook for
+  the case that looks at them.
+- `kernel/src/tests/devices/` has the new cases `udev-stop` and `udev-restart`, more rows in
+  `udev-negative`, and `disk.rs` with what the cases share. `tests/kernel/devicetest/` is a new
+  program that uses all six calls. `Cargo.toml`, `kernel/Cargo.toml`, `tools/programs.sh`,
+  `tools/build-image.sh`, and `tools/test-serial.sh` have both.
+- ADR 0060, ADR 0063, the invariants, the architecture, the development guide, and the README describe
+  the change. The design says nothing that changes with it.
+
+Decisions:
+
+- The first step turns off bus mastering and leaves decoding on until the reset. A register that a
+  driver has mapped then still answers while its mapping is taken away in a later step of the work.
+- The devices of an ended process are stopped before its channel ends are withdrawn, one in each step.
+- A stop while the first reset runs lets that reset finish, and the device ends with it. A device that
+  is ready ends at once, because nothing has used it.
+- `reboot` also quiets a device that is stuck, and one whose first reset has not begun, because the
+  firmware can have left its bus mastering on. From the start of a reset to the first answer it does
+  not touch the device, not even with a read. It leaves the kernel's own devices alone, as ADR 0060
+  says. A panic halts the machine and does not touch a device.
+- `device_start` writes nothing to the device yet, so it cannot return `Unavailable`.
+- The boot log line stays `no IOMMU in use` until a driver's device can do DMA.
+- No dependency was added.
+
+Measurements under emulation, in one run of `udev-stop` each:
+
+- This step took the release kernel from 1,021,384 to 1,026,808 bytes. With the other changes that were
+  merged since, it has 1,029,736.
+- In debug, `device_start` took 2,888 bytes of kernel stack, `device_stop` 2,792, and
+  `device_config_read` 3,608. In release they took 808, 808, and 976.
+- The longest holds of `OBJECTS` that begin an end took 0.87 ms in debug and 0.64 ms in release, with
+  the interrupts that came meanwhile. The longest step of a reset, which holds only `PCI`, took
+  1.4 ms and 1.0 ms. The means are below 0.15 ms.
+
+Changed expectations:
+
+- `abi-version` reads version 1.14 in the refusals of the loader.
+- `udev-negative` expects 74 checks and 15 assignments (51 and 6 before). A program of version 1.0 now
+  finds none of six calls, and the numbers 87, 88, and 90 are no longer unknown to others.
+- The test of `abi` that reads the call numbers expects 65 of them.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p abi` passed 95 tests, and `cargo test -p pci` 79. The runtime has no host test for its
+  wrappers. `devicetest` runs them.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases`
+  and all kernel test features together, and for the kernel with each feature of a device case alone.
+  Clippy passed for the programs on their own target and for the ARM64 kernel.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
+  `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and
+  `tools/check-programs.sh` passed.
+- `udev-stop` (82 checks), `udev-restart`, `udev-negative`, `udev-reset`, `device-reset`, `stop`,
+  `delegate-end`, `last-close`, `limits`, `waitset`, `timers`, `threads`, `process`, `sched`, `spawn`,
+  `boot`, `shell`, `userland`, `abi-version`, `panic`, `page-fault`, `double-fault`, and
+  `framebuffer-panic` passed in debug. `udev-stop`, `udev-restart`, `udev-negative`, `udev-reset`,
+  `stop`, and `boot` passed in release.
+- The other cases were not run here. Hosted CI runs them on Ubuntu 24.04.
+
+Limits:
+
+- A driver can only read configuration space. The test kernel turns decoding and bus mastering on by
+  itself, so that the cases find a device that could write to memory.
+- The teardown has no registers to withdraw and no pins or vectors to give back yet.
+- Nothing was run on hardware. QEMU's disk always confirms its reset, so a hook stands in for a device
+  that fails. No case has DMA under way during a stop.
+- `udev-stop` calls the function that `reboot` uses for a device before and in its first reset.
+  `udev-restart` restarts the machine only with a running and a stuck device.
+- A wait set cannot have a device yet.
 
 ## M37 waits and clocks, step 7
 
@@ -462,6 +479,65 @@ Limits:
 - That no wake is lost on several CPUs comes from reading the code. One CPU ran.
 
 The next step, timers in wait sets, has not started.
+
+## M42 exceptions and foreign execution, step 1
+
+Complete. The new library `kernel/fault-port/` holds the rules for stopped threads of ADR 0050: the
+states of a thread, the order at a fault port, the way outward, and the count of tickets. Nothing
+calls it yet, so no program sees a difference, and the interface version stays 1.11.
+
+The library knows threads, processes, and ports only as numbers, and the kernel finds the records. Each
+operation says what the kernel has to do in the same hold, for example that a thread now waits at a
+port, or that its process ends.
+
+Changed files:
+
+- `kernel/fault-port/` is the library with its host tests.
+- `Cargo.toml`, `Cargo.lock`, `tools/check-layout.sh`, and the source layout in the architecture have the
+  new directory.
+- ADR 0050 and the architecture say that the library exists and that nothing calls it.
+
+Decisions:
+
+- A ticket is a count with the place of its thread in the low bits. So the thread of a ticket is found
+  without a search. The kernel says how many bits a place has. With 10 bits, enough for 1,024 objects,
+  2^54 - 1 deliveries are possible until the system restarts. Tickets still rise, and none is used twice.
+- A process has a list of its threads that stand at a port, in the order in which they came. So the next
+  thread to move is found among the threads of one process, and not in the whole line of a port.
+- An operation that ends a process takes it and its threads off all lists itself. Ending a process again
+  changes nothing.
+- A port is open if nobody has closed it and the process of its receiver has not ended. Every operation
+  asks this itself, and the kernel answers for the process. So a port counts as closed from the hold that
+  ends its service, also before the reaper has marked it.
+- The kernel's own state of a thread decides what `thread_start` refuses. The library only takes a
+  created thread to running.
+- A call that the table of states calls impossible panics, as a broken rule of the kernel does in the
+  other libraries. A ticket from a program goes through a look first, which never panics for its value.
+- A native thread uses the levels that the kernel names, however many there are. A foreign one has only
+  the port that its process was created on. More levels need no other form. When the binding of a job
+  ends and its threads move later, `look` and `receive` will need the binding too.
+- No dependency was added.
+
+Checks:
+
+- `cargo test -p fault-port` passed 55 tests. One has the table of states of ADR 0050 row by row. One
+  compares 32 random runs of about 1,000 operations each with a model that has no links.
+- 57 mistakes were put into the library one at a time, and each made at least one test fail.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, and Clippy for the library on
+  `x86_64-unknown-none` and `aarch64-unknown-none-softfloat`.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/check-layout.sh`, and
+  `git diff --check` passed.
+- No image was built and no QEMU case ran, because the kernel does not use the library.
+
+Limits:
+
+- The library trusts the kernel to call it under one lock, to name the ports of a thread, and to say when
+  the process of a receiver has ended. Host tests cannot show that the kernel does.
+- The library has 40 bytes in the record of a thread, with the ticket. With the registers, and a report
+  that leaves out the ticket and the two labels, the record has 248 of its 256 bytes.
+- The library does not hear of a native thread that ends by itself. The kernel answers for it.
+
+Step 2, the entries and returns of the x86-64 kernel, has not started.
 
 ## M42 exceptions and foreign execution, design
 

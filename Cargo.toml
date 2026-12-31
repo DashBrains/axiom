@@ -10,6 +10,7 @@ members = [
     "kernel/boot-handoff",
     "kernel/cmos-rtc",
     "kernel/cpu-state",
+    "kernel/fault-port",
     "kernel/handle-table",
     "kernel/loader",
     "kernel/loader/core",
