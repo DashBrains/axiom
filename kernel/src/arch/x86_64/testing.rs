@@ -199,7 +199,7 @@ pub(crate) fn instruction_faults() -> [InstructionFault; 4] {
 }
 
 /// Executes `int3`; the breakpoint handler reports it and returns here.
-#[cfg(feature = "test-breakpoint")]
+#[cfg(any(feature = "test-breakpoint", feature = "test-serial-input"))]
 pub(crate) fn breakpoint() {
     x86_64::instructions::interrupts::int3();
 }
@@ -264,7 +264,7 @@ pub(crate) fn load_reboot_bitmap(range: super::PortRange) {
 
 #[cfg(any(feature = "test-udev-negative", feature = "test-serial-input"))]
 pub(crate) fn serial_loopback(byte: u8) {
-    super::serial::queue_loopback_byte(byte);
+    super::serial::testing::queue_loopback_byte(byte);
 }
 
 #[cfg(feature = "test-serial-input")]
@@ -277,12 +277,12 @@ pub(crate) fn serial_panic_boot() -> bool {
 
 #[cfg(feature = "test-udev-negative")]
 pub(crate) fn serial_ready() -> bool {
-    super::without_interrupts(super::serial::receive_ready)
+    super::without_interrupts(super::serial::testing::receive_ready)
 }
 
 #[cfg(feature = "test-udev-negative")]
 pub(crate) fn serial_error() {
-    super::serial::keep_test_errors();
+    super::serial::testing::keep_test_errors();
 }
 
 #[cfg(feature = "test-udev-negative")]
@@ -296,7 +296,7 @@ pub(crate) fn read_disk_port(port: u16) -> u32 {
 
 #[cfg(feature = "test-udev-negative")]
 pub(crate) fn check_serial_return() {
-    super::serial::CHECK_RETURN.store(true, core::sync::atomic::Ordering::Relaxed);
+    super::serial::testing::CHECK_RETURN.store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(feature = "test-udev-negative")]
@@ -308,32 +308,32 @@ pub(crate) fn is_port_fault(fault: super::user::UserFault) -> bool {
 #[cfg(feature = "test-udev-negative")]
 pub(crate) fn serial_claim_fixture(byte: Option<u8>) {
     let fixture = byte.map_or(1, |byte| u16::from_le_bytes([byte, 1]));
-    super::serial::TEST_CLAIM.store(fixture, core::sync::atomic::Ordering::Relaxed);
+    super::serial::testing::TEST_CLAIM.store(fixture, core::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(feature = "test-udev-negative")]
 pub(crate) fn serial_rearm_fixture(first: u8, second: u8) {
     super::without_interrupts(|| {
-        assert!(super::serial::test_receive_irq_enabled());
-        super::serial::queue_loopback_byte(first);
-        super::serial::queue_loopback_byte(second);
-        super::serial::TEST_REARM.store(true, core::sync::atomic::Ordering::Relaxed);
+        assert!(super::serial::testing::test_receive_irq_enabled());
+        super::serial::testing::queue_loopback_byte(first);
+        super::serial::testing::queue_loopback_byte(second);
+        super::serial::testing::TEST_REARM.store(true, core::sync::atomic::Ordering::Relaxed);
     });
 }
 
 #[cfg(feature = "test-udev-negative")]
 pub(crate) fn serial_restore_irq() {
-    super::without_interrupts(super::serial::restore_test_receive_irq);
+    super::without_interrupts(super::serial::testing::restore_test_receive_irq);
 }
 
 #[cfg(feature = "test-udev-negative")]
 pub(crate) fn serial_rearmed() -> bool {
-    super::without_interrupts(super::serial::test_receive_rearmed)
+    super::without_interrupts(super::serial::testing::test_receive_rearmed)
 }
 
 #[cfg(feature = "test-udev-negative")]
 pub(crate) fn serial_output_with_errors(output: impl FnOnce()) {
-    super::serial::with_test_status_errors(output);
+    super::serial::testing::with_test_status_errors(output);
 }
 
 #[cfg(feature = "test-udev-negative")]

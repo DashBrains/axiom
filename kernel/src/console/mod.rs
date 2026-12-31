@@ -30,7 +30,7 @@ use crate::synchronization::{Lock, LockGuard, LockName};
     feature = "test-cpu-start",
     feature = "test-smp-ipc"
 ))]
-pub(crate) use crate::arch::serial::inject_input;
+pub(crate) use crate::arch::serial::testing::inject_input;
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-input",
@@ -144,7 +144,7 @@ pub(crate) fn panic_log() {
     log::drain(log::Output::Emergency, |args| port.write_bounded_args(args));
 }
 
-/// Writes a diagnostic if no CPU owns or is queued for the console.
+/// Tries a diagnostic without waiting for the console or its first UART poll.
 pub(crate) fn try_write_fmt(args: fmt::Arguments<'_>) -> bool {
     if KERNEL_WRITER_WAITING.load(Ordering::Acquire) {
         return false;
@@ -152,10 +152,9 @@ pub(crate) fn try_write_fmt(args: fmt::Arguments<'_>) -> bool {
     let Some(mut console) = CONSOLE.try_lock() else {
         return false;
     };
-    if let Some(port) = console.as_mut() {
-        port.write_bounded_args(args);
-    }
-    true
+    console
+        .as_mut()
+        .is_none_or(|port| port.try_write_bounded_args(args))
 }
 
 #[cfg(any(feature = "test-cpu-start", feature = "test-smp-unmap"))]

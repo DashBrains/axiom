@@ -77,7 +77,7 @@ impl Controller {
         #[cfg(feature = "test-apic")]
         {
             assert!(self.pin_masked(pin));
-            super::serial::queue_loopback_byte(b'L');
+            super::serial::testing::queue_loopback_byte(b'L');
         }
 
         self.write(register, entry.low);
