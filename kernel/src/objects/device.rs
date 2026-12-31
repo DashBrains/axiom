@@ -9,6 +9,9 @@
 //! - **Use:** [`start`] makes a process the driver. Only this process can use the
 //!   device until it ends.
 //! - **Registers:** [`map_registers`] makes a memory object of them for the driver.
+//! - **Interrupts:** [`create_interrupt`] makes an object for one entry of the MSI-X
+//!   table. The count of its messages is outside, so the handler needs no lock of ours.
+//!   A thread that waits for it looks at that count ([`Block::Interrupt`]).
 //! - **Teardown:** [`stop`], the last handle, and the end of the driver each take
 //!   the device away in one hold. Then the driver loses the registers ([`withdraw`]).
 //!   The device is reset after that, and free or stuck then.
@@ -21,7 +24,10 @@
 //!
 //! Every change of the state has its one function here, in one hold of
 //! `OBJECTS`: [`assign`], [`start`], [`stop`], [`drop_last_handle`],
-//! [`stop_one_of`], [`withdraw`], and [`settle`].
+//! [`stop_one_of`], [`withdraw`], and [`settle`]. Those that end a use wake whoever waits
+//! for an interrupt.
+//!
+//! [`Block::Interrupt`]: crate::scheduler::Block::Interrupt
 
 use abi::conditions::Conditions;
 use abi::device::{DeviceState, RIGHTS};
@@ -32,12 +38,16 @@ use pci::PageRefusal;
 
 use super::address_space::{self, WithdrawalStep};
 use super::memory_object::{Backing, MemoryObject, Registers};
+use super::wait::{self, Event};
 use super::{
-    Object, ObjectArena, ProcessHandles, arena_error, conditions, drop_reference, with_objects,
+    Object, ObjectArena, ProcessHandles, arena_error, conditions, drop_reference, undo_insert,
+    with_objects,
 };
+use crate::arch::InterruptSource;
 use crate::console::println;
 use crate::devices::registry::{
-    self, AssignError, OwnerError, Refusal, RegistersError, Settled, StartError, UseError,
+    self, AssignError, CreateError, InterruptError, OwnerError, Refusal, RegistersError, Settled,
+    StartError, Stopped, UseError,
 };
 use crate::process;
 use crate::scheduler::{self, ThreadSet};
@@ -45,6 +55,17 @@ use crate::scheduler::{self, ThreadSet};
 pub(crate) struct Device {
     pub address: pci::Address,
     /// Threads that wait for the end of the reset.
+    pub waiters: ThreadSet,
+}
+
+/// One interrupt of a device, for its driver. Its one handle never leaves the process.
+pub(crate) struct Interrupt {
+    /// The device object. This is no reference.
+    device: ObjectId,
+    address: pci::Address,
+    /// It is the source of this object as long as the device runs for `device`.
+    pub source: InterruptSource,
+    /// The thread that waits, one at most.
     pub waiters: ThreadSet,
 }
 
@@ -141,12 +162,21 @@ pub(crate) fn start(arena: &ObjectArena, id: ObjectId, driver: ObjectId) -> Resu
 /// # Errors
 ///
 /// `WrongKind` for any other object.
-pub(crate) fn stop(arena: &ObjectArena, id: ObjectId) -> Result<(), AxiomError> {
+pub(crate) fn stop(arena: &mut ObjectArena, id: ObjectId) -> Result<(), AxiomError> {
     let device = arena.get(id).map_err(arena_error)?.as_device()?;
-    registry::stop(device.address, id);
+    let stopped = registry::stop(device.address, id);
+    end_waits(arena, &stopped);
     // One look too many if no reset begins.
     scheduler::work_for_kernel_thread();
     Ok(())
+}
+
+/// Wakes the threads that wait for an interrupt of a device that was stopped in this
+/// hold.
+fn end_waits(arena: &mut ObjectArena, stopped: &Stopped) {
+    for &interrupt in stopped.interrupts.iter().flatten() {
+        wait::wake(arena, (interrupt, Event::Interrupt));
+    }
 }
 
 /// Does the same for one of the devices that the process `driver` uses. Its last
@@ -233,6 +263,105 @@ const fn registers_error(error: RegistersError) -> AxiomError {
     }
 }
 
+/// Makes an interrupt of the device `id` for `caller`, its driver, and returns a handle to
+/// it. `index` is the function times 65,536 plus the entry of its MSI-X table. The entry
+/// delivers from now on.
+///
+/// # Errors
+///
+/// `WrongKind` for any other object, `NotFound` if the device is not running or has no
+/// such entry, `AccessDenied` for any other process, `AlreadyExists` if the entry has an
+/// interrupt, `OutOfMemory` without room for one more, a vector, the object, or its
+/// handle, and `Unavailable` if the device does not keep its message.
+pub(crate) fn create_interrupt(
+    (arena, handles): (&mut ObjectArena, &mut ProcessHandles),
+    (id, caller): (ObjectId, ObjectId),
+    index: u32,
+) -> Result<Handle, AxiomError> {
+    let address = arena.get(id).map_err(arena_error)?.as_device()?.address;
+    let mut made = None;
+    let result = registry::create_interrupt((address, id), (caller, index), |source| {
+        let interrupt = Interrupt {
+            device: id,
+            address,
+            source,
+            waiters: ThreadSet::default(),
+        };
+        let object = arena
+            .insert(Object::Interrupt(interrupt))
+            .map_err(arena_error)?;
+        let handle = handles
+            .insert(Access::new(ObjectKind::Interrupt, Rights::READ), object)
+            .inspect_err(|_| drop_reference(arena, object))?;
+        made = Some((object, handle));
+        Ok(object)
+    });
+
+    if let (Err(_), Some((object, handle))) = (&result, made) {
+        undo_insert(handles, handle);
+        drop_reference(arena, object);
+    }
+    result.map_err(create_error)?;
+    made.map(|(_, handle)| handle)
+        .ok_or(AxiomError::OutOfMemory)
+}
+
+const fn create_error(error: CreateError) -> AxiomError {
+    match error {
+        CreateError::Use(error) => use_error(error),
+        CreateError::Interrupt(InterruptError::NoEntry) => AxiomError::NotFound,
+        CreateError::Interrupt(InterruptError::Exists) => AxiomError::AlreadyExists,
+        CreateError::Interrupt(InterruptError::NoRoom) => AxiomError::OutOfMemory,
+        CreateError::Interrupt(InterruptError::NoObject(error)) => error,
+        CreateError::Interrupt(InterruptError::Refused) => AxiomError::Unavailable,
+    }
+}
+
+/// Acknowledges the first `seen` messages of the interrupt `id`, and returns how many
+/// there are and what counts them.
+///
+/// # Errors
+///
+/// `WrongKind` for any other object, `NotFound` if its device is not running any more,
+/// `InvalidArgument` if there are fewer messages, and `Busy` if another thread waits.
+/// None of them acknowledges anything.
+pub(crate) fn acknowledge(
+    arena: &ObjectArena,
+    id: ObjectId,
+    seen: u64,
+) -> Result<(u64, InterruptSource), AxiomError> {
+    let Interrupt {
+        device,
+        address,
+        source,
+        waiters,
+    } = arena.get(id).map_err(arena_error)?.as_interrupt()?;
+    // A device leaves this state only in a hold of `OBJECTS`, so the source stays that of
+    // this object, and its mask can be written.
+    if registry::state(*address, *device) != DeviceState::Running {
+        return Err(AxiomError::NotFound);
+    }
+    if seen > source.deliveries() {
+        return Err(AxiomError::InvalidArgument);
+    }
+    if !waiters.is_empty() {
+        return Err(AxiomError::Busy);
+    }
+
+    Ok((source.acknowledge(seen), *source))
+}
+
+/// Masks the entry of an interrupt whose last handle is about to go, if the device is
+/// still running for the same object. For any other object nothing happens. A thread that
+/// waits looks at its handle again after every close of its process.
+pub(super) fn close_if_last_handle(arena: &ObjectArena, id: ObjectId) {
+    if let Ok(Object::Interrupt(interrupt)) = arena.get(id)
+        && arena.references(id) == Ok(1)
+    {
+        registry::close_interrupt(interrupt.address, interrupt.device, id);
+    }
+}
+
 /// Whether no reset of the device `id` is running, so that `device_wait` returns.
 ///
 /// # Errors
@@ -248,16 +377,20 @@ pub(crate) fn is_settled(arena: &ObjectArena, id: ObjectId) -> Result<bool, Axio
 /// Ends the use of a device whose last handle is about to go. Returns whether the
 /// registry entry keeps the reference of that handle. For any other object, and for a
 /// device with more handles, nothing happens.
-pub(super) fn drop_last_handle(arena: &ObjectArena, id: ObjectId) -> bool {
+pub(super) fn drop_last_handle(arena: &mut ObjectArena, id: ObjectId) -> bool {
     let Ok(Object::Device(device)) = arena.get(id) else {
         return false;
     };
+    if arena.references(id) != Ok(1) {
+        return false;
+    }
 
-    let is_stopping = arena.references(id) == Ok(1) && registry::abandon(device.address, id);
-    if is_stopping {
+    let stopped = registry::abandon(device.address, id);
+    end_waits(arena, &stopped);
+    if stopped.is_in_reset {
         scheduler::work_for_kernel_thread();
     }
-    is_stopping
+    stopped.is_in_reset
 }
 
 /// Whether a device has a step to do now. One that waits for a tick is no work,

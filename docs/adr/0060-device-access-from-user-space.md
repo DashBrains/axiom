@@ -18,8 +18,9 @@ When the driver ends, the kernel stops and resets the device before the pinned m
 | --- | --- |
 | The registry with its owners, the checks of groups, pages, and ports, the ranges of the firmware tables, the steps of a confirmed reset | Decided here and built. The kernel's own drivers use the registry. |
 | The devices root and the device objects, `device_info`, `device_assign`, `device_wait`, the first reset, the stuck state and its second try, the last handle | Built. Only test images hand out the root. |
-| `device_start`, `device_stop`, `device_config_read`, the teardown for a device without pins and vectors, bus mastering off at a restart | Built. `device_start` turns on memory and I/O decoding and leaves bus mastering and MSI-X off. |
+| `device_start`, `device_stop`, `device_config_read`, the teardown for a device without pins, bus mastering off at a restart | Built. `device_start` turns on decoding, MSI-X with every entry masked, and bus mastering. |
 | `device_memory`, uncached mappings of registers, and their withdrawal | Built, with the number 91 in ABI version 1.15. |
+| Interrupt objects for the entries of a device's MSI-X table, the mask in the handler, and vectors in reuse | Built, with the numbers 94 and 95 in ABI version 1.16. A wait set does not take one yet. |
 | Everything else below, unless a row names other work | Decided here, not built |
 | Translation, interrupt remapping, and the hardware fence | Later, with the IOMMU work |
 | Guards, and the charge for pinned memory | Later, with revocation domains and with jobs and quotas |
@@ -94,10 +95,11 @@ of the handle that starts the device are the ones that end it.
   list of [ADR 0059](0059-threads-thread-local-storage-and-vector-state.md), and that list keeps its
   bound.
 - **A closed interrupt handle** masks its entry, if the device still runs under the same identity,
-  and does nothing else. The mask is written in the hold that frees the object, so it never hits a
-  newer one. The vector stays with the entry until the release step. `interrupt_create` for that
+  and does nothing else. A sibling that waits with it gets `InvalidHandle`, as in every other wait.
+  The mask is written in the hold that frees the object, so it never hits a newer one. The vector stays with the entry until the release step. `interrupt_create` for that
   entry takes the same vector again and starts with count, acknowledgment, and flag at 0. So a
-  driver cannot use up vectors, and closing an old handle cannot reach a new owner.
+  driver cannot use up vectors, and closing an old handle cannot reach a new owner. A message that
+  was on its way at the close can count once for the next object of the same entry, as a hint.
 - **A closed register handle** changes nothing while a mapping exists, as for all memory.
 
 ### Groups
@@ -189,7 +191,7 @@ cannot write any of it. The kernel changes these fields as part of other calls:
 | Field | Changed by |
 | --- | --- |
 | Memory and I/O decoding, bus mastering | `device_start`, reset, teardown |
-| MSI-X control | `device_start` turns it on with every entry masked. Reset, teardown. |
+| MSI-X control | `device_start` turns it on with every entry masked, before bus mastering, because a message is a write to memory. Reset, teardown. |
 | Address, data, and mask of one table entry | `interrupt_create`, interrupt delivery, `interrupt_wait`, close, teardown |
 | BARs, cache line size, device control | Written back after every confirmed reset, with No Snoop and Relaxed Ordering off |
 | INTx Disable | Always set |
@@ -271,8 +273,8 @@ acknowledgment.
 - **Unmask only when caught up.** The call unmasks if the entry is masked and `seen` equals the
   count. An older `seen` returns at once and leaves the mask alone.
 - **The handler reads nothing from a device.** It writes a mask word that `interrupt_create` read at
-  setup, through the mapping of the registry. The first step of the teardown sets a flag under which
-  the handler only counts, because the table stops answering soon after.
+  setup, through the mapping of the registry. The first step of the teardown takes that word away
+  from the handler, which then only counts, because the table stops answering soon after.
 - **Storm.** A source delivers two interrupts for each acknowledgment, and those that were on their
   way when the handler wrote the mask. The write is not read back, so that can be a few.
 - **A driver that never acknowledges** stops only its own source. An event that arrives while the
@@ -297,17 +299,21 @@ One interrupt has one waiting thread until interrupts can be in wait sets. A sec
 and leaves reuse to this record. Now it comes back in the release step of the teardown, and only if
 the local interrupt controller shows it neither pending nor in service. The configuration read of
 the fence orders the message's memory write, but not the moment at which the CPU has taken the
-interrupt.
+interrupt. If one is still there, the device keeps that vector and its state until the kernel thread
+comes again. Interrupts are on between its turns, so the CPU has taken the message by then.
 
 **A stray message on a vector that was used once** is counted and does not stop the kernel. A new
 owner then sees one hint too many, which the contract allows. A vector that was never bound still
-stops the kernel. The kernel takes the vector that has been free longest. A stuck device keeps its
-vectors. A device has at most 8.
+stops the kernel. The kernel takes one that was never bound first, and then the vector that has been
+free longest. If `interrupt_create` fails after it has taken a vector, the vector counts as never
+taken, because no device was told to use it. A stuck device keeps its vectors. A device has at most 8.
 
 **Several CPUs** add three things and change no call. The handler and the calls share a lock for
-each source, always taken with interrupts masked and with no lock after it. The handler interrupts
-the CPU on which the waiting thread is parked. The CPU that the messages named checks its own
-controller before a vector is free.
+each source, always taken with interrupts masked and with no lock after it. The handler raises the
+count and then wakes one idle CPU, as [ADR 0062](0062-several-cpus.md) says for every wake. Any CPU
+can take the waiting thread, so no CPU has to be found for it. The CPU that the messages named checks
+its own controller before a vector is free. The first two are built, and the last one holds because
+the kernel thread runs on that CPU.
 
 ## Ports
 
@@ -477,7 +483,7 @@ Without an IOMMU the device is stuck. The registry keeps its pins and vectors, w
 handle, and the kernel log names the device. The end of the process does not wait for it.
 
 The object stays stuck until a second try takes over what it holds. `device_assign` for a stuck
-device makes a new object, moves the pins and vectors to it in the same hold, and repeats steps 3 to
+device makes a new object, which has the pins and vectors from that hold on, and repeats steps 3 to
 5. The old object then reads ended with 0 pinned bytes. If the reset is confirmed now, the pins and
 vectors are released and the device becomes ready. Otherwise the new object is stuck. With an IOMMU,
 step 5 makes the memory free, and only the device stays out of use.
@@ -510,7 +516,11 @@ It is no protection against the driver.
 | Kernel log, at each assignment | The device and the word `trusted` |
 | `DeviceInfo` | Flag 1 is clear. It needs translation **and** interrupt remapping, because translation alone does not stop a forged vector. |
 
-The boot log line ends after `in use` until a driver's device can do DMA.
+`device_start` turns bus mastering on, so all of this holds from that call to the end of the use.
+**No call names memory to a device yet.** Until `device_pin` exists, nothing keeps a page of a driver
+until the fence, and a request that is under way when the driver ends can write into memory that has a
+new owner. So a driver must not give its device an address before that step. The program and the test
+kernel that do it in `udev-blk` wait for the end of every request first.
 
 The strict profile will refuse `device_assign` with `Unsupported` if this flag is clear.
 
@@ -627,8 +637,11 @@ exception: `interrupt_wait` that ends with `TimedOut` has acknowledged `seen`.
 | `device_memory` | Offset or length not a multiple of 4,096. Length 0, or an overflow. No right, or another than `READ` and `WRITE`. | Object, handle slot |
 | `device_ports` | | 8 ranges in the process |
 | `device_pin` | | A limit of the device |
-| `device_assign` | | Object, handle slot |
+| `device_assign` | | Object, handle slot, the kernel's mapping of the MSI-X table |
 | `interrupt_create` | | 8 interrupts of the device, vector, object, handle slot |
+
+The first assignment of a device maps its MSI-X table for good, because `device_start` needs the
+table and has no row for a lack of room.
 
 Row 8, for the calls that use a device (`device_config_read`, `device_memory`, `device_ports`,
 `device_pin`, and `interrupt_create` on a device), begins with these two:
@@ -683,6 +696,8 @@ These join the contract of [ADR 0047](0047-kernel-architecture-interface.md).
 - A user mapping can be uncached device memory.
 - A message interrupt can be given back. The backend answers whether its vector is still pending or
   in service.
+- The backend keeps the count, the acknowledgment, and the mask of each source, because its handler
+  changes them. The kernel gives it the register of the mask word and both of its values.
 - An opaque set of port ranges belongs to a process. The switch loads it, and two operations open
   and close a range on the running CPU. An architecture without ports has an empty type, and opening
   one is `Unsupported`.
@@ -765,9 +780,16 @@ brings its tests.
 
 Each case runs in debug and in release on QEMU's software emulation. The hooks exist only in test
 kernels. The disk is `virtio-blk-pci` behind `pcie-root-port`. `udev-reset`, `udev-stop`,
-`udev-restart`, and `udev-negative` have two of them, each behind its own root port. The checks of ports need
+`udev-restart`, `udev-blk`, and `udev-negative` have two of them, each behind its own root port. The checks of ports need
 `disable-legacy=off` on both, which gives an I/O BAR of 128 ports. Until then only the second one has
 it.
+
+Of `udev-blk`, the rows about waits, the mask, the unmask, and the entry that is opened again are
+built. So are those about the recorded steps, with the return of the vectors as one of them, and
+about the next driver, with 12 rounds. The rows about `/disk`, about the driver that is killed with a
+read under way, and the 50 rounds come with pins and the first driver. Until then the test kernel
+starts most of the reads with the kernel's own code for the disk, and one program, `devicetest`, reads
+a sector by itself.
 
 | Case | Check | Change that must fail it | What QEMU cannot show |
 | --- | --- | --- | --- |
@@ -785,8 +807,8 @@ it.
 | `udev-reset` | A handle to the stuck object is kept. It reads stuck with its bytes, and ended with 0 from the second try on, also while a new driver runs. | The state or the bytes of the group on a device handle | |
 | `udev-reset` | The last handle goes while preparing, ready, stuck, and ended, and with a dropped message. Each release returns before a reset ends, the trace shows one reset at a time, and the count of objects is as before. | A second reset, a teardown inside the release, or an object that stays | |
 | `udev-reset` | A hook keeps transactions pending until the test ends it. Meanwhile 20 processes start and end. With no program running, the kernel counts a halt in each tick. | A kernel thread that waits inside a step, or a device that counts as work | |
-| `udev-stop` | Until `device_start` turns it on, the test kernel turns bus mastering on in a running device. `device_stop` by the driver and by another process, the last handle, and each end of the driver find bus mastering off when they return, with no step of a reset done. | Bus mastering left on, or a teardown that waits for a tick first | DMA under way. `udev-blk` has it. |
-| `udev-stop` | The kernel records the close, the end of the withdrawal, the start of the reset, the restored BARs, the fence, and the release. Each teardown has all six once and in this order. | Any step left out or moved | Step 6 with pins and vectors, which come later |
+| `udev-stop` | Bus mastering is on in a running device. `device_stop` by the driver and by another process, the last handle, and each end of the driver find bus mastering off when they return, with no step of a reset done. | Bus mastering left on, or a teardown that waits for a tick first | DMA under way. `udev-blk` has it. |
+| `udev-stop` | The kernel records the close, the end of the withdrawal, the start of the reset, the restored BARs, the fence, and the release. Each teardown has all six once and in this order. | Any step left out or moved | Step 6 with pins, which come later. `udev-blk` has it with vectors. |
 | `udev-stop` | `device_stop` while preparing, before the reset starts and after it, and while ready, stopping, stuck, and ended. The driver ends before, in, and after its `device_start`. The process has settled while its device is still stopping, and another process waits for the device. | A second reset inside the first, a device that keeps a driver that is gone, or an end that waits for the device | |
 | `udev-stop` | The reaper takes one step at a time at the end of a driver with two devices, and another process looks at its channel after each step. The first device stops, then the second one, and then the channel is closed. | Both devices in one step, or a stop after the loss of the channel | |
 | `udev-stop` | The kernel does what it does before a restart, once while the first reset has not begun and once in its silence. Bus mastering is on both times. It goes off the first time, and nothing touches the device the second time. | Every preparing device left alone, or none | A device that is hurt by an access in its silence. The host tests report one. |

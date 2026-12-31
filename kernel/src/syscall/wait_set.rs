@@ -206,13 +206,13 @@ impl ObjectRequest {
 ///
 /// # Errors
 ///
-/// `WrongKind` for an object without conditions, and `Unsupported` for a device,
-/// which only `object_wait` knows so far.
+/// `WrongKind` for an object without conditions, and `Unsupported` for a device and its
+/// interrupts, which only calls of their own know so far.
 const fn is_polled(object: &Object) -> Result<bool, AxiomError> {
     match object {
         Object::Channel(_) | Object::Process(_) | Object::Thread(_) => Ok(false),
         Object::NetDevice(_) => Ok(true),
-        Object::Device(_) => Err(AxiomError::Unsupported),
+        Object::Device(_) | Object::Interrupt(_) => Err(AxiomError::Unsupported),
         Object::Console
         | Object::KernelTask
         | Object::Heap

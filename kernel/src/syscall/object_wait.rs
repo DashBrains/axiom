@@ -64,7 +64,7 @@ pub(super) fn wait(caller: ObjectId, args: [u64; 3]) -> Result<u64, CallError> {
 /// # Errors
 ///
 /// `WrongKind` for an object without conditions. The network device is polled,
-/// so it has none here.
+/// so it has none here. An interrupt has a call of its own, which also acknowledges.
 fn block(object: &Object, deadline: u64) -> Result<Block, AxiomError> {
     match object {
         Object::Channel(_) => Ok(Block::Message { deadline }),
@@ -80,6 +80,7 @@ fn block(object: &Object, deadline: u64) -> Result<Block, AxiomError> {
         | Object::Directory(_)
         | Object::NetDevice(_)
         | Object::WaitSet(_)
-        | Object::DevicesRoot => Err(AxiomError::WrongKind),
+        | Object::DevicesRoot
+        | Object::Interrupt(_) => Err(AxiomError::WrongKind),
     }
 }

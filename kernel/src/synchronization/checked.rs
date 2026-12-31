@@ -6,6 +6,7 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::order::LockName;
+use crate::arch;
 use crate::scheduler::cpu;
 
 /// What the checker knows about one CPU. Only that CPU uses it, and its handlers
@@ -69,8 +70,12 @@ impl Place {
     pub(super) fn check(&self) {
         let cpu = this_cpu();
         let name = self.name;
+        let is_for_handlers = matches!(name, LockName::InterruptSource);
 
-        if cpu.handlers.load(Ordering::Relaxed) != 0 {
+        if is_for_handlers && arch::interrupts_enabled() {
+            panic!("lock {name:?} asked for with interrupts on (I3)");
+        }
+        if !is_for_handlers && cpu.handlers.load(Ordering::Relaxed) != 0 {
             match cpu.held_from(0) {
                 Some(held) => {
                     panic!("a handler asks for lock {name:?} while this CPU holds {held:?} (I3)")
@@ -115,7 +120,8 @@ pub(crate) fn assert_no_lock(point: &str) {
 }
 
 /// Every interrupt handler that returns has one of these from its start until
-/// it has acknowledged the interrupt. No lock can be taken meanwhile.
+/// it has acknowledged the interrupt. Meanwhile it can take only the lock of an
+/// interrupt source.
 #[must_use = "the handler ends for the checker when this is dropped"]
 pub(crate) struct Handler(());
 

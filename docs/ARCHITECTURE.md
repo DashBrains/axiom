@@ -132,7 +132,7 @@ close a handle meanwhile, and the call sees it. File calls and frame sends do th
 device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.15 can create memory objects and map, reserve,
+A program built for ABI version 1.16 can create memory objects and map, reserve,
 protect, unmap, and query ranges of its own address space. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -323,8 +323,21 @@ driver maps like any other object. The mapping is uncached and never executable,
 have it, and no call takes a pointer into it. `device_start` therefore lets the device answer to its
 BARs. When the use ends, the kernel thread takes the mappings away before the reset, at most 512 pages
 in each turn. It first lets a change of another thread end. A driver that still uses a register faults.
-A driver cannot give memory to its device or get interrupts yet, so bus mastering stays off.
 [Registers](adr/0060-device-access-from-user-space.md#registers)
+
+ABI 1.16 adds `interrupt_create` and `interrupt_wait`. An interrupt object stands for one entry of the
+MSI-X table of a device. The handler counts each message and masks the entry at the second one that the
+driver has not acknowledged, so a device cannot flood the CPU. `interrupt_wait` acknowledges the messages
+that the driver has seen, and returns when there are more. The count is a condition of the wait that the
+scheduler checks, so a message between the check and the park is not lost. The vector of an entry
+comes back after the reset of the device, once the CPU has no message of it left to take.
+[Interrupts](adr/0060-device-access-from-user-space.md#interrupts)
+
+`device_start` also turns MSI-X and bus mastering on, and the end of the use turns both off in its first
+hold. **Without an IOMMU, a driver can then make its device read and write all memory**, that of the kernel
+included, and raise any interrupt. The kernel trusts it with the whole machine and says so in the boot
+log. No call names memory to a device yet, so nothing keeps a page of the driver while a request is under
+way. [Trust](adr/0060-device-access-from-user-space.md#trust-without-an-iommu)
 
 `wait_any` watches up to eight read handles on channels or the network device. It takes
 ticks from now. The kernel keeps it for programs of version 1.0, and the runtime does not offer it.

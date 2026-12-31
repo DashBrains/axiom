@@ -307,7 +307,13 @@ fn ranges(c: &mut Checks, modern: pci::Address, transitional: pci::Address) {
 
 fn rounds(c: &mut Checks, disk: &mut SpareDisk, settings: &Registers) {
     let address = disk.address();
+    let (before, _) = mapped_pages();
+    let first = DeviceReset::new(address).expect("a reset can start");
+    let (end, _) = finish(&first);
+    assert_eq!(end, Progress::Confirmed, "the first reset");
     let pages = mapped_pages();
+    c.check("the first use maps the page of the MSI-X table and its pending bits")
+        .equals(pages.0 - before, 1);
 
     for round in 0..ROUNDS {
         let reset = DeviceReset::new(address).expect("a reset can start");
@@ -397,16 +403,11 @@ fn message_table(c: &mut Checks, disk: &mut SpareDisk) {
     registry::claim(address).expect("claim the disk");
     disk.enable().expect("turn decoding on");
     let (before, _) = mapped_pages();
-    let first = messages::enable(address, Mode::Msix).expect("turn MSI-X on");
-    first.disable().expect("turn MSI-X off");
-    let (mapped, _) = mapped_pages();
-    c.check("the first use maps the page of the MSI-X table and its pending bits")
-        .equals(mapped - before, 1);
-    for _ in 0..2 {
-        let again = messages::enable(address, Mode::Msix).expect("turn MSI-X on again");
-        again.disable().expect("turn MSI-X off");
+    for _ in 0..3 {
+        let messages = messages::enable(address, Mode::Msix).expect("turn MSI-X on");
+        messages.disable().expect("turn MSI-X off");
     }
     c.check("later ones take that mapping")
-        .equals(mapped_pages().0, mapped);
+        .equals(mapped_pages().0, before);
     registry::release(address).expect("release the disk");
 }

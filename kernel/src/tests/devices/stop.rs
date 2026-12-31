@@ -11,8 +11,7 @@
 //! - **Stuck:** a hidden confirmation in the teardown.
 //! - **A program** that uses the runtime.
 //!
-//! The case turns bus mastering on, because no call does that yet. So each end of a
-//! use finds a device that could write to memory.
+//! A running device can use memory, so each end of a use has that to turn off.
 
 use core::sync::atomic::Ordering;
 
@@ -28,7 +27,7 @@ use super::disk::{
 };
 use super::{
     Disks, Hooked, IN_USE, Root, assign, drive, handle, settled_args, share, start, state, stop,
-    turn_bus_master_on, wait, wait_args,
+    wait, wait_args,
 };
 use crate::devices::block::SpareDisk;
 use crate::devices::registry::{self, OwnerError};
@@ -46,8 +45,8 @@ use crate::tests::proxy::{DATA, Proxy, raw};
 
 const READ: Rights = Rights::READ;
 const GONE: AxiomError = AxiomError::NotFound;
-/// The command bits of a disk that answers to its addresses and cannot use memory:
-/// after `device_start`, and in a teardown until the reset.
+/// The command bits of a disk that answers to its addresses and cannot use memory, in a
+/// teardown until the reset.
 const ANSWERS_ONLY: u32 = pci::COMMAND_MEMORY as u32;
 /// The same for the disk with an I/O BAR as well.
 const PORTS_TOO: u32 = ANSWERS_ONLY | pci::COMMAND_IO as u32;
@@ -156,8 +155,8 @@ fn first_use(c: &mut Checks, disks: Disks, spare: &mut SpareDisk) {
                 Ok(DeviceState::Running),
             ),
         );
-    c.check("it answers to its addresses and cannot use memory")
-        .equals(activity(place), ANSWERS_ONLY);
+    c.check("it answers to its addresses and can use memory")
+        .equals(activity(place), ACTIVE);
     c.check("a second start is refused, and it goes on").equals(
         (start(&mut p, device), state(&mut p, device)),
         (Err(AxiomError::AlreadyExists), DeviceState::Running),
@@ -186,7 +185,6 @@ fn first_use(c: &mut Checks, disks: Disks, spare: &mut SpareDisk) {
         .equals(STEPS.load(Ordering::Relaxed), steps);
 
     let addresses = bars(place);
-    turn_bus_master_on(place);
     take_events();
     c.check("its driver can stop it")
         .equals(stop(&mut p, device), Ok(0));

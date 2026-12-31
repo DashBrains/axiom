@@ -16,7 +16,7 @@ use crate::tests::checks::Checks;
 use crate::tests::hooks::{registrations, resources, settles};
 use crate::tests::low_byte;
 
-const SECTOR: u64 = 5;
+pub(super) const SECTOR: u64 = 5;
 /// The registers that a reset clears and the kernel puts back, from the first
 /// BAR to the last one.
 pub(super) const BARS: [u8; 6] = [0x10, 0x14, 0x18, 0x1c, 0x20, 0x24];
@@ -79,10 +79,36 @@ pub(super) fn bars(place: Place) -> [u32; BARS.len()] {
     BARS.map(|offset| registry::read_config(place.address, offset).expect("a known function"))
 }
 
+/// The physical address of BAR 4, which has 64 bits.
+#[cfg(any(feature = "test-udev-blk", feature = "test-udev-negative"))]
+pub(super) fn physical(place: Place) -> u64 {
+    let [.., low, high] = bars(place);
+    u64::from(high) << 32 | u64::from(low & !0xf)
+}
+
 /// The command bits that let a device answer to addresses and use memory.
 pub(super) fn activity(place: Place) -> u32 {
     let active = pci::COMMAND_IO | pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER;
     registry::read_config(place.address, COMMAND).expect("a known function") & u32::from(active)
+}
+
+/// Whether the device sends messages, as the control word of its MSI-X capability says.
+#[cfg(any(feature = "test-udev-blk", feature = "test-udev-negative"))]
+pub(super) fn takes_messages(place: Place) -> bool {
+    const CAPABILITIES: u8 = 0x34;
+    const MSIX: u8 = 0x11;
+    const ENABLE: u32 = 1 << 31;
+    let read = |offset| registry::read_config(place.address, offset).expect("a known function");
+    let [mut at, ..] = read(CAPABILITIES).to_le_bytes();
+    loop {
+        assert_ne!(at, 0, "the disk has MSI-X");
+        let header = read(at);
+        let [id, next, ..] = header.to_le_bytes();
+        if id == MSIX {
+            return header & ENABLE != 0;
+        }
+        at = next;
+    }
 }
 
 /// How many device objects exist.

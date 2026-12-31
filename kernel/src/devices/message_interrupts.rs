@@ -1,4 +1,5 @@
-//! Kernel-owned PCI message setup under the configuration lock.
+//! The setup of PCI messages under the configuration lock: of one message for a device
+//! of the kernel, and of the entries of a table for the driver of an assigned one.
 
 use core::ops::Range;
 
@@ -8,7 +9,9 @@ use pci::{
 };
 
 use super::registry::{self, OwnerError};
-use crate::arch::{self, InterruptMessage, MessageInterrupt, MessageInterruptError};
+#[cfg(feature = "device-hooks")]
+use super::reset::hooks;
+use crate::arch::{self, EntryMask, InterruptMessage, MessageInterrupt, MessageInterruptError};
 use crate::memory::MemoryError;
 use crate::memory::mmio::{self, MmioRange, MmioRegion};
 
@@ -45,7 +48,7 @@ pub(super) struct MessageMaps {
 }
 
 impl MessageMaps {
-    fn message_table(&mut self, survey: &Survey) -> Result<MessageTable, SetupError> {
+    pub(super) fn message_table(&mut self, survey: &Survey) -> Result<MessageTable, SetupError> {
         let unusable = SetupError::Pci(MessageError::InvalidBarRegion);
         let (capability, layout) = survey.msix().ok_or(unusable)?;
         let [table_pages, pending_pages] = layout.pages().ok_or(unusable)?;
@@ -103,10 +106,44 @@ impl Pages {
 
 /// The MSI-X table and pending bits of one function.
 #[derive(Clone, Copy)]
-struct MessageTable {
+pub(super) struct MessageTable {
     capability: Msix,
-    table: Region,
+    pub(super) table: Region,
     pending: Region,
+}
+
+impl MessageTable {
+    pub(super) fn has_entry(&self, entry: u16) -> bool {
+        self.capability.has_entry(entry.into())
+    }
+
+    /// Writes the message of one entry, which stays masked. The device answers to its
+    /// addresses. Returns the mask, or `None` if the device does not keep the message.
+    pub(super) fn program(&mut self, entry: u16, message: InterruptMessage) -> Option<EntryMask> {
+        let InterruptMessage { address, data } = message;
+        let message = Message { address, data };
+        #[cfg(feature = "device-hooks")]
+        let table = &mut hooks::Entries(&mut self.table);
+        #[cfg(not(feature = "device-hooks"))]
+        let table = &mut self.table;
+
+        let control = self
+            .capability
+            .program(table, (entry.into(), message))
+            .ok()?;
+        Some(EntryMask {
+            register: self.table.0,
+            offset: control.offset,
+            masked: control.masked,
+            unmasked: control.unmasked,
+        })
+    }
+
+    /// The register with the mask of an entry, as the device has it (test kernels).
+    #[cfg(any(feature = "test-udev-blk", feature = "test-udev-negative"))]
+    pub(super) fn is_masked(&mut self, entry: u16) -> bool {
+        self.table.read32(usize::from(entry) * 16 + 12) & 1 != 0
+    }
 }
 
 /// A device's active message source. Disabling it consumes this handle but
@@ -207,7 +244,7 @@ pub(crate) fn enable(address: pci::Address, mode: Mode) -> Result<DeviceInterrup
 }
 
 #[derive(Clone, Copy)]
-struct Region(MmioRegion);
+pub(super) struct Region(MmioRegion);
 
 impl MsixTable for Region {
     fn read32(&mut self, offset: usize) -> u32 {

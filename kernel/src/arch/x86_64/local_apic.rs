@@ -24,6 +24,7 @@ const IRR: usize = 0x200;
 const ESR: usize = 0x280;
 const CMCI: usize = 0x2f0;
 #[cfg(any(
+    feature = "device-hooks",
     feature = "test-apic",
     feature = "test-exceptions",
     feature = "test-smp-lock",
@@ -176,6 +177,7 @@ impl LocalApic {
     }
 
     #[cfg(any(
+        feature = "device-hooks",
         feature = "test-apic",
         feature = "test-exceptions",
         feature = "test-smp-lock",
@@ -187,11 +189,6 @@ impl LocalApic {
         assert!((0..100_000).any(|_| self.registers.read32(ICR) & DELIVERY_PENDING == 0));
     }
 
-    #[cfg(any(
-        feature = "test-apic",
-        feature = "test-smp-lock",
-        feature = "test-smp-ipc"
-    ))]
     pub(super) fn pending(&self, vector: u8) -> bool {
         let bank = usize::from(vector / 32);
         self.registers.read32(IRR + 0x10 * bank) & (1 << (vector % 32)) != 0

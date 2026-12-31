@@ -369,6 +369,7 @@ pub(super) fn turns_until(mut done: impl FnMut() -> bool) -> bool {
     feature = "test-last-close",
     feature = "test-threads",
     feature = "test-threads-negative",
+    feature = "test-udev-blk",
     feature = "test-udev-negative",
     feature = "test-udev-reset",
     feature = "test-udev-restart",
@@ -449,6 +450,7 @@ pub(super) fn registrations() -> u32 {
                     thread.waiters.len()
                 }
                 Object::Device(device) => device.waiters.len(),
+                Object::Interrupt(interrupt) => interrupt.waiters.len(),
                 Object::Memory(memory) => memory.word_waiters.len(),
                 Object::WaitSet(set) => {
                     let [set] = set.as_ref();

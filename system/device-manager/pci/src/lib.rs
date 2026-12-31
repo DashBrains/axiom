@@ -7,7 +7,8 @@
 //! - [`check_group`], [`check_pages`] and [`check_ports`] decide from surveys
 //!   alone, so an answer does not change when a device does.
 //! - [`Reset`] is a function-level reset in steps that never wait, and
-//!   [`Survey::start_decoding`] lets the function answer again after it.
+//!   [`Survey::start`] turns the function on after it. [`Survey::stop`] takes its
+//!   messages and its use of memory away again.
 //! - [`ConfigField`] is a part of configuration space that a driver can read.
 //!
 //! Everything a device reports is untrusted:
@@ -38,8 +39,8 @@ pub use checks::{
 };
 pub use field::ConfigField;
 pub use message::{
-    BarRegion, Mask, Message, MessageCapabilities, MessageError, Msi, Msix, MsixLayout, MsixSetup,
-    MsixTable,
+    BarRegion, EntryControl, Mask, Message, MessageCapabilities, MessageError, Msi, Msix,
+    MsixLayout, MsixSetup, MsixTable,
 };
 pub use reset::{Progress, Reset, ResetError, TICKS_PER_SECOND};
 pub use screen::Screen;

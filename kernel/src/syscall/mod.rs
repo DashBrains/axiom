@@ -4,8 +4,8 @@
 //! The scheduler knows the process that runs on this CPU. Syscalls run on
 //! the thread's own kernel stack and are never preempted (S1). `read`,
 //! `sleep`, `wait`, `receive`, `wait_any`, `object_wait`, `channel_call`,
-//! `thread_wait`, `device_wait`, `atomic_wait`, and `wait_set_wait` can block. A call with a
-//! buffer can also wait for an absent page. A thread releases its locks before it
+//! `thread_wait`, `device_wait`, `interrupt_wait`, `atomic_wait`, and `wait_set_wait` can
+//! block. A call with a buffer can also wait for an absent page. A thread releases its locks before it
 //! waits or gives up the CPU (S2).
 
 use abi::{AxiomError, Handle, Rights, syscall};
@@ -166,6 +166,8 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, Ca
         syscall::DEVICE_CONFIG_READ => Ok(device::config_read(process, [arg0, arg1, arg2, arg3])?),
         syscall::DEVICE_MEMORY => Ok(device::memory(process, [arg0, arg1, arg2, arg3, arg4])?),
         syscall::DEVICE_WAIT => device::wait(process, arg0, arg1),
+        syscall::INTERRUPT_CREATE => Ok(device::create_interrupt(process, arg0, arg1)?),
+        syscall::INTERRUPT_WAIT => device::wait_for_interrupt(process, [arg0, arg1, arg2]),
         syscall::CLOCK_READ => Ok(clock::read(arg0)?),
         syscall::CLOCK_INFO => clock::info(process, arg0, arg1),
         syscall::ATOMIC_WAIT => atomic::wait(process, arg0, arg1, arg2, arg3),

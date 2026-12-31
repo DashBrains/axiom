@@ -130,10 +130,10 @@ fn fence(config: &mut impl ConfigSpace, address: Address) {
 pub(crate) mod hooks {
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-    use pci::{ConfigSpace, Register};
+    use pci::{ConfigSpace, MsixTable, Register};
 
-    use crate::arch::ConfigAccess;
     use crate::arch::paging::UserAddress;
+    use crate::arch::{self, ConfigAccess, InterruptSource};
     use crate::memory;
     use crate::scheduler::clock;
 
@@ -156,9 +156,18 @@ pub(crate) mod hooks {
     /// that never comes. So a reset stays in this wait for as long as a test
     /// needs, and looks at the device again at each tick.
     pub(crate) static KEEP_PENDING: AtomicBool = AtomicBool::new(false);
-    /// Every device looks as if it did not take the command that `device_start`
-    /// writes.
+    /// Every device looks as if it did not take one part of what `device_start` writes:
+    /// the answers to its addresses, its messages, or bus mastering.
     pub(crate) static REFUSE_START: AtomicBool = AtomicBool::new(false);
+    pub(crate) static REFUSE_MESSAGES: AtomicBool = AtomicBool::new(false);
+    pub(crate) static REFUSE_BUS_MASTER: AtomicBool = AtomicBool::new(false);
+    /// Every MSI-X table looks as if it did not keep the message that
+    /// `interrupt_create` writes.
+    pub(crate) static REFUSE_ENTRY: AtomicBool = AtomicBool::new(false);
+    /// Two messages come in the middle of the next unmask of a source.
+    pub(crate) static INTO_UNMASK: AtomicBool = AtomicBool::new(false);
+    /// A message of the next vector that comes back is still pending then.
+    pub(crate) static BEFORE_RELEASE: AtomicBool = AtomicBool::new(false);
     /// Each group of a change to an address space is one page.
     pub(crate) static SMALL_GROUPS: AtomicBool = AtomicBool::new(false);
     /// Counts the steps of all resets.
@@ -188,7 +197,7 @@ pub(crate) mod hooks {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[repr(u8)]
     pub(crate) enum Event {
-        /// Bus mastering is off, and nobody can use the device.
+        /// Bus mastering and messages are off, and nobody can use the device.
         Closed = 1,
         /// No page of the driver shows its registers.
         Withdrawn,
@@ -199,6 +208,10 @@ pub(crate) mod hooks {
         Fenced,
         /// The device has left the assignment.
         Released,
+        /// All its vectors are free. A device that had none does not get here.
+        Returned,
+        /// A message of one of its vectors is still to be taken, so it keeps them for now.
+        Kept,
     }
 
     /// The last 16 events of all devices, 4 bits each and the newest one lowest.
@@ -267,9 +280,17 @@ pub(crate) mod hooks {
     impl ConfigSpace for Answers<'_> {
         fn read32(&mut self, register: Register) -> u32 {
             const COMMAND: u8 = 0x04;
-            let value = self.0.read32(register);
+            let mut value = self.0.read32(register);
             if register.offset == COMMAND && REFUSE_START.load(Ordering::Relaxed) {
-                return value & !u32::from(pci::COMMAND_MEMORY);
+                value &= !u32::from(pci::COMMAND_MEMORY);
+            }
+            if register.offset == COMMAND && REFUSE_BUS_MASTER.load(Ordering::Relaxed) {
+                value &= !u32::from(pci::COMMAND_BUS_MASTER);
+            }
+            if REFUSE_MESSAGES.load(Ordering::Relaxed)
+                && is_in_capability(self.0, register, (CAP_MSIX, 0))
+            {
+                value &= !MSIX_ENABLE;
             }
             value
         }
@@ -281,6 +302,63 @@ pub(crate) mod hooks {
         fn write16(&mut self, register: Register, value: u16) {
             self.0.write16(register, value);
         }
+    }
+
+    /// The MSI-X table for `interrupt_create`.
+    pub(in crate::devices) struct Entries<'a, T>(pub(in crate::devices) &'a mut T);
+
+    impl<T: MsixTable> MsixTable for Entries<'_, T> {
+        fn read32(&mut self, offset: usize) -> u32 {
+            const DATA: usize = 8;
+            let value = self.0.read32(offset);
+            if offset % 16 == DATA && REFUSE_ENTRY.load(Ordering::Relaxed) {
+                return !value;
+            }
+            value
+        }
+
+        fn write32(&mut self, offset: usize, value: u32) {
+            self.0.write32(offset, value);
+        }
+    }
+
+    /// Called between the flag and the mask word of an unmask.
+    pub(crate) fn in_unmask(source: InterruptSource) {
+        if INTO_UNMASK.swap(false, Ordering::Relaxed) {
+            arch::testing::send_message(source);
+            arch::testing::send_message(source);
+        }
+    }
+
+    /// Keeps interrupts off while a vector is about to come back with a message pending.
+    pub(in crate::devices) struct LateMessage(());
+
+    impl LateMessage {
+        pub(in crate::devices) fn before_release(source: InterruptSource) -> Option<Self> {
+            BEFORE_RELEASE.swap(false, Ordering::Relaxed).then(|| {
+                arch::disable_interrupts();
+                arch::testing::send_message(source);
+                Self(())
+            })
+        }
+    }
+
+    impl Drop for LateMessage {
+        fn drop(&mut self) {
+            arch::enable_interrupts();
+        }
+    }
+
+    fn is_in_capability(
+        config: &mut ConfigAccess,
+        register: Register,
+        (id, offset): (u8, u8),
+    ) -> bool {
+        let mut list = [pci::Capability { id: 0, offset: 0 }; pci::MAX_CAPABILITIES];
+        let count = pci::capabilities(config, register.address, &mut list);
+        list.iter()
+            .take(count)
+            .any(|found| found.id == id && found.offset + offset == register.offset)
     }
 
     /// Configuration space for one step.
@@ -296,26 +374,18 @@ pub(crate) mod hooks {
             STEPS.fetch_add(1, Ordering::Relaxed);
             Self(config)
         }
-
-        fn is_in_capability(&mut self, register: Register, (id, offset): (u8, u8)) -> bool {
-            let mut list = [pci::Capability { id: 0, offset: 0 }; pci::MAX_CAPABILITIES];
-            let count = pci::capabilities(self.0, register.address, &mut list);
-            list.iter()
-                .take(count)
-                .any(|found| found.id == id && found.offset + offset == register.offset)
-        }
     }
 
     impl ConfigSpace for Config<'_> {
         fn read32(&mut self, register: Register) -> u32 {
             let mut value = self.0.read32(register);
             if HIDE_CONFIRMATION.load(Ordering::Relaxed)
-                && self.is_in_capability(register, (CAP_MSIX, 0))
+                && is_in_capability(self.0, register, (CAP_MSIX, 0))
             {
                 value |= MSIX_ENABLE;
             }
             if KEEP_PENDING.load(Ordering::Relaxed)
-                && self.is_in_capability(register, (CAP_EXPRESS, 8))
+                && is_in_capability(self.0, register, (CAP_EXPRESS, 8))
             {
                 value |= TRANSACTIONS_PENDING;
             }
@@ -331,7 +401,7 @@ pub(crate) mod hooks {
         }
 
         fn write16(&mut self, register: Register, value: u16) {
-            if value & START_RESET != 0 && self.is_in_capability(register, (CAP_EXPRESS, 8)) {
+            if value & START_RESET != 0 && is_in_capability(self.0, register, (CAP_EXPRESS, 8)) {
                 STARTS.fetch_add(1, Ordering::Relaxed);
                 note(Event::Started);
             }

@@ -21,7 +21,7 @@ use abi::memory::{
 use abi::{AxiomError, Handle, Rights, atomic, syscall};
 use alloc::vec::Vec;
 
-use super::disk::bars;
+use super::disk::physical;
 use super::negative::{REFUSED_HANDLES, in_each_state, refused_handles, table};
 use super::{Disks, Hooked, Place, Root, device_rights_without, handle, share, start, state, stop};
 use super::{assign, wait};
@@ -302,12 +302,6 @@ pub(super) fn refusals(c: &mut Checks, disks: Disks) {
             Err(MISSING),
         ]),
     );
-}
-
-/// The physical address of BAR 4, which has 64 bits.
-fn physical(place: Place) -> u64 {
-    let [.., low, high] = bars(place);
-    u64::from(high) << 32 | u64::from(low & !0xf)
 }
 
 /// The page-table entries of the range at [`AT`], without the bits that the CPU

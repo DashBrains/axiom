@@ -17,7 +17,8 @@
 //!   of the boot CPU reaches it. When it has nothing to do, it runs user threads
 //!   before halting (S3, `idle.rs`).
 //! - **Blocked threads:** they are never switched in until something wakes them,
-//!   they are marked, or their condition holds: input or a time (S6).
+//!   they are marked, or their condition holds: input, the messages of a device, or a
+//!   time (S6).
 //! - **Stops:** a mark tells a thread to stop, and is never cleared. The switch
 //!   does not look at it. A thread stops only in [`stop_if_marked`], on its way
 //!   to user mode, when its kernel stack is unwound (S4, S5).
@@ -28,8 +29,8 @@ use abi::AxiomError;
 use cpu_state::Claims;
 use object_arena::ObjectId;
 
-use crate::arch::SaveArea;
 use crate::arch::user::{self, UserEntry};
+use crate::arch::{InterruptSource, SaveArea};
 use crate::process::usermode;
 use crate::synchronization::{self, Lock, LockName};
 use crate::{arch, console};
@@ -77,6 +78,13 @@ pub(crate) enum Block {
     /// Until the reset of a device ends, or the tick count reaches `deadline`
     /// (`u64::MAX`: never).
     Device { deadline: u64 },
+    /// Until a source has counted more than `seen` messages, its device is stopped, or the
+    /// tick count reaches `deadline` (`u64::MAX`: never).
+    Interrupt {
+        source: InterruptSource,
+        seen: u64,
+        deadline: u64,
+    },
     /// Until an entry of a wait set is ready, or the tick count reaches `deadline`
     /// (`u64::MAX`: never).
     Set { deadline: u64 },
@@ -95,11 +103,16 @@ impl Block {
         }
     }
 
-    /// Whether the condition of the wait holds. Input and time set no wake
-    /// flag, so they are looked at here.
+    /// Whether the condition of the wait holds. Input, time, and the messages of a
+    /// device set no wake flag, so they are looked at here.
     fn holds(self) -> bool {
         match self {
             Self::Input => console::input_available(),
+            Self::Interrupt {
+                source,
+                seen,
+                deadline,
+            } => source.deliveries() > seen || clock::ticks() >= deadline,
             Self::Until(deadline)
             | Self::Message { deadline }
             | Self::Process { deadline }

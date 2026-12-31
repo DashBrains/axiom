@@ -4,10 +4,16 @@
 //! number of a VirtIO disk that nobody owns. The program has it twice: it stops the
 //! first use, and ends in the middle of the second one, with the registers of the
 //! disk still mapped. It exits with 0, or prints what went wrong and exits with 1.
+//!
+//! With a second argument, it reads a sector in both uses ([`disk`]). Slot 2 is then one
+//! page of memory, and the argument its physical address, which no call tells a program
+//! yet.
 
 #![no_std]
 #![no_main]
 #![expect(unsafe_code, reason = "a register is volatile memory outside Rust")]
+
+mod disk;
 
 use core::fmt::{self, Debug, Formatter};
 use core::ptr;
@@ -20,6 +26,7 @@ use user_runtime::{
     Deadline, Out, OwnedHandle, Start, close_quietly, device_assign, device_config_read,
     device_info, device_memory, device_start, device_stop, device_wait, println,
 };
+use virtio_core::Regions;
 
 user_runtime::main!(run);
 
@@ -68,10 +75,14 @@ fn check<T: PartialEq>(name: &'static str, found: T, wanted: T) -> Result<(), Fa
 fn drive(start: &Start) -> Result<(), Failure> {
     let root = start.handle(1).ok_or(Failure::NoDevice)?;
     let root = OwnedHandle::adopt(root);
-    let number = start.args().and_then(|number| number.parse().ok());
-    let number = number.ok_or(Failure::NoDevice)?;
+    let mut numbers = start.args().unwrap_or("").split(' ').map(str::parse);
+    let mut next = || numbers.next().and_then(Result::ok);
+    let number: u64 = next().ok_or(Failure::NoDevice)?;
     let listed = find(&root, number)?;
     check("the free device", listed.state, DeviceState::Free as u32)?;
+    if let (Some(memory), Some(frame)) = (start.handle(2), next()) {
+        return disk::drive(&root, number, (memory, frame));
+    }
 
     let device = step("device_assign", device_assign(&root, number))?;
     let refused = device_config_read(&device, 0, 0, 4);
@@ -112,14 +123,14 @@ fn drive(start: &Start) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The registers of a VirtIO disk that every VirtIO device has, mapped until the
-/// device is stopped.
+/// The registers of a VirtIO disk, mapped until the device is stopped. The ones that
+/// every VirtIO device has come first.
 struct Registers(*mut u32);
 
 impl Registers {
     /// The BAR of a VirtIO disk in QEMU that starts with these registers.
     const BAR: u32 = 4;
-    const PAGE: u64 = user::PAGE_SIZE;
+    const LENGTH: u64 = 4 * user::PAGE_SIZE;
     /// Places of registers of 32 bits.
     const FEATURE_GROUP: usize = 0;
     const FEATURES: usize = 1;
@@ -130,12 +141,12 @@ impl Registers {
         let rights = Rights::READ | Rights::WRITE;
         let object = step(
             "device_memory",
-            device_memory(device, Self::BAR, 0, Self::PAGE, rights),
+            device_memory(device, Self::BAR, 0, Self::LENGTH, rights),
         )?;
         let object = step("the handle", object.into_handle())?;
         let info = step("memory_info", memory::info(object))?;
         check("the kind of the memory", info.kind, KIND_DEVICE)?;
-        let beyond = device_memory(device, Self::BAR, 1 << 32, Self::PAGE, rights);
+        let beyond = device_memory(device, Self::BAR, 1 << 32, Self::LENGTH, rights);
         check(
             "registers past the end",
             beyond.err(),
@@ -144,7 +155,7 @@ impl Registers {
 
         let request = MapRequest {
             object: object.to_raw().into(),
-            length: Self::PAGE,
+            length: Self::LENGTH,
             permissions: Permissions::READ_WRITE.bits(),
             maximum: Permissions::READ_WRITE.bits(),
             ..MapRequest::default()
@@ -155,6 +166,18 @@ impl Registers {
         close_quietly(object);
         let address = usize::try_from(address).unwrap_or(0);
         Ok(Self(ptr::with_exposed_provenance_mut(address)))
+    }
+
+    /// The parts that a driver uses, where QEMU has them: a page each, for the common
+    /// registers, the interrupt status, those of the disk, and the notifications.
+    fn regions(&self) -> Regions<Part> {
+        let part = |page: usize| Part(self.0.wrapping_byte_add(page * PAGE).cast());
+        Regions {
+            common: part(0),
+            device: part(2),
+            notify: part(3),
+            notify_multiplier: 4,
+        }
     }
 
     /// Finds the feature that every new device has, and that a register keeps what
@@ -182,6 +205,65 @@ impl Registers {
         // SAFETY: as in `read`. The group of features changes nothing but what the
         // register after it shows.
         unsafe { register.write_volatile(value) }
+    }
+}
+
+const PAGE: usize = virtio_core::PAGE_SIZE;
+
+/// One page of the registers.
+struct Part(*mut u8);
+
+impl Part {
+    fn at<T>(&self, offset: usize) -> *mut T {
+        assert!(
+            offset + size_of::<T>() <= PAGE,
+            "a register outside its page"
+        );
+        self.0.wrapping_byte_add(offset).cast()
+    }
+
+    fn read<T>(&self, offset: usize) -> T {
+        let register: *mut T = self.at(offset);
+        // SAFETY: the page is mapped until the device is stopped, `offset` is in it, and
+        // the driver code names registers at multiples of their size.
+        unsafe { register.read_volatile() }
+    }
+
+    fn write<T>(&self, offset: usize, value: T) {
+        let register: *mut T = self.at(offset);
+        // SAFETY: as in `read`. What a write does to the memory of the program is up to
+        // the queue, whose page belongs to the disk.
+        unsafe { register.write_volatile(value) }
+    }
+}
+
+impl virtio_core::Registers for Part {
+    fn read8(&self, offset: usize) -> u8 {
+        self.read(offset)
+    }
+
+    fn read16(&self, offset: usize) -> u16 {
+        self.read(offset)
+    }
+
+    fn read32(&self, offset: usize) -> u32 {
+        self.read(offset)
+    }
+
+    fn write8(&self, offset: usize, value: u8) {
+        self.write(offset, value);
+    }
+
+    fn write16(&self, offset: usize, value: u16) {
+        self.write(offset, value);
+    }
+
+    fn write32(&self, offset: usize, value: u32) {
+        self.write(offset, value);
+    }
+
+    fn size(&self) -> usize {
+        PAGE
     }
 }
 

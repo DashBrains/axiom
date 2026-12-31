@@ -141,7 +141,9 @@ The x86-64 interrupt path takes its routing from copied ACPI tables.
 It masks the legacy interrupt controllers and uses the local APIC timer
 and the I/O APIC serial route. The kernel can bind a PCI endpoint to a single
 MSI or MSI-X message, whose vector stays reserved until reboot. The APIC test
-uses both modes. The block and network drivers poll for completions.
+uses both modes. An assigned device can have up to 8 MSI-X messages, and their
+vectors are used again after its reset. The block and network drivers of the
+kernel poll for completions.
 [x86-64 interrupt design](adr/0055-x86-64-interrupts-and-acpi.md)
 
 The first ARM64 kernel uses its own UEFI loader, an interim EL1 handoff, and
@@ -1226,9 +1228,9 @@ The kernel provides controlled mechanisms for:
 - Granting a device's own I/O ports on x86-64. Shared or dangerous ports are
   reached only through a mediated kernel call.
 
-The kernel can assign a device today, map its registers for the driver, and take
-them away before it resets the device. Only test images use this. Interrupts,
-memory for the device, and ports come next
+The kernel can assign a device today, map its registers for the driver, deliver
+its interrupts, and take all of it away before it resets the device. Only test
+images use this. Memory for the device and ports come next
 ([ADR 0060](adr/0060-device-access-from-user-space.md)).
 
 A driver receives the authority needed to operate its assigned device.

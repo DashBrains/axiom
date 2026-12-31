@@ -7,6 +7,7 @@
 //!   first row of the table wins.
 //! - **Limits:** the objects of the kernel and the handles of the process.
 //! - **Registers:** what [`registers`] checks.
+//! - **Interrupts:** what [`interrupt_rows`] checks.
 //!
 //! No reset does a step during most of the checks, so that a device is
 //! preparing or stopping for as long as they need.
@@ -18,16 +19,18 @@ use abi::wait_set::SetEntry;
 use abi::{AxiomError, Handle, Rights, syscall, user, version};
 use alloc::vec::Vec;
 
-use super::disk::activity;
-use super::registers;
+use super::disk::{activity, takes_messages};
 use super::{
-    Disks, Hooked, Place, Root, assign, device_rights_without, info, settled_args, share, start,
-    state, stop, wait, wait_args,
+    Disks, Hooked, IN_USE, Place, Root, assign, device_rights_without, info, settled_args, share,
+    start, state, stop, wait, wait_args,
 };
+use super::{interrupt_rows, registers};
 use crate::arch::paging::PageChange;
 use crate::devices::block::{self, VIRTIO_VENDOR};
 use crate::devices::registry;
-use crate::devices::reset::hooks::{HIDE_CONFIRMATION, HOLD, REFUSE_START};
+use crate::devices::reset::hooks::{
+    HIDE_CONFIRMATION, HOLD, REFUSE_BUS_MASTER, REFUSE_MESSAGES, REFUSE_START,
+};
 use crate::objects;
 use crate::process::usermode::CODE_BASE;
 use crate::scheduler::clock;
@@ -76,6 +79,13 @@ pub(in crate::tests) fn run() {
         ("nor do its limits", limits),
         ("nor does device_wait", waiting),
         ("nor does device_start", starting),
+        ("nor does interrupt_create", interrupt_rows::creating),
+        ("nor do its limits", interrupt_rows::limits),
+        ("nor does interrupt_wait", interrupt_rows::waiting),
+        (
+            "nor do calls that no interrupt has",
+            interrupt_rows::other_calls,
+        ),
         ("nor does device_stop", stopping),
         ("nor does device_config_read", reading),
         ("nor does device_memory", registers::refusals),
@@ -108,20 +118,22 @@ fn versions(c: &mut Checks, disks: Disks) {
         (syscall::DEVICE_STOP, [list, 0, 0, 0, 0]),
         (syscall::DEVICE_CONFIG_READ, [list, 0, 0, 4, 0]),
         (syscall::DEVICE_MEMORY, [list, 4, 0, user::PAGE_SIZE, 1]),
+        (syscall::INTERRUPT_CREATE, [list, 0, 0, 0, 0]),
+        (syscall::INTERRUPT_WAIT, [list, 0, 0, 0, 0]),
     ];
-    c.check("a 1.0 program finds none of the seven calls")
+    c.check("a 1.0 program finds none of the nine calls")
         .equals(
             calls.map(|(number, args)| p.call(number, args)),
-            [Err(INVALID); 7],
+            [Err(INVALID); 9],
         );
     c.check("and none has an effect")
         .equals(disks.modern.state(), DeviceState::Free);
 
     let (mut p, list) = root.program();
-    let later = [92, 93, 94, 95, 96, 97];
+    let later = [92, 93, 96, 97];
     c.check("the numbers of later calls are unknown").equals(
         later.map(|number| p.call(number, [raw(list), 0, DATA, 0, 0])),
-        [Err(INVALID); 6],
+        [Err(INVALID); 4],
     );
 }
 
@@ -520,17 +532,24 @@ fn starting(c: &mut Checks, disks: Disks) {
         .equals(start(&mut p, list), Err(KIND));
     c.check("none of them has started the device")
         .equals(state(&mut p, device), DeviceState::Ready);
-    let refusing = Hooked::on(&REFUSE_START);
-    let result = start(&mut p, device);
-    drop(refusing);
-    c.check("a device that does not let the kernel turn it on is not started")
+    let refusals = [&REFUSE_START, &REFUSE_MESSAGES, &REFUSE_BUS_MASTER].map(|hook| {
+        let _refusing = Hooked::on(hook);
+        let result = start(&mut p, device);
+        let is_off = activity(disks.modern) == 0 && !takes_messages(disks.modern);
+        (result, state(&mut p, device), is_off)
+    });
+    c.check("a device that refuses its addresses, its messages, or memory is not started")
         .equals(
-            (result, state(&mut p, device), activity(disks.modern)),
-            (Err(AxiomError::Unavailable), DeviceState::Ready, 0),
+            refusals,
+            [(Err(AxiomError::Unavailable), DeviceState::Ready, true); 3],
         );
     c.check("a later start of it succeeds").equals(
-        (start(&mut p, device), activity(disks.modern)),
-        (Ok(0), u32::from(pci::COMMAND_MEMORY)),
+        (
+            start(&mut p, device),
+            activity(disks.modern),
+            takes_messages(disks.modern),
+        ),
+        (Ok(0), IN_USE.into(), true),
     );
     stop(&mut p, device).expect("device_stop");
     let end = wait(&mut p, device, FOREVER);

@@ -15,7 +15,8 @@ lock. This record keeps all of that and says how.
 
 | Part | State |
 | --- | --- |
-| Ticket locks with ranks, one relax function, and the checker of debug builds, for one CPU | Decided here and built. The relax function answers no request yet. The lock of the input consumer and that of an interrupt source do not exist yet and get their ranks when they are built. |
+| Ticket locks with ranks, one relax function, and the checker of debug builds, for one CPU | Decided here and built. The relax function answers no request yet. The lock of the input consumer does not exist yet and gets its rank when it is built. |
+| The lock of an interrupt source with rank 9, and the count that a handler raises before it wakes an idle CPU | Built with the interrupts of [ADR 0060](0060-device-access-from-user-space.md). The bit of a source follows with the wait sets of [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md). |
 | Step 2 of the [order of work](#order-of-work), for one CPU: the index of a CPU in its task register, a TSS and emergency stacks for each of 8 CPUs, `CR0.WP` and the PAT, the claim and the last step, the copy of the mark, the idle mask, and work for the kernel thread | Decided here and built |
 | The two roots and the counters | Built and tested in the crate `cpu-state`. The kernel does not use them yet. |
 | Everything else below, unless a row names other work | Decided here, not built |
@@ -325,8 +326,8 @@ otherwise chooses again, until the mask is empty. **A wake of *n* threads takes 
 this way.** An interrupt handler takes one, because it stores a byte, or a count and then the bit of its
 source (ADR 0061), and does not know who waits. If that makes several threads ready, the CPUs that leave
 pass the nudge on until one finds nothing. The handler needs no lock, because the scheduler checks the
-byte, the count, or the bit as the condition of the wait. ADR 0060 says that a handler interrupts the CPU
-on which the thread is parked. That goes, because a parked thread has no CPU here.
+byte, the count, or the bit as the condition of the wait. A parked thread has no CPU here, so the handler
+looks for none.
 
 ### Work for the kernel thread
 
