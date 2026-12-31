@@ -20,7 +20,7 @@ pub(crate) fn before_init() {
     // SAFETY: this lets the kernel write more pages, and `init` takes it back.
     unsafe { Cr0::update(|flags| flags.remove(Cr0Flags::WRITE_PROTECT)) };
     // SAFETY: the kernel changes no translation while the flag is new, so none is kept too
-    // long. `init` has to clear the flag for a moment and set it again.
+    // long. `init` clears the flag and leaves it off.
     unsafe { Cr4::update(|flags| flags.insert(Cr4Flags::PAGE_GLOBAL)) };
     // SAFETY: a machine check would shut the CPU down until `init` sets the flag again.
     unsafe { Cr4::update(|flags| flags.remove(Cr4Flags::MACHINE_CHECK_EXCEPTION)) };
@@ -34,7 +34,7 @@ pub(crate) fn before_init() {
 /// What [`before_init`] changed, as the kernel has set it: the index of this CPU,
 /// whether ring 0 is kept from writing to read-only pages, whether the memory types
 /// are those of a reset, whether machine checks are on, and whether global pages are on,
-/// as they were before.
+/// which the loader enabled.
 pub(crate) fn registers() -> (usize, bool, bool, bool, bool) {
     (
         super::super::cpu_index().get(),

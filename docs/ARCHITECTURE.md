@@ -77,8 +77,13 @@ has a rank, and a CPU takes them only in rising order. A debug build panics if a
 out of order or in an interrupt handler, or held at a switch or at the return to user mode.
 [Invariant A6](invariants.md) has the present locks.
 
-The kernel uses one CPU. It already keeps the data of a CPU, its task state segment, and its
-emergency stacks once for each of up to 8 CPUs, and finds them by the index in the task register.
+On x86-64 the boot CPU starts up to seven more CPUs from the MADT. Each secondary CPU
+uses its own guarded idle stack, TSS, emergency stacks and local timer. The task register identifies
+the CPU after it loads its TSS. The boot CPU runs the kernel executor and all user threads,
+takes device interrupts, and advances the clock. The other CPUs idle. The kernel uses
+vector 242 for nudges and NMIs to halt its peers for a panic or reboot. Reboot retries
+failed NMI sends for up to 10 seconds. Once it has sent every needed NMI, it can shut down
+assigned devices and reset even if a peer never acknowledges. See [Invariant I5](invariants.md).
 The crate `cpu-state` has the claims of threads, the mask of idle CPUs, and the page tables that each CPU
 uses or is about to use. The kernel looks at the last ones before it frees the page tables of a program.
 The crate also has the counters with which a CPU will ask others to drop old translations. Nothing but its

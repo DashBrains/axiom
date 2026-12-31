@@ -288,6 +288,11 @@ entry! {
 }
 
 entry! {
+    nudge ["push 0", "push {vector}"] [] [vector = const interrupts::NUDGE_VECTOR,]
+    => interrupts::nudge => leave
+}
+
+entry! {
     serial ["push 0", "push {vector}"] [] [vector = const interrupts::COM1_VECTOR,]
     => interrupts::serial => leave
 }

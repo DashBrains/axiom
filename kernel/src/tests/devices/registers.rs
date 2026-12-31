@@ -552,8 +552,11 @@ fn mixed(c: &mut Checks, p: &mut Client, devices: [(Handle, Handle); 2]) {
 
     let before = LOOKS.load(Ordering::Relaxed);
     let result = p.protect(whole, Permissions::READ);
-    c.check("a protect of many ranges looks at the devices in one hold")
-        .equals((result, LOOKS.load(Ordering::Relaxed) - before), (Ok(0), 1));
+    c.check("a protect of many ranges looks at each published device state")
+        .equals(
+            (result, LOOKS.load(Ordering::Relaxed) - before),
+            (Ok(0), 2 * WATCHED_PAGES),
+        );
     let held = Hooked::on(&HOLD);
     stop(&mut p.proxy, stopped).expect("device_stop");
     c.check("it is refused if any of them has stopped").equals(

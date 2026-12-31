@@ -79,7 +79,7 @@ prepare_boot_drive "$arch" "$image"
 if [[ "$arch" == aarch64 ]]; then
     prepare_firmware_vars target/aarch64-vars.fd
     echo "booting $image with $ovmf_code (quit: Ctrl-A X)" >&2
-    "$qemu" "${qemu_machine_args[@]}" "${qemu_cpu_args[@]}" "${firmware_vars_args[@]}" \
+    "$qemu" "${qemu_machine_args[@]}" ${qemu_topology_args[@]+"${qemu_topology_args[@]}"} "${qemu_cpu_args[@]}" "${firmware_vars_args[@]}" \
         "${boot_drive_args[@]}" -nographic ${qemu_extra[@]+"${qemu_extra[@]}"}
     exit
 fi
@@ -110,6 +110,7 @@ fi
 echo "booting $image with $ovmf_code (quit: Ctrl-A X)" >&2
 "$qemu" \
     "${qemu_machine_args[@]}" \
+    "${qemu_topology_args[@]}" \
     "${qemu_cpu_args[@]}" \
     "${firmware_vars_args[@]}" \
     "${boot_drive_args[@]}" \

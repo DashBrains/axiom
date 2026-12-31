@@ -833,6 +833,18 @@ These notes cover the implementation through 0.8.0. The
 - QEMU 8.2.2, which Ubuntu 24.04 has, takes `int1` for an invalid instruction, and returns to an address
   that is not canonical and then finds no page there. Newer versions raise a debug trap and #GP, as CPUs
   do. For these two, `exceptions` accepts exactly the record of either.
+- `cpu-start` boots x86-64 with one, two, eight, and nine virtual CPUs. It checks the
+  number that reports, return of startup frames, stack guards, and nudges with secondary
+  timers masked. It then enables a secondary timer and checks that it leaves the system clock alone.
+  It also checks panic on the boot CPU and on a secondary while a third CPU waits to print,
+  simultaneous panics, and reboot while a halted CPU owns `PCI`. The host checks the disk
+  after reboot.
+- `cpu-start-late` holds a CPU in the startup page until its report is abandoned, rejects a
+  different MXCSR mask, then starts another CPU. A second boot panics while a CPU is still
+  in the startup page. `cpu-start-no-frame` makes the allocator decline the low page.
+- The x86-64 harness uses one TCG thread per virtual CPU. `AXIOM_CPUS` overrides the
+  default of one for cases without a fixed topology. The same default applies to
+  `tools/run-qemu.sh`.
 - `smp-ipc` has one CPU. `at` in `kernel/src/tests/smp_ipc.rs` is called at each point of a switch
   and of the idle steps, and a check plans what happens at one of them. A nudge of this CPU becomes a
   real interrupt. CPU 1 never runs. A check sets its bit in the idle mask and counts its nudges. Most

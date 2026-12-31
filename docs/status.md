@@ -143,6 +143,65 @@ future work. Hosted CI has not run these changes.
 
 Next. The process builder library is not started.
 
+## M39 several CPUs, step 5a
+
+Complete. The x86-64 kernel starts up to seven secondary CPUs and compares their CPU
+settings and APIC version before accepting them. The secondaries idle on guarded stacks.
+The boot CPU runs all scheduled threads and advances the clock. Reboot keeps the disk
+turn through reset and shuts down assigned devices without taking the PCI lock.
+
+### Changed files
+
+- `kernel/acpi-tables/`, `kernel/src/memory/`, and `kernel/src/process/usermode.rs`
+  select MADT processors, reserve startup frames, and provide guarded idle stacks.
+- `kernel/src/arch/x86_64/` starts and stops peers, writes each CPU's defined CR0 and
+  CR4, checks APIC versions before enabling local entries, and sends nudges.
+- `kernel/src/devices/`, `kernel/src/objects/`, and `system/device-manager/pci/`
+  publish device state and reset deadlines, check register mappings against that state,
+  publish before FLR, and read back bus-master shutdown.
+- `kernel/src/scheduler/`, the kernel test fixtures, and `tools/test-serial.sh`
+  initialize idle slots and exercise startup, reboot, and panic with fixed CPU topologies.
+- ADR 0062, the architecture and design guides, and the invariants describe the stop
+  policy, lock-free device looks, and which CPU runs threads.
+
+### Decisions
+
+- Panic waits up to about 100 ms. Reboot retries failed NMI sends over up to 100 shots
+  of the same timer and reports each unacknowledged CPU once after about a second.
+  It halts before device shutdown only if a needed NMI could never be sent.
+- Reboot leaves a function alone from before the FLR write until the reset permits
+  configuration access again. Other assigned functions have bus mastering cleared
+  with command read-back and a retry if needed.
+- Global pages stay disabled. A CPU entering with LA57 enabled fails explicitly.
+- A startup that reports a difference has already switched to the permanent root.
+  A startup that is given up keeps all five startup frames reserved until reboot.
+- No dependency was added.
+
+### Checks
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  and `git diff --check` passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed both normally
+  and with `kernel/lint-all-cases` plus all kernel test features. The programs
+  passed the target-specific Clippy command in `tools/ci.sh`. ARM64 Clippy passed
+  for the UEFI loader and for the kernel with no feature, `qemu-test`,
+  `test-breakpoint`, and `test-panic`.
+- `cargo test -p pci -p acpi-tables -p cpu-state` passed 174 host tests.
+- `tools/build-image.sh --release` and
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel` passed.
+- With `AXIOM_NET_PORT=49881`, `tools/test-serial.sh cpu-start cpu-start-late cpu-start-no-frame cpu-data apic apic-pit boot panic double-fault exceptions smp-lock smp-holds smp-files delegate-end udev-reset udev-restart udev-stop udev-set udev-driver persist shell stop udev-negative` passed 23 cases over
+  60 boots.
+- With the same port, `tools/test-serial.sh --release cpu-start cpu-start-late cpu-start-no-frame cpu-data udev-restart boot` passed 6 cases over
+  23 boots.
+- `tools/test-serial.sh cpu-start cpu-start-late cpu-start-no-frame` passed
+  17 boots on the same port with 24 busy loops on 12 logical cores. The three startup
+  cases took 117 s in debug, 119 s in release, and 567 s
+  under load on QEMU 11.1.2 on macOS. The six added boots accounted for about
+  50.4 s in debug and 43.9 s in release, measured between serial-log writes.
+
+Hosted CI, real hardware, and ARM64 QEMU were outside these runs. Confirmation and
+user-thread scheduling on secondary CPUs have not started.
+
 ## M41 delegated process control, step 4a
 
 Complete. ABI 1.20 adds `process_create`, `process_end`, `process_exit_info`,

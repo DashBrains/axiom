@@ -246,7 +246,7 @@ name.
 | The driver unmaps or protects the range, or closes the memory handle | None. The pin holds a reference to the object. |
 | The driver ends, or the device is stopped | Released by the last step of the teardown |
 | The reset is not confirmed | None. The device is stuck, and the pin stays until a later reset is confirmed, also if no handle is left. |
-| The machine restarts or powers off | The kernel first turns bus mastering off for every assigned device. It leaves a device alone that has not answered since the start of its reset. The first step of that reset has turned bus mastering off already. |
+| The machine restarts or powers off | On reboot the kernel stops the other CPUs, then turns bus mastering off for every assigned device. It reads the registry's published decision without taking `PCI`. It leaves a device alone in its reset silence since the first step already turned bus mastering off. |
 
 **There is no unpin call yet.** Without an IOMMU the kernel cannot check that the device has
 finished with one buffer, only that the whole device is reset. A driver pins its buffers once and
@@ -342,12 +342,12 @@ taken, because the device could not use it: the entry was masked before the firs
 was written. The kernel reads the mask back first, and if the device has not kept it, writes no word. A
 stuck device keeps its vectors. A device has at most 8.
 
-**Several CPUs** add three things and change no call. The handler and the calls share a lock for
-each source, always taken with interrupts masked and with no lock after it. The handler raises the
-count and then wakes one idle CPU, as [ADR 0062](0062-several-cpus.md) says for every wake. Any CPU
-can take the waiting thread, so no CPU has to be found for it. The CPU that the messages named checks
-its own controller before a vector is free. The first two are built, and the last one holds because
-the kernel thread runs on that CPU.
+The handler and the calls share a lock for each source. They always take it with interrupts
+masked and take no lock inside it. The handler raises the count and wakes an idle scheduler
+CPU as specified in [ADR 0062](0062-several-cpus.md). The boot CPU is the only scheduler
+CPU and the destination for device interrupts. It checks its controller before a vector is free.
+Wait rounds read the assignment identity and state from one atomic value before looking at
+the source. The kernel thread reads reset deadlines without taking `PCI`.
 
 ## Ports
 

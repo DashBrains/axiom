@@ -145,6 +145,12 @@ uses both modes. An assigned device can have up to 8 MSI-X messages, and their
 vectors are used again after its reset. The block and network drivers of the
 kernel poll for completions. The disk driver of a test case is a program and sleeps until its
 interrupt.
+
+The boot CPU and secondaries use the same defined control-register settings. Secondary
+CPUs validate their local APIC version before configuring it. On reboot the kernel holds
+the disk turn through reset and reads the published device state to shut down DMA without
+taking the PCI lock. See [ADR 0062](adr/0062-several-cpus.md).
+
 [x86-64 interrupt design](adr/0055-x86-64-interrupts-and-acpi.md)
 
 The first ARM64 kernel uses its own UEFI loader, an interim EL1 handoff, and
@@ -881,11 +887,12 @@ Axiom begins with a small collection of explicit scheduling classes.
 | Background | Low-priority maintenance |
 | Idle | Opportunistic workloads |
 
-The scheduler supports multiple CPU cores and CPU affinity. Today it runs on one core. These parts
-are ready for up to 8: its data and its switch, the copies of user memory, the changes of page tables,
-the end of a process beside the calls of its threads, the file turns, and the console input. NUMA awareness and
-priority inheritance are goals without a planned release. Axiom promises no hard real-time guarantee
-before one is proven.
+The x86-64 kernel starts up to eight CPUs. Secondary CPUs use their own stacks, page-table
+root records and local timers, then idle. The boot CPU runs all scheduled threads and advances
+the clock. Scheduling user threads on other CPUs and CPU affinity are future work. The
+design also covers user memory copies, page-table changes, process teardown, file turns,
+and console input with several CPUs. NUMA awareness and priority inheritance are goals
+without a planned release. Axiom promises no hard real-time guarantee before one is proven.
 
 The kernel starts with one lock around its shared state. That lock is never
 held across a blocking path, a page fault, a wait for a pager, or a wait for

@@ -89,6 +89,7 @@ fn push(byte: u8) {
     feature = "test-threads",
     feature = "test-smp-files",
     feature = "test-smp-holds",
+    feature = "test-cpu-start",
     feature = "test-smp-ipc"
 ))]
 pub(crate) fn inject_input(bytes: &[u8]) {

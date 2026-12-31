@@ -267,6 +267,17 @@ pub fn stop_bus_master(config: &mut impl ConfigSpace, address: Address) {
     set_command(config, address, bits & !COMMAND_BUS_MASTER);
 }
 
+/// Turns off bus mastering before reboot, reads back the command register to
+/// complete the access, and retries once if the device still has it enabled.
+pub fn stop_bus_master_for_reboot(config: &mut impl ConfigSpace, address: Address) {
+    stop_bus_master(config, address);
+    let bits = command(config, address);
+    if bits & COMMAND_BUS_MASTER != 0 {
+        set_command(config, address, bits & !COMMAND_BUS_MASTER);
+        command(config, address);
+    }
+}
+
 /// A decoded base address register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bar {

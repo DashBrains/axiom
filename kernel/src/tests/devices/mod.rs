@@ -35,7 +35,7 @@ mod pins;
 mod registers;
 #[cfg(feature = "test-udev-reset")]
 pub(super) mod reset;
-#[cfg(feature = "test-udev-restart")]
+#[cfg(any(feature = "test-udev-restart", feature = "test-cpu-start"))]
 pub(super) mod restart;
 #[cfg(feature = "test-udev-set")]
 mod set_ends;
@@ -68,6 +68,7 @@ const COMMAND: u8 = 0x04;
     feature = "test-udev-blk",
     feature = "test-udev-negative",
     feature = "test-udev-restart",
+    feature = "test-cpu-start",
     feature = "test-udev-set",
     feature = "test-udev-stop"
 ))]

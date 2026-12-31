@@ -12,10 +12,11 @@ interval timer (PIT) that [ADR 0034](0034-architecture-boundary-and-kernel-execu
 replaced". The tick stays 1/100 second. No system call, right, or error code changes.
 
 It supports UEFI machines with an XSDT, a local APIC in xAPIC mode, and a usable route for COM1.
+The MADT also supplies up to seven secondary CPUs, which the kernel starts and leaves idle
+as described in [ADR 0062](0062-several-cpus.md).
 
 | Later work | What it adds |
 | --- | --- |
-| Early SMP | Processor entries of the MADT, interrupts between CPUs |
 | User-space device access | Interrupt objects, message interrupts for drivers, reuse of vectors |
 | Waits and clocks | Clock resolution, the unit of timeouts, see [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md) |
 | IOMMU record | DMAR table, interrupt remapping, x2APIC |
@@ -55,7 +56,7 @@ scans for it. `BootData` gets the field `acpi_root: Option<u64>`, which ARM64 ca
 | RSDP | 20 bytes, then the declared length | Signature and first checksum, then revision 2 or later, declared length 36 to 4,096, and the second checksum over it. The XSDT address is not 0. |
 | Every other table | 36-byte header, then the whole table | Signature, length up to 64 KiB, and checksum over the length of the copied table. The copied header must equal the first one. |
 | XSDT | Entries as little-endian bytes, 4-byte aligned in QEMU | Length 36 plus a multiple of 8, at most 128 entries |
-| MADT (`APIC`), at least 44 bytes | Type 1 (I/O APIC), 12 bytes. Type 2 (override), 10 bytes. | An entry has at least 2 bytes and ends inside the table. Types 1 and 2 have exactly their length. At most 8 of type 1, with nonzero, page-aligned, distinct addresses and distinct bases. At most 16 of type 2, with bus 0 and one for each source. Other types are skipped by length. |
+| MADT (`APIC`), at least 44 bytes | Type 0 (local APIC), 8 bytes. Type 1 (I/O APIC), 12 bytes. Type 2 (override), 10 bytes. Type 9 (local x2APIC), 16 bytes. | An entry has at least 2 bytes and ends inside the table. Each read type has exactly its length. Processor entries contribute enabled, distinct IDs below 255 in table order. At most 8 I/O APICs, with nonzero, page-aligned, distinct addresses and distinct bases. At most 16 overrides, with bus 0 and one for each source. Other types are skipped by length. |
 | FADT (`FACP`), at least 116 bytes | Flags at 112, timer port at 76 and its length at 91, extended address at 208 | See "Reference clock". A field counts only if the length covers it. |
 | MCFG, at least 44 bytes | Records of 16 bytes: base, segment, first and last bus | At most 16 records and no rest. First bus not above the last, no overlap in a segment, and `base + ((last + 1) << 20)` fits. Parsed and host-tested only. |
 
@@ -98,7 +99,8 @@ the 8-bit register index ends there. The interrupt ranges of two I/O APICs must 
 | 49 to 127, 129 to 239 | Message interrupts |
 | 128 | The system call gate |
 | 240, 241 | Local timer, local APIC error |
-| 242 to 254 | Kept for interrupts between CPUs. 254 fills masked entries. |
+| 242 | Nudge between CPUs |
+| 243 to 254 | Reserved. 254 fills masked entries. |
 | 255 | Spurious |
 
 ## Takeover at boot
@@ -302,9 +304,8 @@ New calls into common code, all in step 1 or step 12 with interrupts off: `memor
 
 - Boot depends on correct ACPI tables. Calibration adds at least 60 ms. Twelve windows take about 250 ms,
   and twice that if both sources need them.
-- These choices assume one CPU, and early SMP changes them: every timer interrupt advances the tick, only
-  the boot CPU's APIC is set up, the I/O APIC's index register has no lock, and all interrupts go to the
-  boot CPU.
+- Every started CPU sets up its local APIC and timer. Only the boot CPU advances the clock.
+  The kernel programs the I/O APIC during boot and routes device interrupts to the boot CPU.
 - [ADR 0047](0047-kernel-architecture-interface.md) gives this work the bound on serial output. The
   framebuffer change already brings it, so nothing is added here.
 
