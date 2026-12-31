@@ -803,7 +803,11 @@ pub(crate) fn take_pin(address: pci::Address) -> Option<Pin> {
 
 /// The source of an entry that has a vector, and whether the entry is masked in the table,
 /// which answers while the device runs (test kernels).
-#[cfg(any(feature = "test-udev-blk", feature = "test-udev-negative"))]
+#[cfg(any(
+    feature = "test-udev-blk",
+    feature = "test-udev-negative",
+    feature = "test-udev-set"
+))]
 pub(crate) fn interrupt_entry(
     address: pci::Address,
     entry: u16,

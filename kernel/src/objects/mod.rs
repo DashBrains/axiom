@@ -43,6 +43,7 @@ use word::WordWait;
 pub(crate) mod address_space;
 pub(crate) mod conditions;
 pub(crate) mod device;
+pub(crate) mod interrupt_entries;
 pub(crate) mod memory_object;
 pub(crate) mod page_fault;
 pub(crate) mod reaper;
@@ -152,6 +153,7 @@ pub(crate) enum Object {
             feature = "test-udev-reset",
             feature = "test-udev-negative",
             feature = "test-udev-restart",
+            feature = "test-udev-set",
             feature = "test-udev-stop"
         )),
         expect(dead_code, reason = "only test images hand it out")
@@ -398,6 +400,8 @@ impl Object {
             }
             Self::Channel(endpoint) => Some(endpoint.watchers()),
             Self::NetDevice(watchers) => Some(watchers),
+            Self::Device(device) => Some(&mut device.watchers),
+            Self::Interrupt(interrupt) => Some(&mut interrupt.watchers),
             Self::Console
             | Self::KernelTask
             | Self::Heap
@@ -406,9 +410,7 @@ impl Object {
             | Self::File(_)
             | Self::Directory(_)
             | Self::WaitSet(_)
-            | Self::DevicesRoot
-            | Self::Device(_)
-            | Self::Interrupt(_) => None,
+            | Self::DevicesRoot => None,
         }
     }
 
@@ -1009,7 +1011,8 @@ pub(crate) fn release_handle(reference: HandleRef) -> Option<Ending> {
 }
 
 /// Destroys an object and a queue, and all that they kept alive. Destruction
-/// runs outside `OBJECTS` (O3) and never gives up the CPU. `ending` is the process
+/// runs outside `OBJECTS` (O3). A file or directory release can wait for the disk turn.
+/// `ending` is the process
 /// whose teardown this is, if it is one.
 #[inline(never)]
 fn release_all((object, queue): (Option<Object>, Option<NativeQueue>), ending: Option<ObjectId>) {

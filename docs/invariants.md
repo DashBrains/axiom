@@ -240,7 +240,8 @@ cited below.
     `MEMORY` to map BARs, to set up messages, and to check a page range. It is held over the lock of
     an interrupt source when an interrupt is made or closed, when a use ends, and when the vectors
     come back. `interrupt_wait` holds `OBJECTS`, takes `PCI` for the state of the device, and takes
-    the lock of the source after it has released `PCI`.
+    the lock of the source after it has released `PCI`. So does each look at an interrupt that a wait
+    set watches, in `wait_set_add`, `wait_set_change`, and `wait_set_wait`.
   - The file system and block driver share the disk turn (V5). A thread waits for
     a turn with no lock held. `NET` is taken alone or after `OBJECTS` (D6).
 
@@ -265,8 +266,8 @@ cited below.
     before the scheduler can switch.
   - The COM1 handler (vector 48) moves at most 32 received bytes into the
     lock-free input ring, sets the wake flag, wakes one idle CPU, and sends EOI (C1).
-  - A message vector that a device has had counts the delivery, wakes the executor and one
-    idle CPU, and sends EOI. For the source of a program it also masks the entry at the
+  - A message vector that a device has had counts the delivery, sets the bit of its source for wait
+    sets (W3), wakes the executor and one idle CPU, and sends EOI. For the source of a program it also masks the entry at the
     second delivery without an acknowledgment. That is one write to the MSI-X table through
     the kernel's mapping. The handler reads nothing from a device and touches no
     configuration space.
@@ -318,12 +319,14 @@ cited below.
     wakes one more, because there can be more work than it takes.
   - Work for the kernel thread leaves the bit of the boot CPU set, because only that CPU can
     do it. Such work is a stopped thread, an ended process, a closed wait set, a device
-    that has to be reset or whose vectors have to come back, and a kernel wake.
-  - The handler of a message raises the count of its source first and then follows this order.
-    A CPU that looks for user threads checks that count as the condition of the wait (S6).
+    that has to be reset or whose vectors have to come back, a disk turn handed to
+    the kernel thread, and a kernel wake.
+  - The handler of a message raises the count of its source and sets its bit first, and then follows
+    this order. A CPU that looks for user threads checks either as the condition of a wait (S6).
   - The kernel thread is the idle context of the boot CPU, and all its waits follow these
     steps. It looks for the end of its own wait first, then for user threads, and then for
-    work of the reaper. The wake flag belongs to the idle step of the executor alone, which
+    work of the reaper. A wait for the disk turn omits the look for reaper work,
+    which can need the same turn. The wake flag belongs to the idle step of the executor alone, which
     reads and clears it in one operation. Every tick and every device interrupt of the boot
     CPU sets the flag, so another wait that looked at it would never halt.
   - The condition of such a wait does not take the kernel lock. Interrupts are off, the boot
@@ -664,7 +667,7 @@ the `abi`/`handle-table` host tests check these rules.
   `msg-negative`, `shm-negative`, `threads`, and `udev-negative` check it. The handle in the
   record of a wait set entry is checked in the same order, after the values of the record and,
   for a change, after the entry itself. The table is in ADR 0061, and `waitset` checks each row
-  and which of two rows wins.
+  and which of two rows wins. `udev-set` does so for devices and interrupts.
 - **U7 — A copy happens in the same hold of `OBJECTS` as its checks, and
   cannot fail.** A system call touches user memory only in rounds
   (`syscall::user_memory`).
@@ -936,8 +939,8 @@ and `handles` QEMU cases check these rules.
     settled, and those who wait for it wake.
   - A settled process has only its record. It is gone when no handle is left and
     every process that it dropped is gone.
-  - The ended processes get one step each in turn. The place of each walk is in the
-    process, so one with much to close holds up no other one.
+  - The ended processes get one step each in turn. The place of each walk is in
+    the process. A step that waits for the disk turn delays the next steps.
   - Whoever gives it work on another CPU nudges the boot CPU, where it runs (I4). It takes
     a stopped thread only when no CPU claims it (S4).
   - It releases at most one reference in each step. It allocates nothing and
@@ -966,8 +969,9 @@ and `handles` QEMU cases check these rules.
     has no link of its own.
   - After these steps, each turn gives every device that is due one short step of its
     withdrawal (D12) or its reset (D10). After a confirmed reset its pins go in the same turn, one
-    reference in each hold, until the tick count has changed (D14). So a slow device does not hold up the end of a
-    process, and `close` does not wait for a device.
+    reference in each hold, until the tick count has changed (D14). A reset waiting for a
+    device yields between steps. A reaper step waiting for the disk turn delays device work
+    and the settling of processes until the disk turn is granted and the step finishes.
   - Checked by the `delegate-end`, `last-close`, and `stop` cases, beside a device
     by `udev-reset`, as the driver of one by `udev-stop`, and with wait sets by `waitset`.
 - **O8. A thread takes a slot until it has stopped, and an object while it is
@@ -1090,7 +1094,8 @@ rules.
   frame it interrupted is at CPL 3. Kernel code, including every syscall and
   the kernel thread's tasks, runs until it gives up the CPU itself.
 - **S2 — Nothing gives up the CPU holding a lock.** Threads switch only in `yield`,
-  `sleep`, a syscall that waits for an event or for an absent page, a syscall between
+  `sleep`, a syscall that waits for an event or for an absent page, a wait for a
+  file or disk turn (including object destruction), a syscall between
   two groups of the pages it clears, maps, protects, or unmaps (G2, G4), a page fault
   that waits for a change (U8), the stop of a thread at its return to user mode (S4),
   timer preemption of ring 3, and the kernel thread's idle step or kernel waits. None
@@ -1104,9 +1109,10 @@ rules.
 - **S3 — The kernel thread always gets a turn.** It is ready whenever it is
   not running, so every round-robin cycle of the boot CPU reaches it: it waits at most one
   tick per ready user thread, which is 320 ms beside 32 busy ones. It runs user
-  threads only from its idle step and kernel waits. The reaper runs in the same
-  turn, after the user threads. It gives them the CPU again after the step in
-  which a tick has come. O7 names the steps that can take longer.
+  threads only from its idle step and kernel waits. The reaper runs after user
+  threads in the idle step and in waits for a process or the reaper. A wait for
+  the disk runs user threads alone. The reaper gives user threads the CPU again
+  after the step in which a tick has come. O7 names the steps that can take longer.
 - **S4 — A thread stops in one place, and never frees its own stack.** Whatever
   ends a thread only sets its mark, and an atomic copy of it that the thread reads without
   a lock. A mark interrupts the CPU that claims the thread, or acts as a wake if none does.
@@ -1145,8 +1151,8 @@ rules.
     no registrations.
   - The thread parks without a lock (`Block`). It goes on if it was woken, if it
     is marked, or if the condition of its `Block` holds: input is there, the source of an
-    interrupt has counted more messages than the thread has seen, or the
-    tick has come. The hold that chooses the next thread looks at all three first, and
+    interrupt has counted more messages than the thread has seen, a source of its wait set has
+    its bit set, or the tick has come. The hold that chooses the next thread looks at all of them first, and
     the thread goes on without a switch if one is true. So an event between the check and
     the park is kept. The scheduler looks at them again in the last step of the switch, and
     whenever it chooses a thread.
@@ -1180,6 +1186,7 @@ rules.
     case (0 switch-ins over 20 quiet ticks), the `ipc` case (0 over 10), and the
     `stop` case (registrations, early wakes, and events just before the park).
     `waitset` does the same for sets, and counts the rounds of a thread that has nothing to do.
+    `udev-set` does it for sets with interrupts, and `smp-ipc` for a message in the last step of the switch.
     The `msg-call` case checks the delivery after the deadline, and `udev-reset` the
     wait for a device with two threads, a close, and a kill. `udev-blk` sends a message
     just before the park of `interrupt_wait`, and ends that wait by a stop, a close, and the end
@@ -1245,6 +1252,16 @@ rules.
     in the steps after the hold that withdraws the rights, and before the process is settled
     (O7). The end of an old channel does it when the object is destroyed. Whoever looks
     before that sees the loss.
+  - An interrupt handler cannot do this, because it takes no kernel lock (I3). It raises the count
+    of its source and then sets the bit of the source (`arch::x86_64::interrupt_signals`). A set has
+    the sources of its interrupts, also of paused entries, and a thread that waits on it goes on if
+    one of their bits is set (S6). A round takes the bits first, each word of them in one atomic operation, and puts the
+    entries behind them on the ready list as a change does. It looks at the counts only after
+    that. So a message that this round does not count sets its bit again.
+  - The hold that adds or removes a source wakes the threads of the set, so that none waits with the
+    old ones.
+  - An interrupt has one entry at most, and none while a thread waits in `interrupt_wait`. With an
+    entry, that call only acknowledges. So a bit that one round takes is missing nowhere else.
   - The network device gives no signal. A set that watches it looks at it in each round, and
     its thread parks for one tick at most.
   - A timer gives no signal either. The set has its timers in a heap by deadline, and a thread
@@ -1256,6 +1273,8 @@ rules.
     because it keeps its address space until then (O7), and only 32 of these exist.
 - **W4. A wait on a set looks only at entries on the ready list, at timers that are due,
   and at the network device.**
+  - A round first moves the entries whose interrupts have a bit set to the back of the ready list.
+    These are 190 at most, one for each vector, and this move does not count as a look.
   - A round moves the timers that are due to the back of the ready list, in the order of
     their deadlines. A timer is in the heap or on the list, and never in both. It gets its
     count and its next time in the hold that reports it. So it moves once before each
@@ -1275,7 +1294,7 @@ rules.
     cannot be supplied, the events stay.
   - A wait looks at no entry and moves no timer while a range with the event array is
     changing (U7).
-  - W2 to W4 are checked by the `waitset` and `timers` cases and the host tests of
+  - W2 to W4 are checked by the `waitset`, `timers`, and `udev-set` cases and the host tests of
     `wait-set`.
 - **S8. A call belongs to its thread, and not to its process.** Several threads
   of one process can be inside calls at once. One CPU runs, and only ring 3 is
@@ -1989,9 +2008,13 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
   - The object names the device object and the source of the entry, and keeps neither. The source
     belongs to it only while the device runs for the same device object. Every use of the
     source checks that in a hold of `OBJECTS`, in which the device cannot stop.
+  - The hold that stops the device takes the source out of the wait set of the interrupt. The entry
+    stays, and reports the end with the value 0. The next `interrupt_create` that gets the source starts with
+    the count 0 and clears the bit, under the lock of the source. So no message of one use is an
+    event of another one.
   - The count of a source only grows while its object exists. `interrupt_wait` acknowledges what
     the driver has seen and returns when the count is higher. The scheduler checks the count
-    itself (S6), so no wake can come too early.
+    itself (S6), so no wake can come too early. An event of a wait set acknowledges nothing.
   - The handler masks an entry at the second message without an acknowledgment. The
     acknowledged count, the flag, and the mask word change in one hold of the lock of the
     source, with interrupts off (I3). So the flag and the word never disagree while the source has its
@@ -2004,7 +2027,7 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     keeps its state until then. A stuck device keeps its vectors.
   - The MSI-X table is never mapped into a program (D12). Without interrupt remapping a device can
     still send any message as a write to memory (D11).
-  - Checked by the `udev-blk`, `udev-negative`, and `apic` cases, and by the host tests of `pci` for
+  - Checked by the `udev-blk`, `udev-set`, `udev-negative`, and `apic` cases, and by the host tests of `pci` for
     the writes to the table.
 - **D14. No frame that a driver has pinned gets another owner before the reset of the device is
   confirmed and its fence is over (ADR 0060).**

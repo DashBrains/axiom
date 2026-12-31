@@ -680,6 +680,13 @@ was late gets one event with the number of times it missed, and the interval
 does not shift. Timers and channels take turns, so neither can hold up the other.
 [Timers](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#timers)
 
+A driver adds its device and the interrupts of the device to the same set as its clients. An event of an
+interrupt has the count of its messages and comes again until the driver has acknowledged that count.
+Once the use of the device has ended, the event has the count 0. A device has an event when its reset is over
+and the memory that it had pinned has been given back. One that does not confirm its reset is stuck. It has
+an event too, and keeps that memory.
+[Interrupts](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#interrupts)
+
 ABI 1.6 adds `channel_call` for request and reply protocols. The kernel
 reserves reply memory and handle slots before it queues the request.
 It assigns a request ID and restores the caller's ID on delivery. The

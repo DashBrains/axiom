@@ -3,10 +3,9 @@
 //! through `File` and `Directory` handles. Everything above them speaks the
 //! `vfs::FileSystem` node protocol, so they can move behind IPC later.
 //!
-//! - **Durability:** writes reach the device before the syscall
-//!   returns; `sync` (a syscall, the last close of a written description,
-//!   every namespace change on the disk, and the shell's `reboot`) flushes
-//!   the device and marks the volume cleanly unmounted.
+//! - **Durability:** writes reach the device before the syscall returns.
+//!   Explicit sync, the last close of a written description, namespace changes,
+//!   standalone truncate, an undone changing open, and reboot sync the volume.
 //! - **Turns:** an open file's turn comes before the namespace and disk turn.
 //!   Interrupt, exception, and panic paths use neither.
 

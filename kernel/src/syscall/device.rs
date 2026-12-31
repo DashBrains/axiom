@@ -311,19 +311,21 @@ pub(super) fn create_interrupt(
 
 /// `interrupt_wait(interrupt, seen, deadline)`: acknowledges `seen` messages and returns the
 /// number of messages once it is higher. That number is reported even if the deadline has
-/// passed. Every round acknowledges, which changes nothing after the first one.
+/// passed. Every round acknowledges, which changes nothing after the first one. With the
+/// deadline 0 the call only acknowledges, also beside an entry of a wait set.
 pub(super) fn wait_for_interrupt(
     caller: ObjectId,
     [interrupt, seen, deadline]: [u64; 3],
 ) -> Result<u64, CallError> {
     let handle = user_handle(interrupt)?;
+    let waits = deadline != 0;
     let deadline = tick_of_deadline(deadline);
 
     complete(caller, |round| {
         let id = round
             .handles
             .get(handle, Access::new(ObjectKind::Interrupt, Rights::READ))?;
-        let (deliveries, source) = device::acknowledge(round.arena, id, seen)?;
+        let (deliveries, source) = device::acknowledge(round.arena, id, (seen, waits))?;
         if deliveries > seen {
             return Ok(deliveries);
         }

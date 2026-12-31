@@ -13,7 +13,9 @@ pub struct Conditions(u32);
 
 impl Conditions {
     /// A channel has a message, or its other end has no writer left. In a wait
-    /// set also: the network device has a frame. Needs `READ`.
+    /// set also: the network device has a frame, and an interrupt has counted more
+    /// than its driver has acknowledged, or its device is not running any more.
+    /// Needs `READ`.
     pub const READABLE: Self = Self(1);
     /// The queue at the other end of a channel has room, or that end has no
     /// reader left. Needs `WRITE`.

@@ -12,13 +12,13 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use abi::{Handle, Rights, syscall, version};
+use abi::{AxiomError, Handle, Rights, syscall, version};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use cpu_state::{CpuIndex, MAX_CPUS, PerCpu};
 
-use crate::arch::testing;
 use crate::arch::testing::programs::Program;
+use crate::arch::{self, testing};
 use crate::process::usermode::UserContext;
 use crate::scheduler::{self, Block, ThreadEnd, ThreadSet, ThreadState, task};
 use crate::synchronization::{Lock, LockName};
@@ -261,12 +261,13 @@ fn wake(slot: usize) {
 /// A thread leaves the CPU while something happens to it.
 fn switches(c: &mut Checks) {
     let mut bench = Bench::new();
-    let [mut thread, mut marked, mut last] = [(); 3].map(|()| bench.proxy.sibling());
+    let [mut thread, mut marked, mut last, mut waiting] = [(); 4].map(|()| bench.proxy.sibling());
     marked_before_first_turn(c, &mut bench.proxy);
     bench.silence();
     for idle in [&mut marked, &mut last] {
         bench.park(idle);
     }
+    let set = park_at_set(&mut waiting);
 
     testing::with_timer_stopped(|| {
         byte_in_the_window(c, &bench, &mut thread);
@@ -275,6 +276,7 @@ fn switches(c: &mut Checks) {
         three_threads_at_once(c, [thread.slot, marked.slot, last.slot]);
         kernel_thread_leaves(c, thread.slot);
         woken_in_the_window(c, thread.slot);
+        message_in_the_window(c, &bench, (waiting.slot, set));
         marked_in_the_window(c, marked.slot);
         stops_in_the_window(c, last.slot);
     });
@@ -423,6 +425,56 @@ fn woken_in_the_window(c: &mut Checks, slot: usize) {
         (window, scheduler::switch_ins(slot) - before),
         ((None, Some(slot), 1), 2),
     );
+}
+
+/// Lets `thread` wait without end on a set of its own, and returns the handle of the set.
+fn park_at_set(thread: &mut Sibling) -> Handle {
+    let set = thread.call(syscall::WAIT_SET_CREATE, [1, 0, 0, 0, 0]);
+    let set = set.expect("a wait set");
+    thread.post(
+        syscall::WAIT_SET_WAIT,
+        [set, DATA, 1, abi::channel::FOREVER, 0],
+    );
+    until(|| waits_on_set(scheduler::state(thread.slot)));
+    Handle::from_raw(u32::try_from(set).expect("a handle"))
+}
+
+const fn waits_on_set(state: ThreadState) -> bool {
+    matches!(state, ThreadState::Blocked(Block::Set { .. }))
+}
+
+/// A message of a device wakes no thread, so the last step has to look at the sources of
+/// the set. This one has no entry for the source. So the round finds nothing, and the
+/// thread waits again.
+fn message_in_the_window(c: &mut Checks, bench: &Bench, (slot, set): (usize, Handle)) {
+    let vector = arch::message_interrupt().expect("a free vector");
+    let source = vector.source();
+    let process = process::object_id(bench.proxy.process()).expect("its process");
+    let watched = objects::with_objects(|arena, _| {
+        let id = process::with_handles_taken(arena, process, |_, handles| {
+            handles.resolve(set).map(|(_, _, id)| id)
+        })?;
+        let set = arena.get_mut(id).expect("the set").as_wait_set_mut()?;
+        Ok::<_, AxiomError>(set.sources.insert(source))
+    });
+
+    // This wake gives it the turn in which it parks with the new source.
+    wake(slot);
+    let before = scheduler::switch_ins(slot);
+    let window = in_window(slot, waits_on_set, move || testing::count_message(source));
+    turn();
+    c.check("so does one that waits on a set with the source of a message")
+        .equals(
+            (
+                watched,
+                window,
+                scheduler::switch_ins(slot) - before,
+                waits_on_set(scheduler::state(slot)),
+                scheduler::next_on(other_cpu()),
+            ),
+            (Ok(true), (None, Some(slot), 1), 2, true, None),
+        );
+    vector.undo();
 }
 
 fn marked_in_the_window(c: &mut Checks, slot: usize) {

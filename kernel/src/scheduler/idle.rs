@@ -28,6 +28,8 @@ pub(crate) fn wake_one_cpu() {
 pub(crate) fn work_for_kernel_thread() {
     #[cfg(feature = "test-smp-ipc")]
     crate::tests::smp_ipc::has_kernel_work();
+    #[cfg(feature = "test-smp-files")]
+    crate::tests::smp_files::has_kernel_work();
 
     if arch::cpu_index() != CpuIndex::BOOT {
         nudge_kernel_thread();

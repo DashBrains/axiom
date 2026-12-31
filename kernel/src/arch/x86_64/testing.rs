@@ -44,6 +44,19 @@ pub(crate) fn send_message(source: super::message_interrupts::InterruptSource) {
     super::interrupts::send_to_self(source.vector());
 }
 
+/// Counts a message of a device source, as the handler of another CPU would. It wakes
+/// nobody.
+#[cfg(any(feature = "test-smp-ipc", feature = "test-udev-set"))]
+pub(crate) fn count_message(source: super::message_interrupts::InterruptSource) {
+    let had_interrupts = super::interrupts_enabled();
+    super::disable_interrupts();
+    let is_known = super::message_interrupts::deliver(source.vector());
+    if had_interrupts {
+        super::enable_interrupts();
+    }
+    assert!(is_known, "a device has the vector");
+}
+
 /// An interrupt that ends a halt, and whose handler wakes nobody.
 #[cfg(feature = "test-smp-ipc")]
 pub(crate) fn interrupt_self() {
@@ -57,7 +70,7 @@ pub(crate) fn serial_interrupt() {
 }
 
 /// Runs `work` without timer interrupts. The one before it can be pending no more.
-#[cfg(feature = "test-smp-ipc")]
+#[cfg(any(feature = "test-smp-files", feature = "test-smp-ipc"))]
 pub(crate) fn with_timer_stopped<R>(work: impl FnOnce() -> R) -> R {
     super::interrupts::stop_timer();
     let result = work();

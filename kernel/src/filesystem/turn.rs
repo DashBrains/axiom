@@ -263,7 +263,8 @@ impl Drop for DiskBorrow {
 }
 
 // SAFETY: only the running slot that owns the disk accesses the cell. The
-// release and acquire of its owner order accesses across handovers.
+// release and acquire of its owner order accesses across handovers. When more
+// CPUs start, their idle slot values must differ from every possible disk owner.
 unsafe impl<T: Send> Sync for DiskState<T> {}
 
 impl<T> DiskState<T> {

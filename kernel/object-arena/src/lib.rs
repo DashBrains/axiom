@@ -63,6 +63,7 @@ impl ObjectId {
 
 /// A vacant slot set aside for one insertion. Only the reserving arena can
 /// fill or cancel it.
+#[must_use = "fill or cancel the arena reservation"]
 pub struct Reservation(ObjectId);
 
 /// Arena failures.

@@ -113,6 +113,19 @@ impl Event {
             None
         }
     }
+
+    /// How many deliveries an interrupt has counted. Give the number to
+    /// [`interrupt_wait`](crate::interrupt_wait) after the work. 0 for a timer, for every
+    /// other object, and for an interrupt whose device is not running any more. The next
+    /// `interrupt_wait` returns `NotFound` then. Remove the entry or close the interrupt,
+    /// because from then on every wait reports it and returns at once.
+    pub const fn deliveries(&self) -> u64 {
+        if self.0.conditions == TIMER {
+            0
+        } else {
+            self.0.value
+        }
+    }
 }
 
 impl WaitSet {
@@ -137,13 +150,18 @@ impl WaitSet {
     /// The entry goes without an event when the program closes or moves `object`,
     /// also if it has another handle to the same object.
     ///
+    /// An interrupt of a device has one entry at most. While it has one, only
+    /// [`interrupt_wait`](crate::interrupt_wait) with [`Deadline::PASSED`] works, which
+    /// acknowledges the deliveries of the last event.
+    ///
     /// # Errors
     ///
     /// `OutOfMemory` if the set is full, or if this program has
     /// [`OBJECT_ENTRIES`](abi::wait_set::OBJECT_ENTRIES) entries for the object
     /// already. `WrongKind` for an object without conditions, `Unsupported` for a
     /// condition that the object does not have, and `InvalidArgument` for the calling
-    /// thread itself.
+    /// thread itself. `Busy` for an interrupt that has an entry, or for which a thread
+    /// waits.
     pub fn add(&self, object: Handle, interest: Interest) -> Result<WaitEntry, AxiomError> {
         let set = self.handle.as_handle()?;
 
@@ -172,7 +190,7 @@ impl WaitSet {
     ///
     /// # Errors
     ///
-    /// The errors of [`add`](Self::add) except `OutOfMemory`, `InvalidArgument` for an
+    /// The errors of [`add`](Self::add) except `OutOfMemory` and `Busy`, `InvalidArgument` for an
     /// entry of another set, and `NotFound` if the entry is gone.
     pub fn change(&self, entry: WaitEntry, interest: Interest) -> Result<(), AxiomError> {
         change_record(

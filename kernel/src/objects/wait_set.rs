@@ -21,10 +21,11 @@ use abi::{AxiomError, Handle, ObjectKind};
 use alloc::boxed::Box;
 use handle_table::Access;
 use object_arena::ObjectId;
-use wait_set::{Set, Store, Watchers};
+use wait_set::{Set, Source, Store, Watch, Watchers};
 
 use super::wait::{self, CallError, Event};
-use super::{Object, ObjectArena, ProcessHandles, arena_error, drop_reference};
+use super::{Object, ObjectArena, ProcessHandles, arena_error, drop_reference, interrupt_entries};
+use crate::arch::SourceSet;
 use crate::ipc::calls::allocate_one;
 use crate::scheduler::{self, ThreadSet};
 use crate::synchronization::{Lock, LockName};
@@ -55,6 +56,8 @@ static CLOSED: Lock<Closed> = Lock::new(
 
 pub(crate) struct WaitSet {
     pub entries: Set,
+    /// The sources of its interrupts ([`interrupt_entries`]).
+    pub sources: SourceSet,
     /// Threads that wait for an event.
     pub waiters: ThreadSet,
     /// The next closed set.
@@ -63,6 +66,13 @@ pub(crate) struct WaitSet {
 
 /// The sets and the watched objects in the arena.
 pub(crate) struct Sets<'a>(pub &'a mut ObjectArena);
+
+impl Sets<'_> {
+    /// The sources that a thread watches while it waits on the set `id`.
+    pub(crate) fn sources(&mut self, id: ObjectId) -> SourceSet {
+        set_at(self.0, id).sources
+    }
+}
 
 impl Store for Sets<'_> {
     fn set(&mut self, id: ObjectId) -> &mut Set {
@@ -81,7 +91,7 @@ impl Store for Sets<'_> {
     }
 }
 
-fn set_at(arena: &mut ObjectArena, id: ObjectId) -> &mut WaitSet {
+pub(super) fn set_at(arena: &mut ObjectArena, id: ObjectId) -> &mut WaitSet {
     let Ok(set) = arena
         .get_mut(id)
         .map_err(arena_error)
@@ -113,6 +123,7 @@ pub(crate) fn create(
 
     let set = allocate_one(WaitSet {
         entries: Set::new(owner, capacity).map_err(|_| AxiomError::OutOfMemory)?,
+        sources: SourceSet::EMPTY,
         waiters: ThreadSet::EMPTY,
         next: None,
     })?;
@@ -130,6 +141,23 @@ pub(crate) fn create(
     Ok(handle)
 }
 
+/// Adds an entry for an object to the set `id` and returns its number. The second part of
+/// `armed` says whether one of its conditions holds now. `None` if the set is full.
+pub(crate) fn add(arena: &mut ObjectArena, id: ObjectId, armed: (Watch, bool)) -> Option<u64> {
+    let object = armed.0.object;
+    let number = wait_set::add(&mut Sets(arena), id, armed)?;
+    interrupt_entries::watch(arena, object);
+    Some(number)
+}
+
+/// Removes the entry `number` of the set `id`. `false` if there is none.
+pub(crate) fn remove(arena: &mut ObjectArena, (id, number): (ObjectId, u64)) -> bool {
+    if let Some(Source::Object(watch)) = set_at(arena, id).entries.source(number) {
+        interrupt_entries::unwatch(arena, watch.object);
+    }
+    wait_set::remove(&mut Sets(arena), (id, number))
+}
+
 /// Puts the entries that watch one of `conditions` of the object `id` on the ready
 /// lists of their sets. An object without a list has no entries.
 pub(super) fn signal(arena: &mut ObjectArena, id: ObjectId, conditions: Conditions) {
@@ -142,6 +170,8 @@ pub(super) fn signal(arena: &mut ObjectArena, id: ObjectId, conditions: Conditio
 /// this hold.
 pub(super) fn forget(arena: &mut ObjectArena, owner: ObjectId, (handle, id): (Handle, ObjectId)) {
     if has_entries(arena, id) {
+        // An interrupt has no second handle, so its entry goes.
+        interrupt_entries::unwatch(arena, id);
         wait_set::forget(&mut Sets(arena), owner, (handle, id));
     }
 }

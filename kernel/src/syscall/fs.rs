@@ -153,6 +153,8 @@ pub(super) fn write(
     let _turn = file.file_turn()?;
     let mut description = file.description()?;
     let count = with_fs(|fs| description.write(fs, data))?;
+    #[cfg(feature = "test-smp-files")]
+    crate::tests::smp_files::at(crate::tests::smp_files::Point::WriteData);
 
     file.store(description)?;
     Ok(count as u64)
@@ -303,7 +305,15 @@ pub(super) fn open(
         let path = buffer
             .get(..source.len())
             .ok_or(AxiomError::InvalidArgument)?;
-        filesystem::on_disk(|fs| vfs::open(fs, Location::new(base.node(), path), options))
+        filesystem::on_disk(|fs| {
+            let opened = vfs::open(fs, Location::new(base.node(), path), options);
+            if changes_volume && opened.is_err() {
+                // FAT32 can clear its clean flag before refusing a change.
+                // The caller gets the original error even if sync fails too.
+                filesystem::sync_volume(fs).ok();
+            }
+            opened
+        })
     });
     let (node, kind) = match opened {
         Ok(opened) => opened,
@@ -365,6 +375,7 @@ pub(super) fn open(
 }
 
 /// Slot tokens live from the last validation round to the disk result.
+#[must_use = "fill or cancel both open reservations"]
 struct OpenSlots {
     object: Reservation,
     handle: Handle,
@@ -456,7 +467,7 @@ pub(super) fn seek(
 
     let _turn = file_ref.file_turn()?;
     let mut description = file_ref.description()?;
-    let offset = with_fs(|fs| description.seek(fs, seek))?;
+    let offset = description.seek_with_size(seek, |node| with_fs(|fs| Ok(fs.stat(node)?.size)))?;
 
     with_own_handles(process, |arena, handles| {
         let id = handles.get(handle, file(Rights::NONE))?;
@@ -473,12 +484,15 @@ pub(super) fn truncate(process: ObjectId, handle: u64, length: u64) -> Result<u6
     let _turn = file.file_turn()?;
     let mut description = file.description()?;
     with_fs(|fs| {
+        // A truncate that fails partway may already have changed the volume.
         description.mark_written();
         file.store(description)?;
-        fs.truncate(file.node(), length)?;
+        let changed = fs.truncate(file.node(), length);
         #[cfg(feature = "test-smp-files")]
-        crate::tests::smp_files::at(crate::tests::smp_files::Point::Changed);
-        fs.sync(file.node())
+        if changed.is_ok() {
+            crate::tests::smp_files::at(crate::tests::smp_files::Point::Changed);
+        }
+        changed.and(fs.sync(file.node()))
     })?;
     Ok(0)
 }
@@ -502,14 +516,15 @@ pub(super) fn sync(process: ObjectId, handle: u64) -> Result<u64, AxiomError> {
     with_fs(|fs| filesystem::sync_volume(fs)).map(|()| 0)
 }
 
-/// A namespace change is synced before its syscall returns; a failed one
-/// changed nothing, or left the volume degraded.
+/// Syncs after a namespace change attempt and reports the operation's error first.
 fn synced(change: impl FnOnce(&mut Namespace) -> Result<(), AxiomError>) -> Result<u64, CallError> {
     with_fs(|fs| {
-        change(fs)?;
+        let changed = change(fs);
         #[cfg(feature = "test-smp-files")]
-        crate::tests::smp_files::at(crate::tests::smp_files::Point::Changed);
-        filesystem::sync_volume(fs)
+        if changed.is_ok() {
+            crate::tests::smp_files::at(crate::tests::smp_files::Point::Changed);
+        }
+        changed.and(filesystem::sync_volume(fs))
     })?;
     Ok(0)
 }

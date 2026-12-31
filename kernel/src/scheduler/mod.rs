@@ -30,7 +30,7 @@ use cpu_state::Claims;
 use object_arena::ObjectId;
 
 use crate::arch::user::{self, UserEntry};
-use crate::arch::{InterruptSource, SaveArea};
+use crate::arch::{InterruptSource, SaveArea, SourceSet};
 use crate::process::usermode;
 use crate::synchronization::{self, Lock, LockName};
 use crate::{arch, console};
@@ -86,9 +86,9 @@ pub(crate) enum Block {
         seen: u64,
         deadline: u64,
     },
-    /// Until an entry of a wait set is ready, or the tick count reaches `deadline`
-    /// (`u64::MAX`: never).
-    Set { deadline: u64 },
+    /// Until an entry of a wait set is ready, one of `sources` has a message that no round
+    /// has seen, or the tick count reaches `deadline` (`u64::MAX`: never).
+    Set { deadline: u64, sources: SourceSet },
     /// Until a wake for a word chooses the thread or its mapping ends, or the
     /// tick count reaches `deadline` (`u64::MAX`: never).
     Word { deadline: u64 },
@@ -118,13 +118,13 @@ impl Block {
                 seen,
                 deadline,
             } => source.deliveries() > seen || clock::ticks() >= deadline,
+            Self::Set { deadline, sources } => sources.has_signal() || clock::ticks() >= deadline,
             Self::Until(deadline)
             | Self::Message { deadline }
             | Self::Process { deadline }
             | Self::PageUntil(deadline)
             | Self::Thread { deadline }
             | Self::Device { deadline }
-            | Self::Set { deadline }
             | Self::Word { deadline } => clock::ticks() >= deadline,
             Self::CleanupTurn { slot } => crate::filesystem::turn::owns_disk(slot),
             Self::Page | Self::Turn => false,
@@ -544,6 +544,7 @@ pub(crate) fn members(threads: ThreadSet) -> [Option<Member>; USER_THREADS] {
     feature = "test-msg-call",
     feature = "test-threads-negative",
     feature = "test-udev-negative",
+    feature = "test-udev-set",
     feature = "test-timers",
     feature = "test-waitset"
 ))]

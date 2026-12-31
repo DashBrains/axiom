@@ -7,6 +7,9 @@
 //!
 //! An entry with [`TIMER`] is a timer and names no object. A wait reports it once for
 //! all the times that it was due since its last report.
+//!
+//! An interrupt has one entry at most. An event of it does not acknowledge anything:
+//! `interrupt_wait` with the deadline 0 does.
 
 use crate::Rights;
 use crate::record::{Reader, Writer};
@@ -96,7 +99,9 @@ pub struct SetEvent {
     pub conditions: u32,
     /// 0.
     pub flags: u32,
-    /// How many times a timer was due since its last report. 0 for an object.
+    /// For a timer, how many times it was due since its last report. For an interrupt,
+    /// how many messages it has counted, and 0 once its device is not running any more.
+    /// 0 for every other object.
     pub value: u64,
 }
 

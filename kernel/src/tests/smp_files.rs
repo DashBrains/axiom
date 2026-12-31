@@ -5,7 +5,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use abi::fs::{CREATE, DIRECTORY, EXCLUSIVE, SEEK_SET, TRUNCATE};
+use abi::fs::{APPEND, CREATE, DIRECTORY, EXCLUSIVE, SEEK_CURRENT, SEEK_SET, TRUNCATE};
 use abi::{AxiomError, Handle, Rights, syscall, user};
 use alloc::boxed::Box;
 use handle_table::Access;
@@ -15,13 +15,14 @@ use super::checks::Checks;
 use super::hooks::{Fillers, has_stopped, is_waiting, resources, settles, warm_up};
 use super::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};
 use crate::arch::paging::PageChange;
+use crate::arch::testing::with_timer_stopped;
 use crate::console::{self, shell::ShellTask};
 use crate::filesystem;
 use crate::filesystem::turn::{Target, Turn, owns_disk};
 use crate::objects::{self, with_objects};
 use crate::process;
 use crate::scheduler::task::Executor;
-use crate::scheduler::{self, Block, ThreadEnd, ThreadState, clock};
+use crate::scheduler::{self, Block, ThreadEnd, ThreadState};
 use crate::synchronization::{Lock, LockName};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub(crate) enum Point {
     DiskQueued,
     DiskReleased,
     ReadData,
+    WriteData,
     OpenReserved,
     OpenPinned,
     Changed,
@@ -121,6 +123,9 @@ pub(super) fn run() {
 
     shared_writes(&mut checks);
     waiting_read(&mut checks);
+    append_and_seek(&mut checks);
+    marked_write(&mut checks);
+    closed_base(&mut checks);
     fifo(&mut checks);
     marked_closers(&mut checks);
     open_slots(&mut checks);
@@ -162,13 +167,22 @@ fn shared_writes(c: &mut Checks) {
     turns(|| first.is_done() && second.is_done());
     assert_eq!((first.finish(), second.finish()), (Ok(8), Ok(8)));
 
-    for number in 1..1_000u32 {
-        p.write(DATA, &line(number * 2));
-        p.write(other, &line(number * 2 + 1));
-        first.post(syscall::WRITE, [raw(file), DATA, 8, 0, 0]);
-        second.post(syscall::WRITE, [raw(file), other, 8, 0, 0]);
+    for start in (1..1_000u32).step_by(64) {
+        let end = (start + 64).min(1_000);
+        let even: alloc::vec::Vec<_> = (start..end).flat_map(|number| line(number * 2)).collect();
+        let odd: alloc::vec::Vec<_> = (start..end)
+            .flat_map(|number| line(number * 2 + 1))
+            .collect();
+        let written = u64::from(end - start) * 8;
+        p.write(DATA, &even);
+        p.write(other, &odd);
+        first.post(syscall::WRITE, [raw(file), DATA, written, 0, 0]);
+        second.post(syscall::WRITE, [raw(file), other, written, 0, 0]);
         turns(|| first.is_done() && second.is_done());
-        assert_eq!((first.finish(), second.finish()), (Ok(8), Ok(8)));
+        assert_eq!(
+            (first.finish(), second.finish()),
+            (Ok(written), Ok(written))
+        );
     }
 
     p.seek(file, 0, SEEK_SET).expect("rewind");
@@ -220,13 +234,103 @@ fn waiting_read(c: &mut Checks) {
     p.read(missing, &mut initial);
     c.check("the resumed read starts at the new position")
         .equals((first.finish(), initial), (Ok(1), *b"e"));
+
+    on(Point::ReadData, first.slot, move || {
+        space.change(missing, PageChange::Leave);
+    });
+    first.post(syscall::READ, [raw(file), missing, 1, 0, 0]);
+    turns(|| is_waiting(first.slot));
+    p.close(file).expect("close the waiting reader's handle");
+    space.change(missing, PageChange::Arrive);
+    turns(|| first.is_done());
+    c.check("the resumed read rechecks a closed handle")
+        .equals(first.finish(), Err(AxiomError::InvalidHandle));
+}
+
+fn append_and_seek(c: &mut Checks) {
+    let (mut p, root) = proxy();
+    let a = p
+        .open(root, "append", CREATE | APPEND | RW)
+        .expect("create append file");
+    let b = p
+        .open(root, "append", APPEND | RW)
+        .expect("another description");
+    let mut second = p.sibling();
+    let disk = Turn::take(Target::Disk).expect("disk turn");
+    second.post(syscall::SEEK, [raw(b), 7, SEEK_SET, 0, 0]);
+    turns(|| second.is_done());
+    let set = second.finish();
+    second.post(syscall::SEEK, [raw(b), 2, SEEK_CURRENT, 0, 0]);
+    turns(|| second.is_done());
+    c.check("set and current seeks finish with the disk turn held")
+        .equals((set, second.finish()), (Ok(7), Ok(9)));
+
+    p.write(DATA, b"ab");
+    let other = DATA + user::PAGE_SIZE;
+    p.write(other, b"cd");
+    p.post(syscall::WRITE, [raw(a), DATA, 2, 0, 0]);
+    blocked(p.slot(), Block::Turn);
+    second.post(syscall::WRITE, [raw(b), other, 2, 0, 0]);
+    blocked(second.slot, Block::Turn);
+    drop(disk);
+
+    turns(|| p.is_done() && second.is_done());
+    assert_eq!((p.finish(), second.finish()), (Ok(2), Ok(2)));
+    p.seek(a, 0, SEEK_SET).expect("rewind");
+    c.check("separate append descriptions use the end in disk turn order")
+        .equals(p.read_file(a, DATA, 4), Ok(b"abcd".to_vec()));
+    p.close(b).expect("close");
+    p.close(a).expect("close");
+    p.unlink(root, "append").expect("remove file");
+}
+
+fn marked_write(c: &mut Checks) {
+    let (mut p, root) = proxy();
+    let file = p.open(root, "disk/wrote.txt", CREATE | RW).expect("create");
+    p.close(file).expect("sync the create");
+    let file = p
+        .open(root, "disk/wrote.txt", RW)
+        .expect("open unwritten description");
+
+    let mut writer = p.sibling();
+    let slot = writer.slot;
+    on(Point::WriteData, slot, move || mark(slot));
+    p.write(DATA, b"w");
+    writer.post(syscall::WRITE, [raw(file), DATA, 1, 0, 0]);
+    turns(|| has_stopped(slot));
+    let position = p.seek(file, 0, SEEK_CURRENT);
+    p.close(file).expect("close the marked writer's file");
+    c.check("a marked writer stores its position and the last close syncs")
+        .equals((position, clean()), (Ok(1), true));
+    p.unlink(root, "disk/wrote.txt").expect("remove file");
+}
+
+fn closed_base(c: &mut Checks) {
+    let (mut p, root) = proxy();
+    p.mkdir(root, "open-base").expect("create directory");
+    let base = p.open(root, "open-base", DIRECTORY | RW).expect("base");
+    let mut opener = p.sibling();
+    let request = args(&mut p, base, ("child", CREATE | RW));
+    hold_at(Point::OpenPinned, opener.slot);
+    opener.post(syscall::OPEN, request);
+    turns(|| HELD.load(Ordering::Relaxed));
+    p.close(base).expect("close the base handle");
+    let_go();
+
+    turns(|| opener.is_done());
+    let handle = opener.finish().expect("open from the retained base");
+    let handle = Handle::from_raw(u32::try_from(handle).expect("valid handle"));
+    p.close(handle).expect("close the child");
+    c.check("open releases its retained base after the disk turn")
+        .equals(p.unlink(root, "open-base/child"), Ok(()));
+    p.rmdir(root, "open-base").expect("remove directory");
 }
 
 static HELD: AtomicBool = AtomicBool::new(false);
 
-fn hold_disk(slot: usize) {
+fn hold_at(point: Point, slot: usize) {
     HELD.store(false, Ordering::Relaxed);
-    on(Point::DiskAcquired, slot, || {
+    on(point, slot, || {
         HELD.store(true, Ordering::Relaxed);
         turns(|| !HELD.load(Ordering::Relaxed));
     });
@@ -237,6 +341,17 @@ fn let_go() {
 }
 
 static ORDER: AtomicUsize = AtomicUsize::new(0);
+static DISK_WAKE_FROM: AtomicUsize = AtomicUsize::new(usize::MAX);
+static DISK_WAKES: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts only the notification from the selected disk owner to the kernel thread.
+pub(crate) fn has_kernel_work() {
+    if scheduler::current_slot() == DISK_WAKE_FROM.load(Ordering::Relaxed)
+        && owns_disk(scheduler::USER_THREADS)
+    {
+        DISK_WAKES.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 fn order(n: usize) {
     assert_eq!(ORDER.fetch_add(1, Ordering::Relaxed), n, "disk turn order");
@@ -257,7 +372,7 @@ fn fifo(c: &mut Checks) {
     let kernel = scheduler::current_slot();
     let first = queued.first().expect("first waiter").slot;
     ORDER.store(0, Ordering::Relaxed);
-    hold_disk(owner.slot);
+    hold_at(Point::DiskAcquired, owner.slot);
     on(Point::DiskReleased, owner.slot, move || {
         assert!(
             owns_disk(first),
@@ -272,7 +387,10 @@ fn fifo(c: &mut Checks) {
     }
     on(Point::DiskAcquired, kernel, || order(2));
 
-    clock::with_ticks_paused(|| {
+    let last_user = queued.last().expect("last user waiter").slot;
+    DISK_WAKES.store(0, Ordering::Relaxed);
+    DISK_WAKE_FROM.store(last_user, Ordering::Relaxed);
+    with_timer_stopped(|| {
         owner.post(syscall::SYNC, sync_args(root));
         turns(|| HELD.load(Ordering::Relaxed));
         for waiter in &mut queued {
@@ -287,6 +405,9 @@ fn fifo(c: &mut Checks) {
             ended && owner.is_done()
         });
     });
+    DISK_WAKE_FROM.store(usize::MAX, Ordering::Relaxed);
+    c.check("handover tells the kernel thread it has work")
+        .equals(DISK_WAKES.load(Ordering::Relaxed), 1);
     c.check("the marked first waiter passes the turn on, before the old owner can retake it")
         .equals(ORDER.load(Ordering::Relaxed), 4);
     let [_, second, third] = &mut queued;
@@ -312,7 +433,7 @@ fn marked_closers(c: &mut Checks) {
     }
     let pins = filesystem::disk_usage().expect("mounted").pins;
 
-    hold_disk(owner.slot);
+    hold_at(Point::DiskAcquired, owner.slot);
     owner.post(syscall::SYNC, sync_args(root));
     turns(|| HELD.load(Ordering::Relaxed));
     front.post(syscall::SYNC, sync_args(root));
@@ -328,6 +449,14 @@ fn marked_closers(c: &mut Checks) {
             mark(slot);
         }
     }
+
+    let switches = |closer: &super::proxy::Sibling| scheduler::switch_ins(closer.slot);
+    let before = closers.each_ref().map(switches);
+    for _ in 0..3 {
+        scheduler::yield_now();
+    }
+    c.check("marked closers stay parked until the disk is handed over")
+        .equals(closers.each_ref().map(switches), before);
 
     let_go();
     turns(|| {
@@ -543,7 +672,7 @@ fn reboot_with_writes(mut c: Checks) -> ! {
     let late_slot = late.slot;
     p.write(DATA, b"before");
     p.write(PATH_B, b"after");
-    hold_disk(first.slot);
+    hold_at(Point::DiskAcquired, first.slot);
     first.post(syscall::WRITE, [raw(file), DATA, 6, 0, 0]);
     turns(|| HELD.load(Ordering::Relaxed));
 

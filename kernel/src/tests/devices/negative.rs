@@ -224,7 +224,7 @@ fn information(c: &mut Checks, disks: Disks) {
         [Ok(0), Err(MISSING), Err(MISSING)],
     );
 
-    let set = p.call(syscall::WAIT_SET_CREATE, [1, 0, 0, 0, 0]);
+    let set = p.call(syscall::WAIT_SET_CREATE, [2, 0, 0, 0, 0]);
     let set = set.expect("wait_set_create");
     let settled = Conditions::SETTLED.bits();
     let added = [(list, settled), (device, settled), (device, 0)].map(|(object, conditions)| {
@@ -236,9 +236,11 @@ fn information(c: &mut Checks, disks: Disks) {
         p.write(DATA, &entry.encode());
         p.call(syscall::WAIT_SET_ADD, [set, DATA, 0, 0, 0])
     });
-    let unsupported = Err(AxiomError::Unsupported);
-    c.check("no wait set watches a device yet, or ever the root")
-        .equals(added, [Err(KIND), unsupported, unsupported]);
+    c.check("a wait set watches a device, and never the root")
+        .equals(
+            added.map(|entry| entry.map(|_| ())),
+            [Err(KIND), Ok(()), Ok(())],
+        );
 
     c.check("an output that cannot be supplied").equals(
         [list, device].map(|source| info_without_page(&mut p, (source, 0), |_| ())),

@@ -30,6 +30,12 @@ impl Watchers {
     pub const fn is_empty(&self) -> bool {
         self.first.is_none()
     }
+
+    /// The set of the first entry. An object that the kernel gives only one entry has it
+    /// there.
+    pub fn first_set(&self) -> Option<ObjectId> {
+        self.first.map(|link| link.set)
+    }
 }
 
 /// An entry in the list of an object, which no timer is in.
