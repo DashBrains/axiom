@@ -1,0 +1,210 @@
+# ADR 0065: Performance gate
+
+- Status: proposed
+- Date: 2026-12-31
+
+## Decision
+
+Measure release Axiom and Linux guests on the same Ryzen laptop booted into
+Linux with KVM. Use the results to decide whether IPC, memory and scheduling
+can support the next services. This work measures the current mechanisms.
+Repeat the suite after jobs and revocation at the ABI 2 candidate. At that
+point, compare the empty call and message round trip via `int 0x80` and
+`syscall` with matched test paths through the entry library, and decide the
+native instruction. The current gate uses native `int 0x80`.
+[Design](../DESIGN.md#23-what-to-prove-first),
+[ADR 0044](0044-kernel-abi-version-and-entry-library.md#native-trap-instruction),
+[ADR 0062](0062-several-cpus.md#open-decisions).
+
+Use ring-3 probes and one local runner, `tools/bench-performance.sh`.
+Guest timestamps resolve individual operations and tails. Measuring batches
+from the host would simplify guest clock use but charge for device exits,
+host scheduling and wakeups at each boundary. Batch averages would also hide
+individual stalls. Keep host-side measurement for following up a doubtful
+result. The runner offers `--smoke` under TCG and `--gate` under KVM.
+
+## Guests and clock
+
+Use QEMU 8.2.2 with `pc-q35-8.2`, 256 MiB preallocated RAM, OVMF, serial and
+the same device topology. Use one socket, one or four cores, and one thread per
+core. Disable display and network. Each KVM command uses
+`-accel kvm,kernel-irqchip=on` as the sole accelerator and
+`-cpu host,+invtsc` on a host with invariant TSC. A KVM launch error
+leaves the gate unavailable. Boot Axiom from its UEFI disk. Boot the pinned
+Alpine 3.23.8 x86-64 `virt` kernel via its EFI stub with an owned initramfs
+and an unused disk on the same controller. Use 4 KiB pages and disable
+transparent huge pages in Linux. Keep Linux's default mitigations.
+[QEMU 8.2.2 options](https://github.com/qemu/qemu/blob/v8.2.2/qemu-options.hx),
+[QEMU 8.2.2 Linux boot](https://raw.githubusercontent.com/qemu/qemu/v8.2.2/docs/system/linuxboot.rst),
+[Alpine kernel configuration](https://raw.githubusercontent.com/alpinelinux/aports/3.23-stable/main/linux-lts/virt.x86_64.config).
+
+Plug in the laptop and keep its power profile fixed. Pin the vCPU threads to
+distinct physical cores on the same package and keep the same CPU 0 in both
+profiles. Identify them by QEMU 8.2.2's `CPU N/KVM` thread names and refuse
+missing or duplicate IDs. Pin guest roles with the Axiom test placement
+fixture and Linux `sched_setaffinity`. In each boot, read host vCPU
+`schedstat` before and after each case. Require the host's scheduler
+statistics to be enabled. If needed, enable `kernel.sched_schedstats=1` when
+setting up the host and verify that the runnable-delay counter advances.
+Invalidate a pair if any active vCPU waited runnable for over 0.5% of a
+case's elapsed time. This is a common proxy for host steal and excludes
+time when the host vCPU thread sleeps. Run the same fixed-work integer loop
+on the same host core once before and after each VM's workloads. Invalidate
+the pair if the fastest and slowest of the four control times differ by over
+5% of the fastest. The loop flags sustained speed changes, including changes
+in core frequency. Keep delays in samples from otherwise valid runs.
+[QEMU 8.2.2 vCPU names](https://raw.githubusercontent.com/qemu/qemu/v8.2.2/accel/kvm/kvm-accel-ops.c),
+[Linux scheduler statistics](https://docs.kernel.org/scheduler/sched-stats.html#proc-pid-schedstat).
+
+On KVM require invariant TSC and RDTSCP in both guests. Stamp with
+`MFENCE; RDTSCP; LFENCE` and a compiler barrier. Use a trailing `MFENCE`
+on AMD hosts that lack the CPUID bit for serializing LFENCE. Use the same
+sequence in both guests. Take both stamps on one vCPU and verify the CPU
+tag via AUX, with test-only AUX setup on Axiom. Before and after the work,
+bracket a vCPU 0 TSC interval of at least one second with two serial
+commands timed by host `CLOCK_MONOTONIC_RAW`. For each stamp, the host send
+and reply times bound its time. Convert with the midpoint of the resulting
+rate bounds. Require a frequency bracket width at most 0.25% of the midpoint
+and agreement within 0.5% before and after each boot and between the paired
+boots. On every active vCPU measure 4,096 adjacent stamp pairs. Require p50
+at most 200 ns and p99 at most 500 ns. Publish the stamp cost without
+subtracting it. TSC measures elapsed time, including descheduling. KVM can
+offset, scale or intercept reads. The checks bound clock uncertainty and
+the observed read cost. Investigate exits only if the readings are suspect.
+[AMD instruction manual](https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/24594.pdf#page=27),
+[AMD memory ordering](https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/24592.pdf#page=135),
+[KVM x86 timekeeping](https://docs.kernel.org/virt/kvm/x86/timekeeping.html#tsc-hardware).
+
+## Workloads and budgets
+
+Run on one vCPU unless specified. Prefault code, data buffers and sample
+space. Exclude setup, checks and output unless the table puts them inside
+the workload. Bound boot at 120 s and each KVM case at 60 s. Use raw calls. Keep the hardware timers and release
+kernel paths active.
+
+| Case | Timed interval and Linux comparison | Warm-up / samples per boot | Proposed budget |
+| --- | --- | --- | --- |
+| Message round trip | Two processes echo 32 bytes with a sequence, with one request outstanding and no transferred handles. On Axiom time client `channel_call` from trap to return. The server waits for readability, receives and sends back the bytes with the received reply tag. On Linux time from before the send to after the reply receive over `AF_UNIX SOCK_SEQPACKET`. Both take four guest calls per steady-state exchange. Axiom adds capability and reply checks and can run the boot CPU's kernel thread. Linux has socket bookkeeping. | 512 / 4,096 | **Stop:** p50 ≤10 µs, p99 ≤40 µs, p50 ≤2× Linux. |
+| Shared memory | On guest CPUs 1 and 2 of a four-vCPU VM, time from before writing all 64-bit words in a resident 4 MiB buffer to receipt of an acknowledgement of the consumer's full checksum. Use separate acquire/release sequence and acknowledgement words. Count 4 MiB once. Linux uses a prefaulted shared memfd and the same loops. Map and grant costs sit outside the interval on both. Cache placement affects both. | 32 / 512 | **Stop:** median ≥1 GiB/s and ≥80% of Linux. Publish p99 time. |
+| Context-switch round trip | Use two private 32-bit words and two threads in one process. Time from before A publishes and wakes B to A observing the return turn while waiting on its word. B acknowledges and waits again. Linux uses private futex waits and wakes on the same protocol. Verify both user turns in smoke using test switch-in counters. CPU 0 normally adds a kernel-thread turn when the scan wraps. Secondary CPUs skip it. Repeat with four concurrent pairs, one per vCPU. Both waits and wakes also use the objects lock. | 512 / 4,096 per pair | **Stop:** one vCPU p50/p99 ≤10/40 µs. For four vCPUs use the worst secondary pair, capped at 20/80 µs. Publish CPU 0 separately in the four-CPU run. |
+| Map and unmap | Time each call separately at 1 and 512 pages. Axiom maps a retained object writable at a fixed free address and unmaps it to free. Linux maps a retained, prepopulated memfd with `MAP_SHARED\|MAP_FIXED_NOREPLACE`, then calls `MADV_POPULATE_WRITE` before the map end stamp, and separately times `munmap`. Linux's extra prefault syscall and possible PTE-table release and reallocation favor Axiom. Use aligned ranges with free neighbors. | 256 / 4,096 per size and operation | **Stop:** p50/p99 ≤8/30 µs for either one-page operation, ≤80/250 µs for the 512-page map, ≤60/200 µs for the 512-page unmap. |
+| Recoverable page fault | Time an initial store to an absent reserved 4 KiB page through the end of the resumed store. A same-process handler checks the write fault, maps an already zeroed retained page in the reservation and answers the fault. Verify one fault and the stored value. Reset outside the interval. Linux times the first write to a fresh private anonymous page. In-kernel resolution favors Linux. Allocating and zeroing in the interval favors Axiom. | 256 / 4,096 | **Stop:** p50 ≤15 µs, p99 ≤60 µs. |
+| Futex wake | The waiter announces a fresh generation immediately before its private wait on an unchanged word. The waker yields, then stamps around `atomic_wake(address, 1, PRIVATE)`. After a zero return it yields and retries, up to 16 attempts per generation. Fail the workload if none wakes a waiter. Count zero returns separately and invalidate the pair if they exceed 1% of attempts. A return of one supplies the sample. Require one waiter acknowledgement before reuse. Linux uses the same protocol and `FUTEX_WAKE_PRIVATE`. Both time the waker's return. The kernels can reschedule at different points. | 512 / 4,096 successful wakes | **Stop:** p50 ≤2 µs, p99 ≤8 µs. |
+| Forwarded Linux syscall | Time a raw x86-64 `getuid` from the foreign trap to user return through the normal Axiom Linux service. Check the UID each time. Linux uses the same raw call and UID. Linux resolves it in kernel. Axiom's fixed UID and lack of copies make this a light service call. | 512 / 4,096 | **Stop:** p50 ≤40 µs, p99 ≤160 µs. |
+| Four-CPU lock contention | In the four-vCPU VM use one or four independent client/server pairs, each pair on its own vCPU. Each client does 64 of the 32-byte RPCs. After every 16 RPCs it duplicates and closes a retained one-page MemoryRegion handle with read, write and duplicate rights, then maps and unmaps that object. Pin and start the pairs together. The CPU 0 client stamps before release of the start flag and after all pairs acknowledge completion. Linux uses the same mix with distinct processes, sockets and retained memfds. Independent Linux descriptor tables avoid the shared object lock. | 16 / 256 blocks per pair count | **Stop:** median aggregate ≥25,000 RPC/s for one pair and ≥100,000 RPC/s for four. Four must also deliver ≥1.25× the one-pair rate. Publish the Linux ratios and p99 block time. |
+| Empty native call | Stamp around native `int 0x80` with unassigned legacy number 0 and verify `InvalidArgument`. This takes the existing entry and empty dispatch path. Linux uses raw x86-64 syscall number −1 and verifies `ENOSYS`. Linux can use a different return path. | 512 / 4,096 | **Publish:** p50/p99 target 1/4 µs and ratio to Linux. |
+
+The contention mix exercises service calls and occasional handle and mapping
+work. A loop of only duplicate and close would spend most of its time on
+the lock, so a scaling miss there would establish little about service
+workloads. The four-pair minimum allows up to 40 µs per request per active
+pair at equal rates, including the occasional memory work. The 1.25× floor
+requires some gain from concurrency. seL4 uses independent same-core
+IPC pairs across cores to expose contention. Axiom sets its own scaling target. The shared-memory absolute floor allows
+about 4 ms per 4 MiB transfer.
+[seL4 SMP benchmark](https://github.com/seL4/sel4bench#smp).
+
+Published numbers set the scale for the caps. The p99 caps are engineering
+allowances for tail latency on this VM, with no claim that the published
+tests measured the same tail.
+
+- seL4 on bare Haswell reports about 0.43 µs for the two IPC legs and 0.45 µs
+  for notify. Allow for Axiom's 32-byte copy, checks, four guest calls and
+  scheduling, and for the different wake path. L4Linux's zero-payload
+  two-process switch benchmark reports about 17 µs on a 133 MHz Pentium.
+  Axiom's one-vCPU case uses threads in one address space on a modern CPU.
+  The four-vCPU cap allows for the two shared locks.
+  [seL4 measurements](https://sel4.systems/performance.html),
+  [L4Linux Tables 2 and 3](https://os.inf.tu-dresden.de/pubs/sosp97/).
+- L4's user pager mapped an existing page and resumed the faulting access
+  in 6.2 µs. Axiom's cap allows for its separate port receive, map and answer.
+  CapBuddy's seL4 prototype reports roughly 4.1 µs each for a 4 KiB
+  allocation plus map and a deallocation plus unmap on Cortex-A53.
+  Axiom's retained-object case excludes allocation. CapBuddy's batched
+  figures include allocation or free. Axiom's own 512-page TCG samples
+  counted about 51,000 map and 49,000 unmap instructions. Use these as
+  workload context for the wider range caps. Instruction counts cannot
+  establish elapsed KVM time.
+  [L4 pager, Table 5](https://os.inf.tu-dresden.de/pubs/sosp97/),
+  [CapBuddy, Table 5 and Figure 12](https://arxiv.org/pdf/2611.13036#page=21),
+  [Axiom instruction counts](../status.md).
+- L4Linux measured 3.95 µs for a minimal forwarded syscall with a single
+  server. Axiom adds two worker/control round trips before the fault
+  answer, roughly six user-thread handoffs including trap and resume on a
+  quiet CPU. A third worker/control round trip re-arms the worker. It can
+  overlap resumption or delay the next sample. Budget for four exchanges at
+  the native IPC allowance of 10 µs each. The exact switch count may vary
+  with scheduling. The empty-call target likewise allows headroom above
+  L4Linux's 82-cycle bare entry and return comparison.
+  [L4Linux Table 2](https://os.inf.tu-dresden.de/pubs/sosp97/),
+  [Axiom forwarding design](0064-forwarding-linux-system-calls.md#routing-and-ownership).
+
+## Decision and follow-up
+
+Report per boot nearest-rank p50, p99 and interquartile range. Report byte
+and RPC rates from block durations. Use a p99 to stop work only with at
+least 4,096 samples per boot and series. Compare with the paired Linux
+boot and retain all sample values. A valid pair passes only when every
+**Stop** budget for its topology passes. Published targets never affect
+that result.
+
+For each topology run three fresh pairs in Linux/Axiom, Axiom/Linux,
+Linux/Axiom order. Three passes qualify the topology. Zero or one pass
+fails it. Two passes require three more pairs in reverse order. All three
+must pass to qualify the topology, and any other result fails it.
+Replace an invalid pair in its original position, at most twice per topology
+across both rounds. If replacements run out or the host is unavailable,
+the gate fails to qualify for lack of evidence and needs a fresh run after
+the cause is corrected. A wrong result or workload timeout fails immediately.
+The gate passes when both topologies qualify. A failure blocks proceeding.
+Collect the initial measurements for both topologies when the probes work and
+the host qualifies. Skip further repeats once the gate has failed.
+
+After a budget miss, diagnose the failing mechanism before changing it.
+Add a narrow lock profiling build only for a reproduced contention or
+switch miss that needs attribution. Shorten an excessive hold first.
+Split the objects lock in the first step of Jobs and quotas if short
+holds serialize the mixed workload. Use per-CPU queues in the scheduling
+part of Jobs and quotas if the shared scheduler is the measured cause.
+Keep the current locks on a pass. Trace KVM exits only to resolve a
+doubtful clock or virtualization result. Add 100,000-call batches only
+if the forwarding result misses or needs a routing diagnosis. Rerun the
+paired gate after any fix. [ADR 0062](0062-several-cpus.md#the-kernel-lock),
+[ADR 0064 cost plan](0064-forwarding-linux-system-calls.md#forwarding-cost-and-limits).
+
+## Reproduction and CI
+
+Save raw ticks, counts, controls, failures, paired summaries, revision,
+image and firmware hashes, host CPU and microcode, topology, affinity and
+QEMU command under `target/performance/<run-id>/`. Publish the figures,
+decision and data needed to recompute them. Keep the suite version and
+settings with the results.
+
+GitHub announced KVM-backed Android testing on standard x64 hosted Linux
+runners. Expect `/dev/kvm` on those runners and check access in a job that
+uses it. The public standard Ubuntu runners have four vCPUs and the private
+standard ones have two. GitHub offers no nested VM stability or performance
+guarantee. Until repeatability is shown, use hosted jobs for functional
+smoke and parser tests only, with neither gate decisions nor timing
+regression alerts. Add no required workflow.
+[GitHub KVM announcement](https://github.blog/changelog/2024-04-02-github-actions-hardware-accelerated-android-virtualization-now-available/),
+[Runner sizes](https://docs.github.com/en/actions/reference/runners/github-hosted-runners),
+[GitHub nested VM support](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners#runner-images).
+
+## Implementation order
+
+Keep each step around 800 changed lines or fewer, including checks. Use
+the existing image and fixture tooling and the pinned Rust toolchain.
+The first six steps work under TCG. The last needs the laptop.
+
+| Step | Files and dependencies | Check |
+| --- | --- | --- |
+| 1. Parser and runner | `tests/integration/performance/`, `tools/bench-performance.sh`, existing Linux fixture and image tooling. | Boot both shapes in smoke mode. Check parser counts, replay, every decision branch, timeout and cleanup. |
+| 2. Empty call and IPC | Axiom probe in `tests/kernel/performance/`, Linux probe in `tests/compatibility/linux/`, test-only stamps and image wiring. After step 1. | Check both return codes, 32-byte echo, missing peer and no leaked handles. |
+| 3. Switch and wake | Both probes and existing `kernel/src/tests/` placement and switch-count fixtures. After step 2. | Check both turns, boot CPU separation, wake retry and confirmed one-waiter delivery. |
+| 4. Shared memory and maps | Both probes. After step 3. | Check full checksum, mapping coverage and cleanup for both sizes. |
+| 5. Fault and forwarding | Both probes, the native fault-port test pattern and existing Linux launcher and service fixtures. After step 4. | Check fault and resumed store, UID and settlement through the existing service. |
+| 6. Mixed load and CI | Both probes and existing CI smoke wiring. After steps 2–5. | Check all cases under TCG, one/four-pair overlap and exact RPC, handle and page counts. |
+| 7. KVM qualification | Host preflight and rate conversion in the runner, guide and status log. After step 6. | Verify the KVM boot, clock and host rejection paths on the laptop, then save and replay the first paired run. |
+
+The configuration, budgets and gate outcome still need the laptop run.

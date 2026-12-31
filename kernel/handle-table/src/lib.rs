@@ -103,6 +103,8 @@ impl TableStats {
 pub struct HandleTable<T> {
     /// As many as [`HandleTable::with_slots`] made. None is added or removed.
     slots: Vec<Slot<T>>,
+    /// Number of slots currently in [`Slot::Free`].
+    free: usize,
 }
 
 impl<T: Copy> Default for HandleTable<T> {
@@ -114,7 +116,10 @@ impl<T: Copy> Default for HandleTable<T> {
 impl<T: Copy> HandleTable<T> {
     /// A table without slots, which refuses every handle. It needs no memory.
     pub const fn empty() -> Self {
-        Self { slots: Vec::new() }
+        Self {
+            slots: Vec::new(),
+            free: 0,
+        }
     }
 
     /// A table with `N` free slots.
@@ -137,15 +142,12 @@ impl<T: Copy> HandleTable<T> {
         slots.resize_with(N, || Slot::Free {
             generation: FIRST_GENERATION,
         });
-        Ok(Self { slots })
+        Ok(Self { slots, free: N })
     }
 
     /// Counts the slots that can be filled by a new handle.
     pub fn free_slots(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|slot| matches!(slot, Slot::Free { .. }))
-            .count()
+        self.free
     }
 
     /// Reserves all slots, or leaves the table unchanged if they do not fit.
@@ -158,20 +160,24 @@ impl<T: Copy> HandleTable<T> {
         if self.free_slots() < reservations.len() {
             return Err(AxiomError::OutOfMemory);
         }
-        let mut vacant = (0..=u16::MAX)
-            .zip(self.slots.iter_mut())
-            .filter_map(|(index, slot)| {
-                let Slot::Free { generation } = *slot else {
-                    return None;
-                };
-                Some((Handle::new(index, generation), slot))
-            });
-        for (reserved, (handle, slot)) in reservations.iter_mut().zip(&mut vacant) {
-            *slot = Slot::Reserved {
-                generation: handle.generation(),
+
+        let mut filled = 0;
+        for index in 0..self.slots.len() {
+            let Some(reserved) = reservations.get_mut(filled) else {
+                break;
             };
-            *reserved = Some(handle);
+            let Some(Slot::Free { generation }) = self.slots.get(index).copied() else {
+                continue;
+            };
+            let Ok(slot_index) = u16::try_from(index) else {
+                break;
+            };
+
+            self.set_slot(index, Slot::Reserved { generation });
+            *reserved = Some(Handle::new(slot_index, generation));
+            filled += 1;
         }
+
         Ok(())
     }
 
@@ -181,11 +187,17 @@ impl<T: Copy> HandleTable<T> {
     ///
     /// Panics if the token does not identify a reservation in this table.
     pub fn fill_reserved(&mut self, handle: Handle, (access, object): (Access, T)) -> Handle {
-        *self.reservation(handle) = Slot::Occupied(Entry {
-            access,
-            generation: handle.generation(),
-            object,
-        });
+        let index = self.reserved_index(handle);
+
+        self.set_slot(
+            index,
+            Slot::Occupied(Entry {
+                access,
+                generation: handle.generation(),
+                object,
+            }),
+        );
+
         handle
     }
 
@@ -195,27 +207,59 @@ impl<T: Copy> HandleTable<T> {
     ///
     /// Panics if the token does not identify a reservation in this table.
     pub fn cancel_reserved(&mut self, handle: Handle) {
-        *self.reservation(handle) = Slot::Free {
-            generation: handle.generation(),
-        };
+        let index = self.reserved_index(handle);
+
+        self.set_slot(
+            index,
+            Slot::Free {
+                generation: handle.generation(),
+            },
+        );
     }
 
-    fn reservation(&mut self, handle: Handle) -> &mut Slot<T> {
-        let Some(slot) = self.slots.get_mut(usize::from(handle.index())) else {
+    fn reserved_index(&self, handle: Handle) -> usize {
+        let index = usize::from(handle.index());
+        let Some(slot) = self.slots.get(index) else {
             panic!("reserved slot is outside this table");
         };
         assert!(
             matches!(slot, Slot::Reserved { generation } if *generation == handle.generation()),
             "handle does not name a reserved slot"
         );
-        slot
+
+        index
+    }
+
+    /// Replaces the slot at `index` with `next` and updates `self.free` for
+    /// transitions into and out of [`Slot::Free`].
+    fn set_slot(&mut self, index: usize, next: Slot<T>) {
+        let Some(slot) = self.slots.get_mut(index) else {
+            panic!("handle table slot index is outside this table");
+        };
+        let was_free = matches!(*slot, Slot::Free { .. });
+        let is_free = matches!(next, Slot::Free { .. });
+
+        *slot = next;
+        match (was_free, is_free) {
+            (true, false) => {
+                let Some(remaining) = self.free.checked_sub(1) else {
+                    panic!("free handle slot count underflowed");
+                };
+                self.free = remaining;
+            }
+            (false, true) => {
+                let Some(remaining) = self.free.checked_add(1) else {
+                    panic!("free handle slot count overflowed");
+                };
+                self.free = remaining;
+            }
+            (true, true) | (false, false) => {}
+        }
     }
 
     /// Whether [`HandleTable::insert`] would find a free slot.
     pub fn has_free_slot(&self) -> bool {
-        self.slots
-            .iter()
-            .any(|slot| matches!(slot, Slot::Free { .. }))
+        self.free > 0
     }
 
     /// Stores a new object and returns its handle.
@@ -224,18 +268,26 @@ impl<T: Copy> HandleTable<T> {
     ///
     /// [`AxiomError::OutOfMemory`] if every slot is occupied or retired.
     pub fn insert(&mut self, access: Access, object: T) -> Result<Handle, AxiomError> {
-        // `with_slots` keeps the slots within the 16 index bits, so the zip never
-        // cuts them short.
-        for (index, slot) in (0..=u16::MAX).zip(self.slots.iter_mut()) {
-            if let Slot::Free { generation } = *slot {
-                *slot = Slot::Occupied(Entry {
+        // `with_slots` keeps the slots within the 16 index bits, so every slot
+        // index fits in `u16`.
+        for index in 0..self.slots.len() {
+            let Some(Slot::Free { generation }) = self.slots.get(index).copied() else {
+                continue;
+            };
+            let Ok(slot_index) = u16::try_from(index) else {
+                break;
+            };
+
+            self.set_slot(
+                index,
+                Slot::Occupied(Entry {
                     access,
                     generation,
                     object,
-                });
+                }),
+            );
 
-                return Ok(Handle::new(index, generation));
-            }
+            return Ok(Handle::new(slot_index, generation));
         }
 
         Err(AxiomError::OutOfMemory)
@@ -282,10 +334,8 @@ impl<T: Copy> HandleTable<T> {
     /// [`AxiomError::InvalidHandle`] if `handle` names no occupied slot of
     /// that generation.
     pub fn close(&mut self, handle: Handle) -> Result<T, AxiomError> {
-        let slot = self
-            .slots
-            .get_mut(usize::from(handle.index()))
-            .ok_or(AxiomError::InvalidHandle)?;
+        let index = usize::from(handle.index());
+        let slot = self.slots.get(index).ok_or(AxiomError::InvalidHandle)?;
         let Slot::Occupied(entry) = *slot else {
             return Err(AxiomError::InvalidHandle);
         };
@@ -293,7 +343,7 @@ impl<T: Copy> HandleTable<T> {
             return Err(AxiomError::InvalidHandle);
         }
 
-        *slot = Slot::after_close(entry.generation);
+        self.set_slot(index, Slot::after_close(entry.generation));
 
         Ok(entry.object)
     }
@@ -308,9 +358,9 @@ impl<T: Copy> HandleTable<T> {
 
     /// Closes every live handle, passing each object to `each`.
     pub fn close_all(&mut self, mut each: impl FnMut(T)) {
-        for slot in &mut self.slots {
-            if let Slot::Occupied(entry) = *slot {
-                *slot = Slot::after_close(entry.generation);
+        for index in 0..self.slots.len() {
+            if let Some(Slot::Occupied(entry)) = self.slots.get(index).copied() {
+                self.set_slot(index, Slot::after_close(entry.generation));
                 each(entry.object);
             }
         }
@@ -885,5 +935,313 @@ mod tests {
         let c = table.insert(console(RW), 3).unwrap();
 
         assert_ne!(c, a, "a reused slot has a new generation");
+    }
+
+    struct Prng(u64);
+
+    impl Prng {
+        fn next_u64(&mut self) -> u64 {
+            let mut state = self.0;
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            self.0 = state;
+            state
+        }
+
+        fn next_usize(&mut self, bound: usize) -> usize {
+            usize::try_from(self.next_u64() % u64::try_from(bound).unwrap()).unwrap()
+        }
+    }
+
+    struct TrackedTable {
+        table: Table,
+        live: Vec<Handle>,
+        reserved: Vec<Handle>,
+        stale: Vec<Handle>,
+    }
+
+    impl TrackedTable {
+        fn new<const N: usize>() -> Self {
+            Self {
+                table: table::<N>(),
+                live: Vec::new(),
+                reserved: Vec::new(),
+                stale: Vec::new(),
+            }
+        }
+    }
+
+    fn scan_free<T>(table: &HandleTable<T>) -> usize {
+        table
+            .slots
+            .iter()
+            .filter(|slot| matches!(slot, Slot::Free { .. }))
+            .count()
+    }
+
+    fn assert_free_count<T: Copy>(table: &HandleTable<T>) {
+        let scanned = scan_free(table);
+        assert_eq!(table.free_slots(), scanned);
+        assert_eq!(table.has_free_slot(), scanned > 0);
+    }
+
+    fn advance_slot_to_last_generation(table: &mut Table) -> Handle {
+        loop {
+            let handle = table.insert(console(RWD), 0).unwrap();
+            assert_free_count(table);
+            if handle.generation() == u16::MAX {
+                return handle;
+            }
+            table.close(handle).unwrap();
+            assert_free_count(table);
+        }
+    }
+
+    #[test]
+    fn free_slots_matches_scan_across_pseudo_random_operations() {
+        let empty = Table::empty();
+        assert_free_count(&empty);
+
+        let mut rng = Prng(0x9e37_79b9_7f4a_7c15);
+        let mut tables = [TrackedTable::new::<8>(), TrackedTable::new::<6>()];
+        assert_free_count(&tables[0].table);
+        assert_free_count(&tables[1].table);
+
+        let mut next_object = 1u32;
+        let mut inserted = 0usize;
+        let mut reserved_ok = 0usize;
+        let mut reserved_oom = 0usize;
+        let mut filled = 0usize;
+        let mut cancelled = 0usize;
+        let mut closed = 0usize;
+        let mut duplicated = 0usize;
+        let mut transferred = 0usize;
+        let mut drained = 0usize;
+
+        for _ in 0..1500 {
+            let which = rng.next_usize(2);
+            let op = rng.next_usize(9);
+
+            match op {
+                0 => {
+                    let target = &mut tables[which];
+                    next_object += 1;
+                    if let Ok(handle) = target.table.insert(console(RWD), next_object) {
+                        target.live.push(handle);
+                        inserted += 1;
+                    }
+                }
+                1 => {
+                    let target = &mut tables[which];
+                    let count = rng.next_usize(5);
+                    let mut tokens = [None; 4];
+                    let slice = &mut tokens[..count];
+                    match target.table.reserve(slice) {
+                        Ok(()) => {
+                            if count > 0 {
+                                reserved_ok += 1;
+                            }
+                            for token in slice.iter().flatten() {
+                                target.reserved.push(*token);
+                            }
+                        }
+                        Err(AxiomError::OutOfMemory) => reserved_oom += 1,
+                        Err(error) => panic!("unexpected reserve error: {error:?}"),
+                    }
+                }
+                2 => {
+                    let target = &mut tables[which];
+                    if !target.reserved.is_empty() {
+                        let pick = rng.next_usize(target.reserved.len());
+                        let token = target.reserved.swap_remove(pick);
+                        next_object += 1;
+                        let handle = target
+                            .table
+                            .fill_reserved(token, (console(RWD), next_object));
+                        target.live.push(handle);
+                        filled += 1;
+                    }
+                }
+                3 => {
+                    let target = &mut tables[which];
+                    if !target.reserved.is_empty() {
+                        let pick = rng.next_usize(target.reserved.len());
+                        let token = target.reserved.swap_remove(pick);
+                        target.table.cancel_reserved(token);
+                        cancelled += 1;
+                    }
+                }
+                4 => {
+                    let target = &mut tables[which];
+                    if !target.live.is_empty() {
+                        let pick = rng.next_usize(target.live.len());
+                        let handle = target.live.swap_remove(pick);
+                        target.table.close(handle).unwrap();
+                        target.stale.push(handle);
+                        closed += 1;
+                    }
+                }
+                5 => {
+                    let target = &mut tables[which];
+                    if !target.stale.is_empty() {
+                        let pick = rng.next_usize(target.stale.len());
+                        let stale = target.stale[pick];
+                        assert_eq!(target.table.close(stale), Err(AxiomError::InvalidHandle));
+                    }
+                }
+                6 => {
+                    let target = &mut tables[which];
+                    if !target.live.is_empty() {
+                        let pick = rng.next_usize(target.live.len());
+                        let source = target.live[pick];
+                        if let Ok(copy) = target.table.duplicate(source, RWD) {
+                            target.live.push(copy);
+                            duplicated += 1;
+                        }
+                    }
+                }
+                7 => {
+                    let (source, destination) = if which == 0 {
+                        let [first, second] = &mut tables;
+                        (first, second)
+                    } else {
+                        let [first, second] = &mut tables;
+                        (second, first)
+                    };
+                    if !source.live.is_empty() {
+                        let pick = rng.next_usize(source.live.len());
+                        let handle = source.live[pick];
+                        if let Ok(moved) =
+                            delegate(&source.table, (handle, RWD), &mut destination.table)
+                        {
+                            destination.live.push(moved);
+                            transferred += 1;
+                        }
+                    }
+                }
+                _ => {
+                    let target = &mut tables[which];
+                    let mut count = 0usize;
+                    target.table.close_all(|_| count += 1);
+                    assert_eq!(count, target.live.len());
+                    target.stale.append(&mut target.live);
+                    if count > 0 {
+                        drained += 1;
+                    }
+                }
+            }
+
+            assert_free_count(&tables[0].table);
+            assert_free_count(&tables[1].table);
+        }
+
+        assert!(inserted > 0);
+        assert!(reserved_ok > 0);
+        assert!(reserved_oom > 0);
+        assert!(filled > 0);
+        assert!(cancelled > 0);
+        assert!(closed > 0);
+        assert!(duplicated > 0);
+        assert!(transferred > 0);
+        assert!(drained > 0);
+
+        // Retire one slot through `close` and another through `close_all`, then
+        // continue pseudo-random operations with retired slots present.
+        let mut tracked = TrackedTable::new::<4>();
+        assert_free_count(&tracked.table);
+
+        let retire_by_close = advance_slot_to_last_generation(&mut tracked.table);
+        let keep_occupied = tracked.table.insert(console(RWD), 10).unwrap();
+        let mut reserved = [None; 1];
+        tracked.table.reserve(&mut reserved).unwrap();
+        let reserved_token = reserved[0].unwrap();
+        assert_free_count(&tracked.table);
+
+        tracked.table.close(retire_by_close).unwrap();
+        assert_eq!(tracked.table.stats().retired, 1);
+        assert_free_count(&tracked.table);
+
+        tracked.table.close(keep_occupied).unwrap();
+        assert_free_count(&tracked.table);
+
+        let retire_by_close_all = advance_slot_to_last_generation(&mut tracked.table);
+        assert_eq!(retire_by_close_all.generation(), u16::MAX);
+        let normal = tracked.table.insert(console(RWD), 11).unwrap();
+        assert_free_count(&tracked.table);
+
+        let mut drained_objects = Vec::new();
+        tracked
+            .table
+            .close_all(|object| drained_objects.push(object));
+        assert_eq!(drained_objects.len(), 2);
+        assert_eq!(tracked.table.stats().retired, 2);
+        assert_eq!(
+            tracked.table.resolve(normal),
+            Err(AxiomError::InvalidHandle)
+        );
+        assert_free_count(&tracked.table);
+
+        tracked.reserved.push(reserved_token);
+        for _ in 0..300 {
+            match rng.next_usize(7) {
+                0 => {
+                    next_object += 1;
+                    if let Ok(handle) = tracked.table.insert(console(RWD), next_object) {
+                        tracked.live.push(handle);
+                    }
+                }
+                1 => {
+                    let count = rng.next_usize(4);
+                    let mut tokens = [None; 3];
+                    if tracked.table.reserve(&mut tokens[..count]).is_ok() {
+                        for token in tokens[..count].iter().flatten() {
+                            tracked.reserved.push(*token);
+                        }
+                    }
+                }
+                2 => {
+                    if !tracked.reserved.is_empty() {
+                        let pick = rng.next_usize(tracked.reserved.len());
+                        let token = tracked.reserved.swap_remove(pick);
+                        next_object += 1;
+                        let handle = tracked
+                            .table
+                            .fill_reserved(token, (console(RWD), next_object));
+                        tracked.live.push(handle);
+                    }
+                }
+                3 => {
+                    if !tracked.reserved.is_empty() {
+                        let pick = rng.next_usize(tracked.reserved.len());
+                        let token = tracked.reserved.swap_remove(pick);
+                        tracked.table.cancel_reserved(token);
+                    }
+                }
+                4 => {
+                    if !tracked.live.is_empty() {
+                        let pick = rng.next_usize(tracked.live.len());
+                        let handle = tracked.live.swap_remove(pick);
+                        tracked.table.close(handle).unwrap();
+                    }
+                }
+                5 => {
+                    if !tracked.live.is_empty() {
+                        let pick = rng.next_usize(tracked.live.len());
+                        let source = tracked.live[pick];
+                        if let Ok(copy) = tracked.table.duplicate(source, RWD) {
+                            tracked.live.push(copy);
+                        }
+                    }
+                }
+                _ => {
+                    tracked.table.close_all(|_| {});
+                    tracked.live.clear();
+                }
+            }
+
+            assert_free_count(&tracked.table);
+        }
+        assert_eq!(tracked.table.stats().retired, 2);
     }
 }
