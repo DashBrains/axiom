@@ -20,6 +20,9 @@ use crate::process;
 pub(crate) struct Watch {
     pub condition: Conditions,
     pub holds: bool,
+    /// What the event of a wait set says beside its conditions: the number of messages of
+    /// an interrupt, or 0.
+    pub value: u64,
     /// Where a thread registers for it. `None` for the network device, which has to
     /// be looked at again.
     pub place: Option<(ObjectId, Event)>,
@@ -58,14 +61,15 @@ pub(crate) fn watches(
     Ok(watches)
 }
 
-/// Those of `watches` that hold.
-pub(crate) fn holding(watches: &[Option<Watch>]) -> Option<Conditions> {
+/// Those of `watches` that hold, and the value of an event for them. Only an interrupt has a
+/// value, and it has one condition.
+pub(crate) fn holding(watches: &[Option<Watch>]) -> Option<(Conditions, u64)> {
     watches
         .iter()
         .flatten()
         .filter(|watch| watch.holds)
-        .map(|watch| watch.condition)
-        .reduce(Conditions::union)
+        .map(|watch| (watch.condition, watch.value))
+        .reduce(|(all, value), (condition, other)| (all.union(condition), value.max(other)))
 }
 
 /// Looks at one condition of the object `id`.
@@ -74,6 +78,7 @@ pub(crate) fn holding(watches: &[Option<Watch>]) -> Option<Conditions> {
 ///
 /// `Unsupported` if the object does not have it.
 fn look(arena: &ObjectArena, id: ObjectId, condition: Conditions) -> Result<Watch, AxiomError> {
+    let mut value = 0;
     let (holds, place) = match (arena.get(id).map_err(arena_error)?, condition) {
         (Object::Channel(end), Conditions::READABLE) => (
             end.has_message() || !ipc::peer_has_writer(arena, end),
@@ -102,7 +107,13 @@ fn look(arena: &ObjectArena, id: ObjectId, condition: Conditions) -> Result<Watc
         (Object::Device(_), Conditions::SETTLED) => {
             (device::is_settled(arena, id)?, Some((id, Event::Device)))
         }
-        // `NET` comes after `OBJECTS`. Only a wait set asks for this.
+        // Only a wait set asks for this and for the next one.
+        (Object::Interrupt(interrupt), Conditions::READABLE) => {
+            let news = interrupt.news();
+            value = news.unwrap_or(0);
+            (news.is_some(), Some((id, Event::Interrupt)))
+        }
+        // `NET` comes after `OBJECTS`.
         (Object::NetDevice(_), Conditions::READABLE) => (devices::net::ready(), None),
         _ => return Err(AxiomError::Unsupported),
     };
@@ -110,6 +121,7 @@ fn look(arena: &ObjectArena, id: ObjectId, condition: Conditions) -> Result<Watc
     Ok(Watch {
         condition,
         holds,
+        value,
         place,
     })
 }

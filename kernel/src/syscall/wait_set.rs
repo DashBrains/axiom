@@ -6,7 +6,8 @@
 //! ready list says where something has happened.
 //!
 //! A thread parks at the latest until the first timer of the set, and moves the
-//! timers that are due to the ready list itself. The interrupt handler knows no timer.
+//! timers that are due to the ready list itself. The interrupt handler knows no timer. It
+//! knows no set either: each round asks which sources of the set have counted a message.
 
 use abi::clock::{tick_of_deadline, tick_start};
 use abi::conditions::Conditions;
@@ -20,6 +21,7 @@ use super::user_memory::{Read, Record, Round, Stop, UserBuffer, Write, complete,
 use super::{user_handle, with_own_handles};
 use crate::devices::net::POLL_TICKS;
 use crate::objects::conditions::{holding, needed, watches};
+use crate::objects::interrupt_entries;
 use crate::objects::wait::{CallError, Event, NEVER};
 use crate::objects::wait_set::{self as sets, Sets};
 use crate::objects::{Object, ObjectArena, ProcessHandles, arena_error};
@@ -52,11 +54,12 @@ pub(super) fn add(caller: ObjectId, set: u64, pointer: u64) -> Result<u64, CallE
             Request::Timer(timer) => wait_set::add_timer(&mut Sets(arena), set, timer),
             Request::Object(request) => {
                 let armed = request.resolve(arena, handles)?;
-                let mut sets = Sets(arena);
-                if wait_set::count(&mut sets, caller, armed.0.object) >= OBJECT_ENTRIES {
+                let object = armed.0.object;
+                interrupt_entries::check_free(arena, object)?;
+                if wait_set::count(&mut Sets(arena), caller, object) >= OBJECT_ENTRIES {
                     return Err(AxiomError::OutOfMemory);
                 }
-                wait_set::add(&mut sets, set, armed)
+                sets::add(arena, set, armed)
             }
         };
         entry.ok_or(AxiomError::OutOfMemory)
@@ -100,7 +103,7 @@ pub(super) fn remove(caller: ObjectId, set: u64, entry: u64) -> Result<u64, Axio
 
     with_own_handles(caller, |arena, handles| {
         let set = handles.get(set, CHANGE)?;
-        if !wait_set::remove(&mut Sets(arena), (set, entry)) {
+        if !sets::remove(arena, (set, entry)) {
             return Err(AxiomError::NotFound);
         }
         Ok(0)
@@ -206,13 +209,15 @@ impl ObjectRequest {
 ///
 /// # Errors
 ///
-/// `WrongKind` for an object without conditions, and `Unsupported` for a device and its
-/// interrupts, which only calls of their own know so far.
+/// `WrongKind` for an object without conditions.
 const fn is_polled(object: &Object) -> Result<bool, AxiomError> {
     match object {
-        Object::Channel(_) | Object::Process(_) | Object::Thread(_) => Ok(false),
+        Object::Channel(_)
+        | Object::Process(_)
+        | Object::Thread(_)
+        | Object::Device(_)
+        | Object::Interrupt(_) => Ok(false),
         Object::NetDevice(_) => Ok(true),
-        Object::Device(_) | Object::Interrupt(_) => Err(AxiomError::Unsupported),
         Object::Console
         | Object::KernelTask
         | Object::Heap
@@ -225,12 +230,13 @@ const fn is_polled(object: &Object) -> Result<bool, AxiomError> {
     }
 }
 
-/// Those of the watched conditions that hold now. A paused entry has none.
+/// Those of the watched conditions that hold now, with the value of an event for them. A
+/// paused entry has none.
 fn holding_now(
     arena: &ObjectArena,
     object: ObjectId,
     conditions: Option<Conditions>,
-) -> Result<Option<Conditions>, AxiomError> {
+) -> Result<Option<(Conditions, u64)>, AxiomError> {
     let Some(conditions) = conditions else {
         return Ok(None);
     };
@@ -264,6 +270,8 @@ pub(super) fn wait(caller: ObjectId, args: [u64; 4]) -> Result<u64, CallError> {
         // A look has an effect on the list, and this array may turn out to be a wrong one.
         memory.settled()?;
 
+        // Before any look at a count, so a message after that look has its bit again.
+        interrupt_entries::take_signals(arena, set);
         let mut sets = Sets(arena);
         // One reading for the whole round, so a timer and the deadline that pass at the
         // same tick are both seen, or neither is.
@@ -299,7 +307,7 @@ pub(super) fn wait(caller: ObjectId, args: [u64; 4]) -> Result<u64, CallError> {
 
 fn event(Found { key, entry, news }: Found) -> SetEvent {
     let (conditions, value) = match news {
-        News::Holds(conditions) => (conditions.bits(), 0),
+        News::Holds { conditions, value } => (conditions.bits(), value),
         News::Due(times) => (TIMER, times),
     };
     SetEvent {
@@ -311,12 +319,15 @@ fn event(Found { key, entry, news }: Found) -> SetEvent {
     }
 }
 
-/// Looks at a ready entry of an object again.
-fn look(sets: &mut Sets<'_>, watch: Watch) -> Option<Conditions> {
+/// Looks at a ready entry of an object again. The event has what this one look finds.
+fn look(sets: &mut Sets<'_>, watch: Watch) -> Option<(Conditions, u64)> {
     #[cfg(feature = "test-waitset")]
     crate::tests::waitset::count_look();
 
-    match holding_now(sets.0, watch.object, watch.conditions) {
+    let holding = holding_now(sets.0, watch.object, watch.conditions);
+    #[cfg(feature = "test-udev-set")]
+    crate::tests::hooks::after_look();
+    match holding {
         Ok(holding) => holding,
         Err(_) => panic!("an entry watches an object that does not have its condition (W2)"),
     }
@@ -332,10 +343,14 @@ fn nothing_ready(
     set: ObjectId,
     (now, deadline): (u64, u64),
 ) -> Result<Block, AxiomError> {
+    let sources = sets.sources(set);
     let set = sets.set(set);
     if set.has_ready() {
         // The rest gets its turn in another hold, without a park.
-        return Ok(Block::Set { deadline: now });
+        return Ok(Block::Set {
+            deadline: now,
+            sources,
+        });
     }
     if deadline != NEVER && now >= deadline {
         return Err(AxiomError::TimedOut);
@@ -349,5 +364,6 @@ fn nothing_ready(
     };
     Ok(Block::Set {
         deadline: deadline.min(first_timer).min(next_poll),
+        sources,
     })
 }

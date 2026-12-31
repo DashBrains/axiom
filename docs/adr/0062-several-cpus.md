@@ -16,7 +16,7 @@ lock. This record keeps all of that and says how.
 | Part | State |
 | --- | --- |
 | Ticket locks with ranks, one relax function, and the checker of debug builds, for one CPU | Decided here and built. The relax function answers no request yet. |
-| The lock of an interrupt source with rank 9, and the count that a handler raises before it wakes an idle CPU | Built with the interrupts of [ADR 0060](0060-device-access-from-user-space.md). The bit of a source follows with the wait sets of [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md). |
+| The lock of an interrupt source with rank 9, and the count that a handler raises before it wakes an idle CPU | Built with the interrupts of [ADR 0060](0060-device-access-from-user-space.md). The bit of a source is built with the wait sets of [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md). |
 | Step 2 of the [order of work](#order-of-work), for one CPU: the index of a CPU in its task register, a TSS and emergency stacks for each of 8 CPUs, `CR0.WP` and the PAT, the claim and the last step, the copy of the mark, the idle mask, and work for the kernel thread | Decided here and built |
 | Step 3a, for one CPU: atomic copies and page-table entries, the two roots and the check before tables are freed, faults on old translations, and the longest holds | Decided here and built |
 | Step 3b, for one CPU: the mark and the state of the process in holds that add something, queued endpoints, console output after the hold, and the input consumer | Decided here and built |
@@ -111,7 +111,7 @@ A CPU that waits for the kernel lock also waits for whatever its holder waits fo
 | Memory for an object, under `MEMORY` | 64 frames to clear, 256 KiB | 42,000 | 90,000 |
 | Release of a large object, under `MEMORY` | 4,096 of up to 131,072 frames | 529,000. All in one hold took 18.5 million. | 3.2 million |
 | Release of an address space, under `MEMORY` | 32 of up to 515 tables, with 512 entries each | 137,000. All in one hold took 2.6 million. | 1.7 million |
-| A round of `wait_set_wait` | 128 looks, and 64 events with 2 KiB to copy | 125,000 with timers that are due, and 56,000 without | 3.1 million, and 0.9 million |
+| A round of `wait_set_wait` | 128 looks, and 64 events with 2 KiB to copy. Before that, one entry for each interrupt that has its bit set | 125,000 with timers that are due, and 56,000 with channels. 260,000 with 190 interrupts, [calculated](#a-round-with-interrupts) | 3.1 million, and 0.9 million. Not measured with interrupts |
 | A change of one object with sets, such as a send | A walk of 128 entries, and one wake of up to 32 threads | 33,000 for 112 entries and 28 threads | 400,000 |
 | A send or a call that moves 8 channel ends | Walks of 2,176 entries together | Not measured at this size. The row above says 600,000. | 8 million, in the same way |
 | The end of a process | First 15 threads that never started. Then 256 handles, without a walk. Then in each hold 64 entries of a set, or one end with 128 entries. The same for a process that never had a live thread. | 41,000 | 570,000 |
@@ -159,6 +159,34 @@ numbers:
   up to 2 ms under `PCI`. It is one write to a register, and no program can make it more.
 - In debug a group of 512 entries takes 1 to 2 ms, a group of frames or tables about 3 ms, and the 514 page
   tables about 5 ms. The limit is for release.
+
+### A round with interrupts
+
+A look at an interrupt or a device takes `PCI` and searches the list of functions, of which the kernel knows
+up to 128. An interrupt then takes the lock of its source as well. The look returns the count for the event, so
+a round looks once at each entry. A release kernel was measured with two disks and all ten interrupts that they
+can have, and with 11 functions, of which the disks were the last two:
+
+| Part of a round | Instructions |
+| --- | --- |
+| A round without entries | 1,121 |
+| One interrupt with its bit set, which goes onto the ready list | 293 |
+| One look at an interrupt | 553 |
+| One event of an interrupt, beside its look | 381 |
+| The state of a device alone, which is part of the look | 44, and 7 more for each function before it |
+| The whole round with ten messages and ten events | 13,393 |
+
+The most follows from these. There are 190 vectors for devices, so 190 bits, then 128 looks and 64 events. With
+128 functions and every device at the end of the list, a look costs 840 more. Together that is 260,000
+instructions. The wake of up to 32 threads comes on top once and is less than the 33,000 of the row on a change of
+one object. The round with ten events took at least 22 µs, so 1.6 ns for each instruction. At that speed the
+largest round takes 0.4 ms. This is below the limit, so each look takes `PCI` by itself. One hold of `PCI`
+for the whole round would save the locks and not the searches.
+
+**A wait that step 5a has to look at.** A step of a reset holds `PCI` without `OBJECTS`. On one CPU no round runs
+beside it. With a second one, a round that looks at an interrupt or a device can wait for such a step, and
+meanwhile it holds the kernel lock. One write to a register took up to 2 ms there in emulation, as said above.
+`interrupt_wait` has the same wait.
 
 ### `device_start` before a second CPU
 
@@ -810,7 +838,7 @@ Every case passes with one CPU after each step, and each step is right without t
 | 3a | Atomic copies and entries, the two roots and the check before tables are freed, faults on old translations, the longest holds | `memory/`, `arch/x86_64/paging.rs`, `objects/address_space.rs`, `syscall/user_memory.rs`, `scheduler/` |
 | 3b | The mark and the state of the process in holds that add something, the mark at every return (built with ADR 0050), queued endpoints, console output after the hold, console input | `process/`, `objects/mod.rs`, `ipc/`, `syscall/`, `console/` |
 | 4 | Turns, the park that a mark does not end, reserved slots for `open`, a change and its sync in one turn, `reboot` with the turn | `filesystem/`, `syscall/fs.rs`, `devices/block.rs`, `objects/mod.rs`, `wait.rs`, `reaper.rs`, `scheduler/mod.rs`, `process/loader.rs`, `console/shell.rs`, `kernel/object-arena/` |
-| 5a | First `device_start` is split or shown to be short, see [below](#device_start-before-a-second-cpu). Then MADT entries, the five frames, start page, bring-up, comparison, nudge, the halt for a panic and for `reboot`. The other CPUs idle and run no thread. The harness sets the CPU thread mode. | `kernel/acpi-tables/`, `arch/x86_64/`, `memory/mod.rs`, `boot/mod.rs`, `console/shell.rs`, `tools/qemu-env.sh` |
+| 5a | First `device_start` is split or shown to be short, see [below](#device_start-before-a-second-cpu). The wait of a round for a step of a reset is looked at, see [A round with interrupts](#a-round-with-interrupts). Then MADT entries, the five frames, start page, bring-up, comparison, nudge, the halt for a panic and for `reboot`. The other CPUs idle and run no thread. The harness sets the CPU thread mode. | `kernel/acpi-tables/`, `arch/x86_64/`, `memory/mod.rs`, `boot/mod.rs`, `console/shell.rs`, `tools/qemu-env.sh` |
 | 5b | Confirmation, the answer in the relax function, the end of a change. A hook loads a test root on another CPU. | `arch/x86_64/paging.rs`, `memory/`, `objects/address_space.rs`, `synchronization/`, `kernel/cpu-state/` |
 | 6 | First the wait of the kernel thread for the console is settled, see [Console output](#console-output). Then the other CPUs run threads. The five cases below, and the suite with four CPUs. CI time is measured here, and then its budget is set. | `scheduler/`, `console/`, `tests/`, `tools/`, `.github/` |
 | 7 | The run under KVM, and what it finds | `docs/`, `tools/` |

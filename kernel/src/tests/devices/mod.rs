@@ -8,12 +8,13 @@
     feature = "test-udev-blk",
     feature = "test-udev-negative",
     feature = "test-udev-reset",
+    feature = "test-udev-set",
     feature = "test-udev-stop"
 ))]
 mod disk;
 #[cfg(feature = "test-udev-negative")]
 mod interrupt_rows;
-#[cfg(feature = "test-udev-blk")]
+#[cfg(any(feature = "test-udev-blk", feature = "test-udev-set"))]
 pub(super) mod interrupts;
 #[cfg(feature = "test-udev-negative")]
 pub(super) mod negative;
@@ -23,6 +24,7 @@ mod pin_rows;
     feature = "test-udev-blk",
     feature = "test-udev-negative",
     feature = "test-udev-reset",
+    feature = "test-udev-set",
     feature = "test-udev-stop"
 ))]
 mod pins;
@@ -32,6 +34,12 @@ mod registers;
 pub(super) mod reset;
 #[cfg(feature = "test-udev-restart")]
 pub(super) mod restart;
+#[cfg(feature = "test-udev-set")]
+mod set_ends;
+#[cfg(feature = "test-udev-set")]
+mod set_rows;
+#[cfg(feature = "test-udev-set")]
+pub(super) mod sets;
 #[cfg(feature = "test-udev-stop")]
 pub(super) mod stop;
 
@@ -57,6 +65,7 @@ const COMMAND: u8 = 0x04;
     feature = "test-udev-blk",
     feature = "test-udev-negative",
     feature = "test-udev-restart",
+    feature = "test-udev-set",
     feature = "test-udev-stop"
 ))]
 const IN_USE: u16 = pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER;
@@ -243,6 +252,7 @@ fn drive(p: &mut Proxy, list: Handle, place: Place) -> Handle {
     feature = "test-udev-blk",
     feature = "test-udev-negative",
     feature = "test-udev-reset",
+    feature = "test-udev-set",
     feature = "test-udev-stop"
 ))]
 fn share(p: &Proxy, (device, rights): (Handle, Rights), other: &Proxy) -> Handle {

@@ -149,7 +149,7 @@ made-up device and clock, and holds the tests of every check.
 
 ### Device access cases
 
-Run `tools/test-serial.sh udev-reset udev-stop udev-restart udev-blk udev-negative` to exercise the
+Run `tools/test-serial.sh udev-reset udev-stop udev-restart udev-blk udev-set udev-negative` to exercise the
 calls for devices through ring 3. The cases have the two disks of `device-reset`. The first one has an
 MSI-X table of 12 entries, which is more than the 8 interrupts that a device can have.
 `udev-negative` also has a VirtIO entropy device that says it is one of several
@@ -191,6 +191,15 @@ up to the ones that a case watches, and counts how many of these are among them.
 
 `arch::testing::send_message` sends a message of a vector from the CPU to itself. It stands for one that a
 device had on its way. A device cannot be stopped at the right moment for that.
+
+`udev-set` puts the same disk and its interrupt in wait sets. The hook `arm_look` runs an action once,
+directly after a round has looked at an entry, with the kernel lock held. A message there comes after the look at the count.
+`send_in_place` in `sets.rs` sends one and spins until the handler has counted it, because nothing else can run at that point.
+The hook must not take a lock or allocate, so make everything before it is armed. Most checks wait until a thread is parked and then
+read which sources its park watches. A message that is lost leaves the thread parked, and the case fails when its
+turns run out. A check that needs the disk itself waits until the disk has finished, and gives up after a time that
+fails the case. `devicetest` with one memory object takes `set` behind the number of the disk. It pins its page as in `udev-blk`, and then waits for a channel, a timer, its disk, and the
+interrupt in one set.
 
 `udev-restart` starts the kernel shell beside a program that drives a disk, and the runner
 types `reboot`. A hook in `arch::reboot` prints whether bus mastering is on directly before the
@@ -842,7 +851,7 @@ These notes cover the implementation through 0.8.0. The
   which a thread is parked, which shows a wrong deadline before it passes. A new wait can get a
   timer that a program has just added, so add several timers that are due before a thread waits. The
   jobs of the program run while the clock does, and check nothing that depends on how fast.
-- `waitset` and `timers` share the calls in `kernel/src/tests/set_client.rs`.
+- `waitset`, `timers`, and `udev-set` share the calls in `kernel/src/tests/set_client.rs`.
 - `waitset` drives the calls through proxies in `kernel/src/tests/waitset/`. It counts the looks
   that a wait takes with a hook in `syscall/wait_set.rs`, so a scan of the whole set fails without
   a time limit. It runs the reaper one step at a time to see how many entries each hold takes out.

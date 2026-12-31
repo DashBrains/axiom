@@ -48,9 +48,9 @@ const GONE: AxiomError = AxiomError::NotFound;
 const LATE: AxiomError = AxiomError::TimedOut;
 /// The entry of the table that the disk uses. The first one would hide an index that gets
 /// lost.
-const ENTRY: u16 = 1;
+pub(super) const ENTRY: u16 = 1;
 /// Deliveries without an acknowledgment at which a source stops.
-const LIMIT: u64 = 2;
+pub(super) const LIMIT: u64 = 2;
 /// Times that a driver opens one entry. There are fewer vectors.
 const REOPENED: usize = 200;
 /// Uses in a row that end in different ways.
@@ -101,19 +101,19 @@ fn map_table(place: Place) {
 }
 
 /// Pages in the kernel's window for device memory.
-fn mapped_pages() -> u64 {
+pub(super) fn mapped_pages() -> u64 {
     memory::stats().expect("memory stats").mmio_pages
 }
 
 /// The disk behind the kernel's driver, and the registers that tie it to an entry.
-struct Disk {
-    place: Place,
+pub(super) struct Disk {
+    pub(super) place: Place,
     spare: SpareDisk,
     registers: MmioRegion,
 }
 
 impl Disk {
-    fn new(place: Place) -> Self {
+    pub(super) fn new(place: Place) -> Self {
         let spare = spare_disk(place);
         let registers = mmio::map(physical(place), PAGE)
             .ok()
@@ -128,7 +128,7 @@ impl Disk {
 
     /// Sets the disk up, whose queue sends its messages through [`ENTRY`]. The device is
     /// running.
-    fn set_up(&mut self) {
+    pub(super) fn set_up(&mut self) {
         const QUEUE_SELECT: usize = 22;
         const QUEUE_ENTRY: usize = 26;
         self.spare.reinitialize().expect("set the disk up");
@@ -139,28 +139,28 @@ impl Disk {
     }
 
     /// Reads a sector and looks at the queue until that is over.
-    fn read(&mut self) {
+    pub(super) fn read(&mut self) {
         let mut buffer = [0; virtio_blk::SECTOR_SIZE];
         self.spare.read(SECTOR, &mut buffer).expect("read a sector");
     }
 
     /// The same, and lets everything run until `source` has counted `count` messages. The
     /// disk sends its message after it has finished the read.
-    fn read_until(&mut self, source: InterruptSource, count: u64) {
+    pub(super) fn read_until(&mut self, source: InterruptSource, count: u64) {
         self.read();
         let has_come = settles(|| source.deliveries() >= count);
         assert!(has_come, "the disk sends message {count}");
     }
 
     /// Stops the source, which has a new count, with two messages of the disk.
-    fn stop_source(&mut self, source: InterruptSource) {
+    pub(super) fn stop_source(&mut self, source: InterruptSource) {
         for count in 1..=LIMIT {
             self.read_until(source, count);
         }
     }
 
     /// The source behind the entry, and what it is masked for: the handler, and the disk.
-    fn source(&self) -> (InterruptSource, [bool; 2]) {
+    pub(super) fn source(&self) -> (InterruptSource, [bool; 2]) {
         let (source, in_table) =
             registry::interrupt_entry(self.place.address, ENTRY).expect("an entry with a vector");
         (source, [source.is_masked(), in_table])
@@ -168,15 +168,17 @@ impl Disk {
 }
 
 /// A program that drives the disk and has the interrupt of its queue.
-struct Use {
-    p: Proxy,
-    device: Handle,
-    interrupt: Handle,
-    source: InterruptSource,
+pub(super) struct Use {
+    pub(super) p: Proxy,
+    /// Its handle to the devices root.
+    pub(super) list: Handle,
+    pub(super) device: Handle,
+    pub(super) interrupt: Handle,
+    pub(super) source: InterruptSource,
 }
 
 impl Use {
-    fn begin(root: &Root, disk: &mut Disk) -> Self {
+    pub(super) fn begin(root: &Root, disk: &mut Disk) -> Self {
         let (mut p, list) = root.program();
         let device = drive(&mut p, list, disk.place);
         let interrupt = create(&mut p, device).expect("interrupt_create");
@@ -184,32 +186,33 @@ impl Use {
         let (source, _) = disk.source();
         Self {
             p,
+            list,
             device,
             interrupt,
             source,
         }
     }
 
-    fn wait(&mut self, seen: u64, deadline: u64) -> Result<u64, AxiomError> {
+    pub(super) fn wait(&mut self, seen: u64, deadline: u64) -> Result<u64, AxiomError> {
         let args = wait_args(self.interrupt, seen, deadline);
         self.p.call(syscall::INTERRUPT_WAIT, args)
     }
 
     /// Lets the program wait until its thread is parked.
-    fn park(&mut self, seen: u64) {
+    pub(super) fn park(&mut self, seen: u64) {
         let args = wait_args(self.interrupt, seen, FOREVER);
         self.p.post(syscall::INTERRUPT_WAIT, args);
         assert!(waits_in(self.p.slot(), is_wait), "the driver waits");
     }
 
     /// The result of that wait, which something has to end.
-    fn woken(&mut self) -> Result<u64, AxiomError> {
+    pub(super) fn woken(&mut self) -> Result<u64, AxiomError> {
         assert!(settles(|| self.p.is_done()), "the wait ends");
         self.p.finish()
     }
 }
 
-fn create(p: &mut Proxy, device: Handle) -> Result<Handle, AxiomError> {
+pub(super) fn create(p: &mut Proxy, device: Handle) -> Result<Handle, AxiomError> {
     let args = [raw(device), ENTRY.into(), 0, 0, 0];
     p.call(syscall::INTERRUPT_CREATE, args).map(handle)
 }
@@ -541,7 +544,7 @@ fn rounds(c: &mut Checks, disk: &mut Disk) {
 }
 
 /// The program `devicetest`, which a parent has started as the driver of a disk.
-struct Program {
+pub(super) struct Program {
     parent: Client,
     child: Handle,
     /// The objects that it got, and where the parent has mapped them.
@@ -549,8 +552,8 @@ struct Program {
 }
 
 impl Program {
-    /// `sizes` has the pages of each object.
-    fn start(root: &Root, place: Place, sizes: &[u64]) -> Self {
+    /// `sizes` has the pages of each object, and `mode` comes behind the number of the disk.
+    fn start(root: &Root, place: Place, (sizes, mode): (&[u64], &str)) -> Self {
         const COPY: Rights = Rights::DUPLICATE.union(Rights::TRANSFER);
         let boot = objects::boot_handles().expect("boot handles");
         let grants = [
@@ -573,13 +576,22 @@ impl Program {
         }
         let read = Rights::READ.bits().into();
         let file = p.proxy.open(files, "bin/devicetest", read).expect("open");
-        let number = alloc::format!("{}", place.number());
-        let child = p.proxy.spawn(file, &grants, number.as_bytes());
+        let args = alloc::format!("{}{mode}", place.number());
+        let child = p.proxy.spawn(file, &grants, args.as_bytes());
         Self {
             parent: p,
             child: child.expect("spawn"),
             memory,
         }
+    }
+
+    /// Runs the program with one page until it ends. Returns its end once its device is free.
+    pub(super) fn run(place: Place, mode: &str) -> Result<ExitStatus, AxiomError> {
+        let root = Root::new();
+        let mut program = Self::start(&root, place, (&[1], mode));
+        let end = program.parent.proxy.wait(program.child);
+        assert!(place.settles_as(DeviceState::Free), "its device ends");
+        end
     }
 
     /// The 8 bytes at `address` of the parent.
@@ -592,12 +604,8 @@ impl Program {
 
 /// An ordinary program that pins its page and reads a sector.
 fn program(c: &mut Checks, disk: &mut Disk) {
-    let root = Root::new();
-    let mut program = Program::start(&root, disk.place, &[1]);
-    let end = program.parent.proxy.wait(program.child);
     c.check("a program reads a sector and sleeps until the interrupt of the disk")
-        .equals(end, Ok(ExitStatus::Exited(0)));
-    assert!(disk.place.settles_as(DeviceState::Free), "its device ends");
+        .equals(Program::run(disk.place, ""), Ok(ExitStatus::Exited(0)));
 }
 
 /// The other disk makes a read wait for minutes after a long one, so the driver is killed
@@ -612,7 +620,7 @@ fn killed_in_a_read(c: &mut Checks, _: &mut Disk) {
 
     let place = Disks::find().transitional;
     let root = Root::new();
-    let mut program = Program::start(&root, place, &[2, 1]);
+    let mut program = Program::start(&root, place, (&[2, 1], ""));
     let [(memory, at), (_, report)] = *program.memory.as_slice() else {
         panic!("two objects");
     };

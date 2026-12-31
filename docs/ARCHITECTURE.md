@@ -135,7 +135,7 @@ instruction, and the kernel looks only at the copy, so the program can also chan
 it. File calls and frame sends do their device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.18 can create memory objects and map, reserve,
+A program built for ABI version 1.19 can create memory objects and map, reserve,
 protect, unmap, and query ranges of its own address space. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -350,6 +350,15 @@ object. So the frames stay in place when the driver unmaps them, closes the hand
 thread drops the references after a confirmed reset and its fence, one in each hold. A stuck device keeps
 its pins, and the next reset that is confirmed releases them. No call releases a pin earlier.
 [Memory for the device](adr/0060-device-access-from-user-space.md#memory-for-the-device)
+
+ABI 1.19 puts devices and their interrupts in wait sets. So the thread of a driver can wait for its
+clients, its timers, its device, and the interrupts of the device with one call. A handler takes no kernel lock and
+cannot touch a set. It sets one bit for its source, after the count, and a thread that waits on a set
+looks at the bits of the sources in it, as it does at the clock. The next round moves the
+entries behind these bits to the ready list and then checks the counts. An event acknowledges nothing.
+`interrupt_wait` with the deadline 0 does that. `arch/x86_64/interrupt_signals.rs` has the bits, and
+`objects/interrupt_entries.rs` brings them to the entries.
+[Interrupts in sets](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#interrupts)
 
 `device_start` also turns MSI-X and bus mastering on, and the end of the use turns both off in its first
 hold. **Without an IOMMU, a driver can then make its device read and write all memory**, that of the kernel
