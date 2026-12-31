@@ -59,6 +59,67 @@ Verification
   The stack used at most 2,032 bytes in release and 7,368 in debug without
   debug info.
 
+## M43 Linux compatibility, step 1
+
+Complete. The Linux reference harness fetches the pinned amd64 BusyBox fixture
+without Docker, runs four applet cases and one owned Rust probe in chroots, and
+compares their stdout, stderr and exit codes. Ubuntu 24.04 x86-64 runs directly.
+On macOS, the harness boots a pinned Alpine x86-64 kernel in QEMU TCG.
+
+Changed files
+
+- `tests/compatibility/linux/` contains the OCI lock and fetcher, versioned
+  recipes and frame vectors, native and QEMU runners, frame comparator,
+  behavior matrix, original probe and harness tests.
+- `tools/ci.sh` and `.github/workflows/ci.yml` add the independent
+  `linux-reference` target and four-minute job. The development, architecture
+  and Linux system-call design documents describe the host check and the
+  recipe and frame formats.
+
+Decisions
+
+- The host harness uses Python's standard library for HTTPS, archives, chroot
+  setup and byte comparison. Bash remains the CI entry point. The fixture
+  and QEMU ISO stay in a private cache under `target/`.
+- The first probe uses the pinned Rust compiler and the preexisting
+  `x86_64-unknown-none` target. It needs no libc or additional target.
+  The pinned musl target archive measured 41,054,420 bytes compressed,
+  237,019,648 bytes as a tar stream and 4.74 seconds to download.
+  The change adds no Rust or Python packages.
+
+Verification
+
+- `python3 -B -m unittest discover -s tests/compatibility/linux -p 'test_*.py'`
+  passed all 13 tests. Seventeen deliberate changes in scratch copies failed
+  their targeted tests, including required frame errors, OCI validation and
+  recipe path handling.
+- `/bin/bash tools/ci.sh linux-reference` passed the probe and four applet
+  comparisons on arm64 macOS using bash 3.2 and QEMU 11.1.2 TCG, in 31.90 s
+  on the final run. The same target passed in 3.35 s in the Ubuntu 24.04
+  amd64 OrbStack container with the pinned Rust compiler. The container
+  uses an ARM host kernel and supplies a harness check. The QEMU run uses
+  an x86-64 kernel.
+- `cargo fmt --all --check`, `rustfmt --edition 2024 --check
+  tests/compatibility/linux/probes/write_exit.rs`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh
+  tests/compatibility/linux/build-probe.sh`,
+  `tests/compatibility/linux/build-probe.sh lint`, and `git diff --check`
+  passed. The missing-QEMU test returned 5 and reported an incomplete
+  comparison.
+
+The follow-up review round gave each case a fresh tree, unified guarded
+fixture opens, and added process-group cleanup and bounded transport retries.
+`/bin/bash tools/ci.sh linux-reference` passed all 20 tests and all five case
+comparisons on macOS QEMU in 32.55 s. Direct SIGINT and SIGTERM checks removed
+the child and scratch tree on macOS QEMU and on Ubuntu through sudo. Seven
+deliberate changes failed their targeted tests. Layout, formatting, ShellCheck,
+probe Clippy and diff whitespace passed again.
+
+Limits. Hosted CI for the follow-up and the Axiom comparison remain unverified.
+The reference runner reports terminating signals as failed cases. The fault
+probes will supply signal details and exercise the fault frame.
+The lifecycle model is a separate step.
+
 ## M42 exceptions, step 5a
 
 Complete. ABI 1.24 adds foreign processes on x86-64. An authorized caller

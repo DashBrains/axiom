@@ -1,0 +1,16 @@
+linux-fixture-v1
+cwd	/
+umask	022
+env	LC_ALL=C
+env	TZ=UTC
+env	PATH=/bin
+dir	0755	/bin
+dir	0755	/dev
+dir	0755	/fixtures
+exe	0755	/bin/busybox
+null	0666	/dev/null
+file	0644	/fixtures/hello.txt	68656c6c6f2066726f6d2074686520666978747572650a
+case	echo	echo	axiom
+case	ls	ls	-1	/fixtures
+case	cat	cat	/fixtures/hello.txt	/dev/null
+case	missing	cat	/fixtures/missing
