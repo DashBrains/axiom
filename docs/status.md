@@ -87,7 +87,7 @@ Verification
   `tools/test-serial.sh --release` passed `tickets` (9 s), `tickets-negative`
   (7 s), `exceptions` (37 s), `stop` (8 s), `cpu-start` (62 s), and
   `cpu-start-late` (17 s).
-- On QEMU 8.2.2 in the `axiom-qemu822` container: `tickets` (13 s) and
+- On QEMU 8.2.2 in an Ubuntu 24.04 container: `tickets` (13 s) and
   `tickets-negative` (12 s) passed cleanly; all 10 boots of `exceptions` passed
   via `-serial stdio` (VirtioFS host FIFOs do not cross the container boundary).
 - Sixteen deliberate wrong-kernel mutations in a deleted scratch copy under
