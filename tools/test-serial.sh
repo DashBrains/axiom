@@ -1110,7 +1110,12 @@ expect_lock_panic() {
     fi
 }
 
+# What the kernel says when it drops a reference to an object that is gone.
+lost_reference='objects: (release of|giving back a reference to) .* failed: '
+
 check_case() {
+    # A reference that is dropped twice may show only here.
+    expect_lines "$lost_reference" 0
     if [[ "$session" == framebuffer-boot ]]; then
         expect_status 0
         return
@@ -1925,8 +1930,8 @@ check_case() {
             ;;
         udev-stop)
             expect_status "$status_success"
-            expect_lines '^udev-stop: .* ok$' 89
-            expect_lines '^test udev-stop: 89 checks passed$' 1
+            expect_lines '^udev-stop: .* ok$' 92
+            expect_lines '^test udev-stop: 92 checks passed$' 1
             expect_lines '^devicetest: ' 0
             expect_lines '^devices: PCI 01:00\.0 is assigned and trusted$' 37
             expect_lines '^devices: PCI 01:00\.0 is stuck and stays out of use: device kept its state through the reset$' 3
@@ -1947,10 +1952,10 @@ check_case() {
             ;;
         udev-negative)
             expect_status "$status_success"
-            expect_lines '^udev-negative: .* ok$' 250
-            expect_lines '^test udev-negative: 250 checks passed$' 1
+            expect_lines '^udev-negative: .* ok$' 256
+            expect_lines '^test udev-negative: 256 checks passed$' 1
             # A refused call does not log an assignment.
-            expect_lines '^devices: PCI .* is assigned and trusted$' 54
+            expect_lines '^devices: PCI .* is assigned and trusted$' 55
             ;;
         spawn)
             expect_status "$status_success"

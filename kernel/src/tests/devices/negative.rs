@@ -103,6 +103,10 @@ pub(in crate::tests) fn run() {
         ("nor do its limits", pin_rows::limits),
         ("nor do parts of objects", pin_rows::pages),
         ("nor does memory that its program gives up", pin_rows::kept),
+        (
+            "nor does memory that its program keeps",
+            pin_rows::still_used,
+        ),
     ] {
         group(&mut c, disks);
         assert!(disks.modern.settles_as(DeviceState::Free), "{name}");

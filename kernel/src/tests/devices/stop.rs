@@ -8,7 +8,8 @@
 //! - **The end of the driver:** each way that a process ends, also before, in, and
 //!   after its `device_start`, and beside another process that waits.
 //! - **A restart** while the first reset has not begun, and in its silence.
-//! - **Pins** in each kind of end: the memory goes after the fence and not before.
+//! - **Pins** in each kind of end: the memory goes after the fence and not before, one pin in
+//!   each turn, and the vector after the last one.
 //! - **Stuck:** a hidden confirmation in the teardown.
 //! - **A program** that uses the runtime.
 //!
@@ -42,7 +43,8 @@ use crate::process::{self, ProgramImage, UserReturn, loader};
 use crate::scheduler::clock;
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{
-    exit_beside, has_stopped, registrations, resources, settles, turns_until, waits_in, warm_up,
+    PATIENCE_TICKS, exit_beside, has_stopped, registrations, resources, settles, turns_until,
+    waits_in, warm_up,
 };
 use crate::tests::proxy::{DATA, Proxy, raw};
 
@@ -63,7 +65,8 @@ const TEARDOWN: [Event; 6] = [
     Event::Fenced,
     Event::Released,
 ];
-const TEARDOWN_WITH_PINS: [Event; 7] = {
+/// The same for a device with pins and an interrupt.
+const TEARDOWN_WITH_PINS: [Event; 8] = {
     let [closed, withdrawn, started, restored, fenced, released] = TEARDOWN;
     [
         closed,
@@ -72,6 +75,7 @@ const TEARDOWN_WITH_PINS: [Event; 7] = {
         restored,
         fenced,
         Event::Unpinned,
+        Event::Returned,
         released,
     ]
 };
@@ -858,6 +862,10 @@ fn pinned(c: &mut Checks, disks: Disks) {
     for (name, end) in ends {
         let (mut p, list) = root.program();
         let device = drive(&mut p, list, place);
+        // Its vector stays until the last pin is gone.
+        let entry = [raw(device), 0, 0, 0, 0];
+        let interrupt = p.call(syscall::INTERRUPT_CREATE, entry);
+        interrupt.expect("interrupt_create");
         let mut frames = Vec::new();
         for _ in 0..PINS {
             let memory = create(&mut p, 1);
@@ -877,8 +885,23 @@ fn pinned(c: &mut Checks, disks: Disks) {
             (PINS as u64, 0),
         );
         drop(held);
-        assert!(place.settles_as(DeviceState::Free), "it ends");
-        c.check("and goes after the fence, before the device is free")
+        // Nobody but this loop runs the kernel thread's steps.
+        let mut left = alloc::vec![(PINS as u64, DeviceState::Stopping)];
+        let late = clock::ticks() + PATIENCE_TICKS;
+        while place.state() != DeviceState::Free && clock::ticks() < late {
+            reaper::run();
+            let now = (pinned_pages(place), place.state());
+            if left.last() != Some(&now) {
+                left.push(now);
+            }
+        }
+        let one_by_one = (1..=PINS as u64)
+            .rev()
+            .map(|pins| (pins, DeviceState::Stopping))
+            .chain([(0, DeviceState::Free)]);
+        c.check("then one pin goes in each turn, and the device ends with the last one")
+            .equals(left, one_by_one.collect());
+        c.check("and the memory goes after the fence, before the vector and the device")
             .equals(
                 (take_events(), NewOwner::of(&frames).taken()),
                 (trace(&TEARDOWN_WITH_PINS), PINS),

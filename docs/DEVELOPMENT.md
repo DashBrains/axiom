@@ -120,7 +120,9 @@ RESULT case=NAME result=pass|fail boots=N status=S seconds=T [reason=TEXT]
 
 `boots` counts the boots that ran. `status` is the last QEMU exit status or
 `none` if QEMU never ran. `seconds` is wall time. Failures append the first
-reason with newlines replaced by spaces. The network cases use UDP ports
+reason with newlines replaced by spaces. Every case fails if the kernel log says that
+the release of a reference failed, because then something dropped it twice.
+The network cases use UDP ports
 47201 for QEMU and 47202 for `netpeer`. Set `AXIOM_NET_PORT` to move the pair
 to that port and the next one for parallel runs. `tools/qemu-env.sh` reads it
 for both the test runner and `tools/run-qemu.sh --net`. Use separate
@@ -162,7 +164,8 @@ hides that an entry of the MSI-X table has kept its message. One puts a table th
 first time in RAM, and one makes it too long for the kernel's window for device memory. One sends two messages in the middle
 of an unmask, and one sends a message directly before a vector comes back. One takes all physical
 addresses from the CPU for `device_memory`. One makes each group of a change to an address space
-one page, so a change of four pages can be stopped in the middle. No check depends on the speed of
+one page, so a change of four pages can be stopped in the middle. The same switch lets the kernel thread release
+one pin of a device in each turn. No check depends on the speed of
 the host. The runner also counts the log lines about devices that are assigned or stuck.
 
 `device_start` turns bus mastering on, so a test that starts a device has one that can write to

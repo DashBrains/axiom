@@ -46,11 +46,12 @@ Decisions:
 Changed expectations:
 
 - `udev-reset`: 85 checks in place of 78, with 26 assignments in place of 23 and 7 stuck devices in place of 5.
-- `udev-stop`: 89 checks in place of 82, with 37 assignments in place of 34.
+- `udev-stop`: 92 checks in place of 82, with 37 assignments in place of 34.
 - `udev-blk`: 67 checks in place of 60. `devicetest` gets its addresses from `device_pin` and no longer from the test
   kernel. The runner limits the speed of the second disk, so a read stays under way.
+- Every case now fails if the kernel log says that the release of a reference failed. No case needs an exception.
 - `abi-version`: still 23 checks. The kernel names itself 1.18, and the later version that it refuses is 1.19.
-- `udev-negative`: 250 checks in place of 212, with 54 assignments in place of 45. The number 93 left its list of
+- `udev-negative`: 256 checks in place of 212, with 55 assignments in place of 45. The number 93 left its list of
   numbers without a call, because it is `device_pin` now. The number 97 left it too, because it is `clock_read`,
   and 107 is new there.
 
@@ -79,6 +80,11 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
   `mem-objects`, `mem-negative`, `memory`, `smp-unmap`, `last-close`, `delegate-end`, `limits`, `abi-version`, `stop`,
   `handles`, `process`, and `boot`.
 - `udev-reset`, `udev-stop`, `udev-blk`, `udev-negative`, and `mem-objects` passed in release.
+- After the last changes, which are only in tests, in the runner, and in documents, these ran again: Clippy with all
+  cases and with each of `test-udev-reset`, `test-udev-stop`, `test-udev-blk`, and `test-udev-negative` alone,
+  formatting, layout, and ShellCheck. So did `udev-reset`, `udev-stop`, `udev-blk`, `udev-negative`, `mem-objects`,
+  `spawn`, `msg-negative`, `waitset`, `limits`, and `framebuffer-boot` in debug, and `udev-reset` and `udev-negative`
+  in release.
 - `cargo deny check`, `tools/notices.sh`, the other cases, Miri, and the ext4 checks were not run here. Hosted CI runs
   them on Ubuntu 24.04.
 

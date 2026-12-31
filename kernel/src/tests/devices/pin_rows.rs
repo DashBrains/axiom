@@ -2,11 +2,13 @@
 //!
 //! - **Rows:** each failure row, and pairs of rows in which the first one wins. None of them
 //!   pins anything or writes an address.
-//! - **Waits** for the page of an address, beside which a handle closes or the device stops.
+//! - **Waits** for the page of an address, beside which a handle closes, the page is unmapped,
+//!   or the device stops.
 //! - **Limits:** 32 pins and 4,096 pages of a device.
 //! - **Pages:** parts of objects, one object twice, pages that nobody has touched, and
 //!   addresses that cross a page. The test kernel reads the frames from the page tables.
-//! - **Kept:** what the program does to the memory afterward changes no pin.
+//! - **Kept:** what the program does to the memory afterward changes no pin, and the end of
+//!   the pins takes no memory from the program.
 
 use abi::channel::FOREVER;
 use abi::device::{DeviceState, PIN_DEVICE_READS, PIN_DEVICE_WRITES, PinRequest, RIGHTS};
@@ -20,7 +22,7 @@ use super::negative::{
 use super::pins::{
     ADDRESSES, NewOwner, PAGE, REQUEST, addresses, create, pin, pin_args, pinned_pages, request,
 };
-use super::{Disks, Root, assign, device_rights_without, drive, handle, share, stop, wait};
+use super::{Disks, Root, assign, device_rights_without, drive, handle, share, state, stop, wait};
 use crate::arch::paging::PageChange;
 use crate::memory;
 use crate::tests::checks::Checks;
@@ -256,6 +258,8 @@ pub(super) fn refusals(c: &mut Checks, disks: Disks) {
 enum Page {
     Refused(u64),
     Arrives(u64),
+    /// `beside` has unmapped it.
+    Unmapped(u64),
 }
 
 /// A `device_pin` that waits for a page. `beside` runs in the meantime.
@@ -266,22 +270,27 @@ fn waiting_for(
 ) -> Result<u64, AxiomError> {
     let args = pin_args(p, device, request);
     let space = p.space();
-    let (Page::Refused(absent) | Page::Arrives(absent)) = page;
+    let (Page::Refused(absent) | Page::Arrives(absent) | Page::Unmapped(absent)) = page;
     space.change(absent, PageChange::Leave);
     p.post(syscall::DEVICE_PIN, args);
     let slot = p.slot();
     assert!(turns_until(|| is_waiting(slot) || p.is_done()), "it waits");
     beside(p);
 
-    if let Page::Arrives(_) = page {
-        space.change(absent, PageChange::Arrive);
-        space.wake();
-        return p.finish();
+    match page {
+        Page::Arrives(_) => {
+            space.change(absent, PageChange::Arrive);
+            space.wake();
+            p.finish()
+        }
+        Page::Unmapped(_) => p.finish(),
+        Page::Refused(_) => {
+            space.refuse();
+            let result = p.finish();
+            space.change(absent, PageChange::Arrive);
+            result
+        }
     }
-    space.refuse();
-    let result = p.finish();
-    space.change(absent, PageChange::Arrive);
-    result
 }
 
 pub(super) fn waiting(c: &mut Checks, disks: Disks) {
@@ -345,6 +354,21 @@ pub(super) fn waiting(c: &mut Checks, disks: Disks) {
         (result, pinned_pages(place)),
         (Err(AxiomError::InvalidHandle), 1),
     );
+    // The device goes on, because other handles to it are left.
+    let second = p.duplicate(device, RIGHTS).expect("duplicate");
+    let result = waiting_for(&mut p, (second, &good, Page::Arrives(RECORD)), |_| {
+        close(second);
+    });
+    c.check("a device handle that closes in the wait").equals(
+        (result, pinned_pages(place), state(&mut p, device)),
+        (Err(AxiomError::InvalidHandle), 1, DeviceState::Running),
+    );
+    let result = waiting_for(&mut p, (device, &good, Page::Unmapped(RECORD)), |p| {
+        p.space().unmap(RECORD);
+    });
+    p.space().map(RECORD, b"");
+    c.check("addresses that are unmapped in the wait")
+        .equals((result, pinned_pages(place)), (Err(INVALID), 1));
     let result = waiting_for(&mut p, (device, &good, Page::Arrives(RECORD)), |_| {
         stop(&mut other, copy).expect("device_stop");
     });
@@ -497,4 +521,28 @@ pub(super) fn kept(c: &mut Checks, disks: Disks) {
         (end, pinned, NewOwner::of(&frames).taken()),
         (Ok(DeviceState::Ended), Ok(0), 2),
     );
+}
+
+pub(super) fn still_used(c: &mut Checks, disks: Disks) {
+    let place = disks.modern;
+    let root = Root::new();
+    let (mut p, handles) = Client::new(&[(root.0, abi::device::ROOT_RIGHTS)]);
+    let list = *handles.first().expect("one handle");
+    let device = drive(&mut p.proxy, list, place);
+    let memory = p.create(2 * PAGE, ALL).expect("memory_create");
+    let info = p.info(memory);
+    let pinned = pin(&mut p.proxy, device, (memory, 0, 2)).expect("device_pin");
+    pin(&mut p.proxy, device, (memory, 0, 2)).expect("device_pin");
+
+    stop(&mut p.proxy, device).expect("device_stop");
+    let end = wait(&mut p.proxy, device, FOREVER);
+    let after = p.info(memory);
+    let taken = NewOwner::of(&pinned).taken();
+    c.check("memory with two pins stays with its program after the end of the device")
+        .equals((end, after, taken), (Ok(DeviceState::Ended), info, 0));
+    c.check("in the same pages")
+        .equals(&frames(&mut p.proxy, memory, 2), &pinned);
+    p.proxy.close(memory).expect("close");
+    c.check("which are free after the close of its handle")
+        .equals(NewOwner::of(&pinned).taken(), 2);
 }

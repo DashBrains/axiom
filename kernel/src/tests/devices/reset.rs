@@ -39,7 +39,9 @@ use super::{
 };
 use crate::devices::block::{self, SpareDisk};
 use crate::devices::registry::{self, OwnerError};
-use crate::devices::reset::hooks::{HIDE_CONFIRMATION, HOLD, KEEP_PENDING, STARTS, STEPS};
+use crate::devices::reset::hooks::{
+    HIDE_CONFIRMATION, HOLD, KEEP_PENDING, SMALL_GROUPS, STARTS, STEPS,
+};
 use crate::objects::{self, reaper};
 use crate::process;
 use crate::scheduler::{self, clock};
@@ -697,7 +699,10 @@ fn pinned(c: &mut Checks, disks: Disks) {
         .equals((place.state(), is_kept()), (DeviceState::Stuck, true));
     drop(hidden);
 
+    // One pin goes in each turn, so a device that is ready too early still has one.
+    let one_by_one = Hooked::on(&SMALL_GROUPS);
     let third = drive(&mut other, list, place);
+    drop(one_by_one);
     c.check("the next assignment frees the memory with its reset")
         .equals(
             (look(&mut other, third), NewOwner::of(&frames).taken()),
