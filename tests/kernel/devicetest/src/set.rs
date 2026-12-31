@@ -56,7 +56,7 @@ pub(super) fn drive(root: &OwnedHandle, number: u64, memory: OwnedHandle) -> Res
     step("device_start", device_start(&device))?;
 
     let interrupt = step("interrupt_create", interrupt_create(&device, ENTRY.into()))?;
-    step(
+    let of_interrupt = step(
         "add the interrupt",
         set.add(handle(&interrupt)?, readable(INTERRUPT)),
     )?;
@@ -84,7 +84,10 @@ pub(super) fn drive(root: &OwnedHandle, number: u64, memory: OwnedHandle) -> Res
             match event.key() {
                 INTERRUPT => {
                     check("the count after the stop", event.deliveries(), 0)?;
+                    check("a second event of the end", was_told, false)?;
                     was_told = true;
+                    // Else every wait returns at once until the reset is over.
+                    step("remove the interrupt", set.remove(of_interrupt))?;
                 }
                 DEVICE => has_settled = true,
                 _ => return Err(Failure::Different("the events of the end")),

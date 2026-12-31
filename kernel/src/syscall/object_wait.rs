@@ -45,7 +45,7 @@ pub(super) fn wait(caller: ObjectId, args: [u64; 3]) -> Result<u64, CallError> {
             return Err(AxiomError::InvalidArgument.into());
         }
 
-        if let Some(found) = holding(&watches) {
+        if let Some((found, _)) = holding(&watches) {
             return Ok(found.bits().into());
         }
         if deadline != NEVER && clock::ticks() >= deadline {

@@ -1953,8 +1953,8 @@ check_case() {
             ;;
         udev-set)
             expect_status "$status_success"
-            expect_lines '^udev-set: .* ok$' 103
-            expect_lines '^test udev-set: 103 checks passed$' 1
+            expect_lines '^udev-set: .* ok$' 112
+            expect_lines '^test udev-set: 112 checks passed$' 1
             expect_lines '^devicetest: ' 0
             ;;
         udev-restart)

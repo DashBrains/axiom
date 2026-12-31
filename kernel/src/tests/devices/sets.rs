@@ -3,12 +3,12 @@
 //! The first disk behind a port sends most messages. A hook sends those that have to come
 //! at one point of a call from the CPU to itself.
 //!
-//! - **Reports:** a message is an event wherever it comes: before the add, between the bits
-//!   and the count, between the look and the park, and in the acknowledgment.
+//! - **Reports:** a message is an event wherever it comes: before the add, directly after
+//!   the look at the count, between the round and the park, and in the acknowledgment.
 //! - **Threads:** the one that takes the bit can fail, and the others get the event.
 //! - **Sources:** each has a bit of its own, and a set can have several.
 //! - **Changes** of a set on which a thread waits.
-//! - **A device** that settles, or is stuck.
+//! - **A device** that settles, after the last of its pins, or is stuck.
 //! - **Ends:** no bit and no entry of one use shows up in the next one. See
 //!   [`super::set_ends`].
 //! - **Failures:** see [`super::set_rows`].
@@ -22,6 +22,8 @@
     reason = "a QEMU test case fails by panicking"
 )]
 
+use core::sync::atomic::Ordering;
+
 use abi::channel::FOREVER;
 use abi::conditions::Conditions;
 use abi::device::DeviceState;
@@ -32,15 +34,17 @@ use alloc::vec::Vec;
 
 use super::disk::settled;
 use super::interrupts::{Disk, ENTRY, LIMIT, Program, Use, mapped_pages};
-use super::{Disks, Hooked, Root, assign, set_ends, set_rows, start, state, stop, wait};
+use super::{Disks, Hooked, Root, assign, pins, set_ends, set_rows, start, state, stop, wait};
 use crate::arch::paging::PageChange;
 use crate::arch::{self, InterruptSource, SourceSet};
 use crate::devices::registry;
-use crate::devices::reset::hooks::{HIDE_CONFIRMATION, HOLD, INTO_UNMASK};
-use crate::scheduler::{self, Block, ThreadState};
+use crate::devices::reset::hooks::{HIDE_CONFIRMATION, HOLD, INTO_UNMASK, LOOKS, SMALL_GROUPS};
+use crate::objects::reaper;
+use crate::scheduler::{self, Block, ThreadState, clock};
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{
-    arm, arm_look, is_waiting, registrations, resources, settles, turns_until, warm_up,
+    PATIENCE_TICKS, arm, arm_look, is_waiting, registrations, resources, settles, turns_until,
+    warm_up,
 };
 use crate::tests::proxy::{Proxy, raw};
 use crate::tests::set_client::{
@@ -76,6 +80,7 @@ pub(in crate::tests) fn run() {
         ("nor do two sources in one set", two_sources),
         ("nor do changes beside a wait", changes),
         ("nor does a device in a set", device),
+        ("nor does one with pins", last_pin),
         ("nor does an interrupt that is closed", set_ends::closed),
         ("nor does a device that is stopped", set_ends::stopped),
         ("nor does a source with a new owner", set_ends::next_owner),
@@ -156,6 +161,20 @@ pub(super) fn send(source: InterruptSource) {
     assert!(settles(|| source.deliveries() >= count), "a message comes");
 }
 
+/// The same at a point where nothing else can run.
+fn send_in_place(source: InterruptSource) {
+    /// The CPU takes the message after a few of these, on any host.
+    const SPINS: u32 = 10_000_000;
+
+    let count = source.deliveries() + 1;
+    arch::testing::send_message(source);
+    let has_come = (0..SPINS).any(|_| {
+        core::hint::spin_loop();
+        source.deliveries() >= count
+    });
+    assert!(has_come, "a message comes at its point");
+}
+
 /// A driver whose interrupt is in a set, with the key 1.
 pub(super) fn watching(root: &Root, disk: &mut Disk) -> (Use, Handle, u64) {
     let mut user = Use::begin(root, disk);
@@ -189,21 +208,24 @@ fn reports(c: &mut Checks, disk: &mut Disk) {
     let again = [(); 2].map(|()| events(&mut user.p, set));
     c.check("each wait reports it until it is acknowledged")
         .equals(again, [one(1, 1), one(1, 1)]);
+    let before = LOOKS.load(Ordering::Relaxed);
+    let result = events(&mut user.p, set);
+    c.check("and asks once for the state of the device").equals(
+        (result, LOOKS.load(Ordering::Relaxed) - before),
+        (one(1, 1), 1),
+    );
     c.check("a wait for the interrupt with the deadline 0 acknowledges it")
         .equals(
             (user.wait(1, 0), events(&mut user.p, set)),
             (Err(LATE), Err(LATE)),
         );
 
-    arm(1, move || arch::testing::send_message(source));
+    arm(1, move || send_in_place(source));
     c.check("a message between the round and the park is an event")
         .equals(wait_for_event(&mut user, set), one(1, 2));
     assert_eq!(user.wait(2, 0), Err(LATE), "it acknowledges");
     // The entry is on the ready list for one more look, which finds nothing.
-    arm_look(move || {
-        arch::testing::send_message(source);
-        assert_eq!(source.deliveries(), 3, "it comes in the look");
-    });
+    arm_look(move || send_in_place(source));
     c.check("and so is one directly after the look at the count")
         .equals(wait_for_event(&mut user, set), one(1, 3));
 
@@ -376,6 +398,32 @@ fn two_sources(c: &mut Checks, disk: &mut Disk) {
     assert_eq!(user.wait(1, 0), Err(LATE), "it acknowledges");
     c.check("the acknowledgment of one leaves the other")
         .equals(events(&mut user.p, set), one(2, 1));
+
+    let args = [raw(interrupt), 1, 0, 0, 0];
+    let acknowledged = user.p.call(syscall::INTERRUPT_WAIT, args);
+    assert_eq!(acknowledged, Err(LATE), "it acknowledges");
+    // This round takes both entries off the ready list, so only the bits bring them back.
+    assert_eq!(events(&mut user.p, set), Err(LATE), "no event is left");
+    for source in [user.source, source] {
+        arch::testing::count_message(source);
+    }
+    let mut found = events(&mut user.p, set).expect("two events");
+    found.sort_unstable();
+    c.check("two messages between two rounds are two events of the next one")
+        .equals(
+            found,
+            alloc::vec![(1, READABLE.bits(), 2), (2, READABLE.bits(), 2)],
+        );
+
+    let turns = [(); 4].map(|()| {
+        let one = poll(&mut user.p, set, 1).expect("an event");
+        one.first().expect("an event").key
+    });
+    c.check("with room for one event, two that nobody acknowledges take turns")
+        .equals(
+            (turns[0] != turns[1], turns[2..] == turns[..2]),
+            (true, true),
+        );
 }
 
 fn changes(c: &mut Checks, disk: &mut Disk) {
@@ -478,11 +526,18 @@ fn device(c: &mut Checks, disk: &mut Disk) {
 
     // The next use takes the disk out of that state, and ends in the usual way.
     let mut user = Use::begin(&root, disk);
+    let of_stuck = (set, number);
     let set = new_set(&mut user.p, 4);
     add(&mut user.p, set, once(entry(user.device, 1, SETTLED)));
     let running = events(&mut user.p, set);
     let args = [raw(user.device), 0, 0, 0, 0];
     quick(&mut user.p, syscall::DEVICE_STOP, args).expect("device_stop");
+    change(&mut p, of_stuck, watched).expect("change");
+    c.check("the entry of a stuck device does not follow the next assignment")
+        .equals(
+            (events(&mut p, of_stuck.0), place.state()),
+            (has_settled(9), DeviceState::Stopping),
+        );
     add(&mut user.p, set, entry(user.device, 2, SETTLED));
     let mut waiter = Waiter::new(&mut user.p, 1);
     waiter.park(set, 4);
@@ -492,6 +547,40 @@ fn device(c: &mut Checks, disk: &mut Disk) {
         (running, result, state(&mut user.p, user.device)),
         (has_settled(1), has_settled(2), DeviceState::Ended),
     );
+}
+
+/// The memory of a device is back when its event comes. Each turn of the kernel thread
+/// releases one pin here, and the device settles with the last one.
+fn last_pin(c: &mut Checks, disk: &mut Disk) {
+    const PINS: u64 = 3;
+    let place = disk.place;
+    let _one_by_one = Hooked::on(&SMALL_GROUPS);
+    let mut user = Use::begin(&Root::new(), disk);
+    for _ in 0..PINS {
+        let memory = pins::create(&mut user.p, 1);
+        pins::pin(&mut user.p, user.device, (memory, 0, 1)).expect("device_pin");
+    }
+    let set = new_set(&mut user.p, 4);
+    let mut waiter = Waiter::new(&mut user.p, 1);
+
+    stop(&mut user.p, user.device).expect("device_stop");
+    add(&mut user.p, set, entry(user.device, 1, SETTLED));
+    waiter.park(set, 4);
+    // Nobody but this loop runs the steps of the kernel thread.
+    let mut seen = alloc::vec![(pins::pinned_pages(place), waiter.rests())];
+    let late = clock::ticks() + PATIENCE_TICKS;
+    while place.state() != DeviceState::Free && clock::ticks() < late {
+        reaper::run();
+        let now = (pins::pinned_pages(place), waiter.rests());
+        if seen.last() != Some(&now) {
+            seen.push(now);
+        }
+    }
+    let with_pins = (1..=PINS).rev().map(|pins| (pins, true));
+    c.check("the event of a device comes with its last pin, and not before")
+        .equals(seen, with_pins.chain([(0, false)]).collect());
+    c.check("and says that it has settled")
+        .equals(found(waiter.finish(&user.p)), has_settled(1));
 }
 
 fn program(c: &mut Checks, disk: &mut Disk) {

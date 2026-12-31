@@ -194,6 +194,7 @@ device had on its way. A device cannot be stopped at the right moment for that.
 
 `udev-set` puts the same disk and its interrupt in wait sets. The hook `arm_look` runs an action once,
 directly after a round has looked at an entry, with the kernel lock held. A message there comes after the look at the count.
+`send_in_place` in `sets.rs` sends one and spins until the handler has counted it, because nothing else can run at that point.
 The hook must not take a lock or allocate, so make everything before it is armed. Most checks wait until a thread is parked and then
 read which sources its park watches. A message that is lost leaves the thread parked, and the case fails when its
 turns run out. A check that needs the disk itself waits until the disk has finished, and gives up after a time that

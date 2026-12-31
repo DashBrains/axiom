@@ -241,7 +241,8 @@ cited below.
     `MEMORY` to map BARs, to set up messages, and to check a page range. It is held over the lock of
     an interrupt source when an interrupt is made or closed, when a use ends, and when the vectors
     come back. `interrupt_wait` holds `OBJECTS`, takes `PCI` for the state of the device, and takes
-    the lock of the source after it has released `PCI`.
+    the lock of the source after it has released `PCI`. So does each look at an interrupt that a wait
+    set watches, in `wait_set_add`, `wait_set_change`, and `wait_set_wait`.
   - Code holding `FS` takes only what V5 names. File syscalls take `FS` without `OBJECTS`,
     because the disk can be slow. `BLOCK` is taken after the probe releases `PCI`, and
     requests take no other lock while it is held (D4). `NET` is taken alone or after
@@ -1145,7 +1146,7 @@ rules.
   - The thread parks without a lock (`Block`). It goes on if it was woken, if it
     is marked, or if the condition of its `Block` holds: input is there, the source of an
     interrupt has counted more messages than the thread has seen, a source of its wait set has
-    its bit set, or the tick has come. The hold that chooses the next thread looks at all three first, and
+    its bit set, or the tick has come. The hold that chooses the next thread looks at all of them first, and
     the thread goes on without a switch if one is true. So an event between the check and
     the park is kept. The scheduler looks at them again in the last step of the switch, and
     whenever it chooses a thread.
@@ -1244,7 +1245,7 @@ rules.
   - An interrupt handler cannot do this, because it takes no kernel lock (I3). It raises the count
     of its source and then sets the bit of the source (`arch::x86_64::interrupt_signals`). A set has
     the sources of its interrupts, also of paused entries, and a thread that waits on it goes on if
-    one of their bits is set (S6). A round takes the bits first, in one atomic operation, and puts the
+    one of their bits is set (S6). A round takes the bits first, each word of them in one atomic operation, and puts the
     entries behind them on the ready list as a change does. It looks at the counts only after
     that. So a message that this round does not count sets its bit again.
   - The hold that adds or removes a source wakes the threads of the set, so that none waits with the

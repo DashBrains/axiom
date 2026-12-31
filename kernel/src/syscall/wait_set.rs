@@ -20,7 +20,7 @@ use wait_set::{Found, News, Scan, Source, Store, Timer, Watch};
 use super::user_memory::{Read, Record, Round, Stop, UserBuffer, Write, complete, copy_in};
 use super::{user_handle, with_own_handles};
 use crate::devices::net::POLL_TICKS;
-use crate::objects::conditions::{holding, needed, value, watches};
+use crate::objects::conditions::{holding, needed, watches};
 use crate::objects::interrupt_entries;
 use crate::objects::wait::{CallError, Event, NEVER};
 use crate::objects::wait_set::{self as sets, Sets};
@@ -230,12 +230,13 @@ const fn is_polled(object: &Object) -> Result<bool, AxiomError> {
     }
 }
 
-/// Those of the watched conditions that hold now. A paused entry has none.
+/// Those of the watched conditions that hold now, with the value of an event for them. A
+/// paused entry has none.
 fn holding_now(
     arena: &ObjectArena,
     object: ObjectId,
     conditions: Option<Conditions>,
-) -> Result<Option<Conditions>, AxiomError> {
+) -> Result<Option<(Conditions, u64)>, AxiomError> {
     let Some(conditions) = conditions else {
         return Ok(None);
     };
@@ -290,7 +291,7 @@ pub(super) fn wait(caller: ObjectId, args: [u64; 4]) -> Result<u64, CallError> {
         let present = memory.ready()?;
         let mut written = 0;
         while let Some(found) = next {
-            let event = event(sets.0, found).encode();
+            let event = event(found).encode();
             events.write_part(&present, (written * SetEvent::SIZE, &event));
             scan.report(&mut sets);
             written += 1;
@@ -304,9 +305,9 @@ pub(super) fn wait(caller: ObjectId, args: [u64; 4]) -> Result<u64, CallError> {
     })
 }
 
-fn event(arena: &ObjectArena, Found { key, entry, news }: Found) -> SetEvent {
+fn event(Found { key, entry, news }: Found) -> SetEvent {
     let (conditions, value) = match news {
-        News::Holds { object, conditions } => (conditions.bits(), value(arena, object)),
+        News::Holds { conditions, value } => (conditions.bits(), value),
         News::Due(times) => (TIMER, times),
     };
     SetEvent {
@@ -318,8 +319,8 @@ fn event(arena: &ObjectArena, Found { key, entry, news }: Found) -> SetEvent {
     }
 }
 
-/// Looks at a ready entry of an object again.
-fn look(sets: &mut Sets<'_>, watch: Watch) -> Option<Conditions> {
+/// Looks at a ready entry of an object again. The event has what this one look finds.
+fn look(sets: &mut Sets<'_>, watch: Watch) -> Option<(Conditions, u64)> {
     #[cfg(feature = "test-waitset")]
     crate::tests::waitset::count_look();
 

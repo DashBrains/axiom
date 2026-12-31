@@ -117,7 +117,8 @@ impl Event {
     /// How many deliveries an interrupt has counted. Give the number to
     /// [`interrupt_wait`](crate::interrupt_wait) after the work. 0 for a timer, for every
     /// other object, and for an interrupt whose device is not running any more. The next
-    /// `interrupt_wait` returns `NotFound` then.
+    /// `interrupt_wait` returns `NotFound` then. Remove the entry or close the interrupt,
+    /// because from then on every wait reports it and returns at once.
     pub const fn deliveries(&self) -> u64 {
         if self.0.conditions == TIMER {
             0

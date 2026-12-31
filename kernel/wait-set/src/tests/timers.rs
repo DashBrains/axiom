@@ -256,8 +256,8 @@ impl Model {
                     }
                     self.ready.push(entry);
                     let news = News::Holds {
-                        object: watch.object,
                         conditions: Conditions::READABLE,
+                        value: watch.object.to_raw().into(),
                     };
                     (watch.key, news)
                 }

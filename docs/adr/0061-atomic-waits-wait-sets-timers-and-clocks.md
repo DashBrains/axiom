@@ -20,8 +20,8 @@ deadlines of provisional calls are points on the monotonic clock, in nanoseconds
 | [Wait sets](#wait-sets) with channels, processes, threads, and the network device | Decided here and built, with the kind 24 and the numbers 102 to 106 in ABI version 1.12. The runtime has the type `WaitSet`. |
 | [Timers](#timers) in sets | Decided here and built, as entries with the condition 16, in ABI version 1.13. No call is new. The runtime has the types `Timer` and `TimerEntry`. |
 | [`netd` and `wcd` in sets](#which-waits-stay) | Decided here and built. The runtime no longer offers `wait_any`. No call and no record changes, so the version stays 1.13. |
-| Everything else below, unless a row names other work | Decided here, not built |
 | [Interrupts](#interrupts) and devices in sets | Decided here and built, in ABI version 1.19. No call and no record is new. The runtime has `Event::deliveries`. |
+| Everything else below, unless a row names other work | Decided here, not built |
 | The clock object, `clock_set`, and reading clock 3 | Later, with the move of the clock to a service in the Service boundary stage |
 | The conditions of jobs, domains, fault ports, and record queues | Later, with the work that builds each object |
 | The policy bit for the date, and the charge for entries | Later, with jobs and quotas in the Service boundary stage |
@@ -484,7 +484,7 @@ array says which interrupt object got each source last, and only the kernel lock
   costs one round that finds nothing. The handler masks the source at the second message without an
   acknowledgment, so such rounds do not go on. In exchange a pause changes no mask. The change that arms the
   entry looks at the count.
-- **All bits of a round are taken at once,** before its first look, and the entries behind them go to
+- **All bits of a round are taken before its first look,** and the entries behind them go to
   the back of the ready list. There are at most as many as vectors for devices, 190. This move
   does not count against the 128 looks of the round, and the look at each entry does.
 - **A bit can be old.** An acknowledgment leaves it set, and the next round then looks once and
@@ -495,7 +495,8 @@ array says which interrupt object got each source last, and only the kernel lock
   of one use shows up in the next one.
 - **The entry stays after the end of the device** and is readable until the program removes it.
   Its value is 0 then, because the source can already count for another driver. `interrupt_wait` returns
-  `NotFound`. An interrupt whose device has ended can also be added, and is reported at once.
+  `NotFound`. Every wait reports the entry from then on and returns at once, so a driver removes it, or closes
+  the interrupt, when it sees the 0. An interrupt whose device has ended can also be added, and is reported at once.
 - **`interrupt_wait` with deadline 0 acknowledges.** The driver calls it after an event with the
   count that it has handled. If more has come, it gets the new count at once. Otherwise it gets
   `TimedOut`, and the acknowledgment holds.
@@ -750,7 +751,7 @@ the longest holds that this work adds. None covers a park, a page wait, or a wai
 
 | Hold | At most |
 | --- | --- |
-| A round of `wait_set_wait` | 128 looks, and 64 events with 2 KiB to copy. A timer that a look moves to the ready list, or that is reported, moves through 11 levels of the heap. Before the looks, one step onto the ready list for each interrupt that has its bit set, 190 at most, each with a wake of the threads of the set |
+| A round of `wait_set_wait` | 128 looks, and 64 events with 2 KiB to copy. A timer that a look moves to the ready list, or that is reported, moves through 11 levels of the heap. Before the looks, one step onto the ready list for each interrupt that has its bit set, 190 at most. The first one also wakes the threads of the set. A look at an interrupt or a device takes `PCI` and searches the list of up to 128 functions. With 190 interrupts this is about 260,000 instructions in release, [calculated in ADR 0062](0062-several-cpus.md#a-round-with-interrupts) |
 | A change of one object, such as a send, and an add | A walk of 128 entries, and one wake of up to 32 threads |
 | A send or a call that moves 8 channel ends | For each end, a walk of its 128 entries and of the 128 of its peer. With the peer of the channel itself 2,176 entries |
 | `atomic_wake`, and the end of a mapping | 32 waiting threads |
@@ -919,11 +920,11 @@ failure rows of its calls, with pairs where the first row wins.
 | Later, with the clock object and system sleep | A new offset, a jump back, the largest offset and one more, a full audit queue. `ticks` is unaffected. After a sleep between the computation of an offset and `clock_set` the date is right, and the number of changes has grown. | An offset that waits, or a rate. An offset computed from clock 1 |
 | Later, with revocation | A revoked handle is reported once as lost, also when its set is full, when the entry is paused, and after the dead handle was closed. | A lost report that needs a free place |
 | `udev-set` | A message comes before the add, directly after the look at the count, between the round and the park, for a paused entry, and inside the acknowledgment of the last one. Each is an event. With once, a second one waits for the change. | A bit that is cleared after the look at the count. A handler that sets no bit. A park that does not look at the bits |
-| `udev-set` | Two sources in one set. Each has a bit of its own, and an acknowledgment of one leaves the other. | One bit for all sources |
+| `udev-set` | Two sources in one set. Each has a bit of its own, and an acknowledgment of one leaves the other. Two messages between two rounds are two events of the next one. With room for one event, both take turns. | One bit for all sources. A round that signals only one of its entries |
 | `udev-set` | Two threads wait, and the one that takes the bit fails with `PageUnavailable`: the other one gets the event. With once, each of two messages goes to one thread. | No wake for the second thread |
 | `udev-set` | An interrupt is added, removed, closed, and moved to another set while a thread waits. | An add or a remove that wakes nobody. A mask that keeps the source |
-| `udev-set` | The driver, another process, and the last handle end the use, and the driver exits. The entry reports the end with the value 0. The next driver gets the same source, and its messages are no event of the old entry, also in the same set. | A mask or a bit that outlives the use. The count of the next owner in an old event |
-| `udev-set` | A device in its first reset has no event, and one that is ready, running, ended, or stuck has. | No signal at the end of a reset |
+| `udev-set` | The driver, another process, and the last handle end the use, and the driver exits. The entry reports the end with the value 0. The next driver gets the same source, and its messages are no event of the old entry, also in the same set. | A mask or a bit that outlives the use, also for a paused entry. The count of the next owner in an old event |
+| `udev-set` | A device in its first reset has no event, and one that is ready, running, ended, or stuck has. A stuck one keeps its event when another driver gets the function. With several pins, the event comes with the last one. | No signal at the end of a reset. A signal while a pin is left |
 | `udev-set` | An entry and a wait exclude each other in both orders, and the deadline 0 acknowledges beside an entry. Each failure row, and which of two wins. | `Busy` for the deadline 0. An acknowledgment before `Busy` |
 | `udev-set` | An ordinary program pins a page, waits in one set for a channel, a timer, its disk, and the interrupt of the disk, and reads a sector. | |
 | `smp-ipc` | A message comes between the save of the registers of a thread that waits on a set and the last step of its switch. The thread stays claimed, and then runs. | A last step that does not look at the bits |
@@ -946,8 +947,9 @@ bytes. The case `limits` measures the heap with the most objects that the calls 
 **Not checked.** Only the parts that the table at the top calls built ran in QEMU. The case `futex`
 puts a store and a wake at each point of the proof under [No wake is lost](#no-wake-is-lost), but on
 one CPU. The case `stop` ends a process with 256 channel ends step by step, and `waitset` one with 900 entries
-in a set. `udev-set` puts a message at each point of a round, also on one CPU. No test has 128 entries of 32
-processes for one object, or more than two interrupts in a set. That no wake is lost on
+in a set. `udev-set` puts a message directly after the look at a count, between a round and the park, and into an
+acknowledgment, also on one CPU. No test has 128 entries of 32
+processes for one object, and no case has more than two interrupts in a set. A measurement had ten. That no wake is lost on
 several CPUs, and the bounds of the holds, come from reading the code. That a program can use `rdtsc`
 and `str` comes from the kernel's code, which never sets the bits that forbid them.
 

@@ -261,6 +261,8 @@ impl InterruptSource {
     pub(crate) fn open(self, mask: EntryMask) {
         let slot = slot(self.0);
         slot.hold(|source| {
+            // A message can come from here on. Its handler waits for this lock, so it counts
+            // after the new start.
             mask.unmask();
             slot.begin(source, Some(mask));
             interrupt_signals::clear(self);

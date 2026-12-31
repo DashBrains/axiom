@@ -260,6 +260,22 @@ pub(super) fn beside(c: &mut Checks, disk: &mut Disk) {
     c.check("a driver can end while it waits on its set")
         .equals(disk.place.settles_as(DeviceState::Free), true);
 
+    // A message wakes nobody for a paused entry, so only the end of its source does.
+    let (mut user, set, number) = watching(&root, disk);
+    let watched = paused(entry(user.interrupt, 1, READABLE));
+    change(&mut user.p, (set, number), watched).expect("change");
+    let mut waiter = Waiter::new(&mut user.p, 1);
+    waiter.park(set, 4);
+    let before = sources(&waiter);
+    stop(&mut user.p, user.device).expect("device_stop");
+    c.check("a stop takes the source of a paused entry away from a thread that waits")
+        .equals(
+            (before, waiter.rests(), sources(&waiter)),
+            (only(user.source), true, SourceSet::EMPTY),
+        );
+    drop(user);
+    assert!(disk.place.settles_as(DeviceState::Free), "it ends");
+
     // A set can end with the entry in it, while a thread waits there.
     let (mut user, set, _) = watching(&root, disk);
     let mut waiter = Waiter::new(&mut user.p, 1);

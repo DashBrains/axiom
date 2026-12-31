@@ -400,18 +400,20 @@ pub(crate) fn create_interrupt(
         let handle = handles
             .insert(Access::new(ObjectKind::Interrupt, Rights::READ), object)
             .inspect_err(|_| drop_reference(arena, object))?;
-        interrupt_entries::assign(source, object);
-        made = Some((object, handle));
+        made = Some((source, object, handle));
         Ok(object)
     });
 
-    if let (Err(_), Some((object, handle))) = (&result, made) {
+    if let (Err(_), Some((_, object, handle))) = (&result, made) {
         undo_insert(handles, handle);
         drop_reference(arena, object);
     }
     result.map_err(create_error)?;
-    made.map(|(_, handle)| handle)
-        .ok_or(AxiomError::OutOfMemory)
+    let (source, object, handle) = made.ok_or(AxiomError::OutOfMemory)?;
+
+    // A call that fails leaves the last user of the source as it was.
+    interrupt_entries::assign(source, object);
+    Ok(handle)
 }
 
 const fn create_error(error: CreateError) -> AxiomError {

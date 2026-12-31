@@ -53,6 +53,12 @@ impl World {
         Conditions::from_bits(watch.conditions?.bits() & holding)
     }
 
+    /// The same with the value of an event, which is the number of the object here.
+    fn look(&mut self, watch: Watch) -> Option<(Conditions, u64)> {
+        let conditions = self.holds(watch)?;
+        Some((conditions, watch.object.to_raw().into()))
+    }
+
     fn add(&mut self, id: ObjectId, watch: Watch) -> Option<u64> {
         let holds = self.holds(watch).is_some();
         add(self, id, (watch, holds))
@@ -78,7 +84,7 @@ impl World {
         let now = self.now;
         let mut scan = Scan::start(self, (id, now));
         while events.len() < count {
-            let Some(found) = scan.find(self, |world, watch| world.holds(watch)) else {
+            let Some(found) = scan.find(self, Self::look) else {
                 break;
             };
             events.push(found);
@@ -263,15 +269,15 @@ fn a_paused_entry_hears_nothing_and_a_change_replaces_its_conditions() {
     assert!(!world.set(SET).has_ready());
     world.raise(object(1), 2);
     let mut scan = Scan::start(&mut world, (SET, 0));
-    let found = scan.find(&mut world, |world, watch| world.holds(watch));
+    let found = scan.find(&mut world, World::look);
     assert_eq!(
         found,
         Some(Found {
             key: 7,
             entry,
             news: News::Holds {
-                object: object(1),
-                conditions: Conditions::WRITABLE
+                conditions: Conditions::WRITABLE,
+                value: object(1).to_raw().into(),
             }
         })
     );

@@ -22,11 +22,9 @@ pub struct Found {
 /// Why an entry is ready.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum News {
-    /// The watched conditions of the object that hold.
-    Holds {
-        object: ObjectId,
-        conditions: Conditions,
-    },
+    /// The watched conditions of the object that hold, and the value that the same look has
+    /// found.
+    Holds { conditions: Conditions, value: u64 },
     /// How many times a timer was due since its last report.
     Due(u64),
 }
@@ -69,13 +67,13 @@ impl Scan {
     }
 
     /// The next entry that has something to report. For an object, `look` finds the
-    /// conditions that hold. The entry stays at the front until
+    /// conditions that hold, and a value for the event. The entry stays at the front until
     /// [`report`](Self::report). The entries before it leave the list. `None` at the
     /// end of the scan.
     pub fn find<S: Store>(
         &mut self,
         store: &mut S,
-        mut look: impl FnMut(&mut S, Watch) -> Option<Conditions>,
+        mut look: impl FnMut(&mut S, Watch) -> Option<(Conditions, u64)>,
     ) -> Option<Found> {
         while self.last.is_some() && self.looks < SCAN_LOOKS {
             let set = store.set(self.set);
@@ -94,14 +92,11 @@ impl Scan {
                     });
                 }
             };
-            if let Some(conditions) = look(store, watch) {
+            if let Some((conditions, value)) = look(store, watch) {
                 return Some(Found {
                     key: watch.key,
                     entry,
-                    news: News::Holds {
-                        object: watch.object,
-                        conditions,
-                    },
+                    news: News::Holds { conditions, value },
                 });
             }
 
