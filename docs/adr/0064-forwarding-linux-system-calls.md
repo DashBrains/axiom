@@ -457,16 +457,18 @@ separately. Combining answer and receive could save two entries.
 
 On release QEMU 11.1.2 TCG, the initial two-thread service used 25
 syscall entries, six worker-leader messages, seven wake requests, ten
-thread switches and seven root loads for one `getuid` on one vCPU, and
-a median of 96,975 executed instructions across 25 samples for a
-12-byte forwarded `write` (after a maintained handle-table free-slot
-count saved 13,864 instructions per write). Moving ordinary forwarding
-onto the worker reduced `getuid` to four syscall entries, zero messages
-and two wake requests, with three switches and root loads on one vCPU
-and four of each on four vCPUs, and cut the 12-byte `write` median to
-23,083 instructions (TCG only). The release test service built to
-153,488 bytes (38 load pages) and the launcher to 73,136 bytes (18 load
-pages), both within the 120-page native limit.
+thread switches and seven root loads for one empty `getuid` on one vCPU
+(two samples). On a separate 12-byte forwarded `write` workload (25
+samples, single-threaded TCG with `-icount shift=0,sleep=off`), it took
+a median of 96,975 executed instructions after a maintained handle-table
+free-slot count saved 13,864 instructions per write. Moving ordinary
+forwarding onto the worker reduced empty `getuid` to four syscall
+entries, zero messages and two wake requests, with three switches and
+root loads on one vCPU and four of each on four vCPUs, and cut the
+12-byte `write` median to 23,083 instructions (TCG only). On the initial
+release probe builds, the test service was 153,488 bytes (38 load pages)
+and the launcher was 73,136 bytes (18 load pages), both within the
+120-page native limit.
 
 The bounded TCG case `linux-batch` runs 20 samples of 256 checked
 `getuid` calls per guest and an empty-loop baseline. It reports per-guest
@@ -529,12 +531,16 @@ overflow blocks the canary and needs a separate loader-capacity decision.
 
 ## What is built and what the evidence changed
 
-All 13 steps of the order of work are built and verified on x86-64 QEMU
-in debug and release on one and four vCPUs. The [gap report](../reports/linux-canary.md)
-lists every closed, open and foreseen gap, checks whether each missing
-native mechanism for the harder shapes can be added without breaking
-the kernel interface, and records the TCG measurements and unverified
-areas (physical hardware, KVM, ARM64 and multi-thread guests).
+All 13 steps of the order of work are complete. Steps 1 to 6 use host
+tests and the Linux reference harness (step 6 also runs native
+`delegate-spawn` in QEMU). Steps 7 to 12 run the six x86-64 QEMU guest
+cases (`linux-probe`, `linux-applets`, `linux-startup`, `linux-io`,
+`linux-stop` and `linux-batch`) in debug and release on one and four
+vCPUs; the first four compare frames against real x86-64 Linux, and the
+last two assert Axiom stop ordering, counts and cleanup. Step 13 is the
+[gap report](../reports/linux-canary.md), which records closed, open
+and foreseen gaps, TCG measurements and unverified areas (physical
+hardware, KVM, ARM64 and multi-thread guests).
 
 Evidence from implementation and differential testing changed the
 initial design in six concrete ways:
@@ -544,15 +550,16 @@ initial design in six concrete ways:
   `tools/check-programs.sh` on SHA instructions. The suite pins Docker
   Official Image `1.35.0-musl` amd64 by manifest digest without Docker
   and tests static PIE startup with an owned freestanding probe.
-- **Worker-local ordinary forwarding.** The initial three-exchange
-  worker-leader path cost 25 syscall entries, six messages and 96,975
-  TCG instructions for a 12-byte `write`. Sharing one `GuestLifecycle`
-  lock so the worker handles ordinary reports locally reduced `getuid`
-  to four entries and zero messages and cut the 12-byte `write` to
-  23,083 instructions.
+- **Worker-local ordinary forwarding.** On empty `getuid` (one vCPU),
+  the initial three-exchange worker-leader path took 25 syscall entries,
+  six messages and ten switches; moving ordinary dispatch onto the
+  worker under one `GuestLifecycle` lock cut `getuid` to four entries,
+  zero messages and three switches. On the separate 12-byte `write`
+  workload, the median fell from 96,975 to 23,083 TCG instructions.
 - **Maintained free handle-slot count.** Profiling the forwarded `write`
   showed a 256-slot scan on every channel receive. Maintaining a free
-  count in `kernel/handle-table` saved 13,864 instructions per write.
+  count in `kernel/handle-table` saved 13,864 instructions per 12-byte
+  write.
 - **Stop-control protocol and notice order.** Explicit stop controls
   were specified in [ADR 0066](0066-linux-service-stop-controls.md),
   using per-request reply channels, draining worker notices before
@@ -566,12 +573,15 @@ initial design in six concrete ways:
   aggregate-before-range line in `tests/compatibility/linux/io.axiom.tsv`,
   and two extra `ls` syscalls (`clock_gettime`, `gettimeofday`) from
   the absent vDSO.
-- **Deferred native additions.** Combined answer-and-receive, per-thread
-  foreign fault ports and `VectorState` calls were not needed for one
-  guest thread and stay additive. No non-additive kernel ABI gap was
-  found. Two pre-freeze choices (`PageUnavailable` ambiguity on
-  ticketed copies when paging arrives and `HandleInfo.label` on
-  `AddressSpace` handles) are recorded in the gap report.
+- **Deferred native additions and freeze assessment.** The single-thread
+  canary found no mechanism that has been shown to require changing a
+  frozen interface. Combined answer-and-receive, per-thread foreign
+  fault ports, `VectorState` calls and other foreseen mechanisms use
+  new calls or explicit opt-ins that preserve existing requests,
+  refusals and output. The threaded and paging cases must test those
+  paths before the freeze assessment is complete. Two pre-freeze
+  choices (`PageUnavailable` on ticketed copies and `HandleInfo.label`
+  on `AddressSpace` handles) are recorded in the gap report.
 
 ## Order of work
 
