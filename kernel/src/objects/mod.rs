@@ -25,7 +25,7 @@ use spin::Once;
 use ::wait_set::Watchers;
 
 use crate::arch::user::UserEntry;
-use crate::console;
+use crate::console::{self, InputClaim};
 use crate::filesystem;
 use crate::ipc::calls::Call;
 use crate::ipc::{self, Endpoint, NativeMessage, NativeQueue, QUEUE_REFERENCES};
@@ -70,26 +70,43 @@ pub(crate) type ProcessHandles = HandleTable<ObjectId>;
 
 /// References that wait at once while one is released. It starts with one. An
 /// endpoint adds the handles of its queue, 32 at most. An endpoint among them
-/// can add its own queue, but no endpoint is in that one (X5). A reference
-/// leaves the list before those it held join, so 31 of the first queue wait
-/// beside 32 of a second one.
+/// can add its own queue, but no endpoint is in that one (X5), because this endpoint
+/// counts as queued until the hold that takes its queue. A reference leaves the list
+/// before those it held join, so 31 of the first queue wait beside 32 of a second one.
 ///
 /// A `channel_call` that ends has nine references: its endpoint and up to eight
-/// handles of a reply. A send can discard a reply with eight. Each of them goes
-/// on a list of its own, so they add nothing. The endpoint of the call adds no
-/// queue, because its queue went with its reader.
-const RELEASE_REFERENCES: usize = (QUEUE_REFERENCES - 1) + QUEUE_REFERENCES;
+/// handles of a reply. A send can discard a reply with eight, which no queue has held.
+/// Each of them goes on a list of its own, so they add nothing. The endpoint of the call
+/// adds no queue, because its queue went with its reader.
+pub(crate) const RELEASE_REFERENCES: usize = (QUEUE_REFERENCES - 1) + QUEUE_REFERENCES;
 
 /// An owning reference, including the rights to withdraw if it is a handle.
 #[derive(Clone, Copy)]
 pub(crate) struct HandleRef {
     id: ObjectId,
     rights: Rights,
+    /// A message or a reply had it. If it names an endpoint, that one counts as queued
+    /// until the hold that drops this reference (X5).
+    is_queued: bool,
 }
 
 impl HandleRef {
     pub(crate) const fn new(id: ObjectId, rights: Rights) -> Self {
-        Self { id, rights }
+        Self {
+            id,
+            rights,
+            is_queued: false,
+        }
+    }
+
+    /// The reference of a handle in a message that was in a queue, or in a reply that has
+    /// arrived.
+    pub(crate) const fn queued(id: ObjectId, rights: Rights) -> Self {
+        Self {
+            id,
+            rights,
+            is_queued: true,
+        }
     }
 
     const fn bare(id: ObjectId) -> Self {
@@ -436,24 +453,21 @@ pub(crate) struct Process {
     pub watchers: Watchers,
     /// Entries that its wait sets have room for.
     pub set_entries: u16,
-    /// One of its threads has waited in a console `read`, and it still has a
-    /// handle to read the console with.
-    pub reads_console: bool,
+    /// Its claim to the console input: one of its threads has waited in a console
+    /// `read`, and it still has a handle to read the console with.
+    pub input_claim: Option<InputClaim>,
     pub teardown: reaper::Teardown,
 }
 
-impl Process {
-    /// Gives up the claim to the console input if no handle can read it any more.
-    pub(crate) fn update_console_claim(&mut self) {
-        self.reads_console &= has_console_reader(&self.handles);
-    }
-}
-
-/// Whether one of `handles` can read the console.
-pub(crate) fn has_console_reader(handles: &ProcessHandles) -> bool {
-    handles.iter().any(|(access, _)| {
+/// Gives up the `claim` of a process to the console input if none of its `handles` can
+/// read the console any more.
+pub(crate) fn update_input_claim(claim: &mut Option<InputClaim>, handles: &ProcessHandles) {
+    let can_read = |(access, _): (Access, _)| {
         access.kind == ObjectKind::Console && access.rights.contains(Rights::READ)
-    })
+    };
+    if claim.is_some() && !handles.iter().any(can_read) {
+        *claim = None;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -874,11 +888,23 @@ impl Released {
 
 /// Drops one reference and the rights it carried. `dropper` counts only for a
 /// process.
+///
+/// This is the only place where an endpoint in a message that nobody receives stops
+/// counting as queued. If it goes with this reference, its own queue leaves it in the
+/// same hold, so no endpoint can get into that queue before.
 pub(crate) fn release_in(
     arena: &mut ObjectArena,
-    HandleRef { id, rights }: HandleRef,
+    HandleRef {
+        id,
+        rights,
+        is_queued,
+    }: HandleRef,
     dropper: Option<ObjectId>,
 ) -> Released {
+    if is_queued && let Some(endpoint) = ipc::endpoint_mut(arena, id) {
+        endpoint.leave_queue();
+    }
+
     if arena
         .get(id)
         .is_ok_and(|object| object.as_process().is_ok())
@@ -936,8 +962,8 @@ fn assert_unwatched(watchers: &Watchers) {
     );
 }
 
-/// Drops a queue detached from a surviving endpoint. Its references have
-/// left the channel graph and still own their rights until released here.
+/// Drops a queue detached from a surviving endpoint. Its references still own their
+/// rights, and the endpoints among them count as queued, until released here.
 pub(crate) fn release_queue(queue: NativeQueue) {
     if !queue.is_empty() {
         release_all((None, Some(queue)), None);
@@ -965,6 +991,9 @@ pub(crate) fn release_handle(reference: HandleRef) -> Option<Ending> {
 fn release_all((object, queue): (Option<Object>, Option<NativeQueue>), ending: Option<ObjectId>) {
     let mut pending = ReleaseList::new();
     pending.add(object, queue);
+
+    #[cfg(feature = "test-smp-holds")]
+    crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Release);
 
     while let Some(reference) = pending.pop() {
         // A process that loses its last handle here adds nothing to the list. The
@@ -996,7 +1025,7 @@ impl ReleaseList {
         }
         if let Some(queue) = queue {
             for transfer in queue.iter().flat_map(NativeMessage::handles) {
-                self.push(transfer.reference());
+                self.push(transfer.queued_reference());
             }
         }
     }
@@ -1008,6 +1037,8 @@ impl ReleaseList {
 
         *slot = reference;
         self.len += 1;
+        #[cfg(feature = "test-smp-holds")]
+        crate::tests::smp_holds::release_waits(self.len);
     }
 
     fn pop(&mut self) -> Option<HandleRef> {
@@ -1026,6 +1057,16 @@ pub(super) fn release_mapped(object: ObjectId) {
     }
 }
 
+/// Unpins the node of an open-file description that no object holds, which frees the
+/// node if it has no name left. A description that wrote syncs its volume. That is
+/// bounded block I/O, so this runs in thread context, never in an interrupt or
+/// exception, and with no lock held.
+pub(crate) fn close_file(file: &vfs::OpenFile) {
+    if let Err(error) = filesystem::close_file(file) {
+        console::write_fmt(format_args!("objects: sync on close failed: {error:?}\n"));
+    }
+}
+
 /// Destroys an object that just lost its last reference, outside the lock.
 /// Passes the references it held to `release`.
 fn finalize(object: Object, release: impl FnMut(HandleRef)) {
@@ -1035,15 +1076,8 @@ fn finalize(object: Object, release: impl FnMut(HandleRef)) {
         Object::AddressSpace(space) => space.destroy(),
         // No mapping is left, because each owns a reference (F2).
         Object::Memory(memory) => drop(memory),
-        // The last handle to an open description or directory is gone:
-        // unpin the node, which frees it if it has no name left. A
-        // description that wrote syncs its volume (bounded block I/O; this
-        // runs in thread context, never in an interrupt or exception).
-        Object::File(file) => {
-            if let Err(error) = filesystem::close_file(&file) {
-                console::write_fmt(format_args!("objects: sync on close failed: {error:?}\n"));
-            }
-        }
+        // The last handle to an open description or directory is gone.
+        Object::File(file) => close_file(&file),
         Object::Directory(node) => filesystem::close(node),
         // The handles in undelivered messages go with it; the peer learns
         // it is gone.

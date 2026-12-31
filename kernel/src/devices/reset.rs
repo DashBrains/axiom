@@ -183,7 +183,8 @@ pub(crate) mod hooks {
     /// Counts the holds of `PCI` that look at the state of devices for a change of a
     /// mapping.
     pub(crate) static LOOKS: AtomicU64 = AtomicU64::new(0);
-    /// Each group of a change to an address space is one page.
+    /// Each group of a change to an address space is one page, and each turn of the kernel
+    /// thread releases one pin.
     pub(crate) static SMALL_GROUPS: AtomicBool = AtomicBool::new(false);
     /// Counts the steps of all resets.
     pub(crate) static STEPS: AtomicU64 = AtomicU64::new(0);
@@ -227,6 +228,8 @@ pub(crate) mod hooks {
         Returned,
         /// A message of one of its vectors is still to be taken, so it keeps them for now.
         Kept,
+        /// The last of its pins leaves the device. One that had none does not get here.
+        Unpinned,
     }
 
     /// The last 16 events of all devices, 4 bits each and the newest one lowest.

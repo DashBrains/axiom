@@ -2,16 +2,20 @@
 //! built for this ABI version reaches them.
 
 use abi::clock::tick_of_deadline;
-use abi::device::DeviceInfo;
-use abi::{AxiomError, Handle, ObjectKind, Rights};
+use abi::device::{DeviceInfo, MAX_PIN_LENGTH, PIN_DEVICE_READS, PIN_DEVICE_WRITES, PinRequest};
+use abi::{AxiomError, Handle, ObjectKind, Rights, user};
 use handle_table::Access;
 use mapping_table::Span;
 use object_arena::ObjectId;
 
-use super::user_memory::{Stop, UserBuffer, Write, complete, complete_before};
+use super::user_memory::{
+    CheckedBuffer, PagesPresent, Read, Record, Stop, UserBuffer, Write, complete, complete_before,
+    copy_in,
+};
 use super::{user_handle, with_own_handles};
 use crate::console::println;
 use crate::devices::{self, registry};
+use crate::memory::frame::Frame;
 use crate::objects::wait::{CallError, Event, NEVER};
 use crate::objects::{ObjectArena, ProcessHandles, arena_error, device};
 use crate::scheduler::{Block, clock};
@@ -142,6 +146,117 @@ pub(super) fn memory(
         let object = device::map_registers((arena, handles), (id, caller), (pages, rights))?;
         Ok(u64::from(object.to_raw()))
     })
+}
+
+/// `device_pin(device, request)`. The addresses are written after everything that can fail,
+/// so a program that gets an error has pinned nothing.
+pub(super) fn pin(caller: ObjectId, device: u64, pointer: u64) -> Result<u64, CallError> {
+    let handle = user_handle(device)?;
+    let driver = Access::new(ObjectKind::Device, Rights::WRITE);
+    let source = UserBuffer::<Read>::new(pointer, PinRequest::SIZE as u64)?;
+
+    let mut bytes = [0u8; PinRequest::SIZE];
+    let record = Record {
+        source,
+        destination: &mut bytes,
+        deadline: NEVER,
+    };
+    copy_in(caller, record, |handles| {
+        handles.get(handle, driver).map(|_| ())
+    })?;
+    let Pinning {
+        memory,
+        span,
+        rights,
+        addresses,
+    } = Pinning::new(&PinRequest::decode(&bytes))?;
+
+    complete(caller, |round| {
+        let id = round.handles.get(handle, driver)?;
+        let addresses = round.memory.check(round.arena, &addresses)?;
+        let memory = round.handles.get(
+            user_handle(memory)?,
+            Access::new(ObjectKind::MemoryRegion, rights),
+        )?;
+        device::check_pin(round.arena, (id, caller), (memory, span))?;
+        let present = round.memory.ready()?;
+
+        let frames = device::pin(round.arena, id, (memory, span))?;
+        write_addresses(&present, &addresses, frames);
+        Ok(0)
+    })
+}
+
+/// The values of a `PinRequest`, checked.
+struct Pinning {
+    /// A handle, which a round looks up.
+    memory: u64,
+    span: Span,
+    /// What the handle needs.
+    rights: Rights,
+    addresses: UserBuffer<Write>,
+}
+
+impl Pinning {
+    fn new(request: &PinRequest) -> Result<Self, AxiomError> {
+        let PinRequest {
+            memory,
+            offset,
+            length,
+            addresses,
+            access,
+            flags,
+        } = *request;
+        let span = Span::new(offset, length)
+            .filter(|span| span.length() <= MAX_PIN_LENGTH)
+            .ok_or(AxiomError::InvalidArgument)?;
+        let rights = match access {
+            PIN_DEVICE_READS => Rights::READ,
+            PIN_DEVICE_WRITES => Rights::WRITE,
+            BOTH_WAYS => Rights::READ | Rights::WRITE,
+            _ => return Err(AxiomError::InvalidArgument),
+        };
+        if flags != 0 {
+            return Err(AxiomError::InvalidArgument);
+        }
+
+        let addresses =
+            UserBuffer::with_limit(addresses, span.length() / PAGE_PER_BYTE, MAX_ADDRESS_BYTES)?;
+        Ok(Self {
+            memory,
+            span,
+            rights,
+            addresses,
+        })
+    }
+}
+
+const BOTH_WAYS: u32 = PIN_DEVICE_READS | PIN_DEVICE_WRITES;
+/// Bytes of a page for each byte of its address.
+const PAGE_PER_BYTE: u64 = user::PAGE_SIZE / size_of::<u64>() as u64;
+const MAX_ADDRESS_BYTES: u64 = MAX_PIN_LENGTH / PAGE_PER_BYTE;
+
+/// Writes the address of each frame as the device sees it, which is the physical one
+/// without an IOMMU.
+fn write_addresses(
+    present: &PagesPresent<'_>,
+    destination: &CheckedBuffer<'_, Write>,
+    frames: &[Frame],
+) {
+    /// Addresses that lie on the kernel stack at once.
+    const GROUP: usize = 32;
+    const ADDRESS: usize = size_of::<u64>();
+
+    let mut written = 0;
+    for group in frames.chunks(GROUP) {
+        let mut bytes = [0u8; GROUP * ADDRESS];
+        for (slot, frame) in bytes.as_chunks_mut::<ADDRESS>().0.iter_mut().zip(group) {
+            *slot = frame.start_address().to_le_bytes();
+        }
+        let (bytes, _) = bytes.split_at(group.len() * ADDRESS);
+        destination.write_part(present, (written, bytes));
+        written += bytes.len();
+    }
 }
 
 /// What a driver can do with registers.

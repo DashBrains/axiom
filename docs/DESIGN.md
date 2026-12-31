@@ -681,7 +681,8 @@ does not shift. Timers and channels take turns, so neither can hold up the other
 
 A driver adds its device and the interrupts of the device to the same set as its clients. An event of an
 interrupt has the count of its messages and comes again until the driver has acknowledged that count.
-Once the use of the device has ended, the event has the count 0. A device has an event when its reset is over.
+Once the use of the device has ended, the event has the count 0. A device has an event when its reset is over
+and the memory that it had pinned has been given back.
 [Timers](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#timers)
 
 ABI 1.6 adds `channel_call` for request and reply protocols. The kernel
@@ -1233,8 +1234,9 @@ The kernel provides controlled mechanisms for:
   reached only through a mediated kernel call.
 
 The kernel can assign a device today, map its registers for the driver, deliver
-its interrupts, and take all of it away before it resets the device. Only test
-images use this. Memory for the device and ports come next
+its interrupts, and pin memory for it. When the use ends, it takes the registers
+and interrupts away, resets the device, and only then lets go of the memory. Only
+test images use this. Ports come next
 ([ADR 0060](adr/0060-device-access-from-user-space.md)).
 
 A driver receives the authority needed to operate its assigned device.

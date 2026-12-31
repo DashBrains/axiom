@@ -11,9 +11,9 @@ use user_runtime::{
     channel_send, device_assign, device_start, device_stop, device_wait, interrupt_create,
     interrupt_wait,
 };
-use virtio_core::DmaPage;
+use virtio_core::{Buffer, DmaPage};
 
-use super::disk::{Disk, ENTRY, PATIENCE, map};
+use super::disk::{DATA, Disk, ENTRY, PATIENCE, SECTOR, SECTOR_SIZE, map, pin};
 use super::{Failure, Registers, check, step};
 
 /// Reads of the sector, and messages in the channel.
@@ -42,15 +42,8 @@ const fn readable(key: u64) -> Interest {
     }
 }
 
-pub(super) fn drive(
-    root: &OwnedHandle,
-    number: u64,
-    (memory, frame): (Handle, u64),
-) -> Result<(), Failure> {
-    let page = DmaPage {
-        virt: map(memory)?,
-        phys: frame,
-    };
+pub(super) fn drive(root: &OwnedHandle, number: u64, memory: OwnedHandle) -> Result<(), Failure> {
+    let virt = map(&memory, 1)?;
     let set = step("a set", WaitSet::new(4))?;
     let device = step("device_assign", device_assign(root, number))?;
     let of_device = step("add the device", set.add(handle(&device)?, SETTLED))?;
@@ -69,9 +62,17 @@ pub(super) fn drive(
     )?;
     let blocked = interrupt_wait(&interrupt, 0, Deadline::NEVER);
     check("a wait beside the entry", blocked, Err(AxiomError::Busy))?;
+    let mut address = [0];
+    pin(&device, &memory, &mut address)?;
+    let [phys] = address;
     let registers = Registers::map(&device)?;
-    let mut disk = Disk::set_up(&registers, page)?;
-    let timer = serve(&set, &interrupt, &mut disk)?;
+    let mut disk = Disk::set_up(&registers, DmaPage { virt, phys })?;
+    let sector = Buffer {
+        addr: phys + DATA as u64,
+        len: SECTOR_SIZE,
+        device_writes: true,
+    };
+    let timer = serve(&set, &interrupt, (&mut disk, sector))?;
 
     step("remove the timer", set.remove_timer(timer))?;
     step("device_stop", device_stop(&device))?;
@@ -99,7 +100,7 @@ pub(super) fn drive(
 fn serve(
     set: &WaitSet,
     interrupt: &OwnedHandle,
-    disk: &mut Disk,
+    (disk, sector): (&mut Disk, Buffer),
 ) -> Result<user_runtime::TimerEntry, Failure> {
     let (near, far) = step("channel_create", channel_create(8, 0))?;
     step(
@@ -114,7 +115,7 @@ fn serve(
     let timer = step("add the timer", set.add_timer(timer))?;
 
     let (mut seen, mut heard, mut times) = (0, 0, 0);
-    disk.begin_read()?;
+    disk.begin_read(SECTOR, &[sector])?;
     step("channel_send", channel_send(&far, &[0], &mut []))?;
     let mut events = [Event::default(); 4];
     while seen < JOBS || heard < JOBS || times < TIMES {
@@ -124,10 +125,11 @@ fn serve(
                     seen += 1;
                     check("the count of the event", event.deliveries(), seen)?;
                     disk.end_read()?;
+                    disk.check_sector()?;
                     let more = interrupt_wait(interrupt, seen, Deadline::PASSED);
                     check("the acknowledgment", more, Err(AxiomError::TimedOut))?;
                     if seen < JOBS {
-                        disk.begin_read()?;
+                        disk.begin_read(SECTOR, &[sector])?;
                         step("channel_send", channel_send(&far, &[0], &mut []))?;
                     }
                 }

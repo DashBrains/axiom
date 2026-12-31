@@ -28,7 +28,9 @@ cited below.
   `FrameAllocator::free`, called by its owner once no mapping refers to it and
   no TLB entry can. A memory object owns every frame that a program can use
   (G1), and an address space owns only its page tables. The registers of a device are
-  no frames, and no frame allocator knows them (D12). Checked by the
+  no frames, and no frame allocator knows them (D12). A device can still write a frame after its
+  last mapping has gone. So a pin keeps the owner of the frame, until the device has been reset (D14).
+  Checked by the
   `memory` case (no duplicates while exhausting the allocator), the `process`
   case (frames in use return to baseline after every cycle), and the
   `mem-objects` case (a frame is free only after its last mapping is gone).
@@ -109,7 +111,11 @@ cited below.
   - The page walker of a CPU reads the tables without that lock, and it sets the accessed and
     the dirty bit. So `arch::x86_64::paging::entries` changes each entry in one atomic
     operation, which fails if the walker was faster and then starts again. No bit is lost,
-    and no `&mut` covers a table that a root can reach. Checked by the `smp-unmap` case.
+    and no `&mut` covers a table that a root can reach. The `smp-unmap` case checks this for a
+    change of an entry (`Slot::change`). No check holds it for `fill` and `take`, so only a reader sees a
+    plain load and store there.
+  - An entry of the kernel's own tables that is in use never changes. A new page below one that is
+    no table, or not one that the kernel writes, is refused. Checked by the `smp-unmap` case.
 
 - **P6 — Every address space shares one kernel half.**
   - `create_address_space` copies the kernel's level-4 entries 256–511 into
@@ -135,7 +141,8 @@ cited below.
     Checked by the `smp-unmap` case between each two steps of a load. The test of the
     crate covers the step between the last two stores.
   - The root leaves the list of live address spaces in the hold that looks. Later holds free
-    at most 32 page tables each, and the root last.
+    at most 32 page tables each, and the root last. Checked by the `smp-unmap` case between the holds.
+    No check holds that the look and the removal from the list are in the same hold.
 ## Allocator initialization and failure
 
 - **A1 — Boot order.** The x86-64 boot adapter supplies the immutable memory
@@ -204,7 +211,7 @@ cited below.
   | 5 | `MEMORY` |
   | 6 | The kernel heap |
   | 7 | The scheduler, the kernel stack slots, the lists of ended processes and of closed wait sets, and the locks of test kernels |
-  | 8 | The console and the screen |
+  | 8 | The consumer of the input, the console, and the screen |
   | 9 | An interrupt source: the owner, the acknowledgment, and the mask of one vector |
 
   - Every lock is a `synchronization::Lock`. `Lock::new` takes a `LockName`, and a name
@@ -215,12 +222,12 @@ cited below.
     a panic that names both. A CPU that asks again for a lock that it holds gets this panic
     too, and not an endless wait. A release build holds none of it. The panic path takes no
     lock (A5), so it never reaches the checker. Checked by the `smp-lock` case.
-  - A round of a system call (U7) holds `OBJECTS` and takes `MEMORY`, the console lock, or `NET`
-    for one step at a time. A change of a mapping holds `OBJECTS` for its record and takes
-    `MEMORY` for its page tables (G4). Wakes and marks are set under `OBJECTS`, and the
-    scheduler never takes `OBJECTS` itself (X3, S6). Object destruction that needs `MEMORY` runs
-    after `OBJECTS` is released (O3). The list of references to release is a local value and
-    has no lock (X2).
+  - A round of a system call (U7) holds `OBJECTS` and takes `MEMORY`, the input lock, or `NET`
+    for one step at a time. It prints nothing (C7). A change of a mapping holds `OBJECTS` for
+    its record and takes `MEMORY` for its page tables (G4). Wakes and marks are set under
+    `OBJECTS`, and the scheduler never takes `OBJECTS` itself (X3, S6). Object destruction that
+    needs `MEMORY` runs after `OBJECTS` is released (O3). The list of references to release is a
+    local value and has no lock (X2).
   - Nothing is taken under the locks of rank 7, although the console has a higher rank: a
     program on another CPU would wait for the serial port with them. The global allocator
     takes only the heap lock. The checker does not know these two rules.
@@ -468,21 +475,24 @@ cited below.
 
 ## Console and shell
 
-- **C1. Serial input has one producer.** Boot drains COM1 once after
-  unmasking its I/O APIC input, with CPU interrupts still disabled.
-  After that, the COM1 handler produces all input. The shell task and the
-  `read` syscall consume through `console::try_read_byte`; they never run
-  concurrently (neither is preempted), so the ring needs no lock. Once a
-  user thread has parked in a console `read`, its process owns the input, and
-  the shell reads nothing meanwhile (ADR 0012, ADR 0059). The claim ends when
+- **C1. Serial input has one producer and one consumer at a time.** Boot drains COM1
+  once after unmasking its I/O APIC input, with CPU interrupts still disabled.
+  After that, the COM1 handler produces all input, without a lock. Whoever takes bytes
+  holds the lock of the input consumer, so each byte goes to one reader. Once a
+  user thread has parked in a console `read`, its process owns the input
+  (ADR 0012, ADR 0059). The lock holds the number of processes with such a claim, and the
+  shell looks at it in the hold in which it takes a byte. A claim is set and given up under
+  `OBJECTS` too. A `read` whose byte went to another reader waits again and does not
+  return 0. The claim ends when
   the process loses its last console handle with `READ`. A process that ends loses it
   in its teardown (O7), whether anyone waits for it or not (`delegate-end`). The kernel shell's
   `usermode` child is its foreground job
   and owns the input from the moment it starts until its end is reported, and a
   shell handles at most one line per poll, so a line typed after `usermode
   sh` never reaches the kernel shell (M12). Checked by the `input` case, and
-  deterministically by the `sched` case (the claim outlives the `read`) and
-  the `spawn` case (typed-ahead lines reach `sh`).
+  deterministically by the `sched` case (the claim outlives the `read`),
+  the `spawn` case (typed-ahead lines reach `sh`), and the `smp-holds` case (two readers
+  and one byte, and a claim between two bytes of the shell).
 - **C2 — Input handling is bounded.** Each receive interrupt moves at most 32
   bytes. An absent UART reports an all-ones line status and ends the read.
   The input ring holds 255 bytes and drops the rest, and each shell
@@ -520,6 +530,12 @@ cited below.
   serial locks separately. Archive rejection diagnostics can call it with
   `FS` held. Neither output sink acquires `FS`.
   [ADR 0057](adr/0057-framebuffer-emergency-output.md)
+- **C7. A program's output is copied in the hold and printed after it.** `write` checks its
+  handle and its buffer and copies up to 1 KiB under `OBJECTS`, and then prints with only the
+  console lock. The bytes of one `write` stay together, and one thread's output keeps its
+  order. The writes of two threads can come in either order. A `close`, a mark, or the end of
+  the process after the hold does not stop the output, which is still before the process is
+  settled (O7). Checked by the `smp-holds` case, whose hook takes `OBJECTS` in between.
 
 ## Handles and objects
 
@@ -696,11 +712,14 @@ the `abi`/`handle-table` host tests check these rules.
   - The copy goes through the physical mapping (P1), one page at a time, and
     marks a written page as accessed and modified. A checked page that is gone
     before its round ends is a broken kernel invariant and panics.
-  - A program can change the memory during the copy. So the kernel reads or writes each byte
-    once, in relaxed atomic accesses of eight bytes and of single bytes at the two ends
-    (`paging::user_bytes`). The copy is any mix of the old and the new content, and the kernel
-    checks and uses only the copy. Checked by the `smp-unmap` case, where a hook writes in the
-    middle of a copy.
+  - A program can change the memory during the copy. So the kernel reads or writes each byte with
+    one instruction, aligned words with one `rep movsq` and single bytes at the two ends with
+    relaxed atomic accesses (`paging::user_bytes`). The copy is any mix of the old and the new
+    content, and the kernel checks and uses only the copy. Checked by the `smp-unmap` case, where a
+    hook writes in the middle of a copy.
+  - Another CPU can see the words of a copy to a program out of order, and one of them twice. Nothing
+    may depend on the order inside a copy (ADR 0062). No check shows this, and none shows that the bytes at
+    the two ends are read once.
   - File calls and `net_send` keep their device work outside the lock and on
     kernel memory (V5). A call whose effect is output checks its handle and
     buffer again in the round that delivers it. A call that has already
@@ -721,7 +740,12 @@ the `abi`/`handle-table` host tests check these rules.
   - No change covers the page, and its record and its entry both allow the access. Then
     only the translation of this CPU was old, or the change is over already. The handler drops
     the translation of this page, and the thread repeats the instruction. Checked by the
-    `smp-unmap` case, which counts one drop.
+    `smp-unmap` case, which counts one drop. No check shows that the drop reaches the CPU. The
+    emulator drops the translation at the fault, so a missing `invlpg` would pass.
+
+  Both need an error code with no other bits than present, write, user, and fetch. With any other
+  one, or without the bit for the user, the fault ends the process at once. Checked by the
+  `smp-unmap` case with each bit, and with a reserved bit in an entry.
 
   A fault of one thread ends the whole process, because that thread could hold a
   lock of the program. Checked by the `fault-wait` case, and with a second thread
@@ -752,6 +776,11 @@ the `abi`/`handle-table` host tests check these rules.
   case, which ends a program in every kind of wait, in each phase of a
   `channel_call`, and between the groups of each change, and compares frames,
   objects, handles, stacks, and heap memory with the start.
+  - **A marked thread adds nothing.** Every hold that adds something for the caller looks for
+    the mark first: a round at its start, `with_own_handles` for the other holds on the caller's
+    table, and `process::create`. The mark is set in the hold that ends the process, so no other
+    look is needed (ADR 0062). A thread that has to clean up does not use `with_own_handles`.
+    Checked by the `smp-holds` case, with a mark or an end directly before the hold.
 - **U10 — Program images are untrusted, and the ramdisk is read-only.** The
   boot ramdisk is bootloader-owned memory (non-usable frames, never handed
   out), mapped supervisor-only in the kernel's half. The kernel records it
@@ -807,7 +836,8 @@ and `handles` QEMU cases check these rules.
   reference. A memory object of registers names the device object and the address space of
   the driver in the same way (D12). An interrupt object names its device object, and
   the entry of the registry names the interrupt objects of its device, both without a
-  reference (D13). The reaper stops the device before the identity of its driver goes
+  reference (D13). Each pin in the entry of a device owns one reference to its memory object, until the
+  reset of the device is confirmed (D14). The reaper stops the device before the identity of its driver goes
   stale (O7). Only if the last handle ends the use of the device, or closes during a
   reset, the reference of that handle moves to the entry until the reset has ended
   (D11).
@@ -846,6 +876,9 @@ and `handles` QEMU cases check these rules.
   handle ends the use of the device, or goes during a reset, the reference of that
   handle moves to the registry entry, and the end of the reset drops it (D11).
 
+  A pin of a device goes in a hold of its own, on the kernel thread. If its reference was the last one,
+  the frames of the object are freed after that hold (D14).
+
   An interrupt object holds nothing either. The hold of `OBJECTS` that closes its handle masks its
   entry under `PCI`, if the device still runs for the same device object, and then takes the object out
   of the arena (D13).
@@ -882,9 +915,11 @@ and `handles` QEMU cases check these rules.
   every table full. Nobody sees the end before the last thread has stopped. Then the
   peers of its channels see it first, and `wait`, `object_wait`, and a wait set when
   the process is settled (O7). `process::ended` and `process::is_settled` are the one place that
-  decides this. A send before the last thread has stopped is a send to a process that
-  is about to end. It succeeds, and the message is dropped with the queue. The first reason to stop stays with each
-  thread. `process::end` also stops the created threads. A process whose last
+  decides this. An ended process gets no thread, and none of its threads can start:
+  `process::create_thread` and `process::start_thread` look at its state, because nothing would
+  stop such a thread. Checked by the `smp-holds` case. A send before the last thread has
+  stopped is a send to a process that is about to end. It succeeds, and the message is dropped
+  with the queue. The first reason to stop stays with each thread. `process::end` also stops the created threads. A process whose last
   live thread leaves with `thread_exit` ends as if by `exit` with code 0.
 - **O7 — The reaper cleans up on the kernel thread.** It takes stopped threads
   off their processes, and takes a process apart when its last thread has stopped
@@ -930,7 +965,8 @@ and `handles` QEMU cases check these rules.
     during its wait leaves the link, and the reaper goes on. A process with a handle
     has no link of its own.
   - After these steps, each turn gives every device that is due one short step of its
-    withdrawal (D12) or its reset (D10). So a slow device does not hold up the end of a
+    withdrawal (D12) or its reset (D10). After a confirmed reset its pins go in the same turn, one
+    reference in each hold, until the tick count has changed (D14). So a slow device does not hold up the end of a
     process, and `close` does not wait for a device.
   - Checked by the `delegate-end`, `last-close`, and `stop` cases, beside a device
     by `udev-reset`, as the driver of one by `udev-stop`, and with wait sets by `waitset`.
@@ -965,7 +1001,8 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   size never changes, and it has all its frames from the start. Only an object of
   registers has none (D12). Each handle and
   each mapping holds one reference (O1), so a mapping outlives the handle that
-  made it, and a mapping of one page keeps the whole object. A queued grant
+  made it, and a mapping of one page keeps the whole object. So does a pin of one page for a
+  device (D14). A queued grant
   holds a reference too. Each process needs the object rights for the maximum
   permissions of its mapping, even when its initial permissions are lower.
 - **G2 — An object takes only frames that it was promised.** `memory_create`
@@ -993,8 +1030,9 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
     records, references, and page tables it needs, and marks the range. The mark
     has a number and the permissions after the change, which are none for an
     unmap.
-  - The page tables are the longest part of that hold, at most 515. They stay in it, because
-    only then a refusal for a missing frame has no effect. ADR 0062 has the measured time.
+  - The page tables are the longest part of that hold, at most 514. They stay in it because the
+    hold is below the limit of ADR 0062. A split would need a promise of their frames first, so
+    that a refusal for a missing frame still has no effect.
   - It then changes at most 512 page-table entries in each hold. An unmap makes
     every CPU forget the old translations in the hold that clears the entries.
     `arch::x86_64::paging::forget_translations` is the one place that does this,
@@ -1258,6 +1296,7 @@ rules.
   - What a sibling can change is checked again after such a point, in the hold in
     which the call takes effect (U7). So a handle that a sibling closed ends a
     wait, and two changes of one range follow one after another (G4).
+  - A call that a mark reaches between two of its holds adds nothing in the later one (U9).
   - File calls and `spawn` do not give up the CPU between their last check and
     their effect. So two threads that read one open file get different parts of
     it. This holds until several CPUs run.
@@ -1550,8 +1589,8 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     adds the handles of its queue, 32 at most. An endpoint in that queue can have
     handles in its own, but no endpoint among them (X5). A reference leaves the
     list before those it held join. So 31 of the first queue can wait beside 32 of
-    a second one. A process adds nothing to this list, because its last reference
-    goes to the reaper, and its teardown releases one handle in each step (O7). The release of a device
+    a second one. The `smp-holds` case reaches this bound. A process adds nothing to this list,
+    because its last reference goes to the reaper, and its teardown releases one handle in each step (O7). The release of a device
     adds nothing to the list and does no step of a reset (D11).
   - A `channel_call` that ends without delivery gives back nine references at
     most: its endpoint and the eight handles of a reply. A send that discards a
@@ -1600,6 +1639,12 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   counts the endpoints its queue holds and the queued messages carrying
   it. An arrived reply owns its endpoints in the same graph while delivery
   waits. Send, receipt, delivery, and discard keep both counts exact.
+  An endpoint in a message that nobody receives counts as queued until the hold that drops
+  the reference of the message, also when the queue has been detached before. So no
+  endpoint gets into its queue meanwhile, and the bound of X2 holds. Only
+  `objects::release_in` ends this count. A reply that a send discards was never queued.
+  Checked by the `smp-holds` case for an unread message, the queue of a closed old endpoint, and
+  a reply that a call gives back.
 - **X6 — The readiness calls watch a bounded number of objects and lose no wake.**
   `wait_any` checks up to eight channels or network devices for receive, and
   validates all of them before it returns one. `object_wait` checks up to
@@ -1878,8 +1923,9 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     gone to another object, it reads as ended. So an old handle never shows or
     changes the device of a later one.
   - `device_start` makes the caller's process the driver, and only the driver can use the
-    device. The use ends with `device_stop`, with the last handle, or with the last
-    thread of the driver, whichever comes first. All of them go through `Entry::stop` in
+    device. A process that ends during the call before its hold is never the driver (U9). The
+    use ends with `device_stop`, with the last handle, or with the last thread of the driver,
+    whichever comes first. All of them go through `Entry::stop` in
     the registry. In the same hold no call can use the device any more, its interrupts are
     masked, and MSI-X and its bus mastering are off.
   - The kernel thread then withdraws the registers (D12) and resets the device, and it is
@@ -1897,10 +1943,8 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     if the device does not take one. The device answers until its reset.
   - **From `device_start` on, a driver without an IOMMU is trusted with the whole machine.** Its
     device can read and write all memory and raise any interrupt, whatever the kernel checks.
-    The boot log and the log line of each assignment say so. The kernel also keeps no page for a
-    device yet. A request that is under way when the use ends can still write to a page of the
-    driver that has a new owner. So a program must not give its device an address yet. The
-    tests that do it wait for the end of each request first.
+    The boot log and the log line of each assignment say so. The kernel keeps the memory that the
+    driver has pinned (D14). It keeps nothing for an address that the driver has from anywhere else.
   - Before a restart, bus mastering goes off in every assigned device, also in one that is
     stuck, and in one whose reset has not begun. A device that has not answered since the
     start of its reset is left alone, because the reset has turned bus mastering off
@@ -1970,6 +2014,26 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     still send any message as a write to memory (D11).
   - Checked by the `udev-blk`, `udev-set`, `udev-negative`, and `apic` cases, and by the host tests of `pci` for
     the writes to the table.
+- **D14. No frame that a driver has pinned gets another owner before the reset of the device is
+  confirmed and its fence is over (ADR 0060).**
+  - `device_pin` takes whole pages of one anonymous memory object, for the running driver alone. It
+    adds one reference to that object to the registry entry of the device, and writes one address for
+    each page. The check of the pin, the reference, the entry, and the addresses are in one hold of
+    `OBJECTS`, after everything that can fail. So no program has an address without a pin, and a
+    refused call has pinned nothing.
+  - The reference keeps every frame of the object (G1). No call drops it. An unmap, a protect, a close
+    of the memory handle, the end of the driver, and the last handle to the device leave it alone.
+  - `registry::take_pin` gives a pin back only when the reset of its device is confirmed and the fence
+    is over. The kernel thread drops each reference in a hold of its own. The vectors come back after
+    the last pin (D13), and only then the device is free or ready.
+  - A reset that is not confirmed releases nothing. The pins stay in the entry of the stuck device,
+    with or without a handle. Another `device_assign` leaves them there, and its reset releases them
+    if it is confirmed. The older object then reads 0 pinned bytes.
+  - A device has at most 32 pins, with 512 pages in each and 4,096 pages together. A page counts once
+    for each pin that has it. The places are in the entry, so a pin needs no heap memory.
+  - A driver can still give its device an address that is not from `device_pin`. Without an IOMMU
+    nothing stops that (D11).
+  - Checked by the `udev-negative`, `udev-stop`, `udev-reset`, and `udev-blk` cases.
 
 ## The network service
 

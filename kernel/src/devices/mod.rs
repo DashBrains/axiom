@@ -19,6 +19,7 @@ mod information;
 )]
 pub(crate) mod message_interrupts;
 pub(crate) mod net;
+mod pins;
 pub(crate) mod registry;
 pub(crate) mod reset;
 pub(crate) mod virtio;

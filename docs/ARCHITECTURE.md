@@ -83,7 +83,8 @@ The crate also has the counters with which a CPU will ask others to drop old tra
 tests uses those yet. A page-table entry changes in one atomic operation, because the page walker of another
 CPU can set bits in it meanwhile.
 [Several CPUs behind one kernel lock](adr/0062-several-cpus.md) has the design for more CPUs and
-names what is built. [Invariants I4, I7, and S4](invariants.md) have the present rules.
+names what is built. A thread that has to stop adds nothing in a later hold of its call, and an ended process
+gets no thread. [Invariants I4, I7, S4, and U9](invariants.md) have the present rules.
 
 The threads of a process share its address space and its handle table, which has 256
 slots on the kernel heap. All programs together have 1,024 objects. A program
@@ -126,14 +127,12 @@ through one return. There the thread looks last whether it has to stop. If the C
 return, only the process ends. `arch/x86_64/entry.rs` has this code, and
 [invariants I8, U4, and S4](invariants.md) have the rules.
 
-A system call checks its
-handles, buffers, and objects and takes effect in one hold of the object lock.
-It copies through the kernel's own mapping of physical memory and never uses a
-user address. If a page of a buffer is absent, the call releases the lock, waits,
-and checks everything again. So another thread of the program can change a buffer or
-close a handle meanwhile, and the call sees it. Each byte is read or written once, with atomic
-accesses, so the program can also change a buffer in the middle of a copy. File calls and frame sends do their
-device work outside the lock, on kernel buffers.
+A system call checks its handles, buffers, and objects and takes effect in one hold of the object lock. It
+copies through the kernel's own mapping of physical memory and never uses a user address. If a page of a
+buffer is absent, the call releases the lock, waits, and checks everything again. So another thread of the
+program can change a buffer or close a handle meanwhile, and the call sees it. Each byte is copied by one
+instruction, and the kernel looks only at the copy, so the program can also change a buffer in the middle of
+it. File calls and frame sends do their device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
 A program built for ABI version 1.19 can create memory objects and map, reserve,
@@ -345,6 +344,13 @@ scheduler checks, so a message between the check and the park is not lost. The v
 comes back after the reset of the device, once the CPU has no message of it left to take.
 [Interrupts](adr/0060-device-access-from-user-space.md#interrupts)
 
+ABI 1.18 adds `device_pin`. The driver names whole pages of a memory object, and gets one address for
+each page to write into its device. The registry entry of the device then holds a reference to the
+object. So the frames stay in place when the driver unmaps them, closes the handle, or ends. The kernel
+thread drops the references after a confirmed reset and its fence, one in each hold. A stuck device keeps
+its pins, and the next reset that is confirmed releases them. No call releases a pin earlier.
+[Memory for the device](adr/0060-device-access-from-user-space.md#memory-for-the-device)
+
 ABI 1.19 puts devices and their interrupts in wait sets. So the thread of a driver can wait for its
 clients, its timers, its device, and the interrupts of the device with one call. A handler takes no kernel lock and
 cannot touch a set. It sets one bit for its source, after the count, and a thread that waits on a set
@@ -357,8 +363,8 @@ entries behind these bits to the ready list and then checks the counts. An event
 `device_start` also turns MSI-X and bus mastering on, and the end of the use turns both off in its first
 hold. **Without an IOMMU, a driver can then make its device read and write all memory**, that of the kernel
 included, and raise any interrupt. The kernel trusts it with the whole machine and says so in the boot
-log. No call names memory to a device yet, so nothing keeps a page of the driver while a request is under
-way. [Trust](adr/0060-device-access-from-user-space.md#trust-without-an-iommu)
+log. The pins protect the next owner of the memory from a request that is under way, and from nothing that
+the driver does with another address. [Trust](adr/0060-device-access-from-user-space.md#trust-without-an-iommu)
 
 `wait_any` watches up to eight read handles on channels or the network device. It takes
 ticks from now. The kernel keeps it for programs of version 1.0, and the runtime does not offer it.
@@ -444,7 +450,7 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
 | `synchronization/` | The kernel's lock type, the lock order, and its checker for debug builds. Built for x86-64 only, until ARM64 has user mode. |
 | `syscall/` | Syscall dispatch and user-memory validation. |
 | `process/` | Processes, program loading, and boot services. |
-| `console/` | Serial console, recovery shell, and ownership of the boot and panic display. |
+| `console/` | Serial console, the input with its one consumer at a time, recovery shell, and ownership of the boot and panic display. |
 | `filesystem/` | Glue for the RAM root, FAT32 mount, and disk sync. |
 | `devices/` | The registry of PCI functions and their owners, function-level resets, MMIO, DMA, message interrupt setup, driver binding, wall clock, and entropy. |
 | `tests/` | Feature-gated QEMU tests. |

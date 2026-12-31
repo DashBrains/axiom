@@ -13,9 +13,11 @@
 //!   table. The count of its messages is outside, so the handler needs no lock of ours.
 //!   A thread that waits for it looks at that count ([`Block::Interrupt`]). An entry of a
 //!   wait set learns of a message through [`interrupt_entries`].
+//! - **Pins:** [`pin`] keeps a reference to a memory object for the device, which only
+//!   [`release_pin`] drops after the reset.
 //! - **Teardown:** [`stop`], the last handle, and the end of the driver each take
 //!   the device away in one hold. Then the driver loses the registers ([`withdraw`]).
-//!   The device is reset after that, and free or stuck then.
+//!   The device is reset after that, its pins go, and it is free or stuck then.
 //! - **Reset:** the kernel thread does one short step for each device in a turn,
 //!   after the ends of processes. A step takes only the registry's lock.
 //! - **The last handle:** nothing long runs in its `close`. If a reset runs then
@@ -25,7 +27,8 @@
 //!
 //! Every change of the state has its one function here, in one hold of
 //! `OBJECTS`: [`assign`], [`start`], [`stop`], [`drop_last_handle`],
-//! [`stop_one_of`], [`withdraw`], and [`settle`]. Those that end a use wake whoever waits
+//! [`stop_one_of`], [`withdraw`], and [`settle`]. [`pin`] and [`release_pin`] change only
+//! what the device keeps. Those that end a use wake whoever waits
 //! for an interrupt.
 //!
 //! [`Block::Interrupt`]: crate::scheduler::Block::Interrupt
@@ -38,24 +41,27 @@ use object_arena::ObjectId;
 use pci::PageRefusal;
 use wait_set::Watchers;
 
+use mapping_table::Span;
+
 use super::address_space::{self, WithdrawalStep};
 use super::memory_object::{Backing, MemoryObject, Registers};
 use super::{
     Object, ObjectArena, ProcessHandles, arena_error, conditions, drop_reference,
-    interrupt_entries, undo_insert, with_objects,
+    interrupt_entries, release_object, undo_insert, with_objects,
 };
 use crate::arch::InterruptSource;
 use crate::console::println;
 use crate::devices::message_interrupts::SetupError;
 use crate::devices::registry::{
-    self, AssignError, CreateError, InterruptError, OwnerError, Refusal, RegistersError, Settled,
-    StartError, Stopped, UseError,
+    self, AssignError, CreateError, InterruptError, OwnerError, Pin, PinError, Refusal,
+    RegistersError, Settled, StartError, Stopped, UseError,
 };
 #[cfg(feature = "device-hooks")]
 use crate::devices::reset::hooks;
 use crate::memory::MemoryError;
+use crate::memory::frame::{FRAME_SIZE, Frame};
 use crate::process;
-use crate::scheduler::{self, ThreadSet};
+use crate::scheduler::{self, ThreadSet, clock};
 
 pub(crate) struct Device {
     pub address: pci::Address,
@@ -295,6 +301,74 @@ const fn registers_error(error: RegistersError) -> AxiomError {
     }
 }
 
+/// Checks whether `caller`, the driver of the device `id`, can pin the bytes `span` of the
+/// object `memory` now.
+///
+/// # Errors
+///
+/// `WrongKind` for objects of other kinds, `NotFound` if the device is not running,
+/// `AccessDenied` for any other process, `Unsupported` for memory without pages of its own,
+/// `InvalidArgument` for a range that leaves the object, and `OutOfMemory` at a limit of the
+/// device.
+pub(crate) fn check_pin(
+    arena: &ObjectArena,
+    (id, caller): (ObjectId, ObjectId),
+    (memory, span): (ObjectId, Span),
+) -> Result<(), AxiomError> {
+    let address = arena.get(id).map_err(arena_error)?.as_device()?.address;
+    let pages = span.length() / FRAME_SIZE;
+    registry::check_pin((address, id), (caller, pages), || {
+        pinned_frames(arena, (memory, span)).map(drop)
+    })
+    .map_err(|error| match error {
+        PinError::Use(error) => use_error(error),
+        PinError::Memory(error) => error,
+        PinError::NoRoom => AxiomError::OutOfMemory,
+    })
+}
+
+/// Pins the bytes `span` of the object `memory` for the device `id`, after [`check_pin`] in
+/// the same hold. Returns the frames that the device can use now. They stay out of any other
+/// use until the device has been reset.
+///
+/// # Errors
+///
+/// That of one more reference to `memory`, before anything has changed.
+///
+/// # Panics
+///
+/// If the caller has not passed [`check_pin`].
+pub(crate) fn pin(
+    arena: &mut ObjectArena,
+    id: ObjectId,
+    (memory, span): (ObjectId, Span),
+) -> Result<&[Frame], AxiomError> {
+    let address = arena.get(id).map_err(arena_error)?.as_device()?.address;
+    arena.retain(memory).map_err(arena_error)?;
+    registry::pin(
+        (address, id),
+        Pin {
+            memory,
+            pages: span.length() / FRAME_SIZE,
+        },
+    );
+
+    let frames = pinned_frames(arena, (memory, span));
+    Ok(frames.unwrap_or_else(|_| panic!("a pin was not checked against its memory (D14)")))
+}
+
+fn pinned_frames(
+    arena: &ObjectArena,
+    (memory, span): (ObjectId, Span),
+) -> Result<&[Frame], AxiomError> {
+    let object = arena.get(memory).map_err(arena_error)?.as_memory()?;
+    object
+        .pages()
+        .ok_or(AxiomError::Unsupported)?
+        .frames(span.start(), span.length())
+        .ok_or(AxiomError::InvalidArgument)
+}
+
 /// Makes an interrupt of the device `id` for `caller`, its driver, and returns a handle to
 /// it. `index` is the function times 65,536 plus the entry of its MSI-X table. The entry
 /// delivers from now on.
@@ -460,6 +534,7 @@ pub(super) fn run() {
         #[cfg(feature = "device-hooks")]
         with_objects(|arena, _| hooks::look(arena));
         registry::step_reset(address);
+        release_pins(address);
         if let Some(settled) = with_objects(|arena, _| settle(arena, address)) {
             log_stuck(address, &settled);
         }
@@ -502,6 +577,33 @@ fn withdraw(arena: &mut ObjectArena, address: pci::Address) -> bool {
     if next != Some(withdrawal) {
         registry::set_withdrawal(address, next);
     }
+    true
+}
+
+/// Releases the pins of a device after its confirmed reset and the fence, until none is left
+/// or until the tick count has changed. Then the next turn goes on.
+fn release_pins(address: pci::Address) {
+    let start = clock::ticks();
+    while release_pin(address) && clock::ticks() == start {
+        #[cfg(feature = "device-hooks")]
+        if hooks::SMALL_GROUPS.load(core::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+    }
+}
+
+/// Drops the reference of one pin in one hold, and frees the memory outside of it if that was
+/// the last one. Returns whether there was a pin.
+fn release_pin(address: pci::Address) -> bool {
+    let released = with_objects(|arena, _| {
+        registry::take_pin(address).map(|pin| release_object(arena, pin.memory, None))
+    });
+    let Some(released) = released else {
+        return false;
+    };
+
+    // Memory is no process, so nothing is left that ends later.
+    released.finish();
     true
 }
 

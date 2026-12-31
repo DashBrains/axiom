@@ -8,6 +8,8 @@
 //! - **The end of the driver:** each way that a process ends, also before, in, and
 //!   after its `device_start`, and beside another process that waits.
 //! - **A restart** while the first reset has not begun, and in its silence.
+//! - **Pins** in each kind of end: the memory goes after the fence and not before, one pin in
+//!   each turn, and the vector after the last one.
 //! - **Stuck:** a hidden confirmation in the teardown.
 //! - **A program** that uses the runtime.
 //!
@@ -25,6 +27,7 @@ use super::disk::{
     BARS, activity, bars, device_objects, ends_unready, hold_after_start, is_device_wait, settled,
     spare_disk, works,
 };
+use super::pins::{NewOwner, create, pin, pinned_pages};
 use super::{
     Disks, Hooked, IN_USE, Root, assign, drive, handle, settled_args, share, start, state, stop,
     wait, wait_args,
@@ -32,14 +35,16 @@ use super::{
 use crate::devices::block::SpareDisk;
 use crate::devices::registry::{self, OwnerError};
 use crate::devices::reset::hooks::{
-    Event, HELD_STARTS, HIDE_CONFIRMATION, HOLD, HOLD_START, STARTS, STEPS, take_events,
+    Event, HELD_STARTS, HIDE_CONFIRMATION, HOLD, HOLD_START, SMALL_GROUPS, STARTS, STEPS,
+    take_events,
 };
 use crate::objects::{self, reaper};
 use crate::process::{self, ProgramImage, UserReturn, loader};
 use crate::scheduler::clock;
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{
-    exit_beside, has_stopped, registrations, resources, settles, turns_until, waits_in, warm_up,
+    PATIENCE_TICKS, exit_beside, has_stopped, registrations, resources, settles, turns_until,
+    waits_in, warm_up,
 };
 use crate::tests::proxy::{DATA, Proxy, raw};
 
@@ -60,6 +65,22 @@ const TEARDOWN: [Event; 6] = [
     Event::Fenced,
     Event::Released,
 ];
+/// The same for a device with pins and an interrupt.
+const TEARDOWN_WITH_PINS: [Event; 8] = {
+    let [closed, withdrawn, started, restored, fenced, released] = TEARDOWN;
+    [
+        closed,
+        withdrawn,
+        started,
+        restored,
+        fenced,
+        Event::Unpinned,
+        Event::Returned,
+        released,
+    ]
+};
+/// Pins that a device can have.
+const PINS: usize = 32;
 /// Assignments in a row that end in different ways.
 const ROUNDS: usize = 12;
 /// More steps than the reaper needs until a peer sees the loss of a channel.
@@ -93,6 +114,8 @@ pub(in crate::tests) fn run() {
     settled(&mut c, disks, &baseline, "nor do devices that were stuck");
     rounds(&mut c, disks);
     settled(&mut c, disks, &baseline, "nor do many uses in a row");
+    pinned(&mut c, disks);
+    settled(&mut c, disks, &baseline, "nor do pins");
     program(&mut c, disks);
     settled(&mut c, disks, &baseline, "nor does the program");
     works(&mut c, disks.modern, &mut spare);
@@ -620,14 +643,14 @@ fn around_start(c: &mut Checks, disks: Disks) {
     assert!(is_inside, "the call has begun");
     exit_beside(id_of(&p), 7);
     drop(held);
-    // The start succeeds, and the program never learns it.
+    // The hold of the start refuses a thread that is marked (U9).
     assert!(settles(|| has_settled(&p)), "the process ends");
-    c.check("a process that ends in its start gives the device back")
-        .equals(
-            (wait(&mut other, copy, FOREVER), take_events()),
-            (Ok(DeviceState::Ended), trace(&TEARDOWN)),
-        );
+    c.check("so does one that ends in its start").equals(
+        (place.state(), start(&mut other, copy), take_events()),
+        (DeviceState::Ready, Ok(0), 0),
+    );
     other.close(copy).expect("close");
+    assert!(place.settles_as(DeviceState::Free), "it ends");
     drop(p);
 
     // This one can return from its start and does nothing with the device.
@@ -641,13 +664,14 @@ fn around_start(c: &mut Checks, disks: Disks) {
     let has_started = turns_until(|| place.state() == DeviceState::Running);
     assert!(has_started, "the start succeeds");
     exit_beside(id_of(&p), 7);
-    c.check("so does one that ends right after it").equals(
-        (
-            settles(|| state(&mut other, copy) == DeviceState::Ended),
-            take_events(),
-        ),
-        (true, trace(&TEARDOWN)),
-    );
+    c.check("one that ends right after it gives the device back")
+        .equals(
+            (
+                settles(|| state(&mut other, copy) == DeviceState::Ended),
+                take_events(),
+            ),
+            (true, trace(&TEARDOWN)),
+        );
     other.close(copy).expect("close");
 }
 
@@ -810,6 +834,81 @@ fn rounds(c: &mut Checks, disks: Disks) {
         (ended, starts() - begun, device_objects()),
         (ROUNDS, 2 * ROUNDS as u64, 0),
     );
+}
+
+/// Ends a use of the device. A program that lives on comes back.
+type UseEnd = fn(Proxy, Handle) -> Option<Proxy>;
+
+/// The driver pins as many objects as it can and keeps no handle to them. Each turn of the
+/// kernel thread releases one, so the device is not free before the last turn.
+fn pinned(c: &mut Checks, disks: Disks) {
+    let place = disks.modern;
+    let root = Root::new();
+    let _one_by_one = Hooked::on(&SMALL_GROUPS);
+    let ends: [(&str, UseEnd); 3] = [
+        ("a stop", |mut p, device| {
+            stop(&mut p, device).expect("device_stop");
+            Some(p)
+        }),
+        ("the last handle", |mut p, device| {
+            p.close(device).expect("close");
+            Some(p)
+        }),
+        ("the end of the driver", |p, _| {
+            drop(p);
+            None
+        }),
+    ];
+
+    for (name, end) in ends {
+        let (mut p, list) = root.program();
+        let device = drive(&mut p, list, place);
+        // Its vector stays until the last pin is gone.
+        let entry = [raw(device), 0, 0, 0, 0];
+        let interrupt = p.call(syscall::INTERRUPT_CREATE, entry);
+        interrupt.expect("interrupt_create");
+        let mut frames = Vec::new();
+        for _ in 0..PINS {
+            let memory = create(&mut p, 1);
+            frames.extend(pin(&mut p, device, (memory, 0, 1)).expect("device_pin"));
+            p.close(memory).expect("close");
+        }
+        take_events();
+
+        let begun = starts();
+        let survivor = end(p, device);
+        let held = hold_after_start(begun);
+        c.check(&alloc::format!(
+            "after {name} the memory stays in the reset"
+        ))
+        .equals(
+            (pinned_pages(place), NewOwner::of(&frames).taken()),
+            (PINS as u64, 0),
+        );
+        drop(held);
+        // Nobody but this loop runs the kernel thread's steps.
+        let mut left = alloc::vec![(PINS as u64, DeviceState::Stopping)];
+        let late = clock::ticks() + PATIENCE_TICKS;
+        while place.state() != DeviceState::Free && clock::ticks() < late {
+            reaper::run();
+            let now = (pinned_pages(place), place.state());
+            if left.last() != Some(&now) {
+                left.push(now);
+            }
+        }
+        let one_by_one = (1..=PINS as u64)
+            .rev()
+            .map(|pins| (pins, DeviceState::Stopping))
+            .chain([(0, DeviceState::Free)]);
+        c.check("then one pin goes in each turn, and the device ends with the last one")
+            .equals(left, one_by_one.collect());
+        c.check("and the memory goes after the fence, before the vector and the device")
+            .equals(
+                (take_events(), NewOwner::of(&frames).taken()),
+                (trace(&TEARDOWN_WITH_PINS), PINS),
+            );
+        drop(survivor);
+    }
 }
 
 /// An ordinary program that uses all of the calls and then ends as the driver of

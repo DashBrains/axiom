@@ -347,7 +347,9 @@ programs together can use up this allowance for all programs.
   usual. Any other deadline returns `Busy` with no effect. The reverse holds too: while a thread waits
   in `interrupt_wait`, an add is `Busy`. A paused entry counts as one.
 - **A device** has the condition settled, in a set as for `object_wait`. An entry reports every state
-  but preparing and stopping, so a program adds it when it waits for the end of a reset.
+  but preparing and stopping, so a program adds it when it waits for the end of a reset. At the end of a use
+  the device keeps stopping until its last [pin](0060-device-access-from-user-space.md#memory-for-the-device) and
+  its vectors are back, so the event comes after that.
 - **A set in a set** is refused with `WrongKind`. It would bring cycles and a walk of unknown depth
   into each send.
 
@@ -923,7 +925,7 @@ failure rows of its calls, with pairs where the first row wins.
 | `udev-set` | The driver, another process, and the last handle end the use, and the driver exits. The entry reports the end with the value 0. The next driver gets the same source, and its messages are no event of the old entry, also in the same set. | A mask or a bit that outlives the use. The count of the next owner in an old event |
 | `udev-set` | A device in its first reset has no event, and one that is ready, running, ended, or stuck has. | No signal at the end of a reset |
 | `udev-set` | An entry and a wait exclude each other in both orders, and the deadline 0 acknowledges beside an entry. Each failure row, and which of two wins. | `Busy` for the deadline 0. An acknowledgment before `Busy` |
-| `udev-set` | An ordinary program waits in one set for a channel, a timer, its disk, and the interrupt of the disk, and reads a sector. | |
+| `udev-set` | An ordinary program pins a page, waits in one set for a channel, a timer, its disk, and the interrupt of the disk, and reads a sector. | |
 | `smp-ipc` | A message comes between the save of the registers of a thread that waits on a set and the last step of its switch. The thread stays claimed, and then runs. | A last step that does not look at the bits |
 
 Host tests cover the layouts of the three records, the ready list, the lists of an object, the heap,

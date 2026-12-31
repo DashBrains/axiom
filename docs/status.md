@@ -9,6 +9,7 @@ one call. The ABI version is 1.19. No call and no record is new.
 - An event of an interrupt has the count of its messages. It comes again in each wait until the driver
   acknowledges the count with `interrupt_wait` and the deadline 0. After the end of the use the event has the count 0.
 - A device has an event when it is neither preparing nor stopping, which is the condition settled of `object_wait`.
+  At the end of a use this comes after the last pin of its memory is gone.
 - The handler takes no lock for this. After the count it sets one bit for its source, in an array outside every
   object. A set knows the sources of its interrupts, and the scheduler looks at their bits when it chooses a thread, and
   in the last step of a switch.
@@ -49,7 +50,7 @@ Changed expectations:
 
 - `abi-version`: the kernel names itself 1.19, and the later version that it refuses is 1.20.
 - `udev-negative`: one check expected that a wait set refuses a device, and one that it refuses an interrupt. Both now
-  expect an entry. It still has 212 checks.
+  expect an entry. The number of its checks did not change.
 - `smp-ipc`: 22 checks in place of 21.
 
 Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
@@ -68,6 +69,12 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 - `udev-set`, `waitset`, `timers`, `udev-blk`, `udev-negative`, and `smp-ipc` passed in release.
 - After these runs `udev-set` got its last check. It ran again in debug and in release, and so did Clippy with
   all cases together and with `test-udev-set` alone.
+- Then step 5 of ADR 0060 and step 3b of ADR 0062 came in. The program of `udev-set` now pins its page and gets the
+  address from `device_pin`. After that these passed again: `cargo test -p abi -p wait-set` with 96 and 22 tests, Clippy
+  with all cases, with `test-smp-ipc` and each `test-udev-` feature alone, and for the programs, formatting, layout,
+  ShellCheck, and `cargo metadata --locked --offline`. So did `udev-set` (103 checks), `udev-blk` (67 checks),
+  `udev-stop` (92 checks), `udev-negative` (256 checks), `udev-reset`, `smp-ipc`, `smp-holds`, `waitset`, and `abi-version` in
+  debug, and `udev-set` and `udev-blk` in release.
 - `cargo deny check`, `tools/notices.sh`, the other cases, Miri, and the ext4 checks were not run here. Hosted CI runs
   them on Ubuntu 24.04.
 
@@ -80,8 +87,202 @@ Limits:
 - The serial input has no interrupt object yet.
 - Nothing was run on hardware.
 
-Next: the first driver outside the kernel, step 7 of ADR 0060, which also needs the pinned memory of step 5. Not
-started.
+Next: the first driver outside the kernel, step 7 of ADR 0060. Not started.
+
+## M39 several CPUs, step 3b
+
+Complete, for one CPU. A thread that has to stop adds nothing in a later hold of its call, and an ended process gets
+no thread. Two readers of the console can no longer get the same byte, and the serial port is no longer written
+under the kernel lock. No system call changed, and no second CPU starts.
+
+- Every hold that adds a handle, an object, a thread, a mapping, or a message for its caller first looks whether that
+  thread has to stop. If so, the call undoes what it has done. A program never sees this refusal.
+- No thread is created or started in a process that has ended.
+- An endpoint in a message that nobody receives counts as queued until the reference of that message is
+  dropped. Until now it counted only until its message left the queue. In between, another CPU could have put
+  an endpoint with a full queue into it, and the release would have needed more than its 63 places.
+- `write` to the console copies its bytes under the kernel lock, and prints them after it. The output of one thread
+  keeps its order, and the bytes of one `write` stay together. The writes of two threads can come in either order.
+- Whoever takes bytes from the console input holds a lock of its own. The number of processes with a claim is
+  under that lock, and the kernel's shell looks at it for each byte. A `read` whose byte went to another reader
+  waits again.
+- An `open` that has created or truncated a file and then gets no handle now syncs the volume. It left it
+  marked as not clean before.
+
+Changed files:
+
+- `kernel/src/console/input.rs` is new and has the input ring, the lock of its consumer, and the claims. `console/mod.rs`,
+  `console/shell.rs`, and `synchronization/order.rs` follow.
+- `kernel/src/syscall/mod.rs` looks for the mark in `with_own_handles`. `process/mod.rs` looks for it when it creates
+  a process, and at the state of the process when it creates or starts a thread.
+- `kernel/src/objects/mod.rs` ends the count of a queued endpoint in `release_in`. `ipc/mod.rs`, `ipc/calls.rs`,
+  `syscall/ipc.rs`, and `syscall/messages.rs` no longer do it when they detach a queue. `objects/reaper.rs` gives the claim back.
+- `kernel/src/syscall/console.rs` prints after the hold and waits again. `syscall/fs.rs` closes a file that got no handle
+  as any other. `syscall/message_call.rs` takes the call back also in a marked thread.
+- `kernel/src/tests/smp_holds.rs` is the new case `smp-holds`. `tests/mod.rs`, `hooks.rs`, `input.rs`, `sched.rs`,
+  `spawn.rs`, `stop.rs`, `delegate_end.rs`, `threads_beside.rs`, `devices/stop.rs`, `kernel/Cargo.toml`, and `tools/test-serial.sh` follow.
+- ADR 0062, the invariants, the architecture, the development guide, and the README describe the change.
+
+Decisions:
+
+- The look for the mark is in one function for all holds that are no rounds, and not in each call. A call may not
+  use that function to clean up, because a thread that has to stop does not get in.
+- A mark is enough for the caller's own process, because the hold that ends a process marks its threads.
+- A reply that a send discards was never in a queue, so its release changes no count. ADR 0062 said otherwise.
+- A process claims the input when one of its threads waits for it, as before. A program that finds bytes without
+  waiting has no claim.
+- One expected value of an older case changed, in `udev-stop`. A process that ends between the call of `device_start`
+  and its hold does not become the driver any more. So the device is not turned on, and stays ready for another process
+  with a handle. Before, it was turned on and reset at once.
+- No dependency was added.
+
+Costs in release, in instructions of the emulator inside the call, median of 25, before and after:
+
+| Call | Before | After |
+| --- | --- | --- |
+| `duplicate` | 437 | 456 |
+| `thread_self` | 441 | 460 |
+| `thread_create` | 1,152 | 1,187 |
+| `memory_create`, one page | 1,821 | 1,872 |
+| `open` of a file | 4,339 | 4,431 |
+| `write` to the console, 1 and 64 bytes | 1,777, 2,849 | 1,806, 2,815 |
+| `read` from the console, 8 bytes | 1,790 | 1,818 |
+| `channel_send`, 64 bytes | 2,838 | 2,889 |
+| `channel_receive`, 64 bytes | 5,526 | 5,492 |
+| `close` of a reader with 32 unread handles, 8 of them channel ends | 29,843 | 29,968 |
+
+So one look for the mark costs about 19 instructions. The kernel's shell no longer walks all 1,024 objects at each of its
+turns.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases` and all
+  kernel test features together, and with `kernel/test-smp-holds` alone. It passed for the programs on their own
+  target, and for the ARM64 kernel with and without `qemu-test`.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
+  `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and
+  `tools/check-programs.sh` passed. The release kernel has 1,015,208 bytes.
+- These cases passed in debug: `smp-holds` (24 checks), `smp-ipc`, `smp-lock`, `smp-unmap`, `cpu-data`, `exceptions`,
+  `stop`, `delegate-end`, `last-close`, `threads`, `threads-negative`, `thread-program`, `process`, `spawn`, `services`,
+  `service`, `ipc`, `msg`, `msg-call`, `msg-negative`, `shm`, `shm-negative`, `waitset`, `timers`, `futex`, `limits`,
+  `handles`, `sched`, `input`, `shell`, `userland`, `user-copy`, `fault-wait`, `mem-objects`, `mem-negative`,
+  `mem-program`, `memory`, `fs`, `fs-negative`, `fat`, `fat-write`, `persist`, `edit`, `block`, `udev-stop`, `udev-blk`,
+  `udev-reset`, `udev-restart`, `udev-negative`, `device-reset`, `net`, `netd`, `abi-version`, `apic`, and `boot`.
+- `smp-holds`, `smp-ipc`, `stop`, `last-close`, `msg`, `shell`, `threads`, and `udev-stop` passed in release.
+- No library crate changed, so no host tests were run. `cargo deny check`, `tools/notices.sh`, the other cases, Miri,
+  the ext4 checks, and QEMU 8.2.2 were not run here. Hosted CI runs them on Ubuntu 24.04.
+
+Limits:
+
+- One CPU runs, so hooks do what another one would do. That the lock of the input keeps two consumers apart shows only in
+  the code. No case has two CPUs that print.
+- A hook marks a thread before ten kinds of hold. The other calls use the same two functions, and no check has them.
+- `open` still looks for free slots before its disk work and does not reserve them. Another CPU could take them, and
+  the volume would be changed although the call fails. The turns of the file system come with step 4.
+- All measurements are from QEMU's software emulation. Nothing was run on hardware.
+
+Next: step 4 of ADR 0062, turns for files and the file system. Not started.
+
+## M40 device access, step 5
+
+Complete. The driver of a device can give memory to it. `device_pin` pins whole pages of a memory object and
+returns one address for each page, which the driver writes into its device. The memory stays with the device as
+long as the device could still write to it. An unmap, a protect, a close of the handle, and the end of the driver
+change nothing about that. The kernel releases the memory after a confirmed reset and its fence. The ABI version is
+1.18.
+
+Until now a request that was under way when a driver ended could write into memory that already had a new owner.
+That can no longer happen with memory from `device_pin`. A device that does not confirm its reset keeps its
+memory, also without a handle. The next assignment takes the memory over, and a confirmed reset frees it.
+
+**Without an IOMMU, a driver is still trusted with the whole machine.** Nothing stops it from giving its device
+another address. Only test images hand out devices.
+
+Changed files:
+
+- `protocols/kernel-abi/` has the number 93, `PinRequest`, both kinds of access, the limit of 512 pages, and version
+  1.18. `runtime/native/src/devices.rs` has the function.
+- `kernel/src/devices/pins.rs` is new and has the pins of one device. `registry.rs` keeps them in the entry of the
+  device, checks a new one, and gives them back after the reset. `information.rs` shows their bytes, and `reset.rs`
+  records the release of the last one in test kernels.
+- `kernel/src/objects/device.rs` takes a reference for each pin, and the kernel thread drops them.
+  `memory_object.rs` shows the pages of an object.
+- `kernel/src/syscall/device.rs` has the call, and `mod.rs` its number.
+- `kernel/src/tests/devices/pins.rs` and `pin_rows.rs` are new. The first has what the cases share, and the second is
+  a part of `udev-negative`. `interrupts.rs`, `reset.rs`, `stop.rs`, `negative.rs`, `mod.rs`, `memory/pages.rs`,
+  `tests/kernel/devicetest`, and `tools/test-serial.sh` follow.
+- ADRs 0060 and 0062, the invariants with the new D14, the architecture, the design, the development guide, and the
+  README describe the change.
+
+Decisions:
+
+- Each pin has one reference to its memory object, in one of 32 places of the registry entry. So a pin needs no heap
+  memory, and a stuck device keeps its pins without a handle.
+- A pin of one page keeps the whole object.
+- A page counts once for each pin that has it, in the limit of 4,096 pages and in `DeviceInfo`.
+- A pin of more than 512 pages is `InvalidArgument`, and a limit of the device is `OutOfMemory`.
+- Each reference goes in a hold of its own. The kernel thread goes on with the next one until the tick count has changed. The
+  vectors come back after the last one.
+- The record of a memory object does not show pins. Only the device shows them.
+- No dependency was added.
+
+Changed expectations:
+
+- `udev-reset`: 85 checks in place of 78, with 26 assignments in place of 23 and 7 stuck devices in place of 5.
+- `udev-stop`: 92 checks in place of 82, with 37 assignments in place of 34.
+- `udev-blk`: 67 checks in place of 60. `devicetest` gets its addresses from `device_pin` and no longer from the test
+  kernel. The runner limits the speed of the second disk, so a read stays under way.
+- Every case now fails if the kernel log says that the release of a reference failed. No case needs an exception.
+- `abi-version`: still 23 checks. The kernel names itself 1.18, and the later version that it refuses is 1.19.
+- `udev-negative`: 256 checks in place of 212, with 55 assignments in place of 45. The number 93 left its list of
+  numbers without a call, because it is `device_pin` now. The number 97 left it too, because it is `clock_read`,
+  and 107 is new there.
+
+Costs in instructions of the emulator, for one hold of the kernel lock:
+
+| Work | Release | Debug |
+| --- | --- | --- |
+| `device_pin` with 1 page | 4,600 | 71,000 |
+| `device_pin` with 512 pages | 16,600 | 377,000 |
+| Release of one pin | Below 1,500 | 17,000 |
+
+The new call uses up to 1,936 bytes of the kernel stack of its thread in release and 6,312 in debug, of 16 KiB.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p abi -p pci -p virtio-core` and `cargo test -p user-runtime` passed, with 96 tests in `abi`, 92 in
+  `pci`, and 6 in `virtio-core`.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases` and all kernel test
+  features together. It passed for the kernel with each of `test-udev-reset`, `test-udev-stop`, `test-udev-blk`,
+  `test-udev-negative`, `test-udev-restart`, and `test-device-reset` alone, for the programs on their own target, for
+  the ARM64 loader, and for the ARM64 kernel with none and with each of `qemu-test`, `test-breakpoint`, and `test-panic`.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
+  `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and `tools/check-programs.sh`
+  passed.
+- These cases passed in debug: `udev-reset`, `udev-stop`, `udev-blk`, `udev-negative`, `udev-restart`, `device-reset`,
+  `mem-objects`, `mem-negative`, `memory`, `smp-unmap`, `last-close`, `delegate-end`, `limits`, `abi-version`, `stop`,
+  `handles`, `process`, and `boot`.
+- `udev-reset`, `udev-stop`, `udev-blk`, `udev-negative`, and `mem-objects` passed in release.
+- After the last changes, which are only in tests, in the runner, and in documents, these ran again: Clippy with all
+  cases and with each of `test-udev-reset`, `test-udev-stop`, `test-udev-blk`, and `test-udev-negative` alone,
+  formatting, layout, and ShellCheck. So did `udev-reset`, `udev-stop`, `udev-blk`, `udev-negative`, `mem-objects`,
+  `spawn`, `msg-negative`, `waitset`, `limits`, and `framebuffer-boot` in debug, and `udev-reset` and `udev-negative`
+  in release.
+- `cargo deny check`, `tools/notices.sh`, the other cases, Miri, and the ext4 checks were not run here. Hosted CI runs
+  them on Ubuntu 24.04.
+
+Limits:
+
+- An address that a driver did not get from `device_pin` is not protected, because no IOMMU is in use.
+- There is no call that releases a pin. A driver that needs other memory has to stop its device first.
+- QEMU keeps no write of a device back until the reset. With bus mastering off, the read that is under way does not
+  reach memory in any case. So the cases show the order of the reset, the fence, and the release, and not that the hardware
+  needs it. In a kernel that left bus mastering on and freed the frames early, the read did overwrite the memory of the
+  next owner, and `udev-blk` failed.
+- The test of a disk that serves a client, and the 50 rounds of ADR 0060, come with the first driver.
+- Nothing was run on hardware.
+
+Next: the ports of assigned devices, not started.
 
 ## M39 several CPUs, step 3a
 
@@ -89,24 +290,31 @@ Complete, for one CPU. The kernel no longer relies on user memory and page table
 works on them, and it knows which CPU can still use an address space. No system call changed. No second CPU
 starts, and nothing asks another CPU to drop a translation yet.
 
-- The kernel reads and writes the memory of a program with atomic loads and stores, each byte once. No
+- The kernel copies the memory of a program with one instruction for each byte: a string instruction for
+  whole words, and atomic loads and stores for the bytes at the ends. It never looks at the original again. No
   Rust reference covers memory that a program can write, also not in a test kernel.
 - Every page-table entry changes in one atomic operation. A bit that the page walker of a CPU sets
   meanwhile stays.
 - A CPU publishes the page tables that it is about to load and those that it has. The kernel looks at
   both for every CPU before it frees the tables of an address space. Tables that are still used are a panic.
-- A page fault can come from a translation that is older than the page tables. The handler compares the
-  record of the mapping with the entry. If both allow the access, it drops the old translation, and the program
-  goes on. If the page tables are damaged, the kernel panics.
+- A page fault can come from a translation that is older than the page tables. The handler compares the record
+  of the mapping with the entry. If both allow the access, it drops the old translation, and the program goes
+  on. If the page tables are damaged, the kernel panics. A fault with any reason that is not only the access,
+  such as a reserved bit in an entry, ends the program without this comparison.
+- A new page of the kernel is refused below an entry that is no table, or not one that the kernel writes. No entry in
+  use changes for it.
 - Two holds of a lock could take longer than 1 ms in release, and are split. An object of 512 MiB
   goes back in 32 holds of 0.3 ms in place of one of 9.8 ms. The page tables of a full address space go back in 17 holds
   of about 0.1 ms in place of one of up to 1.8 ms.
 
 Changed files:
 
-- `kernel/src/arch/x86_64/paging/` is new. `entries.rs` has the page tables, `user_bytes.rs` the copies, and
-  `roots.rs` the load of a root. `paging.rs` uses them in place of `OffsetPageTable` of the `x86_64` crate.
-  `arch/x86_64/mod.rs` and `scheduler/switch.rs` pass the index of the CPU to the load of a root.
+- `kernel/src/arch/x86_64/paging/` is new. `entries.rs` has the page tables, `user_bytes.rs` the copies,
+  `roots.rs` the load of a root, and `testing.rs` the entries that only the test case writes. `paging.rs` uses
+  them in place of `OffsetPageTable` of the `x86_64` crate. `arch/x86_64/mod.rs` and `scheduler/switch.rs`
+  pass the index of the CPU to the load of a root.
+- `kernel/cpu-state/src/access.rs` can say whether one CPU has published a root, with a host test.
+- `kernel/src/arch/x86_64/interrupts.rs` reads the raw error code of a page fault.
 - `kernel/src/objects/page_fault.rs` is new and decides what a page fault means. `address_space.rs`, `mod.rs`,
   and `process/mod.rs` follow.
 - `kernel/src/memory/mod.rs` frees page tables in several holds, and `pages.rs` frees the frames of an object so.
@@ -120,8 +328,12 @@ Decisions:
 - The roots stay in the table of `cpu-state` and are not in the block of a CPU, because other CPUs read them.
 - A mapping without permissions has no entry in the page tables. So the panic for a missing entry is only for a
   mapping that allows some access.
-- The page tables for a whole range are still made in one hold, which takes 0.7 to 1 ms for the largest range. A split
-  would break the promise that a refused call has no effect.
+- The page tables for a whole range are still made in one hold, which takes 0.7 to 1 ms for the largest range. That is
+  below the limit. A split would first need a promise of their frames.
+- `device_start` stays one hold of two locks. With a table of 2,048 entries it took 1.3 ms in the median here.
+  It has to be split, or shown to be short, before a second CPU runs. ADR 0062 has this in its order of work.
+- Whole words are copied with `rep movsq`. Intel lets another CPU see its stores out of order or twice, so the kernel
+  promises no order inside a copy. Nothing depends on one.
 - In a debug kernel some holds take 1 to 5 ms. The limit of 1 ms is for release.
 - No dependency was added, and no expected value of an older case changed.
 
@@ -130,20 +342,20 @@ Costs in release, in instructions of the emulator, before and after:
 | Operation | Before | After |
 | --- | --- | --- |
 | System call | 166 | 180 |
-| Copy from a program, 8 bytes, 4 KiB, 8 KiB | 248, 759, 1,452 | 257, 1,789, 3,516 |
-| Copy to a program, 8 bytes, 4 KiB, 8 KiB | 287, 798, 1,534 | 278, 1,810, 3,560 |
+| Copy from a program, 8 bytes, 4 KiB, 8 KiB | 248, 759, 1,452 | 256, 767, 1,472 |
+| Copy to a program, 8 bytes, 4 KiB, 8 KiB | 287, 798, 1,534 | 278, 789, 1,518 |
 | Map, protect, unmap 512 pages | 50,889, 53,524, 48,799 | 50,848, 56,089, 48,236 |
 | Yield with a switch | 1,205 | 1,143 |
 
 In time these showed no difference: 1 µs for a copy of 4 KiB, 2 µs for 8 KiB, 30 µs for 512 pages, 1 µs for a
-system call, and 14.5 µs for a yield with a switch. In debug a copy of 4 KiB takes 85,356 instructions in place of
-6,553, because the compiler no longer calls one optimized function for it. The deepest kernel stack, that of
-`spawn`, did not change. Other paths that copy or change a mapping are up to 424 bytes deeper in debug.
-[ADR 0062](adr/0062-several-cpus.md#the-longest-holds) has the longest holds and the method.
+system call, and 14.5 µs for a yield with a switch. In debug a copy of 4 KiB takes 7,638 instructions in place
+of 6,553. The deepest kernel stack, that of `spawn`, did not change. Other paths that copy or change a mapping
+are up to about 330 bytes deeper in debug. [ADR 0062](adr/0062-several-cpus.md#the-longest-holds) has the longest
+holds and the method.
 
 Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 
-- `cargo test -p cpu-state` passed 33 tests. The crate itself did not change.
+- `cargo test -p cpu-state` passed 34 tests.
 - `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases` and all
   kernel test features together, and with `kernel/test-smp-unmap` alone. It passed for the kernel with each of
   `test-user-copy`, `test-futex`, `test-stop`, `test-fault-wait`, `test-memory`, `test-bad-root`,
@@ -151,12 +363,13 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
   and for the ARM64 kernel with and without `qemu-test`.
 - `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
   `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and
-  `tools/check-programs.sh` passed. The release kernel has 978,768 bytes.
-- These cases passed in debug: `smp-unmap` (23 checks and five panics), `user-copy`, `fault-wait`, `futex`,
+  `tools/check-programs.sh` passed. The release kernel has 1,017,632 bytes.
+- These cases passed in debug: `smp-unmap` (33 checks and six panics), `user-copy`, `fault-wait`, `futex`,
   `threads`, `mem-objects`, `mem-negative`, `memory`, `bad-root`, `process`, `stop`, `delegate-end`,
   `last-close`, `waitset`, `smp-ipc`, `cpu-data`, `sched`, `udev-stop`, `udev-negative`, `exceptions`,
-  `limits`, `spawn`, `shm`, `msg`, and `timers`.
-- `smp-unmap`, `user-copy`, `fault-wait`, `stop`, `threads`, and `boot` passed in release.
+  `limits`, `spawn`, `shm`, `msg`, `udev-blk`, `boot`, and `timers`.
+- `smp-unmap`, `user-copy`, `spawn`, `fault-wait`, `stop`, `threads`, and `boot` passed in release.
+- `smp-unmap` also passed in debug with QEMU 8.2.2 of Ubuntu 24.04 in a container, all seven boots.
 - After these runs only documents changed. `cargo deny check`, `tools/notices.sh`, the other cases, Miri, and
   the ext4 checks were not run here. Hosted CI runs them on Ubuntu 24.04.
 
@@ -164,10 +377,13 @@ Limits:
 
 - One CPU runs, so hooks do what another one would do. No torn access and no missing fence can show here. The
   models in `cpu-state` cover the fences.
+- No check holds that an entry is filled or taken in one operation, or that the bytes at the ends of a copy are read
+  once. A plain load and store there would pass.
 - QEMU drops the old translation at a page fault, as Intel's CPUs do. A case counts that the handler drops it too, but
   does not show that it has to.
 - All measurements are from QEMU's software emulation. Nothing was run on hardware.
 - A register write that turns on the memory of a device takes up to 2 ms in QEMU under a lock.
+- Another CPU can see the stores of one copy out of order or twice. No check shows this.
 
 Next: step 3b of ADR 0062, marks and ended processes in holds that add something. Not started.
 

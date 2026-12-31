@@ -5,10 +5,12 @@
 //! first use, and ends in the middle of the second one, with the registers of the
 //! disk still mapped. It exits with 0, or prints what went wrong and exits with 1.
 //!
-//! With a second argument, it reads a sector in both uses ([`disk`]). Slot 2 is then one
-//! page of memory, and the argument its physical address, which no call tells a program
-//! yet. With the word "set" behind that, it has the disk once, and waits for everything in
-//! one wait set ([`set`]).
+//! With memory in slot 2, it reads the disk into that memory ([`disk`]). One page is enough
+//! for a sector in both uses. With a page for a report in slot 3 as well, it has the disk
+//! once, starts a read that the disk does not finish, and waits for it until it is killed.
+//!
+//! With one page and "set" behind the number, it has the disk once and waits for
+//! everything in one wait set ([`set`]).
 
 #![no_std]
 #![no_main]
@@ -77,15 +79,19 @@ fn check<T: PartialEq>(name: &'static str, found: T, wanted: T) -> Result<(), Fa
 fn drive(start: &Start) -> Result<(), Failure> {
     let root = start.handle(1).ok_or(Failure::NoDevice)?;
     let root = OwnedHandle::adopt(root);
-    let mut numbers = start.args().unwrap_or("").split(' ').map(str::parse);
-    let mut next = || numbers.next().and_then(Result::ok);
-    let number: u64 = next().ok_or(Failure::NoDevice)?;
+    let mut args = start.args().unwrap_or("").split(' ');
+    let number = args.next().and_then(|number| number.parse().ok());
+    let is_set = args.next() == Some("set");
+    let number: u64 = number.ok_or(Failure::NoDevice)?;
     let listed = find(&root, number)?;
     check("the free device", listed.state, DeviceState::Free as u32)?;
-    if let (Some(memory), Some(frame)) = (start.handle(2), next()) {
-        let is_set = start.args().is_some_and(|args| args.ends_with(" set"));
-        let drive = if is_set { set::drive } else { disk::drive };
-        return drive(&root, number, (memory, frame));
+    match [2, 3].map(|slot| start.handle(slot).map(OwnedHandle::adopt)) {
+        [Some(memory), None] if is_set => return set::drive(&root, number, memory),
+        [Some(memory), None] => return disk::drive(&root, number, memory),
+        [Some(memory), Some(report)] => {
+            return disk::wait_in_read(&root, number, (memory, report));
+        }
+        [None, _] => {}
     }
 
     let device = step("device_assign", device_assign(&root, number))?;

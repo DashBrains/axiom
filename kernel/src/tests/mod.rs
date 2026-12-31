@@ -171,6 +171,7 @@ mod memory;
     feature = "test-msg-negative",
     feature = "test-msg-call",
     feature = "test-shm-negative",
+    feature = "test-smp-holds",
     feature = "test-threads",
     feature = "test-udev-set",
     feature = "test-timers",
@@ -257,6 +258,8 @@ mod set_client;
 mod shm;
 #[cfg(feature = "test-shm-negative")]
 mod shm_negative;
+#[cfg(feature = "test-smp-holds")]
+pub(crate) mod smp_holds;
 #[cfg(feature = "test-smp-ipc")]
 pub(crate) mod smp_ipc;
 #[cfg(feature = "test-smp-lock")]
@@ -489,6 +492,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-smp-lock") as usize
     + cfg!(feature = "test-cpu-data") as usize
     + cfg!(feature = "test-exceptions") as usize
+    + cfg!(feature = "test-smp-holds") as usize
     + cfg!(feature = "test-smp-ipc") as usize
     + cfg!(feature = "test-smp-unmap") as usize;
 const _: () = match SELECTED_CASES {
@@ -672,6 +676,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     cpu_data::run();
     #[cfg(feature = "test-exceptions")]
     exceptions::run();
+    #[cfg(feature = "test-smp-holds")]
+    smp_holds::run();
     #[cfg(feature = "test-smp-ipc")]
     smp_ipc::run();
     #[cfg(feature = "test-smp-unmap")]

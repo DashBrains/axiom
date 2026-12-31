@@ -20,10 +20,10 @@ use abi::{AxiomError, Rights, syscall, user};
 use crate::arch::FaultClass;
 use crate::arch::testing;
 use crate::arch::testing::programs::Program;
-use crate::console::println;
+use crate::console::{self, println};
+use crate::process::UserReturn;
 use crate::process::loader;
 use crate::process::usermode::{self, UserContext};
-use crate::process::{self, UserReturn};
 use crate::scheduler::clock;
 use crate::scheduler::task::{Executor, Task, TaskContext};
 use crate::scheduler::{self, Block, ThreadState};
@@ -243,20 +243,20 @@ fn console_reader_keeps_input() {
         )
         .expect("start reader");
     let slot = reader.slot().expect("slot");
-    assert!(!process::console_input_claimed());
+    assert!(!console::is_input_claimed());
     wait_until(|| scheduler::state(slot) == ThreadState::Blocked(Block::Input));
-    assert!(process::console_input_claimed());
-    crate::console::inject_input(b"ab");
+    assert!(console::is_input_claimed());
+    console::inject_input(b"ab");
     // Without a turn of the reaper the process keeps all it has.
     while !matches!(scheduler::state(slot), ThreadState::Stopped(_)) {
         scheduler::yield_now();
     }
     assert!(
-        process::console_input_claimed(),
+        console::is_input_claimed(),
         "a reader that is not waiting in read still owns the input"
     );
     assert_eq!(reader.wait(), Ok(UserReturn::Exited(syscall::STATUS_OK)));
-    assert!(!process::console_input_claimed(), "its end releases it");
+    assert!(!console::is_input_claimed(), "its end releases it");
 }
 
 /// Runs a program that makes one `read` on a console handle holding `rights`.

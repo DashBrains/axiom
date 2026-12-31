@@ -132,9 +132,9 @@ readonly x86_session_table=(
     'userland|self|userland|-|fat|-|usermode sh and its utilities, exit back to the kernel shell, a second session'
     'block|self|batch|-|fixture|-|the VirtIO block device: reads, write/flush/reread, refusals, errors, recovery'
     'device-reset|self|batch|-|fat|-|two disks behind root ports that no driver owns: owners, checks, resets, and a failed one'
-    'udev-reset|self|batch|-|fat|-|a program gets a device: its first reset, a stuck one, last handles, and waits'
+    'udev-reset|self|batch|-|fat|-|a program gets a device: its first reset, a stuck one that keeps its memory, last handles, and waits'
     'udev-stop|self|batch|-|fat|-|one process drives a device, which ends with a stop, its last handle, or its driver'
-    'udev-blk|self|batch|-|fat|-|the driver of a disk takes its interrupts, which stop without an acknowledgment'
+    'udev-blk|self|batch|-|fat|-|the driver of a disk takes its interrupts and pins its memory, also if it is killed in a read'
     'udev-set|self|batch|-|fat|-|one wait set for a device, its interrupts, a channel, and a timer, also across the end of a use'
     'udev-restart|self|restart|-|fat|-|a restart turns bus mastering off in every device that a program had'
     'udev-negative|self|batch|-|fat|-|the device calls refuse bad arguments, busy and unsupported functions, and full tables in order'
@@ -186,6 +186,7 @@ readonly x86_session_table=(
     'exceptions-7|self|step|-|-|-|boot 7: so does a double fault'
     'exceptions-8|self|step|-|-|-|boot 8: the handler of an NMI cannot go back to a program'
     'exceptions-9|self|step|-|-|-|boot 9: a debug trap at the return to a program panics'
+    'smp-holds|self|batch|-|fat-rw|-|marks and ends directly before a hold, endpoints in a queue that is released, and the bytes of the console'
     'smp-ipc|self|batch|-|-|-|wakes, marks, and ends at each point of a switch and of the idle steps'
     'smp-unmap|self|step|-|-|-|boot 1: faults on old translations, entries and memory that change meanwhile, and the roots of a CPU'
     'smp-unmap-2|self|step|-|-|-|boot 2: an entry with more access than its record panics'
@@ -193,6 +194,7 @@ readonly x86_session_table=(
     'smp-unmap-4|self|step|-|-|-|boot 4: and a record without its page'
     'smp-unmap-5|self|step|-|-|-|boot 5: page tables that a CPU uses are not freed'
     'smp-unmap-6|self|step|-|-|-|boot 6: nor are those that it is about to use'
+    'smp-unmap-7|self|step|-|-|-|boot 7: an entry that is executable over a read-only record panics'
     'framebuffer-panic|self|screen|-|-|-|a panic interrupts a framebuffer write and appears below the boot log'
     'framebuffer-boot|normal|screen|-|-|-|the production image shows its boot log through shell startup without a serial port'
 )
@@ -407,7 +409,7 @@ drive_guest() {
 # function-level reset. The second one also has an I/O BAR. Sets
 # `device_args`.
 attach_port_disks() {
-    local number legacy vectors disk
+    local number legacy vectors disk limit
     for number in 1 2; do
         disk="target/test-port-disk-$number.img"
         rm -f "$disk"
@@ -416,13 +418,20 @@ attach_port_disks() {
         # interrupts.
         legacy=on
         vectors=12
+        limit=
         if ((number == 2)); then
             legacy=off
             vectors=2
         fi
+        # The first 100 KiB of reads are free, and the firmware needs fewer. A read is
+        # never cut, so the first one of the driver goes over that by at least 148 KiB. The
+        # read after it waits until that is made up for, which takes longer than the case.
+        if ((number == 2)) && [[ "$session" == udev-blk ]]; then
+            limit=",throttling.bps-read=512,throttling.bps-read-max=102400"
+        fi
         device_args+=(
             -device "pcie-root-port,id=port$number,chassis=$number,slot=$number"
-            -drive "if=none,id=spare$number,format=raw,file=$disk"
+            -drive "if=none,id=spare$number,format=raw,file=$disk$limit"
             -device "virtio-blk-pci,drive=spare$number,bus=port$number,serial=axiom-port$number,disable-legacy=$legacy,vectors=$vectors"
         )
     done
@@ -1103,7 +1112,12 @@ expect_lock_panic() {
     fi
 }
 
+# What the kernel says when it drops a reference to an object that is gone.
+lost_reference='objects: (release of|giving back a reference to) .* failed: '
+
 check_case() {
+    # A reference that is dropped twice may show only here.
+    expect_lines "$lost_reference" 0
     if [[ "$session" == framebuffer-boot ]]; then
         expect_status 0
         return
@@ -1203,6 +1217,13 @@ check_case() {
         exceptions-7) expect_one_panic 'EXCEPTION: DOUBLE FAULT, ip 0x8000400[0-9a-f]{3}, .*' ;;
         exceptions-8) expect_one_panic 'a return to ring 3 from an emergency stack \(E10\)' ;;
         exceptions-9) expect_one_panic 'EXCEPTION: DEBUG, error 0x0, .*' ;;
+        smp-holds)
+            expect_status "$status_success"
+            expect_lines 'KERNEL PANIC' 0
+            expect_lines '^smp-holds: written after the end$' 1
+            expect_lines '^smp-holds: .* ok$' 24
+            expect_lines '^test smp-holds: 24 checks passed$' 1
+            ;;
         smp-ipc)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
@@ -1212,13 +1233,14 @@ check_case() {
         smp-unmap)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^smp-unmap: .* ok$' 23
-            expect_lines '^test smp-unmap: 23 checks passed$' 1
+            expect_lines '^smp-unmap: .* ok$' 33
+            expect_lines '^test smp-unmap: 33 checks passed$' 1
             ;;
         smp-unmap-2) expect_one_panic 'the page tables at 0x[0-9a-f]+ allow UserAccess \{ writable: true, executable: false \} at 0x[0-9a-f]+, whose record is Some\(ReadOnly\) \(P3\)' ;;
         smp-unmap-3) expect_one_panic 'the page tables at 0x[0-9a-f]+ allow UserAccess \{ writable: true, executable: false \} at 0x[0-9a-f]+, whose record is None \(P3\)' ;;
         smp-unmap-4) expect_one_panic 'the page tables at 0x[0-9a-f]+ have no page at 0x[0-9a-f]+, whose record is ReadOnly \(P3\)' ;;
         smp-unmap-[56]) expect_one_panic 'the page tables at 0x[0-9a-f]+ go while a CPU uses them \(P7\)' ;;
+        smp-unmap-7) expect_one_panic 'the page tables at 0x[0-9a-f]+ allow UserAccess \{ writable: false, executable: true \} at 0x[0-9a-f]+, whose record is Some\(ReadOnly\) \(P3\)' ;;
         breakpoint)
             expect_status "$status_success"
             expect_lines '^EXCEPTION: BREAKPOINT at 0x[0-9a-f]+$' 1
@@ -1910,23 +1932,23 @@ check_case() {
             ;;
         udev-reset)
             expect_status "$status_success"
-            expect_lines '^udev-reset: .* ok$' 78
-            expect_lines '^test udev-reset: 78 checks passed$' 1
-            expect_lines '^devices: PCI 01:00\.0 is assigned and trusted$' 23
-            expect_lines '^devices: PCI 01:00\.0 is stuck and stays out of use: device kept its state through the reset$' 5
+            expect_lines '^udev-reset: .* ok$' 85
+            expect_lines '^test udev-reset: 85 checks passed$' 1
+            expect_lines '^devices: PCI 01:00\.0 is assigned and trusted$' 26
+            expect_lines '^devices: PCI 01:00\.0 is stuck and stays out of use: device kept its state through the reset$' 7
             ;;
         udev-stop)
             expect_status "$status_success"
-            expect_lines '^udev-stop: .* ok$' 82
-            expect_lines '^test udev-stop: 82 checks passed$' 1
+            expect_lines '^udev-stop: .* ok$' 92
+            expect_lines '^test udev-stop: 92 checks passed$' 1
             expect_lines '^devicetest: ' 0
-            expect_lines '^devices: PCI 01:00\.0 is assigned and trusted$' 34
+            expect_lines '^devices: PCI 01:00\.0 is assigned and trusted$' 37
             expect_lines '^devices: PCI 01:00\.0 is stuck and stays out of use: device kept its state through the reset$' 3
             ;;
         udev-blk)
             expect_status "$status_success"
-            expect_lines '^udev-blk: .* ok$' 60
-            expect_lines '^test udev-blk: 60 checks passed$' 1
+            expect_lines '^udev-blk: .* ok$' 67
+            expect_lines '^test udev-blk: 67 checks passed$' 1
             expect_lines '^devicetest: ' 0
             ;;
         udev-set)
@@ -1945,10 +1967,10 @@ check_case() {
             ;;
         udev-negative)
             expect_status "$status_success"
-            expect_lines '^udev-negative: .* ok$' 212
-            expect_lines '^test udev-negative: 212 checks passed$' 1
+            expect_lines '^udev-negative: .* ok$' 256
+            expect_lines '^test udev-negative: 256 checks passed$' 1
             # A refused call does not log an assignment.
-            expect_lines '^devices: PCI .* is assigned and trusted$' 45
+            expect_lines '^devices: PCI .* is assigned and trusted$' 55
             ;;
         spawn)
             expect_status "$status_success"

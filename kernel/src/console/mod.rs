@@ -1,20 +1,42 @@
-//! Kernel console: the platform serial writer behind a spin lock, and a
-//! lock-free input ring filled by the boot drain and serial receive interrupt.
+//! Kernel console: the platform serial writer behind a spin lock, and the
+//! input ([`input`]).
 //!
 //! Exceptions can interrupt code that holds the lock, so exception and panic
-//! paths use [`force_write_fmt`], which never waits for it. Input has a
-//! single producer at a time and consumers that never run
-//! concurrently (the shell task and `read` syscalls, which are never
-//! preempted), so atomics suffice (C1).
+//! paths use [`force_write_fmt`], which never waits for it.
 
 pub(crate) mod framebuffer;
+mod input;
 pub(crate) mod shell;
 
 use core::fmt;
-use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::serial::SerialPort;
 use crate::synchronization::{Lock, LockName};
+
+#[cfg(any(
+    feature = "test-sched",
+    feature = "test-spawn",
+    feature = "test-edit",
+    feature = "test-user-copy",
+    feature = "test-stop",
+    feature = "test-delegate-end",
+    feature = "test-last-close",
+    feature = "test-threads",
+    feature = "test-smp-holds",
+    feature = "test-smp-ipc"
+))]
+pub(crate) use input::inject_input;
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-input",
+    feature = "test-sched",
+    feature = "test-smp-holds",
+    feature = "test-spawn",
+    feature = "test-stop",
+    feature = "test-threads"
+))]
+pub(crate) use input::is_input_claimed;
+pub(crate) use input::{InputClaim, input_available, read_bytes, receive_interrupt, try_read_byte};
 
 static CONSOLE: Lock<Option<SerialPort>> = Lock::new(LockName::Console, None);
 
@@ -35,95 +57,12 @@ pub(crate) fn write_str(text: &str) {
     }
 }
 
-/// Writes raw bytes (for example, user program output) to the console.
+/// Writes raw bytes (for example, user program output) to the console. Nothing that
+/// another CPU writes meanwhile comes between them.
 pub(crate) fn write_bytes(bytes: &[u8]) {
     if let Some(port) = CONSOLE.lock().as_mut() {
         port.write_bytes(bytes);
     }
-}
-
-const INPUT_CAPACITY: usize = 256;
-static INPUT: [AtomicU8; INPUT_CAPACITY] = [const { AtomicU8::new(0) }; INPUT_CAPACITY];
-/// Next slot the producer writes (only it advances `INPUT_HEAD`).
-static INPUT_HEAD: AtomicUsize = AtomicUsize::new(0);
-/// Next slot a consumer reads (only consumers advance `INPUT_TAIL`).
-static INPUT_TAIL: AtomicUsize = AtomicUsize::new(0);
-/// Bytes dropped because the ring was full.
-static INPUT_DROPPED: AtomicU64 = AtomicU64::new(0);
-/// Bytes taken per receive interrupt, bounding the handler's work.
-const BYTES_PER_INTERRUPT: usize = 32;
-
-/// Moves bytes into the input ring from the boot drain or receive handler.
-/// Both callers run with CPU interrupts masked. Lock-free and allocation-free.
-pub(crate) fn receive_interrupt() {
-    // SAFETY: reading the receive and line-status registers touches no
-    // memory and does not disturb a writer holding the console lock.
-    let mut port = unsafe { SerialPort::unlocked() };
-    for _ in 0..BYTES_PER_INTERRUPT {
-        let Some(byte) = port.try_read_byte() else {
-            break;
-        };
-        push_input(byte);
-    }
-}
-
-/// Appends one byte to the input ring, or drops it if the ring is full.
-/// Only the single producer may call this.
-fn push_input(byte: u8) {
-    let head = INPUT_HEAD.load(Ordering::Relaxed);
-    let next = (head + 1) % INPUT_CAPACITY;
-    if next == INPUT_TAIL.load(Ordering::Acquire) {
-        INPUT_DROPPED.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-
-    if let Some(cell) = INPUT.get(head) {
-        cell.store(byte, Ordering::Relaxed);
-    }
-    INPUT_HEAD.store(next, Ordering::Release);
-}
-
-/// Adds bytes to the input ring as if they had arrived on the serial port (test
-/// kernels with no serial input). Interrupts are disabled meanwhile, so the
-/// receive handler cannot produce at the same time.
-#[cfg(any(
-    feature = "test-sched",
-    feature = "test-spawn",
-    feature = "test-edit",
-    feature = "test-user-copy",
-    feature = "test-stop",
-    feature = "test-delegate-end",
-    feature = "test-last-close",
-    feature = "test-threads",
-    feature = "test-smp-ipc"
-))]
-pub(crate) fn inject_input(bytes: &[u8]) {
-    let were_enabled = crate::arch::interrupts_enabled();
-    crate::arch::disable_interrupts();
-    for &byte in bytes {
-        push_input(byte);
-    }
-    if were_enabled {
-        crate::arch::enable_interrupts();
-    }
-}
-
-/// Whether input is waiting in the ring.
-pub(crate) fn input_available() -> bool {
-    INPUT_HEAD.load(Ordering::Acquire) != INPUT_TAIL.load(Ordering::Acquire)
-}
-
-/// Takes one input byte, if any. Task or syscall context only.
-pub(crate) fn try_read_byte() -> Option<u8> {
-    let tail = INPUT_TAIL.load(Ordering::Relaxed);
-    if tail == INPUT_HEAD.load(Ordering::Acquire) {
-        return None;
-    }
-
-    let byte = INPUT.get(tail)?.load(Ordering::Relaxed);
-    INPUT_TAIL.store((tail + 1) % INPUT_CAPACITY, Ordering::Release);
-
-    Some(byte)
 }
 
 /// Writes formatted output to the console. Output is dropped before [`init`].

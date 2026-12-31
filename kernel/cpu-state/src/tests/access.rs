@@ -82,6 +82,21 @@ fn a_cpu_counts_for_both_roots_while_it_loads() {
 }
 
 #[test]
+fn a_question_about_one_cpu_does_not_see_the_others() {
+    let all = Rc::new(Confirmations::new());
+    all.load_root(on(0, ROOT), || ());
+    assert!(all.can_use(on(0, ROOT)));
+    assert!(!all.can_use(on(1, ROOT)));
+    assert!(!all.can_use(on(0, OTHER)));
+
+    let inside = Rc::clone(&all);
+    all.load_root(on(1, OTHER), move || {
+        assert!(inside.can_use(on(1, OTHER)));
+        assert!(!inside.can_use(on(0, OTHER)));
+    });
+}
+
+#[test]
 fn one_answer_confirms_all_requests_before_it() {
     let all = Confirmations::new();
     all.load_root(on(3, ROOT), || ());

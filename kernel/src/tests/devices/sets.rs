@@ -31,7 +31,7 @@ use abi::{AxiomError, Handle, syscall, user};
 use alloc::vec::Vec;
 
 use super::disk::settled;
-use super::interrupts::{Disk, ENTRY, LIMIT, Use, mapped_pages, run_devicetest};
+use super::interrupts::{Disk, ENTRY, LIMIT, Program, Use, mapped_pages};
 use super::{Disks, Hooked, Root, assign, set_ends, set_rows, start, state, stop, wait};
 use crate::arch::paging::PageChange;
 use crate::arch::{self, InterruptSource, SourceSet};
@@ -496,6 +496,6 @@ fn device(c: &mut Checks, disk: &mut Disk) {
 
 fn program(c: &mut Checks, disk: &mut Disk) {
     c.check("a program waits in one set for a channel, a timer, its disk, and its interrupt")
-        .equals(run_devicetest(disk, " set"), Ok(ExitStatus::Exited(0)));
+        .equals(Program::run(disk.place, " set"), Ok(ExitStatus::Exited(0)));
     assert_eq!(LIMIT, 2, "the program relies on it");
 }

@@ -235,7 +235,7 @@ fn kills_in_waits(c: &mut Checks) {
         },
     );
     c.check("a killed reader gives up the input")
-        .equals(process::console_input_claimed(), false);
+        .equals(console::is_input_claimed(), false);
 
     let (mut proxy, handles) = current(&[(device, READ)]);
     post_wait_any(&mut proxy, (&[handles[0]], FOREVER));
@@ -649,11 +649,11 @@ fn console_claims(c: &mut Checks) {
     let (mut p, console) = reader();
     let second = p.duplicate(console, READ).expect("duplicate");
     p.duplicate(console, WRITE).expect("duplicate");
-    let mut claims = [process::console_input_claimed(); 3];
+    let mut claims = [console::is_input_claimed(); 3];
     p.close(console).expect("close");
-    claims[1] = process::console_input_claimed();
+    claims[1] = console::is_input_claimed();
     p.close(second).expect("close");
-    claims[2] = process::console_input_claimed();
+    claims[2] = console::is_input_claimed();
     c.check("a close of the last handle with READ gives up the input")
         .equals(claims, [true, true, false]);
     drop(p);
@@ -663,23 +663,23 @@ fn console_claims(c: &mut Checks) {
     let (writer, _) = channel(&mut p);
     let record = HandleTransfer::new(console, TransferOperation::Move, READ).encode();
     p.write(PATH_A, &record);
-    let before = process::console_input_claimed();
+    let before = console::is_input_claimed();
     let sent = p.call(syscall::CHANNEL_SEND, [raw(writer), DATA, 1, PATH_A, 1]);
     c.check("so does a message that takes it away").equals(
-        (before, sent, process::console_input_claimed()),
+        (before, sent, console::is_input_claimed()),
         (true, Ok(0), false),
     );
     drop(p);
 
     let (mut p, console) = reader();
     p.duplicate(console, WRITE).expect("duplicate");
-    let before = process::console_input_claimed();
+    let before = console::is_input_claimed();
     stop_calls::wait_with(
         &mut p,
         HandleTransfer::new(console, TransferOperation::Move, READ),
     );
     c.check("so does the request of a call that waits for its reply")
-        .equals((before, process::console_input_claimed()), (true, false));
+        .equals((before, console::is_input_claimed()), (true, false));
 }
 
 /// A frame to the peer, which sends one that starts with `E` back, and ends

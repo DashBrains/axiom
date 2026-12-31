@@ -120,7 +120,9 @@ RESULT case=NAME result=pass|fail boots=N status=S seconds=T [reason=TEXT]
 
 `boots` counts the boots that ran. `status` is the last QEMU exit status or
 `none` if QEMU never ran. `seconds` is wall time. Failures append the first
-reason with newlines replaced by spaces. The network cases use UDP ports
+reason with newlines replaced by spaces. Every case fails if the kernel log says that
+the release of a reference failed, because then something dropped it twice.
+The network cases use UDP ports
 47201 for QEMU and 47202 for `netpeer`. Set `AXIOM_NET_PORT` to move the pair
 to that port and the next one for parallel runs. `tools/qemu-env.sh` reads it
 for both the test runner and `tools/run-qemu.sh --net`. Use separate
@@ -162,22 +164,31 @@ hides that an entry of the MSI-X table has kept its message. One puts a table th
 first time in RAM, and one makes it too long for the kernel's window for device memory. One sends two messages in the middle
 of an unmask, and one sends a message directly before a vector comes back. One takes all physical
 addresses from the CPU for `device_memory`. One makes each group of a change to an address space
-one page, so a change of four pages can be stopped in the middle. No check depends on the speed of
+one page, so a change of four pages can be stopped in the middle. The same switch lets the kernel thread release
+one pin of a device in each turn. No check depends on the speed of
 the host. The runner also counts the log lines about devices that are assigned or stuck.
 
 `device_start` turns bus mastering on, so a test that starts a device has one that can write to
 memory. The hook `note` records the close, the end of the withdrawal, the start of the reset, the
 restored BARs, the fence, and the release. `take_events` returns them as one number, with 4 bits
 for each and the newest one lowest, so `0x123456` is a whole teardown. Event 7 is the return of
-all vectors, between the fence and the release, and event 8 a try that found a message on its way.
-A device without an interrupt records neither. `watch` names four pages, and `left_at_start` tells
+all vectors, between the fence and the release, event 8 a try that found a message on its way, and
+event 9 the release of the last pin, directly before event 7. A device without an interrupt or a pin does
+not record them. `watch` names four pages, and `left_at_start` tells
 how many of them the page tables still showed when the next reset began. `udev-stop` also runs
 `tests/kernel/devicetest`, which exits with 0 or prints the step that failed.
 
 In `udev-blk` a program has the interrupt of the first disk and waits for it. The test kernel starts most
-reads with its own code for the disk, because a program cannot name memory to a device yet. `devicetest`
-runs there with a second argument, the physical address of a page that the test kernel tells it. It then
-sets a queue up by itself, reads a sector, and sleeps until the interrupt comes.
+reads with its own code for the disk. `devicetest` runs there too, with a memory object from the test
+kernel. It pins the object, sets a queue up by itself, reads a sector, and sleeps until the interrupt comes.
+With one more object it starts a read that does not end, and writes the addresses that it got from
+`device_pin` into that object. For this case the runner limits the disk to 512 bytes in a second, after
+a first amount of 100 KiB. The program reads more than that at first, so the disk holds its next read back
+for minutes. The test kernel ends the program meanwhile.
+
+`NewOwner` in `kernel/src/tests/devices/pins.rs` shows whether a frame is free. It takes every free frame
+up to the ones that a case watches, and counts how many of these are among them.
+
 `arch::testing::send_message` sends a message of a vector from the CPU to itself. It stands for one that a
 device had on its way. A device cannot be stopped at the right moment for that.
 
@@ -186,7 +197,7 @@ directly after a round has looked at an entry, with the kernel lock held. A mess
 The hook must not take a lock or allocate, so make everything before it is armed. Most checks wait until a thread is parked and then
 read which sources its park watches. A message that is lost leaves the thread parked, and the case fails when its
 turns run out. A check that needs the disk itself waits until the disk has finished, and gives up after a time that
-fails the case. `devicetest` takes `set` as a third argument, and then waits for a channel, a timer, its disk, and the
+fails the case. `devicetest` with one memory object takes `set` behind the number of the disk. It pins its page as in `udev-blk`, and then waits for a channel, a timer, its disk, and the
 interrupt in one set.
 
 `udev-restart` starts the kernel shell beside a program that drives a disk, and the runner
@@ -423,7 +434,7 @@ These notes cover the implementation through 0.8.0. The
   second call on the same stack. The page fault was not measured with the others. `spawn` and the
   timer interrupt were measured again with the start record and the common frame of all entries. The
   other rows are older, also than the atomic copies and page-table entries. A comparison before and after
-  those showed `spawn` unchanged, and up to 424 bytes more on the other paths that copy user memory or
+  those showed `spawn` unchanged, and up to about 330 bytes more on the other paths that copy user memory or
   change a mapping. The deepest place of `spawn` is the check of the ELF file, in
   `elf_check::SegmentHeader::parse`.
 
@@ -753,11 +764,18 @@ These notes cover the implementation through 0.8.0. The
   real interrupt. CPU 1 never runs. A check sets its bit in the idle mask and counts its nudges. Most
   checks stop the timer, so a lost wake hangs the case until the limit of the harness. The boot CPU never
   nudges itself for the kernel thread, so the case counts the calls of `work_for_kernel_thread`.
-- `smp-unmap` boots six times, also with the number of a step. It has one CPU, and hooks do what another one
-  would do: change a mapping between a fault and the first hold of its handler, set the accessed and the dirty bit
-  between a load and a store of an entry, and write to a page after a chosen word of a copy.
-  `change_in_fault` runs a program, and returns how many faults and drops of a translation there were. The later
-  boots damage the page tables or free some that a CPU uses, and have to panic.
+- `smp-holds` has one CPU too. `at` in `kernel/src/tests/smp_holds.rs` is called before a hold of a call
+  that has no rounds, before a release, before a `write` prints, and before a reader takes a byte. A check
+  plans one action for one thread at one of these points, after a number of times there. If a call gets one
+  more hold before that point, the number in the check changes with it. Write a new hold on the caller's
+  handle table with `with_own_handles`, which refuses a marked thread, and never use it to clean up.
+- `smp-unmap` boots seven times, also with the number of a step. It has one CPU, and hooks do what another one
+  would do: change a mapping between a fault and the first hold of its handler, set the accessed and the dirty
+  bit between a load and a store of an entry, and write to a page after a chosen word of a copy. That write
+  splits the copy in two. All other copies run as in a normal kernel. `watch_holds` notes the frames in use
+  after each hold of a release. `change_in_fault` runs a program, and returns how many faults and drops of a
+  translation there were. The later boots damage the page tables or free some that a CPU uses, and have to
+  panic.
 - Change a page-table entry only through `Slot` in `arch/x86_64/paging/entries.rs`, and user memory only
   through `UserBytes` beside it. A Rust reference to the bytes of a page that a program can write is a bug, also
   in a test hook. Use `memory::peek_user` and `memory::poke_user` there.
