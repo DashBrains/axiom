@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Boot test-mode images headless and check their serial output.
 #
-# Usage: tools/test-serial.sh [--arch ARCH] [--release] [CASE...]
+# Usage: tools/test-serial.sh [--arch ARCH] [--release] [--shard N/M] [CASE...]
 #
 # The cases (default: all, in table order) and the sessions that make each
 # one up are defined once, in `session_table` below: how a session is
@@ -22,9 +22,9 @@
 # its own timeout.
 #
 # Output: per case, `PASS [CASE]: ...` on stdout, or `FAIL [CASE]: ...`
-# lines and the serial log on stderr; at the end `PASS: all N case(s)` or
-# `FAILED: ...`. Each case also prints one machine-readable line on stdout
-# when it finishes:
+# lines and the serial log on stderr; at the end `PASS: all N case(s)`
+# (or `PASS: shard N/M (K of T case(s))` with `--shard`) or `FAILED: ...`.
+# Each case also prints one machine-readable line on stdout when it finishes:
 #
 #   RESULT case=NAME result=pass|fail boots=N status=S seconds=T [reason=TEXT]
 #
@@ -223,6 +223,8 @@ readonly x86_session_table=(
 arch=x86_64
 build_args=()
 cases=()
+shard=""
+shard_set=0
 while (($#)); do
     case "$1" in
         --arch)
@@ -234,6 +236,19 @@ while (($#)); do
             shift
             ;;
         --release) build_args+=(--release) ;;
+        --shard)
+            if (($# < 2)); then
+                echo "error: --shard needs N/M" >&2
+                exit 2
+            fi
+            if ((shard_set)); then
+                echo "error: --shard may be given only once" >&2
+                exit 2
+            fi
+            shard="$2"
+            shard_set=1
+            shift
+            ;;
         *) cases+=("$1") ;;
     esac
     shift
@@ -303,13 +318,34 @@ for session_row in "${session_table[@]}"; do
 done
 readonly all_cases
 
+if ((shard_set)); then
+    if ! [[ "$shard" =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]]; then
+        echo "error: --shard must be N/M with positive integers (got '$shard')" >&2
+        exit 2
+    fi
+    shard_index="${shard%%/*}"
+    shard_total="${shard#*/}"
+    if ((${#shard_index} > 9 || ${#shard_total} > 9 || shard_index > shard_total)); then
+        echo "error: --shard requires 1 <= N <= M (got '$shard')" >&2
+        exit 2
+    fi
+    if ((${#cases[@]} > 0)); then
+        echo "error: --shard cannot be combined with named cases" >&2
+        exit 2
+    fi
+fi
+
 for arg in ${cases[@]+"${cases[@]}"}; do
     if ! is_case "$arg"; then
-        echo "usage: $0 [--arch ARCH] [--release] [${all_cases[*]}]..." >&2
+        echo "usage: $0 [--arch ARCH] [--release] [--shard N/M] [${all_cases[*]}]..." >&2
         exit 2
     fi
 done
-if ((${#cases[@]} == 0)); then
+if ((shard_set)); then
+    for ((shard_i = shard_index - 1; shard_i < ${#all_cases[@]}; shard_i += shard_total)); do
+        cases+=("${all_cases[$shard_i]}")
+    done
+elif ((${#cases[@]} == 0)); then
     cases=("${all_cases[@]}")
 fi
 
@@ -325,10 +361,12 @@ if ! [[ "$step_timeout_secs" =~ ^[1-9][0-9]*$ ]]; then
 fi
 readonly shell_prompt="axiom> "
 
-resolve_qemu_env "$arch"
-if [[ "$arch" == x86_64 ]]; then
-    # The shared FAT32 volume is rebuilt once per run (attach_data_disk).
-    rm -f target/test-fat-disk.img
+if ((${#cases[@]} > 0)); then
+    resolve_qemu_env "$arch"
+    if [[ "$arch" == x86_64 ]]; then
+        # The shared FAT32 volume is rebuilt once per run (attach_data_disk).
+        rm -f target/test-fat-disk.img
+    fi
 fi
 
 qemu_pid=""
@@ -1724,8 +1762,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 23
             expect_lines '^test abi-version: 23 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.21, this kernel has 1\.20$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.20$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.22, this kernel has 1\.21$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.21$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1771,8 +1809,8 @@ check_case() {
             ;;
         msg-call)
             expect_status "$status_success"
-            expect_lines '^msg-call: .* ok$' 149
-            expect_lines '^test msg-call: 149 checks passed$' 1
+            expect_lines '^msg-call: .* ok$' 152
+            expect_lines '^test msg-call: 152 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         msg|msg-negative)
@@ -1790,8 +1828,8 @@ check_case() {
             case "$session" in
                 stop) stop_checks=137 ;;
                 last-close) stop_checks=22 ;;
-                delegate-end) stop_checks=167 ;;
-                delegate-negative) stop_checks=90 ;;
+                delegate-end) stop_checks=175 ;;
+                delegate-negative) stop_checks=160 ;;
                 limits) stop_checks=41 ;;
                 fault-wait) stop_checks=31 ;;
                 threads) stop_checks=159 ;;
@@ -2319,7 +2357,7 @@ run_case() {
 }
 
 failed_cases=()
-for case in "${cases[@]}"; do
+for case in ${cases[@]+"${cases[@]}"}; do
     run_case
 done
 
@@ -2327,4 +2365,8 @@ if ((${#failed_cases[@]})); then
     echo "FAILED: ${failed_cases[*]}" >&2
     exit 1
 fi
-echo "PASS: all ${#cases[@]} case(s)"
+if ((shard_set)); then
+    echo "PASS: shard $shard (${#cases[@]} of ${#all_cases[@]} case(s))"
+else
+    echo "PASS: all ${#cases[@]} case(s)"
+fi

@@ -28,6 +28,122 @@ Checks
 No QEMU boots were added to the suite. The QEMU checks ran on macOS. Hosted CI, Ubuntu
 QEMU, and real hardware were outside this run.
 
+## CI QEMU job sharding
+
+Complete. The debug and release QEMU CI runs each split into three parallel matrix parts,
+while `QEMU tests` and `QEMU tests (release)` stay as the required gate jobs. Every x86-64
+and ARM64 case still runs once per profile in each CI run.
+
+### Changed files
+
+- `tools/test-serial.sh` adds `--shard N/M`, which runs every `M`-th case of the full
+  list starting at the `N`-th in table order, works with `--release` and `--arch`, refuses
+  invalid `N`/`M` values or named cases, and reports `PASS: shard N/M (K of T case(s))`.
+  Without `--shard`, behavior and output are unchanged.
+- `tools/ci.sh` accepts an optional `N/M` argument on `qemu` and `qemu-release` and
+  forwards `--shard N/M` to the x86-64 and ARM64 test runs. Without an argument, both
+  targets run every case as before.
+- `.github/workflows/ci.yml` splits debug and release QEMU runs into three-part matrix
+  jobs (`fail-fast: false`, 30-minute limit, per-part serial-log artifact names, one shared
+  Rust cache key per profile saved only by part 1) and keeps `QEMU tests` and
+  `QEMU tests (release)` with `if: always()`, failing unless the parts result is `success`.
+- `docs/DEVELOPMENT.md`, `README.md`, and `CONTRIBUTING.md` document `--shard N/M`,
+  `tools/ci.sh qemu [N/M]`, `tools/ci.sh qemu-release [N/M]`, and the three-part CI layout.
+
+### Decisions
+
+- `tools/ci.sh qemu N/M` and `qemu-release N/M` pass `--shard N/M` to both the x86-64 and
+  ARM64 invocations of `tools/test-serial.sh`, so each of the three ARM64 cases runs on one
+  of the three shards and empty shards (`N` past the case count) exit cleanly with 0 cases.
+- Within each profile, all three matrix parts share a `Swatinem/rust-cache` `shared-key`
+  (`qemu` or `qemu-release`) and set `save-if: ${{ matrix.shard == 1 }}`.
+- No dependency was added.
+
+### Checks
+
+- `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, `/bin/bash -n tools/test-serial.sh tools/ci.sh`
+  (GNU bash 3.2.57 on macOS), `tools/check-layout.sh`, `git diff --check`, and YAML parsing
+  of `.github/workflows/ci.yml` passed.
+- A host check script under `/bin/bash` 3.2 verified that shards cover the full x86-64
+  (89 cases) and ARM64 (3 cases) lists with each case once for `M = 1, 2, 3, 5` and `M`
+  larger than the list (`M = 95` on x86-64, `M = 5` on ARM64), verified argument forwarding
+  in `tools/ci.sh`, and verified 23 invalid-argument refusals (exit status 2).
+- With `AXIOM_NET_PORT=49981` and `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`,
+  `tools/test-serial.sh --shard 1/46` passed 2 of 89 cases (`boot`, `fs`) on QEMU 11.1.2
+  on macOS and ended with `PASS: shard 1/46 (2 of 89 case(s))`.
+
+### Known limitations
+
+- Hosted GitHub Actions execution of `.github/workflows/ci.yml` and `actionlint` were not
+  run locally (`actionlint` is not installed on this machine).
+
+## M41 delegated process control, step 4b
+
+Complete. ABI 1.21 adds `process_install` as call 109. A caller with `WRITE`
+can move or copy up to eight handles into a created process in one batch.
+The call returns the target's handle values in input order. A move removes
+the source handle from its wait sets and wakes siblings that wait on it.
+Native channels can carry a process handle after the first start and an
+address-space handle with `TRANSFER`. Legacy `send` and `spawn` refuse both
+kinds.
+
+Changed files
+
+- `kernel/src/syscall/{process,mod,messages,message_call}.rs` adds the call
+  and shares transfer source checks and move accounting with native IPC.
+  `kernel/src/process/mod.rs` and `kernel/src/objects/mod.rs` remember a
+  successful first start. `kernel/src/objects/reaper.rs` documents how a
+  close walks the existing links when a teardown discards process handles.
+- `protocols/kernel-abi/` defines the number and version. `runtime/native/`
+  adds the owning wrapper for moves and copies. The architecture and ABI
+  comments describe interrupts at a contained fault and the thread-pointer
+  check at start.
+- `kernel/src/tests/`, `tests/kernel/threadtest/`, and `tools/test-serial.sh`
+  cover failure precedence, capacity, first start, waiters, a queued handle
+  to the reader's own process, and queues discarded with and without teardown.
+  A guest installs a channel reader and its child echoes a queued byte.
+- ADRs 0044, 0046, 0061, 0062, and 0063, the architecture, design, development
+  guide, invariants, roadmap, and README describe the calls and their limits.
+
+Decisions
+
+- The first start and the install commit use the same object lock. The
+  install checks state and room before modifying either table. A process
+  that has never started cannot travel, even after it ends.
+- A moved reader keeps its queue if the move keeps `READ`. Dropping a queue
+  in teardown links processes whose last handles were in it. Ordinary
+  queue discard adds no link.
+- No dependency was added.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and `git diff --check`
+  passed.
+- `cargo test -p kernel -p abi -p user-runtime -p handle-table -p wait-set`
+  passed all 150 host tests. Workspace Clippy passed with warnings denied,
+  both by default and with `kernel/lint-all-cases` and every kernel test
+  feature.
+- With `AXIOM_NET_PORT=49921`, debug `tools/test-serial.sh` passed
+  `delegate-negative`, `delegate-end`, `msg`, `msg-call`, `msg-negative`,
+  `waitset`, `last-close`, `stop`, `spawn`, and `abi-version`.
+  Release passed `delegate-negative`, `delegate-end`, and `msg-call`.
+  These three cases run 160, 175, and 152 checks, respectively.
+- With full tables and 1,984 wait set entry visits, the longest release
+  install hold measured 287,291 instructions under QEMU instruction
+  counting. The longest elapsed sample was 1.422 ms. The ten samples after
+  the first install of each boot took 0.326 to 0.429 ms.
+- Compared with the merge head before these checks were added, the three
+  affected QEMU boots took 3.69 seconds longer in debug and 0.15 seconds
+  less in release locally.
+
+Limits. A process can keep itself or another process alive through a handle
+after start. Teardown breaks the links when a process ends. Jobs, revocation
+guards, foreign process control, and multi-CPU testing of these calls remain
+future work. Hosted CI has not run these changes.
+
+Next. The process builder library is not started.
+
 ## M39 several CPUs, step 5a
 
 Complete. The x86-64 kernel starts up to seven secondary CPUs and compares their CPU

@@ -14,12 +14,13 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
-use abi::channel::{FOREVER, MESSAGE_HANDLES};
+use abi::channel::{FOREVER, HandleTransfer, MESSAGE_HANDLES};
 use abi::conditions::Conditions;
 use abi::memory::{MapRequest, Permissions, SPACE_RIGHTS};
 use abi::process::{
     ExitFault, ExitInfo, ExitStatus, OUTLIVE_HANDLES, PROCESS_RIGHTS, ProcessRequest,
 };
+use abi::wait_set::SetEntry;
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, user};
 use alloc::vec::Vec;
 use handle_table::Access;
@@ -28,7 +29,7 @@ use object_arena::ObjectId;
 
 use crate::arch::paging::PageChange;
 use crate::console::shell::ShellTask;
-use crate::ipc::{self, NativeMessage, Payload, Transfer};
+use crate::ipc;
 use crate::objects::{self, Object, ProcessState, reaper, with_objects};
 use crate::process::usermode::{TakenStacks, UserContext, kernel_stacks_in_use};
 use crate::process::{self, UserReturn};
@@ -80,6 +81,15 @@ pub(super) fn run() {
         ),
         ("nor do created threads", created_threads),
         ("nor do processes in a queue", queued_processes),
+        ("nor does a process in its own queue", queued_self),
+        (
+            "nor do installed handles and their waiters",
+            installed_waiters,
+        ),
+        (
+            "nor does a queue discarded by an install",
+            install_discards_queue,
+        ),
         (
             "direct creation and teardown leave nothing",
             direct_teardown,
@@ -624,39 +634,26 @@ fn created_threads(c: &mut Checks) {
         .equals(counts(), with_record(before));
 }
 
-/// Puts the references of kernel handles to processes into a message for the channel
-/// end `end`. No call can send a process.
-fn queue_processes(end: ObjectId, processes: [Handle; MESSAGE_HANDLES]) {
-    with_objects(|arena, kernel| {
-        let transfers = processes.map(|process| {
-            let (kind, rights, id) = kernel.resolve(process).expect("a process");
-            arena.retain(id).expect("a reference");
-            Transfer { id, kind, rights }
-        });
-        let Ok(Object::Channel(endpoint)) = arena.get_mut(end) else {
-            panic!("a channel end");
-        };
-        let queue = endpoint.native_queue_mut().expect("a new channel");
-        queue.push_back(NativeMessage {
-            payload: Payload::allocate(0).expect("no bytes"),
-            transfers,
-            count: MESSAGE_HANDLES,
-            sender_label: 0,
-        });
-    });
+fn process_to_send(sender: &Proxy, process: Handle) -> HandleTransfer {
+    let access = Access::new(ObjectKind::Process, READ | Rights::TRANSFER);
+    let source = process::grant_in(sender.process(), access, process).expect("a process grant");
+    moving(source, READ)
 }
 
-/// Queues the last handles to eight running processes at the channel end `end`.
+/// Queues the last handles to eight running processes through `sender`.
 /// Returns the one of them that cannot stop, and the others.
-fn queue_running(end: ObjectId) -> (ObjectId, Vec<ObjectId>) {
+fn queue_running(p: &mut Proxy, sender: Handle) -> (ObjectId, Vec<ObjectId>) {
     hold_changes();
     let held = slow(2);
     let others: [Proxy; MESSAGE_HANDLES - 1] = core::array::from_fn(|_| current(&[]).0);
-    let mut handles = [held.proxy.process(); MESSAGE_HANDLES];
-    for (handle, other) in handles.iter_mut().skip(1).zip(&others) {
-        *handle = other.process();
-    }
-    queue_processes(end, handles);
+    let mut children = core::iter::once(&held.proxy).chain(&others);
+    let transfers: [HandleTransfer; MESSAGE_HANDLES] = core::array::from_fn(|_| {
+        process_to_send(
+            p,
+            children.next().expect("one child per transfer").process(),
+        )
+    });
+    send(p, sender, b"", &transfers).expect("queue process handles");
     (id(&held.proxy), others.iter().map(id).collect())
 }
 
@@ -664,7 +661,8 @@ fn queue_running(end: ObjectId) -> (ObjectId, Vec<ObjectId>) {
 fn queued_processes(c: &mut Checks) {
     let (owner, _) = current(&[]);
     let (mut closer, _) = current(&[]);
-    let (held, others) = queue_running(link(owner.process(), closer.process()).end);
+    let ends = link(owner.process(), closer.process());
+    let (held, others) = queue_running(&mut closer, ends.far);
     let owner = close_last(&mut closer, owner);
     assert!(all_go(&others), "the others stop");
     close_waits(
@@ -686,15 +684,131 @@ fn queued_processes(c: &mut Checks) {
     }
 
     let (mut owner, _) = current(&[]);
-    let (peer, _) = current(&[]);
+    let (mut peer, _) = current(&[]);
     let link = link(owner.process(), peer.process());
-    let (held, others) = queue_running(link.end);
+    let (held, others) = queue_running(&mut peer, link.far);
     owner.post(syscall::CLOSE, [raw(link.near), 0, 0, 0, 0]);
     c.check("a close of the channel end itself waits for none of them")
         .equals((owner.returned(), process::is_live(held)), (Ok(0), true));
     release_changes();
     c.check("and they still go away")
         .equals((all_go(&others), all_go(&[held])), (true, true));
+}
+
+fn queued_self(c: &mut Checks) {
+    let (mut p, _) = current(&[]);
+    let process = id(&p);
+    let (sender, _) = pair(&mut p, 1, 1);
+    let to_self = process_to_send(&p, p.process());
+    send(&mut p, sender, b"", &[to_self]).expect("queue a handle to the owner");
+    p.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
+    let_go(p);
+    c.check("teardown drops its own last process handle from its queue")
+        .equals(all_go(&[process]), true);
+}
+
+fn installed_waiters(c: &mut Checks) {
+    let (mut p, _) = current(&[]);
+    let mut sibling = p.sibling();
+    let child = delegated::create(&mut p, REQUEST).expect("created process");
+    let (end, _) = pair(&mut p, 1, 0);
+    let set = p
+        .call(syscall::WAIT_SET_CREATE, [1, 0, 0, 0, 0])
+        .expect("wait set");
+    let conditions = Conditions::READABLE;
+    p.write(
+        PATH_A,
+        &SetEntry {
+            handle: raw(end),
+            conditions: conditions.bits(),
+            ..SetEntry::default()
+        }
+        .encode(),
+    );
+    let entry = p
+        .call(syscall::WAIT_SET_ADD, [set, PATH_A, 0, 0, 0])
+        .expect("wait set entry");
+    sibling.post(syscall::OBJECT_WAIT, wait_args(end, conditions, FOREVER));
+    assert!(
+        waits_in(sibling.slot, |block| matches!(block, Block::Message { .. })),
+        "the sibling registers its wait"
+    );
+
+    let args = delegated::install_args(&mut p, child.process, &[moving(end, READ)]);
+    let installed = p.call(syscall::PROCESS_INSTALL, args);
+    assert!(
+        turns_until(|| sibling.is_done()),
+        "the move wakes the sibling"
+    );
+    c.check("install removes the moved handle's wait set entry and wakes its waiter")
+        .equals(
+            (
+                installed,
+                sibling.finish(),
+                p.call(syscall::WAIT_SET_REMOVE, [set, entry, 0, 0, 0]),
+            ),
+            (
+                Ok(0),
+                Err(AxiomError::InvalidHandle),
+                Err(AxiomError::NotFound),
+            ),
+        );
+}
+
+fn install_discards_queue(c: &mut Checks) {
+    hold_changes();
+    let blocked = slow(2);
+    let held = id(&blocked.proxy);
+    let (mut p, _) = current(&[]);
+    let caller = id(&p);
+    let child = delegated::create(&mut p, REQUEST).expect("created process");
+    let target = delegated::behind(&p, child.process);
+    let (reader, peer) = pair(&mut p, 1, 2);
+    let memory = p
+        .call(
+            syscall::MEMORY_CREATE,
+            [PAGE, u64::from((READ | Rights::TRANSFER).bits()), 0, 0, 0],
+        )
+        .map(crate::tests::msg::handle)
+        .expect("transferable memory");
+    let object = delegated::behind(&p, memory);
+    let queued = [
+        process_to_send(&p, blocked.proxy.process()),
+        moving(memory, READ),
+    ];
+    send(&mut p, peer, b"", &queued).expect("queue the process and memory");
+    drop(blocked);
+
+    let args = delegated::install_args(&mut p, child.process, &[moving(reader, WRITE)]);
+    p.post(syscall::PROCESS_INSTALL, args);
+    assert!(
+        turns_until(|| p.is_done()),
+        "discard does not wait for the queued process"
+    );
+    c.check("install drops the reader and its queued references outside teardown")
+        .equals(
+            (
+                p.finish(),
+                poll(&mut p, peer, Conditions::CLOSED),
+                send(&mut p, peer, b"", &[]),
+                process::is_live(held),
+                process::is_live(object),
+            ),
+            (
+                Ok(0),
+                holds(Conditions::CLOSED),
+                Err(AxiomError::PeerClosed),
+                true,
+                false,
+            ),
+        );
+
+    let_go(p);
+    c.check("the installer and target can go while the discarded process unwinds")
+        .equals(all_go(&[caller, target]), true);
+    release_changes();
+    c.check("the discarded process goes after it resumes")
+        .equals(all_go(&[held]), true);
 }
 
 /// The end with the messages lies in the queue of another end, which the closed
@@ -704,7 +818,7 @@ fn queue_in_a_queue(c: &mut Checks) {
     let (mut closer, _) = current(&[]);
     let outer = link(owner.process(), closer.process());
     let inner = link(closer.process(), closer.process());
-    let (held, others) = queue_running(inner.end);
+    let (held, others) = queue_running(&mut closer, inner.far);
     send(
         &mut closer,
         outer.far,
@@ -740,7 +854,7 @@ fn copy_goes_first(c: &mut Checks, name: &str, way: Copy) {
     // In the first slot, so it goes in the first step for this process.
     let copy = copy_writer(&link, other.process());
     let (near, _far) = pair(&mut other, 64, 1);
-    let (held, others) = queue_running(link.end);
+    let (held, others) = queue_running(&mut closer, link.far);
     finish_reaper();
 
     let slot = other.slot();

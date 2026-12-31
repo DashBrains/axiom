@@ -139,17 +139,19 @@ grant. The service answers ready clients
 in turn. Run `tools/test-serial.sh shm` to see that request and
 the channel waits for queue space, a message, or a deadline.
 
-The provisional kernel ABI 1.20 offers channels with up to 8,192 bytes
+The provisional kernel ABI 1.21 offers channels with up to 8,192 bytes
 and eight handles per message. Each end has one reader. A message can move
-or copy handles with the same or fewer rights. The receiver sees the direct
+or copy handles with the same or fewer rights, including process handles after
+the first start and transferable address-space handles. The receiver sees the direct
 sender's process label. `channel_call` sends a request and waits for its
 reply until a deadline. Both boot services use these operations. Run
 `tools/test-serial.sh msg msg-negative msg-call` to exercise
 the message operations through ring 3.
 
 The same ABI lets a program create a stopped process with separate process and
-address-space handles. The creator maps code and a stack, creates the first
-thread, and starts it. `process_end` requests an end, and `process_exit_info`
+address-space handles. Before starting the first thread, the creator maps
+code and a stack and can use `process_install` to move or copy up to eight
+handles at a time. `process_end` requests an end, and `process_exit_info`
 reads the reason after teardown. Run `tools/test-serial.sh delegate-end delegate-negative`
 to check the lifetime rules and create a child through the runtime.
 
@@ -322,6 +324,7 @@ Options:
 ```sh
 tools/test-serial.sh                               # all x86-64 cases
 tools/test-serial.sh boot panic                    # selected x86-64 cases
+tools/test-serial.sh --shard 1/3                   # shard 1 of 3 (x86-64)
 tools/test-serial.sh --arch aarch64 boot breakpoint panic
 ```
 
@@ -454,8 +457,8 @@ tools/ci.sh           # checks, ext4, miri, and qemu, exactly as CI runs them
 tools/ci.sh checks    # format, lint, host tests, release image, notices
 tools/ci.sh ext4      # compare the generated ext4 images with e2fsprogs
 tools/ci.sh miri      # VirtIO, disk-protocol, the program heap, and runtime locks under Miri
-tools/ci.sh qemu      # QEMU cases only
-tools/ci.sh qemu-release  # the QEMU cases against release builds
+tools/ci.sh qemu [N/M]          # QEMU cases only (or shard N of M)
+tools/ci.sh qemu-release [N/M]  # the QEMU cases against release builds (or shard N of M)
 ```
 
 `tools/ci.sh checks` runs `tools/check-layout.sh`, `cargo fmt --all --check`,
@@ -486,12 +489,16 @@ same machine, `tools/ci.sh all` takes about 12 min.
 ## Continuous integration and releases
 
 - **CI** (`.github/workflows/ci.yml`) runs on pushes to `main`, pull
-  requests, and manual dispatch. Its four jobs run on Ubuntu 24.04:
-  `tools/ci.sh checks` and `tools/ci.sh ext4` in the first job, then
-  `tools/ci.sh miri`, `tools/ci.sh qemu`, and `tools/ci.sh qemu-release`. The
-  QEMU jobs use the distribution's QEMU and UEFI firmware packages. When a QEMU
-  case fails, its serial log is uploaded as the `serial-logs` or
-  `serial-logs-release` artifact.
+  requests, and manual dispatch on Ubuntu 24.04. One job runs
+  `tools/ci.sh checks` and `tools/ci.sh ext4`, and a second runs
+  `tools/ci.sh miri`. The debug and release QEMU runs each split into three
+  parallel matrix parts (`tools/ci.sh qemu N/3` and
+  `tools/ci.sh qemu-release N/3`) using the distribution's QEMU and UEFI
+  firmware packages. The `QEMU tests` and `QEMU tests (release)` jobs wait for
+  all three parts of their profile and fail unless every part succeeds. Within
+  each profile, the three parts share one Rust cache key and only part 1 saves
+  it. When a QEMU case fails, its part uploads its serial logs as the
+  `serial-logs-part-N` or `serial-logs-release-part-N` artifact.
 - **Releases** (`.github/workflows/release.yml`) run when a `vX.Y.Z` tag is
   pushed. The workflow checks that the tag matches the workspace version and
   that `docs/releases/vX.Y.Z.md` exists, runs `tools/ci.sh all` and the

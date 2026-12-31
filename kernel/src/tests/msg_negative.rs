@@ -6,6 +6,7 @@
 use abi::channel::{FOREVER, HandleTransfer, MessageInfo, QUEUE_MESSAGES, TransferOperation};
 use abi::conditions::Conditions;
 use abi::memory::{MapRequest, Permissions};
+use abi::process::{Name, ProcessCreated, ProcessRequest};
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, version};
 use alloc::vec::Vec;
 use handle_table::Access;
@@ -616,12 +617,22 @@ fn authority(c: &mut Checks) {
         .open(grants[0], "bin/hello", u64::from(READ.bits()))
         .expect("hello");
     let stale = Handle::from_raw(0);
-    let child = process::grant_in(
-        p.process(),
-        Access::new(ObjectKind::Process, READ | COPY),
-        p.process(),
-    )
-    .expect("synthetic transferable process handle");
+    p.write(
+        PATH_A,
+        &ProcessRequest {
+            job: 0,
+            fault_port: 0,
+            version: version::CURRENT,
+            flags: 0,
+            name: Name::EMPTY,
+        }
+        .encode(),
+    );
+    p.call(syscall::PROCESS_CREATE, [PATH_A, PATH_B, 0, 0, 0])
+        .expect("create a child");
+    let mut output = [0; ProcessCreated::SIZE];
+    p.read(PATH_B, &mut output);
+    let child = ProcessCreated::decode(&output).expect("process handles");
     c.check("duplicate cannot add a second reader")
         .equals(p.duplicate(carry, READ), Err(DENIED));
     c.check("copy cannot add a second reader").equals(
@@ -690,8 +701,8 @@ fn authority(c: &mut Checks) {
             UNSUPPORTED,
         ),
         (
-            "process kind cannot travel",
-            alloc::vec![moving(child, READ)],
+            "a created process cannot travel",
+            alloc::vec![moving(child.process, READ)],
             UNSUPPORTED,
         ),
         (
@@ -707,7 +718,9 @@ fn authority(c: &mut Checks) {
         c.check(name)
             .equals(send(&mut p, left, b"", &transfers), Err(error));
     }
-    p.close(child).expect("close synthetic reference");
+    p.close(child.process).expect("close created process");
+    p.close(child.address_space)
+        .expect("close its address space");
     let alias = p.duplicate(right, WRITE | COPY).expect("destination alias");
     c.check("a destination alias is also refused").equals(
         send(&mut p, left, b"", &[moving(alias, WRITE)]),
