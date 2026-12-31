@@ -43,18 +43,23 @@ describe properties of the observed values.
 
 ## Other call and argument classes
 
+The manual edge checks ran on 2026-12-31 using Alpine Linux
+6.18.60-0-virt x86-64 under QEMU TCG.
+
 | Linux x86-64 syscall or instruction ABI | Arguments and evidence | Linux result | Axiom | Follow-up |
 | --- | --- | --- | --- | --- |
-| `read` (0), `write` (1), `writev` (20) | Owned Linux edge probe, valid zero-length I/O and bad fd with zero vectors | Valid zero-length transfers give 0; bad fd gives `EBADF`; a directory read gives `EISDIR`. Negative signed iovec length gives `EINVAL`; one valid vector larger than the transfer cap is capped at `0x7ffff000`. | | Check guest pointers and partial copies. |
-| `open` (2) | Owned Linux edge probe, writable null | Open succeeds. | | Check fixture write policy, modes and descriptor exhaustion. |
-| `mmap` (9), `mprotect` (10), `munmap` (11) | Owned Linux edge probe, write-only and W+X permissions, fixed none guard, holes | Linux accepts write-only and W+X, maps a none guard and reads zero after enabling it. Unmap across two spans and a hole succeeds. | | Exercise protection policy, reserved backing and partial unmap. |
+| `read` (0), `write` (1), `writev` (20) | Manual edge check, valid zero-length I/O and bad fd with zero vectors | Valid zero-length transfers give 0; bad fd gives `EBADF`; a directory read gives `EISDIR`. Negative signed iovec length gives `EINVAL`; one valid vector larger than the transfer cap is capped at `0x7ffff000`. | | Check guest pointers and partial copies. |
+| `open` (2) | Manual edge check, writable null | Open succeeds. | | Check fixture write policy, modes and descriptor exhaustion. |
+| `mmap` (9), `mprotect` (10), `munmap` (11) | Manual edge check, write-only, execute-only and W+X permissions, fixed none guard, holes | Linux accepts a write-only map. Both `mprotect(PROT_EXEC)` and `mprotect(PROT_WRITE\|PROT_EXEC)` return 0. A none guard maps and reads zero after enabling read access. Unmap across two spans and a hole succeeds. | | The planned profile promotes execute-only to RX. Exercise protection policy, reserved backing and partial unmap. |
+| Protection-key calls | `pkey_alloc`, `pkey_free`, `pkey_mprotect` | The manual edge check did not exercise protection keys. | | The initial profile has no protection keys. |
 | `ioctl` (16) | Terminal and device requests beyond the measured `TIOCGWINSZ` | Varies by terminal and command. | | Keep unsupported device behavior explicit. |
-| `sendfile` (40) | Owned Linux edge probe, explicit offset from a regular file to null | Succeeds for a two-byte transfer. Offset advances from 7 to 9. | | Check explicit-offset fallback and unsuitable descriptor modes. |
+| `sendfile` (40) | Manual edge check, explicit offset from a regular file to null | Succeeds for a two-byte transfer. Offset advances from 7 to 9. | | Check explicit-offset fallback and unsuitable descriptor modes. |
 | `fcntl` (72) | Commands beyond the measured `F_SETFD` | Varies by command and descriptor. | | Check `F_GETFD` and unsupported commands. |
 | `clone` (56), `fork` (57), `execve` (59), `futex` (202) | Known x86-64 numbers outside the first profile | Guest calls unmeasured. | | Compare threaded and guest exec behavior when supported. |
 | Unknown x86-64 `syscall` number | No name for an unassigned number | Linux documents `ENOSYS`. | | Add an owned raw syscall probe. |
 | x32 `syscall` ABI | x32 number bit set | Kernel configuration and assigned number determine support. | | Check instruction ABI refusal with an owned probe. |
 | IA32 `int 0x80` ABI | Instruction selects the 32-bit syscall table | Kernel configuration and assigned number determine support. | | Check instruction ABI refusal with an owned probe. |
 
-See [syscall(2)](https://man7.org/linux/man-pages/man2/syscall.2.html)
+See the [planned mapping policies](../../../docs/adr/0064-forwarding-linux-system-calls.md#guest-memory-and-mappings)
+for the initial profile. See [syscall(2)](https://man7.org/linux/man-pages/man2/syscall.2.html)
 for the instruction ABIs and the behavior of an unimplemented call.

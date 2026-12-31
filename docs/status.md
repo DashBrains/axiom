@@ -13,7 +13,7 @@ Changed files
   recipes and frame vectors, native and QEMU runners, frame comparator,
   behavior matrix, original probe and harness tests.
 - `tools/ci.sh` and `.github/workflows/ci.yml` add the independent
-  `linux-reference` target and two-minute job. The development, architecture
+  `linux-reference` target and four-minute job. The development, architecture
   and Linux system-call design documents describe the host check and the
   recipe and frame formats.
 
@@ -48,7 +48,15 @@ Verification
   passed. The missing-QEMU test returned 5 and reported an incomplete
   comparison.
 
-Limits. Hosted native Ubuntu CI and the Axiom comparison remain unverified.
+The follow-up review round gave each case a fresh tree, unified guarded
+fixture opens, and added process-group cleanup and bounded transport retries.
+`/bin/bash tools/ci.sh linux-reference` passed all 20 tests and all five case
+comparisons on macOS QEMU in 32.55 s. Direct SIGINT and SIGTERM checks removed
+the child and scratch tree on macOS QEMU and on Ubuntu through sudo. Seven
+deliberate changes failed their targeted tests. Layout, formatting, ShellCheck,
+probe Clippy and diff whitespace passed again.
+
+Limits. Hosted CI for the follow-up and the Axiom comparison remain unverified.
 The reference runner reports terminating signals as failed cases. The fault
 probes will supply signal details and exercise the fault frame.
 The lifecycle model is a separate step.

@@ -14,8 +14,12 @@ import tarfile
 import tempfile
 import zlib
 
-from fixture import BadFixture, CACHE, FixtureUnavailable, HERE, checked, fetch, load_lock, read_bounded
+from fixture import (
+    BadFixture, FixtureUnavailable, HERE, caller_uid, checked, fetch, load_lock, open_fixture,
+    read_bounded, scratch_directory,
+)
 from frames import MAX_OUTPUT, FrameError, compare, encode
+from processes import STOP_SIGNALS, process_group, scratch_tree, stop_on_signal
 from qemu_leg import LegUnavailable, check_tools, run_qemu
 from recipe import load_recipe
 
@@ -68,16 +72,11 @@ def capture(root, recipe, case):
     with (host_path(root, recipe.null).open("rb") as stdin,
           tempfile.TemporaryFile(dir=root.parent) as stdout,
           tempfile.TemporaryFile(dir=root.parent) as stderr):
-        with subprocess.Popen(args, env=recipe.env, stdin=stdin, stdout=stdout, stderr=stderr,
-                              preexec_fn=enter_chroot, start_new_session=True) as child:
+        with process_group(args, env=recipe.env, stdin=stdin, stdout=stdout, stderr=stderr,
+                           preexec_fn=enter_chroot) as child:
             try:
                 status = child.wait(timeout=CASE_SECONDS)
             except subprocess.TimeoutExpired as error:
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                child.wait()
                 raise FrameError(f"{case.name}: Linux case timed out") from error
 
         stdout.seek(0)
@@ -92,14 +91,15 @@ def capture(root, recipe, case):
 
 
 def run(recipe, binary):
-    scratch_parent = CACHE.parent / "tmp"
-    scratch_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=scratch_parent) as scratch:
-        root = Path(scratch) / "root"
-        root.mkdir()
-        root.chmod(0o755)
-        stage(root, recipe, binary)
-        content = b"".join(frame for case in recipe.cases for frame in capture(root, recipe, case))
+    parent = scratch_directory()
+    content = bytearray()
+    for case in recipe.cases:
+        with scratch_tree(parent) as scratch:
+            root = scratch / "root"
+            root.mkdir()
+            root.chmod(0o755)
+            stage(root, recipe, binary)
+            content.extend(b"".join(capture(root, recipe, case)))
     sys.stdout.buffer.write(content)
 
 
@@ -128,7 +128,7 @@ def main():
             return 0
         recipe = load_recipe(HERE / f"{args.suite}.recipe")
         if args.command == "run":
-            with args.binary.open("rb") as source:
+            with open_fixture(args.binary, caller_uid()) as source:
                 if args.suite == "applets":
                     pin = load_lock()["executable"]
                     binary = checked(read_bounded(source, pin["size"]), pin, "BusyBox")
@@ -157,4 +157,6 @@ def main():
 
 
 if __name__ == "__main__":
+    for signum in STOP_SIGNALS:
+        signal.signal(signum, stop_on_signal)
     sys.exit(main())

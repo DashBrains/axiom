@@ -1,14 +1,24 @@
 from hashlib import sha256
+from http.client import BadStatusLine, HTTPResponse, IncompleteRead, InvalidURL
 from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import gzip
+import os
+import select
+import signal
+import ssl
+import subprocess
+import sys
 import tarfile
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 import fixture
+import qemu_leg
+import reference
 from frames import FrameError, compare, encode, parse
 from recipe import load_recipe
 
@@ -160,13 +170,171 @@ class FixtureTest(unittest.TestCase):
         with patch("fixture.download", side_effect=fixture.FixtureUnavailable("offline")) as load, \
              patch("fixture.time.sleep") as sleep, patch("fixture.sys.stderr", new_callable=StringIO):
             with self.assertRaises(fixture.FixtureUnavailable):
-                fixture.download_with_retry({})
+                fixture.retry_download(lambda: fixture.download({}))
             self.assertEqual(load.call_count, 3)
             self.assertEqual(sleep.call_count, 2)
         with patch("fixture.download", side_effect=fixture.BadFixture("wrong bytes")) as load:
             with self.assertRaises(fixture.BadFixture):
-                fixture.download_with_retry({})
+                fixture.retry_download(lambda: fixture.download({}))
             self.assertEqual(load.call_count, 1)
+
+
+    def test_guards_for_cache_and_binary(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            regular = root / "regular"
+            regular.write_bytes(b"ELF")
+            regular.chmod(0o644)
+            with fixture.open_fixture(regular, os.getuid()) as source:
+                self.assertEqual(source.read(), b"ELF")
+            with self.assertRaisesRegex(fixture.BadFixture, "owned"):
+                with fixture.open_fixture(regular, os.getuid() + 1):
+                    self.fail("accepted the wrong owner")
+
+            link = root / "link"
+            link.symlink_to(regular)
+            fifo = root / "fifo"
+            os.mkfifo(fifo)
+            writable = root / "writable"
+            writable.touch()
+            writable.chmod(0o666)
+            for path in (link, fifo, root, writable):
+                with self.subTest(path=path), self.assertRaises(fixture.BadFixture):
+                    with fixture.open_fixture(path, os.getuid()):
+                        self.fail("accepted an unsafe file")
+
+            (root / qemu_leg.ISO_NAME).symlink_to(regular)
+            (root / "busybox").symlink_to(regular)
+            with patch.object(qemu_leg, "private_cache", return_value=root):
+                with self.assertRaises(fixture.BadFixture):
+                    qemu_leg.provision_iso()
+            with patch.object(fixture, "private_cache", return_value=root):
+                with self.assertRaises(fixture.BadFixture):
+                    fixture.fetch()
+            with patch.object(fixture, "CACHE", root / "cache"):
+                (root / "tmp").symlink_to(root, target_is_directory=True)
+                with self.assertRaisesRegex(fixture.BadFixture, "scratch"):
+                    fixture.scratch_directory()
+
+    def test_http_body_transport_errors_retry(self):
+        for failure in (BadStatusLine("no status"), InvalidURL("bad URL"), ssl.SSLError("TLS error"),
+                        IncompleteRead(b"short", 1), ConnectionResetError()):
+            with self.subTest(failure=failure), patch("fixture.build_opener") as build, \
+                 patch("fixture.time.sleep"), patch("fixture.sys.stderr", new_callable=StringIO):
+                reply = build.return_value.open.return_value
+                reply.__enter__.return_value.read.side_effect = failure
+                with self.assertRaises(fixture.FixtureUnavailable):
+                    fixture.retry_download(lambda: fixture.get(fixture.TOKEN_URL, 100))
+                self.assertEqual(build.call_count, 3)
+
+        raw = BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nshort")
+        reply = HTTPResponse(SimpleNamespace(makefile=lambda *_: raw))
+        reply.begin()
+        with patch("fixture.build_opener") as build:
+            build.return_value.open.return_value = reply
+            with self.assertRaisesRegex(fixture.FixtureUnavailable, "truncated"):
+                fixture.get(fixture.TOKEN_URL, 100)
+
+    def test_invalid_token_is_fixture_verification_failure(self):
+        for payload in (b"<html>error</html>", b"\xff"):
+            with self.subTest(payload=payload), patch.object(fixture, "get", return_value=payload) as get, \
+                 patch.object(reference, "fetch", side_effect=lambda: fixture.retry_download(lambda: fixture.download({}))), \
+                 patch.object(reference.sys, "argv", ["reference.py", "fetch"]), \
+                 patch.object(reference.sys, "stderr", new_callable=StringIO) as stderr:
+                self.assertEqual(reference.main(), 4)
+                self.assertIn("fixture verification failed", stderr.getvalue())
+                get.assert_called_once()
+
+    def test_iso_uses_the_large_file_deadline_and_retries(self):
+        data = b"iso"
+        pin = {"size": len(data), "digest": "sha256:" + sha256(data).hexdigest()}
+        with TemporaryDirectory() as directory, patch.object(qemu_leg, "private_cache", return_value=Path(directory)), \
+             patch.object(qemu_leg, "ISO_PIN", pin), \
+             patch.object(qemu_leg, "get", side_effect=(fixture.FixtureUnavailable("offline"), data)) as get, \
+             patch.object(fixture, "network_deadline", wraps=fixture.network_deadline) as deadline, \
+             patch.object(fixture.time, "sleep"), patch.object(fixture.sys, "stderr", new_callable=StringIO):
+            self.assertEqual(qemu_leg.provision_iso(), data)
+            self.assertEqual(qemu_leg.provision_iso(), data)
+            self.assertEqual(get.call_count, 2)
+            self.assertEqual([call.args for call in deadline.call_args_list], [(120,), (120,)])
+
+
+class RunnerTest(unittest.TestCase):
+    def test_each_case_starts_with_a_new_tree(self):
+        recipe = load_recipe(fixture.HERE / "applets.recipe")
+        with TemporaryDirectory() as directory:
+            parent = Path(directory)
+            staged = []
+
+            def stage(root, _recipe, _binary):
+                (root / "original").write_bytes(b"original")
+                staged.append(root)
+
+            def capture(root, _recipe, _case):
+                self.assertEqual((root / "original").read_bytes(), b"original")
+                self.assertFalse((root / "new").exists())
+                (root / "original").write_bytes(b"modified")
+                (root / "new").touch()
+                return (b"frame",)
+
+            with patch.object(reference, "scratch_directory", return_value=parent), \
+                 patch.object(reference, "stage", side_effect=stage), \
+                 patch.object(reference, "capture", side_effect=capture), \
+                 patch.object(reference.sys, "stdout", SimpleNamespace(buffer=BytesIO())):
+                reference.run(recipe, b"ELF")
+            self.assertEqual(len(staged), len(recipe.cases))
+            self.assertEqual(list(parent.iterdir()), [])
+
+    def test_groups_and_scratch_end_on_success_failure_timeout_and_signals(self):
+        # The grandchild holds stdout open. Reading EOF proves the whole group exited.
+        payload = """
+import os, signal, subprocess, sys, time
+from processes import STOP_SIGNALS, process_group, scratch_tree, stop_on_signal
+for signum in STOP_SIGNALS:
+    signal.signal(signum, stop_on_signal)
+grandchild = "import time; time.sleep(30)"
+leader = (
+    "import os,subprocess,sys,time; subprocess.Popen([sys.executable,'-c',sys.argv[1]]); "
+    "print(os.getpgrp(), flush=True); "
+    "time.sleep(30) if sys.argv[2] in ('hold','timeout') else sys.exit(int(sys.argv[2]))"
+)
+mode, scratch = sys.argv[1:]
+with scratch_tree(scratch):
+    with process_group((sys.executable, "-c", leader, grandchild, mode)) as child:
+        try:
+            status = child.wait(timeout=1 if mode == "timeout" else 10)
+        except subprocess.TimeoutExpired:
+            status = 124
+sys.exit(status)
+"""
+        for mode, signum, expected in (
+            ("0", None, 0), ("19", None, 19), ("timeout", None, 124),
+            ("hold", signal.SIGINT, 130), ("hold", signal.SIGTERM, 143),
+        ):
+            with self.subTest(mode=mode, signum=signum), TemporaryDirectory() as directory:
+                group = None
+                completed = False
+                with subprocess.Popen(
+                    (sys.executable, "-Bc", payload, mode, directory),
+                    cwd=fixture.HERE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                ) as runner:
+                    try:
+                        self.assertTrue(select.select([runner.stdout], [], [], 5)[0])
+                        group = int(runner.stdout.readline())
+                        if signum is not None:
+                            runner.send_signal(signum)
+                        _, errors = runner.communicate(timeout=5)
+                        completed = True
+                        self.assertEqual(runner.returncode, expected, errors.decode())
+                    finally:
+                        if runner.poll() is None:
+                            runner.kill()
+                        if not completed and group is not None:
+                            try:
+                                os.killpg(group, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                self.assertEqual(list(Path(directory).iterdir()), [])
 
 
 class RecipeTest(unittest.TestCase):
@@ -179,6 +347,25 @@ class RecipeTest(unittest.TestCase):
             path.write_bytes(recipe.replace(b"/fixtures/hello.txt\t", b"/fixtures/../hello.txt\t"))
             with self.assertRaisesRegex(ValueError, "invalid fixture path"):
                 load_recipe(path)
+
+    def test_recipe_v1_empty_fields_and_record_order(self):
+        text = (
+            b"linux-fixture-v1\ncwd\t/sub\ncase\techo\t\nfile\t0644\t/empty\t\n"
+            b"env\tEMPTY=\ndir\t0755\t/sub\numask\t022\nexe\t0755\t/hello\nnull\t0666\t/null\n"
+        )
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "fixture.recipe"
+            path.write_bytes(text)
+            recipe = load_recipe(path)
+            self.assertEqual(str(recipe.cwd), "/sub")
+            self.assertEqual(recipe.cases[0].args, ("",))
+            self.assertEqual(recipe.env["EMPTY"], "")
+            self.assertEqual(recipe.entries[0].contents, b"")
+
+            for bad in (text.replace(b"/empty\t", b"/empty"), text + b"\n", text + b"# comment\n"):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    path.write_bytes(bad)
+                    load_recipe(path)
 
 
 if __name__ == "__main__":

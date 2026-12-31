@@ -2,8 +2,8 @@
 
 Run `tools/ci.sh linux-reference` on x86-64 Ubuntu 24.04 with Python
 3.10 or newer, Rust from the repository pin and root or passwordless
-`sudo` for chroot and `mknod`. The runner creates a fresh tree, gives
-each child a real null device as fd 0 and sends fd 1 and fd 2 to
+`sudo` for chroot and `mknod`. The runner stages a fresh tree for
+each case, gives the child a real null device as fd 0 and sends fd 1 and fd 2 to
 separate bounded regular files. The recipes set cwd, argv, environment
 and umask. Cases run as uid and gid 0 with no supplementary groups.
 Each case has five seconds. The host captures exit status and exact
@@ -16,10 +16,11 @@ anonymous HTTPS and the three sizes and SHA-256 digests in
 use. The fetch has at most three 10-second attempts, with delays of
 one and two seconds. HTTP 404, 408, 429, transient network errors and
 HTTP 5xx responses retry and can produce exit 3, `fixture unavailable`.
-Wrong bytes produce exit 4. On macOS the runner needs `qemu-system-x86_64` and `bsdtar`. It
-downloads and verifies the Alpine virt 3.23.8 x86-64 ISO in the same
-private cache, boots it with TCG, and installs Python from the Alpine
-3.23 package repository inside the temporary guest. The guest runs
+Wrong bytes produce exit 4. On macOS the runner needs
+`qemu-system-x86_64` and `bsdtar`. The Alpine virt 3.23.8 x86-64
+ISO uses the same retry policy with up to 120 seconds per attempt.
+The runner pins the boot image. Each QEMU guest installs the current
+Python package from the live Alpine 3.23 repository. The guest runs
 each recipe in a chroot and returns frames over serial. Its traffic
 to fetch the harness and executable stays on a temporary loopback
 HTTP socket. The runner exits 5 with an incomplete comparison when
@@ -55,20 +56,23 @@ The download took 4.74 seconds on the development host.
 
 Each recipe is at most 8,192 bytes. It starts with
 `linux-fixture-v1\n`, then uses LF-terminated records with TAB
-separators. Fields contain printable ASCII. Order the tree records
-with parents before children. The root directory is implicit and
-its mode is 0755.
+separators. Fields contain printable ASCII. Blank lines and comments
+are invalid. Records can be interleaved, with parents before their
+children and cases in execution order. The `cwd` record may precede
+its directory, which must exist after all records are read. The
+root directory is implicit and its mode is 0755. Linux and Axiom must each
+start every case with a fresh copy of the declared tree.
 
 | Record fields | Meaning |
 | --- | --- |
 | `cwd PATH` | One declared directory for the working directory. |
 | `umask OCTAL` | One three-digit umask. |
-| `env NAME=VALUE` | Up to 16 unique keys with at most 32 uppercase ASCII letters, digits or underscores. Keys start with a letter or underscore. Values are at most 128 bytes. |
+| `env NAME=VALUE` | Up to 16 unique keys with at most 32 uppercase ASCII letters, digits or underscores. Keys start with a letter or underscore. Values may be empty and are at most 128 bytes. |
 | `dir MODE PATH` | A directory. |
-| `file MODE PATH HEX` | Up to 1,024 literal file bytes in lowercase hex, including empty files. |
+| `file MODE PATH HEX` | Four fields, with up to 1,024 literal file bytes in lowercase hex. For an empty file, keep the final TAB and leave the fourth field empty. |
 | `exe MODE PATH` | The one executable, supplied separately. This path is also argv[0]. |
 | `null MODE PATH` | The one null device, Linux character major 1, minor 3. It also supplies stdin. |
-| `case ID [ARG ...]` | One to 16 unique cases, in execution order. Each has up to eight additional arguments of at most 128 bytes each. |
+| `case ID [ARG ...]` | One to 16 unique cases, in execution order. Each has up to eight additional arguments of at most 128 bytes each. A TAB with an empty field adds an empty argument. |
 
 A mode is a zero and three octal digits. Paths are absolute and at
 most 128 bytes. Components use ASCII letters, digits, dot, hyphen

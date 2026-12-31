@@ -231,6 +231,17 @@ run_qemu_release() {
     fi
 }
 
+run_linux_case_suite() {
+    local pid code=0
+    "$@" &
+    pid=$!
+    trap 'trap "" INT TERM; kill -TERM "$pid" 2>/dev/null || :; wait "$pid" || :; exit 130' INT
+    trap 'trap "" INT TERM; kill -TERM "$pid" 2>/dev/null || :; wait "$pid" || :; exit 143' TERM
+    wait "$pid" || code=$?
+    trap - INT TERM
+    return "$code"
+}
+
 run_linux_reference() {
     local suite=tests/compatibility/linux
     local runner="$suite/reference.py"
@@ -250,20 +261,17 @@ run_linux_reference() {
 
     step "Build the owned Linux probe"
     "$suite/build-probe.sh"
-    mkdir -p target/tmp
-
-    step "Check the Linux reference host"
-    "${linux[@]}" check-host
+    (umask 077; mkdir -p target/tmp)
 
     local output=target/linux-probes
     step "Run and compare the Linux probe"
-    "${linux[@]}" run probe \
+    run_linux_case_suite "${linux[@]}" run probe \
         "$output/write-exit-build" >"$output/probe.frames"
     python3 -B "$runner" compare probe "$suite/probe.expected.frames" "$output/probe.frames"
 
     step "Fetch, run and compare the Linux applets"
     binary="$(python3 -B "$runner" fetch)"
-    "${linux[@]}" run applets \
+    run_linux_case_suite "${linux[@]}" run applets \
         "$binary" >"$output/applets.frames"
     python3 -B "$runner" compare applets "$suite/applets.expected.frames" "$output/applets.frames"
 }

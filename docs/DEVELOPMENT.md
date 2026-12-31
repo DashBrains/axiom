@@ -95,7 +95,7 @@ succeed:
   compares its result and the four pinned BusyBox cases against expected
   frame streams. Ubuntu 24.04 x86-64 uses native chroots. macOS uses the
   pinned Alpine x86-64 kernel in QEMU. The independent CI job has a
-  two-minute limit. It stays outside `tools/ci.sh all` and never uploads
+  four-minute limit. It stays outside `tools/ci.sh all` and never uploads
   the fixture cache. See the [fixture guide](../tests/compatibility/linux/README.md)
   for prerequisites and comparison commands.
 - `tools/ci.sh miri` runs the host tests of `virtio-core`, `virtio-blk`,

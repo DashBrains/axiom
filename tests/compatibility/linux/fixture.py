@@ -3,7 +3,7 @@
 from contextlib import contextmanager
 import gzip
 import hashlib
-from http.client import IncompleteRead
+from http.client import HTTPException
 import io
 import json
 import os
@@ -15,7 +15,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -63,9 +63,11 @@ def load_lock():
 
 
 class NoAutomaticRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+    def http_error_302(self, req, fp, code, msg, headers):
         # urllib normally drains redirect bodies without a size limit.
-        return None
+        raise HTTPError(req.full_url, code, msg, headers, fp)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 def get(url, limit, headers=None):
@@ -77,25 +79,29 @@ def get(url, limit, headers=None):
                 request.add_unredirected_header(name, value)
         try:
             with opener.open(request, timeout=5) as response:
-                return read_bounded(response, limit)
+                data = read_bounded(response, limit)
+                if getattr(response, "length", None):
+                    raise FixtureUnavailable("truncated HTTP response")
+                return data
         except HTTPError as error:
             with error:
                 if error.code in (301, 302, 303, 307, 308):
                     location = error.headers.get("Location")
                     if location is None:
                         raise BadFixture("registry redirect has no Location") from error
-                    url = urljoin(url, location)
-                    parsed = urlsplit(url)
+                    try:
+                        url = urljoin(url, location)
+                        parsed = urlsplit(url)
+                    except ValueError as bad_url:
+                        raise BadFixture("invalid registry redirect URL") from bad_url
                     if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
                         raise BadFixture("registry redirected outside HTTPS") from error
                     continue
                 if error.code in (404, 408, 429) or 500 <= error.code < 600:
                     raise FixtureUnavailable(f"registry HTTP {error.code}") from error
                 raise BadFixture(f"registry HTTP {error.code}") from error
-        except (URLError, TimeoutError, ConnectionError) as error:
-            raise FixtureUnavailable("registry connection failed") from error
-        except IncompleteRead as error:
-            raise BadFixture("truncated registry response") from error
+        except (OSError, HTTPException) as error:
+            raise FixtureUnavailable(f"HTTP transport failed ({type(error).__name__})") from error
     raise BadFixture("registry exceeded redirect limit")
 
 
@@ -133,7 +139,10 @@ def extract(layer, tar_size, executable):
 
 
 def download(lock):
-    auth = json.loads(get(TOKEN_URL, 32768))
+    try:
+        auth = json.loads(get(TOKEN_URL, 32768))
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise BadFixture("registry token response is not valid JSON") from error
     token = auth.get("token") if isinstance(auth, dict) else None
     if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,16384}", token):
         raise BadFixture("invalid anonymous registry token")
@@ -164,11 +173,11 @@ def network_deadline(seconds):
         signal.signal(signal.SIGALRM, previous)
 
 
-def download_with_retry(lock):
+def retry_download(operation, seconds=ATTEMPT_SECONDS):
     for attempt in range(1, ATTEMPTS + 1):
         try:
-            with network_deadline(ATTEMPT_SECONDS):
-                return download(lock)
+            with network_deadline(seconds):
+                return operation()
         except FixtureUnavailable as error:
             if attempt == ATTEMPTS:
                 raise
@@ -195,18 +204,44 @@ def store_private(destination, contents):
             scratch.unlink(missing_ok=True)
 
 
+def caller_uid():
+    return int(os.environ.get("SUDO_UID", "0")) if os.getuid() == 0 else os.getuid()
+
+
+def scratch_directory():
+    path = CACHE.parent / "tmp"
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (os.getuid(), caller_uid())
+            or info.st_mode & 0o022):
+        raise BadFixture(f"scratch must be a directory owned by the caller: {path}")
+    return path
+
+
+@contextmanager
+def open_fixture(path, uid):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise
+    except OSError as error:
+        raise BadFixture(f"cannot open fixture {path}: {error.strerror}") from error
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & 0o022:
+            raise BadFixture(f"fixture must be a regular file owned and writable only by uid {uid}: {path}")
+        with os.fdopen(fd, "rb", closefd=False) as source:
+            yield source
+    finally:
+        os.close(fd)
+
+
 def fetch():
     lock = load_lock()
     destination = private_cache() / "busybox"
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
-        fd = os.open(destination, flags)
-    except FileNotFoundError:
-        store_private(destination, download_with_retry(lock))
-    else:
-        with os.fdopen(fd, "rb") as source:
-            info = os.fstat(source.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-                raise BadFixture("cached BusyBox must be a private regular file owned by the caller")
+        with open_fixture(destination, os.getuid()) as source:
             checked(read_bounded(source, lock["executable"]["size"]), lock["executable"], "cached BusyBox")
+    except FileNotFoundError:
+        store_private(destination, retry_download(lambda: download(lock)))
     return destination

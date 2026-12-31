@@ -3,21 +3,20 @@
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import os
-from pathlib import Path
 import re
 import select
 import shutil
 import subprocess
 import tarfile
-import tempfile
 from threading import Thread
 import time
 
 from fixture import (
-    CACHE, HERE, FixtureUnavailable, checked, get, network_deadline, private_cache, read_bounded,
-    store_private,
+    HERE, FixtureUnavailable, checked, get, open_fixture, private_cache, read_bounded,
+    retry_download, scratch_directory, store_private,
 )
 from frames import MAX_STREAM, FrameError, parse
+from processes import defer_stop, process_group, scratch_tree
 
 ISO_NAME = "alpine-virt-3.23.8-x86_64.iso"
 ISO_URL = "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/" + ISO_NAME
@@ -28,6 +27,7 @@ ISO_PIN = {
 REPOSITORY = "https://dl-cdn.alpinelinux.org/alpine/v3.23/main"
 GUEST_ROOT = "/tmp/axiom-reference"
 GUEST_SOURCE = GUEST_ROOT + "/tests/compatibility/linux"
+ISO_ATTEMPT_SECONDS = 120
 VM_SECONDS = 55
 DONE = rb"\r?\nAXIOM_LINUX_VM_END ([0-9]{1,3})\r?\n"
 
@@ -45,23 +45,23 @@ def check_tools():
 def provision_iso():
     path = private_cache() / ISO_NAME
     try:
-        with path.open("rb") as iso:
-            checked(read_bounded(iso, ISO_PIN["size"]), ISO_PIN, "Alpine ISO")
+        with open_fixture(path, os.getuid()) as iso:
+            return checked(read_bounded(iso, ISO_PIN["size"]), ISO_PIN, "Alpine ISO")
     except FileNotFoundError:
         try:
-            with network_deadline(20):
-                iso = checked(get(ISO_URL, ISO_PIN["size"]), ISO_PIN, "Alpine ISO")
+            iso = retry_download(lambda: get(ISO_URL, ISO_PIN["size"]), ISO_ATTEMPT_SECONDS)
         except FixtureUnavailable as error:
             raise LegUnavailable(f"Alpine ISO unavailable: {error}") from error
+        checked(iso, ISO_PIN, "Alpine ISO")
         store_private(path, iso)
-    return path
+        return iso
 
 
 def bundle(suite, binary):
     output = io.BytesIO()
     with tarfile.open(fileobj=output, mode="w") as archive:
         for name in ("reference.py", "fixture.py", "frames.py", "recipe.py", "qemu_leg.py",
-                     "busybox.lock.json", f"{suite}.recipe"):
+                     "processes.py", "busybox.lock.json", f"{suite}.recipe"):
             archive.add(HERE / name, f"tests/compatibility/linux/{name}", recursive=False)
         program = tarfile.TarInfo("binary")
         program.size = len(binary)
@@ -134,16 +134,13 @@ def guest_command(suite, port):
 
 def run_qemu(suite, recipe, binary):
     check_tools()
-    iso = provision_iso()
-    scratch_parent = CACHE.parent / "tmp"
-    scratch_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=scratch_parent) as directory, serve(bundle(suite, binary)) as http:
-        scratch = Path(directory)
+    with scratch_tree(scratch_directory()) as scratch, serve(bundle(suite, binary)) as http:
+        iso = scratch / ISO_NAME
+        iso.write_bytes(provision_iso())
         boot_files = ("boot/vmlinuz-virt", "boot/initramfs-virt")
         subprocess.run(("bsdtar", "-xf", iso, *boot_files), cwd=scratch, check=True, timeout=5)
         deadline = time.monotonic() + VM_SECONDS
         server = Thread(target=http.serve_forever, daemon=True)
-        server.start()
         args = (
             "qemu-system-x86_64", "-machine", "q35,accel=tcg", "-cpu", "max", "-m", "512",
             "-smp", "2", "-display", "none", "-monitor", "none", "-serial", "stdio", "-no-reboot",
@@ -152,22 +149,21 @@ def run_qemu(suite, recipe, binary):
             "-append", "modules=loop,squashfs,sd-mod,usb-storage quiet console=ttyS0,115200",
         )
         try:
-            with subprocess.Popen(args, cwd=scratch, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT) as machine:
-                try:
-                    read_until(machine.stdout, re.compile(rb"localhost login:"), deadline, 2**16)
-                    send(machine, "root")
-                    read_until(machine.stdout, re.compile(rb"localhost:~#"), deadline, 2**16)
-                    send(machine, "stty -echo")
-                    read_until(machine.stdout, re.compile(rb"localhost:~#"), deadline, 2**16)
-                    send(machine, guest_command(suite, http.server_port))
-                    output, (status,) = read_until(machine.stdout, re.compile(DONE), deadline, MAX_STREAM + 2**16)
-                finally:
-                    machine.kill()
-                    machine.wait()
+            with defer_stop():
+                server.start()
+            with process_group(args, cwd=scratch, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT) as machine:
+                read_until(machine.stdout, re.compile(rb"localhost login:"), deadline, 2**16)
+                send(machine, "root")
+                read_until(machine.stdout, re.compile(rb"localhost:~#"), deadline, 2**16)
+                send(machine, "stty -echo")
+                read_until(machine.stdout, re.compile(rb"localhost:~#"), deadline, 2**16)
+                send(machine, guest_command(suite, http.server_port))
+                output, (status,) = read_until(machine.stdout, re.compile(DONE), deadline, MAX_STREAM + 2**16)
         finally:
-            http.shutdown()
-            server.join()
+            if server.ident is not None:
+                http.shutdown()
+                server.join()
 
     if status == b"125":
         tail = output[-2048:].decode("ascii", errors="replace").strip()
