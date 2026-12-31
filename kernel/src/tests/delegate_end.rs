@@ -275,7 +275,7 @@ fn ended_twice(cause: Cause, second: Second) -> (Result<u64, Option<u64>>, Threa
     let end = match p.end() {
         UserReturn::Exited(code) => Ok(code),
         UserReturn::Fault(fault) => Err(fault.address),
-        UserReturn::Ended => Err(None),
+        UserReturn::Ended | UserReturn::FaultPortClosed => Err(None),
     };
     let thread = process::thread_end(record).expect("a thread");
     process::close(record).expect("close");
@@ -1823,7 +1823,7 @@ fn wide_process(c: &mut Checks) {
     let created = with_objects(|arena, _| {
         process::with_handles_taken(arena, parent_id, |arena, handles| {
             process::EmptyProcess::check_room(arena, handles)?;
-            Ok::<_, AxiomError>(process.publish(arena, handles))
+            Ok::<_, AxiomError>(process.publish((arena, handles), None))
         })
     })
     .expect("publish the wide process");

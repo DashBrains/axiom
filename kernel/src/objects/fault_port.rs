@@ -10,7 +10,9 @@ use ::fault_port::{
 };
 use ::wait_set::Watchers;
 use abi::conditions::Conditions;
-use abi::fault::{ADDRESS_VALID, EVENT_FAULT, FaultReport};
+use abi::fault::{
+    ADDRESS_VALID, EVENT_FAULT, EVENT_START, EVENT_SYSCALL, FaultReport, PROCESS_FOREIGN,
+};
 use abi::{AxiomError, Rights};
 use alloc::boxed::Box;
 use object_arena::ObjectId;
@@ -22,8 +24,8 @@ use super::{
 };
 use crate::arch::user::UserFault;
 use crate::memory::heap;
-use crate::process::{self, FaultDiagnostic};
-use crate::scheduler::{self, Block, ThreadSet};
+use crate::process::{self, FaultDiagnostic, UserReturn};
+use crate::scheduler::{self, Block, ThreadEnd, ThreadSet};
 use crate::synchronization::{Lock, LockName};
 
 /// The receiver never travels. Its original process determines whether this
@@ -65,12 +67,22 @@ impl Port {
     }
 }
 
+/// What caused a thread to stop at a fault port. Shares storage with `UserFault`
+/// so [`Saved`] stays within its 256-byte budget.
+#[derive(Clone, Copy)]
+enum StopEvent {
+    None,
+    Fault(UserFault),
+    Syscall { detail: u64, instruction: u64 },
+    Start,
+}
+
 /// Reserved when the thread is created. The report's ticket and labels are
 /// assembled at delivery from the owning records.
 pub(crate) struct Saved {
     record: Option<ThreadRecord>,
     registers: Registers,
-    fault: Option<UserFault>,
+    event: StopEvent,
 }
 
 const _: () = assert!(size_of::<Saved>() <= 256);
@@ -84,7 +96,7 @@ impl Saved {
             [Self {
                 record: None,
                 registers: Registers::default(),
-                fault: None,
+                event: StopEvent::None,
             }],
         ))
     }
@@ -239,12 +251,39 @@ fn process_is_live(arena: &ObjectArena, id: ObjectId) -> bool {
         .is_ok_and(|process| matches!(process.state, ProcessState::Ready | ProcessState::Running))
 }
 
+pub(crate) fn is_open(arena: &ObjectArena, id: ObjectId) -> bool {
+    arena
+        .get(id)
+        .is_ok_and(|object| matches!(object, Object::FaultPort(_)))
+        && ::fault_port::is_open(arena, port_id(id))
+}
+
 pub(crate) fn is_readable(arena: &ObjectArena, id: ObjectId) -> bool {
     ::fault_port::is_readable(arena, port_id(id))
 }
 
+/// Registers a newly published foreign process on the open port `port_obj` and
+/// returns its serving process.
+pub(crate) fn create_foreign(
+    arena: &mut ObjectArena,
+    process: ObjectId,
+    port_obj: ObjectId,
+) -> ObjectId {
+    let server = port(arena, port_obj)
+        .unwrap_or_else(|| panic!("a checked fault port disappeared during publication"))
+        .receiver;
+    ::fault_port::create_foreign(arena, process_id(process), port_id(port_obj));
+    server
+}
+
 fn live_binding(arena: &ObjectArena, bound: Option<PortId>) -> bool {
     bound.is_some_and(|id| arena.port(id).is_some() && ::fault_port::is_open(arena, id))
+}
+
+/// Whether `process`'s bound fault port is still open.
+pub(crate) fn has_live_binding(arena: &ObjectArena, process: ObjectId) -> bool {
+    process::process_ref(arena, process)
+        .is_ok_and(|record| live_binding(arena, record.fault_binding))
 }
 
 #[derive(Clone, Copy)]
@@ -264,7 +303,11 @@ impl Target {
             Self::Process(id) => (id, process::process_ref(arena, id)?.fault_binding),
             Self::Thread(id) => {
                 let thread = process::thread_ref(arena, id)?;
-                if matches!(thread.state, ThreadLife::Stopped(_)) {
+                if matches!(thread.state, ThreadLife::Stopped(_))
+                    || (thread.is_foreign
+                        && thread.state == ThreadLife::Live
+                        && scheduler::is_slot_marked(thread.slot))
+                {
                     return Err(AxiomError::NotFound);
                 }
                 (thread.process, thread.fault_binding)
@@ -272,6 +315,9 @@ impl Target {
         };
         if !process_is_live(arena, owner) {
             return Err(AxiomError::NotFound);
+        }
+        if process::process_ref(arena, owner)?.is_foreign {
+            return Err(AxiomError::Unsupported);
         }
         if let Some(new) = replacement {
             if !::fault_port::is_open(arena, new) {
@@ -322,6 +368,30 @@ fn route(arena: &ObjectArena, id: ThreadId) -> ([Option<PortId>; 2], Option<Port
 /// Records the fault and parks on the thread's kernel stack. Only the thread
 /// that owns the frame reads the answer to apply it there.
 pub(crate) fn report(fault: UserFault, registers: &mut Registers) -> bool {
+    report_event(StopEvent::Fault(fault), registers)
+}
+
+/// Records a foreign system call and parks until the serving process answers.
+pub(crate) fn report_syscall(detail: u64, instruction: u64, registers: &mut Registers) -> bool {
+    report_event(
+        StopEvent::Syscall {
+            detail,
+            instruction,
+        },
+        registers,
+    )
+}
+
+/// Records a foreign thread's initial start event before its first return to
+/// user mode.
+pub(crate) fn report_start(registers: &mut Registers) -> bool {
+    report_event(StopEvent::Start, registers)
+}
+
+fn report_event(event: StopEvent, registers: &mut Registers) -> bool {
+    #[cfg(feature = "test-tickets")]
+    crate::tests::hooks::before_fault_report();
+
     let id = thread_id(scheduler::current_thread());
     let mut first = true;
     let mut diagnostic = None;
@@ -329,7 +399,7 @@ pub(crate) fn report(fault: UserFault, registers: &mut Registers) -> bool {
         if first {
             first = false;
             let saved = saved_mut(arena, id);
-            saved.fault = Some(fault);
+            saved.event = event;
             saved.registers = *registers;
 
             let (ports, skip) = route(arena, id);
@@ -341,36 +411,45 @@ pub(crate) fn report(fault: UserFault, registers: &mut Registers) -> bool {
                     skip,
                 },
             );
-            diagnostic = apply_stop(arena, id, stopped);
-            if diagnostic.is_some() {
-                return Ok(());
+            if let StopOutcome::Ended(found) = apply_stop(arena, id, stopped) {
+                diagnostic = found;
+                return Ok(false);
             }
         }
 
         let saved = saved(arena, id);
         if saved.record().standing_at().is_none() {
             *registers = saved.registers;
-            return Ok(());
+            return Ok(true);
         }
 
         wait.register(arena, (thread_object(id), Event::FaultResume));
         Err(Pause::Park(Block::FaultPort { deadline: NEVER }))
     });
 
-    match result {
-        Ok(()) => {
+    let resumed = match result {
+        Ok(resumed) => {
             if let Some(diagnostic) = diagnostic {
                 diagnostic.write();
-                return false;
             }
-            true
+            resumed
         }
         Err(CallError::Ended) => false,
         Err(CallError::Failed(error)) => panic!("a fault wait failed: {error:?}"),
+    };
+    #[cfg(any(feature = "test-tickets", feature = "test-tickets-negative"))]
+    if !resumed {
+        crate::tests::hooks::pause_fault_exit();
     }
+    resumed
 }
 
-fn apply_stop(arena: &mut ObjectArena, id: ThreadId, stopped: Stopped) -> Option<FaultDiagnostic> {
+enum StopOutcome {
+    Waiting,
+    Ended(Option<FaultDiagnostic>),
+}
+
+fn apply_stop(arena: &mut ObjectArena, id: ThreadId, stopped: Stopped) -> StopOutcome {
     match stopped {
         Stopped::Wait {
             port,
@@ -380,15 +459,23 @@ fn apply_stop(arena: &mut ObjectArena, id: ThreadId, stopped: Stopped) -> Option
             if became_readable {
                 conditions::changed(arena, object(port.get()), Conditions::READABLE);
             }
-            None
+            StopOutcome::Waiting
         }
         Stopped::End(EndReason::Faulted) => {
-            let fault = saved(arena, id)
-                .fault
-                .unwrap_or_else(|| panic!("a stopped native thread has no fault"));
-            process::end_fault(arena, thread_object(id), fault)
+            let StopEvent::Fault(fault) = saved(arena, id).event else {
+                panic!("a stopped native thread has no fault");
+            };
+            StopOutcome::Ended(process::end_fault(arena, thread_object(id), fault))
         }
-        Stopped::End(EndReason::PortClosed) => panic!("a native fault has a foreign process"),
+        Stopped::End(EndReason::PortClosed) => {
+            let owner = saved(arena, id).owner();
+            process::end(
+                arena,
+                owner,
+                ProcessState::Finished(UserReturn::FaultPortClosed),
+            );
+            StopOutcome::Ended(None)
+        }
     }
 }
 
@@ -402,7 +489,10 @@ pub(crate) fn move_outward(arena: &mut ObjectArena, id: ThreadId) -> Option<Faul
             skip,
         },
     );
-    apply_stop(arena, id, stopped)
+    match apply_stop(arena, id, stopped) {
+        StopOutcome::Waiting => None,
+        StopOutcome::Ended(diagnostic) => diagnostic,
+    }
 }
 
 fn move_threads(arena: &mut ObjectArena, id: ProcessId, at: At) -> Option<FaultDiagnostic> {
@@ -422,6 +512,35 @@ pub(crate) fn resume(arena: &mut ObjectArena, id: ThreadId, registers: Option<&R
     wait::wake(arena, (thread_object(id), Event::FaultResume));
 }
 
+/// Ends one foreign thread with exit code 0. If no other live, unmarked thread
+/// remains in the process, ends the process with reason 1 and code 0 in the
+/// same hold.
+pub(crate) fn end_thread(arena: &mut ObjectArena, id: ThreadId) {
+    let thread_obj = thread_object(id);
+    let (owner, slot) = {
+        let thread = process::thread_ref(arena, thread_obj)
+            .unwrap_or_else(|_| panic!("an answered foreign thread lost its object"));
+        (thread.process, thread.slot)
+    };
+    ::fault_port::end_thread(arena, id);
+    scheduler::mark(slot, ThreadEnd::Exited(0));
+    wait::wake(arena, (thread_obj, Event::FaultResume));
+
+    let has_other_live = process::process_ref(arena, owner)
+        .ok()
+        .is_some_and(|process| {
+            process.threads.iter().flatten().any(|&other| {
+                other != thread_obj
+                    && process::thread_ref(arena, other).is_ok_and(|thread| {
+                        thread.state == ThreadLife::Live && !scheduler::is_slot_marked(thread.slot)
+                    })
+            })
+        });
+    if !has_other_live {
+        process::end(arena, owner, ProcessState::Finished(UserReturn::Exited(0)));
+    }
+}
+
 /// The actual delivery, after the caller checked that its destinations can be
 /// written in this hold. An empty port changes what the caller's faults skip.
 pub(crate) fn receive(
@@ -437,34 +556,59 @@ pub(crate) fn receive(
         Delivery::Deliver { thread, ticket } => {
             remember_receiver(arena, port);
             let saved = saved(arena, thread);
-            let fault = saved
-                .fault
-                .unwrap_or_else(|| panic!("a delivery has no fault"))
-                .exit_fault();
+            let event = saved.event;
+            let registers = saved.registers;
             let owner = saved.owner();
             let process = process::process_ref(arena, owner)
                 .unwrap_or_else(|_| panic!("a delivered fault lost its process"));
             let thread = process::thread_ref(arena, thread_object(thread))
                 .unwrap_or_else(|_| panic!("a delivered fault lost its thread"));
-            let report = FaultReport {
+            let mut report = FaultReport {
                 ticket: ticket.get(),
                 process: process.label,
                 thread: thread.label,
-                address: fault.address.unwrap_or(0),
-                instruction: fault.instruction,
-                detail: fault.detail,
-                event: EVENT_FAULT,
-                class: fault.class,
-                cause: fault.cause,
-                access: fault.access,
-                flags: if fault.address.is_some() {
-                    ADDRESS_VALID
+                address: 0,
+                instruction: 0,
+                detail: 0,
+                event: 0,
+                class: 0,
+                cause: 0,
+                access: 0,
+                flags: if thread.is_foreign {
+                    PROCESS_FOREIGN
                 } else {
                     0
                 },
                 reserved: 0,
             };
-            Ok((report, saved.registers))
+            match event {
+                StopEvent::Fault(fault) => {
+                    let fault = fault.exit_fault();
+                    report.event = EVENT_FAULT;
+                    report.address = fault.address.unwrap_or(0);
+                    report.instruction = fault.instruction;
+                    report.detail = fault.detail;
+                    report.class = fault.class;
+                    report.cause = fault.cause;
+                    report.access = fault.access;
+                    if fault.address.is_some() {
+                        report.flags |= ADDRESS_VALID;
+                    }
+                }
+                StopEvent::Syscall {
+                    detail,
+                    instruction,
+                } => {
+                    report.event = EVENT_SYSCALL;
+                    report.instruction = instruction;
+                    report.detail = detail;
+                }
+                StopEvent::Start => {
+                    report.event = EVENT_START;
+                }
+                StopEvent::None => panic!("a delivery has no event"),
+            }
+            Ok((report, registers))
         }
     }
 }
@@ -548,6 +692,14 @@ pub(super) fn step(arena: &mut ObjectArena) -> Option<(Released, Option<FaultDia
             conditions::changed(arena, id, Conditions::CLOSED);
             Some((release_object(arena, id, None), None))
         }
-        Step::EndProcess(_) => panic!("a native port serves a foreign process"),
+        Step::EndProcess(process) => {
+            process::end(
+                arena,
+                object(process.get()),
+                ProcessState::Finished(UserReturn::FaultPortClosed),
+            );
+            enqueue(arena, id);
+            Some((Released::NOTHING, None))
+        }
     }
 }

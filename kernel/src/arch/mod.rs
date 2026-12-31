@@ -13,9 +13,9 @@
 //! | `scheduler::charge_tick`, then `scheduler::preempt` | Timer IRQ that interrupted user code | IRQs masked, IRQ acknowledged |
 //! | `console::receive_interrupt` for kernel input, or count and signal the serial source for driver input, then wake the kernel thread and one idle CPU | Serial IRQ on the boot CPU | IRQs masked |
 //! | `scheduler::task::wake`, then `scheduler::wake_one_cpu` | Bound device message IRQ | IRQs masked |
-//! | `syscall::handle` | System call from user mode, once its registers are saved | IRQs enabled, on the thread's kernel stack |
+//! | `syscall::handle` | Native system call from user mode, once its registers are saved | IRQs enabled, on the thread's kernel stack |
 //! | `process::page_fault` | Page fault taken in user mode | IRQs enabled, on the thread's kernel stack |
-//! | `objects::fault_port::report` | A user fault that paging could not resolve, or any other user exception | IRQs enabled, on the thread's kernel stack |
+//! | `objects::fault_port::report`, `report_syscall`, `report_start` | A user fault, a foreign system call, or a foreign thread's first turn | IRQs enabled, on the thread's kernel stack |
 //! | `process::contain_fault` | A return to user mode that the CPU refuses | IRQs enabled, no lock held |
 //! | `scheduler::begin_first_turn` | First code of a new thread, on its stack | IRQs masked, no lock held |
 //! | `scheduler::stop_if_marked` | Every entry to user mode, also the first one, directly before it, and a refused one | IRQs masked, no lock held |

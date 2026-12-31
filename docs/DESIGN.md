@@ -864,7 +864,10 @@ The receiver can repair the cause and resume the thread, or pass the report
 outward. Each delivery gets its own ticket. Closing the receiver or ending
 its process invalidates those tickets. The reaper moves pending and delivered
 reports onward, one process per hold. An unhandled fault ends the faulting
-process. Native programs have no Unix signals.
+process. Native programs have no Unix signals. ABI 1.24 adds foreign processes
+on x86-64 with wide address spaces, empty handle tables, start reports,
+`int 0x80` system call forwarding, and action 3 to end a foreign thread. The
+`syscall` entry, ticketed memory copies, and `fault_stop` remain planned.
 [Exceptions and foreign execution](adr/0050-exceptions-and-foreign-execution.md)
 
 ### Jobs and quotas
@@ -949,8 +952,8 @@ demand-backed pages.
 
 An address space owns immutable address limits and describes the mappings
 visible to a process. A native program gets the 1 GiB window. The larger
-x86-64 range begins at `0x10000` and ends one page below 2^46. Test kernels
-can create a space with those bounds. A handle names the target's limits for
+x86-64 range begins at `0x10000` and ends one page below 2^46. Foreign
+processes and wide test spaces use those bounds. A handle names the target's limits for
 mapping and queries. User copies use the limits of the process that owns the
 buffer.
 
@@ -1436,8 +1439,10 @@ reads the program's state, does the work, and resumes it. The service's
 handlers do not depend on how calls reach them. If measurements ask for it, a
 faster route inside the same process can replace forwarding without rewriting
 them. The reports use the fault ports and tickets of [ADR
-0050](adr/0050-exceptions-and-foreign-execution.md#foreign-execution), which
-are not built yet.
+0050](adr/0050-exceptions-and-foreign-execution.md#foreign-execution). ABI 1.24
+builds foreign processes with `int 0x80` forwarding, start reports, and action 3
+on x86-64; the `syscall` entry, ticketed memory copies, and `fault_stop` remain
+planned.
 
 Only an authorized launcher can put a process in Linux mode. Nothing written
 inside an executable file can select it.

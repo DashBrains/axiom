@@ -657,7 +657,7 @@ the `abi`/`handle-table` host tests check these rules.
 
 - **U1. The address space owns its immutable user limits.**
   - The native window is `[0x0000_0080_0000_0000, 0x0000_0080_4000_0000)`, all
-    in level-4 entry 1. An x86-64 test space can use
+    in level-4 entry 1. Foreign processes and x86-64 wide test spaces use
     `[0x10000, 0x3fff_ffff_f000)`. Addresses below `0x10000` and the last
     page below 2^46 are unmappable.
   - User pages exist only in address spaces. Their private page tables map
@@ -712,8 +712,12 @@ the `abi`/`handle-table` host tests check these rules.
   and `rsi`, and every other general register is 0. The entry and stack use the
   target's address limits. The entry lies in that range, and the aligned stack
   may end at its upper limit. The thread pointer must be below that limit.
-  The kernel checks the addresses without requiring mappings there. The vector registers have their initial
-  state (I7). IOPL stays zero. Each CPU has a TSS bitmap with an all-ones closing
+  The kernel checks the addresses without requiring mappings there. A foreign
+  thread starts with `thread_start` pointer 0, skips native stack preparation,
+  reports a start event with zero general registers, `RFLAGS = 0x202`, zero
+  segment bases, and initial vector state, and enters ring 3 through the same
+  `iretq` once its serving process answers with checked registers. The vector
+  registers have their initial state (I7). IOPL stays zero. Each CPU has a TSS bitmap with an all-ones closing
   byte inside the TSS limit. The bitmap offset is past that limit when no range is
   open. When a range is open, the bitmap denies every port outside the running
   process's granted ranges. A switch closes the old process's ranges before the next
@@ -739,6 +743,10 @@ the `abi`/`handle-table` host tests check these rules.
   `threads-negative` case checks each row and which of two rows wins. ADR 0063
   specifies `process_create`, `process_install`, `process_end`, `process_exit_info`, and the additional
   target and name checks for thread calls. `delegate-negative` checks their order.
+  On `int 0x80`, the kernel checks the thread's foreign mark before reading any
+  syscall number, so a foreign thread never reaches native dispatch and reports
+  a system call event instead. `tickets` and `tickets-negative` check foreign
+  creation, traps, and refusal order.
   The calls for devices are in ADR 0060, and `udev-negative` checks them. Those of the two calls for
   a word are in ADR 0061, and `futex` checks them. `object_wait` has the other exception.
   The conditions decide which right it needs and whether the object supports them, so
@@ -951,8 +959,8 @@ and `handles` QEMU cases check these rules.
     even if other handles keep the endpoint alive (X2).
 
   A process is not destroyed this way. The reaper takes it apart in steps, and
-  each step ends with at most one release outside the lock (O7). Its 344-byte
-  record and its handle table of 3 KiB lie on the kernel heap. Whoever drops the last
+  each step ends with at most one release outside the lock (O7). Its 448-byte
+  record and its handle table of 3 KiB (empty for foreign processes) lie on the kernel heap. Whoever drops the last
   reference frees them under the lock (A6). That is the reaper after its last step, or
   the last handle if it closes later. The thread object owns a heap record as well.
   A separate 248-byte fault record goes back with the kernel stack slot, even
@@ -1043,7 +1051,9 @@ and `handles` QEMU cases check these rules.
     and the claim to the console goes with the last one that can read it. Then the
     reaper detaches the mappings and page tables and releases the process's reference
     to the address space. It frees the memory outside `OBJECTS`. The address space
-    stays empty with its limits if a handle or a change holds it. Then the process
+    stays empty with its limits if a handle or a change holds it. If the process served
+    foreign children, it waits off the reaper queue until its last foreign child settles
+    and re-enqueues it. Then the process
     is settled, and those who wait for it wake.
   - A settled process keeps its exit record, label, name, and whether its first thread started.
     It is gone when no handle is left and every process that it dropped is gone.
@@ -1061,8 +1071,9 @@ and `handles` QEMU cases check these rules.
     queues and remembers the next queue across ticks. A process waits before
     closing its handles and before settling until its queued wait sets finish
     closing. One fault-port step moves at most 16 stopped threads of one
-    process and puts the port at the tail. A later step signals closed when the
-    port has no reports and releases the reaper's reference.
+    native process or ends one foreign process with reason 5, and puts the port
+    at the tail. A later step signals closed when the
+    port has no reports or foreign processes and releases the reaper's reference.
   - It looks at the tick between two steps, and lets user threads run after each
     tick. These steps can take longer than a tick: the last close of a file that
     has to be written, and the release of an address space's pages or of a large memory
@@ -1087,7 +1098,7 @@ and `handles` QEMU cases check these rules.
     reference in each hold, until the tick count has changed (D14). A reset waiting for a
     device yields between steps. A reaper step waiting for the disk turn delays device work
     and the settling of processes until the disk turn is granted and the step finishes.
-  - Checked by the `delegate-end`, `last-close`, and `stop` cases, beside a device
+  - Checked by the `delegate-end`, `last-close`, `stop`, and `tickets` cases, beside a device
     by `udev-reset`, as the driver of one by `udev-stop`, and with wait sets by `waitset`.
 - **O8. A thread takes a slot until it has stopped, and an object while it is
   named.** At most 32 user threads exist, and 16 in one process
@@ -1110,9 +1121,12 @@ and `handles` QEMU cases check these rules.
   - The first thread has no special role. It can leave while others go on, and it
     can be waited for through a handle of `thread_self`.
   - A handle to a thread has no `TRANSFER`. It stays in the table that created
-    or copied it. No message and no grant carries it. No call ends one thread of a process from
-    outside.
-  - Checked by the `threads`, `threads-negative`, and `delegate-negative` cases.
+    or copied it. No message and no grant carries it. No call ends one native thread of a process from
+    outside. A serving process ends a stopped foreign thread with `fault_answer` action 3,
+    and ending the last live foreign thread ends its process with reason 1 and code 0 in
+    the same hold.
+  - Checked by the `threads`, `threads-negative`, `delegate-negative`, `tickets`, and
+    `tickets-negative` cases.
 
 ## Memory objects and address spaces
 

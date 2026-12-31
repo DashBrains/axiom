@@ -43,6 +43,8 @@ mod block;
     feature = "test-user-negative",
     feature = "test-cpu-data",
     feature = "test-exceptions",
+    feature = "test-tickets",
+    feature = "test-tickets-negative",
     feature = "thread-hooks"
 ))]
 mod checks;
@@ -84,7 +86,9 @@ pub(crate) mod delegate_spawn;
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-delegate-negative",
-    feature = "test-exceptions"
+    feature = "test-exceptions",
+    feature = "test-tickets",
+    feature = "test-tickets-negative"
 ))]
 mod delegated;
 #[cfg(feature = "test-device-reset")]
@@ -184,6 +188,8 @@ mod memory;
     feature = "test-route",
     feature = "test-tcp",
     feature = "test-exceptions",
+    feature = "test-tickets",
+    feature = "test-tickets-negative",
     feature = "test-msg",
     feature = "test-msg-negative",
     feature = "test-msg-call",
@@ -307,6 +313,10 @@ mod threads;
 mod threads_beside;
 #[cfg(feature = "test-threads-negative")]
 mod threads_negative;
+#[cfg(feature = "test-tickets")]
+mod tickets;
+#[cfg(feature = "test-tickets-negative")]
+mod tickets_negative;
 #[cfg(feature = "test-timer")]
 mod timer;
 #[cfg(feature = "test-timers")]
@@ -539,6 +549,8 @@ const _: () = match SELECTED_CASES {
     feature = "test-cpu-data",
     feature = "test-cpu-start",
     feature = "test-exceptions",
+    feature = "test-tickets",
+    feature = "test-tickets-negative",
     feature = "test-smp-lock",
     feature = "test-smp-unmap"
 ))]
@@ -722,6 +734,10 @@ fn run_selected_case(acpi_root: Option<u64>) {
     arch::test_cpu_start_no_frame();
     #[cfg(feature = "test-exceptions")]
     exceptions::run();
+    #[cfg(feature = "test-tickets")]
+    tickets::run();
+    #[cfg(feature = "test-tickets-negative")]
+    tickets_negative::run();
     #[cfg(feature = "test-smp-files")]
     smp_files::run();
     #[cfg(feature = "test-smp-holds")]

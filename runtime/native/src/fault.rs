@@ -1,7 +1,8 @@
-//! Receiving and answering native user faults (ADR 0050).
+//! Receiving and answering user faults, foreign starts, and foreign system
+//! calls (ADR 0050).
 
 use abi::arch::x86_64::Registers;
-use abi::fault::{FaultAnswer, FaultReport, PASS, RESUME};
+use abi::fault::{END_THREAD, FaultAnswer, FaultReport, PASS, RESUME};
 use abi::{AxiomError, syscall as numbers};
 
 use crate::{OwnedHandle, address, address_mut, handle_from, raw, syscall};
@@ -22,8 +23,9 @@ pub fn fault_port_create() -> Result<OwnedHandle, AxiomError> {
 /// # Errors
 ///
 /// `InvalidHandle`, `WrongKind`, or `AccessDenied` for a bad handle.
-/// `NotFound` if the target ended, `PeerClosed` if the port closed, or
-/// `AlreadyExists` if the target has a live binding.
+/// `NotFound` if the target ended, `Unsupported` if the target is a foreign
+/// process or thread, `PeerClosed` if the port closed, or `AlreadyExists` if
+/// the target has a live binding.
 pub fn fault_bind(
     target: Option<&OwnedHandle>,
     port: Option<&OwnedHandle>,
@@ -74,8 +76,10 @@ pub fn fault_receive(
 pub enum FaultAction<'a> {
     /// Resumes the thread, optionally replacing its saved registers.
     Resume(Option<&'a Registers>),
-    /// Sends the fault to the next binding outward.
+    /// Sends the fault to the next binding outward (native threads only).
     Pass,
+    /// Ends this thread (foreign threads only).
+    EndThread,
 }
 
 /// Answers a delivered report.
@@ -83,8 +87,9 @@ pub enum FaultAction<'a> {
 /// # Errors
 ///
 /// `InvalidHandle`, `WrongKind`, or `AccessDenied` for a bad receiver.
-/// `NotFound` if this port has no such ticket, or `InvalidArgument` if
-/// the proposed registers are outside the thread's address limits.
+/// `NotFound` if this port has no such ticket, `Unsupported` if the action
+/// does not apply to the thread's mode, or `InvalidArgument` if the proposed
+/// registers are outside the thread's address limits.
 pub fn fault_answer(
     port: &OwnedHandle,
     ticket: u64,
@@ -93,6 +98,7 @@ pub fn fault_answer(
     let (action, registers) = match action {
         FaultAction::Resume(registers) => (RESUME, registers.copied().map(Registers::encode)),
         FaultAction::Pass => (PASS, None),
+        FaultAction::EndThread => (END_THREAD, None),
     };
     let answer = FaultAnswer {
         ticket,

@@ -20,7 +20,8 @@ also fixes the exit record and the error `AuditUnavailable`.
 | The [x86-64 entry](#the-x86-64-entry) with rules E1, E2, E5, E7 to E10, and E12, without the `syscall` entry, the request of `fault_stop`, and the work on ports | Decided here and built. The case `exceptions` checks it. |
 | Fault ports for native threads and processes, reports, tickets, and the readable and closed conditions | Built on x86-64 in ABI 1.22. |
 | Address spaces with their own bounds and table charge | Built for x86-64 test kernels. The native ABI still uses its 1 GiB window. |
-| Foreign processes, their memory, stop requests, and the `syscall` entry | Decided here. The [order of work](#order-of-work) has the steps. |
+| Foreign processes with `int 0x80`, start reports, and answer 3 | Built on x86-64 in ABI 1.24. `syscall` stays an invalid instruction. |
+| Foreign memory copies, stop requests, and the `syscall` entry | Decided here. The [order of work](#order-of-work) has the remaining steps. |
 | `process_exit_info` | Built in ABI 1.20 with [ADR 0063](0063-delegated-process-control.md). |
 | Fault ports for jobs, causes 4 and 5, the policy for foreign execution. Guards on ports and bindings, `Revoked` | Later, with jobs and quotas ([ADR 0048](0048-jobs-and-quotas.md)), and with revocation domains ([ADR 0049](0049-revocation-domains.md)) |
 | `AuditUnavailable` | Later, with the audit service ([ADR 0053](0053-event-log-and-audit.md)) |
@@ -143,7 +144,9 @@ have a number, so that no ticket becomes good again when the same port is bound 
 
 **When a process ends**, its ports count as closed from that hold, because each use looks at the
 state of the receiver's process too. The reaper marks them before step 3 of [the
-end](0063-delegated-process-control.md#the-end-of-a-process). **The process settles only after each
+end](0063-delegated-process-control.md#the-end-of-a-process). When a live foreign process then ends
+in teardown after its fault port has already closed, reason 5 wins over reason 3, while any reason
+recorded earlier stays. **The process settles only after each
 foreign process that was created on its ports has settled.** So a new instance of a service that waits
 for this never meets a running program of the old one. "Ended" would be too early, because a thread on
 another CPU can still run then.
@@ -406,12 +409,9 @@ calls of ADR 0045. If somebody else creates the process, that one also creates a
 thread, and then sends both handles. A process that has not started does not travel (ADR 0063). The
 program stands at its start report meanwhile, and the service answers when it has mapped it.
 
-The x86-64 kernel can already create an address space with those limits in
-test images. Native creation keeps the 1 GiB window. The range belongs to the
-address space, so a creator can map or query it through its handle, while any
-buffers it passes still belong to its own space. Test threads can start with
-code and stack outside the native window. Foreign process creation and trap
-routing are later work.
+On x86-64, foreign process creation, wide ranges, start reports, `int 0x80`
+forwarding, action 3, and serving-process settlement are built in ABI 1.24.
+The `syscall` entry, ticketed memory copies, and `fault_stop` are later work.
 
 ### Threads
 
@@ -741,7 +741,7 @@ Every case passes after each step, and each step is right without the later ones
 | 2, built | Rules E1, E2, E5, E7 to E10, and E12: one frame, one return to ring 3, the third emergency stack, the breakpoint gate with 13 in the old `wait`, and one function that sets the registers of E7 on a CPU. The case `exceptions` with its rows without a port. It reads class, address, and vector from the kernel's own record. | ADR 0062 step 2 | New `arch/x86_64/entry.rs`, `interrupts.rs`, `user.rs`, `gdt.rs`, `testing/`, `scheduler/mod.rs`, new `tests/exceptions.rs`, `user_negative.rs` | ADR 0061 step 8, and ADR 0063 steps 3 and 4b. The other steps of ADR 0062, and steps 2b to 6 of ADR 0060, share `arch/x86_64/` or the scheduler. ADR 0063 steps 1b and 4a share `user.rs`. |
 | 3, built | Ports, 112 to 115, both conditions, bindings to threads and processes, the way outward, the port that a fault skips, the base of `gs`, cause and access of a fault, and the checks of `ExitInfo` | 1, 2; ADR 0063 step 4a | `protocols/kernel-abi/`, `runtime/native/`, `kernel/object-arena/`, `memory/heap.rs`, new `objects/fault_port.rs`, `objects/conditions.rs`, `objects/mod.rs`, `wait.rs`, `reaper.rs`, `process/mod.rs`, `scheduler/mod.rs`, new `syscall/fault.rs`, `syscall/mod.rs`, `object_wait.rs`, `syscall/wait_set.rs`, `messages.rs`, `handles.rs`, `arch/x86_64/vector.rs`, `user.rs`, `tests/exceptions.rs`, `tests/fault_negative.rs`, a program in `tests/kernel/`, `Cargo.toml`, `tools/build-image.sh` | ADR 0060 step 7, where one of the two merges first, because both change `Cargo.toml` and `tools/build-image.sh`. All others share the process, the waits, `arch/x86_64/`, or the interface crate. |
 | 4, built | Address spaces with a range of their own and a count of page tables. A test kernel creates one from 0x10000 to one page below 2^46. | ADR 0063 step 3 | `objects/address_space.rs`, `memory/`, `arch/x86_64/paging.rs`, `syscall/user_memory.rs`, `memory.rs`, `kernel/mapping-table/`, `tests/mem_negative.rs` | ADR 0061 steps 7 and 8, ADR 0063 step 5. ADR 0060 step 3 and ADR 0062 steps 3a and 5b share `memory/`. |
-| 5a | Foreign processes: the port in `process_create`, the permission, the mode before every number, `thread_create` and `thread_start`, the event start, faults and `int 0x80`, action 3, the end with the serving process and its count. `syscall` is still an invalid instruction. | 3, 4; ADR 0063 step 4b | `process/`, `objects/`, `syscall/process.rs`, `threads.rs`, `fault.rs`, `mod.rs`, `arch/x86_64/user.rs`, `protocols/kernel-abi/`, `runtime/native/`, new `tests/tickets.rs`, `tickets_negative.rs`, a program in `tests/kernel/`, `Cargo.toml`, `tools/programs.sh`, `tools/build-image.sh` | As step 3 |
+| 5a, built | Foreign processes: the port in `process_create`, the permission, the mode before every number, `thread_create` and `thread_start`, the event start, faults and `int 0x80`, action 3, the end with the serving process and its count. `syscall` is still an invalid instruction. | 3, 4; ADR 0063 step 4b | `process/`, `objects/`, `syscall/process.rs`, `threads.rs`, `fault.rs`, `mod.rs`, `arch/x86_64/user.rs`, `entry.rs`, `protocols/kernel-abi/`, `runtime/native/`, new `tests/tickets.rs`, `tickets_negative.rs`, binaries in `tests/kernel/threadtest/`, `kernel/Cargo.toml`, `tools/build-image.sh`, `tools/test-serial.sh` | As step 3 |
 | 5b | The `syscall` entry with a stub on each CPU, E3 in the function of step 2, and the refusal for native programs. If ADR 0062 step 5a is built, its comparison takes the equal ones. Otherwise that step does it. | 5a | `arch/x86_64/entry.rs`, `gdt.rs`, `user.rs`, `mod.rs`, `tests/tickets.rs`, `exceptions.rs` | 5c here, where the tests of one merge first, ADR 0061 steps 7 and 8, ADR 0063 step 5. Not ADR 0062 step 5a |
 | 5c | 116 and 117 | 5a | `syscall/fault.rs`, `user_memory.rs`, `protocols/kernel-abi/`, `runtime/native/`, `tests/tickets.rs`, `tickets_negative.rs` | ADR 0060 step 7, ADR 0062 step 5a |
 | 6 | `fault_stop` (118), the request in the look of E12 and in the two waits, the confirmation of one CPU, and the case `tickets-stop` | 5a, 5b; ADR 0062 step 6 | `arch/x86_64/entry.rs`, `interrupts.rs`, `user.rs`, `objects/wait.rs`, `address_space.rs`, `syscall/fault.rs`, `scheduler/mod.rs`, `objects/fault_port.rs`, `kernel/cpu-state/`, `protocols/kernel-abi/`, `runtime/native/`, new `tests/tickets_stop.rs` | ADR 0063 step 5. ADR 0063 step 6 and ADR 0062 step 7 share `tools/test-serial.sh`, so one of them merges first. |
@@ -809,9 +809,10 @@ before step 2, and the sums of the record sizes come from reading the
 kernel and the tables here. The rules of Intel were read in the manual, and
 other systems in their public pages, which were not tested.
 
-The kernel exercises native fault ports in the first and tenth boots of `exceptions` on x86-64 QEMU.
+The kernel exercises native fault ports in the first and tenth boots of `exceptions` on x86-64 QEMU,
+and foreign processes with `int 0x80` in `tickets` and `tickets-negative`.
 
-**Not checked.** The foreign execution and ARM64 parts of this decision still need their own evidence.
+**Not checked.** The `syscall` entry, `fault_memory_read`, `fault_memory_write`, `fault_stop`, real hardware, KVM, and ARM64 parts of this decision still need their own evidence.
 AMD's manual was not read again. Its statements about `sysenter` and null selectors come from earlier records. That it may save
 an address that is not canonical is concluded from the Xen advisory. The numbers of entries and
 switches are counted from the design.

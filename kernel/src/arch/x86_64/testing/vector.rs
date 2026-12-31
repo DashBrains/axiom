@@ -135,7 +135,7 @@ pub(crate) fn is_x87_error(result: UserReturn) -> bool {
             fault.class == crate::arch::FaultClass::Arithmetic
                 && fault.machine_kind() == FaultKind::X87FloatingPoint
         }
-        UserReturn::Exited(_) | UserReturn::Ended => false,
+        UserReturn::Exited(_) | UserReturn::Ended | UserReturn::FaultPortClosed => false,
     }
 }
 

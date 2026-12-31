@@ -18,7 +18,7 @@ says what exists.
 | --- | --- |
 | Version constant, program note, loader check, provisional numbers | Memory objects and mappings, Mechanisms stage |
 | Native fault ports, calls 112 to 115 | Built in ABI 1.22, see [ADR 0050](0050-exceptions-and-foreign-execution.md) |
-| Routing of a foreign program's traps, see [ADR 0050](0050-exceptions-and-foreign-execution.md) | First static Linux program, Mechanisms stage |
+| Routing of a foreign program's traps, see [ADR 0050](0050-exceptions-and-foreign-execution.md) | Foreign processes with `int 0x80`, start reports, and answer 3 are built in ABI 1.24. The `syscall` entry, ticketed memory copies, and `fault_stop` remain planned. |
 | Entry library, `console_write`, and the candidate | Kernel interface candidate, Service boundary stage |
 | New source for `time` | Move of the clock to a service, Service boundary stage |
 | Removal of the old calls, version 2.0, freeze | Kernel interface break, Service boundary stage |

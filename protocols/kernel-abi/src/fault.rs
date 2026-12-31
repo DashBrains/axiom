@@ -3,7 +3,14 @@
 use crate::record::{Reader, Writer};
 
 pub const EVENT_FAULT: u32 = 1;
+pub const EVENT_SYSCALL: u32 = 2;
+pub const EVENT_START: u32 = 3;
+pub const EVENT_STOPPED: u32 = 4;
 pub const ADDRESS_VALID: u32 = 1;
+pub const PROCESS_FOREIGN: u32 = 2;
+pub const SATISFIES_REQUEST: u32 = 4;
+pub const SYSCALL_INSTRUCTION: u64 = 0;
+pub const SYSCALL_INT80: u64 = 1;
 pub const RESUME: u32 = 1;
 pub const PASS: u32 = 2;
 pub const END_THREAD: u32 = 3;

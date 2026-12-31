@@ -495,6 +495,11 @@ pub(crate) struct Process {
     pub label: u64,
     pub name: abi::process::Name,
     pub outlives_handles: bool,
+    /// Fixed at creation. A foreign process has no handle table and reports its
+    /// traps and starts to its fault port.
+    pub is_foreign: bool,
+    /// Granted by the kernel only to named boot programs; never inherited.
+    pub can_create_foreign: bool,
     /// Threads that wait until it is settled, or until it is gone.
     pub waiters: ThreadSet,
     pub watchers: Watchers,
@@ -550,6 +555,9 @@ pub(crate) struct Thread {
     /// Its place in the kernel stack pool and in the scheduler, until it stops.
     pub slot: usize,
     pub state: ThreadLife,
+    /// Copied from the owning process at creation so checks stay the same after
+    /// the process is gone.
+    pub is_foreign: bool,
     pub label: u64,
     pub name: abi::process::Name,
     pub limits: mapping_table::Span,

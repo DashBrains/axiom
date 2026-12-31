@@ -180,7 +180,9 @@ fn reap_child(kernel: &mut Kernel) {
                 "\nusermode: terminated by {name:?} at {ip:#x}\n"
             ));
         }
-        Ok(UserReturn::Ended) => console::write_fmt(format_args!("\nusermode: ended\n")),
+        Ok(UserReturn::Ended | UserReturn::FaultPortClosed) => {
+            console::write_fmt(format_args!("\nusermode: ended\n"))
+        }
         Err(error) => console::write_fmt(format_args!("\nusermode: {error:?}\n")),
     }
     console::write_str(PROMPT);

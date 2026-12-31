@@ -264,7 +264,7 @@ faster.
 | 2 | writable | Channel | `WRITE` | The other queue has room, or the other end has no reader left. |
 | 4 | closed | Channel made by `channel_create` | `WRITE` | The other end has no reader left. |
 | | | Fault port | `WRITE` | The receiver is gone and the reaper has moved all reports away. |
-| 8 | settled | Process | `READ` | It has ended, its exit can be read, and [everyone who watches its new channels](#when-a-process-ends) has been told. Its handles and its memory are gone ([ADR 0063](0063-delegated-process-control.md)). Later also every foreign process that was created on its ports has settled ([ADR 0050](0050-exceptions-and-foreign-execution.md#when-a-port-closes)). |
+| 8 | settled | Process | `READ` | It has ended, its exit can be read, and [everyone who watches its new channels](#when-a-process-ends) has been told. Its handles and its memory are gone ([ADR 0063](0063-delegated-process-control.md)), and every foreign process created on its ports has settled ([ADR 0050](0050-exceptions-and-foreign-execution.md#when-a-port-closes)). |
 | | | Thread | `READ` | It has stopped. |
 | | | Job | `READ` | It has ended. |
 | | | Domain | `READ` | It is quiesced or stuck. |

@@ -149,7 +149,7 @@ thread names when an unhandled fault ends the process.
 
 ### Fault-port cases
 
-Run `tools/test-serial.sh exceptions` to exercise the fault
+Run `tools/test-serial.sh exceptions` to exercise the native fault
 calls in ring 3. The first boot of `exceptions` runs a program with a handler
 that maps 16 pages of a stopped thread's stack. The thread retries each
 store with its general registers, flags, segment bases, and vector register
@@ -168,6 +168,37 @@ that spans 64 KiB, and ends the creator after each call and between groups of a
 source mapping. It checks that an opted-in running child can still answer a third
 process. `cargo test -p process-builder` checks the ELF plan, validation order,
 and how the record fits in memory.
+
+Run `tools/test-serial.sh tickets tickets-negative` to exercise foreign
+processes in ABI 1.24. `tickets` runs ring-3 programs (`foreign-service` and
+`foreign-launcher`, binaries of `user-threadtest`) to serve a foreign child's
+start, 100 `int 0x80` system calls, a page fault, vector and base preservation,
+a second thread in the running child, a second child started from the first's
+registers, and separate launcher-to-service handoff. It also checks server
+death across six lifecycle stages, a closed port with a held reaper, a server
+waiting for a held foreign child with zero reaper steps, server or port closure
+between the two holds of `process_create`, server chains, `OUTLIVE_HANDLES`,
+legacy `wait` reason 5, and a version 1.0 caller. `tickets-negative` checks
+permission inheritance and port refusals, empty handle tables and refusal order
+for `process_install`, `fault_bind`, `thread_start`, and `fault_answer`, wide
+foreign address limits and the 515-table budget, and the trap matrix across
+`syscall`, `int 0x80`, `sysenter`, `int3`, `int1`, another `int`, and a far
+call in both foreign and native processes with `TF`, `NT`, `AC`, and `DF` set,
+after `mov ss`, and from the last mapped bytes.
+
+Measured on x86-64 QEMU 11.1.2 for the foreign-process paths in `tickets`
+(16,384-byte kernel stack):
+
+| Path | Debug stack bytes with debug info | Release stack bytes |
+| --- | ---: | ---: |
+| `process_create` (foreign) | 9,720 | 2,416 |
+| `thread_create` (foreign) | 10,168 | 2,064 |
+| `thread_start` (foreign) | 9,312 | 2,072 |
+| `report_start` | 4,968 | 1,968 |
+| `report_syscall` (`int 0x80`) | 5,224 | 1,984 |
+| `report` (foreign fault) | 5,816 | 2,320 |
+| `fault_receive` | 9,928 | 2,384 |
+| `fault_answer` | 11,080 | 3,024 |
 
 ### Wide address-space checks
 
@@ -891,7 +922,8 @@ These notes cover the implementation through 0.8.0. The
   double fault, or a debug trap at its return.
 - QEMU 8.2.2, which Ubuntu 24.04 has, takes `int1` for an invalid instruction, and returns to an address
   that is not canonical and then finds no page there. Newer versions raise a debug trap and #GP, as CPUs
-  do. For these two, `exceptions` accepts exactly the record of either.
+  do. For these two, `exceptions` accepts exactly the record of either, and `tickets-negative` does for
+  `int1`.
 - `cpu-start` boots x86-64 with one, two, eight, and nine virtual CPUs. It checks the
   number that reports, return of startup frames, stack guards, and nudges with secondary
   timers masked. It then enables a secondary timer and checks that it leaves the system clock alone.

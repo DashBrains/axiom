@@ -54,8 +54,8 @@ program can use is a memory object: a fixed number of cleared pages with a
 reference count. An address space records which object each of its ranges shows,
 and each mapping keeps its object alive. Its immutable limits bound user
 addresses, including syscall buffers and thread entry. Native processes use
-the 1 GiB window. On x86-64, test kernels can create a space from `0x10000`
-to the last page below 2^46, exclusive. The root and private descendants
+the 1 GiB window. On x86-64, foreign processes and wide test spaces use the
+range from `0x10000` to the last page below 2^46, exclusive. The root and private descendants
 count toward a 515-table limit per space. The loader validates static ELF segment
 ranges and permissions, maps each segment and the stack as objects of their own,
 and reserves a guard page below the stack. It rejects writable executable
@@ -73,8 +73,16 @@ or free its stack before that. A user fault stops the thread on its kernel
 stack. The kernel routes the report to its thread binding and then its process
 binding. A handler holds a ticket for one delivery. It can resume the thread
 with checked registers or pass the fault outward. With no port left, the
-kernel ends the process. The library `kernel/fault-port/` owns the report order
-and the ticket transitions. [Exceptions and foreign execution](adr/0050-exceptions-and-foreign-execution.md)
+kernel ends the process. ABI 1.24 adds foreign processes on x86-64. An authorized
+caller passes an open fault port with `WRITE` to `process_create`. The foreign
+process starts with an empty handle table, the wide address range, and no entry
+library. Each new thread reports a start event before running user code, and
+every `int 0x80` enters the port as a system call event without checking native
+call numbers. Its serving process can create threads while it runs, resume
+stopped threads with checked registers, or end a stopped thread with action 3.
+If the port closes or the serving process ends, each foreign child ends with
+reason 5 and settles before its server settles. The library `kernel/fault-port/`
+owns the report order and the ticket transitions. [Exceptions and foreign execution](adr/0050-exceptions-and-foreign-execution.md)
 
 Kernel locks are ticket locks, which CPUs get in the order in which they asked. Each lock
 has a rank, and a CPU takes them only in rising order. A debug build panics if a lock is taken
@@ -113,8 +121,9 @@ ABI 1.20 adds `process_create`, `process_end`, and `process_exit_info`.
 A creator gets handles to a stopped process and its empty address space in one hold.
 It can map code and a stack, then create and start its first thread. A process handle
 limits the rights of threads made with it. Another process can create a thread only
-before the first start. ABI 1.21 adds `process_install`, which uses `WRITE` on the
-target to install a batch of up to eight handles in one hold before the first start.
+before the first start for a native target, or while the target runs if it is foreign. ABI 1.21 adds `process_install`, which uses `WRITE` on a stopped native
+target to install a batch of up to eight handles in one hold before the first start,
+and refuses a foreign target with `Unsupported`.
 The limit of 32 processes includes created and ended processes
 until they settle. `spawn` shares this limit and gives its caller a read-only process handle.
 [Delegated process control](adr/0063-delegated-process-control.md)
@@ -163,7 +172,7 @@ instruction, and the kernel looks only at the copy, so the program can also chan
 it. File calls and frame sends do their device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.23 can create memory objects and map, reserve,
+A program built for ABI version 1.24 can create memory objects and map, reserve,
 protect, unmap, and query ranges of the address space named by its handle. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -411,6 +420,12 @@ ABI 1.20 adds `process_create`, `process_end`, and `process_exit_info`.
 A creator gets separate handles to a stopped process and its address space.
 ABI 1.21 adds `process_install` and lets native channels carry a process
 that has started and an address space with `TRANSFER`.
+ABI 1.22 adds fault ports for native threads and processes.
+ABI 1.24 adds foreign processes on x86-64: `process_create` accepts a fault
+port from an authorized caller, `thread_create` accepts a running foreign
+process, `thread_start` accepts pointer 0 for a foreign thread, `int 0x80`
+delivers system call reports instead of native calls, and `fault_answer`
+accepts action 3 to end a foreign thread.
 The first `thread_start` moves the process to running. `process_end` requests
 an end, and `process_exit_info` reads the report after settlement.
 [Delegated process control](adr/0063-delegated-process-control.md)

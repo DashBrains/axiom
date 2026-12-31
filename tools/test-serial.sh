@@ -191,6 +191,8 @@ readonly x86_session_table=(
     'exceptions-8|self|step|-|-|-|boot 8: the handler of an NMI cannot go back to a program'
     'exceptions-9|self|step|-|-|-|boot 9: a debug trap at the return to a program panics'
     'exceptions-10|self|step|-|-|-|boot 10: fault-port authority, report ordering, retries, and teardown'
+    'tickets|self|batch|-|-|-|foreign processes: start reports, 100 int 0x80 calls, page faults, separate launcher, server teardown, and legacy wait'
+    'tickets-negative|self|batch|-|-|-|foreign process permissions, no-handle refusals, space limits, register bounds, and trap matrix'
     'cpu-start|self|step|-|-|-|one CPU and return of unused startup frames'
     'cpu-start-2|self|step|-|-|-|two CPUs and a nudge with the secondary timer masked'
     'cpu-start-3|self|step|-|-|-|eight CPUs and return of all startup frames'
@@ -1786,9 +1788,21 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 23
             expect_lines '^test abi-version: 23 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.24, this kernel has 1\.23$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.23$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.25, this kernel has 1\.24$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.24$' 4
             expect_lines '^hello from user mode$' 5
+            expect_lines 'KERNEL PANIC' 0
+            ;;
+        tickets)
+            expect_status "$status_success"
+            expect_lines '^tickets: .* ok$' 9
+            expect_lines '^test tickets: 9 checks passed$' 1
+            expect_lines 'KERNEL PANIC' 0
+            ;;
+        tickets-negative)
+            expect_status "$status_success"
+            expect_lines '^tickets-negative: .* ok$' 4
+            expect_lines '^test tickets-negative: 4 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         user-copy)

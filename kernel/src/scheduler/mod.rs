@@ -23,7 +23,7 @@
 //!   does not look at it. A thread stops only in [`stop_if_marked`], on its way
 //!   to user mode, when its kernel stack is unwound (S4, S5).
 
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use abi::AxiomError;
 use cpu_state::Claims;
@@ -252,6 +252,10 @@ static SAVE_AREAS: [SaveArea; USER_THREADS] = [const { SaveArea::new() }; USER_T
 /// A copy of the mark of each user thread, for its look on the way to user mode. It
 /// takes no lock. Whoever sets the mark sets [`IS_MARKED`] in the same hold.
 static MARKS: [AtomicU8; USER_THREADS] = [const { AtomicU8::new(0) }; USER_THREADS];
+/// Whether each user thread belongs to a foreign process. Written under the
+/// scheduler lock when the thread starts and read lock-free before any call
+/// number is inspected.
+static FOREIGN: [AtomicBool; USER_THREADS] = [const { AtomicBool::new(false) }; USER_THREADS];
 /// The thread has to stop.
 const IS_MARKED: u8 = 1 << 0;
 /// Timer ticks taken while each user thread was in user mode.
@@ -282,8 +286,9 @@ pub(crate) struct NewThread<'a> {
     pub root: u64,
     /// User address limits of the target process.
     pub limits: mapping_table::Span,
-    /// Where the thread enters user mode on its first switch-in.
-    pub entry: &'a UserEntry,
+    /// Where a native thread enters user mode, or `None` for a foreign thread
+    /// whose first turn delivers a start report.
+    pub entry: Option<&'a UserEntry>,
 }
 
 /// Makes the thread runnable in its slot.
@@ -309,21 +314,34 @@ pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
         return Err(AxiomError::Busy);
     }
 
-    // SAFETY: the slot is free, so its kernel stack (mapped by
-    // `usermode::init` and owned by this thread's `Thread` object) is not in
-    // use by any thread.
-    let saved_stack =
-        unsafe { user::prepare_user_stack(usermode::kernel_stack_top(slot), entry, limits)? };
+    let stack_top = usermode::kernel_stack_top(slot);
+    let (saved_stack, thread_pointer, is_foreign) = match entry {
+        Some(entry) => {
+            // SAFETY: the slot is free, so its kernel stack (mapped by
+            // `usermode::init` and owned by this thread's `Thread` object) is not in
+            // use by any thread.
+            let saved = unsafe { user::prepare_user_stack(stack_top, entry, limits)? };
+            (saved, entry.thread_pointer, false)
+        }
+        None => {
+            // SAFETY: as above; the foreign thread starts at `first_foreign_turn`.
+            let saved = unsafe { user::prepare_foreign_stack(stack_top)? };
+            (saved, 0, true)
+        }
+    };
     store(&CONTEXTS, slot, saved_stack);
     if let Some(area) = SAVE_AREAS.get(slot) {
         // The scheduler lock publishes the initialized area with the runnable slot.
-        area.reset(entry.thread_pointer, limits.end());
+        area.reset(thread_pointer, limits.end());
     }
     store(&TICKS_CHARGED, slot, 0);
     #[cfg(feature = "qemu-test")]
     store(&SWITCH_INS, slot, 0);
     if let Some(copy) = MARKS.get(slot) {
         copy.store(0, Ordering::Release);
+    }
+    if let Some(flag) = FOREIGN.get(slot) {
+        flag.store(is_foreign, Ordering::Release);
     }
     *target = Slot {
         state: ThreadState::Runnable,
@@ -630,9 +648,24 @@ pub(crate) fn mark(slot: usize, end: ThreadEnd) {
 
 /// Whether the running thread has to stop. This takes no lock.
 pub(crate) fn is_marked() -> bool {
+    is_slot_marked(current_slot())
+}
+
+/// Whether the thread in `slot` has been marked to stop. This takes no lock.
+pub(crate) fn is_slot_marked(slot: usize) -> bool {
     MARKS
-        .get(current_slot())
+        .get(slot)
         .is_some_and(|copy| copy.load(Ordering::Acquire) & IS_MARKED != 0)
+}
+
+/// Whether the running user thread belongs to a foreign process. Checked before
+/// reading any syscall number.
+pub(crate) fn is_foreign_thread() -> bool {
+    let slot = current_slot();
+    FOREIGN
+        .get(slot)
+        .unwrap_or_else(|| panic!("no foreign mark for slot {slot} (U6)"))
+        .load(Ordering::Acquire)
 }
 
 /// The first code of a new thread, on its own stack. The switch to it ends here, before

@@ -351,8 +351,8 @@ A queue discarded by an ordinary close or a dropped reply makes no such link.
 ABI 1.21 lets native sends, requests, and replies carry a process that has
 started and an address space that has `TRANSFER`. A creator can also use
 [`process_install`](0063-delegated-process-control.md#the-calls) to move or copy
-a batch into a stopped process. It uses the same source checks, forbids lent
-transfers, and can move the reader with its queue intact.
+a batch into a stopped native process. It uses the same source checks, forbids lent
+transfers, refuses a foreign target with `Unsupported`, and can move the reader with its queue intact.
 
 The rows for revoked handles, a fifth guard, fault-port receivers, and job
 quotas apply when their mechanisms exist. Until then, the guard flag is clear
