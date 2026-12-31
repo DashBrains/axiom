@@ -56,8 +56,14 @@ impl Entry {
         }
     }
 
+    /// Whether the entry of a table above level 1 maps a huge page.
+    pub(super) const fn is_huge_page(self) -> bool {
+        self.flags()
+            .contains(PageTableFlags::PRESENT.union(PageTableFlags::HUGE_PAGE))
+    }
+
     /// All bits, as the CPU reads them (test kernels).
-    #[cfg(feature = "device-hooks")]
+    #[cfg(any(feature = "device-hooks", feature = "test-smp-unmap"))]
     pub(super) const fn bits(self) -> u64 {
         self.0
     }
@@ -129,14 +135,16 @@ impl Slot {
         }
     }
 
-    /// Adds `flags` to an entry in use.
-    pub(super) fn add(&self, flags: PageTableFlags) {
-        self.0.fetch_or(flags.bits(), Ordering::AcqRel);
+    /// Marks the page of the entry, which is in use, as modified, as a write by the
+    /// program would.
+    pub(super) fn mark_written(&self) {
+        self.0.fetch_or(WRITTEN.bits(), Ordering::AcqRel);
     }
 
-    /// Marks the page of the entry as modified, as a write by the program would.
-    pub(super) fn mark_written(&self) {
-        self.add(WRITTEN);
+    /// Stores any bits, also ones that the kernel never writes.
+    #[cfg(feature = "test-smp-unmap")]
+    pub(super) fn plant(&self, bits: u64) {
+        self.0.store(bits, Ordering::Release);
     }
 }
 

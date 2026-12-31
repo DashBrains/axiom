@@ -249,7 +249,7 @@ impl Space {
             }
             PageChange::Leave | PageChange::Clean => {}
             #[cfg(feature = "test-smp-unmap")]
-            PageChange::Widen => {}
+            PageChange::Widen | PageChange::Execute => {}
         }
     }
 

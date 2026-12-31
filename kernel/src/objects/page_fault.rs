@@ -123,7 +123,8 @@ fn compare(space: &AddressSpace, (address, access): (u64, Permissions)) -> Fault
     }
 
     // Only Intel promises that the fault has removed the old translation. After this, the
-    // same access can fault again only if another change came.
+    // same access can fault again on this CPU only if another change came. A thread that
+    // moves to another CPU can meet an old translation there, once for each CPU.
     paging::forget_translation(address);
     Fault::Retry
 }

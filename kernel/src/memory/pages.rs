@@ -118,6 +118,35 @@ impl Pages {
     fn missing(&self) -> u64 {
         self.count - self.frames.len() as u64
     }
+
+    /// Gives the next [`RELEASE_GROUP`] frames back, and with the last ones the promise,
+    /// of which `missing` frames were never taken. Returns whether all are gone.
+    fn release_group(&mut self, missing: u64) -> bool {
+        let mut memory = MEMORY.lock();
+        let Some(memory) = memory.as_mut() else {
+            return true;
+        };
+
+        let kept = self.frames.len().saturating_sub(RELEASE_GROUP);
+        for frame in self.frames.drain(kept..) {
+            // The allocator refuses only a frame that it did not hand out,
+            // and then keeps it out of use (F6).
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a drop cannot act on a refused frame, which stays in use"
+            )]
+            let _ = memory.frames.free(frame);
+        }
+        if kept > 0 {
+            return false;
+        }
+
+        // The list goes first, so the lists of all objects stay as small as
+        // the number of their frames says (G2).
+        self.frames = Vec::new();
+        memory.frames.end_promise(self.count, missing);
+        true
+    }
 }
 
 impl Drop for Pages {
@@ -126,29 +155,9 @@ impl Drop for Pages {
         crate::tests::hooks::pages_dropped();
 
         let missing = self.missing();
-        loop {
-            let mut memory = MEMORY.lock();
-            let Some(memory) = memory.as_mut() else {
-                return;
-            };
-
-            let kept = self.frames.len().saturating_sub(RELEASE_GROUP);
-            for frame in self.frames.drain(kept..) {
-                // The allocator refuses only a frame that it did not hand out,
-                // and then keeps it out of use (F6).
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "a drop cannot act on a refused frame, which stays in use"
-                )]
-                let _ = memory.frames.free(frame);
-            }
-            if kept == 0 {
-                // The list goes first, so the lists of all objects stay as small as
-                // the number of their frames says (G2).
-                self.frames = Vec::new();
-                memory.frames.end_promise(self.count, missing);
-                return;
-            }
+        while !self.release_group(missing) {
+            #[cfg(feature = "test-smp-unmap")]
+            crate::tests::smp_unmap::hold_is_over();
         }
     }
 }

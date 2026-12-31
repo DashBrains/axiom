@@ -272,8 +272,9 @@ If a CPU faults on an old translation, the kernel resolves the fault and the pro
 does not see it. [ADR 0062](0062-several-cpus.md#faults-on-old-translations) says how the
 kernel tells such a fault from a real one.
 
-A program on another CPU can write to memory while the kernel copies it. So each copy reads
-or writes every byte once, with atomic accesses, and the kernel checks only its copy.
+A program on another CPU can write to memory while the kernel copies it. So one
+instruction copies each byte, and the kernel checks only its copy.
+[ADR 0062](0062-several-cpus.md#copies-of-user-memory) says what such a copy promises.
 
 **Code.** Before a page becomes executable, the kernel does the cache
 maintenance the architecture needs. This covers protect, a new mapping that is

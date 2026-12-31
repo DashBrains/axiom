@@ -126,14 +126,12 @@ through one return. There the thread looks last whether it has to stop. If the C
 return, only the process ends. `arch/x86_64/entry.rs` has this code, and
 [invariants I8, U4, and S4](invariants.md) have the rules.
 
-A system call checks its
-handles, buffers, and objects and takes effect in one hold of the object lock.
-It copies through the kernel's own mapping of physical memory and never uses a
-user address. If a page of a buffer is absent, the call releases the lock, waits,
-and checks everything again. So another thread of the program can change a buffer or
-close a handle meanwhile, and the call sees it. Each byte is read or written once, with atomic
-accesses, so the program can also change a buffer in the middle of a copy. File calls and frame sends do their
-device work outside the lock, on kernel buffers.
+A system call checks its handles, buffers, and objects and takes effect in one hold of the object lock. It
+copies through the kernel's own mapping of physical memory and never uses a user address. If a page of a
+buffer is absent, the call releases the lock, waits, and checks everything again. So another thread of the
+program can change a buffer or close a handle meanwhile, and the call sees it. Each byte is copied by one
+instruction, and the kernel looks only at the copy, so the program can also change a buffer in the middle of
+it. File calls and frame sends do their device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
 A program built for ABI version 1.17 can create memory objects and map, reserve,

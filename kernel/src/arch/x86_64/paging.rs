@@ -21,6 +21,8 @@
 
 mod entries;
 mod roots;
+#[cfg(feature = "test-smp-unmap")]
+mod testing;
 mod user_bytes;
 
 use core::arch::x86_64::__cpuid;
@@ -40,7 +42,11 @@ use entries::{ENTRIES, Entry, PhysicalMemory, Slot, Table};
 pub(crate) use roots::switch_root;
 #[cfg(feature = "test-smp-unmap")]
 pub(crate) use roots::{active as active_root, is_published};
+#[cfg(feature = "test-smp-unmap")]
+pub(crate) use testing::UpperEntry;
 use user_bytes::UserBytes;
+#[cfg(feature = "test-smp-unmap")]
+pub(crate) use user_bytes::Words;
 
 /// First level-4 index of the kernel (upper canonical) half.
 const KERNEL_HALF: usize = 256;
@@ -153,6 +159,9 @@ pub(crate) enum PageChange {
     /// The page becomes writable, which its record does not allow.
     #[cfg(feature = "test-smp-unmap")]
     Widen,
+    /// The page becomes executable, which its record does not allow.
+    #[cfg(feature = "test-smp-unmap")]
+    Execute,
 }
 
 /// A page of RAM to map into the kernel half, and the frame that backs it.
@@ -266,6 +275,9 @@ pub enum MapError {
     AlreadyMapped,
     /// A huge page already covers the address.
     LargerMapping,
+    /// An entry above the page is in use, but it is no huge page and points at no
+    /// writable table.
+    UnusableTable,
     /// No frame was left for an intermediate page table.
     OutOfFrames,
     /// The page to unmap is not mapped.
@@ -273,7 +285,7 @@ pub enum MapError {
     /// A new kernel-half level-4 entry was requested after address spaces
     /// started sharing the kernel half (P6).
     KernelMappingsFrozen,
-    /// The address space is the active one, or the kernel's own.
+    /// The address space is the kernel's own.
     InUse,
 }
 
@@ -309,7 +321,7 @@ impl KernelPageTable {
         let offset =
             VirtAddr::try_new(physical_memory_offset).map_err(|_| MapError::InvalidOffset)?;
         // SAFETY: the mapping is complete (caller contract), and the bootloader's
-        // mappings are never changed (P3).
+        // mappings are never changed (P2).
         let memory = unsafe { PhysicalMemory::new(offset) };
         roots::publish_active(gdt::cpu_index());
 
@@ -328,9 +340,12 @@ impl KernelPageTable {
     /// Physical address backing `virt` in the kernel's own tables, if mapped.
     pub(crate) fn translate(&self, virt: u64) -> Option<u64> {
         VirtAddr::try_new(virt).ok()?;
-        let mut table = self.kernel_root;
+        let [level_4, lower @ ..] = LEVEL_SHIFTS;
+        // The bit of a huge page is reserved at level 4, so there is a table or nothing.
+        let top = self.table(self.kernel_root).slot(virt, level_4).load();
+        let mut table = top.next_table()?;
 
-        for shift in LEVEL_SHIFTS {
+        for shift in lower {
             let entry = self.table(table).slot(virt, shift).load();
             if !entry.flags().contains(PageTableFlags::PRESENT) {
                 return None;
@@ -354,8 +369,9 @@ impl KernelPageTable {
     /// entry of one points at.
     fn table(&self, phys: u64) -> &Table {
         // SAFETY: the callers follow entries from the kernel's root or from the root of
-        // a live address space (see above). Tables are freed only through `&mut self`,
-        // so this one stays as long as the borrow.
+        // a live address space (see above). Only `free_tables` frees tables, and it has
+        // `&mut self`, so no borrow from outside it is left. Inside it, no reference to a
+        // table is used after that table was freed (see there).
         unsafe { self.memory.table(phys) }
     }
 
@@ -432,7 +448,8 @@ impl KernelPageTable {
 
     /// Puts `entry` into the kernel's own tables, for a page that
     /// [`Self::check_kernel_page`] allows. It refuses to replace an existing mapping, so
-    /// no live page changes its backing. New tables come from `frames`. No CPU keeps an
+    /// no live page changes its backing. New tables come from `frames`. An entry that is
+    /// in use never changes, also not one that points at a table (P2). No CPU keeps an
     /// entry that is not present, so nothing needs a flush.
     fn map_kernel_entry(
         &mut self,
@@ -442,20 +459,23 @@ impl KernelPageTable {
         const PARENT: PageTableFlags = PageTableFlags::PRESENT.union(PageTableFlags::WRITABLE);
 
         let mut table = self.kernel_root;
-        for shift in LEVEL_SHIFTS {
-            if shift == PAGE_SHIFT {
-                break;
-            }
-            if self.table(table).slot(virt, shift).load().is_unused() {
-                let below = self.new_table(PARENT, frames)?;
-                fill_checked(self.table(table).slot(virt, shift), below);
+        for shift in LEVEL_SHIFTS
+            .into_iter()
+            .take_while(|&shift| shift > PAGE_SHIFT)
+        {
+            let mut above = self.table(table).slot(virt, shift).load();
+            if above.is_unused() {
+                above = self.new_table(PARENT, frames)?;
+                fill_checked(self.table(table).slot(virt, shift), above);
             }
 
-            let slot = self.table(table).slot(virt, shift);
-            if !slot.load().flags().contains(PARENT) {
-                slot.add(PARENT);
+            if above.is_huge_page() {
+                return Err(MapError::LargerMapping);
             }
-            table = slot.load().next_table().ok_or(MapError::LargerMapping)?;
+            table = above
+                .next_table()
+                .filter(|_| above.flags().contains(PARENT))
+                .ok_or(MapError::UnusableTable)?;
         }
 
         self.table(table)
@@ -873,6 +893,8 @@ impl KernelPageTable {
             PageChange::Clean => flags - PageTableFlags::DIRTY,
             #[cfg(feature = "test-smp-unmap")]
             PageChange::Widen => flags | PageTableFlags::WRITABLE,
+            #[cfg(feature = "test-smp-unmap")]
+            PageChange::Execute => flags - PageTableFlags::NO_EXECUTE,
         })?;
 
         forget_translations(UserRange {
@@ -982,6 +1004,9 @@ impl KernelPageTable {
         let tables = parents
             .flat_map(|shift| entries_in(window, shift + TABLE_BITS).map(move |of| (of, shift)));
 
+        // `slots` belongs to a table that goes only when a later turn of the outer loop, or
+        // the end, takes the entry that points at it. A reference to the table that goes
+        // ends in the line that counts its pages.
         let mut freed = 0;
         for (EntryName { address, .. }, shift) in tables.skip(teardown.tables_done) {
             let slots = self.user_slots(EntryName { address, shift });

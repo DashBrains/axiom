@@ -192,6 +192,7 @@ readonly x86_session_table=(
     'smp-unmap-4|self|step|-|-|-|boot 4: and a record without its page'
     'smp-unmap-5|self|step|-|-|-|boot 5: page tables that a CPU uses are not freed'
     'smp-unmap-6|self|step|-|-|-|boot 6: nor are those that it is about to use'
+    'smp-unmap-7|self|step|-|-|-|boot 7: an entry that is executable over a read-only record panics'
     'framebuffer-panic|self|screen|-|-|-|a panic interrupts a framebuffer write and appears below the boot log'
     'framebuffer-boot|normal|screen|-|-|-|the production image shows its boot log through shell startup without a serial port'
 )
@@ -1211,13 +1212,14 @@ check_case() {
         smp-unmap)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^smp-unmap: .* ok$' 23
-            expect_lines '^test smp-unmap: 23 checks passed$' 1
+            expect_lines '^smp-unmap: .* ok$' 33
+            expect_lines '^test smp-unmap: 33 checks passed$' 1
             ;;
         smp-unmap-2) expect_one_panic 'the page tables at 0x[0-9a-f]+ allow UserAccess \{ writable: true, executable: false \} at 0x[0-9a-f]+, whose record is Some\(ReadOnly\) \(P3\)' ;;
         smp-unmap-3) expect_one_panic 'the page tables at 0x[0-9a-f]+ allow UserAccess \{ writable: true, executable: false \} at 0x[0-9a-f]+, whose record is None \(P3\)' ;;
         smp-unmap-4) expect_one_panic 'the page tables at 0x[0-9a-f]+ have no page at 0x[0-9a-f]+, whose record is ReadOnly \(P3\)' ;;
         smp-unmap-[56]) expect_one_panic 'the page tables at 0x[0-9a-f]+ go while a CPU uses them \(P7\)' ;;
+        smp-unmap-7) expect_one_panic 'the page tables at 0x[0-9a-f]+ allow UserAccess \{ writable: false, executable: true \} at 0x[0-9a-f]+, whose record is Some\(ReadOnly\) \(P3\)' ;;
         breakpoint)
             expect_status "$status_success"
             expect_lines '^EXCEPTION: BREAKPOINT at 0x[0-9a-f]+$' 1

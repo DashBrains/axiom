@@ -8,9 +8,12 @@
 //! - **Faults:** a change comes between a fault and the first hold of its handler. The
 //!   handler drops the old translation once and the program goes on, or the fault is
 //!   real and ends the program alone.
-//! - **Entries:** a bit that the page walker sets during a change stays.
+//! - **Entries:** a bit that the page walker sets during a change stays. The kernel
+//!   follows no entry above a page that it did not write, and changes none.
 //! - **Copies:** a program writes to the memory that the kernel copies. The copy has
 //!   each word as it was at one moment and never looks at it again.
+//! - **Large releases:** they take the expected number of holds, and between two of them
+//!   nothing finds a page through tables that go, and no frame is free too early.
 //! - **Roots:** between each two steps of a load of a root, both roots count as used.
 //!
 //! Each later step does something that cannot happen and has to be a panic that says so.
@@ -28,8 +31,10 @@ use object_arena::ObjectId;
 
 use crate::arch;
 use crate::arch::paging::{
-    self, PageChange, Reclaimed, UserMapping, UserPage, UserRange, UserSource,
+    self, MapError, PageChange, Reclaimed, UpperEntry, UserAddress, UserMapping, UserPage,
+    UserRange, UserSource, Words,
 };
+use crate::arch::testing::needed_access;
 use crate::arch::testing::programs::{self, Program};
 use crate::memory::{self, Pages};
 use crate::objects::address_space::{self, NewMapping, Target};
@@ -62,13 +67,38 @@ static DROPS: AtomicUsize = AtomicUsize::new(0);
 /// Whether the next change of an entry finds that a page walker was faster.
 static WALKER_COMES: AtomicBool = AtomicBool::new(false);
 
-/// The word that was copied last, and the one after whose copy the program writes, as
-/// addresses in the physical alias.
-static LAST_WORD: AtomicUsize = AtomicUsize::new(0);
+/// Where the last copy of whole words began to read, and the word after whose copy the
+/// program writes, as addresses in the physical alias.
+static LAST_SOURCE: AtomicUsize = AtomicUsize::new(0);
 static WRITE_AFTER: AtomicUsize = AtomicUsize::new(0);
 /// What the kernel copies, and what the program writes meanwhile.
 const OLD: u64 = 0x1111_2222_3333_4444;
 const NEW: u64 = 0xaaaa_bbbb_cccc_dddd;
+
+/// What the kernel looks like after each hold of a release but the last one.
+static HOLDS: Lock<Holds> = Lock::new(
+    LockName::Test,
+    Holds {
+        page: None,
+        seen: [None; 24],
+        count: 0,
+    },
+);
+
+struct Holds {
+    /// A page in the address space that goes, and nothing is noted without one.
+    page: Option<UserAddress>,
+    seen: [Option<AfterHold>; 24],
+    count: usize,
+}
+
+#[derive(Clone, Copy)]
+struct AfterHold {
+    frames_in_use: u64,
+    object_frames: u64,
+    /// Whether the kernel still finds the page.
+    is_mapped: bool,
+}
 
 /// Loads of a root, and those of their steps at which something was wrong.
 static ROOT_LOADS: AtomicUsize = AtomicUsize::new(0);
@@ -116,20 +146,64 @@ pub(crate) fn before_exchange(entry: &AtomicU64) {
     }
 }
 
-/// Called after each copy of a whole word of user memory.
-pub(crate) fn after_word(word: &AtomicU64) {
-    let word = word.as_ptr();
-    LAST_WORD.store(word.addr(), Ordering::Relaxed);
-    if WRITE_AFTER.load(Ordering::Relaxed) != word.addr() {
-        return;
-    }
+/// Called before each copy of whole words from or to a program. If the program writes
+/// after one of them, `copy` copies up to there, and the program writes. Returns the words
+/// that are left.
+pub(crate) fn copy_in_two(words: Words, copy: impl FnOnce(Words)) -> Words {
+    const WORD: usize = size_of::<u64>();
+
+    LAST_SOURCE.store(words.from.addr(), Ordering::Relaxed);
+    let write_after = WRITE_AFTER.load(Ordering::Relaxed);
+    let Some((start, offset)) = [words.from.cast_mut(), words.to]
+        .into_iter()
+        .filter_map(|start| Some((start, write_after.checked_sub(start.addr())?)))
+        .find(|&(_, offset)| offset < words.count * WORD)
+    else {
+        return words;
+    };
 
     WRITE_AFTER.store(0, Ordering::Relaxed);
-    for word in [word, word.wrapping_add(1)] {
-        // SAFETY: the check that chose the word copies the next one too, so both are in
-        // the same page of a program, and every access to them is atomic.
+    let done = offset / WORD + 1;
+    copy(Words {
+        count: done,
+        ..words
+    });
+    assert!(done < words.count, "the program writes behind the copy");
+    for index in [done - 1, done] {
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "the side of the program is aligned"
+        )]
+        let word = start.wrapping_add(index * WORD).cast::<u64>();
+        // SAFETY: both words are part of the copy and in the page of a program, and every
+        // access to them is atomic.
         unsafe { AtomicU64::from_ptr(word) }.store(NEW, Ordering::Relaxed);
     }
+    Words {
+        from: words.from.wrapping_add(done * WORD),
+        to: words.to.wrapping_add(done * WORD),
+        count: words.count - done,
+    }
+}
+
+/// Called between two holds of the memory lock that release page tables or frames.
+pub(crate) fn hold_is_over() {
+    let Some(page) = HOLDS.lock().page else {
+        return;
+    };
+    let stats = memory::stats().expect("memory");
+    let after = AfterHold {
+        frames_in_use: stats.frames_in_use,
+        object_frames: stats.object_frames,
+        is_mapped: memory::user_leaf(page).is_some(),
+    };
+
+    let mut holds = HOLDS.lock();
+    let count = holds.count;
+    if let Some(place) = holds.seen.get_mut(count) {
+        *place = Some(after);
+    }
+    holds.count += 1;
 }
 
 /// Called by the handler of a page fault, with no lock held.
@@ -156,6 +230,7 @@ pub(super) fn run() {
         b'4' => record_without_page(),
         b'5' => destroy_active_space(),
         b'6' => destroy_space_that_is_loaded(),
+        b'7' => entry_that_is_executable(),
         other => panic!("no step {other}"),
     }
 }
@@ -171,9 +246,13 @@ fn checks() {
             old_translations as fn(&mut Checks),
         ),
         ("nor do entries that differ from the record", entries_differ),
+        (
+            "nor do entries that the kernel did not write",
+            foreign_entries,
+        ),
         ("nor do copies of memory that changes", changing_memory),
         ("nor do loads of roots", loads_of_roots),
-        ("nor do large releases", full_space),
+        ("nor do large releases", large_releases),
     ] {
         group(&mut c);
         c.check(name)
@@ -256,9 +335,14 @@ impl Drop for Victim {
 }
 
 fn map(space: Space, object: ObjectId, permissions: Permissions) {
+    map_pages(space, object, (PAGE, permissions));
+}
+
+/// Maps the first `length` bytes of `object` at [`FREE`].
+fn map_pages(space: Space, object: ObjectId, (length, permissions): (u64, Permissions)) {
     let new = NewMapping {
         target: Target::At(FREE, Placement::InFree),
-        length: PAGE,
+        length,
         mapping: Mapping {
             object,
             offset: 0,
@@ -268,7 +352,7 @@ fn map(space: Space, object: ObjectId, permissions: Permissions) {
     };
     with_objects(|arena, _| address_space::begin_map(arena, space.id, new))
         .ok()
-        .expect("a free page")
+        .expect("free pages")
         .complete(|| ())
         .expect("map");
 }
@@ -400,6 +484,74 @@ fn entries_differ(c: &mut Checks) {
         );
 }
 
+/// Entries with bits that the kernel never writes.
+fn foreign_entries(c: &mut Checks) {
+    let victim = Victim::with_page(Program::Load, R);
+    let address = victim.space.address(FREE);
+    memory::with_page_tables(|tables, _| tables.reserve_bit(address))
+        .flatten()
+        .expect("a mapped page");
+    let faults = FAULTS.load(Ordering::Relaxed);
+    let works = victim.works();
+    c.check("a reserved bit ends the program, and nobody compares the fault")
+        .equals((works, FAULTS.load(Ordering::Relaxed) - faults), (false, 0));
+
+    /// Present, by a write, by the program, and by a fetch.
+    const KNOWN: [u64; 4] = [1 << 0, 1 << 1, 1 << 2, 1 << 4];
+    let [present, write, user, fetch] = KNOWN;
+    let wanted = [
+        (user, Some(R)),
+        (user | write, Some(Permissions::WRITE)),
+        (user | fetch, Some(Permissions::EXECUTE)),
+        (0, None),
+        (write, None),
+        (fetch, None),
+    ];
+    let known = wanted
+        .into_iter()
+        .flat_map(|(error, access)| [(error, access), (error | present, access)]);
+    let others = (0..u64::BITS)
+        .map(|bit| 1 << bit)
+        .filter(|bit| !KNOWN.contains(bit))
+        .flat_map(|bit| [(user | bit, None), (user | present | bit, None)]);
+    let wrong: Vec<u64> = known
+        .chain(others)
+        .filter(|&(error, access)| needed_access(error) != access)
+        .map(|(error, _)| error)
+        .collect();
+    c.check("only the known bits of an error say what an access needed")
+        .equals(wrong, Vec::new());
+
+    let table = Pages::new(1).expect("a page");
+    let table = table.frames(0, PAGE).expect("its frame");
+    let phys = table.first().expect("one frame").start_address();
+    let map_below = |kind: UpperEntry| {
+        let page = memory::allocate_frame().expect("a frame");
+        memory::with_page_tables(|tables, frames| tables.map_below((page, kind.at(phys)), frames))
+            .expect("memory")
+    };
+    c.check("the kernel maps nothing below an entry that it does not know, and keeps the entry")
+        .equals(
+            [
+                UpperEntry::ReadOnlyTable,
+                UpperEntry::AbsentTable,
+                UpperEntry::LargerPage,
+            ]
+            .map(map_below),
+            [
+                (Err(MapError::UnusableTable), true),
+                (Err(MapError::UnusableTable), true),
+                (Err(MapError::LargerMapping), true),
+            ],
+        );
+    c.check("no huge page is found at the top level").equals(
+        memory::with_page_tables(|tables, _| {
+            tables.translate_below(UpperEntry::LargerPage.at(phys))
+        }),
+        Some(None),
+    );
+}
+
 /// The bytes of `words`.
 fn bytes_of(words: &[u64]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_ne_bytes()).collect()
@@ -409,8 +561,35 @@ fn bytes_of(words: &[u64]) -> Vec<u8> {
 /// kernel has copied the fourth one.
 fn write_after_fourth_word(space: Space, virt: u64) {
     memory::peek_user(space.address(virt), &mut [0; 8]).expect("the first word");
-    let first = LAST_WORD.load(Ordering::Relaxed);
+    let first = LAST_SOURCE.load(Ordering::Relaxed);
     WRITE_AFTER.store(first + 3 * size_of::<u64>(), Ordering::Relaxed);
+}
+
+/// Bytes around the copies of [`is_exact`].
+const WINDOW: usize = 64;
+
+/// Whether a copy to the bytes of `range` in the window at `window`, and one from them,
+/// have all bytes of the range and leave the others as they are.
+fn is_exact(space: Space, window: u64, (start, length): (usize, usize)) -> bool {
+    let wanted: Vec<u8> = (1u8..).take(length).collect();
+    let around = |fill: u8| {
+        let mut bytes = [fill; WINDOW];
+        let at = space.address(window);
+        memory::write_user(at, &bytes).expect("write");
+        let from = space.address(window + start as u64);
+        memory::write_user(from, &wanted).expect("write");
+        memory::read_user(at, &mut bytes).expect("read");
+        let mut back = alloc::vec![0; length];
+        memory::read_user(from, &mut back).expect("read");
+
+        let mut expected = [fill; WINDOW];
+        expected
+            .get_mut(start..start + length)
+            .expect("a range in the window")
+            .copy_from_slice(&wanted);
+        back == wanted && bytes == expected
+    };
+    around(0) && around(0xff)
 }
 
 fn changing_memory(c: &mut Checks) {
@@ -436,29 +615,32 @@ fn changing_memory(c: &mut Checks) {
             bytes_of(&[OLD, OLD, OLD, NEW, OLD, OLD, OLD, OLD]),
         );
 
-    let is_exact = |(start, length): (usize, usize)| {
-        let wanted: Vec<u8> = (1u8..).take(length).collect();
-        let around = |fill: u8| {
-            let mut page = [fill; 48];
-            memory::write_user(at, &page).expect("write");
-            let from = space.address(FREE + start as u64);
-            memory::write_user(from, &wanted).expect("write");
-            memory::read_user(at, &mut page).expect("read");
-            let mut back = alloc::vec![0; length];
-            memory::read_user(from, &mut back).expect("read");
-
-            let outside = page
-                .iter()
-                .enumerate()
-                .filter(|&(index, &byte)| (start..start + length).contains(&index) || byte == fill)
-                .count();
-            back == wanted && page.get(start..start + length) == Some(&wanted) && outside == 48
-        };
-        around(0) && around(0xff)
-    };
     let ranges = (0..8).flat_map(|start| (0..=24).map(move |length| (start, length)));
     c.check("a copy has the bytes at each alignment and length, and no others")
-        .equals(ranges.filter(|&range| !is_exact(range)).count(), 0);
+        .equals(
+            ranges
+                .filter(|&range| !is_exact(space, FREE, range))
+                .count(),
+            0,
+        );
+
+    let victim = Victim::new(Program::Load);
+    let pages = Pages::new(2).expect("pages");
+    let object = with_objects(|arena, _| objects::insert_memory(arena, &mut Some(pages)))
+        .expect("a memory object");
+    map_pages(victim.space, object, (2 * PAGE, RW));
+    let end = WINDOW / 2;
+    let ranges = (0..=24).flat_map(|length| (end - length..=end).map(move |start| (start, length)));
+    let window = FREE + PAGE - end as u64;
+    c.check("so has a copy that ends with its page, and one that goes on in the next one")
+        .equals(
+            ranges
+                .filter(|&range| !is_exact(victim.space, window, range))
+                .count(),
+            0,
+        );
+    drop(victim);
+    objects::release(&[object]);
 
     let (mut p, _) = Proxy::new(&[]);
     let (first, second) = p.channel().expect("a channel");
@@ -493,38 +675,135 @@ fn loads_of_roots(c: &mut Checks) {
         );
 }
 
-/// An address space with every page table that it can have, and a large object. Both go
-/// back in several holds of the memory lock.
-fn full_space(c: &mut Checks) {
+/// Page tables and frames that go back in several holds of the memory lock.
+fn large_releases(c: &mut Checks) {
+    /// Every table that an address space can have.
+    const TABLES: u64 = 515;
+    /// Level-1 tables, and what each one covers.
+    const LAST_TABLES: u64 = 512;
+    const COVERS: u64 = 512 * PAGE;
+
+    let whole_window = |root| UserRange {
+        root,
+        span: Span::new(user::WINDOW_START, user::WINDOW_END - user::WINDOW_START)
+            .expect("the user window"),
+    };
     let root = memory::create_address_space().expect("address space");
-    let span = Span::new(user::WINDOW_START, user::WINDOW_END - user::WINDOW_START)
-        .expect("the user window");
-    memory::prepare_user_range(UserRange { root, span }).expect("page tables");
+    memory::prepare_user_range(whole_window(root)).expect("page tables");
     c.check("every page table of an address space goes back")
         .equals(
             memory::destroy_address_space(root),
             Ok(Reclaimed {
                 pages: 0,
-                tables: 515,
+                tables: TABLES,
                 refused: 0,
             }),
         );
 
-    // More than two holds give back.
-    const FRAMES: u64 = 9000;
-    let in_use = || memory::stats().expect("memory").frames_in_use;
-    let before = in_use();
-    let pages = Pages::new(FRAMES).expect("frames");
-    let taken = in_use() - before;
+    let pages = Pages::new(LAST_TABLES).expect("pages");
+    let root = memory::create_address_space().expect("address space");
+    memory::prepare_user_range(whole_window(root)).expect("page tables");
+    let place = |table: u64| user::WINDOW_START + table * COVERS;
+    for table in 0..LAST_TABLES {
+        memory::map_user_range(UserMapping {
+            range: UserRange {
+                root,
+                span: Span::new(place(table), PAGE).expect("one page"),
+            },
+            source: UserSource::Frames(pages.frames(table * PAGE, PAGE).expect("its frame")),
+            kind: UserPage::Data,
+        })
+        .expect("a page");
+    }
+    let last_page = UserAddress {
+        root,
+        virt: place(LAST_TABLES - 1),
+    };
+    assert!(
+        memory::user_leaf(last_page).is_some(),
+        "no page to look for"
+    );
+    let before = memory::stats().expect("memory").frames_in_use;
+    let (reclaimed, holds) = watch_holds(last_page, || memory::destroy_address_space(root));
+    c.check("so do those with a page below each of them, and the pages are counted")
+        .equals(
+            reclaimed,
+            Ok(Reclaimed {
+                pages: LAST_TABLES,
+                tables: TABLES,
+                refused: 0,
+            }),
+        );
+    c.check("no page is found through the root before the first table goes, and not later")
+        .equals(
+            (
+                holds.first().map(|hold| hold.frames_in_use),
+                holds.iter().filter(|hold| hold.is_mapped).count(),
+            ),
+            (Some(before), 0),
+        );
+    // The first hold frees none, and the last one is not in the list.
+    let left: Vec<u64> = holds
+        .iter()
+        .map(|hold| before - hold.frames_in_use)
+        .collect();
+    c.check("one hold frees 32 page tables, and 17 of them free them all")
+        .equals(left, (0..17).map(|hold| hold * 32).collect::<Vec<u64>>());
     drop(pages);
-    c.check("and so does every frame of a large object")
-        .equals((taken, in_use()), (FRAMES, before));
+
+    const FRAMES: u64 = 9000;
+    let stats = || memory::stats().expect("memory");
+    let before = stats();
+    let pages = Pages::new(FRAMES).expect("frames");
+    let full = stats();
+    let ((), holds) = watch_holds(last_page, || drop(pages));
+    c.check("so does every frame of a large object").equals(
+        (
+            full.frames_in_use - before.frames_in_use,
+            stats().frames_in_use,
+        ),
+        (FRAMES, before.frames_in_use),
+    );
+    let seen: Vec<(u64, u64)> = holds
+        .iter()
+        .map(|hold| (full.frames_in_use - hold.frames_in_use, hold.object_frames))
+        .collect();
+    c.check("in three holds, and the promise stays until the last one")
+        .equals(
+            seen,
+            alloc::vec![(4096, full.object_frames), (8192, full.object_frames)],
+        );
+}
+
+/// Does `release` and returns what the kernel looked like after each hold but the last.
+fn watch_holds<R>(page: UserAddress, release: impl FnOnce() -> R) -> (R, Vec<AfterHold>) {
+    {
+        let mut holds = HOLDS.lock();
+        holds.page = Some(page);
+        holds.count = 0;
+    }
+    let result = release();
+
+    let (seen, count) = {
+        let mut holds = HOLDS.lock();
+        holds.page = None;
+        (holds.seen, holds.count)
+    };
+    assert!(count <= seen.len(), "more holds than there is room for");
+    (result, seen.into_iter().take(count).flatten().collect())
 }
 
 /// The entry of a read-only page allows a store. A fault for something else finds it.
 fn entry_with_more_access() {
     let victim = Victim::with_page(Program::Jump, R);
     victim.space.change(FREE, PageChange::Widen);
+    victim.works();
+}
+
+/// The entry of a read-only page allows a jump. A store that is a fault finds it.
+fn entry_that_is_executable() {
+    let victim = Victim::with_page(Program::Store, R);
+    victim.space.change(FREE, PageChange::Execute);
     victim.works();
 }
 
