@@ -184,6 +184,11 @@ ticket, the receiver can read or write up to 8,192 bytes in the stopped foreign
 process. Run
 `tools/test-serial.sh tickets tickets-negative` to exercise foreign processes.
 
+ABI 1.26 adds `fault_stop`. A fault port receiver can request a new report
+from a live foreign thread even when the thread keeps running without a call.
+Run `tools/test-serial.sh tickets-stop` for the local cases and
+`tools/test-serial.sh tickets-stop-smp` for the cases between CPUs.
+
 `object_wait` waits until one object has one of the conditions that a program
 names, or until a deadline. A channel can be readable, writable, or closed. A
 process, a thread, and a device can be settled. A fault port can be readable or closed. A process is settled when its threads

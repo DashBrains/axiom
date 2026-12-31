@@ -280,9 +280,10 @@ cited below.
 
 - **I1. Runtime IRQ handlers touch atomics, the local APIC, and the UART.**
   - The code of an entry, before and after its handler, uses only the stack, and in the
-    end the mark of the thread (S4). `arch/x86_64/entry.rs` has it for every vector.
-  - The timer handler (vector 240) counts a local tick, answers pending access confirmations,
-    and sends EOI. Only the boot CPU
+    end the mark and report request of the thread (S4). `arch/x86_64/entry.rs` has
+    the common return path for every vector.
+  - The timer handler (vector 240) counts a local tick, answers pending access and
+    kernel-entry confirmations, and sends EOI. Only the boot CPU
     advances the system clock and wakes the executor. If the timer interrupted ring 3, it then charges the tick and can
     switch threads (S1). Test images check that its in-service bit is clear
     before the scheduler can switch.
@@ -297,7 +298,7 @@ cited below.
     configuration space.
   - The local APIC error handler (vector 241) records the error bits and
     sends EOI. The nudge handler (vector 242) sends EOI and answers pending access
-    confirmations. Spurious vector 255 returns without EOI.
+    and kernel-entry confirmations. Spurious vector 255 returns without EOI.
   - These handlers allocate nothing and run no task code. The timer's switch
     runs in thread context after it acknowledges an interrupt from ring 3
     (I3, S2). COM1 and a message vector each take only their source lock (I3).
@@ -1326,8 +1327,10 @@ rules.
   a lock. A mark interrupts the CPU that claims the thread, or acts as a wake if none does.
   A thread parked for the cleanup turn stays parked until handover. `scheduler::stop_if_marked` runs with
   interrupts masked before each entry to user mode: the first one, and the return from
-  every system call, fault, and interrupt. It is the last thing before the `iretq`. After
-  it the CPU takes no lock and turns no interrupts on, so a mark that comes later finds
+  every system call, fault, and interrupt. The CPU restores its I/O port permissions
+  before it looks for the mark and for a foreign stop request. From a final look that
+  finds neither through `iretq`, it takes no lock, confirms no other CPU's request,
+  and leaves interrupts masked. A mark that comes later finds
   the thread in user mode, or on its way there with an interrupt pending. With a mark,
   the thread stores its exit record in its
   slot, becomes `Stopped`, and switches away for good without saving its vector
@@ -1341,6 +1344,14 @@ rules.
   in the host tests of `cpu-state`. The `exceptions` case sets a mark directly before the
   last look: after a system call, a tick, and each kind of device interrupt, and in a
   thread that has not run yet. `fault-wait` covers a page fault that waited.
+  - `fault_stop` publishes its request and reads the scheduler claim in one object hold.
+    A claiming peer confirms with the caller outside both locks. A thread that changes CPUs
+    still takes the final look on the CPU that returns it to user mode.
+  - A report satisfies the requests that preceded its creation and carries flag 4.
+    Requesting a stop while a report stands at the port leaves that report and its
+    ticket intact. Resuming the thread makes it report again before the next user
+    instruction. A successful request promises a new report or no user instruction
+    before one. The second hold checks the original port and thread for closure or end.
 - **S5 — A process is taken apart after its threads have stopped.** The end of a
   process marks them, also when its last handle goes. The address space and the handles go only when no
   thread is left, so CR3 never points at a destroyed
@@ -1357,6 +1368,9 @@ rules.
   - A fault wait registers at the stopped thread in the same hold that joins
     the port. A valid resume removes the ticket and wakes that thread. A pass
     or unbind can move the report while the thread stays asleep.
+  - A stop request wakes a foreign thread waiting for its page fault's mapping change.
+    The handler checks for the request in the hold that can register or renew the wait.
+    It returns to make the requested report before retrying the faulting instruction.
   - A copy that waits with a ticket registers at the stopped thread and at
     both address spaces. It wakes when that ticket is answered or withdrawn,
     either address space changes, or the receiver closes. The next round starts

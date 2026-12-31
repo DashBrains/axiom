@@ -817,6 +817,8 @@ pub mod syscall {
     pub const FAULT_MEMORY_READ: u64 = PROVISIONAL + 52;
     /// Copies bytes into a stopped foreign process through its ticket.
     pub const FAULT_MEMORY_WRITE: u64 = PROVISIONAL + 53;
+    /// Requests a new report from a foreign thread by its label.
+    pub const FAULT_STOP: u64 = PROVISIONAL + 54;
     /// Largest `length` accepted by `random`.
     pub const MAX_RANDOM: u64 = 256;
     /// Largest `length` accepted by `write` and `read`.
@@ -1512,8 +1514,9 @@ mod tests {
                 syscall::FAULT_ANSWER,
                 syscall::FAULT_MEMORY_READ,
                 syscall::FAULT_MEMORY_WRITE,
+                syscall::FAULT_STOP,
             ],
-            [112, 113, 114, 115, 116, 117]
+            [112, 113, 114, 115, 116, 117, 118]
         );
         assert_eq!(syscall::MAX_RANDOM, 256);
         assert_eq!(syscall::VECTOR, 0x80);
@@ -1584,9 +1587,9 @@ mod tests {
         for retired in RETIRED {
             assert!(!numbers.contains(&retired), "{retired} is used again");
         }
-        assert_eq!(numbers.len(), 81);
+        assert_eq!(numbers.len(), 82);
         assert_eq!(numbers.first(), Some(&syscall::WRITE));
-        assert_eq!(numbers.last(), Some(&syscall::FAULT_MEMORY_WRITE));
+        assert_eq!(numbers.last(), Some(&syscall::FAULT_STOP));
     }
 
     #[test]

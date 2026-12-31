@@ -94,6 +94,11 @@ stopped threads with checked registers, or end a stopped thread with action 3.
 ABI 1.25 also lets the receiver copy up to 8,192 bytes to or from the stopped
 foreign process with its ticket. Each round checks both address spaces under
 the object lock before moving bytes.
+ABI 1.26 adds `fault_stop`. A receiver requests a report by thread label.
+On success the foreign thread has made a new report or makes one before
+its next user instruction. The kernel waits for confirmation only from the
+CPU that claimed the thread. After restoring its I/O ports, each CPU checks
+for a pending request before it returns to user mode.
 If the port closes or the serving process ends, each foreign child ends with
 reason 5 and settles before its server settles. The library `kernel/fault-port/`
 owns the report order and the ticket transitions. [Exceptions and foreign execution](adr/0050-exceptions-and-foreign-execution.md)
@@ -189,7 +194,7 @@ instruction, and the kernel looks only at the copy, so the program can also chan
 it. File calls and frame sends do their device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.25 can create memory objects and map, reserve,
+A program built for the current provisional ABI can create memory objects and map, reserve,
 protect, unmap, and query ranges of the address space named by its handle. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -448,7 +453,8 @@ process, `thread_start` accepts pointer 0 for a foreign thread, `int 0x80`
 delivers system call reports instead of native calls, and `fault_answer`
 accepts action 3 to end a foreign thread.
 ABI 1.25 adds `fault_memory_read` and `fault_memory_write` for a live ticket
-from the foreign thread's port.
+from the foreign thread's port. ABI 1.26 adds `fault_stop` to request
+a new report independent of guest system calls.
 The first `thread_start` moves the process to running. `process_end` requests
 an end, and `process_exit_info` reads the report after settlement.
 [Delegated process control](adr/0063-delegated-process-control.md)

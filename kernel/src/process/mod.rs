@@ -92,7 +92,11 @@ impl UserReturn {
 /// Programs started directly by the kernel that receive permission to create
 /// foreign processes until jobs exist (ADR 0050).
 const ALLOWED_FOREIGN_PROGRAMS: &[&str] = &[
-    #[cfg(any(feature = "test-tickets", feature = "test-tickets-negative"))]
+    #[cfg(any(
+        feature = "test-tickets",
+        feature = "test-tickets-negative",
+        feature = "test-tickets-stop"
+    ))]
     "foreign-service",
     #[cfg(any(feature = "test-tickets", feature = "test-tickets-negative"))]
     "foreign-launcher",
@@ -255,7 +259,11 @@ pub(crate) fn spawn_with_args(
 }
 
 /// `spawn`, with argument bytes and a kernel-chosen name (test kernels).
-#[cfg(any(feature = "test-tickets", feature = "test-tickets-negative"))]
+#[cfg(any(
+    feature = "test-tickets",
+    feature = "test-tickets-negative",
+    feature = "test-tickets-stop"
+))]
 pub(crate) fn spawn_named(
     image: ProgramImage<'_>,
     name: Name,

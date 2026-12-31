@@ -17,12 +17,12 @@ also fixes the exit record and the error `AuditUnavailable`.
 | Part | State |
 | --- | --- |
 | The library `kernel/fault-port/` with the states of stopped threads, the order at a port, the way outward, and the count of tickets | Used by the kernel and tested on the host. |
-| The [x86-64 entry](#the-x86-64-entry) with rules E1 to E12, including the per-CPU `syscall` entry, without the request of `fault_stop` and the work on ports | Decided here and built. The cases `exceptions`, `tickets`, `tickets-negative`, `cpu-start`, and `cpu-start-late` check it. |
+| The [x86-64 entry](#the-x86-64-entry) with rules E1 to E12, including the per-CPU `syscall` entry and the final look after port work | Decided here and built. The cases `exceptions`, `tickets`, `tickets-negative`, `cpu-start`, and `cpu-start-late` check it. |
 | Fault ports for native threads and processes, reports, tickets, and the readable and closed conditions | Built on x86-64 in ABI 1.22. |
 | Address spaces with their own bounds and table charge | Built for x86-64 test kernels. The native ABI still uses its 1 GiB window. |
 | Foreign processes with `int 0x80` and `syscall`, start reports, and answer 3 | Built on x86-64 in ABI 1.24. Native `syscall` reports class 3 naming its two opcode bytes. |
 | Foreign memory copies | Built on x86-64 in ABI 1.25. |
-| Stop requests | Decided here. The [order of work](#order-of-work) has the remaining steps. |
+| Stop requests | Implemented on x86-64 in ABI 1.26. |
 | `process_exit_info` | Built in ABI 1.20 with [ADR 0063](0063-delegated-process-control.md). |
 | Fault ports for jobs, causes 4 and 5, the policy for foreign execution. Guards on ports and bindings, `Revoked` | Later, with jobs and quotas ([ADR 0048](0048-jobs-and-quotas.md)), and with revocation domains ([ADR 0049](0049-revocation-domains.md)) |
 | `AuditUnavailable` | Later, with the audit service ([ADR 0053](0053-event-log-and-audit.md)) |
@@ -414,7 +414,7 @@ program stands at its start report meanwhile, and the service answers when it ha
 
 On x86-64, foreign process creation, wide ranges, start reports, `int 0x80`
 and `syscall` forwarding, action 3, and serving-process settlement are built
-in ABI 1.24. ABI 1.25 adds ticketed memory copies. `fault_stop` is later work.
+in ABI 1.24. ABI 1.25 adds ticketed memory copies. ABI 1.26 adds `fault_stop`.
 
 ### Threads
 
@@ -478,7 +478,8 @@ caller ends.
 
 1. One hold checks the receiver and finds the port and the thread. It sets the request, and an atomic
    copy beside the mark. It reads which CPU claims the thread. If the thread waits for a page or for
-   the end of a change, that wait ends. A thread that nobody claims reports without running.
+   the end of a change, that wait ends. A thread that nobody claims reports on its next
+   kernel turn without executing a user instruction.
 2. If another CPU claims the thread, the caller waits until **this CPU has confirmed**, without a
    lock. It raises the wanted number of that CPU, sends the nudge of [ADR
    0062](0062-several-cpus.md#taking-access-away), and spins with interrupts on until the done number
@@ -490,7 +491,9 @@ caller ends.
 
 **A foreign thread looks at its request in each hold in which it could begin to wait** for a page or a
 change. So the loop that would wait again gives up, as it does for a mark. The thread goes to its
-return, reports, and repeats the instruction when it is resumed.
+return, reports, and repeats the instruction when it is resumed. The x86-64 page-fault
+path can wait for a mapping change today. Outside that wait, an absent page produces a
+fault report directly. It can satisfy a stop request as any other fault can.
 
 After `NotFound` from step 3 nobody can receive a new report of this thread, so the request has no
 effect. One order can still be seen: another thread receives the report with flag 4, and then the
@@ -536,7 +539,7 @@ These rules bind the kernel. "3A" and "2" are volumes of Intel's manual, version
 | E9 | An NMI, a double fault, a debug trap, and a machine check have stacks that do not depend on `rsp`, because the first instructions of the `syscall` entry run on the stack of the user. | 3A 6.8.8, 7.14.5 | Built |
 | E10 | A handler on such a stack never waits. A debug trap from ring 3 copies its frame to the kernel stack of the thread first. One from ring 0 is fatal, also at the `iretq` of E5. The three others have a way out that leads only to ring 0. A return to ring 3 there is a panic. | 3A 7.14.5 | Built |
 | E11 | No 32-bit code segment exists. So `syscall` never uses its second entry address. | 3A 6.8.8 | Holds |
-| E12 | **The look at the mark and at the request is the last thing before the return.** Interrupts are off, and the work on the ports of [ADR 0062](0062-several-cpus.md#direct-ports) is over. From the look to `iretq` the CPU takes no lock and answers no other CPU. Otherwise it could confirm a stop there and still go back to the program. If it finds something, the return begins again afterward. | | Built for the mark, at the return from every entry. The request and work on direct device ports are planned. |
+| E12 | **The look at the mark and at the request is the last thing before the return.** Interrupts are off, and the work on the ports of [ADR 0062](0062-several-cpus.md#direct-ports) is over. From the look to `iretq` the CPU takes no lock and answers no other CPU. Otherwise it could confirm a stop there and still go back to the program. If it finds something, the return begins again afterward. | | Implemented for both the mark and the request at the return from every entry, after direct device port work. |
 
 E9 needs one more stack of 20 KiB for each CPU beside the two of ADR 0062. The debug trap and the
 machine check share it, which is safe because the handler of a machine check never returns. The kernel
@@ -758,7 +761,7 @@ Every case passes after each step, and each step is right without the later ones
 | 5a, built | Foreign processes: the port in `process_create`, the permission, the mode before every number, `thread_create` and `thread_start`, the event start, faults and `int 0x80`, action 3, the end with the serving process and its count. `syscall` is still an invalid instruction. | 3, 4; ADR 0063 step 4b | `process/`, `objects/`, `syscall/process.rs`, `threads.rs`, `fault.rs`, `mod.rs`, `arch/x86_64/user.rs`, `entry.rs`, `protocols/kernel-abi/`, `runtime/native/`, new `tests/tickets.rs`, `tickets_negative.rs`, binaries in `tests/kernel/threadtest/`, `kernel/Cargo.toml`, `tools/build-image.sh`, `tools/test-serial.sh` | As step 3 |
 | 5b, built | The `syscall` entry with a stub on each CPU, E3 in the function of step 2, and the refusal for native programs. `cpu_start` compares `IA32_STAR` and `IA32_FMASK` across CPUs while `IA32_LSTAR` differs per CPU. | 5a | `arch/x86_64/entry.rs`, `gdt.rs`, `user.rs`, `mod.rs`, `cpu_start.rs`, `cpu_start/testing.rs`, `testing.rs`, `testing/exceptions.rs`, `scheduler/mod.rs`, `tests/tickets.rs`, `tickets_negative.rs`, `exceptions.rs`, `tests/kernel/threadtest/src/bin/foreign_service.rs`, `tools/test-serial.sh` | 5c here, where the tests of one merge first, ADR 0061 steps 7 and 8, ADR 0063 step 5. Not ADR 0062 step 5a |
 | 5c, built | 116 and 117 | 5a | `syscall/fault.rs`, `user_memory.rs`, `protocols/kernel-abi/`, `runtime/native/`, `tests/tickets.rs`, `tickets_negative.rs` | ADR 0060 step 7, ADR 0062 step 5a |
-| 6 | `fault_stop` (118), the request in the look of E12 and in the two waits, the confirmation of one CPU, and the case `tickets-stop` | 5a, 5b; ADR 0062 step 6 | `arch/x86_64/entry.rs`, `interrupts.rs`, `user.rs`, `objects/wait.rs`, `address_space.rs`, `syscall/fault.rs`, `scheduler/mod.rs`, `objects/fault_port.rs`, `kernel/cpu-state/`, `protocols/kernel-abi/`, `runtime/native/`, new `tests/tickets_stop.rs` | ADR 0063 step 5. ADR 0063 step 6 and ADR 0062 step 7 share `tools/test-serial.sh`, so one of them merges first. |
+| 6, implemented | `fault_stop` (118), the request in the look of E12 and in the mapping-change wait, the confirmation of one CPU, and the case `tickets-stop` | 5a, 5b; ADR 0062 step 6 | `arch/x86_64/entry.rs`, `interrupts.rs`, `user.rs`, `objects/wait.rs`, `address_space.rs`, `syscall/fault.rs`, `scheduler/mod.rs`, `objects/fault_port.rs`, `kernel/cpu-state/`, `protocols/kernel-abi/`, `runtime/native/`, new `tests/tickets_stop.rs` | ADR 0063 step 5. ADR 0063 step 6 and ADR 0062 step 7 share `tools/test-serial.sh`, so one of them merges first. |
 | 7 | The [list](#what-the-emulator-does-not-show) under KVM and on real machines, and what it finds | 6 | `docs/`, `tools/` | Everything that is not named in its files |
 
 Paths without a leading folder are in `kernel/src/`. A step with a new case also changes
@@ -805,7 +808,7 @@ be absent, a call waits in a test for the end of a change that a hook holds back
 | `tickets-negative` | A copy waits, and its ticket is answered, its thread ends, or the binding ends. It returns `NotFound`, and no byte is written. If the receiver is closed too, `InvalidHandle`. The same ticket at another port, twice, and after the renewal in `execve` | A copy that checks the ticket only once. A ticket looked up without its port |
 | `tickets`, `tickets-negative` | A ring-3 service reads a child's write buffer and writes back a result. Bad permissions or an unmapped page cause no stores. Overlapping aliases use the staged source. A change in either space wakes the copy. | A partial write, aliased input read after a store, or a wait registered in only one space |
 | `tickets-stop`, four CPUs | A child spins without a call. A hook holds back the answer of its CPU, and lets it go only when the caller has looked at the done number once and goes on waiting. Afterward the count of the child's returns to user mode does not change until the answer, and the report has all its registers. | A stop that returns after the mark. A nudge that loses a register |
-| `tickets-stop`, four CPUs | A hook holds a CPU on its way to the child at the lock for the ports, until it has answered there. After `fault_stop` returns, the child does not run. This row needs the work on the ports. If step 6 of ADR 0060 comes after step 6 here, the row comes with that one. | A look at the request before the work on the ports |
+| `tickets-stop`, four CPUs | A hook holds a CPU on its way to the child at the lock for the ports, until it has answered there. After `fault_stop` returns, the child does not run. | A look at the request before the work on the ports |
 | `tickets-stop`, four CPUs | Hooks hold a system call before and after the hold of its report while the stop comes. The same with an older report that waits, and with one that is delivered. Flag 4 is on the first report after the request and on no other. | A flag on an older report. A request that is lost with an answer |
 | `tickets-stop`, four CPUs | Two callers stop one thread, and a third thread receives and answers. With the rule of the service nothing runs before both agree. A second stop while the first report is delivered gets a report of its own. | One request for two reports |
 
@@ -827,7 +830,10 @@ other systems in their public pages, which were not tested.
 The kernel exercises native fault ports in the first and tenth boots of `exceptions` on x86-64 QEMU,
 and foreign processes with `int 0x80` in `tickets` and `tickets-negative`.
 
-**Not checked.** The `syscall` entry, `fault_memory_read`, `fault_memory_write`, `fault_stop`, real hardware, KVM, and ARM64 parts of this decision still need their own evidence.
+The `tickets-stop` case exercises stop requests through the x86-64 ABI.
+See [status](../status.md) for the observed checks.
+
+**Not checked.** Real hardware, KVM, and ARM64 parts of this decision still need their own evidence.
 AMD's manual was not read again. Its statements about `sysenter` and null selectors come from earlier records. That it may save
 an address that is not canonical is concluded from the Xen advisory. The numbers of entries and
 switches are counted from the design.

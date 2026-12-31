@@ -358,7 +358,13 @@ fn until_after_round<R>(
         match outcome {
             Ok(result) => return Ok(result),
             Err(Pause::Failed(error)) => return Err(error.into()),
-            Err(Pause::Park(block)) => wait.park(block),
+            Err(Pause::Park(block)) => {
+                #[cfg(feature = "test-tickets-stop")]
+                if matches!(block, Block::FaultPort { .. }) {
+                    crate::tests::tickets_stop::after_report();
+                }
+                wait.park(block);
+            }
         }
     }
 }

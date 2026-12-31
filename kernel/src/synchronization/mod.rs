@@ -39,6 +39,7 @@ struct Relax;
 
 impl spin::RelaxStrategy for Relax {
     fn relax() {
+        crate::arch::answer_kernel_entry(crate::arch::cpu_index());
         crate::arch::paging::answer_confirmation();
         #[cfg(feature = "test-cpu-start")]
         crate::arch::test_cpu_start_lock_wait();
