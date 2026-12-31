@@ -2,7 +2,7 @@
 
 ## M43 step 12. Linux service stop controls and forwarding count
 
-Part A complete. The Linux service requests a marked stop through its
+Stop controls and count complete. The Linux service requests a marked stop through its
 worker for one guest thread. The leader acknowledges each caller and
 releases the event after all callers release or cancel. A terminal
 outcome fails pending requests and revokes held requests. The leader
@@ -49,8 +49,8 @@ Verification
   tests. `git diff --check` passed.
 
 The trace counts two calls per boot under TCG. It records scheduler wake
-requests and actual root loads. KVM latency remains unmeasured. Part B,
-including any shorter path and the multi-guest batches, is unstarted.
+requests and actual root loads. KVM latency remains unmeasured. A
+shorter path and the runs with several guests are unstarted.
 
 ## M42 step 6. Foreign thread stop requests
 
@@ -110,6 +110,52 @@ Verification
 - `cargo fmt --all --check`, `/bin/bash tools/check-layout.sh`,
   `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh tests/compatibility/linux/*.sh`,
   and `git diff --check` passed.
+
+## Free handle slot count
+
+Complete. `HandleTable` now stores the count of `Slot::Free` entries in a
+private `free` field instead of scanning the slot vector on every
+`free_slots` and `has_free_slot` call. Every slot mutation passes through
+one private helper, `set_slot`, which adjusts `free` only on transitions
+into or out of `Slot::Free` and leaves retired slots uncounted. Public
+signatures, behavior, and dependencies are unchanged.
+
+Changed files
+
+- `kernel/handle-table/src/lib.rs` adds the `free` field, routes every slot
+  write (`insert`, `reserve`, `fill_reserved`, `cancel_reserved`, `close`,
+  and `close_all`) through `set_slot`, updates `free_slots` and
+  `has_free_slot` to read `free`, and adds a deterministic pseudo-random
+  host test that compares `free_slots` and `has_free_slot` against a full
+  scan after every operation, including delegation and slot retirement
+  through `close` and `close_all`.
+
+Decisions and limits
+
+- `HandleTable::insert` and `HandleTable::reserve` still scan linearly from
+  slot 0 to locate vacant slots. Those search paths were left unchanged.
+- On QEMU 11.1.2 with one x86-64 vCPU, release, single-threaded TCG and
+  `-icount shift=0,sleep=off`, the `linux-probe` 12-byte forwarded `write`
+  dropped from 105,137 to 91,273 instructions on the first guest run and
+  from 106,177 to 92,313 instructions across all 20 steady-state runs,
+  saving 13,864 instructions per write. Both `free_slots` symbols were
+  inlined in the release kernel.
+
+Verification
+
+- `tools/check-layout.sh`, `cargo fmt --all --check`, and
+  `cargo test -p handle-table` (29 host tests) passed.
+- Twelve single-transition mutations (constructors, `reserve`,
+  `fill_reserved`, `cancel_reserved`, `insert`, `close` to free and to
+  retired, `close_all` to free and to retired, and both `set_slot` count
+  branches) each failed the pseudo-random host test.
+- `cargo clippy --workspace --all-targets -- -D warnings` and the same
+  check with `kernel/lint-all-cases` and all kernel test features passed.
+- With `AXIOM_NET_PORT=50221`, `/bin/bash tools/test-serial.sh` passed
+  `handles`, `limits`, `last-close`, `msg-call`, `smp-files` (1 and 4
+  vCPUs), and `linux-io` in debug, and the same cases plus `linux-probe`
+  with `--release` on QEMU 11.1.2.
+- `git diff --check` passed.
 
 ## Linux I/O probe coverage
 

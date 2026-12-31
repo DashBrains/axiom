@@ -588,7 +588,8 @@ fn no_record(c: &mut Checks) {
     c.check("room for only the fault allocation still refuses a thread")
         .equals((p.create_thread(), resources()), (Err(FULL), before));
 
-    let thread_crumbs = size_of::<Thread>().div_ceil(CRUMB);
+    // The allocator refuses a hole whose rest cannot hold its two-word list entry.
+    let thread_crumbs = (size_of::<Thread>() + 2 * size_of::<usize>()).div_ceil(CRUMB);
     heap.crumbs.truncate(heap.crumbs.len() - thread_crumbs);
     let thread = p
         .create_thread()
