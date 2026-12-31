@@ -130,8 +130,8 @@ cited below.
     mappings added under existing entries appear everywhere.
   - Once the first address space exists, `map_data_page` refuses to create a
     new kernel-half level-4 entry (`KernelMappingsFrozen`).
-  - Address spaces do not receive entry 0 (the bootloader's identity
-    mappings) or any other user-half kernel entry.
+  - Each lower-half table is private to its address space. This includes
+    entry 0, where the bootloader's own root has identity mappings.
   - Checked by the `process` case (`kernel_mappings_match`).
 - **P7 — Only known roots are activated.** The scheduler loads CR3 only with
   the kernel's own table (for the kernel thread) or the live address space
@@ -149,7 +149,10 @@ cited below.
     Checked by the `smp-unmap` case between each two steps of a load. The test of the
     crate covers the step between the last two stores.
   - The root leaves the list of live address spaces in the hold that looks. Later holds free
-    at most 32 page tables each, and the root last. Checked by the `smp-unmap` case between the holds.
+    at most 32 page tables each. Each hold examines at most 2,048 parent
+    slots, including empty ones. The root goes last. The `smp-unmap` case
+    checks the dense walk between holds, and `mem-negative` checks that all
+    tables in a sparse wide space come back.
     The reaper detaches the root from the address space object before this. A later
     change through that object cannot reach a root that has been reused.
     No test checks that the root check and removal from the list occur in the same hold.
@@ -628,14 +631,17 @@ cited below.
 Established in M7 (ADR 0009). The `user` and `user-negative` QEMU cases and
 the `abi`/`handle-table` host tests check these rules.
 
-- **U1 — The user window is the only user-accessible memory.**
-  - The window is `[0x0000_0080_0000_0000, 0x0000_0080_4000_0000)`, all in
-    level-4 entry 1.
-  - User pages exist only in address spaces, never in the kernel's own table,
-    whose entry 1 stays empty.
-  - Only pages inside the window are ever mapped `USER_ACCESSIBLE`. Every
+- **U1. The address space owns its immutable user limits.**
+  - The native window is `[0x0000_0080_0000_0000, 0x0000_0080_4000_0000)`, all
+    in level-4 entry 1. An x86-64 test space can use
+    `[0x10000, 0x3fff_ffff_f000)`. Addresses below `0x10000` and the last
+    page below 2^46 are unmappable.
+  - User pages exist only in address spaces. Their private page tables map
+    `USER_ACCESSIBLE` pages only in the limits of their own space. Every
     kernel mapping, the heap, and the physical alias stay supervisor-only.
-  - `abi::user::range` is the single overflow-safe window check.
+  - Address-space operations check the target's limits. Syscall buffers
+    and atomic words check the caller's. The range calculation checks for
+    overflow and permits an empty buffer at the exclusive end.
 - **U2 — W^X holds for each user mapping.** User code pages are present,
   user, and executable, with no write permission. Registers of a device are
   never executable, whatever a program asks for (D12). Read-only ELF data has
@@ -660,7 +666,8 @@ the `abi`/`handle-table` host tests check these rules.
   there. It loads the frame of the last entry, whose selectors, flags, and address come
   from the CPU. The kernel writes only the result registers of a system call into it. A
   debug build checks the selectors, IF, IOPL, and VM of each frame. The first frame of a
-  thread (from `prepare_user_stack`) has RPL-3 selectors
+  thread (from `prepare_user_stack`) checks entry and stack against its own
+  address space's limits and has RPL-3 selectors
   and `RFLAGS = 0x202` (IF=1, IOPL=0, and AC, NT, DF, and TF clear). General
   registers are cleared, except `rsi` and `rsp`: the first thread of a program has the address
   of its start record in both, a multiple of 16 (ADR 0063). A
@@ -684,7 +691,7 @@ the `abi`/`handle-table` host tests check these rules.
   caller's own table), then the numbers with every length bound, then the
   records and arrays that an argument points to. Each record is copied once,
   and every later check uses that copy. The call itself then checks the
-  handles, the window range, mapping, and access of every buffer, the handles
+  handles, the address-space limits, mapping, and access of each caller buffer, the handles
   in the records, the objects, and the resources, in that order. Only then is
   anything copied or changed (ADR 0045). Unknown syscall numbers return
   `InvalidArgument`. So do numbers from 64 on, if the program's ABI version has
@@ -1069,8 +1076,8 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   promises all of them in one step or fails with `OutOfMemory`. The kernel then
   takes and clears 64 at a time and gives up the CPU between two groups. No other
   allocation can take a promised frame. Objects can never take the last 1,024
-  frames, so page tables and drivers still find some. One address space needs 515
-  page tables at most. All objects together hold at most 131,072 frames
+  frames, so page tables and drivers still find some. One address space can
+  own up to 515 private page tables, including the root. All objects together hold at most 131,072 frames
   (512 MiB), which keeps the lists of their frames below 1 MiB of kernel heap. An object that
   goes gives back 4,096 frames in each hold of `MEMORY`. Its list goes before its frames
   stop to count.
@@ -1091,9 +1098,11 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
     records, references, and page tables it needs, and marks the range. The mark
     has a number and the permissions after the change, which are none for an
     unmap.
-  - The page tables are the longest part of that hold, at most 514. They stay in it because the
-    hold is below the limit of ADR 0062. A split would need a promise of their frames first, so
-    that a refusal for a missing frame still has no effect.
+  - Map and protect count needed tables against the live root's charge and
+    available frames before taking range records. If a budget would be
+    exceeded, the count stops and the call returns `OutOfMemory`. The
+    same memory hold installs up to 514 new tables once the range is marked.
+    A split would first need a promise of the frames, as a memory object has.
   - It then changes at most 512 page-table entries in each hold. An unmap makes
     every CPU forget the old translations in the hold that clears the entries.
     `arch::x86_64::paging::forget_translations` is the one place that does this,
@@ -1106,7 +1115,8 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
     do is left out. So no page of the range is executable while another one can
     still be written through it. The record
     shows the old permissions until the whole range has the new ones.
-  - An unmap gives back its objects only when all its entries are gone. The
+  - Unmap and the removal pass of protect skip ranges without leaf entries.
+    Each removal group ends at the last contiguous page it changes. It gives back its objects only when all entries are gone. The
     last step removes the mark and wakes the calls that wait for the range. If the
     program cannot read the range any more, it also ends the waits for the words in
     it (W1).
@@ -1118,9 +1128,11 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
     the target ends, its teardown frees what remains. If only the caller ends, the
     changer finishes and then stops (U9).
   - Checked by the `stop`, `fault-wait`, and `delegate-end` cases.
-- **G5. Page tables stay until the process is torn down.** An unmap leaves empty
-  page tables in place, at most 515 for each address space. An empty address space
-  object can outlive its page tables.
+- **G5. Page tables stay until the address space is torn down.** Unmap and
+  protect keep empty tables charged, at most 515 including the root. The
+  charge excludes the shared kernel tables. Teardown checks the count of
+  tables it detached against the charge. An empty address-space object can
+  outlive its page tables.
 - **G6 — The cache mode belongs to the object.** An object of RAM has the normal mode,
   and one of registers is uncached (D12).
   `memory_create` refuses any flag, which covers the reserved modes too.

@@ -7,7 +7,6 @@ use abi::AxiomError;
 use abi::atomic::{CHANGED, PRIVATE, WOKEN, WORD_BYTES};
 use abi::clock::tick_of_deadline;
 use abi::memory::Permissions;
-use abi::user;
 use mapping_table::Usage;
 use object_arena::ObjectId;
 
@@ -28,7 +27,7 @@ enum Scope {
     Object,
 }
 
-/// The address of a word, inside the window, and the scope that the program has
+/// The aligned address of a word, and the scope that the program has
 /// stated for it.
 #[derive(Clone, Copy)]
 struct Word {
@@ -40,7 +39,7 @@ impl Word {
     /// # Errors
     ///
     /// `InvalidArgument` for an unknown flag, and for an address that is no
-    /// multiple of 4 or outside the window.
+    /// multiple of 4.
     fn new(address: u64, flags: u64) -> Result<Self, AxiomError> {
         let scope = match u32::try_from(flags) {
             Ok(0) => Scope::Object,
@@ -50,7 +49,6 @@ impl Word {
         if !address.is_multiple_of(WORD_BYTES) {
             return Err(AxiomError::InvalidArgument);
         }
-        user::range(address, WORD_BYTES)?;
 
         Ok(Self { address, scope })
     }
@@ -164,6 +162,7 @@ pub(super) fn wake(
 
     if matches!(word.scope, Scope::Private) {
         let woken = with_objects(|arena, _| {
+            process::address_space(arena, caller)?.byte_range_end(address, WORD_BYTES)?;
             let space = process::address_space_id(arena, caller)?;
             Ok::<_, AxiomError>(word::wake(arena, Key::Private { space, address }, count))
         })?;

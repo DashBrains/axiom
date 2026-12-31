@@ -312,7 +312,8 @@ pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
         unsafe { user::prepare_user_stack(usermode::kernel_stack_top(slot), entry, limits)? };
     store(&CONTEXTS, slot, saved_stack);
     if let Some(area) = SAVE_AREAS.get(slot) {
-        area.reset(entry.thread_pointer);
+        // The scheduler lock publishes the initialized area with the runnable slot.
+        area.reset(entry.thread_pointer, limits.end());
     }
     store(&TICKS_CHARGED, slot, 0);
     store(&SWITCH_INS, slot, 0);
@@ -461,12 +462,12 @@ pub(crate) fn current_thread() -> ObjectId {
 ///
 /// # Errors
 ///
-/// `InvalidArgument` for a value that no thread can have.
+/// `InvalidArgument` if `value` is at or above the caller's exclusive limit.
 pub(crate) fn set_thread_pointer(value: u64) -> Result<(), AxiomError> {
-    let area = SAVE_AREAS.get(current_slot()).ok_or(AxiomError::Busy)?;
     with_interrupts_masked(|| {
-        // SAFETY: interrupts are masked, and this is the area of the running
-        // thread, which no switch touches before the call returns.
+        let area = SAVE_AREAS.get(current_slot()).ok_or(AxiomError::Busy)?;
+        // SAFETY: interrupts are masked, and this slot is claimed by the running
+        // thread. No other CPU can switch or reuse its area while it is claimed.
         unsafe { area.set_thread_pointer(value) }
     })
 }
