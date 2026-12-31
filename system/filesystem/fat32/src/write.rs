@@ -37,6 +37,9 @@ use super::{
 };
 
 const END_OF_CHAIN: u32 = 0x0fff_ffff;
+mod grow;
+pub use grow::{Growth, GrowthStep};
+
 const FREE: u32 = 0;
 const ENTRY_MASK: u32 = 0x0fff_ffff;
 const ATTR_ARCHIVE: u8 = 0x20;
@@ -641,7 +644,7 @@ impl<D: Disk> Fat32<D> {
         }
         flushed?;
 
-        if dirty {
+        if dirty && self.inner.borrow().growths == 0 {
             // One FAT copy can have the flag now and the other one not.
             self.set_fat_raw(1, |old| old | CLEAN_SHUTDOWN)
                 .inspect_err(|_| self.degrade())?;
@@ -656,6 +659,27 @@ impl<D: Disk> Fat32<D> {
         let mut inner = self.inner.borrow_mut();
         inner.cursor = None;
         inner.validated = [u64::MAX; VALIDATED];
+    }
+
+    fn pin_version(&self, node: u64) -> Option<u64> {
+        self.inner
+            .borrow()
+            .pins
+            .iter()
+            .find(|pin| pin.node == node)
+            .map(|pin| pin.version)
+    }
+
+    fn file_changed(&self, node: u64) {
+        if let Some(pin) = self
+            .inner
+            .borrow_mut()
+            .pins
+            .iter_mut()
+            .find(|pin| pin.node == node)
+        {
+            pin.version = pin.version.wrapping_add(1);
+        }
     }
 
     fn is_free(&self, cluster: u32) -> Result<bool, AxiomError> {
@@ -874,6 +898,9 @@ impl<D: Disk> Fat32<D> {
 
         self.begin()?;
         let old = u64::from(entry.size);
+        if end > old {
+            self.file_changed(node);
+        }
         let first = self.ensure_clusters(&entry, end.max(old))?;
         if at.offset > old {
             // Bytes between the old end and the write read as zero.
@@ -910,6 +937,7 @@ impl<D: Disk> Fat32<D> {
         }
 
         self.begin()?;
+        self.file_changed(node);
         if size > old {
             let first = self.ensure_clusters(&entry, size)?;
             self.zero_range(ChainPosition { first, offset: old }, size)?;

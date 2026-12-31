@@ -53,6 +53,8 @@ lock_order! {
     Console: 80,
     /// The boot text of `console::framebuffer::DISPLAY`
     Screen: 80,
+    /// The ring of kernel diagnostics
+    ConsoleLog: 85,
     /// The source of one vector in the backend's `message_interrupts::VECTORS`. A
     /// handler can take it, and everyone else takes it with interrupts off.
     InterruptSource: 90,

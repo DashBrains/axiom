@@ -212,7 +212,7 @@ cited below.
   interrupts no kernel code. It runs in thread context and takes locks as a system
   call does (U8). So does the end of a process whose return the CPU has refused.
   Both record and print the fault with interrupts enabled, and mask them before
-  stopping or returning. The fault line uses the console lock.
+  stopping or returning. The fault diagnostic goes to the console ring.
 - **A6 — Lock order.** A CPU takes a lock only if its rank is higher than the ranks of
   all locks that it holds, so it holds at most one of each rank
   ([ADR 0062](adr/0062-several-cpus.md#lock-order)).
@@ -227,6 +227,7 @@ cited below.
   | 6 | The kernel heap |
   | 7 | The scheduler, the kernel stack slots, the reaper lists, and the locks of test kernels |
   | 8 | The consumer of the input, the console, and the screen |
+  | 8.5 | The diagnostic ring producer |
   | 9 | An interrupt source: the owner, the acknowledgment, and the mask of one vector |
 
   - Every lock is a `synchronization::Lock`. `Lock::new` takes a `LockName`, and a name
@@ -590,6 +591,13 @@ cited below.
   order. The writes of two threads can come in either order. A `close`, a mark, or the end of
   the process after the hold does not stop the output, which is still before the process is
   settled (O7). Checked by the `smp-holds` case, whose hook takes `OBJECTS` in between.
+- **C8. Diagnostic records do not interrupt a program write.** The reaper,
+  device teardown, and service exit reports publish whole records into the
+  console ring. The next record that fits carries the count of dropped records.
+  A console owner claims records before or after a whole write. The kernel shell
+  waits for its own output and gives independent kernel work a turn while it waits.
+  The panic owner claims pending records without the producer or console lock.
+  A record already claimed for serial output is never sent again.
 
 ## Handles and objects
 
@@ -1265,8 +1273,12 @@ rules.
   not running, so every round-robin cycle of the boot CPU reaches it: it waits at most one
   tick per ready user thread, which is 320 ms beside 32 busy ones. It runs user
   threads only from its idle step and kernel waits. The reaper runs after user
-  threads in the idle step and in waits for a process or the reaper. A wait for
-  the disk runs user threads alone. The reaper gives user threads the CPU again
+  threads in the idle step and in waits for a process or the reaper. A kernel
+  wait for the disk, console, or a peer gives user threads and devices a turn.
+  It also advances reaper steps that can finish without the disk, unless the
+  reaper already owns the outer call. Device withdrawal polls pending tickets
+  between steps. The shell is never polled from its own wait.
+  The reaper gives user threads the CPU again
   after the step in which a tick has come. O7 names the steps that can take longer.
 - **S4 — A thread stops in one place, and never frees its own stack.** Whatever
   ends a thread only sets its mark, and an atomic copy of it that the thread reads without
@@ -1524,7 +1536,10 @@ Established in M11 (ADR 0013). The `vfs` host tests and the `fs` and
   waiter and wakes it in the same hold. A marked caller leaves the queue or
   passes on a turn it has just received. Cleanup waits for handover even after
   a mark (U9). A read releases its turns before waiting for an output page.
-  The shell holds the disk turn through sync, the secondary CPU halt, and reset.
+  FAT32 growth holds the description turn across disk handovers. The old size
+  and chain stay visible until the final disk turn, which publishes the new
+  size and syncs. A mark between steps runs cleanup for the detached chain
+  before the caller stops. The shell holds the disk turn through sync, the secondary CPU halt, and reset.
 - **V6 — Directories stay a tree.** A directory cannot be renamed beneath
   itself, and only an empty directory can be removed. Every linked node
   except the root is named by exactly one entry.
@@ -1598,7 +1613,9 @@ randomized model check), `mkfatdisk --check`, and the `fat-write` and
 - **V14 — Failures are refusals, never guesses.**
   - Space is checked before the first change, so `NoSpace` changes
     nothing. FAT32 can have cleared the clean flag by then. If the call was the
-    one that cleared it, the call sets it again in the same disk turn.
+    one that cleared it, the call sets it again after cleanup. A growing
+  truncate can reach `NoSpace` after staging and returns the detached clusters
+  before it reports the error.
   - A failed device write or flush, and any `Io` or `Corrupted` after an
     operation's first change, degrade the volume: later changes and `sync`
     return `Io`, and it is never marked clean.
@@ -1608,8 +1625,10 @@ randomized model check), `mkfatdisk --check`, and the `fat-write` and
   close of a written description, namespace changes, standalone `truncate`, and
   the kernel shell's `reboot` flush the device and set the clean flag. An
   `open` that has created or truncated a file and then gets no handle does so
-  too. Each change that syncs does so in its disk turn. `reboot` retains that
-  turn until reset. Ordinary writes remain subject to explicit or last-close sync.
+  too. Publication and sync share a disk turn. During a staged FAT32 growth,
+  syncs flush the device while leaving the clean flag clear. A check of that
+  disk counts the detached clusters as lost. `reboot` retains its disk turn
+  until reset. Ordinary writes remain subject to explicit or last-close sync.
 
 ## Reading ext4
 

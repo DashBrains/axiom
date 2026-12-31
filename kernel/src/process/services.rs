@@ -177,14 +177,14 @@ fn take_ended(service: Service) -> Option<(Running, UserReturn)> {
 }
 
 fn report_end(service: Service, running: Running, ended: UserReturn) {
-    console::write_fmt(format_args!(
+    console::log(format_args!(
         "\nservices: {} ended: {ended:?}\n",
         service.program()
     ));
     // The reaper has withdrawn the ended process's channel rights.
     for handle in [running.connect, running.process] {
         if let Err(error) = objects::close_kernel_handle(handle) {
-            console::write_fmt(format_args!("services: close failed: {error:?}\n"));
+            console::log(format_args!("services: close failed: {error:?}\n"));
         }
     }
 }

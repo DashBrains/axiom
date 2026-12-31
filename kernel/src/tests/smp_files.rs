@@ -35,6 +35,7 @@ pub(crate) enum Point {
     OpenReserved,
     OpenPinned,
     Changed,
+    GrowTurn,
     BeforeReset,
 }
 
@@ -130,6 +131,7 @@ pub(super) fn run() {
     marked_closers(&mut checks);
     open_slots(&mut checks);
     marked_changes(&mut checks);
+    staged_growth(&mut checks);
     checks
         .check("all file and process resources return")
         .equals(resources(), before);
@@ -656,6 +658,83 @@ fn marked_changes(c: &mut Checks) {
     observer
         .unlink(root, "disk/during.txt")
         .expect("remove file");
+}
+
+fn staged_growth(c: &mut Checks) {
+    let (mut grower, root) = proxy();
+    let name = "disk/growing.bin";
+    let file = grower.open(root, name, CREATE | RW).expect("growth file");
+    grower.write_file(file, DATA, b"old").expect("old bytes");
+    grower.close(file).expect("start from a clean file");
+    let file = grower.open(root, name, RW).expect("growth file");
+    let (mut reader, reader_root) = proxy();
+    let observing = reader
+        .open(reader_root, name, READ)
+        .expect("other description");
+
+    let slot = grower.slot();
+    on(Point::GrowTurn, slot, move || {
+        hold_at(Point::GrowTurn, slot)
+    });
+    grower.post(syscall::TRUNCATE, [raw(file), 4096, 0, 0, 0]);
+    turns(|| HELD.load(Ordering::Relaxed));
+    let initial = reader.stat(observing).expect("the old size during growth");
+    reader
+        .sync(reader_root)
+        .expect("sync an independent directory");
+    let report = filesystem::disk_check()
+        .expect("mounted")
+        .expect("a checked chain");
+    c.check("another file call sees the old size and sync leaves the staged chain unclean")
+        .equals(
+            (initial.size, report.clean, report.lost_clusters),
+            (3, false, 1),
+        );
+    let_go();
+
+    turns(|| grower.is_done());
+    assert_eq!(grower.finish(), Ok(0));
+    let after = reader.stat(observing).expect("the final size");
+    assert_eq!(reader.read_file(observing, DATA, 3), Ok(b"old".to_vec()));
+    c.check("the last growth turn publishes the new size and zeros it")
+        .equals(
+            (after.size, reader.read_file(observing, DATA, 1024), clean()),
+            (4096, Ok(alloc::vec![0; 1024]), true),
+        );
+
+    let free = filesystem::disk_free()
+        .expect("disk mounted")
+        .expect("free clusters");
+    on(Point::GrowTurn, slot, move || {
+        hold_at(Point::GrowTurn, slot)
+    });
+    grower.post(syscall::TRUNCATE, [raw(file), 8192, 0, 0, 0]);
+    turns(|| HELD.load(Ordering::Relaxed));
+    mark(slot);
+    let_go();
+    turns(|| has_stopped(slot));
+    drop(grower);
+    let report = filesystem::disk_check()
+        .expect("mounted")
+        .expect("cancelled growth");
+    let size = reader
+        .stat(observing)
+        .expect("the size after the mark")
+        .size;
+    c.check("a mark between growth turns gives back every staged cluster")
+        .equals(
+            (
+                size,
+                report.free_clusters,
+                report.lost_clusters,
+                report.clean,
+            ),
+            (4096, free, 0, true),
+        );
+    reader.close(observing).expect("close the observed file");
+    reader
+        .unlink(reader_root, name)
+        .expect("remove growth fixture");
 }
 
 fn reboot_with_writes(mut c: Checks) -> ! {

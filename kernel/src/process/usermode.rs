@@ -306,7 +306,7 @@ impl UserContext {
 impl Drop for UserContext {
     fn drop(&mut self) {
         if let Err(error) = process::close(self.process) {
-            console::write_fmt(format_args!(
+            console::log(format_args!(
                 "usermode: closing a process failed: {error:?}\n"
             ));
         }

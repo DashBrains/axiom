@@ -35,7 +35,7 @@
 //!
 //! Nothing here allocates or needs a free slot of any table.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use abi::conditions::Conditions;
 use abi::{ObjectKind, Rights};
@@ -137,16 +137,59 @@ pub(crate) fn has_work() -> bool {
         || device::has_work()
 }
 
-/// Runs steps until none is left, or until the tick count has changed between
-/// two of them, so that a long teardown lets the user threads run. One step can
-/// take longer than a tick: the last release of a changed file writes it to the
-/// disk, and an address space frees its page tables and all its mappings. Then
-/// every device gets one step. For the kernel thread, with no lock held.
-pub(crate) fn run() {
-    let start = clock::ticks();
-    while step() && clock::ticks() == start {}
+// Only the boot kernel thread runs these loops. A step can wait for the disk
+// or a peer, so each loop stays owned by its outer call until it returns.
+static REAPING: AtomicBool = AtomicBool::new(false);
+static DEVICES: AtomicBool = AtomicBool::new(false);
 
-    device::run();
+struct Running<'a>(&'a AtomicBool);
+
+impl<'a> Running<'a> {
+    fn start(active: &'a AtomicBool) -> Option<Self> {
+        if active.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        Some(Self(active))
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Disk {
+    Allowed,
+    Forbidden,
+}
+
+/// Runs steps through the current tick, then gives devices a round.
+pub(crate) fn run() {
+    if let Some(_active) = Running::start(&REAPING) {
+        let start = clock::ticks();
+        while step(Disk::Allowed) && clock::ticks() == start {}
+    }
+
+    run_devices();
+}
+
+/// Runs a process step only if it can finish without the disk, and polls
+/// withdrawals and resets without waiting for them.
+pub(crate) fn run_while_waiting() {
+    if !DEVICES.load(Ordering::Relaxed)
+        && let Some(_active) = Running::start(&REAPING)
+    {
+        step(Disk::Forbidden);
+    }
+    run_devices();
+}
+
+fn run_devices() {
+    if let Some(_active) = Running::start(&DEVICES) {
+        device::run();
+    }
 }
 
 /// Runs one step, as [`run`] does if the tick count changes during the first one.
@@ -163,13 +206,13 @@ pub(crate) fn run() {
     feature = "test-waitset"
 ))]
 pub(crate) fn run_one_step() {
-    step();
+    step(Disk::Allowed);
 }
 
 /// Runs one step and reports whether any reaper queue had work.
 #[cfg(feature = "test-tickets")]
 pub(crate) fn try_run_one_step() -> bool {
-    step()
+    step(Disk::Allowed)
 }
 
 /// Process held out of the reaper queue before its first teardown step
@@ -216,16 +259,22 @@ pub(crate) fn drive_until_gone(id: ObjectId) {
 }
 
 /// Gives each nonempty queue a turn, even when a single step takes a full tick.
-fn step() -> bool {
+fn step(disk: Disk) -> bool {
     // Only the boot CPU's kernel thread advances the cursor.
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    const STEPS: [fn() -> bool; 4] = [closed_set, closed_port, stopped_thread, ended_process];
+    const QUEUES: usize = 4;
 
     let first = NEXT.load(Ordering::Relaxed);
-    for offset in 0..STEPS.len() {
-        let index = (first + offset) % STEPS.len();
-        if STEPS.get(index).is_some_and(|step| step()) {
-            NEXT.store((index + 1) % STEPS.len(), Ordering::Relaxed);
+    for offset in 0..QUEUES {
+        let index = (first + offset) % QUEUES;
+        let advanced = match index {
+            0 => closed_set(),
+            1 => closed_port(),
+            2 => stopped_thread(),
+            _ => ended_process(disk),
+        };
+        if advanced {
+            NEXT.store((index + 1) % QUEUES, Ordering::Relaxed);
             return true;
         }
     }
@@ -255,8 +304,8 @@ fn stopped_thread() -> bool {
     with_objects(|arena, _| reap_thread(arena))
 }
 
-fn ended_process() -> bool {
-    let Some((id, part)) = with_objects(|arena, _| tear_down(arena)) else {
+fn ended_process(disk: Disk) -> bool {
+    let Some((id, part)) = with_objects(|arena, _| tear_down(arena, disk)) else {
         return false;
     };
     // If this was the last handle to a process, that one is linked already.
@@ -310,7 +359,7 @@ pub(crate) fn begin(arena: &mut ObjectArena, id: ObjectId) {
 
 /// Does one step for the first process on the list, and puts it at the end.
 /// `None` if the list is empty.
-fn tear_down(arena: &mut ObjectArena) -> Option<(ObjectId, Released)> {
+fn tear_down(arena: &mut ObjectArena, disk: Disk) -> Option<(ObjectId, Released)> {
     let id = dequeue(arena)?;
     #[cfg(feature = "thread-hooks")]
     if crate::tests::hooks::skips_turn(id) {
@@ -319,6 +368,11 @@ fn tear_down(arena: &mut ObjectArena) -> Option<(ObjectId, Released)> {
     }
 
     let stage = process(arena, id).teardown.stage;
+    if disk == Disk::Forbidden && step_may_close_file(arena, id, stage) {
+        enqueue(arena, id);
+        return None;
+    }
+
     let (part, next) = match stage {
         Stage::Threads | Stage::Left => panic!("a process on the list is not the reaper's (O7)"),
         Stage::Rights if device::stop_one_of(arena, id) => (Released::NOTHING, Stage::Rights),
@@ -368,6 +422,40 @@ fn tear_down(arena: &mut ObjectArena) -> Option<(ObjectId, Released)> {
     process(arena, id).teardown.stage = next;
     enqueue(arena, id);
     Some((id, part))
+}
+
+/// A channel queue can own files directly or through another endpoint.
+fn step_may_close_file(arena: &mut ObjectArena, id: ObjectId, stage: Stage) -> bool {
+    let may_release_queue = |arena: &ObjectArena, end, rights: Rights| {
+        rights.contains(Rights::READ)
+            && ipc::endpoint(arena, end).is_some_and(|endpoint| endpoint.has_queued_handles())
+    };
+    match stage {
+        Stage::Sets { next } => {
+            // The step after the last set can proceed directly to the first channel.
+            next_handle(arena, (id, next), is_wait_set).is_none()
+                && process(arena, id).closing_sets == 0
+                && next_handle(arena, (id, 0), is_new_end)
+                    .is_some_and(|(_, rights, end)| may_release_queue(arena, end, rights))
+        }
+        Stage::Signals { next } => next_handle(arena, (id, next), is_new_end)
+            .is_some_and(|(_, rights, end)| may_release_queue(arena, end, rights)),
+        Stage::Handles { next } => {
+            let Some((_, access, object)) = process(arena, id).handles.next_from(next) else {
+                return false;
+            };
+            arena.references(object) == Ok(1)
+                && (matches!(access.kind, ObjectKind::File | ObjectKind::Directory)
+                    || ipc::endpoint(arena, object)
+                        .is_some_and(|endpoint| endpoint.has_queued_handles()))
+        }
+        Stage::Threads
+        | Stage::Rights
+        | Stage::Memory
+        | Stage::Settling
+        | Stage::Settled
+        | Stage::Left => false,
+    }
 }
 
 /// Whether an object is an end of a new channel.
@@ -500,6 +588,8 @@ fn settle(arena: &mut ObjectArena, id: ObjectId) {
     let server = ending.teardown.served_by;
     let has_drops = ending.teardown.drops != 0;
     process::settled();
+    #[cfg(feature = "test-smp-unmap")]
+    crate::tests::smp_unmap::confirmation::settled_process();
     conditions::changed(arena, id, Conditions::SETTLED);
 
     if let Some(server) = server {

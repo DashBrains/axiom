@@ -114,6 +114,9 @@ struct Entry {
     published: &'static Published,
     survey: Survey,
     owner: Owner,
+    /// Set while the driver can still have registers of the stopped device. The
+    /// reset does not begin before that is over.
+    withdrawal: Option<Withdrawal>,
     message_maps: MessageMaps,
     /// Those of the driver, and the vectors that the device still has after a use whose
     /// reset has not succeeded.
@@ -139,13 +142,10 @@ struct Assignment {
     /// this was decided before the assignment.
     decoding: Decoding,
     stage: Stage,
-    /// Set while the driver can still have registers of the stopped device. The
-    /// reset does not begin before that is over.
-    withdrawal: Option<Withdrawal>,
 }
 
 /// How far the registers have left the address space of the last driver.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Withdrawal {
     /// The device object.
     pub object: ObjectId,
@@ -154,6 +154,8 @@ pub(crate) struct Withdrawal {
     pub current: Option<Withdrawn>,
     /// The old port bitmap can be in use until this root is confirmed.
     pub port_root: Option<core::num::NonZeroU64>,
+    /// A ticket being polled by the boot CPU between reset rounds.
+    pub waiting: Option<crate::objects::device::WithdrawalWait>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -248,6 +250,7 @@ pub(super) fn init() {
             published,
             survey: survey(&mut config, published.function),
             owner: Owner::Nobody,
+            withdrawal: None,
             message_maps: MessageMaps::default(),
             interrupts: Interrupts::default(),
             pins: Pins::default(),
@@ -530,11 +533,12 @@ impl Entry {
                 stopped.interrupts = self.interrupts.silence();
                 self.survey.stop_sending(config);
                 assignment.reset.restart();
-                assignment.withdrawal = Some(Withdrawal {
+                self.withdrawal = Some(Withdrawal {
                     object: assignment.object,
                     driver,
                     current: None,
                     port_root: None,
+                    waiting: None,
                 });
                 #[cfg(feature = "device-hooks")]
                 hooks::note(hooks::Event::Closed);
@@ -643,7 +647,6 @@ pub(crate) fn assign(
         reset,
         decoding,
         stage: Stage::Preparing,
-        withdrawal: None,
     });
     entry.publish();
     Ok(())
@@ -1082,10 +1085,7 @@ pub(crate) fn settle(address: pci::Address) -> Option<Settled> {
 pub(crate) fn withdrawal(address: pci::Address) -> Option<Withdrawal> {
     let mut registry = PCI.lock();
     let entry = entry_in(&mut registry, address)?;
-    let Owner::Device(assignment) = &entry.owner else {
-        return None;
-    };
-    assignment.withdrawal
+    entry.withdrawal
 }
 
 /// Stores how far the withdrawal is, in the hold of `OBJECTS` that has done a step
@@ -1093,9 +1093,9 @@ pub(crate) fn withdrawal(address: pci::Address) -> Option<Withdrawal> {
 pub(crate) fn set_withdrawal(address: pci::Address, next: Option<Withdrawal>) {
     let mut registry = PCI.lock();
     if let Some(entry) = entry_in(&mut registry, address)
-        && let Owner::Device(assignment) = &mut entry.owner
+        && matches!(entry.owner, Owner::Device(_))
     {
-        assignment.withdrawal = next;
+        entry.withdrawal = next;
         #[cfg(feature = "device-hooks")]
         if next.is_none() {
             hooks::note(hooks::Event::Withdrawn);
@@ -1141,17 +1141,11 @@ pub(crate) fn step_reset(address: pci::Address) -> Option<Progress> {
     let mut registry = PCI.lock();
     let registry = registry.as_mut()?;
     let entry = find(&mut registry.entries, address).ok()?;
-    let Owner::Device(Assignment {
-        reset,
-        stage,
-        withdrawal,
-        ..
-    }) = &mut entry.owner
-    else {
+    let Owner::Device(Assignment { reset, stage, .. }) = &mut entry.owner else {
         return None;
     };
 
-    if !stage.is_in_reset() || withdrawal.is_some() {
+    if !stage.is_in_reset() || entry.withdrawal.is_some() {
         return None;
     }
 

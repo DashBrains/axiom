@@ -598,7 +598,11 @@ pub(super) fn on_nmi() -> bool {
 }
 
 pub(crate) fn stop_for_panic() -> bool {
-    stop_others(0)
+    if !stop_others(0) {
+        return false;
+    }
+    console::panic_log();
+    true
 }
 
 pub(super) fn stop_for_reboot() {

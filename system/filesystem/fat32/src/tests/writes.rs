@@ -578,6 +578,66 @@ fn nearly_full(free: u32) -> Vec<u8> {
 }
 
 #[test]
+fn growth_runs_out_of_space_after_staging_and_cancels() {
+    let rig = Rig::new(nearly_full(2));
+    let mut fs = rig.mount();
+    let file = node(&fs, "hello.txt").unwrap();
+    let before = contents(&fs, "hello.txt").unwrap();
+    fs.open(file).unwrap();
+
+    let mut growth = fs.begin_resize(file, 2048).unwrap().unwrap();
+    for _ in 0..300 {
+        assert!(matches!(fs.grow_step(&mut growth), Ok(GrowthStep::More)));
+        if fs.dirty() {
+            break;
+        }
+    }
+    assert!(fs.dirty(), "one cluster was staged");
+    fs.sync().unwrap();
+    let crashed = rig.mount();
+    assert_eq!(crashed.mode(), Mode::ReadOnlyUnclean);
+    assert_eq!(crashed.check().unwrap().lost_clusters, 1);
+    assert_eq!(contents(&crashed, "hello.txt").unwrap(), before);
+
+    loop {
+        match fs.grow_step(&mut growth) {
+            Ok(GrowthStep::More) => {}
+            Err(AxiomError::NoSpace) => break,
+            _ => panic!("the growth could not fit"),
+        }
+    }
+    while fs.cancel_growth(&mut growth).unwrap() == GrowthStep::More {}
+    assert_eq!(contents(&fs, "hello.txt").unwrap(), before);
+    assert_eq!(fs.free_clusters().unwrap(), 2);
+    assert!(healthy(&fs).clean);
+}
+
+#[test]
+fn staged_growth_restarts_after_another_description_changes_its_file() {
+    let rig = Rig::new(image());
+    let mut fs = rig.mount();
+    let file = node(&fs, "hello.txt").unwrap();
+    fs.open(file).unwrap();
+    let mut growth = fs.begin_resize(file, 8192).unwrap().unwrap();
+    assert!(matches!(fs.grow_step(&mut growth), Ok(GrowthStep::More)));
+    assert!(matches!(fs.grow_step(&mut growth), Ok(GrowthStep::More)));
+
+    fs.truncate(file, 0).unwrap();
+    fs.write(Position::new(file, 0), b"new").unwrap();
+    assert!(matches!(fs.grow_step(&mut growth), Ok(GrowthStep::Restart)));
+    while fs.cancel_growth(&mut growth).unwrap() == GrowthStep::More {}
+    assert_eq!(contents(&fs, "hello.txt").unwrap(), b"new");
+
+    let mut growth = fs.begin_resize(file, 8192).unwrap().unwrap();
+    while fs.grow_step(&mut growth).unwrap() == GrowthStep::More {}
+    fs.sync().unwrap();
+    let mut expected = vec![0; 8192];
+    expected[..3].copy_from_slice(b"new");
+    assert_eq!(contents(&fs, "hello.txt").unwrap(), expected);
+    assert!(healthy(&fs).clean);
+}
+
+#[test]
 fn a_full_disk_refuses_without_changing_anything() {
     let rig = Rig::new(nearly_full(8));
     let mut fs = rig.mount();

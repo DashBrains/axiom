@@ -50,7 +50,7 @@ use super::{
     interrupt_entries, ports, release_object, undo_insert, with_objects,
 };
 use crate::arch::{self, InterruptSource, PortRange, serial};
-use crate::console::println;
+use crate::console;
 use crate::devices::message_interrupts::SetupError;
 use crate::devices::registry::{
     self, AssignError, CreateError, InterruptError, OwnerError, Pin, PinError, PortsError, Refusal,
@@ -329,6 +329,7 @@ impl PortWithdrawal {
                     self.address,
                     Some(registry::Withdrawal {
                         port_root: None,
+                        waiting: None,
                         ..withdrawal
                     }),
                 );
@@ -721,7 +722,6 @@ pub(super) fn has_work() -> bool {
 }
 
 /// Gives every device one withdrawal or reset step, on the kernel thread.
-/// A withdrawal can wait for a peer before the kernel thread proceeds.
 pub(super) fn run() {
     if !has_work() {
         return;
@@ -741,64 +741,112 @@ pub(super) fn run() {
     }
 }
 
-/// Advances the withdrawal. A step may wait for peer replies without locks.
-/// A driver that has ended can still have live threads on its root.
-fn withdraw(address: pci::Address) -> bool {
-    let Some(step) = with_objects(|arena, _| withdraw_entries(arena, address)) else {
-        return false;
-    };
-    match step {
-        WithdrawStep::Ports(pending) => pending.complete(),
-        WithdrawStep::Registers {
-            object,
-            space,
-            range,
-        } => {
-            arch::paging::confirm(range.root);
-            with_objects(|arena, _| {
-                let Some(withdrawal) =
-                    registry::withdrawal(address).filter(|entry| entry.object == object)
-                else {
-                    return;
-                };
-                if let Err(error) = address_space::finish_withdrawal(arena, space, range.span) {
-                    panic!("register withdrawal lost its address space (D12): {error:?}");
-                }
-                registry::set_withdrawal(
-                    address,
-                    Some(registry::Withdrawal {
-                        current: None,
-                        ..withdrawal
-                    }),
-                );
-            });
+#[derive(Clone, Copy, Debug)]
+enum WithdrawAccess {
+    Ports {
+        root: u64,
+    },
+    Registers {
+        space: ObjectId,
+        range: arch::paging::UserRange,
+    },
+}
+
+impl WithdrawAccess {
+    fn root(self) -> u64 {
+        match self {
+            Self::Ports { root } => root,
+            Self::Registers { range, .. } => range.root,
         }
-        WithdrawStep::Advance => {}
     }
-    true
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WithdrawalWait {
+    access: WithdrawAccess,
+    confirmation: arch::paging::Confirmation,
 }
 
 enum WithdrawStep {
-    Ports(PortWithdrawal),
-    Registers {
+    Begin {
         object: ObjectId,
-        space: ObjectId,
-        range: arch::paging::UserRange,
+        access: WithdrawAccess,
+    },
+    Poll {
+        object: ObjectId,
+        waiting: WithdrawalWait,
     },
     Advance,
 }
 
+/// Advances the withdrawal without waiting in place. A program closing the
+/// device can independently confirm and clear the old ports.
+fn withdraw(address: pci::Address) -> bool {
+    let Some(step) = with_objects(|arena, _| withdraw_entries(arena, address)) else {
+        return false;
+    };
+    let (object, mut waiting) = match step {
+        WithdrawStep::Begin { object, access } => (
+            object,
+            WithdrawalWait {
+                access,
+                confirmation: arch::paging::Confirmation::start(access.root()),
+            },
+        ),
+        WithdrawStep::Poll { object, waiting } => (object, waiting),
+        WithdrawStep::Advance => return true,
+    };
+
+    let complete = waiting.confirmation.poll(console::log);
+    with_objects(|arena, _| {
+        let Some(mut withdrawal) =
+            registry::withdrawal(address).filter(|entry| entry.object == object)
+        else {
+            return;
+        };
+
+        if let WithdrawAccess::Ports { root } = waiting.access
+            && withdrawal.port_root.map(core::num::NonZeroU64::get) != Some(root)
+        {
+            return;
+        }
+
+        withdrawal.waiting = (!complete).then_some(waiting);
+        if complete {
+            match waiting.access {
+                WithdrawAccess::Ports { .. } => withdrawal.port_root = None,
+                WithdrawAccess::Registers { space, range } => {
+                    if !process::live_threads(arena, withdrawal.driver).is_empty()
+                        && let Err(error) =
+                            address_space::finish_withdrawal(arena, space, range.span)
+                    {
+                        panic!("register withdrawal lost its address space (D12): {error:?}");
+                    }
+                    withdrawal.current = None;
+                }
+            }
+        }
+        registry::set_withdrawal(address, Some(withdrawal));
+    });
+    true
+}
+
 fn withdraw_entries(arena: &mut ObjectArena, address: pci::Address) -> Option<WithdrawStep> {
     let withdrawal = registry::withdrawal(address)?;
-    if let Some(pending) = PortWithdrawal::pending(address, withdrawal) {
-        return Some(WithdrawStep::Ports(pending));
-    }
     let registry::Withdrawal {
         object,
         driver,
         current,
-        ..
+        port_root,
+        waiting,
     } = withdrawal;
+    if let Some(waiting) = waiting {
+        return Some(WithdrawStep::Poll { object, waiting });
+    }
+    if let Some(root) = port_root {
+        let access = WithdrawAccess::Ports { root: root.get() };
+        return Some(WithdrawStep::Begin { object, access });
+    }
 
     let step = if process::live_threads(arena, driver).is_empty() {
         WithdrawalStep::Done
@@ -811,23 +859,22 @@ fn withdraw_entries(arena: &mut ObjectArena, address: pci::Address) -> Option<Wi
                 )
             })
     };
-    let next = match step {
-        WithdrawalStep::Next(current) => Some(registry::Withdrawal {
-            current,
-            ..withdrawal
-        }),
-        WithdrawalStep::Done => None,
-        WithdrawalStep::Confirm { space, range } => {
-            return Some(WithdrawStep::Registers {
-                object,
-                space,
-                range,
-            });
+    match step {
+        WithdrawalStep::Next(next) if next != current => {
+            registry::set_withdrawal(
+                address,
+                Some(registry::Withdrawal {
+                    current: next,
+                    ..withdrawal
+                }),
+            );
         }
-    };
-    // A changing range or an ended driver that still has threads can leave this unchanged.
-    if next != Some(withdrawal) {
-        registry::set_withdrawal(address, next);
+        WithdrawalStep::Next(_) => {}
+        WithdrawalStep::Done => registry::set_withdrawal(address, None),
+        WithdrawalStep::Confirm { space, range } => {
+            let access = WithdrawAccess::Registers { space, range };
+            return Some(WithdrawStep::Begin { object, access });
+        }
     }
     Some(WithdrawStep::Advance)
 }
@@ -883,7 +930,7 @@ fn log_stuck(address: pci::Address, settled: &Settled) {
         device,
         function,
     } = address;
-    println!(
-        "devices: PCI {bus:02x}:{device:02x}.{function} is stuck and stays out of use: {error}"
-    );
+    console::log(format_args!(
+        "devices: PCI {bus:02x}:{device:02x}.{function} is stuck and stays out of use: {error}\n"
+    ));
 }
