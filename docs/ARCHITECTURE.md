@@ -596,6 +596,9 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   `kernel/src/`.
 - `tests/kernel/` owns the programs that only test cases pack. `disk-driver/` and
   `disk-client/` speak the private protocol in `disk-protocol/`, which has host tests.
+- `tests/compatibility/linux/` owns the Linux reference runner, fixture recipes,
+  BusyBox pins, frame comparator, and original probes. The recipes and frames
+  are shared inputs to the future Axiom comparison.
 - `kernel/acpi-tables/` validates copies of ACPI tables and resolves table
   selection and ISA overrides. Its host tests use captured firmware bytes.
   The x86-64 boot path uses it to read the interrupt and timer tables.

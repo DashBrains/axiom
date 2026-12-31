@@ -1,0 +1,11 @@
+linux-fixture-v1
+cwd	/
+umask	022
+env	LC_ALL=C
+env	TZ=UTC
+env	PATH=/bin
+dir	0755	/bin
+dir	0755	/dev
+exe	0755	/bin/probe
+null	0666	/dev/null
+case	write-exit
