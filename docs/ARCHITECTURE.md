@@ -66,7 +66,7 @@ loop. The 100 Hz local APIC timer preempts only ring 3. Blocking kernel paths sw
 explicitly and release their locks before switching. The kernel contains
 user faults by ending the offending program. [Exceptions and foreign
 execution](adr/0050-exceptions-and-foreign-execution.md) has the design of handlers in user
-space that can repair a fault. None of it exists yet.
+space that can repair a fault. Its library `kernel/fault-port/` exists, and nothing calls it yet.
 
 Kernel locks are ticket locks, which CPUs get in the order in which they asked. Each lock
 has a rank, and a CPU takes them only in rising order. A debug build panics if a lock is taken
@@ -347,7 +347,7 @@ areas, including directories that only appear when they gain code.
 
 | Area | Allowed directories |
 | --- | --- |
-| `kernel/` | `src/`, `handle-table/`, `object-arena/`, `wait-set/`, `mapping-table/`, `message-queue/`, `cmos-rtc/`, `acpi-tables/`, `boot-handoff/`, `loader/` with `loader/core/` |
+| `kernel/` | `src/`, `handle-table/`, `object-arena/`, `wait-set/`, `mapping-table/`, `message-queue/`, `fault-port/`, `cmos-rtc/`, `acpi-tables/`, `boot-handoff/`, `loader/` with `loader/core/` |
 | `system/` | `supervisor/`, `process/`, `filesystem/`, `networking/`, `identity/`, `device-manager/`, `logging/`, `shell/`, `utilities/`, `linux/` for the Linux service |
 | `drivers/` | `storage/`, `network/`, `usb/`, `display/`, `virtio/` |
 | `runtime/` | `native/`, `targets/` for the target files of programs, `libc/`, `posix/` |

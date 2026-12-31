@@ -1,0 +1,10 @@
+[package]
+name = "fault-port"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "The states of stopped threads, the order at a fault port, and tickets"
+
+[lints]
+workspace = true
