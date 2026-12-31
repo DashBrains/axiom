@@ -162,11 +162,24 @@ pub(crate) fn with_fs<R>(
     on_disk(f)
 }
 
-/// Borrows the file system when this thread already owns the disk turn.
+/// Borrows the file system when this thread already owns the disk turn. A call
+/// that fails leaves a clean disk marked clean (V14).
 pub(crate) fn on_disk<R>(
     f: impl FnOnce(&mut Namespace) -> Result<R, AxiomError>,
 ) -> Result<R, AxiomError> {
-    FS.with(|fs| f(fs.as_mut().ok_or(AxiomError::Busy)?))
+    FS.with(|fs| {
+        let fs = fs.as_mut().ok_or(AxiomError::Busy)?;
+        let was_dirty = fs.second().is_some_and(Fat32::dirty);
+        let result = f(fs);
+
+        // FAT32 clears its clean flag before it looks for space. The caller gets the
+        // first error, also if the sync fails too.
+        let marked = |volume: &Fat32<_>| volume.dirty() && !volume.degraded();
+        if result.is_err() && !was_dirty && fs.second().is_some_and(marked) {
+            sync_volume(fs).ok();
+        }
+        result
+    })
 }
 
 /// Pins the root directory for the kernel's boot handle.

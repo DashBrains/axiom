@@ -1465,7 +1465,8 @@ randomized model check), `mkfatdisk --check`, and the `fat-write` and
   beneath itself, and `..` follows a move.
 - **V14 — Failures are refusals, never guesses.**
   - Space is checked before the first change, so `NoSpace` changes
-    nothing.
+    nothing. FAT32 can have cleared the clean flag by then. If the call was the
+    one that cleared it, the call sets it again in the same disk turn.
   - A failed device write or flush, and any `Io` or `Corrupted` after an
     operation's first change, degrade the volume: later changes and `sync`
     return `Io`, and it is never marked clean.
