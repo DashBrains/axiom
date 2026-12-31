@@ -18,12 +18,12 @@
 //! - **Teardown:** [`stop`], the last handle, and the end of the driver each take
 //!   the device away in one hold. Then the driver loses the registers ([`withdraw`]).
 //!   The device is reset after that, its pins go, and it is free or stuck then.
-//! - **Reset:** the kernel thread does one short step for each device in a turn,
-//!   after the ends of processes. A step takes only the registry's lock.
-//! - **The last handle:** nothing long runs in its `close`. If a reset runs then
-//!   or begins with it, the last reference moves to the registry entry. In every
-//!   other state it is dropped at once, so the release list of a message never
-//!   waits for a device.
+//! - **Reset:** the kernel thread advances each device after the ends of processes.
+//!   Withdrawal can wait for peers outside the object and registry holds.
+//! - **The last handle:** `close` confirms withdrawn ports after the hold.
+//!   The last reference moves to the registry entry when a reset runs or
+//!   begins. Dropping the reference from a message leaves any pending
+//!   confirmation to the kernel thread.
 //!
 //! Every change of the state has its one function here, in one hold of
 //! `OBJECTS`: [`assign`], [`start`], [`stop`], [`drop_last_handle`],
@@ -46,7 +46,7 @@ use mapping_table::Span;
 use super::address_space::{self, WithdrawalStep};
 use super::memory_object::{Backing, MemoryObject, Registers};
 use super::{
-    Object, ObjectArena, ProcessHandles, arena_error, conditions, drop_reference,
+    Ending, Object, ObjectArena, ProcessHandles, Released, arena_error, conditions, drop_reference,
     interrupt_entries, ports, release_object, undo_insert, with_objects,
 };
 use crate::arch::{self, InterruptSource, PortRange, serial};
@@ -213,9 +213,7 @@ pub(crate) fn stop(
     close_ports_and_end_waits(arena, &stopped);
     // One look too many if no reset begins.
     scheduler::work_for_kernel_thread();
-    Ok(registry::withdrawal(address)
-        .filter(|withdrawal| withdrawal.object == id)
-        .and_then(|withdrawal| PortWithdrawal::pending(address, withdrawal)))
+    Ok(PortWithdrawal::for_device(address, id))
 }
 
 /// Tells the threads and the entries that wait for an interrupt of a device that was
@@ -234,6 +232,7 @@ fn close_ports_and_end_waits(arena: &mut ObjectArena, stopped: &Stopped) {
         else {
             panic!("a stopped driver has no withdrawal");
         };
+        arch::without_interrupts(|| arch::invalidate_ports(arch::cpu_index()));
         registry::set_withdrawal(
             address,
             Some(registry::Withdrawal {
@@ -295,6 +294,7 @@ fn driver_root(arena: &ObjectArena, driver: ObjectId) -> Result<Option<u64>, Axi
 }
 
 /// The stopped assignment must keep reset pending until its old ports close.
+#[derive(Clone, Copy)]
 #[must_use]
 pub(crate) struct PortWithdrawal {
     address: pci::Address,
@@ -303,6 +303,11 @@ pub(crate) struct PortWithdrawal {
 }
 
 impl PortWithdrawal {
+    fn for_device(address: pci::Address, object: ObjectId) -> Option<Self> {
+        let withdrawal = registry::withdrawal(address).filter(|entry| entry.object == object)?;
+        Self::pending(address, withdrawal)
+    }
+
     fn pending(address: pci::Address, withdrawal: registry::Withdrawal) -> Option<Self> {
         Some(Self {
             address,
@@ -683,23 +688,30 @@ pub(crate) fn is_settled(arena: &ObjectArena, id: ObjectId) -> Result<bool, Axio
     ))
 }
 
-/// Ends the use of a device whose last handle is about to go. Returns whether the
-/// registry entry keeps the reference of that handle. For any other object, and for a
-/// device with more handles, nothing happens.
-pub(super) fn drop_last_handle(arena: &mut ObjectArena, id: ObjectId) -> bool {
+/// Ends a use when the device loses its last handle. Returns a release
+/// record if the registry keeps the last reference for reset.
+pub(super) fn drop_last_handle(arena: &mut ObjectArena, id: ObjectId) -> Option<Released> {
     let Ok(Object::Device(device)) = arena.get(id) else {
-        return false;
+        return None;
     };
     if arena.references(id) != Ok(1) {
-        return false;
+        return None;
     }
 
-    let stopped = registry::abandon(device.address, id);
+    let address = device.address;
+    let stopped = registry::abandon(address, id);
     close_ports_and_end_waits(arena, &stopped);
-    if stopped.is_in_reset {
-        scheduler::work_for_kernel_thread();
+    #[cfg(feature = "test-udev-negative")]
+    crate::tests::devices::ports::record_last_close_bitmap();
+    if !stopped.is_in_reset {
+        return None;
     }
-    stopped.is_in_reset
+
+    scheduler::work_for_kernel_thread();
+    Some(Released {
+        ending: PortWithdrawal::for_device(address, id).map(Ending::DevicePorts),
+        ..Released::NOTHING
+    })
 }
 
 /// Whether a device has a step to do now. One that waits for a tick is no work,

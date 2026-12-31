@@ -380,8 +380,11 @@ publishes a grant, it confirms with the CPUs that have or are loading the driver
 root. A CPU closes its bitmap when it answers or switches away from the process.
 Its return to user mode replaces the old ranges with the current scheduler copy.
 
-The first step of teardown removes this device's ranges. `device_stop` and
-device reset wait for confirmation after releasing the object and PCI locks.
+The first step of teardown removes this device's ranges and closes the
+running CPU's bitmap in the same object hold. `device_stop` and an explicit
+`close` of the last device handle confirm withdrawal with peers before
+returning, after releasing the object and PCI locks. For a dropped message
+or an ended driver, the kernel thread confirms withdrawal before reset.
 A driver can still use its other devices after its next return to user mode.
 Ring 3 keeps IOPL at zero, and the CPU checks every byte covered by an I/O
 instruction. A permission failure raises a contained protection fault.
@@ -524,7 +527,9 @@ range of 1 GiB, the worst case is about 490 s, because a protect that had begun 
 before the withdrawal takes its own. The memory is safe all that time, because the pins hold it and
 bus mastering is off.
 
-**`close` does not wait for a device.** When the last handle to a process goes, `close` returns
+**`close` confirms port withdrawal.** The last device handle waits for the CPUs
+before returning. Reset and release of its pins continue on the kernel thread.
+When the last handle to a process goes, `close` returns
 after threads, handles, and mappings are gone, as ADR 0059 says. Frames that a device holds follow
 later. `device_wait` tells when, unless the device is stuck. `wait` and
 everyone who watches the process see its end after the same teardown ([ADR

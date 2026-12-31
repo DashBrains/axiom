@@ -1,46 +1,75 @@
 # Axiom status
 
-## M39 several CPUs, step 5b ports
+## M39 several CPUs, step 5b
 
-Complete. Direct port grants and withdrawal now wait for the CPUs that
-can use the driver's root. A switch closes the previous bitmap, and the
-return to user mode restores the current ranges from the scheduler copy.
-Register withdrawal verifies the assignment again after peer confirmation.
+Complete. An x86-64 removal pass keeps its range marked and its frames owned
+until the CPUs that have or are loading the target root confirm. If another CPU
+changed entries in a multi-group pass and the caller has the target root loaded,
+the caller reloads CR3 before asking peers. Device register withdrawal confirms
+before reset, including a changed prefix when a driver ends mid-pass. Direct
+port grants and withdrawal wait for the CPUs that can use the driver's root. A
+switch closes the previous bitmap, and the return to user mode restores the
+current ranges from the scheduler copy. An explicit `close` of the last device
+handle closes the local port bitmap in the object hold and waits for peer
+confirmation outside the lock; dropped messages and driver teardown leave any
+pending confirmation to the kernel thread before reset.
 
 Changed files
 
 - `kernel/cpu-state/` skips ticket writes for empty peer scans and refuses
-  ticket exhaustion. The confirmation wait uses a non-blocking console
-  lock attempt for each pending diagnostic.
-- `kernel/src/arch/x86_64/`, `kernel/src/scheduler/`, and
-  `kernel/src/objects/` publish and renew port ranges, confirm withdrawal
-  before reset, and preserve grants to the driver's other devices.
-- The serial driver and its test verify the UART's rearm pulse. The SMP
-  and device fixtures check port and register withdrawal through real
-  roots and TSS bitmaps on idle secondary CPUs.
-- ADR 0060, ADR 0062, the invariants, and the public guides describe the
-  confirmation and return path. The ABI remains 1.23.
+  ticket exhaustion. `kernel/src/synchronization/` answers confirmations from
+  ticket-lock waits, including with interrupts disabled.
+- `kernel/src/arch/x86_64/` sends and answers requests through the root table,
+  nudge vector, and timer, reloads local CR3 when another CPU removed a group,
+  retries pending diagnostics without blocking on the console lock, manages the
+  TSS port bitmap on switches, answers, and returns to user mode, and rearms
+  serial receive interrupts.
+- `kernel/src/memory/`, `kernel/src/scheduler/`, `kernel/src/devices/registry.rs`,
+  `kernel/src/objects/` (`address_space.rs`, `device.rs`, `ports.rs`, `mod.rs`),
+  and `kernel/src/syscall/` (`device.rs`, `handles.rs`) batch page removals
+  into one confirmation per pass, publish and renew port ranges, confirm
+  register and port withdrawal before reset, confirm port withdrawal on the
+  last device `close`, and preserve grants to the driver's other devices.
+- `kernel/src/tests/` and `tools/test-serial.sh` exercise eight-CPU page
+  confirmation and post-migration local reload (`smp-unmap-8`), lock and
+  interrupt-state debug guards (`smp-lock-13` and `smp-lock-14`), port and
+  register confirmation through real roots and TSS bitmaps on idle secondary
+  CPUs, immediate revocation on last `close`, resource baseline checks for
+  ended-driver register withdrawal, and the UART rearm pulse.
+- ADR 0060, ADR 0062, `docs/invariants.md`, `docs/ARCHITECTURE.md`,
+  `docs/DESIGN.md`, `docs/DEVELOPMENT.md`, and `README.md` describe the
+  confirmation, close, and return-to-user behavior. No new dependency was
+  added; the work uses the existing `cpu-state` crate.
 
 Checks
 
 - `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
   and `git diff --check` passed.
-- `cargo clippy --workspace --all-targets -- -D warnings` passed normally
-  and with `kernel/lint-all-cases` and all kernel test features.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed normally,
+  with `kernel/test-smp-unmap`, with `kernel/test-udev-negative`, and with
+  `kernel/lint-all-cases` and every kernel test feature together.
 - `cargo clippy -p kernel --target aarch64-unknown-none-softfloat -- -D warnings`
   passed normally and with `qemu-test`, `test-breakpoint`, and `test-panic`.
-- `cargo test -p cpu-state -p kernel` passed 36 host tests.
-- `tools/build-image.sh --release` and
-  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel` passed.
-- With `AXIOM_NET_PORT=49881`, `tools/test-serial.sh smp-unmap smp-lock smp-ipc smp-holds smp-files cpu-start cpu-start-late cpu-data memory mem-negative fault-wait user-copy shm futex stop delegate-end udev-driver udev-stop exceptions panic udev-negative udev-restart udev-reset device-reset shell input sched` passed 27 cases over 73 boots.
-- With the same port, `tools/test-serial.sh --release smp-unmap smp-lock cpu-start mem-negative udev-negative udev-restart` passed 6 cases over 38 boots.
-- The eight-CPU test also passed with one QEMU guest execution thread.
-- Forty paired release timing samples measured a median switch change of
-  -0.02% with no grants, +0.01% with a port-holding driver parked,
-  and -0.28% with two ready ring-3 proxies and no grants.
+- `cargo test -p cpu-state` passed 36 host tests.
+- With `AXIOM_NET_PORT=49881` on x86-64 QEMU 11.1.2 (ARM64 macOS, Bash 3.2),
+  `tools/test-serial.sh smp-unmap smp-lock udev-negative udev-restart udev-reset mem-negative fault-wait tickets exceptions`
+  passed 9 cases over 38 boots.
+- With the same port, `tools/test-serial.sh --release smp-unmap udev-negative`
+  passed 2 cases over 9 boots.
+- Inside the Ubuntu 24.04 QEMU 8.2.2 container (`AXIOM_TEST_TIMEOUT=240`),
+  `tools/test-serial.sh udev-negative smp-unmap` passed 2 cases over 9 boots.
+- Earlier release measurements for step 5b recorded a longest wait of 5.46 ms
+  and longest hold of 1.79 ms in the eight-CPU probe (911,063 and 59,018
+  instructions in single-threaded TCG), and 40 paired switch samples measured
+  median changes of -0.02% with no grants, +0.01% with a port-holding driver
+  parked, and -0.28% with two ready ring-3 proxies and no grants.
 
-The boot CPU runs all user threads. Live ring-3 I/O on secondary CPUs,
-hosted QEMU 8.2.2, KVM, and hardware remain unverified.
+Known limitations and next step
+
+The boot CPU still runs all user threads, and idle secondary stacks exercise
+the root and bitmap checks. Live ring-3 execution and I/O on secondary CPUs,
+full hosted CI, KVM, and real hardware remain unverified. M39 step 6 (user
+scheduling on secondary CPUs) is not started.
 
 ## M42 exceptions, step 5a
 

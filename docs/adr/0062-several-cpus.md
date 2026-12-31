@@ -548,9 +548,12 @@ that takes access away. A map needs it only when it is taken back.
 
 1. It clears the groups of at most 512 entries, one hold each. Entries change with atomic operations,
    because the page walker of another CPU can set the accessed and dirty bits meanwhile.
-2. After the last group and with no lock, it makes a full fence. The removal groups have already dropped local translations. It closes
-   its own port bitmap. It can have changed
-   its CPU between two groups, so it asks all others.
+2. Each group drops translations on the CPU that changed the entries. After the last group
+   the thread reloads its own CR3 if it has the target root loaded and any group ran on
+   another CPU. A switch between siblings can retain the same root and its cached
+   translations. The thread stays on the same CPU from the reload through the request.
+   With no lock held, it closes its own port bitmap and makes a full fence before it
+   looks at the other CPUs.
 3. For each other CPU it reads "loading" and **then** "has", both with acquire. It records
    a CPU if either field is the target root.
 4. If the list has any CPUs, it takes the next number from the global counter with acquire
@@ -586,7 +589,7 @@ builds the wait panics if it starts with interrupts off or with a lock.
 
 | Question | Answer |
 | --- | --- |
-| Batching | One request for each pass over the range, not for each group. The answer drops everything instead of single pages. The own CPU still drops up to 64 single pages. |
+| Batching | One request for each pass over the range. A peer drops all translations. The CPU that changes a group still drops up to 64 single pages. A caller that stayed on the same CPU needs no final local reload. |
 | The caller or target ends meanwhile | The changer finishes if only the caller ends. If a hold finds that the target ended, the changer confirms any removal from that pass before returning. Teardown owns the remaining mappings and reserves. The changer keeps a reference to the address space object until the call returns. |
 | The change is in the address space of another process | Each group works on its target root and limits, including addresses outside the native window. The request names the same root. |
 | Destroying an address space | No request. Its threads have stopped and are unclaimed, and no idle context keeps a program's root. The kernel checks "loading" and then "has" of every CPU before it frees the tables. A root that is still there is a panic that names it. In the same hold the address space leaves the list of live ones, and later holds free the tables. Each hold of a sparse user tree visits at most 2,048 parent slots and frees at most 32 private tables. The root is last, and the final count is checked against the charge. |
@@ -671,10 +674,12 @@ threads. Tests load a driver's root and inspect the bitmap on an idle secondary.
   is covered by the snapshot taken after the wait.
 - **`device_ports`** publishes its new range and waits for confirmation outside
   the locks. The next return to user mode installs the grant.
-- **`device_stop`** waits for the CPUs that can still use the revoked ranges.
-  Stopping removes only the device's ranges from the scheduler copy. Reset also
-  waits for confirmation, including when the last handle closes or the driver
-  ends. The remaining grants come back at the next return to user mode.
+- **`device_stop` and the last `close`** wait for the CPUs that can still use the
+  revoked ranges. Stopping removes only the device's ranges from the scheduler
+  copy and closes the current bitmap in the same object hold. After a driver
+  ends or a message drops the last reference, the kernel thread confirms
+  withdrawal before reset. The remaining grants come back at the next return to
+  user mode.
 
 A request scans `loading` and `has` after the change. The return reads the
 range copy after publishing the root, so a CPU missed by that scan reads the
@@ -951,7 +956,7 @@ These [invariants](../invariants.md) change with the step that makes them untrue
 | I7, S2, S4 | The claim and the last step. A mark looks at every return to user mode. |
 | C1 | Input from the boot CPU's handler, one consumer at a time, and who owns a byte (built) |
 | G4 | Confirmation after the last group and without a lock, not in the hold |
-| U4 | Ports open only at the return to user mode |
+| U4 | Ports open only at the return to user mode. The call that closes the last device handle confirms port withdrawal before returning. |
 | U7, U8 | Copies of memory that changes, and faults on old translations (built) |
 | S6, U9 | The park that a mark does not end (built) |
 | X2, X5 | When an endpoint counts as queued (built) |
@@ -986,7 +991,7 @@ Every case passes with one CPU after each step, and each step is right without t
 | 3b | The mark and the state of the process in holds that add something, the mark at every return (built with ADR 0050), queued endpoints, console output after the hold, console input | `process/`, `objects/mod.rs`, `ipc/`, `syscall/`, `console/` |
 | 4 | Turns, the park that a mark does not end, reserved slots for `open`, a change and its sync in one turn, `reboot` with the turn | `filesystem/`, `syscall/fs.rs`, `devices/block.rs`, `objects/mod.rs`, `wait.rs`, `reaper.rs`, `scheduler/mod.rs`, `process/loader.rs`, `console/shell.rs`, `kernel/object-arena/` |
 | 5a | Published device state and reset deadlines, MADT processors, the five startup frames, bring-up and comparison, nudge, and the halt for panic and reboot. Idle CPUs have their own slot value and run no thread. The harness sets the CPU thread mode. Built. | `kernel/acpi-tables/`, `arch/x86_64/`, `memory/`, `devices/`, `console/shell.rs`, `tools/qemu-env.sh` |
-| 5b | Confirmation, the answer in the relax function, the end of a change. A hook loads a test root on another CPU. Built for x86-64 page access, register mappings, and direct ports. | `arch/x86_64/paging.rs`, `memory/`, `objects/address_space.rs`, `synchronization/`, `kernel/cpu-state/` |
+| 5b | Confirmation, the answer in the relax function, the end of a change. A hook loads a test root on another CPU. Built for x86-64 page access, register mappings, and direct ports. | `arch/x86_64/paging.rs`, `arch/x86_64/paging/roots.rs`, `arch/x86_64/gdt.rs`, `arch/x86_64/entry.rs`, `memory/`, `scheduler/`, `objects/address_space.rs`, `objects/device.rs`, `objects/ports.rs`, `devices/registry.rs`, `syscall/device.rs`, `syscall/handles.rs`, `synchronization/`, `kernel/cpu-state/` |
 | 6 | First settle the kernel thread's waits for the console and the disk turn, account for device withdrawal waiting for peers, and satisfy the [serial receiver conditions](#serial-receiver-before-secondary-scheduling). Then the other CPUs run threads. The five cases below, and the suite with four CPUs. CI time is measured here, and then its budget is set. | `scheduler/`, `console/`, `tests/`, `tools/`, `.github/` |
 | 7 | The run under KVM, and what it finds | `docs/`, `tools/` |
 

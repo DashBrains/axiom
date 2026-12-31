@@ -34,7 +34,7 @@ mod pin_rows;
 ))]
 mod pins;
 #[cfg(feature = "test-udev-negative")]
-mod ports;
+pub(crate) mod ports;
 #[cfg(feature = "test-udev-negative")]
 mod registers;
 #[cfg(feature = "test-udev-reset")]

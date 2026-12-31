@@ -1,14 +1,19 @@
 //! Real port instructions from ring 3, with the two transitional test disks.
 
+use core::sync::atomic::{AtomicU8, Ordering};
+
 use abi::device::{DeviceState, RIGHTS};
 use abi::{AxiomError, Handle, Rights, syscall};
 use pci::Register;
 
 use super::negative::{REFUSED_HANDLES, refused_handles};
-use super::{Disks, Place, Root, VIRTIO_BLK_TRANSITIONAL, assign, drive, share, stop, wait};
+use super::{
+    Disks, Hooked, Place, Root, VIRTIO_BLK_TRANSITIONAL, assign, drive, share, stop, wait,
+};
 use crate::arch::testing::{bitmap_layout, read_disk_port, shared_bitmap_byte, with_timer_stopped};
 use crate::devices::block::VIRTIO_VENDOR;
 use crate::devices::registry;
+use crate::devices::reset::hooks::{Event, HOLD, take_events};
 use crate::objects::ports::grant_count;
 use crate::process::UserReturn;
 use crate::tests::checks::Checks;
@@ -83,7 +88,7 @@ fn refusals(c: &mut Checks, disks: Disks) {
         [4, 6, 0x100].map(|bar| open(&mut p, device, bar)),
         [Err(AxiomError::NotFound); 3],
     );
-    let hidden = super::Hooked::on(&registry::HIDE_FIRMWARE_PORTS);
+    let hidden = Hooked::on(&registry::HIDE_FIRMWARE_PORTS);
     c.check("the real I/O BAR is unsupported without the firmware's port blocks")
         .equals(
             open(&mut p, device, u64::from(BAR)),
@@ -283,13 +288,28 @@ fn withdrawal(c: &mut Checks, first: Place, second: Place) {
         .equals(grant_count(), 0);
 }
 
-fn peer_transitions(c: &mut Checks, first: Place, second: Place) {
-    use crate::devices::reset::hooks::{HOLD, take_events};
-    use crate::objects::reaper;
-    use crate::tests::devices::Hooked;
+const WATCH_CLOSE: u8 = 1;
+const CLOSED_IN_HOLD: u8 = 2;
+const OPEN_IN_HOLD: u8 = 3;
+static CLOSE_BITMAP: AtomicU8 = AtomicU8::new(0);
 
+pub(crate) fn record_last_close_bitmap() {
+    if CLOSE_BITMAP.load(Ordering::Relaxed) == WATCH_CLOSE {
+        let state = if crate::arch::ports_enabled(crate::arch::cpu_index()) {
+            OPEN_IN_HOLD
+        } else {
+            CLOSED_IN_HOLD
+        };
+        CLOSE_BITMAP.store(state, Ordering::Relaxed);
+    }
+}
+
+fn peer_transitions(c: &mut Checks, first: Place, second: Place) {
     crate::console::println!("udev-negative: confirming direct ports on a secondary CPU");
     let root = Root::new();
+    last_close(c, &root, second);
+    assert!(second.settles_as(DeviceState::Free));
+
     let (mut p, list) = root.program();
     let first_device = drive(&mut p, list, first);
     let second_device = drive(&mut p, list, second);
@@ -324,18 +344,40 @@ fn peer_transitions(c: &mut Checks, first: Place, second: Place) {
 
     assert!(first.settles_as(DeviceState::Free));
     let held = Hooked::on(&HOLD);
-    p.close(second_device).expect("last handle of the device");
     take_events();
     peer.watch(space);
-    drop(held);
-    reaper::run();
+    p.close(second_device).expect("last device handle");
     peer.expect_reply();
-    c.check("closing the last handle closes the peer bitmap before reset")
-        .equals((peer.query(ranges, None), take_events() & 0xf), (0, 0));
+    c.check("the last close confirms the peer bitmap before reset")
+        .equals(
+            (peer.query(ranges, None), take_events()),
+            (0, Event::Closed as u64),
+        );
+    drop(held);
     drop(peer);
     drop(p);
-    assert!(first.settles_as(DeviceState::Free));
     assert!(second.settles_as(DeviceState::Free));
+}
+
+fn last_close(c: &mut Checks, root: &Root, second: Place) {
+    let port = base(second);
+    let (mut p, list) = root.program();
+    let device = drive(&mut p, list, second);
+    check_real_read(c, &mut p, (device, port));
+    let _held = Hooked::on(&HOLD);
+    CLOSE_BITMAP.store(WATCH_CLOSE, Ordering::Relaxed);
+    let fault = fault_after(
+        &mut p,
+        (port, PortRead::Byte),
+        (syscall::CLOSE, args(device, 0)),
+    );
+    c.check("the last close faults on an immediate port read")
+        .equals(fault, true);
+    assert_eq!(
+        CLOSE_BITMAP.swap(0, Ordering::Relaxed),
+        CLOSED_IN_HOLD,
+        "the last close left the local bitmap open in the object hold"
+    );
 }
 
 fn immediate_stop(c: &mut Checks, root: &Root, [first, second]: [Place; 2]) {

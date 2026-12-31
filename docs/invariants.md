@@ -723,8 +723,11 @@ the `abi`/`handle-table` host tests check these rules.
   registers have their initial state (I7). IOPL stays zero. Each CPU has a TSS bitmap with an all-ones closing
   byte inside the TSS limit. The bitmap offset is past that limit when no range is
   open. When a range is open, the bitmap denies every port outside the running
-  process's granted ranges. A switch closes the old process's ranges before the next
-  process can execute in ring 3. Accesses that need any denied byte raise #GP.
+  process's granted ranges. A switch closes the old process's ranges, and the kernel
+  opens ports only at the return to user mode. Closing the last device handle closes
+  the local bitmap in the object hold and confirms withdrawal with peers before the
+  call returns. The kernel thread confirms any withdrawal left by a dropped message or
+  an ended driver before reset. Accesses that need any denied byte raise #GP.
   `TSS.RSP0` points at the running thread's 16 KiB
   ring-0 stack, which has an unmapped guard page below it.
 - **U5 — No kernel locks are held in ring 3.** A thread enters or resumes

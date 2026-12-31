@@ -28,6 +28,7 @@
 
 use abi::memory::Permissions;
 use abi::{AxiomError, user};
+use cpu_state::RootOn;
 use mapping_table::{Afterward, Mapping, MappingTable, Placement, Refusal, Region, Span, Usage};
 use object_arena::ObjectId;
 
@@ -539,6 +540,7 @@ enum Pass {
 /// A prepared change of a marked range. It owns a reference to the address
 /// space until [`complete`](Self::complete) returns.
 #[must_use = "the range stays marked until the change is complete"]
+#[cfg_attr(feature = "test-smp-unmap", derive(Clone))]
 #[derive(Debug)]
 pub(crate) struct Change {
     space: ObjectId,
@@ -624,20 +626,31 @@ impl Change {
     /// changed group, even if the next hold finds an ended address space.
     fn change_pass(&mut self, pause: impl Fn()) -> Result<(), AxiomError> {
         let mut removed_from = None;
+        let mut removed_on = 0;
         let result = loop {
             let Some(part) = self.next_part() else {
                 break Ok(());
             };
-            match self.change_entries(part) {
-                Ok(root) => removed_from = removed_from.or(root),
+            #[cfg(feature = "test-smp-unmap")]
+            let group = crate::tests::smp_unmap::confirmation::remote_group(self, part)
+                .unwrap_or_else(|| self.change_entries(part));
+            #[cfg(not(feature = "test-smp-unmap"))]
+            let group = self.change_entries(part);
+            let (end, removed) = match group {
+                Ok(group) => group,
                 Err(error) => break Err(error),
+            };
+            self.done = end - self.span.start();
+            if let Some(RootOn { root, cpu }) = removed {
+                removed_from = Some(root);
+                removed_on |= 1 << cpu.get();
             }
             if self.next_part().is_some() {
                 pause();
             }
         };
         if let Some(root) = removed_from {
-            crate::arch::paging::confirm(root);
+            crate::arch::paging::confirm_removal(root, removed_on);
         }
         result
     }
@@ -666,9 +679,9 @@ impl Change {
         Span::new(self.span.start() + self.done, next_group(left))
     }
 
-    /// Returns the target root if this group removed access from it.
-    fn change_entries(&mut self, part: Span) -> Result<Option<u64>, AxiomError> {
-        let (end, removed_from) = with_objects(|arena, _| -> Result<_, AxiomError> {
+    /// Returns the end of this group and the root and CPU of a removal.
+    pub(crate) fn change_entries(&self, part: Span) -> Result<(u64, Option<RootOn>), AxiomError> {
+        with_objects(|arena, _| -> Result<_, AxiomError> {
             let space = arena
                 .get(self.space)
                 .map_err(arena_error)?
@@ -726,11 +739,12 @@ impl Change {
                 ChangeKind::Unmap(_) => memory::unmap_user_range(range),
             };
             let revoked = changed.unwrap_or_else(|error| entries_differ(error));
-            Ok((part.end(), revoked.then_some(range.root)))
-        })?;
-
-        self.done = end - self.span.start();
-        Ok(removed_from)
+            let removed = revoked.then(|| RootOn {
+                cpu: crate::arch::cpu_index(),
+                root: range.root,
+            });
+            Ok((part.end(), removed))
+        })
     }
 
     /// Finds the next contiguous group of pages that lose access. Pages

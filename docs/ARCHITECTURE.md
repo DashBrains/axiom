@@ -65,8 +65,9 @@ and the loader read it with the same parser and refuse a version they do not
 serve. [Kernel ABI version](adr/0044-kernel-abi-version-and-entry-library.md)
 
 On x86-64, a pass that removes access asks the CPUs that have or are loading
-the target root to drop their translations. The range stays marked and its
-frames stay owned until all replies arrive. Device register withdrawal uses
+the target root to drop their translations. The caller reloads its own root if
+it still has the target loaded and another CPU removed any group. The range
+stays marked and its frames stay owned until all replies arrive. Device register withdrawal uses
 the same confirmation before reset. [Several CPUs](adr/0062-several-cpus.md#taking-access-away)
 
 The scheduler runs up to 32 user threads, 16 of them in one process, and a kernel
@@ -438,7 +439,9 @@ ABI 1.23 adds `device_ports` and `port_read`. On x86-64, a running PCI driver
 can open up to eight I/O BARs. The CPU checks access through its TSS bitmap.
 A switch closes the CPU's port bitmap. The return to user mode restores ranges
 from the scheduler's copy. Grants and withdrawals confirm with any CPU that
-can use the driver's root, and device reset waits for withdrawal. A mediated serial input grant lets one process
+can use the driver's root. The call that closes the last device handle waits
+for those confirmations. Device reset waits for withdrawal as well.
+A mediated serial input grant lets one process
 own the receiver through an interrupt handle and read bytes with `port_read`.
 The kernel keeps output and takes input back when that interrupt closes. The
 serial grant is available in test images only.

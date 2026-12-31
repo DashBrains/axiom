@@ -3,7 +3,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use abi::{AxiomError, memory::Permissions};
-use cpu_state::{CpuIndex, MAX_CPUS, PerCpu};
+use cpu_state::{CpuIndex, MAX_CPUS, PerCpu, RootOn};
 use mapping_table::{Placement, Span};
 use object_arena::ObjectId;
 
@@ -11,9 +11,10 @@ use super::{FREE, PAGE, RW, RX, RootStep, Space, Victim};
 use crate::arch::{self, paging};
 use crate::memory::{self, Pages};
 use crate::objects::{
-    address_space::{self, Target},
+    address_space::{self, Change, Target},
     with_objects,
 };
+use crate::synchronization::{Lock, LockName};
 
 const LOAD: u8 = 1;
 const LOAD_PAUSED: u8 = 2;
@@ -24,6 +25,12 @@ const MASK_TIMER: u8 = 6;
 const UNMASK_TIMER: u8 = 7;
 const CONFIRM: u8 = 8;
 const HOLD_CONSOLE: u8 = 9;
+const REMOVE_GROUP: u8 = 10;
+
+type GroupResult = Result<(u64, Option<RootOn>), AxiomError>;
+static MOVE_GROUP: AtomicBool = AtomicBool::new(false);
+static GROUP: Lock<Option<(Change, Span)>> = Lock::new(LockName::Test, None);
+static GROUP_RESULT: Lock<Option<GroupResult>> = Lock::new(LockName::Test, None);
 
 struct Work {
     command: AtomicU8,
@@ -272,6 +279,11 @@ pub(crate) fn run_work(cpu: CpuIndex) {
                 .complete(|| ())
                 .expect("remove access");
         }
+        REMOVE_GROUP => {
+            let (change, part) = GROUP.lock().take().expect("one removal group");
+            let result = change.change_entries(part);
+            *GROUP_RESULT.lock() = Some(result);
+        }
         MASK_TIMER => arch::testing::stop_test_timer(),
         UNMASK_TIMER => arch::testing::resume_test_timer(),
         CONFIRM => paging::confirm(argument),
@@ -322,6 +334,28 @@ fn work(cpu: CpuIndex, command: u8, argument: u64) -> u64 {
     join(cpu)
 }
 
+/// Runs the first group on an idle stack, as if the caller migrated to
+/// the boot CPU before the second group.
+pub(crate) fn remote_group(change: &Change, part: Span) -> Option<GroupResult> {
+    if !MOVE_GROUP.swap(false, Ordering::Relaxed) {
+        return None;
+    }
+
+    let peer = cpu_index(1);
+    *GROUP.lock() = Some((change.clone(), part));
+    post(peer, REMOVE_GROUP, 0);
+    // Keep the boot CPU's cached translation while the other CPU removes it.
+    while !WORK.get(peer).done.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    Some(
+        GROUP_RESULT
+            .lock()
+            .take()
+            .expect("the peer ran the removal group"),
+    )
+}
+
 fn frames() -> u64 {
     memory::stats().expect("memory counters").frames_in_use
 }
@@ -354,6 +388,38 @@ fn observed(mask: u64, requests: u32) {
     assert_eq!(REQUESTS.load(Ordering::Relaxed), requests);
     assert_eq!(REQUESTED.load(Ordering::Relaxed), mask);
     assert_eq!(ANSWERED.load(Ordering::Relaxed), mask);
+}
+
+fn removes_on_two_cpus(space: Space, kernel: u64) {
+    map_value(space, FREE, 17);
+    reserve(space, FREE + PAGE);
+    map_value(space, FREE + 2 * PAGE, 29);
+    let replacement = page_with(41);
+    let change = space.begin_unmap(FREE, 3 * PAGE);
+    let word = arch::pointer_at::<u64>(FREE);
+
+    // SAFETY: the test holds the root until it restores the kernel root.
+    unsafe { arch::switch_address_space(CpuIndex::BOOT, space.root) };
+    // SAFETY: the first test page is mapped in the active root.
+    assert_eq!(unsafe { word.read_volatile() }, 17);
+
+    MOVE_GROUP.store(true, Ordering::Relaxed);
+    change
+        .complete(|| assert!(!MOVE_GROUP.load(Ordering::Relaxed)))
+        .expect("remove both groups");
+    address_space::map_new_object(space.id, FREE, RW, replacement)
+        .expect("map a different frame in the active root");
+    // SAFETY: the replacement page is mapped in the active root.
+    let value = unsafe { word.read_volatile() };
+    assert_eq!(
+        value, 41,
+        "the asking CPU kept the page removed on another CPU"
+    );
+
+    // SAFETY: the kernel root outlives the fixture.
+    unsafe { arch::switch_address_space(CpuIndex::BOOT, kernel) };
+    space.unmap(FREE);
+    crate::console::println!("smp-unmap: local translation after migration passed");
 }
 
 pub(super) fn run() {
@@ -420,6 +486,11 @@ pub(super) fn run() {
     clear_observations();
     b.space.unmap(FREE);
     observed(0, 0);
+
+    work(first, LOAD, kernel);
+    work(second, LOAD, kernel);
+    removes_on_two_cpus(b.space, kernel);
+    work(first, LOAD, a.space.root);
 
     crate::console::println!("smp-unmap: confirming both roots during a load");
     for (stage, (from, to)) in [(1, (a.space, b.space)), (2, (b.space, a.space))] {

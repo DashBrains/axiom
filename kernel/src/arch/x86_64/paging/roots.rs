@@ -47,9 +47,20 @@ pub(super) fn is_used(root: u64) -> bool {
     ROOTS.is_used(root)
 }
 
+/// Also drops translations on the asking CPU if another CPU removed entries.
+/// A switch between siblings can leave the target root in CR3. Kernel code
+/// cannot migrate between this reload and the request that excludes this CPU.
+pub(crate) fn confirm_removal(root: u64, removed_on: u64) {
+    let local = 1 << gdt::cpu_index().get();
+    if removed_on & !local != 0 && active() == root {
+        flush();
+    }
+    confirm(root);
+}
+
 /// Closes local ports and waits for peers that can use the changed root.
-/// Removal groups already dropped local translations. A switch to or from
-/// that root also drops them. The wait holds no lock and has interrupts on.
+/// Callers have already made this CPU's translations safe. The wait holds
+/// no lock and has interrupts on.
 pub(crate) fn confirm(root: u64) {
     synchronization::assert_no_lock("access confirmation");
     debug_assert!(

@@ -1509,6 +1509,7 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^Axiom: CPUs: 8 entries, 8 up, 0 skipped$' 1
             expect_lines '^smp-unmap: diagnostic ticks and busy console passed$' 1
+            expect_lines '^smp-unmap: local translation after migration passed$' 1
             expect_lines '^test smp-unmap: confirmations passed$' 1
             ;;
         breakpoint)
@@ -2265,10 +2266,10 @@ check_case() {
             ;;
         udev-negative)
             expect_status "$status_success"
-            expect_lines '^udev-negative: .* ok$' 347
-            expect_lines '^test udev-negative: 347 checks passed$' 1
+            expect_lines '^udev-negative: .* ok$' 350
+            expect_lines '^test udev-negative: 350 checks passed$' 1
             # A refused call does not log an assignment.
-            expect_lines '^devices: PCI .* is assigned and trusted$' 73
+            expect_lines '^devices: PCI .* is assigned and trusted$' 74
             ;;
         spawn)
             expect_status "$status_success"
