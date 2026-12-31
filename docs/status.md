@@ -1,5 +1,101 @@
 # Axiom status
 
+## M37 waits and clocks, step 8
+
+Complete. `netd` and `wcd` each wait with one wait set for as long as they run. `netd` has the network
+device, its connect endpoint, its clients, and its connections in the set. A client with a request in
+progress, a connection without room for more data, and a device that has failed are paused, and armed
+again where that state ends. `wcd` has its connect endpoint and its clients in the set, and no longer
+rotates them itself. A client that always has a request ready no longer hides the clients behind it
+in `netd`. No call and no record changed, and the ABI version stays 1.13.
+
+The runtime no longer offers `wait_any`. The kernel keeps the call for programs of version 1.0, with
+its tests.
+
+Changed files:
+
+- `system/networking/netd/src/watched.rs` is new. It has a handle together with its entry, which arms
+  and pauses itself. `main.rs` there has the loop, and `connections.rs` changes the entry of a
+  connection with its state.
+- `system/utilities/wcd/src/main.rs` has the set of `wcd`.
+- `runtime/native/src/lib.rs` lost `wait_any`. `deadline.rs` there has `Deadline::at_tick`, for a
+  service that keeps its times in ticks.
+- `tests/kernel/threadtest/src/floats.rs` looks for its message with `object_wait`.
+- `kernel/src/tests/held_service.rs` is new and stops a service after each round of its calls.
+  `hooks.rs` and `service_ipc.rs` there have what it needs, and `netd.rs`, `tcp.rs`, `dns.rs`, and
+  `services.rs` have the new checks. `ipc.rs` and `shm.rs` follow the set. `netclient.rs` offers its
+  streams to `netd` too. `kernel/Cargo.toml` gives `netd` and `services` the hooks.
+  `tools/test-serial.sh` has the new numbers of checks and objects.
+- ADR 0061, the invariant N3, the architecture, the development guide, and the README follow the change.
+
+Decisions:
+
+- `netd` takes all events that are ready with one wait and then does the work that depends on time. So a
+  turn handles at most 16 frames, one message of each client and each connection, and one new client.
+- The frames come first in a turn, wherever the set lists the device. The last ACK of a connection frees
+  the place that an `OPEN` of the same turn needs. In the order of the set the `OPEN` came first and got
+  `Busy`, and `tcp` failed in some runs. A device that fails in a turn gives no more frames in it.
+- An event is matched by its entry number and not by the place of the client. An earlier event of the
+  same wait can end a client or a connection and give its place to a new one, and then the late event
+  finds nobody. An event of an entry that was paused in the same turn is ignored too. A RST pauses a
+  connection while its CLOSE waits for room, and a message read then would be lost.
+- `netd` has one deadline for each wait and no timers in the set. DHCP, ARP, DNS, TCP, and the pings keep
+  their own times already, and timers would be a second copy of them.
+- `wcd` takes one event from each wait. It has no other work between two requests, and one event is never
+  out of date.
+- The limits stay: 4 clients and 2 connections in `netd`, and 7 clients in `wcd`. If a client or a
+  connection gets no entry, only that one is refused.
+- No dependency was added.
+
+Measurements:
+
+- `netd` has 1,517 lines without comments and blank lines, and had 1,470. `wcd` has 230, and had 261.
+- A turn of `netd` makes one call for the time and one wait, for all sources that are ready together.
+  Before, each source took two calls for the time and one wait with up to eight handles. A change of
+  an entry costs one more call: two for each ping, lookup, or open that is not answered at once.
+- A request to `wcd` takes one wait, as before.
+
+Changed expectations:
+
+- Each service holds one handle more, for its set. So the cases `netd` and `services` wait for 4 handles
+  instead of 3, and `tcp` for 4 in `netd` and 3 in `wcd`. The check "netd returns to its original handle
+  count" compares with 4. `ipc` waits for 3 handles in `wcd` instead of 2.
+- The set is also one object more for each service. So `shell`, `userland`, and `service` count 14 live
+  objects instead of 13, and `ping` 25 instead of 23.
+- A check of `services` has a new text: a client that always has a request ready gets at most two answers
+  before the others have theirs. Its limit was two before too.
+- `shm` waits until `wcd` sleeps in its set, and no longer until it sleeps in a wait for a message.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test` passed for `abi`, `net-stack`, `net-protocol`, `word-count`, and `program-heap`.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases`
+  and all kernel test features together. Clippy passed for the programs on their own target.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
+  `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and
+  `tools/check-programs.sh` passed.
+- These cases passed in debug: `netd`, `services`, `tcp`, `dns`, `ipc`, `shm`, `http`, `https` with both
+  boots, `route`, `ping`, `tls`, `clock`, `net`, `shell`, `userland`, `service`, and `fpu-preempt`. The last
+  seven ran before the frames came first in a turn, and the others after that. `tcp` passed in eight debug
+  runs in a row with the final code. `netd`, `services`, and `tcp` passed in release.
+- 28 changes were tried in a copy, one at a time, and a case failed for 27 of them. The one that passes is
+  one event for each wait in `netd`. It is not right: the set can then return a client before a frame that
+  is there already, and no test decides that order for it.
+- The full QEMU suites were not run here.
+
+Limits:
+
+- `netd` still tries each tick to deliver data that found no room, and does not wait for room with its set.
+- A client that closes a connection whose send buffer is full is noticed only when the buffer has room
+  again or the connection ends, as before.
+- A client that gets no entry would be accepted first and then find its channel closed. That cannot happen
+  while the set has a place for each handle that the service can have.
+- No test shows that a device that fails to send gives no more frames in the same turn, because no fault
+  of the test driver stops only the sends.
+- One CPU ran.
+
+The next step, interrupts and devices in wait sets, has not started.
+
 ## M40 device access, step 2b
 
 Complete. A program can start a device, read its configuration space, and stop it. The process that
@@ -97,102 +193,6 @@ Limits:
 - `udev-stop` calls the function that `reboot` uses for a device before and in its first reset.
   `udev-restart` restarts the machine only with a running and a stuck device.
 - A wait set cannot have a device yet.
-
-## M37 waits and clocks, step 8
-
-Complete. `netd` and `wcd` each wait with one wait set for as long as they run. `netd` has the network
-device, its connect endpoint, its clients, and its connections in the set. A client with a request in
-progress, a connection without room for more data, and a device that has failed are paused, and armed
-again where that state ends. `wcd` has its connect endpoint and its clients in the set, and no longer
-rotates them itself. A client that always has a request ready no longer hides the clients behind it
-in `netd`. No call and no record changed, and the ABI version stays 1.13.
-
-The runtime no longer offers `wait_any`. The kernel keeps the call for programs of version 1.0, with
-its tests.
-
-Changed files:
-
-- `system/networking/netd/src/watched.rs` is new. It has a handle together with its entry, which arms
-  and pauses itself. `main.rs` there has the loop, and `connections.rs` changes the entry of a
-  connection with its state.
-- `system/utilities/wcd/src/main.rs` has the set of `wcd`.
-- `runtime/native/src/lib.rs` lost `wait_any`. `deadline.rs` there has `Deadline::at_tick`, for a
-  service that keeps its times in ticks.
-- `tests/kernel/threadtest/src/floats.rs` looks for its message with `object_wait`.
-- `kernel/src/tests/held_service.rs` is new and stops a service after each round of its calls.
-  `hooks.rs` and `service_ipc.rs` there have what it needs, and `netd.rs`, `tcp.rs`, `dns.rs`, and
-  `services.rs` have the new checks. `ipc.rs` and `shm.rs` follow the set. `netclient.rs` offers its
-  streams to `netd` too. `kernel/Cargo.toml` gives `netd` and `services` the hooks.
-  `tools/test-serial.sh` has the new numbers of checks and objects.
-- ADR 0061, the invariant N3, the architecture, the development guide, and the README follow the change.
-
-Decisions:
-
-- `netd` takes all events that are ready with one wait and then does the work that depends on time. So a
-  turn handles at most 16 frames, one message of each client and each connection, and one new client.
-- The frames come first in a turn, wherever the set lists the device. The last ACK of a connection frees
-  the place that an `OPEN` of the same turn needs. In the order of the set the `OPEN` came first and got
-  `Busy`, and `tcp` failed in some runs. A device that fails in a turn gives no more frames in it.
-- An event is matched by its entry number and not by the place of the client. An earlier event of the
-  same wait can end a client or a connection and give its place to a new one, and then the late event
-  finds nobody. An event of an entry that was paused in the same turn is ignored too. A RST pauses a
-  connection while its CLOSE waits for room, and a message read then would be lost.
-- `netd` has one deadline for each wait and no timers in the set. DHCP, ARP, DNS, TCP, and the pings keep
-  their own times already, and timers would be a second copy of them.
-- `wcd` takes one event from each wait. It has no other work between two requests, and one event is never
-  out of date.
-- The limits stay: 4 clients and 2 connections in `netd`, and 7 clients in `wcd`. If a client or a
-  connection gets no entry, only that one is refused.
-- No dependency was added.
-
-Measurements:
-
-- `netd` has 1,517 lines without comments and blank lines, and had 1,470. `wcd` has 230, and had 261.
-- A turn of `netd` makes one call for the time and one wait, for all sources that are ready together.
-  Before, each source took two calls for the time and one wait with up to eight handles. A change of
-  an entry costs one more call: two for each ping, lookup, or open that is not answered at once.
-- A request to `wcd` takes one wait, as before.
-
-Changed expectations:
-
-- Each service holds one handle more, for its set. So the cases `netd` and `services` wait for 4 handles
-  instead of 3, and `tcp` for 4 in `netd` and 3 in `wcd`. The check "netd returns to its original handle
-  count" compares with 4. `ipc` waits for 3 handles in `wcd` instead of 2.
-- The set is also one object more for each service. So `shell`, `userland`, and `service` count 14 live
-  objects instead of 13, and `ping` 25 instead of 23.
-- A check of `services` has a new text: a client that always has a request ready gets at most two answers
-  before the others have theirs. Its limit was two before too.
-- `shm` waits until `wcd` sleeps in its set, and no longer until it sleeps in a wait for a message.
-
-Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
-
-- `cargo test` passed for `abi`, `net-stack`, `net-protocol`, `word-count`, and `program-heap`.
-- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases`
-  and all kernel test features together. Clippy passed for the programs on their own target.
-- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
-  `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and
-  `tools/check-programs.sh` passed.
-- These cases passed in debug: `netd`, `services`, `tcp`, `dns`, `ipc`, `shm`, `http`, `https` with both
-  boots, `route`, `ping`, `tls`, `clock`, `net`, `shell`, `userland`, `service`, and `fpu-preempt`. The last
-  seven ran before the frames came first in a turn, and the others after that. `tcp` passed in eight debug
-  runs in a row with the final code. `netd`, `services`, and `tcp` passed in release.
-- 28 changes were tried in a copy, one at a time, and a case failed for 27 of them. The one that passes is
-  one event for each wait in `netd`. It is not right: the set can then return a client before a frame that
-  is there already, and no test decides that order for it.
-- The full QEMU suites were not run here.
-
-Limits:
-
-- `netd` still tries each tick to deliver data that found no room, and does not wait for room with its set.
-- A client that closes a connection whose send buffer is full is noticed only when the buffer has room
-  again or the connection ends, as before.
-- A client that gets no entry would be accepted first and then find its channel closed. That cannot happen
-  while the set has a place for each handle that the service can have.
-- No test shows that a device that fails to send gives no more frames in the same turn, because no fault
-  of the test driver stops only the sends.
-- One CPU ran.
-
-The next step, interrupts and devices in wait sets, has not started.
 
 ## M37 waits and clocks, step 7
 
