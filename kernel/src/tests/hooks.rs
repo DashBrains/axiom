@@ -224,6 +224,36 @@ pub(crate) fn between_groups() {
     }
 }
 
+/// The pause after an unmap takes one reference out of its table.
+#[cfg(feature = "test-delegate-end")]
+static UNMAP_TAKE: Lock<Option<usize>> = Lock::new(LockName::Test, None);
+
+#[cfg(feature = "test-delegate-end")]
+static AT_UNMAP_TAKE: AtomicBool = AtomicBool::new(false);
+
+/// Pauses only the unmap of `slot`. Clearing the slot lets it release the object.
+#[cfg(feature = "test-delegate-end")]
+pub(super) fn hold_unmap_take(slot: Option<usize>) {
+    AT_UNMAP_TAKE.store(false, Ordering::Relaxed);
+    *UNMAP_TAKE.lock() = slot;
+}
+
+#[cfg(feature = "test-delegate-end")]
+pub(super) fn at_unmap_take() -> bool {
+    AT_UNMAP_TAKE.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "test-delegate-end")]
+pub(crate) fn after_unmap_take() {
+    let is_chosen = || *UNMAP_TAKE.lock() == Some(scheduler::current_slot());
+    if is_chosen() {
+        AT_UNMAP_TAKE.store(true, Ordering::Relaxed);
+        while is_chosen() {
+            scheduler::yield_now();
+        }
+    }
+}
+
 /// The ended process whose turns the reaper skips.
 #[cfg(feature = "thread-hooks")]
 static SKIPPED: Lock<Option<ObjectId>> = Lock::new(LockName::Test, None);
@@ -341,8 +371,9 @@ impl Space {
     #[cfg(feature = "thread-hooks")]
     pub(super) fn is_changing(self, address: u64) -> bool {
         with_objects(|arena, _| {
-            let space = arena.get(self.id).expect("a live address space");
-            let space = space.as_address_space().expect("an address space");
+            let Ok(Object::AddressSpace(space)) = arena.get(self.id) else {
+                panic!("a held address space");
+            };
             space.mappings().change_at(address).is_some()
         })
     }

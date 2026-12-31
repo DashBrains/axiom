@@ -20,6 +20,7 @@ lock. This record keeps all of that and says how.
 | Step 2 of the [order of work](#order-of-work), for one CPU: the index of a CPU in its task register, a TSS and emergency stacks for each of 8 CPUs, `CR0.WP` and the PAT, the claim and the last step, the copy of the mark, the idle mask, and work for the kernel thread | Decided here and built |
 | Step 3a, for one CPU: atomic copies and page-table entries, the two roots and the check before tables are freed, faults on old translations, and the longest holds | Decided here and built |
 | Step 3b, for one CPU: the mark and the state of the process in holds that add something, queued endpoints, console output after the hold, and the input consumer | Decided here and built |
+| An ended target, the life of an address space object, and waits at the target | Built for one CPU with [ADR 0063](0063-delegated-process-control.md). |
 | The counters of requests and answers | Built and tested in the crate `cpu-state`. The kernel does not use them yet. |
 | Everything else below, unless a row names other work | Decided here, not built |
 | Run queues for each CPU, and finer locks | Later, with the performance gate, if its measurements ask for them |
@@ -527,8 +528,8 @@ builds the wait panics if it starts with interrupts off or with a lock.
 | Question | Answer |
 | --- | --- |
 | Batching | One request for each pass over the range, not for each group. The answer drops everything instead of single pages. The own CPU still drops up to 64 single pages. |
-| The thread is ended meanwhile | The address space owns the change. The thread that runs it finishes it before it stops, as today. With [ADR 0063](0063-delegated-process-control.md), whose part for address spaces is not built yet, it gives up a change in the address space of an ended process. |
-| The change is in the address space of another process | Later, with ADR 0063. The request names the root of the changed address space. |
+| The caller or target ends meanwhile | Built for one CPU. The changer finishes if only the caller ends. If the target ends, the changer gives up at the next hold. The target owns the mappings and reserves, and the changer keeps a reference to the address space object until the call returns. On several CPUs it will finish any outstanding request before that hold. |
+| The change is in the address space of another process | Built for one CPU with a test handle. Each group works on its target root. The request for several CPUs will name that same root. |
 | Destroying an address space | No request. Its threads have stopped and are unclaimed, and no idle context keeps a program's root. The kernel checks "loading" and then "has" of every CPU before it frees the tables. A root that is still there is a panic that names it. In the same hold the address space leaves the list of live ones, and later holds free the tables. |
 | Kernel mappings | They are only added (P3), and a CPU never keeps an entry that is not present. So on x86-64 there is nothing to drop and no fault. The kernel publishes an address only after its entry is written, through a lock or an atomic. |
 | PCID | Not used. A CPU that leaves an address space forgets it, which keeps the list of CPUs short. |
@@ -626,13 +627,15 @@ pages, so that a thread that has to stop does not clear the rest:
 Holds without a look only take something away, or finish what has begun: the later holds of a change of a mapping,
 the return of a call record, the store of a file's position, wakes, and every release. There is one exception.
 `spawn` makes and fills the address space of the child before the hold that makes the process, without a look. No
-other thread can reach these objects, and they are given back if that hold refuses. **A call may not clean up
+other thread can reach these objects, and they are given back if that hold refuses. Later holds of a mapping
+change still check the target state. **A call may not clean up
 through the function for its own handle table**, because a marked thread does not get in.
 
 The mark of the caller says nothing about another process. So a hold that adds something to another process has to look
 at the state of that one. What the teardown of that process or its marked thread gives back by itself needs no look: a
 message in its queue, or a reply in its call record. The functions that create and start a thread do it already,
-although every caller names its own process or a new child today.
+although every caller names its own process or a new child today. The mapping operations check
+their target through the address space state check, including when the kernel loads a program.
 
 ### Endpoints in a queue that is released
 

@@ -836,8 +836,11 @@ finds its handles and arguments in a start record. A process ends with its last
 handle, unless its creator asked that it outlive them. Its end becomes visible
 when its handles and its memory are gone. [Delegated process
 control](adr/0063-delegated-process-control.md) has the design. The start record
-and the end of a process already work this way. The calls are not built yet, and
-`spawn` still loads programs inside the kernel.
+and the end of a process already work this way. The reaper frees mappings and
+page tables before the process settles. An address space handle can keep the empty
+object alive, and its operations return `NotFound` after argument validation.
+A test kernel supplies handles to another address space. Production programs still
+start through `spawn`, which loads programs inside the kernel.
 
 When a thread faults, the kernel reports the fault to a handler in user space.
 The handler receives the report from a fault port, with a ticket for one
@@ -954,8 +957,10 @@ cannot delay a revocation. The kernel's system calls follow this rule today.
 A program can create anonymous objects, map them in its own address space,
 change the permissions of its mappings, and share an object with another
 program through a message or at spawn. The driver of a device can also map its
-registers, as uncached memory that no system call reads or writes. Copy-on-write
-is not implemented yet.
+registers, as uncached memory that no system call reads or writes. Once a mapping
+change begins, it holds a reference to its target address space. A call that finds
+a changing range waits at that address space. If the target ends during a change, the reaper frees its remaining
+mappings. Copy-on-write is not implemented yet.
 [ADR 0045](adr/0045-memory-objects-and-user-copy.md)
 defines memory objects, mappings, and these rules. It also says
 [in what order a mapping changes](adr/0045-memory-objects-and-user-copy.md#changing-a-mapping),

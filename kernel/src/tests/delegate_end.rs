@@ -16,13 +16,14 @@
 
 use abi::channel::{FOREVER, MESSAGE_HANDLES};
 use abi::conditions::Conditions;
+use abi::memory::{MapRequest, Permissions, SPACE_RIGHTS};
 use abi::process::{ExitStatus, PROCESS_RIGHTS};
 use abi::{AxiomError, Handle, ObjectKind, syscall, user};
 use alloc::vec::Vec;
 use handle_table::Access;
+use mapping_table::Usage;
 use object_arena::ObjectId;
 
-use crate::console;
 use crate::console::shell::ShellTask;
 use crate::ipc::{self, NativeMessage, Payload, Transfer};
 use crate::objects::{self, Object, ProcessState, reaper, with_objects};
@@ -32,13 +33,16 @@ use crate::scheduler::task::Executor;
 use crate::scheduler::{Block, ThreadEnd, clock};
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{
-    PATIENCE_TICKS, arm, drop_kernel_handle, exit_beside, has_stopped, hold_changes, registrations,
-    release_changes, resources, settles, skip_turns, turn, turns_until, waits_in, warm_up,
+    PATIENCE_TICKS, Space, arm, at_unmap_take, drop_kernel_handle, exit_beside, has_stopped,
+    hold_changes, hold_unmap_take, is_waiting, registrations, release_changes, resources, settles,
+    skip_turns, turn, turns_until, waits_in, warm_up,
 };
+use crate::tests::mem_client::{ALL, ANY, Client, FREE, PAGE, RW, read_write};
 use crate::tests::msg::{COPY, READ, WRITE, current, holds, moving, pair, poll, send, wait_args};
 use crate::tests::processes::{all_go, copy_writer, hold, id, link, slow};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, Sibling, raw};
 use crate::tests::{Counts, counts};
+use crate::{console, memory};
 
 /// A code that no other end has.
 const ENDED: u64 = 9;
@@ -74,6 +78,20 @@ pub(super) fn run() {
         ("nor do processes in a queue", queued_processes),
         ("nor do 1.0 programs that close", old_program_closes),
         ("nor one that leaves its child", old_program_leaves),
+        ("an ended space gives everything back", ended_space),
+        ("waits at another space leave nothing", target_waits),
+        (
+            "changes across a target's end leave nothing",
+            target_changes,
+        ),
+        (
+            "a change across the caller's end leaves nothing",
+            caller_ends,
+        ),
+        (
+            "an unmap that owns a reference leaves nothing",
+            unmap_reference,
+        ),
     ] {
         group(&mut c);
         c.check(name)
@@ -874,4 +892,381 @@ fn old_program_leaves(c: &mut Checks) {
         (family.p.returned(), [parent, child].map(process::is_live)),
         (Ok(0), [false; 2]),
     );
+}
+
+const LARGE: u64 = 1_100 * PAGE;
+const LAST_PAGE: u64 = FREE + LARGE - PAGE;
+
+/// The test lends a handle that only process creation will be able to supply.
+fn give_space(caller: &Proxy, target: Space) -> Handle {
+    let caller = id(caller);
+    with_objects(|arena, _| {
+        process::with_handles_taken(arena, caller, |arena, handles| -> Result<_, AxiomError> {
+            let handle = handles.insert(
+                Access::new(ObjectKind::AddressSpace, SPACE_RIGHTS),
+                target.id,
+            )?;
+            arena.retain(target.id).expect("retain target");
+            Ok(handle)
+        })
+    })
+    .expect("give out an address space")
+}
+
+fn space_refs(space: Space) -> Option<u32> {
+    with_objects(|arena, _| arena.references(space.id).ok())
+}
+
+fn ended_space(c: &mut Checks) {
+    hold_changes();
+    let target = slow(2);
+    let space = target.hooks();
+    let (mut caller, _) = Client::new(&[]);
+    caller.space = give_space(&caller.proxy, space);
+    let object = caller.create(PAGE, RW).expect("one page");
+
+    exit_beside(id(&target.proxy), ENDED);
+    let denied = |caller: &mut Client| {
+        [
+            caller.map(MapRequest {
+                address: LAST_PAGE,
+                ..read_write(object, PAGE)
+            }),
+            caller.reserve(LAST_PAGE, PAGE),
+            caller.protect((DATA, PAGE), Permissions::READ),
+            caller.unmap(DATA, PAGE),
+            caller.query(DATA).map(|_| 0),
+            caller.space_info().map(|_| 0),
+        ]
+    };
+    c.check("all six operations refuse a marked space before its last thread stops")
+        .equals(
+            (has_stopped(target.proxy.slot()), denied(&mut caller)),
+            (false, [Err(AxiomError::NotFound); 6]),
+        );
+
+    release_changes();
+    c.check("the process settles with a handle to its space still open")
+        .equals(target.proxy.end(), UserReturn::Exited(ENDED));
+    drop(target);
+
+    c.check("the same operations refuse the shell after teardown")
+        .equals(denied(&mut caller), [Err(AxiomError::NotFound); 6]);
+    c.check("the shell keeps its limits and validates the range before its state")
+        .equals(
+            caller.reserve(FREE + 1, PAGE),
+            Err(AxiomError::InvalidArgument),
+        );
+    c.check("the shell has no ranges and only the caller's handle")
+        .equals(
+            with_objects(|arena, _| {
+                let Ok(Object::AddressSpace(space)) = arena.get(space.id) else {
+                    panic!("the handle keeps the shell alive");
+                };
+                (space.limits().start(), space.mappings().ranges())
+            }),
+            (user::WINDOW_START, 0),
+        );
+    c.check("the process no longer holds a reference")
+        .equals(space_refs(space), Some(1));
+    caller.proxy.close(caller.space).expect("close shell");
+    c.check("the last reference removes the shell")
+        .equals(space_refs(space), None);
+}
+
+fn target_waits(c: &mut Checks) {
+    let (mut caller, _) = Client::new(&[]);
+    let own = caller.hooks();
+    let (mut target, _) = Client::new(&[]);
+    let space = target.hooks();
+    caller.space = give_space(&caller.proxy, space);
+    let object = caller.create(PAGE, RW).expect("one page");
+
+    let (map, map_args) = caller.map_args(MapRequest {
+        address: FREE,
+        ..read_write(object, PAGE)
+    });
+    for (name, (number, args), wanted) in [
+        ("query", caller.query_args(FREE), Ok(0)),
+        ("reserve", caller.reserve_args(FREE, PAGE), Ok(FREE)),
+        ("map", (map, map_args), Ok(FREE)),
+        (
+            "query into an ending space",
+            caller.query_args(FREE),
+            Err(AxiomError::NotFound),
+        ),
+    ] {
+        target.map_new(FREE, PAGE).expect("map target page");
+        let change = space.begin_unmap(FREE, PAGE);
+        if number == map {
+            // Query writes its result over the request record.
+            caller.proxy.write(
+                PATH_A,
+                &MapRequest {
+                    address: FREE,
+                    ..read_write(object, PAGE)
+                }
+                .encode(),
+            );
+        }
+        caller.proxy.post(number, args);
+        assert!(
+            turns_until(|| is_waiting(caller.proxy.slot())),
+            "the caller waits"
+        );
+        let registrations = with_objects(|arena, _| {
+            [own, space].map(|space| {
+                arena
+                    .get(space.id)
+                    .expect("space")
+                    .as_address_space()
+                    .expect("live space")
+                    .waiting()
+            })
+        });
+        c.check(&alloc::format!("{name} registers only at the target"))
+            .equals(registrations, [0, 1]);
+
+        if wanted.is_err() {
+            exit_beside(id(&target.proxy), ENDED);
+        }
+        let outcome = change.complete(|| ());
+        for _ in 0..TURNS {
+            turn();
+        }
+        c.check(&alloc::format!(
+            "{name} wakes when its target changes or ends"
+        ))
+        .equals(
+            (outcome, caller.proxy.is_done()),
+            (wanted.map(|_| ()), true),
+        );
+        c.check(&alloc::format!("{name} returns its result"))
+            .equals(caller.proxy.finish(), wanted);
+        if wanted == Ok(FREE) {
+            target.unmap(FREE, PAGE).expect("clear target range");
+        }
+    }
+    c.check("the target settles after giving up the range")
+        .equals(target.proxy.end(), UserReturn::Exited(ENDED));
+}
+
+#[derive(Clone, Copy)]
+enum Edit {
+    Map,
+    Protect,
+    Unmap,
+}
+
+impl Edit {
+    fn args(self, caller: &mut Client, target: &mut Client) -> (u64, [u64; 5]) {
+        match self {
+            Self::Map => {
+                let object = caller.create(LARGE, RW).expect("create");
+                caller.map_args(MapRequest {
+                    address: FREE,
+                    ..read_write(object, LARGE)
+                })
+            }
+            Self::Protect => {
+                let object = target.create(LARGE, ALL).expect("create");
+                target
+                    .map(MapRequest {
+                        address: FREE,
+                        maximum: ANY.bits(),
+                        ..read_write(object, LARGE)
+                    })
+                    .expect("map");
+                caller.protect_args((FREE, LARGE), Permissions::READ_EXECUTE)
+            }
+            Self::Unmap => {
+                target.map_new(FREE, LARGE).expect("map");
+                caller.unmap_args(FREE, LARGE)
+            }
+        }
+    }
+}
+
+fn target_changes(c: &mut Checks) {
+    for edit in [Edit::Map, Edit::Protect, Edit::Unmap] {
+        for end in [TargetEnd::Explicit, TargetEnd::LastHandle] {
+            target_ends_during(c, edit, end);
+        }
+    }
+}
+
+enum TargetEnd {
+    Explicit,
+    LastHandle,
+}
+
+fn target_ends_during(c: &mut Checks, edit: Edit, end: TargetEnd) {
+    let (mut caller, _) = Client::new(&[]);
+    let mut sibling = caller.proxy.sibling();
+    let (mut target, _) = Client::new(&[]);
+    let space = target.hooks();
+    let target_id = id(&target.proxy);
+    caller.space = give_space(&caller.proxy, space);
+    let process = hold(&caller.proxy, &target.proxy);
+    let (number, args) = edit.args(&mut caller, &mut target);
+
+    hold_changes();
+    caller.proxy.post(number, args);
+    assert!(
+        turns_until(|| space.is_changing(FREE)),
+        "the first group ran"
+    );
+    let closes = matches!(end, TargetEnd::LastHandle);
+    if closes {
+        let_go(target.proxy);
+        sibling
+            .call(syscall::CLOSE, [raw(caller.space), 0, 0, 0, 0])
+            .expect("close space");
+        sibling
+            .call(syscall::CLOSE, [raw(process), 0, 0, 0, 0])
+            .expect("close process");
+    } else {
+        exit_beside(target_id, ENDED);
+        assert_eq!(target.proxy.end(), UserReturn::Exited(ENDED));
+        drop(target);
+    }
+
+    let is_settled = !process::is_live(target_id) || is_settled(target_id);
+    c.check("the target gives back its memory while the changer is paused")
+        .equals(
+            (is_settled, memory::user_frame(space.root, FREE)),
+            (true, None),
+        );
+    c.check("the paused change has one reference beside any open handle")
+        .equals(space_refs(space), Some(if closes { 1 } else { 2 }));
+
+    let replacement = UserContext::new().expect("replacement");
+    let root = replacement.root().expect("root");
+    replacement
+        .map(FREE, memory::Pages::new(1_100).expect("sentinel pages"))
+        .expect("map sentinel");
+    let pages = [FREE, FREE + 512 * PAGE, LAST_PAGE];
+    let entries = || {
+        pages.map(|page| {
+            (
+                memory::user_frame(root, page),
+                memory::user_access(root, page),
+            )
+        })
+    };
+    let before = entries();
+    c.check("the replacement obtained the old root")
+        .equals(root, space.root);
+
+    release_changes();
+    c.check("the change gives up without touching the replacement")
+        .equals(
+            (caller.proxy.finish(), entries()),
+            (Err(AxiomError::NotFound), before),
+        );
+    let left = space_refs(space);
+    if !closes {
+        caller.proxy.close(caller.space).expect("close shell");
+    }
+    c.check("the last reference goes without freeing the replacement's root")
+        .equals(
+            (left, space_refs(space), entries()),
+            (if closes { None } else { Some(1) }, None, before),
+        );
+}
+
+/// A caller loses both handles during a live change, then ends in another change.
+fn caller_ends(c: &mut Checks) {
+    let (mut caller, _) = Client::new(&[]);
+    let mut sibling = caller.proxy.sibling();
+    let (mut target, _) = Client::new(&[]);
+    let space = target.hooks();
+    caller.space = give_space(&caller.proxy, space);
+    let process = hold(&caller.proxy, &target.proxy);
+    let (number, args) = Edit::Map.args(&mut caller, &mut target);
+    hold_changes();
+    caller.proxy.post(number, args);
+    assert!(turns_until(|| space.is_changing(FREE)), "the map began");
+    sibling
+        .call(syscall::CLOSE, [raw(caller.space), 0, 0, 0, 0])
+        .expect("close space");
+    sibling
+        .call(syscall::CLOSE, [raw(process), 0, 0, 0, 0])
+        .expect("close process");
+    release_changes();
+    c.check("a live target gets the whole map after the two handles close")
+        .equals(
+            (
+                caller.proxy.finish(),
+                memory::user_frame(space.root, LAST_PAGE).is_some(),
+            ),
+            (Ok(FREE), true),
+        );
+    target.unmap(FREE, LARGE).expect("clear target range");
+
+    caller.space = give_space(&caller.proxy, space);
+    let (number, args) = Edit::Map.args(&mut caller, &mut target);
+    let slot = caller.proxy.slot();
+    hold_changes();
+    caller.proxy.post(number, args);
+    assert!(
+        turns_until(|| space.is_changing(FREE)),
+        "the second map began"
+    );
+    exit_beside(id(&caller.proxy), ENDED);
+    release_changes();
+    assert!(turns_until(|| has_stopped(slot)), "the caller unwound");
+    c.check("a live target gets the whole map when only the caller ends")
+        .equals(
+            (
+                space.is_changing(FREE),
+                memory::user_frame(space.root, LAST_PAGE).is_some(),
+            ),
+            (false, true),
+        );
+}
+
+fn unmap_reference(c: &mut Checks) {
+    let (mut caller, _) = Client::new(&[]);
+    let (mut target, _) = Client::new(&[]);
+    let space = target.hooks();
+    caller.space = give_space(&caller.proxy, space);
+    target.map_new(FREE, PAGE).expect("map");
+    let object = with_objects(|arena, _| {
+        let mappings = arena
+            .get(space.id)
+            .expect("space")
+            .as_address_space()
+            .expect("live space")
+            .mappings();
+        let Usage::Mapped(mapping) = mappings.region(FREE).expect("mapped page").usage else {
+            panic!("the page is mapped");
+        };
+        // Keep a reference so the count exposes a double release by the unmap.
+        arena.retain(mapping.object).expect("test reference");
+        mapping.object
+    });
+
+    hold_unmap_take(Some(caller.proxy.slot()));
+    let (number, args) = caller.unmap_args(FREE, PAGE);
+    caller.proxy.post(number, args);
+    assert!(turns_until(at_unmap_take), "the object has left the table");
+    exit_beside(id(&target.proxy), ENDED);
+    assert_eq!(target.proxy.end(), UserReturn::Exited(ENDED));
+
+    c.check("the target settles while the unmap owns the last mapping reference")
+        .equals(
+            with_objects(|arena, _| arena.references(object).ok()),
+            Some(2),
+        );
+    hold_unmap_take(None);
+    c.check("the unmap returns NotFound and releases the detached reference")
+        .equals(
+            (
+                caller.proxy.finish(),
+                with_objects(|arena, _| arena.references(object).ok()),
+            ),
+            (Err(AxiomError::NotFound), Some(1)),
+        );
+    objects::release(&[object]);
 }

@@ -30,6 +30,7 @@ cited below.
   (G1), and an address space owns only its page tables. The registers of a device are
   no frames, and no frame allocator knows them (D12). A device can still write a frame after its
   last mapping has gone. So a pin keeps the owner of the frame, until the device has been reset (D14).
+  The reaper leaves every mapping reference in the detached table until its root and page tables are free.
   Checked by the
   `memory` case (no duplicates while exhausting the allocator), the `process`
   case (frames in use return to baseline after every cycle), and the
@@ -142,7 +143,9 @@ cited below.
     crate covers the step between the last two stores.
   - The root leaves the list of live address spaces in the hold that looks. Later holds free
     at most 32 page tables each, and the root last. Checked by the `smp-unmap` case between the holds.
-    No check holds that the look and the removal from the list are in the same hold.
+    The reaper detaches the root from the address space object before this. A later
+    change through that object cannot reach a root that has been reused.
+    No test checks that the root check and removal from the list occur in the same hold.
 ## Allocator initialization and failure
 
 - **A1 — Boot order.** The x86-64 boot adapter supplies the immutable memory
@@ -764,9 +767,10 @@ the `abi`/`handle-table` host tests check these rules.
   its threads. A marked thread leaves every wait, and each call that it is in
   returns `CallError::Ended` upward and gives back what it holds: references,
   pins, heap memory, promised frames, and registrations. Such values may
-  therefore live on the kernel stack while a call gives up the CPU. A change of
-  a mapping whose range is marked is not given up. Its thread finishes it first
-  (G4). The thread then stops at the return to user mode (S4). Its program never
+  therefore live on the kernel stack while a call gives up the CPU. A thread
+  finishes a marked mapping change before it stops if the target still lives.
+  If the target has ended, the next hold returns `NotFound` and leaves the
+  remaining mappings to the reaper (G4). The thread then stops at the return to user mode (S4). Its program never
   sees the result of the call. A `channel_call` whose request is queued takes its
   record back from the thread object on every way out. That returns the reserved
   slots, the memory for the reply, and a reply that was not delivered, and it
@@ -825,7 +829,8 @@ and `handles` QEMU cases check these rules.
   process), a process's reference to its address space and to each created or
   live thread, a live thread's reference to its process, the reaper's reference to
   an ended process (O7), and each
-  mapping of a memory object owns exactly one arena reference. A queued
+  mapping of a memory object owns exactly one arena reference. An unfinished
+  mapping change also holds one reference to its target address space. A queued
   handle also owns one reference. A committed call owns a reference to its
   caller's endpoint and to each handle in an arrived reply. A move changes the holder of that same
   reference. An unmap or a
@@ -850,8 +855,9 @@ and `handles` QEMU cases check these rules.
   leaves nothing (`limits`, `mem-negative`).
 - **O3 — Destruction happens outside the lock.** Destroyed objects leave the
   arena under `OBJECTS`, and are finalized after it is released:
-  - an address space frees its page tables, and then releases the object of
-    each mapping;
+  - the reaper detaches an ended address space's memory and releases it outside
+    the hold. The page tables go before the objects of the mappings. The last
+    reference to the empty address space has no memory left to free.
   - a memory object frees its frames;
   - an open-file description or directory unpins its node (V3);
   - a destroyed legacy endpoint releases the handles in its queue.
@@ -912,9 +918,10 @@ and `handles` QEMU cases check these rules.
   for the handle, the child never runs, and the call returns after the child is
   gone.
 - **O6 — A process ends once.** `process::end` is the only way. It stores the
-  first result, marks the live threads, and allocates nothing, so it works with
-  every table full. Nobody sees the end before the last thread has stopped. Then the
-  peers of its channels see it first, and `wait`, `object_wait`, and a wait set when
+  first result, marks the live threads and the address space, and wakes its page
+  and change waiters. It allocates nothing, so it works with every table full.
+  Address space calls see the mark at once. Peers of its channels see the end after
+  the last thread has stopped, and `wait`, `object_wait`, and a wait set when
   the process is settled (O7). `process::ended` and `process::is_settled` are the one place that
   decides this. An ended process gets no thread, and none of its threads can start:
   `process::create_thread` and `process::start_thread` look at its state, because nothing would
@@ -933,8 +940,10 @@ and `handles` QEMU cases check these rules.
     closes its handle. If the handle had `READ`, the same step empties the queue, and no
     other handle to that end can take it before (X2). Then the other handles close, one in each step,
     and the claim to the console goes with the last one that can read it. Then the
-    address space goes, and with it the mappings and page tables. Then the process is
-    settled, and those who wait for it wake.
+    reaper detaches the mappings and page tables and releases the process's reference
+    to the address space. It frees the memory outside `OBJECTS`. The address space
+    stays empty with its limits if a handle or a change holds it. Then the process
+    is settled, and those who wait for it wake.
   - A settled process has only its record. It is gone when no handle is left and
     every process that it dropped is gone.
   - The ended processes get one step each in turn. The place of each walk is in the
@@ -951,7 +960,7 @@ and `handles` QEMU cases check these rules.
     taken off its process.
   - It looks at the tick between two steps, and lets user threads run after each
     tick. These steps can take longer than a tick: the last close of a file that
-    has to be written, and the release of an address space or of a large memory
+    has to be written, and the release of an address space's pages or of a large memory
     object, which frees every page.
   - No handle of a process closes, and no right is withdrawn, before its last thread
     has stopped, and the end closes none of its sets before that (ADR 0046, ADR 0063). Whoever
@@ -1052,12 +1061,15 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
     it (W1).
   - Until then, every other call that touches the range waits (U7), and so does a
     page fault whose access is allowed after the change (U8).
-  - The table and the page tables hold everything that a half-finished change
-    owns. The thread that runs a change finishes it before it stops, also if its
-    process has ended (U9).
-  - Checked by the `stop` and `fault-wait` cases.
-- **G5 — Page tables stay until the address space goes.** An unmap leaves empty
-  page tables in place, at most 515 for each address space.
+  - The change holds the address space object. The table holds its reserves and
+    mapping references, except for a reference an unmap already took out. The
+    changer releases that reference itself. Every hold checks the target state. If
+    the target ends, its teardown frees what remains. If only the caller ends, the
+    changer finishes and then stops (U9).
+  - Checked by the `stop`, `fault-wait`, and `delegate-end` cases.
+- **G5. Page tables stay until the process is torn down.** An unmap leaves empty
+  page tables in place, at most 515 for each address space. An empty address space
+  object can outlive its page tables.
 - **G6 — The cache mode belongs to the object.** An object of RAM has the normal mode,
   and one of registers is uncached (D12).
   `memory_create` refuses any flag, which covers the reserved modes too.
@@ -1141,8 +1153,9 @@ rules.
     hold registers the thread at each object that can end the wait. Every way out
     removes the registrations.
   - A registration names an object and not a handle, so it goes away even if the
-    handle was closed meanwhile. A process or an address space that is gone has
-    no registrations.
+    handle was closed meanwhile. A page or an unfinished change is waited for at
+    its own address space. Ending a process wakes those who wait at its address
+    space. A process or address space that is gone has no registrations.
   - The thread parks without a lock (`Block`). It goes on if it was woken, if it
     is marked, or if the condition of its `Block` holds: input is there, the source of an
     interrupt has counted more messages than the thread has seen, a source of its wait set has

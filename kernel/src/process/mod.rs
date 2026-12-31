@@ -296,7 +296,12 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             *handle = registration.delegate(grant, &mut handles)?;
         }
         let stack = UserAddress {
-            root: space_ref(registration.arena, space)?.root(),
+            root: registration
+                .arena
+                .get(space)
+                .map_err(arena_error)?
+                .as_address_space()?
+                .root(),
             virt: stack_pointer,
         };
         let registers = start.write(stack, granted)?;
@@ -485,16 +490,15 @@ fn thread_mut(arena: &mut ObjectArena, id: ObjectId) -> Result<&mut Thread, Axio
     arena.get_mut(id).map_err(arena_error)?.as_thread_mut()
 }
 
-fn space_ref(arena: &ObjectArena, id: ObjectId) -> Result<&AddressSpace, AxiomError> {
-    arena.get(id).map_err(arena_error)?.as_address_space()
-}
-
 /// The address space of the process `id`.
 pub(crate) fn address_space(
     arena: &ObjectArena,
     id: ObjectId,
 ) -> Result<&AddressSpace, AxiomError> {
-    space_ref(arena, address_space_id(arena, id)?)
+    arena
+        .get(address_space_id(arena, id)?)
+        .map_err(arena_error)?
+        .as_address_space()
 }
 
 /// The address space object of the process `id`, which holds the reference.
@@ -610,7 +614,11 @@ pub(crate) fn handles_changed(arena: &mut ObjectArena, id: ObjectId, handles: &P
         update_input_claim(&mut process.input_claim, handles);
     }
 
-    let for_words = address_space(arena, id).map_or(ThreadSet::EMPTY, AddressSpace::word_waiters);
+    let for_words =
+        match address_space_id(arena, id).and_then(|space| arena.get(space).map_err(arena_error)) {
+            Ok(Object::AddressSpace(space)) => space.word_waiters(),
+            _ => ThreadSet::EMPTY,
+        };
     scheduler::wake(live_threads(arena, id).without(for_words));
 }
 
@@ -640,6 +648,13 @@ pub(crate) fn end(arena: &mut ObjectArena, id: ObjectId, reason: ProcessState) {
     };
     if matches!(process.state, ProcessState::Ready | ProcessState::Running) {
         process.state = reason;
+        let Some(space) = process.address_space else {
+            panic!("a live process lost its address space");
+        };
+        let Ok(Object::AddressSpace(space)) = arena.get_mut(space) else {
+            panic!("a process lost the object of its address space");
+        };
+        space.end();
     }
 
     // By place, because a thread that stops leaves the list, and a copy of it is

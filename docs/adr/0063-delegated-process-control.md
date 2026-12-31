@@ -14,7 +14,8 @@ The end of a process becomes visible when its handles and its memory are gone.
 | --- | --- |
 | The [states](#states) and [the end of a process](#the-end-of-a-process) for the processes that exist today, with the two changes for 1.0 programs | Decided here and built. No call and no record changes, so the version stays 1.11. |
 | The start record | Decided here and built, since version 1.16. The kernel writes it for each program of a later version than 1.0 that it starts. The runtime reads it, and offers the grants and the first argument. Only the kernel writes one so far, and nothing uses the roles 1 to 3 yet. |
-| The calls below, names, an address space that others can name, processes that outlive their handles, `process_exit_info` | Decided here, not built |
+| An ended address space, the reference of a change, and waits at the target | Built. A test kernel can give a program a handle to another address space. The production interface stays at 1.19. |
+| The calls below, names, production grants of address spaces, processes that outlive their handles, `process_exit_info` | Decided here, not built |
 | A process in another job, and charges | Later, with jobs and quotas ([ADR 0048](0048-jobs-and-quotas.md)). The request has the field. |
 | Foreign execution, fault ports | Later, with [ADR 0050](0050-exceptions-and-foreign-execution.md). The request has the field. |
 | Dead handles and guards | Later, with [ADR 0049](0049-revocation-domains.md). The rules are here. |
@@ -232,9 +233,9 @@ all of them before the next row.
 ### A change in another address space
 
 **One function gives out an address space for a change or a query, and an ended one is `NotFound`.**
-Every hold of a change goes through it. The address space object of an ended process becomes an
-empty shell. It keeps its limits and has no root any more, so nothing can write into page tables
-that belong to another process by then.
+Every hold of a change goes through it. The handle lookup can still read the limits to check numeric
+arguments before it checks the state. The reaper detaches the root and mappings before it frees them.
+The object stays empty with its limits until its last reference goes.
 
 **A change holds one reference to the address space object** from its first hold to its end. So the
 shell is still there for the next hold, also if every handle to it has closed meanwhile, and the
@@ -249,7 +250,9 @@ last reference to a shell frees neither page tables nor frames.
 | Only the caller ends | Its thread finishes the change before it stops, as today. |
 | Threads of the target run on other CPUs | The request to forget old translations goes to the CPUs that have the root of the target ([ADR 0062](0062-several-cpus.md#taking-access-away)). If the target ends meanwhile, the changer still waits for its answers and then finds the shell. |
 
-The teardown waits for no change. It starts after no CPU has the root of the target.
+The teardown waits for no change. It starts after no CPU has the root of the target. On the
+present single CPU, each group invalidates translations for its target root if it is loaded. The
+request and its acknowledgments belong to the work that starts several CPUs.
 
 ## What a program finds at its start
 
@@ -370,8 +373,9 @@ The first cause that takes effect stays. Threads that never started do not keep 
    other handle to the end can take the queue before that, so every process in it gets its link.
 5. The reaper closes the other handles, one reference in each step. The claim to the console input
    goes with the console handle.
-6. The reaper takes the mappings and the root out of the address space in one hold and frees them
-   outside it. The shell stays for whoever has a handle.
+6. The reaper takes the mappings and the root out of the address space in one hold and drops the
+   process reference. Outside that hold it frees the page tables in groups, then releases each mapped
+   object. A handle or an unfinished change can keep the shell alive.
 7. **One hold makes the process settled.**
 
 With the ports of [ADR 0050](0050-exceptions-and-foreign-execution.md#when-a-port-closes), the reaper
@@ -513,7 +517,7 @@ Every case passes after each step, and each step is right without the later ones
 | 1a | A writer and a parser of the start record with host tests, without a caller and without a new version | | New `protocols/kernel-abi/src/start.rs`, one line in its `lib.rs` |
 | 1b | `spawn` and the kernel's own starts write the record, and the runtime reads it. | 1a; ADR 0061 step 3 | `protocols/kernel-abi/`, `runtime/native/`, new `process/start.rs`, `mod.rs`, `usermode.rs`, `memory/mod.rs`, `tests/spawn.rs`, new `spawn_start.rs`, `abi_version.rs`, `hooks.rs`, `tests/kernel/threadtest/`, `tests/kernel/archived/`, `tools/build-image.sh` |
 | 2 | The end: the states, the teardown with handles left, one step for each process in turn, settled last, the claim to the console, and the links from a queue that a teardown discards | The first half of ADR 0061 step 4 | `objects/reaper.rs`, `objects/mod.rs`, `wait.rs`, `ipc/mod.rs`, `process/mod.rs`, `syscall/process.rs`, `tests/last_close.rs`, `stop.rs`, `process.rs`, `threads.rs`, `spawn.rs`, new `delegate_end.rs`, `tests/kernel/archived/`, `tools/build-image.sh` |
-| 3 | The ended address space, the one function that gives it out, the shell, the reference of a change, changes that are given up, waits at the target. A test kernel hands out a handle. | 2 | `objects/address_space.rs`, `reaper.rs`, `process/mod.rs`, `memory/mod.rs`, `syscall/memory.rs`, `user_memory.rs`, `tests/hooks.rs`, `stop.rs`, `delegate_end.rs` |
+| 3 | Built. The ended address space, the state check, the shell, the reference of a change, changes that are given up, and waits at the target. A test kernel hands out a handle. | 2 | `objects/address_space.rs`, `objects/mod.rs`, `reaper.rs`, `process/mod.rs`, `syscall/memory.rs`, `user_memory.rs`, `atomic.rs`, `tests/hooks.rs`, `stop.rs`, `delegate_end.rs` |
 | 4a | `process_create` with its flag, `thread_create` with a target, `process_end`, `process_exit_info`, names, the limit of 32 | 1b, 3 | `process/mod.rs`, `services.rs`, `objects/mod.rs`, `reaper.rs`, `arch/x86_64/user.rs`, `syscall/process.rs`, `threads.rs`, `mod.rs`, `protocols/kernel-abi/` with its `arch/x86_64.rs`, `runtime/native/`, `tests/threads_negative.rs`, `delegate_end.rs`, new `delegate_negative.rs`, `tools/check-layout.sh` |
 | 4b | `process_install`, process and address space handles in new messages | 4a | `syscall/process.rs`, `messages.rs`, `ipc/mod.rs`, `objects/mod.rs`, `reaper.rs`, `process/mod.rs`, `protocols/kernel-abi/`, `runtime/native/`, `tests/msg_negative.rs`, `delegate_negative.rs`, `delegate_end.rs` |
 | 5 | A library that builds a process from an image, `elf-check`, and a list of grants, and the case `delegate-spawn` | 4b | New `system/process/process-builder/`, `tests/kernel/`, new `tests/delegate_spawn.rs`, `Cargo.toml`, `tools/build-image.sh`, `docs/ARCHITECTURE.md` |
@@ -563,6 +567,8 @@ each row. These rows carry the promises. Each step adds rows for its own refusal
 | `delegate-end` | An end by `exit`, by the last `thread_exit`, by a fault, by `process_end`, and by the last handle, each with a second cause before and after the first. `ExitInfo`, `ThreadExit`, and the old `wait` match the table. | A second reason that replaces the first. The code of the last thread as that of the process |
 | `delegate-end` | The reaper is stopped before each step of the end. `process_exit_info` stays `Busy`. When `wait` returns, the frames are back although the handle still exists. | Settled before the teardown. A teardown that waits for the last handle |
 | `delegate-end` | The target ends between two groups of a map, a protect, and an unmap of 1,100 pages by another process. The teardown finishes, and a new process takes the freed root. Then the change goes on. The caller gets `NotFound`, and the page tables of the new process are unchanged. The same holds if a sibling of the caller has closed its handles to the target meanwhile. In a second run a thread of the target makes the change. It gives up, and the teardown follows. | A change that keeps the old root, or only the ID of the address space. A thread that finishes the change |
+| `delegate-end` | All six operations refuse a marked address space before its last thread stops, and again after teardown. A query, reserve, and map wait at a live target. A query at an ending target wakes and returns `NotFound`. | An end that only marks at teardown, a wait at the caller, or an end that leaves a waiter asleep |
+| `delegate-end` | An unmap gives up after taking ownership of an object from the target table. The target settles first. When the call returns, it has released that reference. When only the caller ends or a sibling closes both handles to a live target, the change finishes. | A double release, a leaked reference, or a partial change in a live target |
 | `delegate-end` | A 1.0 program ends while its child runs and its parent keeps the handle. The child is ended, and the peer of an old channel sees the loss. Then `close` of the parent returns only when the grandchild is gone, while a hook keeps it from stopping. | A link that is lost when the parent has settled. The two changes for 1.0 programs in another form |
 | `delegate-end` | The queue of a channel end has the last handles to eight running processes. `close` of the process that owns this end returns only when all eight are gone, while a hook keeps one of them from stopping. | A process dropped with a queue that nobody waits for |
 | `delegate-smp`, four CPUs | Three threads of a child write a counter in shared memory. The child ends by `exit`, by a fault, and from outside. A hook keeps one thread from stopping, and the peer does not see `closed`. The hook lets go, the peer sees `closed` and clears the counter. It is still 0 when the child has settled. | Rights withdrawn when the threads are marked |
@@ -585,16 +591,17 @@ record.
 the records that the table names. The sizes of the two new records are the sums of their fields.
 
 **Checked in QEMU.** The case `delegate-end` runs the states and the end of a process, step by step,
-and an archived 1.0 program with both changes. The case `stop` has the row with 256 channel ends. No
-call can put a process into a message yet, so the test kernel puts eight of them into a queue itself.
+and an archived 1.0 program with both changes. It also keeps an address space alive after teardown
+and checks changes and waits that name another process's space. The case `stop` ends a process
+between groups of its own mapping changes and has the row with 256 channel ends. No call can put
+a process into a message yet, so the test kernel puts eight of them into a queue itself.
 The case `spawn` compares the registers, the stack, the thread pointer, and each byte of the record with
 this text, for up to four grants and for arguments of 0 to 256 bytes. The bytes above the record are 0. It also changes the record of a
 program before its first instruction, and an archived 1.0 program reports its registers beside it.
 
-**Not checked.** Only the parts that the table at the top calls built were compiled or ran. That a
-change can be given up without a loss, and that 63 references stay enough with processes and address
-spaces in messages, come from reading the code and the text of ADR 0061 and 0062, whose parts are
-not all built. The ARM64 column follows from the calling convention and has not run.
+**Not checked.** Production grants of address spaces and the bound of 63 references with process
+and address space handles in messages depend on later work. No test runs a change in a target on
+another CPU. The ARM64 column follows from the calling convention and has not run.
 
 ## Sources
 
