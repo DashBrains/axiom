@@ -1,0 +1,10 @@
+[package]
+name = "linux-recipe"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Host-tested no_std parser for Linux compatibility fixture recipe version 1"
+
+[lints]
+workspace = true

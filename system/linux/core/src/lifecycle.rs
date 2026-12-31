@@ -39,10 +39,17 @@
 //!   settlement wake.
 //!
 //! External events while a handler or native answer is in flight return
-//! [`LifecycleError`] without modifying state. [`LifecycleEvent::WorkerLost`]
-//! may arrive from the control thread at any point; if an `EndThread` answer
-//! was in flight, its exit status stays staged so native reason 1 code 0
-//! confirms it.
+//! [`LifecycleError`] without modifying state. Axiom ends the whole process
+//! when any of its threads faults or panics because that thread could hold a
+//! shared lock (ADR 0059), and no native call kills another thread. A worker
+//! is therefore lost only at a point it chooses itself, outside every shared
+//! lock: it gives up and reports [`LifecycleEvent::WorkerLost`]. A native call
+//! that hangs is ended by ending the guest (`process_end`), and the worker
+//! returns from its native call with an error. State that must survive
+//! ([`GuestLifecycle`], the guest process handle, and control-thread effects)
+//! belongs to the control thread. [`LifecycleEvent::WorkerLost`] may arrive
+//! from the control thread at any point; if an `EndThread` answer was in
+//! flight, its exit status stays staged so native reason 1 code 0 confirms it.
 //!
 //! # Guarantees
 //!

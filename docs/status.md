@@ -1,5 +1,116 @@
 # Axiom status
 
+## M43 Linux compatibility, step 4
+
+Complete. Extended `system/linux/core` (`linux-core`) with the `FileProvider`
+boundary and in-memory read-only `FixtureTree`, byte-path resolution with
+rooted `..`, open-file descriptions with access mode, byte offset and directory
+cursor, bounded descriptor and open-file limits with `FD_CLOEXEC`, the null
+device, a single `ByteSink` output adapter with `OutputStream` selection and
+`CaptureSinks`, the 8,192-byte all-or-nothing `GuestMemory` copy trait, x86-64
+Linux wire records (`stat`, `linux_dirent64`, `iovec`) with zeroed padding, and
+x86-64 Linux system-call decoding and synchronous dispatch for the first guest
+profile. Extracted the bounded version-1 fixture recipe parser into its own
+`no_std` workspace crate `tests/compatibility/linux/recipe` (`linux-recipe`) so
+the host replay and future canary share it while core receives a built tree.
+`decode_syscall` normalizes the syscall selector to the low 32 bits of `rax`
+before x32 bit-30 classification and table dispatch and rejects `int 0x80`,
+x32 numbers, and unassigned numbers with `ENOSYS`. Both `GuestCopyError` and
+`CallOutcome` distinguish guest access refusal (`EFAULT`), confirmed target end
+(`TargetEnded`), and unconfirmed or broken ledger/copy state
+(`Abort(AbortReason)`).
+
+Changed files
+
+- `system/linux/core/src/errno.rs` expands `Errno` with the Linux x86-64 error
+  numbers returned by file and I/O calls.
+- `system/linux/core/src/lifecycle.rs` and
+  `docs/adr/0064-forwarding-linux-system-calls.md` document the Axiom
+  worker-loss contract (process-wide fault/panic termination under ADR 0059,
+  voluntary loss outside shared locks, ending hanging native calls via
+  `process_end`, control-thread ownership of surviving state) and clarify raw
+  `writev` range checks.
+- `system/linux/core/src/memory.rs` adds `MemoryLedger::bounds` so
+  `arch_prctl(ARCH_SET_FS)` and raw I/O range checks use the ledger's guest
+  address limit without duplicating bounds state.
+- `system/linux/core/src/guest_memory.rs` defines `GuestMemory` (1 to 8,192
+  bytes, all or nothing), `GuestCopyError`, page-boundary partial copy helpers,
+  and page-by-page guest C-string reading up to `PATH_MAX`.
+- `system/linux/core/src/records.rs` defines explicit-layout x86-64 `LinuxStat`
+  (144 bytes), `LinuxDirent64` (8-byte aligned), `LinuxIovec` (16 bytes), and
+  Linux ABI constants with zeroed padding.
+- `tests/compatibility/linux/recipe/` (`Cargo.toml`, `src/lib.rs`,
+  `src/tests.rs`) and workspace `Cargo.toml` own and test the bounded version-1
+  fixture recipe parser against `applets.recipe` and `probe.recipe`.
+- `system/linux/core/src/files.rs` implements `FileProvider`, `FixtureTree`
+  (`new`, `add(TreeEntry)`, `set_cwd`), `resolve_path`, single-description
+  `FdTable` with separate open-file limit, `OutputStream`, `ByteSink`,
+  `BoundedSink`, and `CaptureSinks`.
+- `system/linux/core/src/calls.rs`, `system/linux/core/src/calls/tests.rs`, and
+  `system/linux/core/src/lib.rs` implement syscall decoding, `GuestState`,
+  `CallContext`, `dispatch_syscall`, BusyBox applet and `write-exit` replays
+  reading the shared recipes and expected frames from
+  `tests/compatibility/linux/`, per-call error precedence, trait-contract and
+  table-limit tests, partial transfers with immediate cursor updates before
+  terminal fallback errors, and a fixed-seed randomized differential test
+  against an independent I/O and dirent64 oracle.
+- `tests/compatibility/linux/behavior.md`, `docs/ARCHITECTURE.md`, and
+  `docs/status.md` record narrow profile policies, crate ownership, and
+  verification.
+
+Decisions and limits
+
+- No external dependency was added (`linux-recipe` has no dependencies;
+  `linux-core` depends on workspace crates `abi` and `elf-check`, with
+  `linux-recipe` as a dev-dependency).
+- `GuestState` owns one reusable 8,192-byte heap scratch buffer so 1,024-entry
+  `writev` descriptor snapshots finish in at most two guest copies and
+  `getdents64` builds one bounded batch without a second allocation.
+- `read`, `write`, and `writev` validate raw user ranges arithmetically after
+  fd and mode checks before capping or early returns; `open` validates
+  `O_CREAT|O_DIRECTORY`, `O_PATH`, and access mode 3 (`EINVAL`) before copying
+  the pathname and rejects empty paths (`ENOENT`) before checking descriptor
+  capacity; `getdents64` uses a signed 32-bit record budget and advances the
+  cursor after each copied record; `sendfile` checks `count > SSIZE_MAX`
+  (`EINVAL`) after `in_fd` validation and before checking `out_fd`.
+- Narrow policies documented in `tests/compatibility/linux/behavior.md`:
+  `open` refuses `O_PATH` and access mode 3 with `EINVAL`; `sendfile` refuses
+  non-null explicit offsets, `O_APPEND` output, and non-regular inputs with
+  `EINVAL`; `mmap` treats unreadable descriptors as `EBADF` and readable
+  fixture descriptors as `ENODEV`; `ioctl` returns `ENOTTY` for valid non-TTY
+  descriptors without writing to guest memory.
+- `dispatch_syscall` enforces the `FileProvider::read_at`,
+  `FileProvider::dir_entry`, and `ByteSink::write` contracts, returning `EIO`
+  (or the already committed prefix) if an adapter exceeds the offered slice or
+  supplies an invalid directory entry name.
+- Native server integration and Axiom QEMU runs remain outside this step.
+
+Verification
+
+- `tools/check-layout.sh`, `cargo fmt --all --check`, `git diff --check`, and
+  `cargo deny check` passed.
+- `cargo clippy -p linux-core -p linux-recipe --all-targets -- -D warnings`,
+  `cargo clippy -p linux-core -p linux-recipe --target x86_64-unknown-none -- -D warnings`,
+  and `RUSTDOCFLAGS="-D warnings" cargo doc -p linux-core -p linux-recipe --no-deps`
+  passed with zero warnings.
+- `cargo test -p linux-core -p linux-recipe` passed 36 unit tests and 3
+  allocation tests in `linux-core` plus 2 unit tests in `linux-recipe` in
+  0.05 s on arm64 macOS.
+- `cargo miri test -p linux-recipe` (2 tests),
+  `cargo miri test -p linux-core --test commit_alloc` (3 tests),
+  `cargo miri test -p linux-core start::tests` (4 tests), and
+  `cargo miri test -p linux-core --lib calls::tests` (8 tests) all passed with
+  zero errors.
+- Thirteen targeted wrong-code mutations covering raw user-range checks,
+  `writev` zero-length vector range checks, `open` flag and empty-path
+  precedence, `O_PATH`, 32-bit syscall selector masking, signed `getdents64`
+  count, `sendfile` `SSIZE_MAX` order, per-record `getdents64` cursor commit
+  before terminal fallback errors, `O_CLOEXEC`, `..` inode identity, dirent
+  alignment padding, and `ByteSink` over-reporting each failed the expected
+  tests in temporary copies under `target/tmp`, which were then deleted.
+
+The next step, native server integration, remains unstarted on this branch.
+
 ## M39 several CPUs, step 6b follow-up
 
 Complete. An access confirmation defers its diagnostic when the receiver is

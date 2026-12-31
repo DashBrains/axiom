@@ -587,8 +587,15 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   the native runtime to materialize checked segments in a stopped native or
   foreign address space. Kernel starts use the kernel loader.
   `system/linux/core` owns host-tested `no_std` models for the Linux
-  compatibility service, including single-thread lifecycle and stop holds,
-  the guest memory ledger, and the initial stack and auxiliary vector.
+  compatibility service: single-thread guest lifecycle and stop-hold
+  arbitration, the guest virtual-memory ledger and native effect planner,
+  the initial stack and auxiliary vector planner,
+  the `FileProvider` boundary and read-only in-memory tree, open-file
+  descriptions and descriptor tables, the bounded guest-memory copy trait,
+  x86-64 wire records (`stat`, `linux_dirent64`, `iovec`), and x86-64
+  system-call decoding and dispatch.
+  `tests/compatibility/linux/recipe` owns the host-tested `no_std` parser for
+  version-1 fixture recipes shared by the compatibility replay and canary.
   `system/device-manager/pci` owns PCI enumeration, the measurement of BARs,
   the validation and programming of message capabilities, the steps of a
   confirmed reset, and the checks before a function, its registers, or its
