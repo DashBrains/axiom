@@ -26,6 +26,9 @@ pub(crate) fn wake_one_cpu() {
 /// Tells the boot CPU that the kernel thread has something to do, which is stored. On the
 /// boot CPU itself the kernel thread looks when its turn comes.
 pub(crate) fn work_for_kernel_thread() {
+    #[cfg(feature = "test-smp-ipc")]
+    crate::tests::smp_ipc::has_kernel_work();
+
     if arch::cpu_index() != CpuIndex::BOOT {
         nudge_kernel_thread();
     }
@@ -87,6 +90,11 @@ enum Found {
 /// threads can run or the reaper has work, they get one turn first, and it returns
 /// `false`. `condition` is looked at with interrupts off, before each halt and after it.
 /// Interrupts are on afterward, and no lock is held.
+///
+/// `condition` may not take the kernel lock. The boot CPU counts the time, and its APIC
+/// keeps one tick while interrupts are off, so two looks in a row have to end within a
+/// tick. Every other CPU can hold that lock for about 1 ms before this one gets it. The
+/// locks of [`other_work`] are held for much less.
 pub(crate) fn kernel_wait(mut condition: impl FnMut() -> bool) -> bool {
     synchronization::assert_no_lock("a wait of the kernel thread");
     arch::disable_interrupts();

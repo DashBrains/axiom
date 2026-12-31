@@ -75,8 +75,8 @@ impl<const N: usize> Claims<N> {
     pub fn choose(&mut self, turn: Turn, mut can_run: impl FnMut(usize) -> bool) -> Next {
         let Turn { cpu, last, old } = turn;
 
-        let next = (1..=N)
-            .map(|step| (last + step) % N)
+        let next = (last + 1..N)
+            .chain(0..=last)
             // Most slots are free, so `can_run` leaves the fewest looks to the others.
             .filter(|&slot| can_run(slot) && self.holder(slot).is_none())
             .find(|&slot| slot != self.boot_only || cpu == CpuIndex::BOOT);

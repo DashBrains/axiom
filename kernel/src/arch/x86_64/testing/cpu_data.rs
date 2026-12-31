@@ -4,7 +4,7 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use cpu_state::{CpuIndex, PerCpu};
-use x86_64::registers::control::{Cr0, Cr0Flags};
+use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
 use x86_64::registers::model_specific::Msr;
 
 use super::super::{gdt, protection};
@@ -19,6 +19,9 @@ const OTHER_TYPES: u64 = 0x0600_0600_0007_0406;
 pub(crate) fn before_init() {
     // SAFETY: this lets the kernel write more pages, and `init` takes it back.
     unsafe { Cr0::update(|flags| flags.remove(Cr0Flags::WRITE_PROTECT)) };
+    // SAFETY: the kernel changes no translation while the flag is new, so none is kept too
+    // long. `init` has to clear the flag for a moment and set it again.
+    unsafe { Cr4::update(|flags| flags.insert(Cr4Flags::PAGE_GLOBAL)) };
     // SAFETY: no page table entry selects one of the changed types, and every byte of
     // the value is a valid type.
     unsafe { Msr::new(protection::IA32_PAT).write(OTHER_TYPES) };
@@ -27,13 +30,14 @@ pub(crate) fn before_init() {
 }
 
 /// What [`before_init`] changed, as the kernel has set it: the index of this CPU,
-/// whether ring 0 is kept from writing to read-only pages, and whether the memory types
-/// are those of a reset.
-pub(crate) fn registers() -> (usize, bool, bool) {
+/// whether ring 0 is kept from writing to read-only pages, whether the memory types
+/// are those of a reset, and whether global pages are on, as they were before.
+pub(crate) fn registers() -> (usize, bool, bool, bool) {
     (
         super::super::cpu_index().get(),
         Cr0::read().contains(Cr0Flags::WRITE_PROTECT),
         protection::read_memory_types() == protection::MEMORY_TYPES,
+        Cr4::read().contains(Cr4Flags::PAGE_GLOBAL),
     )
 }
 

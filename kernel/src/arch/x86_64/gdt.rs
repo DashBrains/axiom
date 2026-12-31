@@ -113,7 +113,12 @@ pub(crate) fn cpu_index() -> CpuIndex {
     unsafe {
         asm!("str {0:e}", out(reg) selector, options(nomem, nostack, preserves_flags));
     }
-    match CpuIndex::new((selector as usize).wrapping_sub(FIRST_TSS) / TSS_DESCRIPTOR_BYTES) {
+    // A division that puts the remainder into the highest bits, so that a selector which
+    // does not begin a TSS is too large for an index.
+    let index = (selector as usize)
+        .wrapping_sub(FIRST_TSS)
+        .rotate_right(TSS_DESCRIPTOR_BYTES.trailing_zeros());
+    match CpuIndex::new(index) {
         Some(cpu) => cpu,
         None => bad_task_register(selector),
     }
@@ -211,15 +216,16 @@ pub(super) fn not_present_user_data() -> Option<u16> {
     Some(GDT.get()?.1.not_present_user_data.0)
 }
 
-/// Sets `RSP0` of the running CPU, the stack it loads when ring-3 code enters the kernel.
+/// Sets `RSP0` of `cpu`, the running one: the stack it loads when ring-3 code enters the
+/// kernel.
 ///
 /// # Safety
 ///
 /// `top` must be the 16-byte-aligned top of a mapped kernel stack that is
-/// used for nothing else, and this CPU may not be running ring-3 code. Interrupts must
-/// be masked.
-pub(super) unsafe fn set_kernel_entry_stack(top: u64) {
-    let tss = TSS.get(cpu_index()).0.get();
+/// used for nothing else. `cpu` must be the CPU that runs this, and may not be running
+/// ring-3 code. Interrupts must be masked.
+pub(super) unsafe fn set_kernel_entry_stack(cpu: CpuIndex, top: u64) {
+    let tss = TSS.get(cpu).0.get();
     // SAFETY: the caller guarantees that this CPU runs no user code, so it is not
     // reading `RSP0`; no Rust reference to the TSS exists (see `CpuOwned`).
     unsafe { (*tss).privilege_stack_table[0] = VirtAddr::new(top) };

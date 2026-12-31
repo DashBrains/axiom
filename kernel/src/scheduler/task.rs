@@ -51,14 +51,19 @@ impl From<SpawnError> for abi::AxiomError {
 }
 
 /// Set by interrupt handlers to request another executor round. Only [`idle`] looks at
-/// it and clears it. Every interrupt of the boot CPU sets it, so another wait that did
-/// would never halt.
+/// it and clears it. Every tick and every device interrupt of the boot CPU sets it, so
+/// another wait that did would never halt.
 static WAKE: AtomicBool = AtomicBool::new(false);
 
 /// Requests another executor round. Interrupt-safe: it takes no lock.
 pub(crate) fn wake() {
-    WAKE.store(true, Ordering::Release);
+    wake_here();
     scheduler::work_for_kernel_thread();
+}
+
+/// The same for a caller that knows it is on the boot CPU, where nobody has to be nudged.
+pub(crate) fn wake_here() {
+    WAKE.store(true, Ordering::Release);
 }
 
 /// Runs up to `N` borrowed tasks.

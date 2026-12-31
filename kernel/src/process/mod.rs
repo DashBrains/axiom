@@ -908,7 +908,8 @@ pub(crate) fn wait(process: Handle) -> Result<UserReturn, AxiomError> {
         if let Some(result) = try_wait(process)? {
             return Ok(result);
         }
-        scheduler::kernel_wait(|| !matches!(try_wait(process), Ok(None)));
+        // Only the reaper settles a process, so nothing changes before the wait.
+        scheduler::kernel_wait(|| false);
     }
 }
 

@@ -157,8 +157,11 @@ pub(crate) fn drive_until_gone(id: ObjectId) {
         return;
     }
 
-    let is_gone = || with_objects(|arena, _| arena.get(id).is_err());
-    while !scheduler::kernel_wait(is_gone) {}
+    // Only the reaper drops the last reference, so nothing changes between this look and
+    // the next wait.
+    while with_objects(|arena, _| arena.get(id).is_ok()) {
+        scheduler::kernel_wait(|| false);
+    }
 }
 
 /// One step: goes on with a closed wait set, or else takes one stopped thread, or

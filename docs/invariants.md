@@ -146,8 +146,8 @@ cited below.
     over what the loader left. From then on a write of the kernel to a read-only page
     faults. The PAT has its value after a reset, which the page tables rely on. A CPU
     without a PAT stops the boot.
-  - Checked by the `cpu-data` case. Its hook first clears `CR0.WP`, changes the PAT, and
-    loads a task register that belongs to another CPU.
+  - Checked by the `cpu-data` case. Its hook first clears `CR0.WP`, changes the PAT, turns
+    global pages on, and loads a task register that belongs to another CPU.
 - **A2 — Initialization runs once.** A second `memory::init` returns
   `MemoryError::AlreadyInitialized`. If initialization fails, `kernel_main`
   panics with the `MemoryError` (fatal path below).
@@ -281,8 +281,11 @@ cited below.
   - The kernel thread is the idle context of the boot CPU, and all its waits follow these
     steps. It looks for the end of its own wait first, then for user threads, and then for
     work of the reaper. The wake flag belongs to the idle step of the executor alone, which
-    reads and clears it in one operation. Every interrupt of the boot CPU sets the flag, so
-    another wait that looked at it would never halt.
+    reads and clears it in one operation. Every tick and every device interrupt of the boot
+    CPU sets the flag, so another wait that looked at it would never halt.
+  - The condition of such a wait does not take the kernel lock. Interrupts are off, the boot
+    CPU counts the time, and its APIC keeps only one tick meanwhile. A look can wait for one
+    hold of every other CPU, and two looks can follow each other directly.
   - The `smp-ipc` case makes a thread ready, marks one, sends a byte, ends a process, and
     wakes the kernel thread at each point between two looks, with the timer stopped. The host tests of
     `cpu-state` run the steps for up to three CPUs in every order.

@@ -728,8 +728,10 @@ wait_for_count() {
 # its next prompt; `x:LINE` is `exit` in the user shell: it waits for the
 # kernel shell's exit report and prompt. `usermode sh` prints a kernel
 # prompt and then the user shell's first prompt.
+# `o:TEXT` sends `objects` until TEXT appears. A boot service creates its last
+# objects after the kernel has reported its start.
 readonly userland_steps=(
-    'k:objects'
+    'o:; 14 objects live'
     'k:mem'
     's:usermode sh'
     'u:mkdir /notes'
@@ -827,7 +829,7 @@ readonly editor_steps=(
 # it a file over its own channel, and prints the answer; the kernel shell's
 # object counts before and after.
 readonly service_steps=(
-    'k:objects'
+    'o:; 14 objects live'
     's:usermode sh'
     'u:wc /disk/notes/todo.txt'
     'u:wc /disk/big.bin'
@@ -842,7 +844,7 @@ readonly service_steps=(
 # and the host behind it as router; the kernel shell's
 # object counts before and after.
 readonly ping_steps=(
-    'k:objects'
+    'o:; 25 objects live'
     's:usermode sh'
     'u:ping 10.0.2.2'
     'u:ping 10.0.2.3 1'
@@ -881,7 +883,7 @@ drive_session() {
         kind="${step%%:*}"
         line="${step#*:}"
         case "$kind" in
-            r | q) ;;
+            r | q | o) ;;
             *) printf '%s\r' "$line" >&4 ;;
         esac
         case "$kind" in
@@ -903,6 +905,20 @@ drive_session() {
             k)
                 kernel=$((kernel + 1))
                 wait_for_count "$shell_prompt" "$kernel" "$line" || return 0
+                ;;
+            o)
+                local tries=$((step_timeout_secs * 10))
+                until grep -a -q -F -- "$line" "$shell_transcript"; do
+                    if ((tries-- == 0)); then
+                        fail_case "no '$line' within ${step_timeout_secs}s"
+                        kill "$qemu_pid" 2>/dev/null || true
+                        return 0
+                    fi
+                    printf 'objects\r' >&4
+                    kernel=$((kernel + 1))
+                    wait_for_count "$shell_prompt" "$kernel" "objects" || return 0
+                    sleep 0.1
+                done
                 ;;
             s)
                 kernel=$((kernel + 1))
@@ -1142,8 +1158,8 @@ check_case() {
         smp-ipc)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^smp-ipc: .* ok$' 16
-            expect_lines '^test smp-ipc: 16 checks passed$' 1
+            expect_lines '^smp-ipc: .* ok$' 21
+            expect_lines '^test smp-ipc: 21 checks passed$' 1
             ;;
         breakpoint)
             expect_status "$status_success"

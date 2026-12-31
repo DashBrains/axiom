@@ -9,7 +9,7 @@
 //! | `boot::kernel_main` | Boot entry, once | Before the heap exists |
 //! | `memory::copy_firmware`, `memory::mmio::map` | Interrupt setup | IRQs masked, heap ready |
 //! | `console::receive_interrupt` | Boot drain after unmasking the serial pin | CPU IRQs masked |
-//! | `scheduler::clock::tick`, then `scheduler::task::wake` | Timer IRQ of the boot CPU | IRQs masked |
+//! | `scheduler::clock::tick`, then `scheduler::task::wake_here` | Timer IRQ of the boot CPU | IRQs masked |
 //! | `scheduler::charge_tick`, then `scheduler::preempt` | Timer IRQ that interrupted user code | IRQs masked, IRQ acknowledged |
 //! | `console::receive_interrupt`, then `scheduler::task::wake` and `scheduler::wake_one_cpu` | Serial IRQ | IRQs masked |
 //! | `scheduler::task::wake`, then `scheduler::wake_one_cpu` | Bound device message IRQ | IRQs masked |
