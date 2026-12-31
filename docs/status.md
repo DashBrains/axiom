@@ -1,5 +1,35 @@
 # Axiom status
 
+## A full FAT32 volume stays clean after a refused write
+
+Complete. A FAT32 change clears the clean flag of the volume before it looks for space. A write that a full volume
+refused left the flag cleared, and the last close did not set it again. After a loss of power, the volume would then
+have been mounted read-only, although nothing in it had changed.
+
+Changed files:
+
+- `kernel/src/filesystem/mod.rs` has the rule in one place: a failed call that has cleared the flag syncs the volume in
+  the same disk turn. `kernel/src/syscall/fs.rs` loses its own syncs after refused changes.
+- `system/filesystem/fat32/src/lib.rs` says whether the volume is marked unclean.
+- `kernel/src/tests/fat_write.rs` checks a refused write. `tools/test-serial.sh` and the README have the new count.
+- The invariant V14, ADR 0062, and the comments of the reaper and the disk turn are more exact.
+
+Decisions:
+
+- A refused call syncs only if it has cleared the flag itself, and never on a volume with a failed write. So a refused
+  call for a file in memory costs no disk request.
+- No dependency, system call, or interface version changed.
+
+Checks, on QEMU 11.1.2 and arm64 macOS:
+
+- `tools/test-serial.sh fat-write` failed at the new check without the fix and passed all 85 checks with it.
+- `cargo test -p fat32` passed 32 tests.
+- `smp-files`, `persist`, `fs`, `edit`, and `last-close` passed in debug, and `fat-write` and `smp-files` in release.
+- Clippy for the workspace, plain and with all test features, `cargo fmt --all --check`, `tools/check-layout.sh`, and
+  `shellcheck tools/*.sh` passed.
+
+Limits: `/disk` mounts only FAT32, so no case covers the same calls on ext4.
+
 ## M39 several CPUs, step 4
 
 Complete for one CPU. The kernel mounts only FAT32, so no case covers ext4. The interface is 1.19

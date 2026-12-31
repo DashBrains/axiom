@@ -13,7 +13,8 @@
 //!
 //! **Turns.** The processes on the list get one step each in turn, and [`Stage`]
 //! says in each of them how far it is. So one with much to close does not hold up
-//! another one. Each step ends with at most one release after its hold.
+//! another one. Each step ends with at most one release after its hold. The release
+//! of a file or directory can wait for the disk turn, and then all others wait too.
 //!
 //! **References.** Outside a hold of `OBJECTS`, the references to a process are
 //! its handles, its live threads, and one of the reaper from [`begin`] to

@@ -1495,8 +1495,8 @@ check_case() {
         fat-write)
             expect_status "$status_success"
             expect_lines '^Axiom: /disk: FAT32, [0-9]+ clusters of 512 bytes, read-write$' 1
-            expect_lines '^(axiom[$>] )*fat-write: .* ok$' 84
-            expect_lines '^test fat-write: 84 checks passed$' 1
+            expect_lines '^(axiom[$>] )*fat-write: .* ok$' 85
+            expect_lines '^test fat-write: 85 checks passed$' 1
             # The one close whose sync met the degraded volume.
             expect_lines '^objects: sync on close failed: Io$' 1
             expect_lines 'KERNEL PANIC' 0
