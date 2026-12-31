@@ -25,7 +25,9 @@ Changed files:
   program for it, with one line in `syscall/mod.rs` that no other build has. `arch/x86_64/testing.rs` reads the time
   stamp counter.
 - `tools/mkfatdisk` prints one file of a volume with `--read`. `tools/test-serial.sh`, `build-image.sh`, `programs.sh`,
-  and `kernel/Cargo.toml` have the case.
+  and `kernel/Cargo.toml` have the case. `tools/ci.sh miri` runs `disk-protocol` too.
+- `runtime/native/` lets a program ask whether a deadline has passed, and lets a service refuse a channel that cannot
+  carry its handles.
 - ADR 0060, the invariants D2, D3, D4, D13, and D14, the architecture, the design, the development guide, and the README
   describe the change.
 
@@ -45,7 +47,7 @@ Decisions:
 The case `udev-driver` has 46 checks, including HELLO capacity and an interrupt beyond the
 deadline with the used ring empty. The case `udev-blk` has 67 checks.
 
-Measurement after the review fixes, 1,000 reads of each kind in release on QEMU 11.1.2.
+Measurement of the final driver, 1,000 reads of each kind in release on QEMU 11.1.2.
 Times are in microseconds.
 
 | Read | Least | Median | Most |
@@ -101,7 +103,7 @@ Checks on the resolved merge with the same tools:
   host file comparisons), `udev-set` (112), `udev-blk` (67), `block` (46), and `boot`.
   Each boot exited QEMU with status 33. Release tests ran before the merge.
 
-Checks after the review fixes on the same arm64 Mac:
+Checks after the merge with `main` and the last corrections, on the same arm64 Mac:
 
 - `cargo test -p pci -p virtio-core -p virtio-blk -p virtio-net -p disk-protocol -p user-runtime`
   passed. The five crates with host tests passed 99, 6, 16, 11, and 8 tests, respectively.
