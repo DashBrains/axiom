@@ -78,6 +78,8 @@ pub(crate) enum Block {
     /// Until a thread stops, or the tick count reaches `deadline` (`u64::MAX`:
     /// never).
     Thread { deadline: u64 },
+    /// Until a fault wait is signaled, or its deadline passes.
+    FaultPort { deadline: u64 },
     /// Until the reset of a device ends, or the tick count reaches `deadline`
     /// (`u64::MAX`: never).
     Device { deadline: u64 },
@@ -126,6 +128,7 @@ impl Block {
             | Self::Process { deadline }
             | Self::PageUntil(deadline)
             | Self::Thread { deadline }
+            | Self::FaultPort { deadline }
             | Self::Device { deadline }
             | Self::Word { deadline } => clock::ticks() >= deadline,
             Self::CleanupTurn { slot } => crate::filesystem::turn::owns_disk(slot),
@@ -254,6 +257,7 @@ const IS_MARKED: u8 = 1 << 0;
 /// Timer ticks taken while each user thread was in user mode.
 static TICKS_CHARGED: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
 /// How many times each thread was switched in.
+#[cfg(feature = "qemu-test")]
 static SWITCH_INS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
 
 /// Registers the running boot context as the kernel thread.
@@ -316,6 +320,7 @@ pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
         area.reset(entry.thread_pointer, limits.end());
     }
     store(&TICKS_CHARGED, slot, 0);
+    #[cfg(feature = "qemu-test")]
     store(&SWITCH_INS, slot, 0);
     if let Some(copy) = MARKS.get(slot) {
         copy.store(0, Ordering::Release);
@@ -427,10 +432,7 @@ pub(crate) fn ticks_charged(slot: usize) -> u64 {
 }
 
 /// How many times the thread in `slot` was switched in since it started.
-#[cfg_attr(
-    not(feature = "qemu-test"),
-    expect(dead_code, reason = "only the test kernels read the switch-in count")
-)]
+#[cfg(feature = "qemu-test")]
 pub(crate) fn switch_ins(slot: usize) -> u64 {
     load(&SWITCH_INS, slot)
 }
@@ -470,6 +472,29 @@ pub(crate) fn set_thread_pointer(value: u64) -> Result<(), AxiomError> {
         // thread. No other CPU can switch or reuse its area while it is claimed.
         unsafe { area.set_thread_pointer(value) }
     })
+}
+
+/// The two stored bases of the current user thread.
+pub(crate) fn segment_bases() -> (u64, u64) {
+    SAVE_AREAS
+        .get(current_slot())
+        .unwrap_or_else(|| panic!("a user thread has no register save area"))
+        .bases()
+}
+
+/// Loads the answered bases on the CPU of the resuming thread.
+///
+/// # Safety
+///
+/// Interrupts must be masked. Both bases must have been checked for the
+/// current thread, or taken from its stored bases.
+pub(crate) unsafe fn restore_segment_bases(bases: (u64, u64)) {
+    let area = SAVE_AREAS
+        .get(current_slot())
+        .unwrap_or_else(|| panic!("a user thread has no register save area"));
+    // SAFETY: the caller provides checked bases and a masked local CPU. The
+    // current slot claims this area until the next switch.
+    unsafe { area.restore_bases(bases) };
 }
 
 /// Whether the kernel thread runs, and not a user thread.
@@ -546,6 +571,7 @@ pub(crate) fn members(threads: ThreadSet) -> [Option<Member>; USER_THREADS] {
 /// change of a mapping looks again.
 #[cfg(any(
     feature = "test-futex",
+    feature = "test-exceptions",
     feature = "test-delegate-negative",
     feature = "test-user-copy",
     feature = "test-msg-negative",

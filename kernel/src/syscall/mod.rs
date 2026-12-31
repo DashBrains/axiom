@@ -23,6 +23,7 @@ mod atomic;
 mod clock;
 mod console;
 mod device;
+mod fault;
 mod fs;
 mod handles;
 mod ipc;
@@ -173,8 +174,10 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, Ca
         syscall::DEVICE_STOP => Ok(device::stop(process, arg0)?),
         syscall::DEVICE_CONFIG_READ => Ok(device::config_read(process, [arg0, arg1, arg2, arg3])?),
         syscall::DEVICE_MEMORY => Ok(device::memory(process, [arg0, arg1, arg2, arg3, arg4])?),
+        syscall::DEVICE_PORTS => Ok(device::ports(process, arg0, arg1)?),
         syscall::DEVICE_PIN => device::pin(process, arg0, arg1),
         syscall::DEVICE_WAIT => device::wait(process, arg0, arg1),
+        syscall::PORT_READ => Ok(device::read_port(process, arg0, arg1)?),
         syscall::INTERRUPT_CREATE => Ok(device::create_interrupt(process, arg0, arg1)?),
         syscall::INTERRUPT_WAIT => device::wait_for_interrupt(process, [arg0, arg1, arg2]),
         syscall::CLOCK_READ => Ok(clock::read(arg0)?),
@@ -191,6 +194,10 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, Ca
         syscall::PROCESS_INSTALL => process::install(process, [arg0, arg1, arg2, arg3]),
         syscall::PROCESS_END => process::end(process, arg0),
         syscall::PROCESS_EXIT_INFO => process::exit_info(process, arg0, arg1),
+        syscall::FAULT_PORT_CREATE => Ok(fault::create(process)?),
+        syscall::FAULT_BIND => Ok(fault::bind(process, arg0, arg1)?),
+        syscall::FAULT_RECEIVE => fault::receive(process, [arg0, arg1, arg2, arg3]),
+        syscall::FAULT_ANSWER => fault::answer(process, arg0, arg1),
         _ => Err(AxiomError::InvalidArgument.into()),
     }
 }

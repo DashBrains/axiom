@@ -148,6 +148,16 @@ pub(super) fn memory(
     })
 }
 
+/// `device_ports(device, bar)`.
+pub(super) fn ports(caller: ObjectId, device: u64, bar: u64) -> Result<u64, AxiomError> {
+    let handle = user_handle(device)?;
+    with_own_handles(caller, |arena, handles| {
+        let id = handles.get(handle, Access::new(ObjectKind::Device, Rights::WRITE))?;
+        let [bar] = narrow([bar])?;
+        device::open_ports(arena, (id, caller), bar).map(u64::from)
+    })
+}
+
 /// `device_pin(device, request)`. The addresses are written after everything that can fail,
 /// so a program that gets an error has pinned nothing.
 pub(super) fn pin(caller: ObjectId, device: u64, pointer: u64) -> Result<u64, CallError> {
@@ -294,7 +304,7 @@ pub(super) fn wait(caller: ObjectId, device: u64, deadline: u64) -> Result<u64, 
     })
 }
 
-/// `interrupt_create(device, index)`. The handle can only wait, and stays in the process.
+/// `interrupt_create(device or mediated ports, index)`. The handle can only wait, and stays in the process.
 pub(super) fn create_interrupt(
     caller: ObjectId,
     device: u64,
@@ -302,10 +312,32 @@ pub(super) fn create_interrupt(
 ) -> Result<u64, AxiomError> {
     let handle = user_handle(device)?;
     with_own_handles(caller, |arena, handles| {
-        let id = handles.get(handle, Access::new(ObjectKind::Device, Rights::WRITE))?;
+        let (kind, _, _) = handles.resolve(handle)?;
+        let right = if kind == ObjectKind::Device {
+            Rights::WRITE
+        } else if kind == ObjectKind::MediatedPorts {
+            Rights::READ
+        } else {
+            return Err(AxiomError::WrongKind);
+        };
+        let id = handles.get(handle, Access::new(kind, right))?;
         let [index] = narrow([index])?;
-        let interrupt = device::create_interrupt((arena, handles), (id, caller), index)?;
+        let interrupt = if kind == ObjectKind::Device {
+            device::create_interrupt((arena, handles), (id, caller), index)?
+        } else {
+            device::create_serial_interrupt((arena, handles), caller, index)?
+        };
         Ok(u64::from(interrupt.to_raw()))
+    })
+}
+
+/// `port_read(mediated ports, row)`.
+pub(super) fn read_port(caller: ObjectId, ports: u64, row: u64) -> Result<u64, AxiomError> {
+    let handle = user_handle(ports)?;
+    with_own_handles(caller, |arena, handles| {
+        handles.get(handle, Access::new(ObjectKind::MediatedPorts, Rights::READ))?;
+        let [row] = narrow([row])?;
+        device::read_port(arena, caller, row).map(u64::from)
     })
 }
 

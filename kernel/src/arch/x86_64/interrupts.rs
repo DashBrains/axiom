@@ -252,7 +252,8 @@ pub(super) extern "sysv64" fn machine_check(frame: &mut Frame) {
 /// only reported.
 pub(super) extern "sysv64" fn breakpoint(frame: &mut Frame) {
     if frame.is_from_user() {
-        user::contain_fault(FaultKind::Breakpoint, FaultSite::of(frame));
+        let site = FaultSite::of(frame);
+        user::contain_fault(frame, FaultKind::Breakpoint, site);
         return;
     }
 
@@ -276,7 +277,8 @@ pub(super) extern "sysv64" fn exception(frame: &mut Frame) {
         panic!("exception vector {vector} has no fault kind");
     };
     if frame.is_from_user() {
-        user::contain_fault(kind, FaultSite::of(frame));
+        let site = FaultSite::of(frame);
+        user::contain_fault(frame, kind, site);
         return;
     }
     // Only these three say that the CPU has refused the frame, and they have no stack of the
@@ -329,8 +331,8 @@ pub(super) extern "sysv64" fn page_fault(frame: &mut Frame) {
             ..FaultSite::of(frame)
         };
         match needed_access(frame.error()) {
-            Some(access) => user::page_fault(site, access),
-            None => user::contain_fault(FaultKind::PageFault, site),
+            Some(access) => user::page_fault(frame, site, access),
+            None => user::contain_fault(frame, FaultKind::PageFault, site),
         }
         return;
     }
@@ -416,7 +418,11 @@ fn count_tick() {
 
 pub(super) extern "sysv64" fn serial(_frame: &mut Frame) {
     let _handler = synchronization::enter_handler();
-    console::receive_interrupt();
+    if super::serial::input_owned() {
+        message_interrupts::InterruptSource::serial_delivery();
+    } else {
+        console::receive_interrupt();
+    }
     wake_for_device();
     local().acknowledge();
 
@@ -877,7 +883,11 @@ pub(super) fn send_to_self(vector: u8) {
 }
 
 /// Masks the timer, and lets a tick that is pending arrive.
-#[cfg(any(feature = "test-smp-files", feature = "test-smp-ipc"))]
+#[cfg(any(
+    feature = "test-smp-files",
+    feature = "test-smp-ipc",
+    feature = "test-udev-negative"
+))]
 pub(super) fn stop_timer() {
     local().mask_timer();
     while local().pending(TIMER_VECTOR) {
@@ -885,7 +895,11 @@ pub(super) fn stop_timer() {
     }
 }
 
-#[cfg(any(feature = "test-smp-files", feature = "test-smp-ipc"))]
+#[cfg(any(
+    feature = "test-smp-files",
+    feature = "test-smp-ipc",
+    feature = "test-udev-negative"
+))]
 pub(super) fn resume_timer() {
     local().unmask_timer();
 }

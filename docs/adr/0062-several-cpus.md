@@ -89,7 +89,7 @@ from ring 3 is in thread context, because no kernel code was interrupted.
 | **Handoff: wake** | The waker changes the state and takes the waiting threads off the object in one hold, sets their wake flags under the scheduler lock, and nudges idle CPUs. |
 | **Handoff: exit** | A hold sets the marks. Each thread stops at its return to user mode with no lock. The reaper takes it only when no CPU claims it. |
 | **Handoff: taking access away** | A hold marks the range, and further ones clear entries. The wait for the CPUs has no lock. Later holds free the frames and remove the mark. |
-| Switch, idle loop, return to user mode | No kernel lock |
+| Switch after choosing a thread, idle loop, return to user mode | No kernel lock once step 5b replaces the boot CPU port hold. See [Direct ports](#direct-ports). |
 
 ### How it is built
 
@@ -240,7 +240,7 @@ A CPU takes a lock only if it comes later in this list than every lock it holds.
 | 4 | `NET` | |
 | 5 | `MEMORY` | |
 | 6 | The kernel heap | |
-| 7 | Scheduler, kernel stack slots, reaper's list, locks of test kernels | One at a time |
+| 7 | Scheduler, kernel stack slots, reaper lists, the fault-port ticket counter, locks of test kernels | One at a time |
 | 8 | Input consumer, console, screen | One at a time |
 | 9 | The lock of an interrupt source | Always with interrupts off, and the only one a handler takes from ring 0 |
 
@@ -287,7 +287,7 @@ in debug builds the locks that it holds. The APIC ID, idle stack top, and local 
 startup row. The TSS has its own table with the same index. The claims are under the scheduler lock.
 The two roots of each CPU are in one table of the crate `cpu-state`, next to the counters, because
 another CPU reads both together. The kernel uses the request counters when confirmations are added,
-and stores the open port ranges when the switch supports direct ports.
+and will store a copy of the open port ranges when secondary CPUs can schedule threads.
 
 | Item | Rule |
 | --- | --- |
@@ -325,9 +325,10 @@ turn's no-owner value.
    CPU with its APIC ID, index, idle stack, TSS, and the state below.
 4. **Start one CPU at a time.** Its state becomes "starting". Then INIT, 10 ms, start-up interrupt, 200
    microseconds, and a second start-up interrupt if the state is still "starting". The local APIC timer
-   measures the short waits. Before each command the sender waits until the delivery status bit of the
-   command register is clear. The driver sets ICR Level (bit 14) for every command it
-   issues. Intel specifies assertion except for INIT deassert. AMD defines bit 14 as
+   measures the short waits. Before and after each command the sender polls the command
+   register for a clear delivery-pending bit, with a limit on reads. If the bit remains
+   set, the boot CPU tries to give up the startup. The driver sets ICR Level (bit 14)
+   for every command it issues. Intel specifies assertion except for INIT deassert. AMD defines bit 14 as
    the assert level and permits either value for these edge and startup commands.
    See [Intel SDM Vol. 3A §13.6.1](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=3571)
    and [AMD APM Vol. 2 §16.5, table 16-4](https://www.cs.wm.edu/~smherwig/readings/manuals/amd/sdm/amd64_arch_programmers_manual-vol2-system_programming.pdf#page=702).
@@ -634,8 +635,19 @@ the same promise. It also needs the caches to agree before copied code runs (`sy
 
 ### Direct ports
 
-The scheduler lock guards a copy of the open port ranges of each process. The holds that change the
-ranges under ADR 0060 change the copy too.
+Direct ports work on the boot CPU. Process objects hold their ranges under `OBJECTS`, and
+the switch checks a counter before it reads them. With interrupts masked, a switch across
+processes closes the old ranges before opening the next ones. A teardown erases the range in
+the driver's process and closes only that device's ports in the boot CPU's bitmap if its
+driver is running there. Different devices can use distinct bits of one bitmap byte.
+Secondary CPUs keep their bitmap disabled. Reboot disables the boot CPU's map after stopping
+the peers and before quieting devices.
+
+Once secondary CPUs can run threads, the scheduler lock will guard a copy of the open port
+ranges of each process. The holds that change the ranges under ADR 0060 will change the copy too.
+Step 5b removes the `OBJECTS` hold in `switch::perform` before a secondary CPU runs a thread.
+This removes the single-CPU exception in A6. A CPU with interrupts masked must stay available
+for confirmations without waiting for a long object hold. The following rules apply to that work.
 
 - **An answer closes all ports** without a lock. It moves the offset of the bitmap in its TSS past the
   limit, and sets a flag of its CPU. A switch does the same, and so does the CPU that asks.
@@ -678,6 +690,12 @@ message in its queue, or a reply in its call record. The functions that create a
 `process_install` checks that the target is still created in the same hold that moves or copies
 every entry and writes the result. The mapping operations check
 their target through the address space state check, including when the kernel loads a program.
+
+A user fault enters the same wait loop and checks the mark before joining a port.
+The hold that ends a process removes its reports and makes each port that it
+receives on count as closed. A resume checks and consumes the ticket under the
+object lock, sets the wake before dropping the lock, and leaves the frame to
+its owner. Only that thread loads its two bases on the CPU. See [ADR 0050](0050-exceptions-and-foreign-execution.md#which-lock-covers-what).
 
 ### Endpoints in a queue that is released
 
@@ -758,10 +776,39 @@ and no device is reset. On one CPU no `write` is under way when the kernel threa
 
 ## Console input
 
-The interrupt handler of the boot CPU stores bytes, and one consumer at a time takes them, under the lock
-of the input. A byte belongs to whoever has claimed the input. A program claims it, and its end gives it
-back, under the kernel lock and the lock of the input. The kernel's shell looks at the claim under the
-lock of the input each time it takes a byte. A blocking `read` that finds no byte, because another thread
+### Serial receiver before secondary scheduling
+
+Today only the boot CPU runs programs and handles COM1. Step 6 must meet all
+four conditions before a secondary CPU runs any thread:
+
+1. Serialize receiver ownership and the serial source on every CPU that can
+   claim, close, or handle it. Reset the delivery count and clear its wait-set
+   bit as one epoch change with respect to delivery. A delivery after that
+   change must increment the new count and leave the bit set. A handler may
+   use an IRQ-safe rank-9 source lock only if every task holder masks local
+   interrupts and the handler takes no other lock. Update I3 and D13 for the
+   chosen IRQ path.
+2. Keep one producer of the console input ring. The return drain and COM1
+   handler may never advance its head concurrently. Route the drain to the
+   boot CPU or serialize both producers before they read and publish bytes.
+3. Make a UART line-status read and the preservation of its errors indivisible
+   with respect to claim, return, and the receiver data read. Otherwise output
+   can lose an error, attach it to the preceding byte, or give it to a later
+   owner. Keep the status, data, interrupt-enable register, and saved errors
+   in the same receiver transaction. Panic output must stay lock-free, even
+   when a stopped peer held the receiver lock.
+4. Serialize the interrupt-enable pulse on return with the handler and the
+   receive drain. After the drain publishes bytes to the console ring, wake
+   the kernel executor and one idle scheduler CPU. A console reader must see
+   input without waiting for the next tick or another receive edge.
+
+### Buffered console input
+
+The boot CPU produces the buffered bytes without the input consumer lock (C1).
+One reader takes bytes at a time under that lock. The program's claim on the
+buffered input uses the object hold and the input consumer lock. The kernel's
+shell looks at that claim under the input consumer lock each time it takes a
+byte. A blocking `read` that finds no byte, because another thread
 took it, waits again and never returns 0 for that.
 
 The lock of the input holds the number of processes with a claim, so no look needs the kernel lock or a walk. A
@@ -774,7 +821,7 @@ program is the shell's own child.
 | Topic | Rule |
 | --- | --- |
 | Device interrupts, messages, COM1 | All go to the boot CPU. Spreading them is later work. It also checks its own controller before a vector is given back, because the kernel thread does the teardown. |
-| Interrupt sources | Count, mask flag, and mask word change under the lock of the source, with interrupts off, in the handler and in every call. |
+| MSI-X sources | Count, mask flag, and mask word change under the lock of the source, with interrupts off, in the handler and in every call. The [COM1 source](#serial-receiver-before-secondary-scheduling) has its own ownership rules. |
 | Drivers of the kernel that poll | The disk runs under the file system's turn. The network device has its lock, and nobody waits for the device under it. |
 | I/O APIC, PIC, PIT, CMOS clock | Used at boot, before other CPUs start, and by test cases on the boot CPU. The `PCI` lock guards the ports of configuration space. |
 
@@ -801,9 +848,11 @@ reports. A secondary CPU that panics runs the same stop protocol as the boot CPU
 
 **Restart.** `reboot` takes the disk turn and holds it through reset. It syncs, sets the
 stop word, and uses the same NMI mechanism. It waits for up to 100 shots of 100 ms and
-checks the flags after each shot and once more at the end. It retries each failed send
-and names each CPU still outstanding once after about a second. The reboot owner halts if
-a stop NMI could never be sent to a CPU still waiting to halt.
+checks the flags after each shot and once more at the end. It retries failed sends
+between shots so even the last accepted send gets a shot for acknowledgment. A send
+counts once the local APIC clears the command's delivery-pending bit. The reboot owner
+names each CPU still outstanding once after about a second and halts if a stop NMI
+could never be sent to a CPU still waiting to halt.
 
 If each outstanding stop NMI was sent, the owner continues to device shutdown and reset.
 It takes no lock after stopping its peers. The registry publishes which functions have to
@@ -913,10 +962,10 @@ Every case passes with one CPU after each step, and each step is right without t
 | 4 | Turns, the park that a mark does not end, reserved slots for `open`, a change and its sync in one turn, `reboot` with the turn | `filesystem/`, `syscall/fs.rs`, `devices/block.rs`, `objects/mod.rs`, `wait.rs`, `reaper.rs`, `scheduler/mod.rs`, `process/loader.rs`, `console/shell.rs`, `kernel/object-arena/` |
 | 5a | Published device state and reset deadlines, MADT processors, the five startup frames, bring-up and comparison, nudge, and the halt for panic and reboot. Idle CPUs have their own slot value and run no thread. The harness sets the CPU thread mode. Built. | `kernel/acpi-tables/`, `arch/x86_64/`, `memory/`, `devices/`, `console/shell.rs`, `tools/qemu-env.sh` |
 | 5b | Confirmation, the answer in the relax function, the end of a change. A hook loads a test root on another CPU. | `arch/x86_64/paging.rs`, `memory/`, `objects/address_space.rs`, `synchronization/`, `kernel/cpu-state/` |
-| 6 | First settle the kernel thread's waits for the console and the disk turn. Then the other CPUs run threads. The five cases below, and the suite with four CPUs. CI time is measured here, and then its budget is set. | `scheduler/`, `console/`, `tests/`, `tools/`, `.github/` |
+| 6 | First settle the kernel thread's waits for the console and the disk turn and satisfy the [serial receiver conditions](#serial-receiver-before-secondary-scheduling). Then the other CPUs run threads. The five cases below, and the suite with four CPUs. CI time is measured here, and then its budget is set. | `scheduler/`, `console/`, `tests/`, `tools/`, `.github/` |
 | 7 | The run under KVM, and what it finds | `docs/`, `tools/` |
 
-The direct ports get their rule in 5b, or in step 6 of ADR 0060 if that comes later. Step 5a needs only 1
+The single-scheduler-CPU port rules are built. Step 5b adds the confirmation and return protocol before secondary CPUs can run programs. Step 5a needs only 1
 and 2, so it can come before 3 and 4. A step with new cases also changes `kernel/Cargo.toml` and
 `tools/test-serial.sh`.
 

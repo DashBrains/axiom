@@ -81,7 +81,11 @@ pub(crate) mod delegate_end;
 mod delegate_negative;
 #[cfg(feature = "test-delegate-spawn")]
 pub(crate) mod delegate_spawn;
-#[cfg(any(feature = "test-delegate-end", feature = "test-delegate-negative"))]
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-delegate-negative",
+    feature = "test-exceptions"
+))]
 mod delegated;
 #[cfg(feature = "test-device-reset")]
 mod device_reset;
@@ -110,6 +114,8 @@ mod exceptions;
 mod fat;
 #[cfg(feature = "test-fat-write")]
 mod fat_write;
+#[cfg(feature = "test-exceptions")]
+mod fault_negative;
 #[cfg(feature = "test-fault-wait")]
 mod fault_wait;
 #[cfg(feature = "test-fpu-preempt")]
@@ -177,6 +183,7 @@ mod memory;
     feature = "test-netd",
     feature = "test-route",
     feature = "test-tcp",
+    feature = "test-exceptions",
     feature = "test-msg",
     feature = "test-msg-negative",
     feature = "test-msg-call",
@@ -420,6 +427,8 @@ pub(crate) fn before_reset() {
     devices::restart::before_reset();
 }
 
+#[cfg(feature = "test-udev-restart")]
+pub(crate) use devices::restart::load_reboot_port_probe;
 #[cfg(feature = "test-cpu-start")]
 pub(crate) use devices::restart::prepare_reboot_under_pci_lock;
 

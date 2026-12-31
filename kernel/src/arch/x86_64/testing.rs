@@ -81,7 +81,11 @@ pub(crate) fn serial_interrupt() {
 }
 
 /// Runs `work` without timer interrupts. The one before it can be pending no more.
-#[cfg(any(feature = "test-smp-files", feature = "test-smp-ipc"))]
+#[cfg(any(
+    feature = "test-smp-files",
+    feature = "test-smp-ipc",
+    feature = "test-udev-negative"
+))]
 pub(crate) fn with_timer_stopped<R>(work: impl FnOnce() -> R) -> R {
     super::interrupts::stop_timer();
     let result = work();
@@ -112,6 +116,7 @@ use super::user::FaultKind;
 use crate::process::UserReturn;
 #[cfg(any(
     feature = "test-fpu-preempt",
+    feature = "test-exceptions",
     feature = "test-sched",
     feature = "test-user-negative"
 ))]
@@ -230,4 +235,162 @@ pub(crate) fn activate_bad_root() -> ! {
     // before writing CR3.
     unsafe { super::switch_address_space(super::cpu_index(), 0x1001) };
     unreachable!("switch_root returned from a root that is not a frame");
+}
+
+#[cfg(any(feature = "test-udev-negative", feature = "test-udev-restart"))]
+pub(crate) use super::gdt::bitmap_layout;
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn shared_bitmap_byte() -> [u8; 2] {
+    super::gdt::probe_shared_bitmap_byte()
+}
+
+#[cfg(feature = "test-udev-restart")]
+pub(crate) fn load_reboot_bitmap(range: super::PortRange) {
+    // SAFETY: reboot has halted the other CPUs and masked interrupts.
+    // The shell runs on the boot CPU with no grants in the bitmap.
+    unsafe {
+        super::replace_ports(
+            super::cpu_index(),
+            core::iter::empty(),
+            core::iter::once(range),
+        )
+    };
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn serial_loopback(byte: u8) {
+    super::without_interrupts(|| super::serial::queue_loopback_byte(byte));
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn serial_ready() -> bool {
+    super::without_interrupts(super::serial::receive_ready)
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn serial_error() {
+    super::serial::keep_test_errors();
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn read_disk_port(port: u16) -> u32 {
+    // SAFETY: the fixture supplies the allocated BAR of the running test disk.
+    unsafe { x86_64::instructions::port::Port::<u32>::new(port).read() }
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn check_serial_return() {
+    super::serial::CHECK_RETURN.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn is_port_fault(fault: super::user::UserFault) -> bool {
+    fault.class == crate::arch::FaultClass::Protection
+        && fault.wait_status() == abi::process::ExitStatus::Faulted(13)
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn serial_claim_fixture(byte: Option<u8>) {
+    let fixture = byte.map_or(1, |byte| u16::from_le_bytes([byte, 1]));
+    super::serial::TEST_CLAIM.store(fixture, core::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn serial_rearm_fixture(byte: u8) {
+    let queued = u16::from_le_bytes([byte, 1]);
+    super::serial::TEST_REARM.store(queued, core::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn serial_restore_irq() {
+    super::without_interrupts(super::serial::restore_test_receive_irq);
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn serial_irq_enabled() -> bool {
+    super::without_interrupts(super::serial::test_receive_irq_enabled)
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn serial_output_with_errors(output: impl FnOnce()) {
+    super::serial::with_test_status_errors(output);
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn is_follow_port_fault(fault: super::user::UserFault) -> bool {
+    is_port_fault(fault)
+        && fault.instruction_pointer
+            == crate::process::usermode::CODE_BASE + programs::follow_port_offset()
+}
+
+#[cfg(feature = "test-exceptions")]
+pub(crate) fn invalid_fault_registers(
+    saved: super::user::Registers,
+    end: u64,
+) -> [super::user::Registers; 3] {
+    use super::user::Registers;
+
+    [
+        resume_at(saved, end + 1),
+        Registers {
+            fs_base: end,
+            ..saved
+        },
+        Registers {
+            gs_base: end,
+            ..saved
+        },
+    ]
+}
+
+#[cfg(feature = "test-exceptions")]
+pub(crate) const fn resume_at(
+    saved: super::user::Registers,
+    address: u64,
+) -> super::user::Registers {
+    super::user::Registers {
+        rip: address,
+        ..saved
+    }
+}
+
+#[cfg(feature = "test-exceptions")]
+pub(crate) fn fault_exit(saved: super::user::Registers, code: u64) -> super::user::Registers {
+    super::user::Registers {
+        rip: crate::process::usermode::CODE_BASE + programs::offset(Program::Probe),
+        rdi: abi::syscall::EXIT,
+        rsi: code,
+        ..saved
+    }
+}
+
+#[cfg(feature = "test-exceptions")]
+const SINGLE_STEP_AND_ID: u64 = (1 << 8) | (1 << 21);
+
+#[cfg(feature = "test-exceptions")]
+pub(crate) fn fault_single_step(
+    saved: super::user::Registers,
+    code: u64,
+) -> super::user::Registers {
+    let mut exit = fault_exit(saved, code);
+    exit.rflags |= SINGLE_STEP_AND_ID;
+    exit
+}
+
+#[cfg(feature = "test-exceptions")]
+pub(crate) const fn has_single_step_flags(saved: &super::user::Registers) -> bool {
+    saved.rflags & SINGLE_STEP_AND_ID == SINGLE_STEP_AND_ID
+}
+
+#[cfg(feature = "test-exceptions")]
+pub(crate) fn fault_exit_with_stack(
+    saved: super::user::Registers,
+    code: u64,
+    stack: u64,
+) -> super::user::Registers {
+    let mut exit = fault_exit(saved, code);
+    exit.rflags &= !(1 << 8);
+    exit.rsp = stack;
+    exit
 }

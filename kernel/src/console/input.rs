@@ -1,5 +1,5 @@
-//! Console input: a lock-free ring that the boot drain and the serial receive interrupt
-//! fill, and the one consumer at a time that takes its bytes (C1).
+//! Console input: a lock-free ring that the boot drain, the serial receive interrupt,
+//! and the return of the serial receiver fill. It has one consumer at a time (C1).
 //!
 //! The producer runs only on the boot CPU, with interrupts masked. A consumer holds
 //! [`CLAIMS`], so two of them on different CPUs never get the same byte. A process that
@@ -45,8 +45,9 @@ impl Drop for InputClaim {
     }
 }
 
-/// Moves bytes into the input ring from the boot drain or receive handler.
-/// Both callers run with CPU interrupts masked. Lock-free and allocation-free.
+/// Moves bytes into the input ring at boot, on a receive interrupt, or when a
+/// driver returns the serial receiver. The boot CPU runs it with interrupts
+/// masked. It takes no lock and allocates nothing.
 pub(crate) fn receive_interrupt() {
     // SAFETY: reading the receive and line-status registers touches no
     // memory and does not disturb a writer holding the console lock.

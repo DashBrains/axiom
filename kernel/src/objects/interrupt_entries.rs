@@ -40,7 +40,7 @@ pub(super) fn assign(source: InterruptSource, interrupt: ObjectId) {
     }
 }
 
-fn user(source: InterruptSource) -> Option<ObjectId> {
+pub(super) fn user(source: InterruptSource) -> Option<ObjectId> {
     let user = USERS.get(source.index())?;
     Some(ObjectId::from_raw(user.load(Ordering::Relaxed)))
 }

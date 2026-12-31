@@ -145,7 +145,20 @@ precedes publication, and build a child from a shared memory object through the
 runtime. They install a channel reader with a queued byte before starting the child,
 race an install against a start, and check that a move removes wait set entries and
 wakes a sibling. The runner also checks that the kernel prints the full process and
-thread names on a fault.
+thread names when an unhandled fault ends the process.
+
+### Fault-port cases
+
+Run `tools/test-serial.sh exceptions` to exercise the fault
+calls in ring 3. The first boot of `exceptions` runs a program with a handler
+that maps 16 pages of a stopped thread's stack. The thread retries each
+store with its general registers, flags, segment bases, and vector register
+preserved. The runner checks that these faults leave no diagnostic.
+The tenth boot reuses the same kernel image and reports its checks as
+`fault-negative`. It checks refusal order, tickets, reaper work, readable
+and closed waits, process teardown with 31 stopped threads, and delivery
+across changes of a mapping. It can advance the reaper one step at a time
+to check the order of turns without concurrent CPUs.
 
 Run `tools/test-serial.sh delegate-spawn` to exercise the process builder.
 The creator loads an archive image from a memory object with no file or directory
@@ -211,6 +224,16 @@ made-up device and clock, and holds the tests of every check.
 Run `tools/test-serial.sh udev-reset udev-stop udev-restart udev-blk udev-driver udev-set udev-negative` to exercise the
 calls for devices through ring 3. The cases have the two disks of `device-reset`. The first one has an
 MSI-X table of 12 entries, which is more than the 8 interrupts that a device can have.
+`udev-negative` adds a second transitional disk for direct I/O checks. Its
+ring-3 proxy reads a real VirtIO register immediately after opening its BAR.
+It also checks isolation on a direct switch between two drivers, access widths
+at the boundary, revocation on the return from a stop, and disjoint ranges
+sharing one bitmap byte. The host sends 300 bytes through COM1 during the
+same boot. Loopback gives real bytes to the handoff tests. Injected UART
+line-status bits exercise error handling on the normal and emergency output
+paths. The restart case loads an open range immediately before the reboot
+code must disable the map.
+
 `udev-negative` also has a VirtIO entropy device that says it is one of several
 functions. It could be reset, so only its group keeps it from being assigned. Another one
 sits on the root bus, where QEMU gives it no reset. The feature

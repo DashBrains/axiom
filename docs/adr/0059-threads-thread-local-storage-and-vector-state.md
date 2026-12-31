@@ -74,7 +74,7 @@ ABI 1.20 implements the flag for a running process to outlive its handles and th
 `process_end` call from [ADR 0063](0063-delegated-process-control.md).
 
 The hold that ends a process stores the first reason, marks every live thread, and stops every
-created one. A fault ends the whole process, because the faulting thread could hold a lock. Closing
+created one. An unhandled fault ends the whole process, because the faulting thread could hold a lock. Closing
 the last handle to a live thread does not end it.
 
 **No call ends one thread from outside.** The victim could hold the lock of the program's heap,
@@ -182,7 +182,7 @@ the program.
    permissions after that change decide at once.
 3. If they allow the access, the thread waits in the common form for the end of that change, returns
    to the same instruction, and tries again.
-4. If they do not, or if the range is being unmapped, the fault is real and ends the process.
+4. If they do not, or if the range is being unmapped, the fault is real and follows the fault-port route of [ADR 0050](0050-exceptions-and-foreign-execution.md).
 5. If there is no such change, the same hold compares the record of the mapping with the entry in the
    page tables. If both allow the access, only the translation of this CPU was old. The handler drops it,
    and the thread tries again. [ADR 0062](0062-several-cpus.md#faults-on-old-translations) has every case.
@@ -389,7 +389,7 @@ takes a lock, and it releases it.
 | 1 | Under the scheduler lock, choose the new thread and set both states. | Always | The choice |
 | 2 | `FXSAVE64` into the area of the old slot | The old one is a user thread that has not stopped. | The old area is complete. |
 | 3 | `FNINIT`, and directly after it `FXRSTOR64` from the new area | The new one is a user thread, also after the kernel thread. | |
-| 4 | Load 0 into `ds`, `es`, `fs`, and `gs`. Then write the base of `fs` with the thread pointer, and that of `gs` with 0. With fault ports ([ADR 0050](0050-exceptions-and-foreign-execution.md#syscall-without-swapgs)) it is the base of the thread, which starts as 0. | As step 3 | |
+| 4 | Load 0 into `ds`, `es`, `fs`, and `gs`. Then write the two stored bases. The base of `fs` starts with the thread pointer and the base of `gs` starts at zero. [ADR 0050](0050-exceptions-and-foreign-execution.md) lets a fault answer change both. | As step 3 | |
 | 5 | Set the kernel entry stack. | As step 3 | The next entry from ring 3 uses it. |
 | 6 | Load the address space. | Always | |
 | 7 | Store the running thread and process. | Always | Calls and the timer see the new thread. |

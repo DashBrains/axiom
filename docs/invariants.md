@@ -224,7 +224,7 @@ cited below.
   | 4 | `NET`: the network driver |
   | 5 | `MEMORY` |
   | 6 | The kernel heap |
-  | 7 | The scheduler, the kernel stack slots, the lists of ended processes and of closed wait sets, and the locks of test kernels |
+  | 7 | The scheduler, the kernel stack slots, the reaper lists, and the locks of test kernels |
   | 8 | The consumer of the input, the console, and the screen |
   | 9 | An interrupt source: the owner, the acknowledgment, and the mask of one vector |
 
@@ -239,9 +239,11 @@ cited below.
   - A round of a system call (U7) holds `OBJECTS` and takes `MEMORY`, the input lock, or `NET`
     for one step at a time. It prints nothing (C7). A change of a mapping holds `OBJECTS` for
     its record and takes `MEMORY` for its page tables (G4). Wakes and marks are set under
-    `OBJECTS`, and the scheduler never takes `OBJECTS` itself (X3, S6). Object destruction that
-    needs `MEMORY` runs after `OBJECTS` is released (O3). The list of references to release is a
-    local value and has no lock (X2).
+    `OBJECTS`. Scheduler waits and the choice of the next thread take no object lock (X3, S6).
+    With only the boot CPU scheduling, a switch that changes direct port permissions takes
+    `OBJECTS` after releasing the scheduler lock. Object destruction that needs `MEMORY` runs
+    after `OBJECTS` is released (O3). The list of references to release is a local value and
+    has no lock (X2).
   - Nothing is taken under the locks of rank 7, although the console has a higher rank: a
     program on another CPU would wait for the serial port with them. The global allocator
     takes only the heap lock. The checker does not know these two rules.
@@ -279,8 +281,10 @@ cited below.
     advances the system clock and wakes the executor. If the timer interrupted ring 3, it then charges the tick and can
     switch threads (S1). Test images check that its in-service bit is clear
     before the scheduler can switch.
-  - The COM1 handler (vector 48) moves at most 32 received bytes into the
-    lock-free input ring, sets the wake flag, wakes one idle CPU, and sends EOI (C1).
+  - The boot CPU takes the COM1 interrupt (vector 48). The handler moves at most
+    32 bytes into the lock-free input ring while the kernel owns the receiver.
+    With a driver, it counts the edge and raises the wait-set bit. Either path
+    sets the wake flag, wakes one idle CPU, and sends EOI (C1).
   - A message vector that a device has had counts the delivery, sets the bit of its source for wait
     sets (W3), wakes the executor and one idle CPU, and sends EOI. For the source of a program it also masks the entry at the
     second delivery without an acknowledgment. That is one write to the MSI-X table through
@@ -288,9 +292,9 @@ cited below.
     configuration space.
   - The local APIC error handler (vector 241) records the error bits and
     sends EOI. The nudge handler (vector 242) sends EOI. Spurious vector 255 returns without EOI.
-  - These handlers allocate nothing and run no task code. The timer takes
-    only the scheduler lock when it preempts ring 3, where no kernel code
-    holds it (S2). A message vector takes only the lock of its source (I3).
+  - These handlers allocate nothing and run no task code. The timer's switch
+    runs in thread context after it acknowledges an interrupt from ring 3
+    (I3, S2). A message vector takes only the lock of its source (I3).
 - **I2. Boot enables normal IRQ delivery after completing takeover.**
   - `arch::init` disables interrupts and loads the takeover IDT.
   - With no lock held, `arch::start_interrupts` masks the PICs and I/O APIC
@@ -308,8 +312,12 @@ cited below.
   without risking a deadlock. A handler that wakes an idle CPU changes a mask with one
   atomic operation (I4). The scheduler lock is taken by the timer only from
   ring 3, and by kernel code otherwise. It does so after it has acknowledged the
-  interrupt, when the handler is over and its CPU is in thread context. In a debug
-  build every interrupt handler that returns, and that of a breakpoint of the kernel, tells the
+  interrupt, when the handler is over and its CPU is in thread context. With
+  only the boot CPU scheduling, a switch between processes also takes `OBJECTS`
+  if either one has direct ports (A6). The scheduler lock is released first. The
+  timer reaches that hold only after an interrupt from ring 3 and after the
+  handler has ended. In a debug build every
+  interrupt handler that returns, and that of a breakpoint of the kernel, tells the
   checker (A6) from its start until then,
   and a lock that is asked for meanwhile is a panic with its name and that of a lock
   that the CPU holds. Checked by the `smp-lock` case, which enters each of them but
@@ -365,9 +373,10 @@ cited below.
   that are up. A panic waits up to about 100 ms and checks the flags again before reporting
   missing acknowledgments. A panic on the reboot owner can claim the report once.
   Reboot syncs with the disk turn held and keeps it through reset. It waits for up to
-  100 shots of 100 ms, checks the flags after each shot and at the end, and retries failed
-  sends. It reports each missing acknowledgment once after about a second. A stalled
-  timer has a bound on consecutive identical reads.
+  100 shots of 100 ms and checks the flags after each shot and at the end. It retries
+  failed sends only between shots. An ICR write counts as sent once the local APIC
+  clears its delivery-pending bit. It reports each missing acknowledgment once after
+  about a second. A stalled timer has a bound on consecutive identical reads.
   If a stop NMI could never be sent to a peer still waiting to halt, reboot halts before
   accessing PCI configuration space. Otherwise it uses the published quieting decisions,
   disables bus mastering in the selected devices, reads each command back and retries
@@ -423,7 +432,7 @@ cited below.
     `CR4.OSXMMEXCPT`, and clears `CR4.OSXSAVE` and `CR4.FSGSBASE`. It clears
     `EFER.FFXSR` only if it reads as 1, because Intel reserves the bit.
   - Each user thread slot has a save area of 512 bytes beside the scheduler,
-    with the thread pointer next to it. That is 528 bytes with the padding, and
+    with the two segment bases next to it. That is 528 bytes, and
     16.5 KiB for the 32 slots.
     `scheduler::start` writes the initial state into it, over all that an
     earlier thread left: the x87 control word is 0x037F, `MXCSR` is 0x1F80,
@@ -439,7 +448,8 @@ cited below.
     3. `FNINIT`, and directly after it `FXRSTOR64`, if the new one is a user
        thread. This also applies after the kernel thread.
     4. For the same thread, load 0 into `ds`, `es`, `fs`, and `gs`, and then
-       write the thread pointer to the base of `fs` and 0 to that of `gs`.
+       load the stored bases into `fs` and `gs`. A fault answer changes them
+       on the resuming CPU, before the last mark check.
     5. For the same thread, set the kernel entry stack.
     6. Load the address space.
     7. Store the running thread and process.
@@ -483,10 +493,9 @@ cited below.
     to the program. A debug build checks the place of every other frame. Then the entry
     loads the flags with a constant, because no gate clears AC and DF. It does this from any
     ring, because it can interrupt an entry that has not done so yet.
-  - Every gate turns interrupts off. A system call and a contained user fault turn
-    them on again after their frames are safe, and off before stopping or returning.
-    A debug build checks the interrupt state while handling a user fault, and the
-    `exceptions` case checks it for a system call.
+  - Every gate turns interrupts off. A system call and a user fault that may wait turn
+    them on again, and off before they return. A debug build checks that such a page fault
+    runs with interrupts on, and the `exceptions` case checks it for a system call.
   - `sysenter` and `syscall` are only faults, no selector names a local descriptor, and
     no address raises a debug trap. `arch::init` sets
     `IA32_SYSENTER_CS` to 0, turns `syscall` off in `EFER`, loads a null selector for the
@@ -506,7 +515,16 @@ cited below.
 
 - **C1. Serial input has one producer and one consumer at a time.** Boot drains COM1
   once after unmasking its I/O APIC input, with CPU interrupts still disabled.
-  After that, the COM1 handler produces all input, without a lock. Whoever takes bytes
+  Only the boot CPU runs programs and takes the COM1 interrupt. Thus the
+  receive handler and the return drain are one producer, with interrupts masked
+  on that CPU. [ADR 0062](adr/0062-several-cpus.md#serial-receiver-before-secondary-scheduling)
+  gives the conditions for using the receiver from several CPUs.
+  The COM1 handler fills the kernel's buffer without a lock while the kernel owns the
+  receiver. With a serial interrupt object, only its process can read the receiver,
+  through `port_read`. The handler then counts receive edges and takes no byte. The
+  kernel and its old console calls keep the bytes already in their buffer. Closing
+  the interrupt, including at process teardown, returns the receiver and drains it
+  into that buffer before interrupts come back on. Whoever takes buffered bytes
   holds the lock of the input consumer, so each byte goes to one reader. Once a
   user thread has parked in a console `read`, its process owns the input
   (ADR 0012, ADR 0059). The lock holds the number of processes with such a claim, and the
@@ -522,8 +540,10 @@ cited below.
   deterministically by the `sched` case (the claim outlives the `read`),
   the `spawn` case (typed-ahead lines reach `sh`), and the `smp-holds` case (two readers
   and one byte, and a claim between two bytes of the shell).
-- **C2 — Input handling is bounded.** Each receive interrupt moves at most 32
-  bytes. An absent UART reports an all-ones line status and ends the read.
+- **C2. Input handling is bounded.** With the kernel as the receiver's owner, a
+  receive interrupt moves at most 32 bytes. The same bound applies to the drain
+  when an interrupt object returns the receiver to the kernel. The kernel re-arms
+  the receive edge if more input arrived and the receiver still has data. An absent UART reports an all-ones line status and ends the read.
   The input ring holds 255 bytes and drops the rest, and each shell
   poll takes at most 64 bytes, so a flood of input cannot monopolize the
   executor. The line editor stores at most 128
@@ -596,16 +616,18 @@ cited below.
   preserves `TRANSFER` only if the source holds it. A process that has started
   and an address-space handle with `TRANSFER` can travel in a native message
   or an install. Legacy `send` and `spawn` refuse both kinds.
-  The devices root and a device can, with `DUPLICATE` and `TRANSFER` like a file. An
-  interrupt cannot. Its one handle has only `READ` and stays with the driver.
+  The devices root, a device, and a mediated port grant can travel with `DUPLICATE` and
+  `TRANSFER` like a file. An interrupt stays with its driver. Its one handle has only `READ`.
   A thread created through a process handle receives the intersection of that
   handle's rights and the rights of a thread handle.
   Moving requires `TRANSFER` and preserves the owning reference. Only a
-  move can transfer a reader of a new channel. The source handle becomes
+  move can transfer a reader of a new channel. A fault-port handle can travel
+  or be copied only without the receiver right. Copying a receiver with `READ`
+  or moving it with any rights returns `AccessDenied`. The source handle becomes
   stale at send or install commit. A delegated handle is valid only in its destination
   table. Checked by the `handle-table` host tests and the `user-negative`,
   `process`, `handles`, `mem-negative`, `shm-negative`, `msg-negative`,
-  and `delegate-negative` cases.
+  `delegate-negative`, and the tenth boot of `exceptions`.
 - **H5. Bounded, and allocated once.** The kernel table has 64 slots and the
   table of a process 256. Each is one allocation on the kernel heap, made when the
   table is made, and never grows. So insert, duplicate, and close allocate
@@ -624,7 +646,9 @@ cited below.
   drains its queue, even while other handles keep it alive. Losing the last
   writer wakes receivers on the peer. Handles in messages count until
   receipt or release. The boot objects (console, shell task, heap, and the root directory) are
-  held by the kernel table and never destroyed. Revocation
+  held by the kernel table and never destroyed. Closing the fault-port receiver
+  or ending its process invalidates tickets and bindings in that hold. The reaper
+  keeps the closed port alive until it has moved all its reports outward (O7). Revocation
   ([DESIGN.md](DESIGN.md#revocation)) is not implemented.
 ## User mode
 
@@ -665,7 +689,10 @@ the `abi`/`handle-table` host tests check these rules.
 - **U4 — Entering ring 3 grants no privilege.** One `iretq` in
   `arch/x86_64/entry.rs` is the only way to ring 3, also for a thread that has not been
   there. It loads the frame of the last entry, whose selectors, flags, and address come
-  from the CPU. The kernel writes only the result registers of a system call into it. A
+  from the CPU. The kernel writes system call results and checked fault answers
+  into it. An answer can change the general registers and the user-owned flags.
+  It can set `rip` at most to the end of the process range and each base below
+  that end. The kernel supplies the fixed flag bits. A
   debug build checks the selectors, IF, IOPL, and VM of each frame. The first frame of a
   thread (from `prepare_user_stack`) checks entry and stack against its own
   address space's limits and has RPL-3 selectors
@@ -684,9 +711,12 @@ the `abi`/`handle-table` host tests check these rules.
   target's address limits. The entry lies in that range, and the aligned stack
   may end at its upper limit. The thread pointer must be below that limit.
   The kernel checks the addresses without requiring mappings there. The vector registers have their initial
-  state (I7). The TSS has
-  no I/O bitmap, so privileged instructions raise #GP (checked by the
-  `user-negative` case). `TSS.RSP0` points at the running thread's 16 KiB
+  state (I7). IOPL stays zero. Each CPU has a TSS bitmap with an all-ones closing
+  byte inside the TSS limit. The bitmap offset is past that limit when no range is
+  open. When a range is open, the bitmap denies every port outside the running
+  process's granted ranges. A switch closes the old process's ranges before the next
+  process can execute in ring 3. Accesses that need any denied byte raise #GP.
+  `TSS.RSP0` points at the running thread's 16 KiB
   ring-0 stack, which has an unmapped guard page below it.
 - **U5 — No kernel locks are held in ring 3.** A thread enters or resumes
   ring 3 only through the one return of U4, and no kernel path suspends holding a lock (S2). In a debug build the
@@ -774,12 +804,15 @@ the `abi`/`handle-table` host tests check these rules.
   - Checked by the `user-copy` case, which makes pages absent, removes them,
     and changes their access between the rounds of each kind of call.
 - **U8 — User faults are contained.** Every exception taken with CPL 3 in the
-  saved frame ends the process, with the fault as its result
-  (`process::contain_fault`). The handler marks the thread in a hold of
-  `OBJECTS`. It allocates nothing, and the thread stops before it would return
-  to its program (S4). The same exceptions from CPL 0 stay fatal, and a double
-  fault is always fatal. Two kinds of page fault do not end the process. The first hold of the
-  handler tells them from the others (`objects::page_fault`, ADR 0062).
+  saved frame either retries the page access or stops the thread. It adds the
+  report to the first open port on its outward route, skipping the last port
+  this thread received from successfully or with `Busy`. It stores the report
+  and registers under `OBJECTS` in memory reserved at thread creation. The next
+  level sees an outward move in the same hold. With no open port left, the
+  kernel ends the process and writes the diagnostic outside the hold. The same
+  exceptions from CPL 0 stay fatal, and a double fault is always fatal. Two kinds
+  of page fault need no report. The first hold of the handler tells them from
+  the others (`objects::page_fault`, ADR 0062).
   - The access is in a range that is changing, and the permissions after that change allow it.
     Then the thread waits for the end of this one change, on its own kernel stack
     and without a lock, and repeats the instruction. It never waits for a later change,
@@ -791,10 +824,11 @@ the `abi`/`handle-table` host tests check these rules.
     emulator drops the translation at the fault, so a missing `invlpg` would pass.
 
   Both need an error code with no other bits than present, write, user, and fetch. With any other
-  one, or without the bit for the user, the fault ends the process at once. Checked by the
+  one, or without the bit for the user, the kernel reports a real fault without
+  comparing or changing page tables. Checked by the
   `smp-unmap` case with each bit, and with a reserved bit in an entry.
 
-  A fault of one thread ends the whole process, because that thread could hold a
+  An unhandled fault ends the whole process, because that thread could hold a
   lock of the program. Checked by the `fault-wait` case, and with a second thread
   of the same process by the `threads` case.
   If the CPU refuses the return to ring 3, a #GP, #NP, or #SS comes from CPL 0, at the
@@ -807,9 +841,9 @@ the `abi`/`handle-table` host tests check these rules.
   fatal too, because it says nothing about the frame. The case checks that for a debug
   trap. No case has a page fault there.
 - **U9 — A thread that has to stop unwinds.** The end of a process only marks
-  its threads. A marked thread leaves its interruptible wait and the call
-  gives back what it holds: references,
-  pins, heap memory, promised frames, and registrations. Such values may
+  its live threads and removes their fault reports before they can run. A
+  marked thread leaves its interruptible wait and the call gives back what it
+  holds: references, pins, heap memory, promised frames, and registrations. Such values may
   therefore live on the kernel stack while a call gives up the CPU. A thread
   finishes a marked mapping change before it stops if the target still lives.
   If the target has ended, the next hold returns `NotFound` and leaves the
@@ -877,8 +911,9 @@ and `handles` QEMU cases check these rules.
 - **O1 — Every held id owns a reference.** Each handle-table entry (kernel or
   process), a process's reference to its address space and to each created or
   live thread, a live thread's reference to its process, the reaper's reference to
-  an ended process (O7), and each
-  mapping of a memory object owns exactly one arena reference. An unfinished
+  an ended process or closed fault port (O7), and each
+  mapping of a memory object owns exactly one arena reference. Fault-port
+  bindings and the links of stopped threads are identities without references. An unfinished
   mapping change also holds one reference to its target address space. A queued
   handle also owns one reference. A committed call owns a reference to its
   caller's endpoint and to each handle in an arrived reply. A move changes the holder of that same
@@ -914,11 +949,12 @@ and `handles` QEMU cases check these rules.
     even if other handles keep the endpoint alive (X2).
 
   A process is not destroyed this way. The reaper takes it apart in steps, and
-  each step ends with at most one release outside the lock (O7). Its record of 312
-  bytes and its handle table of 3 KiB lie on the kernel heap. Whoever drops the last
+  each step ends with at most one release outside the lock (O7). Its 344-byte
+  record and its handle table of 3 KiB lie on the kernel heap. Whoever drops the last
   reference frees them under the lock (A6). That is the reaper after its last step, or
-  the last handle if it closes later. The record of a thread is there too. It goes with the
-  thread object.
+  the last handle if it closes later. The thread object owns a heap record as well.
+  A separate 248-byte fault record goes back with the kernel stack slot, even
+  when a handle keeps the thread object alive.
 
   A file call holds its own reference to the object it works on and releases
   it outside the lock. If the handle was closed meanwhile, that release
@@ -976,8 +1012,10 @@ and `handles` QEMU cases check these rules.
   the output intact.
 - **O6 — A process ends once.** `process::end` is the only way. It stores the
   first result, marks the live threads and the address space, and wakes its page
-  and change waiters. It allocates nothing, so it works with every table full.
-  Address space calls see the mark at once. Peers of its channels see the end after
+  and change waiters. It removes stopped threads from fault ports and their
+  tickets become void in that hold. Ports received by the ending process count
+  as closed immediately. It allocates nothing, so it works with every table
+  full. Address space calls see the mark at once. Peers of its channels see the end after
   the last thread has stopped, and `wait`, `object_wait`, and a wait set when
   the process is settled (O7). `process_exit_info` reports `Busy` until that
   same hold. `process::ended` and `process::is_settled` are the one place that
@@ -993,8 +1031,9 @@ and `handles` QEMU cases check these rules.
   off their processes, and takes a process apart when its last thread has stopped
   (`objects::reaper`). A process without a live thread starts there at once. Handles
   to the process change nothing about this.
-  - The steps have one order. First the devices that the process drives are stopped, one
-    in each step (D11). Then one hold withdraws the rights of all new channel ends,
+  - When the reaper takes ownership of an ended process it marks that process's
+    fault ports and queues them for reaping. Then the devices that the process
+    drives are stopped, one in each step (D11). Then one hold withdraws the rights of all new channel ends,
     closes the wait sets of the process, and wakes nobody. Then the sets give up their
     entries, at most 64 in each step. Then each step tells those who watch one end and
     closes its handle. If the handle had `READ`, the same step empties the queue, and no
@@ -1015,9 +1054,13 @@ and `handles` QEMU cases check these rules.
     in each process, so it needs no array that grows with them.
   - A `close` takes the closed wait sets apart up to its own one. Each later one has a
     `close` of its own, or the reaper takes it if that thread has to stop.
-  - A closed wait set comes before a stopped thread, and a stopped thread before an
-    ended process. So the entries of a set are out before the thread that closed it is
-    taken off its process.
+  - The reaper takes one step at a time and rotates among closed wait sets,
+    closed fault ports, stopped threads, and ended processes. It skips empty
+    queues and remembers the next queue across ticks. A process waits before
+    closing its handles and before settling until its queued wait sets finish
+    closing. One fault-port step moves at most 16 stopped threads of one
+    process and puts the port at the tail. A later step signals closed when the
+    port has no reports and releases the reaper's reference.
   - It looks at the tick between two steps, and lets user threads run after each
     tick. These steps can take longer than a tick: the last close of a file that
     has to be written, and the release of an address space's pages or of a large memory
@@ -1028,7 +1071,9 @@ and `handles` QEMU cases check these rules.
   - A `close` of the last handle to a process returns when that process is gone,
     with each process whose last handle went with it. Then their slots, objects,
     frames, pins, and channel ends are free. A failed `spawn` waits in the same
-    way.
+    way. Two objects can go later: a device that is being reset (D11), and a closed
+    fault port that still has reports to move outward. The reaper keeps its own
+    reference to that port.
   - A process that another one dropped has a link to it. This includes one whose last
     handle was in a queue that a teardown discards. The links form a tree,
     because the kernel makes none that would close a circle. A closer that ends
@@ -1226,6 +1271,9 @@ rules.
     finish, and the deadline, in this order. If the call has to wait, the same
     hold registers the thread at each object that can end the wait. Every way out
     removes the registrations.
+  - A fault wait registers at the stopped thread in the same hold that joins
+    the port. A valid resume removes the ticket and wakes that thread. A pass
+    or unbind can move the report while the thread stays asleep.
   - A registration names an object and not a handle, so it goes away even if the
     handle was closed meanwhile. A page or an unfinished change is waited for at
     its own address space. Ending a process wakes those who wait at its address
@@ -1345,7 +1393,8 @@ rules.
     the sources of its interrupts, also of paused entries, and a thread that waits on it goes on if
     one of their bits is set (S6). A round takes the bits first, each word of them in one atomic operation, and puts the
     entries behind them on the ready list as a change does. It looks at the counts only after
-    that. So a message that this round does not count sets its bit again.
+    that. So a message that this round does not count sets its bit again. This also applies to
+    the serial source while a process owns serial input.
   - The hold that adds or removes a source wakes the threads of the set, so that none waits with the
     old ones.
   - An interrupt has one entry at most, and none while a thread waits in `interrupt_wait`. With an
@@ -1362,7 +1411,8 @@ rules.
 - **W4. A wait on a set looks only at entries on the ready list, at timers that are due,
   and at the network device.**
   - A round first moves the entries whose interrupts have a bit set to the back of the ready list.
-    These are 190 at most, one for each vector, and this move does not count as a look.
+    These are at most 191, one for each device vector and one for serial input. This move does
+    not count as a look.
   - A round moves the timers that are due to the back of the ready list, in the order of
     their deadlines. A timer is in the heap or on the list, and never in both. It gets its
     count and its next time in the hold that reports it. So it moves once before each
@@ -1790,8 +1840,10 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     read the same one (W3).
   - For each condition the same hold finds out whether it holds, and registers where
     every change that can make it true wakes the thread. Readable is woken at the
-    own end. Writable and closed are woken at the other end, which has the queue
-    and the reader. Settled is woken at the process, the thread, or the device.
+    own end of a channel, and writable and closed at the end with the queue
+    and the reader. Readable and closed of a fault port are woken at the port,
+    when a report starts waiting or the reaper finishes. Settled is woken at
+    the process, the thread, or the device.
   - The result has every watched condition that holds in that hold, and no other. A
     condition that holds wins over a deadline that has passed.
   - `process::is_settled`, the state of the thread object, and
@@ -1800,7 +1852,7 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     old channels, the ends in queues that only it could read, and its memory (O7).
   - The scheduler keeps a wake that arrives between unlocking and parking.
   - Checked by the `msg`, `msg-negative`, `shm`, `shm-negative`, `threads`, `stop`,
-    `delegate-end`, `udev-reset`, and `udev-negative` cases.
+    `delegate-end`, `udev-reset`, `udev-negative`, and the tenth boot of `exceptions`.
 - **X10. Call IDs bind one reply to one outstanding request.** Each
   caller endpoint keeps up to 16 outstanding or abandoned IDs. Allocation
   ranges from 0x8000 through 0xFFFF and skips any ID still in the table.
@@ -2083,9 +2135,9 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     function. If that is so for ports, their decoding stays off. `device_assign` decides
     it, and `device_start` writes only the result.
   - The object names the device object and the address space of the driver. The hold that
-    begins a map checks both. The hold that begins a protect checks the devices of all its
-    ranges, and takes `PCI` once for that. So nobody else maps the registers, and no map or
-    protect begins after the use has ended.
+    begins a map checks both. While holding `OBJECTS`, map and protect read the published
+    state of each device whose registers they check. These reads take no PCI lock. So nobody
+    else maps the registers, and no map or protect begins after the use has ended.
   - Every user mapping of a register is uncached and not executable.
     `arch::x86_64::paging::map_user_range` sets both, and no other page of a program is
     uncached. The kernel itself maps no register for a driver, and reaches
@@ -2104,6 +2156,13 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     gets it only if the program unmaps it first, or names the address and asks for a
     reserved range. Otherwise a late access faults and ends the program that makes it.
   - Checked by the `udev-negative` and `udev-stop` cases.
+  - `device_ports` opens one safe I/O BAR for a running driver. It copies no
+    authority into another process or handle. It requires enabled I/O decoding and
+    rejects a range if a firmware block or another function can use any part of it.
+    Each process has at most eight ranges. The first stage of teardown closes the
+    device's ranges and leaves those of other devices open. The registry and the
+    process agree on the assignment under `OBJECTS`. The switch takes no object
+    lock for port permissions when neither process has grants.
 - **D13. An interrupt of a device belongs to its driver, and no message is lost between a check
   and a wait (ADR 0060).**
   - `interrupt_create` makes an object for one entry of the MSI-X table, for the running driver
@@ -2119,7 +2178,13 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
   - The count of a source only grows while its object exists. `interrupt_wait` acknowledges what
     the driver has seen and returns when the count is higher. The scheduler checks the count
     itself (S6), so no wake can come too early. An event of a wait set acknowledges nothing.
-  - The handler masks an entry at the second message without an acknowledgment. The
+  - The serial source belongs to one interrupt object and one process. The boot CPU
+    alone runs programs and takes COM1, so local interrupt masking serializes the
+    count, the wait-set bit, and the handoff. The handler takes no lock and leaves the
+    source unmasked. Closing the object returns the receiver in the same hold.
+    Console output, including emergency output, keeps line errors read while the
+    serial driver owns input.
+  - The MSI-X handler masks an entry at the second message without an acknowledgment. The
     acknowledged count, the flag, and the mask word change in one hold of the lock of the
     source, with interrupts off (I3). So the flag and the word never disagree while the source has its
     mask word, and a masked entry delivers again once the driver has seen every message.

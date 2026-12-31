@@ -170,6 +170,10 @@ case "$suffix" in
         packages+=(user-delegate-spawn user-threadtest)
         programs+=(user-delegate-spawn user-start-report)
         ;;
+    -test-exceptions)
+        packages+=(user-threadtest)
+        programs+=(user-fault-stack)
+        ;;
     -test-spawn)
         packages+=(user-threadtest)
         programs+=(user-start-report)

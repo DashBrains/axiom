@@ -270,7 +270,7 @@ pub(crate) fn pause_mapping(point: MappingPause) {
 static SKIPPED: Lock<Option<ObjectId>> = Lock::new(LockName::Test, None);
 
 /// Makes the reaper skip the turns of the process `id`, or of none.
-#[cfg(feature = "test-delegate-end")]
+#[cfg(any(feature = "test-delegate-end", feature = "test-stop"))]
 pub(super) fn skip_turns(id: Option<ObjectId>) {
     *SKIPPED.lock() = id;
 }
@@ -333,6 +333,7 @@ impl Space {
     #[cfg(any(
         feature = "test-delegate-negative",
         feature = "test-futex",
+        feature = "test-exceptions",
         feature = "test-user-copy",
         feature = "test-msg-negative",
         feature = "test-msg-call",
@@ -530,6 +531,7 @@ pub(super) fn exit_beside(id: ObjectId, code: u64) {
 /// Drops a handle of a process as a call of its own does, without the wait.
 #[cfg(any(
     feature = "test-delegate-end",
+    feature = "test-exceptions",
     feature = "test-last-close",
     feature = "test-waitset"
 ))]
@@ -571,10 +573,11 @@ pub(super) fn registrations() -> u32 {
                 }
                 Object::Thread(thread) => {
                     let [thread] = thread.as_ref();
-                    thread.waiters.len()
+                    thread.waiters.len() + thread.fault_waiters.len()
                 }
                 Object::Device(device) => device.waiters.len(),
                 Object::Interrupt(interrupt) => interrupt.waiters.len(),
+                Object::FaultPort(port) => port.waiter_count(),
                 Object::Memory(memory) => memory.word_waiters.len(),
                 Object::WaitSet(set) => {
                     let [set] = set.as_ref();
@@ -586,6 +589,7 @@ pub(super) fn registrations() -> u32 {
                 | Object::File(_)
                 | Object::Directory(_)
                 | Object::NetDevice(_)
+                | Object::MediatedPorts
                 | Object::DevicesRoot => 0,
             })
             .sum()

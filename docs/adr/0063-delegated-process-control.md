@@ -18,7 +18,8 @@ The end of a process becomes visible when its handles and its memory are gone.
 | `process_create`, `process_end`, `process_exit_info`, targeted `thread_create`, names, the flag to outlive handles, and the limit of 32 unsettled processes | Built in ABI 1.20 |
 | `process_install` and sending process and address-space handles through new channels | Built in ABI 1.21 |
 | A process in another job, and charges | Later, with jobs and quotas ([ADR 0048](0048-jobs-and-quotas.md)). The request has the field. |
-| Foreign execution, fault ports | Later, with [ADR 0050](0050-exceptions-and-foreign-execution.md). The request has the field. |
+| Binding fault ports to native processes and threads | Built in ABI 1.22 with [ADR 0050](0050-exceptions-and-foreign-execution.md). |
+| Foreign execution | Planned. The process request has a field for the port. |
 | Dead handles and guards | Later, with [ADR 0049](0049-revocation-domains.md). The rules are here. |
 | The entry library in a new process | Later, with the kernel interface candidate ([ADR 0044](0044-kernel-abi-version-and-entry-library.md)) |
 | All of this on ARM64 | Later, with ARM64 user mode |
@@ -115,8 +116,8 @@ process holds it until it is empty. So the bound of 63 references stays (X2).
 | --- | --- | --- |
 | Process | `READ` | `object_wait`, wait sets, `wait`, `process_exit_info` |
 | Process | `WRITE` | Adding to a created process: `process_install`, `thread_create`. With ADR 0050 also a thread to a foreign process that runs. |
-| Process | `ADMIN` | `process_end`, and later `fault_bind`. Starting it, through a thread. |
-| Thread | `ADMIN` | `thread_start`, as today |
+| Process | `ADMIN` | `process_end`, `fault_bind`, and starting it through a thread. |
+| Thread | `ADMIN` | `thread_start` and `fault_bind` |
 | Address space | `READ` | `address_space_info`, `address_space_query` |
 | Address space | `WRITE` | `address_space_map`, `address_space_reserve`, `address_space_protect`, `address_space_unmap` |
 
@@ -141,7 +142,7 @@ the address space with the same rights but `ADMIN`. The handle from `spawn` keep
   after the start, unless its own record says why not. The kernel does not close it, because the
   serving process of a foreign program needs it.
 
-**`ADMIN` on a process becomes control over its code with fault ports.** The holder can bind a port and
+**`ADMIN` on a process grants control over its code through fault ports.** The holder can bind a port and
 answer each fault with any registers ([ADR 0050](0050-exceptions-and-foreign-execution.md#binding)). A
 handle that is passed on so that somebody can end the program passes this on too.
 
@@ -168,7 +169,7 @@ caller's own process in `thread_create` does what 0 does, with the rights and gu
 | Offset | Field | Size | Accepted values |
 | --- | --- | --- | --- |
 | 0 | job | `Handle` | A job with `WRITE`, or 0 for the caller's own. Until jobs exist, no handle has this kind. |
-| 8 | fault port | `Handle` | A fault port with `WRITE`, or 0 for a native process. Until these exist, no handle has this kind. |
+| 8 | fault port | `Handle` | 0 for a native process. A fault port without `WRITE` returns `AccessDenied`. A port with `WRITE` also returns `AccessDenied` until the kernel grants permission for foreign execution. A different object kind returns `WrongKind`. |
 | 16, 18 | major and minor version | 2 `u16` | The version in the note of the program. 0 and 0 with a fault port. |
 | 20 | flags | `u32` | 1 outlives its handles |
 | 24 | name | 32 bytes | See [Names](#names) |
@@ -210,7 +211,7 @@ all of them before the next row.
 | 6 | `process_create` without a fault port: the kernel does not serve this version, or it is 1.0. | `AbiMismatch` |
 | 7 | An output is outside the range, not mapped, or not writable. | `InvalidArgument` |
 | 8 | A handle in a record is stale or dead. | `InvalidHandle`, `Revoked` |
-| 9 | The job or the fault port has another kind or lacks the right. A handle to install lacks `TRANSFER`, `DUPLICATE` for a copy, or a right that is asked for. A reader is to be copied. Later: the receiver of a fault port is to be moved or copied, or the policy of the job does not allow a foreign process. | `WrongKind`, `AccessDenied` |
+| 9 | The job or the fault port has another kind or lacks the right. A handle to install lacks `TRANSFER`, `DUPLICATE` for a copy, or a right that is asked for. A reader is to be copied, or the receiver of a fault port is to be moved. The caller lacks permission to create a foreign process. | `WrongKind`, `AccessDenied` |
 | 10 | A handle to install is a process that never started, has another kind that cannot travel, is an endpoint of the old `channel`, or names an operation for lent memory. Later: it would need a fifth guard, or the target is a foreign process, whose own table stays empty. | `Unsupported` |
 | 11 | The state of the target, from [the table](#states). For an address space this comes before the rows of ADR 0045 about its mappings, and after those about numbers. Later: the fault port is closed. | `Busy`, `NotFound`, `PeerClosed` |
 | 12 | No room in a job, later | `QuotaExceeded` |
@@ -383,9 +384,11 @@ The first cause that takes effect stays. Threads that never started do not keep 
    object. A handle or an unfinished change can keep the shell alive.
 7. **One hold makes the process settled.**
 
-With the ports of [ADR 0050](0050-exceptions-and-foreign-execution.md#when-a-port-closes), the reaper
-closes those of the process before step 4. Step 7 comes only after each foreign process that was created
-on them has settled. A count in the process says how many are left, also for a port that closed earlier.
+The hold that ends the process takes its threads off their fault ports. From
+that hold, ports whose receiver belongs to the process refuse tickets and new
+bindings. The reaper marks those ports before step 3 and moves their stopped threads
+outward in later holds. With foreign execution, step 7 also waits for each
+process created on those ports. [ADR 0050](0050-exceptions-and-foreign-execution.md#when-a-port-closes)
 
 This runs for every process that has ended, also if handles to it exist. The reaper takes **one step
 for each ended process in turn**, and the signals of step 4 are such steps. So a process with many

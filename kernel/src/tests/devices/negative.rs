@@ -94,6 +94,7 @@ pub(in crate::tests) fn run() {
         ("nor does device_config_read", reading),
         ("nor does device_memory", registers::refusals),
         ("nor do registers in use", registers::in_use),
+        ("nor do direct ports", super::ports::run),
         ("nor do parts of the registers", registers::in_parts),
         ("nor do registers after a stop", registers::after_a_stop),
         ("nor does a stop beside a change", registers::beside_changes),
@@ -114,6 +115,7 @@ pub(in crate::tests) fn run() {
         c.check(name)
             .equals((resources(), registrations()), (baseline.clone(), 0));
     }
+    super::serial::run(&mut c);
     c.finish();
 }
 
@@ -132,22 +134,25 @@ fn versions(c: &mut Checks, disks: Disks) {
         (syscall::DEVICE_STOP, [list, 0, 0, 0, 0]),
         (syscall::DEVICE_CONFIG_READ, [list, 0, 0, 4, 0]),
         (syscall::DEVICE_MEMORY, [list, 4, 0, user::PAGE_SIZE, 1]),
+        (syscall::DEVICE_PORTS, [list, 0, 0, 0, 0]),
+        (syscall::PORT_READ, [list, 0, 0, 0, 0]),
         (syscall::DEVICE_PIN, [list, DATA, 0, 0, 0]),
         (syscall::INTERRUPT_CREATE, [list, 0, 0, 0, 0]),
         (syscall::INTERRUPT_WAIT, [list, 0, 0, 0, 0]),
     ];
-    c.check("a 1.0 program finds none of the ten calls").equals(
-        calls.map(|(number, args)| p.call(number, args)),
-        [Err(INVALID); 10],
-    );
+    c.check("a 1.0 program finds none of the twelve calls")
+        .equals(
+            calls.map(|(number, args)| p.call(number, args)),
+            [Err(INVALID); 12],
+        );
     c.check("and none has an effect")
         .equals(disks.modern.state(), DeviceState::Free);
 
     let (mut p, list) = root.program();
-    let later = [92, 96, 107];
+    let later = [107];
     c.check("the numbers of later calls are unknown").equals(
         later.map(|number| p.call(number, [raw(list), 0, DATA, 0, 0])),
-        [Err(INVALID); 3],
+        [Err(INVALID); 1],
     );
 }
 

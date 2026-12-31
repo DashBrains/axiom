@@ -45,6 +45,7 @@ use crate::tests::proxy::Proxy;
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-last-close",
+    feature = "test-stop",
     feature = "test-timers",
     feature = "test-waitset"
 ))]

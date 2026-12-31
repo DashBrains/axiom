@@ -13,6 +13,7 @@
 //! The withdrawal has no result that a program sees. So the kernel counts the
 //! entries of the range itself when a reset begins ([`left_at_start`]).
 
+use crate::arch::user::Registers as FaultRegisters;
 use abi::channel::{FOREVER, HandleTransfer, TransferOperation};
 use abi::device::{DeviceState, RIGHTS, ROOT_RIGHTS};
 use abi::memory::{
@@ -617,6 +618,10 @@ fn refused_as_memory(c: &mut Checks, p: &mut Client) {
     p.map_new(ram, PAGE).expect("map a page");
     let space = raw(p.space);
     let word = STORED;
+    let receiver = p
+        .proxy
+        .call(syscall::FAULT_PORT_CREATE, [0; 5])
+        .expect("fault port");
     let calls = [
         ("random", syscall::RANDOM, [AT, 8, 0, 0, 0]),
         ("random across", syscall::RANDOM, [AT - 4, 8, 0, 0, 0]),
@@ -638,12 +643,28 @@ fn refused_as_memory(c: &mut Checks, p: &mut Client) {
             [AT, word, u64::from(atomic::PRIVATE), 0, 0],
         ),
         ("atomic_wake", syscall::ATOMIC_WAKE, [AT, 1, 0, 0, 0]),
+        (
+            "fault_receive report",
+            syscall::FAULT_RECEIVE,
+            [receiver, AT, 0, 0, 0],
+        ),
+        (
+            "fault_receive registers",
+            syscall::FAULT_RECEIVE,
+            [receiver, ram, AT, u64::from(FaultRegisters::WIRE_SIZE), 0],
+        ),
+        (
+            "fault_answer",
+            syscall::FAULT_ANSWER,
+            [receiver, AT, 0, 0, 0],
+        ),
     ];
     for (name, number, args) in calls {
         let result = p.proxy.call(number, args);
         c.check(&alloc::format!("{name} refuses a register"))
             .equals(result, Err(INVALID));
     }
+    p.proxy.close(handle(receiver)).expect("close fault port");
     let wake = [AT, 1, u64::from(atomic::PRIVATE), 0, 0];
     c.check("a private atomic_wake finds nobody at one")
         .equals(p.proxy.call(syscall::ATOMIC_WAKE, wake), Ok(0));
