@@ -115,6 +115,7 @@ pub(in crate::tests) fn run() {
         c.check(name)
             .equals((resources(), registrations()), (baseline.clone(), 0));
     }
+    registers::ended_withdrawal(&mut c, disks);
     super::serial::run(&mut c);
     c.finish();
 }

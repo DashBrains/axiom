@@ -74,6 +74,11 @@ pub(crate) struct AddressSpace {
 }
 
 impl AddressSpace {
+    /// May still be loaded after the address space has ended.
+    pub(super) const fn resident_root(&self) -> Option<u64> {
+        self.root
+    }
+
     pub(crate) const fn root(&self) -> u64 {
         match self.root {
             Some(root) => root,

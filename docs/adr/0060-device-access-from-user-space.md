@@ -374,19 +374,18 @@ includes them. The CPU caches the limit when it loads the task register. When a 
 open, the kernel puts the bitmap offset past that limit. At 256 aligned ports a change writes 32
 bitmap bytes. A process has at most 8 ranges.
 
-**One rule for the bitmap.** Whenever the ranges of a process become active, in a switch or in
-`device_ports`, the kernel first closes every range that the bitmap still holds for another process.
-`device_ports` opens the new range on the running CPU before it returns. The first step of a
-teardown takes the ranges of this device, and of no other, from the process and closes them in the
-bitmap at once. Ring 3 keeps IOPL at zero. The CPU checks every byte that a word or doubleword
-access covers, including string I/O. A permission failure raises a contained protection fault.
+The process holds up to eight grants. The scheduler keeps a copy of their
+ranges, updated in the same object hold as the grant list. After `device_ports`
+publishes a grant, it confirms with the CPUs that have or are loading the driver's
+root. A CPU closes its bitmap when it answers or switches away from the process.
+Its return to user mode replaces the old ranges with the current scheduler copy.
 
-On the boot CPU, the process object holds the ranges under `OBJECTS`. A CPU switch checks one
-counter and skips port work when the system has no grants. A per-process hint also lets a
-switch between two processes without grants skip the hold while another process has ports.
-If either process has ports, the switch reads both lists in a hold of `OBJECTS` with
-interrupts masked and replaces the CPU's port permissions. Secondary CPUs idle with their bitmap disabled. The multi-CPU port confirmation
-rules are in [ADR 0062](0062-several-cpus.md#direct-ports).
+The first step of teardown removes this device's ranges. `device_stop` and
+device reset wait for confirmation after releasing the object and PCI locks.
+A driver can still use its other devices after its next return to user mode.
+Ring 3 keeps IOPL at zero, and the CPU checks every byte covered by an I/O
+instruction. A permission failure raises a contained protection fault.
+[ADR 0062](0062-several-cpus.md#direct-ports) describes the bitmap handoff.
 
 ### Never given out
 

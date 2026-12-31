@@ -35,6 +35,8 @@ pub(super) fn run(c: &mut Checks, disks: Disks) {
     protection(c, disks.transitional, other);
     assert!(disks.transitional.settles_as(DeviceState::Free));
     withdrawal(c, disks.transitional, other);
+    assert!(disks.transitional.settles_as(DeviceState::Free));
+    peer_transitions(c, disks.transitional, other);
     assert!(other.settles_as(DeviceState::Free));
 }
 
@@ -279,6 +281,61 @@ fn withdrawal(c: &mut Checks, first: Place, second: Place) {
         .equals(is_gp(driver.end()), true);
     c.check("a stopped loop leaves no port range")
         .equals(grant_count(), 0);
+}
+
+fn peer_transitions(c: &mut Checks, first: Place, second: Place) {
+    use crate::devices::reset::hooks::{HOLD, take_events};
+    use crate::objects::reaper;
+    use crate::tests::devices::Hooked;
+
+    crate::console::println!("udev-negative: confirming direct ports on a secondary CPU");
+    let root = Root::new();
+    let (mut p, list) = root.program();
+    let first_device = drive(&mut p, list, first);
+    let second_device = drive(&mut p, list, second);
+    let process = crate::process::object_id(p.process()).expect("driver");
+    let space = p.space();
+    let ranges = [base(first), base(second)];
+
+    let peer = super::peer::Peer::new();
+    peer.load(space);
+    assert_eq!(peer.query(ranges, None), 0);
+    peer.watch(space);
+    open(&mut p, first_device, u64::from(BAR)).expect("open a port");
+    peer.expect_reply();
+    c.check("the secondary can load the grant when the call returns")
+        .equals(peer.query(ranges, Some(process)), 1);
+
+    peer.watch(space);
+    open(&mut p, second_device, u64::from(BAR)).expect("open the second port");
+    peer.expect_reply();
+    assert_eq!(peer.query(ranges, Some(process)), 3);
+
+    peer.load_paused(space);
+    let held = Hooked::on(&HOLD);
+    peer.watch(space);
+    stop(&mut p, first_device).expect("stop while the peer is loading the root");
+    peer.expect_reply();
+    drop(held);
+    c.check("the loading peer has no enabled bitmap before its return")
+        .equals(peer.finish_load(), 0);
+    c.check("its return opens only the device that the driver still owns")
+        .equals(peer.query(ranges, Some(process)), 2);
+
+    assert!(first.settles_as(DeviceState::Free));
+    let held = Hooked::on(&HOLD);
+    p.close(second_device).expect("last handle of the device");
+    take_events();
+    peer.watch(space);
+    drop(held);
+    reaper::run();
+    peer.expect_reply();
+    c.check("closing the last handle closes the peer bitmap before reset")
+        .equals((peer.query(ranges, None), take_events() & 0xf), (0, 0));
+    drop(peer);
+    drop(p);
+    assert!(first.settles_as(DeviceState::Free));
+    assert!(second.settles_as(DeviceState::Free));
 }
 
 fn immediate_stop(c: &mut Checks, root: &Root, [first, second]: [Place; 2]) {

@@ -215,7 +215,10 @@ made-up device and clock, and holds the tests of every check.
 Run `tools/test-serial.sh udev-reset udev-stop udev-restart udev-blk udev-driver udev-set udev-negative` to exercise the
 calls for devices through ring 3. The cases have the two disks of `device-reset`. The first one has an
 MSI-X table of 12 entries, which is more than the 8 interrupts that a device can have.
-`udev-negative` adds a second transitional disk for direct I/O checks. Its
+`udev-negative` adds a second transitional disk for direct I/O checks. A secondary
+CPU loads the driver root and inspects the hardware bitmap around grants,
+withdrawal, and reset. It also holds a confirmation while the case inspects a
+marked register range and an ended driver's changed prefix. Its
 ring-3 proxy reads a real VirtIO register immediately after opening its BAR.
 It also checks isolation on a direct switch between two drivers, access widths
 at the boundary, revocation on the return from a stop, and disjoint ranges

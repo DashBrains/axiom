@@ -1,5 +1,47 @@
 # Axiom status
 
+## M39 several CPUs, step 5b ports
+
+Complete. Direct port grants and withdrawal now wait for the CPUs that
+can use the driver's root. A switch closes the previous bitmap, and the
+return to user mode restores the current ranges from the scheduler copy.
+Register withdrawal verifies the assignment again after peer confirmation.
+
+Changed files
+
+- `kernel/cpu-state/` skips ticket writes for empty peer scans and refuses
+  ticket exhaustion. The confirmation wait uses a non-blocking console
+  lock attempt for each pending diagnostic.
+- `kernel/src/arch/x86_64/`, `kernel/src/scheduler/`, and
+  `kernel/src/objects/` publish and renew port ranges, confirm withdrawal
+  before reset, and preserve grants to the driver's other devices.
+- The serial driver and its test verify the UART's rearm pulse. The SMP
+  and device fixtures check port and register withdrawal through real
+  roots and TSS bitmaps on idle secondary CPUs.
+- ADR 0060, ADR 0062, the invariants, and the public guides describe the
+  confirmation and return path. The ABI remains 1.23.
+
+Checks
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  and `git diff --check` passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed normally
+  and with `kernel/lint-all-cases` and all kernel test features.
+- `cargo clippy -p kernel --target aarch64-unknown-none-softfloat -- -D warnings`
+  passed normally and with `qemu-test`, `test-breakpoint`, and `test-panic`.
+- `cargo test -p cpu-state -p kernel` passed 36 host tests.
+- `tools/build-image.sh --release` and
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel` passed.
+- With `AXIOM_NET_PORT=49881`, `tools/test-serial.sh smp-unmap smp-lock smp-ipc smp-holds smp-files cpu-start cpu-start-late cpu-data memory mem-negative fault-wait user-copy shm futex stop delegate-end udev-driver udev-stop exceptions panic udev-negative udev-restart udev-reset device-reset shell input sched` passed 27 cases over 73 boots.
+- With the same port, `tools/test-serial.sh --release smp-unmap smp-lock cpu-start mem-negative udev-negative udev-restart` passed 6 cases over 38 boots.
+- The eight-CPU test also passed with one QEMU guest execution thread.
+- Forty paired release timing samples measured a median switch change of
+  -0.02% with no grants, +0.01% with a port-holding driver parked,
+  and -0.28% with two ready ring-3 proxies and no grants.
+
+The boot CPU runs all user threads. Live ring-3 I/O on secondary CPUs,
+hosted QEMU 8.2.2, KVM, and hardware remain unverified.
+
 ## M39 several CPUs, step 5b
 
 Complete. An x86-64 removal pass waits for the CPUs that have or are loading

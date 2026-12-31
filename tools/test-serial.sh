@@ -645,7 +645,7 @@ run_qemu() {
         local cpus
         case "$session" in
             cpu-start) cpus=1 ;;
-            cpu-start-2 | cpu-start-5 | cpu-start-7 | cpu-start-8 | cpu-start-9 | cpu-start-1[0-3] | cpu-start-no-frame) cpus=2 ;;
+            cpu-start-2 | cpu-start-5 | cpu-start-7 | cpu-start-8 | cpu-start-9 | cpu-start-1[0-3] | cpu-start-no-frame | udev-negative) cpus=2 ;;
             cpu-start-6) cpus=3 ;;
             cpu-start-late-3) cpus=6 ;;
             cpu-start-3) cpus=8 ;;
@@ -1505,7 +1505,7 @@ check_case() {
         smp-unmap-8)
             expect_status "$status_success"
             expect_lines '^Axiom: CPUs: 8 entries, 8 up, 0 skipped$' 1
-            expect_lines '^Axiom: CPU [12] has not confirmed access to root 0x[0-9a-f]+$' 2
+            expect_lines '^smp-unmap: diagnostic ticks and busy console passed$' 1
             expect_lines '^test smp-unmap: confirmations passed$' 1
             ;;
         breakpoint)
@@ -2249,10 +2249,10 @@ check_case() {
             ;;
         udev-negative)
             expect_status "$status_success"
-            expect_lines '^udev-negative: .* ok$' 341
-            expect_lines '^test udev-negative: 341 checks passed$' 1
+            expect_lines '^udev-negative: .* ok$' 347
+            expect_lines '^test udev-negative: 347 checks passed$' 1
             # A refused call does not log an assignment.
-            expect_lines '^devices: PCI .* is assigned and trusted$' 70
+            expect_lines '^devices: PCI .* is assigned and trusted$' 73
             ;;
         spawn)
             expect_status "$status_success"

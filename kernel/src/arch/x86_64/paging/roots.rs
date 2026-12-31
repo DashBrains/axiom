@@ -3,18 +3,16 @@
 //! A CPU publishes a root before and after it loads it. Before the tables of an address
 //! space are freed, the kernel looks at what every CPU has published.
 
-use core::sync::atomic::{Ordering, fence};
-
 use cpu_state::{Confirmations, CpuIndex, RootOn};
 use x86_64::PhysAddr;
 use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::PhysFrame;
 
 use super::super::{TICK_HZ, cpu_start, gdt};
-use crate::arch;
 use crate::synchronization;
 #[cfg(feature = "test-smp-unmap")]
 use crate::tests::smp_unmap::RootStep;
+use crate::{arch, console};
 
 /// The roots that every CPU has published.
 static ROOTS: Confirmations = Confirmations::new();
@@ -49,9 +47,9 @@ pub(super) fn is_used(root: u64) -> bool {
     ROOTS.is_used(root)
 }
 
-/// Drops old translations on this CPU, then waits for every peer that can
-/// use the changed root. The caller keeps removed access from being reused
-/// until this returns. The wait holds no lock and runs with interrupts on.
+/// Closes local ports and waits for peers that can use the changed root.
+/// Removal groups already dropped local translations. A switch to or from
+/// that root also drops them. The wait holds no lock and has interrupts on.
 pub(crate) fn confirm(root: u64) {
     synchronization::assert_no_lock("access confirmation");
     debug_assert!(
@@ -60,9 +58,8 @@ pub(crate) fn confirm(root: u64) {
     );
 
     let cpu = gdt::cpu_index();
-    fence(Ordering::SeqCst);
-    flush();
-    let started = cpu_start::ticks(cpu);
+    super::super::without_interrupts(|| gdt::invalidate_ports(cpu));
+    let started = ticks(cpu);
     let request = ROOTS.ask(RootOn { cpu, root }, |peer| {
         #[cfg(feature = "test-smp-unmap")]
         crate::tests::smp_unmap::confirmation::requested(peer);
@@ -71,8 +68,12 @@ pub(crate) fn confirm(root: u64) {
     let mut retried = started;
     let mut last_report = started;
     let mut report_after = u64::from(10 * TICK_HZ);
+    let mut reported = 0;
+    let mut attempted = None;
     #[cfg(feature = "test-smp-unmap")]
     crate::tests::smp_unmap::confirmation::asked(cpu, root);
+    #[cfg(feature = "test-udev-negative")]
+    crate::tests::devices::peer::asked(root);
 
     loop {
         answer_on(cpu);
@@ -80,27 +81,50 @@ pub(crate) fn confirm(root: u64) {
             break;
         }
 
-        let now = cpu_start::ticks(cpu);
+        let now = ticks(cpu);
         if now != retried {
             for peer in ROOTS.waited_for(request) {
                 nudge(peer);
             }
             retried = now;
         }
-        if now.wrapping_sub(last_report) >= report_after {
+        if now.wrapping_sub(last_report) >= report_after && attempted != Some(now) {
+            attempted = Some(now);
             for peer in ROOTS.waited_for(request) {
-                arch::force_write_fmt(format_args!(
+                let bit = 1 << peer.get();
+                if reported & bit != 0 {
+                    continue;
+                }
+                if !console::try_write_fmt(format_args!(
                     "Axiom: CPU {} has not confirmed access to root {root:#x}\n",
                     peer.get()
-                ));
+                )) {
+                    break;
+                }
+                reported |= bit;
                 #[cfg(feature = "test-smp-unmap")]
                 crate::tests::smp_unmap::confirmation::reported(peer);
             }
-            last_report = now;
-            report_after = u64::from(60 * TICK_HZ);
+            if ROOTS
+                .waited_for(request)
+                .all(|peer| reported & (1 << peer.get()) != 0)
+            {
+                last_report = now;
+                report_after = u64::from(60 * TICK_HZ);
+                reported = 0;
+            }
         }
+        #[cfg(feature = "test-smp-unmap")]
+        crate::tests::smp_unmap::confirmation::polled(cpu, now);
         core::hint::spin_loop();
     }
+}
+
+fn ticks(cpu: CpuIndex) -> u64 {
+    let now = cpu_start::ticks(cpu);
+    #[cfg(feature = "test-smp-unmap")]
+    let now = crate::tests::smp_unmap::confirmation::ticks(cpu, now);
+    now
 }
 
 fn nudge(cpu: CpuIndex) {
@@ -119,14 +143,21 @@ pub(crate) fn answer() {
     if crate::tests::smp_unmap::confirmation::answer_held(cpu) {
         return;
     }
+    #[cfg(feature = "test-udev-negative")]
+    if crate::tests::devices::peer::answer_held(cpu) {
+        return;
+    }
     answer_on(cpu);
 }
 
 fn answer_on(cpu: CpuIndex) {
     ROOTS.answer(cpu, || {
         flush();
+        super::super::without_interrupts(|| gdt::invalidate_ports(cpu));
         #[cfg(feature = "test-smp-unmap")]
         crate::tests::smp_unmap::confirmation::answered(cpu);
+        #[cfg(feature = "test-udev-negative")]
+        crate::tests::devices::peer::answered(cpu);
     });
 }
 
@@ -174,6 +205,8 @@ pub(crate) unsafe fn switch_root(cpu: CpuIndex, root: u64) {
     ROOTS.load_root(RootOn { cpu, root }, || {
         #[cfg(feature = "test-smp-unmap")]
         at(RootStep::Loading);
+        #[cfg(feature = "test-udev-negative")]
+        crate::tests::devices::peer::loading(cpu, root);
         // SAFETY: forwarded from this function's contract; writing CR3
         // flushes every non-global TLB entry.
         unsafe { Cr3::write(frame, flags) };

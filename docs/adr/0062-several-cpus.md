@@ -23,7 +23,7 @@ lock. This record keeps all of that and says how.
 | An ended target, the life of an address space object, and waits at the target | Built for one CPU with [ADR 0063](0063-delegated-process-control.md). |
 | File turns, open reservations, and the disk turn through restart | Built. The shell keeps the disk turn through CPU halt and reset. |
 | Start of other CPUs, nudges, and the halt for panic and reboot | Built on x86-64. Secondary CPUs idle. The boot CPU runs all scheduled threads. |
-| Confirmation after taking away page access | Built on x86-64 for unmap, protect, and device register withdrawal. The counters and memory-order models are in `cpu-state`. Direct I/O ports remain open. |
+| Confirmation after taking away page access | Built on x86-64 for unmap, protect, device register withdrawal, and direct I/O port grants and withdrawal. The counters and memory-order models are in `cpu-state`. |
 | Everything else below, unless a row names other work | Decided here, not built |
 | Run queues for each CPU, and finer locks | Later, with the performance gate, if its measurements ask for them |
 | Affinity, CPU limits, classes, and which wake takes the CPU from a program | Later, with jobs and quotas in the Service boundary stage |
@@ -89,7 +89,7 @@ from ring 3 is in thread context, because no kernel code was interrupted.
 | **Handoff: wake** | The waker changes the state and takes the waiting threads off the object in one hold, sets their wake flags under the scheduler lock, and nudges idle CPUs. |
 | **Handoff: exit** | A hold sets the marks. Each thread stops at its return to user mode with no lock. The reaper takes it only when no CPU claims it. |
 | **Handoff: taking access away** | A hold marks the range, and further ones clear entries. The wait for the CPUs has no lock. Later holds free the frames and remove the mark. |
-| Switch after choosing a thread, idle loop, return to user mode | No kernel lock once step 5b replaces the boot CPU port hold. See [Direct ports](#direct-ports). |
+| Switch after choosing a thread, idle loop, return to user mode | The switch and idle path carry no lock. A pending port renewal reads the scheduler snapshot before the final mark check on return to user mode. See [Direct ports](#direct-ports). |
 
 ### How it is built
 
@@ -180,7 +180,7 @@ numbers:
 
 ### Confirmation measurements
 
-The eight-CPU release case used the same time-stamp probe at lock acquisition
+The initial page-access confirmation case used eight CPUs and the same time-stamp probe at lock acquisition
 and release, and around the confirmation loop. With QEMU 11.1.2 and
 `-icount shift=0,sleep=off` in single-threaded TCG, the longest wait counted
 911,063 instructions and the longest hold counted 59,018 instructions under
@@ -548,12 +548,13 @@ that takes access away. A map needs it only when it is taken back.
 
 1. It clears the groups of at most 512 entries, one hold each. Entries change with atomic operations,
    because the page walker of another CPU can set the accessed and dirty bits meanwhile.
-2. After the last group and with no lock, it makes a full fence. For its own CPU it does what an answer
-   does: it drops the translations. It can have changed
+2. After the last group and with no lock, it makes a full fence. The removal groups have already dropped local translations. It closes
+   its own port bitmap. It can have changed
    its CPU between two groups, so it asks all others.
-3. It takes a new number from one global counter, with acquire and release.
-4. For each other CPU it reads "loading" and **then** "has", both with acquire. If either is the root, it
-   raises that CPU's **wanted** number to the new one and sends a nudge.
+3. For each other CPU it reads "loading" and **then** "has", both with acquire. It records
+   a CPU if either field is the target root.
+4. If the list has any CPUs, it takes the next number from the global counter with acquire
+   and release, raises each listed CPU's **wanted** number, and sends a nudge.
 5. It spins with interrupts on until the **done** number of each of these CPUs has reached the new
    number. It answers requests to itself in the loop.
 6. Only then does it give new access, release the objects, or remove the mark.
@@ -571,13 +572,16 @@ its groups jump across gaps. It uses the target's root, including for an address
 handle held by a different process. If a later hold finds that the target ended, the
 pass still confirms the groups it changed before it gives up.
 
-**The answer.** A CPU reads its wanted number, reloads `CR3`, and raises its done number
-with an atomic maximum. The direct-port answer is specified below and remains open. Done only grows, so an answer in the relax function that a nudge
-interrupts cannot take a later one back. Requests of several threads merge into one answer.
+**The answer.** A CPU reads its wanted number, reloads `CR3`, closes its port bitmap,
+and raises its done number with an atomic maximum. Done only grows, so an answer
+in the relax function that a nudge interrupts cannot take a later one back.
+Requests of several threads merge into one answer.
 
 **A CPU that does not answer** is no reason to stop. The thread keeps waiting and nudges it again at each
-of its own ticks. After 1,000 ticks it logs one line that names the CPU, and again every 6,000 ticks.
-Nothing is freed until the answer comes, so waiting is always safe. A test kernel does the same. In debug
+of its own ticks. After 1,000 ticks it tries to log one line that names each silent CPU,
+and again after another 6,000 ticks. It tries the console lock once per tick while a report
+is due. A held lock leaves the line for another tick. A locked writer uses a bounded UART
+poll for this diagnostic. Nothing is freed until the answer comes, so waiting is always safe. A test kernel does the same. In debug
 builds the wait panics if it starts with interrupts off or with a lock.
 
 | Question | Answer |
@@ -648,33 +652,40 @@ the same promise. It also needs the caches to agree before copied code runs (`sy
 
 ### Direct ports
 
-Direct ports work on the boot CPU. Process objects hold their ranges under `OBJECTS`, and
-the switch checks a counter before it reads them. With interrupts masked, a switch across
-processes closes the old ranges before opening the next ones. A teardown erases the range in
-the driver's process and closes only that device's ports in the boot CPU's bitmap if its
-driver is running there. Different devices can use distinct bits of one bitmap byte.
-Secondary CPUs keep their bitmap disabled. Reboot disables the boot CPU's map after stopping
-the peers and before quieting devices.
+The process holds its port grants under `OBJECTS`. The same hold updates a
+copy of its ranges under the scheduler lock. The boot CPU still runs all user
+threads. Tests load a driver's root and inspect the bitmap on an idle secondary.
 
-Once secondary CPUs can run threads, the scheduler lock will guard a copy of the open port
-ranges of each process. The holds that change the ranges under ADR 0060 will change the copy too.
-The confirmation for ports has to remove the `OBJECTS` hold in `switch::perform` before a secondary CPU runs a thread.
-This removes the single-CPU exception in A6. A CPU with interrupts masked must stay available
-for confirmations without waiting for a long object hold. The following rules apply to that work.
+- **An answer closes all ports** on its CPU without a lock. It moves the TSS bitmap
+  offset past the limit and marks the bitmap for renewal. The asking CPU does
+  the same. A switch between processes closes any enabled bitmap before user code can run.
+  It checks port activity and the new process's grant hint after publishing its
+  root, with no hold of `OBJECTS`. This removes the exceptions in A6 and I3.
+  With no grants or enabled bitmaps, an answer has no bitmap work to record.
+  A later grant publishes port activity before asking the peers.
+- **The return to user mode renews the bitmap.** With interrupts masked, the CPU
+  checks the renewal flag and reads the new list under the scheduler lock.
+  After taking that snapshot, it clears every old range recorded in its CPU block,
+  writes the new ranges, and clears the flag. With an empty list it leaves the
+  offset past the limit. A request answered while waiting for the scheduler lock
+  is covered by the snapshot taken after the wait.
+- **`device_ports`** publishes its new range and waits for confirmation outside
+  the locks. The next return to user mode installs the grant.
+- **`device_stop`** waits for the CPUs that can still use the revoked ranges.
+  Stopping removes only the device's ranges from the scheduler copy. Reset also
+  waits for confirmation, including when the last handle closes or the driver
+  ends. The remaining grants come back at the next return to user mode.
 
-- **An answer closes all ports** without a lock. It moves the offset of the bitmap in its TSS past the
-  limit, and sets a flag of its CPU. A switch does the same, and so does the CPU that asks.
-- **The return to user mode opens them.** With interrupts off, it looks at the flag. If it is set, it
-  clears it, takes the scheduler lock, and reads the ranges that the process has now. It closes **every**
-  range that is still open in its bitmap, by the list in its block, and only then opens those of the
-  process and sets the offset. For a process without ports the offset stays past the limit.
-- **A teardown** asks for a confirmation after the hold that took the ranges, and starts the reset only
-  after it.
-- **`device_ports`** asks for one before it returns. So every thread of the driver has the new range when
-  the call is over, the calling one too.
+A request scans `loading` and `has` after the change. The return reads the
+range copy after publishing the root, so a CPU missed by that scan reads the
+updated ranges. Reboot moves the boot CPU's bitmap offset past the limit after
+halting its peers and before quieting devices.
 
-The ranges are read after "loading" and "has" are stored, so a CPU that a request misses reads them after
-they changed. An answer that comes while the CPU waits for the scheduler lock only sets the flag again.
+A paired release benchmark ran 40 samples per workload on QEMU 11.1.2.
+For switches with no port grants, the median change was -0.02%. With a
+port-holding driver parked, it was +0.01%. A separate run with two ready
+ring-3 proxies and no grants measured -0.28%. In each run, the middle
+half of the measured changes included zero.
 
 ### Marks and ends in a hold
 
@@ -907,8 +918,8 @@ These join the contract of [ADR 0047](0047-kernel-architecture-interface.md).
 - Start of the other CPUs with a common entry function, and the comparison of their settings.
 - `nudge(cpu)`, and a halt of all others for a panic and a restart.
 - Access confirmation returns when every CPU that can use the changed root has discarded its old
-  translations. The x86-64 implementation takes just the root and reloads `CR3`. ARM64 can take a range
-  and use broadcast instructions. The direct-port part of this contract remains open.
+  translations. The x86-64 implementation takes the root. Peers reload `CR3` and close their port bitmaps. ARM64 can take a range
+  and use broadcast instructions.
 - With ADR 0050, `confirm_cpu(cpu)`, which returns when this CPU has been in the kernel since the
   request. It is a nudge and an answer on every architecture, because a broadcast takes no CPU out of
   user mode.
@@ -975,11 +986,11 @@ Every case passes with one CPU after each step, and each step is right without t
 | 3b | The mark and the state of the process in holds that add something, the mark at every return (built with ADR 0050), queued endpoints, console output after the hold, console input | `process/`, `objects/mod.rs`, `ipc/`, `syscall/`, `console/` |
 | 4 | Turns, the park that a mark does not end, reserved slots for `open`, a change and its sync in one turn, `reboot` with the turn | `filesystem/`, `syscall/fs.rs`, `devices/block.rs`, `objects/mod.rs`, `wait.rs`, `reaper.rs`, `scheduler/mod.rs`, `process/loader.rs`, `console/shell.rs`, `kernel/object-arena/` |
 | 5a | Published device state and reset deadlines, MADT processors, the five startup frames, bring-up and comparison, nudge, and the halt for panic and reboot. Idle CPUs have their own slot value and run no thread. The harness sets the CPU thread mode. Built. | `kernel/acpi-tables/`, `arch/x86_64/`, `memory/`, `devices/`, `console/shell.rs`, `tools/qemu-env.sh` |
-| 5b | Confirmation, the answer in the relax function, the end of a change. A hook loads a test root on another CPU. Built for x86-64 page access, including register mappings. | `arch/x86_64/paging.rs`, `memory/`, `objects/address_space.rs`, `synchronization/`, `kernel/cpu-state/` |
-| 6 | First settle the kernel thread's waits for the console and the disk turn and satisfy the [serial receiver conditions](#serial-receiver-before-secondary-scheduling). Then the other CPUs run threads. The five cases below, and the suite with four CPUs. CI time is measured here, and then its budget is set. | `scheduler/`, `console/`, `tests/`, `tools/`, `.github/` |
+| 5b | Confirmation, the answer in the relax function, the end of a change. A hook loads a test root on another CPU. Built for x86-64 page access, register mappings, and direct ports. | `arch/x86_64/paging.rs`, `memory/`, `objects/address_space.rs`, `synchronization/`, `kernel/cpu-state/` |
+| 6 | First settle the kernel thread's waits for the console and the disk turn, account for device withdrawal waiting for peers, and satisfy the [serial receiver conditions](#serial-receiver-before-secondary-scheduling). Then the other CPUs run threads. The five cases below, and the suite with four CPUs. CI time is measured here, and then its budget is set. | `scheduler/`, `console/`, `tests/`, `tools/`, `.github/` |
 | 7 | The run under KVM, and what it finds | `docs/`, `tools/` |
 
-The single-scheduler-CPU port rules are built. The confirmation of step 5b covers page access. Its part for ports, with the protocol at every return, has to come before secondary CPUs can run programs. Step 5a needs only 1
+The confirmation and direct-port return path are built. Step 5a needs only 1
 and 2, so it can come before 3 and 4. A step with new cases also changes `kernel/Cargo.toml` and
 `tools/test-serial.sh`.
 
@@ -1035,11 +1046,13 @@ limit of the harness.
 | `smp-unmap` | Seven peers read a page under the target root. The boot CPU unmaps and replaces the page with a different frame. Every peer answers, then reads the new frame. An unrelated root receives no request. | A missing request, a missing answer, or a stale translation |
 | `smp-unmap` | A hook holds back the answer of the other CPU. The call has not returned, the free frames have not changed, and the mark is on the range. The hook moves the clock on by 1,000 ticks, and a line in the log names the CPU. Then it lets go, and the call returns. | Frames freed or access given before the answer |
 | `smp-unmap` | The hook stops a CPU between each two steps of loading a root, while another one unmaps a page of the old or the new root. The number of requests is the expected one. | One root, or a store in the wrong place |
+| `udev-negative` | An idle secondary loads the driver's root. It holds a register withdrawal reply while the marked range and reset gate are checked. A driver that ends after the first group still confirms the removed prefix. | A missing confirmation, an early finish, or an early reset |
+| `udev-negative` | A secondary answers after a grant, and again while publishing the driver's root as loading. Its next return installs the retained port only. Closing the last device handle also closes the peer bitmap before reset. | A missing request, a stale bitmap bit, or a reset without a reply |
 | `smp-unmap` | An unmap across a reservation asks once after both mapped groups. A reservation alone asks nobody. The recipient answers on a tick when nudges are suppressed. Two CPUs removing pages from separate spaces also answer each other while they wait. | A request per group, a request for no changed entry, no timer answer, or no answer in the wait |
 | `smp-unmap` after scheduling on multiple CPUs | The unmap of 1,024 pages changes its CPU between two groups. The reader sits on the first CPU. | A request to the CPUs seen at the start |
 | `smp-unmap` | The target page loses write access before the reply and gains execute access after it. A change whose target ends between groups still confirms its changed prefix. `delegate-end` exercises a marked caller completing a change on a live target. | New access given before the confirmation or an unconfirmed prefix |
 | `smp-unmap` | A thread faults on a page after `protect` from read to write, and to execute. A hook counts one drop of this page, and the thread goes on. A page is mapped between a fault and its first hold. A page that was made absent ends the program and not the kernel. | No drop, a fault taken as real, or a panic for a legal entry |
-| `smp-unmap` | A driver with two threads calls `device_ports` on one, and the other reads the port at once. A hook takes the range while a switch to the driver is under way, and the port is closed when the reset starts. A driver with two devices loses one and returns to user mode on the same CPU. The port of the other one works, and that of the lost one ends the program. | No request from `device_ports`, an asking CPU that leaves its own ports as they are, ranges read before "loading", or a bitmap that keeps closed ranges open |
+| `udev-negative` and a later run with user scheduling on secondary CPUs | A driver with two threads calls `device_ports` on one, and the other reads the port at once. A hook takes the range while a switch to the driver is under way, and the port is closed when the reset starts. A driver with two devices loses one and returns to user mode on the same CPU. The port of the other one works, and that of the lost one ends the program. | No request from `device_ports`, an asking CPU that leaves its own ports as they are, ranges read before "loading", or a bitmap that keeps closed ranges open |
 | `smp-files` | Two threads write 1,000 numbered lines each through one handle. All are there. | No turn for the file |
 | `smp-files` | Three threads and the kernel thread wait for the file system, with the clock stopped. They get it in the order in which they came, while the owner asks again at once. A thread that is marked when it gets the turn passes it on. | A turn that is only set free, or one that is lost |
 | `smp-files` | A thread that is not marked is first in line, and more marked threads than CPUs close files behind it. All finish. | Marked threads that loop |

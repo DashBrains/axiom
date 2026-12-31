@@ -417,8 +417,9 @@ an end, and `process_exit_info` reads the report after settlement.
 
 ABI 1.23 adds `device_ports` and `port_read`. On x86-64, a running PCI driver
 can open up to eight I/O BARs. The CPU checks access through its TSS bitmap.
-A change of process replaces the open ranges and device teardown closes the
-device's ranges before reset. A mediated serial input grant lets one process
+A switch closes the CPU's port bitmap. The return to user mode restores ranges
+from the scheduler's copy. Grants and withdrawals confirm with any CPU that
+can use the driver's root, and device reset waits for withdrawal. A mediated serial input grant lets one process
 own the receiver through an interrupt handle and read bytes with `port_read`.
 The kernel keeps output and takes input back when that interrupt closes. The
 serial grant is available in test images only.

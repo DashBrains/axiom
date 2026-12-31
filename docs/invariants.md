@@ -241,10 +241,10 @@ cited below.
     for one step at a time. It prints nothing (C7). A change of a mapping holds `OBJECTS` for
     its record and takes `MEMORY` for its page tables (G4). Wakes and marks are set under
     `OBJECTS`. Scheduler waits and the choice of the next thread take no object lock (X3, S6).
-    With only the boot CPU scheduling, a switch that changes direct port permissions takes
-    `OBJECTS` after releasing the scheduler lock. Object destruction that needs `MEMORY` runs
-    after `OBJECTS` is released (O3). The list of references to release is a local value and
-    has no lock (X2).
+    The object hold can update the scheduler's copy of a driver's port ranges.
+    The switch takes no object lock. Object destruction that needs `MEMORY` runs
+    after `OBJECTS` is released (O3). The list of references to release is a local
+    value and has no lock (X2).
   - Nothing is taken under the locks of rank 7, although the console has a higher rank: a
     program on another CPU would wait for the serial port with them. The global allocator
     takes only the heap lock. The checker does not know these two rules.
@@ -317,11 +317,9 @@ cited below.
   without risking a deadlock. A handler that wakes an idle CPU changes a mask with one
   atomic operation (I4). The scheduler lock is taken by the timer only from
   ring 3, and by kernel code otherwise. It does so after it has acknowledged the
-  interrupt, when the handler is over and its CPU is in thread context. With
-  only the boot CPU scheduling, a switch between processes also takes `OBJECTS`
-  if either one has direct ports (A6). The scheduler lock is released first. The
-  timer reaches that hold only after an interrupt from ring 3 and after the
-  handler has ended. In a debug build every
+  interrupt, when the handler is over and its CPU is in thread context. Port
+  confirmation takes no lock. A pending bitmap renewal on return to ring 3
+  reads the scheduler copy before the last mark check. In a debug build every
   interrupt handler that returns, and that of a breakpoint of the kernel, tells the
   checker (A6) from its start until then,
   and a lock that is asked for meanwhile is a panic with its name and that of a lock
@@ -1231,8 +1229,9 @@ rules.
   return to user mode panic if this CPU holds a lock (A6). An access confirmation
   waits with no lock and with interrupts enabled. A debug kernel checks both
   conditions. The wait answers incoming requests and keeps retrying outstanding
-  peers at each local tick. It reports a silent peer after 1,000 ticks and every
-  6,000 ticks afterward. Checked by `smp-lock` and `smp-unmap`.
+  peers at each local tick. After 1,000 ticks, and every 6,000 ticks afterward,
+  the wait tries the console lock once per tick until it can report the pending
+  peer. Checked by `smp-lock` and `smp-unmap`.
   A resumed syscall performs only its own work. All work for a stopped thread or
   an ended process runs in the reaper, on the kernel thread (O7).
 - **S3 — The kernel thread always gets a turn.** It is ready whenever it is
@@ -2162,10 +2161,12 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
   - `device_ports` opens one safe I/O BAR for a running driver. It copies no
     authority into another process or handle. It requires enabled I/O decoding and
     rejects a range if a firmware block or another function can use any part of it.
-    Each process has at most eight ranges. The first stage of teardown closes the
-    device's ranges and leaves those of other devices open. The registry and the
-    process agree on the assignment under `OBJECTS`. The switch takes no object
-    lock for port permissions when neither process has grants.
+    Each process has at most eight ranges. The process and its scheduler copy
+    change in the same object hold. A CPU answers by closing its TSS bitmap and
+    marking it for renewal. The return to user mode closes all formerly loaded
+    ranges and installs the current copy, including the grants of other devices.
+    `device_ports`, `device_stop`, and reset wait for the required confirmation
+    outside the object and PCI holds.
 - **D13. An interrupt of a device belongs to its driver, and no message is lost between a check
   and a wait (ADR 0060).**
   - `interrupt_create` makes an object for one entry of the MSI-X table, for the running driver

@@ -83,6 +83,18 @@ impl<T> Lock<T> {
         }
     }
 
+    /// Tries once without entering the ticket queue.
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub(crate) fn try_lock(&self) -> Option<LockGuard<'_, T>> {
+        self.place.check();
+        let value = self.ticket.try_lock()?;
+        Some(LockGuard {
+            value,
+            _held: self.place.hold(),
+            _stays_here: PhantomData,
+        })
+    }
+
     /// Whether this CPU holds the lock, or another one with its name. Only a debug
     /// build knows.
     #[cfg(all(

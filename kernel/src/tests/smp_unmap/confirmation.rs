@@ -2,7 +2,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use abi::AxiomError;
+use abi::{AxiomError, memory::Permissions};
 use cpu_state::{CpuIndex, MAX_CPUS, PerCpu};
 use mapping_table::{Placement, Span};
 use object_arena::ObjectId;
@@ -23,6 +23,7 @@ const UNMAP: u8 = 5;
 const MASK_TIMER: u8 = 6;
 const UNMASK_TIMER: u8 = 7;
 const CONFIRM: u8 = 8;
+const HOLD_CONSOLE: u8 = 9;
 
 struct Work {
     command: AtomicU8,
@@ -61,7 +62,12 @@ static AT_LOAD: AtomicBool = AtomicBool::new(false);
 static CHECK_SPACE: AtomicU32 = AtomicU32::new(0);
 static FRAMES_BEFORE: AtomicU64 = AtomicU64::new(0);
 static CHECK_PROTECT: AtomicBool = AtomicBool::new(false);
-static REPORTED: AtomicU64 = AtomicU64::new(0);
+static DIAGNOSTIC_CPU: AtomicU64 = AtomicU64::new(0);
+static EXPECT_REPORTS: AtomicU8 = AtomicU8::new(0);
+const REAL_CLOCK: u64 = u64::MAX;
+static CLOCK: AtomicU64 = AtomicU64::new(REAL_CLOCK);
+static REPEAT_AT: AtomicU64 = AtomicU64::new(0);
+static CONSOLE_HELD: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
@@ -137,15 +143,61 @@ pub(crate) fn asked(cpu: CpuIndex, root: u64) {
         } else {
             assert!(memory::user_access(root, FREE).is_none());
         }
-        arch::advance_test_ticks(1_000);
+        CLOCK.store(999, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn ticks(cpu: CpuIndex, real: u64) -> u64 {
+    let clock = CLOCK.load(Ordering::Relaxed);
+    if cpu == CpuIndex::BOOT && clock != REAL_CLOCK {
+        clock
+    } else {
+        real
     }
 }
 
 pub(crate) fn reported(cpu: CpuIndex) {
-    if CROSSING.load(Ordering::Relaxed) == 0 {
-        REPORTED.fetch_or(bit(cpu), Ordering::Relaxed);
-        HOLD_ANSWERS.fetch_and(!bit(cpu), Ordering::Release);
+    if DIAGNOSTIC_CPU.load(Ordering::Relaxed) == bit(cpu) {
+        EXPECT_REPORTS.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+pub(crate) fn polled(cpu: CpuIndex, now: u64) {
+    if cpu != CpuIndex::BOOT || DIAGNOSTIC_CPU.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+
+    let reports = EXPECT_REPORTS.load(Ordering::Relaxed);
+    let next = match now {
+        999 => {
+            assert_eq!(reports, 0, "reported before 1,000 ticks");
+            1_000
+        }
+        1_000 if CONSOLE_HELD.load(Ordering::Acquire) => {
+            assert_eq!(reports, 0, "output bypassed the console lock");
+            CONSOLE_HELD.store(false, Ordering::Release);
+            arch::nudge(cpu_index(2));
+            join(cpu_index(2));
+            1_001
+        }
+        1_000 | 1_001 => {
+            assert_eq!(reports, 1, "first available diagnostic tick");
+            REPEAT_AT.store(now + 6_000, Ordering::Relaxed);
+            now + 5_999
+        }
+        _ if now + 1 == REPEAT_AT.load(Ordering::Relaxed) => {
+            assert_eq!(reports, 1, "diagnostic repeated before 6,000 ticks");
+            now + 1
+        }
+        7_000 | 7_001 => {
+            assert_eq!(reports, 2, "repeat diagnostic after 6,000 ticks");
+            let peer = DIAGNOSTIC_CPU.swap(0, Ordering::Relaxed);
+            HOLD_ANSWERS.fetch_and(!peer, Ordering::Release);
+            now + 1
+        }
+        _ => panic!("diagnostic repeated before its interval"),
+    };
+    CLOCK.store(next, Ordering::Relaxed);
 }
 
 pub(super) fn at_root(step: RootStep) {
@@ -156,9 +208,8 @@ pub(super) fn at_root(step: RootStep) {
     };
     if PAUSE_LOAD.load(Ordering::Relaxed) == stage {
         AT_LOAD.store(true, Ordering::Release);
-        while PAUSE_LOAD.load(Ordering::Acquire) == stage {
-            core::hint::spin_loop();
-        }
+        arch::nudge(CpuIndex::BOOT);
+        wait_until(|| PAUSE_LOAD.load(Ordering::Acquire) != stage);
     }
 }
 
@@ -176,6 +227,8 @@ pub(crate) fn run_work(cpu: CpuIndex) {
         LOAD | LOAD_PAUSED => {
             // SAFETY: the boot CPU supplies a live root and keeps it live
             // until the secondary has switched back to the kernel root.
+            // Leave IRQs on so the paused load can answer nudges. No handler
+            // switches roots on these idle stacks.
             unsafe { arch::switch_address_space(cpu, argument) };
         }
         READ_ACROSS_UNMAP => {
@@ -184,8 +237,15 @@ pub(crate) fn run_work(cpu: CpuIndex) {
             // every peer has read it.
             assert_eq!(unsafe { word.read_volatile() }, 17);
             READ_OLD.fetch_or(bit(cpu), Ordering::Release);
-            while !READ_REPLACEMENT.load(Ordering::Acquire) {
-                core::hint::spin_loop();
+            arch::nudge(CpuIndex::BOOT);
+            if cpu.get() == 1 {
+                // Keep one active reader to check a cached translation even
+                // on an emulator that drops the TLB when it halts.
+                while !READ_REPLACEMENT.load(Ordering::Acquire) {
+                    core::hint::spin_loop();
+                }
+            } else {
+                wait_until(|| READ_REPLACEMENT.load(Ordering::Acquire));
             }
 
             // SAFETY: the boot CPU has installed the replacement page
@@ -196,6 +256,7 @@ pub(crate) fn run_work(cpu: CpuIndex) {
         LOCK => {
             arch::disable_interrupts();
             READY_TO_LOCK.store(true, Ordering::Release);
+            arch::nudge(CpuIndex::BOOT);
             with_objects(|_, _| ());
             arch::enable_interrupts();
         }
@@ -214,12 +275,18 @@ pub(crate) fn run_work(cpu: CpuIndex) {
         MASK_TIMER => arch::testing::stop_test_timer(),
         UNMASK_TIMER => arch::testing::resume_test_timer(),
         CONFIRM => paging::confirm(argument),
+        HOLD_CONSOLE => crate::console::hold_for_test(|| {
+            CONSOLE_HELD.store(true, Ordering::Release);
+            arch::nudge(CpuIndex::BOOT);
+            wait_until(|| !CONSOLE_HELD.load(Ordering::Acquire));
+        }),
         _ => panic!("no confirmation test command {command}"),
     }
     work.done.store(true, Ordering::Release);
+    arch::nudge(CpuIndex::BOOT);
 }
 
-fn cpu(index: usize) -> CpuIndex {
+fn cpu_index(index: usize) -> CpuIndex {
     CpuIndex::new(index).expect("a test CPU")
 }
 
@@ -237,10 +304,17 @@ fn post(cpu: CpuIndex, command: u8, argument: u64) {
 
 fn join(cpu: CpuIndex) -> u64 {
     let work = WORK.get(cpu);
-    while !work.done.load(Ordering::Acquire) {
-        core::hint::spin_loop();
-    }
+    wait_until(|| work.done.load(Ordering::Acquire));
     work.result.load(Ordering::Relaxed)
+}
+
+fn wait_until(ready: impl Fn() -> bool) {
+    arch::disable_interrupts();
+    while !ready() {
+        arch::enable_interrupts_and_wait();
+        arch::disable_interrupts();
+    }
+    arch::enable_interrupts();
 }
 
 fn work(cpu: CpuIndex, command: u8, argument: u64) -> u64 {
@@ -286,8 +360,8 @@ pub(super) fn run() {
     let kernel = paging::active_root();
     let a = Victim::new(arch::testing::programs::Program::Load);
     let b = Victim::new(arch::testing::programs::Program::Load);
-    let first = cpu(1);
-    let second = cpu(2);
+    let first = cpu_index(1);
+    let second = cpu_index(2);
 
     ACTIVE.store(true, Ordering::Release);
     crate::console::println!("smp-unmap: asking seven peers before reuse");
@@ -297,15 +371,16 @@ pub(super) fn run() {
         work(peer, LOAD, a.space.root);
         post(peer, READ_ACROSS_UNMAP, FREE);
     }
-    while READ_OLD.load(Ordering::Acquire) != 0xfe {
-        core::hint::spin_loop();
-    }
+    wait_until(|| READ_OLD.load(Ordering::Acquire) == 0xfe);
     clear_observations();
     a.space.unmap(FREE);
     observed(0xfe, 1);
     address_space::map_new_object(a.space.id, FREE, RW, replacement)
         .expect("map a different frame");
     READ_REPLACEMENT.store(true, Ordering::Release);
+    for peer in CpuIndex::all().skip(1) {
+        arch::nudge(peer);
+    }
     for peer in CpuIndex::all().skip(1) {
         assert_eq!(join(peer), 29);
         if peer != first {
@@ -318,10 +393,14 @@ pub(super) fn run() {
     work(second, LOAD, b.space.root);
     clear_observations();
     let before = frames();
+    post(second, HOLD_CONSOLE, 0);
+    wait_until(|| CONSOLE_HELD.load(Ordering::Acquire));
     arm_delay(a.space, first, Removal::Unmap);
     a.space.unmap(FREE);
+    CLOCK.store(REAL_CLOCK, Ordering::Relaxed);
     observed(bit(first), 1);
-    assert_eq!(REPORTED.swap(0, Ordering::Relaxed), bit(first));
+    assert_eq!(EXPECT_REPORTS.load(Ordering::Relaxed), 2);
+    crate::console::println!("smp-unmap: diagnostic ticks and busy console passed");
     assert_eq!(frames() + 1, before);
     work(first, UNMASK_TIMER, 0);
 
@@ -350,9 +429,7 @@ pub(super) fn run() {
         AT_LOAD.store(false, Ordering::Relaxed);
         PAUSE_LOAD.store(stage, Ordering::Release);
         post(first, LOAD_PAUSED, to.root);
-        while !AT_LOAD.load(Ordering::Acquire) {
-            core::hint::spin_loop();
-        }
+        wait_until(|| AT_LOAD.load(Ordering::Acquire));
         clear_observations();
         from.unmap(FREE);
         observed(bit(first), 1);
@@ -360,7 +437,12 @@ pub(super) fn run() {
         to.unmap(FREE);
         observed(bit(first), 1);
         PAUSE_LOAD.store(0, Ordering::Release);
+        arch::nudge(first);
         join(first);
+        map_value(from, FREE, 17);
+        clear_observations();
+        from.unmap(FREE);
+        observed(0, 1);
     }
 
     crate::console::println!("smp-unmap: waiting for a CPU spinning with interrupts off");
@@ -393,13 +475,22 @@ pub(super) fn run() {
         .begin_protect((FREE, PAGE), RX)
         .complete(|| ())
         .expect("protect");
+    CLOCK.store(REAL_CLOCK, Ordering::Relaxed);
     observed(bit(second), 1);
-    assert_eq!(REPORTED.swap(0, Ordering::Relaxed), bit(second));
+    assert_eq!(EXPECT_REPORTS.load(Ordering::Relaxed), 2);
     assert!(
         memory::user_access(a.space.root, FREE)
             .expect("code mapping")
             .executable
     );
+    clear_observations();
+    super::protect(a.space, RX);
+    observed(0, 0);
+
+    clear_observations();
+    super::protect(a.space, Permissions::NONE);
+    observed(bit(second), 1);
+    assert!(memory::user_access(a.space.root, FREE).is_none());
     clear_observations();
     super::protect(a.space, RX);
     observed(0, 0);
@@ -443,15 +534,16 @@ fn arm_delay(space: Space, peer: CpuIndex, removal: Removal) {
     SEEN_HELD.store(0, Ordering::Relaxed);
     HOLD_ANSWERS.store(bit(peer), Ordering::Release);
     CHECK_SPACE.store(space.id.to_raw(), Ordering::Release);
+    DIAGNOSTIC_CPU.store(bit(peer), Ordering::Relaxed);
+    EXPECT_REPORTS.store(0, Ordering::Relaxed);
+    CLOCK.store(0, Ordering::Relaxed);
 }
 
 fn lock_wait(root: u64, holder: CpuIndex, requester: CpuIndex) {
     assert_ne!(paging::active_root(), root);
     with_objects(|_, _| {
         post(holder, LOCK, 0);
-        while !READY_TO_LOCK.load(Ordering::Acquire) {
-            core::hint::spin_loop();
-        }
+        wait_until(|| READY_TO_LOCK.load(Ordering::Acquire));
         post(requester, CONFIRM, root);
         join(requester);
         assert!(!WORK.get(holder).done.load(Ordering::Acquire));

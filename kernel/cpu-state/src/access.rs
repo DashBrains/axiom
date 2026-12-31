@@ -123,20 +123,43 @@ impl Confirmations {
     /// Asks every other CPU that can use the root to drop its translations. The caller
     /// has changed the entries, and drops those of its own CPU itself. `nudge`
     /// interrupts one CPU.
+    ///
+    /// # Panics
+    ///
+    /// If the root is 0 or every ticket has been used.
     pub fn ask(&self, changed: RootOn, mut nudge: impl FnMut(CpuIndex)) -> Request {
         let RootOn { cpu: own, root } = changed;
         assert_root(root);
+        // Pair with the loader's fence. Either this scan sees its root,
+        // or the load of that root sees the entries published by the caller.
         fence(Ordering::SeqCst);
-        let number = self.last.fetch_add(1, Ordering::AcqRel) + 1;
-
         let mut cpus = 0;
         for cpu in CpuIndex::all().filter(|&cpu| cpu != own) {
-            let access = self.cpus.get(cpu);
-            if access.can_use(root) {
-                access.wanted.fetch_max(number, Ordering::Release);
+            if self.cpus.get(cpu).can_use(root) {
                 cpus |= cpu.bit();
-                nudge(cpu);
             }
+        }
+        if cpus == 0 {
+            return Request { number: 0, cpus };
+        }
+
+        // A newer ticket covers older changes. Refuse exhaustion before
+        // publishing a ticket that a CPU could mistake for an old request.
+        let Ok(previous) = self
+            .last
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |number| {
+                number.checked_add(1)
+            })
+        else {
+            panic!("access confirmation tickets exhausted");
+        };
+        let number = previous + 1;
+        for cpu in CpuIndex::all().filter(|cpu| cpus & cpu.bit() != 0) {
+            self.cpus
+                .get(cpu)
+                .wanted
+                .fetch_max(number, Ordering::Release);
+            nudge(cpu);
         }
         Request { number, cpus }
     }
@@ -183,5 +206,39 @@ impl Confirmations {
     pub(crate) fn has_confirmed_all(&self, cpu: CpuIndex) -> bool {
         let access = self.cpus.get(cpu);
         access.wanted.load(Ordering::Acquire) == access.done.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tickets {
+    use super::*;
+
+    #[test]
+    fn an_empty_scan_leaves_the_ticket_alone() {
+        let all = Confirmations::new();
+        all.last.store(17, Ordering::Relaxed);
+        let own = RootOn {
+            cpu: CpuIndex::BOOT,
+            root: 0x1000,
+        };
+        let request = all.ask(own, |_| panic!("no peers use this root"));
+        assert!(all.waited_for(request).next().is_none());
+        assert_eq!(all.last.load(Ordering::Relaxed), 17);
+    }
+
+    #[test]
+    #[should_panic(expected = "tickets exhausted")]
+    fn a_ticket_cannot_wrap() {
+        let all = Confirmations::new();
+        let root = 0x1000;
+        let own = RootOn {
+            cpu: CpuIndex::BOOT,
+            root,
+        };
+        let peer = CpuIndex::new(1).expect("a second CPU");
+        all.load_root(RootOn { cpu: peer, root }, || ());
+        all.last.store(u64::MAX, Ordering::Relaxed);
+        let request = all.ask(own, |_| panic!("a wrapped ticket must not be sent"));
+        assert_eq!(all.waited_for(request).count(), 1);
     }
 }

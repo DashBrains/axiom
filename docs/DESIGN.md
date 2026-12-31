@@ -1266,7 +1266,8 @@ The kernel provides controlled mechanisms for:
   owner.
 - Granting a device's own I/O ports on x86-64. The kernel opens each checked
   BAR only for its running driver, through the CPU's I/O permission bitmap.
-  Shared or dangerous ports require a mediated kernel call.
+  The grant or withdrawal waits for confirmation from CPUs that can use the
+  driver's address space. Shared or dangerous ports require a mediated kernel call.
 
 The kernel can assign a device today, map its registers for the driver, deliver
 its interrupts, and pin memory for it. When the use ends, it takes the registers

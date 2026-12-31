@@ -530,6 +530,15 @@ fn finish(cpu: CpuIndex, state: u8) -> ! {
                 continue;
             }
         }
+        #[cfg(feature = "test-udev-negative")]
+        {
+            interrupts::disable();
+            if crate::tests::devices::peer::has_work(cpu) {
+                interrupts::enable();
+                crate::tests::devices::peer::run_work(cpu);
+                continue;
+            }
+        }
         interrupts::enable_and_hlt();
         #[cfg(feature = "test-cpu-start")]
         testing::after_idle();
@@ -543,13 +552,6 @@ pub(super) fn count_tick(cpu: CpuIndex) {
 
 pub(super) fn ticks(cpu: CpuIndex) -> u64 {
     row(cpu).ticks.load(Ordering::Relaxed)
-}
-
-#[cfg(feature = "test-smp-unmap")]
-pub(crate) fn advance_test_ticks(ticks: u64) {
-    row(gdt::cpu_index())
-        .ticks
-        .fetch_add(ticks, Ordering::Relaxed);
 }
 
 pub(super) fn boot_apic_id() -> u8 {

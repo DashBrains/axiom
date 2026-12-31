@@ -53,16 +53,22 @@ pub(super) fn run() {
 }
 
 fn confirm_with_lock() {
-    let root = memory::kernel_root().expect("kernel root");
-    let _late = LATE.lock();
-    arch::paging::confirm(root);
+    let root = memory::create_address_space(objects::address_space::NATIVE_LIMITS)
+        .expect("a private root");
+    {
+        let _late = LATE.lock();
+        arch::paging::confirm(root);
+    }
+    memory::destroy_address_space(root).expect("release the root");
 }
 
 fn confirm_without_interrupts() {
-    let root = memory::kernel_root().expect("kernel root");
+    let root = memory::create_address_space(objects::address_space::NATIVE_LIMITS)
+        .expect("a private root");
     arch::disable_interrupts();
     arch::paging::confirm(root);
     arch::enable_interrupts();
+    memory::destroy_address_space(root).expect("release the root");
 }
 
 fn allowed() {

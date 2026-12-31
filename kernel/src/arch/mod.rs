@@ -62,8 +62,6 @@ pub(crate) use self::machine::init;
 /// takes no lock and is right in every handler. Before `init` it is the boot CPU.
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::cpu_index;
-#[cfg(all(target_arch = "x86_64", feature = "test-smp-unmap"))]
-pub(crate) use self::machine::cpu_start::advance_test_ticks;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::cpu_start::nudge;
 #[cfg(all(target_arch = "x86_64", feature = "test-cpu-start-late"))]
@@ -127,8 +125,8 @@ pub(crate) use self::machine::without_interrupts;
 /// that sets the thread pointer. Both belong to the ABI of the architecture.
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::{
-    PortMap, PortRange, replace_ports, revoke_ports, set_kernel_entry_stack, switch_address_space,
-    user,
+    PortRange, PortRanges, invalidate_ports, mark_ports_dirty, port_refresh_pending, ports_enabled,
+    ports_need_refresh, restore_ports, set_kernel_entry_stack, switch_address_space, user,
 };
 
 /// The registers of a user thread that the kernel itself does not use, and its
