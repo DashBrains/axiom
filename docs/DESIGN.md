@@ -1445,7 +1445,9 @@ them. The reports use the fault ports and tickets of [ADR
 builds foreign processes with `int 0x80` forwarding, start reports, and action 3
 on x86-64. ABI 1.25 lets the service copy bytes through the ticket with
 `fault_memory_read` and `fault_memory_write`. The `syscall` entry and
-`fault_stop` remain planned.
+`fault_stop` remain planned. [ADR 0064](adr/0064-forwarding-linux-system-calls.md)
+proposes how the first static programs run and how their results are compared
+with real Linux.
 
 Only an authorized launcher can put a process in Linux mode. Nothing written
 inside an executable file can select it.

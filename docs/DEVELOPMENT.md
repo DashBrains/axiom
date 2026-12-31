@@ -191,8 +191,9 @@ either address space, and invalidation of a ticket during a wait. Mapping change
 settle before an absent-page request or refusal. The case checks refusal scope,
 the end of a waiting sibling, and two siblings copying in opposite directions.
 
-Measured on x86-64 QEMU 11.1.2 for foreign-process paths in `tickets` and
-`tickets-negative` (16,384-byte kernel stack). Debug figures include debug info
+Measured on x86-64 QEMU 11.1.2 for foreign-process paths in `tickets`, at
+revision `85d64cd`, and in `tickets-negative` for the two copies, at revision
+`2a21297` (16,384-byte kernel stack). Debug figures include debug info
 unless noted.
 
 | Path | Debug stack bytes | Release stack bytes |

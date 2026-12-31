@@ -75,7 +75,9 @@ need no second path.
 | `wait` | Waits | Waits | Waits | The result |
 | `handle_info` | Works | Works | Works | Works |
 
-A thread that is still live in an ended process gives `AlreadyExists`, as [below](#failures).
+A thread that is still live in an ended process gives `AlreadyExists`, as [below](#failures), except
+a foreign thread marked to end (for example by action 3 or by ending its process), which returns
+`NotFound` from the hold that marks it.
 
 A handle to a settled process still names its exit record, label, and name. The kernel also
 remembers whether the first thread started, for transfer checks.
@@ -220,7 +222,8 @@ all of them before the next row.
 - `process_install` uses the check of `channel_send`, so a rule about what travels has one place in
   the code. Lent memory is refused, because its guard belongs to the reader of a channel.
 - `thread_start` keeps the rows of ADR 0059. `Busy` for a running native process comes after
-  `NotFound` for a stopped thread and `AlreadyExists` for a live one.
+  `NotFound` for a stopped thread (or a foreign thread marked to end, from the hold that marks it)
+  and `AlreadyExists` for any other live thread.
 - The job and the fault port are checked as handles from the start. So their work later changes no
   result of a request that names neither.
 
