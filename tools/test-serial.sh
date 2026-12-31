@@ -1959,8 +1959,8 @@ check_case() {
             ;;
         linux-stop)
             expect_status "$status_success"
-            expect_lines '^linux-stop: .* ok$' 15
-            expect_lines '^test linux-stop: 15 checks passed$' 1
+            expect_lines '^linux-stop: .* ok$' 16
+            expect_lines '^test linux-stop: 16 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         linux-batch)

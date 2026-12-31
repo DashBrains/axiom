@@ -57,6 +57,7 @@
 //!   [`LifecycleEffect::ReportOutcome`]) fire once, only after settlement,
 //!   confirmation that no guest was created, or [`LifecycleEvent::LauncherLost`].
 
+use alloc::collections::VecDeque;
 use core::fmt;
 use core::num::NonZeroU64;
 
@@ -893,6 +894,24 @@ impl GuestLifecycle {
                 None
             }
         }
+    }
+
+    /// Advances a control event once earlier worker effects have been sent.
+    /// Check the queue and advance the lifecycle under the same lock.
+    /// `Ok(None)` leaves the event pending while control drains the queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same transition errors as [`Self::step`].
+    pub fn step_control(
+        &mut self,
+        event: LifecycleEvent,
+        notices: &VecDeque<LifecycleEffect>,
+    ) -> Result<Option<Effects>, LifecycleError> {
+        if !notices.is_empty() {
+            return Ok(None);
+        }
+        self.step(event).map(Some)
     }
 
     /// Advances the state machine by one [`LifecycleEvent`].

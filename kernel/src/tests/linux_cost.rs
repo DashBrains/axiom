@@ -128,7 +128,7 @@ pub(crate) fn interrupt(ring: u64) {
 
 #[cfg(feature = "test-linux-stop")]
 pub(super) fn print() {
-    use abi::syscall::{CHANNEL_SEND, FAULT_ANSWER, FAULT_RECEIVE, WAIT_SET_WAIT};
+    use abi::syscall::{CHANNEL_CALL, CHANNEL_SEND, FAULT_ANSWER, FAULT_RECEIVE, WAIT_SET_WAIT};
 
     let total = NEXT.load(Ordering::Acquire);
     assert!(
@@ -174,7 +174,7 @@ pub(super) fn print() {
             ("return", _) => returns += 1,
             ("native", FAULT_RECEIVE) => receives += 1,
             ("native", FAULT_ANSWER) => answers += 1,
-            ("native", CHANNEL_SEND) => messages += 1,
+            ("native", CHANNEL_SEND | CHANNEL_CALL) => messages += 1,
             _ => {}
         }
         crate::console::println!("linux-cost {index} {kind} {slot} {value}");
@@ -212,7 +212,7 @@ fn batch_active() -> bool {
 #[cfg(feature = "test-linux-batch")]
 mod batch {
     use super::{AtomicBool, AtomicU32, AtomicU64, GETUID, Kind, Ordering};
-    use abi::syscall::{CHANNEL_SEND, FAULT_ANSWER, FAULT_RECEIVE, WAIT_SET_WAIT};
+    use abi::syscall::{CHANNEL_CALL, CHANNEL_SEND, FAULT_ANSWER, FAULT_RECEIVE, WAIT_SET_WAIT};
     use object_arena::ObjectId;
 
     pub(super) static BATCH: AtomicBool = AtomicBool::new(false);
@@ -265,7 +265,7 @@ mod batch {
             Kind::Native => {
                 NATIVE.fetch_add(1, Ordering::Relaxed);
                 let counter = match value {
-                    CHANNEL_SEND => &MESSAGES,
+                    CHANNEL_SEND | CHANNEL_CALL => &MESSAGES,
                     FAULT_RECEIVE => &RECEIVES,
                     FAULT_ANSWER => &ANSWERS,
                     WAIT_SET_WAIT => &WAITS,

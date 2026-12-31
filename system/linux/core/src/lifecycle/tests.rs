@@ -1238,6 +1238,57 @@ fn pending_hold_joining_cancellation_and_empty_drain() {
 }
 
 #[test]
+fn control_drains_held_notices_before_releasing_a_report() {
+    let mut state = NativeFixture::started().lifecycle;
+    let first = req(1);
+    let second = req(2);
+    for id in [first, second] {
+        let _ = state.step(LifecycleEvent::StopRequested(id)).expect("stop");
+    }
+    let report = make_report(8, ReportKind::Stopped, StopMark::SatisfiesRequest);
+    let held = state
+        .step(LifecycleEvent::ReportReceived(report))
+        .expect("marked report");
+    let mut notices: VecDeque<_> = held.iter().collect();
+
+    let release = LifecycleEvent::ReleaseStop(second);
+    let lost = LifecycleEvent::CancelStop(first);
+    assert_eq!(state.step_control(release, &notices), Ok(None));
+    assert_eq!(
+        notices.pop_front(),
+        Some(LifecycleEffect::StopReply {
+            id: first,
+            outcome: StopOutcome::Held(report.ticket),
+        })
+    );
+    assert_eq!(state.step_control(lost, &notices), Ok(None));
+    assert!(state.has_held_report());
+    assert_eq!(state.ticket_work(), None);
+
+    assert_eq!(
+        notices.pop_front(),
+        Some(LifecycleEffect::StopReply {
+            id: second,
+            outcome: StopOutcome::Held(report.ticket),
+        })
+    );
+    let cancelled = state
+        .step_control(lost, &notices)
+        .expect("lost caller")
+        .expect("notices sent");
+    assert!(cancelled.is_empty());
+    assert!(state.has_held_report());
+    let released = state
+        .step_control(release, &notices)
+        .expect("release")
+        .expect("notices sent");
+    assert!(released.iter().eq([LifecycleEffect::Answer {
+        ticket: report.ticket,
+        action: AnswerAction::Resume,
+    }]));
+}
+
+#[test]
 fn disconnect_cancels_pending_callers_and_releases_a_held_event() {
     for kind in [
         ReportKind::Start,

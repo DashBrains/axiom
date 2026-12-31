@@ -117,7 +117,10 @@ fn launch_guest(
     let mut offer = [0; 3];
     let mut received = [None];
     let offer_result = receive(&channel, (&mut offer, &mut received), deadline);
-    if matches!(run.mode, b"expired-deadline" | b"stop-before-handoff") {
+    if matches!(
+        run.mode,
+        b"expired-deadline" | b"stop-before-handoff" | b"stop-setup-error"
+    ) {
         return match offer_result {
             Err(AxiomError::PeerClosed) => Ok(()),
             Err(error) => Err(error),

@@ -217,6 +217,7 @@ pub(super) fn run_stop() {
         "stop-held-deadline",
         "stop-invalid-control",
         "stop-before-handoff",
+        "stop-setup-error",
     ] {
         let result = match mode {
             "stop-running" | "stop-outside" | "stop-marked" => stop_with_observer(mode.as_bytes()),

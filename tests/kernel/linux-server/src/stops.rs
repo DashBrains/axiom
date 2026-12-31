@@ -1,6 +1,7 @@
 //! Stop requests against the real service with a handler gated on named calls.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use linux_core::calls::{AbortReason, CallOutcome, LinuxCall};
@@ -12,7 +13,7 @@ use linux_server::{
     GuestAccess, Handler, RunOptions, StopClient, StopNotice, StopReply, receive, serve,
     serve_controlled, stop_control,
 };
-use user_runtime::abi::{AxiomError, memory::AddressSpaceInfo};
+use user_runtime::abi::{AxiomError, Rights, memory::AddressSpaceInfo};
 use user_runtime::{Deadline, OwnedHandle, channel_create, channel_send, thread};
 
 use super::{await_signal, signal};
@@ -39,6 +40,23 @@ pub(super) fn run(
     }
 
     let (client, control) = stop_control()?;
+    if mode == b"stop-setup-error" {
+        let reply = client.request(FIRST)?;
+        let (writer, _peer) = channel_create(1, 0)?;
+        let mut filled = Vec::new();
+        loop {
+            match writer.duplicate(Rights::WRITE) {
+                Ok(handle) => filled.push(handle),
+                Err(AxiomError::OutOfMemory) => break,
+                Err(error) => return Err(error),
+            }
+        }
+        let result = serve_controlled(launcher, handler, (options, control));
+        let failed = StopNotice::Reply(StopOutcome::Failed(StopFailure::BeforeHandoff));
+        return check(
+            result == Err(AxiomError::OutOfMemory) && reply.wait(Deadline::PASSED)? == failed,
+        );
+    }
     if mode == b"stop-before-handoff" {
         let reply = client.request(FIRST)?;
         let result = serve_controlled(launcher, handler, (options, control))?;

@@ -2,6 +2,7 @@
 //! with room for both its acknowledgement and a later revocation.
 
 use linux_core::lifecycle::{MAX_STOP_CALLERS, RequestId, StopFailure, StopOutcome, Ticket};
+use user_runtime::abi::channel::QUEUE_MESSAGES;
 use user_runtime::abi::{AxiomError, ObjectKind, Rights};
 use user_runtime::{
     Deadline, MessageTransfer, OwnedHandle, WaitEntry, channel_create, channel_receive,
@@ -68,7 +69,8 @@ impl StopClient {
         channel_send(&self.0, &packet(CANCEL, id.raw()), &mut [])
     }
 
-    /// Releases an acknowledged hold. An early release has no effect.
+    /// Releases a hold after its `Held` reply. The leader ignores a release
+    /// it reads before sending that reply.
     ///
     /// # Errors
     ///
@@ -159,12 +161,27 @@ impl StopControl {
         };
         Ok(command)
     }
+
+    pub(crate) fn reject_queued(&self, reason: StopFailure) {
+        // FIFO bounds the requests queued at teardown even if a writer stays open.
+        for _ in 0..QUEUE_MESSAGES {
+            match self.next() {
+                Ok(Some(StopCommand::Request(_, reply))) => {
+                    let _reply =
+                        send_notice(&reply, StopNotice::Reply(StopOutcome::Failed(reason)));
+                }
+                Ok(Some(StopCommand::Cancel(_) | StopCommand::Release(_)) | None) => {}
+                Err(_) => break,
+            }
+        }
+    }
 }
 
 pub(crate) struct Caller {
     pub id: RequestId,
     pub reply: OwnedHandle,
     pub watch: WaitEntry,
+    pub acknowledged: bool,
 }
 
 pub(crate) struct Stops {

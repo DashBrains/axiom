@@ -9,13 +9,18 @@ threads perform native operations after releasing the lifecycle lock.
 An exit staged before the answer can be confirmed when settlement arrives
 before the answer result.
 
+The leader sends earlier worker notices before advancing a control event.
+It honors release after sending the caller's `Held` reply. Setup failure
+replies `BeforeHandoff` to queued stop requests. The single-call trace and
+the batch counters include both `CHANNEL_SEND` and `CHANNEL_CALL`.
+
 Changed files
 
 - `system/linux/core/` and `system/linux/server/` replace the report
   exchanges with one shared lifecycle, preserve staged exit, and isolate
   malformed commands and caller delivery failures.
 - `tests/kernel/linux-launcher/`, `tests/kernel/linux-server/`, `kernel/`
-  and `tools/` expand `linux-stop` to 15 scenarios and add four
+  and `tools/` expand `linux-stop` to 16 scenarios and add four
   `linux-batch` boots with separate timing and counting. The stop and
   batch cases check resource and wait-registration baselines.
 - The forwarding and stop-control ADRs document the order of stop, answer
@@ -52,6 +57,18 @@ Verification
   allocation tests. Five wrong changes failed their expected assertions
   for exit staging, deferred stop, malformed input, the four-entry guard
   and batch shape. `git diff --check` passed.
+
+Verification after ordering stop notices
+
+- With the same Cargo settings and port, `tools/ci.sh checks` passed.
+  `cargo test -p linux-core` passed 41 unit tests and three allocation tests.
+- On QEMU 11.1.2, `/bin/bash tools/test-serial.sh linux-stop linux-batch`
+  passed in debug and with `--release` on one and four vCPUs. Five additional
+  four-vCPU debug runs of `linux-stop` passed all 16 scenarios. All 25 matrix
+  and repeat boots exited 33. The ordinary forwarding trace recorded four
+  entries and zero messages in all four configurations.
+- Bypassing the notice guard failed the new host regression. Omitting the
+  setup rejection failed `stop-setup-error` in QEMU with exit 35.
 
 ## M43 step 12. Linux service stop controls and forwarding count
 

@@ -18,13 +18,15 @@ The client supplies a unique ID for each active request. Each request
 transfers the write end of its own reply channel. The leader keeps that
 end until the request fails, is cancelled, or the hold ends. The client
 gets one reply for that ID and may get one later revocation. The reply
-channel has room for both messages. Release takes effect once the caller
-has a hold. Cancel also removes a request that is still pending. Closing
-a reply end cancels that ID. The leader drains queued commands before
+channel has room for both messages. A caller waits for `Held` before
+sending release. The leader ignores a release it reads before sending
+`Held` for that caller. Cancel also removes a request that is still
+pending. Closing a reply end cancels that ID. The leader drains queued commands before
 canceling remaining IDs on loss of the control peer. An empty pending
 hold still drains its matching marked report. The leader rejects requests
-already queued at teardown with the handoff or settlement status. A send
-racing that final drain can observe closure before the leader admits it.
+already queued at teardown with the handoff or settlement status. Setup
+failure also rejects queued requests with `BeforeHandoff`. A send racing
+the final drain can observe closure before the leader admits it.
 
 Both ends of the version 1 channel come from the same library build.
 Commands have one operation byte and one little-endian 64-bit ID.
@@ -42,10 +44,15 @@ leader owns the process, stop publication, replies, administrative end
 and settlement. The worker owns the delivered registers and ticket. No
 native call, channel send, wait or handler runs under the lock. A marked
 report holds its event before dispatch. The worker publishes the `Held`
-notices and waits for the callers to release or cancel. The leader sends
-the notices and wakes the worker when the shared phase permits dispatch
-again. An ordinary report runs through classification, dispatch and
-answer without messaging the leader.
+notices and waits for the callers to release or cancel. Before applying
+a lifecycle event, the leader drains earlier worker notices and checks
+under the lock that none arrived since the drain. It sends its own effects
+before draining later worker notices. The worker stays parked between the
+unlock and the send of `Held`. On success the leader records the
+acknowledgement before reading another command. It handles failed sends
+after finishing that batch and wakes the worker once all holds are gone.
+An ordinary report runs through classification, dispatch and answer
+without messaging the leader.
 
 The leader watches guest settlement and worker loss and checks the run
 deadline while the worker handles or answers a report. An outside end

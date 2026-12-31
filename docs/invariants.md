@@ -1355,6 +1355,8 @@ rules.
   - In the single-thread Linux service, the worker owns the delivered ticket.
     The leader requests stops on the verified port and replies to each caller.
     Both update one lifecycle under a lock and perform effects outside it.
+    The leader sends earlier notices before advancing a control event and
+    honors a release after sending that caller's held reply.
     The worker dispatches a held event only after all callers release or cancel.
     Worker loss, a void ticket or guest settlement fails or revokes every
     remaining hold. The native exit reason confirms a staged guest exit even
