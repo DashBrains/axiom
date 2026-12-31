@@ -9,11 +9,14 @@ thread. Before this, only system calls and the timer did both.
 
 If the CPU refuses such a return, only the process ends, and its record has the address at which the thread
 would have gone on. A return to interrupted kernel code is a different instruction, and a fault there still
-stops the kernel. Every entry loads its flags with a constant, because a program can leave AC and DF set.
+stops the kernel. So does an exception at the return to a program that is not about its frame, such as a
+debug trap. Every entry loads its flags with a constant, because a program can leave AC and DF set.
 
 A program can now use the breakpoint instruction. That is a debug fault, and `wait` still shows 13 for it. A
-debug trap and a machine check share a third emergency stack on each CPU. The kernel turns `sysenter`,
-`syscall`, local descriptors, and hardware breakpoints off itself, and no longer relies on the firmware. No
+debug trap and a machine check share a third emergency stack on each CPU. An NMI, a double fault, and a
+machine check report by name also when they interrupt a program, and none of them has a way back to it. The
+kernel now turns machine checks on itself, if the CPU has them. It turns `sysenter`,
+`syscall`, local descriptors, and hardware breakpoints off, and no longer relies on the firmware. No
 system call changed, and the ABI version stays 1.14.
 
 Changed files:
@@ -21,17 +24,19 @@ Changed files:
 - `kernel/src/arch/x86_64/entry.rs` is new. It has the frame, the code of every entry, both returns, the
   first code of a new thread, and the registers that decide how a program can enter the kernel.
 - `kernel/src/arch/x86_64/interrupts.rs` and `user.rs` have the handlers, which take the frame, and the end
-  of a process after a refused return. `gdt.rs` has the third stack. `protection.rs`, `mod.rs`, and
-  `arch/mod.rs` follow.
+  of a process after a refused return. `gdt.rs` has the third stack. `protection.rs` turns machine
+  checks on. `mod.rs` and `arch/mod.rs` follow.
 - `kernel/src/scheduler/mod.rs` leaves the look at the mark of a new thread to the common return.
 - `kernel/src/tests/exceptions.rs` and `arch/x86_64/testing/exceptions.rs` are the new case `exceptions`.
-  `testing/programs.rs` has its programs. `testing.rs`, `local_apic.rs`, `tests/mod.rs`, and
-  `tests/cpu_data.rs` follow.
+  `testing/programs.rs` has its programs. `testing.rs`, `local_apic.rs`, `tests/mod.rs`, and both files of
+  `cpu-data` follow.
+- `kernel/src/process/mod.rs` checks in a debug build that a page fault that may wait runs with interrupts
+  on.
+- `protocols/kernel-abi/src/lib.rs` says at `ExitStatus::Faulted` that a breakpoint has 13.
 - `kernel/src/main.rs`, `kernel/Cargo.toml`, and `tools/check-layout.sh` no longer have the unstable
-  interrupt ABI of the compiler, which nothing uses now. `tools/test-serial.sh` has the case. `Cargo.lock`
-  has version 0.8.0 for `cpu-state` and `user-devicetest`, which it still listed with 0.7.0.
-- ADR 0050, ADR 0062, the invariants, the architecture, the development guide, and the README describe the
-  change.
+  interrupt ABI of the compiler, which nothing uses now. `tools/test-serial.sh` has the case.
+- ADR 0050, ADR 0054, ADR 0062, the invariants, the architecture, the development guide, and the README
+  describe the change.
 
 Decisions:
 
@@ -39,10 +44,16 @@ Decisions:
   than two, and costs a few instructions in an interrupt of the kernel.
 - The return looks at the mark after every interrupt, not only after a tick. One CPU does not need this yet.
 - The kernel also turns `syscall` off, which ADR 0050 took for granted.
-- A page fault at the return to a program stays fatal. It says nothing about the frame, but that the kernel
-  has lost its own stack or descriptors.
+- Only #GP, #NP, and #SS at the return to a program end its process. A page fault there stays fatal. It says
+  nothing about the frame, but that the kernel has lost its own stack or descriptors. A debug trap there is
+  fatal too, because its handler is on an emergency stack, where no thread may stop.
+- The way out on an emergency stack asks for the ring in every build and panics if it is 3. So a later
+  handler cannot switch threads there by mistake.
+- The breakpoint keeps its two names in the shells, `general protection` in `sh` and `Breakpoint` in the
+  kernel shell. `sh` only sees the 13, and the kernel shell would lose what it knows.
 - The look of a debug build at each frame checks its place, the selectors, and the flags that a program
-  cannot change. It accepts an address that is not canonical, because the CPU refuses it.
+  cannot change. It does not look at the place of a frame that stays on an emergency stack. It accepts an
+  address that is not canonical, because the CPU refuses it.
 - No dependency was added.
 
 Measurements under emulation, where the time stamp counter counted instructions (`-icount shift=0`), with
@@ -65,7 +76,8 @@ the least of seven runs. One routine measured both trees:
   160 KiB, which is the third emergency stack for 8 CPUs.
 
 Changed expectations: `cpu-data` expects 24 emergency stacks instead of 16, because each of the 8 CPUs has a
-third one. A breakpoint of a program is now named `Breakpoint` in the report of the kernel shell.
+third one. It also expects that machine checks are on, after its hook has turned them off. A breakpoint of a
+program is now named `Breakpoint` in the report of the kernel shell.
 
 Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 
@@ -75,20 +87,29 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 - `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
   `cargo deny check`, `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel,
   and `tools/check-programs.sh` passed.
-- These cases passed in debug: `exceptions` (30 checks in the first of four boots), `user-negative`,
+- These cases passed in debug: `exceptions` (32 checks in the first of nine boots), `user-negative`,
   `cpu-data`, `smp-ipc`, `smp-lock`, `sched`, `fpu-preempt`, `threads`, `threads-negative`, `stop`,
   `delegate-end`, `process`, `userland`, `shell`, `tls`, `abi-version`, `breakpoint`, `panic`, `page-fault`,
   `double-fault`, `bad-root`, `framebuffer-panic`, `heap-oom`, `fault-wait`, `apic`, `apic-pit`,
   `apic-no-reference`, `apic-no-acpi`, `timer`, `boot`, `user`, and `spawn`.
 - `exceptions`, `user-negative`, `sched`, `fpu-preempt`, `stop`, `cpu-data`, and `boot` passed in release.
-- No library with host tests changed, so none of these tests ran. `tools/notices.sh`, Miri, the ARM64 cases,
-  and the other QEMU cases were not run here. Hosted CI runs them on Ubuntu 24.04.
+- `exceptions` also passed with QEMU 8.2.2 and its firmware in an Ubuntu 24.04 container, with the debug
+  image and the release image from macOS. That version takes `int1` for an invalid instruction, and raises a
+  page fault instead of #GP after a return to an address that is not canonical. The case accepts exactly
+  these two records beside those of newer versions.
+- `cargo test -p abi` passed. No other library with host tests changed. `tools/notices.sh`, Miri, the
+  ARM64 cases, and the other QEMU cases were not run here. Hosted CI runs them on Ubuntu 24.04.
 
 Limits:
 
 - QEMU does not show some of this: `sysenter` on an Intel CPU, a saved address that is not canonical, SMAP,
   and a trap after `mov ss`. ADR 0050 has the list for real machines.
 - An NMI in the first instructions of a system call is raised by `int 2` in the test, not by hardware.
+- The NMI, the machine check, and the double fault of a running program come from a gate that the test has
+  changed. The CPU stores the same frame, but no hardware event has been seen.
+- No case has a page fault at the return to a program.
+- The check that a waiting page fault runs with interrupts on is only in debug builds.
+- The two shells name a breakpoint of a program differently, as described above.
 - The case has no fault for an alignment check, a missing FPU, or an SSE exception. Emulation does not raise
   all of them, and their code is the same as for the others.
 - There are no fault ports yet, so every fault still ends its process.

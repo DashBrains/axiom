@@ -500,22 +500,24 @@ These rules bind the kernel. "3A" and "2" are volumes of Intel's manual, version
 
 | | Rule | Source | State |
 | --- | --- | --- | --- |
-| E1 | **Every entry from ring 3 saves all general registers in one frame, and one path returns there.** A nudge or a device interrupt can be the entry that makes the report. In debug builds the common code checks that the frame lies in the kernel stack of the running thread. | | Built. An entry from ring 0 has the same frame. Entries from both rings share their code until the way back, so there is one form to check. |
+| E1 | **Every entry from ring 3 saves all general registers in one frame, and one path returns there.** A nudge or a device interrupt can be the entry that makes the report. In debug builds the common code checks that the frame lies in the kernel stack of the running thread. An NMI, a double fault, and a machine check are the exceptions. Their frame stays on an emergency stack (E9), and they never go back to ring 3. | | Built. An entry from ring 0 has the same frame. Entries from both rings share their code until the way back, so there is one form to check. |
 | E2 | Every entry, **from any ring**, clears AC and DF before ordinary kernel code, because it can interrupt a stub that has not done so yet. The stub loads the flags with the constant 2 by `popfq`. Gates clear TF, NT, and RF, and neither of these two. `clac` raises `#UD` on a CPU without SMAP. Every gate is an interrupt gate, also that of `int 0x80`. Common code turns interrupts on again for a call and for a fault that may wait. | 3A 7.12.1.3; 2 `CLAC` | Built. A call and a page fault turn interrupts on. AC does no harm until SMAP is on. |
 | E3 | The mask for `syscall` clears TF, IF, DF, IOPL, NT, RF, and AC. `syscall` clears only what the mask names, and `iretq` with NT set faults. `IA32_STAR` names the kernel's code segment, whose data segment follows it in the GDT. Its field for `sysretq` is 0. | 2 `SYSCALL`, `IRET` | Not built. The function of E7 turns `syscall` off (`EFER.SCE` is 0), so the kernel does not rely on the firmware for that. |
 | E4 | The kernel returns with `iretq`, never with `sysretq`. On Intel CPUs `sysretq` to an address that is not canonical faults in the kernel with the stack pointer of the user. | 3A 6.8.8; [Xen advisory 7](https://xenbits.xen.org/xsa/advisory-7.html) | Holds |
-| E5 | All returns to ring 3, also the first one of a thread, use one `iretq`, and returns to ring 0 another one. A fault of the first ends the process with reason 2, also a foreign one, because its frame cannot be trusted. The handler knows its address. A fault of the second stays fatal. | 2 `IRET` | Built, see [below](#a-return-that-the-cpu-refuses). A new thread takes the same way after the last step of the switch to it. |
+| E5 | All returns to ring 3, also the first one of a thread, use one `iretq`, and returns to ring 0 another one. A `#GP`, `#NP`, or `#SS` of the first ends the process with reason 2, also a foreign one, because its frame cannot be trusted. The handler knows its address. Any other exception of the first, and every one of the second, stays fatal. | 2 `IRET` | Built, see [below](#a-return-that-the-cpu-refuses). A new thread takes the same way after the last step of the switch to it. |
 | E6 | The last page below the canonical end stays unmapped. A trap instruction there would save such an address. | 3A 6.8.8 | Holds, because the range is smaller |
 | E7 | Each CPU sets `IA32_SYSENTER_CS` to 0, loads a null selector with `lldt`, and clears `DR7`. `sysenter` then faults on Intel. In 64-bit mode it is always invalid on AMD. | 2 `SYSENTER`, `LLDT` | Built, in `entry::set_registers`. |
 | E8 | The breakpoint gate can be used from ring 3, and its handler looks at where it came from. | 3A 7.12.1.2 | Built. The fault has the class debug. The old `wait` shows 13, as it did when the gate refused ring 3. |
 | E9 | An NMI, a double fault, a debug trap, and a machine check have stacks that do not depend on `rsp`, because the first instructions of the `syscall` entry run on the stack of the user. | 3A 6.8.8, 7.14.5 | Built |
-| E10 | A handler on such a stack never waits. A debug trap from ring 3 copies its frame to the kernel stack of the thread first. One from ring 0 is fatal. | 3A 7.14.5 | Built |
+| E10 | A handler on such a stack never waits. A debug trap from ring 3 copies its frame to the kernel stack of the thread first. One from ring 0 is fatal, also at the `iretq` of E5. The three others have a way out that leads only to ring 0. A return to ring 3 there is a panic. | 3A 7.14.5 | Built |
 | E11 | No 32-bit code segment exists. So `syscall` never uses its second entry address. | 3A 6.8.8 | Holds |
 | E12 | **The look at the mark and at the request is the last thing before the return.** Interrupts are off, and the work on the ports of [ADR 0062](0062-several-cpus.md#direct-ports) is over. From the look to `iretq` the CPU takes no lock and answers no other CPU. Otherwise it could confirm a stop there and still go back to the program. If it finds something, the return begins again afterward. | | Built for the mark, at the return from every entry. There is no request and no work on ports yet. |
 
 E9 needs one more stack of 20 KiB for each CPU beside the two of ADR 0062. The debug trap and the
 machine check share it, which is safe because the handler of a machine check never returns. The kernel
-does not turn machine checks on, so the gate only names one that comes.
+turns machine checks on (`CR4.MCE`) on each CPU that has them, because the firmware does so only on the
+first one. It recovers from none, so the gate only names one that comes. With them off, the CPU would shut
+down without a report.
 
 ### A return that the CPU refuses
 
@@ -524,7 +526,9 @@ takes the address of the user from the frame that the CPU has refused, which sti
 the stack of the thread. The record of the fault gets this address, and never one of the kernel. The
 thread cannot go back, so it stops in the handler, by the same look at its mark.
 
-- A page fault there is fatal. The frame lies in mapped kernel memory and the descriptors in the GDT, so
+- Only `#GP`, `#NP`, and `#SS` say that the CPU has refused the frame. They have no emergency stack, so the
+  thread can stop there. Every other exception is fatal.
+- So a page fault there is fatal. The frame lies in mapped kernel memory and the descriptors in the GDT, so
   such a fault means that the kernel has lost one of them.
 - Some CPUs load an address that is not canonical and fault at the next instruction. That is a fault of
   ring 3 with the same result.
@@ -564,7 +568,7 @@ below.
 | --- | --- |
 | The entry cases with SMAP on | The default CPU has no SMAP. |
 | `mov ss` before each trap instruction, with TF set | [Older versions](https://patchew.org/QEMU/20240525113332.1404158-1-pbonzini@redhat.com/20240525113332.1404158-4-pbonzini@redhat.com) take a single step there, still in ring 3 and before the trap instruction. CPUs do not. |
-| A jump, a return, and a stack access to an address that is not canonical, and a resume without a change afterward | QEMU raises [another vector](https://gitlab.com/qemu-project/qemu/-/work_items/4205) for the stack. AMD may save such an address, and then `iretq` can fault. |
+| A jump, a return, and a stack access to an address that is not canonical, and a resume without a change afterward | QEMU raises [another vector](https://gitlab.com/qemu-project/qemu/-/work_items/4205) for the stack, and older versions a page fault for a return. AMD may save such an address, and then `iretq` can fault. |
 | `sysenter`, and `gs` and `fs` after a program loads a null selector | Intel and AMD raise different faults, and AMD can keep the base. |
 | An NMI while the stub has the user's stack | Tests cannot place one there. For `int 0x80`, whose stub has the kernel's stack, `int 2` stands in for one before the first instruction. |
 | A stop, an answer, and a copy on four CPUs | The order of memory accesses is stricter than on a CPU. |
