@@ -109,6 +109,7 @@ readonly x86_session_table=(
     'stop|self|batch|peer|fat|-|a thread stops from every wait and from the middle of a change, and leaves nothing'
     'last-close|self|batch|-|fat|-|the close of the last handle returns when the process and all that went with it are gone'
     'delegate-end|self|batch|-|fat|-|process teardown, ended address spaces, and changes and waits in another process'
+    'delegate-spawn|self|batch|-|fat|-|a ring-3 loader, start records, and cleanup after interrupted creation'
     'delegate-negative|self|batch|-|fat|-|delegated process refusals, resource limits, and creation through the runtime'
     'limits|self|batch|-|fat|-|programs use 256 handles each and all 1,024 objects, and the heap has no room for a process'
     'fault-wait|self|batch|-|fat|-|a program that touches an unfinished change waits, or faults at once'
@@ -1846,13 +1847,14 @@ check_case() {
             expect_lines "^test $session: $message_checks checks passed$" 1
             expect_lines 'KERNEL PANIC' 0
             ;;
-        stop | last-close | delegate-end | delegate-negative | limits | fault-wait | threads | threads-negative | thread-program | tls | futex | waitset | timers)
+        stop | last-close | delegate-end | delegate-negative | delegate-spawn | limits | fault-wait | threads | threads-negative | thread-program | tls | futex | waitset | timers)
             local stop_checks=0
             case "$session" in
                 stop) stop_checks=137 ;;
                 last-close) stop_checks=22 ;;
                 delegate-end) stop_checks=193 ;;
                 delegate-negative) stop_checks=160 ;;
+                delegate-spawn) stop_checks=16 ;;
                 limits) stop_checks=42 ;;
                 fault-wait) stop_checks=31 ;;
                 threads) stop_checks=159 ;;

@@ -197,13 +197,16 @@ program names every right. The object arena tracks references and releases
 resources on last close. Closing one handle
 leaves other valid references intact.
 
-A child receives only its listed grants. Its read-only process handle lets the parent wait for it.
-Closing the last handle or destroying the parent ends the child and releases its resources. When
+A child receives only its listed grants. The read-only process handle from `spawn` lets its
+parent wait. For a child of `spawn`, closing the last handle or destroying the parent ends
+the child and releases its resources. When
 `close` returns, the child is gone, and so is every process that only the child kept alive.
-Programs have one argument byte string and up to four positional grants. The ABI fixes the stack
-size and program page budget. Only the kernel loads programs. [Delegated process
-control](adr/0063-delegated-process-control.md) has the design of calls with which a program builds
-another one. None of them exists yet.
+With `spawn`, programs have one argument byte string and up to four positional grants.
+The ABI fixes the stack size and program page budget. A program can also use
+`system/process/process-builder` to check an ELF image, create a stopped process,
+map its segments, install grants, and start it. The kernel and the builder share
+the ELF policy. [Delegated process control](adr/0063-delegated-process-control.md)
+describes the calls and the lifetime of a created process.
 
 A program that says `extern crate alloc` uses the heap of `runtime/native`. The heap
 starts empty and gets its memory in segments. Each segment is a memory object that
@@ -232,10 +235,11 @@ mutex, and callers check their predicate again after every return.
 | Failure | A start fails with `OutOfMemory` without a free thread, handle slot, object, range, or address. The closure is dropped, and nothing of the thread stays. If only the heap has no memory for the closure or its value, the program ends as for every other allocation. |
 | End of the program | A panic, an `exit`, and a fault in one thread end the program, and so does the return of its first function. Nothing of the other threads is dropped. |
 
-**A new program** finds its handles and its arguments in a start record at the top of its
-stack, and the address of the record in `rsi`. The kernel writes it with `abi::start`, and
-`runtime/native` reads it with the same module before any code of the program runs. ABI 1.16 adds
-this. A program of version 1.0 finds them in its registers instead. Programs of 1.1 to 1.15 did so too,
+**A new program** finds its handles and its arguments in a start record, with the
+record's address in `rsi`. The kernel and the builder use `abi::start` to write it.
+`spawn` puts its record at the top of the stack. The builder puts records
+of up to 384 bytes there and uses a read-only mapping for larger records. `runtime/native`
+reads the record before calling the program's main function. ABI 1.16 adds this. A program of version 1.0 finds them in its registers instead. Programs of 1.1 to 1.15 did so too,
 and this kernel refuses them. The version in its note decides, for `spawn`, for the
 services, and for the shell. [What a program finds at its
 start](adr/0063-delegated-process-control.md#what-a-program-finds-at-its-start) has the format.
@@ -542,7 +546,9 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   reader, and model. `tests/write_fuzz.rs` changes damaged volumes through the
   exported calls, on a device that checks each write.
   `tools/mkext4/` generates ext4 test images on the host.
-  `system/process/` owns `elf-check` and `initramfs`.
+  `system/process/` owns `elf-check`, `initramfs`, and `process-builder`.
+  The builder loads an ELF byte slice through the native runtime and returns a
+  process handle. Kernel starts still use the kernel loader.
   `system/device-manager/pci` owns PCI enumeration, the measurement of BARs,
   the validation and programming of message capabilities, the steps of a
   confirmed reset, and the checks before a function, its registers, or its

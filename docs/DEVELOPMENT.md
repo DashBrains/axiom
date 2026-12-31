@@ -160,6 +160,15 @@ and closed waits, process teardown with 31 stopped threads, and delivery
 across changes of a mapping. It can advance the reaper one step at a time
 to check the order of turns without concurrent CPUs.
 
+Run `tools/test-serial.sh delegate-spawn` to exercise the process builder.
+The creator loads an archive image from a memory object with no file or directory
+handle. Its child reports the exact grants. The case compares the same program's
+initial registers and record through `spawn` and the builder, checks a record
+that spans 64 KiB, and ends the creator after each call and between groups of a
+source mapping. It checks that an opted-in running child can still answer a third
+process. `cargo test -p process-builder` checks the ELF plan, validation order,
+and how the record fits in memory.
+
 ### Wide address-space checks
 
 Run `tools/test-serial.sh mem-negative delegate-end smp-unmap` to check
@@ -617,7 +626,8 @@ These notes cover the implementation through 0.8.0. The
   Only the mapping code writes user page-table entries, because the table of ranges
   must agree with them.
 - A program finds its grants and arguments in the start record, whose address is in `rsi`.
-  `process/start.rs` writes it, and `Start` in the runtime reads it. Programs of version 1.0
+  The kernel's `process/start.rs` and `process-builder` both use `abi::start` to write it.
+  `Start` in the runtime reads it. Programs of version 1.0
   get grants in `rdi`, `rsi`, `rdx`, and `rcx`, and argument bytes through `r8` and `r9`. The small
   test programs inside a test kernel have no note and no record. `process::configure` gives them
   the registers that their case names. The shells use slot 0 for console and slot 1 for the base

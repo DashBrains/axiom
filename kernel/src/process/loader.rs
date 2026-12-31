@@ -15,10 +15,10 @@
 
 use alloc::vec::Vec;
 
-use abi::memory::Permissions as MappingPermissions;
 use abi::process::{MAX_PROGRAM_BYTES, NETWORK_SLOT, Name, SERVICES_SLOT};
-use abi::{AxiomError, Handle, Rights, user, version};
-use elf_check::{ElfError, LoadPlan, Permissions, Policy, Segment};
+use abi::{AxiomError, Handle, Rights, user};
+pub(crate) use elf_check::program_policy as policy;
+use elf_check::{ElfError, LoadPlan, Segment};
 use initramfs::{Archive, ArchiveError};
 use object_arena::ObjectId;
 use spin::Once;
@@ -31,13 +31,9 @@ use crate::objects::{self, address_space};
 #[cfg(feature = "qemu-test")]
 use crate::process::UserReturn;
 use crate::process::services::Service;
-use crate::process::usermode;
 #[cfg(feature = "qemu-test")]
 use crate::process::usermode::UserContext;
 use crate::process::{self, GrantSource, NewProcess, ProgramImage};
-
-/// Largest number of pages a program's segments may use.
-pub(crate) const MAX_PROGRAM_PAGES: u64 = abi::process::MAX_PROGRAM_PAGES;
 
 /// Validates a program against [`policy`]. A program built for another ABI
 /// version is reported on the console with both versions, because the caller
@@ -88,19 +84,6 @@ pub(crate) fn ramdisk() -> Option<&'static [u8]> {
 #[cfg(feature = "qemu-test")]
 pub(crate) fn boot_program(name: &str) -> Option<&'static [u8]> {
     Archive::parse(ramdisk()?).ok()?.get(name)
-}
-
-/// Where programs may be loaded (the user window, except the stack and its
-/// guard page), and the ABI version this kernel serves. The host packer (`mkinitramfs`) applies the same policy.
-pub(crate) fn policy() -> Policy<'static> {
-    static RESERVED: [(u64, u64); 1] = [usermode::STACK_REGION];
-    Policy {
-        kernel_abi: version::CURRENT,
-        window_start: user::WINDOW_START,
-        window_end: user::WINDOW_END,
-        reserved: &RESERVED,
-        max_pages: MAX_PROGRAM_PAGES,
-    }
 }
 
 /// What `install` did.
@@ -318,17 +301,9 @@ pub(crate) fn map_segments(
 }
 
 fn map_segment(space: ObjectId, image: &[u8], segment: &Segment) -> Result<(), LoadError> {
-    let permissions = match segment.permissions {
-        Permissions::ReadExecute => MappingPermissions::READ_EXECUTE,
-        Permissions::Read => MappingPermissions::READ,
-        Permissions::ReadWrite => MappingPermissions::READ_WRITE,
-    };
+    let permissions = segment.permissions.mapping();
     let (first, end) = segment.pages();
-    let file_end = segment.file_offset + segment.filesz;
-    // `elf-check` found the file bytes inside the image and inside the pages.
-    let bytes = image
-        .get(to_usize(segment.file_offset)..to_usize(file_end))
-        .ok_or(AxiomError::InvalidImage)?;
+    let bytes = segment.file_bytes(image).ok_or(AxiomError::InvalidImage)?;
 
     let mut pages = Pages::new((end - first) / user::PAGE_SIZE).map_err(AxiomError::from)?;
     pages

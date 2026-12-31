@@ -156,7 +156,9 @@ address-space handles. Before starting the first thread, the creator maps
 code and a stack and can use `process_install` to move or copy up to eight
 handles at a time. `process_end` requests an end, and `process_exit_info`
 reads the reason after teardown. Run `tools/test-serial.sh delegate-end delegate-negative`
-to check the lifetime rules and create a child through the runtime.
+to check the lifetime rules and create a child through the runtime. The
+`process-builder` library loads an ELF byte slice, installs grants, and starts
+the child. Run `tools/test-serial.sh delegate-spawn` to exercise it.
 
 On x86-64, `device_ports` opens a checked I/O BAR for its running driver.
 A process with the serial input grant can hold the receiver through an interrupt
@@ -383,6 +385,7 @@ Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 | `process` | 50 spawn/wait/destroy cycles (clean exit, fault, rejected image) leave frames in use, user pages, address spaces, objects, handles, and ring-0 stacks at baseline; shared kernel half, separate user frames, stale handles and ids, spawn rights | 33 |
 | `delegate-end` | Process teardown, waits, the first exit reason, last close, and changes in other address spaces | 33 |
 | `delegate-negative` | Delegated process rights, validation order, process limit, fault names, and a runtime-built child | 33 |
+| `delegate-spawn` | A ring-3 loader starts an archive image with explicit grants, matches the register and record layout of `spawn`, and releases resources when the creator ends | 33 |
 | `handles` | `duplicate` (subset, no escalation, needs `DUPLICATE`, unknown bits), `close` (then double close and write fail), and `yield` from ring 3; references back to baseline | 33 |
 | `sched` | A spinning program does not freeze the kernel (a kernel task keeps being polled, the ELF program runs beside it); two spinners are both charged ticks and both finish; a sleeper beside a spinner is switched in at most 3 times; `read` validation; programs that calculate with SSE and x87 finish; AVX, `xgetbv`, and `rdfsbase` → #UD contained; kills of runnable and blocked threads and every exit return counts to baseline | 33 |
 | `fpu-preempt` | Two boots, on the default CPU and on `-cpu max`, 10 checks each. Programs load a pattern into all x87 and XMM registers and both control registers, and compare it while the kernel switches each of them in 50 times: two programs side by side, and one beside the kernel thread, whose saved registers are checked as well; a program finds its registers unchanged after a `sleep` and after a `yield`, with another program run in between; a program in a used slot starts in the initial state; a pending x87 error ends only the program that caused it; segment selectors and bases do not reach the next program, also when one program is switched directly to another; AVX, `xgetbv`, and `rdfsbase` are contained; the control registers have their settings; counts at baseline | 33, then 33 |

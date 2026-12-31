@@ -484,6 +484,7 @@ pub(super) fn turns_until(mut done: impl FnMut() -> bool) -> bool {
 /// too long.
 #[cfg(any(
     feature = "test-delegate-end",
+    feature = "test-delegate-spawn",
     feature = "test-futex",
     feature = "test-last-close",
     feature = "test-smp-files",

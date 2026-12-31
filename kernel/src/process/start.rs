@@ -12,8 +12,7 @@ use abi::{AxiomError, Handle};
 use crate::arch::paging::UserAddress;
 use crate::memory;
 
-/// Room for the longest record of `spawn`: the header, both items, each grant, and one
-/// argument between its length and its zero byte.
+/// Largest record that `spawn` writes, including both item headers and one string.
 const RECORD_BYTES: usize = start::HEADER_SIZE
     + 2 * start::ITEM_SIZE
     + MAX_GRANTS * start::HANDLE_ENTRY_SIZE

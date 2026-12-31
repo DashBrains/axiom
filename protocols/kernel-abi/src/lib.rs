@@ -1233,6 +1233,18 @@ pub mod process {
     /// The guard page and the stack: no program segment may touch it.
     pub const STACK_REGION: (u64, u64) =
         (STACK_TOP - (STACK_PAGES + 1) * user::PAGE_SIZE, STACK_TOP);
+    /// First mapped byte of the stack, immediately above its guard.
+    pub const STACK_BOTTOM: u64 = STACK_REGION.0 + user::PAGE_SIZE;
+
+    /// Initial 16-byte-aligned stack pointer with room for a block of
+    /// `length` bytes above it and some stack below it.
+    pub fn stack_pointer(length: u64) -> Option<u64> {
+        length
+            .checked_next_multiple_of(16)
+            .and_then(|length| STACK_TOP.checked_sub(length))
+            .filter(|&pointer| pointer > STACK_BOTTOM)
+    }
+
     /// Most pages a program's segments may use in total: 480 KiB, room for
     /// `fetch` with P-384, RSA, and the public trust anchors (114 pages).
     /// 120, not 128, keeps the largest program file below the RAM file
@@ -1901,6 +1913,23 @@ mod tests {
             Rights::READ | Rights::WRITE | Rights::DUPLICATE | Rights::TRANSFER
         );
         assert!(!fs::OPEN_RIGHTS.contains(Rights::ADMIN));
+    }
+
+    #[test]
+    fn initial_stack_pointer_keeps_space_below_the_record() {
+        use process::{STACK_BOTTOM, STACK_TOP, stack_pointer};
+
+        let stack = STACK_TOP - STACK_BOTTOM;
+        for (bytes, expected) in [
+            (0, Some(STACK_TOP)),
+            (1, Some(STACK_TOP - 16)),
+            (373, Some(STACK_TOP - 384)),
+            (stack - 16, Some(STACK_BOTTOM + 16)),
+            (stack - 15, None),
+            (u64::MAX, None),
+        ] {
+            assert_eq!(stack_pointer(bytes), expected);
+        }
     }
 
     #[test]
