@@ -11,9 +11,9 @@ probe. The probe checks that a write from unmapped memory returns
 Changed files
 
 - `system/linux/server/` adds the handoff, lifecycle control, fault-port
-  worker, ticket copies and native VM adapter. Its probe binary uses the
-  core dispatcher and records initial ELF, stack and guard mappings in
-  the VM ledger.
+  worker, ticket copies and native VM adapter. `tests/kernel/linux-server/`
+  owns the probe binary and fixture. The probe uses the core dispatcher and
+  records initial ELF, stack and guard mappings in the VM ledger.
 - `tests/kernel/linux-launcher/` adds the program-file reader, start
   planner integration, mapping and handoff. It uses the shared recipe
   for the executable path, arguments and environment. The kernel test
@@ -38,22 +38,25 @@ Decisions and limits
   exposes a process label.
 - The service builds its read-only tree from the same recipe and captures
   both output streams. The BusyBox comparison is unstarted. Native stop
-  requests need `fault_stop`. The tested deadline covers handoff.
-  A deadline during an in-flight operation returns a
-  transport error and service teardown closes the fault port.
-- The test launcher and service each run one guest. After a worker dies
-  without returning, the native runtime retains its stack until the
-  service process exits. The supervisor verifies baseline resource
-  counts after that exit.
-- On QEMU 11.1.2, release, one x86-64 CPU and TCG with
-  `-icount shift=0,sleep=off`, one run counted 248,469 instructions
+  requests need `fault_stop`. An administrative deadline ends the guest
+  during handoff or an in-flight operation. Control receives a pending
+  worker result before settling the run. Setup or transport errors take
+  the same cleanup path as successful runs.
+- Control keeps the sole receiver handle open through worker join. An
+  unexpected worker return is reported as worker loss. Malformed offers are drained and
+  each transferred process with settlement rights is ended and observed.
+  The kernel checks that control waits for worker return. It compares
+  frame, thread, heap, object and handle counts after a warmup and 20
+  more runs inside one live service and launcher.
+- Before these cleanup changes, a release run on QEMU 11.1.2 with one
+  x86-64 CPU and TCG with `-icount shift=0,sleep=off` counted 248,469 instructions
   from the native thread-start trap to guest entry. A six-byte write
   took 103,195 instructions from the Linux trap to the resumed
   instruction. The counts include Axiom's kernel and native service.
   The release test service was 153,488 bytes and 38 load pages. The
   launcher was 73,136 bytes and 18 load pages.
 
-Verification
+Initial verification
 
 - `tools/ci.sh checks` passed format, layout, ShellCheck, Cargo metadata
   and dependency checks, workspace and per-case Clippy, program and
@@ -65,6 +68,19 @@ Verification
 - Eleven deliberate failures in a temporary copy caused their expected
   QEMU assertions to fail. The copy was removed. `git diff --check`
   passed.
+
+Cleanup and deadline verification
+
+- `/bin/bash tools/ci.sh checks` passed, including per-case Clippy,
+  host tests and release-image checks.
+- `AXIOM_NET_PORT=50121 /bin/bash tools/test-serial.sh linux-probe tickets tickets-negative delegate-spawn`
+  passed on QEMU 11.1.2 in debug and with `--release`. The debug
+  `linux-probe` also passed on QEMU 8.2.2. Both emulators ran the probe's
+  34 checks on one vCPU and matched its reference frames.
+- Twenty-four deliberate faults in a temporary source copy triggered
+  their expected QEMU assertions. These included dropped process handles
+  during rejection, premature receiver closure and worker detachment.
+  `git diff --check` passed.
 
 ## M43 Linux compatibility, step 4
 

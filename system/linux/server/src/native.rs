@@ -3,13 +3,10 @@ use linux_core::lifecycle::Ticket;
 use linux_core::memory::{
     GuestAddr, MaxPermissions, NativePermissions, PageSpan, VmEffect, VmExecError, VmExecutor,
 };
-use user_runtime::abi::conditions::Conditions;
+use user_runtime::abi::AxiomError;
 use user_runtime::abi::memory::{AddressSpaceInfo, MapRequest};
-use user_runtime::abi::{AxiomError, Handle};
 use user_runtime::memory::{self, AddressSpace, Afterward};
-use user_runtime::{
-    Deadline, FaultAddress, OwnedHandle, fault_memory_read, fault_memory_write, object_wait,
-};
+use user_runtime::{FaultAddress, OwnedHandle, fault_memory_read, fault_memory_write};
 
 /// Native implementation of the core guest-copy interface for one ticket.
 pub struct TicketMemory<'a> {
@@ -62,7 +59,6 @@ fn copy_error(error: AxiomError) -> GuestCopyError {
 /// Carries out memory ledger effects in the guest address space.
 pub struct NativeVm {
     pub(crate) space: AddressSpace,
-    pub(crate) process: Handle,
 }
 
 enum Placement {
@@ -70,12 +66,19 @@ enum Placement {
     Reserved,
 }
 
+struct Mapping {
+    span: PageSpan,
+    permissions: NativePermissions,
+    maximum: MaxPermissions,
+}
+
 impl NativeVm {
-    fn map(
-        &self,
-        (span, permissions, maximum): (PageSpan, NativePermissions, MaxPermissions),
-        placement: Placement,
-    ) -> Result<(), AxiomError> {
+    fn map(&self, mapping: Mapping, placement: Placement) -> Result<(), AxiomError> {
+        let Mapping {
+            span,
+            permissions,
+            maximum,
+        } = mapping;
         let memory = OwnedHandle::adopt(memory::create(span.byte_len(), maximum.rights())?);
         let request = MapRequest {
             object: u64::from(memory.as_handle()?.to_raw()),
@@ -104,12 +107,26 @@ impl VmExecutor for NativeVm {
                 span,
                 permissions,
                 maximum,
-            } => self.map((span, permissions, maximum), Placement::Free),
+            } => self.map(
+                Mapping {
+                    span,
+                    permissions,
+                    maximum,
+                },
+                Placement::Free,
+            ),
             VmEffect::CreateAndMapInReserved {
                 span,
                 permissions,
                 maximum,
-            } => self.map((span, permissions, maximum), Placement::Reserved),
+            } => self.map(
+                Mapping {
+                    span,
+                    permissions,
+                    maximum,
+                },
+                Placement::Reserved,
+            ),
             VmEffect::Reserve { span } => self
                 .space
                 .reserve(span.start().raw(), span.byte_len())
@@ -137,7 +154,7 @@ impl VmExecutor for NativeVm {
             }
         };
         result.map_err(|error| {
-            if object_wait(self.process, Conditions::SETTLED, Deadline::PASSED).is_ok() {
+            if self.space.info() == Err(AxiomError::NotFound) {
                 VmExecError::TargetEnded
             } else {
                 error.into()

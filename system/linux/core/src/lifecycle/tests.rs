@@ -948,9 +948,83 @@ fn pre_handoff_no_guest_vs_guest_exists_and_worker_loss_recovery() {
 }
 
 #[test]
+fn deadline_ends_in_flight_work_and_preserves_an_exit_that_already_committed() {
+    let report = make_report(
+        1,
+        ReportKind::Syscall {
+            instruction: 0x401000,
+            abi: SyscallAbi::Syscall,
+        },
+        StopMark::Unmarked,
+    );
+    let exit = ExitStatus::new(42);
+    for (answer_in_flight, native, expected) in [
+        (
+            false,
+            KernelEnd::EndedByHandle,
+            GuestOutcome::Ended(EndCause::Timeout),
+        ),
+        (
+            true,
+            KernelEnd::EndedByHandle,
+            GuestOutcome::Ended(EndCause::Timeout),
+        ),
+        (true, KernelEnd::Exited(0), GuestOutcome::Exited(exit)),
+    ] {
+        let mut machine = GuestLifecycle::new();
+        let _handoff = machine
+            .step(LifecycleEvent::HandoffCompleted {
+                process: report.process,
+                thread: report.thread,
+            })
+            .unwrap();
+        let _dispatch = machine
+            .step(LifecycleEvent::ReportReceived(report))
+            .unwrap();
+        let disposition = LifecycleEvent::Disposition {
+            ticket: report.ticket,
+            disposition: Disposition::Exit(exit),
+        };
+        let late = if answer_in_flight {
+            let _answer = machine.step(disposition).unwrap();
+            let outcome = if native == KernelEnd::Exited(0) {
+                AnswerOutcome::Committed
+            } else {
+                AnswerOutcome::TicketVoid
+            };
+            LifecycleEvent::AnswerResult {
+                ticket: report.ticket,
+                outcome,
+            }
+        } else {
+            disposition
+        };
+
+        let end = machine
+            .step(LifecycleEvent::AdminEnd(AdminEndCause::Timeout))
+            .unwrap();
+        assert_eq!(
+            end.iter().collect::<Vec<_>>(),
+            [LifecycleEffect::EndProcess]
+        );
+        assert!(machine.step(late).unwrap().is_empty());
+        let final_effects = machine
+            .step(LifecycleEvent::ProcessSettled(native))
+            .unwrap();
+        assert_eq!(
+            final_effects.iter().collect::<Vec<_>>(),
+            [
+                LifecycleEffect::ReleaseResources,
+                LifecycleEffect::ReportOutcome(expected),
+            ]
+        );
+    }
+}
+
+#[test]
 fn synchronous_driver_handles_waiting_settlement_and_report_and_refuses_interleaving() {
     // Part A: Exit(42) commits in kernel and settlement is IMMEDIATELY ready.
-    // Verify feeding ProcessSettled or AdminEnd before AnswerResult is refused (AnswerInFlight),
+    // Verify feeding ProcessSettled before AnswerResult is refused (AnswerInFlight),
     // and feeding AnswerResult then settlement confirms Exited(42).
     let mut machine = GuestLifecycle::new();
     let _ = machine
@@ -977,10 +1051,6 @@ fn synchronous_driver_handles_waiting_settlement_and_report_and_refuses_interlea
         Err(LifecycleError::HandlerInFlight)
     );
     assert_eq!(
-        machine.step(LifecycleEvent::AdminEnd(AdminEndCause::Timeout)),
-        Err(LifecycleError::HandlerInFlight)
-    );
-    assert_eq!(
         machine.step(LifecycleEvent::StopRequested(req(1))),
         Err(LifecycleError::HandlerInFlight)
     );
@@ -1001,13 +1071,9 @@ fn synchronous_driver_handles_waiting_settlement_and_report_and_refuses_interlea
         }]
     );
 
-    // While Answering, settlement and timeout are refused with AnswerInFlight!
+    // While Answering, settlement must wait for the answer result.
     assert_eq!(
         machine.step(LifecycleEvent::ProcessSettled(KernelEnd::Exited(0))),
-        Err(LifecycleError::AnswerInFlight)
-    );
-    assert_eq!(
-        machine.step(LifecycleEvent::AdminEnd(AdminEndCause::Timeout)),
         Err(LifecycleError::AnswerInFlight)
     );
 

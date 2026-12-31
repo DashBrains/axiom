@@ -161,13 +161,18 @@ serial runner compares the two `LINUX_FRAME` lines byte for byte with
 expects a write from an unmapped guest address to return `EFAULT`, then
 writes its line and exits with code 37.
 
-The test checks baseline frames, objects, handles, threads, heap and
-wait registrations after each run. Its failure cases cover launcher
-death before, during and after handoff, wrong thread labels, rejected
-handoff, worker death, service death with a stopped guest, an external
-end during a call, a handoff deadline and VM ledger drift. The VM case
-also reserves, maps, changes and unmaps a page and checks ticket copies
-in both directions. The case runs on one CPU by default.
+The kernel checks baseline frames, objects, handles, threads, heap and
+wait registrations after each pair exits. It warms up and then compares
+resource and handle counts after 20 more guests in the same live service
+and launcher. A separate run holds the worker at return and checks that
+the control thread blocks in join. The test covers malformed handoff and its rejection reply,
+launcher death at each handoff phase, worker error, service death,
+deadlines during handoff and a call, setup failure after handoff,
+a reported guest fault, refused and void answers, an external end
+before address-space settlement, and ledger drift. The VM case also
+exercises map, unmap-to-reservation, protection and ticket copies. A
+second source-built probe verifies that an `ARCH_SET_FS` result reaches
+the hardware FS base. The case runs on one CPU by default.
 
 ### Delegated process cases
 

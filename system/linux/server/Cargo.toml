@@ -15,20 +15,7 @@ test = false
 doctest = false
 bench = false
 
-[[bin]]
-name = "user-linux-server"
-path = "src/main.rs"
-test = false
-bench = false
-required-features = ["probe"]
-
-[features]
-default = ["probe"]
-probe = ["dep:elf-check", "dep:linux-recipe"]
-
 [dependencies]
-elf-check = { path = "../../process/elf-check", optional = true }
-linux-recipe = { path = "../../../tests/compatibility/linux/recipe", optional = true }
 linux-core = { path = "../core" }
 user-runtime = { path = "../../../runtime/native" }
 

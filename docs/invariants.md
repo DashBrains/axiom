@@ -1139,9 +1139,10 @@ and `handles` QEMU cases check these rules.
   - Checked by the `delegate-end`, `last-close`, `stop`, and `tickets` cases, beside a device
     by `udev-reset`, as the driver of one by `udev-stop`, and with wait sets by `waitset`.
   - The `linux-probe` case checks that the service can end a guest and
-    observe settlement after the launcher or worker dies. It checks that
-    service death with a live guest ticket ends the guest with reason 5. The
-    supervisor compares resource counts after both native programs settle.
+    observe settlement after launcher loss, worker error or a call deadline.
+    Service death with a live guest ticket ends the guest with reason 5.
+    The supervisor compares resource counts after both native programs
+    settle and between consecutive guests served by one live pair.
 - **O8. A thread takes a slot until it has stopped, and an object while it is
   named.** At most 32 user threads exist, and 16 in one process
   (`KERNEL_STACK_SLOTS`, `PROCESS_THREADS`). Created and live ones count, and those

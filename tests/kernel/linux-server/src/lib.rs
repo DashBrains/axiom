@@ -1,5 +1,9 @@
 //! Shared inputs for the native programs that start the owned probe.
 
+#![no_std]
+
+extern crate alloc;
+
 use alloc::vec::Vec;
 use core::ops::Range;
 use elf_check::{LinuxImage, LinuxPlacement};
@@ -9,6 +13,9 @@ use user_runtime::{OwnedHandle, open, read, stat};
 
 const IMAGE_WINDOW: Range<u64> = 0x1_0000..(1 << 30);
 const MAX_FILE: u64 = 2 * 1024 * 1024;
+pub const FAULT_PROBE_ENTRY: u64 = 0x3000_0000;
+
+pub const REPEATS: usize = 21;
 pub const STACK: Range<u64> = 0x3fec_0000..0x3ff0_0000;
 
 /// The shared fixture recipe compiled into both test programs.
@@ -17,9 +24,7 @@ pub const STACK: Range<u64> = 0x3fec_0000..0x3ff0_0000;
 ///
 /// Returns the recipe parser's error if the fixture is malformed.
 pub fn recipe() -> Result<FixtureRecipe, RecipeError> {
-    FixtureRecipe::parse(include_bytes!(
-        "../../../../tests/compatibility/linux/probe.recipe"
-    ))
+    FixtureRecipe::parse(include_bytes!("../../../compatibility/linux/probe.recipe"))
 }
 
 /// Reads the source-built executable from the test disk.
@@ -29,9 +34,22 @@ pub fn recipe() -> Result<FixtureRecipe, RecipeError> {
 /// Returns a native read or allocation error, or `InvalidImage` if the file
 /// is empty, exceeds the fixture limit, or changes size while being read.
 pub fn read_program(root: &OwnedHandle) -> Result<Vec<u8>, AxiomError> {
+    read_from(root, "disk/write-exit")
+}
+
+/// Reads the source-built FS base fixture.
+///
+/// # Errors
+///
+/// The same native read and file-bound errors as [`read_program`].
+pub fn read_register_probe(root: &OwnedHandle) -> Result<Vec<u8>, AxiomError> {
+    read_from(root, "disk/fs-base")
+}
+
+fn read_from(root: &OwnedHandle, path: &str) -> Result<Vec<u8>, AxiomError> {
     let file = OwnedHandle::adopt(open(
         root.as_handle()?,
-        "disk/write-exit",
+        path,
         u64::from(Rights::READ.bits()),
     )?);
     let handle = file.as_handle()?;

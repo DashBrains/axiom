@@ -597,11 +597,13 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   `tests/compatibility/linux/recipe` owns the host-tested `no_std` parser for
   version-1 fixture recipes shared by the compatibility replay and canary.
   `system/linux/server` applies the models through native process and
-  address-space handles. The control thread owns handoff, ends and
-  settlement. Its worker uses the fault port, guest-memory copies and
-  VM effects. `tests/kernel/linux-launcher` applies the start plan from
-  a file in the probe volume. The launcher and the probe entry point
-  of the server are packed only in the `linux-probe` test image.
+  address-space handles. The control thread owns the guest process handle,
+  handoff, end and settlement. Its worker owns the address-space handle and
+  uses the fault port, guest-memory copies and VM effects. The control thread
+  retains the receiver until the worker joins. `tests/kernel/linux-launcher`
+  applies the start plan from a file in the probe volume.
+  `tests/kernel/linux-server` provides the probe program and shared fixture.
+  Both programs are packed only in the `linux-probe` test image.
   `system/device-manager/pci` owns PCI enumeration, the measurement of BARs,
   the validation and programming of message capabilities, the steps of a
   confirmed reset, and the checks before a function, its registers, or its

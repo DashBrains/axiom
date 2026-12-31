@@ -67,6 +67,7 @@ members = [
     "tests/kernel/disk-driver",
     "tests/kernel/disk-protocol",
     "tests/kernel/linux-launcher",
+    "tests/kernel/linux-server",
     "tests/kernel/memtest",
     "tests/kernel/threadtest",
     "tools/boot-image",

@@ -7,9 +7,9 @@ use linux_core::memory::{
     NativePermissions, PageAddr, PageCount, PageSpan, ReservationKind, VmBudget, VmConfig,
     VmEffect, VmExecutor,
 };
+use linux_probe_fixture::{STACK, check_image};
 use linux_recipe::{FixtureRecipe, RecipeEntryKind};
 use linux_server::NativeVm;
-use linux_server::probe_fixture::{STACK, check_image};
 use user_runtime::abi::AxiomError;
 use user_runtime::abi::memory::AddressSpaceInfo;
 use user_runtime::abi::user::PAGE_SIZE;
@@ -104,6 +104,10 @@ pub(super) fn ledger(bytes: &[u8], info: AddressSpaceInfo) -> Result<MemoryLedge
     Ok(ledger)
 }
 
+pub(super) fn test_span() -> Option<PageSpan> {
+    span(MMAP_START, MMAP_START + PAGE_SIZE).ok()
+}
+
 fn span(start: u64, end: u64) -> Result<PageSpan, AxiomError> {
     let start = PageAddr::new(start).ok_or(AxiomError::InvalidImage)?;
     let end = PageAddr::new(end).ok_or(AxiomError::InvalidImage)?;
@@ -116,9 +120,15 @@ pub(super) fn break_ledger(
     vm: &mut NativeVm,
     memory: &mut impl GuestMemory,
 ) -> Option<MunmapRequest> {
-    let span = span(MMAP_START, MMAP_START + PAGE_SIZE).ok()?;
+    let span = test_span()?;
+    vm.execute(VmEffect::CreateAndMap {
+        span,
+        permissions: NativePermissions::ReadWrite,
+        maximum: MaxPermissions::ReadWrite,
+    })
+    .ok()?;
     let addr = span.start().as_guest_addr();
-    vm.execute(VmEffect::Reserve { span }).ok()?;
+    vm.execute(VmEffect::UnmapToReserved { span }).ok()?;
     vm.execute(VmEffect::CreateAndMapInReserved {
         span,
         permissions: NativePermissions::ReadWrite,
@@ -131,6 +141,9 @@ pub(super) fn break_ledger(
         permissions: NativePermissions::Read,
     })
     .ok()?;
+    if memory.copy_out(addr, b"bad") != Err(linux_core::guest_memory::GuestCopyError::Refused) {
+        return None;
+    }
     let mut bytes = [0; 2];
     memory.copy_in(addr, &mut bytes).ok()?;
     if bytes != *b"vm" {

@@ -14,9 +14,6 @@ mod handoff;
 mod native;
 mod worker;
 
-#[cfg(feature = "probe")]
-pub mod probe_fixture;
-
-pub use control::{GuestAccess, Handler, RunOptions, serve};
+pub use control::{GuestAccess, Handler, Offered, RunOptions, serve, serve_offered};
 pub use handoff::{ACCEPTED, Handoff, PORT_OFFER, REJECTED, receive};
 pub use native::{NativeVm, TicketMemory};

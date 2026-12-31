@@ -175,7 +175,7 @@ case "$suffix" in
         programs+=(user-fault-stack)
         ;;
     -test-linux-probe)
-        packages+=(user-linux-server user-linux-launcher)
+        packages+=(user-linux-probe-server user-linux-launcher)
         programs+=(user-linux-server user-linux-launcher)
         ;;
     -test-tickets)

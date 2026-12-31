@@ -1341,6 +1341,18 @@ dependencies = [
  "elf-check",
  "linux-core",
  "process-builder",
+ "user-linux-probe-server",
+ "user-linux-server",
+ "user-runtime",
+]
+
+[[package]]
+name = "user-linux-probe-server"
+version = "0.8.0"
+dependencies = [
+ "elf-check",
+ "linux-core",
+ "linux-recipe",
  "user-linux-server",
  "user-runtime",
 ]
@@ -1349,9 +1361,7 @@ dependencies = [
 name = "user-linux-server"
 version = "0.8.0"
 dependencies = [
- "elf-check",
  "linux-core",
- "linux-recipe",
  "user-runtime",
 ]
 

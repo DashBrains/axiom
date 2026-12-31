@@ -4,21 +4,22 @@ use linux_core::lifecycle::{
     AnswerAction, AnswerOutcome, DeliveredReport, DispatchableEvent, Disposition, LifecycleEvent,
     Ticket,
 };
+use user_runtime::abi::AxiomError;
 use user_runtime::abi::arch::x86_64::Registers;
 use user_runtime::abi::conditions::Conditions;
-use user_runtime::abi::{AxiomError, Handle};
+use user_runtime::abi::memory::AddressSpaceInfo;
 use user_runtime::{
     Deadline, FaultAction, Mutex, OwnedHandle, channel_receive, channel_send, fault_answer,
     fault_receive, thread_self,
 };
-use user_runtime::{Event, Interest, WaitEntry, WaitSet};
+use user_runtime::{Event, Interest, WaitSet};
 
 use crate::control::{GuestAccess, Handler};
 use crate::handoff::{Handoff, receive};
 use crate::native::{NativeVm, TicketMemory};
 
 pub(crate) enum Command {
-    Start(Handoff, NativeVm, OwnedHandle),
+    Start(Handoff, NativeVm, AddressSpaceInfo),
     Dispatch(Ticket, DispatchableEvent),
     Answer(Ticket, AnswerAction),
     Receive,
@@ -62,59 +63,42 @@ impl Link {
     }
 }
 
-pub(crate) fn watch(
-    set: &WaitSet,
-    handle: Handle,
-    (key, conditions): (u64, Conditions),
-) -> Result<WaitEntry, AxiomError> {
-    set.add(
-        handle,
-        Interest {
-            key,
-            conditions: Some(conditions),
-            is_once: false,
-        },
-    )
+pub(crate) const fn interest(key: u64, conditions: Conditions) -> Interest {
+    Interest {
+        key,
+        conditions: Some(conditions),
+        is_once: false,
+    }
 }
 
 const CONTROL: u64 = 1;
-const GUEST: u64 = 2;
-const PORT: u64 = 3;
+const PORT: u64 = 2;
 
 pub(crate) fn run(
     link: Link,
-    port: OwnedHandle,
+    port: &OwnedHandle,
     mut handler: impl Handler,
 ) -> Result<(), AxiomError> {
+    // The join handle has no waitable thread handle. Publish one for control.
     let thread = thread_self()?;
     link.mailbox.lock().thread = Some(thread);
     link.signal()?;
 
-    let Command::Start(handoff, mut vm, launcher) = link.command()? else {
+    let Command::Start(handoff, mut vm, bounds) = link.command()? else {
         return Err(AxiomError::InvalidArgument);
     };
-    let bounds = vm.space.info()?;
-    handler.accepted(launcher, bounds)?;
-    let set = WaitSet::new(3)?;
-    watch(
-        &set,
+    handler.accepted(bounds)?;
+    let set = WaitSet::new(2)?;
+    set.add(
         link.channel.as_handle()?,
-        (CONTROL, Conditions::READABLE),
+        interest(CONTROL, Conditions::READABLE),
     )?;
-    watch(&set, vm.process, (GUEST, Conditions::SETTLED))?;
-    watch(
-        &set,
-        port.as_handle()?,
-        (PORT, Conditions::READABLE | Conditions::CLOSED),
-    )?;
+    set.add(port.as_handle()?, interest(PORT, Conditions::READABLE))?;
 
-    let mut ready = [Event::default(); 3];
+    let mut ready = [Event::default(); 2];
     loop {
         let events = set.wait(&mut ready, Deadline::NEVER)?;
-        if events
-            .iter()
-            .any(|event| matches!(event.key(), CONTROL | GUEST))
-        {
+        if events.iter().any(|event| event.key() == CONTROL) {
             // Control owns settlement and cleanup. Stay alive until it closes
             // the channel so an ordinary guest exit never looks like worker loss.
             return match link.command() {
@@ -123,13 +107,8 @@ pub(crate) fn run(
                 Ok(_) => Err(AxiomError::InvalidArgument),
             };
         }
-        if events.iter().any(|event| event.holds(Conditions::CLOSED)) {
-            link.tell(LifecycleEvent::PortClosed)?;
-            return link.command().map(|_| ());
-        }
-
         let mut registers = Registers::default();
-        let report = match fault_receive(&port, Some(&mut registers)) {
+        let report = match fault_receive(port, Some(&mut registers)) {
             Err(AxiomError::Busy) => continue,
             result => result?,
         };
@@ -154,7 +133,7 @@ pub(crate) fn run(
             }
             DispatchableEvent::Syscall { abi, .. } => {
                 let mut memory = TicketMemory {
-                    port: &port,
+                    port,
                     ticket,
                     bounds,
                 };
@@ -198,7 +177,7 @@ pub(crate) fn run(
             AnswerAction::Resume => FaultAction::Resume(Some(&registers)),
             AnswerAction::EndThread => FaultAction::EndThread,
         };
-        let outcome = match fault_answer(&port, ticket.raw(), answer) {
+        let outcome = match fault_answer(port, ticket.raw(), answer) {
             Ok(()) => AnswerOutcome::Committed,
             Err(AxiomError::NotFound) => AnswerOutcome::TicketVoid,
             Err(_) => AnswerOutcome::Rejected,

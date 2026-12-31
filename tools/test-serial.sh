@@ -1817,8 +1817,8 @@ check_case() {
             ;;
         linux-probe)
             expect_status "$status_success"
-            expect_lines '^linux-probe: .* ok$' 11
-            expect_lines '^test linux-probe: 11 checks passed$' 1
+            expect_lines '^linux-probe: .* ok$' 34
+            expect_lines '^test linux-probe: 34 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             if ! tr -d '\r' <"$log" | awk '/^LINUX_FRAME /' |
                 cmp -s tests/compatibility/linux/probe.expected.frames -; then

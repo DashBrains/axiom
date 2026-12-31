@@ -19,6 +19,7 @@ bench = false
 elf-check = { path = "../../../system/process/elf-check" }
 linux-core = { path = "../../../system/linux/core" }
 process-builder = { path = "../../../system/process/process-builder" }
+user-linux-probe-server = { path = "../linux-server" }
 user-linux-server = { path = "../../../system/linux/server" }
 user-runtime = { path = "../../../runtime/native" }
 

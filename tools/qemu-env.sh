@@ -288,7 +288,13 @@ prepare_data_disk() {
             ;;
         linux-probe)
             tests/compatibility/linux/build-probe.sh
-            cargo run -q -p mkfatdisk -- "$disk" write-exit=target/linux-probes/write-exit-build
+            rustc --edition 2024 --target x86_64-unknown-none --emit link \
+                -C opt-level=s -C panic=abort -C relocation-model=static \
+                -C link-arg=--no-dynamic-linker -C link-arg=-e -C link-arg=_start \
+                --deny warnings tests/kernel/linux-launcher/probes/fs_base.rs \
+                -o target/linux-probes/fs-base
+            cargo run -q -p mkfatdisk -- "$disk" \
+                write-exit=target/linux-probes/write-exit-build fs-base=target/linux-probes/fs-base
             readonly=",readonly=on"
             ;;
         fat-rw) build_fat_disk "$disk" ;;
