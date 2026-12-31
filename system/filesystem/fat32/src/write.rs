@@ -584,6 +584,11 @@ impl<D: Disk> Fat32<D> {
         result
     }
 
+    /// Refuses all later changes and `sync` (V14).
+    fn degrade(&self) {
+        self.inner.borrow_mut().degraded = true;
+    }
+
     /// Admits a change: writable, not degraded, and marked unclean on disk.
     fn begin(&self) -> Result<(), AxiomError> {
         self.admit()?;
@@ -637,7 +642,9 @@ impl<D: Disk> Fat32<D> {
         flushed?;
 
         if dirty {
-            self.set_fat_raw(1, |old| old | CLEAN_SHUTDOWN)?;
+            // One FAT copy can have the flag now and the other one not.
+            self.set_fat_raw(1, |old| old | CLEAN_SHUTDOWN)
+                .inspect_err(|_| self.degrade())?;
             self.flush_device()?;
             self.inner.borrow_mut().dirty = false;
         }
@@ -1236,8 +1243,13 @@ impl<D: Disk> Fat32<D> {
         })?;
 
         // On a damaged volume the cleared cluster can be one that a directory
-        // above still uses, so the way to this directory may be gone.
-        let added = self.directory(dir).and_then(|dir_start| {
+        // above still uses, so the way to this directory may be gone. It was there
+        // before the change.
+        let parent_start = self.directory(dir).map_err(|error| match error {
+            AxiomError::Io => error,
+            _ => AxiomError::Corrupted,
+        });
+        let added = parent_start.and_then(|dir_start| {
             let new = NewEntry {
                 dir_start,
                 name,
@@ -1255,9 +1267,10 @@ impl<D: Disk> Fat32<D> {
                 Ok(location)
             }
             Err(error) => {
-                // Give the unreferenced cluster back (best effort).
-                if self.set_fat(cluster, FREE).is_ok() {
-                    self.record_freed();
+                // Give the unreferenced cluster back. If that fails, it stays lost.
+                match self.set_fat(cluster, FREE) {
+                    Ok(()) => self.record_freed(),
+                    Err(_) => self.degrade(),
                 }
                 Err(error)
             }

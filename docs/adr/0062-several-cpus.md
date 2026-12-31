@@ -682,9 +682,8 @@ A new owner that was asleep runs at the latest after one round of a CPU, and all
 The waiters occupy one slot per scheduler thread and one for the kernel thread. The disk owner lives in an
 atomic so the kernel thread can check without the kernel lock. Writes keep deferred durability through
 `sync` or last close. A successful creating or truncating `open` also keeps its last-close sync.
-A refused change can have cleared FAT32's clean flag. Namespace changes, standalone truncation,
-and a failed changing open attempt their sync before handing over the disk. The change's error takes
-precedence if the sync fails too. A set-relative or current-relative seek needs only the file turn.
+A refused change can have cleared FAT32's clean flag. The call that has cleared it syncs the
+volume before it hands over the disk. The change's error takes precedence if the sync fails too. A set-relative or current-relative seek needs only the file turn.
 
 **The kernel thread can wait here.** With several CPUs and all 32 user slots live, the owner and
 up to 31 waiting user threads can be ahead of the kernel thread. One disk request has a deadline, but one turn can

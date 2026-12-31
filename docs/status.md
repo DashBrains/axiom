@@ -10,7 +10,10 @@ Changed files:
 
 - `kernel/src/filesystem/mod.rs` has the rule in one place: a failed call that has cleared the flag syncs the volume in
   the same disk turn. `kernel/src/syscall/fs.rs` loses its own syncs after refused changes.
-- `system/filesystem/fat32/src/lib.rs` says whether the volume is marked unclean.
+- `system/filesystem/fat32/` says whether the volume is marked unclean. Three failures now count as a failed write, after
+  which the volume is never marked clean: a failed read while `sync` sets the flag, a new directory whose cluster
+  cannot be given back, and a new directory whose parent was cut off by its own cluster on a damaged volume. The
+  last one returns `Corrupted` instead of `NotFound`.
 - `kernel/src/tests/fat_write.rs` checks a refused write. `tools/test-serial.sh` and the README have the new count.
 - The invariant V14, ADR 0062, and the comments of the reaper and the disk turn are more exact.
 
@@ -23,7 +26,7 @@ Decisions:
 Checks, on QEMU 11.1.2 and arm64 macOS:
 
 - `tools/test-serial.sh fat-write` failed at the new check without the fix and passed all 85 checks with it.
-- `cargo test -p fat32` passed 32 tests.
+- `cargo test -p fat32` passed 34 tests. The three for the failures above failed without the change.
 - `smp-files`, `persist`, `fs`, `edit`, and `last-close` passed in debug, and `fat-write` and `smp-files` in release.
 - Clippy for the workspace, plain and with all test features, `cargo fmt --all --check`, `tools/check-layout.sh`, and
   `shellcheck tools/*.sh` passed.

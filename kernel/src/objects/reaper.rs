@@ -29,8 +29,9 @@
 //!
 //! **Devices.** The first steps of [`tear_down`] stop the devices that the process
 //! drives. Nothing here waits for their resets. Each turn ends with one step for
-//! every device that is being reset ([`device::run`]). So a long teardown does not
-//! hold up a device, and a slow device does not hold up the end of a process.
+//! every device that is being reset ([`device::run`]). So a long teardown holds
+//! up a device only while it waits for the disk turn, and a slow device does not hold
+//! up the end of a process.
 //!
 //! Nothing here allocates or needs a free slot of any table.
 
