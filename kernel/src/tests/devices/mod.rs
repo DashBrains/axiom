@@ -18,6 +18,15 @@ pub(super) mod interrupts;
 #[cfg(feature = "test-udev-negative")]
 pub(super) mod negative;
 #[cfg(feature = "test-udev-negative")]
+mod pin_rows;
+#[cfg(any(
+    feature = "test-udev-blk",
+    feature = "test-udev-negative",
+    feature = "test-udev-reset",
+    feature = "test-udev-stop"
+))]
+mod pins;
+#[cfg(feature = "test-udev-negative")]
 mod registers;
 #[cfg(feature = "test-udev-reset")]
 pub(super) mod reset;
@@ -212,32 +221,15 @@ fn device_rights_without(without: Rights) -> Rights {
 }
 
 /// Makes the caller's process the driver.
-#[cfg(any(
-    feature = "test-udev-blk",
-    feature = "test-udev-negative",
-    feature = "test-udev-restart",
-    feature = "test-udev-stop"
-))]
 fn start(p: &mut Proxy, device: Handle) -> Result<u64, AxiomError> {
     p.call(syscall::DEVICE_START, [raw(device), 0, 0, 0, 0])
 }
 
-#[cfg(any(
-    feature = "test-udev-blk",
-    feature = "test-udev-negative",
-    feature = "test-udev-restart",
-    feature = "test-udev-stop"
-))]
 fn stop(p: &mut Proxy, device: Handle) -> Result<u64, AxiomError> {
     p.call(syscall::DEVICE_STOP, [raw(device), 0, 0, 0, 0])
 }
 
 /// Assigns the device and starts it once it is ready.
-#[cfg(any(
-    feature = "test-udev-blk",
-    feature = "test-udev-restart",
-    feature = "test-udev-stop"
-))]
 fn drive(p: &mut Proxy, list: Handle, place: Place) -> Handle {
     let device = assign(p, list, place.number()).expect("device_assign");
     let ready = wait(p, device, abi::channel::FOREVER);
@@ -250,6 +242,7 @@ fn drive(p: &mut Proxy, list: Handle, place: Place) -> Handle {
 #[cfg(any(
     feature = "test-udev-blk",
     feature = "test-udev-negative",
+    feature = "test-udev-reset",
     feature = "test-udev-stop"
 ))]
 fn share(p: &Proxy, (device, rights): (Handle, Rights), other: &Proxy) -> Handle {

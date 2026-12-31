@@ -1,5 +1,6 @@
 //! `test-udev-reset`: a program gets a device, the kernel resets it, and it
-//! ends in every way that a device without a driver can end (ADR 0060).
+//! ends in every way that a device without a driver can end (ADR 0060). In the last part it
+//! has a driver, because only that can pin memory.
 //!
 //! - **List:** the records of the root and of a device.
 //! - **Assignment:** the function belongs to the device object all the time, and
@@ -10,6 +11,8 @@
 //!   with the end of the process.
 //! - **Waits:** deadlines, two waiters, a closed handle, the end of the process,
 //!   and a device that is ready before the thread parks.
+//! - **Pins** of a device that gets stuck: they outlive their driver and every handle, and
+//!   go with a later reset that is confirmed.
 //! - **Turns:** a slow device holds up no program, and an idle CPU sleeps beside
 //!   it.
 //!
@@ -30,10 +33,15 @@ use super::disk::{
     BARS, activity, bars, device_objects, ends_unready, hold_after_start, is_device_wait, settled,
     spare_disk, works,
 };
-use super::{Disks, Hooked, Place, Root, assign, info, settled_args, state, wait, wait_args};
+use super::pins::{NewOwner, PAGE, create, pin, pinned_pages};
+use super::{
+    Disks, Hooked, Place, Root, assign, drive, info, settled_args, share, state, wait, wait_args,
+};
 use crate::devices::block::{self, SpareDisk};
 use crate::devices::registry::{self, OwnerError};
-use crate::devices::reset::hooks::{HIDE_CONFIRMATION, HOLD, KEEP_PENDING, STARTS, STEPS};
+use crate::devices::reset::hooks::{
+    HIDE_CONFIRMATION, HOLD, KEEP_PENDING, SMALL_GROUPS, STARTS, STEPS,
+};
 use crate::objects::{self, reaper};
 use crate::process;
 use crate::scheduler::{self, clock};
@@ -78,6 +86,9 @@ pub(in crate::tests) fn run() {
         &baseline,
         "nor do 20 processes beside a device",
     );
+
+    pinned(&mut c, disks);
+    settled(&mut c, disks, &baseline, "nor does pinned memory");
 
     let mut sector = [0; virtio_blk::SECTOR_SIZE];
     c.check("the kernel's own disk worked all the time")
@@ -627,4 +638,87 @@ fn turns(c: &mut Checks, disks: Disks) {
         devices.map(|device| wait(&mut p, device, FOREVER)),
         [Ok(DeviceState::Ready); 2],
     );
+}
+
+/// A driver is killed, and its device does not confirm two resets. Another process keeps a
+/// handle to the device of that driver all the time.
+fn pinned(c: &mut Checks, disks: Disks) {
+    let place = disks.modern;
+    let root = Root::new();
+    let (mut p, list) = root.program();
+    let device = drive(&mut p, list, place);
+    let memory = create(&mut p, 3);
+    let mut frames = pin(&mut p, device, (memory, 0, 1)).expect("device_pin");
+    frames.extend(pin(&mut p, device, (memory, 1, 2)).expect("device_pin"));
+    p.close(memory).expect("close");
+    let (mut other, list) = root.program();
+    let first = share(&p, (device, READ), &other);
+    let bytes = 3 * PAGE;
+    let look = |p: &mut Proxy, device| (state(p, device), info(p, device, 0).map(|it| it.pinned));
+    let is_kept = || (pinned_pages(place), NewOwner::of(&frames).taken()) == (3, 0);
+
+    let hidden = Hooked::on(&HIDE_CONFIRMATION);
+    drop(p);
+    let end = wait(&mut other, first, FOREVER);
+    c.check("a device that gets stuck keeps the memory of a driver that is gone")
+        .equals(
+            (end, look(&mut other, first), is_kept()),
+            (
+                Ok(DeviceState::Stuck),
+                (DeviceState::Stuck, Ok(bytes)),
+                true,
+            ),
+        );
+
+    let held = Hooked::on(&HOLD);
+    let second = assign(&mut other, list, place.number()).expect("a second try");
+    c.check("a second try takes the memory from the first object")
+        .equals(
+            [first, second].map(|device| look(&mut other, device)),
+            [
+                (DeviceState::Ended, Ok(0)),
+                (DeviceState::Preparing, Ok(bytes)),
+            ],
+        );
+    drop(held);
+    let end = wait(&mut other, second, FOREVER);
+    c.check("and has it if the device is stuck again").equals(
+        (
+            end,
+            [first, second].map(|device| look(&mut other, device)),
+            is_kept(),
+        ),
+        (
+            Ok(DeviceState::Stuck),
+            [(DeviceState::Ended, Ok(0)), (DeviceState::Stuck, Ok(bytes))],
+            true,
+        ),
+    );
+    other.close(second).expect("close");
+    c.check("the memory stays without a handle to it or to the device")
+        .equals((place.state(), is_kept()), (DeviceState::Stuck, true));
+    drop(hidden);
+
+    // One pin goes in each turn, so a device that is ready too early still has one.
+    let one_by_one = Hooked::on(&SMALL_GROUPS);
+    let third = drive(&mut other, list, place);
+    drop(one_by_one);
+    c.check("the next assignment frees the memory with its reset")
+        .equals(
+            (look(&mut other, third), NewOwner::of(&frames).taken()),
+            ((DeviceState::Running, Ok(0)), frames.len()),
+        );
+    let memory = create(&mut other, 1);
+    let own = pin(&mut other, third, (memory, 0, 1)).map(|pages| pages.len());
+    c.check("the first object has nothing of what the next driver pins")
+        .equals(
+            (own, [first, third].map(|device| look(&mut other, device))),
+            (
+                Ok(1),
+                [
+                    (DeviceState::Ended, Ok(0)),
+                    (DeviceState::Running, Ok(PAGE)),
+                ],
+            ),
+        );
 }

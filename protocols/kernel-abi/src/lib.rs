@@ -682,6 +682,15 @@ pub mod syscall {
     /// table of the device, and `Unsupported` for pages that the kernel cannot
     /// give out.
     pub const DEVICE_MEMORY: u64 = PROVISIONAL + 27;
+    /// `device_pin(device, request)`: lets the device use whole pages of a memory
+    /// object, as the [`crate::device::PinRequest`] at `request` says, and writes one
+    /// device address for each page (the handle needs `WRITE`, and the caller's process
+    /// must be the driver). The pages stay out of any other use until the device is
+    /// reset, also if the program unmaps them, closes the object, or ends. `NotFound` if
+    /// the device is not running, `AccessDenied` for another process, `Unsupported` for
+    /// an object that is not [`crate::memory::KIND_ANONYMOUS`], `InvalidArgument` for a
+    /// range that leaves the object, and `OutOfMemory` at a limit of the device.
+    pub const DEVICE_PIN: u64 = PROVISIONAL + 29;
     /// `interrupt_create(device, index)`: returns a handle to one interrupt of the
     /// device (the handle needs `WRITE`, and the caller's process must be the
     /// driver). `index` is the function times 65,536 plus the entry of its MSI-X
@@ -1391,8 +1400,9 @@ mod tests {
                 syscall::DEVICE_WAIT,
                 syscall::DEVICE_CONFIG_READ,
                 syscall::DEVICE_MEMORY,
+                syscall::DEVICE_PIN,
             ],
-            [85, 86, 87, 88, 89, 90, 91]
+            [85, 86, 87, 88, 89, 90, 91, 93]
         );
         assert_eq!(
             [syscall::INTERRUPT_CREATE, syscall::INTERRUPT_WAIT],
@@ -1480,7 +1490,7 @@ mod tests {
         for retired in RETIRED {
             assert!(!numbers.contains(&retired), "{retired} is used again");
         }
-        assert_eq!(numbers.len(), 68);
+        assert_eq!(numbers.len(), 69);
         assert_eq!(numbers.first(), Some(&syscall::WRITE));
         assert_eq!(numbers.last(), Some(&syscall::WAIT_SET_WAIT));
     }
