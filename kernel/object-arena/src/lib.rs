@@ -344,6 +344,15 @@ impl<T> Arena<T> {
         }
     }
 
+    /// The current id at `index`, if that slot holds a live object.
+    pub fn id_at(&self, index: u16) -> Option<ObjectId> {
+        let Slot::Live { generation, .. } = self.slots.get(usize::from(index))? else {
+            return None;
+        };
+
+        Some(ObjectId::new(index, *generation))
+    }
+
     /// Live objects, with their ids.
     pub fn iter(&self) -> impl Iterator<Item = (ObjectId, &T)> {
         (0..=u16::MAX)
@@ -561,6 +570,22 @@ mod tests {
 
         let live: Vec<_> = arena.iter().map(|(id, value)| (id, *value)).collect();
         assert_eq!(live, [(a, 10), (c, 30)]);
+    }
+
+    #[test]
+    fn id_at_reports_only_live_slots_and_uses_the_current_generation() {
+        let mut arena = Arena::with_slots::<1>().expect("arena");
+        assert_eq!(arena.id_at(0), None);
+        assert_eq!(arena.id_at(1), None);
+        let reserved = arena.reserve().expect("slot");
+        assert_eq!(arena.id_at(0), None);
+        let first = arena.fill_reserved(reserved, 17);
+        assert_eq!(arena.id_at(0), Some(first));
+        assert_eq!(arena.release(first), Ok(Some(17)));
+        assert_eq!(arena.id_at(0), None);
+        let second = arena.insert(19).expect("reused slot");
+        assert_ne!(first, second);
+        assert_eq!(arena.id_at(0), Some(second));
     }
 
     #[test]

@@ -108,6 +108,7 @@ pub(crate) struct SaveArea {
     /// A program changes it only by a call, so it is right here at any time,
     /// also while the thread runs. A save leaves it alone.
     thread_pointer: AtomicU64,
+    gs_base: AtomicU64,
 }
 
 impl SaveArea {
@@ -116,6 +117,7 @@ impl SaveArea {
         Self {
             registers: [const { AtomicU64::new(0) }; AREA_WORDS],
             thread_pointer: AtomicU64::new(0),
+            gs_base: AtomicU64::new(0),
         }
     }
 
@@ -123,6 +125,7 @@ impl SaveArea {
     /// thread left. The thread pointer has been checked.
     pub(crate) fn reset(&self, thread_pointer: u64) {
         self.thread_pointer.store(thread_pointer, Ordering::Relaxed);
+        self.gs_base.store(0, Ordering::Relaxed);
         for (index, word) in self.registers.iter().enumerate() {
             let value = match index {
                 CONTROL_WORD => INITIAL_CONTROL,
@@ -146,7 +149,7 @@ impl SaveArea {
     }
 
     /// Loads the registers and the thread pointer of the user thread that runs
-    /// next, and clears its segment selectors and the base of `gs`.
+    /// next, and clears its segment selectors.
     ///
     /// # Safety
     ///
@@ -158,7 +161,26 @@ impl SaveArea {
         // state that the CPU accepts (see the type). The kernel uses no register
         // that this changes.
         unsafe { load_registers(self.registers.as_ptr()) };
-        load_segments(self.thread_pointer.load(Ordering::Relaxed));
+        load_segments(self.bases());
+    }
+
+    pub(crate) fn bases(&self) -> (u64, u64) {
+        (
+            self.thread_pointer.load(Ordering::Relaxed),
+            self.gs_base.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Restores the bases after a fault was answered, even without a switch.
+    ///
+    /// # Safety
+    ///
+    /// Interrupts must be masked, this must be the current thread's area,
+    /// and both bases must be canonical user addresses or zero.
+    pub(crate) unsafe fn restore_bases(&self, (fs_base, gs_base): (u64, u64)) {
+        self.thread_pointer.store(fs_base, Ordering::Relaxed);
+        self.gs_base.store(gs_base, Ordering::Relaxed);
+        load_segments((fs_base, gs_base));
     }
 
     /// Sets the thread pointer of the running thread, here and in the CPU.
@@ -204,7 +226,7 @@ impl SaveArea {
 /// bases of the last one. The bases are written after the selectors, because
 /// loading a selector can clear the base, and AMD can keep the old base when 0
 /// is loaded.
-fn load_segments(thread_pointer: u64) {
+fn load_segments((fs_base, gs_base): (u64, u64)) {
     // SAFETY: 64-bit code does not use the segment in `ds`.
     unsafe { DS::set_reg(SegmentSelector::NULL) };
 
@@ -218,8 +240,8 @@ fn load_segments(thread_pointer: u64) {
     unsafe { GS::set_reg(SegmentSelector::NULL) };
 
     // Below the end of the addresses of a program, so nothing is cut off.
-    FsBase::write(VirtAddr::new_truncate(thread_pointer));
-    GsBase::write(VirtAddr::zero());
+    FsBase::write(VirtAddr::new_truncate(fs_base));
+    GsBase::write(VirtAddr::new_truncate(gs_base));
 }
 
 /// Stores the x87 and SSE registers at `area`.

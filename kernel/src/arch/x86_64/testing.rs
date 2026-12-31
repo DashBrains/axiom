@@ -112,6 +112,7 @@ use super::user::FaultKind;
 use crate::process::UserReturn;
 #[cfg(any(
     feature = "test-fpu-preempt",
+    feature = "test-exceptions",
     feature = "test-sched",
     feature = "test-user-negative"
 ))]
@@ -230,4 +231,45 @@ pub(crate) fn activate_bad_root() -> ! {
     // before writing CR3.
     unsafe { super::switch_address_space(super::cpu_index(), 0x1001) };
     unreachable!("switch_root returned from a root that is not a frame");
+}
+
+#[cfg(feature = "test-exceptions")]
+pub(crate) fn invalid_fault_registers(
+    saved: super::user::Registers,
+    end: u64,
+) -> [super::user::Registers; 3] {
+    use super::user::Registers;
+
+    [
+        resume_at(saved, end + 1),
+        Registers {
+            fs_base: end,
+            ..saved
+        },
+        Registers {
+            gs_base: end,
+            ..saved
+        },
+    ]
+}
+
+#[cfg(feature = "test-exceptions")]
+pub(crate) const fn resume_at(
+    saved: super::user::Registers,
+    address: u64,
+) -> super::user::Registers {
+    super::user::Registers {
+        rip: address,
+        ..saved
+    }
+}
+
+#[cfg(feature = "test-exceptions")]
+pub(crate) fn fault_exit(saved: super::user::Registers, code: u64) -> super::user::Registers {
+    super::user::Registers {
+        rip: crate::process::usermode::CODE_BASE + programs::offset(Program::Probe),
+        rdi: abi::syscall::EXIT,
+        rsi: code,
+        ..saved
+    }
 }

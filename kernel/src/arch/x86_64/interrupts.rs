@@ -248,7 +248,8 @@ pub(super) extern "sysv64" fn machine_check(frame: &mut Frame) {
 /// only reported.
 pub(super) extern "sysv64" fn breakpoint(frame: &mut Frame) {
     if frame.is_from_user() {
-        user::contain_fault(FaultKind::Breakpoint, FaultSite::of(frame));
+        let site = FaultSite::of(frame);
+        user::contain_fault(frame, FaultKind::Breakpoint, site);
         return;
     }
 
@@ -272,7 +273,8 @@ pub(super) extern "sysv64" fn exception(frame: &mut Frame) {
         panic!("exception vector {vector} has no fault kind");
     };
     if frame.is_from_user() {
-        user::contain_fault(kind, FaultSite::of(frame));
+        let site = FaultSite::of(frame);
+        user::contain_fault(frame, kind, site);
         return;
     }
     // Only these three say that the CPU has refused the frame, and they have no stack of the
@@ -325,8 +327,8 @@ pub(super) extern "sysv64" fn page_fault(frame: &mut Frame) {
             ..FaultSite::of(frame)
         };
         match needed_access(frame.error()) {
-            Some(access) => user::page_fault(site, access),
-            None => user::contain_fault(FaultKind::PageFault, site),
+            Some(access) => user::page_fault(frame, site, access),
+            None => user::contain_fault(frame, FaultKind::PageFault, site),
         }
         return;
     }

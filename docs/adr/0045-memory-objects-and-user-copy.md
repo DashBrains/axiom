@@ -380,6 +380,10 @@ These rules complete the steps.
 - **Input that changes.** Other threads and processes can write to a buffer during
   a call. The kernel reads each input byte once and uses what it read. The
   content is then any mix of the old and new bytes.
+- **Delivering a fault report.** ABI 1.21 checks both output ranges before
+  taking a report and issuing a ticket. An unfinished mapping change can
+  delay that hold. When the call retries it finds the current first report.
+  See [ADR 0050](0050-exceptions-and-foreign-execution.md#failures).
 - **Outputs that overlap.** Two outputs of one new call whose address ranges
   overlap return `InvalidArgument`. If two addresses show the same page, the
   bytes there are any mix of the two outputs. Kernel state stays correct in both

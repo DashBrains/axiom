@@ -333,6 +333,7 @@ impl Space {
     #[cfg(any(
         feature = "test-delegate-negative",
         feature = "test-futex",
+        feature = "test-exceptions",
         feature = "test-user-copy",
         feature = "test-msg-negative",
         feature = "test-msg-call",
@@ -569,10 +570,11 @@ pub(super) fn registrations() -> u32 {
                 }
                 Object::Thread(thread) => {
                     let [thread] = thread.as_ref();
-                    thread.waiters.len()
+                    thread.waiters.len() + thread.fault_waiters.len()
                 }
                 Object::Device(device) => device.waiters.len(),
                 Object::Interrupt(interrupt) => interrupt.waiters.len(),
+                Object::FaultPort(port) => port.waiter_count(),
                 Object::Memory(memory) => memory.word_waiters.len(),
                 Object::WaitSet(set) => {
                     let [set] = set.as_ref();

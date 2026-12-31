@@ -15,7 +15,7 @@
 //!    An entry on an emergency stack goes back only to the kernel.
 //!
 //! No other code in the kernel returns to ring 3. The fields of a frame are private, so
-//! the CPU, [`Frame::first`], and [`Frame::set_result`] are all that decide what it loads.
+//! a new thread, a system call result, or a checked fault answer can change it.
 
 use core::arch::x86_64::__cpuid;
 use core::arch::{asm, naked_asm};
@@ -40,6 +40,13 @@ const KERNEL_FLAGS: u64 = 1 << 9 | 3 << 12 | 1 << 17;
 const HAS_CHECKS: u8 = cfg!(any(debug_assertions, feature = "test-exceptions")) as u8;
 /// In that case a second entry comes before the first instruction of each system call.
 const INTERRUPTS_CALLS: u8 = cfg!(feature = "test-exceptions") as u8;
+
+// The user owns CF, PF, AF, ZF, SF, TF, DF, OF, AC, and ID.
+const USER_FLAGS: u64 = 0x24_0dd5;
+
+const fn user_flags(flags: u64) -> u64 {
+    (flags & USER_FLAGS) | INITIAL_FLAGS
+}
 
 /// The registers of the code that an entry has interrupted.
 #[repr(C)]
@@ -137,6 +144,54 @@ impl Frame {
     pub(super) fn set_result(&mut self, (status, value): (u64, u64)) {
         self.rax = status;
         self.rdx = value;
+    }
+
+    pub(super) fn registers(&self, (fs_base, gs_base): (u64, u64)) -> abi::arch::x86_64::Registers {
+        abi::arch::x86_64::Registers {
+            rax: self.rax,
+            rbx: self.rbx,
+            rcx: self.rcx,
+            rdx: self.rdx,
+            rsi: self.rsi,
+            rdi: self.rdi,
+            rbp: self.rbp,
+            rsp: self.stack_pointer,
+            r8: self.r8,
+            r9: self.r9,
+            r10: self.r10,
+            r11: self.r11,
+            r12: self.r12,
+            r13: self.r13,
+            r14: self.r14,
+            r15: self.r15,
+            rip: self.instruction_pointer,
+            rflags: user_flags(self.flags),
+            fs_base,
+            gs_base,
+        }
+    }
+
+    /// Applies an answer to the current user frame. The syscall has checked
+    /// any supplied instruction pointer and bases before committing.
+    pub(super) fn set_registers(&mut self, registers: abi::arch::x86_64::Registers) {
+        self.rax = registers.rax;
+        self.rbx = registers.rbx;
+        self.rcx = registers.rcx;
+        self.rdx = registers.rdx;
+        self.rsi = registers.rsi;
+        self.rdi = registers.rdi;
+        self.rbp = registers.rbp;
+        self.stack_pointer = registers.rsp;
+        self.r8 = registers.r8;
+        self.r9 = registers.r9;
+        self.r10 = registers.r10;
+        self.r11 = registers.r11;
+        self.r12 = registers.r12;
+        self.r13 = registers.r13;
+        self.r14 = registers.r14;
+        self.r15 = registers.r15;
+        self.instruction_pointer = registers.rip;
+        self.flags = user_flags(registers.rflags);
     }
 
     #[cfg(feature = "test-exceptions")]

@@ -423,3 +423,39 @@ fn a_start_accepts_exactly_the_documented_values() {
         );
     }
 }
+
+#[test]
+fn fault_registers_follow_the_wire_order() {
+    let mut wire = [0; Registers::SIZE];
+    let (slots, _) = wire.as_chunks_mut::<8>();
+    let expected = core::array::from_fn(|index| 0x0102_0304_0506_0700 + index as u64);
+    for (slot, word) in slots.iter_mut().zip(expected) {
+        *slot = word.to_le_bytes();
+    }
+
+    let regs = Registers::decode(&wire);
+    let fields = [
+        regs.rax,
+        regs.rbx,
+        regs.rcx,
+        regs.rdx,
+        regs.rsi,
+        regs.rdi,
+        regs.rbp,
+        regs.rsp,
+        regs.r8,
+        regs.r9,
+        regs.r10,
+        regs.r11,
+        regs.r12,
+        regs.r13,
+        regs.r14,
+        regs.r15,
+        regs.rip,
+        regs.rflags,
+        regs.fs_base,
+        regs.gs_base,
+    ];
+    assert_eq!(fields, expected);
+    assert_eq!(regs.encode(), wire);
+}

@@ -133,6 +133,7 @@ fn park(p: &Proxy, blocked: Block) {
             | Block::Until(_)
             | Block::Process { .. }
             | Block::Thread { .. }
+            | Block::FaultPort { .. }
             | Block::Device { .. }
             | Block::Interrupt { .. }
             | Block::Set { .. }

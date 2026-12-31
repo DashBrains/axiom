@@ -318,7 +318,7 @@ impl UserMemory {
 
     /// Whether the buffers checked so far are complete, however the last wait
     /// ended.
-    fn pages_present(&self) -> Option<PagesPresent<'_>> {
+    pub(super) fn pages_present(&self) -> Option<PagesPresent<'_>> {
         let is_complete = !self.page_absent.get() && !self.range_changing.get();
         is_complete.then_some(PagesPresent { _round: self })
     }

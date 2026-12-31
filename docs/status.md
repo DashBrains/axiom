@@ -1,5 +1,75 @@
 # Axiom status
 
+## M42 exceptions, step 3
+
+Complete. ABI 1.21 adds native x86-64 fault ports, thread and
+process bindings, reports, and ticketed answers. A handler can replace saved
+registers, resume a thread, or pass its report outward. An unhandled fault ends
+the process and appears in `process_exit_info`.
+
+Changed files
+
+- `protocols/kernel-abi/` defines calls 112 to 115, object kind 22, the wire
+  records, and ABI 1.21. `runtime/native/` exposes the four calls.
+- `kernel/src/objects/`, `kernel/src/process/`, and `kernel/src/syscall/`
+  integrate the fault-port state rules with handles, process teardown, checked
+  user copies, and both wait APIs. `kernel/object-arena/` adds lookup by live
+  slot for tickets. `kernel/src/memory/heap.rs` reserves boxed storage before
+  the thread and fault records are constructed.
+- `kernel/src/arch/` and `kernel/src/scheduler/` save and restore the native
+  frame and both segment bases, and park the stopped thread on its stack.
+- `kernel/src/tests/`, `tests/kernel/threadtest/`, and the image and serial
+  tools exercise recovery, refusals, wait-set events, and closure in ring 3.
+  The limits case checks allocation failure for each of a thread's two
+  records. The device case checks refusal of fault buffers in register memory.
+- The README, architecture, design, development guide, roadmap, invariants,
+  and affected ADRs describe the native fault-port interface.
+
+Decisions
+
+- A separate 248-byte record on the kernel heap is reserved with the thread
+  and freed with its kernel stack slot. The system's 32 thread slots bound
+  this memory. The kernel allocates the fault and thread records in separate
+  construction frames. It uses the existing fault-port workspace crate.
+- Ending a receiver's process invalidates its ports immediately. The reaper
+  makes a closed port ready for its closed condition after moving all
+  reports away. A port move, pass, or unbind needs no turn from the stopped
+  thread.
+- Fault ports can serve native threads and processes on x86-64. Per-address-space
+  ranges, foreign execution, copying through tickets, and stop requests are
+  unstarted. Fault reports expose general registers and segment bases. Vector
+  registers remain in the thread's save area across a stop.
+
+Verification
+
+- `cargo test -p abi -p user-runtime -p fault-port -p object-arena` passed
+  173 host tests. Workspace Clippy, Clippy with `kernel/lint-all-cases` and
+  every test feature together, the program Clippy step of `tools/ci.sh`, and
+  Clippy for the ARM64 kernel passed.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  and `git diff --check` passed.
+- With `AXIOM_NET_PORT=49901`, `tools/test-serial.sh CASE` passed in debug
+  for `exceptions`, `user-negative`, `fault-wait`,
+  `fpu-preempt`, `threads`, `threads-negative`, `delegate-end`,
+  `delegate-negative`, `stop`, `last-close`, `limits`, `abi-version`,
+  `smp-holds`, `smp-unmap`, `waitset`, `timers`, `udev-set`, `udev-negative`,
+  `shell`, and `msg-call`. The shared test helpers also passed in `futex`,
+  `msg`, `services`, `user-copy`, `shm`, `smp-ipc`, `udev-blk`, `udev-driver`,
+  `udev-reset`, and `udev-stop`. After two runners tried to use the same UDP
+  ports, `stop` and `user-copy` passed without overlapping network tests.
+- With the same port, `tools/test-serial.sh --release exceptions stop fpu-preempt`
+  passed. The tenth `exceptions` boot runs the negative fixture using the same
+  image as the first nine boots.
+- `tools/build-image.sh --release` and
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel` passed.
+- In a debug image with debug info, `thread_create` used 9,352 bytes of
+  kernel stack. The largest measured path, `fault_answer`, used 11,880 of
+  16,384 bytes. Tests rejected 22 deliberate changes to fault handling.
+  The measurements cover x86-64 QEMU 11.1.2. Hardware, ARM64 execution, and
+  the hosted CI run remain unverified.
+
+The next step, per-address-space user ranges, remains unstarted.
+
 ## M41 delegated process control, step 4a
 
 Complete. ABI 1.20 adds `process_create`, `process_end`, `process_exit_info`,

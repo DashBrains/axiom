@@ -187,6 +187,7 @@ mod calls {
                 Block::Message { deadline }
                 | Block::Process { deadline }
                 | Block::Thread { deadline }
+                | Block::FaultPort { deadline }
                 | Block::Device { deadline }
                 | Block::Interrupt { deadline, .. }
                 | Block::Set { deadline, .. }

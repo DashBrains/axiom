@@ -23,6 +23,7 @@ closed. A wait for room that a message on a second endpoint cancels needs a wait
 | --- | --- |
 | `channel_wait`, memory objects in messages, and `TRANSFER` on every old path, on the old channels | Shared memory and IPC readiness, Mechanisms stage |
 | New channels, move, limits, handle information, sender label, `channel_call` | Messages, Mechanisms stage |
+| Fault-port writer grants and the unique receiver | Built in ABI 1.21, see [ADR 0050](0050-exceptions-and-foreign-execution.md#fault-ports) |
 | Removal of `channel`, `send`, and `receive` | Kernel interface break, Service boundary stage |
 
 [ADR 0043](0043-service-message-format.md) defines service messages. This

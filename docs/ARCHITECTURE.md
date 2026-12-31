@@ -65,10 +65,12 @@ thread that runs the cooperative executor and idle
 loop. The 100 Hz local APIC timer preempts only ring 3. Blocking kernel paths switch
 explicitly and release their locks before switching. A CPU claims the thread that it runs, and
 drops the claim in the last step of the switch away from it, so no other CPU can take the thread
-or free its stack before that. The kernel contains
-user faults by ending the offending program. [Exceptions and foreign
-execution](adr/0050-exceptions-and-foreign-execution.md) has the design of handlers in user
-space that can repair a fault. Its library `kernel/fault-port/` exists, and nothing calls it yet.
+or free its stack before that. A user fault stops the thread on its kernel
+stack. The kernel routes the report to its thread binding and then its process
+binding. A handler holds a ticket for one delivery. It can resume the thread
+with checked registers or pass the fault outward. With no port left, the
+kernel ends the process. The library `kernel/fault-port/` owns the report order
+and the ticket transitions. [Exceptions and foreign execution](adr/0050-exceptions-and-foreign-execution.md)
 
 Kernel locks are ticket locks, which CPUs get in the order in which they asked. Each lock
 has a rank, and a CPU takes them only in rising order. A debug build panics if a lock is taken
@@ -91,10 +93,12 @@ slots on the kernel heap. All programs together have 1,024 objects. A program
 creates a thread, starts it with an entry address, a stack, a thread pointer, and two
 arguments, and waits for its end. The program supplies the stack, and its runtime does that
 for threads that run a closure. When the last thread
-leaves with `thread_exit`, the process ends with code 0. `exit` and a fault end all
+leaves with `thread_exit`, the process ends with code 0. `exit` and an unhandled fault end all
 threads. A thread that no handle names keeps running, but one that was only created
 stops with its last handle. Each thread has a kernel stack of 16 KiB and a save area
-of 528 bytes. Both are reserved at boot, 528.5 KiB for all 32.
+of 528 bytes with both segment bases. Both are reserved at boot, 528.5 KiB for all 32.
+Thread creation also reserves a separate record for fault reports and registers on
+the kernel heap. It is freed with the kernel stack slot.
 
 ABI 1.20 adds `process_create`, `process_end`, and `process_exit_info`.
 A creator gets handles to a stopped process and its empty address space in one hold.
@@ -148,7 +152,7 @@ instruction, and the kernel looks only at the copy, so the program can also chan
 it. File calls and frame sends do their device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.20 can create memory objects and map, reserve,
+A program built for ABI version 1.21 can create memory objects and map, reserve,
 protect, unmap, and query ranges of the address space named by its handle. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -472,7 +476,7 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
 | `boot/` | Axiom boot data and common initialization order. The target adapter owns the loader configuration. |
 | `memory/` | Frames, the pages of memory objects, paging policy, and heap. |
 | `scheduler/` | Thread scheduling, the switch and its last step, the data of each CPU, idle CPUs and the waits of the kernel thread, the save areas for vector state, timer ticks, and cooperative tasks. |
-| `objects/` | Object arena, handles, object lifetime, and address spaces with their mappings. |
+| `objects/` | Object arena, handles, object lifetime, fault ports, and address spaces with their mappings. |
 | `capabilities/` | Rights and delegation policy beyond handle tables. |
 | `ipc/` | Channels, events, and shared-memory grants. |
 | `interrupts/` | Architecture-neutral interrupt routing. |

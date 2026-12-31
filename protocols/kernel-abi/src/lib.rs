@@ -17,6 +17,7 @@ pub mod atomic;
 pub mod clock;
 pub mod conditions;
 pub mod device;
+pub mod fault;
 pub mod memory;
 mod messages;
 mod process_control;
@@ -172,6 +173,8 @@ pub enum ObjectKind {
     Directory = 9,
     /// The network device: raw Ethernet frames in and out.
     NetDevice = 10,
+    /// A receiver for stopped threads ([`crate::fault`]).
+    FaultPort = 22,
     /// A set of objects to wait for together ([`crate::wait_set`]).
     WaitSet = 24,
     /// The list of all devices, from which they are assigned
@@ -184,7 +187,7 @@ pub enum ObjectKind {
 }
 
 impl ObjectKind {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Task,
         Self::Channel,
         Self::MemoryRegion,
@@ -195,6 +198,7 @@ impl ObjectKind {
         Self::File,
         Self::Directory,
         Self::NetDevice,
+        Self::FaultPort,
         Self::WaitSet,
         Self::DevicesRoot,
         Self::Device,
@@ -213,6 +217,7 @@ impl ObjectKind {
             8 => Some(Self::File),
             9 => Some(Self::Directory),
             10 => Some(Self::NetDevice),
+            22 => Some(Self::FaultPort),
             24 => Some(Self::WaitSet),
             30 => Some(Self::DevicesRoot),
             31 => Some(Self::Device),
@@ -234,10 +239,11 @@ impl ObjectKind {
             Self::File => 7,
             Self::Directory => 8,
             Self::NetDevice => 9,
-            Self::WaitSet => 10,
-            Self::DevicesRoot => 11,
-            Self::Device => 12,
-            Self::Interrupt => 13,
+            Self::FaultPort => 10,
+            Self::WaitSet => 11,
+            Self::DevicesRoot => 12,
+            Self::Device => 13,
+            Self::Interrupt => 14,
         }
     }
 }
@@ -774,6 +780,14 @@ pub mod syscall {
     /// `process_exit_info(process, result)`: writes [`crate::process::ExitInfo`]
     /// with `READ`, or returns `Busy` until the process is settled.
     pub const PROCESS_EXIT_INFO: u64 = PROVISIONAL + 47;
+    /// Creates a fault port and returns its receiver.
+    pub const FAULT_PORT_CREATE: u64 = PROVISIONAL + 48;
+    /// Binds a fault port to a thread or process, or clears the binding with port 0.
+    pub const FAULT_BIND: u64 = PROVISIONAL + 49;
+    /// Receives the first pending fault report and optionally its registers.
+    pub const FAULT_RECEIVE: u64 = PROVISIONAL + 50;
+    /// Answers a report with a ticket and an action.
+    pub const FAULT_ANSWER: u64 = PROVISIONAL + 51;
     /// Largest `length` accepted by `random`.
     pub const MAX_RANDOM: u64 = 256;
     /// Largest `length` accepted by `write` and `read`.
@@ -1443,6 +1457,15 @@ mod tests {
             ],
             [108, 110, 111]
         );
+        assert_eq!(
+            [
+                syscall::FAULT_PORT_CREATE,
+                syscall::FAULT_BIND,
+                syscall::FAULT_RECEIVE,
+                syscall::FAULT_ANSWER,
+            ],
+            [112, 113, 114, 115]
+        );
         assert_eq!(syscall::MAX_RANDOM, 256);
         assert_eq!(syscall::VECTOR, 0x80);
         assert_eq!(syscall::STATUS_OK, 0);
@@ -1512,9 +1535,9 @@ mod tests {
         for retired in RETIRED {
             assert!(!numbers.contains(&retired), "{retired} is used again");
         }
-        assert_eq!(numbers.len(), 72);
+        assert_eq!(numbers.len(), 76);
         assert_eq!(numbers.first(), Some(&syscall::WRITE));
-        assert_eq!(numbers.last(), Some(&syscall::PROCESS_EXIT_INFO));
+        assert_eq!(numbers.last(), Some(&syscall::FAULT_ANSWER));
     }
 
     #[test]
@@ -1568,12 +1591,13 @@ mod tests {
         assert_eq!(ObjectKind::from_u8(33), None);
         assert_eq!(
             [
+                ObjectKind::FaultPort as u8,
                 ObjectKind::WaitSet as u8,
                 ObjectKind::DevicesRoot as u8,
                 ObjectKind::Device as u8,
                 ObjectKind::Interrupt as u8,
             ],
-            [24, 30, 31, 32]
+            [22, 24, 30, 31, 32]
         );
     }
 

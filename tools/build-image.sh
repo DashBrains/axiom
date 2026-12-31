@@ -166,6 +166,10 @@ case "$suffix" in
         packages+=(user-threadtest)
         programs+=(user-wait-sets)
         ;;
+    -test-exceptions)
+        packages+=(user-threadtest)
+        programs+=(user-fault-stack)
+        ;;
     -test-spawn)
         packages+=(user-threadtest)
         programs+=(user-start-report)

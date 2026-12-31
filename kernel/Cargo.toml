@@ -48,6 +48,11 @@ spin = { version = "=0.12.3", default-features = false, features = ["ticket_mute
 bootloader_api = "=0.11.17"
 x86_64 = { version = "=0.15.5", default-features = false, features = ["instructions"] }
 
+# Cargo can resolve a default-target package's features with the host in a
+# mixed build (Cargo #12108). Keep this edge visible to that resolver, too.
+[target.'cfg(any(target_arch = "x86_64", not(target_os = "none")))'.dependencies]
+fault-port = { path = "fault-port" }
+
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 boot-handoff = { path = "boot-handoff" }
 
@@ -136,7 +141,7 @@ test-udev-restart = ["thread-hooks", "proxy-siblings", "device-hooks"]
 test-futex = ["thread-hooks", "proxy-siblings"]
 test-smp-lock = ["thread-hooks"]
 test-cpu-data = ["qemu-test"]
-test-exceptions = ["user-page-hooks"]
+test-exceptions = ["thread-hooks", "proxy-siblings"]
 test-smp-files = ["thread-hooks", "proxy-siblings"]
 test-smp-holds = ["thread-hooks", "proxy-siblings"]
 test-smp-ipc = ["thread-hooks", "proxy-siblings"]

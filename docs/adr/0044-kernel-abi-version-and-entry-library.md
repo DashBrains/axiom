@@ -17,6 +17,7 @@ says what exists.
 | Part | Built by |
 | --- | --- |
 | Version constant, program note, loader check, provisional numbers | Memory objects and mappings, Mechanisms stage |
+| Native fault ports, calls 112 to 115 | Built in ABI 1.21, see [ADR 0050](0050-exceptions-and-foreign-execution.md) |
 | Routing of a foreign program's traps, see [ADR 0050](0050-exceptions-and-foreign-execution.md) | First static Linux program, Mechanisms stage |
 | Entry library, `console_write`, and the candidate | Kernel interface candidate, Service boundary stage |
 | New source for `time` | Move of the clock to a service, Service boundary stage |

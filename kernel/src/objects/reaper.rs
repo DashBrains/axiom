@@ -41,8 +41,8 @@ use object_arena::ObjectId;
 
 use super::{
     HandleRef, Object, ObjectArena, Process, ProcessState, Released, arena_error, assert_unwatched,
-    conditions, device, drop_reference, release_in, release_object, update_input_claim, wait_set,
-    with_objects,
+    conditions, device, drop_reference, fault_port, release_in, release_object, update_input_claim,
+    wait_set, with_objects,
 };
 use crate::ipc::{self, Endpoint};
 use crate::process::usermode;
@@ -121,7 +121,11 @@ static WORK: Lock<Work> = Lock::new(
 /// Whether the reaper or a device has a step to do.
 pub(crate) fn has_work() -> bool {
     let has_teardown = WORK.lock().first.is_some();
-    has_teardown || wait_set::has_work() || scheduler::has_stopped_thread() || device::has_work()
+    has_teardown
+        || fault_port::has_work()
+        || wait_set::has_work()
+        || scheduler::has_stopped_thread()
+        || device::has_work()
 }
 
 /// Runs steps until none is left, or until the tick count has changed between
@@ -140,6 +144,7 @@ pub(crate) fn run() {
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-delegate-negative",
+    feature = "test-exceptions",
     feature = "test-limits",
     feature = "test-stop",
     feature = "test-timers",
@@ -166,13 +171,19 @@ pub(crate) fn drive_until_gone(id: ObjectId) {
     }
 }
 
-/// One step: goes on with a closed wait set, or else takes one stopped thread, or
-/// else gives one ended process its turn. The sets come first, because the thread
-/// that has closed one can be the last of its process. Returns whether there was
-/// something to do.
+/// One step for a closed wait set, a closed fault port, a stopped thread, or
+/// an ended process, in that order. The sets come first, because a thread that
+/// closed one can be the last of its process.
 fn step() -> bool {
     if let Some(remains) = with_objects(|arena, _| wait_set::step(arena)) {
         drop(remains);
+        return true;
+    }
+    if let Some((released, diagnostic)) = with_objects(|arena, _| fault_port::step(arena)) {
+        let _ = released.finish();
+        if let Some(diagnostic) = diagnostic {
+            diagnostic.write();
+        }
         return true;
     }
     if with_objects(|arena, _| reap_thread(arena)) {
@@ -220,6 +231,7 @@ pub(crate) fn begin(arena: &mut ObjectArena, id: ObjectId) {
     }
 
     teardown.stage = Stage::Rights;
+    close_fault_ports(arena, id);
     if arena.retain(id).is_err() {
         panic!("a process has more references than handles and threads can hold (O7)");
     }
@@ -301,6 +313,17 @@ fn next_handle(
         if arena.get(object).is_ok_and(&is_wanted) {
             return Some((slot, access.rights, object));
         }
+        start = slot + 1;
+    }
+}
+
+/// Marks the receivers before this process starts giving its devices and
+/// handles back. Closing does not move any reports in this hold.
+fn close_fault_ports(arena: &mut ObjectArena, id: ObjectId) {
+    let mut start = 0;
+    let is_port = |object: &Object| matches!(object, Object::FaultPort(_));
+    while let Some((slot, rights, port)) = next_handle(arena, (id, start), is_port) {
+        fault_port::withdraw_receiver(arena, port, rights);
         start = slot + 1;
     }
 }

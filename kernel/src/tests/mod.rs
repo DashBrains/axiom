@@ -107,6 +107,8 @@ mod exceptions;
 mod fat;
 #[cfg(feature = "test-fat-write")]
 mod fat_write;
+#[cfg(feature = "test-exceptions")]
+mod fault_negative;
 #[cfg(feature = "test-fault-wait")]
 mod fault_wait;
 #[cfg(feature = "test-fpu-preempt")]
@@ -173,6 +175,7 @@ mod memory;
     feature = "test-netd",
     feature = "test-route",
     feature = "test-tcp",
+    feature = "test-exceptions",
     feature = "test-msg",
     feature = "test-msg-negative",
     feature = "test-msg-call",

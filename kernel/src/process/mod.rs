@@ -40,6 +40,7 @@ use crate::console::InputClaim;
 #[cfg(feature = "qemu-test")]
 use crate::ipc;
 use crate::ipc::calls::allocate_one;
+use crate::memory::heap;
 use crate::objects::address_space::{self, AddressSpace};
 use crate::objects::page_fault::{self, Fault};
 use crate::objects::reaper::{self, Teardown};
@@ -289,6 +290,8 @@ fn make_process(
         input_claim: None,
         set_entries: 0,
         teardown: Teardown::default(),
+        faults: fault_port::ProcessRecord::new(),
+        fault_binding: None,
     })
 }
 
@@ -465,9 +468,10 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
         // The process owns them now. Nothing after this can fail.
         partial.space = None;
         partial.kernel_stack = None;
-        if let Ok(thread) = thread_mut(registration.arena, thread) {
-            thread.process = process;
-        }
+        let thread = thread_mut(registration.arena, thread)
+            .unwrap_or_else(|_| panic!("a new process lost its first thread"));
+        thread.process = process;
+        objects::fault_port::assign_owner(thread);
         #[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
         {
             *LAST_CREATED.lock() = Some((process, started_with));
@@ -589,19 +593,22 @@ pub(crate) fn with_handles_taken<R, E: From<AxiomError>>(
     result
 }
 
-fn process_ref(arena: &ObjectArena, id: ObjectId) -> Result<&Process, AxiomError> {
+pub(crate) fn process_ref(arena: &ObjectArena, id: ObjectId) -> Result<&Process, AxiomError> {
     arena.get(id).map_err(arena_error)?.as_process()
 }
 
-fn process_mut(arena: &mut ObjectArena, id: ObjectId) -> Result<&mut Process, AxiomError> {
+pub(crate) fn process_mut(
+    arena: &mut ObjectArena,
+    id: ObjectId,
+) -> Result<&mut Process, AxiomError> {
     arena.get_mut(id).map_err(arena_error)?.as_process_mut()
 }
 
-fn thread_ref(arena: &ObjectArena, id: ObjectId) -> Result<&Thread, AxiomError> {
+pub(crate) fn thread_ref(arena: &ObjectArena, id: ObjectId) -> Result<&Thread, AxiomError> {
     arena.get(id).map_err(arena_error)?.as_thread()
 }
 
-fn thread_mut(arena: &mut ObjectArena, id: ObjectId) -> Result<&mut Thread, AxiomError> {
+pub(crate) fn thread_mut(arena: &mut ObjectArena, id: ObjectId) -> Result<&mut Thread, AxiomError> {
     arena.get_mut(id).map_err(arena_error)?.as_thread_mut()
 }
 
@@ -628,19 +635,40 @@ fn new_thread(
     slot: usize,
     name: Name,
 ) -> Result<Box<[Thread; 1]>, AxiomError> {
-    allocate_one(Thread {
-        process,
-        first_entry: None,
-        slot,
-        state: ThreadLife::Created,
-        label: new_label()?,
-        name,
-        limits,
-        waiters: ThreadSet::EMPTY,
-        watchers: Watchers::EMPTY,
-        call: None,
-        word: None,
-    })
+    let fault = objects::fault_port::Saved::allocate()?;
+    allocate_thread((process, limits), (slot, name), fault)
+}
+
+// The fault allocation and the thread record are constructed in separate
+// frames so their temporary values do not share the kernel stack.
+#[inline(never)]
+fn allocate_thread(
+    (process, limits): (ObjectId, Span),
+    (slot, name): (usize, Name),
+    fault: Box<[objects::fault_port::Saved; 1]>,
+) -> Result<Box<[Thread; 1]>, AxiomError> {
+    let label = new_label()?;
+    let allocation = heap::allocate_uninit()?;
+    Ok(Box::write(
+        allocation,
+        [Thread {
+            process,
+            fault_binding: None,
+            last_receiver: None,
+            fault_waiters: ThreadSet::EMPTY,
+            fault: Some(fault),
+            first_entry: None,
+            slot,
+            state: ThreadLife::Created,
+            label,
+            name,
+            limits,
+            waiters: ThreadSet::EMPTY,
+            watchers: Watchers::EMPTY,
+            call: None,
+            word: None,
+        }],
+    ))
 }
 
 /// Creates a thread in the process `id`, for `thread_create`. It belongs to the
@@ -665,8 +693,11 @@ pub(crate) fn create_thread(
 
     let limits = address_space(arena, id)?.limits();
     let slot = usermode::allocate_kernel_stack()?;
-    let inserted = new_thread((id, limits), slot, name)
-        .and_then(|thread| arena.insert(Object::Thread(thread)).map_err(arena_error));
+    let inserted = new_thread((id, limits), slot, name).and_then(|mut thread| {
+        let [record] = thread.as_mut();
+        objects::fault_port::assign_owner(record);
+        arena.insert(Object::Thread(thread)).map_err(arena_error)
+    });
     let thread = inserted.inspect_err(|_| usermode::free_kernel_stack(slot))?;
 
     if let Some(entry) = process_mut(arena, id)?.threads.get_mut(place) {
@@ -716,12 +747,11 @@ pub(crate) fn stop_if_last_handle(arena: &mut ObjectArena, id: ObjectId) {
     let Ok(thread) = thread_ref(arena, id) else {
         return;
     };
-    let process = thread.process;
     if thread.state == ThreadLife::Created
         && thread.first_entry.is_none()
         && arena.references(id) == Ok(2)
     {
-        stop_created(arena, process, id);
+        stop_created(arena, thread.process, id);
     }
 }
 
@@ -792,6 +822,7 @@ pub(crate) fn end(arena: &mut ObjectArena, id: ObjectId, reason: ProcessState) {
             panic!("a process lost the object of its address space");
         };
         space.end();
+        fault_port::end_process(arena, objects::fault_port::process_id(id));
     }
 
     // By place, because a thread that stops leaves the list, and a copy of it is
@@ -835,6 +866,7 @@ pub(crate) fn forget_thread(
             "a thread stopped inside a call"
         );
         stopped.state = ThreadLife::Stopped(end);
+        stopped.fault = None;
     }
     conditions::changed(arena, thread, Conditions::SETTLED);
     if let Ok(process) = process_mut(arena, id)
@@ -863,28 +895,25 @@ pub(crate) fn exit(id: ObjectId, code: u64) {
     });
 }
 
-/// Ends the running process for a fault that nobody handles. The thread was in
-/// user mode, so it holds no lock. The whole process ends, because the thread
-/// could hold a lock of its program.
-pub(crate) fn contain_fault(fault: UserFault) {
-    let Some(id) = scheduler::running_process() else {
-        panic!("a user fault without a process");
-    };
-    let names = objects::with_objects(|arena, _| {
-        let process =
-            process_ref(arena, id).unwrap_or_else(|_| panic!("a running thread owns its process"));
-        if !matches!(process.state, ProcessState::Ready | ProcessState::Running) {
-            return None;
-        }
-        let thread = thread_ref(arena, scheduler::current_thread())
-            .unwrap_or_else(|_| panic!("a running thread has its object"));
-        let names = (process.label, process.name, thread.label, thread.name);
-        scheduler::mark(scheduler::current_slot(), ThreadEnd::Faulted);
-        end(arena, id, ProcessState::Finished(UserReturn::Fault(fault)));
-        Some(names)
-    });
-    if let Some((process, process_name, thread, thread_name)) = names {
-        crate::console::force_write_fmt(format_args!(
+/// Names and fault copied while the process and thread still exist. The
+/// diagnostic is written after the object hold, with interrupts enabled.
+pub(crate) struct FaultDiagnostic {
+    process: (u64, Name),
+    thread: (u64, Name),
+    fault: UserFault,
+}
+
+impl FaultDiagnostic {
+    pub(crate) fn write(self) {
+        debug_assert!(
+            crate::arch::interrupts_enabled(),
+            "a fault diagnostic needs interrupts on"
+        );
+
+        let (process, process_name) = self.process;
+        let (thread, thread_name) = self.thread;
+        let fault = self.fault;
+        crate::console::write_fmt(format_args!(
             "Axiom: fault in process {process} \"{}\", thread {thread} \"{}\" at {:#x}: {:?}\n",
             process_name.as_str(),
             thread_name.as_str(),
@@ -894,11 +923,44 @@ pub(crate) fn contain_fault(fault: UserFault) {
     }
 }
 
-/// A page fault of the running thread. If the page is in a range that changes,
-/// it can wait as a call does, on its own kernel stack, with interrupts enabled.
-/// Returns if the program goes on at the same instruction. Otherwise the fault
-/// has ended the process.
-pub(crate) fn page_fault(fault: UserFault, access: Permissions) {
+/// Ends the process of a faulting thread if it has no earlier exit reason.
+pub(crate) fn end_fault(
+    arena: &mut ObjectArena,
+    thread: ObjectId,
+    fault: UserFault,
+) -> Option<FaultDiagnostic> {
+    let thread = thread_ref(arena, thread).ok()?;
+    let owner = thread.process;
+    let process = process_ref(arena, owner).ok()?;
+    if !matches!(process.state, ProcessState::Ready | ProcessState::Running) {
+        return None;
+    }
+
+    let diagnostic = FaultDiagnostic {
+        process: (process.label, process.name),
+        thread: (thread.label, thread.name),
+        fault,
+    };
+    scheduler::mark(thread.slot, ThreadEnd::Faulted);
+    end(
+        arena,
+        owner,
+        ProcessState::Finished(UserReturn::Fault(fault)),
+    );
+    Some(diagnostic)
+}
+
+/// A return that the CPU refused has no resumable frame.
+pub(crate) fn contain_fault(fault: UserFault) {
+    let thread = scheduler::current_thread();
+    if let Some(diagnostic) = objects::with_objects(|arena, _| end_fault(arena, thread, fault)) {
+        diagnostic.write();
+    }
+}
+
+/// Returns the fault if the page tables cannot answer it. A change of mapping
+/// can make the thread wait on its kernel stack with interrupts enabled.
+pub(crate) fn page_fault(fault: UserFault, access: Permissions) -> Option<UserFault> {
     debug_assert!(
         crate::arch::interrupts_enabled(),
         "a page fault that may wait runs with interrupts off (I8)"
@@ -908,8 +970,9 @@ pub(crate) fn page_fault(fault: UserFault, access: Permissions) {
         (Some(id), Some(address)) => page_fault::decide(id, (address, access)),
         _ => Fault::Real(page_fault::FaultCause::NoMapping),
     };
-    if let Fault::Real(cause) = decision {
-        contain_fault(fault.with_memory_cause(cause, access));
+    match decision {
+        Fault::Real(cause) => Some(fault.with_memory_cause(cause, access)),
+        Fault::Retry => None,
     }
 }
 
@@ -958,7 +1021,8 @@ pub(crate) const fn check_can_leave(kind: ObjectKind) -> Result<(), AxiomError> 
         | ObjectKind::Directory
         | ObjectKind::NetDevice
         | ObjectKind::DevicesRoot
-        | ObjectKind::Device => Ok(()),
+        | ObjectKind::Device
+        | ObjectKind::FaultPort => Ok(()),
         ObjectKind::Task
         | ObjectKind::Process
         | ObjectKind::Thread
@@ -1026,13 +1090,10 @@ pub(crate) fn start_thread(
     (caller, id): (ObjectId, ObjectId),
     entry: &UserEntry,
 ) -> Result<(), AxiomError> {
-    let &Thread {
-        process,
-        slot,
-        state,
-        ..
-    } = thread_ref(arena, id)?;
-    match state {
+    let thread = thread_ref(arena, id)?;
+    let slot = thread.slot;
+    let process = thread.process;
+    match thread.state {
         ThreadLife::Created => {}
         ThreadLife::Live => return Err(AxiomError::AlreadyExists),
         ThreadLife::Stopped(_) => return Err(AxiomError::NotFound),
@@ -1053,6 +1114,7 @@ pub(crate) fn start_thread(
         return Err(error);
     }
 
+    fault_port::start(arena, objects::fault_port::thread_id(id));
     thread_mut(arena, id)?.state = ThreadLife::Live;
     process_mut(arena, process)?.state = ProcessState::Running;
     Ok(())
@@ -1385,7 +1447,7 @@ pub(crate) fn grant_in(
 ) -> Result<Handle, AxiomError> {
     with_process(process, Rights::ADMIN, |arena, kernel, pid| {
         let (_, _, object) = kernel.resolve(source)?;
-        ipc::check_copy(arena, object, access.rights)?;
+        objects::check_copy(arena, object, access.rights)?;
         arena.retain(object).map_err(arena_error)?;
         let inserted =
             process_mut(arena, pid).and_then(|process| process.handles.insert(access, object));
