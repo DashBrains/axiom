@@ -16,6 +16,7 @@ also fixes the exit record and the error `AuditUnavailable`.
 
 | Part | State |
 | --- | --- |
+| The library `kernel/fault-port/` with the states of stopped threads, the order at a port, the way outward, and the count of tickets | Built and tested on the host. Nothing calls it. |
 | Fault ports for threads and processes, reports, tickets, foreign processes, their memory, stop, the rules for the x86-64 entry | Decided here, not built. The [order of work](#order-of-work) has the steps. |
 | `process_exit_info` | Comes with [ADR 0063](0063-delegated-process-control.md). The record is below. |
 | Fault ports for jobs, causes 4 and 5, the policy for foreign execution. Guards on ports and bindings, `Revoked` | Later, with jobs and quotas ([ADR 0048](0048-jobs-and-quotas.md)), and with revocation domains ([ADR 0049](0049-revocation-domains.md)) |
@@ -42,7 +43,7 @@ The decisions stay. These points were wrong or open, and the text below has the 
 | Term | Meaning |
 | --- | --- |
 | Fault port | A kernel object that hands out reports of stopped threads. Its kind has the number 22. |
-| Ticket | The number of one delivery of a report. It is a nonzero `u64` that is never used again until the system restarts. After the last number, every delivery fails with `OutOfMemory`. |
+| Ticket | The number of one delivery of a report. It is a nonzero `u64` that is never used again until the system restarts. The low 10 bits are the thread's slot in the object table, so the kernel finds the thread without a search, and the bits above count the deliveries. The count has 2^54 - 1 values. After the last one, every delivery fails with `OutOfMemory`. A program must not read anything from the bits. They do show a service the slot of its own stopped thread and how many reports the system delivered between two of its own, which is looked at again when jobs separate environments. |
 | Serving process | The process that holds the receiver of a foreign process's port, such as the Linux service |
 | Request | The mark on a thread that `fault_stop` asked for a report |
 
@@ -127,10 +128,10 @@ the report is at the next port, or the process has ended. `fault_bind` moves eve
 at the level of the binding, also one at a port there that has closed and that the reaper has not
 reached.
 
-A moved thread joins its next port at the end. Threads of one port move in its order. Between two
-ports none is promised. Such a hold moves at most the 16 threads of one process, and for each it looks
-at two levels, and at ten with jobs. It ends the process at most once, and wakes the waiters of a port
-only when that port becomes readable.
+A moved thread joins its next port at the end. Threads of one process at one port move in its order.
+Between two ports none is promised. Such a hold moves at most the 16 threads of one process, and for
+each it looks at two levels, and at ten with jobs. It ends the process at most once, and wakes the
+waiters of a port only when that port becomes readable.
 
 A job can have many processes. So for a job, the hold of `fault_bind` only ends the binding, and the
 reaper moves the threads of one process in each hold, as for a closed port. A binding of a job will
@@ -289,13 +290,16 @@ call that waited for a page checks everything again in this order. None has an e
 | 15 | A page of the own buffer, of an output, or of the stopped process cannot be supplied. | `PageUnavailable` |
 | 16 | `fault_bind` of a port that has to be recorded, and there is no room for the record, later | `AuditUnavailable` |
 
-So a copy looks at the ticket before it waits for a page, and a guessed ticket tells nothing.
+So a copy looks at the ticket before it waits for a page, and a guessed ticket tells nothing. One case
+is out of this order. `fault_receive` finds that no ticket number is left only when it delivers, so a
+page that cannot be supplied (row 15) comes first.
 
 ## The life of a stop
 
 **A stop never fails for lack of memory.** The report, the registers, the port, the level, the links,
-and the request of a thread are part of its record, 256 bytes on x86-64. That is an allocation of its
-own, made with the thread, so a stop allocates nothing.
+and the request of a thread are part of its record. The ticket and the two labels of the report are not
+stored twice, so the record stays within 256 bytes on x86-64. It needs 248 now. That is an allocation
+of its own, made with the thread, so a stop allocates nothing.
 
 A thread stops only at a trap from user mode or at the return to it. There it holds no lock, no turn,
 and no unfinished change. It sleeps on its own kernel stack in the wait that all calls use, without a
@@ -326,17 +330,22 @@ count of tickets. It knows threads, processes, and ports only as numbers, and ha
 **It finds a record by its number through a trait that the kernel implements.** So the links stay in
 the records of the threads and processes, and the host tests implement the trait with arrays. Only the
 library changes the state, the port, the level, the links, and the request in them. From the kernel it
-learns the ports of the levels of a thread from the inside out, each open or closed, the port to skip,
-and whether the process is foreign. **The kernel does what the result says in the same hold.** Host
-tests run every event in every state.
+learns the ports of the levels of a thread from the inside out, the port to skip, whether the process is
+foreign, and whether the process of a port's receiver has ended. **A port is open if it has no mark and
+that process has not ended.** Every operation asks this itself, so a port counts as closed in the time
+before the reaper marks it. Only the step of the reaper needs the mark. **The kernel does what the
+result says in the same hold.** Host tests run every event in every state.
+
+What `thread_start` refuses is decided by the kernel's own state of the thread, as ADR 0063 says. The
+library hears only of a start that takes place.
 
 | Operation | Result |
 | --- | --- |
 | A thread stops, is passed on, or loses its port | `Wait`: the port at which it stands now, whether that became readable, and whether the report satisfies a request. If it does, the kernel sets flag 4 and clears its atomic copy of the request. `End`: the process ends with this reason, 2 or 5. |
 | `fault_receive` | `Deliver`: the thread and the new ticket. `Empty`. `NoTicket`, after the last number |
 | A look at a ticket, for an answer and in each round of a copy | `Held`: the thread, and whether it is foreign. `Void` |
-| Answer 1 | `Run`: the thread is woken. A request stays with it. |
-| Answer 3 | `EndThread`: this thread stops, and with the last one its process |
+| Answer 1 | Nothing. The kernel wakes the thread. A request stays with it. |
+| Answer 3 | Nothing. The kernel stops the thread, and if it was the last live one, ends the process in the same hold. |
 | The next thread of a process that stands at a port, or at a level | `Next`: the thread, in the order of its port. The kernel passes it to the first row and asks again. After `End` it does not, because the others are off the lists. `None` |
 | `fault_stop` | `Asked`: whether the thread stands at a port. Only one that does not has a wait to end and a CPU to ask. `Void` |
 | A step of the reaper for a closed port | `EndProcess`: a foreign process, reason 5. `Move`: a native process, whose threads the kernel then takes one by one with the row above for threads. `Done` |
