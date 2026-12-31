@@ -271,6 +271,8 @@ pub(crate) unsafe fn switch_root(cpu: CpuIndex, root: u64) {
         // The CPU has published it already.
         return;
     }
+    #[cfg(feature = "linux-cost-hooks")]
+    crate::tests::linux_cost::root(root);
 
     #[cfg(feature = "test-smp-unmap")]
     let at = |step| {

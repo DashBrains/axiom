@@ -187,6 +187,27 @@ unmapped write. The runner compares the frames against Linux. The
 kernel checks resources after each guest. These cases use one CPU by
 default.
 
+Run `tools/test-serial.sh linux-stop` with `AXIOM_CPUS=1` or `4` to
+exercise stop holds through the Linux service. The case checks separate
+replies to two callers, cancellation and release, a stop while an older
+report is delivered, and a syscall marked before dispatch. It also stops
+a guest that runs without calls and checks exit, outside end, worker
+loss, a deadline with active holds and invalid callers. The four-CPU
+run checks a stop against a guest on a peer CPU.
+Resource counts must return to baseline after each order. The case prints
+call entries, scheduler switches, root loads and wake requests for two
+empty `getuid` calls. The one-CPU case asserts four entries per call and
+zero messages between the worker and the leader.
+
+Run `tools/test-serial.sh --release linux-batch` with `AXIOM_CPUS=1` or
+`4` to measure one and four simultaneous guests under QEMU TCG. Each guest
+runs 20 batches of 256 checked `getuid` calls and measures an empty loop
+with the same iteration count. The runner boots separately for timing
+and counting. Counts include the first answer, final write and exit, and
+teardown. Each boot has a 60-second limit and checks resource and wait
+registration counts after the guests settle. Timings are virtual TSC
+ticks for the test image and emulator.
+
 The applet case checks the pinned BusyBox executable in a private cache.
 The cache and the applet disk live under `RUNNER_TEMP` in CI and under
 `target` for local runs. A cache miss requires access to

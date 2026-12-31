@@ -72,6 +72,128 @@ Verification
   `lint-all-cases`, user program Clippy, ARM64 Clippy, all host tests, release
   image build, vector-use check, program checks, and third-party notices).
 
+## M43 step 12. Worker-local Linux forwarding
+
+Complete. The worker receives, dispatches and answers ordinary reports
+locally. One lifecycle orders reports, stop requests and end. The leader
+owns deadlines, native stop requests, stop replies and settlement. Both
+threads perform native operations after releasing the lifecycle lock.
+An exit staged before the answer can be confirmed when settlement arrives
+before the answer result.
+
+The leader sends earlier worker notices before advancing a control event.
+It honors release after sending the caller's `Held` reply. Setup failure
+replies `BeforeHandoff` to queued stop requests. The single-call trace and
+the batch counters include both `CHANNEL_SEND` and `CHANNEL_CALL`.
+
+Changed files
+
+- `system/linux/core/` and `system/linux/server/` replace the report
+  exchanges with one shared lifecycle, preserve staged exit, and isolate
+  malformed commands and caller delivery failures.
+- `tests/kernel/linux-launcher/`, `tests/kernel/linux-server/`, `kernel/`
+  and `tools/` expand `linux-stop` to 16 scenarios and add four
+  `linux-batch` boots with separate timing and counting. The stop and
+  batch cases check resource and wait-registration baselines.
+- The forwarding and stop-control ADRs document the order of stop, answer
+  and end. The architecture, design, invariants, development guide and
+  README describe the ownership and checks. No dependency was added.
+
+On release QEMU 11.1.2 TCG, an empty `getuid` took four syscall entries,
+two wake requests and zero worker-to-leader messages in both samples.
+With one vCPU the boot kernel thread added a switch and root load, for
+three of each. With four vCPUs the boot kernel and peer idle threads
+brought the count to four of each. The median for the 12-byte forwarded
+write fell from 96,975 to 23,083 executed instructions across 25 samples
+per build.
+
+The four simultaneous guests ran in independent services and completed
+20,480 checked calls with zero worker-to-leader messages on both CPU
+counts. With four vCPUs their per-guest medians were 54.1 to 56.8 million
+virtual TSC ticks per 256-call batch. With one vCPU the medians were
+75.5 to 75.6 million ticks. KVM timings and per-CPU queue delay remain
+unmeasured.
+
+Verification
+
+- With `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 AXIOM_NET_PORT=50241`,
+  `/bin/bash tools/ci.sh checks` passed layout, formatting, ShellCheck,
+  dependency policy, Clippy, host tests, release image, instruction
+  checks and notices.
+- With the same environment and `AXIOM_CPUS=1` and `4`,
+  `/bin/bash tools/test-serial.sh linux-probe linux-applets linux-startup linux-io linux-stop linux-batch`
+  passed in debug and with `--release` on QEMU 11.1.2. The six cases also
+  passed in debug on QEMU 8.2.2 for both CPU counts. The one-vCPU batch
+  was rerun with a Docker serial bridge. All 54 accepted boots exited 33.
+- `cargo test -p linux-core` passed 40 model and library tests and three
+  allocation tests. Five wrong changes failed their expected assertions
+  for exit staging, deferred stop, malformed input, the four-entry guard
+  and batch shape. `git diff --check` passed.
+
+Verification after ordering stop notices
+
+- With the same Cargo settings and port, `tools/ci.sh checks` passed.
+  `cargo test -p linux-core` passed 41 unit tests and three allocation tests.
+- On QEMU 11.1.2, `/bin/bash tools/test-serial.sh linux-stop linux-batch`
+  passed in debug and with `--release` on one and four vCPUs. Five additional
+  four-vCPU debug runs of `linux-stop` passed all 16 scenarios. All 25 matrix
+  and repeat boots exited 33. The ordinary forwarding trace recorded four
+  entries and zero messages in all four configurations.
+- Bypassing the notice guard failed the new host regression. Omitting the
+  setup rejection failed `stop-setup-error` in QEMU with exit 35.
+
+## M43 step 12. Linux service stop controls and forwarding count
+
+Stop controls and count complete. The Linux service requests a marked stop through its
+worker for one guest thread. The leader acknowledges each caller and
+releases the event after all callers release or cancel. A terminal
+outcome fails pending requests and revokes held requests. The leader
+retains administrative control and verifies settlement before teardown.
+
+Changed files
+
+- `system/linux/core/` and `system/linux/server/` drive stop requests,
+  cancellations and revocations across the existing worker and leader.
+  Each request has its own bounded reply channel. The worker verifies
+  the guest labels before issuing a stop.
+- `tests/kernel/linux-launcher/`, `tests/kernel/linux-server/`,
+  `kernel/` and `tools/` add the `linux-stop` QEMU case and a forwarding
+  trace. Each order checks resource and wait-registration counts. The
+  four-CPU spinner verifies a stop confirmed by a peer.
+- The architecture, design, invariants, development guide, README and
+  stop-control ADR describe the transport and the test. No dependency
+  was added.
+
+On QEMU 11.1.2 with one vCPU, two release `getuid` samples each took
+25 syscall entries, seven wake requests and six worker–leader messages.
+They used 10 thread switches and seven address-space switches each.
+An earlier run recorded two extra switches of each kind after a timer
+preempted the leader. That version used three exchanges with the leader
+for each forwarded call. The four-entry figure described the proposed
+worker-local path.
+
+Verification
+
+- With `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`,
+  `/bin/bash tools/ci.sh checks` passed layout, formatting, ShellCheck,
+  dependency policy, Clippy, host tests, release image, instruction
+  checks and notices.
+- With `AXIOM_NET_PORT=50241` and `AXIOM_CPUS=1` and `4`,
+  `/bin/bash tools/test-serial.sh linux-probe linux-applets linux-startup linux-io linux-stop`
+  passed in debug and with `--release` on QEMU 11.1.2. The debug command
+  also passed on QEMU 8.2.2 for both CPU counts. After fixing a fixture
+  CPU-placement race, `linux-stop` passed again in each configuration.
+  All accepted runs exited 33.
+- Four isolated wrong changes failed their expected assertions. They
+  omitted a joining caller, dispatched a marked syscall early, omitted
+  revocation or omitted fault-answer trace entries. Each boot exited 35.
+- `cargo test -p linux-core` passed 37 unit tests and three allocation
+  tests. `git diff --check` passed.
+
+The trace counts two calls per boot under TCG. It records scheduler wake
+requests and actual root loads. KVM latency remains unmeasured. The shorter path and the runs with several guests were pending when
+this part closed.
+
 ## M42 step 6. Foreign stop ordering coverage
 
 Complete. The four-CPU fault-stop case now covers requests before page

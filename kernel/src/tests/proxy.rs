@@ -259,7 +259,8 @@ impl Proxy {
         feature = "test-delegate-smp",
         feature = "test-smp-ipc",
         feature = "test-smp-unmap",
-        feature = "test-udev-negative"
+        feature = "test-udev-negative",
+        feature = "test-linux-stop"
     ))]
     pub(super) fn on_cpu(
         cpu: cpu_state::CpuIndex,
