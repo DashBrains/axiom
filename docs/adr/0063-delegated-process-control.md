@@ -19,7 +19,7 @@ The end of a process becomes visible when its handles and its memory are gone.
 | `process_install` and sending process and address-space handles through new channels | Built in ABI 1.21 |
 | A process in another job, and charges | Later, with jobs and quotas ([ADR 0048](0048-jobs-and-quotas.md)). The request has the field. |
 | Binding fault ports to native processes and threads | Built in ABI 1.22 with [ADR 0050](0050-exceptions-and-foreign-execution.md). |
-| Foreign execution | Planned. The process request has a field for the port. |
+| Foreign execution (`process_create` port, `int 0x80`, start reports, answer 3, and server settlement) | Built in ABI 1.23 with [ADR 0050](0050-exceptions-and-foreign-execution.md). The `syscall` entry, ticketed memory copies, and `fault_stop` remain planned. |
 | Dead handles and guards | Later, with [ADR 0049](0049-revocation-domains.md). The rules are here. |
 | The entry library in a new process | Later, with the kernel interface candidate ([ADR 0044](0044-kernel-abi-version-and-entry-library.md)) |
 | All of this on ARM64 | Later, with ARM64 user mode |
@@ -67,7 +67,7 @@ need no second path.
 | --- | --- | --- | --- | --- |
 | `process_install`, `thread_create` for another process | Works | `Busy` | `NotFound` | `NotFound` |
 | `thread_start` from another process, for a thread that has not started | Starts the process | `Busy` | `NotFound` | `NotFound` |
-| Later: `thread_create` and `thread_start` for a foreign process ([ADR 0050](0050-exceptions-and-foreign-execution.md#threads)) | Works | Works | `NotFound` | `NotFound` |
+| `thread_create` and `thread_start` for a foreign process ([ADR 0050](0050-exceptions-and-foreign-execution.md#threads)) | Works | Works | `NotFound` | `NotFound` |
 | Any call on the address space | Works | Works | `NotFound` | `NotFound` |
 | `process_end` | 0, it ends | 0, it ends | 0, nothing changes | 0, nothing changes |
 | `process_exit_info` | `Busy` | `Busy` | `Busy` | The record |
@@ -88,10 +88,9 @@ that a teardown discards makes them too:** each process whose last handle was in
 process that is torn down. A queue that a `close`, a failed send, or anything else discards outside
 a teardown makes no link. A process that still has handles has no link of its own, so the walk ends
 there and the links still form a tree. The walk that prevents a circle can include settled
-processes, so its limit is the arena's 1,024 object slots. `wait` and
-`object_wait` do not wait for dropped processes. With [ADR
-0050](0050-exceptions-and-foreign-execution.md#when-a-port-closes) they will wait for the foreign
-processes that were created on its ports, dropped or not.
+processes, so its limit is the arena's 1,024 object slots. `wait` and `object_wait` do not wait for dropped processes. Under [ADR
+0050](0050-exceptions-and-foreign-execution.md#when-a-port-closes), they wait for the foreign
+processes that were created on a serving process's ports, dropped or not.
 
 ### How handles travel
 
@@ -169,7 +168,7 @@ caller's own process in `thread_create` does what 0 does, with the rights and gu
 | Offset | Field | Size | Accepted values |
 | --- | --- | --- | --- |
 | 0 | job | `Handle` | A job with `WRITE`, or 0 for the caller's own. Until jobs exist, no handle has this kind. |
-| 8 | fault port | `Handle` | 0 for a native process. A fault port without `WRITE` returns `AccessDenied`. A port with `WRITE` also returns `AccessDenied` until the kernel grants permission for foreign execution. A different object kind returns `WrongKind`. |
+| 8 | fault port | `Handle` | 0 for a native process. A fault port with `WRITE` creates a foreign process when the caller has permission and the port is open. Without `WRITE` or permission it returns `AccessDenied`, a closed port returns `PeerClosed`, and a different object kind returns `WrongKind`. |
 | 16, 18 | major and minor version | 2 `u16` | The version in the note of the program. 0 and 0 with a fault port. |
 | 20 | flags | `u32` | 1 outlives its handles |
 | 24 | name | 32 bytes | See [Names](#names) |
@@ -212,8 +211,8 @@ all of them before the next row.
 | 7 | An output is outside the range, not mapped, or not writable. | `InvalidArgument` |
 | 8 | A handle in a record is stale or dead. | `InvalidHandle`, `Revoked` |
 | 9 | The job or the fault port has another kind or lacks the right. A handle to install lacks `TRANSFER`, `DUPLICATE` for a copy, or a right that is asked for. A reader is to be copied, or the receiver of a fault port is to be moved. The caller lacks permission to create a foreign process. | `WrongKind`, `AccessDenied` |
-| 10 | A handle to install is a process that never started, has another kind that cannot travel, is an endpoint of the old `channel`, or names an operation for lent memory. Later: it would need a fifth guard, or the target is a foreign process, whose own table stays empty. | `Unsupported` |
-| 11 | The state of the target, from [the table](#states). For an address space this comes before the rows of ADR 0045 about its mappings, and after those about numbers. Later: the fault port is closed. | `Busy`, `NotFound`, `PeerClosed` |
+| 10 | A handle to install is a process that never started, has another kind that cannot travel, is an endpoint of the old `channel`, or names an operation for lent memory. The target of `process_install` is a foreign process, whose own table stays empty. Later: an installed handle would need a fifth guard. | `Unsupported` |
+| 11 | The state of the target, from [the table](#states). For an address space this comes before the rows of ADR 0045 about its mappings, and after those about numbers. For `process_create`, a closed fault port returns `PeerClosed`. | `Busy`, `NotFound`, `PeerClosed` |
 | 12 | No room in a job, later | `QuotaExceeded` |
 | 13 | No room: a process, a thread, an object, a handle slot in the caller or the target, a frame, or a label | `OutOfMemory` |
 | 14 | A page of an output cannot be supplied. | `PageUnavailable` |

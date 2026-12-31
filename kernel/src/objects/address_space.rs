@@ -588,7 +588,11 @@ impl Change {
             }
         }
 
-        #[cfg(any(feature = "test-delegate-end", feature = "test-delegate-negative"))]
+        #[cfg(any(
+            feature = "test-delegate-end",
+            feature = "test-delegate-negative",
+            feature = "test-tickets-negative"
+        ))]
         crate::tests::hooks::pause_mapping(crate::tests::hooks::MappingPause::BeforeFinish);
         with_objects(|arena, _| {
             let space = space_mut(arena, self.space)?;

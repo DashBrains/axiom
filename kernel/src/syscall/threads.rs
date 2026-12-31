@@ -86,12 +86,20 @@ pub(super) fn create(caller: ObjectId, [target, flags, name]: [u64; 3]) -> Resul
 pub(super) fn start(caller: ObjectId, thread: u64, pointer: u64) -> Result<u64, CallError> {
     let handle = user_handle(thread)?;
     let startable = thread_with(Rights::ADMIN);
-    let source = UserBuffer::<Read>::new(pointer, UserEntry::RECORD_SIZE as u64)?;
 
     #[cfg(feature = "test-smp-holds")]
     crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Hold);
     complete(caller, |round| {
         let id = round.handles.get(handle, startable)?;
+        if process::thread_is_foreign(round.arena, id)? {
+            if pointer != 0 {
+                return Err(AxiomError::InvalidArgument.into());
+            }
+            process::start_foreign_thread(round.arena, (caller, id))?;
+            return Ok(0);
+        }
+
+        let source = UserBuffer::<Read>::new(pointer, UserEntry::RECORD_SIZE as u64)?;
         let source = round.memory.check(round.arena, &source)?;
         let present = round.memory.ready()?;
         let mut record = [0; UserEntry::RECORD_SIZE];

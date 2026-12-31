@@ -303,3 +303,251 @@ pub(crate) fn fault_exit_with_stack(
     exit.rsp = stack;
     exit
 }
+
+#[cfg(any(feature = "test-tickets", feature = "test-tickets-negative"))]
+pub(crate) const fn foreign_registers(entry: u64, stack: u64) -> super::user::Registers {
+    super::user::Registers {
+        rax: 0,
+        rbx: 0,
+        rcx: 0,
+        rdx: 0,
+        rsi: 0,
+        rdi: 0,
+        rbp: 0,
+        rsp: stack,
+        r8: 0,
+        r9: 0,
+        r10: 0,
+        r11: 0,
+        r12: 0,
+        r13: 0,
+        r14: 0,
+        r15: 0,
+        rip: entry,
+        rflags: 0x202,
+        fs_base: 0,
+        gs_base: 0,
+    }
+}
+
+#[cfg(any(feature = "test-tickets", feature = "test-tickets-negative"))]
+pub(crate) const fn instruction_pointer(saved: &super::user::Registers) -> u64 {
+    saved.rip
+}
+
+#[cfg(any(feature = "test-tickets", feature = "test-tickets-negative"))]
+pub(crate) const fn with_instruction_pointer(
+    saved: super::user::Registers,
+    address: u64,
+) -> super::user::Registers {
+    super::user::Registers {
+        rip: address,
+        ..saved
+    }
+}
+
+/// Loops on `int 0x80` (`int 0x80; jmp -4`).
+#[cfg(any(feature = "test-tickets", feature = "test-tickets-negative"))]
+pub(crate) const FOREIGN_SYSCALL_LOOP: &[u8] = &[0xcd, 0x80, 0xeb, 0xfc];
+
+/// Jumps to the address in `rax` (`jmp rax`).
+#[cfg(any(feature = "test-tickets", feature = "test-tickets-negative"))]
+pub(crate) const FOREIGN_JUMP_TARGET: &[u8] = &[0xff, 0xe0];
+
+#[cfg(any(feature = "test-tickets", feature = "test-tickets-negative"))]
+pub(crate) const fn with_jump_target(
+    saved: super::user::Registers,
+    entry: u64,
+    target: u64,
+) -> super::user::Registers {
+    super::user::Registers {
+        rip: entry,
+        rax: target,
+        ..saved
+    }
+}
+
+#[cfg(feature = "test-tickets-negative")]
+pub(crate) const fn invalid_bases(
+    saved: super::user::Registers,
+    end: u64,
+) -> [super::user::Registers; 2] {
+    [
+        super::user::Registers {
+            fs_base: end,
+            ..saved
+        },
+        super::user::Registers {
+            gs_base: end,
+            ..saved
+        },
+    ]
+}
+
+#[cfg(feature = "test-tickets-negative")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrapKind {
+    Syscall,
+    Int80,
+    Sysenter,
+    Int3,
+    Int1,
+    OtherInt,
+    FarCall,
+}
+
+#[cfg(feature = "test-tickets-negative")]
+impl TrapKind {
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Syscall,
+        Self::Int80,
+        Self::Sysenter,
+        Self::Int3,
+        Self::Int1,
+        Self::OtherInt,
+        Self::FarCall,
+    ];
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Syscall => "syscall",
+            Self::Int80 => "int 0x80",
+            Self::Sysenter => "sysenter",
+            Self::Int3 => "int3",
+            Self::Int1 => "int1",
+            Self::OtherInt => "int 0x81",
+            Self::FarCall => "far call",
+        }
+    }
+
+    fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::Syscall => &[0x0f, 0x05],
+            Self::Int80 => &[0xcd, 0x80],
+            Self::Sysenter => &[0x0f, 0x34],
+            Self::Int3 => &[0xcc],
+            Self::Int1 => &[0xf1],
+            Self::OtherInt => &[0xcd, 0x81],
+            // `call far [rip - 16]` -> reads 10-byte far pointer 10 bytes before the instruction.
+            Self::FarCall => &[0xff, 0x1d, 0xf0, 0xff, 0xff, 0xff],
+        }
+    }
+}
+
+#[cfg(feature = "test-tickets-negative")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrapMode {
+    Flags,
+    MovSs,
+    LastBytes,
+}
+
+/// Builds a 4 KiB code page for `kind` in `mode` mapped ending at `page_end`.
+/// Returns `(page, entry_address, trap_address, next_address)`.
+#[cfg(feature = "test-tickets-negative")]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "QEMU test helper builds a fixed 4 KiB code page"
+)]
+pub(crate) fn build_trap_page(
+    kind: TrapKind,
+    mode: TrapMode,
+    page_end: u64,
+) -> ([u8; 4096], u64, u64, u64) {
+    // 10-byte far pointer: offset 0x1000, selector 0x0028 (invalid ring-3 selector).
+    const FAR_PTR: [u8; 10] = [0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0x00];
+    // `mov ecx, ss; pushfq; or qword ptr [rsp], 0x44500; popfq; mov ss, cx`
+    // Preserves `rax` (the native call number).
+    const MOV_SS_PREFIX: &[u8] = &[
+        0x8c, 0xd1, // mov ecx, ss
+        0x9c, // pushfq
+        0x48, 0x81, 0x0c, 0x24, 0x00, 0x45, 0x04, 0x00, // or qword ptr [rsp], 0x44500
+        0x9d, // popfq
+        0x8e, 0xd1, // mov ss, cx
+    ];
+    const UD2: [u8; 2] = [0x0f, 0x0b];
+
+    let page_start = page_end - 4096;
+    let mut page = [0x90u8; 4096];
+    let instr = kind.bytes();
+    let (entry_off, trap_off) = match mode {
+        TrapMode::Flags => {
+            let trap_off = 32;
+            page[trap_off - 10..trap_off].copy_from_slice(&FAR_PTR);
+            page[trap_off..trap_off + instr.len()].copy_from_slice(instr);
+            page[trap_off + instr.len()..trap_off + instr.len() + 2].copy_from_slice(&UD2);
+            (trap_off, trap_off)
+        }
+        TrapMode::MovSs => {
+            let entry_off = 32;
+            let trap_off = entry_off + MOV_SS_PREFIX.len();
+            // For FarCall, put the far pointer directly before the instruction? Wait:
+            // `call far [rip - 16]` reads 10 bytes starting 10 bytes before the instruction,
+            // which would overlap MOV_SS_PREFIX! So for MovSs + FarCall, place the far
+            // pointer at offset 0 and use `call far [rip - (trap_off + 6)]`.
+            page[entry_off..trap_off].copy_from_slice(MOV_SS_PREFIX);
+            if kind == TrapKind::FarCall {
+                page[0..10].copy_from_slice(&FAR_PTR);
+                let disp = -i32::try_from(trap_off + 6).unwrap_or(0);
+                let mut far_call = [0xff, 0x1d, 0, 0, 0, 0];
+                far_call[2..6].copy_from_slice(&disp.to_le_bytes());
+                page[trap_off..trap_off + 6].copy_from_slice(&far_call);
+            } else {
+                page[trap_off..trap_off + instr.len()].copy_from_slice(instr);
+            }
+            page[trap_off + instr.len()..trap_off + instr.len() + 2].copy_from_slice(&UD2);
+            (entry_off, trap_off)
+        }
+        TrapMode::LastBytes => {
+            let trap_off = 4096 - instr.len();
+            page[trap_off - 10..trap_off].copy_from_slice(&FAR_PTR);
+            page[trap_off..4096].copy_from_slice(instr);
+            (trap_off, trap_off)
+        }
+    };
+    let entry_addr = page_start + entry_off as u64;
+    let trap_addr = page_start + trap_off as u64;
+    let next_addr = trap_addr + instr.len() as u64;
+    (page, entry_addr, trap_addr, next_addr)
+}
+
+#[cfg(feature = "test-tickets-negative")]
+pub(crate) const fn trap_registers(
+    (entry, stack): (u64, u64),
+    (call_number, arg0): (u64, u64),
+    mode: TrapMode,
+) -> super::user::Registers {
+    // TF (0x100) | DF (0x400) | NT (0x4000) | AC (0x40000)
+    const TRAP_FLAGS: u64 = 0x44500;
+    let rflags = match mode {
+        TrapMode::MovSs => 0x202,
+        TrapMode::Flags | TrapMode::LastBytes => 0x202 | TRAP_FLAGS,
+    };
+    super::user::Registers {
+        rax: call_number,
+        rbx: 0,
+        rcx: 0,
+        rdx: 0,
+        rsi: 0,
+        rdi: arg0,
+        rbp: 0,
+        rsp: stack,
+        r8: 0,
+        r9: 0,
+        r10: 0,
+        r11: 0,
+        r12: 0,
+        r13: 0,
+        r14: 0,
+        r15: 0,
+        rip: entry,
+        rflags,
+        fs_base: 0,
+        gs_base: 0,
+    }
+}
+
+#[cfg(feature = "test-tickets-negative")]
+pub(crate) const fn syscall_result(saved: &super::user::Registers) -> (u64, u64) {
+    (saved.rax, saved.rdx)
+}

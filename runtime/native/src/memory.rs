@@ -78,6 +78,23 @@ impl AddressSpace {
         Self(handle)
     }
 
+    /// Adopts an owned handle to an address space, such as one received on a channel.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidHandle` if the owner is empty.
+    pub fn from_owned(handle: crate::OwnedHandle) -> Result<Self, AxiomError> {
+        handle.into_handle().map(Self::adopt)
+    }
+
+    /// Hands this address space handle to an [`OwnedHandle`](crate::OwnedHandle)
+    /// for transfer.
+    pub fn into_owned(self) -> crate::OwnedHandle {
+        let handle = self.0;
+        core::mem::forget(self);
+        crate::OwnedHandle::adopt(handle)
+    }
+
     /// Borrows the handle to this space.
     pub const fn as_handle(&self) -> Handle {
         self.0

@@ -228,32 +228,57 @@ pub(crate) fn between_groups() {
     }
 }
 
-#[cfg(any(feature = "test-delegate-end", feature = "test-delegate-negative"))]
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-delegate-negative",
+    feature = "test-tickets-negative"
+))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MappingPause {
+    #[cfg(feature = "test-delegate-end")]
     AfterUnmapTake,
     BeforeFinish,
 }
 
-#[cfg(any(feature = "test-delegate-end", feature = "test-delegate-negative"))]
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-delegate-negative",
+    feature = "test-tickets-negative"
+))]
 static MAPPING_PAUSE: Lock<Option<(usize, MappingPause)>> = Lock::new(LockName::Test, None);
 
-#[cfg(any(feature = "test-delegate-end", feature = "test-delegate-negative"))]
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-delegate-negative",
+    feature = "test-tickets-negative"
+))]
 static AT_MAPPING_PAUSE: AtomicBool = AtomicBool::new(false);
 
 /// Pauses the chosen thread at one point in its change, or releases it with `None`.
-#[cfg(any(feature = "test-delegate-end", feature = "test-delegate-negative"))]
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-delegate-negative",
+    feature = "test-tickets-negative"
+))]
 pub(super) fn hold_mapping_at(point: Option<(usize, MappingPause)>) {
     AT_MAPPING_PAUSE.store(false, Ordering::Relaxed);
     *MAPPING_PAUSE.lock() = point;
 }
 
-#[cfg(any(feature = "test-delegate-end", feature = "test-delegate-negative"))]
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-delegate-negative",
+    feature = "test-tickets-negative"
+))]
 pub(super) fn mapping_is_held() -> bool {
     AT_MAPPING_PAUSE.load(Ordering::Relaxed)
 }
 
-#[cfg(any(feature = "test-delegate-end", feature = "test-delegate-negative"))]
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-delegate-negative",
+    feature = "test-tickets-negative"
+))]
 pub(crate) fn pause_mapping(point: MappingPause) {
     let selected = Some((scheduler::current_slot(), point));
     let is_chosen = || *MAPPING_PAUSE.lock() == selected;

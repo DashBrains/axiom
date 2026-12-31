@@ -149,7 +149,7 @@ thread names when an unhandled fault ends the process.
 
 ### Fault-port cases
 
-Run `tools/test-serial.sh exceptions` to exercise the fault
+Run `tools/test-serial.sh exceptions` to exercise the native fault
 calls in ring 3. The first boot of `exceptions` runs a program with a handler
 that maps 16 pages of a stopped thread's stack. The thread retries each
 store with its general registers, flags, segment bases, and vector register
@@ -159,6 +159,37 @@ The tenth boot reuses the same kernel image and reports its checks as
 and closed waits, process teardown with 31 stopped threads, and delivery
 across changes of a mapping. It can advance the reaper one step at a time
 to check the order of turns without concurrent CPUs.
+
+Run `tools/test-serial.sh tickets tickets-negative` to exercise foreign
+processes in ABI 1.23. `tickets` runs ring-3 programs (`foreign-service` and
+`foreign-launcher`, binaries of `user-threadtest`) to serve a foreign child's
+start, 100 `int 0x80` system calls, a page fault, vector and base preservation,
+a second thread in the running child, a second child started from the first's
+registers, and separate launcher-to-service handoff. It also checks server
+death across six lifecycle stages, a closed port with a held reaper, a server
+waiting for a held foreign child with zero reaper steps, server or port closure
+between the two holds of `process_create`, server chains, `OUTLIVE_HANDLES`,
+legacy `wait` reason 5, and a version 1.0 caller. `tickets-negative` checks
+permission inheritance and port refusals, empty handle tables and refusal order
+for `process_install`, `fault_bind`, `thread_start`, and `fault_answer`, wide
+foreign address limits and the 515-table budget, and the trap matrix across
+`syscall`, `int 0x80`, `sysenter`, `int3`, `int1`, another `int`, and a far
+call in both foreign and native processes with `TF`, `NT`, `AC`, and `DF` set,
+after `mov ss`, and from the last mapped bytes.
+
+Measured on x86-64 QEMU 11.1.2 for the foreign-process paths in `tickets`
+(16,384-byte kernel stack):
+
+| Path | Debug stack bytes with debug info | Release stack bytes |
+| --- | ---: | ---: |
+| `process_create` (foreign) | 9,640 | 2,304 |
+| `thread_create` (foreign) | 10,088 | 1,984 |
+| `thread_start` (foreign) | 9,200 | 1,976 |
+| `report_start` | 4,984 | 1,736 |
+| `report_syscall` (`int 0x80`) | 5,240 | 1,736 |
+| `report` (foreign fault) | 5,816 | 2,040 |
+| `fault_receive` | 9,912 | 2,308 |
+| `fault_answer` | 11,000 | 2,800 |
 
 ### Wide address-space checks
 

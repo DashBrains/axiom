@@ -254,7 +254,25 @@ impl Proxy {
         version: Version,
         grants: &[(Handle, Rights)],
     ) -> (Self, alloc::vec::Vec<Handle>) {
-        let mut context = UserContext::new().expect("proxy process");
+        let context = UserContext::new().expect("proxy process");
+        Self::from_context(context, version, grants)
+    }
+
+    /// Starts a proxy spawned directly by the kernel with `name` (for
+    /// fixed-list permission tests) at the current ABI version.
+    #[cfg(any(feature = "test-tickets", feature = "test-tickets-negative"))]
+    pub(super) fn named_current(name: abi::process::Name) -> Self {
+        let process = process::spawn_named(process::ProgramImage::Embedded, name, (&[], b""))
+            .expect("spawn named proxy");
+        let context = UserContext::from_process(process);
+        Self::from_context(context, abi::version::CURRENT, &[]).0
+    }
+
+    fn from_context(
+        mut context: UserContext,
+        version: Version,
+        grants: &[(Handle, Rights)],
+    ) -> (Self, alloc::vec::Vec<Handle>) {
         let handles = grants
             .iter()
             .map(|&(source, rights)| context.delegate(source, rights).expect("delegate"))

@@ -113,6 +113,17 @@ impl Frame {
         })
     }
 
+    /// The frame with which a new foreign thread begins its first turn, before
+    /// its start report is answered.
+    pub(super) fn initial_foreign() -> Option<Self> {
+        Self::first(&UserEntry {
+            instruction_pointer: 0,
+            stack_pointer: 0,
+            args: [0; 6],
+            thread_pointer: 0,
+        })
+    }
+
     pub(super) fn is_from_user(&self) -> bool {
         self.cs & 3 == 3
     }
@@ -483,6 +494,27 @@ pub(super) unsafe extern "sysv64" fn first_turn() {
         "call {begin_first_turn}",
         "jmp {leave_to_user}",
         begin_first_turn = sym begin_first_turn,
+        leave_to_user = sym leave_to_user,
+    )
+}
+
+/// The first code of a new foreign thread. It ends the switch, delivers its
+/// start report before entering user mode, and then leaves through the common
+/// return path (E5, ADR 0050).
+///
+/// # Safety
+///
+/// Only `switch_context` may get here, with interrupts off, on a stack that
+/// `prepare_foreign_stack` has prepared.
+#[unsafe(naked)]
+pub(super) unsafe extern "sysv64" fn first_foreign_turn() {
+    naked_asm!(
+        "call {begin_first_turn}",
+        "mov rdi, rsp",
+        "call {foreign_start}",
+        "jmp {leave_to_user}",
+        begin_first_turn = sym begin_first_turn,
+        foreign_start = sym user::foreign_start,
         leave_to_user = sym leave_to_user,
     )
 }
