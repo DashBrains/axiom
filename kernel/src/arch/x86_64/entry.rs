@@ -717,18 +717,19 @@ extern "sysv64" fn before_user(frame: &mut Frame) {
         user::requested_stop(frame);
     }
 
+    #[cfg(debug_assertions)]
+    check_return(frame);
     #[cfg(feature = "test-tickets-stop")]
     crate::tests::tickets_stop::returning_to_user();
     #[cfg(feature = "test-exceptions")]
     super::testing::exceptions::after_look(frame);
-    #[cfg(not(feature = "test-exceptions"))]
-    let _ = frame;
 }
 
 static KERNEL_ENTRIES: PerCpu<EntryConfirmation> =
     PerCpu::new([const { EntryConfirmation::new() }; MAX_CPUS]);
 
 /// Waits without a lock until one peer CPU has acknowledged kernel entry.
+/// If the nudge fails, the peer can still confirm on its periodic timer interrupt.
 pub(crate) fn confirm_kernel_entry(cpu: CpuIndex) {
     crate::synchronization::assert_no_lock("kernel entry confirmation");
     debug_assert!(crate::arch::interrupts_enabled());

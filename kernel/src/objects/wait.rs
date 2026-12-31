@@ -362,6 +362,8 @@ fn until_after_round<R>(
                 #[cfg(feature = "test-tickets-stop")]
                 if matches!(block, Block::FaultPort { .. }) {
                     crate::tests::tickets_stop::after_report();
+                } else if matches!(block, Block::Page) {
+                    crate::tests::tickets_stop::before_page_park();
                 }
                 wait.park(block);
             }
