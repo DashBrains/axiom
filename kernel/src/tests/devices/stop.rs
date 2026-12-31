@@ -7,6 +7,7 @@
 //! - **Last handles** of a device that is in use, and of one that is stopping.
 //! - **The end of the driver:** each way that a process ends, also before, in, and
 //!   after its `device_start`, and beside another process that waits.
+//! - **A restart** while the first reset has not begun, and in its silence.
 //! - **Stuck:** a hidden confirmation in the teardown.
 //! - **A program** that uses the runtime.
 //!
@@ -19,34 +20,36 @@ use abi::channel::FOREVER;
 use abi::conditions::Conditions;
 use abi::device::{CONFIG_SIZE, DeviceState, RIGHTS, ROOT_RIGHTS};
 use abi::{AxiomError, Handle, Rights, syscall};
+use alloc::vec::Vec;
 
 use super::disk::{
     BARS, activity, bars, device_objects, ends_unready, hold_after_start, is_device_wait, settled,
     spare_disk, works,
 };
 use super::{
-    Disks, Hooked, Root, assign, drive, settled_args, share, start, state, stop, wait, wait_args,
+    Disks, Hooked, IN_USE, Place, Root, assign, drive, handle, settled_args, share, start, state,
+    stop, wait, wait_args,
 };
 use crate::devices::block::SpareDisk;
 use crate::devices::registry::{self, OwnerError};
 use crate::devices::reset::hooks::{
     Event, HELD_STARTS, HIDE_CONFIRMATION, HOLD, HOLD_START, STARTS, STEPS, take_events,
 };
-use crate::objects;
+use crate::objects::{self, reaper};
 use crate::process::{self, ProgramImage, UserReturn, loader};
 use crate::scheduler::clock;
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{
-    exit_beside, registrations, resources, settles, turns_until, waits_in, warm_up,
+    exit_beside, has_stopped, registrations, resources, settles, turns_until, waits_in, warm_up,
 };
-use crate::tests::proxy::{Proxy, raw};
+use crate::tests::proxy::{DATA, Proxy, raw};
 
 const READ: Rights = Rights::READ;
 const GONE: AxiomError = AxiomError::NotFound;
 /// The command bits after the first step of a teardown: the device answers until
 /// its reset, and cannot use memory.
 const ANSWERS_ONLY: u32 = pci::COMMAND_MEMORY as u32;
-const ACTIVE: u32 = (pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER) as u32;
+const ACTIVE: u32 = IN_USE as u32;
 /// A teardown in the order of its steps.
 const TEARDOWN: [Event; 5] = [
     Event::Closed,
@@ -57,6 +60,8 @@ const TEARDOWN: [Event; 5] = [
 ];
 /// Assignments in a row that end in different ways.
 const ROUNDS: usize = 12;
+/// More steps than the reaper needs until a peer sees the loss of a channel.
+const STEPS_TO_LOSS: usize = 20;
 
 pub(in crate::tests) fn run() {
     let mut c = Checks::new("udev-stop");
@@ -74,11 +79,14 @@ pub(in crate::tests) fn run() {
     last_handles(&mut c, disks);
     settled(&mut c, disks, &baseline, "nor do last handles");
     ended_drivers(&mut c, disks);
+    ended_peer(&mut c, disks);
     settled(&mut c, disks, &baseline, "nor do drivers that end");
     around_start(&mut c, disks);
     settled(&mut c, disks, &baseline, "nor do ends around a start");
     two_devices(&mut c, disks);
     settled(&mut c, disks, &baseline, "nor do two devices of a driver");
+    restart_in_reset(&mut c, disks);
+    settled(&mut c, disks, &baseline, "nor does a restart in a reset");
     stuck(&mut c, disks, &mut spare);
     settled(&mut c, disks, &baseline, "nor do devices that were stuck");
     rounds(&mut c, disks);
@@ -175,7 +183,7 @@ fn first_use(c: &mut Checks, disks: Disks, spare: &mut SpareDisk) {
         .equals(STEPS.load(Ordering::Relaxed), steps);
 
     let addresses = bars(place);
-    registry::activate(place.address).expect("a known function");
+    registry::set_activity(place.address, IN_USE).expect("a known function");
     take_events();
     c.check("its driver can stop it")
         .equals(stop(&mut p, device), Ok(0));
@@ -494,15 +502,17 @@ fn ended_drivers(c: &mut Checks, disks: Disks) {
     let mut sibling = p.sibling();
     let device = drive(&mut p, list, place);
     sibling.post(syscall::THREAD_EXIT, [0; 5]);
-    let args = [
-        raw(sibling.thread),
-        FOREVER,
-        crate::tests::proxy::DATA,
-        0,
-        0,
-    ];
+    let args = [raw(sibling.thread), FOREVER, DATA, 0, 0];
     p.call(syscall::THREAD_WAIT, args).expect("thread_wait");
     c.check("the end of one thread of two leaves the device alone")
+        .equals(
+            (state(&mut p, device), activity(place)),
+            (DeviceState::Running, ACTIVE),
+        );
+    let (bystander, _) = root.program();
+    share(&p, (device, RIGHTS), &bystander);
+    drop(bystander);
+    c.check("so does the end of another process with every right to it")
         .equals(
             (state(&mut p, device), activity(place)),
             (DeviceState::Running, ACTIVE),
@@ -511,6 +521,66 @@ fn ended_drivers(c: &mut Checks, disks: Disks) {
     c.check("so does the mark of a process whose thread has not stopped")
         .equals(place.state(), DeviceState::Running);
     assert!(settles(|| has_settled(&p)), "the driver ends");
+    drop(p);
+    assert!(place.settles_as(DeviceState::Free), "its device ends");
+}
+
+/// The driver of two devices has a channel to another process. The reaper takes one
+/// step at a time, and the other process looks after each one.
+fn ended_peer(c: &mut Checks, disks: Disks) {
+    let places = [disks.modern, disks.transitional];
+    let root = Root::new();
+    let (mut other, _) = root.program();
+    let (mut p, list) = root.program();
+    for place in places {
+        drive(&mut p, list, place);
+    }
+    let own = channel(&mut p);
+    // Only one handle can read, and the right to write is enough to see the end.
+    let end = share(&p, (own, Rights::WRITE), &other);
+    let stopped = || {
+        let is_stopped = |place: Place| {
+            (place.state(), activity(place)) == (DeviceState::Stopping, ANSWERS_ONLY)
+        };
+        places
+            .into_iter()
+            .filter(|&place| is_stopped(place))
+            .count()
+    };
+    let mut has_closed = || {
+        let closed = Conditions::CLOSED.bits().into();
+        other.post(syscall::OBJECT_WAIT, [raw(end), closed, 0, 0, 0]);
+        assert!(turns_until(|| other.is_done()), "a look at the channel");
+        other.finish() == Ok(closed)
+    };
+
+    let held = Hooked::on(&HOLD);
+    let slot = p.slot();
+    p.post(syscall::EXIT, [7, 0, 0, 0, 0]);
+    assert!(turns_until(|| has_stopped(slot)), "its thread stops");
+    let mut seen = Vec::new();
+    for _ in 0..STEPS_TO_LOSS {
+        let look = (stopped(), has_closed());
+        if seen.last() != Some(&look) {
+            seen.push(look);
+        }
+        reaper::run_one_step();
+    }
+    c.check("a driver loses one device in each step, and a peer sees its end after that")
+        .equals(
+            seen,
+            alloc::vec![(0, false), (1, false), (2, false), (2, true)],
+        );
+    drop(held);
+}
+
+/// One end of a new channel of the process, which has the other end too.
+fn channel(p: &mut Proxy) -> Handle {
+    p.call(syscall::CHANNEL_CREATE, [1, 0, DATA, 0, 0])
+        .expect("channel_create");
+    let mut end = [0; 8];
+    p.read(DATA, &mut end);
+    handle(u64::from_le_bytes(end))
 }
 
 /// A process ends before, in, and after its `device_start`.
@@ -547,6 +617,7 @@ fn around_start(c: &mut Checks, disks: Disks) {
     assert!(is_inside, "the call has begun");
     exit_beside(id_of(&p), 7);
     drop(held);
+    // The start succeeds, and the program never learns it.
     assert!(settles(|| has_settled(&p)), "the process ends");
     c.check("a process that ends in its start gives the device back")
         .equals(
@@ -556,7 +627,7 @@ fn around_start(c: &mut Checks, disks: Disks) {
     other.close(copy).expect("close");
     drop(p);
 
-    // The start has succeeded, and the program never learns it.
+    // This one can return from its start and does nothing with the device.
     let (mut p, list) = root.program();
     let device = assign(&mut p, list, place.number()).expect("device_assign");
     let ready = wait(&mut p, device, FOREVER);
@@ -615,6 +686,43 @@ fn two_devices(c: &mut Checks, disks: Disks) {
         ),
         (Ok(DeviceState::Ended), DeviceState::Running, ACTIVE),
     );
+}
+
+/// What the shell does directly before the machine resets, at two places in the
+/// first reset of a device. Bus mastering is on as if the firmware had left it so,
+/// and in the silence it shows whether the kernel has touched the device.
+fn restart_in_reset(c: &mut Checks, disks: Disks) {
+    let place = disks.modern;
+    let set_activity = |active| {
+        registry::set_activity(place.address, active).expect("a known function");
+    };
+    let root = Root::new();
+    let (mut p, list) = root.program();
+    let begun = starts();
+
+    let held = Hooked::on(&HOLD);
+    let device = assign(&mut p, list, place.number()).expect("device_assign");
+    set_activity(IN_USE);
+    registry::quiet_assigned();
+    c.check("a restart quiets a device whose reset has not begun")
+        .equals(
+            (place.state(), starts() - begun, activity(place)),
+            (DeviceState::Preparing, 0, ANSWERS_ONLY),
+        );
+    drop(held);
+
+    let held = hold_after_start(begun);
+    set_activity(IN_USE);
+    registry::quiet_assigned();
+    c.check("it leaves a device alone in the silence of its reset")
+        .equals(
+            (place.state(), activity(place)),
+            (DeviceState::Preparing, ACTIVE),
+        );
+    set_activity(0);
+    drop(held);
+    let ready = wait(&mut p, device, FOREVER);
+    assert_eq!(ready, Ok(DeviceState::Ready), "the reset goes on");
 }
 
 fn stuck(c: &mut Checks, disks: Disks, spare: &mut SpareDisk) {

@@ -37,6 +37,9 @@ const VIRTIO_BLK_TRANSITIONAL: u16 = 0x1001;
     feature = "test-udev-stop"
 ))]
 const COMMAND: u8 = 0x04;
+/// The command bits of a device that its driver uses.
+#[cfg(any(feature = "test-udev-restart", feature = "test-udev-stop"))]
+const IN_USE: u16 = pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER;
 
 /// One of the functions, as the boot has found it.
 #[derive(Clone, Copy)]
@@ -224,7 +227,7 @@ fn drive(p: &mut Proxy, list: Handle, place: Place) -> Handle {
     let ready = wait(p, device, abi::channel::FOREVER);
     assert_eq!(ready, Ok(DeviceState::Ready), "the first reset");
     assert_eq!(start(p, device), Ok(0), "device_start");
-    registry::activate(place.address).expect("a known function");
+    registry::set_activity(place.address, IN_USE).expect("a known function");
     device
 }
 

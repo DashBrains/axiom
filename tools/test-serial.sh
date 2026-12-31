@@ -1813,10 +1813,10 @@ check_case() {
             ;;
         udev-stop)
             expect_status "$status_success"
-            expect_lines '^udev-stop: .* ok$' 77
-            expect_lines '^test udev-stop: 77 checks passed$' 1
+            expect_lines '^udev-stop: .* ok$' 82
+            expect_lines '^test udev-stop: 82 checks passed$' 1
             expect_lines '^devicetest: ' 0
-            expect_lines '^devices: PCI 01:00\.0 is assigned and trusted$' 32
+            expect_lines '^devices: PCI 01:00\.0 is assigned and trusted$' 34
             expect_lines '^devices: PCI 01:00\.0 is stuck and stays out of use: device kept its state through the reset$' 3
             ;;
         udev-restart)
@@ -1829,8 +1829,8 @@ check_case() {
             ;;
         udev-negative)
             expect_status "$status_success"
-            expect_lines '^udev-negative: .* ok$' 73
-            expect_lines '^test udev-negative: 73 checks passed$' 1
+            expect_lines '^udev-negative: .* ok$' 74
+            expect_lines '^test udev-negative: 74 checks passed$' 1
             # A refused call does not log an assignment.
             expect_lines '^devices: PCI .* is assigned and trusted$' 15
             ;;

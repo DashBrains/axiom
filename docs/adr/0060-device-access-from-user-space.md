@@ -217,7 +217,7 @@ name.
 | --- | --- |
 | The driver unmaps the range or closes the memory handle | None. The pin holds a reference to the object. |
 | The driver ends, or the device is stopped | Released by the last step of the teardown |
-| The machine restarts or powers off | The kernel first turns bus mastering off for every assigned device. |
+| The machine restarts or powers off | The kernel first turns bus mastering off for every assigned device. It leaves a device alone that has not answered since the start of its reset. The first step of that reset has turned bus mastering off already. |
 
 **There is no unpin call yet.** Without an IOMMU the kernel cannot check that the device has
 finished with one buffer, only that the whole device is reset. A driver pins its buffers once and
@@ -779,6 +779,8 @@ it.
 | `udev-stop` | Until `device_start` turns them on, the test kernel turns decoding and bus mastering on in a running device. `device_stop` by the driver and by another process, the last handle, and each end of the driver find bus mastering off when they return, with no step of a reset done. | Bus mastering left on, or a teardown that waits for a tick first | DMA under way. `udev-blk` has it. |
 | `udev-stop` | The kernel records the close, the start of the reset, the restored BARs, the fence, and the release. Each teardown has all five once and in this order. | Any step left out or moved | Steps 2 and 6 with registers, pins, and vectors, which come later |
 | `udev-stop` | `device_stop` while preparing, before the reset starts and after it, and while ready, stopping, stuck, and ended. The driver ends before, in, and after its `device_start`. The process has settled while its device is still stopping, and another process waits for the device. | A second reset inside the first, a device that keeps a driver that is gone, or an end that waits for the device | |
+| `udev-stop` | The reaper takes one step at a time at the end of a driver with two devices, and another process looks at its channel after each step. The first device stops, then the second one, and then the channel is closed. | Both devices in one step, or a stop after the loss of the channel | |
+| `udev-stop` | The kernel does what it does before a restart, once while the first reset has not begun and once in its silence. Bus mastering is on both times. It goes off the first time, and nothing touches the device the second time. | Every preparing device left alone, or none | A device that is hurt by an access in its silence. The host tests report one. |
 | `udev-stop` | A hidden confirmation in the teardown leaves the device stuck, without a fence and without a release. A new assignment gives a working device. | A stuck device that is free | A device that fails |
 | `udev-stop` | An ordinary program uses every call through the runtime, and ends as the driver of a device. | A wrapper with a wrong number or argument | |
 | `udev-restart` | The machine restarts while one device runs and another one is stuck, both with bus mastering on. A hook reads the command registers directly before the reset of the machine. Both are off, and the kernel's own disk is as before. | The step left out, only for running devices, or for every device | A device that writes during the restart |
@@ -823,5 +825,5 @@ Checked on 2026-12-30.
 - Xen, [advisory 59](https://xenbits.xen.org/xsa/advisory-59.html), for messages and interrupt
   remapping.
 
-This record adds to ADRs [0037](0037-device-access-and-dma.md), 0044, 0045, 0047, 0049, 0053, and
-0059, and changes 0048 and 0055.
+This record adds to ADRs [0037](0037-device-access-and-dma.md), 0044, 0045, 0047, 0049, 0053, 0059,
+and 0063, and changes 0048 and 0055.

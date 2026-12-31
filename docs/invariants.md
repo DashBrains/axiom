@@ -656,8 +656,9 @@ and `handles` QEMU cases check these rules.
   reference. A process and its live threads hold each other. Every end of a
   process marks its threads, and a stopped thread holds nothing, so that circle
   always opens. The registry entry of a device names its object and its driver without a
-  reference. The driver stops the device before its own identity goes stale (O7). Only if the last handle closes during a reset, the reference of that
-  handle moves to the entry until the reset has ended (D11).
+  reference. The reaper stops the device before the identity of its driver goes stale (O7).
+  Only if the last handle ends the use of the device, or closes during a reset, the
+  reference of that handle moves to the entry until the reset has ended (D11).
 - **O2 — The last reference destroys; ids then go stale.** `Arena::release`
   returns the object when its count reaches zero and bumps the slot's
   generation, so every outstanding `ObjectId` fails with `Stale`. A slot whose
@@ -690,8 +691,8 @@ and `handles` QEMU cases check these rules.
   takes the set out of the arena, and its memory is freed after it (W2).
 
   A device object holds nothing, so its end has no work outside the lock. If its last
-  handle goes during the reset, the reference of that handle moves to the registry
-  entry, and the end of the reset drops it (D11).
+  handle ends the use of the device, or goes during a reset, the reference of that
+  handle moves to the registry entry, and the end of the reset drops it (D11).
 
   An insertion that finds no free slot destroys nothing under the lock either.
   `objects::insert_memory` takes the pages only once it has found a slot, and
@@ -1639,11 +1640,12 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
   - `device_assign` gives a free function to a new device object, in the hold that
     has checked it. The entry then has the only copy of the state of the device.
     A function with an owner is `Busy`, before any check whether it can be given out.
-  - The function stays with the device object until the end of the reset. If the reset
-    is confirmed, the same hold makes the device ready, or free if its last handle has
-    gone. If not, the device is stuck. It keeps its entry, with or without a handle,
-    and only another `device_assign` can take it over. So a device that failed is
-    never free for a moment.
+  - The function stays with the device object until the end of its use (D11). The hold
+    that ends a confirmed reset makes the device ready, or free if its use has ended.
+    A device that is ready needs no other reset, so it is free in the hold that ends its
+    use. Without a confirmation the device is stuck. It keeps its entry, with or without
+    a handle, and only another `device_assign` can take it over. So a device that failed
+    is never free for a moment.
   - The function whose BAR holds the boot screen belongs to the kernel from the
     start. If no measured BAR holds the screen, every display function does.
   - The registry has room for 128 functions. If the scan finds more, the boot
@@ -1689,10 +1691,12 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     object goes at once. An object in a reset, or whose teardown begins with this
     release, goes when the reset has ended.
   - A program reads of a device what the boot has saved, and its state. The driver also
-    reads the first 256 bytes of configuration space, and nobody writes them. No call
+    reads the first 256 bytes of configuration space, and no program writes them. No call
     turns decoding or bus mastering on yet.
   - Before a restart, bus mastering goes off in every assigned device, also in one that is
-    stuck. The devices of the kernel stay as they are.
+    stuck, and in one whose reset has not begun. A device that has not answered since the
+    start of its reset is left alone, because the reset has turned bus mastering off
+    before. The devices of the kernel stay as they are.
   - No handle to the devices root exists in a normal boot. Only test images make one.
   - Checked by the `udev-reset`, `udev-stop`, `udev-restart`, and `udev-negative` cases.
 

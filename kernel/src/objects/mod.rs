@@ -9,9 +9,9 @@
 //!   work (freeing an address space's page tables, a memory object's frames, a
 //!   file or directory's node pin, a channel endpoint's queued handles) runs
 //!   after the `OBJECTS` lock is dropped (O3). A process belongs to its handles
-//!   and its live threads, and [`reaper`] takes it apart once it has ended. The last handle
-//!   to a device that is being reset leaves its reference to the reset
-//!   ([`device`]).
+//!   and its live threads, and [`reaper`] takes it apart once it has ended. If the
+//!   last handle to a device ends its use, or goes while the device is reset, the
+//!   reference of that handle stays until the end of the reset ([`device`]).
 //! - **Context:** everything here runs in task or syscall context, never from
 //!   interrupt or panic paths (H6). A fault ends its process here, because its
 //!   thread was in user mode and so held no lock.

@@ -284,15 +284,15 @@ pub(crate) fn read_config(address: pci::Address, offset: u8) -> Result<u32, Owne
     Ok(registry.config.read32(address.register(offset)))
 }
 
-/// Lets a function answer to memory accesses and use memory, whoever owns it.
-/// No call does that yet (test kernels).
+/// Lets a function do what these command bits allow, and neither answer nor use
+/// memory otherwise, whoever owns it. No call does that yet (test kernels).
 #[cfg(feature = "device-hooks")]
-pub(crate) fn activate(address: pci::Address) -> Result<(), OwnerError> {
+pub(crate) fn set_activity(address: pci::Address, active: u16) -> Result<(), OwnerError> {
     let mut registry = PCI.lock();
     let registry = registry.as_mut().ok_or(OwnerError::Unknown)?;
     find(&mut registry.entries, address)?;
-    let bits = pci::command(&mut registry.config, address);
-    let active = pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER;
+    let every = pci::COMMAND_IO | pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER;
+    let bits = pci::command(&mut registry.config, address) & !every;
     pci::set_command(&mut registry.config, address, bits | active);
     Ok(())
 }
@@ -353,8 +353,9 @@ impl Entry {
     }
 
     /// Begins the end of an assignment, whatever the reason. From here on nobody
-    /// can use the device, and a driver's device does no DMA. It still answers to
-    /// its addresses, because the reset turns that off.
+    /// can use the device, and a driver's device begins no DMA. Writes that it has
+    /// begun can still land until the fence. It still answers to its addresses,
+    /// because the reset turns that off.
     ///
     /// Returns whether a reset runs now that ends the assignment. A device that is
     /// ready ends at once, because nothing has used it since its reset.
@@ -580,8 +581,12 @@ pub(crate) fn with_running<R>(
 
 /// Turns bus mastering off in every assigned device, also in one that is stuck,
 /// so that none of them writes to memory while the machine restarts. The devices
-/// of the kernel stay as they are. For the thread that restarts the machine, which
-/// holds no lock and does not give up the CPU before that.
+/// of the kernel stay as they are, and so does one that needs the silence of its
+/// reset, which has turned bus mastering off already. A device whose reset has not
+/// begun can still have it on from the firmware.
+///
+/// For the thread that restarts the machine, which holds no lock and does not give
+/// up the CPU before that.
 pub(crate) fn quiet_assigned() {
     let mut registry = PCI.lock();
     let Some(Registry {
@@ -592,7 +597,9 @@ pub(crate) fn quiet_assigned() {
     };
 
     for entry in entries {
-        if let Owner::Device(_) = entry.owner {
+        if let Owner::Device(assignment) = &entry.owner
+            && !assignment.reset.needs_silence()
+        {
             pci::stop_bus_master(config, entry.survey.function.address);
         }
     }

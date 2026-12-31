@@ -458,6 +458,60 @@ fn a_reset_starts_over_after_its_end() {
     );
 }
 
+/// Runs a reset and compares each step with what the device has seen: it is in its
+/// silence from the start of its reset to the first look that it answers.
+fn run_and_watch_the_silence(reset: &mut Reset, device: &mut Device) -> Progress {
+    let time = device.time.clone();
+    let mut has_answered = false;
+    assert!(!reset.needs_silence(), "no step has run");
+    device.reset_at = None;
+
+    loop {
+        device.accesses = 0;
+        let result = reset.step(device, || time.ticks());
+        has_answered |= device.accesses > 0
+            && device
+                .reset_at
+                .is_some_and(|start| time.now() - start >= device.faults.silence);
+        assert_eq!(
+            reset.needs_silence(),
+            device.reset_at.is_some() && !has_answered,
+            "after {reset:?}"
+        );
+        match result {
+            Progress::Working => {}
+            Progress::Waiting => time.advance_to_tick(),
+            Progress::Confirmed | Progress::Failed(_) => return result,
+        }
+    }
+}
+
+/// The device ends its transactions late, and answers later than it has to.
+#[test]
+fn a_device_needs_silence_from_the_start_of_its_reset_to_its_answer() {
+    for method in [EXPRESS, ADVANCED] {
+        let time = Time::default();
+        let survey = Device::new(&time, method, Faults::default()).survey();
+        let faults = Faults {
+            silence: 2 * QUIET_TIME,
+            pending_until: 50 * MILLISECOND,
+            ..Faults::default()
+        };
+        let mut device = Device::new(&time, method, faults);
+        let mut reset = Reset::new(&survey).unwrap();
+        for _ in 0..2 {
+            let result = run_and_watch_the_silence(&mut reset, &mut device);
+            assert_eq!(result, Progress::Confirmed);
+            reset.restart();
+        }
+
+        device.faults.silence = u64::MAX;
+        let result = run_and_watch_the_silence(&mut reset, &mut device);
+        assert_eq!(result, Progress::Failed(ResetError::NoAnswer));
+        assert!(reset.needs_silence(), "it has never answered");
+    }
+}
+
 #[test]
 fn a_device_may_come_back_late_but_not_too_late() {
     let silence = |milliseconds: u64| Faults {

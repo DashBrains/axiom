@@ -320,6 +320,15 @@ fn assignment(c: &mut Checks, disks: Disks) {
     );
     c.check("the refused calls have not changed it")
         .equals(state(&mut p, device), DeviceState::Ready);
+    start(&mut p, device).expect("device_start");
+    c.check("one that is running is busy and goes on").equals(
+        (
+            assign(&mut p, list, number),
+            state(&mut p, device),
+            read(&mut p, device, [0, 0, 4]),
+        ),
+        (Err(BUSY), DeviceState::Running, Ok(0x1042_1af4)),
+    );
 }
 
 fn limits(c: &mut Checks, disks: Disks) {
@@ -498,7 +507,8 @@ fn starting(c: &mut Checks, disks: Disks) {
         .equals(start(&mut p, list), Err(KIND));
     c.check("none of them has started the device")
         .equals(state(&mut p, device), DeviceState::Ready);
-    p.close(device).expect("close");
+    stop(&mut p, device).expect("device_stop");
+    assert_eq!(state(&mut p, device), DeviceState::Ended);
     c.check("a missing right comes before the end of the device")
         .equals(start(&mut p, refused[2]), Err(DENIED));
     drop(p);
@@ -533,6 +543,8 @@ fn stopping(c: &mut Checks, disks: Disks) {
     c.check("none of them has stopped the device")
         .equals(state(&mut p, device), DeviceState::Running);
     stop(&mut p, device).expect("device_stop");
+    let end = wait(&mut p, device, FOREVER);
+    assert_eq!(end, Ok(DeviceState::Ended), "the reset ends");
     c.check("a missing right comes before the end of the device")
         .equals(stop(&mut p, refused[2]), Err(DENIED));
 }

@@ -125,6 +125,16 @@ impl Reset {
         self.step = Step::Quiet;
     }
 
+    /// Whether the device has to be left alone: a reset has begun, and the device
+    /// has not answered since. Until then nobody else may touch its configuration
+    /// space, not even to read it. The reset has turned bus mastering off before.
+    pub const fn needs_silence(&self) -> bool {
+        matches!(
+            self.step,
+            Step::Silence(_) | Step::Answer(_) | Step::Done(Err(ResetError::NoAnswer))
+        )
+    }
+
     /// Does the next step. `clock` counts [`TICKS_PER_SECOND`] and never goes
     /// back.
     ///

@@ -8,7 +8,7 @@
 use abi::channel::FOREVER;
 use abi::device::DeviceState;
 
-use super::{COMMAND, Disks, Hooked, Place, Root, assign, drive, stop, wait};
+use super::{COMMAND, Disks, Hooked, IN_USE, Place, Root, assign, drive, stop, wait};
 use crate::console::println;
 use crate::devices::block::{VIRTIO_BLK_MODERN, VIRTIO_VENDOR};
 use crate::devices::registry;
@@ -26,7 +26,7 @@ pub(in crate::tests) fn run() {
     let end = wait(&mut p, device, FOREVER);
     assert_eq!(end, Ok(DeviceState::Stuck), "the reset fails");
     drop(hidden);
-    registry::activate(disks.transitional.address).expect("a known function");
+    registry::set_activity(disks.transitional.address, IN_USE).expect("a known function");
 
     report("with the shell");
     // The program and the root are never dropped, because the shell does not

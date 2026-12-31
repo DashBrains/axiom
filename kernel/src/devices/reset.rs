@@ -54,6 +54,12 @@ impl DeviceReset {
         self.phase = Phase::Reset;
     }
 
+    /// Whether nobody else may touch the device now. A device whose reset has not
+    /// begun is not one of these.
+    pub(super) const fn needs_silence(&self) -> bool {
+        self.steps.needs_silence()
+    }
+
     /// Whether a step has something to do now. If not, the CPU can sleep until
     /// the next tick.
     pub(super) fn is_due(&self) -> bool {
