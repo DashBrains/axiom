@@ -8,7 +8,7 @@ use cpu_state::CpuIndex;
 use object_arena::ObjectId;
 
 use super::{OBJECT_CAPACITY, ObjectArena, arena_error, with_objects};
-use crate::arch::{self, PortRange};
+use crate::arch::{self, PortMap, PortRange};
 use crate::scheduler;
 
 pub(crate) type Ranges = [Option<Grant>; 8];
@@ -101,10 +101,10 @@ pub(super) fn close(arena: &mut ObjectArena, (driver, device): (ObjectId, Object
     };
 
     let mut closed = 0;
-    let old = process.ports;
-    for slot in &mut process.ports {
+    let mut removed = EMPTY;
+    for (slot, removed) in process.ports.iter_mut().zip(&mut removed) {
         if slot.is_some_and(|grant| grant.device == device) {
-            *slot = None;
+            *removed = slot.take();
             closed += 1;
         }
     }
@@ -112,14 +112,21 @@ pub(super) fn close(arena: &mut ObjectArena, (driver, device): (ObjectId, Object
         return;
     }
 
+    let has_ports = process.ports.iter().any(Option::is_some);
     if scheduler::running_process() == Some(driver) {
+        let map = if has_ports {
+            PortMap::KeepEnabled
+        } else {
+            PortMap::Disable
+        };
         arch::without_interrupts(|| {
-            // SAFETY: the current CPU has the driver's old ranges. Interrupts
-            // are masked, and both iterators only read the fixed-size lists.
-            unsafe { arch::replace_ports(arch::cpu_index(), ports(&old), ports(&process.ports)) };
+            // SAFETY: the running CPU holds the driver's grants and masks
+            // interrupts. The iterator reads a fixed list. The PCI survey
+            // refuses overlapping ports of different devices.
+            unsafe { arch::revoke_ports(arch::cpu_index(), ports(&removed), map) };
         });
     }
-    owner_slot(driver).store(process.ports.iter().any(Option::is_some), Ordering::Relaxed);
+    owner_slot(driver).store(has_ports, Ordering::Relaxed);
     OPEN.fetch_sub(closed, Ordering::Relaxed);
 }
 
@@ -160,12 +167,14 @@ pub(crate) fn fill_for_test(driver: ObjectId, device: ObjectId) {
             .expect("the driver")
             .as_process_mut()
             .expect("process");
-        assert!(process.ports.iter().all(Option::is_none));
-        for (first, slot) in (0xe000..).zip(&mut process.ports) {
+        let mut added = 0;
+        for (first, slot) in (0xe000..).zip(process.ports.iter_mut().filter(|slot| slot.is_none()))
+        {
             let range = PortRange::new(first..first + 1).expect("a range for the fixture");
             *slot = Some(Grant { device, range });
+            added += 1;
         }
         owner_slot(driver).store(true, Ordering::Relaxed);
-        OPEN.fetch_add(process.ports.len(), Ordering::Relaxed);
+        OPEN.fetch_add(added, Ordering::Relaxed);
     });
 }

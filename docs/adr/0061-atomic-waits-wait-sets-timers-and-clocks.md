@@ -748,12 +748,13 @@ it never runs out of them after `open` has created a file (V4). Files elsewhere 
 
 ## Together with several CPUs
 
-Nothing above relies on one CPU, and the record on several CPUs builds on this section. These are
+The wait-set machinery supports several CPUs. The serial interrupt source has the boot-CPU
+condition in D13. The record on several CPUs builds on this section. These are
 the longest holds that this work adds. None covers a park, a page wait, or a wait for another CPU.
 
 | Hold | At most |
 | --- | --- |
-| A round of `wait_set_wait` | 128 looks, and 64 events with 2 KiB to copy. A timer that a look moves to the ready list, or that is reported, moves through 11 levels of the heap. Before the looks, one step onto the ready list for each interrupt that has its bit set, 191 at most, including serial input. The first one also wakes the threads of the set. A look at an interrupt or a device takes `PCI` and searches the list of up to 128 functions. With 190 interrupts this is about 260,000 instructions in release, [calculated in ADR 0062](0062-several-cpus.md#a-round-with-interrupts) |
+| A round of `wait_set_wait` | 128 looks, and 64 events with 2 KiB to copy. A timer that a look moves to the ready list, or that is reported, moves through 11 levels of the heap. Before the looks, one step onto the ready list for each interrupt that has its bit set, 191 at most, including serial input. The first one also wakes the threads of the set. A look at a message interrupt or a device searches the list of up to 128 functions in this estimate. It was calculated for the 190 device vectors and comes to about 260,000 instructions in release. The serial source adds one ready bit and has no PCI lookup. [Calculation in ADR 0062](0062-several-cpus.md#a-round-with-interrupts) |
 | A change of one object, such as a send, and an add | A walk of 128 entries, and one wake of up to 32 threads |
 | A send or a call that moves 8 channel ends | For each end, a walk of its 128 entries and of the 128 of its peer. With the peer of the channel itself 2,176 entries |
 | `atomic_wake`, and the end of a mapping | 32 waiting threads |

@@ -2152,6 +2152,7 @@ check_case() {
             # The reset ends QEMU with -no-reboot.
             expect_status 0
             expect_lines '^udev-restart: the running driver opened its I/O BAR$' 1
+            expect_lines '^udev-restart: before the reset: port bitmap disabled$' 1
             expect_lines '^udev-restart: with the shell: (Running|Stuck|Kernel) disk, bus mastering on$' 3
             # Nobody stopped these two before.
             expect_lines '^udev-restart: before the reset: (Running|Stuck) disk, bus mastering off$' 2
@@ -2159,10 +2160,10 @@ check_case() {
             ;;
         udev-negative)
             expect_status "$status_success"
-            expect_lines '^udev-negative: .* ok$' 326
-            expect_lines '^test udev-negative: 326 checks passed$' 1
+            expect_lines '^udev-negative: .* ok$' 338
+            expect_lines '^test udev-negative: 338 checks passed$' 1
             # A refused call does not log an assignment.
-            expect_lines '^devices: PCI .* is assigned and trusted$' 67
+            expect_lines '^devices: PCI .* is assigned and trusted$' 70
             ;;
         spawn)
             expect_status "$status_success"

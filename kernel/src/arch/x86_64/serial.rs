@@ -8,6 +8,8 @@
 mod transmit;
 
 use core::fmt;
+#[cfg(feature = "test-udev-negative")]
+use core::sync::atomic::AtomicU16;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use abi::device::SERIAL_PRESENT;
@@ -162,11 +164,7 @@ impl SerialPort {
     /// The boot CPU does the read and the save with interrupts masked.
     fn read_input_status(&self) -> u8 {
         let status = self.read_reg(REG_LINE_STATUS);
-        let errors = status & LINE_STATUS_ERRORS;
-        if errors != 0 && status != UART_ABSENT && input_owned() {
-            INPUT_ERRORS.fetch_or(errors, Ordering::Relaxed);
-        }
-
+        keep_input_errors(status);
         status
     }
 
@@ -181,13 +179,25 @@ impl SerialPort {
         // SAFETY: `base` is COM1's register block, a UART no other driver
         // uses (the constructors' contracts). A register read touches no
         // memory.
-        unsafe { Port::<u8>::new(self.base + register).read() }
+        let value = unsafe { Port::<u8>::new(self.base + register).read() };
+        #[cfg(feature = "test-udev-negative")]
+        if register == REG_LINE_STATUS {
+            return value | TEST_STATUS_ERRORS.swap(0, Ordering::Relaxed);
+        }
+        value
     }
 }
 
 /// Whether the serial handler should count an edge instead of draining input.
 pub(super) fn input_owned() -> bool {
     INPUT_OWNED.load(Ordering::Relaxed)
+}
+
+fn keep_input_errors(status: u8) {
+    let errors = status & LINE_STATUS_ERRORS;
+    if errors != 0 && status != UART_ABSENT && input_owned() {
+        INPUT_ERRORS.fetch_or(errors, Ordering::Relaxed);
+    }
 }
 
 /// Gives the receiver to the serial driver. Called in the publishing object hold
@@ -200,8 +210,11 @@ pub(crate) fn claim_input() {
 
     // SAFETY: the console already initialized the port, and this only reads status.
     let port = unsafe { SerialPort::unlocked() };
-    let status = port.read_input_status();
+    #[cfg(feature = "test-udev-negative")]
+    prepare_test_claim(&port);
+    let status = port.read_reg(REG_LINE_STATUS);
     if status != UART_ABSENT && status & LINE_STATUS_DATA_READY != 0 {
+        keep_input_errors(status);
         // A byte can already be waiting even if its edge has been taken.
         InterruptSource::serial_delivery();
     }
@@ -244,6 +257,8 @@ pub(crate) fn return_input() {
     // SAFETY: the console already initialized the port. Only the boot CPU
     // programs the receive interrupt, and its interrupts are masked.
     let port = unsafe { SerialPort::unlocked() };
+    #[cfg(feature = "test-udev-negative")]
+    prepare_test_rearm(&port);
     let status = port.read_reg(REG_LINE_STATUS);
     if status != UART_ABSENT && status & LINE_STATUS_DATA_READY != 0 {
         port.write_reg(REG_INTERRUPT_ENABLE, 0);
@@ -251,7 +266,7 @@ pub(crate) fn return_input() {
     }
 }
 
-/// Queues a byte through the UART's receiver while its controller pin is masked.
+/// Queues a byte through the UART's receiver with CPU interrupts masked.
 #[cfg(any(feature = "test-apic", feature = "test-udev-negative"))]
 pub(super) fn queue_loopback_byte(byte: u8) {
     const LOOPBACK: u8 = 1 << 4;
@@ -323,4 +338,58 @@ pub(super) fn receive_ready() -> bool {
 #[cfg(feature = "test-udev-negative")]
 pub(super) fn keep_test_errors() {
     INPUT_ERRORS.store(LINE_STATUS_ERRORS, Ordering::Relaxed);
+}
+
+#[cfg(feature = "test-udev-negative")]
+static TEST_STATUS_ERRORS: AtomicU8 = AtomicU8::new(0);
+#[cfg(feature = "test-udev-negative")]
+pub(super) static TEST_CLAIM: AtomicU16 = AtomicU16::new(0);
+#[cfg(feature = "test-udev-negative")]
+pub(super) static TEST_REARM: AtomicU16 = AtomicU16::new(0);
+
+#[cfg(feature = "test-udev-negative")]
+fn prepare_test_claim(port: &SerialPort) {
+    let fixture = TEST_CLAIM.swap(0, Ordering::Relaxed);
+    if fixture == 0 {
+        return;
+    }
+
+    let [byte, queued] = fixture.to_le_bytes();
+    if queued != 0 {
+        // Hold off the real IRQ until the driver has checked the claim's hint.
+        port.write_reg(REG_INTERRUPT_ENABLE, 0);
+        queue_loopback_byte(byte);
+    }
+    TEST_STATUS_ERRORS.store(LINE_STATUS_ERRORS, Ordering::Relaxed);
+}
+
+#[cfg(feature = "test-udev-negative")]
+fn prepare_test_rearm(port: &SerialPort) {
+    let [byte, queued] = TEST_REARM.swap(0, Ordering::Relaxed).to_le_bytes();
+    if queued != 0 {
+        // Simulate input arriving after the drain with no receive edge pending.
+        port.write_reg(REG_INTERRUPT_ENABLE, 0);
+        queue_loopback_byte(byte);
+    }
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(super) fn restore_test_receive_irq() {
+    // SAFETY: the fixture runs on the boot CPU after draining the byte.
+    let port = unsafe { SerialPort::unlocked() };
+    port.write_reg(REG_INTERRUPT_ENABLE, INTERRUPT_RECEIVED_DATA);
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(super) fn test_receive_irq_enabled() -> bool {
+    // SAFETY: the receive interrupt register belongs to the initialized UART.
+    let port = unsafe { SerialPort::unlocked() };
+    port.read_reg(REG_INTERRUPT_ENABLE) == INTERRUPT_RECEIVED_DATA
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(super) fn with_test_status_errors(output: impl FnOnce()) {
+    TEST_STATUS_ERRORS.store(LINE_STATUS_ERRORS, Ordering::Relaxed);
+    output();
+    TEST_STATUS_ERRORS.store(0, Ordering::Relaxed);
 }

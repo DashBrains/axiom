@@ -58,7 +58,7 @@ output and line settings.
 - `tools/test-serial.sh --release` passed `udev-negative`, `udev-restart`,
   `udev-stop`, `udev-driver`, `shell`, `stop`, `abi-version`, and
   `delegate-negative`, `udev-blk`, `udev-set`, and `cpu-start`.
-- `udev-negative` ran 326 checks and covered both ports and serial input in
+- The initial `udev-negative` ran 326 checks and covered both ports and serial input in
   one boot, in debug and release. All QEMU measurements are from QEMU 11.1.2
   on arm64 macOS.
 
@@ -70,6 +70,34 @@ output and line settings.
 
 Hosted CI and physical hardware were outside these checks. Scheduling
 drivers on secondary CPUs is unstarted.
+
+### Port and serial follow-up
+
+Complete. The live bitmap closes only the stopped device's ports, even when
+two devices use separate bits in one bitmap byte. A serial claim drops stale
+errors on an empty receiver and keeps the status it reads for a waiting byte.
+ADR 0062 records the port switch change for step 5b and the four serial
+conditions for step 6, before secondary CPUs schedule threads.
+
+- The existing `udev-negative` boot now runs 338 checks. The test uses the
+  emulated UART for the bytes and interrupts and injects the line-status error
+  bits. The test checks both ordinary and emergency output. The existing
+  `udev-restart` boot checks that reboot disables a live port bitmap.
+- `cargo test -p abi -p user-runtime -p pci` and the two standalone UART
+  transmitter tests passed. Workspace Clippy passed with and without
+  `kernel/lint-all-cases` and all kernel test features. ARM64 kernel Clippy
+  passed in its normal, `qemu-test`, `test-breakpoint`, and `test-panic`
+  configurations. The two changed QEMU test features also passed separately.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  and `git diff --check` passed. `tools/build-image.sh --release` and
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel` passed.
+- With `AXIOM_NET_PORT=49961`, `tools/test-serial.sh udev-negative udev-restart udev-stop udev-driver udev-reset shell input apic sched stop cpu-start`
+  passed 11 cases over 23 boots. `tools/test-serial.sh --release udev-negative udev-restart udev-stop shell`
+  passed four cases over four boots. The two strengthened cases passed
+  another focused run in both profiles. The runs used QEMU 11.1.2.
+- Fifteen deliberate kernel faults were rejected in a scratch copy. QEMU
+  8.2.2 hardware error generation remains unverified. No ABI version or
+  call number changed in this follow-up.
 
 ## M39 several CPUs, step 5a
 

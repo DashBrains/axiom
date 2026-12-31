@@ -408,7 +408,8 @@ The kernel reads the status and the byte in one step with interrupts masked. Its
 the same status, which clears the error bits in the hardware. While the driver owns input, the
 output preserves any errors it observes for the next byte. A read that finds the receiver empty
 leaves those saved errors for the next byte. Claiming or returning the receiver clears the saved
-errors.
+errors. A claim also discards hardware error bits if the receiver is empty. If a byte is waiting,
+it keeps the status read with that byte.
 
 **The clock and the keyboard controller have no row yet.** Both need writes that the kernel checks
 by value. The index port of the clock also holds the bit that masks the NMI, and one command of the
@@ -419,6 +420,9 @@ keyboard controller resets the machine. Their services bring the rows and a
 
 This answers the open question of [ADR 0044](0044-kernel-abi-version-and-entry-library.md). The
 kernel keeps the output and the line settings. One program at a time owns the input.
+Only the boot CPU runs programs and takes COM1, so local interrupt masking serializes the
+receiver. [ADR 0062](0062-several-cpus.md#serial-receiver-before-secondary-scheduling)
+sets the conditions for running those threads on additional CPUs.
 
 1. `interrupt_create` on the grant moves the input from the kernel to the caller. While that
    interrupt object exists, a second `interrupt_create` is `AlreadyExists`, and `port_read` refuses

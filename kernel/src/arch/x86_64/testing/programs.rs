@@ -642,6 +642,15 @@ core::arch::global_asm!(
     "in eax, dx",
     ".Lio_value:",
     "mov [rbx + 232], rax",
+    "mov edx, [rbx + 248]",
+    "test edx, edx",
+    "jz .Lio_report",
+    "mov qword ptr [rbx + 248], 0",
+    ".global axiom_user_follow_port",
+    "axiom_user_follow_port:",
+    "in al, dx",
+    ".Lio_report:",
+    "mov edx, ecx",
     "mov rax, [rbx]",
     "mov [rbx + 8], rax",
     "test ecx, ecx",
@@ -766,6 +775,8 @@ unsafe extern "C" {
     static axiom_user_xgetbv: u8;
     static axiom_user_read_base: u8;
     static axiom_user_proxy: u8;
+    #[cfg(feature = "test-udev-negative")]
+    static axiom_user_follow_port: u8;
     static axiom_user_load: u8;
     static axiom_user_store: u8;
     static axiom_user_jump: u8;
@@ -999,4 +1010,11 @@ pub(crate) fn offset(program: Program) -> u64 {
         Program::Jump => &raw const axiom_user_jump,
     };
     (symbol as usize - &raw const axiom_user_start as usize) as u64
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(super) fn follow_port_offset() -> u64 {
+    let start = &raw const axiom_user_start;
+    let follow = &raw const axiom_user_follow_port;
+    (follow as usize - start as usize) as u64
 }

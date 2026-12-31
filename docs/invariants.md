@@ -237,9 +237,10 @@ cited below.
     for one step at a time. It prints nothing (C7). A change of a mapping holds `OBJECTS` for
     its record and takes `MEMORY` for its page tables (G4). Wakes and marks are set under
     `OBJECTS`. Scheduler waits and the choice of the next thread take no object lock (X3, S6).
-    A switch that changes direct port permissions takes `OBJECTS` after releasing the scheduler
-    lock. Object destruction that needs `MEMORY` runs after `OBJECTS` is released (O3). The list of references to release is a
-    local value and has no lock (X2).
+    With only the boot CPU scheduling, a switch that changes direct port permissions takes
+    `OBJECTS` after releasing the scheduler lock. Object destruction that needs `MEMORY` runs
+    after `OBJECTS` is released (O3). The list of references to release is a local value and
+    has no lock (X2).
   - Nothing is taken under the locks of rank 7, although the console has a higher rank: a
     program on another CPU would wait for the serial port with them. The global allocator
     takes only the heap lock. The checker does not know these two rules.
@@ -277,8 +278,10 @@ cited below.
     advances the system clock and wakes the executor. If the timer interrupted ring 3, it then charges the tick and can
     switch threads (S1). Test images check that its in-service bit is clear
     before the scheduler can switch.
-  - The COM1 handler (vector 48) moves at most 32 received bytes into the
-    lock-free input ring, sets the wake flag, wakes one idle CPU, and sends EOI (C1).
+  - The boot CPU takes the COM1 interrupt (vector 48). The handler moves at most
+    32 bytes into the lock-free input ring while the kernel owns the receiver.
+    With a driver, it counts the edge and raises the wait-set bit. Either path
+    sets the wake flag, wakes one idle CPU, and sends EOI (C1).
   - A message vector that a device has had counts the delivery, sets the bit of its source for wait
     sets (W3), wakes the executor and one idle CPU, and sends EOI. For the source of a program it also masks the entry at the
     second delivery without an acknowledgment. That is one write to the MSI-X table through
@@ -286,9 +289,9 @@ cited below.
     configuration space.
   - The local APIC error handler (vector 241) records the error bits and
     sends EOI. The nudge handler (vector 242) sends EOI. Spurious vector 255 returns without EOI.
-  - These handlers allocate nothing and run no task code. The timer takes
-    only the scheduler lock when it preempts ring 3, where no kernel code
-    holds it (S2). A message vector takes only the lock of its source (I3).
+  - These handlers allocate nothing and run no task code. The timer's switch
+    runs in thread context after it acknowledges an interrupt from ring 3
+    (I3, S2). A message vector takes only the lock of its source (I3).
 - **I2. Boot enables normal IRQ delivery after completing takeover.**
   - `arch::init` disables interrupts and loads the takeover IDT.
   - With no lock held, `arch::start_interrupts` masks the PICs and I/O APIC
@@ -306,8 +309,12 @@ cited below.
   without risking a deadlock. A handler that wakes an idle CPU changes a mask with one
   atomic operation (I4). The scheduler lock is taken by the timer only from
   ring 3, and by kernel code otherwise. It does so after it has acknowledged the
-  interrupt, when the handler is over and its CPU is in thread context. In a debug
-  build every interrupt handler that returns, and that of a breakpoint of the kernel, tells the
+  interrupt, when the handler is over and its CPU is in thread context. With
+  only the boot CPU scheduling, a switch between processes also takes `OBJECTS`
+  if either one has direct ports (A6). The scheduler lock is released first. The
+  timer reaches that hold only after an interrupt from ring 3 and after the
+  handler has ended. In a debug build every
+  interrupt handler that returns, and that of a breakpoint of the kernel, tells the
   checker (A6) from its start until then,
   and a lock that is asked for meanwhile is a panic with its name and that of a lock
   that the CPU holds. Checked by the `smp-lock` case, which enters each of them but
@@ -504,6 +511,10 @@ cited below.
 
 - **C1. Serial input has one producer and one consumer at a time.** Boot drains COM1
   once after unmasking its I/O APIC input, with CPU interrupts still disabled.
+  Only the boot CPU runs programs and takes the COM1 interrupt. Thus the
+  receive handler and the return drain are one producer, with interrupts masked
+  on that CPU. [ADR 0062](adr/0062-several-cpus.md#serial-receiver-before-secondary-scheduling)
+  gives the conditions for using the receiver from several CPUs.
   The COM1 handler fills the kernel's buffer without a lock while the kernel owns the
   receiver. With a serial interrupt object, only its process can read the receiver,
   through `port_read`. The handler then counts receive edges and takes no byte. The
@@ -525,10 +536,10 @@ cited below.
   deterministically by the `sched` case (the claim outlives the `read`),
   the `spawn` case (typed-ahead lines reach `sh`), and the `smp-holds` case (two readers
   and one byte, and a claim between two bytes of the shell).
-- **C2 — Input handling is bounded.** Each receive interrupt moves at most 32
-  bytes. The same bound applies when an interrupt object returns the receiver to the
-  kernel. The kernel re-arms the receive edge if more input arrived and the receiver
-  still has data. An absent UART reports an all-ones line status and ends the read.
+- **C2. Input handling is bounded.** With the kernel as the receiver's owner, a
+  receive interrupt moves at most 32 bytes. The same bound applies to the drain
+  when an interrupt object returns the receiver to the kernel. The kernel re-arms
+  the receive edge if more input arrived and the receiver still has data. An absent UART reports an all-ones line status and ends the read.
   The input ring holds 255 bytes and drops the rest, and each shell
   poll takes at most 64 bytes, so a flood of input cannot monopolize the
   executor. The line editor stores at most 128
@@ -2108,10 +2119,12 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
   - The count of a source only grows while its object exists. `interrupt_wait` acknowledges what
     the driver has seen and returns when the count is higher. The scheduler checks the count
     itself (S6), so no wake can come too early. An event of a wait set acknowledges nothing.
-  - The serial source belongs to one interrupt object and one process. Its handler
-    takes no lock, raises a count without masking, and publishes the bit for wait sets.
-    Closing that object returns the receiver in the same hold. Ordinary console
-    output keeps line errors read while the serial driver owns input.
+  - The serial source belongs to one interrupt object and one process. The boot CPU
+    alone runs programs and takes COM1, so local interrupt masking serializes the
+    count, the wait-set bit, and the handoff. The handler takes no lock and leaves the
+    source unmasked. Closing the object returns the receiver in the same hold.
+    Console output, including emergency output, keeps line errors read while the
+    serial driver owns input.
   - The MSI-X handler masks an entry at the second message without an acknowledgment. The
     acknowledged count, the flag, and the mask word change in one hold of the lock of the
     source, with interrupts off (I3). So the flag and the word never disagree while the source has its

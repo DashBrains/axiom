@@ -12,7 +12,10 @@ use handle_table::Access;
 
 use super::negative::{REFUSED_HANDLES, refused_handles};
 use super::{handle, share};
-use crate::arch::testing::{serial_error, serial_loopback, serial_ready};
+use crate::arch::testing::{
+    check_serial_return, serial_claim_fixture, serial_error, serial_irq_enabled, serial_loopback,
+    serial_output_with_errors, serial_ready, serial_rearm_fixture, serial_restore_irq,
+};
 use crate::console;
 use crate::objects::{self, Object, with_objects};
 use crate::process;
@@ -21,6 +24,7 @@ use crate::tests::hooks::{Fillers, resources, turns_until};
 use crate::tests::proxy::{DATA, Proxy, raw};
 
 const FOREVER: u64 = abi::channel::FOREVER;
+const ERRORS: u32 = SERIAL_OVERRUN | SERIAL_PARITY | SERIAL_FRAMING | SERIAL_BREAK;
 
 pub(super) fn run(c: &mut Checks) {
     let baseline = resources();
@@ -52,6 +56,7 @@ pub(super) fn run(c: &mut Checks) {
         "old console input arrives"
     );
     serial_error();
+    serial_claim_fixture(None);
     let interrupt = take(&mut first, ports, SERIAL_INTERRUPT.into()).expect("takes input");
     c.check("the old console keeps bytes already read by the kernel")
         .equals(second.read_file(console, DATA, 1).as_deref(), Ok(&b"k"[..]));
@@ -71,11 +76,23 @@ pub(super) fn run(c: &mut Checks) {
     check_wait_set(c, &mut first, (ports, interrupt));
     receive_burst(c, &mut first, (ports, interrupt));
 
+    let (set, entry) = watch_serial(&mut first, interrupt);
     // Close returns one unread byte to the console even before an IRQ can run.
     serial_loopback(b'x');
     assert!(serial_ready(), "the handler leaves the byte to its owner");
-    crate::arch::testing::check_serial_return();
+    check_serial_return();
     first.close(interrupt).expect("close the serial interrupt");
+    c.check("closing the interrupt removes its wait-set entry")
+        .equals(
+            first.call(syscall::WAIT_SET_REMOVE, [raw(set), entry, 0, 0, 0]),
+            Err(AxiomError::NotFound),
+        );
+    c.check("the set has no readiness from the closed interrupt")
+        .equals(
+            first.call(syscall::WAIT_SET_WAIT, [raw(set), DATA, 1, 0, 0]),
+            Err(AxiomError::TimedOut),
+        );
+    first.close(set).expect("close the set");
     c.check("closing the interrupt gives the unread byte to old console calls")
         .equals(second.read_file(console, DATA, 1).as_deref(), Ok(&b"x"[..]));
 
@@ -85,24 +102,45 @@ pub(super) fn run(c: &mut Checks) {
             wait(&mut second, second_interrupt, (0, 0)),
             Err(AxiomError::TimedOut),
         );
+    serial_output_with_errors(|| console::write_str("udev-negative: ordinary serial output\n"));
+    c.check("an empty read returns zero even after an output status error")
+        .equals(read(&mut second, copy, 0), Ok(0));
     serial_loopback(b'y');
-    serial_error();
-    let errors = SERIAL_OVERRUN | SERIAL_PARITY | SERIAL_FRAMING | SERIAL_BREAK;
-    c.check("the owner reads the saved line error flags with the byte")
-        .equals(
-            read(&mut second, copy, 0),
-            Ok(u64::from(SERIAL_PRESENT | errors | u32::from(b'y'))),
-        );
+    c.check("an empty read preserves errors that ordinary output saw")
+        .equals(read(&mut second, copy, 0), byte_with_errors(b'y'));
+
+    serial_loopback(b'e');
+    serial_output_with_errors(|| {
+        console::force_write_fmt(format_args!("udev-negative: emergency serial output\n"))
+    });
+    c.check("emergency output also preserves the input byte's errors")
+        .equals(read(&mut second, copy, 0), byte_with_errors(b'e'));
 
     serial_loopback(b'z');
-    crate::arch::testing::check_serial_return();
+    check_serial_return();
     drop(second);
     c.check("ending the owner returns its unread byte to the kernel")
         .equals(console::try_read_byte(), Some(b'z'));
+    serial_claim_fixture(Some(b'h'));
     let again = take(&mut first, ports, 0).expect("the first owner can restart");
+    c.check("a byte already waiting at takeover counts before any IRQ")
+        .equals(wait(&mut first, again, (0, 0)), Ok(1));
+    c.check("the waiting byte keeps the errors read at takeover")
+        .equals(read(&mut first, ports, 0), byte_with_errors(b'h'));
     c.check("no old byte follows the handoff")
         .equals(read(&mut first, ports, 0), Ok(0));
+    serial_restore_irq();
+
+    serial_rearm_fixture(b'r');
     first.close(again).expect("give back input");
+    c.check("return rearms the receive interrupt when another byte arrives")
+        .equals(serial_irq_enabled(), true);
+    assert!(
+        turns_until(console::input_available),
+        "the rearmed edge drains the byte"
+    );
+    c.check("the rearmed edge brings the new byte to the console")
+        .equals(console::try_read_byte(), Some(b'r'));
     serial_loopback(b'w');
     assert!(turns_until(console::input_available));
     c.check("new input keeps reaching the kernel after the return")
@@ -151,7 +189,7 @@ fn refused(c: &mut Checks, p: &mut Proxy, ports: Handle) {
     drop(filled);
 }
 
-fn check_wait_set(c: &mut Checks, p: &mut Proxy, (ports, interrupt): (Handle, Handle)) {
+fn watch_serial(p: &mut Proxy, interrupt: Handle) -> (Handle, u64) {
     let set = handle(
         p.call(syscall::WAIT_SET_CREATE, [1, 0, 0, 0, 0])
             .expect("make a set"),
@@ -166,6 +204,12 @@ fn check_wait_set(c: &mut Checks, p: &mut Proxy, (ports, interrupt): (Handle, Ha
     let entry = p
         .call(syscall::WAIT_SET_ADD, [raw(set), DATA, 0, 0, 0])
         .expect("watch serial");
+    (set, entry)
+}
+
+fn check_wait_set(c: &mut Checks, p: &mut Proxy, (ports, interrupt): (Handle, Handle)) {
+    let (set, entry) = watch_serial(p, interrupt);
+    let readable = Conditions::READABLE.bits();
     let args = [raw(set), DATA, 1, FOREVER, 0];
 
     p.post(syscall::WAIT_SET_WAIT, args);
@@ -187,13 +231,24 @@ fn check_wait_set(c: &mut Checks, p: &mut Proxy, (ports, interrupt): (Handle, Ha
             (event.entry, event.conditions, event.value > 0),
             (entry, readable, true),
         );
-    c.check("old kept error bits are cleared at the takeover")
+    c.check("empty takeover discards both saved and stale hardware errors")
         .equals(
             read(p, ports, 0),
             Ok(u64::from(SERIAL_PRESENT | u32::from(b'a'))),
         );
-    let seen = wait(p, interrupt, (event.value, 0));
-    assert!(matches!(seen, Err(AxiomError::TimedOut) | Ok(_)));
+    let mut seen = event.value;
+    loop {
+        match wait(p, interrupt, (seen, 0)) {
+            Ok(new) => seen = new,
+            Err(AxiomError::TimedOut) => break,
+            Err(error) => panic!("acknowledging the serial interrupt: {error:?}"),
+        }
+    }
+    c.check("an acknowledged serial interrupt no longer makes its set ready")
+        .equals(
+            p.call(syscall::WAIT_SET_WAIT, [raw(set), DATA, 1, 0, 0]),
+            Err(AxiomError::TimedOut),
+        );
     p.close(set).expect("close the set");
 }
 
@@ -218,6 +273,10 @@ fn receive_burst(c: &mut Checks, p: &mut Proxy, (ports, interrupt): (Handle, Han
     }
     c.check("the owner gets all 300 bytes of a burst")
         .equals(received, 300);
+}
+
+fn byte_with_errors(byte: u8) -> Result<u64, AxiomError> {
+    Ok(u64::from(SERIAL_PRESENT | ERRORS | u32::from(byte)))
 }
 
 fn read(p: &mut Proxy, ports: Handle, row: u64) -> Result<u64, AxiomError> {

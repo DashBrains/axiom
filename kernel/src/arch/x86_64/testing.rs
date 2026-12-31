@@ -236,8 +236,26 @@ pub(crate) fn activate_bad_root() -> ! {
     unreachable!("switch_root returned from a root that is not a frame");
 }
 
-#[cfg(feature = "test-udev-negative")]
+#[cfg(any(feature = "test-udev-negative", feature = "test-udev-restart"))]
 pub(crate) use super::gdt::bitmap_layout;
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn shared_bitmap_byte() -> [u8; 2] {
+    super::gdt::probe_shared_bitmap_byte()
+}
+
+#[cfg(feature = "test-udev-restart")]
+pub(crate) fn load_reboot_bitmap(range: super::PortRange) {
+    // SAFETY: reboot has halted the other CPUs and masked interrupts.
+    // The shell runs on the boot CPU with no grants in the bitmap.
+    unsafe {
+        super::replace_ports(
+            super::cpu_index(),
+            core::iter::empty(),
+            core::iter::once(range),
+        )
+    };
+}
 
 #[cfg(feature = "test-udev-negative")]
 pub(crate) fn serial_loopback(byte: u8) {
@@ -269,4 +287,38 @@ pub(crate) fn check_serial_return() {
 pub(crate) fn is_port_fault(fault: super::user::UserFault) -> bool {
     fault.class == crate::arch::FaultClass::Protection
         && fault.wait_status() == abi::process::ExitStatus::Faulted(13)
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn serial_claim_fixture(byte: Option<u8>) {
+    let fixture = byte.map_or(1, |byte| u16::from_le_bytes([byte, 1]));
+    super::serial::TEST_CLAIM.store(fixture, core::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn serial_rearm_fixture(byte: u8) {
+    let queued = u16::from_le_bytes([byte, 1]);
+    super::serial::TEST_REARM.store(queued, core::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn serial_restore_irq() {
+    super::without_interrupts(super::serial::restore_test_receive_irq);
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn serial_irq_enabled() -> bool {
+    super::without_interrupts(super::serial::test_receive_irq_enabled)
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn serial_output_with_errors(output: impl FnOnce()) {
+    super::serial::with_test_status_errors(output);
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn is_follow_port_fault(fault: super::user::UserFault) -> bool {
+    is_port_fault(fault)
+        && fault.instruction_pointer
+            == crate::process::usermode::CODE_BASE + programs::follow_port_offset()
 }

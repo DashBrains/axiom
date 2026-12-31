@@ -6,7 +6,7 @@ use pci::Register;
 
 use super::negative::{REFUSED_HANDLES, refused_handles};
 use super::{Disks, Place, Root, VIRTIO_BLK_TRANSITIONAL, assign, drive, share, stop, wait};
-use crate::arch::testing::{bitmap_layout, read_disk_port, with_timer_stopped};
+use crate::arch::testing::{bitmap_layout, read_disk_port, shared_bitmap_byte, with_timer_stopped};
 use crate::devices::block::VIRTIO_VENDOR;
 use crate::devices::registry;
 use crate::objects::ports::grant_count;
@@ -25,10 +25,13 @@ pub(super) fn run(c: &mut Checks, disks: Disks) {
 
     c.check("the TSS includes its closing byte and disables the bitmap without ports")
         .equals(bitmap_layout(), (8296, 8297, 255));
+    c.check("revoking one bit in a shared bitmap byte leaves the other open")
+        .equals(shared_bitmap_byte(), [0xfc, 0xfd]);
     refusals(c, disks);
     assert!(disks.transitional.settles_as(DeviceState::Free));
-    range_limit(c, disks.transitional);
+    range_limit(c, disks.transitional, other);
     assert!(disks.transitional.settles_as(DeviceState::Free));
+    assert!(other.settles_as(DeviceState::Free));
     protection(c, disks.transitional, other);
     assert!(disks.transitional.settles_as(DeviceState::Free));
     withdrawal(c, disks.transitional, other);
@@ -99,10 +102,12 @@ fn refusals(c: &mut Checks, disks: Disks) {
         .equals(&snapshot(), &before);
 }
 
-fn range_limit(c: &mut Checks, place: Place) {
+fn range_limit(c: &mut Checks, place: Place, other: Place) {
     let root = Root::new();
     let (mut p, list) = root.program();
     let device = drive(&mut p, list, place);
+    let other = drive(&mut p, list, other);
+    open(&mut p, device, u64::from(BAR)).expect("open the first I/O BAR");
     let driver = crate::process::object_id(p.process()).expect("the driver");
     let assigned = crate::objects::with_objects(|arena, _| {
         crate::process::with_handles_taken(arena, driver, |_, handles| {
@@ -115,8 +120,13 @@ fn range_limit(c: &mut Checks, place: Place) {
     .expect("the assigned device");
     crate::objects::ports::fill_for_test(driver, assigned);
     let before = snapshot();
-    c.check("an eighth existing range prevents a ninth").equals(
-        open(&mut p, device, u64::from(BAR)),
+    c.check("an open BAR is AlreadyExists even at the range limit")
+        .equals(
+            open(&mut p, device, u64::from(BAR)),
+            Err(AxiomError::AlreadyExists),
+        );
+    c.check("a full list still refuses a different BAR").equals(
+        open(&mut p, other, u64::from(BAR)),
         Err(AxiomError::OutOfMemory),
     );
     c.check("the refusal does not add another range or resource")
@@ -151,14 +161,12 @@ fn protection(c: &mut Checks, first: Place, second: Place) {
     drop(other);
     assert!(second.settles_as(DeviceState::Free));
 
+    direct_switch(c, (&p, port), (&root, second));
+    assert!(second.settles_as(DeviceState::Free));
+
     let port2 = base(second);
     let last = port2 + (info_length(second) - 1);
     for (name, denied, width) in [
-        (
-            "a driver cannot use the BAR of another function after a switch",
-            port,
-            PortRead::Byte,
-        ),
         ("a word crossing the last port faults", last, PortRead::Word),
         (
             "a dword crossing the last port faults",
@@ -188,6 +196,36 @@ fn protection(c: &mut Checks, first: Place, second: Place) {
         c.check("ending a second driver leaves just the first range")
             .equals(grant_count(), 1);
     }
+}
+
+fn direct_switch(c: &mut Checks, (from, forbidden): (&Proxy, u16), (root, disk): (&Root, Place)) {
+    let (mut to, list) = root.program();
+    let device = drive(&mut to, list, disk);
+    check_real_read(c, &mut to, (device, base(disk)));
+
+    let slots = [from.slot(), to.slot()];
+    assert!(
+        from.slot() < to.slot(),
+        "the driver with the forbidden port runs first"
+    );
+    to.read_port_after_call(forbidden, PortRead::Byte);
+    to.post(syscall::CLOCK_READ, [1, 0, 0, 0, 0]);
+    let fault = with_timer_stopped(|| {
+        let before = slots.map(crate::scheduler::switch_ins);
+        crate::scheduler::yield_now();
+        let after = slots.map(crate::scheduler::switch_ins);
+        assert_eq!(
+            after,
+            before.map(|count| count + 1),
+            "both drivers ran before returning to the kernel"
+        );
+        wait_for_fault(&to)
+    });
+    c.check("a direct switch between drivers closes the outgoing driver's BAR")
+        .equals(fault.is_some_and(is_gp), true);
+    drop(to);
+    c.check("ending a second driver leaves just the first range")
+        .equals(grant_count(), 1);
 }
 
 fn withdrawal(c: &mut Checks, first: Place, second: Place) {
@@ -223,6 +261,10 @@ fn withdrawal(c: &mut Checks, first: Place, second: Place) {
     assert!(first.settles_as(DeviceState::Free));
     assert!(second.settles_as(DeviceState::Free));
 
+    immediate_stop(c, &root, [first, second]);
+    assert!(first.settles_as(DeviceState::Free));
+    assert!(second.settles_as(DeviceState::Free));
+
     let (mut driver, list) = root.program();
     let (mut manager, _) = root.program();
     let device = drive(&mut driver, list, first);
@@ -237,6 +279,25 @@ fn withdrawal(c: &mut Checks, first: Place, second: Place) {
         .equals(is_gp(driver.end()), true);
     c.check("a stopped loop leaves no port range")
         .equals(grant_count(), 0);
+}
+
+fn immediate_stop(c: &mut Checks, root: &Root, [first, second]: [Place; 2]) {
+    let (mut p, list) = root.program();
+    let a = drive(&mut p, list, first);
+    let b = drive(&mut p, list, second);
+    let [first_port, second_port] = [first, second].map(base);
+    open(&mut p, a, u64::from(BAR)).expect("open the first BAR");
+    open(&mut p, b, u64::from(BAR)).expect("open the second BAR");
+    p.read_port_after_call(second_port, PortRead::Dword);
+    p.follow_port_read(first_port);
+    p.post(syscall::DEVICE_STOP, args(a, 0));
+    let result = with_timer_stopped(|| wait_for_fault(&p));
+    let faulted_on_second = match result {
+        Some(UserReturn::Fault(fault)) => crate::arch::testing::is_follow_port_fault(fault),
+        _ => false,
+    };
+    c.check("the retained port works and the stopped port faults in the same turn")
+        .equals(faulted_on_second, true);
 }
 
 fn info_length(place: Place) -> u16 {
@@ -291,16 +352,18 @@ fn fault_after(
 ) -> bool {
     p.read_port_after_call(port, width);
     p.post(call, args);
-    with_timer_stopped(|| {
-        loop {
-            if let Some(result) = crate::process::try_wait(p.process()).expect("the proxy exists") {
-                return is_gp(result);
-            }
-            if p.is_done() {
-                return false;
-            }
+    with_timer_stopped(|| wait_for_fault(p)).is_some_and(is_gp)
+}
 
-            crate::scheduler::kernel_yield();
+fn wait_for_fault(p: &Proxy) -> Option<UserReturn> {
+    loop {
+        if let Some(result) = crate::process::try_wait(p.process()).expect("the proxy exists") {
+            return Some(result);
         }
-    })
+        if p.is_done() {
+            return None;
+        }
+
+        crate::scheduler::kernel_yield();
+    }
 }

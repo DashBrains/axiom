@@ -2,7 +2,8 @@
 //!
 //! 1. [`choose`] has one hold of the scheduler lock. It takes the last look at the
 //!    running thread, gives it its new state, and claims the next one.
-//! 2. [`perform`] saves and loads the registers without a lock, and switches stacks.
+//! 2. [`perform`] exchanges registers, changes the address space and port bitmap,
+//!    and switches stacks. The boot CPU takes the object lock when either process has port grants.
 //! 3. [`finish`] is the first thing on the new stack. It drops the claim on the thread
 //!    that the CPU has left, and looks whether that one can run again by now.
 //!

@@ -146,8 +146,7 @@ pub(crate) unsafe fn replace_ports(
     debug_assert!(!super::interrupts_enabled());
 
     let tss = TSS.get(cpu).0.get();
-    // SAFETY: this CPU alone writes the bitmap and no Rust reference to it exists.
-    let bitmap = unsafe { (&raw mut (*tss).bitmap).cast::<u8>() };
+    let bitmap = bitmap_address(tss);
     for range in old {
         set_ports(bitmap, range, u8::MAX);
     }
@@ -161,6 +160,42 @@ pub(crate) unsafe fn replace_ports(
         set_ports(bitmap, range, 0);
     }
     set_map_base(tss, Tss::BASE);
+}
+
+/// Whether the bitmap still has grants after withdrawing a device.
+pub(crate) enum PortMap {
+    KeepEnabled,
+    Disable,
+}
+
+/// Denies just the withdrawn ports. Other grants in the same byte are preserved.
+///
+/// # Safety
+///
+/// `cpu` is the running CPU, interrupts are masked, and the iterator does not
+/// give up the CPU. No live grant may overlap a withdrawn port.
+pub(crate) unsafe fn revoke_ports(
+    cpu: CpuIndex,
+    ranges: impl Iterator<Item = PortRange>,
+    map: PortMap,
+) {
+    debug_assert_eq!(cpu, cpu_index());
+    debug_assert!(!super::interrupts_enabled());
+
+    let tss = TSS.get(cpu).0.get();
+    let bitmap = bitmap_address(tss);
+    for range in ranges {
+        set_ports(bitmap, range, u8::MAX);
+    }
+    if matches!(map, PortMap::Disable) {
+        set_map_base(tss, Tss::CLOSED);
+    }
+}
+
+fn bitmap_address(tss: *mut Tss) -> *mut u8 {
+    // SAFETY: all callers supply the running CPU's TSS. Neither hardware nor
+    // Rust keeps a reference to its bitmap.
+    unsafe { (&raw mut (*tss).bitmap).cast::<u8>() }
 }
 
 /// Closes the running CPU's bitmap before resetting the machine.
@@ -411,7 +446,7 @@ pub(super) fn emergency_stacks() -> (PerCpu<[u64; 3]>, usize) {
 }
 
 /// The TSS descriptor's inclusive limit, map base and terminating byte.
-#[cfg(feature = "test-udev-negative")]
+#[cfg(any(feature = "test-udev-negative", feature = "test-udev-restart"))]
 pub(crate) fn bitmap_layout() -> (u64, u16, u8) {
     let cpu = cpu_index();
     let entry = GDT
@@ -425,4 +460,32 @@ pub(crate) fn bitmap_layout() -> (u64, u16, u8) {
     // SAFETY: the terminator is initialized at boot and stays in the TSS.
     let terminator = unsafe { (*tss).end };
     (limit, base, terminator)
+}
+
+/// Exercises two disjoint grants in one bitmap byte on the boot CPU.
+#[cfg(feature = "test-udev-negative")]
+#[expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+pub(super) fn probe_shared_bitmap_byte() -> [u8; 2] {
+    let first = PortRange::new(0xe000..0xe001).expect("first test port");
+    let second = PortRange::new(0xe001..0xe002).expect("second test port");
+    let cpu = cpu_index();
+    let bitmap = bitmap_address(TSS.get(cpu).0.get());
+    // SAFETY: the first test port is inside the bitmap.
+    let byte = unsafe { bitmap.add(usize::from(first.first()) / 8) };
+
+    super::without_interrupts(|| {
+        // SAFETY: no process has any ranges open. Only this CPU touches the
+        // bitmap, with interrupts masked, and the lists cannot yield.
+        unsafe { replace_ports(cpu, core::iter::empty(), [first, second].into_iter()) };
+        // SAFETY: the byte belongs to the current CPU and is initialized.
+        let both = unsafe { byte.read_volatile() };
+        // SAFETY: the two ranges occupy different bits. The CPU keeps the
+        // second range until the final revoke below.
+        unsafe { revoke_ports(cpu, core::iter::once(first), PortMap::KeepEnabled) };
+        // SAFETY: as for the first read.
+        let one = unsafe { byte.read_volatile() };
+        // SAFETY: this is the remaining grant, on the current CPU with IRQs off.
+        unsafe { revoke_ports(cpu, core::iter::once(second), PortMap::Disable) };
+        [both, one]
+    })
 }
