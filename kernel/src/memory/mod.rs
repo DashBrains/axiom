@@ -178,6 +178,13 @@ impl core::fmt::Display for MemoryStats {
 /// its address space back before it is settled, so it does not count here after that.
 pub(crate) const MAX_ADDRESS_SPACES: usize = 32;
 
+struct SpaceTables {
+    root: u64,
+    /// Immutable bounds supplied by the address-space owner when it creates the root.
+    limits: mapping_table::Span,
+    tables: u64,
+}
+
 struct Memory {
     regions: RegionMap,
     physical_memory_offset: u64,
@@ -186,18 +193,27 @@ struct Memory {
     page_table: KernelPageTable,
     /// Roots of live address spaces; only these (and the kernel's own
     /// table) may be activated.
-    spaces: [u64; MAX_ADDRESS_SPACES],
-    space_count: usize,
+    spaces: [Option<SpaceTables>; MAX_ADDRESS_SPACES],
     user_pages: u64,
     mmio_pages: u64,
     dma_pages: u64,
 }
 
 impl Memory {
-    fn is_space(&self, root: u64) -> bool {
+    fn space(&self, root: u64) -> Option<&SpaceTables> {
         self.spaces
-            .get(..self.space_count)
-            .is_some_and(|spaces| spaces.contains(&root))
+            .iter()
+            .flatten()
+            .find(|space| space.root == root)
+    }
+
+    fn is_space(&self, root: u64) -> bool {
+        self.space(root).is_some()
+    }
+
+    fn allows_user_range(&self, range: UserRange) -> bool {
+        self.space(range.root)
+            .is_some_and(|space| space.limits.contains(range.span))
     }
 }
 
@@ -240,8 +256,7 @@ pub(crate) fn init(data: &BootData) -> Result<(), MemoryError> {
         framebuffer,
         frames,
         page_table,
-        spaces: [0; MAX_ADDRESS_SPACES],
-        space_count: 0,
+        spaces: [const { None }; MAX_ADDRESS_SPACES],
         user_pages: 0,
         mmio_pages: 0,
         dma_pages: 0,
@@ -295,7 +310,7 @@ pub(crate) fn stats() -> Result<MemoryStats, MemoryError> {
         promised_frames: memory.frames.promised_frames(),
         object_frames: memory.frames.object_frames(),
         user_pages: memory.user_pages,
-        address_spaces: memory.space_count,
+        address_spaces: memory.spaces.iter().flatten().count(),
         heap_size,
         heap_used,
         mmio_pages: memory.mmio_pages,
@@ -387,18 +402,24 @@ pub(crate) fn map_kernel_stack(base: u64, pages: u64) -> Result<u64, MemoryError
 }
 
 /// Creates an address space and returns its root.
-pub(crate) fn create_address_space() -> Result<u64, MemoryError> {
+pub(crate) fn create_address_space(limits: mapping_table::Span) -> Result<u64, MemoryError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
-    if memory.space_count >= MAX_ADDRESS_SPACES {
-        return Err(MemoryError::OutOfFrames);
+    if !arch::paging::USER_LIMITS.contains(limits) {
+        return Err(MapError::InvalidAddress.into());
     }
+    let slot = memory
+        .spaces
+        .iter_mut()
+        .find(|slot| slot.is_none())
+        .ok_or(MemoryError::OutOfFrames)?;
     let root = memory.page_table.create_address_space(&mut memory.frames)?;
 
-    if let Some(slot) = memory.spaces.get_mut(memory.space_count) {
-        *slot = root;
-        memory.space_count += 1;
-    }
+    *slot = Some(SpaceTables {
+        root,
+        limits,
+        tables: 1,
+    });
     Ok(root)
 }
 
@@ -425,17 +446,17 @@ pub(crate) fn destroy_address_space(root: u64) -> Result<Reclaimed, MemoryError>
 fn forget_address_space(root: u64) -> Result<Teardown, MemoryError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
-    let count = memory.space_count;
-    let index = memory
+    let slot = memory
         .spaces
-        .get(..count)
-        .and_then(|spaces| spaces.iter().position(|&space| space == root))
+        .iter_mut()
+        .find(|slot| slot.as_ref().is_some_and(|space| space.root == root))
         .ok_or(MemoryError::Map(MapError::InvalidAddress))?;
 
     memory.page_table.check_unused(root)?;
-    memory.spaces.swap(index, count - 1);
-    memory.space_count -= 1;
-    Ok(Teardown::new(root))
+    let space = slot
+        .take()
+        .unwrap_or_else(|| panic!("the root remains live until it is detached (P7)"));
+    Ok(Teardown::new(root, space.tables))
 }
 
 /// Frees the next page tables of `teardown`. Returns whether they are all gone.
@@ -448,6 +469,16 @@ fn free_page_tables(teardown: &mut Teardown) -> Result<bool, MemoryError> {
     let unmapped = teardown.reclaimed().pages - before;
     memory.user_pages = memory.user_pages.saturating_sub(unmapped);
     Ok(is_done)
+}
+
+/// Private page tables charged to `root`, including the root.
+#[cfg(feature = "test-mem-negative")]
+pub(crate) fn user_table_count(root: u64) -> Option<u64> {
+    MEMORY
+        .lock()
+        .as_ref()?
+        .space(root)
+        .map(|space| space.tables)
 }
 
 /// Root of the kernel's own address space.
@@ -508,35 +539,57 @@ pub(crate) fn kernel_mappings_match(root: u64) -> bool {
     })
 }
 
-/// Runs `f` on the page tables and the frame allocator, for the live address
-/// space `root`.
-fn with_space<R>(
-    root: u64,
+/// Changes page-table entries only in the live root's own range.
+fn with_user_range<R>(
+    range: UserRange,
     f: impl FnOnce(&mut Memory) -> Result<R, MapError>,
 ) -> Result<R, MemoryError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
-    if !memory.is_space(root) {
+    if !memory.allows_user_range(range) {
         return Err(MemoryError::Map(MapError::InvalidAddress));
     }
     Ok(f(memory)?)
 }
 
-/// Adds the page tables that mappings in `range` need, all or none, so that
-/// [`map_user_range`] cannot run out of frames.
-pub(crate) fn prepare_user_range(range: UserRange) -> Result<(), MemoryError> {
-    with_space(range.root, |memory| {
-        memory
-            .page_table
-            .prepare_user_range(range, &mut memory.frames)
-    })
+/// Checks the table and frame budget before `mark` can change the range
+/// table. If `mark` succeeds, installs every table under the same memory lock.
+pub(crate) fn prepare_user_range<E: From<MemoryError>>(
+    range: UserRange,
+    mark: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
+    let mut memory = MEMORY.lock();
+    let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
+    let space = memory
+        .spaces
+        .iter_mut()
+        .flatten()
+        .find(|space| space.root == range.root && space.limits.contains(range.span))
+        .ok_or(MemoryError::Map(MapError::InvalidAddress))?;
+
+    let spare = (arch::paging::MAX_USER_TABLES - space.tables).min(memory.frames.available());
+    let needed = memory
+        .page_table
+        .needed_user_tables(range, spare)
+        .map_err(MemoryError::from)?;
+    mark()?;
+
+    let added = memory
+        .page_table
+        .install_user_tables(range, &mut memory.frames);
+    assert_eq!(
+        added, needed,
+        "the prepared page tables must match the budget (G4)"
+    );
+    space.tables += added;
+    Ok(())
 }
 
 /// Maps pages that [`prepare_user_range`] prepared. A memory object owns the
 /// frames, and it outlives the mapping (F2). Registers of a device count as user
 /// pages too.
 pub(crate) fn map_user_range(mapping: UserMapping<'_>) -> Result<(), MemoryError> {
-    with_space(mapping.range.root, |memory| {
+    with_user_range(mapping.range, |memory| {
         synchronize(&mapping);
         memory.page_table.map_user_range(mapping)?;
         memory.user_pages += mapping.range.span.length() / FRAME_SIZE;
@@ -547,7 +600,7 @@ pub(crate) fn map_user_range(mapping: UserMapping<'_>) -> Result<(), MemoryError
 /// Takes the access away that pages of `kind` do not have. When this returns,
 /// no CPU can use the pages of `range` with more.
 pub(crate) fn take_user_access(range: UserRange, kind: UserPage) -> Result<(), MemoryError> {
-    with_space(range.root, |memory| {
+    with_user_range(range, |memory| {
         memory.page_table.take_user_access(range, kind)
     })
 }
@@ -555,7 +608,7 @@ pub(crate) fn take_user_access(range: UserRange, kind: UserPage) -> Result<(), M
 /// Gives mapped pages the access of `mapping.kind`, which allows all that they
 /// allow now. They show `mapping.source` before and after.
 pub(crate) fn give_user_access(mapping: UserMapping<'_>) -> Result<(), MemoryError> {
-    with_space(mapping.range.root, |memory| {
+    with_user_range(mapping.range, |memory| {
         synchronize(&mapping);
         memory
             .page_table
@@ -572,7 +625,7 @@ fn synchronize(mapping: &UserMapping<'_>) {
 
 /// Unmaps every page in `range`. When this returns, no CPU can use one.
 pub(crate) fn unmap_user_range(range: UserRange) -> Result<(), MemoryError> {
-    with_space(range.root, |memory| {
+    with_user_range(range, |memory| {
         let unmapped = memory.page_table.unmap_user_range(range)?;
         memory.user_pages = memory.user_pages.saturating_sub(unmapped);
         Ok(())

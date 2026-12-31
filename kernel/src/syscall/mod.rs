@@ -159,7 +159,7 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, Ca
         }
         syscall::THREAD_WAIT => threads::wait(process, arg0, arg1, arg2),
         THREAD_SET_POINTER => {
-            scheduler::set_thread_pointer(arg0)?;
+            scheduler::set_thread_pointer(process, arg0)?;
             Ok(0)
         }
         syscall::DEVICE_INFO => device::info(process, arg0, arg1, arg2),

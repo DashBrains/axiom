@@ -138,6 +138,33 @@ precedes publication, and build a child from a shared memory object through the
 runtime. The runner also checks that the kernel prints the full process and
 thread names on a fault.
 
+### Wide address-space checks
+
+Run `tools/test-serial.sh mem-negative delegate-end smp-unmap` to check
+bounds, the 515-table limit, and teardown. The wide fixture places mappings
+in all 128 usable top-level entries and tries to exceed the budget through
+both map and protect. It checks visible mappings, frames, tables, objects,
+heap allocations, handles, and references on refusal. The delegated fixture
+starts a thread with high code, stack, and buffers. The root checks exercise
+both the root a CPU uses and the one it is loading.
+
+In the wide fixture, QEMU 11.1.2 counted guest instructions with
+`-icount shift=0,sleep=off`. The map uses a series of sparse requests.
+Protect changes two distant pages in separate calls. Unmap takes those
+pages and the reservation between them in one call.
+
+| Operation | Longest release hold, guest instructions | Release stack bytes | Debug stack bytes without debug info | Debug stack bytes with debug info |
+| --- | ---: | ---: | ---: | ---: |
+| Map | 5,548 | 2,624 | 8,872 | 11,848 |
+| Protect | 2,090 | 2,416 | 8,128 | 10,128 |
+| Unmap | 49,741 | 1,896 | 6,048 | 7,408 |
+| Teardown of 515 private tables | 171,960 | 2,168 | 3,936 | 4,488 |
+
+The stack watermark includes syscall dispatch and the probe. The deepest
+sample leaves 3,864 bytes of the 16 KiB kernel stack after reserving
+672 bytes for a timer interrupt. See [ADR 0062](adr/0062-several-cpus.md#the-longest-holds)
+for the measurement method.
+
 ### PCI message interrupt case
 
 Run `tools/test-serial.sh apic` to check MSI on EDU and MSI-X on e1000e.

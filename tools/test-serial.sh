@@ -1590,8 +1590,8 @@ check_case() {
             ;;
         mem-negative)
             expect_status "$status_success"
-            expect_lines '^mem-negative: .* ok$' 170
-            expect_lines '^test mem-negative: 170 checks passed$' 1
+            expect_lines '^mem-negative: .* ok$' 196
+            expect_lines '^test mem-negative: 196 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         mem-program)
@@ -1634,7 +1634,7 @@ check_case() {
             case "$session" in
                 stop) stop_checks=137 ;;
                 last-close) stop_checks=22 ;;
-                delegate-end) stop_checks=167 ;;
+                delegate-end) stop_checks=175 ;;
                 delegate-negative) stop_checks=90 ;;
                 limits) stop_checks=41 ;;
                 fault-wait) stop_checks=31 ;;

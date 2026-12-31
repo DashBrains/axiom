@@ -1,5 +1,68 @@
 # Axiom status
 
+## M42 exceptions, step 4
+
+Complete. The x86-64 test kernel can create an address space from `0x10000` to
+`0x3fff_ffff_f000`, exclusive. Native creation still uses the 1 GiB
+window. An address space can own 515 private page tables, including its
+root. Map and protect return `OutOfMemory` before a change that needs
+more. The ABI stays at 1.20.
+
+Changed files
+
+- `kernel/src/objects/address_space.rs` and `kernel/src/process/mod.rs`
+  choose and retain the limits at creation. The range table finds gaps
+  by record. Unmap skips reservations and mappings without access.
+- `kernel/src/memory/mod.rs` and `kernel/src/arch/x86_64/paging.rs`
+  enforce the live root's bounds and page-table charge. Teardown checks
+  the roots that CPUs have and are loading, unlists the space, and frees
+  the private tree in bounded holds.
+- `kernel/src/syscall/`, `kernel/src/scheduler/mod.rs`, and the x86-64
+  vector adapter check buffer, word, and thread-pointer addresses against
+  the space that owns them.
+- `kernel/mapping-table/`, `kernel/src/tests/`, and
+  `tools/test-serial.sh` check wide reservations, isolation, quota
+  refusals, high execution, and resource recovery.
+- ADRs 0044, 0045, 0050, 0062, and 0063, the architecture, design,
+  invariants, development guide, and README describe the bounds and charge.
+
+Decisions
+
+- No new dependency or interface was added. Only test kernels create
+  wide spaces. A mapping's private tables stay charged until teardown.
+- Each teardown hold frees up to 32 private tables and visits at most
+  2,048 parent slots. Teardown frees the root last.
+- Foreign process creation, fault dispatch, and memory copies through
+  tickets are unstarted. Multiple CPUs using these wider ranges and
+  ARM64 user spaces remain unverified.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57
+
+- `cargo test -p mapping-table -p abi` passed 28 mapping-table tests and
+  100 ABI tests.
+- Workspace Clippy passed with default features and with
+  `kernel/lint-all-cases` and every kernel test feature together. The
+  program and ARM64 kernel Clippy commands from `tools/ci.sh` passed.
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and
+  `git diff --check` passed.
+- `tools/build-image.sh --release` and `tools/check-vector-use.sh
+  target/x86_64-unknown-none/release/kernel` passed.
+- `tools/test-serial.sh` passed in debug for `mem-negative`, `memory`,
+  `delegate-end`, `delegate-negative`, `fault-wait`, `user-copy`,
+  `user-negative`, `smp-unmap`, `smp-holds`, `exceptions`, `spawn`,
+  `stop`, `limits`, `shm`, `futex`, `thread-program`, `threads`,
+  `threads-negative`, and `fpu-preempt`. In release, `mem-negative`,
+  `delegate-end`, `stop`, and `memory` passed. Both sets used
+  `AXIOM_NET_PORT=49941 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`.
+- The first debug `mem-negative` boot passed the new wide checks, then
+  reached the 60-second QEMU timeout. The same timeout applied on retry,
+  when all 196 checks passed. `delegate-end` passed all 175 checks.
+- Tests rejected 17 deliberate changes to limits, checks, quota, and
+  teardown. The longest release hold in the 515-table teardown fixture
+  was 171,960 guest instructions. The debug stack peaked at 11,848 bytes
+  with debug info. The development guide lists measurements by operation.
+
 ## M41 delegated process control, step 4a
 
 Complete. ABI 1.20 adds `process_create`, `process_end`, `process_exit_info`,

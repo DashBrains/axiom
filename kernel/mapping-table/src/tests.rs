@@ -882,3 +882,43 @@ fn random_operations_match_a_page_model() {
         "one reference for each mapped range"
     );
 }
+
+#[test]
+fn wide_ranges_use_their_own_ends_and_choose_the_lowest_gap() {
+    const LOW: u64 = 0x1_0000;
+    const END: u64 = (1 << 46) - PAGE_SIZE;
+    let pages = |start, length| Span::new(start, length).expect("whole pages");
+    let limits = pages(LOW, END - LOW);
+    let mut table = MappingTable::<u32>::new(limits);
+
+    assert_eq!(table.region(LOW).expect("free range").span, limits);
+    assert_eq!(table.region(LOW - 1), Err(Refusal::OutsideLimits));
+    assert_eq!(table.region(END), Err(Refusal::OutsideLimits));
+    assert_eq!(table.find_free(limits.length()), Some(limits));
+
+    let first = pages(LOW, PAGE_SIZE);
+    let high = pages(END - PAGE_SIZE, PAGE_SIZE);
+    table.reserve(first).expect("low reservation");
+    map(&mut table, high, 7).expect("high mapping");
+    let gap = pages(first.end(), high.start() - first.end());
+    assert_eq!(table.find_free(gap.length()), Some(gap));
+    assert_eq!(table.find_free(gap.length() + PAGE_SIZE), None);
+    assert_eq!(
+        table.region(1 << 45),
+        Ok(Region {
+            span: gap,
+            usage: Usage::Free
+        })
+    );
+
+    table.reserve(gap).expect("wide reservation");
+    assert_eq!(table.find_free(PAGE_SIZE), None);
+    assert_eq!(unmap(&mut table, limits, Afterward::Free), Ok(vec![7]));
+    assert_eq!(
+        table.region(END - 1),
+        Ok(Region {
+            span: limits,
+            usage: Usage::Free
+        })
+    );
+}

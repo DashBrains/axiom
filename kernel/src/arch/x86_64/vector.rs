@@ -12,7 +12,7 @@ use core::arch::x86_64::__cpuid;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use abi::AxiomError;
-use abi::arch::x86_64::{MxcsrMask, is_thread_pointer};
+use abi::arch::x86_64::MxcsrMask;
 use x86_64::VirtAddr;
 use x86_64::instructions::segmentation::{DS, ES, FS, GS, Segment};
 use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags, Efer, EferFlags};
@@ -170,10 +170,10 @@ impl SaveArea {
     ///
     /// # Safety
     ///
-    /// Interrupts must be masked, and the area must be that of the running
-    /// thread.
-    pub(crate) unsafe fn set_thread_pointer(&self, value: u64) -> Result<(), AxiomError> {
-        if !is_thread_pointer(value) {
+    /// Interrupts must be masked. The area must be that of the running thread,
+    /// and `end` is the exclusive limit of its user addresses.
+    pub(crate) unsafe fn set_thread_pointer(&self, value: u64, end: u64) -> Result<(), AxiomError> {
+        if value >= end {
             return Err(AxiomError::InvalidArgument);
         }
 

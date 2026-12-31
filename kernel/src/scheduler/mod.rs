@@ -459,13 +459,16 @@ pub(crate) fn current_thread() -> ObjectId {
 ///
 /// # Errors
 ///
-/// `InvalidArgument` for a value that no thread can have.
-pub(crate) fn set_thread_pointer(value: u64) -> Result<(), AxiomError> {
+/// `InvalidArgument` if `value` is at or above the caller's exclusive limit.
+pub(crate) fn set_thread_pointer(caller: ObjectId, value: u64) -> Result<(), AxiomError> {
     let area = SAVE_AREAS.get(current_slot()).ok_or(AxiomError::Busy)?;
-    with_interrupts_masked(|| {
-        // SAFETY: interrupts are masked, and this is the area of the running
-        // thread, which no switch touches before the call returns.
-        unsafe { area.set_thread_pointer(value) }
+    crate::objects::with_objects(|arena, _| {
+        let end = crate::process::address_space(arena, caller)?.limits().end();
+        with_interrupts_masked(|| {
+            // SAFETY: interrupts are masked, and this is the area of the running
+            // thread. The live space's end bounds lower-canonical addresses.
+            unsafe { area.set_thread_pointer(value, end) }
+        })
     })
 }
 

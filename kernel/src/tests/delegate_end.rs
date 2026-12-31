@@ -16,7 +16,7 @@
 
 use abi::channel::{FOREVER, MESSAGE_HANDLES};
 use abi::conditions::Conditions;
-use abi::memory::{MapRequest, Permissions, SPACE_RIGHTS};
+use abi::memory::{AddressSpaceInfo, MapRequest, Permissions, SPACE_RIGHTS};
 use abi::process::{
     ExitFault, ExitInfo, ExitStatus, OUTLIVE_HANDLES, PROCESS_RIGHTS, ProcessRequest,
 };
@@ -26,10 +26,12 @@ use handle_table::Access;
 use mapping_table::Usage;
 use object_arena::ObjectId;
 
-use crate::arch::paging::PageChange;
+use crate::arch::paging::{PageChange, USER_LIMITS, UserAddress};
+use crate::arch::testing::programs::{self, Program};
+use crate::arch::user::{THREAD_SET_POINTER, ThreadStart};
 use crate::console::shell::ShellTask;
 use crate::ipc::{self, NativeMessage, Payload, Transfer};
-use crate::objects::{self, Object, ProcessState, reaper, with_objects};
+use crate::objects::{self, Object, ProcessState, address_space, reaper, with_objects};
 use crate::process::usermode::{TakenStacks, UserContext, kernel_stacks_in_use};
 use crate::process::{self, UserReturn};
 use crate::scheduler::task::Executor;
@@ -44,7 +46,7 @@ use crate::tests::hooks::{
 use crate::tests::mem_client::{ALL, ANY, Client, FREE, PAGE, RW, read_write};
 use crate::tests::msg::{COPY, READ, WRITE, current, holds, moving, pair, poll, send, wait_args};
 use crate::tests::processes::{all_go, copy_writer, hold, id, link, slow};
-use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, Sibling, raw};
+use crate::tests::proxy::{Caller, DATA, PATH_A, PATH_B, Proxy, Sibling, raw};
 use crate::tests::{Counts, counts};
 use crate::{console, memory};
 
@@ -85,6 +87,10 @@ pub(super) fn run() {
             direct_teardown,
         ),
         ("explicit and self ends leave nothing", explicit_ends),
+        (
+            "a wide process leaves nothing after settlement",
+            wide_process,
+        ),
         (
             "closing the last direct handle leaves nothing",
             outlives_handles,
@@ -1580,14 +1586,7 @@ fn outlives_handles(c: &mut Checks) {
         let request = ProcessRequest { flags, ..REQUEST };
         let child = delegated::create(&mut p, request).expect("create");
         let id = delegated::behind(&p, child.process);
-        let entry = delegated::prepare(
-            &p,
-            child,
-            (
-                crate::arch::testing::programs::Program::Sleeper,
-                [1 << 30, 0],
-            ),
-        );
+        let entry = delegated::prepare(&p, child, (Program::Sleeper, [1 << 30, 0]));
         let thread = delegated::thread_create(&mut p, child.process, 0).expect("create a thread");
         let slot = p.slot_behind(thread);
         delegated::thread_start(&mut p, thread, entry).expect("start");
@@ -1661,4 +1660,118 @@ fn stopped_creator(c: &mut Checks) {
     exit_beside(id(&p), ENDED);
     c.check("an ending creator gives back the unpublished process")
         .equals(p.end(), UserReturn::Exited(ENDED));
+}
+
+fn wide_process(c: &mut Checks) {
+    const CODE: u64 = 1 << 44;
+    const MAILBOX: u64 = 1 << 45;
+    const DATA: u64 = MAILBOX + 256;
+    const END: u64 = (1 << 46) - PAGE;
+
+    let (mut parent, _) = current(&[]);
+    let mut process =
+        process::EmptyProcess::with_limits(REQUEST, USER_LIMITS).expect("wide process");
+    let parent_id = id(&parent);
+    let created = with_objects(|arena, _| {
+        process::with_handles_taken(arena, parent_id, |arena, handles| {
+            process::EmptyProcess::check_room(arena, handles)?;
+            Ok::<_, AxiomError>(process.publish(arena, handles))
+        })
+    })
+    .expect("publish the wide process");
+
+    let space = delegated::behind(&parent, created.address_space);
+    let root = with_objects(|arena, _| {
+        arena
+            .get(space)
+            .expect("space")
+            .as_address_space()
+            .expect("live")
+            .root()
+    });
+    let mut image = memory::Pages::new(1).expect("code frame");
+    image.write(0, programs::image()).expect("embedded code");
+    address_space::map_new_object(space, CODE, Permissions::READ_EXECUTE, image)
+        .expect("high code");
+    for address in [MAILBOX, END - PAGE] {
+        let pages = memory::Pages::new(1).expect("one page");
+        address_space::map_new_object(space, address, Permissions::READ_WRITE, pages)
+            .expect("high data");
+    }
+    let thread = delegated::thread_create(&mut parent, created.process, 0).expect("thread");
+    let start = ThreadStart {
+        entry: CODE + programs::offset(Program::Proxy),
+        stack: END,
+        args: [MAILBOX, 0],
+        ..ThreadStart::default()
+    };
+    c.check("thread start accepts code and stack outside the native window")
+        .equals(delegated::thread_start(&mut parent, thread, start), Ok(0));
+
+    let mut caller = Caller::in_space(root, MAILBOX);
+    let mut call = |number, args| {
+        caller.post(number, args);
+        while !caller.is_done() {
+            turn();
+        }
+        caller.result()
+    };
+    let self_space = call(syscall::ADDRESS_SPACE_SELF, [0; 5]).expect("wide thread ran");
+    c.check("the high thread can copy a result to its own high address")
+        .equals(
+            call(syscall::ADDRESS_SPACE_INFO, [self_space, DATA, 0, 0, 0]),
+            Ok(0),
+        );
+    let mut bytes = [0; AddressSpaceInfo::SIZE];
+    memory::peek_user(UserAddress { root, virt: DATA }, &mut bytes).expect("range record");
+    let info = AddressSpaceInfo::decode(&bytes);
+    c.check("the high thread reads its own wide limits").equals(
+        (info.lowest, info.end, info.mapped),
+        (0x1_0000, END, 3 * PAGE),
+    );
+    c.check("an atomic wait can read a word above the native window")
+        .equals(
+            call(syscall::ATOMIC_WAIT, [DATA, u64::from(u32::MAX), 0, 0, 0]),
+            Ok(abi::atomic::CHANGED),
+        );
+    c.check("both forms of atomic wake work above the native window")
+        .equals(
+            (
+                call(syscall::ATOMIC_WAKE, [DATA, 1, 0, 0, 0]),
+                call(
+                    syscall::ATOMIC_WAKE,
+                    [DATA, 1, u64::from(abi::atomic::PRIVATE), 0, 0],
+                ),
+            ),
+            (Ok(0), Ok(0)),
+        );
+
+    let before = resources();
+    c.check("the thread pointer can be high and must stay below the wide limit")
+        .equals(
+            (
+                call(THREAD_SET_POINTER, [DATA, 0, 0, 0, 0]),
+                call(THREAD_SET_POINTER, [END, 0, 0, 0, 0]),
+                resources(),
+            ),
+            (Ok(0), Err(AxiomError::InvalidArgument), before),
+        );
+
+    parent.close(thread).expect("close running thread handle");
+    delegated::end(&mut parent, created.process).expect("end the wide process");
+    finish_reaper();
+    c.check("settlement detaches the wide root while its handle still exists")
+        .equals(
+            (
+                delegated::exit_info(&mut parent, created.process),
+                memory::user_frame(root, CODE),
+            ),
+            (Ok(ExitInfo::Ended), None),
+        );
+    parent
+        .close(created.address_space)
+        .expect("close wide address-space handle");
+    parent
+        .close(created.process)
+        .expect("close wide process handle");
 }

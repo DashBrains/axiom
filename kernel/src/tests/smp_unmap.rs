@@ -688,8 +688,9 @@ fn large_releases(c: &mut Checks) {
         span: Span::new(user::WINDOW_START, user::WINDOW_END - user::WINDOW_START)
             .expect("the user window"),
     };
-    let root = memory::create_address_space().expect("address space");
-    memory::prepare_user_range(whole_window(root)).expect("page tables");
+    let root = memory::create_address_space(address_space::NATIVE_LIMITS).expect("address space");
+    memory::prepare_user_range(whole_window(root), || Ok::<_, memory::MemoryError>(()))
+        .expect("page tables");
     c.check("every page table of an address space goes back")
         .equals(
             memory::destroy_address_space(root),
@@ -701,8 +702,9 @@ fn large_releases(c: &mut Checks) {
         );
 
     let pages = Pages::new(LAST_TABLES).expect("pages");
-    let root = memory::create_address_space().expect("address space");
-    memory::prepare_user_range(whole_window(root)).expect("page tables");
+    let root = memory::create_address_space(address_space::NATIVE_LIMITS).expect("address space");
+    memory::prepare_user_range(whole_window(root), || Ok::<_, memory::MemoryError>(()))
+        .expect("page tables");
     let place = |table: u64| user::WINDOW_START + table * COVERS;
     for table in 0..LAST_TABLES {
         memory::map_user_range(UserMapping {
@@ -815,7 +817,7 @@ fn page_without_record() {
         span: Span::new(FREE, PAGE).expect("one page"),
     };
     let pages = Pages::new(1).expect("a page");
-    memory::prepare_user_range(range).expect("page tables");
+    memory::prepare_user_range(range, || Ok::<_, memory::MemoryError>(())).expect("page tables");
     memory::map_user_range(UserMapping {
         range,
         source: UserSource::Frames(pages.frames(0, PAGE).expect("its frame")),
@@ -838,7 +840,7 @@ fn record_without_page() {
 
 /// The CPU uses the page tables that go.
 fn destroy_active_space() {
-    let root = memory::create_address_space().expect("address space");
+    let root = memory::create_address_space(address_space::NATIVE_LIMITS).expect("address space");
     // SAFETY: the address space is new and live, and has the kernel half. Kernel code
     // keeps its CPU, and no handler loads a root (S1).
     unsafe { arch::switch_address_space(arch::cpu_index(), root) };
@@ -847,7 +849,7 @@ fn destroy_active_space() {
 
 /// The page tables go when a CPU has published that it loads them, and before it does.
 fn destroy_space_that_is_loaded() {
-    let root = memory::create_address_space().expect("address space");
+    let root = memory::create_address_space(address_space::NATIVE_LIMITS).expect("address space");
     DESTROYED.store(root, Ordering::Relaxed);
     // SAFETY: as in `destroy_active_space`. The hook in the load is a panic.
     unsafe { arch::switch_address_space(arch::cpu_index(), root) };
