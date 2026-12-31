@@ -6,13 +6,14 @@ Complete. The x86-64 test kernel can create an address space from `0x10000` to
 `0x3fff_ffff_f000`, exclusive. Native creation still uses the 1 GiB
 window. An address space can own 515 private page tables, including its
 root. Map and protect return `OutOfMemory` before a change that needs
-more. The ABI stays at 1.20.
+more. The ABI version does not change.
 
 Changed files
 
 - `kernel/src/objects/address_space.rs` and `kernel/src/process/mod.rs`
   choose and retain the limits at creation. The range table finds gaps
-  by record. Unmap skips reservations and mappings without access.
+  by record. Unmap, and the pass of protect that takes access away, skip
+  reservations and mappings without access.
 - `kernel/src/memory/mod.rs` and `kernel/src/arch/x86_64/paging.rs`
   enforce the live root's bounds and page-table charge. Teardown checks
   the roots that CPUs have and are loading, unlists the space, and frees
