@@ -296,6 +296,7 @@ fn make_process(
         watchers: Watchers::EMPTY,
         input_claim: None,
         set_entries: 0,
+        closing_sets: 0,
         teardown: Teardown::default(),
         faults: fault_port::ProcessRecord::new(),
         fault_binding: None,

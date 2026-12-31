@@ -431,10 +431,10 @@ The hold that drops the last handle marks the set as closed and puts it at the e
 sets. The list is linked through the sets, so it needs no memory. The `close` then takes the sets apart,
 from the first one to its own: it takes the entries out of the lists of their objects, 64 in each hold,
 and returns when its own set is gone. So the program can use the room and its interrupts again at once.
-If the thread is ended in the middle, it has nothing to hand over. The reaper goes on with the list
-before it takes another thread, so also before it takes this one. So these entries are out too before
-the process counts as settled. A thread that waits on a set whose handle another thread closes gets
-`InvalidHandle`.
+If the thread is ended in the middle, it has nothing to hand over. The reaper goes on with the list,
+and the process waits before closing its handles and before settling while any closed set of its own
+remains on the list. So these entries are out too before the process counts as settled. A thread that
+waits on a set whose handle another thread closes gets `InvalidHandle`.
 
 Two threads that close two sets at once work on one list, and the later one can take steps for the
 earlier one. A `close` leaves the sets behind its own alone, so programs that go on closing sets do not

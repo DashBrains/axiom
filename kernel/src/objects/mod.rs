@@ -66,19 +66,22 @@ pub(crate) const PROCESS_HANDLES: usize = 256;
 /// reaper has taken them.
 pub(crate) const PROCESS_THREADS: usize = 16;
 /// The arena that owns every kernel object.
-pub(crate) struct ObjectArena(Arena<Object>);
+pub(crate) struct ObjectArena {
+    objects: Arena<Object>,
+    tickets: ::fault_port::Tickets,
+}
 
 impl Deref for ObjectArena {
     type Target = Arena<Object>;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.objects
     }
 }
 
 impl DerefMut for ObjectArena {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        &mut self.objects
     }
 }
 
@@ -487,6 +490,8 @@ pub(crate) struct Process {
     pub watchers: Watchers,
     /// Entries that its wait sets have room for.
     pub set_entries: u16,
+    /// Closed wait sets of this process currently on the wait-set reaper list.
+    pub closing_sets: u16,
     /// Its claim to the console input: one of its threads has waited in a console
     /// `read`, and it still has a handle to read the console with.
     pub input_claim: Option<InputClaim>,
@@ -570,7 +575,10 @@ struct Objects {
 static OBJECTS: Lock<Objects> = Lock::new(
     LockName::Objects,
     Objects {
-        arena: ObjectArena(Arena::empty()),
+        arena: ObjectArena {
+            objects: Arena::empty(),
+            tickets: ::fault_port::Tickets::new(),
+        },
         kernel: HandleTable::empty(),
         turns: filesystem::turn::Waiters::new(),
     },
@@ -668,8 +676,10 @@ pub(crate) fn init() -> Result<(), AxiomError> {
 
 fn init_with_root(root: vfs::NodeId) -> Result<(), AxiomError> {
     let mut objects = OBJECTS.lock();
-    objects.arena =
-        ObjectArena(Arena::with_slots::<OBJECT_CAPACITY>().map_err(|_| AxiomError::OutOfMemory)?);
+    objects.arena = ObjectArena {
+        objects: Arena::with_slots::<OBJECT_CAPACITY>().map_err(|_| AxiomError::OutOfMemory)?,
+        tickets: ::fault_port::Tickets::new(),
+    };
     objects.kernel = HandleTable::with_slots::<CAPACITY>()?;
 
     let console = register(

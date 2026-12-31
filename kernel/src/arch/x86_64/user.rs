@@ -333,14 +333,16 @@ pub(super) fn contain_fault(frame: &mut Frame, kind: FaultKind, site: FaultSite)
 }
 
 fn finish_fault(frame: &mut Frame, fault: Option<UserFault>) {
-    let registers = fault.and_then(|fault| {
-        let bases = crate::scheduler::segment_bases();
-        crate::objects::fault_port::report(fault, frame.registers(bases))
-    });
+    let Some(fault) = fault else {
+        crate::arch::disable_interrupts();
+        return;
+    };
+    let mut registers = frame.registers(crate::scheduler::segment_bases());
+    let resumed = crate::objects::fault_port::report(fault, &mut registers);
 
     crate::arch::disable_interrupts();
-    if let Some(registers) = registers {
-        frame.set_registers(registers);
+    if resumed {
+        frame.set_registers(&registers);
         // SAFETY: the bases were validated against the stopped thread's
         // address limits or came from its own save area. IRQs are masked.
         unsafe { crate::scheduler::restore_segment_bases((registers.fs_base, registers.gs_base)) };

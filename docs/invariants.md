@@ -214,7 +214,7 @@ cited below.
   | 4 | `NET`: the network driver |
   | 5 | `MEMORY` |
   | 6 | The kernel heap |
-  | 7 | The scheduler, the kernel stack slots, the reaper lists, the fault-port ticket counter, and the locks of test kernels |
+  | 7 | The scheduler, the kernel stack slots, the reaper lists, and the locks of test kernels |
   | 8 | The consumer of the input, the console, and the screen |
   | 9 | An interrupt source: the owner, the acknowledgment, and the mask of one vector |
 
@@ -584,7 +584,7 @@ cited below.
   stale at send or install commit. A delegated handle is valid only in its destination
   table. Checked by the `handle-table` host tests and the `user-negative`,
   `process`, `handles`, `mem-negative`, `shm-negative`, `msg-negative`,
-  and `delegate-negative` cases.
+  `delegate-negative`, and the tenth boot of `exceptions`.
 - **H5. Bounded, and allocated once.** The kernel table has 64 slots and the
   table of a process 256. Each is one allocation on the kernel heap, made when the
   table is made, and never grows. So insert, duplicate, and close allocate
@@ -891,11 +891,12 @@ and `handles` QEMU cases check these rules.
     even if other handles keep the endpoint alive (X2).
 
   A process is not destroyed this way. The reaper takes it apart in steps, and
-  each step ends with at most one release outside the lock (O7). Its record of 312
-  bytes and its handle table of 3 KiB lie on the kernel heap. Whoever drops the last
+  each step ends with at most one release outside the lock (O7). Its 344-byte
+  record and its handle table of 3 KiB lie on the kernel heap. Whoever drops the last
   reference frees them under the lock (A6). That is the reaper after its last step, or
-  the last handle if it closes later. The record of a thread is there too. It goes with the
-  thread object.
+  the last handle if it closes later. The thread object owns a heap record as well.
+  A separate 248-byte fault record goes back with the kernel stack slot, even
+  when a handle keeps the thread object alive.
 
   A file call holds its own reference to the object it works on and releases
   it outside the lock. If the handle was closed meanwhile, that release
@@ -995,10 +996,13 @@ and `handles` QEMU cases check these rules.
     in each process, so it needs no array that grows with them.
   - A `close` takes the closed wait sets apart up to its own one. Each later one has a
     `close` of its own, or the reaper takes it if that thread has to stop.
-  - The reaper visits closed wait sets, closed fault ports, stopped threads,
-    and ended processes in that order. A fault-port step moves at most 16 stopped
-    threads of one process. A later step signals closed when the port has no
-    reports and releases the reaper's reference.
+  - The reaper takes one step at a time and rotates among closed wait sets,
+    closed fault ports, stopped threads, and ended processes. It skips empty
+    queues and remembers the next queue across ticks. A process waits before
+    closing its handles and before settling until its queued wait sets finish
+    closing. One fault-port step moves at most 16 stopped threads of one
+    process and puts the port at the tail. A later step signals closed when the
+    port has no reports and releases the reaper's reference.
   - It looks at the tick between two steps, and lets user threads run after each
     tick. These steps can take longer than a tick: the last close of a file that
     has to be written, and the release of an address space's pages or of a large memory
@@ -1778,7 +1782,7 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     old channels, the ends in queues that only it could read, and its memory (O7).
   - The scheduler keeps a wake that arrives between unlocking and parking.
   - Checked by the `msg`, `msg-negative`, `shm`, `shm-negative`, `threads`, `stop`,
-    `delegate-end`, `udev-reset`, and `udev-negative` cases.
+    `delegate-end`, `udev-reset`, `udev-negative`, and the tenth boot of `exceptions`.
 - **X10. Call IDs bind one reply to one outstanding request.** Each
   caller endpoint keeps up to 16 outstanding or abandoned IDs. Allocation
   ranges from 0x8000 through 0xFFFF and skips any ID still in the table.

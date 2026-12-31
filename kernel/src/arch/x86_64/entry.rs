@@ -173,7 +173,7 @@ impl Frame {
 
     /// Applies an answer to the current user frame. The syscall has checked
     /// any supplied instruction pointer and bases before committing.
-    pub(super) fn set_registers(&mut self, registers: abi::arch::x86_64::Registers) {
+    pub(super) fn set_registers(&mut self, registers: &abi::arch::x86_64::Registers) {
         self.rax = registers.rax;
         self.rbx = registers.rbx;
         self.rcx = registers.rcx;

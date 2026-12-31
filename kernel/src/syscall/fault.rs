@@ -135,39 +135,48 @@ pub(super) fn answer(caller: ObjectId, receiver: u64, pointer: u64) -> Result<u6
     let source = UserBuffer::<Read>::new(pointer, FaultAnswer::SIZE as u64)?;
 
     let mut awaited_registers = false;
-    let diagnostic = complete(caller, |round| {
+    let mut answer_refused = None;
+    let mut registers_refused = None;
+    let mut registers = None;
+    let mut diagnostic = None;
+    complete(caller, |round| {
         let port = ports::port_id(round.handles.get(receiver, access)?);
-        let source = round.memory.check(round.arena, &source)?;
-        let mut bytes = [0; FaultAnswer::SIZE];
-        // A refusal of the register page comes after reading the answer and
-        // checking its fields. A refusal of an answer page comes first.
-        let present = if core::mem::take(&mut awaited_registers) {
-            round
-                .memory
-                .pages_present()
-                .ok_or_else(|| round.memory.wait())?
+        let refused = if core::mem::take(&mut awaited_registers) {
+            &mut registers_refused
         } else {
-            round.memory.ready()?
+            &mut answer_refused
         };
+        *refused = refused.or(round.wait.outcome());
+
+        let source = round.memory.check(round.arena, &source)?;
+        round.memory.settle_before_refusal()?;
+        if let Some(error) = answer_refused {
+            return Err(error.into());
+        }
+        let mut bytes = [0; FaultAnswer::SIZE];
+        let present = round.memory.pages_present().ok_or(Stop::AbsentPage)?;
         source.read_to(&present, &mut bytes)?;
         let answer = FaultAnswer::decode(&bytes);
         awaited_registers = true;
-        let registers = read_answer_registers(round, answer)?;
+        read_answer_registers(round, (answer, registers_refused), &mut registers)?;
 
         let Look::Held { thread, mode } = fault_port::look(round.arena, port, answer.ticket) else {
             return Err(AxiomError::NotFound.into());
         };
         match (mode, answer.action) {
             (Mode::Native, RESUME) => {
-                if let Some(registers) = registers {
+                if let Some(registers) = registers.as_ref() {
                     let end =
                         process::thread_limits(round.arena, ports::thread_object(thread))?.end();
-                    check_answer(&registers, end)?;
+                    check_answer(registers, end)?;
                 }
-                ports::resume(round.arena, thread, registers);
-                Ok(None)
+                ports::resume(round.arena, thread, registers.as_ref());
+                Ok(())
             }
-            (Mode::Native, PASS) => Ok(ports::move_outward(round.arena, thread)),
+            (Mode::Native, PASS) => {
+                diagnostic = ports::move_outward(round.arena, thread);
+                Ok(())
+            }
             _ => Err(AxiomError::Unsupported.into()),
         }
     })?;
@@ -177,10 +186,12 @@ pub(super) fn answer(caller: ObjectId, receiver: u64, pointer: u64) -> Result<u6
     Ok(0)
 }
 
+#[inline(never)]
 fn read_answer_registers(
     round: &super::user_memory::Round<'_>,
-    answer: FaultAnswer,
-) -> Result<Option<Registers>, Stop> {
+    (answer, refused): (FaultAnswer, Option<AxiomError>),
+    registers: &mut Option<Registers>,
+) -> Result<(), Stop> {
     if answer.reserved != 0
         || !matches!(answer.action, RESUME | PASS | END_THREAD)
         || (answer.action != RESUME && (answer.registers != 0 || answer.size != 0))
@@ -188,11 +199,18 @@ fn read_answer_registers(
         return Err(AxiomError::InvalidArgument.into());
     }
     let Some(buffer) = registers_buffer::<Read>(answer.registers, u64::from(answer.size))? else {
-        return Ok(None);
+        *registers = None;
+        return Ok(());
     };
 
     let source = round.memory.check(round.arena, &buffer)?;
+    round.memory.settle_before_refusal()?;
+    if let Some(error) = refused {
+        return Err(error.into());
+    }
     let mut bytes = [0; Registers::SIZE];
-    source.read_to(&round.memory.ready()?, &mut bytes)?;
-    Ok(Some(Registers::decode(&bytes)))
+    let present = round.memory.pages_present().ok_or(Stop::AbsentPage)?;
+    source.read_to(&present, &mut bytes)?;
+    *registers = Some(Registers::decode(&bytes));
+    Ok(())
 }

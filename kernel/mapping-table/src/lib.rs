@@ -170,8 +170,8 @@ impl core::error::Error for Refusal {}
 pub struct Change {
     /// A number that no other change of the table has.
     pub id: u64,
-    /// What the range allows after the change: nothing if it is unmapped.
-    pub permissions: Permissions,
+    /// What the range allows after the change. `None` means it will be unmapped.
+    pub permissions: Option<Permissions>,
 }
 
 /// A range in use.
@@ -390,7 +390,7 @@ impl<T: Copy> MappingTable<T> {
         };
         self.check_map(span, placement)?;
 
-        let change = Some(self.next_change(mapping.permissions));
+        let change = Some(self.next_change(Some(mapping.permissions)));
         self.replace(
             span,
             Some(Entry {
@@ -439,7 +439,7 @@ impl<T: Copy> MappingTable<T> {
     pub fn begin_unmap(&mut self, span: Span) -> Result<(), Refusal> {
         self.check_unmap(span)?;
 
-        self.split_and_mark(span, Permissions::NONE);
+        self.split_and_mark(span, None);
         Ok(())
     }
 
@@ -505,7 +505,7 @@ impl<T: Copy> MappingTable<T> {
     pub fn begin_protect(&mut self, span: Span, permissions: Permissions) -> Result<(), Refusal> {
         self.check_protect(span, permissions)?;
 
-        self.split_and_mark(span, permissions);
+        self.split_and_mark(span, Some(permissions));
         Ok(())
     }
 
@@ -600,7 +600,7 @@ impl<T: Copy> MappingTable<T> {
         Ok(objects)
     }
 
-    fn next_change(&mut self, permissions: Permissions) -> Change {
+    fn next_change(&mut self, permissions: Option<Permissions>) -> Change {
         self.changes += 1;
         Change {
             id: self.changes,
@@ -609,7 +609,7 @@ impl<T: Copy> MappingTable<T> {
     }
 
     /// Marks exactly the pages of `span` as changing to `permissions`.
-    fn split_and_mark(&mut self, span: Span, permissions: Permissions) {
+    fn split_and_mark(&mut self, span: Span, permissions: Option<Permissions>) {
         let change = self.next_change(permissions);
         self.split_at(span.start);
         self.split_at(span.end);

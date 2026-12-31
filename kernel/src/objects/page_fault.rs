@@ -74,7 +74,10 @@ pub(crate) fn decide(process: ObjectId, (address, access): (u64, Permissions)) -
         let Some(change) = change else {
             return Ok(compare(space, (address, access)));
         };
-        if !change.permissions.contains(access) {
+        let Some(permissions) = change.permissions else {
+            return Ok(Fault::Real(FaultCause::NoMapping));
+        };
+        if !permissions.contains(access) {
             return Ok(Fault::Real(FaultCause::Protection));
         }
 

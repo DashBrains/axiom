@@ -35,6 +35,8 @@
 //!
 //! Nothing here allocates or needs a free slot of any table.
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+
 use abi::conditions::Conditions;
 use abi::{ObjectKind, Rights};
 use alloc::boxed::Box;
@@ -173,25 +175,47 @@ pub(crate) fn drive_until_gone(id: ObjectId) {
     }
 }
 
-/// One step for a closed wait set, a closed fault port, a stopped thread, or
-/// an ended process, in that order. The sets come first, because a thread that
-/// closed one can be the last of its process.
+/// Gives each nonempty queue a turn, even when a single step takes a full tick.
 fn step() -> bool {
-    if let Some(remains) = with_objects(|arena, _| wait_set::step(arena)) {
-        drop(remains);
-        return true;
-    }
-    if let Some((released, diagnostic)) = with_objects(|arena, _| fault_port::step(arena)) {
-        let _ = released.finish();
-        if let Some(diagnostic) = diagnostic {
-            diagnostic.write();
-        }
-        return true;
-    }
-    if with_objects(|arena, _| reap_thread(arena)) {
-        return true;
-    }
+    // Only the boot CPU's kernel thread advances the cursor.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    const STEPS: [fn() -> bool; 4] = [closed_set, closed_port, stopped_thread, ended_process];
 
+    let first = NEXT.load(Ordering::Relaxed);
+    for offset in 0..STEPS.len() {
+        let index = (first + offset) % STEPS.len();
+        if STEPS.get(index).is_some_and(|step| step()) {
+            NEXT.store((index + 1) % STEPS.len(), Ordering::Relaxed);
+            return true;
+        }
+    }
+    false
+}
+
+fn closed_set() -> bool {
+    let Some(remains) = with_objects(|arena, _| wait_set::step(arena)) else {
+        return false;
+    };
+    drop(remains);
+    true
+}
+
+fn closed_port() -> bool {
+    let Some((released, diagnostic)) = with_objects(|arena, _| fault_port::step(arena)) else {
+        return false;
+    };
+    let _ = released.finish();
+    if let Some(diagnostic) = diagnostic {
+        diagnostic.write();
+    }
+    true
+}
+
+fn stopped_thread() -> bool {
+    with_objects(|arena, _| reap_thread(arena))
+}
+
+fn ended_process() -> bool {
     let Some((id, part)) = with_objects(|arena, _| tear_down(arena)) else {
         return false;
     };
@@ -250,7 +274,8 @@ fn tear_down(arena: &mut ObjectArena) -> Option<(ObjectId, Released)> {
         return Some((id, Released::NOTHING));
     }
 
-    let (part, next) = match process(arena, id).teardown.stage {
+    let stage = process(arena, id).teardown.stage;
+    let (part, next) = match stage {
         Stage::Threads | Stage::Left => panic!("a process on the list is not the reaper's (O7)"),
         Stage::Rights if device::stop_one_of(id) => (Released::NOTHING, Stage::Rights),
         Stage::Rights => {
@@ -276,6 +301,10 @@ fn tear_down(arena: &mut ObjectArena) -> Option<(ObjectId, Released)> {
                 },
                 Stage::Settling,
             )
+        }
+        // A set closed in teardown may still be on its own queue.
+        Stage::Settling if process(arena, id).set_entries != 0 => {
+            (Released::NOTHING, Stage::Settling)
         }
         Stage::Settling => {
             settle(arena, id);
@@ -347,15 +376,24 @@ fn withdraw(arena: &mut ObjectArena, id: ObjectId) {
 }
 
 /// Takes entries out of the next wait set. If none is left, this step is already the
-/// first one of the next stage.
+/// first one of the next stage, unless a set closed by an interrupted syscall is still
+/// on the wait-set queue.
 fn empty_set(arena: &mut ObjectArena, id: ObjectId, next: usize) -> (Released, Stage) {
-    let Some((slot, _, set)) = next_handle(arena, (id, next), is_wait_set) else {
-        return release_channel(arena, id, 0);
-    };
+    if let Some((slot, _, set)) = next_handle(arena, (id, next), is_wait_set) {
+        let is_empty = wait_set::take_apart(arena, set);
+        let next = slot + usize::from(is_empty);
+        return (Released::NOTHING, Stage::Sets { next });
+    }
 
-    let is_empty = wait_set::take_apart(arena, set);
-    let next = slot + usize::from(is_empty);
-    (Released::NOTHING, Stage::Sets { next })
+    if process(arena, id).closing_sets != 0 {
+        return (
+            Released::NOTHING,
+            Stage::Sets {
+                next: super::PROCESS_HANDLES,
+            },
+        );
+    }
+    release_channel(arena, id, 0)
 }
 
 /// Tells the watchers of the next channel end that it has lost the rights of this

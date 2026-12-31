@@ -169,7 +169,7 @@ caller's own process in `thread_create` does what 0 does, with the rights and gu
 | Offset | Field | Size | Accepted values |
 | --- | --- | --- | --- |
 | 0 | job | `Handle` | A job with `WRITE`, or 0 for the caller's own. Until jobs exist, no handle has this kind. |
-| 8 | fault port | `Handle` | A fault port with `WRITE`, or 0 for a native process. Native creation currently requires 0. |
+| 8 | fault port | `Handle` | 0 for a native process. A fault port without `WRITE` returns `AccessDenied`. A port with `WRITE` also returns `AccessDenied` until the kernel grants permission for foreign execution. A different object kind returns `WrongKind`. |
 | 16, 18 | major and minor version | 2 `u16` | The version in the note of the program. 0 and 0 with a fault port. |
 | 20 | flags | `u32` | 1 outlives its handles |
 | 24 | name | 32 bytes | See [Names](#names) |
@@ -211,7 +211,7 @@ all of them before the next row.
 | 6 | `process_create` without a fault port: the kernel does not serve this version, or it is 1.0. | `AbiMismatch` |
 | 7 | An output is outside the range, not mapped, or not writable. | `InvalidArgument` |
 | 8 | A handle in a record is stale or dead. | `InvalidHandle`, `Revoked` |
-| 9 | The job or the fault port has another kind or lacks the right. A handle to install lacks `TRANSFER`, `DUPLICATE` for a copy, or a right that is asked for. A reader is to be copied. Later: the receiver of a fault port is to be moved or copied, or the policy of the job does not allow a foreign process. | `WrongKind`, `AccessDenied` |
+| 9 | The job or the fault port has another kind or lacks the right. A handle to install lacks `TRANSFER`, `DUPLICATE` for a copy, or a right that is asked for. A reader is to be copied, or the receiver of a fault port is to be moved. The caller lacks permission to create a foreign process. | `WrongKind`, `AccessDenied` |
 | 10 | A handle to install is a process that never started, has another kind that cannot travel, is an endpoint of the old `channel`, or names an operation for lent memory. Later: it would need a fifth guard, or the target is a foreign process, whose own table stays empty. | `Unsupported` |
 | 11 | The state of the target, from [the table](#states). For an address space this comes before the rows of ADR 0045 about its mappings, and after those about numbers. Later: the fault port is closed. | `Busy`, `NotFound`, `PeerClosed` |
 | 12 | No room in a job, later | `QuotaExceeded` |

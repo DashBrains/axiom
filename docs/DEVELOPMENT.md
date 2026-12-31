@@ -149,9 +149,9 @@ store with its general registers, flags, segment bases, and vector register
 preserved. The runner checks that these faults leave no diagnostic.
 The tenth boot reuses the same kernel image and reports its checks as
 `fault-negative`. It checks refusal order, tickets, reaper work, readable
-and closed waits, and process teardown with 31 stopped threads. It gives
-user threads turns without running the reaper when a check needs to see
-the state immediately after a call.
+and closed waits, process teardown with 31 stopped threads, and delivery
+across changes of a mapping. It can advance the reaper one step at a time
+to check the order of turns without concurrent CPUs.
 
 ### PCI message interrupt case
 

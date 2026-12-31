@@ -1242,8 +1242,8 @@ check_case() {
         exceptions-10)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^fault-negative: .* ok$' 7
-            expect_lines '^test fault-negative: 7 checks passed$' 1
+            expect_lines '^fault-negative: .* ok$' 15
+            expect_lines '^test fault-negative: 15 checks passed$' 1
             ;;
         exceptions-2) expect_one_panic 'EXCEPTION: GENERAL PROTECTION, error 0xfff8, .*' ;;
         exceptions-3) expect_one_panic 'EXCEPTION: DEBUG, error 0x0, .*' ;;

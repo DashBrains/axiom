@@ -79,7 +79,11 @@ mod deadlines;
 mod delegate_end;
 #[cfg(feature = "test-delegate-negative")]
 mod delegate_negative;
-#[cfg(any(feature = "test-delegate-end", feature = "test-delegate-negative"))]
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-delegate-negative",
+    feature = "test-exceptions"
+))]
 mod delegated;
 #[cfg(feature = "test-device-reset")]
 mod device_reset;

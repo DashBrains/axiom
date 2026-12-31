@@ -13,14 +13,18 @@ use alloc::vec::Vec;
 
 use crate::arch::paging::PageChange;
 use crate::arch::testing::programs::Program;
-use crate::arch::testing::{fault_exit, invalid_fault_registers, resume_at};
-use crate::objects::{self, reaper};
+use crate::arch::testing::{
+    fault_exit, fault_exit_with_stack, fault_single_step, has_single_step_flags,
+    invalid_fault_registers, resume_at,
+};
+use crate::objects::{self, ProcessState, reaper};
 use crate::process::usermode::UserContext;
 use crate::process::{self, UserReturn};
-use crate::scheduler::Block;
+use crate::scheduler::{self, Block, ThreadState};
 use crate::tests::checks::Checks;
+use crate::tests::delegated::{REQUEST, behind, create, install_args};
 use crate::tests::hooks::{
-    exit_beside, registrations, resources, turn, turns_until, waits_in, warm_up,
+    drop_handle, exit_beside, registrations, resources, turn, turns_until, waits_in, warm_up,
 };
 use crate::tests::msg::{self, current, handle, holds, poll, wait_args};
 use crate::tests::proxy::{DATA, PATH_A, Proxy, raw, start_of};
@@ -60,6 +64,35 @@ pub(super) fn run() {
         (
             "a closed port without an outer handler leaves nothing",
             no_outer_port,
+        ),
+        ("open bindings can be cleared at either level", unbind),
+        (
+            "handle rights and the legacy version are checked",
+            authority,
+        ),
+        (
+            "a successful receive sets the skipped port",
+            skip_after_delivery,
+        ),
+        (
+            "register answers allow single step, ID and any stack pointer",
+            register_answers,
+        ),
+        (
+            "an empty port and a reused slot leave no stale binding",
+            empty_and_reused,
+        ),
+        (
+            "answer input rows keep their order after a refusal",
+            answer_input_order,
+        ),
+        (
+            "fault causes distinguish an unmap and a protect",
+            changing_fault_cause,
+        ),
+        (
+            "closed ports and the other reaper queues take turns",
+            reaper_turns,
         ),
     ] {
         test();
@@ -155,6 +188,13 @@ fn stopped(slot: usize) {
         block,
         Block::FaultPort { .. }
     )));
+}
+
+fn process_finished(id: object_arena::ObjectId) -> bool {
+    objects::with_objects(|arena, _| {
+        process::process_ref(arena, id)
+            .is_ok_and(|process| matches!(process.state, ProcessState::Finished(_)))
+    })
 }
 
 fn start_faulting(victim: &mut UserContext) {
@@ -599,7 +639,7 @@ fn receiver_end() {
         Ok(0)
     );
     assert_eq!(inner.end(), UserReturn::Exited(73));
-    let (report, _) = receive(&mut outer, outer_port).expect("surviving handler receives fault");
+    let (report, _) = receive_ready(&mut outer, outer_port);
     assert_ne!(report.ticket, old.ticket);
     assert_eq!(report.thread, old.thread);
     assert_eq!(
@@ -769,4 +809,513 @@ fn no_outer_port() {
     assert_eq!(victim.try_wait(), Ok(None));
     assert!(matches!(victim.wait(), Ok(UserReturn::Fault(_))));
     assert_eq!(receive(&mut p, fresh), Err(AxiomError::Busy));
+}
+
+fn unbind() {
+    for (thread_level, delivered) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut victim = UserContext::new().expect("victim");
+        let (mut p, [process, thread]) = target(&victim);
+        let inner = port(&mut p);
+        let outer = port(&mut p);
+        if thread_level {
+            assert_eq!(bind(&mut p, raw(process), raw(outer)), Ok(0));
+        }
+        let target = if thread_level { thread } else { process };
+        assert_eq!(bind(&mut p, raw(target), raw(inner)), Ok(0));
+        start_faulting(&mut victim);
+        let old = delivered.then(|| receive(&mut p, inner).expect("inner report").0.ticket);
+
+        assert_eq!(bind_without_reaper(&mut p, raw(target), 0), Ok(0));
+        assert_eq!(
+            call_without_reaper(
+                &mut p,
+                syscall::FAULT_RECEIVE,
+                receive_args(inner, REPORT, 0)
+            ),
+            Err(AxiomError::Busy),
+        );
+        if thread_level {
+            assert_eq!(
+                call_without_reaper(
+                    &mut p,
+                    syscall::FAULT_RECEIVE,
+                    receive_args(outer, REPORT, 0)
+                ),
+                Ok(0),
+            );
+            assert_ne!(Some(read_report(&p, REPORT).ticket), old);
+        } else {
+            let id = process::object_id(victim.handle()).expect("victim ID");
+            assert!(
+                process_finished(id),
+                "process unbind must end an unhandled stop"
+            );
+        }
+        if let Some(ticket) = old {
+            assert_eq!(
+                answer(&mut p, inner, ticket, RESUME, None),
+                Err(AxiomError::NotFound)
+            );
+        }
+    }
+
+    let (mut p, _) = current(&[]);
+    let first = port(&mut p);
+    let second = port(&mut p);
+    assert_eq!(bind(&mut p, 0, raw(first)), Ok(0));
+    assert_eq!(bind(&mut p, 0, 0), Ok(0));
+    assert_eq!(bind(&mut p, 0, raw(second)), Ok(0));
+}
+
+fn authority() {
+    let mut victim = UserContext::new().expect("victim");
+    let (mut p, [target_process, target_thread]) = target(&victim);
+    let receiver = port(&mut p);
+    let writer = writer(&mut p, receiver);
+    let powerless = handle(
+        p.call(syscall::DUPLICATE, [raw(receiver), 0, 0, 0, 0])
+            .expect("copy no rights"),
+    );
+    let read_only_process = grant_process(&p, victim.handle(), READ);
+    let read_only_thread = grant_thread(&p, &victim, READ);
+    let (legacy, _) = p.channel().expect("legacy channel");
+
+    for (target, port, error) in [
+        (read_only_process, receiver, AxiomError::AccessDenied),
+        (read_only_thread, receiver, AxiomError::AccessDenied),
+        (target_thread, powerless, AxiomError::AccessDenied),
+        (target_thread, legacy, AxiomError::WrongKind),
+    ] {
+        assert_eq!(bind(&mut p, raw(target), raw(port)), Err(error));
+    }
+
+    for (handle, error) in [
+        (legacy, AxiomError::WrongKind),
+        (powerless, AxiomError::AccessDenied),
+        (writer, AxiomError::AccessDenied),
+    ] {
+        assert_eq!(
+            create(
+                &mut p,
+                abi::process::ProcessRequest {
+                    fault_port: raw(handle),
+                    version: abi::version::Version::new(0, 0),
+                    ..REQUEST
+                }
+            ),
+            Err(error),
+        );
+    }
+
+    assert_eq!(
+        p.send(legacy, b"", &[(receiver, READ)]),
+        Err(AxiomError::AccessDenied)
+    );
+    let child = create(&mut p, REQUEST).expect("stopped child");
+    for transfer in [msg::moving(receiver, WRITE), msg::copying(receiver, READ)] {
+        let args = install_args(&mut p, child.process, &[transfer]);
+        assert_eq!(
+            p.call(syscall::PROCESS_INSTALL, args),
+            Err(AxiomError::AccessDenied)
+        );
+    }
+    let args = install_args(&mut p, child.process, &[msg::copying(receiver, WRITE)]);
+    assert_eq!(p.call(syscall::PROCESS_INSTALL, args), Ok(0));
+
+    assert_eq!(bind(&mut p, raw(target_thread), raw(receiver)), Ok(0));
+    start_faulting(&mut victim);
+    let (report, registers) = receive_ready(&mut p, receiver);
+    assert_eq!(
+        answer(&mut p, writer, report.ticket, RESUME, None),
+        Err(AxiomError::AccessDenied),
+    );
+    assert_eq!(
+        answer(
+            &mut p,
+            receiver,
+            report.ticket,
+            RESUME,
+            Some(fault_exit(registers, 7))
+        ),
+        Ok(0),
+    );
+    assert_eq!(victim.wait(), Ok(UserReturn::Exited(7)));
+    for target in [target_process, target_thread] {
+        assert_eq!(
+            bind(&mut p, raw(target), raw(receiver)),
+            Err(AxiomError::NotFound)
+        );
+    }
+
+    let (mut old, _) = Proxy::new(&[]);
+    for number in [
+        syscall::FAULT_PORT_CREATE,
+        syscall::FAULT_BIND,
+        syscall::FAULT_RECEIVE,
+        syscall::FAULT_ANSWER,
+    ] {
+        assert_eq!(old.call(number, [0; 5]), Err(AxiomError::InvalidArgument));
+    }
+}
+
+fn skip_after_delivery() {
+    let (mut p, _) = current(&[]);
+    let mut victim = UserContext::new().expect("first fault");
+    let inner = port(&mut p);
+    let outer = port(&mut p);
+    let target = grant_thread(&p, &victim, ADMIN);
+    assert_eq!(bind(&mut p, raw(target), raw(inner)), Ok(0));
+    start_faulting(&mut victim);
+    let (report, registers) = receive(&mut p, inner).expect("successful receive");
+    assert_eq!(
+        answer(
+            &mut p,
+            inner,
+            report.ticket,
+            RESUME,
+            Some(fault_exit(registers, 0))
+        ),
+        Ok(0)
+    );
+
+    let own = handle(p.call(syscall::THREAD_SELF, [0; 5]).expect("thread self"));
+    assert_eq!(bind(&mut p, raw(own), raw(inner)), Ok(0));
+    assert_eq!(bind(&mut p, 0, raw(outer)), Ok(0));
+    let mut sibling = p.sibling();
+    p.read_around(0, FREE);
+    p.post(syscall::YIELD, [0; 5]);
+    stopped(p.slot());
+    assert_eq!(
+        sibling.call(syscall::FAULT_RECEIVE, receive_args(inner, REPORT, 0)),
+        Err(AxiomError::Busy),
+    );
+    assert_eq!(
+        sibling.call(syscall::FAULT_RECEIVE, receive_args(outer, REPORT, 0)),
+        Ok(0)
+    );
+}
+
+fn register_answers() {
+    let mut victim = UserContext::new().expect("victim");
+    let (mut p, [_, thread]) = target(&victim);
+    let receiver = port(&mut p);
+    assert_eq!(bind(&mut p, raw(thread), raw(receiver)), Ok(0));
+    start_faulting(&mut victim);
+
+    let id = process::object_id(victim.handle()).expect("victim ID");
+    let (fault, initial) = receive_ready(&mut p, receiver);
+    let step = fault_single_step(initial, 0);
+    assert_eq!(
+        answer(&mut p, receiver, fault.ticket, RESUME, Some(step)),
+        Ok(0)
+    );
+
+    let receiver_id = behind(&p, receiver);
+    assert!(turns_until(|| process_finished(id)
+        || objects::with_objects(|arena, _| {
+            objects::fault_port::is_readable(arena, receiver_id)
+        })));
+    let (debug, saved) = receive(&mut p, receiver).expect("single step reports a debug trap");
+    assert_eq!((debug.class, debug.detail & u64::from(u32::MAX)), (6, 1));
+    assert!(has_single_step_flags(&saved));
+
+    let exit = fault_exit_with_stack(saved, 0, 0x8000_0000_0000_0000);
+    assert_eq!(
+        answer(&mut p, receiver, debug.ticket, RESUME, Some(exit)),
+        Ok(0)
+    );
+}
+
+fn empty_and_reused() {
+    let mut victim = UserContext::new().expect("victim");
+    let (mut p, [process, thread]) = target(&victim);
+    let old = port(&mut p);
+    let outer = port(&mut p);
+    assert_eq!(bind(&mut p, raw(thread), raw(old)), Ok(0));
+    assert_eq!(bind(&mut p, raw(process), raw(outer)), Ok(0));
+
+    let space = p.space();
+    space.change(REGISTERS, PageChange::Leave);
+    p.post(syscall::FAULT_RECEIVE, receive_args(old, REGISTERS, 0));
+    assert!(turns_until(|| p.is_done()
+        || matches!(
+            scheduler::state(p.slot()),
+            ThreadState::Blocked(Block::Page)
+        )));
+    assert!(p.is_done(), "empty port must not wait for an absent output");
+    assert_eq!(p.finish(), Err(AxiomError::Busy));
+    space.change(REGISTERS, PageChange::Arrive);
+
+    let old_id = behind(&p, old);
+    assert_eq!(
+        call_without_reaper(&mut p, syscall::CLOSE, [raw(old), 0, 0, 0, 0]),
+        Ok(0)
+    );
+    reaper::run_one_step();
+    let reused = port(&mut p);
+    let reused_id = behind(&p, reused);
+    assert_eq!(reused_id.index(), old_id.index());
+    assert_ne!(reused_id, old_id);
+    start_faulting(&mut victim);
+    assert_eq!(receive(&mut p, reused), Err(AxiomError::Busy));
+    assert!(
+        receive(&mut p, outer).is_ok(),
+        "the stale binding must be skipped"
+    );
+}
+
+fn answer_input_order() {
+    let mut victim = UserContext::new().expect("victim");
+    let (mut p, [_, thread]) = target(&victim);
+    let receiver = port(&mut p);
+    assert_eq!(bind(&mut p, raw(thread), raw(receiver)), Ok(0));
+    start_faulting(&mut victim);
+    let (report, registers) = receive_ready(&mut p, receiver);
+
+    let space = p.space();
+    p.write(REGISTERS, &registers.encode());
+    let valid = FaultAnswer {
+        ticket: report.ticket,
+        registers: REGISTERS,
+        size: Registers::WIRE_SIZE,
+        action: RESUME,
+        reserved: 0,
+    };
+    space.change(REGISTERS, PageChange::Leave);
+    p.write(
+        PATH_A,
+        &FaultAnswer {
+            action: PASS,
+            ..valid
+        }
+        .encode(),
+    );
+    let call = [raw(receiver), PATH_A, 0, 0, 0];
+    p.post(syscall::FAULT_ANSWER, call);
+    assert!(turns_until(|| p.is_done()
+        || matches!(
+            scheduler::state(p.slot()),
+            ThreadState::Blocked(Block::Page)
+        )));
+    assert!(
+        p.is_done(),
+        "an invalid pass must not read its register page"
+    );
+    assert_eq!(p.finish(), Err(AxiomError::InvalidArgument));
+
+    p.write(PATH_A, &valid.encode());
+    p.post(syscall::FAULT_ANSWER, call);
+    assert!(waits_in(p.slot(), |block| matches!(block, Block::Page)));
+    let change = space.begin_unmap(PATH_A, user::PAGE_SIZE);
+    space.refuse();
+    turn();
+    assert!(
+        !p.is_done(),
+        "the answer mapping must settle before the register refusal"
+    );
+    change.complete(|| ()).expect("finish answer unmap");
+    assert_eq!(p.finish(), Err(AxiomError::InvalidArgument));
+}
+
+fn changing_fault_cause() {
+    for (unmap, cause) in [(true, 1), (false, 2)] {
+        let mut victim = UserContext::new().expect("victim");
+        let (mut p, [_, thread]) = target(&victim);
+        let receiver = port(&mut p);
+        assert_eq!(bind(&mut p, raw(thread), raw(receiver)), Ok(0));
+        let handle = victim.handle();
+        let space = crate::tests::hooks::Space {
+            id: victim.space().expect("space"),
+            root: process::address_space_root(handle).expect("root"),
+        };
+        space.map(FREE, &[0; 8]);
+        let change = if unmap {
+            space.begin_unmap(FREE, user::PAGE_SIZE)
+        } else {
+            space.begin_protect((FREE, user::PAGE_SIZE), Permissions::NONE)
+        };
+        space.change(FREE, PageChange::Leave);
+        start_faulting(&mut victim);
+        let (report, _) = receive_ready(&mut p, receiver);
+        assert_eq!((report.address, report.cause), (FREE, cause));
+        change.complete(|| ()).expect("finish mapping change");
+    }
+}
+
+fn reaper_turns() {
+    let (mut p, _) = current(&[]);
+    let mut first = UserContext::new().expect("first stopped process");
+    let mut second = UserContext::new().expect("second stopped process");
+    let busy = port(&mut p);
+    let empty = port(&mut p);
+    let observe_busy = writer(&mut p, busy);
+    let observe_empty = writer(&mut p, empty);
+    let busy_id = behind(&p, busy);
+    let outer = port(&mut p);
+    let outer_id = behind(&p, outer);
+    for victim in [&mut first, &mut second] {
+        let thread = grant_thread(&p, victim, ADMIN);
+        let process = grant_process(&p, victim.handle(), ADMIN);
+        assert_eq!(bind(&mut p, raw(thread), raw(busy)), Ok(0));
+        assert_eq!(bind(&mut p, raw(process), raw(outer)), Ok(0));
+        start_faulting(victim);
+    }
+    for port in [busy, empty] {
+        assert_eq!(
+            call_without_reaper(&mut p, syscall::CLOSE, [raw(port), 0, 0, 0, 0]),
+            Ok(0)
+        );
+    }
+
+    reaper::run_one_step();
+    assert!(objects::with_objects(|arena, _| {
+        objects::fault_port::is_readable(arena, outer_id)
+    }));
+    assert_eq!(
+        call_without_reaper(
+            &mut p,
+            syscall::FAULT_RECEIVE,
+            receive_args(outer, REPORT, 0)
+        ),
+        Ok(0)
+    );
+    reaper::run_one_step();
+    assert_eq!(
+        call_without_reaper(
+            &mut p,
+            syscall::OBJECT_WAIT,
+            wait_args(observe_empty, Conditions::CLOSED, 0)
+        ),
+        holds(Conditions::CLOSED)
+    );
+    assert_eq!(
+        call_without_reaper(
+            &mut p,
+            syscall::OBJECT_WAIT,
+            wait_args(observe_busy, Conditions::CLOSED, 0)
+        ),
+        Err(AxiomError::TimedOut)
+    );
+    assert!(!objects::with_objects(|arena, _| {
+        objects::fault_port::is_readable(arena, outer_id)
+    }));
+    assert!(objects::with_objects(|arena, _| arena.get(busy_id).is_ok()));
+
+    let (stopped_thread, _) = current(&[]);
+    let ended = create(&mut p, REQUEST).expect("unstarted process");
+    let ended_id = behind(&p, ended.process);
+    let thread_process = process::object_id(stopped_thread.process()).expect("thread process");
+    exit_beside(thread_process, 123);
+    assert!(turns_until(|| matches!(
+        scheduler::state(stopped_thread.slot()),
+        ThreadState::Stopped(_)
+    )));
+    assert_eq!(
+        call_without_reaper(
+            &mut p,
+            syscall::PROCESS_END,
+            [raw(ended.process), 0, 0, 0, 0]
+        ),
+        Ok(0)
+    );
+
+    let set = handle(
+        call_without_reaper(&mut p, syscall::WAIT_SET_CREATE, [1, 0, 0, 0, 0]).expect("wait set"),
+    );
+    let set_id = behind(&p, set);
+    let owner = process::object_id(p.process()).expect("wait set owner");
+    drop_handle(owner, set);
+
+    // Keep at least one port in line across each reaper turn. Each of the
+    // other queues must advance independently of that backlog.
+    for _ in 0..24 {
+        let port = handle(
+            call_without_reaper(&mut p, syscall::FAULT_PORT_CREATE, [0; 5])
+                .expect("new queued port"),
+        );
+        assert_eq!(
+            call_without_reaper(&mut p, syscall::CLOSE, [raw(port), 0, 0, 0, 0]),
+            Ok(0)
+        );
+        reaper::run_one_step();
+    }
+    assert!(objects::with_objects(|arena, _| process::live_threads(
+        arena,
+        thread_process
+    )
+    .is_empty()));
+    assert!(objects::with_objects(|arena, _| process::is_settled(
+        arena, ended_id
+    )));
+    assert!(objects::with_objects(|arena, _| arena.get(set_id).is_err()));
+    for _ in 0..24 {
+        reaper::run_one_step();
+    }
+
+    // A process whose closed wait set sits behind another set on the wait-set
+    // queue must stay in settling until its own set finishes closing.
+    let blocker = handle(
+        call_without_reaper(&mut p, syscall::WAIT_SET_CREATE, [640, 0, 0, 0, 0])
+            .expect("blocking wait set"),
+    );
+    let timer = SetEntry {
+        conditions: abi::wait_set::TIMER,
+        deadline: u64::MAX,
+        ..SetEntry::default()
+    }
+    .encode();
+    p.write(PATH_A, &timer);
+    for _ in 0..640 {
+        call_without_reaper(
+            &mut p,
+            syscall::WAIT_SET_ADD,
+            [raw(blocker), PATH_A, 0, 0, 0],
+        )
+        .expect("blocking timer");
+    }
+    let blocker_id = behind(&p, blocker);
+    drop_handle(owner, blocker);
+
+    let (mut settling, _) = current(&[]);
+    let settling_id = process::object_id(settling.process()).expect("settling process");
+    let owned_set = handle(
+        call_without_reaper(&mut settling, syscall::WAIT_SET_CREATE, [1, 0, 0, 0, 0])
+            .expect("owned wait set"),
+    );
+    let owned_set_id = behind(&settling, owned_set);
+    settling.post(syscall::EXIT, [0; 5]);
+    assert!(turns_until(|| matches!(
+        scheduler::state(settling.slot()),
+        ThreadState::Stopped(_)
+    )));
+
+    let mut saw_waiting = false;
+    for _ in 0..64 {
+        reaper::run_one_step();
+        let (settled, set_alive, no_space, blocker_gone) = objects::with_objects(|arena, _| {
+            (
+                process::is_settled(arena, settling_id),
+                arena.get(owned_set_id).is_ok(),
+                process::address_space_id(arena, settling_id).is_err(),
+                arena.get(blocker_id).is_err(),
+            )
+        });
+        assert!(
+            !(settled && set_alive),
+            "process settled while its closed wait set remained queued"
+        );
+        saw_waiting |= !settled && set_alive && no_space;
+        if settled && blocker_gone {
+            break;
+        }
+    }
+    assert!(
+        saw_waiting,
+        "process must wait in settling for its queued wait set"
+    );
+    assert!(objects::with_objects(|arena, _| {
+        process::is_settled(arena, settling_id)
+            && arena.get(owned_set_id).is_err()
+            && arena.get(blocker_id).is_err()
+    }));
 }

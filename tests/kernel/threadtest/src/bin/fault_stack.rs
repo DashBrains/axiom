@@ -127,6 +127,7 @@ fn grow_stack() -> Result<(), AxiomError> {
         fault_answer(&port, fault.ticket, FaultAction::Resume(None))?;
     }
 
+    fault_bind(None, None)?;
     assert_eq!(
         thread_wait(&thread, Deadline::NEVER)?,
         ThreadExit::Exited(0)

@@ -858,23 +858,28 @@ fn copy_goes_first(c: &mut Checks, name: &str, way: Copy) {
     finish_reaper();
 
     let slot = other.slot();
-    if matches!(way, Copy::Ends) {
-        other.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
-        assert!(turns_until(|| has_stopped(slot)), "its thread stops");
-        // It is on the list before the other one, so its steps come first.
-        reaper::run_one_step();
-    }
     let owner = close_last(&mut closer, owner);
-    reaper::run_one_step();
-    if matches!(way, Copy::Ends) {
+    let end_state = || {
+        with_objects(|arena, _| {
+            let end = ipc::endpoint(arena, link.end).expect("the end");
+            (
+                end.has_reader(),
+                end.has_message(),
+                arena.references(link.end),
+            )
+        })
+    };
+    let mut steps = 0;
+    while end_state().0 && steps < MANY_STEPS {
         reaper::run_one_step();
+        assert!(end_state().1, "the queue stays while the reader goes");
+        steps += 1;
     }
-    reaper::run_one_step();
-    let state = with_objects(|arena, _| {
-        let end = ipc::endpoint(arena, link.end).expect("the end");
-        (end.has_reader(), end.has_message())
-    });
-    assert_eq!(state, (false, true), "between the two steps for the end");
+    assert_eq!(
+        end_state(),
+        (false, true, Ok(2)),
+        "between the two steps for the end"
+    );
 
     match way {
         Copy::Closes => other.post(syscall::CLOSE, [raw(copy), 0, 0, 0, 0]),
@@ -882,7 +887,23 @@ fn copy_goes_first(c: &mut Checks, name: &str, way: Copy) {
             other.write(PATH_A, &moving(copy, WRITE).encode());
             other.post(syscall::CHANNEL_SEND, [raw(near), DATA, 0, PATH_A, 1]);
         }
-        Copy::Ends => reaper::run_one_step(),
+        Copy::Ends => {
+            skip_turns(Some(owner));
+            other.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
+            assert!(turns_until(|| has_stopped(slot)), "its thread stops");
+            let mut copy_steps = 0;
+            while end_state().2 == Ok(2) && copy_steps < MANY_STEPS {
+                reaper::run_one_step();
+                assert!(end_state().1, "the queue stays while the copy goes");
+                copy_steps += 1;
+            }
+            assert_eq!(
+                end_state(),
+                (false, true, Ok(1)),
+                "the copy closed while the queue stayed"
+            );
+            skip_turns(None);
+        }
     }
     if !matches!(way, Copy::Ends) {
         assert!(turns_until(|| other.is_done()), "the call returns");

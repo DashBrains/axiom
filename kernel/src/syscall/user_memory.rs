@@ -316,6 +316,19 @@ impl UserMemory {
         Err(self.wait())
     }
 
+    /// Waits for a changing range while the caller retains the outcome of an
+    /// earlier page wait to check after the change.
+    pub(super) fn settle_before_refusal(&self) -> Result<(), Stop> {
+        if !self.range_changing.get() {
+            return Ok(());
+        }
+
+        if clock::ticks() >= self.deadline {
+            return Err(AxiomError::TimedOut.into());
+        }
+        Err(Stop::ChangingRange(self.space))
+    }
+
     /// Whether the buffers checked so far are complete, however the last wait
     /// ended.
     pub(super) fn pages_present(&self) -> Option<PagesPresent<'_>> {

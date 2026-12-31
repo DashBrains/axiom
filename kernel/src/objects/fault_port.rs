@@ -6,7 +6,7 @@ use core::num::NonZeroU32;
 use crate::arch::user::Registers;
 use ::fault_port::{
     At, Delivery, EndReason, Level, PortId, PortRecord, ProcessId, ProcessRecord, Records, Step,
-    Stopped, ThreadId, ThreadRecord, Tickets, Way,
+    Stopped, ThreadId, ThreadRecord, Way,
 };
 use ::wait_set::Watchers;
 use abi::conditions::Conditions;
@@ -108,7 +108,6 @@ impl Saved {
 struct Work {
     first: Option<ObjectId>,
     last: Option<ObjectId>,
-    tickets: Tickets,
 }
 
 // The arena still owns every transition. This lock also lets the kernel's
@@ -118,7 +117,6 @@ static WORK: Lock<Work> = Lock::new(
     Work {
         first: None,
         last: None,
-        tickets: Tickets::new(),
     },
 );
 
@@ -323,15 +321,16 @@ fn route(arena: &ObjectArena, id: ThreadId) -> ([Option<PortId>; 2], Option<Port
 
 /// Records the fault and parks on the thread's kernel stack. Only the thread
 /// that owns the frame reads the answer to apply it there.
-pub(crate) fn report(fault: UserFault, registers: Registers) -> Option<Registers> {
+pub(crate) fn report(fault: UserFault, registers: &mut Registers) -> bool {
     let id = thread_id(scheduler::current_thread());
     let mut first = true;
+    let mut diagnostic = None;
     let result = wait::until(|arena, wait| {
         if first {
             first = false;
             let saved = saved_mut(arena, id);
             saved.fault = Some(fault);
-            saved.registers = registers;
+            saved.registers = *registers;
 
             let (ports, skip) = route(arena, id);
             let stopped = ::fault_port::stop(
@@ -342,14 +341,16 @@ pub(crate) fn report(fault: UserFault, registers: Registers) -> Option<Registers
                     skip,
                 },
             );
-            if let Some(diagnostic) = apply_stop(arena, id, stopped) {
-                return Ok(Err(diagnostic));
+            diagnostic = apply_stop(arena, id, stopped);
+            if diagnostic.is_some() {
+                return Ok(());
             }
         }
 
         let saved = saved(arena, id);
         if saved.record().standing_at().is_none() {
-            return Ok(Ok(saved.registers));
+            *registers = saved.registers;
+            return Ok(());
         }
 
         wait.register(arena, (thread_object(id), Event::FaultResume));
@@ -357,12 +358,14 @@ pub(crate) fn report(fault: UserFault, registers: Registers) -> Option<Registers
     });
 
     match result {
-        Ok(Ok(registers)) => Some(registers),
-        Ok(Err(diagnostic)) => {
-            diagnostic.write();
-            None
+        Ok(()) => {
+            if let Some(diagnostic) = diagnostic {
+                diagnostic.write();
+                return false;
+            }
+            true
         }
-        Err(CallError::Ended) => None,
+        Err(CallError::Ended) => false,
         Err(CallError::Failed(error)) => panic!("a fault wait failed: {error:?}"),
     }
 }
@@ -411,9 +414,9 @@ fn move_threads(arena: &mut ObjectArena, id: ProcessId, at: At) -> Option<FaultD
     None
 }
 
-pub(crate) fn resume(arena: &mut ObjectArena, id: ThreadId, registers: Option<Registers>) {
+pub(crate) fn resume(arena: &mut ObjectArena, id: ThreadId, registers: Option<&Registers>) {
     if let Some(registers) = registers {
-        saved_mut(arena, id).registers = registers;
+        saved_mut(arena, id).registers = *registers;
     }
     ::fault_port::resume(arena, id);
     wait::wake(arena, (thread_object(id), Event::FaultResume));
@@ -425,7 +428,9 @@ pub(crate) fn receive(
     arena: &mut ObjectArena,
     port: PortId,
 ) -> Result<(FaultReport, Registers), AxiomError> {
-    let delivery = WORK.lock().tickets.receive(arena, port);
+    let mut tickets = core::mem::take(&mut arena.tickets);
+    let delivery = tickets.receive(arena, port);
+    arena.tickets = tickets;
     match delivery {
         Delivery::Empty => panic!("a readable port has no report"),
         Delivery::NoTicket => Err(AxiomError::OutOfMemory),
@@ -489,6 +494,11 @@ pub(super) fn withdraw_receiver(arena: &mut ObjectArena, id: ObjectId, rights: R
         .retain(id)
         .unwrap_or_else(|_| panic!("a fault port lost its receiver during close"));
 
+    enqueue(arena, id);
+    scheduler::work_for_kernel_thread();
+}
+
+fn enqueue(arena: &mut ObjectArena, id: ObjectId) {
     let last = {
         let mut work = WORK.lock();
         if work.first.is_none() {
@@ -501,7 +511,6 @@ pub(super) fn withdraw_receiver(arena: &mut ObjectArena, id: ObjectId, rights: R
             .unwrap_or_else(|| panic!("the reaper lost its fault port"))
             .phase = Phase::Closing { next: Some(id) };
     }
-    scheduler::work_for_kernel_thread();
 }
 
 pub(super) fn has_work() -> bool {
@@ -512,26 +521,30 @@ pub(super) fn has_work() -> bool {
 pub(super) fn step(arena: &mut ObjectArena) -> Option<(Released, Option<FaultDiagnostic>)> {
     let id = WORK.lock().first?;
     let port_id = port_id(id);
+    let port = port_mut(arena, id).unwrap_or_else(|| panic!("the reaper lost its fault port"));
+    let Phase::Closing { next } =
+        core::mem::replace(&mut port.phase, Phase::Closing { next: None })
+    else {
+        panic!("a port on the reaper list was not closing");
+    };
+    {
+        let mut work = WORK.lock();
+        work.first = next;
+        if next.is_none() {
+            work.last = None;
+        }
+    }
 
     match ::fault_port::reaper_step(arena, port_id) {
-        Step::Move(process) => Some((
-            Released::NOTHING,
-            move_threads(arena, process, At::Port(port_id)),
-        )),
+        Step::Move(process) => {
+            let diagnostic = move_threads(arena, process, At::Port(port_id));
+            enqueue(arena, id);
+            Some((Released::NOTHING, diagnostic))
+        }
         Step::Done => {
             let port =
                 port_mut(arena, id).unwrap_or_else(|| panic!("the reaper lost its fault port"));
-            let Phase::Closing { next } = core::mem::replace(&mut port.phase, Phase::Drained)
-            else {
-                panic!("a port on the reaper list was not closing");
-            };
-            {
-                let mut work = WORK.lock();
-                work.first = next;
-                if next.is_none() {
-                    work.last = None;
-                }
-            }
+            port.phase = Phase::Drained;
             conditions::changed(arena, id, Conditions::CLOSED);
             Some((release_object(arena, id, None), None))
         }
