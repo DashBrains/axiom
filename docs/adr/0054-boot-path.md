@@ -291,8 +291,8 @@ serious, and it grows until verified boot. Until x86-64 moves over, two loaders 
 - [ADR 0035](0035-boot-artifacts-and-program-validation.md): its common loader is this one.
   [Invariants](../invariants.md): the entry state on ARM64, once it is built.
 - [Architecture](../ARCHITECTURE.md), "Source layout", and `tools/check-layout.sh`: the new
-  directories, and target conditions in `kernel/src/main.rs` only, for crate attributes such as
-  `abi_x86_interrupt`, the module list with `alloc`, and the writer of the panic handler.
+  directories, and target conditions in `kernel/src/main.rs` only, for the module list with
+  `alloc` and the writer of the panic handler.
 - [Development](../DEVELOPMENT.md), the image and test scripts, and CI: the ARM64 branch, its
   firmware, and the packages `qemu-system-arm` and `qemu-efi-aarch64`.
 - `deny.toml`: the exception for `ucs2`. `rust-toolchain.toml`: both ARM64 targets. `about.toml`:

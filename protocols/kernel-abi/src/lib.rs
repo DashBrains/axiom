@@ -1204,7 +1204,8 @@ pub mod process {
     pub enum ExitStatus {
         /// It called `exit(code)`.
         Exited(u64),
-        /// It raised the CPU exception with this vector and was terminated.
+        /// It raised the CPU exception with this vector and was terminated. A breakpoint
+        /// has 13 instead of 3.
         Faulted(u8),
     }
 

@@ -417,6 +417,12 @@ pub(crate) fn current_slot() -> usize {
     cpu::this().current()
 }
 
+/// The top of the kernel stack of the running user thread.
+#[cfg(any(debug_assertions, feature = "test-exceptions"))]
+pub(crate) fn current_kernel_stack() -> u64 {
+    usermode::kernel_stack_top(current_slot())
+}
+
 /// The object of the running user thread.
 pub(crate) fn current_thread() -> ObjectId {
     ObjectId::from_raw(with_current(|slot| slot.thread).unwrap_or(0))
@@ -573,12 +579,12 @@ pub(crate) fn is_marked() -> bool {
 /// the thread can stop and leave the CPU again.
 pub(crate) fn begin_first_turn() {
     switch::finish();
-    stop_if_marked();
 }
 
 /// The only place where a thread stops. The backend calls it, with interrupts
 /// masked, directly before every entry to user mode: the first one, and each
-/// return from a call, an interrupt, or a fault. The thread's calls have
+/// return from a call, an interrupt, or a fault. It also calls it when the CPU
+/// has refused such an entry. The thread's calls have
 /// unwound by then, so it holds nothing but its stack, which the reaper frees
 /// from the kernel thread (S4).
 pub(crate) fn stop_if_marked() {

@@ -22,6 +22,8 @@ pub(crate) fn before_init() {
     // SAFETY: the kernel changes no translation while the flag is new, so none is kept too
     // long. `init` has to clear the flag for a moment and set it again.
     unsafe { Cr4::update(|flags| flags.insert(Cr4Flags::PAGE_GLOBAL)) };
+    // SAFETY: a machine check would shut the CPU down until `init` sets the flag again.
+    unsafe { Cr4::update(|flags| flags.remove(Cr4Flags::MACHINE_CHECK_EXCEPTION)) };
     // SAFETY: no page table entry selects one of the changed types, and every byte of
     // the value is a valid type.
     unsafe { Msr::new(protection::IA32_PAT).write(OTHER_TYPES) };
@@ -31,18 +33,20 @@ pub(crate) fn before_init() {
 
 /// What [`before_init`] changed, as the kernel has set it: the index of this CPU,
 /// whether ring 0 is kept from writing to read-only pages, whether the memory types
-/// are those of a reset, and whether global pages are on, as they were before.
-pub(crate) fn registers() -> (usize, bool, bool, bool) {
+/// are those of a reset, whether machine checks are on, and whether global pages are on,
+/// as they were before.
+pub(crate) fn registers() -> (usize, bool, bool, bool, bool) {
     (
         super::super::cpu_index().get(),
         Cr0::read().contains(Cr0Flags::WRITE_PROTECT),
         protection::read_memory_types() == protection::MEMORY_TYPES,
+        Cr4::read().contains(Cr4Flags::MACHINE_CHECK_EXCEPTION),
         Cr4::read().contains(Cr4Flags::PAGE_GLOBAL),
     )
 }
 
-/// The tops of the two emergency stacks of each CPU, and the size of each.
-pub(crate) fn emergency_stacks() -> (PerCpu<[u64; 2]>, usize) {
+/// The tops of the three emergency stacks of each CPU, and the size of each.
+pub(crate) fn emergency_stacks() -> (PerCpu<[u64; 3]>, usize) {
     gdt::emergency_stacks()
 }
 
@@ -92,7 +96,7 @@ pub(crate) fn nmi_in_double_fault() {
         return;
     }
 
-    let [top, _] = *gdt::emergency_stacks().0.get(CpuIndex::BOOT);
+    let [top, ..] = *gdt::emergency_stacks().0.get(CpuIndex::BOOT);
     let before = words_below(top);
     // SAFETY: the handler of the NMI only sets a flag and returns.
     unsafe { asm!("int 2") };

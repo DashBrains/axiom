@@ -375,9 +375,10 @@ These notes cover the implementation through 0.8.0. The
   and DMA windows. The first user address space freezes the kernel half's
   top-level entries. Map new kernel areas under existing entries or before
   that point. The kernel's own root never maps user pages.
-- User-reachable exception vectors 0, 1, 3 through 8, 10 through 14, 16, 17,
+- User-reachable exception vectors 0, 1, 3 through 7, 10 through 14, 16, 17,
   and 19 have handlers that contain ring-3 faults and panic on kernel
-  faults. Only `int 0x80` is a DPL-3 gate. QEMU TCG does not raise #SS on
+  faults, except that a breakpoint of the kernel is only reported. The gates of `int 0x80` and of the
+  breakpoint have DPL 3, and no others. QEMU TCG does not raise #SS on
   non-canonical stack addresses. QEMU 11.1 raised #GP in the test and 8.2
   raised #PF. Assert containment across versions. To exercise #SS itself,
   `test-user-negative` adds a not-present stack segment.
@@ -696,8 +697,26 @@ These notes cover the implementation through 0.8.0. The
   makes one mistake with a lock, and a debug kernel has to panic with the names. The same mistakes do
   no harm in a release kernel, which has no checker, so there the case expects the boot to go on.
 - `cpu-data` boots four times, also with the number of a step. Before the kernel sets up the CPU,
-  a hook clears write protection, changes the memory types, turns global pages on, and loads the task
+  a hook clears write protection, turns machine checks off, changes the memory types, turns global pages on, and loads the task
   register of another CPU. So the case shows what the kernel sets itself and not what the loader left.
+- Every entry and both returns are in `arch/x86_64/entry.rs`. A new vector gets its code from `entry!`
+  or `vectors!` there and a handler that takes the frame. The handler starts with interrupts off and has
+  to return with interrupts off. A handler with a stack of the CPU must not wait or stop its thread, so
+  a new one of these moves its frame first, as that of the debug trap does, or ends in
+  `leave_emergency_stack`, which goes back only to the kernel. A test image for
+  `exceptions` has two more things in each entry: a look at the frame and, in a system call, an NMI
+  before the first instruction. Do not measure that image.
+- `exceptions` boots nine times, also with the number of a step. Before the kernel sets up the CPU, a
+  hook sets the registers that would let a program in through `sysenter`, `syscall`, a local
+  descriptor, or a debug trap. The hooks in `arch/x86_64/testing/exceptions.rs` see every entry, and
+  each return to ring 3 directly before and after its look at the mark. They send the interrupts of
+  devices while a program runs, end a process at that point, or damage the frame of one return. A
+  program whose name starts with `axiom_user_flagged` sets AC, NT, DF, and TF before the instruction that faults.
+  The later boots change a gate or a debug register, so that a program causes an NMI, a machine check, a
+  double fault, or a debug trap at its return.
+- QEMU 8.2.2, which Ubuntu 24.04 has, takes `int1` for an invalid instruction, and returns to an address
+  that is not canonical and then finds no page there. Newer versions raise a debug trap and #GP, as CPUs
+  do. For these two, `exceptions` accepts exactly the record of either.
 - `smp-ipc` has one CPU. `at` in `kernel/src/tests/smp_ipc.rs` is called at each point of a switch
   and of the idle steps, and a check plans what happens at one of them. A nudge of this CPU becomes a
   real interrupt. CPU 1 never runs. A check sets its bit in the idle mask and counts its nudges. Most
