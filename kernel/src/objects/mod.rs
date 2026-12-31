@@ -67,6 +67,12 @@ pub(crate) type ObjectArena = Arena<Object>;
 /// A process's handle table.
 pub(crate) type ProcessHandles = HandleTable<ObjectId>;
 
+/// An open-file description and the scheduler slot that has its turn.
+pub(crate) struct File {
+    pub(crate) description: vfs::OpenFile,
+    pub(crate) turn_owner: Option<usize>,
+}
+
 /// References that wait at once while one is released. It starts with one. An
 /// endpoint adds the handles of its queue, 32 at most. An endpoint among them
 /// can add its own queue, but no endpoint is in that one (X5), because this endpoint
@@ -129,7 +135,7 @@ pub(crate) enum Object {
     /// A memory object (ADR 0045).
     Memory(MemoryObject),
     /// An open-file description; it pins its node.
-    File(vfs::OpenFile),
+    File(File),
     /// An open directory; it pins its node.
     Directory(vfs::NodeId),
     /// One end of a channel, with the messages sent to it.
@@ -298,7 +304,7 @@ impl Object {
             return Err(AxiomError::WrongKind);
         };
 
-        Ok(file)
+        Ok(&file.description)
     }
 
     /// The open-file description, to change it.
@@ -311,7 +317,7 @@ impl Object {
             return Err(AxiomError::WrongKind);
         };
 
-        Ok(file)
+        Ok(&mut file.description)
     }
 
     /// The node behind an open file or directory.
@@ -321,7 +327,7 @@ impl Object {
     /// `WrongKind` for any other object.
     pub(crate) fn as_node(&self) -> Result<vfs::NodeId, AxiomError> {
         match self {
-            Self::File(file) => Ok(file.node()),
+            Self::File(file) => Ok(file.description.node()),
             Self::Directory(node) => Ok(*node),
             Self::Console
             | Self::KernelTask
@@ -520,6 +526,7 @@ pub(crate) enum ThreadLife {
 struct Objects {
     arena: ObjectArena,
     kernel: HandleTable<ObjectId>,
+    turns: filesystem::turn::Waiters,
 }
 
 static OBJECTS: Lock<Objects> = Lock::new(
@@ -527,6 +534,7 @@ static OBJECTS: Lock<Objects> = Lock::new(
     Objects {
         arena: Arena::empty(),
         kernel: HandleTable::empty(),
+        turns: filesystem::turn::Waiters::new(),
     },
 );
 
@@ -609,10 +617,19 @@ pub(crate) fn is_held_here() -> bool {
 /// the heap, and the file system's root directory). Runs once, after memory and
 /// `filesystem::init`, and before the shell.
 pub(crate) fn init() -> Result<(), AxiomError> {
-    let mut objects = OBJECTS.lock();
     if BOOT_HANDLES.get().is_some() {
         return Err(AxiomError::Busy);
     }
+    let root = filesystem::open_root()?;
+    let result = init_with_root(root);
+    if result.is_err() {
+        filesystem::close(root);
+    }
+    result
+}
+
+fn init_with_root(root: vfs::NodeId) -> Result<(), AxiomError> {
+    let mut objects = OBJECTS.lock();
     objects.arena = Arena::with_slots::<OBJECT_CAPACITY>().map_err(|_| AxiomError::OutOfMemory)?;
     objects.kernel = HandleTable::with_slots::<CAPACITY>()?;
 
@@ -629,7 +646,7 @@ pub(crate) fn init() -> Result<(), AxiomError> {
     let heap = register(&mut objects, Object::Heap, Rights::READ | Rights::WRITE)?;
     let root = register(
         &mut objects,
-        Object::Directory(filesystem::open_root()?),
+        Object::Directory(root),
         Rights::READ | Rights::WRITE | Rights::DUPLICATE | Rights::TRANSFER,
     )?;
     BOOT_HANDLES.call_once(|| BootHandles {
@@ -715,8 +732,17 @@ pub(crate) fn with_objects<R>(
     f: impl FnOnce(&mut ObjectArena, &mut HandleTable<ObjectId>) -> R,
 ) -> R {
     let mut objects = OBJECTS.lock();
-    let Objects { arena, kernel } = &mut *objects;
+    let Objects { arena, kernel, .. } = &mut *objects;
     f(arena, kernel)
+}
+
+/// One hold that changes an owner or the waiters for file turns.
+pub(crate) fn with_turns<R>(
+    f: impl FnOnce(&mut ObjectArena, &mut filesystem::turn::Waiters) -> R,
+) -> R {
+    let mut objects = OBJECTS.lock();
+    let Objects { arena, turns, .. } = &mut *objects;
+    f(arena, turns)
 }
 
 /// A handle to delegate: `source` in `table` (the kernel's, or a parent
@@ -1059,7 +1085,7 @@ pub(super) fn release_mapped(object: ObjectId) {
 /// node if it has no name left. A description that wrote syncs its volume. That is
 /// bounded block I/O, so this runs in thread context, never in an interrupt or
 /// exception, and with no lock held.
-pub(crate) fn close_file(file: &vfs::OpenFile) {
+fn close_file(file: &vfs::OpenFile) {
     if let Err(error) = filesystem::close_file(file) {
         console::write_fmt(format_args!("objects: sync on close failed: {error:?}\n"));
     }
@@ -1075,7 +1101,10 @@ fn finalize(object: Object, release: impl FnMut(HandleRef)) {
         // No mapping is left, because each owns a reference (F2).
         Object::Memory(memory) => drop(memory),
         // The last handle to an open description or directory is gone.
-        Object::File(file) => close_file(&file),
+        Object::File(file) => {
+            assert!(file.turn_owner.is_none(), "an owned file turn lost its pin");
+            close_file(&file.description);
+        }
         Object::Directory(node) => filesystem::close(node),
         // The handles in undelivered messages go with it; the peer learns
         // it is gone.

@@ -20,6 +20,7 @@ lock. This record keeps all of that and says how.
 | Step 2 of the [order of work](#order-of-work), for one CPU: the index of a CPU in its task register, a TSS and emergency stacks for each of 8 CPUs, `CR0.WP` and the PAT, the claim and the last step, the copy of the mark, the idle mask, and work for the kernel thread | Decided here and built |
 | Step 3a, for one CPU: atomic copies and page-table entries, the two roots and the check before tables are freed, faults on old translations, and the longest holds | Decided here and built |
 | Step 3b, for one CPU: the mark and the state of the process in holds that add something, queued endpoints, console output after the hold, and the input consumer | Decided here and built |
+| File turns, open reservations, and the disk turn through restart, for one CPU | Decided here and built. Halting other CPUs before the reset still follows the start of those CPUs. |
 | The counters of requests and answers | Built and tested in the crate `cpu-state`. The kernel does not use them yet. |
 | Everything else below, unless a row names other work | Decided here, not built |
 | Run queues for each CPU, and finer locks | Later, with the performance gate, if its measurements ask for them |
@@ -116,6 +117,8 @@ A CPU that waits for the kernel lock also waits for whatever its holder waits fo
 | A send or a call that moves 8 channel ends | Walks of 2,176 entries together | Not measured at this size. The row above says 600,000. | 8 million, in the same way |
 | The end of a process | First 15 threads that never started. Then 256 handles, without a walk. Then in each hold 64 entries of a set, or one end with 128 entries. The same for a process that never had a live thread. | 41,000 | 570,000 |
 | A `close` or another call on one handle | A set or a process that goes onto the list of the reaper, or one end with its entries | 64,000 | 510,000 |
+| An `open` with create | The longest hold in a RAM file create, including reservation and publication of the slots | 4,214 | 44,009 |
+| A hold that changes a file turn | One turn queue, with a place per scheduler slot | 718 in `smp-files` | Not counted |
 | The taking of a device, under `PCI` | A few registers, and the object of the device | 46,000 | 510,000 |
 | `device_start`, under `PCI` and `OBJECTS` | One read of the device for each entry of its MSI-X table, up to 2,048. The program does not choose the number, but whoever assigns the device chooses the device. | 1,300 for 12 entries, 35,900 for 2,048. A read of a device takes longer than its instruction, so the time counts here, [see below](#device_start-before-a-second-cpu). | Not counted |
 | `device_pin`: the checks, one reference, and the copy of the addresses to the program | 512 pages, so 4 KiB of addresses | 17,000 | 377,000 |
@@ -194,7 +197,6 @@ A CPU takes a lock only if it comes later in this list than every lock it holds.
 | 2 | The kernel lock | |
 | 3 | `PCI` | As in [ADR 0060](0060-device-access-from-user-space.md) |
 | 4 | `NET` | |
-| 4a, 4b | `FS`, then `BLOCK` | Only until step 4 replaces them with a turn |
 | 5 | `MEMORY` | |
 | 6 | The kernel heap | |
 | 7 | Scheduler, kernel stack slots, reaper's list, locks of test kernels | One at a time |
@@ -632,19 +634,22 @@ The turn of a file comes before that of the file system.
 | While a thread has a turn | It sleeps for nothing but the turn of the file system. The owner of that one waits only for the device. It polls, as today, on its own CPU. |
 | `read` | It gives up the turn of the file before it waits for an absent output page, and starts again. |
 | `open` that changes the volume | It reserves an arena slot and a handle slot before the device work, and fills or returns them at the end. This replaces "nobody else runs" in V4. |
-| `mkdir`, `unlink`, `rmdir`, `rename` | The change and its sync are in one turn, so that no mark can come between them (V15) |
+| `mkdir`, `unlink`, `rmdir`, `rename`, `truncate` | The change and its sync are in one turn. A mark after the change leaves the sync to the same owner (V15). |
 | A mark | It ends the wait for a turn. A thread that got the turn in the same moment passes it on. |
 
 **One park that a mark does not end.** Cleanup needs the turn of the file system also in a thread that
-has to stop: for the last use of a file or directory, and to undo an `open`. The undoing closes the node,
-syncs the volume if the call changed it (V15), and returns the reserved slots in a hold that does not
-look at the mark. For this there is one new kind of park that only the handover ends, and one entry into
-the wait loop that does not return `Ended`. Nothing else uses them. The owner of the turn needs nothing
+has to stop: for the last use of a file or directory, and to undo an `open`. A failed changing open returns its reservations under the kernel lock, even
+after a mark. If the disk work succeeded first, it closes and syncs the node
+before it hands over the disk. A last release uses the cleanup entry into
+the turn queue, which ignores marks. Its park ends only at handover. The owner of the turn needs nothing
 from the threads that wait, so no circle can form. If marked threads looped instead of sleeping, they
 could keep every CPU from the owner. S4, S6, and U9 name this exception.
 
 A new owner that was asleep runs at the latest after one round of a CPU, and all others wait behind it.
 `spawn` reads its program by the same rules. `net_send` and the network driver keep a short lock.
+The waiters occupy one slot per scheduler thread and one for the kernel thread. The disk owner lives in an
+atomic so the kernel thread can check without the kernel lock. Writes keep deferred durability through
+`sync` or last close. A successful creating or truncating `open` also keeps its last-close sync.
 
 ## Console output
 
@@ -722,6 +727,7 @@ lock therefore uses named orderings from the start, and the table is what ARM64 
 | --- | --- |
 | Claim of a thread | The scheduler lock |
 | Copy of a mark | Release when set, before the nudge. Acquire at the return, after interrupts are off. |
+| Disk turn owner | Release when the kernel lock stores the next owner. Acquire in the scheduler's cleanup park and the kernel thread's idle look. The next owner can then access the namespace and disk state. |
 | Idle mask, and work for the kernel thread | Store the reason, **full fence**, read the mask. On the other side: set the bit, **full fence**, look for the reason. Each change of a bit is one atomic operation with acquire and release that returns the old bit. |
 | The two roots | CPU: "loading", **full fence**, load, "has", clear "loading", every store with release. Asking thread: entries, **full fence**, "loading", "has", both with acquire. The check before tables are freed is an asking thread too. |
 | Global number | Acquire and release in one operation. So a later number covers the cleared entries of all earlier ones. |
@@ -778,12 +784,12 @@ These [invariants](../invariants.md) change with the step that makes them untrue
 | G4 | Confirmation after the last group and without a lock, not in the hold |
 | U4 | Ports open only at the return to user mode |
 | U7, U8 | Copies of memory that changes, and faults on old translations (built) |
-| S6, U9 | The park that a mark does not end |
+| S6, U9 | The park that a mark does not end (built) |
 | X2, X5 | When an endpoint counts as queued (built) |
 | U9, O6, S8 | What a marked thread and an ended process still get (built) |
 | O7 | What nudges the boot CPU for the reaper |
 | S7, S8 | 8 idle contexts. Calls run at the same time. |
-| V4, V5, V15, D4, D6 | Turns, reserved slots, the undoing of an `open`, and the restart |
+| V4, V5, V15, D4, D6 | Turns, reserved slots, the undoing of an `open`, and the single-CPU restart (built) |
 
 **What programs can notice.** Threads of one process run at the same time, so a program that shared
 memory without atomics or a lock can now fail where one CPU hid it. Messages and output of different
@@ -907,6 +913,11 @@ or end its process directly before ten kinds of hold, and stop a release between
 They take a byte between the look and the read of a program, and claim the input between two bytes of the
 kernel's shell. The longest list of a release is counted, and it reaches 63.
 
+The one-CPU case `smp-files` queues callers and the reaper at file-turn hooks.
+It checks shared positions, handover after a mark, reservations in full tables, and a read with a missing
+output page. The shell resets with one write completed and one still queued. The host checks the FAT32 image.
+Real concurrency and halting the other CPUs at reset still need the multi-CPU runs.
+
 The older cases run with four CPUs too. Blocked receive, exit, faults, and teardown run with one and four.
 `acpi-tables` gets host tests with short, repeated, disabled, and too many entries.
 
@@ -941,7 +952,7 @@ missing request, but it does not show store reordering or real timing.
 
 ### Not checked
 
-- Real hardware, KVM, and an AMD CPU. Steps 1, 2, 3a, and 3b have been built in the kernel, and they ran on one
+- Real hardware, KVM, and an AMD CPU. Steps 1, 2, 3a, 3b, and 4 have been built in the kernel, and they ran on one
   CPU. What needs a second one is shown by hooks, by the models, and by host tests on real threads.
 - That the lock of the input keeps two consumers apart. Only the code shows it: on one CPU nothing runs between the
   load and the store of the position in the ring.

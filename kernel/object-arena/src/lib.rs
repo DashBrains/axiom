@@ -61,6 +61,10 @@ impl ObjectId {
     }
 }
 
+/// A vacant slot set aside for one insertion. Only the reserving arena can
+/// fill or cancel it.
+pub struct Reservation(ObjectId);
+
 /// Arena failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArenaError {
@@ -92,6 +96,9 @@ enum Slot<T> {
     Free {
         generation: u16,
     },
+    Reserved {
+        generation: u16,
+    },
     Live {
         generation: u16,
         references: u32,
@@ -113,7 +120,7 @@ impl<T> Slot<T> {
     fn into_value(self) -> Option<T> {
         match self {
             Self::Live { value, .. } => Some(value),
-            Self::Free { .. } | Self::Retired => None,
+            Self::Free { .. } | Self::Reserved { .. } | Self::Retired => None,
         }
     }
 }
@@ -175,17 +182,70 @@ impl<T> Arena<T> {
     ///
     /// [`ArenaError::Full`] if every slot is live or retired.
     pub fn insert(&mut self, value: T) -> Result<ObjectId, ArenaError> {
+        let (id, slot) = self.free_slot()?;
+        *slot = Slot::Live {
+            generation: id.generation(),
+            references: 1,
+            value,
+        };
+        Ok(id)
+    }
+
+    /// Sets aside a slot without making an object visible.
+    ///
+    /// # Errors
+    ///
+    /// [`ArenaError::Full`] if no slot is available.
+    pub fn reserve(&mut self) -> Result<Reservation, ArenaError> {
+        let (id, slot) = self.free_slot()?;
+        *slot = Slot::Reserved {
+            generation: id.generation(),
+        };
+        Ok(Reservation(id))
+    }
+
+    /// Makes the object live with one reference.
+    ///
+    /// # Panics
+    ///
+    /// If the token does not name a reservation in this arena.
+    pub fn fill_reserved(&mut self, reservation: Reservation, value: T) -> ObjectId {
+        let id = reservation.0;
+        *self.reserved_slot(reservation) = Slot::Live {
+            generation: id.generation(),
+            references: 1,
+            value,
+        };
+        id
+    }
+
+    /// Returns a reservation to the free slots without consuming its generation.
+    ///
+    /// # Panics
+    ///
+    /// If the token does not name a reservation in this arena.
+    pub fn cancel_reserved(&mut self, reservation: Reservation) {
+        let generation = reservation.0.generation();
+        *self.reserved_slot(reservation) = Slot::Free { generation };
+    }
+
+    fn reserved_slot(&mut self, Reservation(id): Reservation) -> &mut Slot<T> {
+        let Some(slot) = self.slots.get_mut(usize::from(id.index())) else {
+            panic!("the token must name a slot in this arena");
+        };
+        assert!(
+            matches!(*slot, Slot::Reserved { generation } if generation == id.generation()),
+            "the token must name a reserved slot in this arena"
+        );
+        slot
+    }
+
+    fn free_slot(&mut self) -> Result<(ObjectId, &mut Slot<T>), ArenaError> {
         // `with_slots` keeps the slots within the 16 index bits, so the zip never
         // cuts them short.
         for (index, slot) in (0..=u16::MAX).zip(self.slots.iter_mut()) {
             if let Slot::Free { generation } = *slot {
-                *slot = Slot::Live {
-                    generation,
-                    references: 1,
-                    value,
-                };
-
-                return Ok(ObjectId::new(index, generation));
+                return Ok((ObjectId::new(index, generation), slot));
             }
         }
 
@@ -291,7 +351,7 @@ impl<T> Arena<T> {
                 Slot::Live {
                     generation, value, ..
                 } => Some((ObjectId::new(index, *generation), value)),
-                Slot::Free { .. } | Slot::Retired => None,
+                Slot::Free { .. } | Slot::Reserved { .. } | Slot::Retired => None,
             })
     }
 
@@ -328,6 +388,25 @@ mod tests {
         assert_eq!(arena.insert(7), Err(ArenaError::Full));
         assert_eq!(arena.get(ObjectId::new(0, 1)), Err(ArenaError::Stale));
         assert_eq!(arena.live(), 0);
+    }
+
+    #[test]
+    fn reservation_is_invisible_and_cancellation_keeps_its_generation() {
+        let mut arena = arena::<1>();
+        let reserved = arena.reserve().unwrap();
+        let id = reserved.0;
+
+        assert!(!arena.has_free_slot());
+        assert!(matches!(arena.reserve(), Err(ArenaError::Full)));
+        assert_eq!(arena.insert(1), Err(ArenaError::Full));
+        assert_eq!(arena.get(id), Err(ArenaError::Stale));
+        assert_eq!(arena.live(), 0);
+
+        arena.cancel_reserved(reserved);
+        let reserved_again = arena.reserve().unwrap();
+        assert_eq!(arena.fill_reserved(reserved_again, 2), id);
+        assert_eq!(arena.references(id), Ok(1));
+        assert_eq!(arena.release(id), Ok(Some(2)));
     }
 
     #[test]

@@ -684,8 +684,9 @@ These notes cover the implementation through 0.8.0. The
   instead of 0 in a child's `..`. Compare entries by name and count free
   space with `fat32`. Accept both root-parent encodings.
 - Sync at explicit `sync`, last close of a written description, namespace
-  changes on `/disk`, and kernel-shell reboot. Closing only logs a sync
-  failure. Call and check `sync` when durability matters. FAT32 refuses
+  changes on `/disk`, standalone `truncate`, the undoing of a changing open,
+  and kernel-shell reboot. A change and its sync share the same disk turn.
+  Closing only logs a sync failure. Call and check `sync` when durability matters. FAT32 refuses
   unlink or rename of an open node and rename over an open target with
   `Busy`. RamFs allows open-file unlink and rename.
 - A failed FAT32 write or flush, or `Io` or `Corrupted` after the first
@@ -695,6 +696,10 @@ These notes cover the implementation through 0.8.0. The
   fail reads, so caches can change where an operation stops. Test truncate
   to zero and removal of long-name entries directly. Random structural
   checks missed those paths.
+- Run `tools/test-serial.sh smp-files` for ordered file positions, disk
+  handover to both user threads and the reaper, reserved slots in `open`,
+  marks racing with file operations, and a reboot beside queued writes.
+  The host checks the FAT32 volume after the guest resets.
 - Each QEMU case gets an isolated data-disk attachment. Only a case's
   later boots reuse its writable image. `block` and `shell` use the
   writable block fixture. FAT cases with mutations use dedicated writable
