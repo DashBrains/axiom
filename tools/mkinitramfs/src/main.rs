@@ -16,22 +16,9 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use abi::{process, user, version};
-use elf_check::Policy;
+use abi::{process, version};
 
 const USAGE: &str = "usage: mkinitramfs <output> [--archived <name>] ... <name>=<elf> ...";
-
-/// The kernel's loading policy (`loader::policy`).
-fn policy() -> Policy<'static> {
-    static RESERVED: [(u64, u64); 1] = [process::STACK_REGION];
-    Policy {
-        kernel_abi: version::CURRENT,
-        window_start: user::WINDOW_START,
-        window_end: user::WINDOW_END,
-        reserved: &RESERVED,
-        max_pages: process::MAX_PROGRAM_PAGES,
-    }
-}
 
 /// What to pack.
 #[derive(Default)]
@@ -45,7 +32,7 @@ struct Manifest {
 /// Refuses a program the kernel would not load, and one whose ABI version note
 /// is not that of an `archived` 1.0 program or of a program of this tree.
 fn check_program(manifest: &Manifest, name: &str, bytes: &[u8]) -> Result<(), String> {
-    let plan = elf_check::validate(bytes, &policy())
+    let plan = elf_check::validate(bytes, &elf_check::program_policy())
         .map_err(|error| format!("{name}: not a loadable program: {error}"))?;
     let is_archived = manifest.archived.iter().any(|archived| archived == name);
     match (plan.abi_note, is_archived) {
@@ -142,6 +129,8 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use abi::version::{LEGACY, Version};
+
+    use abi::user;
 
     use super::*;
 
@@ -348,7 +337,7 @@ mod tests {
 
     #[test]
     fn the_policy_matches_the_kernel_layout() {
-        let policy = policy();
+        let policy = elf_check::program_policy();
         assert_eq!(policy.reserved, [process::STACK_REGION]);
         assert_eq!(policy.max_pages, process::MAX_PROGRAM_PAGES);
     }

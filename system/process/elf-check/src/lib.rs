@@ -36,7 +36,9 @@
 
 use core::fmt;
 
+use abi::memory::Permissions as MappingPermissions;
 use abi::version::{self, Version};
+use abi::{process, user};
 
 mod notes;
 mod thread_local;
@@ -212,6 +214,17 @@ pub struct Policy<'a> {
     pub max_pages: u64,
 }
 
+/// The ELF policy for programs loaded by the kernel or a creator.
+pub const fn program_policy() -> Policy<'static> {
+    Policy {
+        kernel_abi: version::CURRENT,
+        window_start: user::WINDOW_START,
+        window_end: user::WINDOW_END,
+        reserved: &[process::STACK_REGION],
+        max_pages: process::MAX_PROGRAM_PAGES,
+    }
+}
+
 /// Page permissions of a segment; never writable and executable at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Permissions {
@@ -224,6 +237,15 @@ pub enum Permissions {
 }
 
 impl Permissions {
+    /// Both the initial and maximum permissions of the loaded pages.
+    pub const fn mapping(self) -> MappingPermissions {
+        match self {
+            Self::ReadExecute => MappingPermissions::READ_EXECUTE,
+            Self::Read => MappingPermissions::READ,
+            Self::ReadWrite => MappingPermissions::READ_WRITE,
+        }
+    }
+
     /// Readability is implied for every mapped page on x86_64, so only the
     /// write and execute flags matter.
     fn from_flags(flags: u32) -> Result<Self, ElfError> {
@@ -259,6 +281,13 @@ impl Segment {
     /// First page (inclusive) and end page (exclusive) spanned.
     pub fn pages(&self) -> (u64, u64) {
         (self.vaddr - self.vaddr % PAGE_SIZE, self.page_end)
+    }
+
+    /// The file-backed bytes of this segment in the given image.
+    pub fn file_bytes<'a>(&self, image: &'a [u8]) -> Option<&'a [u8]> {
+        let start = usize::try_from(self.file_offset).ok()?;
+        let end = usize::try_from(self.file_offset.checked_add(self.filesz)?).ok()?;
+        image.get(start..end)
     }
 
     fn contains(&self, address: u64) -> bool {

@@ -91,6 +91,45 @@ Verification
 
 The next step, the per-CPU `syscall` entry (step 5b), remains unstarted.
 
+## M41 delegated process control, step 5
+
+Complete for programs with a start record. The process builder loads a checked
+ELF image, prepares a stopped child, installs its grants, and starts it. The
+release image launches programs through `spawn`.
+
+- The builder checks grant owners and roles, maps the stack and record, and
+  creates the named first thread before installing. It writes handle values
+  directly into the record as each batch commits, then unmaps the writable
+  view. The kernel reports its own table limits. Teardown closes earlier
+  moves if a later batch fails.
+- The ABI crate shares the record encoder with the kernel loader. The
+  builder keeps records of up to 384 bytes on the stack and maps larger
+  ones read-only. No dependency or ABI version changed.
+- The ring-3 fixture checks caller resources before exit, target names and
+  permissions, and failures before and after a committed batch.
+
+Checks on arm64 macOS with QEMU 11.1.2
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and `git diff --check` passed.
+- `cargo test -p abi -p process-builder -p kernel -p user-delegate-spawn`
+  passed 106 host tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed by default
+  and with `kernel/lint-all-cases` and every kernel test feature. The
+  `x86_64-axiom-user` programs step in `tools/ci.sh` passed.
+- `tools/build-image.sh --release` built the release image.
+- With port 49921, `tools/test-serial.sh` passed
+  `delegate-spawn delegate-end delegate-negative spawn elf userland threads
+  abi-version` in debug. `tools/test-serial.sh --release` passed
+  `delegate-spawn spawn`. The separate timed debug boot and the release
+  `delegate-spawn` boot passed all 16 checks, taking 4.73 s and
+  4.65 s of QEMU wall time, respectively.
+
+Limits. Archived ABI 1.0 programs use `spawn`. Delegated creation requires
+a start record and supplies two entry arguments. This case uses one CPU.
+
+Next. Delegated process control tests with several CPUs have not started.
+
 ## M40 device access, step 6
 
 Complete. ABI 1.23 adds `device_ports` and `port_read`. A running PCI driver

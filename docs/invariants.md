@@ -680,11 +680,14 @@ the `abi`/`handle-table` host tests check these rules.
   mapping writes to those frames. The page below every user stack is reserved,
   so nothing is mapped there unless the program asks for that page.
 - **U3 — User frames are initialized before mapping.** The kernel clears every
-  frame of a memory object, and copies the program into those of a segment,
-  through the physical alias before any page table can show them. What a program
-  finds at the top of its stack is written once the handles have their numbers, after
-  the stack is mapped and before the process can run. User code
-  never sees what a frame held before. Checked by the `mem-objects` case.
+  frame of a memory object. The kernel loader copies segments through the
+  physical alias before mapping them. The process builder fills segments
+  through temporary writable mappings before mapping them in the child.
+  The kernel loader writes the start record once the handles have their
+  numbers. The process builder writes it without them and adds the values as
+  each batch is installed. Both finish before the first thread runs. User code
+  never sees what a frame held before.
+  The `mem-objects` case checks zeroed frames.
 - **U4 — Entering ring 3 grants no privilege.** One `iretq` in
   `arch/x86_64/entry.rs` is the only way to ring 3, also for a thread that has not been
   there. It loads the frame of the last entry, whose selectors, flags, and address come
@@ -695,13 +698,17 @@ the `abi`/`handle-table` host tests check these rules.
   debug build checks the selectors, IF, IOPL, and VM of each frame. The first frame of a
   thread (from `prepare_user_stack`) checks entry and stack against its own
   address space's limits and has RPL-3 selectors
-  and `RFLAGS = 0x202` (IF=1, IOPL=0, and AC, NT, DF, and TF clear). General
-  registers are cleared, except `rsi` and `rsp`: the first thread of a program has the address
-  of its start record in both, a multiple of 16 (ADR 0063). A
-  program of version 1.0 has no record. It finds the granted handles in
+  and `RFLAGS = 0x202` (IF=1, IOPL=0, and AC, NT, DF, and TF clear).
+  At a program's first entry with a start record, `rsp` is 16-byte aligned
+  at or below `STACK_TOP`. Register `rsi` holds the 8-byte-aligned record
+  address. The two addresses match when the record is at the top of the
+  stack. Register `rdi` holds the entry library address, currently 0. The
+  other general registers start at 0 (ADR 0063).
+  A program of version 1.0 has no record. It finds the granted handles in
   `rdi`..`rcx` and the argument bytes' address and length in `r8`/`r9`
-  (ADR 0015). Programs of 1.1 to 1.15 did too, and this kernel refuses them (U11). Up to 15
-  bytes between the start and the top of the stack are 0. Checked by the `spawn` case for both. A thread that `thread_start` starts gets its two arguments in `rdi`
+  (ADR 0015). Programs of 1.1 to 1.15 did too, and this kernel refuses them (U11).
+  The `spawn` case checks both conventions and the zero padding above the
+  record or argument bytes. A thread that `thread_start` starts gets its two arguments in `rdi`
   and `rsi`, and every other general register is 0. The entry and stack use the
   target's address limits. The entry lies in that range, and the aligned stack
   may end at its upper limit. The thread pointer must be below that limit.
@@ -889,7 +896,8 @@ the `abi`/`handle-table` host tests check these rules.
   leaves every count unchanged, and a failure after validation releases what
   was created. Checked by the `elf-check` host tests and the `abi-version`,
   `elf-malformed`, and `process` cases. A creator using `process_create` supplies and
-  validates the image itself. The kernel checks the ranges and rights of its mappings.
+  validates the image itself. The process builder applies the same ELF policy and
+  byte limit before creating a child. The kernel checks the ranges and rights of its mappings.
 - **U12 — Loaded segments keep W^X and zero-fill.**
   - Each segment and the stack is a memory object of its own, which only its
     mapping keeps alive. The most that mapping can ever allow is what it allows
@@ -900,8 +908,10 @@ the `abi`/`handle-table` host tests check these rules.
     frame is the BSS.
   - No two segments share a page, and no segment touches the stack or its
     guard page.
-  - Checked by the `elf` case, which compares the hardware-level access of
-    every mapped page with the segment's permissions.
+  - The builder fills segments in private writable mappings and removes
+    each one before mapping the segment in the child.
+  - The `elf` and `delegate-spawn` cases compare the hardware-level access
+    of every mapped segment page with the segment's permissions.
 
 ## Objects and processes
 
@@ -1904,9 +1914,10 @@ cases check these rules.
   whether its parent closes the handle or not. A console claim goes with the last
   console handle that has `READ`, at the latest in the teardown (O7).
 - **R5 — Program limits are shared, not duplicated.** The stack layout,
-  program page budget, grant count, and argument length live in
-  `abi::process`. The kernel's loading policy and the host packer both use
-  them, so a program that packs is a program that loads. `abi::start` has the only code
+  program page budget, and the grant and argument limits for `spawn` live in
+  `abi::process`. The kernel, the host packer, and the builder use the shared
+  ELF policy. The builder uses an independent read-only mapping when a record
+  is larger than 384 bytes. `abi::start` has the only code
   that writes and reads a start record, and the kernel never reads one. The runtime
   checks the whole record before it uses a part, and ends the program with 101 if a
   rule is broken.

@@ -274,7 +274,7 @@ pub(crate) fn spawn_named_moving(
     })
 }
 
-fn spawn_kernel(request: NewProcess<'_>) -> Result<Handle, LoadError> {
+pub(crate) fn spawn_kernel(request: NewProcess<'_>) -> Result<Handle, LoadError> {
     let id = create(request)?;
 
     let inserted = objects::with_objects(|_, kernel| {
