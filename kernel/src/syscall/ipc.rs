@@ -8,6 +8,7 @@
 //! copied once, and every later check uses that copy.
 
 use abi::channel::{FOREVER, MAX_BYTES, MAX_HANDLES, MAX_WAIT};
+use abi::conditions::Conditions;
 use abi::process::Grant;
 use abi::version::Version;
 use abi::{AxiomError, Handle, ObjectKind, Rights};
@@ -22,7 +23,8 @@ use crate::devices;
 use crate::ipc::{self, Interest, Message, Transfer};
 use crate::objects::wait::{CallError, Event, NEVER};
 use crate::objects::{
-    Object, ObjectArena, ProcessHandles, arena_error, drop_reference, undo_insert,
+    Object, ObjectArena, ProcessHandles, arena_error, conditions::changed, drop_reference,
+    undo_insert,
 };
 use crate::process::{self, check_can_leave, copied_rights};
 use crate::scheduler::{Block, clock};
@@ -213,13 +215,14 @@ fn enqueue(
 ) -> Result<u64, AxiomError> {
     let Outgoing { bytes, transfers } = outgoing;
     let carried = carried_endpoints(transfers)?;
-    let peer = ipc::endpoint_mut(arena, peer).ok_or(AxiomError::PeerClosed)?;
+    let destination = ipc::endpoint_mut(arena, peer).ok_or(AxiomError::PeerClosed)?;
     // Lengths and room were checked above, so this succeeds.
-    peer.queue_mut()?
+    destination
+        .queue_mut()?
         .push(bytes, transfers)
         .map_err(|_| AxiomError::Busy)?;
-    peer.add_holds(carried);
-    peer.wake(Interest::Message);
+    destination.add_holds(carried);
+    changed(arena, peer, Conditions::READABLE);
 
     for transfer in transfers {
         ipc::add_copy(arena, transfer.id, transfer.rights);
@@ -321,7 +324,8 @@ fn take_front(arena: &mut ObjectArena, id: ObjectId, message: &Message) -> Resul
     if let Some(endpoint) = ipc::endpoint_mut(arena, id) {
         endpoint.queue_mut()?.pop();
         endpoint.remove_holds(carried);
-        endpoint.wake(Interest::Room);
+        let sender = endpoint.peer();
+        changed(arena, sender, Conditions::WRITABLE);
     }
     for transfer in endpoints(message.handles()) {
         if let Some(moved) = ipc::endpoint_mut(arena, transfer.id) {
@@ -413,7 +417,7 @@ fn is_ready(arena: &ObjectArena, object: &Object) -> Result<bool, AxiomError> {
             Ok(endpoint.has_message() || !ipc::peer_has_writer(arena, endpoint))
         }
         // A polled device: `NET` comes after `OBJECTS`.
-        Object::NetDevice => Ok(devices::net::ready()),
+        Object::NetDevice(_) => Ok(devices::net::ready()),
         Object::Console
         | Object::KernelTask
         | Object::Heap
@@ -423,6 +427,7 @@ fn is_ready(arena: &ObjectArena, object: &Object) -> Result<bool, AxiomError> {
         | Object::Memory(_)
         | Object::File(_)
         | Object::Directory(_)
+        | Object::WaitSet(_)
         | Object::DevicesRoot
         | Object::Device(_) => Err(AxiomError::WrongKind),
     }
@@ -481,7 +486,7 @@ pub(super) fn wait_any(
             if is_ready(arena, object)? {
                 return Ok(index as u64);
             }
-            polls_device |= matches!(object, Object::NetDevice);
+            polls_device |= matches!(object, Object::NetDevice(_));
         }
         let now = clock::ticks();
         if deadline != FOREVER && now >= deadline {

@@ -21,6 +21,8 @@ use alloc::boxed::Box;
 use handle_table::{Access, HandleTable, TableStats};
 use object_arena::{Arena, ArenaError, ObjectId};
 use spin::Once;
+// The crate, and not the module below.
+use ::wait_set::Watchers;
 
 use crate::arch::user::UserEntry;
 use crate::console;
@@ -34,12 +36,15 @@ use crate::synchronization::{Lock, LockName};
 use abi::version::Version;
 use address_space::AddressSpace;
 use device::Device;
+use wait_set::WaitSet;
 use word::WordWait;
 
 pub(crate) mod address_space;
+pub(crate) mod conditions;
 pub(crate) mod device;
 pub(crate) mod reaper;
 pub(crate) mod wait;
+pub(crate) mod wait_set;
 pub(crate) mod word;
 
 /// Handle slots in the kernel's own table.
@@ -109,8 +114,11 @@ pub(crate) enum Object {
     Directory(vfs::NodeId),
     /// One end of a channel, with the messages sent to it.
     Channel(Endpoint),
-    /// The network device; the driver itself is `devices::net`'s.
-    NetDevice,
+    /// The network device, with the entries that watch it. The driver itself is
+    /// `devices::net`'s.
+    NetDevice(Watchers),
+    /// Beside the arena, like a process.
+    WaitSet(Box<[WaitSet; 1]>),
     /// The list of all devices. It names no state of its own.
     #[cfg_attr(
         not(any(feature = "test-udev-reset", feature = "test-udev-negative")),
@@ -120,6 +128,9 @@ pub(crate) enum Object {
     /// One assigned device; its state is the registry's.
     Device(Device),
 }
+
+// The arena has room for `OBJECT_CAPACITY` of these.
+const _: () = assert!(size_of::<Object>() <= 96);
 
 impl Object {
     pub(crate) fn kind(&self) -> ObjectKind {
@@ -133,7 +144,8 @@ impl Object {
             Self::File(_) => ObjectKind::File,
             Self::Directory(_) => ObjectKind::Directory,
             Self::Channel(_) => ObjectKind::Channel,
-            Self::NetDevice => ObjectKind::NetDevice,
+            Self::NetDevice(_) => ObjectKind::NetDevice,
+            Self::WaitSet(_) => ObjectKind::WaitSet,
             Self::DevicesRoot => ObjectKind::DevicesRoot,
             Self::Device(_) => ObjectKind::Device,
         }
@@ -290,7 +302,8 @@ impl Object {
             | Self::AddressSpace(_)
             | Self::Memory(_)
             | Self::Channel(_)
-            | Self::NetDevice
+            | Self::NetDevice(_)
+            | Self::WaitSet(_)
             | Self::DevicesRoot
             | Self::Device(_) => Err(AxiomError::WrongKind),
         }
@@ -309,17 +322,44 @@ impl Object {
         Ok(device)
     }
 
-    /// The device, to change it.
+    /// The wait set, to change it.
     ///
     /// # Errors
     ///
     /// `WrongKind` for any other object.
-    pub(crate) fn as_device_mut(&mut self) -> Result<&mut Device, AxiomError> {
-        let Self::Device(device) = self else {
+    pub(crate) fn as_wait_set_mut(&mut self) -> Result<&mut WaitSet, AxiomError> {
+        let Self::WaitSet(set) = self else {
             return Err(AxiomError::WrongKind);
         };
 
-        Ok(device)
+        let [set] = set.as_mut();
+        Ok(set)
+    }
+
+    /// The entries of wait sets that watch this object. `None` if no set can.
+    pub(crate) fn watchers(&mut self) -> Option<&mut Watchers> {
+        match self {
+            Self::Process(process) => {
+                let [process] = process.as_mut();
+                Some(&mut process.watchers)
+            }
+            Self::Thread(thread) => {
+                let [thread] = thread.as_mut();
+                Some(&mut thread.watchers)
+            }
+            Self::Channel(endpoint) => Some(endpoint.watchers()),
+            Self::NetDevice(watchers) => Some(watchers),
+            Self::Console
+            | Self::KernelTask
+            | Self::Heap
+            | Self::AddressSpace(_)
+            | Self::Memory(_)
+            | Self::File(_)
+            | Self::Directory(_)
+            | Self::WaitSet(_)
+            | Self::DevicesRoot
+            | Self::Device(_) => None,
+        }
     }
 
     /// The channel endpoint.
@@ -373,6 +413,9 @@ pub(crate) struct Process {
     pub label: u64,
     /// Threads that wait until it is settled, or until it is gone.
     pub waiters: ThreadSet,
+    pub watchers: Watchers,
+    /// Entries that its wait sets have room for.
+    pub set_entries: u16,
     /// One of its threads has waited in a console `read`, and it still has a
     /// handle to read the console with.
     pub reads_console: bool,
@@ -420,6 +463,7 @@ pub(crate) struct Thread {
     pub label: u64,
     /// Threads that wait for its end.
     pub waiters: ThreadSet,
+    pub watchers: Watchers,
     /// The `channel_call` it is in, once the request is queued. The replying
     /// thread finds it through the entry at the endpoint. The thread itself takes
     /// it back on every way out of the call, so a stopped thread has none.
@@ -484,7 +528,7 @@ pub(crate) fn register_net_device() -> Result<Handle, AxiomError> {
     }
     let handle = register(
         &mut OBJECTS.lock(),
-        Object::NetDevice,
+        Object::NetDevice(Watchers::EMPTY),
         Rights::READ | Rights::WRITE | Rights::DUPLICATE | Rights::TRANSFER,
     )?;
     Ok(*NET_DEVICE.call_once(|| handle))
@@ -709,9 +753,30 @@ pub(crate) fn drop_reference(arena: &mut ObjectArena, id: ObjectId) {
     }
 }
 
+/// Takes a handle out of the table of the process `owner`, or of the kernel if
+/// there is none, and with it the entries of wait sets that name it (W2). The
+/// caller gets the reference. Every handle that a call or a teardown takes out
+/// passes here. One that only undoes an insert has no entries.
+///
+/// # Errors
+///
+/// `InvalidHandle` if the handle is stale.
+pub(crate) fn take_handle(
+    arena: &mut ObjectArena,
+    handles: &mut HandleTable<ObjectId>,
+    (handle, owner): (Handle, Option<ObjectId>),
+) -> Result<HandleRef, AxiomError> {
+    let (_, rights, id) = handles.resolve(handle)?;
+    handles.close(handle)?;
+    if let Some(owner) = owner {
+        wait_set::forget(arena, owner, (handle, id));
+    }
+    Ok(HandleRef::new(id, rights))
+}
+
 /// Closes a table entry, withdraws its rights, and drops its reference, all in
-/// one hold. `dropper` is the process whose call or teardown this is, or `None`
-/// for the kernel. The caller finishes the rest after the hold.
+/// one hold. `owner` is the process that has the table, or `None` for the kernel. The
+/// caller finishes the rest after the hold.
 ///
 /// # Errors
 ///
@@ -724,11 +789,10 @@ pub(crate) fn close_handle(
     arena: &mut ObjectArena,
     handles: &mut HandleTable<ObjectId>,
     handle: Handle,
-    dropper: Option<ObjectId>,
+    owner: Option<ObjectId>,
 ) -> Result<Released, AxiomError> {
-    let (_, rights, id) = handles.resolve(handle)?;
-    handles.close(handle)?;
-    Ok(release_in(arena, HandleRef::new(id, rights), dropper))
+    let reference = take_handle(arena, handles, (handle, owner))?;
+    Ok(release_in(arena, reference, owner))
 }
 
 /// Closes a handle in the kernel's table. If it was the last handle to a
@@ -740,10 +804,18 @@ pub(crate) fn close_handle(
 /// `InvalidHandle` if the handle is stale.
 pub(crate) fn close_kernel_handle(handle: Handle) -> Result<(), AxiomError> {
     let released = with_objects(|arena, handles| close_handle(arena, handles, handle, None))?;
-    if let Some(process) = released.finish() {
+    if let Some(Ending::Process(process)) = released.finish() {
         reaper::drive_until_gone(process);
     }
     Ok(())
+}
+
+/// What lost its last handle and is not gone yet. The reaper sees to its end.
+#[derive(Clone, Copy)]
+pub(crate) enum Ending {
+    Process(ObjectId),
+    /// A wait set, which is on the list of the closed ones.
+    WaitSet(ObjectId),
 }
 
 /// What a released reference kept alive. It is destroyed after the hold (O3).
@@ -751,23 +823,23 @@ pub(crate) fn close_kernel_handle(handle: Handle) -> Result<(), AxiomError> {
 pub(crate) struct Released {
     object: Option<Object>,
     queue: Option<NativeQueue>,
-    process: Option<ObjectId>,
+    ending: Option<Ending>,
 }
 
 impl Released {
     pub(super) const NOTHING: Self = Self {
         object: None,
         queue: None,
-        process: None,
+        ending: None,
     };
 
     /// Destroys the object and the messages, and what only they kept alive.
-    /// Returns the process that lost its last handle here and is not gone yet, if
-    /// there is one. The reaper destroys it.
-    pub(crate) fn finish(self) -> Option<ObjectId> {
-        let process = self.process;
+    /// Returns what lost its last handle here and is not gone yet, if there is
+    /// such an object.
+    pub(crate) fn finish(self) -> Option<Ending> {
+        let ending = self.ending;
         self.destroy(None);
-        process
+        ending
     }
 
     /// The same for a step in the teardown of the process `ending`. A process whose
@@ -794,9 +866,16 @@ pub(crate) fn release_in(
         .get(id)
         .is_ok_and(|object| object.as_process().is_ok())
     {
-        let process = reaper::drop_handle(arena, id, dropper).then_some(id);
+        let process = reaper::drop_handle(arena, id, dropper).then_some(Ending::Process(id));
         return Released {
-            process,
+            ending: process,
+            ..Released::NOTHING
+        };
+    }
+
+    if wait_set::drop_last_handle(arena, id) {
+        return Released {
+            ending: Some(Ending::WaitSet(id)),
             ..Released::NOTHING
         };
     }
@@ -811,17 +890,32 @@ pub(crate) fn release_in(
 }
 
 fn release_object(arena: &mut ObjectArena, id: ObjectId, queue: Option<NativeQueue>) -> Released {
-    let object = arena.release(id).unwrap_or_else(|error| {
+    let mut object = arena.release(id).unwrap_or_else(|error| {
         console::write_fmt(format_args!(
             "objects: release of {id:?} failed: {error:?}\n"
         ));
         None
     });
+    if let Some(watchers) = object.as_mut().and_then(Object::watchers) {
+        assert_unwatched(watchers);
+    }
     Released {
         object,
         queue,
-        process: None,
+        ending: None,
     }
+}
+
+/// Checks that no entry of a wait set names an object that is gone.
+///
+/// # Panics
+///
+/// If one does (W2).
+fn assert_unwatched(watchers: &Watchers) {
+    assert!(
+        watchers.is_empty(),
+        "an entry of a wait set outlives its handle (W2)"
+    );
 }
 
 /// Drops a queue detached from a surviving endpoint. Its references have
@@ -841,8 +935,8 @@ pub(crate) fn release(ids: &[ObjectId]) {
 }
 
 /// Drops a reference that a handle or a message held, outside a table.
-/// Returns the process that lost its last handle.
-pub(crate) fn release_handle(reference: HandleRef) -> Option<ObjectId> {
+/// Returns what lost its last handle.
+pub(crate) fn release_handle(reference: HandleRef) -> Option<Ending> {
     with_objects(|arena, _| release_in(arena, reference, None)).finish()
 }
 
@@ -919,6 +1013,7 @@ pub(super) fn release_mapped(object: ObjectId) {
 fn finalize(object: Object, release: impl FnMut(HandleRef)) {
     match object {
         Object::Process(_) => panic!("a process was destroyed outside the reaper"),
+        Object::WaitSet(_) => panic!("a wait set was destroyed before its entries (W2)"),
         Object::AddressSpace(space) => space.destroy(),
         // No mapping is left, because each owns a reference (F2).
         Object::Memory(memory) => drop(memory),
@@ -941,7 +1036,7 @@ fn finalize(object: Object, release: impl FnMut(HandleRef)) {
         | Object::Console
         | Object::KernelTask
         | Object::Heap
-        | Object::NetDevice
+        | Object::NetDevice(_)
         | Object::DevicesRoot
         | Object::Device(_) => {}
     }

@@ -1,5 +1,102 @@
 # Axiom status
 
+## M37 waits and clocks, step 6
+
+Complete. A thread can wait for many objects at once with a wait set. `wait_set_create`,
+`wait_set_add`, `wait_set_change`, `wait_set_remove`, and `wait_set_wait` have the numbers 102 to 106,
+and the object kind is 24. Channels, processes, threads, and the network device can be in a set. A
+program adds an entry for a handle with the conditions that it wants and a key of its own. A wait
+returns up to 64 events, each with the key, the entry number, and the conditions that hold now.
+
+The cost of a wait does not grow with the set, because a wait looks only at entries for which something
+has happened. An entry goes with its handle. A closed set gives up its entries in groups of 64, and
+`close` returns after the last one. The ABI version is 1.12.
+
+Changed files:
+
+- `kernel/wait-set/` is a new crate. It has the entries of a set, the ready list, and the list of
+  entries at each object, without `unsafe` code.
+- `kernel/src/objects/wait_set.rs` is new and has the object, the limits, and the end of a set.
+  `kernel/src/objects/conditions.rs` is new too. It has the one table of conditions, which was in
+  `syscall/object_wait.rs`, and the one call that tells threads and sets about a change.
+- `kernel/src/syscall/wait_set.rs` has the five calls. `handles.rs`, `ipc.rs`, `messages.rs`,
+  `message_call.rs`, `user_memory.rs`, and `object_wait.rs` there, `kernel/src/ipc/mod.rs`,
+  `kernel/src/process/mod.rs`, `kernel/src/objects/`, and `kernel/src/scheduler/` follow.
+- `protocols/kernel-abi/` has the numbers, the two records, and the limits. `runtime/native/` has the
+  type `WaitSet` with `Interest`, `WaitEntry`, and `Event`.
+- `kernel/src/tests/waitset/` and the program `tests/kernel/threadtest/src/bin/sets.rs` are new.
+  `tools/build-image.sh` packs the program, `tools/test-serial.sh` has the case, and
+  `tools/check-layout.sh` knows the crate.
+- ADR 0046, ADR 0060, ADR 0061, the invariants with W2 to W4, the architecture, the design, the
+  development guide, and the README follow the change.
+
+Decisions:
+
+- The closed sets form a list that is linked through them, in the order in which they were closed. The
+  hold that drops the last handle puts the set at its end, and the thread that closes it takes the sets
+  apart up to its own. So sets that are closed later do not hold up a `close`. If the thread has to
+  stop, the reaper goes on before it takes the thread, so a thread that ends has nothing to hand over.
+- A device in an entry returns `Unsupported`, and `object_wait` stays the wait for it. The condition
+  timer, a deadline, and a period return `InvalidArgument`.
+- The runtime keeps the set and the handle of an entry in its `WaitEntry`. So a program cannot change an
+  entry with another handle by mistake, or use it with another set.
+- `wait_any` is unchanged, and the services still use it.
+- The set of waiting threads in an object has 32 bits instead of 64, one for each thread that can exist.
+  That made room for the list of entries, and an object still has at most 96 bytes.
+- No external dependency was added. The kernel uses the new crate `wait-set` of this repository.
+
+Measurements:
+
+- The release kernel has 1,021,744 bytes. It had 988,000 before.
+- A slot of a set has 64 bytes, and a set another 72. Twelve sets with all 8,192 entries took 525,232
+  bytes of the heap. The table of the objects takes 96 KiB instead of 104, because the smaller set of
+  waiting threads made an entry 8 bytes smaller. The heap in use after boot fell to 1,200,512 bytes in
+  the test kernel. The record of a process has 272 bytes instead of 264.
+- One message costs the same number of looks in a set with 8, 64, and 900 entries.
+- In debug, `wait_set_wait` took 5,792 bytes of kernel stack, and the other four calls 4,664 at most.
+  `channel_call` took 8,616 bytes, which is 112 more than before.
+- In release under emulation, the longest measured holds were 0.7 ms for a round of a wait, 0.2 ms for a
+  signal, 0.2 ms for a step of 64 entries, and 0.1 ms for the first hold of an end.
+
+Changed expectations:
+
+- `abi-version` reads version 1.12 in the refusals of the loader.
+- `udev-negative` has 51 checks (50 before). The new one is a wait set that refuses a device and the
+  devices root.
+- `futex` tries the first free call number, which is now 107.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p abi -p wait-set -p object-arena` passed 120 tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases`
+  and all kernel test features together. Clippy passed for the programs on their own target and for the
+  ARM64 kernel.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
+  `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and
+  `tools/check-programs.sh` passed.
+- These cases passed in debug: `waitset`, `msg`, `msg-negative`, `msg-call`, `shm`, `shm-negative`,
+  `stop`, `delegate-end`, `last-close`, `limits`, `threads`, `threads-negative`, `thread-program`,
+  `futex`, `services`, `netd`, `net`, `shell`, `udev-reset`, `udev-negative`, `user-copy`, and
+  `abi-version`. `waitset`, `stop`, and `delegate-end` passed in release.
+- `waitset` failed once in a late run, because its program expected a message from a client that was
+  done and whose sender was gone. The program now takes such a client out of its set. The case then passed in
+  seven debug runs and one release run.
+- 84 mistakes, each made alone in a copy, all failed a check. 83 of them failed `waitset`. One, a signal
+  that reaches a closed set, failed only the host tests.
+- The order of the closed sets and the checks that came with it have 19 mistakes of their own. All failed
+  `waitset`.
+- The full suites are left to the hosted CI.
+
+Limits:
+
+- Timers, interrupts, and devices cannot be in a set yet. `netd` and `wcd` do not use sets yet.
+- Without jobs, four programs can take the 8,192 entries that all programs have together.
+- The limit of 128 entries for one object follows from the limit of 32 address spaces. An ended process
+  keeps its own until its sets are taken apart.
+- That no wake is lost on several CPUs comes from reading the code. One CPU ran.
+
+The next step, timers in wait sets, has not started.
+
 ## M42 exceptions and foreign execution, design
 
 Complete. ADR 0050 now has all that is needed to build fault handlers in user space and processes whose

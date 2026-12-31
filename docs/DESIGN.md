@@ -662,8 +662,15 @@ the received handles.
 `object_wait` waits for conditions of one object until a deadline: a message,
 room, or the loss of a new channel's reader, and the end of a process, of a
 thread, or of the reset of a device. It returns the watched conditions that
-hold. They are hints, so a later send can still find the queue full. No call
-waits for room on one channel and for a message on another one yet.
+hold. They are hints, so a later send can still find the queue full.
+
+A wait set waits for many objects at once, so a service can wait for room on
+one channel and for messages on others. A program adds an entry for each handle
+with the conditions and a key, and each wait returns up to 64 events. An event
+is reported for as long as its condition holds, or once until the program arms
+the entry again, which threads that share a set need. The cost of a wait does
+not grow with the number of entries. An entry goes with its handle.
+[Wait sets](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#wait-sets)
 
 ABI 1.6 adds `channel_call` for request and reply protocols. The kernel
 reserves reply memory and handle slots before it queues the request.

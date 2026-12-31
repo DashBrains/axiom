@@ -58,7 +58,8 @@ static ROUNDS: AtomicUsize = AtomicUsize::new(0);
     feature = "test-msg",
     feature = "test-msg-call",
     feature = "test-threads",
-    feature = "test-udev-reset"
+    feature = "test-udev-reset",
+    feature = "test-waitset"
 ))]
 pub(super) fn rounds() -> usize {
     ROUNDS.load(Ordering::Relaxed)
@@ -193,7 +194,8 @@ impl Space {
         feature = "test-msg-negative",
         feature = "test-msg-call",
         feature = "test-threads-negative",
-        feature = "test-udev-negative"
+        feature = "test-udev-negative",
+        feature = "test-waitset"
     ))]
     pub(super) fn refuse(self) {
         with_objects(|arena, _| {
@@ -296,7 +298,8 @@ pub(super) fn turns_until(mut done: impl FnMut() -> bool) -> bool {
     feature = "test-threads",
     feature = "test-threads-negative",
     feature = "test-udev-negative",
-    feature = "test-udev-reset"
+    feature = "test-udev-reset",
+    feature = "test-waitset"
 ))]
 pub(super) fn settles(mut done: impl FnMut() -> bool) -> bool {
     let end = clock::ticks() + PATIENCE_TICKS;
@@ -326,7 +329,11 @@ pub(super) fn exit_beside(id: ObjectId, code: u64) {
 }
 
 /// Drops a handle of a process as a call of its own does, without the wait.
-#[cfg(any(feature = "test-delegate-end", feature = "test-last-close"))]
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-last-close",
+    feature = "test-waitset"
+))]
 pub(super) fn drop_handle(id: ObjectId, handle: abi::Handle) {
     let released = with_objects(|arena, _| {
         process::with_handles_taken(arena, id, |arena, handles| {
@@ -369,12 +376,16 @@ pub(super) fn registrations() -> u32 {
                 }
                 Object::Device(device) => device.waiters.len(),
                 Object::Memory(memory) => memory.word_waiters.len(),
+                Object::WaitSet(set) => {
+                    let [set] = set.as_ref();
+                    set.waiters.len()
+                }
                 Object::Console
                 | Object::KernelTask
                 | Object::Heap
                 | Object::File(_)
                 | Object::Directory(_)
-                | Object::NetDevice
+                | Object::NetDevice(_)
                 | Object::DevicesRoot => 0,
             })
             .sum()
@@ -420,7 +431,8 @@ pub(super) fn page_waits() -> usize {
     feature = "test-mem-program",
     feature = "test-stop",
     feature = "test-threads-negative",
-    feature = "test-udev-negative"
+    feature = "test-udev-negative",
+    feature = "test-waitset"
 ))]
 pub(super) struct Fillers {
     handles: alloc::vec::Vec<abi::Handle>,
@@ -432,7 +444,8 @@ pub(super) struct Fillers {
     feature = "test-mem-program",
     feature = "test-stop",
     feature = "test-threads-negative",
-    feature = "test-udev-negative"
+    feature = "test-udev-negative",
+    feature = "test-waitset"
 ))]
 impl Fillers {
     /// Takes every free place.
@@ -440,7 +453,8 @@ impl Fillers {
         feature = "test-limits",
         feature = "test-stop",
         feature = "test-threads-negative",
-        feature = "test-udev-negative"
+        feature = "test-udev-negative",
+        feature = "test-waitset"
     ))]
     pub(super) fn new() -> Self {
         Self::leaving(0)
@@ -471,7 +485,8 @@ impl Fillers {
     feature = "test-mem-program",
     feature = "test-stop",
     feature = "test-threads-negative",
-    feature = "test-udev-negative"
+    feature = "test-udev-negative",
+    feature = "test-waitset"
 ))]
 impl Drop for Fillers {
     fn drop(&mut self) {

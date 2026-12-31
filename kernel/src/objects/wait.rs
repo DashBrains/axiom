@@ -84,6 +84,8 @@ pub(crate) enum Event {
     Thread,
     /// The reset of a device ended.
     Device,
+    /// An entry of a wait set became ready.
+    Set,
     /// A wake for a word, or the end of its mapping. The address space of the
     /// thread has it, and also the memory object if others can wake the thread.
     Word,
@@ -211,6 +213,7 @@ impl Wait {
                 | Block::Process { .. }
                 | Block::Thread { .. }
                 | Block::Device { .. }
+                | Block::Set { .. }
                 | Block::Word { .. },
             )
             | None => None,
@@ -245,7 +248,19 @@ pub(super) fn waiters(
             Some(&mut thread.waiters)
         }
         (Object::Device(device), Event::Device) => Some(&mut device.waiters),
+        (Object::WaitSet(set), Event::Set) => {
+            let [set] = set.as_mut();
+            Some(&mut set.waiters)
+        }
         _ => None,
+    }
+}
+
+/// Wakes the threads that wait for `event` at `object`. Each registers again if it
+/// has to go on.
+pub(super) fn wake(arena: &mut ObjectArena, (object, event): (ObjectId, Event)) {
+    if let Some(waiters) = waiters(arena, object, event) {
+        scheduler::wake(core::mem::take(waiters));
     }
 }
 

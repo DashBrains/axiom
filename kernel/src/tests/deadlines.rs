@@ -17,7 +17,8 @@ use crate::scheduler::clock;
     feature = "test-stop",
     feature = "test-threads",
     feature = "test-udev-reset",
-    feature = "test-user-copy"
+    feature = "test-user-copy",
+    feature = "test-waitset"
 ))]
 pub(super) const FAR: u64 = 1 << 20;
 
@@ -32,7 +33,8 @@ pub(super) fn deadline_in(ticks: u64) -> u64 {
     feature = "test-msg",
     feature = "test-msg-call",
     feature = "test-threads",
-    feature = "test-udev-reset"
+    feature = "test-udev-reset",
+    feature = "test-waitset"
 ))]
 pub(super) use calls::TimedCall;
 
@@ -41,7 +43,8 @@ pub(super) use calls::TimedCall;
     feature = "test-msg",
     feature = "test-msg-call",
     feature = "test-threads",
-    feature = "test-udev-reset"
+    feature = "test-udev-reset",
+    feature = "test-waitset"
 ))]
 #[expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 mod calls {
@@ -184,6 +187,7 @@ mod calls {
                 | Block::Process { deadline }
                 | Block::Thread { deadline }
                 | Block::Device { deadline }
+                | Block::Set { deadline }
                 | Block::Word { deadline },
             ) = scheduler::state(self.caller.slot())
             else {

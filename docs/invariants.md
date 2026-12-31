@@ -168,7 +168,7 @@ cited below.
   | 4a, 4b | `FS`, then `BLOCK`, the block driver |
   | 5 | `MEMORY` |
   | 6 | The kernel heap |
-  | 7 | The scheduler, the kernel stack slots, the reaper's list, and the locks of test kernels |
+  | 7 | The scheduler, the kernel stack slots, the lists of ended processes and of closed wait sets, and the locks of test kernels |
   | 8 | The console and the screen |
 
   - Every lock is a `synchronization::Lock`. `Lock::new` takes a `LockName`, and a name
@@ -519,7 +519,10 @@ the `abi`/`handle-table` host tests check these rules.
   a word are in ADR 0061, and `futex` checks them. `object_wait` has the other exception.
   The conditions decide which right it needs and whether the object supports them, so
   they are checked between the handle and the kind. Its table is in ADR 0061, and
-  `msg-negative`, `shm-negative`, `threads`, and `udev-negative` check it.
+  `msg-negative`, `shm-negative`, `threads`, and `udev-negative` check it. The handle in the
+  record of a wait set entry is checked in the same order, after the values of the record and,
+  for a change, after the entry itself. The table is in ADR 0061, and `waitset` checks each row
+  and which of two rows wins.
 - **U7 — A copy happens in the same hold of `OBJECTS` as its checks, and
   cannot fail.** A system call touches user memory only in rounds
   (`syscall::user_memory`).
@@ -592,7 +595,8 @@ the `abi`/`handle-table` host tests check these rules.
   record back from the thread object on every way out. That returns the reserved
   slots, the memory for the reply, and a reply that was not delivered, and it
   leaves an abandoned entry for a reply that has not come. A thread that a wake for a word has
-  chosen passes that wake on (W1). A thread never waits
+  chosen passes that wake on (W1). A thread that has closed a wait set has nothing to hand over,
+  because the set is on the list of closed ones since the hold that closed it (O7). A thread never waits
   for a sibling before it stops. Checked by the `stop`
   case, which ends a program in every kind of wait, in each phase of a
   `channel_call`, and between the groups of each change, and compares frames,
@@ -655,7 +659,7 @@ and `handles` QEMU cases check these rules.
   returns the object when its count reaches zero and bumps the slot's
   generation, so every outstanding `ObjectId` fails with `Stale`. A slot whose
   generation would wrap is retired. The arena has 1,024 slots in one allocation of
-  104 KiB, made at boot. A full arena returns `OutOfMemory`, and the refused call
+  96 KiB, made at boot. A full arena returns `OutOfMemory`, and the refused call
   leaves nothing (`limits`, `mem-negative`).
 - **O3 — Destruction happens outside the lock.** Destroyed objects leave the
   arena under `OBJECTS`, and are finalized after it is released:
@@ -668,7 +672,7 @@ and `handles` QEMU cases check these rules.
     even if other handles keep the endpoint alive (X2).
 
   A process is not destroyed this way. The reaper takes it apart in steps, and
-  each step ends with at most one release outside the lock (O7). Its record of 264
+  each step ends with at most one release outside the lock (O7). Its record of 272
   bytes and its handle table of 3 KiB lie on the kernel heap. Whoever drops the last
   reference frees them under the lock (A6). That is the reaper after its last step, or
   the last handle if it closes later. The record of a thread is there too. It goes with the
@@ -677,6 +681,10 @@ and `handles` QEMU cases check these rules.
   A file call holds its own reference to the object it works on and releases
   it after the call, also outside the lock. If the handle was closed
   meanwhile, that release destroys the object.
+
+  A wait set whose last handle goes keeps the reference of that handle until its entries
+  are out of the lists of their objects, at most 64 in each hold. The last of these holds
+  takes the set out of the arena, and its memory is freed after it (W2).
 
   A device object holds nothing, so its end has no work outside the lock. If its last
   handle goes during the reset, the reference of that handle moves to the registry
@@ -712,8 +720,8 @@ and `handles` QEMU cases check these rules.
 - **O6 — A process ends once.** `process::end` is the only way. It stores the
   first result, marks the live threads, and allocates nothing, so it works with
   every table full. Nobody sees the end before the last thread has stopped. Then the
-  peers of its channels see it first, and `wait` and `object_wait` when the process
-  is settled (O7). `process::ended` and `process::is_settled` are the one place that
+  peers of its channels see it first, and `wait`, `object_wait`, and a wait set when
+  the process is settled (O7). `process::ended` and `process::is_settled` are the one place that
   decides this. A send before the last thread has stopped is a send to a process that
   is about to end. It succeeds, and the message is dropped with the queue. The first reason to stop stays with each
   thread. `process::end` also stops the created threads. A process whose last
@@ -722,10 +730,11 @@ and `handles` QEMU cases check these rules.
   off their processes, and takes a process apart when its last thread has stopped
   (`objects::reaper`). A process without a live thread starts there at once. Handles
   to the process change nothing about this.
-  - The steps have one order. One hold withdraws the rights of all new channel ends
-    and wakes nobody. Then each step tells those who watch one end and closes its
-    handle. If the handle had `READ`, the same step empties the queue, and no other
-    handle to that end can take it before (X2). Then the other handles close, one in each step,
+  - The steps have one order. One hold withdraws the rights of all new channel ends,
+    closes the wait sets of the process, and wakes nobody. Then the sets give up their
+    entries, at most 64 in each step. Then each step tells those who watch one end and
+    closes its handle. If the handle had `READ`, the same step empties the queue, and no
+    other handle to that end can take it before (X2). Then the other handles close, one in each step,
     and the claim to the console goes with the last one that can read it. Then the
     address space goes, and with it the mappings and page tables. Then the process is
     settled, and those who wait for it wake.
@@ -736,13 +745,18 @@ and `handles` QEMU cases check these rules.
   - It releases at most one reference in each step. It allocates nothing and
     needs no free slot of any table. Its lists are the tables themselves and a link
     in each process, so it needs no array that grows with them.
+  - A `close` takes the closed wait sets apart up to its own one. Each later one has a
+    `close` of its own, or the reaper takes it if that thread has to stop.
+  - A closed wait set comes before a stopped thread, and a stopped thread before an
+    ended process. So the entries of a set are out before the thread that closed it is
+    taken off its process.
   - It looks at the tick between two steps, and lets user threads run after each
     tick. These steps can take longer than a tick: the last close of a file that
     has to be written, and the release of an address space or of a large memory
     object, which frees every page.
   - No handle of a process closes, and no right is withdrawn, before its last thread
-    has stopped (ADR 0046, ADR 0063). Whoever looks at a channel after the one hold,
-    or starts to wait there, sees the loss at once.
+    has stopped, and the end closes none of its sets before that (ADR 0046, ADR 0063). Whoever
+    looks at a channel after the one hold, or starts to wait there, sees the loss at once.
   - A `close` of the last handle to a process returns when that process is gone,
     with each process whose last handle went with it. Then their slots, objects,
     frames, pins, and channel ends are free. A failed `spawn` waits in the same
@@ -755,8 +769,8 @@ and `handles` QEMU cases check these rules.
   - After these steps, each turn gives every device that is due one short step of its
     reset (D10). So a slow device does not hold up the end of a process, and `close`
     does not wait for a device.
-  - Checked by the `delegate-end`, `last-close`, and `stop` cases, and beside a device
-    by `udev-reset`.
+  - Checked by the `delegate-end`, `last-close`, and `stop` cases, beside a device
+    by `udev-reset`, and with wait sets by `waitset`.
 - **O8. A thread takes a slot until it has stopped, and an object while it is
   named.** At most 32 user threads exist, and 16 in one process
   (`KERNEL_STACK_SLOTS`, `PROCESS_THREADS`). Created and live ones count, and those
@@ -915,7 +929,7 @@ rules.
     tick has come. The scheduler looks at all three whenever it chooses the next
     thread, so an event between the check and the park is kept.
   - The deadline of `channel_call`, `object_wait`, `thread_wait`,
-    `device_wait`, and `atomic_wait` is a time of the monotonic clock in nanoseconds.
+    `device_wait`, `atomic_wait`, and `wait_set_wait` is a time of the monotonic clock in nanoseconds.
     The call rounds it up to a tick once, before its first round, and later rounds use that
     tick. So no wait ends before its deadline by the clock, and a repeated call
     ends when the first one would have. It has passed when the clock is at or above
@@ -924,7 +938,10 @@ rules.
   - A wake says only that something changed. The next round decides. The one
     exception is a wait for a word, whose wake chooses the thread (W1). So a wake
     does not end `sleep`, and `wait_any` with a network device looks at the
-    device each tick without a deadline of its own.
+    device each tick without a deadline of its own. A wait set that watches it does the
+    same.
+  - `wait_set_wait` can end a round with entries left to look at. Its thread then goes on
+    in another hold without a park, also after the deadline (W4).
   - After a wait for a page, a passed deadline ends the call, even if the wake
     came in time, because the wake does not say which page arrived. The round
     after the wait checks the handles and buffers before that (U7).
@@ -936,13 +953,14 @@ rules.
   - Checked by the `sched` case (a sleeper beside a spinner), the `input`
     case (0 switch-ins over 20 quiet ticks), the `ipc` case (0 over 10), and the
     `stop` case (registrations, early wakes, and events just before the park).
+    `waitset` does the same for sets, and counts the rounds of a thread that has nothing to do.
     The `msg-call` case checks the delivery after the deadline, and `udev-reset` the
     wait for a device with two threads, a close, and a kill. `msg-call`, `msg`,
     `threads`, `udev-reset`, and `futex` give their call every kind of deadline.
 - **S7 — Bounded structures.** 32 user threads (one per ring-0 stack, each with
   a save area of 528 bytes) plus the
   kernel thread, in fixed arrays; no scheduler path allocates. `ThreadSet`, one
-  `u64`, holds each set of slots. So the end of a mapping looks
+  `u32`, holds each set of slots. So the end of a mapping looks
   at 32 records of waits at most, and a wake for a word at 32 for each thread that it wakes.
 - **W1. A wait for a word compares and registers in one hold of `OBJECTS`, and a wake
   chooses in one hold.** (`objects::word`, `syscall::atomic`)
@@ -968,6 +986,53 @@ rules.
     wakes these threads: not a page that arrives, a change of another
     range, or a handle that goes (S6).
   - Checked by the `futex` case.
+- **W2. An entry of a wait set exists only as long as its handle.** (`objects::wait_set`,
+  the crate `wait-set`)
+  - An entry names a handle of the process that made the set, and the object behind it. It
+    has no reference. The hold that takes the handle out of the table removes the entry
+    (`objects::take_handle`): a `close`, a move in a message or a reply, and the teardown.
+    This also holds in a set that is closed and not empty yet. So the object outlives every
+    entry, and a new handle in the same slot has no entry.
+  - A set belongs to its process. Its handle has no `TRANSFER`, and no message and no grant
+    carries it.
+  - A set takes the memory for its capacity when it is made. The capacity counts, not the
+    use: 1,024 entries for one set, 2,048 for the sets of one process, and 8,192 for all of
+    them, which is 512 KiB. A process has at most 4 entries for one object. An entry number
+    is never given out twice by one set.
+  - A closed set reports nothing and takes no signal. Its room counts until its last entry
+    is out, and `close` returns after that. The closed sets are taken apart in the order in
+    which they were closed, and a `close` does not wait for a set that was closed later.
+- **W3. A change that can make a condition true reaches the entries in the same hold.**
+  - Such a change calls `objects::conditions::changed` with the object whose handle has the
+    condition. It wakes the threads that wait for the condition, and puts the entries that
+    watch it on the ready lists of their sets. One table there says for `object_wait` and
+    for sets which object has which condition, and when it holds.
+  - An add and a change look at the conditions in the hold in which they arm the entry. So
+    a condition that holds already is not missed.
+  - There are two exceptions. The end of a process tells the watchers of its new channel ends
+    in the steps after the hold that withdraws the rights, and before the process is settled
+    (O7). The end of an old channel does it when the object is destroyed. Whoever looks
+    before that sees the loss.
+  - The network device gives no signal. A set that watches it looks at it in each round, and
+    its thread parks for one tick at most.
+  - One object has at most 128 entries, 4 for each of 32 processes, and a change walks
+    all of them. An ended process whose sets are not taken apart yet is among the 32,
+    because it keeps its address space until then (O7), and only 32 of these exist.
+- **W4. A wait on a set looks only at entries on the ready list and at the network
+  device.**
+  - Each event is checked again in the hold that reports it, so no event is out of date
+    when it is written. A condition is a level: an entry stays on the list while it holds.
+    With the flag once, the report pauses the entry.
+  - The wait takes entries from the front of the list and puts the reported ones behind
+    those that were there at its start. So one call reports an entry once at most, and no
+    entry twice before each other one that was ready with it.
+  - One round looks at 128 entries at most. If it finds nothing and more are left, the call
+    goes on in another hold. A deadline that has passed ends the call only when no entry is
+    left to look at.
+  - No ready event leaves the list before all pages of the event array are there. If a page
+    cannot be supplied, the events stay.
+  - A wait looks at no entry while a range with the event array is changing (U7).
+  - W2 to W4 are checked by the `waitset` case and the host tests of `wait-set`.
 - **S8. A call belongs to its thread, and not to its process.** Several threads
   of one process can be inside calls at once. One CPU runs, and only ring 3 is
   preempted (S1). So another thread runs beside a call only where that call waits or
@@ -1294,7 +1359,8 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     loss. For old channels the last reference still determines both
     kinds of closure. An endpoint that is destroyed also wakes the threads that
     registered at itself. The kernel sets the wakes under `OBJECTS`. The
-    scheduler only reads and clears them (A6).
+    scheduler only reads and clears them (A6). A change that can make a channel readable,
+    writable, or closed reaches the entries of wait sets in the same hold (W3).
   - A channel wait rechecks handles and readiness after every wake. Close
     and move wake a wait on an invalidated handle. Reply arrival, rejection
     of an oversized reply, loss of the peer's reader or last writer, and
@@ -1320,7 +1386,7 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   counts the endpoints its queue holds and the queued messages carrying
   it. An arrived reply owns its endpoints in the same graph while delivery
   waits. Send, receipt, delivery, and discard keep both counts exact.
-- **X6 — Both readiness calls watch a bounded number of objects and lose no wake.**
+- **X6 — The readiness calls watch a bounded number of objects and lose no wake.**
   `wait_any` checks up to eight channels or network devices for receive, and
   validates all of them before it returns one. `object_wait` checks up to
   four conditions of one object (X9). The thread checks and registers in one hold
@@ -1329,7 +1395,8 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   network device at intervals of at most one tick. Neither call consumes a
   message or an exit, or reserves queue space. The deadline of `wait_any` also
   bounds a wait for the absent page of its handles (U7). `object_wait` touches no
-  user memory.
+  user memory. A wait set watches up to 1,024 objects, and a wait on it looks only at
+  those for which something has happened (W4).
 - **X7 — A boot service is reached only through its connect endpoint.**
   The kernel shell starts them (the network service only with a NIC);
   `usermode` grants the counting service's connect endpoint in slot 2 and
@@ -1353,6 +1420,8 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   - Each round looks the handle up again and checks everything again, so a close or
     a move of the handle ends the wait with `InvalidHandle`. It uses the original
     deadline.
+  - The table in `objects::conditions` says which conditions an object has, and wait sets
+    read the same one (W3).
   - For each condition the same hold finds out whether it holds, and registers where
     every change that can make it true wakes the thread. Readable is woken at the
     own end. Writable and closed are woken at the other end, which has the queue
@@ -1488,7 +1557,7 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
   - No interrupt handler touches PCI configuration space, device BARs,
     DMA, or the `BLOCK` or `NET` lock. The network device is polled when it is used,
     and a thread
-    waiting on it re-polls every tick (`wait_any`).
+    waiting on it re-polls every tick (`wait_any`, and a wait set with an entry for it).
   - Device configuration needs the `PCI` lock, which serializes the
     address/data port pair.
 - **D5 — The boot disk is never written.**
@@ -1516,7 +1585,7 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     frame is overwritten; while all 16 hold frames the device keeps or
     drops new ones. A send with all 16 transmit buffers in flight is
     `Busy`.
-  - `NET` comes after `OBJECTS` (readiness in `wait_any`), never before.
+  - `NET` comes after `OBJECTS` (readiness in `wait_any` and in a wait set), never before.
 - **D7 — The wall clock is a strict reading or nothing (M24, ADR 0028,
   ADR 0061).**
   - The CMOS clock is read once at boot: two readings in a row, each

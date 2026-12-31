@@ -32,14 +32,15 @@
 //!
 //! Nothing here allocates or needs a free slot of any table.
 
+use abi::conditions::Conditions;
 use abi::{ObjectKind, Rights};
 use alloc::boxed::Box;
 use handle_table::Access;
 use object_arena::ObjectId;
 
 use super::{
-    HandleRef, Object, ObjectArena, Process, ProcessState, Released, arena_error, device,
-    drop_reference, release_in, release_object, with_objects,
+    HandleRef, Object, ObjectArena, Process, ProcessState, Released, arena_error, assert_unwatched,
+    conditions, device, drop_reference, release_in, release_object, wait_set, with_objects,
 };
 use crate::ipc::{self, Endpoint};
 use crate::process::usermode;
@@ -54,9 +55,12 @@ pub(crate) enum Stage {
     /// It has not ended, or one of its threads is still live.
     #[default]
     Threads,
-    /// Takes the rights of all its new channel ends away, in one hold. Whoever looks
-    /// from then on sees the loss.
+    /// Closes its wait sets and takes the rights of all its new channel ends away, in
+    /// one hold. Whoever looks from then on sees the loss.
     Rights,
+    /// Takes some entries of one of its wait sets out of the lists of their objects.
+    /// So none is left when the handles go.
+    Sets { next: usize },
     /// Tells those who watch one of these ends, and closes the handle.
     Signals { next: usize },
     /// Closes one of the other handles.
@@ -114,7 +118,7 @@ static WORK: Lock<Work> = Lock::new(
 /// Whether the reaper or a device has a step to do.
 pub(crate) fn has_work() -> bool {
     let has_teardown = WORK.lock().first.is_some();
-    has_teardown || scheduler::has_stopped_thread() || device::has_work()
+    has_teardown || wait_set::has_work() || scheduler::has_stopped_thread() || device::has_work()
 }
 
 /// Runs steps until none is left, or until the tick count has changed between
@@ -133,7 +137,8 @@ pub(crate) fn run() {
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-limits",
-    feature = "test-stop"
+    feature = "test-stop",
+    feature = "test-waitset"
 ))]
 pub(crate) fn run_one_step() {
     step();
@@ -153,9 +158,15 @@ pub(crate) fn drive_until_gone(id: ObjectId) {
     }
 }
 
-/// One step: takes one stopped thread, or else gives one ended process its turn.
-/// Returns whether there was something to do.
+/// One step: goes on with a closed wait set, or else takes one stopped thread, or
+/// else gives one ended process its turn. The sets come first, because the thread
+/// that has closed one can be the last of its process. Returns whether there was
+/// something to do.
 fn step() -> bool {
+    if let Some(remains) = with_objects(|arena, _| wait_set::step(arena)) {
+        drop(remains);
+        return true;
+    }
     if with_objects(|arena, _| reap_thread(arena)) {
         return true;
     }
@@ -220,9 +231,10 @@ fn tear_down(arena: &mut ObjectArena) -> Option<(ObjectId, Released)> {
     let (part, next) = match process(arena, id).teardown.stage {
         Stage::Threads | Stage::Left => panic!("a process on the list is not the reaper's (O7)"),
         Stage::Rights => {
-            withdraw_channels(arena, id);
-            (Released::NOTHING, Stage::Signals { next: 0 })
+            withdraw(arena, id);
+            (Released::NOTHING, Stage::Sets { next: 0 })
         }
+        Stage::Sets { next } => empty_set(arena, id, next),
         Stage::Signals { next } => release_channel(arena, id, next),
         Stage::Handles { next } => release_handle(arena, id, next),
         Stage::Memory => {
@@ -249,18 +261,27 @@ fn tear_down(arena: &mut ObjectArena) -> Option<(ObjectId, Released)> {
     Some((id, part))
 }
 
-/// The first handle to a new channel end in the table of the process `id`, from
-/// the slot `start` on: its slot, its rights, and the end.
-fn next_channel(
+/// Whether an object is an end of a new channel.
+fn is_new_end(object: &Object) -> bool {
+    object.as_channel().is_ok_and(Endpoint::is_native)
+}
+
+const fn is_wait_set(object: &Object) -> bool {
+    matches!(object, Object::WaitSet(_))
+}
+
+/// The first handle to a wanted object in the table of the process `id`, from the
+/// slot `start` on: its slot, its rights, and the object.
+fn next_handle(
     arena: &mut ObjectArena,
-    id: ObjectId,
-    start: usize,
+    (id, start): (ObjectId, usize),
+    is_wanted: impl Fn(&Object) -> bool,
 ) -> Option<(usize, Rights, ObjectId)> {
     let mut start = start;
     loop {
         let (handle, access, object) = process(arena, id).handles.next_from(start)?;
         let slot = usize::from(handle.index());
-        if ipc::endpoint(arena, object).is_some_and(Endpoint::is_native) {
+        if arena.get(object).is_ok_and(&is_wanted) {
             return Some((slot, access.rights, object));
         }
         start = slot + 1;
@@ -268,20 +289,38 @@ fn next_channel(
 }
 
 /// Withdraws the rights of every handle to a new channel end in the table of the
-/// process `id`. It wakes nobody, so the hold depends only on the table.
-fn withdraw_channels(arena: &mut ObjectArena, id: ObjectId) {
+/// process `id`, and closes its wait sets. It wakes nobody and walks no list, so the
+/// hold depends only on the table.
+fn withdraw(arena: &mut ObjectArena, id: ObjectId) {
     let mut start = 0;
-    while let Some((slot, rights, end)) = next_channel(arena, id, start) {
-        ipc::withdraw_rights(arena, end, rights);
+    let is_wanted = |object: &Object| is_new_end(object) || is_wait_set(object);
+    while let Some((slot, rights, object)) = next_handle(arena, (id, start), is_wanted) {
+        if ipc::endpoint(arena, object).is_some() {
+            ipc::withdraw_rights(arena, object, rights);
+        } else {
+            wait_set::close(arena, object);
+        }
         start = slot + 1;
     }
+}
+
+/// Takes entries out of the next wait set. If none is left, this step is already the
+/// first one of the next stage.
+fn empty_set(arena: &mut ObjectArena, id: ObjectId, next: usize) -> (Released, Stage) {
+    let Some((slot, _, set)) = next_handle(arena, (id, next), is_wait_set) else {
+        return release_channel(arena, id, 0);
+    };
+
+    let is_empty = wait_set::take_apart(arena, set);
+    let next = slot + usize::from(is_empty);
+    (Released::NOTHING, Stage::Sets { next })
 }
 
 /// Tells the watchers of the next channel end that it has lost the rights of this
 /// process, and closes the handle, with the messages that nobody can receive any
 /// more. The rights are gone already, so nothing here may withdraw them again.
 fn release_channel(arena: &mut ObjectArena, id: ObjectId, next: usize) -> (Released, Stage) {
-    let Some((slot, rights, end)) = next_channel(arena, id, next) else {
+    let Some((slot, rights, end)) = next_handle(arena, (id, next), is_new_end) else {
         return (Released::NOTHING, Stage::Handles { next: 0 });
     };
 
@@ -322,12 +361,11 @@ fn close_from(
 /// Settles the process `id`, which has given everything back, and tells those who
 /// wait for that.
 fn settle(arena: &mut ObjectArena, id: ObjectId) {
-    let process = process(arena, id);
-    process.teardown.stage = Stage::Settled;
-    scheduler::wake(core::mem::take(&mut process.waiters));
+    process(arena, id).teardown.stage = Stage::Settled;
+    conditions::changed(arena, id, Conditions::SETTLED);
 
     // Otherwise the last of the dropped processes puts this one on the list again.
-    if process.teardown.drops == 0 {
+    if process(arena, id).teardown.drops == 0 {
         leave(arena, id);
     }
 }
@@ -349,6 +387,7 @@ fn release_settled(arena: &mut ObjectArena, id: ObjectId) {
         Ok(Some(_)) | Err(_) => panic!("a settled process is not in its place (O7)"),
     };
     let [gone] = gone.as_ref();
+    assert_unwatched(&gone.watchers);
     scheduler::wake(gone.waiters);
 
     if let Some(dropper) = gone.teardown.dropped_by {

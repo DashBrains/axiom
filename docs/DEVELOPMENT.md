@@ -388,6 +388,7 @@ These notes cover the implementation through 0.7.0. The
   | Path | Bytes |
   | --- | --- |
   | `spawn` | 11,528 |
+  | `channel_call` without a file in a queue | 8,616 |
   | `channel_call` that moves a reader, with a changed file on the FAT32 volume in its queue, or gives back a reply with one | 8,600 |
   | `open` that creates a file on the FAT32 volume | 8,408 |
   | `map` | 8,176 |
@@ -395,16 +396,19 @@ These notes cover the implementation through 0.7.0. The
   | `rename` on the FAT32 volume, into a directory that has to grow | 7,960 |
   | `protect` | 7,456 |
   | `write` | 7,032 |
-  | `close` that writes a changed file to the FAT32 volume | 6,952 |
+  | `close` that writes a changed file to the FAT32 volume | 7,016 |
   | `channel_create` | 6,856 |
   | `mkdir` on the FAT32 volume | 6,712 |
   | `read` | 6,504 |
   | `channel_receive` | 6,152 |
-  | `close` of the last handle to a process | 5,112 |
-  | `object_wait` | 4,928 |
+  | `wait_set_wait` | 5,792 |
+  | `close` in every other case, such as the last handle to a process or a wait set | 5,352 |
   | `atomic_wake` | 4,728 |
+  | `wait_set_add` and `wait_set_change` | 4,664 |
   | `thread_start` | 4,616 |
   | `thread_create` | 4,552 |
+  | `object_wait` | 4,496 |
+  | `wait_set_create` | 4,408 |
   | `atomic_wait` | 4,376 |
   | `thread_wait` | 4,344 |
   | `sync` of the FAT32 volume | 3,136 |
@@ -672,7 +676,7 @@ These notes cover the implementation through 0.7.0. The
   process can wait beside each other. `turns_until` runs user threads until a state
   is reached. Use it instead of a count of turns.
 - The feature `thread-hooks` adds to `user-page-hooks` what `stop`, `last-close`,
-  `delegate-end`, `fault-wait`, `threads`, `threads-negative`, and `futex` need. `exit_beside` ends a process in the exact
+  `delegate-end`, `fault-wait`, `threads`, `threads-negative`, `futex`, and `waitset` need. `exit_beside` ends a process in the exact
   round that a test names. A second thread cannot do that, because it runs only when
   the first one has given up the CPU. A hook after a round is the point between the
   check and the park. `turn` gives user threads one turn and the reaper none, which shows what
@@ -701,14 +705,20 @@ These notes cover the implementation through 0.7.0. The
   fixture sends a notification from inside the mutex wake stub before unlock
   returns. The detached jobs use observation handles to check exact thread stops
   and compare resource counts while the program is still live.
-- `mem-program`, `thread-program`, `tls`, and the last group of `futex` drive ordinary programs through
+- `mem-program`, `thread-program`, `tls`, and a group of `futex` and of `waitset` drive ordinary programs through
   `kernel/src/tests/job_program.rs`. The program does one job for each message and
-  replies `ok` or what went wrong. `tests/kernel/threadtest` builds four programs, and
+  replies `ok` or what went wrong. `tests/kernel/threadtest` builds five programs, and
   `tools/build-image.sh` packs each one only into the image of its case. If a
   program ends without a reply, its end of the channel closes in the teardown, and the
   harness gets `PeerClosed`, although it keeps the handle to the program. The variables of
   `tls-pages` have a size that is no multiple of their alignment. Keep it so, because
   the other two programs also pass with a block that starts at the wrong offset.
+- `waitset` drives the calls through proxies in `kernel/src/tests/waitset/`. It counts the looks
+  that a wait takes with a hook in `syscall/wait_set.rs`, so a scan of the whole set fails without
+  a time limit. It runs the reaper one step at a time to see how many entries each hold takes out.
+  Its hooks between two rounds must not allocate while they hold a lock of a test kernel, because
+  the heap has a lower rank. Its last group fills the limit of all sets, so a set that an earlier
+  group left behind fails it.
 - `shm` sends one counted length and a read-only memory grant to the real
   `wcd` program. The test fills the object through the writer's mapping.
   It also parks two senders on one full queue and drains one slot, which

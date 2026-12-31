@@ -91,8 +91,8 @@ checks a condition and registers the thread in one hold of the object lock. The
 reaper in `objects::reaper` runs on the kernel thread. It frees the stacks of
 stopped threads. When the last thread of a process has stopped, the reaper takes the
 process apart, whether handles to it exist or not. First every channel end loses the
-rights of the process, in one hold. Then each step tells those who watch one end, or closes one
-other handle. The address space goes last, and then the process is settled and `wait` returns.
+rights of the process, in one hold. Then its wait sets give up their entries. Then each step
+tells those who watch one end, or closes one other handle. The address space goes last, and then the process is settled and `wait` returns.
 Ended processes get one step each in turn. A settled process keeps only its record, which holds
 its exit. [Threads](adr/0059-threads-thread-local-storage-and-vector-state.md)
 
@@ -118,7 +118,7 @@ close a handle meanwhile, and the call sees it. File calls and frame sends do th
 device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.11 can create memory objects and map, reserve,
+A program built for ABI version 1.12 can create memory objects and map, reserve,
 protect, unmap, and query ranges of its own address space. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -247,8 +247,8 @@ the root. [Device access from user space](adr/0060-device-access-from-user-space
 ABI 1.9 adds `clock_read` and `clock_info`, which need no handle. The monotonic clock is the
 tick count in nanoseconds. The wall clock is the monotonic clock plus one offset, which
 `devices/` computes from the hardware clock at boot. `ticks` and `time` read the same two
-clocks. The deadline of `channel_call`, `object_wait`, `thread_wait`, and `device_wait` is a
-time of the monotonic clock. A program that has to call again after a wake uses the same
+clocks. The deadline of `channel_call`, `object_wait`, `thread_wait`, `device_wait`, and
+`wait_set_wait` is a time of the monotonic clock. A program that has to call again after a wake uses the same
 deadline again. The kernel counts deadlines in ticks and rounds each one up once.
 [Clocks and deadlines](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#clocks)
 
@@ -270,9 +270,24 @@ channel can be readable, writable, or closed. A process, a thread, and a device 
 settled, which a process is when its handles and its memory are gone. The call returns the
 conditions that hold, takes nothing, and only says that
 another call is worth trying. It replaces `channel_wait`, whose number stays unused.
-`syscall/object_wait.rs` has one table that says when each condition holds, which right it
+`objects/conditions.rs` has one table that says when each condition holds, which right it
 needs, and where the changes that make it true wake the thread.
 [Conditions](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#conditions)
+
+ABI 1.12 adds wait sets, with which a thread waits for many objects at once. A program makes a set
+with room for up to 1,024 entries, and adds an entry for each handle that it wants to watch, with the
+conditions and a key of its own. `wait_set_wait` returns up to 64 events, each with the key, the entry
+number, and the conditions that hold now. An entry is reported by every wait while a condition holds,
+or once until the program arms it again. Channels, processes, threads, and the network device can be
+in a set. A set stays in its process.
+
+A change of an object walks through the entries that watch it, 4 at most for each process, and puts them
+on the ready lists of their sets. A wait looks only at the ready list, so its cost does not grow with the set. An
+entry goes in the hold that takes its handle out of the table. The `close` of a set takes its entries
+out in groups of 64, after those of sets that were closed before it. The reaper finishes that if the
+thread has to stop. The crate `wait-set` has
+the lists, `objects/wait_set.rs` the object, its limits, and its end, and `syscall/wait_set.rs` the
+calls. [Wait sets](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#wait-sets)
 
 `wait_any` watches up to eight read handles on channels or the network device. It takes
 ticks from now.
@@ -332,7 +347,7 @@ areas, including directories that only appear when they gain code.
 
 | Area | Allowed directories |
 | --- | --- |
-| `kernel/` | `src/`, `handle-table/`, `object-arena/`, `mapping-table/`, `message-queue/`, `cmos-rtc/`, `acpi-tables/`, `boot-handoff/`, `loader/` with `loader/core/` |
+| `kernel/` | `src/`, `handle-table/`, `object-arena/`, `wait-set/`, `mapping-table/`, `message-queue/`, `cmos-rtc/`, `acpi-tables/`, `boot-handoff/`, `loader/` with `loader/core/` |
 | `system/` | `supervisor/`, `process/`, `filesystem/`, `networking/`, `identity/`, `device-manager/`, `logging/`, `shell/`, `utilities/`, `linux/` for the Linux service |
 | `drivers/` | `storage/`, `network/`, `usb/`, `display/`, `virtio/` |
 | `runtime/` | `native/`, `targets/` for the target files of programs, `libc/`, `posix/` |
