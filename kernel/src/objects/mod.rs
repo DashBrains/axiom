@@ -46,6 +46,7 @@ pub(crate) mod device;
 pub(crate) mod interrupt_entries;
 pub(crate) mod memory_object;
 pub(crate) mod page_fault;
+pub(crate) mod ports;
 pub(crate) mod reaper;
 pub(crate) mod wait;
 pub(crate) mod wait_set;
@@ -160,6 +161,12 @@ pub(crate) enum Object {
         expect(dead_code, reason = "only test images hand it out")
     )]
     DevicesRoot,
+    /// The serial receiver, with ownership tied to an interrupt object.
+    #[cfg_attr(
+        not(feature = "test-udev-negative"),
+        expect(dead_code, reason = "only a test image hands it out")
+    )]
+    MediatedPorts,
     /// One assigned device; its state is the registry's.
     Device(Device),
     /// One interrupt of an assigned device; its count is the backend's.
@@ -184,6 +191,7 @@ impl Object {
             Self::NetDevice(_) => ObjectKind::NetDevice,
             Self::WaitSet(_) => ObjectKind::WaitSet,
             Self::DevicesRoot => ObjectKind::DevicesRoot,
+            Self::MediatedPorts => ObjectKind::MediatedPorts,
             Self::Device(_) => ObjectKind::Device,
             Self::Interrupt(_) => ObjectKind::Interrupt,
         }
@@ -344,6 +352,7 @@ impl Object {
             | Self::Channel(_)
             | Self::NetDevice(_)
             | Self::WaitSet(_)
+            | Self::MediatedPorts
             | Self::DevicesRoot
             | Self::Device(_)
             | Self::Interrupt(_) => Err(AxiomError::WrongKind),
@@ -413,6 +422,7 @@ impl Object {
             | Self::File(_)
             | Self::Directory(_)
             | Self::WaitSet(_)
+            | Self::MediatedPorts
             | Self::DevicesRoot => None,
         }
     }
@@ -467,6 +477,7 @@ pub(crate) struct Process {
     /// Its claim to the console input: one of its threads has waited in a console
     /// `read`, and it still has a handle to read the console with.
     pub input_claim: Option<InputClaim>,
+    pub(crate) ports: ports::Ranges,
     pub teardown: reaper::Teardown,
 }
 
@@ -1126,6 +1137,7 @@ fn finalize(object: Object, release: impl FnMut(HandleRef)) {
         | Object::KernelTask
         | Object::Heap
         | Object::NetDevice(_)
+        | Object::MediatedPorts
         | Object::DevicesRoot
         | Object::Device(_)
         // Its source is masked, or it is no longer the source of this object.

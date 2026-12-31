@@ -481,11 +481,13 @@ array says which interrupt object got each source last, and only the kernel lock
   longer does so and this round can still fail.
 - **Adding or removing a source** wakes the threads of the set, so that they park with the new mask.
 - **The mask has the sources of all entries, also of paused ones.** A message for a paused entry
-  costs one round that finds nothing. The handler masks the source at the second message without an
-  acknowledgment, so such rounds do not go on. In exchange a pause changes no mask. The change that arms the
+  costs one round that finds nothing. The handler masks an MSI-X source at the second message without an
+  acknowledgment. The serial source counts receive edges and has no mask. Its line stays asserted
+  while the receiver has unread input. A pause changes no mask. The change that arms the
   entry looks at the count.
 - **All bits of a round are taken before its first look,** and the entries behind them go to
-  the back of the ready list. There are at most as many as vectors for devices, 190. This move
+  the back of the ready list. The ready bits cover at most 190 message sources and the serial
+  source. This move
   does not count against the 128 looks of the round, and the look at each entry does.
 - **A bit can be old.** An acknowledgment leaves it set, and the next round then looks once and
   finds nothing.
@@ -751,7 +753,7 @@ the longest holds that this work adds. None covers a park, a page wait, or a wai
 
 | Hold | At most |
 | --- | --- |
-| A round of `wait_set_wait` | 128 looks, and 64 events with 2 KiB to copy. A timer that a look moves to the ready list, or that is reported, moves through 11 levels of the heap. Before the looks, one step onto the ready list for each interrupt that has its bit set, 190 at most. The first one also wakes the threads of the set. A look at an interrupt or a device takes `PCI` and searches the list of up to 128 functions. With 190 interrupts this is about 260,000 instructions in release, [calculated in ADR 0062](0062-several-cpus.md#a-round-with-interrupts) |
+| A round of `wait_set_wait` | 128 looks, and 64 events with 2 KiB to copy. A timer that a look moves to the ready list, or that is reported, moves through 11 levels of the heap. Before the looks, one step onto the ready list for each interrupt that has its bit set, 191 at most, including serial input. The first one also wakes the threads of the set. A look at an interrupt or a device takes `PCI` and searches the list of up to 128 functions. With 190 interrupts this is about 260,000 instructions in release, [calculated in ADR 0062](0062-several-cpus.md#a-round-with-interrupts) |
 | A change of one object, such as a send, and an add | A walk of 128 entries, and one wake of up to 32 threads |
 | A send or a call that moves 8 channel ends | For each end, a walk of its 128 entries and of the 128 of its peer. With the peer of the channel itself 2,176 entries |
 | `atomic_wake`, and the end of a mapping | 32 waiting threads |
@@ -824,7 +826,7 @@ Every case passes after each step, and each step is right without the later ones
 | 6 | Wait sets with channels, processes, threads, and the network device, and the case `waitset` | 4, 5; step 2 of ADR 0063 | new crate `kernel/wait-set/` for the lists, new `objects/wait_set.rs`, new `objects/conditions.rs`, `objects/wait.rs`, `objects/mod.rs`, `device.rs`, `reaper.rs`, `process/mod.rs`, `ipc/mod.rs`, `scheduler/`, new `syscall/wait_set.rs`, `syscall/mod.rs`, `object_wait.rs`, `handles.rs`, `ipc.rs`, `messages.rs`, `message_call.rs`, `user_memory.rs`, `protocols/kernel-abi/`, `runtime/native/`, `kernel/Cargo.toml`, new `tests/waitset/`, `tools/check-layout.sh`, `tools/build-image.sh`, `tools/test-serial.sh`, a program in `tests/kernel/threadtest/` |
 | 7 | Timers in sets with their heap of deadlines, and the case `timers` | 6 | `kernel/wait-set/`, `objects/wait_set.rs`, `syscall/wait_set.rs`, `protocols/kernel-abi/`, `runtime/native/`, `kernel/Cargo.toml`, `tools/test-serial.sh`, the test program |
 | 8 | `netd` and `wcd` move, and the runtime loses `wait_any` | 6 | `system/networking/netd/`, `system/utilities/wcd/`, `runtime/native/`, `tests/kernel/threadtest/src/floats.rs`, `kernel/Cargo.toml`, new `tests/held_service.rs`, `tests/hooks.rs`, `mod.rs`, `service_ipc.rs`, `netclient.rs`, `netd.rs`, `tcp.rs`, `dns.rs`, `services.rs`, `ipc.rs`, `shm.rs`, `tools/test-serial.sh`, `docs/` |
-| 9 | Interrupts and devices in sets, and the conditions of interrupts | 6; steps 2a and 4 of ADR 0060 | `objects/device.rs`, `objects/wait_set.rs`, `scheduler/mod.rs`, `arch/x86_64/message_interrupts.rs`, new `arch/x86_64/interrupt_signals.rs`, new `objects/interrupt_entries.rs`, `objects/conditions.rs`, `kernel/wait-set/`, `syscall/wait_set.rs`, `syscall/device.rs`, `protocols/kernel-abi/`, `runtime/native/`, and the case `udev-set`. The serial input follows with step 6 of ADR 0060. |
+| 9 | Interrupts and devices in sets, and the conditions of interrupts | 6; steps 2a and 4 of ADR 0060 | `objects/device.rs`, `objects/wait_set.rs`, `scheduler/mod.rs`, `arch/x86_64/message_interrupts.rs`, new `arch/x86_64/interrupt_signals.rs`, new `objects/interrupt_entries.rs`, `objects/conditions.rs`, `kernel/wait-set/`, `syscall/wait_set.rs`, `syscall/device.rs`, `protocols/kernel-abi/`, `runtime/native/`, and the case `udev-set`. The serial input uses this path since ABI 1.21. |
 
 Paths without a leading folder are in `kernel/src/`. The crate has no `unsafe` code and has host
 tests.

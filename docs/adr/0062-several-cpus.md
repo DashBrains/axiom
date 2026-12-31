@@ -278,7 +278,7 @@ in debug builds the locks that it holds. The APIC ID, idle stack top, and local 
 startup row. The TSS has its own table with the same index. The claims are under the scheduler lock.
 The two roots of each CPU are in one table of the crate `cpu-state`, next to the counters, because
 another CPU reads both together. The kernel uses the request counters when confirmations are added,
-and stores the open port ranges when the switch supports direct ports.
+and will store a copy of the open port ranges when secondary CPUs can schedule threads.
 
 | Item | Rule |
 | --- | --- |
@@ -621,8 +621,16 @@ the same promise. It also needs the caches to agree before copied code runs (`sy
 
 ### Direct ports
 
-The scheduler lock guards a copy of the open port ranges of each process. The holds that change the
-ranges under ADR 0060 change the copy too.
+Direct ports work on the boot CPU. Process objects hold their ranges under `OBJECTS`, and
+the switch checks a counter before it reads them. With interrupts masked, a switch across
+processes closes the old ranges before opening the next ones. A teardown erases the range in
+the driver's process and updates the boot CPU's bitmap if its driver is running there.
+Secondary CPUs keep their bitmap disabled. Reboot disables the boot CPU's map after stopping
+the peers and before quieting devices.
+
+Once secondary CPUs can run threads, the scheduler lock will guard a copy of the open port
+ranges of each process. The holds that change the ranges under ADR 0060 will change the copy too.
+The following rules apply to that work.
 
 - **An answer closes all ports** without a lock. It moves the offset of the bitmap in its TSS past the
   limit, and sets a flag of its CPU. A switch does the same, and so does the CPU that asks.
@@ -902,7 +910,7 @@ Every case passes with one CPU after each step, and each step is right without t
 | 6 | First settle the kernel thread's waits for the console and the disk turn. Then the other CPUs run threads. The five cases below, and the suite with four CPUs. CI time is measured here, and then its budget is set. | `scheduler/`, `console/`, `tests/`, `tools/`, `.github/` |
 | 7 | The run under KVM, and what it finds | `docs/`, `tools/` |
 
-The direct ports get their rule in 5b, or in step 6 of ADR 0060 if that comes later. Step 5a needs only 1
+The single-scheduler-CPU port rules are built. Step 5b adds the confirmation and return protocol before secondary CPUs can run programs. Step 5a needs only 1
 and 2, so it can come before 3 and 4. A step with new cases also changes `kernel/Cargo.toml` and
 `tools/test-serial.sh`.
 

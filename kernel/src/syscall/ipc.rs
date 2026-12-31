@@ -423,6 +423,7 @@ fn is_ready(arena: &ObjectArena, object: &Object) -> Result<bool, AxiomError> {
         | Object::File(_)
         | Object::Directory(_)
         | Object::WaitSet(_)
+        | Object::MediatedPorts
         | Object::DevicesRoot
         | Object::Device(_)
         | Object::Interrupt(_) => Err(AxiomError::WrongKind),

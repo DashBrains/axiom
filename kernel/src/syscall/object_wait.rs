@@ -80,6 +80,7 @@ fn block(object: &Object, deadline: u64) -> Result<Block, AxiomError> {
         | Object::Directory(_)
         | Object::NetDevice(_)
         | Object::WaitSet(_)
+        | Object::MediatedPorts
         | Object::DevicesRoot
         | Object::Interrupt(_) => Err(AxiomError::WrongKind),
     }

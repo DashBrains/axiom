@@ -11,6 +11,8 @@
 
 use core::arch::asm;
 use core::cell::UnsafeCell;
+use core::mem::offset_of;
+use core::ops::Range;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use cpu_state::{CpuIndex, MAX_CPUS, PerCpu};
@@ -56,9 +58,8 @@ struct Stack([u8; EMERGENCY_STACK_SIZE]);
 struct CpuOwned<T>(UnsafeCell<T>);
 
 // SAFETY: each value belongs to one CPU. Rust code writes a TSS only in `init` (before
-// it is loaded) and in `set_kernel_entry_stack` (that of the running CPU, in ring 0,
-// before any user entry that uses it), and never creates a reference to a TSS or a
-// stack.
+// it is loaded), and on the running CPU with interrupts masked, before any user
+// entry that uses it. Rust code never creates a reference to a TSS or a stack.
 unsafe impl<T> Sync for CpuOwned<T> {}
 
 /// The emergency stacks. Only the CPU that has one writes to it.
@@ -70,10 +71,132 @@ static NMI_STACKS: PerCpu<CpuOwned<Stack>> =
 static DEBUG_STACKS: PerCpu<CpuOwned<Stack>> =
     PerCpu::new([const { CpuOwned(UnsafeCell::new(Stack([0; EMERGENCY_STACK_SIZE]))) }; MAX_CPUS]);
 
-/// The TSS of each CPU, writable after it is loaded so that `RSP0` can be set once the
-/// ring-0 entry stack is mapped.
-static TSS: PerCpu<CpuOwned<TaskStateSegment>> =
-    PerCpu::new([const { CpuOwned(UnsafeCell::new(TaskStateSegment::new())) }; MAX_CPUS]);
+const BITMAP_BYTES: u16 = 8192;
+
+#[repr(C)]
+struct Tss {
+    state: TaskStateSegment,
+    bitmap: [u8; BITMAP_BYTES as usize],
+    end: u8,
+}
+
+const _: () = assert!(
+    offset_of!(Tss, bitmap) == Tss::BASE as usize && offset_of!(Tss, end) == Tss::LIMIT as usize
+);
+
+impl Tss {
+    const BASE: u16 = 104;
+    const LIMIT: u16 = Self::BASE + BITMAP_BYTES;
+    const CLOSED: u16 = Self::LIMIT + 1;
+
+    const fn new() -> Self {
+        let mut state = TaskStateSegment::new();
+        state.iomap_base = Self::CLOSED;
+        Self {
+            state,
+            bitmap: [u8::MAX; BITMAP_BYTES as usize],
+            end: u8::MAX,
+        }
+    }
+}
+
+/// Each CPU has its own TSS, initially denying all ring-3 port access.
+static TSS: PerCpu<CpuOwned<Tss>> =
+    PerCpu::new([const { CpuOwned(UnsafeCell::new(Tss::new())) }; MAX_CPUS]);
+
+/// One checked range of I/O ports. The last port is in the range.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PortRange {
+    first: u16,
+    last: u16,
+}
+
+impl PortRange {
+    pub(crate) fn new(ports: Range<u32>) -> Option<Self> {
+        let length = ports.end.checked_sub(ports.start)?;
+        if ports.start < 0x1000 || !(1..=256).contains(&length) {
+            return None;
+        }
+
+        Some(Self {
+            first: u16::try_from(ports.start).ok()?,
+            last: u16::try_from(ports.end - 1).ok()?,
+        })
+    }
+
+    pub(crate) const fn first(self) -> u16 {
+        self.first
+    }
+}
+
+/// Closes the old ranges and opens the new ones. An empty new list disables
+/// the bitmap. To add a range in the same process, pass an empty old list.
+///
+/// # Safety
+///
+/// `cpu` is the running CPU, and interrupts must stay masked. Neither iterator
+/// may give up the CPU. The caller supplies the complete set of ranges that
+/// the CPU must close before any user code runs with the new permissions.
+pub(crate) unsafe fn replace_ports(
+    cpu: CpuIndex,
+    old: impl Iterator<Item = PortRange>,
+    mut new: impl Iterator<Item = PortRange>,
+) {
+    debug_assert_eq!(cpu, cpu_index());
+    debug_assert!(!super::interrupts_enabled());
+
+    let tss = TSS.get(cpu).0.get();
+    // SAFETY: this CPU alone writes the bitmap and no Rust reference to it exists.
+    let bitmap = unsafe { (&raw mut (*tss).bitmap).cast::<u8>() };
+    for range in old {
+        set_ports(bitmap, range, u8::MAX);
+    }
+
+    let Some(first) = new.next() else {
+        set_map_base(tss, Tss::CLOSED);
+        return;
+    };
+    set_ports(bitmap, first, 0);
+    for range in new {
+        set_ports(bitmap, range, 0);
+    }
+    set_map_base(tss, Tss::BASE);
+}
+
+/// Closes the running CPU's bitmap before resetting the machine.
+pub(super) fn disable_port_bitmap() {
+    set_map_base(TSS.get(cpu_index()).0.get(), Tss::CLOSED);
+}
+
+fn set_map_base(tss: *mut Tss, base: u16) {
+    // SAFETY: only the CPU that owns the TSS writes this field. It is aligned
+    // and the CPU is in ring 0 with no Rust reference to the TSS.
+    let field = unsafe { &raw mut (*tss).state.iomap_base };
+    // SAFETY: the aligned field belongs to the current CPU.
+    unsafe { field.write_volatile(base) };
+}
+
+fn set_ports(bitmap: *mut u8, range: PortRange, value: u8) {
+    let first = usize::from(range.first) / 8;
+    let last = usize::from(range.last) / 8;
+
+    for byte in first..=last {
+        let mut mask = u8::MAX;
+        if byte == first {
+            mask <<= range.first % 8;
+        }
+        if byte == last {
+            mask &= u8::MAX >> (7 - range.last % 8);
+        }
+        // SAFETY: the range is in the 16-bit port space, hence `byte` is inside
+        // the bitmap. The closing byte is never touched.
+        let cell = unsafe { bitmap.add(byte) };
+        // SAFETY: the bitmap belongs only to the running CPU. It is initialized.
+        let before = unsafe { cell.read_volatile() };
+        // SAFETY: the CPU only consults these bytes when executing I/O in ring 3.
+        unsafe { cell.write_volatile((before & !mask) | (value & mask)) };
+    }
+}
 
 /// Whether the boot CPU has loaded its task register. The firmware can leave any
 /// selector there. No other CPU runs kernel code before this is set.
@@ -154,11 +277,11 @@ fn set_emergency_stacks(cpu: CpuIndex) {
     let tss = TSS.get(cpu).0.get();
     // SAFETY: `init` runs once, before any TSS is loaded, so nothing reads this one
     // meanwhile.
-    unsafe { (*tss).interrupt_stack_table[0] = double_fault };
+    unsafe { (*tss).state.interrupt_stack_table[0] = double_fault };
     // SAFETY: as above.
-    unsafe { (*tss).interrupt_stack_table[1] = nmi };
+    unsafe { (*tss).state.interrupt_stack_table[1] = nmi };
     // SAFETY: as above.
-    unsafe { (*tss).interrupt_stack_table[2] = debug };
+    unsafe { (*tss).state.interrupt_stack_table[2] = debug };
 }
 
 fn build_gdt() -> (Gdt, Selectors) {
@@ -170,9 +293,15 @@ fn build_gdt() -> (Gdt, Selectors) {
 
     let mut tss = [SegmentSelector::NULL; MAX_CPUS];
     for (cpu, selector) in CpuIndex::all().zip(&mut tss) {
-        // SAFETY: the TSS is a 'static that stays valid and in place for the kernel's
-        // lifetime.
-        let descriptor = unsafe { Descriptor::tss_segment_unchecked(TSS.get(cpu).0.get()) };
+        // SAFETY: the TSS and its trailing bitmap stay in place for the kernel's
+        // lifetime. The TSS is the first field of `Tss`.
+        let descriptor = unsafe { Descriptor::tss_segment_unchecked(TSS.get(cpu).0.get().cast()) };
+        let Descriptor::SystemSegment(low, high) = descriptor else {
+            panic!("a TSS requires a system descriptor");
+        };
+        // The limit is inclusive and is cached by LTR. Keep it fixed and move
+        // the map base past it whenever the CPU has no ports open.
+        let descriptor = Descriptor::SystemSegment((low & !0xffff) | u64::from(Tss::LIMIT), high);
         *selector = gdt.append(descriptor);
         assert_eq!(
             usize::from(selector.0),
@@ -245,7 +374,7 @@ pub(super) unsafe fn set_kernel_entry_stack(cpu: CpuIndex, top: u64) {
     let tss = TSS.get(cpu).0.get();
     // SAFETY: the caller guarantees that this CPU runs no user code, so it is not
     // reading `RSP0`; no Rust reference to the TSS exists (see `CpuOwned`).
-    unsafe { (*tss).privilege_stack_table[0] = VirtAddr::new(top) };
+    unsafe { (*tss).state.privilege_stack_table[0] = VirtAddr::new(top) };
 }
 
 /// `RSP0` of the running CPU: the top of the kernel stack of its user thread.
@@ -253,7 +382,7 @@ pub(super) fn kernel_entry_stack() -> u64 {
     let tss = TSS.get(cpu_index()).0.get();
     // SAFETY: only this CPU writes the field, in `set_kernel_entry_stack`, and no Rust
     // reference to the TSS exists (see `CpuOwned`).
-    let [top, ..] = unsafe { (*tss).privilege_stack_table };
+    let [top, ..] = unsafe { (*tss).state.privilege_stack_table };
     top.as_u64()
 }
 
@@ -274,9 +403,26 @@ pub(super) fn emergency_stacks() -> (PerCpu<[u64; 3]>, usize) {
     let mut tops = [[0; 3]; MAX_CPUS];
     for (cpu, tops) in CpuIndex::all().zip(&mut tops) {
         // SAFETY: only `init` writes the table of these stacks, before any other use.
-        let table = unsafe { (*TSS.get(cpu).0.get()).interrupt_stack_table };
+        let table = unsafe { (*TSS.get(cpu).0.get()).state.interrupt_stack_table };
         let [double_fault, nmi, debug, ..] = table;
         *tops = [double_fault, nmi, debug].map(VirtAddr::as_u64);
     }
     (PerCpu::new(tops), EMERGENCY_STACK_SIZE)
+}
+
+/// The TSS descriptor's inclusive limit, map base and terminating byte.
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn bitmap_layout() -> (u64, u16, u8) {
+    let cpu = cpu_index();
+    let entry = GDT
+        .get()
+        .and_then(|(gdt, _)| gdt.entries().get(FIRST_TSS / 8 + 2 * cpu.get()));
+    let limit = entry.map_or(0, |entry| entry.raw() & 0xffff);
+    let tss = TSS.get(cpu).0.get();
+    // SAFETY: only this CPU changes its TSS. Neither the map base nor the
+    // terminator is changed by a handler.
+    let base = unsafe { (*tss).state.iomap_base };
+    // SAFETY: the terminator is initialized at boot and stays in the TSS.
+    let terminator = unsafe { (*tss).end };
+    (limit, base, terminator)
 }

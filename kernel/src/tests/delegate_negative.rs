@@ -277,7 +277,7 @@ fn creation_shortages(c: &mut Checks) {
         ),
         (
             "a later provisional version is refused",
-            version::Version::new(1, 21),
+            version::Version::new(1, 22),
             AxiomError::AbiMismatch,
         ),
         (

@@ -28,7 +28,8 @@ use user_runtime::abi::{AxiomError, Rights, user};
 use user_runtime::memory::{self, AddressSpace};
 use user_runtime::{
     Deadline, Out, OwnedHandle, Start, close_quietly, device_assign, device_config_read,
-    device_info, device_memory, device_start, device_stop, device_wait, println,
+    device_info, device_memory, device_ports, device_start, device_stop, device_wait, port_read,
+    println,
 };
 use virtio_core::Regions;
 
@@ -113,6 +114,16 @@ fn drive(start: &Start) -> Result<(), Failure> {
         DeviceState::Running as u32,
     )?;
     fields(&device, &info)?;
+    check(
+        "no I/O BAR with that index",
+        device_ports(&device, u32::MAX),
+        Err(AxiomError::NotFound),
+    )?;
+    check(
+        "port_read requires a mediated set",
+        port_read(&device, 0),
+        Err(AxiomError::WrongKind),
+    )?;
 
     let registers = Registers::map(&device)?;
     registers.use_them()?;

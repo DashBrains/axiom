@@ -14,11 +14,12 @@ use core::sync::atomic::Ordering;
 
 use cpu_state::{CpuIndex, Next, Old, Turn};
 
+#[cfg(feature = "qemu-test")]
+use super::SWITCH_INS;
 use super::idle::{wake_cpus, work_for_kernel_thread};
-use super::{
-    Block, CONTEXTS, KERNEL_THREAD, SAVE_AREAS, SCHEDULER, SWITCH_INS, Scheduler, ThreadState, cpu,
-};
+use super::{Block, CONTEXTS, KERNEL_THREAD, SAVE_AREAS, SCHEDULER, Scheduler, ThreadState, cpu};
 use crate::arch::{self, user};
+use crate::objects::ports;
 use crate::process::usermode;
 use crate::synchronization;
 #[cfg(feature = "test-smp-ipc")]
@@ -150,7 +151,12 @@ pub(super) fn perform(switch: Switch) {
     // this CPU, and interrupts were off since.
     unsafe { arch::switch_address_space(cpu, root) };
 
-    cpu::of(cpu).set_running(to, process);
+    let running = cpu::of(cpu);
+    if ports::any_open() {
+        ports::switch(cpu, running.process_raw(), process);
+    }
+    running.set_running(to, process);
+    #[cfg(feature = "qemu-test")]
     if let Some(cell) = SWITCH_INS.get(to) {
         cell.fetch_add(1, Ordering::Relaxed);
     }

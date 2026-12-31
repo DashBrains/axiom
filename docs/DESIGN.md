@@ -1247,8 +1247,9 @@ The kernel provides controlled mechanisms for:
 - Configuring DMA mappings through an IOMMU where available.
 - Assigning each device, or each group that cannot be isolated apart, to one
   owner.
-- Granting a device's own I/O ports on x86-64. Shared or dangerous ports are
-  reached only through a mediated kernel call.
+- Granting a device's own I/O ports on x86-64. The kernel opens each checked
+  BAR only for its running driver, through the CPU's I/O permission bitmap.
+  Shared or dangerous ports require a mediated kernel call.
 
 The kernel can assign a device today, map its registers for the driver, deliver
 its interrupts, and pin memory for it. When the use ends, it takes the registers
@@ -1366,8 +1367,11 @@ The supervisor is the exception. If it dies, the system has failed.
 
 If an essential service cannot start, or fails for good later, the supervisor
 opens an emergency console. It never restarts the machine for this reason. It is an ordinary user-space program with recovery commands. It reads
-its input through a user-space serial driver. The kernel keeps its serial
-diagnostics and emergency framebuffer output.
+its input through a user-space serial driver. The kernel already supports
+the serial ownership handoff in test images. The driver reads a mediated row
+and waits on the serial interrupt when the receiver is empty. Closing the
+interrupt returns the receiver and its unread bytes to the old console.
+The kernel keeps its serial diagnostics and emergency framebuffer output.
 
 ---
 

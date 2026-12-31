@@ -181,10 +181,12 @@ pub enum ObjectKind {
     Device = 31,
     /// One interrupt of a device, for its driver ([`crate::device`]).
     Interrupt = 32,
+    /// A fixed set of operations on shared ports ([`crate::device`]).
+    MediatedPorts = 33,
 }
 
 impl ObjectKind {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Task,
         Self::Channel,
         Self::MemoryRegion,
@@ -199,6 +201,7 @@ impl ObjectKind {
         Self::DevicesRoot,
         Self::Device,
         Self::Interrupt,
+        Self::MediatedPorts,
     ];
 
     pub const fn from_u8(value: u8) -> Option<Self> {
@@ -217,6 +220,7 @@ impl ObjectKind {
             30 => Some(Self::DevicesRoot),
             31 => Some(Self::Device),
             32 => Some(Self::Interrupt),
+            33 => Some(Self::MediatedPorts),
             _ => None,
         }
     }
@@ -238,6 +242,7 @@ impl ObjectKind {
             Self::DevicesRoot => 11,
             Self::Device => 12,
             Self::Interrupt => 13,
+            Self::MediatedPorts => 14,
         }
     }
 }
@@ -682,6 +687,14 @@ pub mod syscall {
     /// table of the device, and `Unsupported` for pages that the kernel cannot
     /// give out.
     pub const DEVICE_MEMORY: u64 = PROVISIONAL + 27;
+    /// `device_ports(device, bar)`: opens an I/O BAR for the caller's process
+    /// and returns its first port. The handle needs `WRITE`, and the caller's
+    /// process must be the driver. The device's teardown closes the range.
+    /// `NotFound` for a device that is not running or has no such I/O BAR,
+    /// `AccessDenied` for a process other than the driver, `Unsupported` for
+    /// a BAR the kernel cannot give out, `AlreadyExists` for an open range,
+    /// and `OutOfMemory` at the process's limit of eight ranges.
+    pub const DEVICE_PORTS: u64 = PROVISIONAL + 28;
     /// `device_pin(device, request)`: lets the device use whole pages of a memory
     /// object, as the [`crate::device::PinRequest`] at `request` says, and writes one
     /// device address for each page (the handle needs `WRITE`, and the caller's process
@@ -691,10 +704,12 @@ pub mod syscall {
     /// an object that is not [`crate::memory::KIND_ANONYMOUS`], `InvalidArgument` for a
     /// range that leaves the object, and `OutOfMemory` at a limit of the device.
     pub const DEVICE_PIN: u64 = PROVISIONAL + 29;
-    /// `interrupt_create(device, index)`: returns a handle to one interrupt of the
+    /// `interrupt_create(device_or_ports, index)`: returns a handle to one interrupt of the
     /// device (the handle needs `WRITE`, and the caller's process must be the
     /// driver). `index` is the function times 65,536 plus the entry of its MSI-X
-    /// table. The new handle has only `READ`, so it can be neither copied nor sent.
+    /// table. With the serial input grant (`READ`), index zero takes ownership
+    /// of the receiver until the interrupt handle is closed. The new handle
+    /// has only `READ`, so it can be neither copied nor sent.
     /// `NotFound` if the device is not running or has no such entry,
     /// `AccessDenied` for another process, `AlreadyExists` if the entry has an
     /// interrupt, `OutOfMemory` also over
@@ -704,13 +719,19 @@ pub mod syscall {
     /// `interrupt_wait(interrupt, seen, deadline)`: acknowledges the first `seen`
     /// deliveries, blocks until there are more, and returns their number (the
     /// handle needs `READ`). The count starts at 0 and only grows. The kernel
-    /// stops the interrupt at the second delivery that is not acknowledged, and a
+    /// masks an MSI-X interrupt at the second delivery that is not acknowledged, and a
     /// wait with the whole count lets it go on. `NotFound` once the device is not
     /// running, `InvalidArgument` if `seen` is above the count, and `Busy` if
     /// another thread waits. A higher count is returned also after the deadline
     /// (see [`crate::clock`]), and a call that ends with `TimedOut` has
     /// acknowledged `seen`.
     pub const INTERRUPT_WAIT: u64 = PROVISIONAL + 31;
+    /// `port_read(ports, row)`: performs one row of a mediated port set. The
+    /// handle needs `READ`. For serial input, row zero returns a byte and
+    /// status flags from [`crate::device`], or zero for an empty receiver.
+    /// `AccessDenied` unless the caller owns the interrupt and `NotFound`
+    /// for an unknown row.
+    pub const PORT_READ: u64 = PROVISIONAL + 32;
     /// `clock_read(clock)`: returns the value of [`crate::clock::MONOTONIC`]
     /// or [`crate::clock::UTC`] in nanoseconds. `Unavailable` if the wall clock
     /// has no date, and `InvalidArgument` for any other clock.
@@ -1414,13 +1435,18 @@ mod tests {
                 syscall::DEVICE_WAIT,
                 syscall::DEVICE_CONFIG_READ,
                 syscall::DEVICE_MEMORY,
+                syscall::DEVICE_PORTS,
                 syscall::DEVICE_PIN,
             ],
-            [85, 86, 87, 88, 89, 90, 91, 93]
+            [85, 86, 87, 88, 89, 90, 91, 92, 93]
         );
         assert_eq!(
-            [syscall::INTERRUPT_CREATE, syscall::INTERRUPT_WAIT],
-            [94, 95]
+            [
+                syscall::INTERRUPT_CREATE,
+                syscall::INTERRUPT_WAIT,
+                syscall::PORT_READ
+            ],
+            [94, 95, 96]
         );
         assert_eq!([syscall::CLOCK_READ, syscall::CLOCK_INFO], [97, 98]);
         assert_eq!([syscall::ATOMIC_WAIT, syscall::ATOMIC_WAKE], [99, 100]);
@@ -1512,7 +1538,7 @@ mod tests {
         for retired in RETIRED {
             assert!(!numbers.contains(&retired), "{retired} is used again");
         }
-        assert_eq!(numbers.len(), 72);
+        assert_eq!(numbers.len(), 74);
         assert_eq!(numbers.first(), Some(&syscall::WRITE));
         assert_eq!(numbers.last(), Some(&syscall::PROCESS_EXIT_INFO));
     }
@@ -1565,15 +1591,16 @@ mod tests {
         assert_eq!(ObjectKind::from_u8(23), None);
         assert_eq!(ObjectKind::from_u8(25), None);
         assert_eq!(ObjectKind::from_u8(29), None);
-        assert_eq!(ObjectKind::from_u8(33), None);
+        assert_eq!(ObjectKind::from_u8(34), None);
         assert_eq!(
             [
                 ObjectKind::WaitSet as u8,
                 ObjectKind::DevicesRoot as u8,
                 ObjectKind::Device as u8,
                 ObjectKind::Interrupt as u8,
+                ObjectKind::MediatedPorts as u8,
             ],
-            [24, 30, 31, 32]
+            [24, 30, 31, 32, 33]
         );
     }
 

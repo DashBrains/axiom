@@ -293,6 +293,7 @@ fn make_process(
         waiters: ThreadSet::EMPTY,
         watchers: Watchers::EMPTY,
         input_claim: None,
+        ports: objects::ports::EMPTY,
         set_entries: 0,
         teardown: Teardown::default(),
     })
@@ -970,6 +971,7 @@ pub(crate) const fn check_can_leave(kind: ObjectKind) -> Result<(), AxiomError> 
         | ObjectKind::File
         | ObjectKind::Directory
         | ObjectKind::NetDevice
+        | ObjectKind::MediatedPorts
         | ObjectKind::DevicesRoot
         | ObjectKind::Device => Ok(()),
         ObjectKind::Task

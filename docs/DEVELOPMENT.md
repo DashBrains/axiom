@@ -161,6 +161,14 @@ made-up device and clock, and holds the tests of every check.
 Run `tools/test-serial.sh udev-reset udev-stop udev-restart udev-blk udev-driver udev-set udev-negative` to exercise the
 calls for devices through ring 3. The cases have the two disks of `device-reset`. The first one has an
 MSI-X table of 12 entries, which is more than the 8 interrupts that a device can have.
+`udev-negative` adds a second transitional disk for direct I/O checks. Its
+ring-3 proxy reads a real VirtIO register immediately after opening its BAR.
+It also checks port isolation across a switch, access widths at the boundary,
+and revocation while a driver polls. The host sends 300 bytes through COM1
+during the same boot. Loopback tests check that the console takes the receiver
+back before interrupts come on. The restart case keeps an I/O BAR open until
+reboot.
+
 `udev-negative` also has a VirtIO entropy device that says it is one of several
 functions. It could be reset, so only its group keeps it from being assigned. Another one
 sits on the root bus, where QEMU gives it no reset. The feature

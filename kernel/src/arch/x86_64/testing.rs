@@ -81,7 +81,11 @@ pub(crate) fn serial_interrupt() {
 }
 
 /// Runs `work` without timer interrupts. The one before it can be pending no more.
-#[cfg(any(feature = "test-smp-files", feature = "test-smp-ipc"))]
+#[cfg(any(
+    feature = "test-smp-files",
+    feature = "test-smp-ipc",
+    feature = "test-udev-negative"
+))]
 pub(crate) fn with_timer_stopped<R>(work: impl FnOnce() -> R) -> R {
     super::interrupts::stop_timer();
     let result = work();
@@ -230,4 +234,39 @@ pub(crate) fn activate_bad_root() -> ! {
     // before writing CR3.
     unsafe { super::switch_address_space(super::cpu_index(), 0x1001) };
     unreachable!("switch_root returned from a root that is not a frame");
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) use super::gdt::bitmap_layout;
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn serial_loopback(byte: u8) {
+    super::without_interrupts(|| super::serial::queue_loopback_byte(byte));
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn serial_ready() -> bool {
+    super::without_interrupts(super::serial::receive_ready)
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn serial_error() {
+    super::serial::keep_test_errors();
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn read_disk_port(port: u16) -> u32 {
+    // SAFETY: the fixture supplies the allocated BAR of the running test disk.
+    unsafe { x86_64::instructions::port::Port::<u32>::new(port).read() }
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn check_serial_return() {
+    super::serial::CHECK_RETURN.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn is_port_fault(fault: super::user::UserFault) -> bool {
+    fault.class == crate::arch::FaultClass::Protection
+        && fault.wait_status() == abi::process::ExitStatus::Faulted(13)
 }

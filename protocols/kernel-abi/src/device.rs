@@ -1,12 +1,28 @@
 //! Devices that a program can use: the rights, states, and records of the calls
 //! from [`crate::syscall::DEVICE_INFO`] on (ADR 0060). All of them are
 //! provisional.
-//!
-//! The numbers 92 and 96 are kept for the calls that give a driver ports. Until they
-//! exist they answer like any unknown number.
 
 use crate::Rights;
 use crate::record::{Reader, Writer};
+
+/// Rights of the serial input grant.
+pub const SERIAL_RIGHTS: Rights = Rights::READ
+    .union(Rights::DUPLICATE)
+    .union(Rights::TRANSFER);
+/// The interrupt index of the serial input grant.
+pub const SERIAL_INTERRUPT: u32 = 0;
+/// Takes the next byte of serial input, or returns zero.
+pub const SERIAL_READ: u32 = 0;
+/// Row-zero result flags. The low eight bits hold the byte.
+pub const SERIAL_PRESENT: u32 = 1 << 8;
+/// The receiver lost bytes before this one.
+pub const SERIAL_OVERRUN: u32 = 1 << 9;
+/// The receiver found a parity error.
+pub const SERIAL_PARITY: u32 = 1 << 10;
+/// The receiver found a framing error.
+pub const SERIAL_FRAMING: u32 = 1 << 11;
+/// The receiver detected a break.
+pub const SERIAL_BREAK: u32 = 1 << 12;
 
 /// Every right of the devices root: `READ` lists the devices and `ADMIN`
 /// assigns them.

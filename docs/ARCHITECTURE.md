@@ -153,7 +153,7 @@ instruction, and the kernel looks only at the copy, so the program can also chan
 it. File calls and frame sends do their device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.20 can create memory objects and map, reserve,
+A program built for this kernel's provisional ABI can create memory objects and map, reserve,
 protect, unmap, and query ranges of the address space named by its handle. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -395,6 +395,15 @@ A creator gets separate handles to a stopped process and its address space.
 The first `thread_start` moves the process to running. `process_end` requests
 an end, and `process_exit_info` reads the report after settlement.
 [Delegated process control](adr/0063-delegated-process-control.md)
+
+ABI 1.21 adds `device_ports` and `port_read`. On x86-64, a running PCI driver
+can open up to eight I/O BARs. The CPU checks access through its TSS bitmap.
+A change of process replaces the open ranges and device teardown closes the
+device's ranges before reset. A mediated serial input grant lets one process
+own the receiver through an interrupt handle and read bytes with `port_read`.
+The kernel keeps output and takes input back when that interrupt closes. The
+serial grant is available in test images only.
+[Direct and mediated ports](adr/0060-device-access-from-user-space.md#ports)
 
 One test program, `disk-driver`, is a whole driver outside the kernel. It uses the library `virtio-blk` as
 the kernel does, waits for its interrupt instead of polling, and serves one client over a channel and

@@ -199,7 +199,8 @@ impl LocalApic {
     #[cfg(any(
         feature = "test-smp-files",
         feature = "test-smp-ipc",
-        feature = "test-cpu-start"
+        feature = "test-cpu-start",
+        feature = "test-udev-negative"
     ))]
     pub(super) fn mask_timer(&self) {
         self.registers
@@ -209,7 +210,8 @@ impl LocalApic {
     #[cfg(any(
         feature = "test-smp-files",
         feature = "test-smp-ipc",
-        feature = "test-cpu-start"
+        feature = "test-cpu-start",
+        feature = "test-udev-negative"
     ))]
     pub(super) fn unmask_timer(&self) {
         self.registers

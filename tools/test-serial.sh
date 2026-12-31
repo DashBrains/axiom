@@ -140,7 +140,7 @@ readonly x86_session_table=(
     'udev-driver|self|batch|-|fat-rw|-|a program drives a disk for its client, through bad requests, kills, bad answers, and 50 rounds'
     'udev-set|self|batch|-|fat|-|one wait set for a device, its interrupts, a channel, and a timer, also across the end of a use'
     'udev-restart|self|restart|-|fat|-|a restart turns bus mastering off in every device that a program had'
-    'udev-negative|self|batch|-|fat|-|the device calls refuse bad arguments, busy and unsupported functions, and full tables in order'
+    'udev-negative|self|serial_burst|-|fat|-|device refusals, direct port access and revocation, and serial input ownership'
     'fat|self|batch|-|fat|-|the read-only FAT32 volume at /disk from ring 3, with counts at baseline'
     'disk|self|disk|-|fat|-|ls, cat, and stat on the FAT32 volume through sh, and the host listing it'
     'fat-write|self|batch|-|fat-full|-|boot 1: a nearly-full writable FAT32 volume from ring 3, left unsynced'
@@ -408,6 +408,7 @@ drive_guest() {
         shell) drive_shell ;;
         input) drive_input ;;
         apic) drive_apic ;;
+        serial_burst) drive_serial_burst ;;
         step) drive_step ;;
         userland) drive_session "${userland_steps[@]}" ;;
         disk) drive_session "${disk_steps[@]}" ;;
@@ -426,12 +427,26 @@ drive_guest() {
     esac
 }
 
-# Puts two empty disks behind root ports, where QEMU gives them a
+drive_serial_burst() {
+    local step_timeout_secs=$timeout_secs
+    wait_for_text 'udev-negative: send serial burst' || return 0
+    local i burst=''
+    for ((i = 0; i < 30; i++)); do
+        burst+="0123456789"
+    done
+    printf '%s' "$burst" >&4
+}
+
+# Puts the test disks behind root ports, where QEMU gives them a
 # function-level reset. The second one also has an I/O BAR. Sets
 # `device_args`.
 attach_port_disks() {
     local number legacy vectors disk limit
-    for number in 1 2; do
+    local disks=(1 2)
+    if [[ "$session" == udev-negative ]]; then
+        disks+=(4)
+    fi
+    for number in "${disks[@]}"; do
         disk="target/test-port-disk-$number.img"
         rm -f "$disk"
         dd if=/dev/zero of="$disk" bs=1024 count=1024 2>/dev/null
@@ -440,7 +455,7 @@ attach_port_disks() {
         legacy=on
         vectors=12
         limit=
-        if ((number == 2)); then
+        if ((number != 1)); then
             legacy=off
             vectors=2
         fi
@@ -1693,8 +1708,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 23
             expect_lines '^test abi-version: 23 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.21, this kernel has 1\.20$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.20$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.22, this kernel has 1\.21$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.21$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -2136,6 +2151,7 @@ check_case() {
         udev-restart)
             # The reset ends QEMU with -no-reboot.
             expect_status 0
+            expect_lines '^udev-restart: the running driver opened its I/O BAR$' 1
             expect_lines '^udev-restart: with the shell: (Running|Stuck|Kernel) disk, bus mastering on$' 3
             # Nobody stopped these two before.
             expect_lines '^udev-restart: before the reset: (Running|Stuck) disk, bus mastering off$' 2
@@ -2143,10 +2159,10 @@ check_case() {
             ;;
         udev-negative)
             expect_status "$status_success"
-            expect_lines '^udev-negative: .* ok$' 256
-            expect_lines '^test udev-negative: 256 checks passed$' 1
+            expect_lines '^udev-negative: .* ok$' 326
+            expect_lines '^test udev-negative: 326 checks passed$' 1
             # A refused call does not log an assignment.
-            expect_lines '^devices: PCI .* is assigned and trusted$' 55
+            expect_lines '^devices: PCI .* is assigned and trusted$' 67
             ;;
         spawn)
             expect_status "$status_success"
