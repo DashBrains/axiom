@@ -11,7 +11,8 @@
 //! - **Registers:** [`map_registers`] makes a memory object of them for the driver.
 //! - **Interrupts:** [`create_interrupt`] makes an object for one entry of the MSI-X
 //!   table. The count of its messages is outside, so the handler needs no lock of ours.
-//!   A thread that waits for it looks at that count ([`Block::Interrupt`]).
+//!   A thread that waits for it looks at that count ([`Block::Interrupt`]). An entry of a
+//!   wait set learns of a message through [`interrupt_entries`].
 //! - **Teardown:** [`stop`], the last handle, and the end of the driver each take
 //!   the device away in one hold. Then the driver loses the registers ([`withdraw`]).
 //!   The device is reset after that, and free or stuck then.
@@ -35,13 +36,13 @@ use abi::{AxiomError, Handle, ObjectKind, Rights};
 use handle_table::Access;
 use object_arena::ObjectId;
 use pci::PageRefusal;
+use wait_set::Watchers;
 
 use super::address_space::{self, WithdrawalStep};
 use super::memory_object::{Backing, MemoryObject, Registers};
-use super::wait::{self, Event};
 use super::{
-    Object, ObjectArena, ProcessHandles, arena_error, conditions, drop_reference, undo_insert,
-    with_objects,
+    Object, ObjectArena, ProcessHandles, arena_error, conditions, drop_reference,
+    interrupt_entries, undo_insert, with_objects,
 };
 use crate::arch::InterruptSource;
 use crate::console::println;
@@ -60,6 +61,7 @@ pub(crate) struct Device {
     pub address: pci::Address,
     /// Threads that wait for the end of the reset.
     pub waiters: ThreadSet,
+    pub watchers: Watchers,
 }
 
 /// One interrupt of a device, for its driver. Its one handle never leaves the process.
@@ -69,8 +71,10 @@ pub(crate) struct Interrupt {
     address: pci::Address,
     /// It is the source of this object as long as the device runs for `device`.
     pub source: InterruptSource,
-    /// The thread that waits, one at most.
+    /// The thread that waits, one at most, and none beside an entry.
     pub waiters: ThreadSet,
+    /// The entry of a wait set, one at most ([`interrupt_entries`]).
+    pub watchers: Watchers,
 }
 
 /// Assigns the function at `address` to a new device object, and returns a
@@ -106,6 +110,7 @@ fn make(
     let device = Device {
         address,
         waiters: ThreadSet::default(),
+        watchers: Watchers::EMPTY,
     };
     let id = arena.insert(Object::Device(device)).map_err(arena_error)?;
     let handle = handles
@@ -198,11 +203,12 @@ pub(crate) fn stop(arena: &mut ObjectArena, id: ObjectId) -> Result<(), AxiomErr
     Ok(())
 }
 
-/// Wakes the threads that wait for an interrupt of a device that was stopped in this
-/// hold.
+/// Tells the threads and the entries that wait for an interrupt of a device that was
+/// stopped in this hold. The sources can go to another device from now on.
 fn end_waits(arena: &mut ObjectArena, stopped: &Stopped) {
     for &interrupt in stopped.interrupts.iter().flatten() {
-        wait::wake(arena, (interrupt, Event::Interrupt));
+        interrupt_entries::unwatch(arena, interrupt);
+        conditions::changed(arena, interrupt, Conditions::READABLE);
     }
 }
 
@@ -312,6 +318,7 @@ pub(crate) fn create_interrupt(
             address,
             source,
             waiters: ThreadSet::default(),
+            watchers: Watchers::EMPTY,
         };
         let object = arena
             .insert(Object::Interrupt(interrupt))
@@ -319,6 +326,7 @@ pub(crate) fn create_interrupt(
         let handle = handles
             .insert(Access::new(ObjectKind::Interrupt, Rights::READ), object)
             .inspect_err(|_| drop_reference(arena, object))?;
+        interrupt_entries::assign(source, object);
         made = Some((object, handle));
         Ok(object)
     });
@@ -343,38 +351,51 @@ const fn create_error(error: CreateError) -> AxiomError {
     }
 }
 
+impl Interrupt {
+    /// Whether the source is still that of this object, and its mask can be written. A
+    /// device leaves this state only in a hold of `OBJECTS`.
+    pub(crate) fn is_running(&self) -> bool {
+        registry::state(self.address, self.device) == DeviceState::Running
+    }
+
+    /// The number of messages, if a driver has something to do: there are more than it has
+    /// acknowledged, or the device is not running any more. Then the number is 0, because the
+    /// source can count for another device.
+    pub(crate) fn news(&self) -> Option<u64> {
+        if self.is_running() {
+            self.source.unacknowledged()
+        } else {
+            Some(0)
+        }
+    }
+}
+
 /// Acknowledges the first `seen` messages of the interrupt `id`, and returns how many
-/// there are and what counts them.
+/// there are and what counts them. `waits` says whether the call can wait for more.
 ///
 /// # Errors
 ///
 /// `WrongKind` for any other object, `NotFound` if its device is not running any more,
-/// `InvalidArgument` if there are fewer messages, and `Busy` if another thread waits.
-/// None of them acknowledges anything.
+/// `InvalidArgument` if there are fewer messages, and `Busy` if another thread waits, or if
+/// this one would wait beside an entry of a wait set. None of them acknowledges anything.
 pub(crate) fn acknowledge(
     arena: &ObjectArena,
     id: ObjectId,
-    seen: u64,
+    (seen, waits): (u64, bool),
 ) -> Result<(u64, InterruptSource), AxiomError> {
-    let Interrupt {
-        device,
-        address,
-        source,
-        waiters,
-    } = arena.get(id).map_err(arena_error)?.as_interrupt()?;
-    // A device leaves this state only in a hold of `OBJECTS`, so the source stays that of
-    // this object, and its mask can be written.
-    if registry::state(*address, *device) != DeviceState::Running {
+    let interrupt = arena.get(id).map_err(arena_error)?.as_interrupt()?;
+    if !interrupt.is_running() {
         return Err(AxiomError::NotFound);
     }
-    if seen > source.deliveries() {
+    if seen > interrupt.source.deliveries() {
         return Err(AxiomError::InvalidArgument);
     }
-    if !waiters.is_empty() {
+    if !interrupt.waiters.is_empty() || (waits && !interrupt.watchers.is_empty()) {
         return Err(AxiomError::Busy);
     }
 
-    Ok((source.acknowledge(seen), *source))
+    let source = interrupt.source;
+    Ok((source.acknowledge(seen), source))
 }
 
 /// Masks the entry of an interrupt whose last handle is about to go, if the device is

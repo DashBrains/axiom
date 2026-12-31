@@ -102,7 +102,11 @@ fn look(arena: &ObjectArena, id: ObjectId, condition: Conditions) -> Result<Watc
         (Object::Device(_), Conditions::SETTLED) => {
             (device::is_settled(arena, id)?, Some((id, Event::Device)))
         }
-        // `NET` comes after `OBJECTS`. Only a wait set asks for this.
+        // Only a wait set asks for this and for the next one.
+        (Object::Interrupt(interrupt), Conditions::READABLE) => {
+            (interrupt.news().is_some(), Some((id, Event::Interrupt)))
+        }
+        // `NET` comes after `OBJECTS`.
         (Object::NetDevice(_), Conditions::READABLE) => (devices::net::ready(), None),
         _ => return Err(AxiomError::Unsupported),
     };
@@ -112,6 +116,15 @@ fn look(arena: &ObjectArena, id: ObjectId, condition: Conditions) -> Result<Watc
         holds,
         place,
     })
+}
+
+/// What an event of the object `id` says beside its conditions: the number of messages of
+/// an interrupt, or 0.
+pub(crate) fn value(arena: &ObjectArena, id: ObjectId) -> u64 {
+    match arena.get(id) {
+        Ok(Object::Interrupt(interrupt)) => interrupt.news().unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// Tells everyone who watches the object `id` that the `conditions` can have become

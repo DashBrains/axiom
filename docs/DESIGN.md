@@ -678,6 +678,10 @@ An entry can also be a timer, so a service waits for its clients and for its own
 times with one call. A timer is due once or at a fixed interval. A service that
 was late gets one event with the number of times it missed, and the interval
 does not shift. Timers and channels take turns, so neither can hold up the other.
+
+A driver adds its device and the interrupts of the device to the same set as its clients. An event of an
+interrupt has the count of its messages and comes again until the driver has acknowledged that count.
+Once the use of the device has ended, the event has the count 0. A device has an event when its reset is over.
 [Timers](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#timers)
 
 ABI 1.6 adds `channel_call` for request and reply protocols. The kernel

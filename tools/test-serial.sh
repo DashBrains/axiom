@@ -135,6 +135,7 @@ readonly x86_session_table=(
     'udev-reset|self|batch|-|fat|-|a program gets a device: its first reset, a stuck one, last handles, and waits'
     'udev-stop|self|batch|-|fat|-|one process drives a device, which ends with a stop, its last handle, or its driver'
     'udev-blk|self|batch|-|fat|-|the driver of a disk takes its interrupts, which stop without an acknowledgment'
+    'udev-set|self|batch|-|fat|-|one wait set for a device, its interrupts, a channel, and a timer, also across the end of a use'
     'udev-restart|self|restart|-|fat|-|a restart turns bus mastering off in every device that a program had'
     'udev-negative|self|batch|-|fat|-|the device calls refuse bad arguments, busy and unsupported functions, and full tables in order'
     'fat|self|batch|-|fat|-|the read-only FAT32 volume at /disk from ring 3, with counts at baseline'
@@ -1205,8 +1206,8 @@ check_case() {
         smp-ipc)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^smp-ipc: .* ok$' 21
-            expect_lines '^test smp-ipc: 21 checks passed$' 1
+            expect_lines '^smp-ipc: .* ok$' 22
+            expect_lines '^test smp-ipc: 22 checks passed$' 1
             ;;
         smp-unmap)
             expect_status "$status_success"
@@ -1507,8 +1508,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 23
             expect_lines '^test abi-version: 23 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.18, this kernel has 1\.17$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.17$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.20, this kernel has 1\.19$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.19$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1926,6 +1927,12 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^udev-blk: .* ok$' 60
             expect_lines '^test udev-blk: 60 checks passed$' 1
+            expect_lines '^devicetest: ' 0
+            ;;
+        udev-set)
+            expect_status "$status_success"
+            expect_lines '^udev-set: .* ok$' 103
+            expect_lines '^test udev-set: 103 checks passed$' 1
             expect_lines '^devicetest: ' 0
             ;;
         udev-restart)

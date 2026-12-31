@@ -22,8 +22,11 @@ pub struct Found {
 /// Why an entry is ready.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum News {
-    /// The watched conditions that hold.
-    Holds(Conditions),
+    /// The watched conditions of the object that hold.
+    Holds {
+        object: ObjectId,
+        conditions: Conditions,
+    },
     /// How many times a timer was due since its last report.
     Due(u64),
 }
@@ -95,7 +98,10 @@ impl Scan {
                 return Some(Found {
                     key: watch.key,
                     entry,
-                    news: News::Holds(conditions),
+                    news: News::Holds {
+                        object: watch.object,
+                        conditions,
+                    },
                 });
             }
 

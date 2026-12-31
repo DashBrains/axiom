@@ -17,7 +17,7 @@ use virtio_core::{
 use super::{Failure, Registers, check, step};
 
 /// The entry of the MSI-X table that the queue uses.
-const ENTRY: u16 = 1;
+pub(super) const ENTRY: u16 = 1;
 /// Where the common registers have the entry of the chosen queue.
 const QUEUE_ENTRY: usize = 26;
 /// The sector that the test has written, and its size.
@@ -30,7 +30,7 @@ const DATA: usize = 3584;
 /// A status that no disk writes.
 const NO_STATUS: u8 = 0xff;
 /// Far more than a read takes on any host.
-const PATIENCE: Duration = Duration::from_secs(20);
+pub(super) const PATIENCE: Duration = Duration::from_secs(20);
 
 /// Reads the sector in two uses of the disk with this number. The first one is stopped,
 /// and the program ends in the second one. `memory` is one page, at `frame` for the disk.
@@ -56,7 +56,7 @@ pub(super) fn drive(
     Ok(())
 }
 
-fn map(memory: Handle) -> Result<*mut u8, Failure> {
+pub(super) fn map(memory: Handle) -> Result<*mut u8, Failure> {
     let request = MapRequest {
         object: memory.to_raw().into(),
         length: user::PAGE_SIZE,
@@ -102,7 +102,7 @@ fn read(
     Ok((device, interrupt, seen))
 }
 
-struct Disk {
+pub(super) struct Disk {
     transport: Transport<super::Part>,
     queue: SplitQueue,
     notify: usize,
@@ -110,7 +110,7 @@ struct Disk {
 }
 
 impl Disk {
-    fn set_up(registers: &Registers, page: DmaPage) -> Result<Self, Failure> {
+    pub(super) fn set_up(registers: &Registers, page: DmaPage) -> Result<Self, Failure> {
         let different = |_| Failure::Different("the setup of the disk");
         let transport = Transport::new(registers.regions(), 8).map_err(different)?;
         transport.reset().map_err(different)?;
@@ -139,7 +139,7 @@ impl Disk {
         })
     }
 
-    fn begin_read(&mut self) -> Result<(), Failure> {
+    pub(super) fn begin_read(&mut self) -> Result<(), Failure> {
         const TYPE_READ: u64 = 0;
         // SAFETY: the page is this program's, and the disk has no request.
         unsafe { dma::write64(self.page, HEADER, TYPE_READ) };
@@ -168,7 +168,7 @@ impl Disk {
     }
 
     /// Looks at the queue once, because the interrupt says that the disk is done.
-    fn end_read(&mut self) -> Result<(), Failure> {
+    pub(super) fn end_read(&mut self) -> Result<(), Failure> {
         let used = self.queue.used();
         let is_done = used.is_ok_and(|used| used.is_some());
         check("the queue after the interrupt", is_done, true)?;

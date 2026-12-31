@@ -37,6 +37,19 @@ pub(crate) fn send_message(source: super::message_interrupts::InterruptSource) {
     super::interrupts::send_to_self(source.vector());
 }
 
+/// Counts a message of a device source, as the handler of another CPU would. It wakes
+/// nobody.
+#[cfg(any(feature = "test-smp-ipc", feature = "test-udev-set"))]
+pub(crate) fn count_message(source: super::message_interrupts::InterruptSource) {
+    let had_interrupts = super::interrupts_enabled();
+    super::disable_interrupts();
+    let is_known = super::message_interrupts::deliver(source.vector());
+    if had_interrupts {
+        super::enable_interrupts();
+    }
+    assert!(is_known, "a device has the vector");
+}
+
 /// An interrupt that ends a halt, and whose handler wakes nobody.
 #[cfg(feature = "test-smp-ipc")]
 pub(crate) fn interrupt_self() {

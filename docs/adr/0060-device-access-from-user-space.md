@@ -20,7 +20,7 @@ When the driver ends, the kernel stops and resets the device before the pinned m
 | The devices root and the device objects, `device_info`, `device_assign`, `device_wait`, the first reset, the stuck state and its second try, the last handle | Built. Only test images hand out the root. |
 | `device_start`, `device_stop`, `device_config_read`, the teardown for a device without pins, bus mastering off at a restart | Built. `device_start` turns on memory decoding, I/O decoding if [all ports are safe](#groups), MSI-X with every entry masked, and bus mastering. |
 | `device_memory`, uncached mappings of registers, and their withdrawal | Built, with the number 91 in ABI version 1.15. |
-| Interrupt objects for the entries of a device's MSI-X table, the mask in the handler, and vectors in reuse | Built, with the numbers 94 and 95 in ABI version 1.17. A wait set does not take one yet. |
+| Interrupt objects for the entries of a device's MSI-X table, the mask in the handler, and vectors in reuse | Built, with the numbers 94 and 95 in ABI version 1.17. Wait sets take interrupts and devices since version 1.19. |
 | Everything else below, unless a row names other work | Decided here, not built |
 | Translation, interrupt remapping, and the hardware fence | Later, with the IOMMU work |
 | Guards, and the charge for pinned memory | Later, with revocation domains and with jobs and quotas |
@@ -277,7 +277,8 @@ sets no wake flag.
 **A result is a hint.** One delivery can stand for several events, and a delivery can come without
 an event. The driver looks at its device each time.
 
-**A wait set** will report a source while its count is above the last acknowledgment. A call with
+**A wait set** reports an interrupt while its count is above the last acknowledgment, and once its device
+is not running any more ([ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#interrupts)). A call with
 a deadline of 0 then acknowledges. If nothing new has come it returns `TimedOut`, and the acknowledgment
 still holds. This is a normal result.
 
@@ -311,7 +312,8 @@ one owner, and needs its route from the firmware's AML. Neither is built.
 gets its turn at the next tick, 10 ms at most for each busy thread before it. An idle machine wakes
 at once.
 
-One interrupt has one waiting thread until interrupts can be in wait sets. A second one gets `Busy`.
+One interrupt has one waiting thread or one entry in a wait set. A second one gets `Busy`, and so does
+a wait beside an entry. Several threads can wait on that set.
 
 ### Vectors
 
@@ -703,7 +705,7 @@ Row 8, for the calls that use a device (`device_config_read`, `device_memory`, `
 | | The entry or the serial input has an interrupt object. | `AlreadyExists` |
 | `interrupt_wait` | The device is not running any more. | `NotFound` |
 | | `seen` is above the count. | `InvalidArgument` |
-| | Another thread waits. | `Busy` |
+| | Another thread waits, or the deadline is not 0 and the interrupt has an entry in a wait set. | `Busy` |
 | | The count is above `seen`. | The count, also if the deadline has passed |
 | | The deadline has passed. | `TimedOut` |
 | `port_read` | The caller does not own the interrupt object of the set. | `AccessDenied` |
@@ -806,7 +808,7 @@ brings its tests.
 
 Each case runs in debug and in release on QEMU's software emulation. The hooks exist only in test
 kernels. The disk is `virtio-blk-pci` behind `pcie-root-port`. `udev-reset`, `udev-stop`,
-`udev-restart`, `udev-blk`, and `udev-negative` have two of them, each behind its own root port. The checks of ports need
+`udev-restart`, `udev-blk`, `udev-set`, and `udev-negative` have two of them, each behind its own root port. The checks of ports need
 `disable-legacy=off` on both, which gives an I/O BAR of 128 ports. Until then only the second one has
 it.
 

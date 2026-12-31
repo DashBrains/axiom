@@ -16,7 +16,7 @@ lock. This record keeps all of that and says how.
 | Part | State |
 | --- | --- |
 | Ticket locks with ranks, one relax function, and the checker of debug builds, for one CPU | Decided here and built. The relax function answers no request yet. The lock of the input consumer does not exist yet and gets its rank when it is built. |
-| The lock of an interrupt source with rank 9, and the count that a handler raises before it wakes an idle CPU | Built with the interrupts of [ADR 0060](0060-device-access-from-user-space.md). The bit of a source follows with the wait sets of [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md). |
+| The lock of an interrupt source with rank 9, and the count that a handler raises before it wakes an idle CPU | Built with the interrupts of [ADR 0060](0060-device-access-from-user-space.md). The bit of a source is built with the wait sets of [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md). |
 | Step 2 of the [order of work](#order-of-work), for one CPU: the index of a CPU in its task register, a TSS and emergency stacks for each of 8 CPUs, `CR0.WP` and the PAT, the claim and the last step, the copy of the mark, the idle mask, and work for the kernel thread | Decided here and built |
 | Step 3a, for one CPU: atomic copies and page-table entries, the two roots and the check before tables are freed, faults on old translations, and the longest holds | Decided here and built |
 | The counters of requests and answers | Built and tested in the crate `cpu-state`. The kernel does not use them yet. |
@@ -109,7 +109,7 @@ A CPU that waits for the kernel lock also waits for whatever its holder waits fo
 | Memory for an object, under `MEMORY` | 64 frames to clear, 256 KiB | 42,000 | 90,000 |
 | Release of a large object, under `MEMORY` | 4,096 of up to 131,072 frames | 529,000. All in one hold took 18.5 million. | 3.2 million |
 | Release of an address space, under `MEMORY` | 32 of up to 515 tables, with 512 entries each | 137,000. All in one hold took 2.6 million. | 1.7 million |
-| A round of `wait_set_wait` | 128 looks, and 64 events with 2 KiB to copy | 125,000 with timers that are due, and 56,000 without | 3.1 million, and 0.9 million |
+| A round of `wait_set_wait` | 128 looks, and 64 events with 2 KiB to copy. Before that, one entry for each interrupt that has its bit set, not counted here | 125,000 with timers that are due, and 56,000 without | 3.1 million, and 0.9 million |
 | A change of one object with sets, such as a send | A walk of 128 entries, and one wake of up to 32 threads | 33,000 for 112 entries and 28 threads | 400,000 |
 | A send or a call that moves 8 channel ends | Walks of 2,176 entries together | Not measured at this size. The row above says 600,000. | 8 million, in the same way |
 | The end of a process | First 15 threads that never started. Then 256 handles, without a walk. Then in each hold 64 entries of a set, or one end with 128 entries. The same for a process that never had a live thread. | 41,000 | 570,000 |

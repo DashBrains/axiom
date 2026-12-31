@@ -20,7 +20,7 @@ impl World {
         let (events, _) = self.scan_all(SET, 64);
         let events = events.into_iter().map(|found| match found.news {
             News::Due(times) => (found.key, times),
-            News::Holds(_) => panic!("no object was added"),
+            News::Holds { .. } => panic!("no object was added"),
         });
         events.collect()
     }
@@ -255,7 +255,11 @@ impl Model {
                         continue;
                     }
                     self.ready.push(entry);
-                    (watch.key, News::Holds(Conditions::READABLE))
+                    let news = News::Holds {
+                        object: watch.object,
+                        conditions: Conditions::READABLE,
+                    };
+                    (watch.key, news)
                 }
                 Source::Timer(timer) => (timer.key, News::Due(count_times(timer, now))),
             };

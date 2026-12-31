@@ -189,7 +189,7 @@ mod calls {
                 | Block::Thread { deadline }
                 | Block::Device { deadline }
                 | Block::Interrupt { deadline, .. }
-                | Block::Set { deadline }
+                | Block::Set { deadline, .. }
                 | Block::Word { deadline },
             ) = scheduler::state(self.caller.slot())
             else {

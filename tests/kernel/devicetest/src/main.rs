@@ -7,13 +7,15 @@
 //!
 //! With a second argument, it reads a sector in both uses ([`disk`]). Slot 2 is then one
 //! page of memory, and the argument its physical address, which no call tells a program
-//! yet.
+//! yet. With the word "set" behind that, it has the disk once, and waits for everything in
+//! one wait set ([`set`]).
 
 #![no_std]
 #![no_main]
 #![expect(unsafe_code, reason = "a register is volatile memory outside Rust")]
 
 mod disk;
+mod set;
 
 use core::fmt::{self, Debug, Formatter};
 use core::ptr;
@@ -81,7 +83,9 @@ fn drive(start: &Start) -> Result<(), Failure> {
     let listed = find(&root, number)?;
     check("the free device", listed.state, DeviceState::Free as u32)?;
     if let (Some(memory), Some(frame)) = (start.handle(2), next()) {
-        return disk::drive(&root, number, (memory, frame));
+        let is_set = start.args().is_some_and(|args| args.ends_with(" set"));
+        let drive = if is_set { set::drive } else { disk::drive };
+        return drive(&root, number, (memory, frame));
     }
 
     let device = step("device_assign", device_assign(&root, number))?;

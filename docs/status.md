@@ -1,5 +1,88 @@
 # Axiom status
 
+## M37 waits and clocks, step 9
+
+Complete. A program can watch an assigned device and the interrupts of that device in a wait set, beside its channels,
+processes, threads, and timers. So a driver outside the kernel can wait for its clients and for its hardware with
+one call. The ABI version is 1.19. No call and no record is new.
+
+- An event of an interrupt has the count of its messages. It comes again in each wait until the driver
+  acknowledges the count with `interrupt_wait` and the deadline 0. After the end of the use the event has the count 0.
+- A device has an event when it is neither preparing nor stopping, which is the condition settled of `object_wait`.
+- The handler takes no lock for this. After the count it sets one bit for its source, in an array outside every
+  object. A set knows the sources of its interrupts, and the scheduler looks at their bits when it chooses a thread, and
+  in the last step of a switch.
+- A round of `wait_set_wait` takes the bits first and looks at the counts after that, so a message is an event
+  wherever it comes. The round also wakes the other threads of the set, because it can still fail.
+- An interrupt has one entry at most, and an entry and a waiting thread exclude each other.
+- A source leaves the set in the hold that ends the use of the device, so the next driver that gets it does not
+  reach the old entry.
+
+Changed files:
+
+- `kernel/src/arch/x86_64/interrupt_signals.rs` is new and has the bits. `message_interrupts.rs` sets and clears them.
+- `kernel/src/objects/interrupt_entries.rs` is new. It keeps the sources of the sets, and takes a message from its bit
+  to the entry. `wait_set.rs`, `device.rs`, `conditions.rs`, and `mod.rs` use it.
+- `kernel/src/scheduler/mod.rs` has the bits as a condition of a wait on a set. `kernel/src/syscall/wait_set.rs`
+  accepts both objects and fills in the count, and `syscall/device.rs` lets the deadline 0 acknowledge beside an entry.
+- `kernel/wait-set/` names the object of an event. `protocols/kernel-abi/` has version 1.19, and `runtime/native/`
+  has `Event::deliveries`.
+- `kernel/src/tests/devices/sets.rs`, `set_ends.rs`, and `set_rows.rs` are the new case `udev-set`, with
+  `tests/kernel/devicetest/src/set.rs` as its program. `smp_ipc.rs` has one more check. `hooks.rs`, `set_client.rs`,
+  the other tests of devices, `kernel/Cargo.toml`, `tools/build-image.sh`, and `tools/test-serial.sh` follow.
+- ADRs 0060, 0061, and 0062, the invariants, the architecture, the design, the development guide, and the README
+  describe the change.
+
+Decisions:
+
+- The value of an event is 0 once the device is not running, because its source can already count for another driver.
+- A set also watches the sources of paused entries. A message for one costs its threads a round that finds
+  nothing. The handler masks the source at the second message, so this ends. In exchange a pause changes no mask.
+- A round moves all entries behind the bits to the ready list, at most 190, one for each vector. This does not count
+  against its 128 looks.
+- An interrupt whose device has ended can still be added, and is reported at once.
+- The bits take 32 bytes, and the last interrupt object of each source 1 KiB. A wait set has 128 bytes besides its
+  entries, in place of 96.
+- No dependency was added.
+
+Changed expectations:
+
+- `abi-version`: the kernel names itself 1.19, and the later version that it refuses is 1.20.
+- `udev-negative`: one check expected that a wait set refuses a device, and one that it refuses an interrupt. Both now
+  expect an entry. It still has 212 checks.
+- `smp-ipc`: 22 checks in place of 21.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p abi -p wait-set` passed 95 and 22 tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases` and all
+  kernel test features together. It passed for the kernel with each of `test-udev-set`, `test-udev-blk`,
+  `test-udev-negative`, `test-udev-stop`, `test-smp-ipc`, `test-waitset`, `test-timers`, and
+  `test-device-reset` alone, for the programs on their own target, and for the ARM64 kernel with and without `qemu-test`.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
+  `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and
+  `tools/check-programs.sh` passed. The release kernel has 1,051,080 bytes.
+- These cases passed in debug: `udev-set` (103 checks), `udev-negative` (212 checks), `udev-blk`, `udev-stop`,
+  `udev-reset`, `udev-restart`, `device-reset`, `waitset`, `timers`, `smp-ipc` (22 checks), `smp-lock`, `apic`,
+  `netd`, `services`, `stop`, `last-close`, `limits`, `delegate-end`, `abi-version`, and `msg`.
+- `udev-set`, `waitset`, `timers`, `udev-blk`, `udev-negative`, and `smp-ipc` passed in release.
+- After these runs `udev-set` got its last check. It ran again in debug and in release, and so did Clippy with
+  all cases together and with `test-udev-set` alone.
+- `cargo deny check`, `tools/notices.sh`, the other cases, Miri, and the ext4 checks were not run here. Hosted CI runs
+  them on Ubuntu 24.04.
+
+Limits:
+
+- One CPU runs. The order of the count, the bit, and the look is written for several, and no test has two.
+- The test kernel sends most messages itself, at the points where they have to come. The program gets the
+  interrupts of the disk itself.
+- No test has more than two interrupts in one set.
+- The serial input has no interrupt object yet.
+- Nothing was run on hardware.
+
+Next: the first driver outside the kernel, step 7 of ADR 0060, which also needs the pinned memory of step 5. Not
+started.
+
 ## M39 several CPUs, step 3a
 
 Complete, for one CPU. The kernel no longer relies on user memory and page tables that hold still while it

@@ -358,7 +358,7 @@ pub(super) fn waiting(c: &mut Checks, disks: Disks) {
         .equals(wait_for(&mut p, interrupt, (0, 0)), Err(MISSING));
 }
 
-/// An interrupt stays with its driver, and is no object for the other waits yet.
+/// An interrupt stays with its driver, and only a wait set takes it beside its own call.
 pub(super) fn other_calls(c: &mut Checks, disks: Disks) {
     let root = Root::new();
     let (mut p, device, interrupt, _) = with_interrupt(&root, disks.modern);
@@ -385,9 +385,12 @@ pub(super) fn other_calls(c: &mut Checks, disks: Disks) {
         ..SetEntry::default()
     };
     p.write(DATA, &watched.encode());
-    c.check("no wait set watches it yet").equals(
-        p.call(syscall::WAIT_SET_ADD, [set, DATA, 0, 0, 0]),
-        Err(AxiomError::Unsupported),
+    c.check("a wait set takes one entry for it").equals(
+        [(); 2].map(|()| {
+            p.call(syscall::WAIT_SET_ADD, [set, DATA, 0, 0, 0])
+                .map(|_| "an entry")
+        }),
+        [Ok("an entry"), Err(AxiomError::Busy)],
     );
     c.check("the calls for a device do not take it").equals(
         [

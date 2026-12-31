@@ -80,7 +80,11 @@ pub(super) fn bars(place: Place) -> [u32; BARS.len()] {
 }
 
 /// The physical address of BAR 4, which has 64 bits.
-#[cfg(any(feature = "test-udev-blk", feature = "test-udev-negative"))]
+#[cfg(any(
+    feature = "test-udev-blk",
+    feature = "test-udev-negative",
+    feature = "test-udev-set"
+))]
 pub(super) fn physical(place: Place) -> u64 {
     let [.., low, high] = bars(place);
     u64::from(high) << 32 | u64::from(low & !0xf)
@@ -93,7 +97,11 @@ pub(super) fn activity(place: Place) -> u32 {
 }
 
 /// Whether the device sends messages, as the control word of its MSI-X capability says.
-#[cfg(any(feature = "test-udev-blk", feature = "test-udev-negative"))]
+#[cfg(any(
+    feature = "test-udev-blk",
+    feature = "test-udev-negative",
+    feature = "test-udev-set"
+))]
 pub(super) fn takes_messages(place: Place) -> bool {
     const CAPABILITIES: u8 = 0x34;
     const MSIX: u8 = 0x11;

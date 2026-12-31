@@ -10,6 +10,7 @@ pub(crate) mod entropy;
 mod entry;
 pub(super) mod framebuffer;
 mod gdt;
+pub(super) mod interrupt_signals;
 mod interrupts;
 mod io_apic;
 mod local_apic;

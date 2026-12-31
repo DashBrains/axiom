@@ -212,7 +212,9 @@ pub fn interrupt_create(device: &OwnedHandle, index: u32) -> Result<OwnedHandle,
 ///
 /// `TimedOut` if nothing new has come at the deadline. The deliveries are acknowledged
 /// then. `NotFound` once the device is not running, `InvalidArgument` if `seen` is above
-/// the count, and `Busy` if another thread waits for the interrupt.
+/// the count, and `Busy` if another thread waits for the interrupt. While the interrupt has
+/// an entry in a [`WaitSet`](crate::WaitSet), every deadline but [`Deadline::PASSED`] is
+/// `Busy` too.
 pub fn interrupt_wait(
     interrupt: &OwnedHandle,
     seen: u64,
