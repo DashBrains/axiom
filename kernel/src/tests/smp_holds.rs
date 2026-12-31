@@ -28,25 +28,27 @@ use crate::filesystem;
 use crate::ipc::calls;
 use crate::objects::{self, RELEASE_REFERENCES, ThreadLife, with_objects};
 use crate::process::{self, UserReturn};
+use crate::scheduler::clock;
 use crate::scheduler::task::Executor;
 use crate::scheduler::{self, Block, ThreadEnd, ThreadState};
 use crate::synchronization::{Lock, LockName};
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{
-    arm, exit_beside, has_stopped, registrations, resources, settles, turns_until, waits_in,
-    warm_up,
+    PATIENCE_TICKS, arm, exit_beside, has_stopped, registrations, resources, settles, turns_until,
+    waits_in, warm_up,
 };
 use crate::tests::proxy::{DATA, PATH_B, Proxy, Sibling, raw, start_of};
 use crate::tests::{Counts, counts};
 
-/// Where a hook is. No lock is held there, except at [`Point::Bytes`].
+/// Where a hook is. No lock may be held there, except at [`Point::Bytes`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Point {
     /// Before a hold of a call that has no rounds, or of the creation of a process.
     Hold,
     /// The references of a queue or of a reply are detached, and none is released.
     Release,
-    /// The bytes of a console `write` are copied, and none is printed.
+    /// The bytes of a console `write` go out next. It is where they are printed, so the
+    /// checker sees a print in a hold.
     Print,
     /// A console `read` has found input and has not taken it. `OBJECTS` is held.
     Bytes,
@@ -339,14 +341,31 @@ fn spawned_after_the_end(c: &mut Checks) {
         .expect("open a program");
     let id = id_of(&p);
     let mut thread = p.sibling();
+    let as_before = (started_threads(), free_slots(id));
     plan((Point::Hold, thread.slot, 2), move || exit_beside(id, 0));
     thread.post(syscall::SPAWN, [raw(file), 0, 0, 0, 0]);
-    assert!(turns_until(|| has_stopped(thread.slot)), "the end marks it");
+    let (_, slots) = at_the_end(thread.slot, id);
     let unstarted = counts().processes - before;
+    c.check("a child that is finished after the end of its parent never runs and gets no handle")
+        .equals((unstarted, (started_threads(), slots)), (2, as_before));
+
     let end = p.end();
     drop(p);
-    c.check("a child that is finished after the end of its parent never runs, and goes with it")
-        .equals((unstarted, end, counts().processes), (2, ENDED, before));
+    c.check("and goes with its parent")
+        .equals((end, counts().processes), (ENDED, before));
+}
+
+/// How many threads that have started are there, also the ones that have stopped since. The
+/// reaper takes them away.
+fn started_threads() -> usize {
+    with_objects(|arena, _| {
+        let threads = arena
+            .iter()
+            .filter_map(|(_, object)| object.as_thread().ok());
+        threads
+            .filter(|thread| thread.state != ThreadLife::Created)
+            .count()
+    })
 }
 
 /// Handles to fill a message with, because one message takes each only once.
@@ -421,26 +440,28 @@ fn unread_messages(c: &mut Checks, (p, fillers): (&mut Proxy, &Fillers)) {
 
 const BLOCKED: Result<u64, AxiomError> = Err(AxiomError::TransferBlocked);
 
-/// The last handle to an old endpoint goes, and with it the endpoint.
+/// The last handle to an old endpoint goes, and with it the endpoint. Its message has two
+/// endpoints, and nobody else keeps the first one.
 fn destroyed_queue(c: &mut Checks, (p, fillers): (&mut Proxy, &Fillers)) {
     let mut closer = p.sibling();
-    let [(far, near), (into, target), (_, other)] = [(); 3].map(|()| p.channel().expect("channel"));
+    let [(far, near), (into, target), (into_kept, kept), (_, other)] =
+        [(); 4].map(|()| p.channel().expect("channel"));
     p.send(into, b"", &[(fillers[0], READ)]).expect("send");
-    p.send(far, b"", &[(target, READ)]).expect("send");
+    p.send(far, b"", &[(target, READ), (kept, READ)])
+        .expect("send");
     p.close(target).expect("close");
 
     stop_before_release(closer.slot);
     closer.post(syscall::CLOSE, [raw(near), 0, 0, 0, 0]);
     until_stopped();
-    let meanwhile = p.send(into, b"", &[(other, READ)]);
+    let meanwhile = [into, into_kept].map(|end| p.send(end, b"", &[(other, READ)]));
     go_on();
     let closed = closer.finish();
-    let afterward = p.send(into, b"", &[(other, READ)]);
+    let afterward = [into, into_kept].map(|end| p.send(end, b"", &[(other, READ)]));
     c.check("nor does one in the queue of an old endpoint that is gone")
-        .equals(
-            (meanwhile, closed, afterward),
-            (Err(AxiomError::Busy), Ok(0), Err(AxiomError::PeerClosed)),
-        );
+        .equals((meanwhile, closed), ([Err(AxiomError::Busy); 2], Ok(0)));
+    c.check("after that, the one that is kept takes one too, and the other is gone")
+        .equals(afterward, [Err(AxiomError::PeerClosed), Ok(())]);
 }
 
 /// The caller is marked when the reply has arrived, so it gives the reply back. A later
@@ -521,6 +542,10 @@ fn printed_after_the_hold(c: &mut Checks) {
         exit_beside(id, 0);
         HAS_ENDED.store(true, Ordering::Relaxed);
     });
+    let empty = p.call(syscall::WRITE, [raw(console), DATA, 0, 0, 0]);
+    c.check("an empty write does not ask for the console")
+        .equals((empty, HAS_ENDED.load(Ordering::Relaxed)), (Ok(0), false));
+
     p.post(
         syscall::WRITE,
         [raw(console), DATA, line.len() as u64, 0, 0],
@@ -545,15 +570,22 @@ fn waits_for_input(slot: usize) -> bool {
     waits_in(slot, |block| block == Block::Input)
 }
 
-/// Runs the kernel's shell beside the programs for a few turns.
-fn run_shell(shell: &mut ShellTask) {
+/// The same without a turn.
+fn is_in_input(slot: usize) -> bool {
+    scheduler::state(slot) == ThreadState::Blocked(Block::Input)
+}
+
+/// Gives the kernel's shell and the programs turns until `done` holds.
+fn run_shell(shell: &mut ShellTask, mut done: impl FnMut() -> bool) {
     let mut executor: Executor<'_, 1> = Executor::new();
     executor.spawn(shell).expect("spawn the kernel's shell");
-    let mut polls = 0;
+    let end = clock::ticks() + PATIENCE_TICKS;
+    let mut is_done = false;
     executor.run_until(|| {
-        polls += 1;
-        polls > 20
+        is_done = done();
+        is_done || clock::ticks() > end
     });
+    assert!(is_done, "the turns with the kernel's shell take too long");
     // The shell has echoed what it got.
     console::write_str("\n");
 }
@@ -567,14 +599,17 @@ fn one_byte_for_two(c: &mut Checks) {
     }
 
     console::inject_input(b"a");
-    run_shell(&mut ShellTask::new());
+    run_shell(&mut ShellTask::new(), || {
+        readers.iter().any(Sibling::is_done)
+    });
+    let is_quiet = turns_until(|| {
+        readers
+            .iter()
+            .all(|reader| reader.is_done() || is_in_input(reader.slot))
+    });
     let done = readers.iter().filter(|reader| reader.is_done()).count();
-    let waiting = readers
-        .iter()
-        .filter(|reader| waits_for_input(reader.slot))
-        .count();
     c.check("one byte ends one of two reads, and the other still waits")
-        .equals((done, waiting), (1, 1));
+        .equals((is_quiet, done), (true, 1));
 
     console::inject_input(b"b");
     let read = readers.each_mut().map(Sibling::finish);
@@ -621,7 +656,7 @@ fn claimed_between_two_bytes(c: &mut Checks) {
             with_objects(|arena, _| process::claim_console_input(arena, id)).expect("a claim");
         },
     );
-    run_shell(&mut shell);
+    run_shell(&mut shell, console::is_input_claimed);
     // So the read ends, also if the shell has taken all the others.
     console::inject_input(b"h");
     let read = p.call(syscall::READ, read_args(console));
