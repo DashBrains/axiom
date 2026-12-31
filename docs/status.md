@@ -1,5 +1,76 @@
 # Axiom status
 
+## M43 Linux compatibility, steps 2 and 3
+
+Complete. Added the host-tested `no_std` crate `system/linux/core` (`linux-core`)
+with the single-thread guest lifecycle model and the guest virtual-memory ledger.
+`GuestLifecycle` drives handoff, bounded stop holds, caller joining and
+cancellation, empty pending-hold drainage, marked-report event holding, next-hold
+chaining, serialized administrative ends, staged exit confirmation against native
+reason 1 code 0, worker loss, port closure, and terminal settlement without
+holding native handles or allocating heap memory. `MemoryLedger` models `brk`,
+`mmap`, `munmap`, and `mprotect` with typed addresses, page counts, Linux errors,
+and Axiom permissions, planning one native effect at a time and recording only
+effects the executor confirms. It enforces W+X refusal, read promotion for
+write-only and execute-only protections, one-page fixed `PROT_NONE` guards,
+split preflight, retained backing accounting, monotone four-level page-table
+frame accounting, and partial native `munmap` and `brk` shrink failures.
+
+Changed files
+
+- `system/linux/core/Cargo.toml`, `system/linux/core/src/lib.rs`, and
+  `system/linux/core/src/errno.rs` define the new workspace crate, crate-root
+  `no_std` and untrusted-input lints, and Linux error numbers shared by later
+  modules.
+- `system/linux/core/src/lifecycle.rs` and `system/linux/core/src/lifecycle/tests.rs`
+  implement `GuestLifecycle`, ABI fault-report decoding, bounded caller sets,
+  table-driven lifecycle tests, and fixed-seed randomized event-order checks.
+- `system/linux/core/src/memory.rs`, `system/linux/core/src/memory/types.rs`,
+  `system/linux/core/src/memory/page_tables.rs`, and
+  `system/linux/core/src/memory/tests.rs` implement `MemoryLedger`, typed
+  addresses, spans, permissions, monotone page-table accounting, table-driven VM
+  tests, and fixed-seed differential checks against a page-array model.
+- `Cargo.toml`, `Cargo.lock`, and `docs/ARCHITECTURE.md` register
+  `system/linux/core` in the workspace and document its ownership.
+
+Decisions
+
+- No external dependency was added. `linux-core` depends only on the workspace
+  crate `abi` (`protocols/kernel-abi`).
+- `GuestLifecycle` stays `no_std`, allocation-free, and `Copy`, with a fixed
+  capacity of 16 active stop callers across held and pending holds.
+- `MemoryLedger` exposes a borrow-checked `VmStep` and `PendingStep` protocol
+  with a sealed per-operation continuation state, so callers cannot start a
+  second VM operation before reporting the current effect's outcome.
+- Ranges are never merged in the ledger, matching the kernel mapping table, and
+  `munmap` and `brk` shrink preflight the kernel's temporary split peak before
+  issuing native unmaps.
+
+Verification
+
+- `tools/check-layout.sh`, `cargo fmt --all --check`,
+  `cargo metadata --format-version 1 --no-deps`, `cargo deny check`, and
+  `git diff --check` passed.
+- `cargo clippy -p linux-core --all-targets -- -D warnings` and
+  `cargo clippy -p linux-core --target x86_64-unknown-none -- -D warnings`
+  passed with zero warnings.
+- `cargo test -p linux-core` passed all 21 host tests (11 lifecycle, 10 memory,
+  including fixed-seed randomized lifecycle and page-array differential tests)
+  in 0.02 s on arm64 macOS.
+- `RUSTDOCFLAGS="-D warnings" cargo doc -p linux-core --no-deps` passed with
+  zero warnings.
+- `cargo miri test -p linux-core` passed all 21 tests in 8.6 s with reduced
+  randomized iteration counts under `cfg(miri)`.
+- 25 wrong-code mutations in temporary scratch copies (13 lifecycle, 12 memory)
+  each caused the expected host tests to fail before the scratch copies were
+  deleted.
+- Syscall dispatch, fixture files, initial stack planning, native server
+  integration, multi-thread guest routing, file-backed mappings, and QEMU runs
+  remain unverified and out of scope for this step.
+
+The next step, syscall dispatch and fixture files in `system/linux/core`,
+remains unstarted.
+
 ## M42 exceptions, step 5a
 
 Complete. ABI 1.24 adds foreign processes on x86-64. An authorized caller

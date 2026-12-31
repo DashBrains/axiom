@@ -564,6 +564,9 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   `system/process/` owns `elf-check`, `initramfs`, and `process-builder`.
   The builder loads an ELF byte slice through the native runtime and returns a
   process handle. Kernel starts still use the kernel loader.
+  `system/linux/core` owns host-tested `no_std` models for the Linux
+  compatibility service: single-thread guest lifecycle and stop-hold
+  arbitration, and the guest virtual-memory ledger and native effect planner.
   `system/device-manager/pci` owns PCI enumeration, the measurement of BARs,
   the validation and programming of message capabilities, the steps of a
   confirmed reset, and the checks before a function, its registers, or its
