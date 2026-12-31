@@ -14,7 +14,7 @@ use super::user_memory::{
 use super::{user_handle, with_own_handles};
 use crate::objects::fault_port::{self as ports, Port, Target};
 use crate::objects::wait::{CallError, Event};
-use crate::objects::{Object, ProcessHandles, arena_error, drop_reference};
+use crate::objects::{self, Object, ProcessHandles, arena_error, drop_reference};
 use crate::process;
 
 const PORT_RIGHTS: Rights = Rights::READ
@@ -225,6 +225,29 @@ fn read_answer_registers(
     source.read_to(&present, &mut bytes)?;
     *registers = Some(Registers::decode(&bytes));
     Ok(())
+}
+
+pub(super) fn stop(caller: ObjectId, receiver: u64, label: u64) -> Result<u64, AxiomError> {
+    let receiver = user_handle(receiver)?;
+    let access = Access::new(ObjectKind::FaultPort, Rights::READ);
+    let (port, thread, claimed) = with_own_handles(caller, |arena, handles| {
+        let port = handles.get(receiver, access)?;
+        let (thread, claimed) = ports::request(arena, port, label)?;
+        Ok((port, thread, claimed))
+    })?;
+
+    if let Some(cpu) = claimed.filter(|&cpu| cpu != crate::arch::cpu_index()) {
+        crate::arch::confirm_kernel_entry(cpu);
+    }
+
+    #[cfg(feature = "test-tickets-stop")]
+    crate::tests::tickets_stop::before_recheck();
+    objects::with_objects(|arena, _| {
+        if !ports::is_open(arena, port) || ports::live_thread(arena, thread).is_none() {
+            return Err(AxiomError::NotFound);
+        }
+        Ok(0)
+    })
 }
 
 pub(super) fn read_memory(caller: ObjectId, args: [u64; 5]) -> Result<u64, CallError> {

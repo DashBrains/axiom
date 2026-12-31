@@ -115,6 +115,25 @@ pub fn fault_answer(
     .map(|_| ())
 }
 
+/// Requests a report from the live foreign thread with this label.
+///
+/// On success the thread has reported since this request or reports before
+/// its next user instruction. The new report satisfies all pending requests.
+/// The service coordinates the callers before it answers that report.
+///
+/// # Errors
+///
+/// `InvalidHandle`, `WrongKind`, or `AccessDenied` for a bad receiver.
+/// `NotFound` if the thread is outside this port, has not started, or
+/// ended, or if the port closed.
+pub fn fault_stop(port: &OwnedHandle, thread: u64) -> Result<(), AxiomError> {
+    syscall(
+        numbers::FAULT_STOP,
+        [raw(port.as_handle()?), thread, 0, 0, 0],
+    )
+    .map(|_| ())
+}
+
 /// An address in the stopped process named by a fault ticket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FaultAddress {

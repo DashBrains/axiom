@@ -88,6 +88,7 @@ pub(crate) mod delegate_spawn;
     feature = "test-delegate-negative",
     feature = "test-exceptions",
     feature = "test-tickets",
+    feature = "test-tickets-stop",
     feature = "test-tickets-negative"
 ))]
 mod delegated;
@@ -196,6 +197,7 @@ mod memory;
     feature = "test-tcp",
     feature = "test-exceptions",
     feature = "test-tickets",
+    feature = "test-tickets-stop",
     feature = "test-tickets-negative",
     feature = "test-msg",
     feature = "test-msg-negative",
@@ -331,6 +333,8 @@ mod threads_negative;
 mod tickets;
 #[cfg(feature = "test-tickets-negative")]
 mod tickets_negative;
+#[cfg(feature = "test-tickets-stop")]
+pub(crate) mod tickets_stop;
 #[cfg(feature = "test-timer")]
 mod timer;
 #[cfg(feature = "test-timers")]
@@ -553,6 +557,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-cpu-start-late") as usize
     + cfg!(feature = "test-cpu-start-no-frame") as usize
     + cfg!(feature = "test-exceptions") as usize
+    + cfg!(feature = "test-tickets-stop") as usize
     + cfg!(feature = "test-smp") as usize
     + cfg!(feature = "test-smp-files") as usize
     + cfg!(feature = "test-smp-holds") as usize
@@ -767,6 +772,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     );
     #[cfg(feature = "test-tickets")]
     tickets::run();
+    #[cfg(feature = "test-tickets-stop")]
+    tickets_stop::run();
     #[cfg(feature = "test-tickets-negative")]
     tickets_negative::run();
     #[cfg(feature = "test-smp")]

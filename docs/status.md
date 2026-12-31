@@ -1,5 +1,64 @@
 # Axiom status
 
+## M42 step 6. Foreign thread stop requests
+
+Complete. ABI 1.26 adds syscall 118 and the native `fault_stop` wrapper. A receiver can request a new report from a live
+foreign thread of its port. A successful call means the thread made a
+new report or will do so before its next user instruction.
+
+Changed files
+
+- `protocols/kernel-abi/` and `runtime/native/` add the call and version.
+- `kernel/src/syscall/`, `objects/`, and `scheduler/` check the original
+  receiver, publish and consume the request, and wake an interrupted
+  page fault waiting for a mapping change.
+- `kernel/cpu-state/`, `kernel/src/arch/`, and `synchronization/`
+  confirm kernel entry on one claiming peer. The final return looks for
+  the request after restoring I/O port permissions.
+- `kernel/src/tests/` and `tools/test-serial.sh` add `tickets-stop` and
+  `tickets-stop-smp`. The four-CPU case places the foreign program and
+  separate callers on specific CPUs. No new dependency was added.
+
+The existing x86-64 page-fault path reports an absent page directly
+when there is no mapping change to wait for. That fault report can satisfy
+a stop request. An unclaimed thread uses its next kernel turn to report.
+The Linux service's use of the call and real-hardware verification remain
+unstarted.
+
+Verification
+
+- `/bin/bash tools/ci.sh checks` passed. The narrower `cargo test -p abi`,
+  `cargo test -p cpu-state` and `cargo test -p fault-port` runs passed
+  108, 37 and 55 tests.
+- `AXIOM_NET_PORT=50201 /bin/bash tools/test-serial.sh tickets-stop`
+  passed in debug with `AXIOM_CPUS=1` and `4`. Both boots exited 33.
+  The same case passed with four CPUs on QEMU 8.2.2. On QEMU 11.1.2,
+  twenty consecutive runs with four CPUs each exited 33.
+- `/bin/bash tools/test-serial.sh --release tickets-stop`,
+  `/bin/bash tools/test-serial.sh --release tickets-stop-smp`, and
+  `/bin/bash tools/test-serial.sh --release linux-probe` passed with
+  one, four and one CPU, respectively, on QEMU 11.1.2.
+- Debug `tickets`, `tickets-negative`, `linux-probe`, `linux-applets`
+  and `threads` passed with both `AXIOM_CPUS=1` and `AXIOM_CPUS=4`.
+  `smp` passed on four CPUs and `smp-ipc` passed its one- and four-CPU
+  boots. These used `AXIOM_NET_PORT=50201 /bin/bash tools/test-serial.sh CASE`.
+- `/bin/bash tools/test-serial.sh exceptions` passed all ten boots on
+  one CPU. With four CPUs, the first boot exited 35 at the early
+  syscall NMI assertion on this branch and on base `f357ab4`.
+  `delegate-end` passed on one CPU. With four CPUs the branch failed
+  its early exit-settlement assertion. Four base runs exited 35 at
+  different assertions about waking map or reserve waiters. Both cases
+  still need work before they run with four CPUs.
+- Eight wrong kernels failed their targeted checks in an isolated
+  source copy. In release on QEMU 11.1.2 with one CPU and single-threaded
+  TCG at `-icount shift=0,sleep=off`, the largest measured first and
+  second object-lock bodies took 1,121 and 102 instructions. The final
+  request look took 25 instructions. A four-CPU run measured 73 virtual
+  instruction units around the peer nudge.
+- `cargo fmt --all --check`, `/bin/bash tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh tests/compatibility/linux/*.sh`,
+  and `git diff --check` passed.
+
 ## Free handle slot count
 
 Complete. `HandleTable` now stores the count of `Slot::Free` entries in a

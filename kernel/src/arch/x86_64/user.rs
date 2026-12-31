@@ -394,6 +394,16 @@ fn apply_resumed(frame: &mut Frame, registers: Option<&Registers>) {
     }
 }
 
+/// Delivers a requested stop from the final return path. The saved frame and
+/// the current thread's segment bases describe the interrupted user context.
+pub(super) fn requested_stop(frame: &mut Frame) {
+    crate::arch::enable_interrupts();
+    let mut registers = frame.registers(crate::scheduler::segment_bases());
+    let resumed =
+        crate::objects::fault_port::report_requested(frame.instruction_pointer(), &mut registers);
+    apply_resumed(frame, resumed.then_some(&registers));
+}
+
 /// Delivers the start report of a new foreign thread before its first return
 /// to ring 3. Entered with interrupts masked from `first_foreign_turn`.
 pub(super) extern "sysv64" fn foreign_start(frame: &mut Frame) {

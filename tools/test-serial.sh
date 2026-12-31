@@ -203,6 +203,8 @@ readonly x86_session_table=(
     'linux-startup|self|batch|-|linux-startup|-|owned Linux entry, auxiliary vector, TLS and raw exit probe'
     'linux-io|self|batch|-|linux-io|-|owned Linux file, partial I/O, memory and terminal fault probes'
     'tickets-negative|self|batch|-|-|-|foreign process permissions, no-handle refusals, space limits, register bounds, and trap matrix'
+    'tickets-stop|self|batch|-|-|-|foreign stop requests, report ordering, and CPU confirmation'
+    'tickets-stop-smp|tickets-stop|batch|-|-|-|the foreign stop race cases on four CPUs'
     'cpu-start|self|step|-|-|-|one CPU and return of unused startup frames'
     'cpu-start-2|self|step|-|-|-|two CPUs and a nudge with the secondary timer masked'
     'cpu-start-3|self|step|-|-|-|eight CPUs and return of all startup frames'
@@ -689,6 +691,7 @@ run_qemu() {
             cpu-start-2 | cpu-start-5 | cpu-start-7 | cpu-start-8 | cpu-start-9 | cpu-start-1[0-3] | cpu-start-no-frame | udev-negative | serial-input) cpus=2 ;;
             cpu-start-6 | serial-input-2) cpus=3 ;;
             smp-lock-15) cpus=3 ;;
+            tickets-stop-smp) cpus=4 ;;
             cpu-start-late-3) cpus=6 ;;
             cpu-start-3) cpus=8 ;;
             smp-unmap-8) cpus=8 ;;
@@ -1904,8 +1907,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 23
             expect_lines '^test abi-version: 23 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.26, this kernel has 1\.25$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.25$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.27, this kernel has 1\.26$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.26$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1948,6 +1951,16 @@ check_case() {
                 cmp -s "$fixtures/${case#linux-}.expected.frames" -; then
                 fail_case "Linux ${case#linux-} frames differ from the reference"
             fi
+            ;;
+        tickets-stop | tickets-stop-smp)
+            local count=3
+            if ((qemu_cpus >= 4)); then
+                count=8
+            fi
+            expect_status "$status_success"
+            expect_lines '^tickets-stop: .* ok$' "$count"
+            expect_lines "^test tickets-stop: $count checks passed$" 1
+            expect_lines 'KERNEL PANIC' 0
             ;;
         tickets-negative)
             expect_status "$status_success"

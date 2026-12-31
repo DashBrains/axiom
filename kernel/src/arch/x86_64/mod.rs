@@ -40,6 +40,7 @@ use x86_64::structures::DescriptorTablePointer;
 
 pub(crate) use calibration::TICK_HZ;
 pub(crate) use cpu_start::stop_for_panic;
+pub(crate) use entry::{answer_kernel_entry, confirm_kernel_entry};
 pub(crate) use gdt::{
     PortRange, PortRanges, cpu_index, invalidate_ports, mark_ports_dirty, port_refresh_pending,
     ports_enabled, ports_need_refresh, restore_ports,

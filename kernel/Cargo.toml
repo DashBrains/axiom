@@ -162,6 +162,7 @@ test-linux-applets = ["thread-hooks"]
 test-linux-startup = ["thread-hooks"]
 test-linux-io = ["thread-hooks"]
 test-tickets-negative = ["thread-hooks", "proxy-siblings"]
+test-tickets-stop = ["thread-hooks", "proxy-siblings", "smp-user-hooks"]
 test-delegate-spawn = ["thread-hooks"]
 # Lint only, never booted: with every test-* feature, all cases build into
 # one image, so dead code is checked across the test code (tools/ci.sh).

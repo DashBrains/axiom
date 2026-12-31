@@ -279,6 +279,8 @@ pub(crate) fn restore_ports(cpu: cpu_state::CpuIndex, process: Option<ObjectId>)
     }
 
     let ranges = process.map_or([None; 8], |process| {
+        #[cfg(feature = "test-tickets-stop")]
+        crate::tests::tickets_stop::before_ports_lock();
         let scheduler = SCHEDULER.lock();
         scheduler
             .ports
@@ -287,6 +289,12 @@ pub(crate) fn restore_ports(cpu: cpu_state::CpuIndex, process: Option<ObjectId>)
             .unwrap_or([None; 8])
     });
     arch::restore_ports(cpu, ranges);
+}
+
+#[cfg(feature = "test-tickets-stop")]
+pub(crate) fn with_ports_lock(f: impl FnOnce()) {
+    let _hold = SCHEDULER.lock();
+    f();
 }
 
 /// Saved kernel stack pointer of each thread that is not running.
@@ -303,6 +311,7 @@ static MARKS: [AtomicU8; USER_THREADS] = [const { AtomicU8::new(0) }; USER_THREA
 static FOREIGN: [AtomicBool; USER_THREADS] = [const { AtomicBool::new(false) }; USER_THREADS];
 /// The thread has to stop.
 const IS_MARKED: u8 = 1 << 0;
+const REPORT_REQUESTED: u8 = 1 << 1;
 /// Timer ticks taken while each user thread was in user mode.
 static TICKS_CHARGED: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
 /// How many times each thread was switched in.
@@ -712,6 +721,53 @@ pub(crate) fn mark(slot: usize, end: ThreadEnd) {
         Some(cpu) => idle::nudge(cpu),
         None => idle::wake_cpus(1),
     }
+}
+
+pub(crate) enum ReportTarget {
+    AtPort,
+    MayRun,
+}
+
+/// Publishes a request and reads the thread's claim in the same scheduler hold.
+pub(crate) fn request_report(slot: usize, target: ReportTarget) -> Option<cpu_state::CpuIndex> {
+    let mut scheduler = SCHEDULER.lock();
+    let (Some(entry), Some(copy)) = (scheduler.slots.get_mut(slot), MARKS.get(slot)) else {
+        panic!("a report request names a missing scheduler slot");
+    };
+
+    copy.fetch_or(REPORT_REQUESTED, Ordering::Release);
+    if matches!(target, ReportTarget::AtPort) {
+        return None;
+    }
+
+    // This also covers the window between registering a page wait and parking.
+    entry.is_woken = true;
+    let blocked = matches!(
+        entry.state,
+        ThreadState::Blocked(Block::Page | Block::PageUntil(_))
+    );
+    let holder = scheduler.claims.holder(slot);
+    drop(scheduler);
+
+    if blocked && holder.is_none() {
+        idle::wake_cpus(1);
+    }
+    holder
+}
+
+/// Clears the request once a new report has satisfied it, in the same object hold.
+pub(crate) fn report_published(slot: usize) {
+    if let Some(copy) = MARKS.get(slot) {
+        copy.fetch_and(!REPORT_REQUESTED, Ordering::Release);
+    }
+}
+
+/// Whether the running thread owes a new report. This takes no lock.
+#[inline]
+pub(crate) fn report_requested() -> bool {
+    MARKS
+        .get(current_slot())
+        .is_some_and(|copy| copy.load(Ordering::Acquire) & REPORT_REQUESTED != 0)
 }
 
 /// Whether the running thread has to stop. This takes no lock.
