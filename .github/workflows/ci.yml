@@ -56,6 +56,20 @@ jobs:
         timeout-minutes: 5
         run: tools/ci.sh ext4
 
+  linux-reference:
+    name: Linux reference fixtures
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned Rust compiler and freestanding target
+        run: |
+          toolchain="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$toolchain" --profile minimal --target x86_64-unknown-none
+          rustup target list --toolchain "$toolchain" --installed
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+      - run: tools/ci.sh linux-reference
+
   miri:
     name: Miri (VirtIO drivers)
     runs-on: ubuntu-24.04

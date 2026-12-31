@@ -110,3 +110,5 @@ http-client.private.env.json
 
 # Junie
 .junie
+# Linux reference harness bytecode
+tests/compatibility/linux/__pycache__/
