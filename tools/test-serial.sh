@@ -176,6 +176,8 @@ readonly x86_session_table=(
     'smp-lock-10|self|step|-|-|-|boot 10: the lock of an interrupt source with interrupts on panics'
     'smp-lock-11|self|step|-|-|-|boot 11: so do interrupts that are on when it is released'
     'smp-lock-12|self|step|-|-|-|boot 12: a message on a vector that no device has had stops every kernel'
+    'smp-lock-13|self|step|-|-|-|boot 13: confirmation with a lock panics'
+    'smp-lock-14|self|step|-|-|-|boot 14: confirmation with interrupts off panics'
     'cpu-data|self|step|-|-|-|boot 1: the kernel sets the registers of a CPU itself, and each CPU has its own stacks'
     'cpu-data-2|self|step|-|-|-|boot 2: the kernel cannot write to a read-only page'
     'cpu-data-3|self|step|-|-|-|boot 3: an NMI has a stack of its own'
@@ -216,6 +218,7 @@ readonly x86_session_table=(
     'smp-unmap-5|self|step|-|-|-|boot 5: page tables that a CPU uses are not freed'
     'smp-unmap-6|self|step|-|-|-|boot 6: nor are those that it is about to use'
     'smp-unmap-7|self|step|-|-|-|boot 7: an entry that is executable over a read-only record panics'
+    'smp-unmap-8|self|step|-|-|-|boot 8: eight CPUs confirm changes to access'
     'framebuffer-panic|self|screen|-|-|-|a panic interrupts a framebuffer write and appears below the boot log'
     'framebuffer-boot|normal|screen|-|-|-|the production image shows its boot log through shell startup without a serial port'
 )
@@ -592,6 +595,7 @@ run_qemu() {
             cpu-start-6) cpus=3 ;;
             cpu-start-late-3) cpus=6 ;;
             cpu-start-3) cpus=8 ;;
+            smp-unmap-8) cpus=8 ;;
             cpu-start-4) cpus=9 ;;
             cpu-start-late) cpus=4 ;;
             cpu-start-late-2) cpus=5 ;;
@@ -1375,6 +1379,8 @@ check_case() {
             expect_one_panic 'unexpected interrupt vector 239'
             expect_lines '^test smp-lock: went on$' 0
             ;;
+        smp-lock-13) expect_lock_panic 'lock Test held at access confirmation \(S2\)' ;;
+        smp-lock-14) expect_lock_panic 'access confirmation with interrupts off \(S2\)' ;;
         cpu-data)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
@@ -1435,6 +1441,12 @@ check_case() {
         smp-unmap-4) expect_one_panic 'the page tables at 0x[0-9a-f]+ have no page at 0x[0-9a-f]+, whose record is ReadOnly \(P3\)' ;;
         smp-unmap-[56]) expect_one_panic 'the page tables at 0x[0-9a-f]+ go while a CPU uses them \(P7\)' ;;
         smp-unmap-7) expect_one_panic 'the page tables at 0x[0-9a-f]+ allow UserAccess \{ writable: false, executable: true \} at 0x[0-9a-f]+, whose record is Some\(ReadOnly\) \(P3\)' ;;
+        smp-unmap-8)
+            expect_status "$status_success"
+            expect_lines '^Axiom: CPUs: 8 entries, 8 up, 0 skipped$' 1
+            expect_lines '^Axiom: CPU [12] has not confirmed access to root 0x[0-9a-f]+$' 2
+            expect_lines '^test smp-unmap: confirmations passed$' 1
+            ;;
         breakpoint)
             expect_status "$status_success"
             expect_lines '^EXCEPTION: BREAKPOINT at 0x[0-9a-f]+$' 1

@@ -142,7 +142,8 @@ cited below.
   - A CPU publishes a root as "loading" before it loads it, and as the one that it has
     afterward (`cpu_state::Confirmations`). A secondary CPU loads the kernel root in
     its stackless entry and publishes it before it reports ready. `paging::switch_root`
-    is the only place that loads a root after CPU bring-up. It skips one the CPU already uses.
+    is the only place that changes roots after CPU bring-up. It skips one the CPU already uses.
+    Confirmation may reload that same root to discard its translations.
   - A root is active while any CPU has it or loads it. The kernel looks at both of every CPU
     before it frees the first page table of an address space. An active root there is a panic
     that names it, because S5 rules it out. The kernel's own root is refused with an error.
@@ -245,6 +246,8 @@ cited below.
   - Nothing is taken under the locks of rank 7, although the console has a higher rank: a
     program on another CPU would wait for the serial port with them. The global allocator
     takes only the heap lock. The checker does not know these two rules.
+  - The ticket-lock wait answers pending access confirmations without taking a lock, even
+    with interrupts off.
   - The lock of an interrupt source is held with interrupts off, for a few steps that take no
     other lock. It is the only lock that a handler takes from ring 0 (I3).
   - `spin::Once` has no rank, and a CPU that waits for one checks nothing. Each is
@@ -275,7 +278,8 @@ cited below.
 - **I1. Runtime IRQ handlers touch atomics, the local APIC, and the UART.**
   - The code of an entry, before and after its handler, uses only the stack, and in the
     end the mark of the thread (S4). `arch/x86_64/entry.rs` has it for every vector.
-  - The timer handler (vector 240) counts a local tick and sends EOI. Only the boot CPU
+  - The timer handler (vector 240) counts a local tick, answers pending access confirmations,
+    and sends EOI. Only the boot CPU
     advances the system clock and wakes the executor. If the timer interrupted ring 3, it then charges the tick and can
     switch threads (S1). Test images check that its in-service bit is clear
     before the scheduler can switch.
@@ -287,7 +291,8 @@ cited below.
     the kernel's mapping. The handler reads nothing from a device and touches no
     configuration space.
   - The local APIC error handler (vector 241) records the error bits and
-    sends EOI. The nudge handler (vector 242) sends EOI. Spurious vector 255 returns without EOI.
+    sends EOI. The nudge handler (vector 242) sends EOI and answers pending access
+    confirmations. Spurious vector 255 returns without EOI.
   - These handlers allocate nothing and run no task code. The timer takes
     only the scheduler lock when it preempts ring 3, where no kernel code
     holds it (S2). A message vector takes only the lock of its source (I3).
@@ -1104,10 +1109,11 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
     exceeded, the count stops and the call returns `OutOfMemory`. The
     same memory hold installs up to 514 new tables once the range is marked.
     A split would first need a promise of the frames, as a memory object has.
-  - It then changes at most 512 page-table entries in each hold. An unmap makes
-    every CPU forget the old translations in the hold that clears the entries.
-    `arch::x86_64::paging::forget_translations` is the one place that does this,
-    and the one to extend for several CPUs.
+  - It changes at most 512 page-table entries in each hold and discards affected
+    translations on the local CPU. After the last changed group of a removal
+    pass, it asks every peer that has or is loading the target root to discard
+    its translations. It asks once, even across gaps. A pass that changed
+    nothing sends no request.
   - A protect never goes above the maximum of a mapping, and never makes a page
     writable and executable. It passes over the range up to two times. The first
     pass takes the lost access away and makes every CPU forget the old
@@ -1117,8 +1123,9 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
     still be written through it. The record
     shows the old permissions until the whole range has the new ones.
   - Unmap and the removal pass of protect skip ranges without leaf entries.
-    Each removal group ends at the last contiguous page it changes. It gives back its objects only when all entries are gone. The
-    last step removes the mark and wakes the calls that wait for the range. If the
+    Each removal group ends at the last contiguous page it changes. Unmap gives
+    back its objects only after all entries are gone and every reply has arrived.
+    The last step removes the mark and wakes the calls that wait for the range. If the
     program cannot read the range any more, it also ends the waits for the words in
     it (W1).
   - Until then, every other call that touches the range waits (U7), and so does a
@@ -1126,9 +1133,10 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   - The change holds the address space object. The table holds its reserves and
     mapping references, except for a reference an unmap already took out. The
     changer releases that reference itself. Every hold checks the target state. If
-    the target ends, its teardown frees what remains. If only the caller ends, the
-    changer finishes and then stops (U9).
-  - Checked by the `stop`, `fault-wait`, and `delegate-end` cases.
+    the target ends, the changer confirms any entries it already removed and
+    teardown frees what remains. If only the caller ends, the changer finishes
+    and then stops (U9).
+  - Checked by the `stop`, `fault-wait`, `delegate-end`, and `smp-unmap` cases.
 - **G5. Page tables stay until the address space is torn down.** Unmap and
   protect keep empty tables charged, at most 515 including the root. The
   charge excludes the shared kernel tables. Teardown checks the count of
@@ -1176,8 +1184,12 @@ rules.
   saves or loads anything (I7), and switches run with interrupts disabled. The last step
   of a switch takes it once more, on the stack of the new thread. On one CPU,
   every lock is therefore deadlock-free. In a debug build a park, a switch, and the
-  return to user mode panic if this CPU holds a lock (A6). Checked by the `smp-lock`
-  case. A resumed syscall performs only its own work. All work for a stopped thread or
+  return to user mode panic if this CPU holds a lock (A6). An access confirmation
+  waits with no lock and with interrupts enabled. A debug kernel checks both
+  conditions. The wait answers incoming requests and keeps retrying outstanding
+  peers at each local tick. It reports a silent peer after 1,000 ticks and every
+  6,000 ticks afterward. Checked by `smp-lock` and `smp-unmap`.
+  A resumed syscall performs only its own work. All work for a stopped thread or
   an ended process runs in the reaper, on the kernel thread (O7).
 - **S3 — The kernel thread always gets a turn.** It is ready whenever it is
   not running, so every round-robin cycle of the boot CPU reaches it: it waits at most one
@@ -2086,12 +2098,12 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     is right only where the firmware's memory type registers make the range uncached, as
     [ADR 0055](adr/0055-x86-64-interrupts-and-acpi.md) says.
   - The withdrawal takes every such mapping out of the address space of the driver. The
-    kernel thread runs it, with at most 512 entries in each hold, and every CPU forgets
-    the old translations in the hold that clears them. It takes whole ranges, so it needs
-    no memory and cannot fail. If another thread is changing a range, it waits for the
-    end of that change.
-  - The reset does not begin before the last entry is gone, or the address space is, or
-    the last thread of the driver has stopped. The mark of an ended process is not enough.
+    kernel thread runs it, with at most 512 entries in each hold. It keeps each range
+    marked until the CPUs that have or are loading the driver's root have confirmed.
+    It takes whole ranges and needs no memory. If another thread is changing a range,
+    it waits for the end of that change.
+  - Reset waits until all withdrawn entries have been confirmed, or the driver's
+    address space is gone or has ended and its last thread has stopped.
   - A withdrawn range is reserved. The kernel never chooses an address in it, and a mapping
     gets it only if the program unmaps it first, or names the address and asks for a
     reserved range. Otherwise a late access faults and ends the program that makes it.

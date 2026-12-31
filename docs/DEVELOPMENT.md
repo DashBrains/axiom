@@ -920,6 +920,12 @@ These notes cover the implementation through 0.8.0. The
   before the last thread stops, the empty object after teardown, and waits at the target.
   It holds map, protect, and unmap between groups until a replacement has the old root.
   A separate hook pauses an unmap after it takes an object out of the target table.
+- The eighth `smp-unmap` boot starts eight CPUs. An idle-stack mailbox loads
+  real roots and reads pages on the secondary CPUs. The test holds replies and
+  root loads at named points. It can suppress nudges and advance the asking CPU's
+  tick count to check retries and diagnostics without a wall-clock assertion.
+  The last two `smp-lock` boots check that confirmation rejects a lock or
+  disabled interrupts in debug builds.
 - `spawn` starts `start-report` and the archived `start-1.0`. Their entry points are not that of the
   runtime. They store all registers first, and write them into a file. The case builds the bytes of the
   record itself, and not with `abi::start`, so a mistake there shows. For the damaged records it changes

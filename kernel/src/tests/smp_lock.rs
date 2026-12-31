@@ -45,9 +45,24 @@ pub(super) fn run() {
         b'a' => source_with_interrupts(),
         b'b' => source_released_with_interrupts(),
         b'c' => arch::testing::take_message_without_owner(),
+        b'd' => confirm_with_lock(),
+        b'e' => confirm_without_interrupts(),
         other => panic!("no step {other}"),
     }
     println!("test smp-lock: went on");
+}
+
+fn confirm_with_lock() {
+    let root = memory::kernel_root().expect("kernel root");
+    let _late = LATE.lock();
+    arch::paging::confirm(root);
+}
+
+fn confirm_without_interrupts() {
+    let root = memory::kernel_root().expect("kernel root");
+    arch::disable_interrupts();
+    arch::paging::confirm(root);
+    arch::enable_interrupts();
 }
 
 fn allowed() {

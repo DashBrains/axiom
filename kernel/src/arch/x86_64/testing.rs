@@ -89,6 +89,16 @@ pub(crate) fn with_timer_stopped<R>(work: impl FnOnce() -> R) -> R {
     result
 }
 
+#[cfg(feature = "test-smp-unmap")]
+pub(crate) fn stop_test_timer() {
+    super::interrupts::stop_timer();
+}
+
+#[cfg(feature = "test-smp-unmap")]
+pub(crate) fn resume_test_timer() {
+    super::interrupts::resume_timer();
+}
+
 /// Address outside the user window for buffer and ELF validation cases.
 #[cfg(any(
     feature = "test-clock",

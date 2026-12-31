@@ -61,6 +61,8 @@ pub(crate) use self::machine::init;
 /// takes no lock and is right in every handler. Before `init` it is the boot CPU.
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::cpu_index;
+#[cfg(all(target_arch = "x86_64", feature = "test-smp-unmap"))]
+pub(crate) use self::machine::cpu_start::advance_test_ticks;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::cpu_start::nudge;
 #[cfg(all(target_arch = "x86_64", feature = "test-cpu-start-late"))]

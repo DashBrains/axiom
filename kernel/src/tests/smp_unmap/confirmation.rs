@@ -1,0 +1,461 @@
+//! Controlled work on idle secondary CPUs. Only the boot CPU schedules threads.
+
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+
+use abi::AxiomError;
+use cpu_state::{CpuIndex, MAX_CPUS, PerCpu};
+use mapping_table::{Placement, Span};
+use object_arena::ObjectId;
+
+use super::{FREE, PAGE, RW, RX, RootStep, Space, Victim};
+use crate::arch::{self, paging};
+use crate::memory::{self, Pages};
+use crate::objects::{
+    address_space::{self, Target},
+    with_objects,
+};
+
+const LOAD: u8 = 1;
+const LOAD_PAUSED: u8 = 2;
+const READ_ACROSS_UNMAP: u8 = 3;
+const LOCK: u8 = 4;
+const UNMAP: u8 = 5;
+const MASK_TIMER: u8 = 6;
+const UNMASK_TIMER: u8 = 7;
+const CONFIRM: u8 = 8;
+
+struct Work {
+    command: AtomicU8,
+    argument: AtomicU64,
+    result: AtomicU64,
+    done: AtomicBool,
+}
+
+static WORK: PerCpu<Work> = PerCpu::new(
+    [const {
+        Work {
+            command: AtomicU8::new(0),
+            argument: AtomicU64::new(0),
+            result: AtomicU64::new(0),
+            done: AtomicBool::new(true),
+        }
+    }; MAX_CPUS],
+);
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static REQUESTED: AtomicU64 = AtomicU64::new(0);
+static REQUESTS: AtomicU32 = AtomicU32::new(0);
+static ANSWERED: AtomicU64 = AtomicU64::new(0);
+static HOLD_ANSWERS: AtomicU64 = AtomicU64::new(0);
+static SEEN_HELD: AtomicU64 = AtomicU64::new(0);
+static LOSE_NUDGES: AtomicU64 = AtomicU64::new(0);
+static READ_OLD: AtomicU64 = AtomicU64::new(0);
+static READ_REPLACEMENT: AtomicBool = AtomicBool::new(false);
+static CROSSING: AtomicU64 = AtomicU64::new(0);
+static CROSSED: AtomicU64 = AtomicU64::new(0);
+static READY_TO_LOCK: AtomicBool = AtomicBool::new(false);
+
+static PAUSE_LOAD: AtomicU8 = AtomicU8::new(0);
+static AT_LOAD: AtomicBool = AtomicBool::new(false);
+
+static CHECK_SPACE: AtomicU32 = AtomicU32::new(0);
+static FRAMES_BEFORE: AtomicU64 = AtomicU64::new(0);
+static CHECK_PROTECT: AtomicBool = AtomicBool::new(false);
+static REPORTED: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+pub(crate) fn requested(cpu: CpuIndex) {
+    if active() {
+        REQUESTED.fetch_or(bit(cpu), Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn answered(cpu: CpuIndex) {
+    if active() {
+        ANSWERED.fetch_or(bit(cpu), Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn answer_held(cpu: CpuIndex) -> bool {
+    let held = HOLD_ANSWERS.load(Ordering::Acquire) & bit(cpu) != 0;
+    if held {
+        SEEN_HELD.fetch_or(bit(cpu), Ordering::Release);
+    }
+    held
+}
+
+pub(crate) fn nudge_lost(cpu: CpuIndex) -> bool {
+    LOSE_NUDGES.load(Ordering::Relaxed) & bit(cpu) != 0
+}
+
+pub(crate) fn asked(cpu: CpuIndex, root: u64) {
+    if !active() {
+        return;
+    }
+    REQUESTS.fetch_add(1, Ordering::Relaxed);
+    let crossing = CROSSING.load(Ordering::Acquire);
+    if crossing & bit(cpu) != 0 {
+        CROSSED.fetch_or(bit(cpu), Ordering::AcqRel);
+        while CROSSED.load(Ordering::Acquire) != crossing {
+            core::hint::spin_loop();
+        }
+    }
+
+    let space = CHECK_SPACE.swap(0, Ordering::AcqRel);
+    if space != 0 {
+        let held = HOLD_ANSWERS.load(Ordering::Relaxed);
+        while SEEN_HELD.load(Ordering::Acquire) & held != held {
+            core::hint::spin_loop();
+        }
+        let span = Span::new(FREE, PAGE).expect("a page");
+        with_objects(|arena, _| {
+            let address_space = arena
+                .get(ObjectId::from_raw(space))
+                .expect("the target object")
+                .as_address_space()
+                .expect("a live address space");
+            assert_eq!(address_space.root(), root);
+            assert!(
+                address_space.mappings().is_changing(span),
+                "the range stays marked"
+            );
+        });
+        assert_eq!(
+            frames(),
+            FRAMES_BEFORE.load(Ordering::Relaxed),
+            "a frame was freed early"
+        );
+        if CHECK_PROTECT.load(Ordering::Relaxed) {
+            let access = memory::user_access(root, FREE).expect("the read-only intermediate page");
+            assert!(
+                !access.writable && !access.executable,
+                "new access before confirmation"
+            );
+        } else {
+            assert!(memory::user_access(root, FREE).is_none());
+        }
+        arch::advance_test_ticks(1_000);
+    }
+}
+
+pub(crate) fn reported(cpu: CpuIndex) {
+    if CROSSING.load(Ordering::Relaxed) == 0 {
+        REPORTED.fetch_or(bit(cpu), Ordering::Relaxed);
+        HOLD_ANSWERS.fetch_and(!bit(cpu), Ordering::Release);
+    }
+}
+
+pub(super) fn at_root(step: RootStep) {
+    let stage = match step {
+        RootStep::Loading => 1,
+        RootStep::Loaded => 2,
+        RootStep::Published => return,
+    };
+    if PAUSE_LOAD.load(Ordering::Relaxed) == stage {
+        AT_LOAD.store(true, Ordering::Release);
+        while PAUSE_LOAD.load(Ordering::Acquire) == stage {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+pub(crate) fn has_work(cpu: CpuIndex) -> bool {
+    WORK.get(cpu).command.load(Ordering::Acquire) != 0
+}
+
+/// Runs on the named CPU's idle stack, with interrupts on. It never switches
+/// threads. The boot CPU keeps the test spaces alive until their roots leave.
+pub(crate) fn run_work(cpu: CpuIndex) {
+    let work = WORK.get(cpu);
+    let command = work.command.swap(0, Ordering::AcqRel);
+    let argument = work.argument.load(Ordering::Relaxed);
+    match command {
+        LOAD | LOAD_PAUSED => {
+            // SAFETY: the boot CPU supplies a live root and keeps it live
+            // until the secondary has switched back to the kernel root.
+            unsafe { arch::switch_address_space(cpu, argument) };
+        }
+        READ_ACROSS_UNMAP => {
+            let word = argument as *const u64;
+            // SAFETY: the boot CPU keeps the first test page mapped until
+            // every peer has read it.
+            assert_eq!(unsafe { word.read_volatile() }, 17);
+            READ_OLD.fetch_or(bit(cpu), Ordering::Release);
+            while !READ_REPLACEMENT.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+
+            // SAFETY: the boot CPU has installed the replacement page
+            // and waits for this read before changing it again.
+            let value = unsafe { word.read_volatile() };
+            work.result.store(value, Ordering::Relaxed);
+        }
+        LOCK => {
+            arch::disable_interrupts();
+            READY_TO_LOCK.store(true, Ordering::Release);
+            with_objects(|_, _| ());
+            arch::enable_interrupts();
+        }
+        UNMAP => {
+            let id = ObjectId::from_raw(u32::try_from(argument).expect("object ID"));
+            let span = Span::new(FREE, PAGE).expect("a page");
+            let change = with_objects(|arena, _| {
+                address_space::begin_unmap(arena, id, (span, mapping_table::Afterward::Free))
+            });
+            change
+                .ok()
+                .expect("an unmap")
+                .complete(|| ())
+                .expect("remove access");
+        }
+        MASK_TIMER => arch::testing::stop_test_timer(),
+        UNMASK_TIMER => arch::testing::resume_test_timer(),
+        CONFIRM => paging::confirm(argument),
+        _ => panic!("no confirmation test command {command}"),
+    }
+    work.done.store(true, Ordering::Release);
+}
+
+fn cpu(index: usize) -> CpuIndex {
+    CpuIndex::new(index).expect("a test CPU")
+}
+
+const fn bit(cpu: CpuIndex) -> u64 {
+    1 << cpu.get()
+}
+
+fn post(cpu: CpuIndex, command: u8, argument: u64) {
+    let work = WORK.get(cpu);
+    assert!(work.done.swap(false, Ordering::AcqRel));
+    work.argument.store(argument, Ordering::Relaxed);
+    work.command.store(command, Ordering::Release);
+    arch::nudge(cpu);
+}
+
+fn join(cpu: CpuIndex) -> u64 {
+    let work = WORK.get(cpu);
+    while !work.done.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    work.result.load(Ordering::Relaxed)
+}
+
+fn work(cpu: CpuIndex, command: u8, argument: u64) -> u64 {
+    post(cpu, command, argument);
+    join(cpu)
+}
+
+fn frames() -> u64 {
+    memory::stats().expect("memory counters").frames_in_use
+}
+
+fn map_value(space: Space, at: u64, value: u64) {
+    address_space::map_new_object(space.id, at, RW, page_with(value)).expect("map a test page");
+}
+
+fn page_with(value: u64) -> Pages {
+    let mut pages = Pages::new(1).expect("a frame");
+    pages.write(0, &value.to_ne_bytes()).expect("a word");
+    pages
+}
+
+fn reserve(space: Space, at: u64) {
+    with_objects(|arena, _| {
+        address_space::reserve(arena, space.id, (Target::At(at, Placement::InFree), PAGE))
+            .ok()
+            .expect("reserve the gap");
+    });
+}
+
+fn clear_observations() {
+    REQUESTED.store(0, Ordering::Relaxed);
+    REQUESTS.store(0, Ordering::Relaxed);
+    ANSWERED.store(0, Ordering::Relaxed);
+}
+
+fn observed(mask: u64, requests: u32) {
+    assert_eq!(REQUESTS.load(Ordering::Relaxed), requests);
+    assert_eq!(REQUESTED.load(Ordering::Relaxed), mask);
+    assert_eq!(ANSWERED.load(Ordering::Relaxed), mask);
+}
+
+pub(super) fn run() {
+    let kernel = paging::active_root();
+    let a = Victim::new(arch::testing::programs::Program::Load);
+    let b = Victim::new(arch::testing::programs::Program::Load);
+    let first = cpu(1);
+    let second = cpu(2);
+
+    ACTIVE.store(true, Ordering::Release);
+    crate::console::println!("smp-unmap: asking seven peers before reuse");
+    map_value(a.space, FREE, 17);
+    let replacement = page_with(29);
+    for peer in CpuIndex::all().skip(1) {
+        work(peer, LOAD, a.space.root);
+        post(peer, READ_ACROSS_UNMAP, FREE);
+    }
+    while READ_OLD.load(Ordering::Acquire) != 0xfe {
+        core::hint::spin_loop();
+    }
+    clear_observations();
+    a.space.unmap(FREE);
+    observed(0xfe, 1);
+    address_space::map_new_object(a.space.id, FREE, RW, replacement)
+        .expect("map a different frame");
+    READ_REPLACEMENT.store(true, Ordering::Release);
+    for peer in CpuIndex::all().skip(1) {
+        assert_eq!(join(peer), 29);
+        if peer != first {
+            work(peer, LOAD, kernel);
+        }
+    }
+
+    crate::console::println!("smp-unmap: keeping a marked range until the reply");
+    work(first, MASK_TIMER, 0);
+    work(second, LOAD, b.space.root);
+    clear_observations();
+    let before = frames();
+    arm_delay(a.space, first, Removal::Unmap);
+    a.space.unmap(FREE);
+    observed(bit(first), 1);
+    assert_eq!(REPORTED.swap(0, Ordering::Relaxed), bit(first));
+    assert_eq!(frames() + 1, before);
+    work(first, UNMASK_TIMER, 0);
+
+    crate::console::println!("smp-unmap: confirming a sparse pass on a timer tick");
+    map_value(b.space, FREE, 17);
+    reserve(b.space, FREE + PAGE);
+    map_value(b.space, FREE + 2 * PAGE, 29);
+    clear_observations();
+    LOSE_NUDGES.store(bit(second), Ordering::Release);
+    b.space
+        .begin_unmap(FREE, 3 * PAGE)
+        .complete(|| ())
+        .expect("sparse unmap");
+    LOSE_NUDGES.store(0, Ordering::Release);
+    observed(bit(second), 1);
+    reserve(b.space, FREE);
+    clear_observations();
+    b.space.unmap(FREE);
+    observed(0, 0);
+
+    crate::console::println!("smp-unmap: confirming both roots during a load");
+    for (stage, (from, to)) in [(1, (a.space, b.space)), (2, (b.space, a.space))] {
+        map_value(from, FREE, 17);
+        map_value(to, FREE, 29);
+        work(second, LOAD, kernel);
+        AT_LOAD.store(false, Ordering::Relaxed);
+        PAUSE_LOAD.store(stage, Ordering::Release);
+        post(first, LOAD_PAUSED, to.root);
+        while !AT_LOAD.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        clear_observations();
+        from.unmap(FREE);
+        observed(bit(first), 1);
+        clear_observations();
+        to.unmap(FREE);
+        observed(bit(first), 1);
+        PAUSE_LOAD.store(0, Ordering::Release);
+        join(first);
+    }
+
+    crate::console::println!("smp-unmap: waiting for a CPU spinning with interrupts off");
+    READY_TO_LOCK.store(false, Ordering::Relaxed);
+    clear_observations();
+    lock_wait(a.space.root, first, second);
+
+    crate::console::println!("smp-unmap: crossing two removal passes");
+    map_value(a.space, FREE, 17);
+    map_value(b.space, FREE, 29);
+    work(first, LOAD, b.space.root);
+    work(second, LOAD, a.space.root);
+    clear_observations();
+    let crossing = bit(first) | bit(second);
+    HOLD_ANSWERS.store(crossing, Ordering::Release);
+    CROSSING.store(crossing, Ordering::Release);
+    post(first, UNMAP, u64::from(a.space.id.to_raw()));
+    post(second, UNMAP, u64::from(b.space.id.to_raw()));
+    join(first);
+    join(second);
+    observed(crossing, 2);
+    CROSSING.store(0, Ordering::Release);
+    HOLD_ANSWERS.store(0, Ordering::Release);
+
+    crate::console::println!("smp-unmap: confirming before giving executable access");
+    super::map(a.space, a.object, RW);
+    clear_observations();
+    arm_delay(a.space, second, Removal::Protect);
+    a.space
+        .begin_protect((FREE, PAGE), RX)
+        .complete(|| ())
+        .expect("protect");
+    observed(bit(second), 1);
+    assert_eq!(REPORTED.swap(0, Ordering::Relaxed), bit(second));
+    assert!(
+        memory::user_access(a.space.root, FREE)
+            .expect("code mapping")
+            .executable
+    );
+    clear_observations();
+    super::protect(a.space, RX);
+    observed(0, 0);
+
+    crate::console::println!("smp-unmap: finishing a removal when its target ends");
+    let farther = FREE + 2 * PAGE;
+    reserve(a.space, FREE + PAGE);
+    map_value(a.space, farther, 29);
+    map_value(b.space, FREE, 17);
+    clear_observations();
+    let ended = a.space.begin_unmap(FREE, 3 * PAGE).complete(|| {
+        with_objects(|arena, _| {
+            arena
+                .get_mut(a.space.id)
+                .expect("target")
+                .as_address_space_mut()
+                .expect("a live address space")
+                .end();
+        });
+    });
+    assert_eq!(ended, Err(AxiomError::NotFound));
+    observed(bit(second), 1);
+    assert!(memory::user_access(a.space.root, farther).is_some());
+
+    work(first, LOAD, kernel);
+    work(second, LOAD, kernel);
+    drop(a);
+    drop(b);
+    ACTIVE.store(false, Ordering::Release);
+    crate::console::println!("test smp-unmap: confirmations passed");
+}
+
+enum Removal {
+    Unmap,
+    Protect,
+}
+
+fn arm_delay(space: Space, peer: CpuIndex, removal: Removal) {
+    FRAMES_BEFORE.store(frames(), Ordering::Relaxed);
+    CHECK_PROTECT.store(matches!(removal, Removal::Protect), Ordering::Relaxed);
+    SEEN_HELD.store(0, Ordering::Relaxed);
+    HOLD_ANSWERS.store(bit(peer), Ordering::Release);
+    CHECK_SPACE.store(space.id.to_raw(), Ordering::Release);
+}
+
+fn lock_wait(root: u64, holder: CpuIndex, requester: CpuIndex) {
+    assert_ne!(paging::active_root(), root);
+    with_objects(|_, _| {
+        post(holder, LOCK, 0);
+        while !READY_TO_LOCK.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        post(requester, CONFIRM, root);
+        join(requester);
+        assert!(!WORK.get(holder).done.load(Ordering::Acquire));
+    });
+    join(holder);
+    observed(bit(holder), 1);
+}

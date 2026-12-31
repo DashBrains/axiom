@@ -530,7 +530,7 @@ pub(super) fn run() {
     }
 
     for address in registry::due_resets() {
-        if with_objects(|arena, _| withdraw(arena, address)) {
+        if withdraw(address) {
             continue;
         }
         #[cfg(feature = "device-hooks")]
@@ -550,10 +550,30 @@ pub(super) fn run() {
 /// A thread of an ended driver can still run on a CPU with the driver's page tables
 /// until it stops. After the last thread stops, the reset can proceed even if the
 /// reaper still has those tables to free.
-fn withdraw(arena: &mut ObjectArena, address: pci::Address) -> bool {
-    let Some(withdrawal) = registry::withdrawal(address) else {
-        return false;
-    };
+fn withdraw(address: pci::Address) -> bool {
+    let step = with_objects(|arena, _| withdraw_entries(arena, address));
+    if let Some(WithdrawalStep::Confirm { space, range }) = step {
+        crate::arch::paging::confirm(range.root);
+        with_objects(|arena, _| {
+            if let Err(error) = address_space::finish_withdrawal(arena, space, range.span) {
+                panic!("register withdrawal lost its address space (D12): {error:?}");
+            }
+            if let Some(withdrawal) = registry::withdrawal(address) {
+                registry::set_withdrawal(
+                    address,
+                    Some(registry::Withdrawal {
+                        current: None,
+                        ..withdrawal
+                    }),
+                );
+            }
+        });
+    }
+    step.is_some()
+}
+
+fn withdraw_entries(arena: &mut ObjectArena, address: pci::Address) -> Option<WithdrawalStep> {
+    let withdrawal = registry::withdrawal(address)?;
     let registry::Withdrawal {
         object,
         driver,
@@ -577,12 +597,13 @@ fn withdraw(arena: &mut ObjectArena, address: pci::Address) -> bool {
             ..withdrawal
         }),
         WithdrawalStep::Done => None,
+        WithdrawalStep::Confirm { .. } => return Some(step),
     };
     // A changing range or an ended driver that still has threads can leave this unchanged.
     if next != Some(withdrawal) {
         registry::set_withdrawal(address, next);
     }
-    true
+    Some(step)
 }
 
 /// Releases the pins of a device after its confirmed reset and the fence, until none is left

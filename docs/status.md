@@ -1,5 +1,47 @@
 # Axiom status
 
+## M39 several CPUs, step 5b
+
+Complete. An x86-64 removal pass waits for the CPUs that have or are loading
+the target root to discard their old translations. It keeps the range marked
+and its frames owned until the replies arrive. Device register withdrawal
+confirms before reset. Direct I/O port confirmation remains open.
+
+Changed files
+
+- `kernel/src/arch/x86_64/` sends and answers requests through the existing
+  counters, nudge vector, and timer. `kernel/src/synchronization/` answers
+  from ticket-lock waits, including with interrupts disabled.
+- `kernel/src/memory/` and `kernel/src/objects/` batch confirmation after
+  removals and before grants, releases, or reset.
+- `kernel/src/tests/` and `tools/test-serial.sh` exercise confirmation with
+  eight CPUs and check both debug guards.
+- ADR 0062, the invariants, the architecture, the design, the development
+  guide, and the README describe the x86-64 behavior. The implementation
+  uses the existing `cpu-state` crate.
+
+Checks
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  and `git diff --check` passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed normally
+  and with `kernel/lint-all-cases` and every kernel test feature.
+- `cargo clippy -p kernel --target aarch64-unknown-none-softfloat -- -D warnings`
+  passed normally and with `qemu-test`, `test-breakpoint`, and `test-panic`.
+- `cargo test -p cpu-state` passed 34 tests.
+- `tools/build-image.sh --release` and
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel` passed.
+- With `AXIOM_NET_PORT=49881`, `tools/test-serial.sh smp-unmap smp-lock smp-ipc smp-holds smp-files cpu-start cpu-start-late cpu-data memory mem-negative fault-wait user-copy shm futex stop delegate-end udev-driver udev-stop exceptions panic` passed 20 cases over 65 boots.
+- With the same port, `tools/test-serial.sh --release smp-unmap smp-lock cpu-start mem-negative`
+  passed 4 cases over 36 boots.
+- In the eight-CPU release probe, the longest wait was 5.46 ms and the
+  longest hold was 1.79 ms. The instruction-count run measured 911,063
+  instructions for the longest wait and 59,018 for the longest hold.
+
+The boot CPU still runs all user threads. The test uses idle stacks to load
+roots on secondary CPUs. User scheduling on those CPUs is unstarted. Real
+hardware, KVM, and hosted CI remain unverified.
+
 ## M39 several CPUs, step 5a follow-up
 
 Complete. The xAPIC sender checks that delivery is complete after writing the ICR.
