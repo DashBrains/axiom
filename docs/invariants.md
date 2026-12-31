@@ -208,7 +208,7 @@ cited below.
   panics format straight to serial (`console::force_write_fmt`) and draw to the
   reserved screen rows on x86-64 (C6), without locks. A returning x86-64 kernel
   breakpoint takes only the receiver lock for each line-status read. Kernel
-  code executes that explicit trap outside receiver holds. IRQ handlers follow
+  code executes that explicit trap outside rank-9 source holds. IRQ handlers follow
   I1 and I3. An exception from ring 3 interrupts no kernel code. It runs in thread context and takes locks as a system
   call does (U8). So does the end of a process whose return the CPU has refused.
   Both record and print the fault with interrupts enabled, and mask them before

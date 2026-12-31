@@ -19,7 +19,8 @@
 //! | `process::contain_fault` | A return to user mode that the CPU refuses | IRQs enabled, no lock held |
 //! | `scheduler::begin_first_turn` | First code of a new thread, on its stack | IRQs masked, no lock held |
 //! | `scheduler::stop_if_marked` | Every entry to user mode, also the first one, directly before it, and a refused one | IRQs masked, no lock held |
-//! | `console::force_write_fmt`, or a panic | Fault taken in the kernel | Any |
+//! | `serial::write_breakpoint` | Returning x86-64 kernel breakpoint | Outside rank-9 source holds |
+//! | `console::force_write_fmt`, or a panic | Other faults taken in the kernel | Any |
 //!
 //! The initial ARM64 kernel uses only emergency serial, exception and test
 //! exit support. Its entry bypasses common boot until it can supply the memory

@@ -25,6 +25,8 @@ pub(crate) fn wake_one_cpu() {
 /// Tells the boot CPU that the kernel thread has something to do, which is stored. On the
 /// boot CPU itself the kernel thread looks when its turn comes.
 pub(crate) fn work_for_kernel_thread() {
+    #[cfg(feature = "test-serial-input")]
+    crate::tests::serial_input::check_wake_order();
     #[cfg(feature = "test-smp-ipc")]
     crate::tests::smp_ipc::has_kernel_work();
     #[cfg(feature = "test-smp-files")]
@@ -46,6 +48,8 @@ pub(crate) fn nudge_kernel_thread() {
 /// Interrupts `cpu`, so that it looks at what is in memory. The CPU that runs this looks
 /// by itself: before it halts, or after the handler that ends its halt.
 pub(super) fn nudge(cpu: CpuIndex) {
+    #[cfg(feature = "test-serial-input")]
+    crate::tests::serial_input::check_wake_order();
     #[cfg(feature = "test-smp-ipc")]
     if crate::tests::smp_ipc::nudged(cpu) {
         return;
@@ -168,7 +172,7 @@ pub(crate) fn run_ready() -> bool {
 }
 
 /// The idle CPUs.
-#[cfg(feature = "test-smp-ipc")]
+#[cfg(any(feature = "test-smp-ipc", feature = "test-serial-input"))]
 pub(crate) fn idle_mask() -> &'static IdleMask {
     &IDLE
 }

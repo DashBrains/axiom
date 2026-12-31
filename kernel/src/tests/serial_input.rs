@@ -3,6 +3,7 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
+use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use abi::device::{SERIAL_BREAK, SERIAL_FRAMING, SERIAL_OVERRUN, SERIAL_PARITY, SERIAL_PRESENT};
@@ -12,7 +13,7 @@ use cpu_state::CpuIndex;
 use super::hooks::turns_until;
 use super::proxy::{DATA, Proxy, raw};
 use crate::arch::testing::{
-    serial_interrupt, serial_loopback, serial_panic_boot,
+    breakpoint, serial_interrupt, serial_loopback, serial_panic_boot,
     serial_test::{self, Point},
     with_timer_stopped,
 };
@@ -35,6 +36,7 @@ const WAITING_FOR_HALT: u8 = 1;
 const CLOSER_READY: u8 = 2;
 static HALT: AtomicU8 = AtomicU8::new(IDLE);
 static PANIC_HELD: AtomicBool = AtomicBool::new(false);
+static CHECK_WAKE_ORDER: AtomicBool = AtomicBool::new(false);
 
 fn peer() -> CpuIndex {
     CpuIndex::new(1).expect("secondary CPU")
@@ -119,6 +121,17 @@ fn count_and_signal() {
     serial_interrupt();
     spin_until(|| signals.has_signal());
     process::close_in(driver(), old).expect("release previous receiver owner");
+    assert!(
+        signals.has_signal(),
+        "fixture must leave a stale wait-set bit"
+    );
+
+    let quiet = claim(driver());
+    assert!(
+        !signals.has_signal(),
+        "claim kept the previous wait-set bit"
+    );
+    process::close_in(driver(), quiet).expect("release quiet receiver owner");
 
     compete(Point::CountReset, claim_driver, serial_interrupt);
     assert_eq!(
@@ -172,6 +185,15 @@ fn output_errors(next: Handle) {
     serial_loopback(b'f');
     assert_eq!(read(driver()), SERIAL_PRESENT | u32::from(b'f'));
 
+    serial_loopback(b'i');
+    serial_test::inject_status_error();
+    breakpoint();
+    assert_eq!(
+        read(driver()),
+        SERIAL_PRESENT | ERRORS | u32::from(b'i'),
+        "the kernel breakpoint lost the input byte's errors"
+    );
+
     serial_loopback(b'g');
     serial_test::inject_status_error();
     let mut handle = None;
@@ -188,6 +210,50 @@ fn output_errors(next: Handle) {
     );
     process::close_in(next, handle.expect("new owner")).expect("release the receiver");
     println!("serial-input: output errors followed their byte and owner");
+}
+
+static DIAGNOSTIC_HELD: AtomicBool = AtomicBool::new(false);
+static DIAGNOSTIC_RELEASE: AtomicBool = AtomicBool::new(false);
+static DIAGNOSTIC_TAIL: AtomicBool = AtomicBool::new(false);
+
+fn hold_for_diagnostic() {
+    serial_test::hold(|| {
+        DIAGNOSTIC_HELD.store(true, Ordering::Release);
+        spin_until(|| DIAGNOSTIC_RELEASE.load(Ordering::Acquire));
+    });
+}
+
+fn hold_for_diagnostic_tail() {
+    spin_until(|| DIAGNOSTIC_TAIL.load(Ordering::Acquire));
+    serial_test::hold_at(Point::DiagnosticTail);
+}
+
+struct DiagnosticLine;
+
+impl fmt::Display for DiagnosticLine {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str("serial-input: diagnostic ")?;
+        DIAGNOSTIC_TAIL.store(true, Ordering::Release);
+        spin_until(serial_test::waiting);
+        out.write_str("line completed\n")
+    }
+}
+
+fn diagnostic_contention() {
+    submit(hold_for_diagnostic);
+    spin_until(|| DIAGNOSTIC_HELD.load(Ordering::Acquire));
+    let wrote = console::try_write_fmt(format_args!("serial-input: refused diagnostic\n"));
+    DIAGNOSTIC_RELEASE.store(true, Ordering::Release);
+    join();
+    assert!(!wrote, "the first UART poll must decline a held receiver");
+
+    serial_test::start(Point::DiagnosticTail);
+    submit(hold_for_diagnostic_tail);
+    let wrote = console::try_write_fmt(format_args!("{DiagnosticLine}"));
+    serial_test::release();
+    join();
+    serial_test::finish();
+    assert!(wrote && serial_test::probed(), "a started line must finish");
 }
 
 fn pulse_and_handler() {
@@ -214,6 +280,34 @@ pub(crate) fn before_halt() {
 fn close_at_halt() {
     spin_until(|| HALT.load(Ordering::Acquire) == CLOSER_READY);
     close_driver();
+}
+
+pub(crate) fn check_wake_order() {
+    if CHECK_WAKE_ORDER.load(Ordering::Relaxed) {
+        assert!(
+            console::input_available(),
+            "the return notified a CPU before publishing input"
+        );
+    }
+}
+
+fn wakes_idle_cpu() {
+    claim_driver();
+    serial_loopback(b'v');
+    // CPU 2 is absent on this boot. Only the scheduler wake takes its bit.
+    let idle_cpu = CpuIndex::new(2).expect("idle CPU fixture");
+    let idle = scheduler::idle_mask();
+    arch::without_interrupts(|| {
+        assert!(!idle.set(idle_cpu));
+        CHECK_WAKE_ORDER.store(true, Ordering::Relaxed);
+        close_driver();
+        CHECK_WAKE_ORDER.store(false, Ordering::Relaxed);
+        assert!(
+            !idle.contains(idle_cpu),
+            "the return left the scheduler CPU asleep"
+        );
+    });
+    assert_eq!(console::try_read_byte(), Some(b'v'));
 }
 
 fn wakes_reader(reader: &mut Proxy, console: Handle) {
@@ -273,7 +367,9 @@ pub(super) fn run() {
     count_and_signal();
     drain_and_handler();
     output_errors(reader.process());
+    diagnostic_contention();
     pulse_and_handler();
+    wakes_idle_cpu();
     wakes_reader(&mut reader, console);
     process::close(driver).expect("close the driver process");
     println!("test serial-input: passed");
