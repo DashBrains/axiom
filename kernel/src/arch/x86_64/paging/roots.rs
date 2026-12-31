@@ -3,7 +3,8 @@
 //! A CPU publishes a root before and after it loads it. Before the tables of an address
 //! space are freed, the kernel looks at what every CPU has published.
 
-use cpu_state::{Confirmations, CpuIndex, RootOn};
+use core::fmt;
+use cpu_state::{Confirmations, CpuIndex, Request, RootOn};
 use x86_64::PhysAddr;
 use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::PhysFrame;
@@ -12,7 +13,7 @@ use super::super::{TICK_HZ, cpu_start, gdt};
 use crate::synchronization;
 #[cfg(feature = "test-smp-unmap")]
 use crate::tests::smp_unmap::RootStep;
-use crate::{arch, console};
+use crate::{arch, console, scheduler};
 
 /// The roots that every CPU has published.
 static ROOTS: Confirmations = Confirmations::new();
@@ -62,72 +63,122 @@ pub(crate) fn confirm_removal(root: u64, removed_on: u64) {
 /// Callers have already made this CPU's translations safe. The wait holds
 /// no lock and has interrupts on.
 pub(crate) fn confirm(root: u64) {
-    synchronization::assert_no_lock("access confirmation");
-    debug_assert!(
-        arch::interrupts_enabled(),
-        "access confirmation with interrupts off (S2)"
-    );
+    let mut pending = Confirmation::start(root);
+    while !pending.poll(console::try_write_fmt) {
+        if scheduler::is_kernel_thread() {
+            scheduler::work_while_waiting();
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+}
 
-    let cpu = gdt::cpu_index();
-    super::super::without_interrupts(|| gdt::invalidate_ports(cpu));
-    let started = ticks(cpu);
-    let request = ROOTS.ask(RootOn { cpu, root }, |peer| {
+/// A confirmation that can be advanced between rounds of device work.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Confirmation {
+    cpu: CpuIndex,
+    root: u64,
+    request: Request,
+    retried: u64,
+    last_report: u64,
+    report_after: u64,
+    reported: u64,
+    attempted: Option<u64>,
+}
+
+impl Confirmation {
+    pub(crate) fn start(root: u64) -> Self {
+        synchronization::assert_no_lock("access confirmation");
+        debug_assert!(
+            arch::interrupts_enabled(),
+            "access confirmation with interrupts off (S2)"
+        );
+
+        let cpu = gdt::cpu_index();
+        super::super::without_interrupts(|| gdt::invalidate_ports(cpu));
+        let started = ticks(cpu);
+        let request = ROOTS.ask(RootOn { cpu, root }, |peer| {
+            #[cfg(feature = "test-smp-unmap")]
+            crate::tests::smp_unmap::confirmation::requested(peer);
+            nudge(peer);
+        });
         #[cfg(feature = "test-smp-unmap")]
-        crate::tests::smp_unmap::confirmation::requested(peer);
-        nudge(peer);
-    });
-    let mut retried = started;
-    let mut last_report = started;
-    let mut report_after = u64::from(10 * TICK_HZ);
-    let mut reported = 0;
-    let mut attempted = None;
-    #[cfg(feature = "test-smp-unmap")]
-    crate::tests::smp_unmap::confirmation::asked(cpu, root);
-    #[cfg(feature = "test-udev-negative")]
-    crate::tests::devices::peer::asked(root);
+        crate::tests::smp_unmap::confirmation::asked(cpu, root);
+        #[cfg(feature = "test-udev-negative")]
+        crate::tests::devices::peer::asked(root);
+        Self {
+            cpu,
+            root,
+            request,
+            retried: started,
+            last_report: started,
+            report_after: u64::from(10 * TICK_HZ),
+            reported: 0,
+            attempted: None,
+        }
+    }
 
-    loop {
-        answer_on(cpu);
-        if ROOTS.waited_for(request).next().is_none() {
-            break;
+    /// Polls a device's ticket. The ring accounts for a dropped report once.
+    pub(crate) fn poll_device(&mut self) -> bool {
+        self.poll(|args| {
+            console::log(args);
+            true
+        })
+    }
+
+    /// Checks once, retrying nudges and diagnostics at their tick deadlines.
+    pub(crate) fn poll(&mut self, report: impl FnMut(fmt::Arguments<'_>) -> bool) -> bool {
+        debug_assert_eq!(
+            self.cpu,
+            gdt::cpu_index(),
+            "confirmation moved to another CPU"
+        );
+        answer_on(self.cpu);
+        if ROOTS.waited_for(self.request).next().is_none() {
+            return true;
         }
 
-        let now = ticks(cpu);
-        if now != retried {
-            for peer in ROOTS.waited_for(request) {
+        let now = ticks(self.cpu);
+        if now != self.retried {
+            for peer in ROOTS.waited_for(self.request) {
                 nudge(peer);
             }
-            retried = now;
+            self.retried = now;
         }
-        if now.wrapping_sub(last_report) >= report_after && attempted != Some(now) {
-            attempted = Some(now);
-            for peer in ROOTS.waited_for(request) {
-                let bit = 1 << peer.get();
-                if reported & bit != 0 {
-                    continue;
-                }
-                if !console::try_write_fmt(format_args!(
-                    "Axiom: CPU {} has not confirmed access to root {root:#x}\n",
-                    peer.get()
-                )) {
-                    break;
-                }
-                reported |= bit;
-                #[cfg(feature = "test-smp-unmap")]
-                crate::tests::smp_unmap::confirmation::reported(peer);
-            }
-            if ROOTS
-                .waited_for(request)
-                .all(|peer| reported & (1 << peer.get()) != 0)
-            {
-                last_report = now;
-                report_after = u64::from(60 * TICK_HZ);
-                reported = 0;
-            }
+        if now.wrapping_sub(self.last_report) >= self.report_after && self.attempted != Some(now) {
+            self.report(now, report);
         }
         #[cfg(feature = "test-smp-unmap")]
-        crate::tests::smp_unmap::confirmation::polled(cpu, now);
-        core::hint::spin_loop();
+        crate::tests::smp_unmap::confirmation::polled(self.cpu, now);
+        false
+    }
+
+    fn report(&mut self, now: u64, mut publish: impl FnMut(fmt::Arguments<'_>) -> bool) {
+        self.attempted = Some(now);
+        for peer in ROOTS.waited_for(self.request) {
+            let bit = 1 << peer.get();
+            if self.reported & bit != 0 {
+                continue;
+            }
+            let root = self.root;
+            if !publish(format_args!(
+                "Axiom: CPU {} has not confirmed access to root {root:#x}\n",
+                peer.get()
+            )) {
+                break;
+            }
+            self.reported |= bit;
+            #[cfg(feature = "test-smp-unmap")]
+            crate::tests::smp_unmap::confirmation::reported(peer);
+        }
+        if ROOTS
+            .waited_for(self.request)
+            .all(|peer| self.reported & (1 << peer.get()) != 0)
+        {
+            self.last_report = now;
+            self.report_after = u64::from(60 * TICK_HZ);
+            self.reported = 0;
+        }
     }
 }
 

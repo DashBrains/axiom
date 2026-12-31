@@ -719,16 +719,30 @@ pub(super) fn after_a_stop(c: &mut Checks, disks: Disks) {
     let peer = super::peer::Peer::new();
     peer.load(p.proxy.space());
     let mut seen = alloc::vec![(watched_entries(), take_events())];
-    for group in 0..=WATCHED_PAGES {
+    for group in 0..WATCHED_PAGES {
         if group == WATCHED_PAGES - 1 {
             let span = mapping_table::Span::new(AT, LENGTH).expect("register range");
             peer.hold(p.proxy.space(), (span, 0));
         }
         reaper::run();
-        if group == WATCHED_PAGES - 1 {
-            peer.expect_reply();
-        }
         seen.push((watched_entries(), take_events()));
+    }
+    // Neither the last removal step nor a later poll can wait in place.
+    // The peer still holds its answer while both rounds return.
+    reaper::run();
+    assert_eq!(
+        (watched_entries(), take_events(), left_at_start()),
+        (0, 0, None)
+    );
+    peer.release_reply();
+
+    loop {
+        reaper::run();
+        let events = take_events();
+        if events != 0 {
+            seen.push((watched_entries(), events));
+            break;
+        }
     }
     drop(peer);
     c.check("the registers go one group in each step, and then none is left")
@@ -1011,9 +1025,9 @@ pub(super) fn ended_withdrawal(c: &mut Checks, disks: Disks) {
     let span = mapping_table::Span::new(AT, LENGTH).expect("register range");
     peer.hold(space, (span, WATCHED_PAGES - 1));
     reaper::run();
-    peer.expect_reply();
     c.check("the ended driver's changed prefix is confirmed before reset")
         .equals(left_at_start(), None);
+    peer.release_reply();
     drop(peer);
     drop(small);
     assert_eq!(wait(&mut manager, copy, FOREVER), Ok(DeviceState::Ended));

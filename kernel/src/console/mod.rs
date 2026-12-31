@@ -6,12 +6,15 @@
 
 pub(crate) mod framebuffer;
 mod input;
+mod log;
 pub(crate) mod shell;
 
 use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::arch::serial::SerialPort;
-use crate::synchronization::{Lock, LockName};
+use crate::scheduler;
+use crate::synchronization::{Lock, LockGuard, LockName};
 
 #[cfg(any(
     feature = "test-sched",
@@ -43,6 +46,7 @@ pub(crate) use input::{
 };
 
 static CONSOLE: Lock<Option<SerialPort>> = Lock::new(LockName::Console, None);
+static KERNEL_WRITER_WAITING: AtomicBool = AtomicBool::new(false);
 
 /// Initializes the serial port. Later calls do nothing.
 pub(crate) fn init() {
@@ -56,9 +60,7 @@ pub(crate) fn init() {
 
 /// Writes `text` to the console. Output is dropped before [`init`].
 pub(crate) fn write_str(text: &str) {
-    if let Some(port) = CONSOLE.lock().as_mut() {
-        port.write_str(text);
-    }
+    write(|port| port.write_str(text));
 }
 
 /// Writes raw bytes (for example, user program output) to the console. Nothing that
@@ -67,20 +69,86 @@ pub(crate) fn write_bytes(bytes: &[u8]) {
     #[cfg(feature = "test-smp-holds")]
     crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Print);
 
-    if let Some(port) = CONSOLE.lock().as_mut() {
-        port.write_bytes(bytes);
-    }
+    write(|port| port.write_bytes(bytes));
 }
 
 /// Writes formatted output to the console. Output is dropped before [`init`].
 pub(crate) fn write_fmt(args: fmt::Arguments<'_>) {
-    if let Some(port) = CONSOLE.lock().as_mut() {
-        port.write_args(args);
+    write(|port| port.write_args(args));
+}
+
+fn write(f: impl FnOnce(&mut SerialPort)) {
+    let mut console = writer();
+    if let Some(port) = console.as_mut() {
+        log::drain(log::Output::Ordinary, |args| port.write_args(args));
+        f(port);
+        log::drain(log::Output::Ordinary, |args| port.write_args(args));
     }
+}
+
+fn writer() -> LockGuard<'static, Option<SerialPort>> {
+    if !crate::arch::interrupts_enabled() {
+        return CONSOLE.lock();
+    }
+    if !scheduler::is_kernel_thread() {
+        // The shell may have dispatched this thread while trying to print.
+        // Do not occupy the boot CPU or join the ticket queue ahead of it.
+        while KERNEL_WRITER_WAITING.load(Ordering::Acquire)
+            && scheduler::current_slot() < scheduler::USER_THREADS
+        {
+            scheduler::yield_now();
+        }
+        return CONSOLE.lock();
+    }
+
+    if let Some(console) = CONSOLE.try_lock() {
+        return console;
+    }
+    KERNEL_WRITER_WAITING.store(true, Ordering::Release);
+    loop {
+        if let Some(console) = CONSOLE.try_lock() {
+            KERNEL_WRITER_WAITING.store(false, Ordering::Release);
+            return console;
+        }
+        scheduler::work_while_waiting();
+    }
+}
+
+/// Queues a kernel diagnostic without waiting for the console.
+pub(crate) fn log(args: fmt::Arguments<'_>) -> bool {
+    let published = log::push(args);
+    if published {
+        scheduler::task::wake();
+    }
+    published
+}
+
+#[cfg(feature = "test-services")]
+pub(crate) use log::fits_for_test;
+
+/// Sends pending diagnostics if the console is free.
+pub(crate) fn flush_log() {
+    if log::pending()
+        && !KERNEL_WRITER_WAITING.load(Ordering::Acquire)
+        && let Some(mut console) = CONSOLE.try_lock()
+        && let Some(port) = console.as_mut()
+    {
+        log::drain(log::Output::Ordinary, |args| port.write_args(args));
+    }
+}
+
+/// The panic owner sends published diagnostics after stopping the other CPUs.
+pub(crate) fn panic_log() {
+    // SAFETY: the panic owner accepts emergency serial output without the lock.
+    let mut port = unsafe { SerialPort::unlocked() };
+    log::drain(log::Output::Emergency, |args| port.write_bounded_args(args));
 }
 
 /// Tries a diagnostic without waiting for the console or its first UART poll.
 pub(crate) fn try_write_fmt(args: fmt::Arguments<'_>) -> bool {
+    if KERNEL_WRITER_WAITING.load(Ordering::Acquire) {
+        return false;
+    }
     let Some(mut console) = CONSOLE.try_lock() else {
         return false;
     };
@@ -93,6 +161,19 @@ pub(crate) fn try_write_fmt(args: fmt::Arguments<'_>) -> bool {
 pub(crate) fn hold_for_test(f: impl FnOnce()) {
     let _held = CONSOLE.lock();
     f();
+}
+
+/// Sends a large single write, paused at its midpoint to let another CPU
+/// produce diagnostics while the normal console owner is sending bytes.
+#[cfg(feature = "test-smp-unmap")]
+pub(crate) fn long_write_for_test(midway: impl FnOnce()) {
+    static HALF: [u8; 2048] = [b'W'; 2048];
+    write(|port| {
+        port.write_bytes(&HALF);
+        midway();
+        port.write_bytes(&HALF);
+        port.write_str("\n");
+    });
 }
 
 /// Writes formatted output without waiting for the console lock. For

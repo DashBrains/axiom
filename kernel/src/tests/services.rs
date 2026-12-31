@@ -75,6 +75,7 @@ fn wait_blocked(slot: usize) {
 }
 
 pub(super) fn run() {
+    services::check_fault_log_width();
     let boot = objects::boot_handles().expect("boot handles");
     let baseline = counts();
     let mut c = Checks::new("services");

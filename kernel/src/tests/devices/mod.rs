@@ -38,7 +38,7 @@ pub(crate) mod ports;
 #[cfg(feature = "test-udev-negative")]
 mod registers;
 #[cfg(feature = "test-udev-reset")]
-pub(super) mod reset;
+pub(crate) mod reset;
 #[cfg(any(feature = "test-udev-restart", feature = "test-cpu-start"))]
 pub(super) mod restart;
 #[cfg(feature = "test-udev-negative")]

@@ -288,8 +288,8 @@ impl ShellTask {
     }
 }
 
-impl Task for ShellTask {
-    fn poll(&mut self, _cx: &mut TaskContext) -> bool {
+impl ShellTask {
+    pub(crate) fn poll_on(&mut self, io: &mut impl Console) {
         reap_child(&mut self.kernel);
         process::services::reap();
         // The foreground child owns the input until it is reaped. Any other
@@ -301,10 +301,16 @@ impl Task for ShellTask {
             MAX_BYTES_PER_POLL
         };
         let mut host = Host {
-            io: &mut SerialConsole,
+            io,
             ctx: &mut self.kernel,
         };
         self.shell.poll(&mut host, budget);
+    }
+}
+
+impl Task for ShellTask {
+    fn poll(&mut self, _cx: &mut TaskContext) -> bool {
+        self.poll_on(&mut SerialConsole);
         false
     }
 }

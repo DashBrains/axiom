@@ -12,7 +12,7 @@
 pub(crate) mod turn;
 
 use abi::AxiomError;
-use fat32::{Fat32, Geometry, Mode, MountError};
+use fat32::{Fat32, Geometry, Growth, GrowthStep, Mode, MountError, Resize};
 use vfs::{FileSystem, Limits, Mounted, NodeId, OpenFile, RamFs};
 
 use crate::devices::block::{self, BlockError};
@@ -180,6 +180,101 @@ pub(crate) fn on_disk<R>(
         }
         result
     })
+}
+
+/// Changes a pinned file's size while the caller owns its description turn.
+pub(crate) fn truncate(
+    node: NodeId,
+    length: u64,
+    mut written: impl FnMut() -> Result<(), AxiomError>,
+) -> Result<(), AxiomError> {
+    loop {
+        let prepared = with_fs(|fs| {
+            let changed = match fs.on_second(node) {
+                Some((volume, local)) => match volume.begin_resize(local, length)? {
+                    Resize::Growing(growth) => return Ok(Some(growth)),
+                    Resize::Shrunk => true,
+                    Resize::Unchanged => false,
+                },
+                None => {
+                    let changed = fs.stat(node)?.size != length;
+                    fs.truncate(node, length)?;
+                    changed
+                }
+            };
+            if changed {
+                written()?;
+            }
+            sync_resize(fs, node)?;
+            Ok(None)
+        })?;
+
+        let Some(mut growth) = prepared else {
+            return Ok(());
+        };
+        if finish_growth(node, &mut growth, &mut written)? == GrowthStep::Done {
+            return Ok(());
+        }
+    }
+}
+
+/// Gives up the disk turn between parts while keeping the file turn. A mark
+/// during that gap must cancel the staged chain before the caller can stop.
+fn finish_growth(
+    node: NodeId,
+    growth: &mut Growth,
+    written: &mut impl FnMut() -> Result<(), AxiomError>,
+) -> Result<GrowthStep, AxiomError> {
+    loop {
+        crate::scheduler::yield_now();
+
+        let mut published = false;
+        let result = with_fs(|fs| {
+            let (volume, _) = fs.on_second(node).ok_or(AxiomError::NotFound)?;
+            let step = volume.grow_step(growth)?;
+            if step == GrowthStep::Done {
+                published = true;
+                written()?;
+                sync_resize(fs, node)?;
+            }
+            Ok(step)
+        });
+        match result {
+            Ok(GrowthStep::More) => {
+                #[cfg(feature = "test-smp-files")]
+                crate::tests::smp_files::at(crate::tests::smp_files::Point::GrowTurn);
+            }
+            Ok(GrowthStep::Done) => return result,
+            Ok(GrowthStep::Restart) | Err(_) => {
+                if !published {
+                    let cleanup = cancel_growth(node, growth);
+                    return result.and_then(|step| cleanup.map(|()| step));
+                }
+                return result;
+            }
+        }
+    }
+}
+
+fn cancel_growth(node: NodeId, growth: &mut Growth) -> Result<(), AxiomError> {
+    loop {
+        let turn = Turn::cleanup();
+        let step = on_disk(|fs| {
+            let (volume, _) = fs.on_second(node).ok_or(AxiomError::NotFound)?;
+            volume.cancel_growth(growth)
+        })?;
+        if step == GrowthStep::Done {
+            return Ok(());
+        }
+        drop(turn);
+        crate::scheduler::yield_now();
+    }
+}
+
+fn sync_resize(fs: &mut Namespace, node: NodeId) -> Result<(), AxiomError> {
+    #[cfg(feature = "test-smp-files")]
+    crate::tests::smp_files::at(crate::tests::smp_files::Point::Changed);
+    fs.sync(node)
 }
 
 /// Pins the root directory for the kernel's boot handle.

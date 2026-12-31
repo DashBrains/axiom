@@ -176,15 +176,31 @@ fn take_ended(service: Service) -> Option<(Running, UserReturn)> {
     entry.take().map(|running| (running, ended))
 }
 
-fn report_end(service: Service, running: Running, ended: UserReturn) {
-    console::write_fmt(format_args!(
+fn end_text<R>(
+    service: Service,
+    ended: UserReturn,
+    output: impl FnOnce(core::fmt::Arguments<'_>) -> R,
+) -> R {
+    output(format_args!(
         "\nservices: {} ended: {ended:?}\n",
         service.program()
-    ));
+    ))
+}
+
+#[cfg(feature = "test-services")]
+pub(crate) fn check_fault_log_width() {
+    let ended = UserReturn::Fault(super::UserFault::for_log_test());
+    for service in Service::ALL {
+        assert!(end_text(service, ended, console::fits_for_test));
+    }
+}
+
+fn report_end(service: Service, running: Running, ended: UserReturn) {
+    end_text(service, ended, console::log);
     // The reaper has withdrawn the ended process's channel rights.
     for handle in [running.connect, running.process] {
         if let Err(error) = objects::close_kernel_handle(handle) {
-            console::write_fmt(format_args!("services: close failed: {error:?}\n"));
+            console::log(format_args!("services: close failed: {error:?}\n"));
         }
     }
 }

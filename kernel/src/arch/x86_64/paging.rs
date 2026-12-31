@@ -40,9 +40,9 @@ use crate::memory::frame::FRAME_BYTES;
 use crate::memory::{Frame, FrameAllocator};
 use entries::{ENTRIES, Entry, PhysicalMemory, Slot, Table};
 pub(crate) use roots::switch_root;
+pub(crate) use roots::{Confirmation, answer as answer_confirmation, confirm, confirm_removal};
 #[cfg(feature = "test-smp-unmap")]
 pub(crate) use roots::{active as active_root, is_published};
-pub(crate) use roots::{answer as answer_confirmation, confirm, confirm_removal};
 #[cfg(feature = "test-smp-unmap")]
 pub(crate) use testing::UpperEntry;
 use user_bytes::UserBytes;

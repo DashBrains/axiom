@@ -292,6 +292,17 @@ impl Endpoint {
         }
     }
 
+    /// Whether destroying the queue can release a handle.
+    pub(crate) fn has_queued_handles(&self) -> bool {
+        match &self.messages {
+            Messages::Legacy(queue) => !queue.is_empty(),
+            Messages::Native(end) => end
+                .queue
+                .iter()
+                .any(|message| !message.handles().is_empty()),
+        }
+    }
+
     pub(crate) fn native_queue(&self) -> Result<&NativeQueue, AxiomError> {
         match &self.messages {
             Messages::Native(end) => Ok(&end.queue),

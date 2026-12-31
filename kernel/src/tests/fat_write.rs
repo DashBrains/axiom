@@ -566,6 +566,32 @@ fn disk_full(c: &mut Checks, p: &mut Proxy, root: Handle) {
             (Err(AxiomError::NoSpace), true),
         );
 
+    // Leave exactly one cluster available. Another description starts
+    // unwritten and stages that cluster before it runs out of space.
+    let smaller = filling.written.len() - 512;
+    p.truncate(file, smaller as u64).expect("free one cluster");
+    assert_eq!(free(), 1);
+    let growing = p
+        .open(root, "disk/full.bin", WRITE)
+        .expect("new description");
+    c.check("NoSpace gives back a cluster staged by a truncate syscall")
+        .equals(
+            (
+                p.truncate(growing, filling.written.len() as u64 + 512),
+                free(),
+                consistent(),
+            ),
+            (Err(AxiomError::NoSpace), 1, true),
+        );
+    p.close(growing).expect("close refused growth");
+    // Restore the data that the setup trimmed.
+    p.seek(file, i64::try_from(smaller).expect("file offset"), SEEK_SET)
+        .expect("old end");
+    p.write_file(file, DATA, &filling.written[smaller..])
+        .expect("restore tail");
+    p.sync(root).expect("sync restored file");
+    assert_eq!(free(), 0);
+
     let unwritten = p
         .open(root, "disk/full.bin", WRITE | APPEND)
         .expect("another description of the full file");

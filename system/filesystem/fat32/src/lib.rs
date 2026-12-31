@@ -680,7 +680,11 @@ struct Inner<D> {
     /// The most recent files whose chains were checked, oldest first.
     validated: [u64; VALIDATED],
     /// Open nodes and their pin counts (at most `MAX_PINNED` nodes).
-    pins: Vec<(u64, u32)>,
+    pins: Vec<Pin>,
+    /// Active detached chains keep the volume unclean across syncs.
+    growths: usize,
+    /// A clean flag to restore when the last staged chain is resolved.
+    sync_deferred: bool,
     requests: u64,
     mode: Mode,
     /// A write failed: refuse further writes until remounted (V14).
@@ -696,6 +700,13 @@ struct Inner<D> {
     /// mutation started its own (after `begin`).
     written: u64,
     op_start: u64,
+}
+
+struct Pin {
+    node: u64,
+    count: u32,
+    /// Content changes made through any description of this node.
+    version: u64,
 }
 
 /// Most distinct open nodes.
@@ -803,6 +814,8 @@ impl<D: Disk> Fat32<D> {
                 cursor: None,
                 validated: [u64::MAX; VALIDATED],
                 pins,
+                growths: 0,
+                sync_deferred: false,
                 requests: 1,
                 mode: Mode::ReadOnlyDevice,
                 degraded: false,
@@ -841,11 +854,7 @@ impl<D: Disk> Fat32<D> {
 
     /// Whether `node` is open.
     fn pinned(&self, node: u64) -> bool {
-        self.inner
-            .borrow()
-            .pins
-            .iter()
-            .any(|&(pinned, _)| pinned == node)
+        self.inner.borrow().pins.iter().any(|pin| pin.node == node)
     }
 
     pub fn geometry(&self) -> &Geometry {
@@ -855,7 +864,7 @@ impl<D: Disk> Fat32<D> {
     pub fn usage(&self) -> Usage {
         let inner = self.inner.borrow();
         Usage {
-            pins: inner.pins.iter().map(|&(_, count)| count as usize).sum(),
+            pins: inner.pins.iter().map(|pin| pin.count as usize).sum(),
             requests: inner.requests,
         }
     }
@@ -1144,11 +1153,15 @@ impl<D: Disk> FileSystem for Fat32<D> {
         }
 
         let mut inner = self.inner.borrow_mut();
-        if let Some(pin) = inner.pins.iter_mut().find(|(pinned, _)| *pinned == raw) {
-            pin.1 = pin.1.checked_add(1).ok_or(AxiomError::Busy)?;
+        if let Some(pin) = inner.pins.iter_mut().find(|pin| pin.node == raw) {
+            pin.count = pin.count.checked_add(1).ok_or(AxiomError::Busy)?;
         } else if inner.pins.len() < MAX_PINNED {
             // Within the capacity reserved at mount: never reallocates.
-            inner.pins.push((raw, 1));
+            inner.pins.push(Pin {
+                node: raw,
+                count: 1,
+                version: 0,
+            });
         } else {
             return Err(AxiomError::Busy);
         }
@@ -1158,15 +1171,15 @@ impl<D: Disk> FileSystem for Fat32<D> {
     fn close(&mut self, node: NodeId) {
         let raw = node.to_raw();
         let mut inner = self.inner.borrow_mut();
-        let Some(index) = inner.pins.iter().position(|(pinned, _)| *pinned == raw) else {
+        let Some(index) = inner.pins.iter().position(|pin| pin.node == raw) else {
             return;
         };
         let Some(pin) = inner.pins.get_mut(index) else {
             return;
         };
 
-        pin.1 -= 1;
-        if pin.1 == 0 {
+        pin.count -= 1;
+        if pin.count == 0 {
             inner.pins.swap_remove(index);
         }
     }
@@ -1277,6 +1290,7 @@ impl<D: Disk> FileSystem for Fat32<D> {
 }
 
 mod write;
+pub use write::{Growth, GrowthStep, Resize};
 
 pub use write::{CheckError, Report};
 

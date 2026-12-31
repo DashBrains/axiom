@@ -37,6 +37,9 @@ use super::{
 };
 
 const END_OF_CHAIN: u32 = 0x0fff_ffff;
+mod grow;
+pub use grow::{Growth, GrowthStep, Resize};
+
 const FREE: u32 = 0;
 const ENTRY_MASK: u32 = 0x0fff_ffff;
 const ATTR_ARCHIVE: u8 = 0x20;
@@ -568,6 +571,20 @@ impl<D: Disk> Fat32<D> {
         &self,
         f: impl FnOnce(&Self) -> Result<R, AxiomError>,
     ) -> Result<R, AxiomError> {
+        self.mutate_chain(|fs| {
+            let result = f(fs);
+            let mut inner = fs.inner.borrow_mut();
+            if inner.written != inner.op_start {
+                inner.sync_deferred = false;
+            }
+            result
+        })
+    }
+
+    fn mutate_chain<R>(
+        &self,
+        f: impl FnOnce(&Self) -> Result<R, AxiomError>,
+    ) -> Result<R, AxiomError> {
         self.admit()?;
         {
             let mut inner = self.inner.borrow_mut();
@@ -641,12 +658,18 @@ impl<D: Disk> Fat32<D> {
         }
         flushed?;
 
+        if self.inner.borrow().growths != 0 {
+            self.inner.borrow_mut().sync_deferred = true;
+            return Ok(());
+        }
         if dirty {
             // One FAT copy can have the flag now and the other one not.
             self.set_fat_raw(1, |old| old | CLEAN_SHUTDOWN)
                 .inspect_err(|_| self.degrade())?;
             self.flush_device()?;
-            self.inner.borrow_mut().dirty = false;
+            let mut inner = self.inner.borrow_mut();
+            inner.dirty = false;
+            inner.sync_deferred = false;
         }
         Ok(())
     }
@@ -656,6 +679,27 @@ impl<D: Disk> Fat32<D> {
         let mut inner = self.inner.borrow_mut();
         inner.cursor = None;
         inner.validated = [u64::MAX; VALIDATED];
+    }
+
+    fn pin_version(&self, node: u64) -> Option<u64> {
+        self.inner
+            .borrow()
+            .pins
+            .iter()
+            .find(|pin| pin.node == node)
+            .map(|pin| pin.version)
+    }
+
+    fn file_changed(&self, node: u64) {
+        if let Some(pin) = self
+            .inner
+            .borrow_mut()
+            .pins
+            .iter_mut()
+            .find(|pin| pin.node == node)
+        {
+            pin.version = pin.version.wrapping_add(1);
+        }
     }
 
     fn is_free(&self, cluster: u32) -> Result<bool, AxiomError> {
@@ -874,6 +918,9 @@ impl<D: Disk> Fat32<D> {
 
         self.begin()?;
         let old = u64::from(entry.size);
+        if end > old {
+            self.file_changed(node);
+        }
         let first = self.ensure_clusters(&entry, end.max(old))?;
         if at.offset > old {
             // Bytes between the old end and the write read as zero.
@@ -910,6 +957,7 @@ impl<D: Disk> Fat32<D> {
         }
 
         self.begin()?;
+        self.file_changed(node);
         if size > old {
             let first = self.ensure_clusters(&entry, size)?;
             self.zero_range(ChainPosition { first, offset: old }, size)?;

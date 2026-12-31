@@ -2,19 +2,22 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use abi::{AxiomError, memory::Permissions};
+use abi::{AxiomError, Rights, memory::Permissions, syscall};
 use cpu_state::{CpuIndex, MAX_CPUS, PerCpu, RootOn};
 use mapping_table::{Placement, Span};
 use object_arena::ObjectId;
+use shell_core::Console;
 
 use super::{FREE, PAGE, RW, RX, RootStep, Space, Victim};
 use crate::arch::{self, paging};
+use crate::console::{self, shell::ShellTask};
 use crate::memory::{self, Pages};
 use crate::objects::{
     address_space::{self, Change, Target},
     with_objects,
 };
 use crate::synchronization::{Lock, LockName};
+use crate::tests::proxy::{DATA, Proxy, raw};
 
 const LOAD: u8 = 1;
 const LOAD_PAUSED: u8 = 2;
@@ -26,6 +29,20 @@ const UNMASK_TIMER: u8 = 7;
 const CONFIRM: u8 = 8;
 const HOLD_CONSOLE: u8 = 9;
 const REMOVE_GROUP: u8 = 10;
+const LONG_WRITE: u8 = 11;
+static WRITE_MIDWAY: AtomicBool = AtomicBool::new(false);
+static TEST_SETTLEMENT: AtomicBool = AtomicBool::new(false);
+static SETTLED_DURING_WRITE: AtomicBool = AtomicBool::new(false);
+
+/// Called by the reaper while the other CPU owns the console.
+pub(crate) fn settled_process() {
+    if TEST_SETTLEMENT.swap(false, Ordering::Relaxed) {
+        console::log(format_args!(
+            "smp-unmap: reaper finished beside the writer\n"
+        ));
+        SETTLED_DURING_WRITE.store(true, Ordering::Release);
+    }
+}
 
 type GroupResult = Result<(u64, Option<RootOn>), AxiomError>;
 static MOVE_GROUP: AtomicBool = AtomicBool::new(false);
@@ -287,10 +304,17 @@ pub(crate) fn run_work(cpu: CpuIndex) {
         MASK_TIMER => arch::testing::stop_test_timer(),
         UNMASK_TIMER => arch::testing::resume_test_timer(),
         CONFIRM => paging::confirm(argument),
-        HOLD_CONSOLE => crate::console::hold_for_test(|| {
+        HOLD_CONSOLE => console::hold_for_test(|| {
             CONSOLE_HELD.store(true, Ordering::Release);
             arch::nudge(CpuIndex::BOOT);
             wait_until(|| !CONSOLE_HELD.load(Ordering::Acquire));
+        }),
+        LONG_WRITE => console::long_write_for_test(|| {
+            WRITE_MIDWAY.store(true, Ordering::Release);
+            arch::nudge(CpuIndex::BOOT);
+            while !SETTLED_DURING_WRITE.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
         }),
         _ => panic!("no confirmation test command {command}"),
     }
@@ -419,7 +443,7 @@ fn removes_on_two_cpus(space: Space, kernel: u64) {
     // SAFETY: the kernel root outlives the fixture.
     unsafe { arch::switch_address_space(CpuIndex::BOOT, kernel) };
     space.unmap(FREE);
-    crate::console::println!("smp-unmap: local translation after migration passed");
+    console::println!("smp-unmap: local translation after migration passed");
 }
 
 pub(super) fn run() {
@@ -430,7 +454,7 @@ pub(super) fn run() {
     let second = cpu_index(2);
 
     ACTIVE.store(true, Ordering::Release);
-    crate::console::println!("smp-unmap: asking seven peers before reuse");
+    console::println!("smp-unmap: asking seven peers before reuse");
     map_value(a.space, FREE, 17);
     let replacement = page_with(29);
     for peer in CpuIndex::all().skip(1) {
@@ -454,7 +478,7 @@ pub(super) fn run() {
         }
     }
 
-    crate::console::println!("smp-unmap: keeping a marked range until the reply");
+    console::println!("smp-unmap: keeping a marked range until the reply");
     work(first, MASK_TIMER, 0);
     work(second, LOAD, b.space.root);
     clear_observations();
@@ -466,11 +490,11 @@ pub(super) fn run() {
     CLOCK.store(REAL_CLOCK, Ordering::Relaxed);
     observed(bit(first), 1);
     assert_eq!(EXPECT_REPORTS.load(Ordering::Relaxed), 2);
-    crate::console::println!("smp-unmap: diagnostic ticks and busy console passed");
+    console::println!("smp-unmap: diagnostic ticks and busy console passed");
     assert_eq!(frames() + 1, before);
     work(first, UNMASK_TIMER, 0);
 
-    crate::console::println!("smp-unmap: confirming a sparse pass on a timer tick");
+    console::println!("smp-unmap: confirming a sparse pass on a timer tick");
     map_value(b.space, FREE, 17);
     reserve(b.space, FREE + PAGE);
     map_value(b.space, FREE + 2 * PAGE, 29);
@@ -492,7 +516,7 @@ pub(super) fn run() {
     removes_on_two_cpus(b.space, kernel);
     work(first, LOAD, a.space.root);
 
-    crate::console::println!("smp-unmap: confirming both roots during a load");
+    console::println!("smp-unmap: confirming both roots during a load");
     for (stage, (from, to)) in [(1, (a.space, b.space)), (2, (b.space, a.space))] {
         map_value(from, FREE, 17);
         map_value(to, FREE, 29);
@@ -516,12 +540,12 @@ pub(super) fn run() {
         observed(0, 1);
     }
 
-    crate::console::println!("smp-unmap: waiting for a CPU spinning with interrupts off");
+    console::println!("smp-unmap: waiting for a CPU spinning with interrupts off");
     READY_TO_LOCK.store(false, Ordering::Relaxed);
     clear_observations();
     lock_wait(a.space.root, first, second);
 
-    crate::console::println!("smp-unmap: crossing two removal passes");
+    console::println!("smp-unmap: crossing two removal passes");
     map_value(a.space, FREE, 17);
     map_value(b.space, FREE, 29);
     work(first, LOAD, b.space.root);
@@ -538,7 +562,7 @@ pub(super) fn run() {
     CROSSING.store(0, Ordering::Release);
     HOLD_ANSWERS.store(0, Ordering::Release);
 
-    crate::console::println!("smp-unmap: confirming before giving executable access");
+    console::println!("smp-unmap: confirming before giving executable access");
     super::map(a.space, a.object, RW);
     clear_observations();
     arm_delay(a.space, second, Removal::Protect);
@@ -566,7 +590,7 @@ pub(super) fn run() {
     super::protect(a.space, RX);
     observed(0, 0);
 
-    crate::console::println!("smp-unmap: finishing a removal when its target ends");
+    console::println!("smp-unmap: finishing a removal when its target ends");
     let farther = FREE + 2 * PAGE;
     reserve(a.space, FREE + PAGE);
     map_value(a.space, farther, 29);
@@ -591,7 +615,96 @@ pub(super) fn run() {
     drop(a);
     drop(b);
     ACTIVE.store(false, Ordering::Release);
-    crate::console::println!("test smp-unmap: confirmations passed");
+    console_and_shell(first);
+    console::println!("test smp-unmap: confirmations passed");
+}
+
+struct ShellInput(core::slice::Iter<'static, u8>);
+
+impl Console for ShellInput {
+    fn write_str(&mut self, text: &str) {
+        console::write_str(text);
+    }
+
+    fn try_read_byte(&mut self) -> Option<u8> {
+        self.0.next().copied()
+    }
+}
+
+fn console_and_shell(peer: CpuIndex) {
+    let boot = crate::objects::boot_handles().expect("boot handles");
+    let length = usize::try_from(syscall::MAX_WRITE_LEN).expect("the console limit");
+    let mut bytes = alloc::vec![b'U'; length];
+    *bytes.last_mut().expect("one record") = b'\n';
+    let mut writers = [(); 3].map(|()| {
+        let (mut writer, handles) = Proxy::new(&[(boot.console, Rights::WRITE)]);
+        let handle = *handles.first().expect("console handle");
+        writer.write(DATA, &bytes);
+        (writer, handle)
+    });
+    let (mut user, _) = Proxy::new(&[]);
+    let mut shell = ShellTask::new();
+    shell.poll_on(&mut ShellInput(b"".iter()));
+    console::write_str("\n");
+
+    TEST_SETTLEMENT.store(true, Ordering::Relaxed);
+    post(peer, LONG_WRITE, 0);
+    wait_until(|| WRITE_MIDWAY.load(Ordering::Acquire));
+    for (writer, handle) in &mut writers {
+        writer.post(
+            syscall::WRITE,
+            [raw(*handle), DATA, syscall::MAX_WRITE_LEN, 0, 0],
+        );
+    }
+    user.post(syscall::EXIT, [7, 0, 0, 0, 0]);
+    shell.poll_on(&mut ShellInput(b"help reboot\r".iter()));
+    join(peer);
+    console::write_str("\n");
+    assert_eq!(
+        crate::process::try_wait(user.process()),
+        Ok(Some(crate::process::UserReturn::Exited(7)))
+    );
+    console::write_str("\n");
+    console::println!("smp-unmap: shell wrote after the process settled");
+
+    let (writer, _) = writers.first().expect("one of the writers");
+    full_ring(peer, writer.space().root);
+    for (writer, _) in &mut writers {
+        assert_eq!(writer.finish(), Ok(syscall::MAX_WRITE_LEN));
+    }
+}
+
+fn full_ring(peer: CpuIndex, root: u64) {
+    // Keep the receiver busy past the first reporting tick. Accounting for
+    // a dropped device report must stop its attempts until the next interval.
+    let kernel = paging::active_root();
+    work(peer, LOAD, root);
+    post(peer, HOLD_CONSOLE, 0);
+    wait_until(|| CONSOLE_HELD.load(Ordering::Acquire));
+    for number in 0..18 {
+        console::log(format_args!("smp-unmap: ring entry {number}\n"));
+    }
+    HOLD_ANSWERS.store(bit(peer), Ordering::Release);
+    CLOCK.store(0, Ordering::Relaxed);
+    let mut pending = paging::Confirmation::start(root);
+    for tick in [1_000, 1_001] {
+        CLOCK.store(tick, Ordering::Relaxed);
+        assert!(!pending.poll_device());
+    }
+    CLOCK.store(REAL_CLOCK, Ordering::Relaxed);
+    HOLD_ANSWERS.store(0, Ordering::Release);
+    CONSOLE_HELD.store(false, Ordering::Release);
+    arch::nudge(peer);
+    join(peer);
+    work(peer, LOAD, kernel);
+    console::flush_log();
+    console::log(format_args!("smp-unmap: after the full ring\n"));
+    console::flush_log();
+
+    let mut long = "L".repeat(315);
+    long.push_str("é still fits before the cut, then the rest is too long");
+    console::log(format_args!("{long}"));
+    console::flush_log();
 }
 
 enum Removal {

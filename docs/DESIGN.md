@@ -920,8 +920,11 @@ another CPU. Measurements decide whether it is split later. Today `OBJECTS` is t
 lock. Memory, the heap, the scheduler, the device registry, the network
 driver, and the console have small locks of their own, all in one order.
 The kernel lock protects the owners and waiters of file turns. File calls
-park for those turns and poll the disk outside the kernel lock.
-[Several CPUs behind one kernel lock](adr/0062-several-cpus.md) describes the design.
+park for those turns and poll the disk outside the kernel lock. The kernel
+thread advances independent teardown and device work while it waits for the
+console, disk, or peers. It queues diagnostics for the console owner and keeps
+shell writes synchronous. A device reset polls for the replies that guard
+withdrawal. [Several CPUs behind one kernel lock](adr/0062-several-cpus.md) describes the design.
 
 One architectural decision is **not to allow arbitrary external code to
 replace the privileged scheduler**.
