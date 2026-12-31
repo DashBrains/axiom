@@ -13,7 +13,7 @@ The end of a process becomes visible when its handles and its memory are gone.
 | Part | State |
 | --- | --- |
 | The [states](#states) and [the end of a process](#the-end-of-a-process) for the processes that exist today, with the two changes for 1.0 programs | Decided here and built. No call and no record changes, so the version stays 1.11. |
-| The start record | Decided here. The code that writes and reads it is built, and nothing calls it yet. |
+| The start record | Decided here and built, since version 1.16. The kernel writes it for each program of a later version than 1.0 that it starts. The runtime reads it, and offers the grants and the first argument. Only the kernel writes one so far, and nothing uses the roles 1 to 3 yet. |
 | The calls below, names, an address space that others can name, processes that outlive their handles, `process_exit_info` | Decided here, not built |
 | A process in another job, and charges | Later, with jobs and quotas ([ADR 0048](0048-jobs-and-quotas.md)). The request has the field. |
 | Foreign execution, fault ports | Later, with [ADR 0050](0050-exceptions-and-foreign-execution.md). The request has the field. |
@@ -313,7 +313,11 @@ The items follow the header, 16 bytes each, with kind, count, offset, and length
   its own. The program can read it as long as it runs. It does not write to it or unmap it, because
   it can share pages with the stack.
 - **`spawn`** writes the grants with role 16, because the kernel cannot know what a grant is for.
-  Its argument bytes are one argument. The runtime keeps offering grants by place.
+  Its argument bytes are one argument. The runtime keeps offering grants by place. No argument
+  bytes are no argument, so a program cannot tell them from one empty argument of another creator.
+- **Memory.** The kernel builds the record on its own stack and copies it into the new stack, before
+  the program can run. Its longest record has 373 bytes. A start that fails after that gives the
+  record back with the stack.
 - **No secret goes into the arguments.** The creator can read them.
 
 ### Who checks what
@@ -326,7 +330,8 @@ The items follow the header, 16 bytes each, with kind, count, offset, and length
 | What a handle is | The new program asks `handle_info` before it relies on a kind or a right. |
 
 The new program cannot defend itself against its creator, which chose its code. These checks find
-mistakes. The kernel writes the record for `spawn` and never reads one.
+mistakes. The runtime cannot ask whether anything is mapped at the address in `rsi`, so a wrong one can
+also be a fault. The kernel writes the record for `spawn` and never reads one.
 
 ## Names
 
@@ -506,7 +511,7 @@ Every case passes after each step, and each step is right without the later ones
 | Step | Content | Needs | Files |
 | --- | --- | --- | --- |
 | 1a | A writer and a parser of the start record with host tests, without a caller and without a new version | | New `protocols/kernel-abi/src/start.rs`, one line in its `lib.rs` |
-| 1b | `spawn` and the kernel's own starts write the record, and the runtime reads it. | 1a; ADR 0061 step 3 | `protocols/kernel-abi/`, `runtime/native/`, `process/loader.rs`, `mod.rs`, `usermode.rs`, `arch/x86_64/user.rs`, `tests/spawn.rs`, `shm_negative.rs`, `abi_version.rs`, `tls.rs`, `tools/build-image.sh` |
+| 1b | `spawn` and the kernel's own starts write the record, and the runtime reads it. | 1a; ADR 0061 step 3 | `protocols/kernel-abi/`, `runtime/native/`, new `process/start.rs`, `mod.rs`, `usermode.rs`, `memory/mod.rs`, `tests/spawn.rs`, new `spawn_start.rs`, `abi_version.rs`, `hooks.rs`, `tests/kernel/threadtest/`, `tests/kernel/archived/`, `tools/build-image.sh` |
 | 2 | The end: the states, the teardown with handles left, one step for each process in turn, settled last, the claim to the console, and the links from a queue that a teardown discards | The first half of ADR 0061 step 4 | `objects/reaper.rs`, `objects/mod.rs`, `wait.rs`, `ipc/mod.rs`, `process/mod.rs`, `syscall/process.rs`, `tests/last_close.rs`, `stop.rs`, `process.rs`, `threads.rs`, `spawn.rs`, new `delegate_end.rs`, `tests/kernel/archived/`, `tools/build-image.sh` |
 | 3 | The ended address space, the one function that gives it out, the shell, the reference of a change, changes that are given up, waits at the target. A test kernel hands out a handle. | 2 | `objects/address_space.rs`, `reaper.rs`, `process/mod.rs`, `memory/mod.rs`, `syscall/memory.rs`, `user_memory.rs`, `tests/hooks.rs`, `stop.rs`, `delegate_end.rs` |
 | 4a | `process_create` with its flag, `thread_create` with a target, `process_end`, `process_exit_info`, names, the limit of 32 | 1b, 3 | `process/mod.rs`, `services.rs`, `objects/mod.rs`, `reaper.rs`, `arch/x86_64/user.rs`, `syscall/process.rs`, `threads.rs`, `mod.rs`, `protocols/kernel-abi/` with its `arch/x86_64.rs`, `runtime/native/`, `tests/threads_negative.rs`, `delegate_end.rs`, new `delegate_negative.rs`, `tools/check-layout.sh` |
@@ -582,6 +587,9 @@ the records that the table names. The sizes of the two new records are the sums 
 **Checked in QEMU.** The case `delegate-end` runs the states and the end of a process, step by step,
 and an archived 1.0 program with both changes. The case `stop` has the row with 256 channel ends. No
 call can put a process into a message yet, so the test kernel puts eight of them into a queue itself.
+The case `spawn` compares the registers, the stack, the thread pointer, and each byte of the record with
+this text, for up to four grants and for arguments of 0 to 256 bytes. The bytes above the record are 0. It also changes the record of a
+program before its first instruction, and an archived 1.0 program reports its registers beside it.
 
 **Not checked.** Only the parts that the table at the top calls built were compiled or ran. That a
 change can be given up without a loss, and that 63 references stay enough with processes and address

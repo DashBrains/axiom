@@ -302,7 +302,7 @@ These notes cover the implementation through 0.8.0. The
   the RAM filesystem's data budget. `mkinitramfs` refuses a program whose
   version note is missing or not the present version, also 1.0. `--archived NAME`
   accepts one program without a note or with version 1.0, for a binary kept from a
-  release or built from the sources of one. `tests/kernel/archived` has two. A change to the version in `abi::version` needs a rebuild
+  release or built from the sources of one. `tests/kernel/archived` has three. A change to the version in `abi::version` needs a rebuild
   of every program, because a 1.n note must match the kernel exactly.
 - Build reproducible archives through `tools/build-image.sh`. rustc can
   translate `/rustc/<commit>/...` panic locations into a machine-local
@@ -395,15 +395,19 @@ These notes cover the implementation through 0.8.0. The
   a `channel_call` use heap memory. Work for a stopped thread or an ended process
   belongs in a step of the reaper, and never on top of a call of another process.
   These are the deepest stacks measured in debug on QEMU, from the top of the stack.
-  They are measured paths and no upper bounds. A timer interrupt adds up to 488 bytes at any depth. The
+  They are measured paths and no upper bounds. The table is for a build without debug info
+  (`CARGO_PROFILE_DEV_DEBUG=0`). A timer interrupt adds up to 488 bytes there at any depth. The
   probe filled the free part of the stack with a pattern before each call, and looked for the
   lowest changed word after it. It skipped calls in which the clock advanced, unless they had the same
   depth in each run. It also skipped calls in which a test hook ran, because a hook can run a whole
-  second call on the same stack. The page fault was not measured with the others.
+  second call on the same stack. The page fault was not measured with the others. `spawn` and the
+  timer interrupt were measured again with the start record and the common frame of all entries. The
+  other rows are older. The deepest place of `spawn` is the check of the ELF file, in
+  `elf_check::SegmentHeader::parse`.
 
   | Path | Bytes |
   | --- | --- |
-  | `spawn` | 11,528 |
+  | `spawn` | 11,512 |
   | `channel_call` without a file in a queue | 8,616 |
   | `channel_call` that moves a reader, with a changed file on the FAT32 volume in its queue, or gives back a reply with one | 8,600 |
   | `open` that creates a file on the FAT32 volume | 8,408 |
@@ -433,8 +437,9 @@ These notes cover the implementation through 0.8.0. The
   | `thread_exit` | 1,808 |
   | The reaper on the kernel thread, whose stack has 80 KiB, without what lies above it | 5,208 |
 
-  With a timer interrupt, the deepest of these leaves 4,368 bytes of the 16 KiB in
-  debug. Measure again after a change on one of these paths. In debug, each move of
+  With a timer interrupt, the deepest of these leaves 4,384 bytes of the 16 KiB. **Debug info makes the
+  frames larger, and an ordinary debug build and CI have it.** There `spawn` takes 12,728 bytes, in the
+  length of the start record, and a timer interrupt 672, so 2,984 bytes are left. Measure both builds again after a change on one of these paths. In debug, each move of
   a value takes its size again. So a large record in `Object` or in a process makes
   every path deeper that releases a reference.
 - The end of a process does not remove its threads. It sets a mark, and each
@@ -460,8 +465,11 @@ These notes cover the implementation through 0.8.0. The
 - `objects::address_space` makes every change to a user mapping. Prepare the
   change under `OBJECTS`, then call `Change::complete`. Nothing else may write
   user page-table entries, because the table of ranges must agree with them.
-- Process grants occupy `rdi`, `rsi`, `rdx`, and `rcx`. Argument bytes use
-  `r8` and `r9`. The shells use slot 0 for console and slot 1 for the base
+- A program finds its grants and arguments in the start record, whose address is in `rsi`.
+  `process/start.rs` writes it, and `Start` in the runtime reads it. Programs of version 1.0
+  get grants in `rdi`, `rsi`, `rdx`, and `rcx`, and argument bytes through `r8` and `r9`. The small
+  test programs inside a test kernel have no note and no record. `process::configure` gives them
+  the registers that their case names. The shells use slot 0 for console and slot 1 for the base
   directory. The two service endpoints fill the remaining slots.
   `process::services::Service` lists a service's program, availability,
   and grants. A new service also needs a way for clients to reach it.
@@ -750,6 +758,13 @@ These notes cover the implementation through 0.8.0. The
   also take what another ended program had. `fpu-preempt` waits with `yield_now`
   until its programs have stopped, and reads all their pages first. `delegate-end` runs
   `family-1.0`, a program from `tests/kernel/archived` that starts itself as its child.
+- `spawn` starts `start-report` and the archived `start-1.0`. Their entry points are not that of the
+  runtime. They store all registers first, and write them into a file. The case builds the bytes of the
+  record itself, and not with `abi::start`, so a mistake there shows. For the damaged records it changes
+  the stack of `hello` between its creation and its start. A refused start grants a file that has no
+  other handle, because a lost reference to a long-lived object changes no count. Without a grant there
+  is no file for a report. Then the exit status of `start-report` is the address of its record, or 2 if a
+  register is wrong.
 - `futex` drives `atomic_wait` and `atomic_wake`. `wake_as` wakes as a thread of a program would,
   from the kernel thread, so no program runs between two steps of a check. Use it where a check says
   what holds before the woken thread runs. `Waiter::result` waits until the call has begun, moves the
@@ -764,7 +779,7 @@ These notes cover the implementation through 0.8.0. The
   and compare resource counts while the program is still live.
 - `mem-program`, `thread-program`, `tls`, and a group of `futex`, of `waitset`, and of `timers` drive ordinary programs through
   `kernel/src/tests/job_program.rs`. The program does one job for each message and
-  replies `ok` or what went wrong. `tests/kernel/threadtest` builds five programs, and
+  replies `ok` or what went wrong. `tests/kernel/threadtest` builds six programs, and
   `tools/build-image.sh` packs each one only into the image of its case. If a
   program ends without a reply, its end of the channel closes in the teardown, and the
   harness gets `PeerClosed`, although it keeps the handle to the program. The variables of

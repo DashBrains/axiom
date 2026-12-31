@@ -1,5 +1,87 @@
 # Axiom status
 
+## M41 delegated process control, step 1b
+
+Complete. A new program finds its handles and its arguments in the start record, at the top of its stack.
+Its address is in `rsi`, and every other general register is 0. The kernel writes the record for `spawn`,
+for the two services, for the shell, and for the programs that a test kernel starts. The runtime checks the
+whole record before any code of the program runs, and gives handles and arguments through the same functions
+as before. It ends the program with 101 if the record breaks a rule. The ABI version is 1.16.
+
+A program of version 1.0 starts as before, with its handles and its arguments in registers. The version in
+the note decides, and no program gets both forms. No system call changed or was added.
+
+Changed files:
+
+- `kernel/src/process/start.rs` is new and has both forms. `mod.rs` writes the start once each handle has
+  its number, and `usermode.rs` leaves room for it at the top of the stack.
+- `protocols/kernel-abi/` has version 1.16 and describes both forms.
+- `runtime/native/src/lib.rs` reads the record. `thread_local.rs` no longer lets a program go on whose thread
+  pointer is refused, because only a program that says 1.0 got there.
+- `tests/kernel/threadtest/src/bin/start.rs` and `tests/kernel/archived/start-1.0` are new programs that
+  report what they find, one for this version and one built from the sources of 0.7.0. `Cargo.toml` and
+  `build.rs` of `threadtest`, and the list of digests and the README of `archived`, follow.
+- `kernel/src/tests/spawn_start.rs` is new and part of `spawn`. `spawn.rs`, `abi_version.rs`, `mod.rs`,
+  `hooks.rs`, `memory/mod.rs`, `kernel/Cargo.toml`, `tools/build-image.sh`, and `tools/test-serial.sh`
+  follow. The test hooks that take frames and objects away are now also in the image of `spawn`.
+- ADRs 0044 and 0063, the invariants, the architecture, the design, the development guide, and the README
+  describe the change.
+
+Decisions:
+
+- All argument bytes of `spawn` are one argument. No bytes are no argument, as ADR 0063 says.
+- The runtime offers the grants by place and the first argument. The roles 1 to 3 and further arguments have
+  no function yet, because no creator writes them.
+- The small programs inside a test kernel have no note and get their registers from the case, as before.
+- A program that is built for this version and marked as 1.0 does not start. It would find no record, and a
+  1.0 program cannot set its thread pointer.
+- No dependency was added.
+
+Changed expectations:
+
+- `abi-version`: 23 checks in place of 21. The kernel names itself 1.16, and the later version that it
+  refuses is 1.17. The checks of a 1.0 note and of no note now use the archived program, because the present
+  `hello` cannot start in the old form. Two new checks give each program the form of the other.
+- `spawn`: 127 checks in place of 45, and `hello` prints its line 27 times in place of 24.
+
+Measurements of the kernel stack of 16,384 bytes in debug, without the frames of the probe:
+
+| Build | `spawn` before | `spawn` now | Timer interrupt | Left now |
+| --- | --- | --- | --- | --- |
+| Without debug info, as in the table of the development guide | 11,480 | 11,512 | 488 | 4,384 |
+| With debug info, as in an ordinary build and in CI | 12,552 | 12,728 | 672 | 2,984 |
+
+The deepest place is the check of the ELF file, and with debug info now the length of the start record.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p abi` passed 95 tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases` and all
+  kernel test features together. It passed for the kernel with each of `test-spawn`, `test-abi-version`,
+  `test-shm-negative`, `test-mem-program`, `test-mem-negative`, and `test-udev-negative` alone, for the
+  programs on their own target, and for the ARM64 kernel with and without `qemu-test`.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
+  `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and
+  `tools/check-programs.sh` passed. The release kernel has 964,592 bytes.
+- These cases passed in debug: `spawn`, `abi-version`, `shm-negative`, `shm`, `tls`, `thread-program`,
+  `userland`, `shell`, `service`, `services`, `ping`, `elf`, `elf-malformed`, `threads`, `stop`,
+  `delegate-end`, `last-close`, `limits`, `exceptions`, `mem-program`, `boot`, `process`, `fault-wait`,
+  `user-copy`, `mem-negative`, `udev-negative`, `udev-stop`, `futex`, `waitset`, and `timers`.
+- `spawn`, `abi-version`, `tls`, `services`, `userland`, and `stop` passed in release.
+- After these runs `spawn` got ten more checks and its hooks changed. Then Clippy, `cargo test -p abi`, the
+  checks of format, layout, and scripts, `spawn`, `abi-version`, `shm-negative`, and `userland` in debug, and
+  `spawn` in release passed again. `cargo deny check`, `tools/notices.sh`, the other cases, Miri, and the ext4
+  checks were not run here. Hosted CI runs them on Ubuntu 24.04.
+
+Limits:
+
+- The runtime cannot ask whether anything is mapped at the address of the record. A wrong address inside the
+  range of a program can end it with a page fault instead of 101.
+- Only the kernel writes a record so far, and nothing maps an entry library yet.
+- ARM64 has no user mode, so its column in ADR 0063 has not run. Nothing was run on hardware.
+
+Next: step 3 of ADR 0063, changes in another address space. Not started.
+
 ## M40 device access, step 3
 
 Complete. The driver of a device can map its registers. `device_memory` returns a memory object for whole

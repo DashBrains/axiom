@@ -255,6 +255,8 @@ pub(crate) mod smp_ipc;
 pub(crate) mod smp_lock;
 #[cfg(feature = "test-spawn")]
 mod spawn;
+#[cfg(feature = "test-spawn")]
+mod spawn_start;
 #[cfg(feature = "test-stop")]
 mod stop;
 #[cfg(feature = "test-stop")]

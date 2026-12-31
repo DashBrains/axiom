@@ -565,7 +565,9 @@ the `abi`/`handle-table` host tests check these rules.
   so nothing is mapped there unless the program asks for that page.
 - **U3 — User frames are initialized before mapping.** The kernel clears every
   frame of a memory object, and copies the program into those of a segment,
-  through the physical alias before any page table can show them. User code
+  through the physical alias before any page table can show them. What a program
+  finds at the top of its stack is written once the handles have their numbers, after
+  the stack is mapped and before the process can run. User code
   never sees what a frame held before. Checked by the `mem-objects` case.
 - **U4 — Entering ring 3 grants no privilege.** One `iretq` in
   `arch/x86_64/entry.rs` is the only way to ring 3, also for a thread that has not been
@@ -574,9 +576,12 @@ the `abi`/`handle-table` host tests check these rules.
   debug build checks the selectors, IF, IOPL, and VM of each frame. The first frame of a
   thread (from `prepare_user_stack`) has RPL-3 selectors
   and `RFLAGS = 0x202` (IF=1, IOPL=0, and AC, NT, DF, and TF clear). General
-  registers are cleared, except the entry arguments: granted handles in
+  registers are cleared, except `rsi` and `rsp`: the first thread of a program has the address
+  of its start record in both, a multiple of 16 (ADR 0063). A
+  program of version 1.0 has no record. It finds the granted handles in
   `rdi`..`rcx` and the argument bytes' address and length in `r8`/`r9`
-  (ADR 0015). A thread that `thread_start` starts gets its two arguments in `rdi`
+  (ADR 0015). Programs of 1.1 to 1.15 did too, and this kernel refuses them (U11). Up to 15
+  bytes between the start and the top of the stack are 0. Checked by the `spawn` case for both. A thread that `thread_start` starts gets its two arguments in `rdi`
   and `rsi`, and every other general register is 0. Its entry address lies in the
   window, and its stack is a multiple of 16 that ends inside it. The kernel does
   not check that anything is mapped there. The vector registers have their initial
@@ -1601,8 +1606,10 @@ cases check these rules.
   and delegates each grant from the caller's own table: the source needs
   `DUPLICATE`, `TRANSFER`, and every granted right (H4). A grant cannot
   copy the reader of a new channel. U6 gives the order of the errors.
-  The child's table holds the grants in argument-register order and has
-  no ambient root (V1).
+  The child's table holds the grants alone and has no ambient root (V1). The start
+  record names each one with its place, also if two are equal. A start that fails, at
+  whichever step, leaves no frame, object, kernel stack, handle, or heap memory, and the grants keep
+  the references they had. Checked by the `spawn` case.
 - **R4 — A child lives only as long as a handle to it.** The `Process` handle
   `spawn` returns holds only `READ` (no `DUPLICATE`), so it cannot be passed
   on, and no process can hold a handle to itself or its ancestors. Closing
@@ -1614,7 +1621,10 @@ cases check these rules.
 - **R5 — Program limits are shared, not duplicated.** The stack layout,
   program page budget, grant count, and argument length live in
   `abi::process`. The kernel's loading policy and the host packer both use
-  them, so a program that packs is a program that loads.
+  them, so a program that packs is a program that loads. `abi::start` has the only code
+  that writes and reads a start record, and the kernel never reads one. The runtime
+  checks the whole record before it uses a part, and ends the program with 101 if a
+  rule is broken.
 - **R6 — A save never damages the file it replaces (M16, ADR 0019).**
   - `edit` reads a file whole and closes it, then writes every save to a
     temporary file created exclusively beside the target (never an
