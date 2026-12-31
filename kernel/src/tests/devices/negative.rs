@@ -67,6 +67,12 @@ const WIDE: u64 = 1 << 32;
 const VIRTIO_RNG_MODERN: u16 = 0x1044;
 
 pub(in crate::tests) fn run() {
+    if crate::arch::testing::apic_id(crate::tests::smp_fixture::cpu(3)).is_some() {
+        let mut checks = Checks::new("udev-negative");
+        super::ports::scheduled(&mut checks, Disks::find().transitional);
+        checks.finish();
+        return;
+    }
     let mut c = Checks::new("udev-negative");
     warm_up();
     let disks = Disks::find();

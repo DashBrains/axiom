@@ -1,6 +1,6 @@
-//! Controlled work on idle secondary CPUs. Only the boot CPU schedules threads.
+//! Controlled confirmation on secondary idle stacks and during a migrating system call.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use abi::{AxiomError, Rights, memory::Permissions, syscall};
 use cpu_state::{CpuIndex, MAX_CPUS, PerCpu, RootOn};
@@ -378,6 +378,82 @@ pub(crate) fn remote_group(change: &Change, part: Span) -> Option<GroupResult> {
             .take()
             .expect("the peer ran the removal group"),
     )
+}
+
+static PARK_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+pub(crate) fn park_between_groups() {
+    use crate::scheduler::{self, Block};
+
+    if PARK_SLOT
+        .compare_exchange(
+            scheduler::current_slot(),
+            usize::MAX,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        )
+        .is_ok()
+    {
+        assert_eq!(arch::cpu_index(), cpu_index(1));
+        scheduler::park(Block::Until(u64::MAX));
+        assert_eq!(arch::cpu_index(), cpu_index(2));
+    }
+}
+
+pub(super) fn scheduled() {
+    use crate::scheduler::{self, Block, ThreadSet, ThreadState};
+    use crate::tests::hooks::{resources, warm_up};
+    use crate::tests::mem_client::Client;
+    use crate::tests::proxy::start_of;
+    use crate::tests::smp_fixture::{Placement as CpuPlacement, cpu, spin_until};
+
+    warm_up();
+    let before = resources();
+    arch::testing::enable_test_scheduling();
+    let ((mut proxy, _), caller) = Proxy::on_cpu(cpu(1), &[]);
+    let handle = proxy
+        .call(syscall::ADDRESS_SPACE_SELF, [0; 5])
+        .expect("address space");
+    let space = abi::Handle::from_raw(u32::try_from(handle).expect("handle value"));
+    let mut client = Client { proxy, space };
+    let length = 1024 * PAGE;
+    let last = FREE + length - PAGE;
+    assert_eq!(client.map_new(FREE, length), Ok(FREE));
+    client.proxy.write(last, &71_u64.to_le_bytes());
+
+    let thread = client.proxy.create_thread().expect("reader");
+    let reader_slot = client.proxy.slot_behind(thread);
+    let reader = CpuPlacement::new(reader_slot, cpu_index(1));
+    let start = start_of(arch::testing::programs::Program::LoadAndWait, [last, DATA]);
+    let args = client.proxy.start_args(thread, &start);
+    assert_eq!(client.proxy.call(syscall::THREAD_START, args), Ok(0));
+    spin_until(|| {
+        let mut value = [0; 8];
+        client.proxy.read(DATA, &mut value);
+        u64::from_le_bytes(value) == 71
+    });
+
+    let slot = client.proxy.slot();
+    ACTIVE.store(true, Ordering::Release);
+    clear_observations();
+    PARK_SLOT.store(slot, Ordering::Release);
+    let (number, args) = client.unmap_args(FREE, length);
+    client.proxy.post(number, args);
+    spin_until(|| {
+        scheduler::state(slot) == ThreadState::Blocked(Block::Until(u64::MAX))
+            && scheduler::claimed_on(slot).is_none()
+            && scheduler::claimed_on(reader_slot) == Some(cpu_index(1))
+    });
+    caller.set(cpu_index(2));
+    scheduler::wake(ThreadSet::only(slot));
+    arch::nudge(cpu_index(2));
+    assert_eq!(client.proxy.finish(), Ok(0));
+    observed(bit(cpu_index(1)), 1);
+    ACTIVE.store(false, Ordering::Release);
+    assert!(memory::user_access(client.hooks().root, last).is_none());
+    drop((client, reader, caller));
+    assert_eq!(resources(), before);
+    console::println!("smp-unmap: migrated syscall confirmed its old CPU");
 }
 
 fn frames() -> u64 {

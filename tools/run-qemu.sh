@@ -16,7 +16,8 @@
 #                no test uses it
 # Quit QEMU with Ctrl-A then X.
 #
-# Environment: QEMU, OVMF_CODE, OVMF_VARS, and AXIOM_NET_PORT for x86-64.
+# Environment: QEMU, OVMF_CODE, OVMF_VARS, AXIOM_CPUS (default 4),
+# and AXIOM_NET_PORT for x86-64.
 # QEMU_AARCH64, AAVMF_CODE, and AAVMF_VARS for ARM64. See tools/qemu-env.sh.
 set -euo pipefail
 
@@ -72,7 +73,7 @@ if [[ "$arch" == aarch64 ]]; then
     fi
     build_args+=(--arch "$arch")
 fi
-resolve_qemu_env "$arch"
+AXIOM_CPUS="${AXIOM_CPUS:-4}" resolve_qemu_env "$arch"
 
 image="$(tools/build-image.sh ${build_args[@]+"${build_args[@]}"} | tail -n 1)"
 prepare_boot_drive "$arch" "$image"

@@ -144,6 +144,7 @@ readonly x86_session_table=(
     'udev-set|self|batch|-|fat|-|one wait set for a device, its interrupts, a channel, and a timer, also across the end of a use'
     'udev-restart|self|restart|-|fat|-|a restart turns bus mastering off in every device that a program had'
     'udev-negative|self|serial_burst|-|fat|-|device refusals, direct port access and revocation, and serial input ownership'
+    'udev-negative-2|self|batch|-|fat|-|a running sibling sees grants and withdrawal on another CPU'
     'fat|self|batch|-|fat|-|the read-only FAT32 volume at /disk from ring 3, with counts at baseline'
     'disk|self|disk|-|fat|-|ls, cat, and stat on the FAT32 volume through sh, and the host listing it'
     'fat-write|self|batch|-|fat-full|-|boot 1: a nearly-full writable FAT32 volume from ring 3, left unsynced'
@@ -181,6 +182,7 @@ readonly x86_session_table=(
     'smp-lock-12|self|step|-|-|-|boot 12: a message on a vector that no device has had stops every kernel'
     'smp-lock-13|self|step|-|-|-|boot 13: confirmation with a lock panics'
     'smp-lock-14|self|step|-|-|-|boot 14: confirmation with interrupts off panics'
+    'smp-lock-15|self|step|-|-|-|boot 15: two queued CPUs take the lock before its old owner'
     'cpu-data|self|step|-|-|-|boot 1: the kernel sets the registers of a CPU itself, and each CPU has its own stacks'
     'cpu-data-2|self|step|-|-|-|boot 2: the kernel cannot write to a read-only page'
     'cpu-data-3|self|step|-|-|-|boot 3: an NMI has a stack of its own'
@@ -214,9 +216,12 @@ readonly x86_session_table=(
     'cpu-start-late-2|self|batch|-|-|-|a running CPU panics while another is still starting'
     'cpu-start-late-3|self|batch|-|-|-|mismatching CPUs that answered leave no startup frames reserved'
     'cpu-start-no-frame|self|batch|-|-|-|one CPU boots when there is no free startup frame below 1 MiB'
+    'smp|self|batch|-|fat|-|four CPUs run user threads, preserve registers across migration, and stop a remote thread'
     'smp-files|self|batch|-|fat-rw|-|ordered file and disk turns, marks, reserved open slots, and reboot'
+    'smp-files-2|self|batch|-|fat-rw|-|writers on separate CPUs share one file position and a disk turn at reboot'
     'smp-holds|self|batch|-|fat-rw|-|marks and ends directly before a hold, endpoints in a queue that is released, and the bytes of the console'
     'smp-ipc|self|batch|-|-|-|wakes, marks, and ends at each point of a switch and of the idle steps'
+    'smp-ipc-2|self|batch|-|-|-|messages and calls wake peers with their timers masked'
     'smp-unmap|self|step|-|-|-|boot 1: faults on old translations, entries and memory that change meanwhile, and the roots of a CPU'
     'smp-unmap-2|self|step|-|-|-|boot 2: an entry with more access than its record panics'
     'smp-unmap-3|self|step|-|-|-|boot 3: so does a page without a record'
@@ -225,6 +230,7 @@ readonly x86_session_table=(
     'smp-unmap-6|self|step|-|-|-|boot 6: nor are those that it is about to use'
     'smp-unmap-7|self|step|-|-|-|boot 7: an entry that is executable over a read-only record panics'
     'smp-unmap-8|self|step|-|-|-|boot 8: eight CPUs confirm changes to access'
+    'smp-unmap-9|self|step|-|-|-|boot 9: a migrating unmap confirms the CPU still running its sibling'
     'framebuffer-panic|self|screen|-|-|-|a panic interrupts a framebuffer write and appears below the boot log'
     'framebuffer-boot|normal|screen|-|-|-|the production image shows its boot log through shell startup without a serial port'
 )
@@ -490,7 +496,7 @@ drive_serial_burst() {
 attach_port_disks() {
     local number legacy vectors disk limit
     local disks=(1 2)
-    if [[ "$session" == udev-negative ]]; then
+    if [[ "$session" == udev-negative || "$session" == udev-negative-2 ]]; then
         disks+=(4)
     fi
     for number in "${disks[@]}"; do
@@ -649,14 +655,16 @@ run_qemu() {
     if [[ "$arch" == x86_64 ]]; then
         local cpus
         case "$session" in
-            cpu-start) cpus=1 ;;
+            cpu-start | smp-ipc | smp-files) cpus=1 ;;
             cpu-start-2 | cpu-start-5 | cpu-start-7 | cpu-start-8 | cpu-start-9 | cpu-start-1[0-3] | cpu-start-no-frame | udev-negative | serial-input) cpus=2 ;;
             cpu-start-6 | serial-input-2) cpus=3 ;;
+            smp-lock-15) cpus=3 ;;
             cpu-start-late-3) cpus=6 ;;
             cpu-start-3) cpus=8 ;;
             smp-unmap-8) cpus=8 ;;
             cpu-start-4) cpus=9 ;;
             cpu-start-late) cpus=4 ;;
+            smp | smp-ipc-2 | smp-files-2 | smp-unmap-9 | udev-negative-2) cpus=4 ;;
             cpu-start-late-2) cpus=5 ;;
             *) cpus="${AXIOM_CPUS:-1}" ;;
         esac
@@ -1448,6 +1456,11 @@ check_case() {
             ;;
         smp-lock-13) expect_lock_panic 'lock Test held at access confirmation \(S2\)' ;;
         smp-lock-14) expect_lock_panic 'access confirmation with interrupts off \(S2\)' ;;
+        smp-lock-15)
+            expect_status "$status_success"
+            expect_lines 'KERNEL PANIC' 0
+            expect_lines '^smp-lock: two queued CPUs take the lock first in all 1000 rounds$' 1
+            ;;
         cpu-data)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
@@ -1482,11 +1495,22 @@ check_case() {
         exceptions-7) expect_one_panic 'EXCEPTION: DOUBLE FAULT, ip 0x8000400[0-9a-f]{3}, .*' ;;
         exceptions-8) expect_one_panic 'a return to ring 3 from an emergency stack \(E10\)' ;;
         exceptions-9) expect_one_panic 'EXCEPTION: DEBUG, error 0x0, .*' ;;
-        smp-files)
+        smp)
+            expect_status "$status_success"
+            expect_lines 'KERNEL PANIC' 0
+            expect_lines '^Axiom: CPUs: 4 entries, 4 up, 0 skipped$' 1
+            expect_lines '^smp: .* ok$' 5
+            expect_lines '^test smp: 5 checks passed$' 1
+            ;;
+        smp-files | smp-files-2)
+            local checks=30
+            if [[ "$session" == smp-files-2 ]]; then
+                checks=3
+            fi
             expect_status 0
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^smp-files: .* ok$' 30
-            expect_lines '^test smp-files: 30 checks passed$' 1
+            expect_lines '^smp-files: .* ok$' "$checks"
+            expect_lines "^test smp-files: $checks checks passed$" 1
             expect_lines '^rebooting$' 1
             host_lists '/reboot.txt 6'
             host_check clean
@@ -1504,6 +1528,12 @@ check_case() {
             expect_lines '^smp-ipc: .* ok$' 22
             expect_lines '^test smp-ipc: 22 checks passed$' 1
             ;;
+        smp-ipc-2)
+            expect_status "$status_success"
+            expect_lines 'KERNEL PANIC' 0
+            expect_lines '^smp-ipc: .* ok$' 6
+            expect_lines '^test smp-ipc: 6 checks passed$' 1
+            ;;
         smp-unmap)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
@@ -1515,6 +1545,11 @@ check_case() {
         smp-unmap-4) expect_one_panic 'the page tables at 0x[0-9a-f]+ have no page at 0x[0-9a-f]+, whose record is ReadOnly \(P3\)' ;;
         smp-unmap-[56]) expect_one_panic 'the page tables at 0x[0-9a-f]+ go while a CPU uses them \(P7\)' ;;
         smp-unmap-7) expect_one_panic 'the page tables at 0x[0-9a-f]+ allow UserAccess \{ writable: false, executable: true \} at 0x[0-9a-f]+, whose record is Some\(ReadOnly\) \(P3\)' ;;
+        smp-unmap-9)
+            expect_status "$status_success"
+            expect_lines 'KERNEL PANIC' 0
+            expect_lines '^smp-unmap: migrated syscall confirmed its old CPU$' 1
+            ;;
         smp-unmap-8)
             expect_status "$status_success"
             expect_lines '^Axiom: CPUs: 8 entries, 8 up, 0 skipped$' 1
@@ -2324,6 +2359,11 @@ check_case() {
             expect_lines '^test udev-negative: 350 checks passed$' 1
             # A refused call does not log an assignment.
             expect_lines '^devices: PCI .* is assigned and trusted$' 74
+            ;;
+        udev-negative-2)
+            expect_status "$status_success"
+            expect_lines 'KERNEL PANIC' 0
+            expect_lines '^test udev-negative: 3 checks passed$' 1
             ;;
         spawn)
             expect_status "$status_success"

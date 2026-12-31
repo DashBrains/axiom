@@ -153,6 +153,7 @@ impl Drop for Payload {
     feature = "test-msg",
     feature = "test-msg-negative",
     feature = "test-msg-call",
+    feature = "test-smp-ipc",
     feature = "test-stop"
 ))]
 pub(crate) fn payload_bytes() -> usize {

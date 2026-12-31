@@ -17,8 +17,9 @@ use cpu_state::{CpuIndex, Next, Old, Turn};
 
 #[cfg(feature = "qemu-test")]
 use super::SWITCH_INS;
+use super::cpu::{self, IDLE};
 use super::idle::{wake_cpus, work_for_kernel_thread};
-use super::{Block, CONTEXTS, KERNEL_THREAD, SAVE_AREAS, SCHEDULER, Scheduler, ThreadState, cpu};
+use super::{Block, CONTEXTS, KERNEL_THREAD, SAVE_AREAS, SCHEDULER, Scheduler, ThreadState};
 use crate::arch::{self, user};
 use crate::objects::ports;
 use crate::process::usermode;
@@ -64,8 +65,15 @@ pub(super) fn choose(leave: Leave) -> Option<Switch> {
     let (index, cpu) = cpu::here();
     let from = cpu.current();
     let mut scheduler = SCHEDULER.lock();
-    let Scheduler { slots, claims, .. } = &mut *scheduler;
+    let Scheduler {
+        slots,
+        claims,
+        #[cfg(feature = "smp-user-hooks")]
+        placement,
+        ..
+    } = &mut *scheduler;
     let old = match leave {
+        Leave::Ready if from == IDLE => Old::IsLeft,
         Leave::Ready => Old::GoesOn,
         Leave::Parks(block) => {
             let slot = slots.get_mut(from)?;
@@ -87,31 +95,53 @@ pub(super) fn choose(leave: Leave) -> Option<Switch> {
 
     let turn = Turn {
         cpu: index,
-        last: from,
+        last: if from == IDLE {
+            cpu.last_thread()
+        } else {
+            from
+        },
         old,
     };
-    let to = match claims.choose(turn, |slot| slots.get(slot).is_some_and(|s| s.can_run())) {
+    let to = match claims.choose(turn, |slot| {
+        #[cfg(feature = "smp-user-hooks")]
+        if let Some(Some(target)) = placement.get(slot)
+            && *target != index
+        {
+            return false;
+        }
+        slots.get(slot).is_some_and(|s| s.can_run())
+    }) {
         Next::Thread(to) => to,
         Next::Same => return None,
-        Next::Idle => panic!("the kernel thread is not ready (S3)"),
+        Next::Idle if from == IDLE => return None,
+        Next::Idle if index == CpuIndex::BOOT => panic!("the kernel thread is not ready (S3)"),
+        Next::Idle => IDLE,
     };
     if leave == Leave::Ready
         && let Some(slot) = slots.get_mut(from)
     {
         slot.state = ThreadState::Runnable;
     }
-    let Some(next) = slots.get_mut(to) else {
-        panic!("slot {to} is claimed and does not exist");
+    let (process, root) = if to == IDLE {
+        let Some(kernel) = slots.get(KERNEL_THREAD) else {
+            panic!("the kernel thread has no slot (S3)");
+        };
+        (0, kernel.root)
+    } else {
+        let Some(next) = slots.get_mut(to) else {
+            panic!("slot {to} is claimed and does not exist");
+        };
+        next.state = ThreadState::Running;
+        (next.process, next.root)
     };
-    next.state = ThreadState::Running;
     cpu.leave(from);
     Some(Switch {
         cpu: index,
         from,
         comes_back: leave != Leave::Stops,
         to,
-        process: next.process,
-        root: next.root,
+        process,
+        root,
     })
 }
 
@@ -170,7 +200,14 @@ pub(super) fn perform(switch: Switch) {
         cell.fetch_add(1, Ordering::Relaxed);
     }
 
-    let (Some(save), Some(next)) = (CONTEXTS.get(from), CONTEXTS.get(to)) else {
+    let context = |slot| {
+        if slot == IDLE {
+            Some(&running.idle_context)
+        } else {
+            CONTEXTS.get(slot)
+        }
+    };
+    let (Some(save), Some(next)) = (context(from), context(to)) else {
         panic!("a switch between slots {from} and {to}, which do not exist");
     };
     // SAFETY: interrupts are disabled; `save` is the current thread's cell,
@@ -200,6 +237,9 @@ pub(super) fn finish() {
     let Some(left) = cpu.take_left() else {
         panic!("a switch without a thread that was left (S4)");
     };
+    if left == IDLE {
+        return;
+    }
     let found = {
         let mut scheduler = SCHEDULER.lock();
         if scheduler.claims.release(left, index).is_err() {

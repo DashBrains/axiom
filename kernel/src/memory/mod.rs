@@ -296,6 +296,7 @@ pub(crate) fn release_cpu_start() {
 }
 
 #[cfg(any(
+    feature = "test-smp",
     feature = "test-cpu-start",
     feature = "test-cpu-start-late",
     feature = "test-cpu-start-no-frame"

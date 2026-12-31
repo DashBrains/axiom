@@ -332,8 +332,8 @@ cited below.
     rejects ranks 1 to 8 in a handler and rejects a rank-9 acquire or release
     with interrupts on. Checked by the `smp-lock` case.
 - **I4 — The idle path cannot lose a wake.** A bit mask names the idle CPUs
-  (`kernel/cpu-state/`). Only the boot CPU joins the scheduler's idle mask. Secondary
-  CPUs idle with interrupts on and take no threads from the scheduler yet.
+  (`kernel/cpu-state/`). Secondary CPUs take user threads from the shared scheduler and use their private
+  idle contexts when none can run.
   - An idle CPU has interrupts off. It looks for work, sets its bit, makes a full fence,
     looks again, and halts with `sti; hlt`. `sti` takes effect only once `hlt` has begun,
     so an interrupt that is already pending still ends the halt. After the halt it looks
@@ -1282,7 +1282,7 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
 Established in M10 (ADR 0012). The `sched` and `input` QEMU cases check these
 rules.
 
-- **S1 — Only ring 3 is preempted.** The timer switches threads only when the
+- **S1 — Only ring 3 is preempted.** Each CPU's timer switches threads only when the
   frame it interrupted is at CPL 3. Kernel code, including every syscall and
   the kernel thread's tasks, runs until it gives up the CPU itself.
 - **S2 — Nothing gives up the CPU holding a lock.** Threads switch only in `yield`,
@@ -1293,8 +1293,8 @@ rules.
   timer preemption of ring 3, and the kernel thread's idle step or kernel waits. None
   of these holds a spin lock; the scheduler's own lock is released before the switch
   saves or loads anything (I7), and switches run with interrupts disabled. The last step
-  of a switch takes it once more, on the stack of the new thread. On one CPU,
-  every lock is therefore deadlock-free. In a debug build a park, a switch, and the
+  of a switch takes it once more, on the next thread or the secondary's idle
+  stack. In a debug build a park, a switch, and the
   return to user mode panic if this CPU holds a lock (A6). An access confirmation
   waits with no lock and with interrupts enabled. A debug kernel checks both
   conditions. The wait answers incoming requests and keeps retrying outstanding
@@ -1406,7 +1406,9 @@ rules.
   a save area of 528 bytes) plus the
   kernel thread, and the data of 8 CPUs, in fixed arrays; no scheduler path allocates.
   Each secondary has an idle stack and a current slot distinct from all threads and
-  from the disk turn's no-owner value. `ThreadSet`, one
+  from the disk turn's no-owner value. It saves the idle stack pointer in the
+  CPU block and resumes its scan after the last user slot it ran.
+  `ThreadSet`, one
   `u32`, holds each set of slots. So the end of a mapping looks
   at 32 records of waits at most, and a wake for a word at 32 for each thread that it wakes.
   Up to 32 processes can be created, running, or ending. `process_create` and
@@ -1516,14 +1518,13 @@ rules.
   - W2 to W4 are checked by the `waitset`, `timers`, and `udev-set` cases and the host tests of
     `wait-set`.
 - **S8. A call belongs to its thread, and not to its process.** Several threads
-  of one process can be inside calls at once. The boot CPU runs all threads, and only ring 3 is
-  preempted (S1). So another thread runs beside a call only where that call waits or
-  yields.
-  - What a call holds across such a point is on its own kernel stack, in the
+  of one process can be inside calls at once, including on different CPUs.
+  Each CPU preempts only ring 3 (S1).
+  - What a call holds across a wait or yield is on its own kernel stack, in the
     record of its thread, or in a mark on a range. The pages of a new object are
     on the stack, and the record of a `channel_call` is in the object of the
     calling thread.
-  - What a sibling can change is checked again after such a point, in the hold in
+  - What a sibling can change is checked again in the hold in
     which the call takes effect (U7). So a handle that a sibling closed ends a
     wait, and two changes of one range follow one after another (G4).
   - A call that a mark reaches between two of its holds adds nothing in the later one (U9).

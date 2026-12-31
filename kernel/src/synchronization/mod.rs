@@ -42,6 +42,8 @@ impl spin::RelaxStrategy for Relax {
         crate::arch::paging::answer_confirmation();
         #[cfg(feature = "test-cpu-start")]
         crate::arch::test_cpu_start_lock_wait();
+        #[cfg(feature = "test-smp-lock")]
+        crate::tests::smp_lock::relaxing();
         core::hint::spin_loop();
     }
 }

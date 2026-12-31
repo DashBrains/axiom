@@ -173,6 +173,7 @@ pub(super) fn resources() -> (Counts, usize) {
     feature = "test-limits",
     feature = "test-msg",
     feature = "test-msg-call",
+    feature = "test-smp-ipc",
     feature = "test-services"
 ))]
 /// Bootstraps a new channel across two processes. A legacy message
