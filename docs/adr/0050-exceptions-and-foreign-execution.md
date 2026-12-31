@@ -198,7 +198,9 @@ execution state, 5 arithmetic, 6 debug, 7 alignment, and 8 other.
 | The job that pays for the page has no room, see ADR 0048 | 4 | Asks for the memory again |
 | The machine has no memory for the page | 5 | The same |
 
-For a failed instruction, `instruction` is its own address. After a system call it is the next one.
+For a failed instruction, `instruction` is its own address, except that a native x86-64 `syscall`
+fault names the two-byte `0f 05` opcode (the CPU return address minus two, without any prefix
+bytes). After a system call it is the next one.
 A breakpoint instruction is class 6, and its address follows the CPU: the next instruction on
 x86-64, and the breakpoint itself on ARM64. On x86-64 the `detail` of a fault has the vector in the
 lower 32 bits and the error code in the upper, and that of a system call is 0 for `syscall` and 1
@@ -438,8 +440,9 @@ does every other instruction that tries to enter the kernel. **The kernel checks
 process before it looks at a call number.**
 
 A native process that uses `syscall`, before that is part of the native interface, gets a fault of
-the class invalid instruction with the address of the `syscall`. `rcx` and `r11` stay as the CPU
-changed them. A foreign thread waits inside the kernel only for a page or for the end of a change.
+the class invalid instruction naming the two-byte `0f 05` opcode (the CPU return address minus two,
+without any prefix bytes). `rcx` and `r11` stay as the CPU changed them. A foreign thread waits
+inside the kernel only for a page or for the end of a change.
 
 ### Memory of the stopped process
 
@@ -514,7 +517,7 @@ These rules bind the kernel. "3A" and "2" are volumes of Intel's manual, version
 | | Rule | Source | State |
 | --- | --- | --- | --- |
 | E1 | **Every entry from ring 3 saves all general registers in one frame, and one path returns there.** A nudge or a device interrupt can be the entry that makes the report. In debug builds the common code checks that the frame lies in the kernel stack of the running thread. An NMI, a double fault, and a machine check are the exceptions. Their frame stays on an emergency stack (E9), and they never go back to ring 3. | | Built. An entry from ring 0 has the same frame. Entries from both rings share their code until the way back, so there is one form to check. |
-| E2 | Every entry, **from any ring**, clears AC and DF before ordinary kernel code, because it can interrupt a stub that has not done so yet. The stub loads the flags with the constant 2 by `popfq`. Gates clear TF, NT, and RF, and neither of these two. `clac` raises `#UD` on a CPU without SMAP. Every gate is an interrupt gate, also that of `int 0x80`. The handler turns interrupts on for a call or a contained user fault, and off before stopping or returning. | 3A 7.12.1.3; 2 `CLAC` | Built. Calls and contained user faults turn interrupts on after their frames are safe on the thread stack. AC does no harm until SMAP is on. |
+| E2 | Every entry, **from any ring**, clears AC and DF before ordinary kernel code, because it can interrupt a stub that has not done so yet. Gate stubs load the flags with the constant 2 by `popfq` (gates clear TF, NT, and RF, and neither of these two); the `syscall` stub omits `popfq` because `IA32_FMASK` clears TF, IF, DF, IOPL, NT, RF, and AC before its first instruction (E3). `clac` raises `#UD` on a CPU without SMAP. Every gate is an interrupt gate, also that of `int 0x80`. The handler turns interrupts on for a call or a contained user fault, and off before stopping or returning. | 3A 7.12.1.3; 2 `CLAC` | Built. Calls and contained user faults turn interrupts on after their frames are safe on the thread stack. AC does no harm until SMAP is on. |
 | E3 | The mask for `syscall` clears TF, IF, DF, IOPL, NT, RF, and AC. `syscall` clears only what the mask names, and `iretq` with NT set faults. `IA32_STAR` names the kernel's code segment, whose data segment follows it in the GDT. Its field for `sysretq` is 0. | 2 `SYSCALL`, `IRET` | Built, in `entry::set_registers`, when `CPUID` reports `SYSCALL` support. Without that support `EFER.SCE` stays cleared. |
 | E4 | The kernel returns with `iretq`, never with `sysretq`. On Intel CPUs `sysretq` to an address that is not canonical faults in the kernel with the stack pointer of the user. | 3A 6.8.8; [Xen advisory 7](https://xenbits.xen.org/xsa/advisory-7.html) | Holds |
 | E5 | All returns to ring 3, also the first one of a thread, use one `iretq`, and returns to ring 0 another one. A `#GP`, `#NP`, or `#SS` of the first ends the process with reason 2, also a foreign one, because its frame cannot be trusted. The handler knows its address. Any other exception of the first, and every one of the second, stays fatal. | 2 `IRET` | Built, see [below](#a-return-that-the-cpu-refuses). A new thread takes the same way after the last step of the switch to it. |

@@ -18,7 +18,7 @@ says what exists.
 | --- | --- |
 | Version constant, program note, loader check, provisional numbers | Memory objects and mappings, Mechanisms stage |
 | Native fault ports, calls 112 to 115 | Built in ABI 1.22, see [ADR 0050](0050-exceptions-and-foreign-execution.md) |
-| Routing of a foreign program's traps, see [ADR 0050](0050-exceptions-and-foreign-execution.md) | Foreign processes with `int 0x80`, start reports, and answer 3 are built in ABI 1.24. The `syscall` entry, ticketed memory copies, and `fault_stop` remain planned. |
+| Routing of a foreign program's traps, see [ADR 0050](0050-exceptions-and-foreign-execution.md) | Foreign processes with `int 0x80` and `syscall`, start reports, and answer 3 are built in ABI 1.24 (native `syscall` reports class 3 naming the two-byte `0f 05` opcode, `rcx - 2`). Ticketed memory copies and `fault_stop` remain planned. |
 | Entry library, `console_write`, and the candidate | Kernel interface candidate, Service boundary stage |
 | New source for `time` | Move of the clock to a service, Service boundary stage |
 | Removal of the old calls, version 2.0, freeze | Kernel interface break, Service boundary stage |
@@ -187,15 +187,20 @@ break. `spawn` fills in either form, whatever the version of its caller.
 ### Native trap instruction
 
 ARM64 uses `svc #0`. On x86-64 native programs start with `int 0x80`, which
-works today. `syscall` needs a second hand-written entry that switches stacks
-itself, and Axiom needs that entry for Linux programs in any case. No
-measurement on Axiom compares them yet.
+works today. The per-CPU `syscall` entry (without `swapgs`, returning through
+the single `iretq`) is built for foreign processes
+([ADR 0050](0050-exceptions-and-foreign-execution.md#syscall-without-swapgs)),
+while native `syscall` reports an invalid-instruction fault naming the
+two-byte `0f 05` opcode (`rcx - 2`, without any prefix bytes). Under QEMU
+`-icount`, a forwarded foreign call takes 14,902 guest instructions via
+`int 0x80` and 14,913 via `syscall` (4 kernel entries, 2 thread switches, and
+2 address-space switches each; see [DEVELOPMENT.md](../DEVELOPMENT.md#fault-port-cases)).
+No real-hardware timing compares native `int 0x80` and `syscall` yet.
 
-The performance work at the end of the Mechanisms stage measures both, using
-an entry that exists only in test builds. The candidate work repeats this
-through the library and decides. If the results are close, Axiom keeps one
-path for native and foreign programs instead of the faster one. The library
-hides the instruction, so the choice changes no program.
+The candidate work measures both through the entry library on real hardware
+and decides. If the results are close, Axiom keeps one path for native and
+foreign programs instead of the faster one. The library hides the instruction,
+so the choice changes no program.
 
 ## Records, errors, and additions
 

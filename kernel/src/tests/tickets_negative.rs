@@ -17,9 +17,11 @@ use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, user};
 use crate::arch::paging::USER_LIMITS;
 use crate::arch::testing::{
     EXPECTED_TRAP_RFLAGS, FOREIGN_JUMP_TARGET, FOREIGN_SYSCALL_LOOP, NestedTask, TrapKind,
-    TrapMode, build_trap_page, check_syscall_answered_state, check_syscall_trap_registers,
+    TrapMode, build_direct_syscall_flags_page, build_prefixed_syscall_page, build_trap_page,
+    check_syscall_answered_state, check_syscall_direct_answer_flags, check_syscall_trap_registers,
     foreign_registers, instruction_pointer, invalid_bases, saved_flags, syscall_answer_clear_tf,
-    syscall_result, trap_registers, with_instruction_pointer, with_jump_target,
+    syscall_direct_answer_flags, syscall_result, trap_registers, with_instruction_pointer,
+    with_jump_target,
 };
 use crate::arch::user::Registers;
 use crate::memory::Pages;
@@ -861,6 +863,8 @@ fn trap_matrix_foreign_and_native() {
             check_native_trap(kind, mode);
         }
     }
+    check_native_prefixed_syscall();
+    check_foreign_syscall_direct_answer_flags();
 }
 
 /// `int1` raises a debug trap (vector 1) behind it. QEMU 8.2.2 takes it for an
@@ -1278,6 +1282,177 @@ fn check_native_trap(kind: TrapKind, mode: TrapMode) {
     assert_eq!(end(&mut monitor, child.process), Ok(0));
     assert_eq!(
         monitor.call(
+            syscall::OBJECT_WAIT,
+            wait_args(child.process, Conditions::SETTLED, u64::MAX),
+        ),
+        holds(Conditions::SETTLED),
+    );
+}
+
+fn check_native_prefixed_syscall() {
+    let (mut monitor, _) = current(&[]);
+    let port = make_port(&mut monitor);
+    let child = create(&mut monitor, REQUEST).expect("native child");
+    let space = behind(&monitor, child.address_space);
+    assert_eq!(
+        monitor.call(
+            syscall::FAULT_BIND,
+            [raw(child.process), raw(port), 0, 0, 0]
+        ),
+        Ok(0)
+    );
+
+    let page_end = user::WINDOW_END;
+    let code_page_start = page_end - PAGE;
+    let stack_start = code_page_start - 2 * PAGE;
+    let (page_bytes, entry, opcode_addr, next_addr) = build_prefixed_syscall_page(page_end);
+
+    let mut code = Pages::new(1).expect("code");
+    code.write(0, &page_bytes).expect("write");
+    address_space::map_new_object(space, code_page_start, Permissions::READ_EXECUTE, code)
+        .expect("map code");
+    let stack = Pages::new(1).expect("stack");
+    address_space::map_new_object(space, stack_start, Permissions::READ_WRITE, stack)
+        .expect("map stack");
+
+    let boot_code = code_page_start - 4 * PAGE;
+    let mut boot = Pages::new(1).expect("boot");
+    boot.write(0, &[0xcc, 0x0f, 0x0b]).expect("write int3");
+    address_space::map_new_object(space, boot_code, Permissions::READ_EXECUTE, boot)
+        .expect("map boot");
+
+    let t = thread_create(&mut monitor, child.process, 0).expect("t");
+    let start = crate::arch::user::ThreadStart {
+        entry: boot_code,
+        stack: stack_start + PAGE,
+        thread_pointer: 0,
+        args: [0, 0],
+        flags: 0,
+        reserved: 0,
+    };
+    monitor.write(PATH_A, &start.encode());
+    assert_eq!(
+        monitor.call(syscall::THREAD_START, [raw(t), PATH_A, 0, 0, 0]),
+        Ok(0)
+    );
+    let (bp, _) = receive_ready(&mut monitor, port);
+    assert_eq!((bp.event, bp.class, bp.detail), (EVENT_FAULT, 6, 3));
+
+    let ports_before = objects::stats().live(ObjectKind::FaultPort);
+    let regs = trap_registers(
+        (entry, stack_start + PAGE - 16),
+        (syscall::FAULT_PORT_CREATE, 0),
+        TrapMode::Flags,
+    );
+    assert_eq!(
+        answer(&mut monitor, (port, bp.ticket), (RESUME, Some(regs))),
+        Ok(0)
+    );
+
+    // `48 0f 05` (`rex.w syscall`) reports the two-byte `0f 05` opcode (`rcx - 2`),
+    // one byte past the REX prefix, with `rcx == next_addr`.
+    let (report, saved) = receive_ready(&mut monitor, port);
+    assert_eq!(objects::stats().live(ObjectKind::FaultPort), ports_before);
+    assert_eq!(report.flags & PROCESS_FOREIGN, 0);
+    assert_eq!(
+        (
+            report.event,
+            report.class,
+            report.cause,
+            report.access,
+            report.detail,
+            report.instruction,
+        ),
+        (EVENT_FAULT, 3, 0, 0, 6, opcode_addr)
+    );
+    check_syscall_trap_registers(&saved, (opcode_addr, next_addr), NestedTask::Expected);
+
+    // Resuming without registers retries at `opcode_addr` (the unprefixed `0f 05`)
+    // and reports the same fault address with kernel-owned `NT` cleared.
+    assert_eq!(
+        answer(&mut monitor, (port, report.ticket), (RESUME, None)),
+        Ok(0)
+    );
+    let (again, again_regs) = receive_ready(&mut monitor, port);
+    assert_eq!(objects::stats().live(ObjectKind::FaultPort), ports_before);
+    assert_eq!(
+        (again.event, again.class, again.detail, again.instruction),
+        (EVENT_FAULT, 3, 6, opcode_addr)
+    );
+    check_syscall_trap_registers(&again_regs, (opcode_addr, next_addr), NestedTask::Cleared);
+
+    assert_eq!(end(&mut monitor, child.process), Ok(0));
+    assert_eq!(
+        monitor.call(
+            syscall::OBJECT_WAIT,
+            wait_args(child.process, Conditions::SETTLED, u64::MAX),
+        ),
+        holds(Conditions::SETTLED),
+    );
+}
+
+fn check_foreign_syscall_direct_answer_flags() {
+    let mut server = permitted_proxy();
+    let port = make_port(&mut server);
+    let child = create(&mut server, foreign_request(port)).expect("foreign child");
+    let space = behind(&server, child.address_space);
+
+    let page_end = USER_LIMITS.end();
+    let code_page_start = page_end - PAGE;
+    let stack_start = code_page_start - 2 * PAGE;
+    let (page_bytes, entry, next_addr) = build_direct_syscall_flags_page(page_end);
+
+    let mut code = Pages::new(1).expect("code");
+    code.write(0, &page_bytes).expect("write");
+    address_space::map_new_object(space, code_page_start, Permissions::READ_EXECUTE, code)
+        .expect("map code");
+    let stack = Pages::new(1).expect("stack");
+    address_space::map_new_object(space, stack_start, Permissions::READ_WRITE, stack)
+        .expect("map stack");
+
+    let t = thread_create(&mut server, child.process, 0).expect("t");
+    thread_start_foreign(&mut server, t).expect("start");
+    let (start, _) = receive_ready(&mut server, port);
+
+    let regs = trap_registers(
+        (entry, stack_start + PAGE - 16),
+        (syscall::EXIT, 42),
+        TrapMode::Flags,
+    );
+    assert_eq!(
+        answer(&mut server, (port, start.ticket), (RESUME, Some(regs))),
+        Ok(0)
+    );
+
+    let (report, saved) = receive_ready(&mut server, port);
+    assert_eq!(
+        (report.event, report.detail, report.instruction),
+        (EVENT_SYSCALL, SYSCALL_INSTRUCTION, next_addr)
+    );
+    check_syscall_trap_registers(&saved, (next_addr, next_addr), NestedTask::Expected);
+
+    // Answer the `syscall` ticket directly with changed user flags (clearing
+    // TF, DF, and CF) and forbidden kernel bits (IOPL=3, NT=1, VM=1, IF=0).
+    // No single-step `#DB` occurs; the first user instruction (`pushfq`) reads
+    // the answered flags into `rbx`, then `ud2` faults at `next_addr + 2`.
+    let updated = syscall_direct_answer_flags(saved);
+    assert_eq!(
+        answer(&mut server, (port, report.ticket), (RESUME, Some(updated))),
+        Ok(0)
+    );
+    let (ud, ud_regs) = receive_ready(&mut server, port);
+    assert_eq!(
+        (ud.event, ud.class, ud.detail, ud.instruction),
+        (EVENT_FAULT, 3, 6, next_addr + 2)
+    );
+    check_syscall_direct_answer_flags(&ud_regs);
+
+    assert_eq!(
+        answer(&mut server, (port, ud.ticket), (END_THREAD, None)),
+        Ok(0)
+    );
+    assert_eq!(
+        server.call(
             syscall::OBJECT_WAIT,
             wait_args(child.process, Conditions::SETTLED, u64::MAX),
         ),

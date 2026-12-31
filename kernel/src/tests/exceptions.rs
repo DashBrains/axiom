@@ -72,7 +72,10 @@ fn programs_and_entries() {
         .equals(exceptions::gates(), Gates::WANTED);
     faults(&mut c);
     c.check("an NMI before the syscall stub switches stacks sees masked flags")
-        .equals(exceptions::syscall_early_nmis() >= 1, true);
+        .equals(
+            exceptions::syscall_early_nmis() >= 1,
+            exceptions::has_syscall(),
+        );
     steady_programs(&mut c);
     interrupted_call(&mut c);
     marks(&mut c);

@@ -115,6 +115,10 @@ impl Registers {
     }
 }
 
+pub(crate) fn has_syscall() -> bool {
+    entry::has_syscall()
+}
+
 pub(crate) fn registers() -> Registers {
     let local_table: u16;
     // SAFETY: `sldt` only reads the register.

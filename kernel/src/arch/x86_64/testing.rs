@@ -813,3 +813,101 @@ pub(crate) fn check_syscall_answered_state(saved: &super::user::Registers) {
     assert_eq!(saved.rcx, ANSWERED_RCX);
     assert_eq!(saved.r11, ANSWERED_R11);
 }
+
+/// Builds a 4 KiB code page with `SET_FLAGS_PREFIX` followed by `48 0f 05`
+/// (`rex.w syscall`) and `ud2`. Returns `(page, entry, opcode_addr, next_addr)`
+/// where `opcode_addr` points at the `0f 05` bytes (`next_addr - 2`), one byte
+/// past the REX prefix.
+#[cfg(feature = "test-tickets-negative")]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "QEMU test helper builds a fixed 4 KiB code page"
+)]
+pub(crate) fn build_prefixed_syscall_page(page_end: u64) -> ([u8; 4096], u64, u64, u64) {
+    const SET_FLAGS_PREFIX: &[u8] = &[
+        0x9c, // pushfq
+        0x48, 0x81, 0x0c, 0x24, 0x00, 0x41, 0x00, 0x00, // or qword ptr [rsp], 0x4100
+        0x9d, // popfq
+    ];
+    const REX_SYSCALL: [u8; 3] = [0x48, 0x0f, 0x05];
+    const UD2: [u8; 2] = [0x0f, 0x0b];
+
+    let page_start = page_end - 4096;
+    let mut page = [0x90u8; 4096];
+    let entry_off = 32;
+    let prefix_off = entry_off + SET_FLAGS_PREFIX.len();
+    let opcode_off = prefix_off + 1;
+    let next_off = prefix_off + REX_SYSCALL.len();
+    page[entry_off..prefix_off].copy_from_slice(SET_FLAGS_PREFIX);
+    page[prefix_off..next_off].copy_from_slice(&REX_SYSCALL);
+    page[next_off..next_off + UD2.len()].copy_from_slice(&UD2);
+    (
+        page,
+        page_start + entry_off as u64,
+        page_start + opcode_off as u64,
+        page_start + next_off as u64,
+    )
+}
+
+/// Builds a 4 KiB code page with `SET_FLAGS_PREFIX`, `syscall`, and immediately
+/// at the return address `pushfq; pop rbx; ud2` so the very first user
+/// instruction after a direct `syscall` answer records live ring-3 `RFLAGS`.
+#[cfg(feature = "test-tickets-negative")]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "QEMU test helper builds a fixed 4 KiB code page"
+)]
+pub(crate) fn build_direct_syscall_flags_page(page_end: u64) -> ([u8; 4096], u64, u64) {
+    const SET_FLAGS_PREFIX: &[u8] = &[
+        0x9c, // pushfq
+        0x48, 0x81, 0x0c, 0x24, 0x00, 0x41, 0x00, 0x00, // or qword ptr [rsp], 0x4100
+        0x9d, // popfq
+    ];
+    const SYSCALL_AND_READBACK: [u8; 6] = [
+        0x0f, 0x05, // syscall
+        0x9c, // pushfq (first user instruction after direct answer)
+        0x5b, // pop rbx
+        0x0f, 0x0b, // ud2
+    ];
+
+    let page_start = page_end - 4096;
+    let mut page = [0x90u8; 4096];
+    let entry_off = 32;
+    let trap_off = entry_off + SET_FLAGS_PREFIX.len();
+    let next_off = trap_off + 2;
+    page[entry_off..trap_off].copy_from_slice(SET_FLAGS_PREFIX);
+    page[trap_off..trap_off + SYSCALL_AND_READBACK.len()].copy_from_slice(&SYSCALL_AND_READBACK);
+    (
+        page,
+        page_start + entry_off as u64,
+        page_start + next_off as u64,
+    )
+}
+
+/// Builds replacement registers for a direct `syscall` answer that changes
+/// user-owned flags (clearing `TF`, `DF`, and `CF`) while requesting forbidden
+/// kernel-owned bits (`IOPL = 3`, `NT = 1`, `VM = 1`, `IF = 0`).
+#[cfg(feature = "test-tickets-negative")]
+pub(crate) const fn syscall_direct_answer_flags(
+    mut saved: super::user::Registers,
+) -> super::user::Registers {
+    const CLEARED_USER: u64 = (1 << 0) | (1 << 8) | (1 << 10);
+    const FORBIDDEN_KERNEL: u64 = (3 << 12) | (1 << 14) | (1 << 17);
+    saved.rflags = (saved.rflags & !CLEARED_USER & !(1 << 9)) | FORBIDDEN_KERNEL;
+    saved.rcx = ANSWERED_RCX;
+    saved.r11 = ANSWERED_R11;
+    saved
+}
+
+/// Verifies the live ring-3 `RFLAGS` captured by the first instruction after
+/// [`syscall_direct_answer_flags`], without any intermediate single-step `#DB`.
+#[cfg(feature = "test-tickets-negative")]
+pub(crate) fn check_syscall_direct_answer_flags(saved: &super::user::Registers) {
+    const EXPECTED: u64 = EXPECTED_TRAP_RFLAGS & !((1 << 0) | (1 << 8) | (1 << 10));
+    assert_eq!(
+        saved.rbx, EXPECTED,
+        "direct syscall answer must apply changed user flags and mask kernel bits"
+    );
+    assert_eq!(saved.rcx, ANSWERED_RCX);
+    assert_eq!(saved.r11, ANSWERED_R11);
+}

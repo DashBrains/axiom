@@ -11,8 +11,9 @@ the common 22-word `Frame` without `swapgs` or `gs`-relative memory access, and
 returns through the single `iretq` of E5. `IA32_FMASK` clears `TF`, `IF`, `DF`,
 `IOPL`, `NT`, `RF`, and `AC` before the first instruction of the stub. Foreign
 threads report `EVENT_SYSCALL` with detail `SYSCALL_INSTRUCTION` (0); native
-threads receive an invalid-instruction fault (class 3, vector 6) at the
-`syscall` instruction address with `rcx` and `r11` left as the CPU changed them.
+threads receive an invalid-instruction fault (class 3, vector 6) naming the
+two-byte `0f 05` opcode (`rcx - 2`, without prefix bytes) with `rcx` and `r11`
+left as the CPU changed them.
 Secondary CPU bring-up compares `IA32_STAR`, `IA32_FMASK`, and `EFER` across
 CPUs while keeping per-CPU `IA32_LSTAR`. ABI version stays 1.24.
 
@@ -36,7 +37,7 @@ Changed files
   the `syscall` stub switches stacks, per-CPU `IA32_LSTAR` checks across all 8
   CPUs, and a controlled `syscall` probe with an unmapped stack pointer on
   CPU 1.
-- ADRs 0050 and 0062, `docs/invariants.md`, `docs/ARCHITECTURE.md`,
+- ADRs 0044, 0050, and 0062, `docs/invariants.md`, `docs/ARCHITECTURE.md`,
   `docs/DESIGN.md`, `docs/DEVELOPMENT.md`, and `README.md` record the `syscall`
   entry, emulator limits, and measurements.
 
@@ -47,15 +48,17 @@ Decisions and limits
 - When `CPUID` leaf `0x8000_0001` EDX bit 11 is absent, `entry::set_registers`
   leaves `EFER.SCE` cleared and skips the `syscall` MSRs so `syscall` remains
   `#UD` without faulting on boot.
-- Native `syscall` subtracts the 2-byte `0f 05` length from `rcx` to report the
-  instruction address without reading user memory.
+- Native `syscall` subtracts the 2-byte `0f 05` opcode length from `rcx` so the
+  fault names the `0f 05` bytes without reading user memory (for a prefixed
+  instruction such as `48 0f 05`, it names `0f 05` rather than the prefix).
 - Measured on x86-64 QEMU 11.1.2 on the 16,384-byte kernel stack: foreign
-  `syscall` used at most 5,064 bytes in debug with debug info (`DEBUG=2`) and
-  1,768 bytes in release; native `syscall` `#UD` used at most 5,352 bytes in
-  debug (`DEBUG=2`) and 1,928 bytes in release. Under `-icount shift=0,sleep=off`
-  (release, 99 round trips), one forwarded call makes 4 kernel entries, 2 thread
-  switches, and 2 address-space switches, taking 14,902 guest instructions for
-  `int 0x80` and 14,913 for `syscall`.
+  `syscall` used at most 5,064 bytes in debug with debug info (`DEBUG=2`,
+  `tickets`) and 1,832 bytes in release (`tickets-negative`; 1,768 bytes in
+  `tickets`); native `syscall` `#UD` used at most 5,352 bytes in debug
+  (`DEBUG=2`, `tickets-negative`) and 1,928 bytes in release (`tickets-negative`).
+  Under `-icount shift=0,sleep=off` (release, 99 round trips), one forwarded
+  call makes 4 kernel entries, 2 thread switches, and 2 address-space switches,
+  taking 14,902 guest instructions for `int 0x80` and 14,913 for `syscall`.
 - Limits: secondary CPUs do not schedule user threads yet, so secondary-CPU
   `syscall` execution is verified by a controlled kernel probe on CPU 1 rather
   than ring-3 user threads. Real Intel and AMD hardware, KVM, SMAP, hardware
@@ -79,18 +82,19 @@ Verification
 - `tools/build-image.sh --release` and
   `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel` passed.
 - On x86-64 QEMU 11.1.2 (arm64 macOS, bash 3.2.57) with `AXIOM_NET_PORT=50021`:
-  debug `tools/test-serial.sh` passed all 19 cases on the first run (`tickets`
-  7 s, `tickets-negative` 6 s, `exceptions` 49 s, `user-negative`,
-  `fpu-preempt`, `threads`, `abi-version`, `delegate-end`, `stop`, `shell`,
-  `smp-files`, `smp-holds`, `smp-ipc`, `smp-lock`, `smp-unmap`, `cpu-start`,
-  `cpu-start-late`, `cpu-start-no-frame`, `cpu-data`); release
-  `tools/test-serial.sh --release` passed `tickets` (9 s), `tickets-negative`
-  (7 s), `exceptions` (37 s), `stop` (8 s), `cpu-start` (62 s), and
+  debug `tools/test-serial.sh` passed on the first run (`tickets` 7 s,
+  `tickets-negative` 8 s, `exceptions` 47 s, `cpu-start` 72 s, `cpu-start-late`
+  15 s, `delegate-spawn` 7 s, plus the earlier 19-case regression sweep
+  covering `user-negative`, `fpu-preempt`, `threads`, `abi-version`,
+  `delegate-end`, `stop`, `shell`, `smp-files`, `smp-holds`, `smp-ipc`,
+  `smp-lock`, `smp-unmap`, `cpu-start-no-frame`, and `cpu-data`); release
+  `tools/test-serial.sh --release` passed `tickets` (7 s), `tickets-negative`
+  (7 s), `exceptions` (39 s), `stop` (8 s), `cpu-start` (62 s), and
   `cpu-start-late` (17 s).
-- On QEMU 8.2.2 in an Ubuntu 24.04 container: `tickets` (13 s) and
+- On QEMU 8.2.2 in an Ubuntu 24.04 container: `tickets` (11 s) and
   `tickets-negative` (12 s) passed cleanly; all 10 boots of `exceptions` passed
   via `-serial stdio` (VirtioFS host FIFOs do not cross the container boundary).
-- Sixteen deliberate wrong-kernel mutations in a deleted scratch copy under
+- Deliberate wrong-kernel mutations in deleted scratch copies under
   `target/tmp` were each rejected by their targeted cases.
 - Next steps: M42 step 5c (ticketed memory copies) and step 6 (`fault_stop`),
   not started.

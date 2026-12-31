@@ -4,9 +4,10 @@
 //!    general register. With what the CPU stored that is a [`Frame`]. From ring 3 it lies
 //!    at the top of the kernel stack of the thread, except in the entries of
 //!    [`ON_EMERGENCY_STACK`].
-//! 2. It loads the flags with a constant, because no gate clears AC and DF. The code can
-//!    have interrupted another entry that has not done so yet, so this holds for an entry
-//!    from ring 0 too.
+//! 2. Gate entries load the flags with a constant, because no gate clears AC and DF. The
+//!    code can have interrupted another entry that has not done so yet, so this holds for
+//!    an entry from ring 0 too. The `syscall` entry omits `popfq` because `IA32_FMASK`
+//!    clears TF, IF, DF, IOPL, NT, RF, and AC before the first instruction of its stub.
 //! 3. It calls the handler of the vector. Interrupts are off, and a handler that turns
 //!    them on turns them off again.
 //! 4. [`leave_to_user`] looks at the mark of the thread and returns to ring 3, also for a
@@ -49,9 +50,10 @@ const HAS_CHECKS: u8 = cfg!(any(
 )) as u8;
 /// In that case a second entry comes before the first instruction of each system call.
 const INTERRUPTS_CALLS: u8 = cfg!(feature = "test-exceptions") as u8;
-/// Sentinel vector recorded in [`Frame`] for entries via the `syscall` instruction.
-/// Lies outside every IDT vector used by the kernel (240..=242, 255) and outside
-/// [`ON_EMERGENCY_STACK`].
+/// Sentinel vector label recorded in [`Frame`] for entries via the `syscall` instruction.
+/// No device or kernel interrupt is given 254 (its IDT slot holds the unused generic
+/// `message::<254>` gate), and it lies outside [`ON_EMERGENCY_STACK`]; only diagnostics
+/// and test checks inspect it.
 pub(super) const SYSCALL_INSTRUCTION_VECTOR: u8 = 254;
 
 // The user owns CF, PF, AF, ZF, SF, TF, DF, OF, AC, and ID.
@@ -308,6 +310,8 @@ pub(super) fn syscall_stack_snapshot(cpu: CpuIndex) -> (u64, u64) {
 /// pointer. The stub saves `rsp` to this CPU's dedicated scratch slot and loads
 /// this CPU's kernel stack top before pushing any word, then builds the same
 /// `iretq` frame as an interrupt gate without touching any general register.
+/// The stub pushes the fixed ring-3 selectors unconditionally, so the frame
+/// states ring 3 without proof (kernel code never executes `syscall`).
 #[unsafe(naked)]
 unsafe extern "sysv64" fn syscall_stub<const CPU: usize>() {
     naked_asm!(
@@ -330,44 +334,6 @@ unsafe extern "sysv64" fn syscall_stub<const CPU: usize>() {
         user_data = const gdt::USER_DATA_SELECTOR as u64,
         user_code = const gdt::USER_CODE_SELECTOR as u64,
         common = sym syscall_common,
-    )
-}
-
-/// Common tail behind every per-CPU `syscall` stub. The five `iretq` words are
-/// already on the running thread's kernel stack, and `IA32_FMASK` has already
-/// cleared `TF`, `IF`, `DF`, `IOPL`, `NT`, `RF`, and `AC` (E3).
-#[unsafe(naked)]
-unsafe extern "sysv64" fn syscall_common() {
-    naked_asm!(
-        "push 0",
-        "push {vector}",
-        "push rax",
-        "push rbx",
-        "push rcx",
-        "push rdx",
-        "push rsi",
-        "push rdi",
-        "push rbp",
-        "push r8",
-        "push r9",
-        "push r10",
-        "push r11",
-        "push r12",
-        "push r13",
-        "push r14",
-        "push r15",
-        ".if {has_checks}",
-        "mov rdi, rsp",
-        "call {check}",
-        ".endif",
-        "mov rdi, rsp",
-        "call {handler}",
-        "jmp {leave}",
-        vector = const SYSCALL_INSTRUCTION_VECTOR,
-        has_checks = const HAS_CHECKS,
-        check = sym check_entry,
-        handler = sym user::syscall_instruction,
-        leave = sym leave_to_user,
     )
 }
 
@@ -415,9 +381,24 @@ macro_rules! entry {
         $name:ident [$($first:literal),*] [$($then:literal),*] [$($operand:tt)*]
         => $handler:path => $leave:path
     ) => {
+        entry! {
+            $(#[$doc])*
+            // Only the bit that is always 1, so AC and DF are clear (E2). `clac`
+            // raises #UD on a CPU without SMAP.
+            @flags ["push 2", "popfq"]
+            pub(super) $name [$($first),*] [$($then),*] [$($operand)*]
+            => $handler => $leave
+        }
+    };
+    (
+        $(#[$doc:meta])*
+        @flags [$($flags:literal),*]
+        $vis:vis $name:ident [$($first:literal),*] [$($then:literal),*] [$($operand:tt)*]
+        => $handler:path => $leave:path
+    ) => {
         $(#[$doc])*
         #[unsafe(naked)]
-        pub(super) unsafe extern "sysv64" fn $name() {
+        $vis unsafe extern "sysv64" fn $name() {
             naked_asm!(
                 $($first,)*
                 "push rax",
@@ -435,10 +416,7 @@ macro_rules! entry {
                 "push r13",
                 "push r14",
                 "push r15",
-                // Only the bit that is always 1, so AC and DF are clear (E2). `clac`
-                // raises #UD on a CPU without SMAP.
-                "push 2",
-                "popfq",
+                $($flags,)*
                 $($then,)*
                 ".if {has_checks}",
                 "mov rdi, rsp",
@@ -455,6 +433,19 @@ macro_rules! entry {
             )
         }
     };
+}
+
+entry! {
+    /// Common tail behind every per-CPU `syscall` stub. The five `iretq` words are
+    /// already on the running thread's kernel stack, and `IA32_FMASK` has already
+    /// cleared `TF`, `IF`, `DF`, `IOPL`, `NT`, `RF`, and `AC` (E3), so it omits
+    /// `popfq` while sharing the register-save and dispatch sequence.
+    @flags []
+    syscall_common
+    ["push 0", "push {vector}"]
+    []
+    [vector = const SYSCALL_INSTRUCTION_VECTOR,]
+    => user::syscall_instruction => leave_to_user
 }
 
 entry! {

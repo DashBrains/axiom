@@ -409,22 +409,20 @@ pub(super) fn contain_refused_return(kind: FaultKind, error: u64) -> ! {
     panic!("a thread goes on after a refused return (U8)");
 }
 
-/// Length of the x86-64 `syscall` instruction (`0f 05`).
+/// Length of the two-byte `syscall` opcode (`0f 05`), excluding any prefix
+/// bytes. The CPU leaves the address after the whole instruction in `rcx`, so
+/// subtracting 2 names the `0f 05` opcode without reading user memory (ADR 0050).
 const SYSCALL_INSTRUCTION_BYTES: u64 = 2;
 
 /// A `syscall` instruction from ring 3 (ADR 0050). Entered with interrupts
 /// masked by `IA32_FMASK`. Foreign threads report a system call with detail
 /// `SYSCALL_INSTRUCTION` (0); native threads receive an invalid-instruction
-/// fault at the address of the `syscall` instruction while `rcx` and `r11` stay
-/// as the CPU changed them.
+/// fault naming the two-byte `0f 05` opcode (`rcx - 2`, without prefix bytes)
+/// while `rcx` and `r11` stay as the CPU changed them.
 pub(super) extern "sysv64" fn syscall_instruction(frame: &mut Frame) {
     #[cfg(feature = "test-cpu-start")]
     if super::cpu_start::testing::handle_secondary_syscall(frame) {
         unreachable!("secondary CPU syscall probe restores its own stack");
-    }
-
-    if !frame.is_from_user() {
-        panic!("`syscall` entry from ring 0");
     }
 
     if crate::scheduler::is_foreign_thread() {

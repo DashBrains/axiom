@@ -189,12 +189,13 @@ handle tables and refusal order for `process_install`, `fault_bind`,
 `int3`, `int1`, another `int`, and a far call in both foreign and native
 processes with `TF`, `NT`, `AC`, and `DF` set in ring 3, after `mov ss`, and
 from the last mapped bytes (including `syscall` forwarding with detail 0 for
-foreign threads, single-step and answered `rcx`/`r11`/`rflags` after `syscall`,
-resume at the unmapped range end, and native `#UD` at the `syscall` address
-with `rcx`/`r11` preserved and re-fault on resume without registers).
+foreign threads, single-step and direct-answer flag and `rcx`/`r11` checks
+after `syscall`, resume at the unmapped range end, and native `#UD` naming
+the two-byte `0f 05` opcode for both unprefixed and `48 0f 05` prefixed
+`syscall` with `rcx`/`r11` preserved and re-fault on resume without registers).
 
 Measured on x86-64 QEMU 11.1.2 (16,384-byte kernel stack): foreign-process
-paths in `tickets` at revision `85d64cd`, and the two `syscall_instruction`
+paths in `tickets` at revision `85d64cd`, and the `syscall_instruction`
 paths at revision `bdd033c`:
 
 | Path | Revision | Debug stack bytes with debug info | Release stack bytes |
@@ -204,8 +205,9 @@ paths at revision `bdd033c`:
 | `thread_start` (foreign) | `85d64cd` | 9,312 | 2,072 |
 | `report_start` | `85d64cd` | 4,968 | 1,968 |
 | `report_syscall` (`int 0x80`) | `85d64cd` | 5,224 | 1,984 |
-| `syscall_instruction` (foreign `syscall`) | `bdd033c` | 5,064 | 1,768 |
-| `syscall_instruction` (native `syscall` `#UD`) | `bdd033c` | 5,352 | 1,928 |
+| `syscall_instruction` (foreign `syscall`, `tickets`) | `bdd033c` | 5,064 | 1,768 |
+| `syscall_instruction` (foreign `syscall`, `tickets-negative`) | `bdd033c` | 5,032 | 1,832 |
+| `syscall_instruction` (native `syscall` `#UD`, `tickets-negative`) | `bdd033c` | 5,352 | 1,928 |
 | `report` (foreign fault) | `85d64cd` | 5,816 | 2,320 |
 | `fault_receive` | `85d64cd` | 9,928 | 2,384 |
 | `fault_answer` | `85d64cd` | 11,080 | 3,024 |

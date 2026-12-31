@@ -372,8 +372,6 @@ fn probe_secondary_syscall(cpu: CpuIndex) {
     // verifies the built frame on `PROBE_STACK` and restores CPU 1's idle stack.
     unsafe { invoke_secondary_syscall() };
 
-    // SAFETY: clears the temporary probe stack pointer while interrupts stay off.
-    unsafe { super::entry::set_syscall_stack(cpu, 0) };
     PROBE_ACTIVE.store(false, Ordering::Release);
     PROBE_EXPECTED_TOP.store(0, Ordering::Release);
     assert!(
@@ -707,38 +705,47 @@ fn check_settings() {
             },
             5,
         ),
-        (
-            super::Settings {
-                star: boot.star.map(|value| value ^ 1),
-                ..boot
-            },
-            8,
-        ),
-        (
-            super::Settings {
-                fmask: boot.fmask.map(|value| value ^ 1),
-                ..boot
-            },
-            8,
-        ),
-        (
-            super::Settings {
-                star: None,
-                fmask: None,
-                ..boot
-            },
-            8,
-        ),
         (super::Settings { apic: None, ..boot }, 6),
     ] {
         assert_eq!(settings.difference(&boot), expected);
     }
+
+    assert_eq!(boot.star.is_some(), super::entry::has_syscall());
+    assert_eq!(boot.fmask.is_some(), super::entry::has_syscall());
+    let with_syscall = super::Settings {
+        star: Some(super::entry::expected_star()),
+        fmask: Some(super::entry::SYSCALL_MASK),
+        ..boot
+    };
     let no_syscall = super::Settings {
         star: None,
         fmask: None,
         ..boot
     };
-    assert_eq!(no_syscall.difference(&no_syscall), 0);
+    for (candidate, baseline, expected) in [
+        (
+            super::Settings {
+                star: Some(super::entry::expected_star() ^ 1),
+                ..with_syscall
+            },
+            &with_syscall,
+            8,
+        ),
+        (
+            super::Settings {
+                fmask: Some(super::entry::SYSCALL_MASK ^ 1),
+                ..with_syscall
+            },
+            &with_syscall,
+            8,
+        ),
+        (no_syscall, &with_syscall, 8),
+        (with_syscall, &no_syscall, 8),
+        (no_syscall, &no_syscall, 0),
+        (with_syscall, &with_syscall, 0),
+    ] {
+        assert_eq!(candidate.difference(baseline), expected);
+    }
 }
 
 #[cfg(feature = "test-cpu-start-no-frame")]

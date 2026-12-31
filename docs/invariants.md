@@ -516,8 +516,8 @@ cited below.
     CPUs while each CPU keeps its own `IA32_LSTAR`.
   - A `syscall` from a foreign thread reports `EVENT_SYSCALL` with detail 0 without reading
     any native syscall number. A `syscall` from a native thread reports an invalid
-    instruction fault (class 3, vector 6) at the address of the `syscall` instruction while
-    leaving `rcx` and `r11` as the CPU changed them.
+    instruction fault (class 3, vector 6) naming the two-byte `0f 05` opcode (`rcx - 2`,
+    without prefix bytes) while leaving `rcx` and `r11` as the CPU changed them.
   - Checked by the `exceptions`, `tickets`, `tickets-negative`, `cpu-start`, and
     `cpu-start-late` cases. `exceptions` seeds wrong values into `IA32_SYSENTER_CS`,
     `EFER.SCE`, `IA32_STAR`, `IA32_FMASK`, `IA32_LSTAR`, `LDTR`, and `DR7` before `init`
