@@ -1142,8 +1142,8 @@ check_case() {
         smp-ipc)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^smp-ipc: .* ok$' 16
-            expect_lines '^test smp-ipc: 16 checks passed$' 1
+            expect_lines '^smp-ipc: .* ok$' 21
+            expect_lines '^test smp-ipc: 21 checks passed$' 1
             ;;
         breakpoint)
             expect_status "$status_success"

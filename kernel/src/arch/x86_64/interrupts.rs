@@ -378,7 +378,7 @@ fn count_tick() {
     // The other CPUs have a tick of their own, which ends only their time slices.
     if gdt::cpu_index() == CpuIndex::BOOT {
         clock::tick();
-        task::wake();
+        task::wake_here();
     }
 
     let local = local();

@@ -54,7 +54,13 @@ pub(crate) fn this() -> &'static Cpu {
 #[inline]
 pub(super) fn here() -> (CpuIndex, &'static Cpu) {
     let index = arch::cpu_index();
-    (index, CPUS.get(index))
+    (index, of(index))
+}
+
+/// The data of `cpu`, the running one, for code that has its index already.
+#[inline]
+pub(super) fn of(cpu: CpuIndex) -> &'static Cpu {
+    CPUS.get(cpu)
 }
 
 impl Cpu {
@@ -67,18 +73,21 @@ impl Cpu {
         self.process.store(process, Ordering::Release);
     }
 
-    /// Notes that the CPU switches away from the thread in `slot`.
+    /// Notes that the CPU switches away from the thread in `slot`. Only this CPU touches
+    /// the note, with interrupts off, so it needs no exchange in one operation.
     pub(super) fn leave(&self, slot: usize) {
-        let before = self.left.swap(slot, Ordering::Relaxed);
+        let before = self.left.load(Ordering::Relaxed);
         assert_eq!(
             before, NOBODY,
             "a switch before the end of the last one (S4)"
         );
+        self.left.store(slot, Ordering::Relaxed);
     }
 
     /// Takes the slot that the last switch has left.
     pub(super) fn take_left(&self) -> Option<usize> {
-        let slot = self.left.swap(NOBODY, Ordering::Relaxed);
+        let slot = self.left.load(Ordering::Relaxed);
+        self.left.store(NOBODY, Ordering::Relaxed);
         (slot != NOBODY).then_some(slot)
     }
 }

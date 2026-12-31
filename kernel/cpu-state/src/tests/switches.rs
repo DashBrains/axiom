@@ -20,6 +20,8 @@ enum Kernel {
     ParksInTwoHolds,
     /// The reaper takes a thread that a CPU still claims.
     ReaperIgnoresClaims,
+    /// The last step does not tell the reaper about a stopped thread.
+    LastStepTellsNoReaper,
 }
 
 /// Slot 0 is the kernel thread, and slot 1 the thread that leaves.
@@ -35,6 +37,7 @@ enum Leaving {
     Saves,
     LastStep,
     Wakes,
+    TellsReaper,
     Over,
 }
 
@@ -55,6 +58,9 @@ enum Other {
     Nudges,
     /// Looks for stopped threads.
     Reaps,
+    /// The reaper has found none. Its CPU sleeps until somebody tells it. The steps
+    /// between its look and its halt are in the model of the nudges.
+    Sleeps,
     Over,
 }
 
@@ -70,6 +76,7 @@ struct State {
     /// Somebody used the thread or its stack before it was saved.
     is_broken: bool,
     is_reaped: bool,
+    is_reaper_told: bool,
     leaving: Leaving,
     idle: Idle,
     other: Other,
@@ -98,6 +105,7 @@ fn start(other: Other) -> State {
         is_saved: false,
         is_broken: false,
         is_reaped: false,
+        is_reaper_told: false,
         leaving: Leaving::Parks,
         idle: Idle::Look,
         other,
@@ -160,12 +168,18 @@ fn leave(kernel: Kernel, state: &State) -> Option<State> {
                 || kernel == Kernel::LastStepLooksAtState && state.is_blocked;
             if can_run && !is_silent {
                 Leaving::Wakes
+            } else if state.has_stopped && kernel != Kernel::LastStepTellsNoReaper {
+                Leaving::TellsReaper
             } else {
                 Leaving::Over
             }
         }
         Leaving::Wakes => {
             wake_one(&mut next);
+            Leaving::Over
+        }
+        Leaving::TellsReaper => {
+            next.is_reaper_told = true;
             Leaving::Over
         }
         Leaving::Over => return None,
@@ -222,13 +236,18 @@ fn other(kernel: Kernel, state: &State) -> Option<State> {
         Other::Reaps => {
             let is_left =
                 state.claims.holder(THREAD).is_none() || kernel == Kernel::ReaperIgnoresClaims;
-            // It looks again until it has the thread.
-            if !(state.has_stopped && state.is_blocked && is_left) {
-                return None;
+            if state.has_stopped && state.is_blocked && is_left {
+                next.is_reaped = true;
+                next.is_broken |= !state.is_saved;
+                Other::Over
+            } else {
+                Other::Sleeps
             }
-            next.is_reaped = true;
-            next.is_broken |= !state.is_saved;
-            Other::Over
+        }
+        Other::Sleeps if !state.is_reaper_told => return None,
+        Other::Sleeps => {
+            next.is_reaper_told = false;
+            Other::Reaps
         }
         Other::Over => return None,
     };
@@ -267,7 +286,12 @@ fn a_thread_that_is_woken_while_it_leaves_runs_with_its_registers() {
 #[test]
 fn a_thread_that_stops_is_reaped_after_its_cpu_has_left_its_stack() {
     assert!(!fails(Kernel::Right, start(Other::Reaps)));
-    for kernel in [Kernel::DropsClaimEarly, Kernel::ReaperIgnoresClaims] {
+    let wrong = [
+        Kernel::DropsClaimEarly,
+        Kernel::ReaperIgnoresClaims,
+        Kernel::LastStepTellsNoReaper,
+    ];
+    for kernel in wrong {
         assert!(fails(kernel, start(Other::Reaps)));
     }
 }

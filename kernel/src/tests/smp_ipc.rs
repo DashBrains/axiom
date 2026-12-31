@@ -57,6 +57,8 @@ static PARKS: AtomicUsize = AtomicUsize::new(0);
 static LOOKS: AtomicUsize = AtomicUsize::new(0);
 static HALTS: AtomicUsize = AtomicUsize::new(0);
 static NUDGES: PerCpu<AtomicUsize> = PerCpu::new([const { AtomicUsize::new(0) }; MAX_CPUS]);
+/// How often somebody had work for the kernel thread.
+static KERNEL_WORK: AtomicUsize = AtomicUsize::new(0);
 /// These two are never reset.
 static SWITCHES: AtomicUsize = AtomicUsize::new(0);
 static LAST_STEPS: AtomicUsize = AtomicUsize::new(0);
@@ -107,6 +109,11 @@ pub(crate) fn nudged(cpu: CpuIndex) -> bool {
     cpu != CpuIndex::BOOT
 }
 
+/// Called for each work for the kernel thread, also on the boot CPU, which needs no nudge.
+pub(crate) fn has_kernel_work() {
+    KERNEL_WORK.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Does `action` at the next `point` where `is_due` holds.
 fn plan(
     point: Point,
@@ -148,7 +155,7 @@ fn reset() {
         "an action of the last check is left"
     );
     scheduler::idle_mask().wake(MAX_CPUS, |_| ());
-    for counter in [&PARKS, &LOOKS, &HALTS] {
+    for counter in [&PARKS, &LOOKS, &HALTS, &KERNEL_WORK] {
         counter.store(0, Ordering::Relaxed);
     }
     for cpu in CpuIndex::all() {
@@ -265,6 +272,7 @@ fn switches(c: &mut Checks) {
         byte_in_the_window(c, &bench, &mut thread);
         yields(c, thread.slot);
         woken_before_the_hold(c, &bench, &mut thread);
+        three_threads_at_once(c, [thread.slot, marked.slot, last.slot]);
         kernel_thread_leaves(c, thread.slot);
         woken_in_the_window(c, thread.slot);
         marked_in_the_window(c, marked.slot);
@@ -360,6 +368,28 @@ fn byte_in_the_window(c: &mut Checks, bench: &Bench, thread: &mut Sibling) {
         .equals((window, thread.finish()), ((None, Some(slot), 1), Ok(1)));
 }
 
+/// The wake itself takes one CPU for each thread, and does not leave the rest to those
+/// that it wakes.
+fn three_threads_at_once(c: &mut Checks, slots: [usize; 3]) {
+    until(|| slots.iter().all(|&slot| is_parked(slot)));
+    reset();
+    let others = || CpuIndex::all().skip(1);
+    for cpu in others() {
+        scheduler::idle_mask().set(cpu);
+    }
+    let mut threads = ThreadSet::EMPTY;
+    for slot in slots {
+        threads.insert(slot);
+    }
+    scheduler::wake(threads);
+    let nudged = others().filter(|&cpu| count(NUDGES.get(cpu)) == 1).count();
+    // The last steps of the threads must find no idle CPU.
+    reset();
+    until(|| slots.iter().all(|&slot| is_parked(slot)));
+    c.check("a wake of three threads takes three idle CPUs")
+        .equals(nudged, 3);
+}
+
 /// It could run on another CPU at once.
 fn yields(c: &mut Checks, slot: usize) {
     let window = in_window(slot, |state| state == ThreadState::Runnable, || ());
@@ -400,20 +430,25 @@ fn marked_in_the_window(c: &mut Checks, slot: usize) {
     let window = in_window(slot, blocks, move || {
         scheduler::mark(slot, ThreadEnd::Exited(0));
     });
+    let own = count(NUDGES.get(CpuIndex::BOOT));
     until(|| scheduler::state(slot) == ThreadState::Free);
     c.check("a thread that is marked before the last step runs once more, and stops")
         .equals(window, (None, Some(slot), 1));
+    c.check("the mark nudges the CPU that claims the thread")
+        .equals(own, 1);
 }
 
 /// Its stack is in use until the last step, so the reaper does not see it before.
 fn stops_in_the_window(c: &mut Checks, slot: usize) {
     static SEEN: AtomicUsize = AtomicUsize::new(0);
-    let look = || {
+    let look = move || {
         SEEN.fetch_add(
             1 + 10 * usize::from(scheduler::has_stopped_thread()),
             Ordering::Relaxed,
         );
+        scheduler::mark(slot, ThreadEnd::Exited(1));
     };
+    reset();
     scheduler::mark(slot, ThreadEnd::Exited(0));
     plan(Point::LastStep, move || has_stopped(slot), look);
     plan(Point::Saved, move || has_stopped(slot), look);
@@ -421,6 +456,8 @@ fn stops_in_the_window(c: &mut Checks, slot: usize) {
     until(|| scheduler::state(slot) == ThreadState::Free);
     c.check("the reaper gets a stopped thread only after the last step")
         .equals(count(&SEEN), 2);
+    c.check("a mark of a stopped thread interrupts no CPU")
+        .equals(count(NUDGES.get(CpuIndex::BOOT)), 0);
 }
 
 /// What makes the kernel thread leave its idle steps.
@@ -584,4 +621,46 @@ fn ends(c: &mut Checks) {
     });
     c.check("a thread that waits for the end of another one goes on without a tick")
         .equals(ended, Ok(0));
+    testing::with_timer_stopped(|| tells_the_kernel_thread(c, waiting));
+    drop(bench);
+    starts(c);
+}
+
+/// On another CPU each of these would nudge the boot CPU.
+fn tells_the_kernel_thread(c: &mut Checks, mut thread: Sibling) {
+    let set = thread
+        .call(syscall::WAIT_SET_CREATE, [1, 0, 0, 0, 0])
+        .expect("a wait set");
+    reset();
+    let closed = thread.call(syscall::CLOSE, [set, 0, 0, 0, 0]);
+    let for_set = count(&KERNEL_WORK);
+
+    reset();
+    scheduler::mark(thread.slot, ThreadEnd::Exited(0));
+    until_gone(thread.slot);
+    let for_thread = count(&KERNEL_WORK);
+
+    let context = UserContext::new().expect("a process");
+    let process = process::object_id(context.handle()).expect("its object");
+    reset();
+    process::exit(process, 0);
+    let for_process = count(&KERNEL_WORK);
+
+    reset();
+    task::wake();
+    let for_wake = count(&KERNEL_WORK);
+    c.check("a closed set, a stopped thread, an ended process, and a wake tell the kernel thread")
+        .equals(
+            (closed, [for_set, for_thread, for_process, for_wake]),
+            (Ok(0), [1; 4]),
+        );
+}
+
+fn starts(c: &mut Checks) {
+    let mut context = UserContext::new().expect("a process");
+    reset();
+    other_cpu_idles();
+    context.start(Program::Spin, [0; 4]).expect("start");
+    c.check("the start of a thread wakes an idle CPU")
+        .equals(nudges(), 1);
 }
