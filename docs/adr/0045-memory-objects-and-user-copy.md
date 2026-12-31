@@ -453,6 +453,14 @@ page absent. An event between that and the sleep is therefore not lost. A wake-u
 only starts the next round, so one too many does no harm. Every way out of the wait
 removes the registration.
 
+A round settles any change to a checked range before it asks for a page or
+returns an earlier page refusal. The refusal stays pending while the mapping
+changes, so a mapping or permission that went away takes precedence.
+The wait records the address space of the page it asked for. A refusal in a
+different space only wakes the call to check again. The pager still needs a
+way to distinguish refusals of different pages within the same address space.
+The test-only refusal applies to all threads waiting for an absent page of that space.
+
 | Event during the wait | Result of the call |
 | --- | --- |
 | The page arrives | It starts the next round. The program sees no difference. |

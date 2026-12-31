@@ -187,12 +187,15 @@ foreign address limits and the 515-table budget, and the trap matrix across
 call in both foreign and native processes with `TF`, `NT`, `AC`, and `DF` set,
 after `mov ss`, and from the last mapped bytes. It checks copy refusal order,
 the 8,192-byte bound, all-or-nothing writes, overlapping aliases, changes in
-either address space, and invalidation of a ticket during a wait.
+either address space, and invalidation of a ticket during a wait. Mapping changes
+settle before an absent-page request or refusal. The case checks refusal scope,
+the end of a waiting sibling, and two siblings copying in opposite directions.
 
-Measured on x86-64 QEMU 11.1.2 for the foreign-process paths in `tickets`
-(16,384-byte kernel stack):
+Measured on x86-64 QEMU 11.1.2 for foreign-process paths in `tickets` and
+`tickets-negative` (16,384-byte kernel stack). Debug figures include debug info
+unless noted.
 
-| Path | Debug stack bytes with debug info | Release stack bytes |
+| Path | Debug stack bytes | Release stack bytes |
 | --- | ---: | ---: |
 | `process_create` (foreign) | 9,720 | 2,416 |
 | `thread_create` (foreign) | 10,168 | 2,064 |
@@ -202,6 +205,8 @@ Measured on x86-64 QEMU 11.1.2 for the foreign-process paths in `tickets`
 | `report` (foreign fault) | 5,816 | 2,320 |
 | `fault_receive` | 9,928 | 2,384 |
 | `fault_answer` | 11,080 | 3,024 |
+| `fault_memory_read`, unaligned 8 KiB | 7,352 without debug info | 2,032 |
+| `fault_memory_write`, unaligned 8 KiB | 7,368 without debug info | 2,016 |
 
 ### Wide address-space checks
 

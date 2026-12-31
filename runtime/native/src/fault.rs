@@ -115,6 +115,13 @@ pub fn fault_answer(
     .map(|_| ())
 }
 
+/// An address in the stopped process named by a fault ticket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FaultAddress {
+    pub ticket: u64,
+    pub address: u64,
+}
+
 /// Reads 1 to 8,192 bytes from the stopped foreign process of a live ticket.
 /// If the call fails, it writes no bytes. Other threads can still write to
 /// either buffer while the copy runs.
@@ -126,19 +133,17 @@ pub fn fault_answer(
 /// buffer. `NotFound` for a ticket this port no longer holds. `Unsupported`
 /// for a native thread. `AccessDenied` for unreadable target memory, and
 /// `PageUnavailable` if a page cannot be supplied.
-#[expect(clippy::too_many_arguments, reason = "mirrors the fault memory call")]
 pub fn fault_memory_read(
     port: &OwnedHandle,
-    ticket: u64,
-    remote: u64,
+    remote: FaultAddress,
     output: &mut [u8],
 ) -> Result<(), AxiomError> {
     syscall(
         numbers::FAULT_MEMORY_READ,
         [
             raw(port.as_handle()?),
-            ticket,
-            remote,
+            remote.ticket,
+            remote.address,
             address_mut(output),
             output.len() as u64,
         ],
@@ -153,19 +158,17 @@ pub fn fault_memory_read(
 /// # Errors
 ///
 /// As for [`fault_memory_read`], with `AccessDenied` for unwritable target memory.
-#[expect(clippy::too_many_arguments, reason = "mirrors the fault memory call")]
 pub fn fault_memory_write(
     port: &OwnedHandle,
-    ticket: u64,
-    remote: u64,
+    remote: FaultAddress,
     input: &[u8],
 ) -> Result<(), AxiomError> {
     syscall(
         numbers::FAULT_MEMORY_WRITE,
         [
             raw(port.as_handle()?),
-            ticket,
-            remote,
+            remote.ticket,
+            remote.address,
             address(input),
             input.len() as u64,
         ],

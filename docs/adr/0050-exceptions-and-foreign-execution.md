@@ -449,9 +449,10 @@ changed them. A foreign thread waits inside the kernel only for a page or for th
 ticket for a stopped foreign thread. The kernel uses its mapping of physical
 memory and the loop of ADR 0045. Each round checks the receiver, both ranges for
 overflow, the caller's buffer, the ticket and its binding, and the foreign
-range with its permissions. In a valid round with an absent page or a changing
-mapping, the caller registers in both spaces and at the stopped thread before
-dropping the lock to wait. Each retry begins with the receiver check.
+range with its permissions. A change in either space settles before the call
+asks for an absent page or reports a page refusal. The caller registers in both
+spaces and at the stopped thread before dropping the lock to wait. A refusal
+in the other space wakes the call to retry. Each retry begins with the receiver check.
 
 The write needs a mapping that allows writing, as a write by the program would. The same memory can be
 mapped for execution at another address, so the write can change code that runs, and so can the

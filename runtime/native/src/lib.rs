@@ -49,7 +49,7 @@ pub use atomic::*;
 pub use deadline::*;
 pub use devices::*;
 pub use fault::{
-    FaultAction, fault_answer, fault_bind, fault_memory_read, fault_memory_write,
+    FaultAction, FaultAddress, fault_answer, fault_bind, fault_memory_read, fault_memory_write,
     fault_port_create, fault_receive,
 };
 pub use messages::*;

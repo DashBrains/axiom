@@ -790,10 +790,10 @@ the `abi`/`handle-table` host tests check these rules.
     page is there by then. The first of these outcomes stays, whatever wake comes
     later, and a refusal after the deadline is `TimedOut`. A wake never moves a
     deadline.
-  - The next round settles that outcome directly after it has checked the handles
-    and the buffers again, and before it takes effect or waits. So a closed
-    handle or a buffer that is no longer mapped is reported first. A refusal does
-    not end a wait for a range that is changing.
+  - The next round checks the handles and buffers again. It waits for changing
+    ranges before it asks for a page or reports an earlier page refusal. So a closed
+    handle or a buffer that is no longer mapped is reported first. The refusal
+    stays pending across the mapping wait.
   - `channel_call` settles a passed deadline later in two rounds. The round that
     queues the request first allocates its memory, because `OutOfMemory` comes
     before `TimedOut`. The round that delivers the reply ends only if a page is
@@ -1301,7 +1301,8 @@ rules.
   - A copy that waits with a ticket registers at the stopped thread and at
     both address spaces. It wakes when that ticket is answered or withdrawn,
     either address space changes, or the receiver closes. The next round starts
-    with the handle check and resolves the ticket again.
+    with the handle check and resolves the ticket again. A refusal from a
+    space where it did not ask for a page also wakes the copy to retry.
   - A registration names an object and not a handle, so it goes away even if the
     handle was closed meanwhile. A page or an unfinished change is waited for at
     its own address space. Ending a process wakes those who wait at its address

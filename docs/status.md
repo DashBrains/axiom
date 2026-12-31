@@ -50,10 +50,14 @@ Verification
   of `tickets-negative` passed with the cancelled-write check.
 - QEMU 8.2.2 passed `tickets` and `tickets-negative` with the `int1`
   compatibility check from `main`.
-- On QEMU 11.1.2 the copy path used at most 7,208 bytes of kernel stack
-  in debug and 1,984 bytes in release. The longest observed object-lock
-  holds were 1,314,000 and 1,132,000 guest TSC ticks, respectively. Twelve
-  deliberate faults were rejected by the guest checks.
+- A follow-up checks changing mappings before page requests or refusals.
+  The page wait records its address space, so a refusal elsewhere wakes the
+  copy to retry. Twenty-two debug cases covering the page-wait paths passed.
+  Three deliberate faults were rejected by the added tests.
+- QEMU instruction counting measured at most 5,941 instructions per release
+  hold and 82,052 per debug hold without debug info for an unaligned 8 KiB copy.
+  The stack used at most 2,032 bytes in release and 7,368 in debug without
+  debug info.
 
 ## M42 exceptions, step 5a
 

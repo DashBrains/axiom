@@ -1,6 +1,6 @@
 //! Ring-3 serving program for the `tickets` QEMU test case (ADR 0050).
 //!
-//! Runs in two modes selected by its start argument:
+//! Runs in three modes selected by its start argument:
 //! - `direct`: creates a foreign child itself, maps code and data in the wide
 //!   foreign range, serves its start, 100 `int 0x80` calls, a page fault, and a
 //!   second thread in the running child, checks vector and base preservation,
@@ -30,10 +30,10 @@ use user_runtime::abi::version::Version;
 use user_runtime::abi::{AxiomError, Rights};
 use user_runtime::memory::{self, AddressSpace, Afterward};
 use user_runtime::{
-    Deadline, FaultAction, MessageTransfer, OwnedHandle, Received, Start, channel_receive,
-    channel_send, fault_answer, fault_memory_read, fault_memory_write, fault_port_create,
-    fault_receive, object_wait, process_create, process_end, process_exit_info, process_install,
-    thread_create_for, thread_start_foreign, thread_wait,
+    Deadline, FaultAction, FaultAddress, MessageTransfer, OwnedHandle, Received, Start,
+    channel_receive, channel_send, fault_answer, fault_memory_read, fault_memory_write,
+    fault_port_create, fault_receive, object_wait, process_create, process_end, process_exit_info,
+    process_install, thread_create_for, thread_start_foreign, thread_wait,
 };
 
 const FOREIGN_START: u64 = 0x1_0000;
@@ -214,9 +214,17 @@ fn run_copy_mode() -> Result<(), AxiomError> {
     );
     assert_eq!(regs.rdx, MESSAGE.len() as u64);
     let mut buffer = [0u8; MESSAGE.len()];
-    fault_memory_read(&port, report.ticket, regs.rsi, &mut buffer)?;
+    let source = FaultAddress {
+        ticket: report.ticket,
+        address: regs.rsi,
+    };
+    fault_memory_read(&port, source, &mut buffer)?;
     assert_eq!(&buffer, MESSAGE);
-    fault_memory_write(&port, report.ticket, regs.rdi, &regs.rdx.to_le_bytes())?;
+    let destination = FaultAddress {
+        ticket: report.ticket,
+        address: regs.rdi,
+    };
+    fault_memory_write(&port, destination, &regs.rdx.to_le_bytes())?;
     fault_answer(&port, report.ticket, FaultAction::Resume(None))?;
     let done = receive_next(&port, &mut regs)?;
     assert_eq!(

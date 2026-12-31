@@ -813,7 +813,9 @@ pub mod syscall {
     pub const FAULT_RECEIVE: u64 = PROVISIONAL + 50;
     /// Answers a report with a ticket and an action.
     pub const FAULT_ANSWER: u64 = PROVISIONAL + 51;
+    /// Copies bytes from a stopped foreign process through its ticket.
     pub const FAULT_MEMORY_READ: u64 = PROVISIONAL + 52;
+    /// Copies bytes into a stopped foreign process through its ticket.
     pub const FAULT_MEMORY_WRITE: u64 = PROVISIONAL + 53;
     /// Largest `length` accepted by `random`.
     pub const MAX_RANDOM: u64 = 256;

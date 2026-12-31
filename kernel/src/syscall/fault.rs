@@ -151,7 +151,7 @@ pub(super) fn answer(caller: ObjectId, receiver: u64, pointer: u64) -> Result<u6
         *refused = refused.or(round.wait.outcome());
 
         let source = round.memory.check(round.arena, &source)?;
-        round.memory.settle_before_refusal()?;
+        round.memory.settled()?;
         if let Some(error) = answer_refused {
             return Err(error.into());
         }
@@ -213,7 +213,7 @@ fn read_answer_registers(
     };
 
     let source = round.memory.check(round.arena, &buffer)?;
-    round.memory.settle_before_refusal()?;
+    round.memory.settled()?;
     if let Some(error) = refused {
         return Err(error.into());
     }
@@ -283,8 +283,9 @@ fn copy_memory<Own: Direction, Remote: Direction>(
 
         let pages = round
             .memory
-            .ready()
-            .and_then(|own| Ok((own, remote_memory.ready()?)));
+            .settled()
+            .and_then(|()| remote_memory.settled())
+            .and_then(|()| Ok((round.memory.ready()?, remote_memory.ready()?)));
         let (own_pages, remote_pages) = match pages {
             Err(stop @ (Stop::AbsentPage(space) | Stop::ChangingRange(space))) => {
                 // The round loop registers at the space whose page it needs.
