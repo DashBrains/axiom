@@ -4,20 +4,25 @@
 
 Complete. Added the host-tested `no_std` crate `system/linux/core` (`linux-core`)
 with the single-thread guest lifecycle model and the guest virtual-memory ledger,
-both operating under a single-thread synchronous worker contract.
-`GuestLifecycle` owns handoff, pre-handoff settlement gating (separating
-no-guest failures from created guests that must settle), bounded stop holds,
+both operating under one synchronous worker path. Inside the service, a control
+thread owns `GuestLifecycle` and the guest process handle while a worker thread
+runs events for it; before acceptance, the launcher keeps an `ADMIN | READ`
+handle and drops it once the service accepts ownership. `GuestLifecycle` handles
+open pre-handoff creation (deferring `EndProcess` until a guest is confirmed to
+exist and finalizing immediately if none was created), bounded stop holds,
 caller joining and cancellation, empty pending-hold drainage, marked-report
 holding, next-hold chaining, serialized administrative ends, staged exit
-confirmation against native reason 1 code 0, target-gone handling, worker loss,
+confirmation (preserving an in-flight `EndThread` exit byte across `WorkerLost`
+so native reason 1 code 0 still confirms it), target-ended and abort teardown,
 port closure, and terminal settlement without holding native handles or
 allocating heap memory. `MemoryLedger` drives `brk`, `mmap`, `munmap`, and
 `mprotect` synchronously through `VmExecutor`, recording only confirmed native
-effects and closing the ledger on `TargetGone`. It enforces W+X refusal, read
-promotion, mmap flag and policy validation order, one-page fixed `PROT_NONE`
-guards, exact split preflight, retained backing accounting, deferred monotone
-four-level page-table accounting charged on first access, and shared partial
-unmap handling for `munmap` and shrinking `brk`.
+effects and closing with `TargetEnded` (confirmed end) or `LedgerBroken` (drift
+or unknown liveness, causing the worker to abort the handler and end a live
+guest). It enforces W+X refusal, read promotion, `mmap` validation order,
+one-page fixed `PROT_NONE` guards, exact split preflight, retained backing
+accounting, deferred monotone four-level page-table accounting charged on first
+access, and shared partial unmap handling for `munmap` and shrinking `brk`.
 
 Changed files
 
@@ -27,29 +32,31 @@ Changed files
 - `system/linux/core/src/lifecycle.rs` and `system/linux/core/src/lifecycle/tests.rs`
   implement `GuestLifecycle`, ABI fault-report decoding, bounded caller sets,
   named lifecycle tests, and fixed-seed randomized tests against an independent
-  native-port fixture.
+  native-port fixture with fixture-side expected outcomes.
 - `system/linux/core/src/memory.rs`, `system/linux/core/src/memory/types.rs`,
   `system/linux/core/src/memory/page_tables.rs`, and
   `system/linux/core/src/memory/tests.rs` implement `MemoryLedger`, typed
   addresses, spans, permissions, deferred monotone page-table accounting, named
   VM tests, and fixed-seed differential checks against an independent page-array
-  oracle.
+  oracle comparing native requests and bidirectional backing identities.
 - `Cargo.toml`, `Cargo.lock`, `docs/ARCHITECTURE.md`, and
   `docs/adr/0064-forwarding-linux-system-calls.md` register the crate, document
-  its ownership, and specify that the launcher retains a way to observe
-  settlement until the worker accepts the guest.
+  its ownership, and specify pre-handoff `ADMIN | READ` launcher retention and
+  in-service control-thread ownership.
 
 Decisions
 
 - No external dependency was added (`linux-core` depends only on `abi`).
-- One worker thread drains all emitted lifecycle and VM effects synchronously
-  and reports native results before reading the next external event; out-of-order
+- One synchronous path drains all emitted lifecycle and VM effects and feeds
+  native results back before taking the next external event; out-of-order
   external events while a handler or answer is in flight return a contract error.
 - Page-table frames are charged when access is first granted (accessible maps or
   accessible `mprotect`) and stay charged until teardown, matching kernel
   `prepare_user_range`.
-- Unexpected native VM errors close the ledger with `VmOutcome::TargetGone` so
-  the worker returns no Linux result and proceeds to settlement.
+- `VmExecError` and `VmOutcome` separate `TargetEnded` (confirmed end, passive
+  settlement) from `LedgerBroken` (drift or unknown liveness, handler abort that
+  emits an idempotent `EndProcess`), with unexpected `AxiomError` values mapping
+  to `LedgerBroken`.
 
 Verification
 
@@ -60,13 +67,14 @@ Verification
   `cargo clippy -p linux-core --target x86_64-unknown-none -- -D warnings`, and
   `RUSTDOCFLAGS="-D warnings" cargo doc -p linux-core --no-deps` passed with
   zero warnings.
-- `cargo test -p linux-core` passed all 21 host tests in 0.09 s on arm64 macOS.
-- `cargo miri test -p linux-core` passed all 21 tests in 22 s wall time (with
+- `cargo test -p linux-core` passed all 22 host tests in 0.05 s on arm64 macOS.
+- `cargo miri test -p linux-core` passed all 22 tests in 19 s wall time (with
   reduced randomized counts under `cfg(miri)`).
-- 15 targeted wrong-code mutations covering synchronous ordering, deferred page
-  tables, pre-handoff settlement, `TargetGone`, `mmap` validation order, exact
-  unmap capacity, and the independent oracles each caused the expected tests to
-  fail in temporary copies that were then deleted.
+- 7 targeted wrong-code mutations covering open pre-handoff creation,
+  `TargetEnded` versus `LedgerBroken`, worker loss during an in-flight exit
+  answer, native VM request verification, and fixture-side expected outcomes
+  each caused the expected tests to fail in temporary copies that were then
+  deleted.
 - Syscall dispatch, fixture files, initial stack planning, native server
   integration, multi-thread guest routing, file-backed mappings, and QEMU runs
   remain unverified and out of scope for this step.

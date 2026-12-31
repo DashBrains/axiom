@@ -450,9 +450,13 @@ pub enum NativeRefusal {
 pub enum VmExecError {
     /// Live target refused the effect cleanly without changing mappings.
     Refused(NativeRefusal),
-    /// Target address space ended (or drifted from the ledger). Stop using the
-    /// ledger and proceed to terminal settlement.
-    TargetGone,
+    /// Target address space is confirmed ended; the kernel already owns
+    /// teardown. Close the ledger and proceed to settlement.
+    TargetEnded,
+    /// Ledger drifted from the live address space or target liveness could not
+    /// be confirmed. Close the ledger and abort the handler so the service ends
+    /// the guest before waiting for settlement.
+    LedgerBroken,
 }
 
 impl From<AxiomError> for VmExecError {
@@ -462,7 +466,10 @@ impl From<AxiomError> for VmExecError {
         } else if matches!(error, AxiomError::AccessDenied) {
             Self::Refused(NativeRefusal::AccessDenied)
         } else {
-            Self::TargetGone
+            // An unexpected native error (such as NotFound on unmap/protect)
+            // cannot by itself distinguish an ended target from ledger drift;
+            // reporting LedgerBroken triggers an idempotent process_end.
+            Self::LedgerBroken
         }
     }
 }
@@ -472,9 +479,13 @@ impl From<AxiomError> for VmExecError {
 pub enum VmOutcome<T> {
     /// Live guest result to return in `rax`.
     Guest(T),
-    /// Target address space is gone; the ledger is closed and the worker must
-    /// proceed to terminal settlement without answering a Linux result.
-    TargetGone,
+    /// Target address space is confirmed ended; the ledger is closed and the
+    /// worker feeds `LifecycleEvent::TargetEnded` to proceed to settlement.
+    TargetEnded,
+    /// Ledger drifted or target liveness is unknown; the ledger is closed and
+    /// the worker feeds `Disposition::Abort` so the service ends the guest
+    /// before waiting for settlement.
+    LedgerBroken,
 }
 
 /// Resource limits enforced by [`super::MemoryLedger`].

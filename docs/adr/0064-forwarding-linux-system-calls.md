@@ -20,19 +20,19 @@ follow-up work.
 Use one fault port per guest process and one service worker per guest
 thread. The service keeps the receiver and gives its launcher a
 `WRITE` copy without `READ`. The test image starts the launcher from
-the kernel's foreign-creation allowlist. The launcher creates the guest
-and first thread, reads the thread's label, and starts it with a null
-start pointer. It sends the label and moves only the process and
-address-space handles in one handoff. It drops the thread handle and its
-port copy. Until the worker accepts the guest, the launcher keeps a way
-to observe settlement of the process it created (holding the process
-handle until handoff and a read-only copy until acceptance). If handoff
-fails or the worker is lost after guest creation, the launcher or
-supervisor ends the guest if needed and waits for settlement before
-releasing guest resources. Once the worker accepts ownership, the
-launcher drops its read-only copy so the worker's process handle carries
-the sole `ADMIN` right and uses last-close cleanup. Thread handles
-cannot travel.
+the kernel's foreign-creation allowlist. The launcher creates the guest and first thread, reads the thread's
+label, and starts it with a null start pointer. Until the service
+accepts the guest, the launcher keeps a process handle with `ADMIN` and
+`READ`, and sends the label, a duplicate process handle with the rights
+the service needs, and the address-space handle in one handoff. It drops
+the thread handle and its port copy. If the handoff fails, the launcher
+ends the guest and waits for its settlement before releasing guest
+resources. Once the service accepts the guest, the launcher drops its
+process handle so the service holds the only one and the last close ends
+the guest if the whole service dies. Inside the service, a control
+thread owns the lifecycle state and the process handle. A worker thread
+only runs events for it, so the state and handle survive a lost worker.
+Thread handles cannot travel.
 
 Reserve the worker before starting the guest. It receives and validates
 the handoff before it reads the port. Compare both report labels with

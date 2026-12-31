@@ -8,11 +8,14 @@
 //! [`VmEffect`] at a time, and updates ledger state only after that effect
 //! returns `Ok(())`.
 //!
-//! If [`VmExecutor::execute`] returns [`VmExecError::TargetGone`], the target
-//! address space ended or drifted out of sync with the ledger. The ledger
-//! transitions to closed ([`MemoryLedger::is_closed`]), performs no further
-//! native calls, and returns [`VmOutcome::TargetGone`]; the worker must skip
-//! answering the Linux call and proceed to terminal settlement.
+//! If [`VmExecutor::execute`] returns [`VmExecError::TargetEnded`] or
+//! [`VmExecError::LedgerBroken`], the ledger closes ([`MemoryLedger::is_closed`]),
+//! performs no further native calls, and returns the matching [`VmOutcome`].
+//! On [`VmOutcome::TargetEnded`], the worker feeds `LifecycleEvent::TargetEnded`
+//! and waits for settlement; on [`VmOutcome::LedgerBroken`], it feeds
+//! `Disposition::Abort` so the service ends the guest before waiting for
+//! settlement. When an adapter cannot tell whether the target ended or drifted,
+//! it reports [`VmExecError::LedgerBroken`].
 //!
 //! # Tracked invariants
 //!
@@ -86,15 +89,17 @@ pub trait VmExecutor {
     /// # Errors
     ///
     /// Returns [`VmExecError::Refused`] if the live target refused the effect
-    /// without changing mappings, or [`VmExecError::TargetGone`] if the target
-    /// address space ended or drifted from the ledger.
+    /// without changing mappings, [`VmExecError::TargetEnded`] if the target
+    /// address space is confirmed ended, or [`VmExecError::LedgerBroken`] on
+    /// drift or an unexpected native failure whose target liveness is unknown.
     fn execute(&mut self, effect: VmEffect) -> Result<(), VmExecError>;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum LedgerState {
     Live,
-    Closed,
+    ClosedEnded,
+    ClosedBroken,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -176,11 +181,9 @@ impl MemoryLedger {
         }
         if !self.can_add_new_mapping(request.span, request.permissions)
             || self.reserve_ledger_capacity(1, 1).is_err()
-        {
-            return Err(InitialRecordError::BudgetExceeded);
-        }
-        if request.permissions.is_accessible()
-            && self.page_tables.reserve_for(request.span).is_err()
+            || self
+                .reserve_tables(request.span, request.permissions)
+                .is_err()
         {
             return Err(InitialRecordError::BudgetExceeded);
         }
@@ -217,9 +220,18 @@ impl MemoryLedger {
         Ok(())
     }
 
-    /// Whether the ledger closed after a native [`VmExecError::TargetGone`].
+    /// Whether the ledger closed after [`VmExecError::TargetEnded`] or
+    /// [`VmExecError::LedgerBroken`].
     pub const fn is_closed(&self) -> bool {
-        matches!(self.state, LedgerState::Closed)
+        !matches!(self.state, LedgerState::Live)
+    }
+
+    const fn closed_outcome<T>(&self) -> Option<VmOutcome<T>> {
+        match self.state {
+            LedgerState::Live => None,
+            LedgerState::ClosedEnded => Some(VmOutcome::TargetEnded),
+            LedgerState::ClosedBroken => Some(VmOutcome::LedgerBroken),
+        }
     }
 
     /// Current guest byte break.
@@ -271,14 +283,14 @@ impl MemoryLedger {
     }
 
     /// Executes a Linux `brk` call and returns the resulting break address, or
-    /// [`VmOutcome::TargetGone`] if the target address space ended.
+    /// a terminal [`VmOutcome`] if the ledger closed.
     pub fn brk<E: VmExecutor>(
         &mut self,
         requested: GuestAddr,
         executor: &mut E,
     ) -> VmOutcome<GuestAddr> {
-        if self.is_closed() {
-            return VmOutcome::TargetGone;
+        if let Some(closed) = self.closed_outcome() {
+            return closed;
         }
 
         let current = self.brk_current;
@@ -318,32 +330,33 @@ impl MemoryLedger {
                 permissions: NativePermissions::ReadWrite,
                 maximum,
             };
-            return match self.run_effect(effect, executor) {
-                VmOutcome::Guest(Ok(())) => {
+            return map_outcome(self.run_effect(effect, executor), |res| match res {
+                Ok(()) => {
                     let _ = self.commit_new_mapping(InitialMappingRequest {
                         span: grow_span,
                         permissions: NativePermissions::ReadWrite,
                         maximum,
                     });
                     self.brk_current = requested;
-                    VmOutcome::Guest(requested)
+                    requested
                 }
-                VmOutcome::Guest(Err(_)) => VmOutcome::Guest(current),
-                VmOutcome::TargetGone => VmOutcome::TargetGone,
-            };
+                Err(_) => current,
+            });
         }
 
         let Some(shrink_span) = PageSpan::from_bounds(new_page_end, old_page_end) else {
             return VmOutcome::Guest(current);
         };
-        match self.unmap_span_range(shrink_span, executor) {
-            VmOutcome::Guest(Ok(())) => {
-                self.brk_current = requested;
-                VmOutcome::Guest(requested)
-            }
-            VmOutcome::Guest(Err(_)) => VmOutcome::Guest(current),
-            VmOutcome::TargetGone => VmOutcome::TargetGone,
-        }
+        map_outcome(
+            self.unmap_span_range(shrink_span, executor),
+            |res| match res {
+                Ok(()) => {
+                    self.brk_current = requested;
+                    requested
+                }
+                Err(_) => current,
+            },
+        )
     }
 
     /// Executes a Linux `mmap` call.
@@ -364,8 +377,8 @@ impl MemoryLedger {
         req: MmapRequest,
         executor: &mut E,
     ) -> VmOutcome<Result<PageAddr, Errno>> {
-        if self.is_closed() {
-            return VmOutcome::TargetGone;
+        if let Some(closed) = self.closed_outcome() {
+            return closed;
         }
         if req.length == 0 {
             return VmOutcome::Guest(Err(Errno::Einval));
@@ -424,10 +437,9 @@ impl MemoryLedger {
             return VmOutcome::Guest(Err(Errno::Enomem));
         };
 
-        if self.reserve_ledger_capacity(1, 1).is_err() {
-            return VmOutcome::Guest(Err(Errno::Enomem));
-        }
-        if native_perm.is_accessible() && self.page_tables.reserve_for(span).is_err() {
+        if self.reserve_ledger_capacity(1, 1).is_err()
+            || self.reserve_tables(span, native_perm).is_err()
+        {
             return VmOutcome::Guest(Err(Errno::Enomem));
         }
 
@@ -437,18 +449,16 @@ impl MemoryLedger {
             permissions: native_perm,
             maximum,
         };
-        match self.run_effect(effect, executor) {
-            VmOutcome::Guest(Ok(())) => {
+        map_outcome(self.run_effect(effect, executor), |res| {
+            res.map(|()| {
                 let _ = self.commit_new_mapping(InitialMappingRequest {
                     span,
                     permissions: native_perm,
                     maximum,
                 });
-                VmOutcome::Guest(Ok(span.start()))
-            }
-            VmOutcome::Guest(Err(err)) => VmOutcome::Guest(Err(err)),
-            VmOutcome::TargetGone => VmOutcome::TargetGone,
-        }
+                span.start()
+            })
+        })
     }
 
     fn mmap_fixed_guard<E: VmExecutor>(
@@ -477,14 +487,15 @@ impl MemoryLedger {
                 {
                     return VmOutcome::Guest(Err(Errno::Enomem));
                 }
-                match self.run_effect(VmEffect::Reserve { span }, executor) {
-                    VmOutcome::Guest(Ok(())) => {
-                        self.commit_reserve(span, ReservationKind::AnonymousGuard);
-                        VmOutcome::Guest(Ok(page))
-                    }
-                    VmOutcome::Guest(Err(err)) => VmOutcome::Guest(Err(err)),
-                    VmOutcome::TargetGone => VmOutcome::TargetGone,
-                }
+                map_outcome(
+                    self.run_effect(VmEffect::Reserve { span }, executor),
+                    |res| {
+                        res.map(|()| {
+                            self.commit_reserve(span, ReservationKind::AnonymousGuard);
+                            page
+                        })
+                    },
+                )
             }
             Some(LedgerRegion {
                 kind: RegionKind::Reserved(ReservationKind::AnonymousGuard),
@@ -511,20 +522,21 @@ impl MemoryLedger {
                 if cut_ends > 0 && self.reserve_ledger_capacity(cut_ends, 0).is_err() {
                     return VmOutcome::Guest(Err(Errno::Enomem));
                 }
-                match self.run_effect(VmEffect::UnmapToReserved { span }, executor) {
-                    VmOutcome::Guest(Ok(())) => {
-                        self.replace_range(
-                            span,
-                            Some(LedgerRegion {
+                map_outcome(
+                    self.run_effect(VmEffect::UnmapToReserved { span }, executor),
+                    |res| {
+                        res.map(|()| {
+                            self.replace_range(
                                 span,
-                                kind: RegionKind::Reserved(ReservationKind::AnonymousGuard),
-                            }),
-                        );
-                        VmOutcome::Guest(Ok(page))
-                    }
-                    VmOutcome::Guest(Err(err)) => VmOutcome::Guest(Err(err)),
-                    VmOutcome::TargetGone => VmOutcome::TargetGone,
-                }
+                                Some(LedgerRegion {
+                                    span,
+                                    kind: RegionKind::Reserved(ReservationKind::AnonymousGuard),
+                                }),
+                            );
+                            page
+                        })
+                    },
+                )
             }
         }
     }
@@ -535,8 +547,8 @@ impl MemoryLedger {
         req: MunmapRequest,
         executor: &mut E,
     ) -> VmOutcome<Result<(), Errno>> {
-        if self.is_closed() {
-            return VmOutcome::TargetGone;
+        if let Some(closed) = self.closed_outcome() {
+            return closed;
         }
         let Some(start) = PageAddr::new(req.addr.raw()) else {
             return VmOutcome::Guest(Err(Errno::Einval));
@@ -585,7 +597,8 @@ impl MemoryLedger {
                     current = next;
                 }
                 VmOutcome::Guest(Err(_)) => return VmOutcome::Guest(Err(Errno::Enomem)),
-                VmOutcome::TargetGone => return VmOutcome::TargetGone,
+                VmOutcome::TargetEnded => return VmOutcome::TargetEnded,
+                VmOutcome::LedgerBroken => return VmOutcome::LedgerBroken,
             }
         }
     }
@@ -596,8 +609,8 @@ impl MemoryLedger {
         req: MprotectRequest,
         executor: &mut E,
     ) -> VmOutcome<Result<(), Errno>> {
-        if self.is_closed() {
-            return VmOutcome::TargetGone;
+        if let Some(closed) = self.closed_outcome() {
+            return closed;
         }
         let Some(start) = PageAddr::new(req.addr.raw()) else {
             return VmOutcome::Guest(Err(Errno::Einval));
@@ -659,18 +672,15 @@ impl MemoryLedger {
                 permissions: native_perm,
                 maximum,
             };
-            return match self.run_effect(effect, executor) {
-                VmOutcome::Guest(Ok(())) => {
+            return map_outcome(self.run_effect(effect, executor), |res| {
+                res.map(|()| {
                     let _ = self.commit_enable_guard(InitialMappingRequest {
                         span,
                         permissions: native_perm,
                         maximum,
                     });
-                    VmOutcome::Guest(Ok(()))
-                }
-                VmOutcome::Guest(Err(err)) => VmOutcome::Guest(Err(err)),
-                VmOutcome::TargetGone => VmOutcome::TargetGone,
-            };
+                })
+            });
         }
 
         // Case 2: mixed or non-guard reserved ranges.
@@ -699,13 +709,10 @@ impl MemoryLedger {
         {
             return VmOutcome::Guest(Err(Errno::Enomem));
         }
-        if native_perm.is_accessible() && !self.page_tables.fits(span) {
-            return VmOutcome::Guest(Err(Errno::Enomem));
-        }
-        if cut_ends > 0 && self.reserve_ledger_capacity(cut_ends, 0).is_err() {
-            return VmOutcome::Guest(Err(Errno::Enomem));
-        }
-        if native_perm.is_accessible() && self.page_tables.reserve_for(span).is_err() {
+        if !self.tables_allow(span, native_perm)
+            || (cut_ends > 0 && self.reserve_ledger_capacity(cut_ends, 0).is_err())
+            || self.reserve_tables(span, native_perm).is_err()
+        {
             return VmOutcome::Guest(Err(Errno::Enomem));
         }
 
@@ -713,14 +720,9 @@ impl MemoryLedger {
             span,
             permissions: native_perm,
         };
-        match self.run_effect(effect, executor) {
-            VmOutcome::Guest(Ok(())) => {
-                self.commit_protect(span, native_perm);
-                VmOutcome::Guest(Ok(()))
-            }
-            VmOutcome::Guest(Err(err)) => VmOutcome::Guest(Err(err)),
-            VmOutcome::TargetGone => VmOutcome::TargetGone,
-        }
+        map_outcome(self.run_effect(effect, executor), |res| {
+            res.map(|()| self.commit_protect(span, native_perm))
+        })
     }
 
     fn run_effect<E: VmExecutor>(
@@ -736,9 +738,13 @@ impl MemoryLedger {
             Err(VmExecError::Refused(NativeRefusal::AccessDenied)) => {
                 VmOutcome::Guest(Err(Errno::Eacces))
             }
-            Err(VmExecError::TargetGone) => {
-                self.state = LedgerState::Closed;
-                VmOutcome::TargetGone
+            Err(VmExecError::TargetEnded) => {
+                self.state = LedgerState::ClosedEnded;
+                VmOutcome::TargetEnded
+            }
+            Err(VmExecError::LedgerBroken) => {
+                self.state = LedgerState::ClosedBroken;
+                VmOutcome::LedgerBroken
             }
         }
     }
@@ -761,6 +767,19 @@ impl MemoryLedger {
 
     fn tables_allow(&self, span: PageSpan, permissions: NativePermissions) -> bool {
         !permissions.is_accessible() || self.page_tables.fits(span)
+    }
+
+    fn reserve_tables(
+        &mut self,
+        span: PageSpan,
+        permissions: NativePermissions,
+    ) -> Result<(), Errno> {
+        if permissions.is_accessible() {
+            self.page_tables
+                .reserve_for(span)
+                .map_err(|_| Errno::Enomem)?;
+        }
+        Ok(())
     }
 
     fn can_add_new_mapping(&self, span: PageSpan, permissions: NativePermissions) -> bool {
@@ -950,32 +969,27 @@ impl MemoryLedger {
         })
     }
 
-    fn commit_new_mapping(&mut self, request: InitialMappingRequest) -> Option<BackingId> {
-        let mapped = self.prepare_mapped_region(request)?;
+    fn insert_region(&mut self, region: LedgerRegion) {
         let pos = self
             .regions
-            .partition_point(|region| region.span.start() < request.span.start());
-        self.regions.insert(
-            pos,
-            LedgerRegion {
-                span: request.span,
-                kind: RegionKind::Mapped(mapped),
-            },
-        );
+            .partition_point(|existing| existing.span.start() < region.span.start());
+        self.regions.insert(pos, region);
+    }
+
+    fn commit_new_mapping(&mut self, request: InitialMappingRequest) -> Option<BackingId> {
+        let mapped = self.prepare_mapped_region(request)?;
+        self.insert_region(LedgerRegion {
+            span: request.span,
+            kind: RegionKind::Mapped(mapped),
+        });
         Some(mapped.backing)
     }
 
     fn commit_reserve(&mut self, span: PageSpan, kind: ReservationKind) {
-        let pos = self
-            .regions
-            .partition_point(|region| region.span.start() < span.start());
-        self.regions.insert(
-            pos,
-            LedgerRegion {
-                span,
-                kind: RegionKind::Reserved(kind),
-            },
-        );
+        self.insert_region(LedgerRegion {
+            span,
+            kind: RegionKind::Reserved(kind),
+        });
     }
 
     fn commit_enable_guard(&mut self, request: InitialMappingRequest) -> Option<BackingId> {
@@ -1012,16 +1026,10 @@ impl MemoryLedger {
                 && let Some(clipped) = region.span.intersection(span)
             {
                 if let RegionKind::Mapped(ref mut mapped) = region.kind {
-                    let delta = region
-                        .span
-                        .start()
-                        .pages_until(clipped.start())
-                        .unwrap_or(PageCount::ZERO);
-                    mapped.offset_pages = mapped
-                        .offset_pages
-                        .checked_add(delta)
-                        .unwrap_or(mapped.offset_pages);
-                    mapped.permissions = permissions;
+                    *mapped = MappedRegion {
+                        permissions,
+                        ..advance_offset(*mapped, region.span.start(), clipped.start())
+                    };
                 }
                 region.span = clipped;
             }
@@ -1052,20 +1060,19 @@ impl MemoryLedger {
                 self.dec_backing_ref(mapped.backing);
             }
         }
-        self.regions.drain(first..end);
+        self.regions
+            .splice(first..end, [left, replacement, right].into_iter().flatten());
+    }
+}
 
-        let mut insert_at = first;
-        if let Some(left_region) = left {
-            self.regions.insert(insert_at, left_region);
-            insert_at += 1;
-        }
-        if let Some(middle) = replacement {
-            self.regions.insert(insert_at, middle);
-            insert_at += 1;
-        }
-        if let Some(right_region) = right {
-            self.regions.insert(insert_at, right_region);
-        }
+fn advance_offset(mapped: MappedRegion, from: PageAddr, to: PageAddr) -> MappedRegion {
+    let delta = from.pages_until(to).unwrap_or(PageCount::ZERO);
+    MappedRegion {
+        offset_pages: mapped
+            .offset_pages
+            .checked_add(delta)
+            .unwrap_or(mapped.offset_pages),
+        ..mapped
     }
 }
 
@@ -1112,18 +1119,7 @@ fn split_overhangs(
         let kind = match last.kind {
             RegionKind::Reserved(kind) => RegionKind::Reserved(kind),
             RegionKind::Mapped(mapped) => {
-                let delta = last
-                    .span
-                    .start()
-                    .pages_until(span.end())
-                    .unwrap_or(PageCount::ZERO);
-                RegionKind::Mapped(MappedRegion {
-                    offset_pages: mapped
-                        .offset_pages
-                        .checked_add(delta)
-                        .unwrap_or(mapped.offset_pages),
-                    ..mapped
-                })
+                RegionKind::Mapped(advance_offset(mapped, last.span.start(), span.end()))
             }
         };
         Some(LedgerRegion {
@@ -1133,4 +1129,12 @@ fn split_overhangs(
     });
 
     (left, right)
+}
+
+fn map_outcome<T, U>(outcome: VmOutcome<T>, f: impl FnOnce(T) -> U) -> VmOutcome<U> {
+    match outcome {
+        VmOutcome::Guest(value) => VmOutcome::Guest(f(value)),
+        VmOutcome::TargetEnded => VmOutcome::TargetEnded,
+        VmOutcome::LedgerBroken => VmOutcome::LedgerBroken,
+    }
 }
