@@ -40,32 +40,25 @@ Decisions
 
 Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57
 
-- `cargo test -p abi -p user-runtime -p user-threadtest` passed 100 ABI tests.
-- Workspace Clippy passed with warnings denied, both by default and with
-  `kernel/lint-all-cases` and every kernel test feature. The program Clippy
-  command from `tools/ci.sh` passed. ARM64 kernel Clippy passed with the
-  existing 19 manifest warnings in the normal and three test configurations.
 - `cargo fmt --all --check`, `tools/check-layout.sh`,
   `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and `git diff --check`
-  passed. `tools/build-image.sh --release`, `tools/check-vector-use.sh`,
-  and `tools/check-programs.sh` passed for the release image and programs.
+  passed.
+- `cargo test -p kernel -p abi -p user-runtime -p handle-table -p wait-set`
+  passed all 150 host tests. Workspace Clippy passed with warnings denied,
+  both by default and with `kernel/lint-all-cases` and every kernel test
+  feature.
 - With `AXIOM_NET_PORT=49921`, debug `tools/test-serial.sh` passed
-  `delegate-negative`, `delegate-end`, `abi-version`, `msg`, `msg-call`,
-  `msg-negative`, `waitset`, `timers`, `shm`, `shm-negative`, `handles`,
-  `ipc`, `last-close`, `stop`, `spawn`, `limits`, `services`, `shell`,
-  `userland`, `thread-program`, `smp-holds`, `process`, `user-negative`,
-  `futex`, and `tls`.
-  Release passed `delegate-negative`, `delegate-end`, `stop`, and `msg-call`.
-  The delegated cases run 136 and 171 checks respectively, in their existing boots.
-- With a full caller table and eight moves, the release install reached
-  49,061 virtual TSC ticks under instruction-counted QEMU. The 8 KiB send
-  with eight moves reached 8,537. The sampled debug stacks with debug info
-  reached 9,064 and 11,704 bytes respectively, of 16,384.
-- Scratch builds rejected 22 wrong variants, including changes to error
-  order, capacity, the first-start check, reader ownership, waiters, and
-  teardown links.
-- In a local comparison, the two delegated boots took 2.97 seconds longer
-  in debug and 0.42 seconds less in release than before the change.
+  `delegate-negative`, `delegate-end`, `msg`, `msg-call`, `msg-negative`,
+  `waitset`, `last-close`, `stop`, `spawn`, and `abi-version`.
+  Release passed `delegate-negative`, `delegate-end`, and `msg-call`.
+  These three cases run 160, 175, and 152 checks, respectively.
+- With full tables and 1,984 wait set entry visits, the longest release
+  install hold measured 287,291 instructions under QEMU instruction
+  counting. The longest elapsed sample was 1.422 ms. The ten samples after
+  the first install of each boot took 0.326 to 0.429 ms.
+- Compared with the merge head before these checks were added, the three
+  affected QEMU boots took 3.69 seconds longer in debug and 0.15 seconds
+  less in release locally.
 
 Limits. A process can keep itself or another process alive through a handle
 after start. Teardown breaks the links when a process ends. Jobs, revocation

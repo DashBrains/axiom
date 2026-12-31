@@ -961,8 +961,9 @@ pub(crate) fn resolve_spawn_grant(
     ))
 }
 
-/// Kinds accepted by the legacy send and spawn grant paths. Channel
-/// references also need the queue checks in X5.
+/// Kinds shared by the legacy and native transfer paths. Native transfers
+/// and installs also accept started processes and transferable address
+/// spaces. Channel references in messages follow the queue checks in X5.
 pub(crate) const fn check_can_leave(kind: ObjectKind) -> Result<(), AxiomError> {
     match kind {
         ObjectKind::Channel

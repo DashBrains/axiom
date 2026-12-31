@@ -87,6 +87,10 @@ pub(super) fn run() {
             installed_waiters,
         ),
         (
+            "nor does a queue discarded by an install",
+            install_discards_queue,
+        ),
+        (
             "direct creation and teardown leave nothing",
             direct_teardown,
         ),
@@ -749,6 +753,62 @@ fn installed_waiters(c: &mut Checks) {
                 Err(AxiomError::NotFound),
             ),
         );
+}
+
+fn install_discards_queue(c: &mut Checks) {
+    hold_changes();
+    let blocked = slow(2);
+    let held = id(&blocked.proxy);
+    let (mut p, _) = current(&[]);
+    let caller = id(&p);
+    let child = delegated::create(&mut p, REQUEST).expect("created process");
+    let target = delegated::behind(&p, child.process);
+    let (reader, peer) = pair(&mut p, 1, 2);
+    let memory = p
+        .call(
+            syscall::MEMORY_CREATE,
+            [PAGE, u64::from((READ | Rights::TRANSFER).bits()), 0, 0, 0],
+        )
+        .map(crate::tests::msg::handle)
+        .expect("transferable memory");
+    let object = delegated::behind(&p, memory);
+    let queued = [
+        process_to_send(&p, blocked.proxy.process()),
+        moving(memory, READ),
+    ];
+    send(&mut p, peer, b"", &queued).expect("queue the process and memory");
+    drop(blocked);
+
+    let args = delegated::install_args(&mut p, child.process, &[moving(reader, WRITE)]);
+    p.post(syscall::PROCESS_INSTALL, args);
+    assert!(
+        turns_until(|| p.is_done()),
+        "discard does not wait for the queued process"
+    );
+    c.check("install drops the reader and its queued references outside teardown")
+        .equals(
+            (
+                p.finish(),
+                poll(&mut p, peer, Conditions::CLOSED),
+                send(&mut p, peer, b"", &[]),
+                process::is_live(held),
+                process::is_live(object),
+            ),
+            (
+                Ok(0),
+                holds(Conditions::CLOSED),
+                Err(AxiomError::PeerClosed),
+                true,
+                false,
+            ),
+        );
+
+    let_go(p);
+    c.check("the installer and target can go while the discarded process unwinds")
+        .equals(all_go(&[caller, target]), true);
+    release_changes();
+    c.check("the discarded process goes after it resumes")
+        .equals(all_go(&[held]), true);
 }
 
 /// The end with the messages lies in the queue of another end, which the closed

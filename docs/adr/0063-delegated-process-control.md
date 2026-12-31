@@ -86,7 +86,8 @@ that this one dropped, by a `close` or in its teardown. The links are those of
 that a teardown discards makes them too:** each process whose last handle was in it is linked to the
 process that is torn down. A queue that a `close`, a failed send, or anything else discards outside
 a teardown makes no link. A process that still has handles has no link of its own, so the walk ends
-there and the links still form a tree. The walk along the links that prevents a circle stays. `wait` and
+there and the links still form a tree. The walk that prevents a circle can include settled
+processes, so its limit is the arena's 1,024 object slots. `wait` and
 `object_wait` do not wait for dropped processes. With [ADR
 0050](0050-exceptions-and-foreign-execution.md#when-a-port-closes) they will wait for the foreign
 processes that were created on its ports, dropped or not.
@@ -210,7 +211,7 @@ all of them before the next row.
 | 7 | An output is outside the range, not mapped, or not writable. | `InvalidArgument` |
 | 8 | A handle in a record is stale or dead. | `InvalidHandle`, `Revoked` |
 | 9 | The job or the fault port has another kind or lacks the right. A handle to install lacks `TRANSFER`, `DUPLICATE` for a copy, or a right that is asked for. A reader is to be copied. Later: the receiver of a fault port is to be moved or copied, or the policy of the job does not allow a foreign process. | `WrongKind`, `AccessDenied` |
-| 10 | A handle to install is a process that never started, has another kind that cannot travel, is an endpoint of the old `channel`, or names an operation for lent memory. Later: it would need a fifth guard, or the target is a foreign process, which never has a handle. | `Unsupported` |
+| 10 | A handle to install is a process that never started, has another kind that cannot travel, is an endpoint of the old `channel`, or names an operation for lent memory. Later: it would need a fifth guard, or the target is a foreign process, whose own table stays empty. | `Unsupported` |
 | 11 | The state of the target, from [the table](#states). For an address space this comes before the rows of ADR 0045 about its mappings, and after those about numbers. Later: the fault port is closed. | `Busy`, `NotFound`, `PeerClosed` |
 | 12 | No room in a job, later | `QuotaExceeded` |
 | 13 | No room: a process, a thread, an object, a handle slot in the caller or the target, a frame, or a label | `OutOfMemory` |
@@ -554,9 +555,13 @@ For step 4b:
 For step 5:
 
 - Match the kernel loader's ELF policy, including the stack region, the program page limit,
-  and the address window. The runtime's `AddressSpace` owns its handle. A loader that needs
-  another handle can duplicate it through `as_handle`. Give any later move an owning
-  conversion so the old wrapper cannot close the transferred handle.
+  and the address window. Install grants before writing the start record and put the returned
+  values in it with `HandleEntry::from_raw`. Each batch of eight commits on its own. Closing a
+  stopped target after a later failure drops earlier moves without returning them.
+  Use ordinary moves and copies. The wrapper accepts the lent variants, which install refuses.
+- The runtime's `AddressSpace` owns its handle. Duplicate it through `as_handle` if
+  another owner is needed, and use an owning conversion for a move. Drop the builder's
+  address-space handle after the child starts.
 
 **Step 4 of ADR 0061 splits in two.** Its first half brings 256 handles, 1,024 objects, and the
 limit under `/disk`. Its second half, the end of a process in several holds, is step 2 here and is
@@ -604,9 +609,12 @@ each row. These rows carry the promises. Each step adds rows for its own refusal
 | `delegate-end` | A 1.0 program ends while its child runs and its parent keeps the handle. The child is ended, and the peer of an old channel sees the loss. Then `close` of the parent returns only when the grandchild is gone, while a hook keeps it from stopping. | A link that is lost when the parent has settled. The two changes for 1.0 programs in another form |
 | `delegate-end` | A channel queue has the last handles to eight running processes. Closing the process that owns the reader waits for those processes to go away, including through a nested queue. Closing the reader directly returns while one process is held before stopping. A process can also drop its own last handle from its queue. | A process dropped with a queue that nobody waits for, or a close that waits for itself or for a process discarded outside teardown |
 | `delegate-end` | Installing a channel reader removes the moved handle from its old wait set and wakes the waiting sibling, which gets `InvalidHandle`. | A move that leaves a wait set entry or a waiter behind |
+| `delegate-end` | An install drops `READ` on a reader with a queued process and memory object. The peer sees closure, the memory is released, and the installer and target can go before the queued process finishes stopping. | A leaked queue reference, a release under the object lock, or a teardown link from the install |
 | `delegate-negative` | Eight handles for seven free slots leave both tables and the output intact. A sibling that starts the target between the input copy and the commit makes the install return `Busy`. | A partial install or a stale target check |
+| `delegate-negative` | Eight handles fit in the last eight slots and all eight returned words identify the moved handles in order. Invalid sources win over target state and an absent output page. State and capacity also win over an absent output page. The running caller cannot install into itself. | An omitted result word or a later refusal that takes precedence |
 | `delegate-negative` | A creator installs a reader with a queued byte, then starts its child. The child receives the byte and echoes it to the creator, which uses the runtime wrappers. | Copying the reader or discarding its queue |
 | `delegate-negative`, `msg-negative` | In native messages, a running process and a created address space travel with narrowed rights. A process that never starts and the caller's own address space are refused. The legacy paths refuse all four. | Wrong rules for what can travel |
+| `msg-call` | A call carries both kinds in its request. The peer moves them back in a reply with fewer rights. | A request or reply that refuses a permitted kind or changes the object or rights |
 | `delegate-smp`, four CPUs | Three threads of a child write a counter in shared memory. The child ends by `exit`, by a fault, and from outside. A hook keeps one thread from stopping, and the peer does not see `closed`. The hook lets go, the peer sees `closed` and clears the counter. It is still 0 when the child has settled. | Rights withdrawn when the threads are marked |
 | `delegate-smp` | A loader unmaps, and then protects, a page of a child that runs on another CPU. A hook records the root in each request and holds back the answer. The root is that of the child. The call does not return, and the frame is not free, before the answer. In a second run the child ends while the answer is held back. | A request for the caller's root, or none for a protect. A frame that is freed too early |
 

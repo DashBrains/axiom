@@ -70,13 +70,12 @@ endpoint loses its reader at once. The message is not lost. A moved memory objec
 does not remove the sender's mapping, so a receiver must not assume that the content is
 stable.
 
-A kind can travel in a message only when a record states that its queued references
-cannot form a cycle. Channel endpoints, memory objects, and the console can travel. So
-can files, directories, and the network device until the break. Process and address
-space handles cannot yet. [ADR
-0063](0063-delegated-process-control.md#how-handles-travel) will let a process that has
-started, and the address space of a process that somebody created, travel in new
-messages, and says why no cycle forms.
+A kind can travel when its queued references have a bounded release path.
+Channel endpoints, memory objects, and the console can travel. So can files,
+directories, and the network device until the break. Native messages can
+carry a process whose first thread started and an address space with `TRANSFER`.
+[ADR 0063](0063-delegated-process-control.md#how-handles-travel) describes
+how teardown breaks cycles that include process handles.
 
 ### One reader for each endpoint
 

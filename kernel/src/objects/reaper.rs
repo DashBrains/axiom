@@ -460,6 +460,7 @@ pub(super) fn drop_handle(
 /// it would close a circle. A process that still has a handle has no link of its
 /// own. Every process on a circle would have lost its last handle, so none of
 /// its threads would return from the `close` that waits.
+/// Settled processes can stay in the chain, so the arena capacity bounds the walk.
 fn link(arena: &mut ObjectArena, id: ObjectId, dropper: ObjectId) {
     let mut next = Some(dropper);
     while let Some(at) = next {

@@ -998,7 +998,8 @@ and `handles` QEMU cases check these rules.
     handle was in a queue that a teardown discards. The links form a tree,
     because the kernel makes none that would close a circle. A closer that ends
     during its wait leaves the link, and the reaper goes on. A process with a handle
-    has no link of its own.
+    has no link of its own. Settled processes can stay in the chain, so the
+    walk visits at most the arena capacity of 1,024 objects.
   - After these steps, each turn gives every device that is due one short step of its
     withdrawal (D12) or its reset (D10). After a confirmed reset its pins go in the same turn, one
     reference in each hold, until the tick count has changed (D14). A reset waiting for a
@@ -1061,9 +1062,10 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   changing. A change makes room for the ranges it adds before it begins, so a
   change that adds none, such as the unmap of whole ranges, needs no heap memory.
   A protect splits the mappings at its two ends before it begins, so another call
-  cannot take that room while the protect is unfinished. A program
-  names its own address space only through the handle of `address_space_self`,
-  which has `READ` and `WRITE` alone.
+  cannot take that room while the protect is unfinished. `address_space_self`
+  gives a program a handle with `READ` and `WRITE` alone. A creator can also
+  pass the transferable address-space handle from `process_create` to the
+  program that owns the space.
 - **G4 — A mapping changes in steps, and a refused change has no effect.**
   - In one hold of `OBJECTS` the kernel checks the whole range, takes the
     records, references, and page tables it needs, and marks the range. The mark

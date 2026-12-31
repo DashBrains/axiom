@@ -504,8 +504,8 @@ These notes cover the implementation through 0.8.0. The
 
   The process and thread calls below were measured again with a stack watermark
   around syscall dispatch in `delegate-negative`, `delegate-end`, and `spawn`.
-  The table includes the probe's frame and uses calls during which the clock
-  did not advance.
+  The table includes the probe's frame. The clock stayed put except in the
+  debug-info samples for install and send, which can include a timer interrupt.
 
   | Path | Bytes without debug info | Bytes with debug info |
   | --- | --- | --- |
@@ -518,8 +518,9 @@ These notes cover the implementation through 0.8.0. The
   | `thread_start` | 7,184 | 8,608 |
   | `spawn` | 11,592 | 12,680 |
 
-  The install and send rows used a caller with 256 handles. Those two sampled
-  calls crossed a tick in the debug build with debug info.
+  The install and send rows used a caller with 256 handles. The install sample
+  did not detach a reader's queue, so it does not measure releasing a queue
+  with a modified file.
 
   **An ordinary debug build and CI include debug info.** Reserving the 672 bytes
   measured earlier for a timer interrupt leaves 3,032 bytes on the deepest path

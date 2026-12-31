@@ -1615,8 +1615,8 @@ check_case() {
             ;;
         msg-call)
             expect_status "$status_success"
-            expect_lines '^msg-call: .* ok$' 149
-            expect_lines '^test msg-call: 149 checks passed$' 1
+            expect_lines '^msg-call: .* ok$' 152
+            expect_lines '^test msg-call: 152 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         msg|msg-negative)
@@ -1634,8 +1634,8 @@ check_case() {
             case "$session" in
                 stop) stop_checks=137 ;;
                 last-close) stop_checks=22 ;;
-                delegate-end) stop_checks=171 ;;
-                delegate-negative) stop_checks=136 ;;
+                delegate-end) stop_checks=175 ;;
+                delegate-negative) stop_checks=160 ;;
                 limits) stop_checks=41 ;;
                 fault-wait) stop_checks=31 ;;
                 threads) stop_checks=159 ;;

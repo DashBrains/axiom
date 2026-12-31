@@ -607,7 +607,7 @@ pub(super) fn copied_ids<'a>(
         .filter_map(|(request, transfer)| request.operation.is_copy().then_some(transfer.id))
 }
 
-/// This is the send's commit. All references and slots have already been
+/// Commits a send or install. All references and slots have already been
 /// checked or reserved. A move keeps its original reference. `owner` has the table.
 pub(super) fn move_or_copy(
     (arena, handles, owner): (&mut ObjectArena, &mut ProcessHandles, ObjectId),
