@@ -91,10 +91,11 @@ Costs and limits
   and process creation and installation calls remain future work. No hardware runs or
   full hosted suites were performed here.
 
-Next: process creation and control calls from ADR 0063. Not started.
 - After the merge with the turns for files and the first driver outside the kernel, Clippy with all test features
   and the debug cases `delegate-end`, `stop`, `smp-files`, `fault-wait`, `spawn`, `udev-driver`, and `smp-unmap`
   passed again.
+
+Next: process creation and control calls from ADR 0063. Not started.
 
 ## M39 several CPUs, step 4
 
