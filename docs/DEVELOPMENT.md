@@ -965,12 +965,15 @@ These notes cover the implementation through 0.8.0. The
   if this CPU frees the pages of a memory object while it holds the object lock. Only a debug
   build has this check, because only the lock checker knows who holds a lock. `hooks::arm` drops
   the old hook after it releases its own lock, because that frees heap memory.
-- `smp-lock` boots twelve times and sends the step each time: 1 to 9, and then a, b, and c. The first step
+- `smp-lock` boots fifteen times and sends steps 1 through 9, then a through f. The first step
   does what is allowed, and enters every interrupt handler that returns, except those that only the start of the
-  APIC uses. Each of the others but the last
-  makes one mistake with a lock, and a debug kernel has to panic with the names. The same mistakes do
+  APIC uses. Steps 2 through b, d, and e ask the debug kernel to report a lock
+  error with its name. The same mistakes do
   no harm in a release kernel, which has no checker, so there the case expects the boot to go on.
-  The last step sends a message on a vector that no device has had, and every kernel has to panic.
+  Step c sends a message on a vector that no device has had, and every kernel has to panic.
+  In step f two secondary CPUs queue for the same lock. The boot CPU
+  reacquires it immediately after releasing it. Each of 1,000 rounds checks
+  that the waiting CPUs take it in arrival order before the boot CPU.
 - `cpu-data` boots four times, also with the number of a step. Before the kernel sets up the CPU,
   a hook clears write protection, turns machine checks off, changes the memory types, turns global pages on, and loads the task
   register of another CPU. So the case shows what the kernel sets itself and not what the loader left.
@@ -1010,25 +1013,35 @@ These notes cover the implementation through 0.8.0. The
   `IA32_STAR` and `IA32_FMASK`. A second boot panics while a CPU is still
   in the startup page. `cpu-start-no-frame` makes the allocator decline the low page.
 - The x86-64 harness uses one TCG thread per virtual CPU. `AXIOM_CPUS` overrides the
-  default of one for cases without a fixed topology. The same default applies to
-  `tools/run-qemu.sh`.
-- `smp-ipc` has one CPU. `at` in `kernel/src/tests/smp_ipc.rs` is called at each point of a switch
+  default of one for cases without a fixed topology. The interactive
+  `tools/run-qemu.sh` defaults to four x86-64 CPUs.
+- `smp` boots four CPUs. It checks per-CPU ring-3 execution and the return of the
+  startup frames. It checks 100 local ticks without a switch on a lone CPU and
+  forces a thread to migrate between two secondary CPUs across 32 sleeps.
+  Ring 3 checks its vector state and thread pointer. The last test masks a
+  secondary timer and uses a nudge to stop its spinning program.
+- The first `smp-ipc` boot has one CPU. `at` in `kernel/src/tests/smp_ipc.rs` is called at each point of a switch
   and of the idle steps, and a check plans what happens at one of them. A nudge of this CPU becomes a
   real interrupt. CPU 1 never runs. A check sets its bit in the idle mask and counts its nudges. Most
   checks stop the timer, so a lost wake hangs the case until the limit of the harness. The boot CPU never
   nudges itself for the kernel thread, so the case counts the calls of `work_for_kernel_thread`.
+  The second boot runs messages and calls between secondary CPUs with the
+  participating timers masked. It holds a receiver on its old stack while a
+  message arrives and holds a stopped thread until the kernel thread goes idle.
 - `smp-holds` has one CPU too. `at` in `kernel/src/tests/smp_holds.rs` is called before a hold of a call
   that has no rounds, before a release, before a `write` prints, and before a reader takes a byte. A check
   plans one action for one thread at one of these points, after a number of times there. If a call gets one
   more hold before that point, the number in the check changes with it. Write a new hold on the caller's
   handle table with `with_own_handles`, which refuses a marked thread, and never use it to clean up.
-- `smp-unmap` boots seven times, also with the number of a step. It has one CPU, and hooks do what another one
+- The first seven `smp-unmap` boots have one CPU. Hooks do what another one
   would do: change a mapping between a fault and the first hold of its handler, set the accessed and the dirty
   bit between a load and a store of an entry, and write to a page after a chosen word of a copy. That write
   splits the copy in two. All other copies run as in a normal kernel. `watch_holds` notes the frames in use
   after each hold of a release. `change_in_fault` runs a program, and returns how many faults and drops of a
   translation there were. The later boots damage the page tables or free some that a CPU uses, and have to
-  panic.
+  panic. Boot eight exercises confirmation with synthetic roots on secondary
+  idle stacks. Boot nine parks a real unmap between groups of a 1,024-page
+  range, moves it to a second CPU, and checks the reply from the sibling's CPU.
 - Change a page-table entry only through `Slot` in `arch/x86_64/paging/entries.rs`, and user memory only
   through `UserBytes` beside it. A Rust reference to the bytes of a page that a program can write is a bug, also
   in a test hook. Use `memory::peek_user` and `memory::poke_user` there.
@@ -1072,7 +1085,7 @@ These notes cover the implementation through 0.8.0. The
   real roots and reads pages on the secondary CPUs. The test holds replies and
   root loads at named points. It can suppress nudges and advance the asking CPU's
   tick count to check retries and diagnostics without a wall-clock assertion.
-  The last two `smp-lock` boots check that confirmation rejects a lock or
+  Steps d and e of `smp-lock` check that confirmation rejects a lock or
   disabled interrupts in debug builds.
 - `spawn` starts `start-report` and the archived `start-1.0`. Their entry points are not that of the
   runtime. They store all registers first, and write them into a file. The case builds the bytes of the

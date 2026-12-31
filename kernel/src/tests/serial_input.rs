@@ -272,7 +272,7 @@ fn pulse_and_handler() {
 }
 
 pub(crate) fn before_halt() {
-    if HALT.load(Ordering::Relaxed) == WAITING_FOR_HALT {
+    if arch::cpu_index() == CpuIndex::BOOT && HALT.load(Ordering::Relaxed) == WAITING_FOR_HALT {
         HALT.store(CLOSER_READY, Ordering::Release);
     }
 }

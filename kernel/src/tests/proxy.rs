@@ -175,6 +175,18 @@ pub(super) struct Sibling {
 
 #[cfg(feature = "proxy-siblings")]
 impl Sibling {
+    #[cfg(feature = "test-udev-negative")]
+    pub(super) fn read_ports(&self, first: u16, second: Option<u16>) {
+        self.caller
+            .set_word(28, u64::from(u32::from(first) | PortRead::Dword as u32));
+        self.caller.set_word(31, u64::from(second.unwrap_or(0)));
+    }
+
+    #[cfg(feature = "test-udev-negative")]
+    pub(super) fn port_value(&self) -> u64 {
+        self.caller.word(29)
+    }
+
     /// As [`Proxy::post`].
     pub(super) fn post(&mut self, number: u64, args: [u64; 5]) {
         self.caller.post(number, args);
@@ -243,6 +255,26 @@ pub(super) struct Proxy {
 }
 
 impl Proxy {
+    #[cfg(any(
+        feature = "test-smp-ipc",
+        feature = "test-smp-unmap",
+        feature = "test-udev-negative"
+    ))]
+    pub(super) fn on_cpu(
+        cpu: cpu_state::CpuIndex,
+        grants: &[(Handle, Rights)],
+    ) -> (
+        (Self, alloc::vec::Vec<Handle>),
+        super::smp_fixture::Placement,
+    ) {
+        let context = UserContext::new().expect("proxy process");
+        let placement =
+            super::smp_fixture::Placement::new(context.slot().expect("proxy slot"), cpu);
+        let proxy = Self::from_context(context, abi::version::CURRENT, grants);
+        crate::arch::nudge(cpu);
+        (proxy, placement)
+    }
+
     /// Starts a proxy holding `grants` (kernel handles delegated with the
     /// given rights and `TRANSFER` for kernel grants that name `DUPLICATE`).
     /// Returns the handles in the table of this 1.0 program.
@@ -332,6 +364,25 @@ impl Proxy {
     /// 15 threads ago, which must be gone.
     #[cfg(feature = "proxy-siblings")]
     pub(super) fn sibling(&mut self) -> Sibling {
+        self.start_sibling(|_| ()).0
+    }
+
+    #[cfg(any(
+        feature = "test-smp-files",
+        feature = "test-smp-ipc",
+        feature = "test-udev-negative"
+    ))]
+    pub(super) fn sibling_on_cpu(
+        &mut self,
+        cpu: cpu_state::CpuIndex,
+    ) -> (Sibling, super::smp_fixture::Placement) {
+        let sibling = self.start_sibling(|slot| super::smp_fixture::Placement::new(slot, cpu));
+        crate::arch::nudge(cpu);
+        sibling
+    }
+
+    #[cfg(feature = "proxy-siblings")]
+    fn start_sibling<T>(&mut self, prepare: impl FnOnce(usize) -> T) -> (Sibling, T) {
         let thread = self.create_thread().expect("thread_create");
         self.siblings = self.siblings % (MAILBOXES - 1) + 1;
         let caller = Caller {
@@ -341,17 +392,21 @@ impl Proxy {
         };
         self.write(caller.mailbox, &alloc::vec![0; to_usize(MAILBOX_SIZE)]);
         let slot = self.slot_behind(thread);
+        let prepared = prepare(slot);
 
         let start = start_of(Program::Proxy, [caller.mailbox, 0]);
         let args = self.start_args(thread, &start);
         self.call(syscall::THREAD_START, args)
             .expect("thread_start");
-        Sibling {
-            caller,
-            process: self.context.handle(),
-            thread,
-            slot,
-        }
+        (
+            Sibling {
+                caller,
+                process: self.context.handle(),
+                thread,
+                slot,
+            },
+            prepared,
+        )
     }
 
     /// The scheduler slot of the thread behind `thread`.

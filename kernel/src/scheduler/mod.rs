@@ -12,7 +12,7 @@
 //!   blocking syscall, exit, or the idle loop), holding no lock (S2).
 //! - **CPUs:** a CPU claims the thread that it runs, and no other CPU takes it or
 //!   frees its stack before the last step of the switch away from it (`switch.rs`).
-//!   The other CPUs do not run yet.
+//!   Each secondary CPU runs user threads or its own idle context.
 //! - **The kernel thread:** it is always runnable, so every round-robin cycle
 //!   of the boot CPU reaches it. When it has nothing to do, it runs user threads
 //!   before halting (S3, `idle.rs`).
@@ -53,6 +53,7 @@ pub(crate) use idle::idle_mask;
 pub(crate) use idle::nudge_kernel_thread;
 #[cfg(any(feature = "test-futex", feature = "test-smp-ipc"))]
 pub(crate) use idle::run_ready;
+pub(crate) use idle::secondary_wait;
 pub(crate) use idle::{kernel_wait, wake_one_cpu, work_for_kernel_thread};
 pub(crate) use idle::{kernel_wait_for_disk, work_while_waiting};
 pub(crate) use thread_set::ThreadSet;
@@ -222,6 +223,8 @@ struct Scheduler {
     slots: [Slot; THREADS],
     claims: Claims<THREADS>,
     ports: [PortRanges; OBJECT_CAPACITY],
+    #[cfg(feature = "smp-user-hooks")]
+    placement: [Option<cpu_state::CpuIndex>; USER_THREADS],
 }
 
 impl Scheduler {
@@ -246,6 +249,8 @@ static SCHEDULER: Lock<Scheduler> = Lock::new(
         slots: [FREE; THREADS],
         claims: Claims::new(KERNEL_THREAD),
         ports: [[None; 8]; OBJECT_CAPACITY],
+        #[cfg(feature = "smp-user-hooks")]
+        placement: [None; USER_THREADS],
     },
 );
 
@@ -439,6 +444,22 @@ pub(crate) fn state(slot: usize) -> ThreadState {
         .slots
         .get(slot)
         .map_or(ThreadState::Free, |slot| slot.state)
+}
+
+/// The CPU that claims this slot, including during the switch off its stack.
+#[cfg(feature = "smp-user-hooks")]
+pub(crate) fn claimed_on(slot: usize) -> Option<cpu_state::CpuIndex> {
+    SCHEDULER.lock().claims.holder(slot)
+}
+
+/// Changes a test thread's placement between scheduling scans.
+#[cfg(feature = "smp-user-hooks")]
+pub(crate) fn place_test_thread(slot: usize, cpu: Option<cpu_state::CpuIndex>) {
+    let mut scheduler = SCHEDULER.lock();
+    let Some(target) = scheduler.placement.get_mut(slot) else {
+        panic!("test placement needs a user thread slot");
+    };
+    *target = cpu;
 }
 
 /// A thread that has left its slot.

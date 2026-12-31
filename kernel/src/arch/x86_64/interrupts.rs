@@ -886,6 +886,7 @@ pub(super) fn send_to_self(vector: u8) {
 
 /// Masks the timer, and lets a tick that is pending arrive.
 #[cfg(any(
+    feature = "smp-user-hooks",
     feature = "test-smp-files",
     feature = "test-smp-ipc",
     feature = "test-smp-unmap",

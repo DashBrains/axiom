@@ -13,9 +13,10 @@
 use core::fmt;
 #[cfg(debug_assertions)]
 use core::sync::atomic::AtomicU8;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use abi::Rights;
+use cpu_state::CpuIndex;
 
 use super::hooks;
 use super::proxy::Proxy;
@@ -30,6 +31,38 @@ static EARLY: Lock<()> = Lock::new(LockName::Net, ());
 static LATE: Lock<()> = Lock::new(LockName::Test, ());
 /// A lock with the name of the only one that a handler takes. No handler takes this one.
 static SOURCE: Lock<()> = Lock::new(LockName::InterruptSource, ());
+static ASK: AtomicU64 = AtomicU64::new(0);
+static WAITING: AtomicU64 = AtomicU64::new(0);
+static IN_TICKET: AtomicU64 = AtomicU64::new(0);
+static ORDER: AtomicU64 = AtomicU64::new(0);
+
+fn bit(cpu: CpuIndex) -> u64 {
+    1 << cpu.get()
+}
+
+pub(crate) fn has_work(cpu: CpuIndex) -> bool {
+    ASK.load(Ordering::Acquire) & bit(cpu) != 0
+}
+
+pub(crate) fn run_work(cpu: CpuIndex) {
+    IN_TICKET.fetch_or(bit(cpu), Ordering::Relaxed);
+    {
+        let _lock = LATE.lock();
+        let order = ORDER.load(Ordering::Relaxed);
+        ORDER.store(order * 10 + cpu.get() as u64, Ordering::Relaxed);
+    }
+    IN_TICKET.fetch_and(!bit(cpu), Ordering::Relaxed);
+    ASK.fetch_and(!bit(cpu), Ordering::Release);
+}
+
+pub(crate) fn relaxing() {
+    if IN_TICKET.load(Ordering::Relaxed) != 0 {
+        let cpu = arch::cpu_index();
+        if IN_TICKET.load(Ordering::Relaxed) & bit(cpu) != 0 {
+            WAITING.fetch_or(bit(cpu), Ordering::Release);
+        }
+    }
+}
 
 pub(super) fn run() {
     match read_step("smp-lock") {
@@ -47,9 +80,36 @@ pub(super) fn run() {
         b'c' => arch::testing::take_message_without_owner(),
         b'd' => confirm_with_lock(),
         b'e' => confirm_without_interrupts(),
+        b'f' => ticket_order(),
         other => panic!("no step {other}"),
     }
     println!("test smp-lock: went on");
+}
+
+fn ticket_order() {
+    let first = CpuIndex::new(1).expect("first peer");
+    let second = CpuIndex::new(2).expect("second peer");
+    for _ in 0..1_000 {
+        WAITING.store(0, Ordering::Relaxed);
+        ORDER.store(0, Ordering::Relaxed);
+        let owner = LATE.lock();
+        for cpu in [first, second] {
+            ASK.fetch_or(bit(cpu), Ordering::Release);
+            arch::nudge(cpu);
+            while WAITING.load(Ordering::Acquire) & bit(cpu) == 0 {
+                core::hint::spin_loop();
+            }
+        }
+        drop(owner);
+        {
+            let _again = LATE.lock();
+            assert_eq!(ORDER.load(Ordering::Relaxed), 12);
+        }
+        while ASK.load(Ordering::Acquire) != 0 {
+            core::hint::spin_loop();
+        }
+    }
+    println!("smp-lock: two queued CPUs take the lock first in all 1000 rounds");
 }
 
 fn confirm_with_lock() {

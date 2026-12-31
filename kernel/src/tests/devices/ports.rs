@@ -45,6 +45,64 @@ pub(super) fn run(c: &mut Checks, disks: Disks) {
     assert!(other.settles_as(DeviceState::Free));
 }
 
+pub(super) fn scheduled(c: &mut Checks, first: Place) {
+    use crate::arch::testing;
+    use crate::scheduler::{self, Block, ThreadState};
+    use crate::tests::smp_fixture::{cpu, spin_until};
+
+    let second = Place::find("the second disk with ports", |function| {
+        (function.vendor_id, function.device_id) == (VIRTIO_VENDOR, VIRTIO_BLK_TRANSITIONAL)
+            && function.address != first.address
+    });
+    crate::tests::hooks::warm_up();
+    testing::enable_test_scheduling();
+    let before = snapshot();
+    let root = Root::new();
+    let ((mut driver, handles), placement) =
+        Proxy::on_cpu(cpu(1), &[(root.0, abi::device::ROOT_RIGHTS)]);
+    let list = *handles.first().expect("a device root");
+    drop(handles);
+    let a = drive(&mut driver, list, first);
+    let b = drive(&mut driver, list, second);
+    let [first_port, second_port] = [first, second].map(base);
+    let (mut worker, worker_placement) = driver.sibling_on_cpu(cpu(2));
+    spin_until(|| scheduler::claimed_on(worker.slot) == Some(cpu(2)));
+
+    open(&mut driver, a, u64::from(BAR)).expect("grant the first port from CPU 1");
+    worker.read_ports(first_port, None);
+    assert_eq!(worker.call(syscall::YIELD, [0; 5]), Ok(0));
+    c.check("a running sibling on another CPU sees the port grant")
+        .equals(worker.port_value(), u64::from(read_disk_port(first_port)));
+
+    open(&mut driver, b, u64::from(BAR)).expect("grant the second port from CPU 1");
+    let (input, output) = driver.channel().expect("a channel");
+    worker.read_ports(second_port, Some(first_port));
+    worker.post(syscall::RECEIVE, Proxy::receive_args(input, 1, 0));
+    spin_until(|| {
+        matches!(
+            scheduler::state(worker.slot),
+            ThreadState::Blocked(Block::Message { .. })
+        ) && scheduler::claimed_on(worker.slot).is_none()
+    });
+    super::peer::arm_scheduled_load(cpu(2), driver.space());
+    driver.send(output, b"x", &[]).expect("wake the sibling");
+    crate::arch::nudge(cpu(2));
+    spin_until(super::peer::is_loading);
+    stop(&mut driver, a).expect("withdraw the first port while the sibling loads its root");
+    super::peer::release_scheduled_load();
+    let stopped_on_revoked_port = match driver.end() {
+        UserReturn::Fault(fault) => testing::is_follow_port_fault(fault),
+        UserReturn::Exited(_) | UserReturn::Ended | UserReturn::FaultPortClosed => false,
+    };
+    c.check("a sibling keeps the retained port and faults on the revoked port")
+        .equals(stopped_on_revoked_port, true);
+    drop((driver, worker_placement, placement, root));
+    assert!(first.settles_as(DeviceState::Free));
+    assert!(second.settles_as(DeviceState::Free));
+    c.check("port teardown restores resource counts")
+        .equals(snapshot(), before);
+}
+
 fn snapshot() -> ((crate::tests::Counts, usize), usize) {
     (resources(), grant_count())
 }

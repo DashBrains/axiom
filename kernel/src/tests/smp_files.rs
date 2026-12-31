@@ -14,8 +14,9 @@ use object_arena::ObjectId;
 use super::checks::Checks;
 use super::hooks::{Fillers, has_stopped, is_waiting, resources, settles, warm_up};
 use super::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};
+use super::smp_fixture::{Placement, cpu, spin_until};
 use crate::arch::paging::PageChange;
-use crate::arch::testing::with_timer_stopped;
+use crate::arch::testing::{apic_id, with_timer_stopped};
 use crate::console::{self, shell::ShellTask};
 use crate::filesystem;
 use crate::filesystem::turn::{Target, Turn, owns_disk};
@@ -78,6 +79,10 @@ fn mark(slot: usize) {
 
 #[track_caller]
 fn turns(mut ready: impl FnMut() -> bool) {
+    if parallel() {
+        spin_until(ready);
+        return;
+    }
     for _ in 0..2_000 {
         if ready() {
             return;
@@ -123,6 +128,12 @@ pub(super) fn run() {
     let before = resources();
 
     shared_writes(&mut checks);
+    if parallel() {
+        checks
+            .check("the writers return their file and process resources")
+            .equals(resources(), before);
+        reboot_with_writes(checks);
+    }
     waiting_read(&mut checks);
     append_and_seek(&mut checks);
     marked_write(&mut checks);
@@ -142,6 +153,21 @@ pub(super) fn run() {
     reboot_with_writes(checks);
 }
 
+fn parallel() -> bool {
+    apic_id(cpu(3)).is_some()
+}
+
+fn writers(proxy: &mut Proxy) -> [(super::proxy::Sibling, Option<Placement>); 2] {
+    if parallel() {
+        return [cpu(2), cpu(3)].map(|target| {
+            let (sibling, placement) = proxy.sibling_on_cpu(target);
+            spin_until(|| scheduler::claimed_on(sibling.slot) == Some(target));
+            (sibling, Some(placement))
+        });
+    }
+    [(); 2].map(|()| (proxy.sibling(), None))
+}
+
 fn line(mut number: u32) -> [u8; 8] {
     let mut line = *b"0000000\n";
     for digit in line.iter_mut().rev().skip(1) {
@@ -154,8 +180,7 @@ fn line(mut number: u32) -> [u8; 8] {
 fn shared_writes(c: &mut Checks) {
     let (mut p, root) = proxy();
     let file = p.open(root, "numbered", CREATE | RW).expect("a RAM file");
-    let mut first = p.sibling();
-    let mut second = p.sibling();
+    let [(mut first, _first_place), (mut second, _second_place)] = writers(&mut p);
     let disk = Turn::take(Target::Disk).expect("kernel disk turn");
 
     let other = DATA + user::PAGE_SIZE;
@@ -869,8 +894,7 @@ fn reboot_with_writes(mut c: Checks) -> ! {
     let late_file = p
         .open(root, "disk/hello.txt", RW)
         .expect("open another file");
-    let mut first = p.sibling();
-    let mut late = p.sibling();
+    let [(mut first, _first_place), (mut late, _late_place)] = writers(&mut p);
     let kernel = scheduler::current_slot();
     let late_slot = late.slot;
     p.write(DATA, b"before");

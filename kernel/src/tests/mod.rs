@@ -199,6 +199,7 @@ mod memory;
     feature = "test-shm-negative",
     feature = "test-smp-files",
     feature = "test-smp-holds",
+    feature = "test-smp-ipc",
     feature = "test-threads",
     feature = "test-udev-set",
     feature = "test-timers",
@@ -287,8 +288,12 @@ mod set_client;
 mod shm;
 #[cfg(feature = "test-shm-negative")]
 mod shm_negative;
+#[cfg(feature = "test-smp")]
+mod smp;
 #[cfg(feature = "test-smp-files")]
 pub(crate) mod smp_files;
+#[cfg(feature = "smp-user-hooks")]
+pub(crate) mod smp_fixture;
 #[cfg(feature = "test-smp-holds")]
 pub(crate) mod smp_holds;
 #[cfg(feature = "test-smp-ipc")]
@@ -540,6 +545,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-cpu-start-late") as usize
     + cfg!(feature = "test-cpu-start-no-frame") as usize
     + cfg!(feature = "test-exceptions") as usize
+    + cfg!(feature = "test-smp") as usize
     + cfg!(feature = "test-smp-files") as usize
     + cfg!(feature = "test-smp-holds") as usize
     + cfg!(feature = "test-smp-ipc") as usize
@@ -746,6 +752,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     tickets::run();
     #[cfg(feature = "test-tickets-negative")]
     tickets_negative::run();
+    #[cfg(feature = "test-smp")]
+    smp::run();
     #[cfg(feature = "test-smp-files")]
     smp_files::run();
     #[cfg(feature = "test-smp-holds")]

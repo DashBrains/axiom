@@ -25,6 +25,7 @@ static BEFORE_RETURN: AtomicU8 = AtomicU8::new(0);
 
 static PAUSE: AtomicBool = AtomicBool::new(false);
 static LOADING: AtomicBool = AtomicBool::new(false);
+static SCHEDULED: AtomicU8 = AtomicU8::new(0);
 static TARGET: AtomicU64 = AtomicU64::new(0);
 static REPLIES: AtomicU8 = AtomicU8::new(0);
 
@@ -176,11 +177,48 @@ fn read_ports() -> u8 {
 }
 
 pub(crate) fn loading(cpu: CpuIndex, root: u64) {
-    if cpu == peer() && root == ROOT.load(Ordering::Relaxed) && PAUSE.load(Ordering::Acquire) {
+    if !PAUSE.load(Ordering::Acquire) || root != ROOT.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let scheduled = SCHEDULED.load(Ordering::Relaxed);
+    if scheduled != 0 && usize::from(scheduled) == cpu.get() {
+        assert!(!arch::interrupts_enabled());
+        LOADING.store(true, Ordering::Release);
+        while PAUSE.load(Ordering::Acquire) {
+            arch::paging::answer_confirmation();
+            core::hint::spin_loop();
+        }
+    } else if scheduled == 0 && cpu == peer() {
         LOADING.store(true, Ordering::Release);
         arch::nudge(CpuIndex::BOOT);
         wait_until(|| !PAUSE.load(Ordering::Acquire));
     }
+}
+
+pub(super) fn arm_scheduled_load(cpu: CpuIndex, space: Space) {
+    SCHEDULED.store(
+        u8::try_from(cpu.get()).expect("secondary CPU index"),
+        Ordering::Relaxed,
+    );
+    ROOT.store(space.root, Ordering::Relaxed);
+    TARGET.store(space.root, Ordering::Release);
+    REPLIES.store(0, Ordering::Relaxed);
+    LOADING.store(false, Ordering::Relaxed);
+    PAUSE.store(true, Ordering::Release);
+}
+
+pub(super) fn is_loading() -> bool {
+    LOADING.load(Ordering::Acquire)
+}
+
+pub(super) fn release_scheduled_load() {
+    // The device worker can start its own request before the explicit stop
+    // consumes the withdrawal. Either request must reach the loading CPU.
+    crate::tests::smp_fixture::spin_until(|| REPLIES.load(Ordering::Acquire) != 0);
+    TARGET.store(0, Ordering::Release);
+    SCHEDULED.store(0, Ordering::Relaxed);
+    PAUSE.store(false, Ordering::Release);
 }
 
 pub(crate) fn answer_held(cpu: CpuIndex) -> bool {
@@ -192,8 +230,13 @@ pub(crate) fn answer_held(cpu: CpuIndex) -> bool {
 }
 
 pub(crate) fn answered(cpu: CpuIndex) {
-    if cpu == peer() && TARGET.load(Ordering::Acquire) != 0 {
-        REPLIES.fetch_add(1, Ordering::Relaxed);
+    if TARGET.load(Ordering::Acquire) != 0 {
+        let scheduled = SCHEDULED.load(Ordering::Relaxed);
+        if (scheduled == 0 && cpu == peer())
+            || usize::from(scheduled) == cpu.get() && scheduled != 0
+        {
+            REPLIES.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
