@@ -667,7 +667,7 @@ pub(super) fn run() {
 fn withdraw(address: pci::Address) -> bool {
     let step = with_objects(|arena, _| withdraw_entries(arena, address));
     if let Some(WithdrawalStep::Confirm { space, range }) = step {
-        crate::arch::paging::confirm(range.root);
+        arch::paging::confirm(range.root);
         with_objects(|arena, _| {
             if let Err(error) = address_space::finish_withdrawal(arena, space, range.span) {
                 panic!("register withdrawal lost its address space (D12): {error:?}");
