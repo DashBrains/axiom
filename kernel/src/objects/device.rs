@@ -573,7 +573,7 @@ pub(crate) fn create_serial_interrupt(
         source,
     )?;
     interrupt_entries::assign(source, object);
-    arch::without_interrupts(serial::claim_input);
+    serial::claim_input();
 
     Ok(handle)
 }
@@ -591,7 +591,7 @@ pub(crate) fn read_port(
         return Err(AxiomError::NotFound);
     }
 
-    Ok(arch::without_interrupts(serial::read_input))
+    Ok(serial::read_input())
 }
 
 const fn create_error(error: CreateError) -> AxiomError {
@@ -671,7 +671,7 @@ pub(super) fn close_if_last_handle(arena: &ObjectArena, id: ObjectId) {
             } => {
                 registry::close_interrupt(address, device, id);
             }
-            InterruptTarget::Serial { .. } => arch::without_interrupts(serial::return_input),
+            InterruptTarget::Serial { .. } => serial::return_input(),
         }
     }
 }

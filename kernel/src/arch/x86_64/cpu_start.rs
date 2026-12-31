@@ -530,12 +530,19 @@ fn finish(cpu: CpuIndex, state: u8) -> ! {
                 continue;
             }
         }
-        #[cfg(feature = "test-udev-negative")]
+        #[cfg(any(feature = "test-udev-negative", feature = "test-serial-input"))]
         {
             interrupts::disable();
+            #[cfg(feature = "test-udev-negative")]
             if crate::tests::devices::peer::has_work(cpu) {
                 interrupts::enable();
                 crate::tests::devices::peer::run_work(cpu);
+                continue;
+            }
+            #[cfg(feature = "test-serial-input")]
+            if crate::tests::serial_input::has_work(cpu) {
+                interrupts::enable();
+                crate::tests::serial_input::run_work();
                 continue;
             }
         }
@@ -556,6 +563,11 @@ pub(super) fn ticks(cpu: CpuIndex) -> u64 {
 
 pub(super) fn boot_apic_id() -> u8 {
     row(CpuIndex::BOOT).id.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "test-serial-input")]
+pub(super) fn test_cpu_is_up(cpu: CpuIndex) -> bool {
+    row(cpu).state() == UP
 }
 
 /// A nudge has no payload. Its consumer finds the reason in memory.

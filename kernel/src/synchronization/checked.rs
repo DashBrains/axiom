@@ -47,6 +47,10 @@ const fn bit(name: LockName) -> u32 {
     1 << name as u32
 }
 
+fn interrupt_source(name: LockName) -> bool {
+    name.rank() == LockName::InterruptSource.rank()
+}
+
 /// The place of one lock in the order.
 pub(super) struct Place {
     name: LockName,
@@ -71,7 +75,7 @@ impl Place {
     pub(super) fn check(&self) {
         let cpu = this_cpu();
         let name = self.name;
-        let is_for_handlers = matches!(name, LockName::InterruptSource);
+        let is_for_handlers = interrupt_source(name);
 
         if is_for_handlers && arch::interrupts_enabled() {
             panic!("lock {name:?} asked for with interrupts on (I3)");
@@ -92,7 +96,7 @@ impl Place {
     /// Notes that this CPU has the lock.
     pub(super) fn hold(&self) -> Held {
         this_cpu().held.fetch_or(self.bit, Ordering::Relaxed);
-        Held { bit: self.bit }
+        Held { name: self.name }
     }
 
     #[cfg(any(feature = "user-page-hooks", feature = "device-hooks"))]
@@ -103,16 +107,17 @@ impl Place {
 
 /// Stands for a lock that this CPU holds.
 pub(super) struct Held {
-    bit: u32,
+    name: LockName,
 }
 
 impl Drop for Held {
     /// Interrupts that are on now were on when the lock was released.
     fn drop(&mut self) {
-        if self.bit == bit(LockName::InterruptSource) && arch::interrupts_enabled() {
-            panic!("lock InterruptSource released with interrupts on (I3)");
+        let name = self.name;
+        if interrupt_source(name) && arch::interrupts_enabled() {
+            panic!("lock {name:?} released with interrupts on (I3)");
         }
-        this_cpu().held.fetch_and(!self.bit, Ordering::Relaxed);
+        this_cpu().held.fetch_and(!bit(name), Ordering::Relaxed);
     }
 }
 

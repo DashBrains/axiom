@@ -24,6 +24,7 @@ lock. This record keeps all of that and says how.
 | File turns, open reservations, and the disk turn through restart | Built. The shell keeps the disk turn through CPU halt and reset. |
 | Start of other CPUs, nudges, and the halt for panic and reboot | Built on x86-64. Secondary CPUs idle. The boot CPU runs all scheduled threads. |
 | Confirmation after taking away page access | Built on x86-64 for unmap, protect, device register withdrawal, and direct I/O port grants and withdrawal. The counters and memory-order models are in `cpu-state`. |
+| [COM1 receiver](#serial-receiver-before-secondary-scheduling) | Built on x86-64. Claim, read, return, and transmit status polling can run on any CPU. The boot CPU still takes COM1 interrupts and runs all scheduled threads. |
 | Everything else below, unless a row names other work | Decided here, not built |
 | Run queues for each CPU, and finer locks | Later, with the performance gate, if its measurements ask for them |
 | Affinity, CPU limits, classes, and which wake takes the CPU from a program | Later, with jobs and quotas in the Service boundary stage |
@@ -70,7 +71,7 @@ included. No system call is new, and none changes its arguments or results.
 | Channels, queues, calls, and lists of waiting threads | Console and screen: their locks |
 | Owners and waiting threads of turns | The file system and the disk: the turn |
 | Every change that combines these with a row on the right | The reaper's list, kernel stack slots: small locks that are taken inside a hold |
-| | Data of one CPU, ticks, the input ring, and confirmations: atomics |
+| | Data of one CPU, ticks, and confirmations: atomics. The input ring has atomic indices, a receiver lock for the producer, and an input lock for the consumer. |
 
 The scheduler keeps its own lock because the timer needs it, as [ADR 0048](0048-jobs-and-quotas.md) says.
 No interrupt handler takes the kernel lock. Code that runs after a handler has acknowledged an interrupt
@@ -253,7 +254,7 @@ A CPU takes a lock only if it comes later in this list than every lock it holds.
 | 6 | The kernel heap | |
 | 7 | Scheduler, kernel stack slots, reaper lists, the fault-port ticket counter, locks of test kernels | One at a time |
 | 8 | Input consumer, console, screen | One at a time |
-| 9 | The lock of an interrupt source | Always with interrupts off, and the only one a handler takes from ring 0 |
+| 9 | The COM1 receiver or one MSI-X source | Always with interrupts off. A returning handler can take only a rank-9 source lock. |
 
 A thread that waits for a turn or for a confirmation, parks, switches, or returns to user mode holds none
 of them.
@@ -474,9 +475,8 @@ it in one atomic operation. It nudges that CPU only if this operation changed th
 otherwise chooses again, until the mask is empty. **A wake of *n* threads takes up to *n* idle CPUs in
 this way.** An interrupt handler takes one, because it stores a byte, or a count and then the bit of its
 source (ADR 0061), and does not know who waits. If that makes several threads ready, the CPUs that leave
-pass the nudge on until one finds nothing. The handler needs no lock, because the scheduler checks the
-byte, the count, or the bit as the condition of the wait. A parked thread has no CPU here, so the handler
-looks for none.
+pass the nudge on until one finds nothing. The handler releases its source lock before looking at the
+idle mask. The scheduler checks the byte, the count, or the bit as the condition of the wait.
 
 ### Work for the kernel thread
 
@@ -484,7 +484,8 @@ Only the boot CPU can do it. **Whoever has such work stores it, makes a full fen
 CPU if its bit is set.** The bit stays set, because a clear one would mean that a user thread is ready.
 The sources are the last step of a switch that left a stopped thread, a process or another object that
 goes onto the reaper's list, a device whose reset begins, a turn that is handed to the kernel thread, and
-a kernel wake from another CPU, which sets the wake flag. A device that only waits for a tick is no work.
+a kernel wake from another CPU, which sets the wake flag. Returning COM1 can
+publish console bytes and requests a kernel wake after releasing the receiver. A device that only waits for a tick is no work.
 
 The kernel thread halts in three places. Each follows the steps above with the bit of the boot CPU.
 
@@ -807,33 +808,43 @@ and no device is reset. On one CPU no `write` is under way when the kernel threa
 
 ### Serial receiver before secondary scheduling
 
-Today only the boot CPU runs programs and handles COM1. Step 6 must meet all
-four conditions before a secondary CPU runs any thread:
+The boot CPU still runs programs and takes COM1 interrupts. One rank-9 lock
+serializes all live receiver transactions, wherever they run. Every holder masks
+local interrupts. The interrupt handler takes only the receiver lock and releases
+it before waking either executor or scheduler. The receiver holds end after a
+bounded drain, a pulse, or a register read. Transmit polling releases the
+receiver between polls.
 
-1. Serialize receiver ownership and the serial source on every CPU that can
-   claim, close, or handle it. Reset the delivery count and clear its wait-set
-   bit as one epoch change with respect to delivery. A delivery after that
-   change must increment the new count and leave the bit set. A handler may
-   use an IRQ-safe rank-9 source lock only if every task holder masks local
-   interrupts and the handler takes no other lock. Update I3 and D13 for the
-   chosen IRQ path.
-2. Keep one producer of the console input ring. The return drain and COM1
-   handler may never advance its head concurrently. Route the drain to the
-   boot CPU or serialize both producers before they read and publish bytes.
-3. Make a UART line-status read and the preservation of its errors indivisible
-   with respect to claim, return, and the receiver data read. Otherwise output
-   can lose an error, attach it to the preceding byte, or give it to a later
-   owner. Keep the status, data, interrupt-enable register, and saved errors
-   in the same receiver transaction. Panic output must stay lock-free, even
-   when a stopped peer held the receiver lock.
-4. Serialize the interrupt-enable pulse on return with the handler and the
-   receive drain. After the drain publishes bytes to the console ring, wake
-   the kernel executor and one idle scheduler CPU. A console reader must see
-   input without waiting for the next tick or another receive edge.
+Routing all receiver work to the boot CPU would preserve a single producer. It
+would need a mailbox and a reply for a synchronous claim, read, or close. A
+caller holds the kernel lock during those operations, so deferring them would
+also change when a handoff takes effect. The source lock keeps the current
+handoff in its object hold and reuses the lock order used for MSI-X.
+
+1. Claim changes the owner, resets the delivery count and its acknowledgment,
+   and clears the wait-set bit in one receiver hold. COM1 delivery increments
+   the count and sets the bit in the same lock. A byte waiting at claim raises
+   the count and bit for the new owner. The scheduler reads the published count
+   and bit without taking the receiver lock.
+2. Boot, the COM1 handler, and return publish console bytes under the same
+   receiver lock. The ring advances its head for one producer at a time.
+3. Line-status reads during output, including a returning kernel breakpoint,
+   save errors under the receiver lock. The driver reads status and data and
+   takes the saved errors in one hold. Return discards the old driver's saved
+   errors. Panic output can poll the UART directly after stopping its peers.
+4. Return drains up to 32 bytes and pulses the receive interrupt enable if
+   data is still ready. The handler checks ownership, drains, and rearms under
+   that same lock. After return publishes bytes, it releases the receiver and
+   wakes the kernel executor and one idle scheduler CPU. A blocked reader can
+   run without a tick or another receive edge.
+
+The `serial-input` case uses secondary idle stacks for the handoff and output
+races. Its last boot stops a CPU that holds the receiver and checks the panic
+report. The `udev-negative` case exercises the mediated interface from ring 3.
 
 ### Buffered console input
 
-The boot CPU produces the buffered bytes without the input consumer lock (C1).
+The receiver lock serializes production without taking the input consumer lock (C1).
 One reader takes bytes at a time under that lock. The program's claim on the
 buffered input uses the object hold and the input consumer lock. The kernel's
 shell looks at that claim under the input consumer lock each time it takes a
@@ -954,7 +965,7 @@ These [invariants](../invariants.md) change with the step that makes them untrue
 | I2 | Bring-up of the other CPUs after the final IDT |
 | I5, C6 | A panic and a restart halt the others first |
 | I7, S2, S4 | The claim and the last step. A mark looks at every return to user mode. |
-| C1 | Input from the boot CPU's handler, one consumer at a time, and who owns a byte (built) |
+| C1, C2, D13 | One COM1 receiver transaction, a serial producer for the ring, and wake after a return drain (built) |
 | G4 | Confirmation after the last group and without a lock, not in the hold |
 | U4 | Ports open only at the return to user mode. The call that closes the last device handle confirms port withdrawal before returning. |
 | U7, U8 | Copies of memory that changes, and faults on old translations (built) |
