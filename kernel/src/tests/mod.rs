@@ -103,7 +103,7 @@ mod device_reset;
     feature = "test-udev-set",
     feature = "test-udev-stop"
 ))]
-mod devices;
+pub(crate) mod devices;
 #[cfg(feature = "test-dns")]
 mod dns;
 #[cfg(feature = "test-edit")]

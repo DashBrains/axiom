@@ -538,6 +538,24 @@ fn finish(cpu: CpuIndex, state: u8) -> ! {
     }
 
     loop {
+        #[cfg(feature = "test-smp-unmap")]
+        {
+            interrupts::disable();
+            if crate::tests::smp_unmap::confirmation::has_work(cpu) {
+                interrupts::enable();
+                crate::tests::smp_unmap::confirmation::run_work(cpu);
+                continue;
+            }
+        }
+        #[cfg(feature = "test-udev-negative")]
+        {
+            interrupts::disable();
+            if crate::tests::devices::peer::has_work(cpu) {
+                interrupts::enable();
+                crate::tests::devices::peer::run_work(cpu);
+                continue;
+            }
+        }
         interrupts::enable_and_hlt();
         #[cfg(feature = "test-cpu-start")]
         testing::after_idle();
@@ -547,6 +565,10 @@ fn finish(cpu: CpuIndex, state: u8) -> ! {
 /// Counts a local APIC tick without advancing the system clock.
 pub(super) fn count_tick(cpu: CpuIndex) {
     row(cpu).ticks.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(super) fn ticks(cpu: CpuIndex) -> u64 {
+    row(cpu).ticks.load(Ordering::Relaxed)
 }
 
 pub(super) fn boot_apic_id() -> u8 {

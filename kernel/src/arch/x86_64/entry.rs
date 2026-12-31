@@ -708,6 +708,7 @@ extern "sysv64" fn before_user(frame: &mut Frame) {
     #[cfg(feature = "test-exceptions")]
     super::testing::exceptions::before_look(frame);
 
+    scheduler::restore_ports_for_return();
     scheduler::stop_if_marked();
 
     #[cfg(feature = "test-exceptions")]

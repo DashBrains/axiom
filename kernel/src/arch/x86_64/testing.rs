@@ -93,6 +93,16 @@ pub(crate) fn with_timer_stopped<R>(work: impl FnOnce() -> R) -> R {
     result
 }
 
+#[cfg(feature = "test-smp-unmap")]
+pub(crate) fn stop_test_timer() {
+    super::interrupts::stop_timer();
+}
+
+#[cfg(feature = "test-smp-unmap")]
+pub(crate) fn resume_test_timer() {
+    super::interrupts::resume_timer();
+}
+
 /// Address outside the user window for buffer and ELF validation cases.
 #[cfg(any(
     feature = "test-clock",
@@ -247,15 +257,8 @@ pub(crate) fn shared_bitmap_byte() -> [u8; 2] {
 
 #[cfg(feature = "test-udev-restart")]
 pub(crate) fn load_reboot_bitmap(range: super::PortRange) {
-    // SAFETY: reboot has halted the other CPUs and masked interrupts.
-    // The shell runs on the boot CPU with no grants in the bitmap.
-    unsafe {
-        super::replace_ports(
-            super::cpu_index(),
-            core::iter::empty(),
-            core::iter::once(range),
-        )
-    };
+    let ranges = core::array::from_fn(|index| (index == 0).then_some(range));
+    super::restore_ports(super::cpu_index(), ranges);
 }
 
 #[cfg(feature = "test-udev-negative")]
@@ -272,6 +275,9 @@ pub(crate) fn serial_ready() -> bool {
 pub(crate) fn serial_error() {
     super::serial::keep_test_errors();
 }
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) use super::gdt::test_port_open;
 
 #[cfg(feature = "test-udev-negative")]
 pub(crate) fn read_disk_port(port: u16) -> u32 {
@@ -297,9 +303,13 @@ pub(crate) fn serial_claim_fixture(byte: Option<u8>) {
 }
 
 #[cfg(feature = "test-udev-negative")]
-pub(crate) fn serial_rearm_fixture(byte: u8) {
-    let queued = u16::from_le_bytes([byte, 1]);
-    super::serial::TEST_REARM.store(queued, core::sync::atomic::Ordering::Relaxed);
+pub(crate) fn serial_rearm_fixture(first: u8, second: u8) {
+    super::without_interrupts(|| {
+        assert!(super::serial::test_receive_irq_enabled());
+        super::serial::queue_loopback_byte(first);
+        super::serial::queue_loopback_byte(second);
+        super::serial::TEST_REARM.store(true, core::sync::atomic::Ordering::Relaxed);
+    });
 }
 
 #[cfg(feature = "test-udev-negative")]
@@ -308,8 +318,8 @@ pub(crate) fn serial_restore_irq() {
 }
 
 #[cfg(feature = "test-udev-negative")]
-pub(crate) fn serial_irq_enabled() -> bool {
-    super::without_interrupts(super::serial::test_receive_irq_enabled)
+pub(crate) fn serial_rearmed() -> bool {
+    super::without_interrupts(super::serial::test_receive_rearmed)
 }
 
 #[cfg(feature = "test-udev-negative")]

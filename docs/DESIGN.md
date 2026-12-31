@@ -900,9 +900,10 @@ Axiom begins with a small collection of explicit scheduling classes.
 
 The x86-64 kernel starts up to eight CPUs. Secondary CPUs use their own stacks, page-table
 root records and local timers, then idle. The boot CPU runs all scheduled threads and advances
-the clock. Scheduling user threads on other CPUs and CPU affinity are future work. The
-design also covers user memory copies, page-table changes, process teardown, file turns,
-and console input with several CPUs. NUMA awareness and priority inheritance are goals
+the clock. Scheduling user threads on other CPUs and CPU affinity are future work. A CPU
+that can use a changed address space confirms that it dropped the old translations
+before frames can be reused or new access can be given. A CPU can answer a nudge,
+a timer tick, or a ticket-lock wait without taking a lock. NUMA awareness and priority inheritance are goals
 without a planned release. Axiom promises no hard real-time guarantee before one is proven.
 
 The kernel starts with one lock around its shared state. That lock is never
@@ -1033,7 +1034,10 @@ The kernel owns page tables, faults, and copy-on-write. Each x86-64 space
 can use up to 515 private page tables, including its root. Shared kernel
 tables have no charge against a space. An unmap keeps empty tables until
 teardown. Each teardown hold frees at most 32 tables and bounds how many
-empty entries can be examined between frees. User-space pagers
+empty entries can be examined between frees. A removal pass sends one confirmation
+after its last changed group. The caller reloads the target root if it still
+has it loaded and another CPU changed entries. The kernel waits for replies
+with interrupts enabled and releases the mark on the range afterward. User-space pagers
 supply the content of file-backed memory, so a filesystem service can serve a
 mapped file.
 
@@ -1274,6 +1278,8 @@ The kernel provides controlled mechanisms for:
   owner.
 - Granting a device's own I/O ports on x86-64. The kernel opens each checked
   BAR only for its running driver, through the CPU's I/O permission bitmap.
+  The grant or withdrawal waits for confirmation from CPUs that can use the
+  driver's address space. The last device close confirms withdrawal before returning.
   Shared or dangerous ports require a mediated kernel call.
 
 The kernel can assign a device today, map its registers for the driver, deliver

@@ -20,7 +20,7 @@ also fixes the exit record and the error `AuditUnavailable`.
 | The [x86-64 entry](#the-x86-64-entry) with rules E1 to E12, including the per-CPU `syscall` entry, without the request of `fault_stop` and the work on ports | Decided here and built. The cases `exceptions`, `tickets`, `tickets-negative`, `cpu-start`, and `cpu-start-late` check it. |
 | Fault ports for native threads and processes, reports, tickets, and the readable and closed conditions | Built on x86-64 in ABI 1.22. |
 | Address spaces with their own bounds and table charge | Built for x86-64 test kernels. The native ABI still uses its 1 GiB window. |
-| Foreign processes with `int 0x80` and `syscall`, start reports, and answer 3 | Built on x86-64 in ABI 1.24. Native `syscall` reports class 3 at the instruction address. |
+| Foreign processes with `int 0x80` and `syscall`, start reports, and answer 3 | Built on x86-64 in ABI 1.24. Native `syscall` reports class 3 naming its two opcode bytes. |
 | Foreign memory copies and stop requests | Decided here. The [order of work](#order-of-work) has the remaining steps. |
 | `process_exit_info` | Built in ABI 1.20 with [ADR 0063](0063-delegated-process-control.md). |
 | Fault ports for jobs, causes 4 and 5, the policy for foreign execution. Guards on ports and bindings, `Revoked` | Later, with jobs and quotas ([ADR 0048](0048-jobs-and-quotas.md)), and with revocation domains ([ADR 0049](0049-revocation-domains.md)) |

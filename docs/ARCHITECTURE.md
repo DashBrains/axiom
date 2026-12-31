@@ -64,6 +64,12 @@ names the kernel interface version the program was built for. The image packer
 and the loader read it with the same parser and refuse a version they do not
 serve. [Kernel ABI version](adr/0044-kernel-abi-version-and-entry-library.md)
 
+On x86-64, a pass that removes access asks the CPUs that have or are loading
+the target root to drop their translations. The caller reloads its own root if
+it still has the target loaded and another CPU removed any group. The range
+stays marked and its frames stay owned until all replies arrive. Device register withdrawal uses
+the same confirmation before reset. [Several CPUs](adr/0062-several-cpus.md#taking-access-away)
+
 The scheduler runs up to 32 user threads, 16 of them in one process, and a kernel
 thread that runs the cooperative executor and idle
 loop. The 100 Hz local APIC timer preempts only ring 3. Blocking kernel paths switch
@@ -103,9 +109,8 @@ failed NMI sends for up to 10 seconds. Once it has sent every needed NMI, it can
 assigned devices and reset even if a peer never acknowledges. See [Invariant I5](invariants.md).
 The crate `cpu-state` has the claims of threads, the mask of idle CPUs, and the page tables that each CPU
 uses or is about to use. The kernel looks at the last ones before it frees the page tables of a program.
-The crate also has the counters with which a CPU will ask others to drop old translations. Nothing but its
-tests uses those yet. A page-table entry changes in one atomic operation, because the page walker of another
-CPU can set bits in it meanwhile.
+The crate also has the request and reply counters for access removal. A page-table entry changes
+in one atomic operation, because the page walker of another CPU can set bits in it meanwhile.
 [Several CPUs behind one kernel lock](adr/0062-several-cpus.md) has the design for more CPUs and
 names what is built. A thread that has to stop adds nothing in a later hold of its call, and an ended process
 gets no thread. [Invariants I4, I7, S4, and U9](invariants.md) have the present rules.
@@ -437,8 +442,11 @@ an end, and `process_exit_info` reads the report after settlement.
 
 ABI 1.23 adds `device_ports` and `port_read`. On x86-64, a running PCI driver
 can open up to eight I/O BARs. The CPU checks access through its TSS bitmap.
-A change of process replaces the open ranges and device teardown closes the
-device's ranges before reset. A mediated serial input grant lets one process
+A switch closes the CPU's port bitmap. The return to user mode restores ranges
+from the scheduler's copy. Grants and withdrawals confirm with any CPU that
+can use the driver's root. The call that closes the last device handle waits
+for those confirmations. Device reset waits for withdrawal as well.
+A mediated serial input grant lets one process
 own the receiver through an interrupt handle and read bytes with `port_read`.
 The kernel keeps output and takes input back when that interrupt closes. The
 serial grant is available in test images only.

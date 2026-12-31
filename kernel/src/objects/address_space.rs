@@ -7,7 +7,7 @@
 //! 1. **Prepare**, in one hold of `OBJECTS`: check the whole range, take what
 //!    the change needs, and mark the range. A refusal has no effect.
 //! 2. **Change the page tables**, at most [`CHANGE_GROUP`] entries in a hold.
-//!    Protect and unmap also make every CPU forget the old translations.
+//!    Protect and unmap confirm the removal pass after releasing the lock.
 //!    Protect first takes the lost access away in the whole range, and only then
 //!    gives the new one, so no part of the range is writable while another is
 //!    executable.
@@ -28,6 +28,7 @@
 
 use abi::memory::Permissions;
 use abi::{AxiomError, user};
+use cpu_state::RootOn;
 use mapping_table::{Afterward, Mapping, MappingTable, Placement, Refusal, Region, Span, Usage};
 use object_arena::ObjectId;
 
@@ -74,6 +75,11 @@ pub(crate) struct AddressSpace {
 }
 
 impl AddressSpace {
+    /// May still be loaded after the address space has ended.
+    pub(super) const fn resident_root(&self) -> Option<u64> {
+        self.root
+    }
+
     pub(crate) const fn root(&self) -> u64 {
         match self.root {
             Some(root) => root,
@@ -534,6 +540,7 @@ enum Pass {
 /// A prepared change of a marked range. It owns a reference to the address
 /// space until [`complete`](Self::complete) returns.
 #[must_use = "the range stays marked until the change is complete"]
+#[cfg_attr(feature = "test-smp-unmap", derive(Clone))]
 #[derive(Debug)]
 pub(crate) struct Change {
     space: ObjectId,
@@ -571,11 +578,14 @@ impl Change {
     }
 
     fn run(&mut self, pause: impl Fn()) -> Result<(), AxiomError> {
-        while let Some(part) = self.next_part() {
-            self.change_entries(part)?;
-            if self.next_part().is_some() {
-                pause();
-            }
+        self.change_pass(&pause)?;
+        if self.pass == Pass::Take
+            && let ChangeKind::Protect { gives: true, .. } = self.kind
+        {
+            self.pass = Pass::Give;
+            self.done = 0;
+            pause();
+            self.change_pass(&pause)?;
         }
 
         if matches!(self.kind, ChangeKind::Unmap(_)) {
@@ -612,6 +622,39 @@ impl Change {
         })
     }
 
+    /// A removal pass can jump gaps. Keep its target root until the last
+    /// changed group, even if the next hold finds an ended address space.
+    fn change_pass(&mut self, pause: impl Fn()) -> Result<(), AxiomError> {
+        let mut removed_from = None;
+        let mut removed_on = 0;
+        let result = loop {
+            let Some(part) = self.next_part() else {
+                break Ok(());
+            };
+            #[cfg(feature = "test-smp-unmap")]
+            let group = crate::tests::smp_unmap::confirmation::remote_group(self, part)
+                .unwrap_or_else(|| self.change_entries(part));
+            #[cfg(not(feature = "test-smp-unmap"))]
+            let group = self.change_entries(part);
+            let (end, removed) = match group {
+                Ok(group) => group,
+                Err(error) => break Err(error),
+            };
+            self.done = end - self.span.start();
+            if let Some(RootOn { root, cpu }) = removed {
+                removed_from = Some(root);
+                removed_on |= 1 << cpu.get();
+            }
+            if self.next_part().is_some() {
+                pause();
+            }
+        };
+        if let Some(root) = removed_from {
+            crate::arch::paging::confirm_removal(root, removed_on);
+        }
+        result
+    }
+
     /// Whether the program can read nothing in the range afterward.
     const fn takes_reading(&self) -> bool {
         match self.kind {
@@ -636,8 +679,9 @@ impl Change {
         Span::new(self.span.start() + self.done, next_group(left))
     }
 
-    fn change_entries(&mut self, part: Span) -> Result<(), AxiomError> {
-        let end = with_objects(|arena, _| -> Result<_, AxiomError> {
+    /// Returns the end of this group and the root and CPU of a removal.
+    pub(crate) fn change_entries(&self, part: Span) -> Result<(u64, Option<RootOn>), AxiomError> {
+        with_objects(|arena, _| -> Result<_, AxiomError> {
             let space = arena
                 .get(self.space)
                 .map_err(arena_error)?
@@ -649,7 +693,7 @@ impl Change {
             };
             let part = if let Some(permissions) = taking {
                 let Some(group) = self.removal_group(space, permissions) else {
-                    return Ok(self.span.end());
+                    return Ok((self.span.end(), None));
                 };
                 group
             } else {
@@ -676,36 +720,31 @@ impl Change {
                         source,
                         kind: page,
                     })
+                    .map(|()| false)
                 }
-                ChangeKind::Map { page: None, .. } => Ok(()),
+                ChangeKind::Map { page: None, .. } => Ok(false),
                 ChangeKind::Protect { permissions, .. } => {
+                    let mut revoked = false;
                     for (span, mapping) in space.mappings().changing_mappings(part) {
                         let part = ProtectPart {
                             range: UserRange { span, ..range },
                             pass: self.pass,
                             permissions,
                         };
-                        if let Err(error) = protect_part(arena, part, &mapping)? {
-                            entries_differ(error);
-                        }
+                        revoked |= protect_part(arena, part, &mapping)?
+                            .unwrap_or_else(|error| entries_differ(error));
                     }
-                    Ok(())
+                    Ok(revoked)
                 }
                 ChangeKind::Unmap(_) => memory::unmap_user_range(range),
             };
-            if let Err(error) = changed {
-                entries_differ(error);
-            }
-            Ok(part.end())
-        })?;
-
-        self.done = end - self.span.start();
-        let is_protect = matches!(self.kind, ChangeKind::Protect { .. });
-        if is_protect && self.pass == Pass::Take && self.done == self.span.length() {
-            self.pass = Pass::Give;
-            self.done = 0;
-        }
-        Ok(())
+            let revoked = changed.unwrap_or_else(|error| entries_differ(error));
+            let removed = revoked.then(|| RootOn {
+                cpu: crate::arch::cpu_index(),
+                root: range.root,
+            });
+            Ok((part.end(), removed))
+        })
     }
 
     /// Finds the next contiguous group of pages that lose access. Pages
@@ -757,7 +796,7 @@ fn protect_part(
     arena: &ObjectArena,
     part: ProtectPart,
     mapping: &Mapping<ObjectId>,
-) -> Result<Result<(), MemoryError>, AxiomError> {
+) -> Result<Result<bool, MemoryError>, AxiomError> {
     let ProtectPart {
         range,
         pass,
@@ -767,24 +806,25 @@ fn protect_part(
     let kept = UserPage::new(common(old, permissions));
     if pass == Pass::Take {
         return Ok(match (UserPage::new(old), kept) {
-            (None, _) => Ok(()),
+            (None, _) => Ok(false),
             (Some(_), None) => memory::unmap_user_range(range),
             (Some(_), Some(kind)) => memory::take_user_access(range, kind),
         });
     }
 
     let Some(kind) = UserPage::new(permissions) else {
-        return Ok(Ok(()));
+        return Ok(Ok(false));
     };
     let new = UserMapping {
         range,
         source: shown(arena, (mapping.object, mapping.offset), range.span.length())?,
         kind,
     };
-    Ok(match kept {
+    let changed = match kept {
         None => memory::map_user_range(new),
         Some(_) => memory::give_user_access(new),
-    })
+    };
+    Ok(changed.map(|()| false))
 }
 
 /// What `length` bytes of `object` from `offset` show. The range was checked when
@@ -806,6 +846,7 @@ fn shown(
 pub(crate) struct Withdrawn {
     span: Span,
     done: u64,
+    removed_from: Option<u64>,
 }
 
 /// What a step of [`withdraw`] leaves to do.
@@ -813,6 +854,8 @@ pub(crate) struct Withdrawn {
 pub(crate) enum WithdrawalStep {
     /// The next step goes on with this range, or looks for one.
     Next(Option<Withdrawn>),
+    /// The range stays marked while the kernel thread confirms the removal.
+    Confirm { space: ObjectId, range: UserRange },
     /// The reset can proceed because there are no register mappings or no live threads.
     Done,
 }
@@ -831,7 +874,8 @@ pub(crate) enum WithdrawalStep {
 ///
 /// `InvalidHandle` or `WrongKind` if the address space or a mapped object is
 /// stale or has the wrong kind. This breaks D12 while the driver has live
-/// threads. An ended address space returns `Next(current)`.
+/// threads. An ended address space confirms any changed prefix before it
+/// waits for the last thread to stop.
 pub(super) fn withdraw(
     arena: &mut ObjectArena,
     (space, device): (ObjectId, ObjectId),
@@ -840,12 +884,29 @@ pub(super) fn withdraw(
     match space_mut(arena, space) {
         // An ended driver can still have a thread on a CPU. Wait for its last
         // thread to stop, after which the device needs no withdrawal.
-        Err(AxiomError::NotFound) => return Ok(WithdrawalStep::Next(current)),
+        Err(AxiomError::NotFound) => {
+            let step = match current {
+                Some(Withdrawn {
+                    span,
+                    removed_from: Some(root),
+                    ..
+                }) => WithdrawalStep::Confirm {
+                    space,
+                    range: UserRange { root, span },
+                },
+                _ => WithdrawalStep::Next(None),
+            };
+            return Ok(step);
+        }
         Err(error) => return Err(error),
         Ok(_) => {}
     }
 
-    let Withdrawn { span, done } = match current {
+    let Withdrawn {
+        span,
+        done,
+        mut removed_from,
+    } = match current {
         Some(current) => current,
         None => match next_registers(arena, space, device)? {
             Registers::None => return Ok(WithdrawalStep::Done),
@@ -855,24 +916,54 @@ pub(super) fn withdraw(
                 if let Err(refusal) = begun {
                     panic!("a whole range that no change has cannot be taken (D12): {refusal:?}");
                 }
-                Withdrawn { span, done: 0 }
+                Withdrawn {
+                    span,
+                    done: 0,
+                    removed_from: None,
+                }
             }
         },
     };
 
     let root = space_mut(arena, space)?.root();
     let length = next_group(span.length() - done);
-    if let Some(part) = Span::new(span.start() + done, length)
-        && let Err(error) = memory::unmap_user_range(UserRange { root, span: part })
-    {
-        entries_differ(error);
+    if let Some(part) = Span::new(span.start() + done, length) {
+        let changed = memory::unmap_user_range(UserRange { root, span: part })
+            .unwrap_or_else(|error| entries_differ(error));
+        if changed {
+            removed_from = Some(root);
+        }
     }
     let done = done + length;
     if done < span.length() {
-        return Ok(WithdrawalStep::Next(Some(Withdrawn { span, done })));
+        return Ok(WithdrawalStep::Next(Some(Withdrawn {
+            span,
+            done,
+            removed_from,
+        })));
     }
 
-    let place_in = space_mut(arena, space)?;
+    if let Some(root) = removed_from {
+        return Ok(WithdrawalStep::Confirm {
+            space,
+            range: UserRange { root, span },
+        });
+    }
+    finish_withdrawal(arena, space, span)?;
+    Ok(WithdrawalStep::Next(None))
+}
+
+/// Makes a withdrawn range a reservation after its old entries are gone.
+/// An ended space leaves the range and its reference to the reaper.
+pub(super) fn finish_withdrawal(
+    arena: &mut ObjectArena,
+    space: ObjectId,
+    span: Span,
+) -> Result<(), AxiomError> {
+    let place_in = match space_mut(arena, space) {
+        Err(AxiomError::NotFound) => return Ok(()),
+        other => other?,
+    };
     let object = place_in.mappings.take_object(span);
     place_in.mappings.finish_unmap(span, Afterward::Reserved);
     // No thread waits for a word there, because a register is none (D12).
@@ -881,7 +972,7 @@ pub(super) fn withdraw(
         // An object with registers holds nothing, so there is no more to destroy.
         drop_reference(arena, object);
     }
-    Ok(WithdrawalStep::Next(None))
+    Ok(())
 }
 
 /// The registers of a device in an address space.

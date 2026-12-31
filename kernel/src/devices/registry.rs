@@ -152,6 +152,8 @@ pub(crate) struct Withdrawal {
     /// This is no reference, and the process can be gone.
     pub driver: ObjectId,
     pub current: Option<Withdrawn>,
+    /// The old port bitmap can be in use until this root is confirmed.
+    pub port_root: Option<core::num::NonZeroU64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -532,6 +534,7 @@ impl Entry {
                     object: assignment.object,
                     driver,
                     current: None,
+                    port_root: None,
                 });
                 #[cfg(feature = "device-hooks")]
                 hooks::note(hooks::Event::Closed);

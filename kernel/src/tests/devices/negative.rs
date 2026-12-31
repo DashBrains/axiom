@@ -98,6 +98,10 @@ pub(in crate::tests) fn run() {
         ("nor do parts of the registers", registers::in_parts),
         ("nor do registers after a stop", registers::after_a_stop),
         ("nor does a stop beside a change", registers::beside_changes),
+        (
+            "nor does an ended driver after a stop",
+            registers::ended_withdrawal,
+        ),
         ("nor does a stop without memory", registers::without_memory),
         ("nor does device_pin", pin_rows::refusals),
         ("nor do its waits", pin_rows::waiting),

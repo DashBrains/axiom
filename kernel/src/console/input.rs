@@ -49,10 +49,19 @@ impl Drop for InputClaim {
 /// driver returns the serial receiver. The boot CPU runs it with interrupts
 /// masked. It takes no lock and allocates nothing.
 pub(crate) fn receive_interrupt() {
+    drain_receiver(BYTES_PER_INTERRUPT);
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn receive_one_for_test() {
+    drain_receiver(1);
+}
+
+fn drain_receiver(limit: usize) {
     // SAFETY: reading the receive and line-status registers touches no
     // memory and does not disturb a writer holding the console lock.
     let mut port = unsafe { SerialPort::unlocked() };
-    for _ in 0..BYTES_PER_INTERRUPT {
+    for _ in 0..limit {
         let Some(byte) = port.try_read_byte() else {
             break;
         };

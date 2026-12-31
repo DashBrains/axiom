@@ -1,14 +1,19 @@
 //! Real port instructions from ring 3, with the two transitional test disks.
 
+use core::sync::atomic::{AtomicU8, Ordering};
+
 use abi::device::{DeviceState, RIGHTS};
 use abi::{AxiomError, Handle, Rights, syscall};
 use pci::Register;
 
 use super::negative::{REFUSED_HANDLES, refused_handles};
-use super::{Disks, Place, Root, VIRTIO_BLK_TRANSITIONAL, assign, drive, share, stop, wait};
+use super::{
+    Disks, Hooked, Place, Root, VIRTIO_BLK_TRANSITIONAL, assign, drive, share, stop, wait,
+};
 use crate::arch::testing::{bitmap_layout, read_disk_port, shared_bitmap_byte, with_timer_stopped};
 use crate::devices::block::VIRTIO_VENDOR;
 use crate::devices::registry;
+use crate::devices::reset::hooks::{Event, HOLD, take_events};
 use crate::objects::ports::grant_count;
 use crate::process::UserReturn;
 use crate::tests::checks::Checks;
@@ -35,6 +40,8 @@ pub(super) fn run(c: &mut Checks, disks: Disks) {
     protection(c, disks.transitional, other);
     assert!(disks.transitional.settles_as(DeviceState::Free));
     withdrawal(c, disks.transitional, other);
+    assert!(disks.transitional.settles_as(DeviceState::Free));
+    peer_transitions(c, disks.transitional, other);
     assert!(other.settles_as(DeviceState::Free));
 }
 
@@ -81,7 +88,7 @@ fn refusals(c: &mut Checks, disks: Disks) {
         [4, 6, 0x100].map(|bar| open(&mut p, device, bar)),
         [Err(AxiomError::NotFound); 3],
     );
-    let hidden = super::Hooked::on(&registry::HIDE_FIRMWARE_PORTS);
+    let hidden = Hooked::on(&registry::HIDE_FIRMWARE_PORTS);
     c.check("the real I/O BAR is unsupported without the firmware's port blocks")
         .equals(
             open(&mut p, device, u64::from(BAR)),
@@ -279,6 +286,98 @@ fn withdrawal(c: &mut Checks, first: Place, second: Place) {
         .equals(is_gp(driver.end()), true);
     c.check("a stopped loop leaves no port range")
         .equals(grant_count(), 0);
+}
+
+const WATCH_CLOSE: u8 = 1;
+const CLOSED_IN_HOLD: u8 = 2;
+const OPEN_IN_HOLD: u8 = 3;
+static CLOSE_BITMAP: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) fn record_last_close_bitmap() {
+    if CLOSE_BITMAP.load(Ordering::Relaxed) == WATCH_CLOSE {
+        let state = if crate::arch::ports_enabled(crate::arch::cpu_index()) {
+            OPEN_IN_HOLD
+        } else {
+            CLOSED_IN_HOLD
+        };
+        CLOSE_BITMAP.store(state, Ordering::Relaxed);
+    }
+}
+
+fn peer_transitions(c: &mut Checks, first: Place, second: Place) {
+    crate::console::println!("udev-negative: confirming direct ports on a secondary CPU");
+    let root = Root::new();
+    last_close(c, &root, second);
+    assert!(second.settles_as(DeviceState::Free));
+
+    let (mut p, list) = root.program();
+    let first_device = drive(&mut p, list, first);
+    let second_device = drive(&mut p, list, second);
+    let process = crate::process::object_id(p.process()).expect("driver");
+    let space = p.space();
+    let ranges = [base(first), base(second)];
+
+    let peer = super::peer::Peer::new();
+    peer.load(space);
+    assert_eq!(peer.query(ranges, None), 0);
+    peer.watch(space);
+    open(&mut p, first_device, u64::from(BAR)).expect("open a port");
+    peer.expect_reply();
+    c.check("the secondary can load the grant when the call returns")
+        .equals(peer.query(ranges, Some(process)), 1);
+
+    peer.watch(space);
+    open(&mut p, second_device, u64::from(BAR)).expect("open the second port");
+    peer.expect_reply();
+    assert_eq!(peer.query(ranges, Some(process)), 3);
+
+    peer.load_paused(space);
+    let held = Hooked::on(&HOLD);
+    peer.watch(space);
+    stop(&mut p, first_device).expect("stop while the peer is loading the root");
+    peer.expect_reply();
+    drop(held);
+    c.check("the loading peer has no enabled bitmap before its return")
+        .equals(peer.finish_load(), 0);
+    c.check("its return opens only the device that the driver still owns")
+        .equals(peer.query(ranges, Some(process)), 2);
+
+    assert!(first.settles_as(DeviceState::Free));
+    let held = Hooked::on(&HOLD);
+    take_events();
+    peer.watch(space);
+    p.close(second_device).expect("last device handle");
+    peer.expect_reply();
+    c.check("the last close confirms the peer bitmap before reset")
+        .equals(
+            (peer.query(ranges, None), take_events()),
+            (0, Event::Closed as u64),
+        );
+    drop(held);
+    drop(peer);
+    drop(p);
+    assert!(second.settles_as(DeviceState::Free));
+}
+
+fn last_close(c: &mut Checks, root: &Root, second: Place) {
+    let port = base(second);
+    let (mut p, list) = root.program();
+    let device = drive(&mut p, list, second);
+    check_real_read(c, &mut p, (device, port));
+    let _held = Hooked::on(&HOLD);
+    CLOSE_BITMAP.store(WATCH_CLOSE, Ordering::Relaxed);
+    let fault = fault_after(
+        &mut p,
+        (port, PortRead::Byte),
+        (syscall::CLOSE, args(device, 0)),
+    );
+    c.check("the last close faults on an immediate port read")
+        .equals(fault, true);
+    assert_eq!(
+        CLOSE_BITMAP.swap(0, Ordering::Relaxed),
+        CLOSED_IN_HOLD,
+        "the last close left the local bitmap open in the object hold"
+    );
 }
 
 fn immediate_stop(c: &mut Checks, root: &Root, [first, second]: [Place; 2]) {

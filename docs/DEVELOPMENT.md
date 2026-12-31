@@ -274,7 +274,10 @@ made-up device and clock, and holds the tests of every check.
 Run `tools/test-serial.sh udev-reset udev-stop udev-restart udev-blk udev-driver udev-set udev-negative` to exercise the
 calls for devices through ring 3. The cases have the two disks of `device-reset`. The first one has an
 MSI-X table of 12 entries, which is more than the 8 interrupts that a device can have.
-`udev-negative` adds a second transitional disk for direct I/O checks. Its
+`udev-negative` adds a second transitional disk for direct I/O checks. A secondary
+CPU loads the driver root and inspects the hardware bitmap around grants,
+withdrawal, and reset. It also holds a confirmation while the case inspects a
+marked register range and an ended driver's changed prefix. Its
 ring-3 proxy reads a real VirtIO register immediately after opening its BAR.
 It also checks isolation on a direct switch between two drivers, access widths
 at the boundary, revocation on the return from a stop, and disjoint ranges
@@ -1018,6 +1021,12 @@ These notes cover the implementation through 0.8.0. The
   before the last thread stops, the empty object after teardown, and waits at the target.
   It holds map, protect, and unmap between groups until a replacement has the old root.
   A separate hook pauses an unmap after it takes an object out of the target table.
+- The eighth `smp-unmap` boot starts eight CPUs. An idle-stack mailbox loads
+  real roots and reads pages on the secondary CPUs. The test holds replies and
+  root loads at named points. It can suppress nudges and advance the asking CPU's
+  tick count to check retries and diagnostics without a wall-clock assertion.
+  The last two `smp-lock` boots check that confirmation rejects a lock or
+  disabled interrupts in debug builds.
 - `spawn` starts `start-report` and the archived `start-1.0`. Their entry points are not that of the
   runtime. They store all registers first, and write them into a file. The case builds the bytes of the
   record itself, and not with `abi::start`, so a mistake there shows. For the damaged records it changes

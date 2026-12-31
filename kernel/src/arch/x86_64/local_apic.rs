@@ -221,6 +221,7 @@ impl LocalApic {
     #[cfg(any(
         feature = "test-smp-files",
         feature = "test-smp-ipc",
+        feature = "test-smp-unmap",
         feature = "test-cpu-start",
         feature = "test-udev-negative"
     ))]
@@ -232,6 +233,7 @@ impl LocalApic {
     #[cfg(any(
         feature = "test-smp-files",
         feature = "test-smp-ipc",
+        feature = "test-smp-unmap",
         feature = "test-cpu-start",
         feature = "test-udev-negative"
     ))]
