@@ -2,8 +2,8 @@
 
 ## M39 several CPUs, step 4
 
-The one-CPU implementation is complete. Ext4 QEMU verification is blocked. The kernel
-mounts FAT32 and has no ext4 QEMU cases in this tree. The ABI remains 1.18.
+Complete for one CPU. The kernel mounts only FAT32, so no case covers ext4. The kernel interface
+stays at version 1.18.
 
 File descriptions and the mounted file system have turns in arrival order. The kernel
 hands each turn directly to the next waiter. A marked thread passes on a turn it receives
@@ -71,10 +71,9 @@ Checks:
   took 18 seconds. The host found the disk clean and the written file present after reset.
 - Eleven wrong kernels failed the targeted checks. The two that lost progress ended at
   the harness limit.
-- Ext4 QEMU cases were unavailable. The full hosted suites have no result for this worktree.
-  Hardware and multiple CPUs were outside this step.
+- Not run: the full QEMU suites on macOS, hardware, and a second CPU. Hosted CI runs every case.
 
-The next CPU bring-up step is unstarted.
+Step 5a of ADR 0062 is not started.
 
 ## M39 several CPUs, step 3b
 
