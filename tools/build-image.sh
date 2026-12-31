@@ -174,6 +174,10 @@ case "$suffix" in
         packages+=(user-threadtest)
         programs+=(user-fault-stack)
         ;;
+    -test-linux-probe)
+        packages+=(user-linux-server user-linux-launcher)
+        programs+=(user-linux-server user-linux-launcher)
+        ;;
     -test-tickets)
         packages+=(user-threadtest)
         programs+=(user-foreign-service user-foreign-launcher)

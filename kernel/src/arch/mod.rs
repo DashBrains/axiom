@@ -8,10 +8,10 @@
 //! | --- | --- | --- |
 //! | `boot::kernel_main` | Boot entry, once | Before the heap exists |
 //! | `memory::copy_firmware`, `memory::mmio::map` | Interrupt setup | IRQs masked, heap ready |
-//! | `console::receive_interrupt` | Boot drain, serial receive IRQ, or return of serial ownership | CPU IRQs masked |
 //! | `scheduler::clock::tick`, then `scheduler::task::wake_here` | Timer IRQ of the boot CPU | IRQs masked |
 //! | `scheduler::charge_tick`, then `scheduler::preempt` | Timer IRQ that interrupted user code | IRQs masked, IRQ acknowledged |
-//! | `console::receive_interrupt` for kernel input, or count and signal the serial source for driver input, then wake the kernel thread and one idle CPU | Serial IRQ on the boot CPU | IRQs masked |
+//! | Publish console input or count and signal the serial source | Boot drain, serial IRQ, or serial return | Receiver hold with IRQs masked |
+//! | Wake the kernel thread and one idle CPU | Serial IRQ, or serial return that publishes input | After releasing the receiver |
 //! | `scheduler::task::wake`, then `scheduler::wake_one_cpu` | Bound device message IRQ | IRQs masked |
 //! | `syscall::handle` | Native system call from user mode, once its registers are saved | IRQs enabled, on the thread's kernel stack |
 //! | `process::page_fault` | Page fault taken in user mode | IRQs enabled, on the thread's kernel stack |
@@ -19,7 +19,8 @@
 //! | `process::contain_fault` | A return to user mode that the CPU refuses | IRQs enabled, no lock held |
 //! | `scheduler::begin_first_turn` | First code of a new thread, on its stack | IRQs masked, no lock held |
 //! | `scheduler::stop_if_marked` | Every entry to user mode, also the first one, directly before it, and a refused one | IRQs masked, no lock held |
-//! | `console::force_write_fmt`, or a panic | Fault taken in the kernel | Any |
+//! | `serial::write_breakpoint` | Returning x86-64 kernel breakpoint | Outside rank-9 source holds |
+//! | `console::force_write_fmt`, or a panic | Other faults taken in the kernel | Any |
 //!
 //! The initial ARM64 kernel uses only emergency serial, exception and test
 //! exit support. Its entry bypasses common boot until it can supply the memory
@@ -158,7 +159,7 @@ pub(crate) use self::machine::{paging, pointer_at};
 pub(crate) use self::machine::paging::synchronize_code;
 
 /// Boot initializes the serial port. The console serializes ordinary writes.
-/// Receive and emergency access use no heap or blocking lock.
+/// Receive holds the source lock with local IRQs masked. Panic output takes no lock.
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::serial;
 

@@ -1409,8 +1409,10 @@ opens an emergency console. It never restarts the machine for this reason. It is
 its input through a user-space serial driver. The kernel already supports
 the serial ownership handoff in test images. The driver reads a mediated row
 and waits on the serial interrupt when the receiver is empty. Closing the
-interrupt returns the receiver and its unread bytes to the old console.
-The kernel keeps its serial diagnostics and emergency framebuffer output.
+interrupt returns the receiver and its unread bytes to the old console and
+wakes waiting readers. COM1 has one receiver lock for the handoff, interrupts,
+and line-status reads during output. Panic reporting can still use serial and
+the framebuffer after stopping the other CPUs.
 
 ---
 
@@ -1461,6 +1463,11 @@ with `fault_memory_read` and `fault_memory_write`. `fault_stop` remains planned.
 [ADR 0064](adr/0064-forwarding-linux-system-calls.md)
 proposes how the first static programs run and how their results are compared
 with real Linux.
+
+The x86-64 test image runs the source-built Linux probe from a read-only
+volume. A launcher maps its checked image and initial stack, and a
+separate service answers the start and forwarded calls. The normal
+release image omits the test programs and their creation authority.
 
 Only an authorized launcher can put a process in Linux mode. Nothing written
 inside an executable file can select it.

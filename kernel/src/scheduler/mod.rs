@@ -47,11 +47,13 @@ mod thread_set;
 
 use self::switch::Leave;
 pub(crate) use cpu::running_process;
+#[cfg(any(feature = "test-smp-ipc", feature = "test-serial-input"))]
+pub(crate) use idle::idle_mask;
 pub(crate) use idle::kernel_wait_for_disk;
+#[cfg(feature = "test-smp-ipc")]
+pub(crate) use idle::nudge_kernel_thread;
 #[cfg(any(feature = "test-futex", feature = "test-smp-ipc"))]
 pub(crate) use idle::run_ready;
-#[cfg(feature = "test-smp-ipc")]
-pub(crate) use idle::{idle_mask, nudge_kernel_thread};
 pub(crate) use idle::{kernel_wait, wake_one_cpu, work_for_kernel_thread};
 pub(crate) use thread_set::ThreadSet;
 

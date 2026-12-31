@@ -91,10 +91,16 @@ impl UserReturn {
 
 /// Programs started directly by the kernel that receive permission to create
 /// foreign processes until jobs exist (ADR 0050).
-#[cfg(any(feature = "test-tickets", feature = "test-tickets-negative"))]
-const ALLOWED_FOREIGN_PROGRAMS: &[&str] = &["foreign-service", "foreign-launcher"];
-#[cfg(not(any(feature = "test-tickets", feature = "test-tickets-negative")))]
-const ALLOWED_FOREIGN_PROGRAMS: &[&str] = &[];
+const ALLOWED_FOREIGN_PROGRAMS: &[&str] = &[
+    #[cfg(any(feature = "test-tickets", feature = "test-tickets-negative"))]
+    "foreign-service",
+    #[cfg(any(feature = "test-tickets", feature = "test-tickets-negative"))]
+    "foreign-launcher",
+    #[cfg(feature = "test-linux-probe")]
+    "linux-server",
+    #[cfg(feature = "test-linux-probe")]
+    "linux-launcher",
+];
 
 fn allows_foreign_processes(name: &str) -> bool {
     ALLOWED_FOREIGN_PROGRAMS.contains(&name)
@@ -259,16 +265,16 @@ pub(crate) fn spawn_named(
 }
 
 /// `spawn`, moving one kernel-owned native channel reader into the named process.
-#[cfg(feature = "test-tickets")]
+#[cfg(any(feature = "test-tickets", feature = "test-linux-probe"))]
 pub(crate) fn spawn_named_moving(
     image: ProgramImage<'_>,
     name: Name,
-    (reader, rights, args): (Handle, Rights, &[u8]),
+    (reader, grants, args): (Handle, &[(Handle, Rights)], &[u8]),
 ) -> Result<Handle, LoadError> {
     spawn_kernel(NewProcess {
         image,
         args,
-        grants: &[(reader, rights)],
+        grants,
         source: GrantSource::BootService { reader },
         name,
     })

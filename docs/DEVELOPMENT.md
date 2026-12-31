@@ -152,6 +152,23 @@ prints how many of all cases ran on the last line.
 | `python3 -B tests/compatibility/linux/reference.py compare applets REFERENCE CANDIDATE` | Validate both complete frame streams and compare output and exit status. Use `probe` for the owned probe. |
 | `tests/compatibility/linux/build-probe.sh lint` | Run Clippy for the freestanding Linux probe. |
 
+### Linux probe in Axiom
+
+Run `tools/test-serial.sh linux-probe` to build the owned static Linux
+probe from Rust source and boot it from a read-only FAT32 volume. The
+serial runner compares the two `LINUX_FRAME` lines byte for byte with
+`tests/compatibility/linux/probe.expected.frames`. The probe first
+expects a write from an unmapped guest address to return `EFAULT`, then
+writes its line and exits with code 37.
+
+The test checks baseline frames, objects, handles, threads, heap and
+wait registrations after each run. Its failure cases cover launcher
+death before, during and after handoff, wrong thread labels, rejected
+handoff, worker death, service death with a stopped guest, an external
+end during a call, a handoff deadline and VM ledger drift. The VM case
+also reserves, maps, changes and unmaps a page and checks ticket copies
+in both directions. The case runs on one CPU by default.
+
 ### Delegated process cases
 
 Run `tools/test-serial.sh delegate-end delegate-negative` to check process teardown

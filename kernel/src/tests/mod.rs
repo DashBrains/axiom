@@ -158,6 +158,8 @@ mod job_program;
 mod last_close;
 #[cfg(feature = "test-limits")]
 mod limits;
+#[cfg(feature = "test-linux-probe")]
+mod linux_probe;
 #[cfg(any(
     feature = "test-mem-objects",
     feature = "test-mem-negative",
@@ -256,6 +258,8 @@ mod proxy;
 mod route;
 #[cfg(feature = "test-sched")]
 mod sched;
+#[cfg(feature = "test-serial-input")]
+pub(crate) mod serial_input;
 #[cfg(any(
     feature = "test-ipc",
     feature = "test-services",
@@ -478,6 +482,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-sched") as usize
     + cfg!(feature = "test-fpu-preempt") as usize
     + cfg!(feature = "test-input") as usize
+    + cfg!(feature = "test-serial-input") as usize
     + cfg!(feature = "test-fs") as usize
     + cfg!(feature = "test-fs-negative") as usize
     + cfg!(feature = "test-spawn") as usize
@@ -518,6 +523,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-delegate-end") as usize
     + cfg!(feature = "test-delegate-negative") as usize
     + cfg!(feature = "test-delegate-spawn") as usize
+    + cfg!(feature = "test-linux-probe") as usize
     + cfg!(feature = "test-limits") as usize
     + cfg!(feature = "test-fault-wait") as usize
     + cfg!(feature = "test-msg-call") as usize
@@ -734,6 +740,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     arch::test_cpu_start_no_frame();
     #[cfg(feature = "test-exceptions")]
     exceptions::run();
+    #[cfg(feature = "test-linux-probe")]
+    linux_probe::run();
     #[cfg(feature = "test-tickets")]
     tickets::run();
     #[cfg(feature = "test-tickets-negative")]
@@ -746,6 +754,9 @@ fn run_selected_case(acpi_root: Option<u64>) {
     smp_ipc::run();
     #[cfg(feature = "test-smp-unmap")]
     smp_unmap::run();
+
+    #[cfg(feature = "test-serial-input")]
+    serial_input::run();
 
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]

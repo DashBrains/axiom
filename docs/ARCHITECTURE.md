@@ -99,8 +99,9 @@ reason 5 and settles before its server settles. The library `kernel/fault-port/`
 owns the report order and the ticket transitions. [Exceptions and foreign execution](adr/0050-exceptions-and-foreign-execution.md)
 
 Kernel locks are ticket locks, which CPUs get in the order in which they asked. Each lock
-has a rank, and a CPU takes them only in rising order. A debug build panics if a lock is taken
-out of order or in an interrupt handler, or held at a switch or at the return to user mode.
+has a rank, and a CPU takes them only in rising order. A debug build checks the
+order and checks that a handler takes only a source lock with IRQs masked.
+A switch and the return to user mode require all locks to be released.
 [Invariant A6](invariants.md) has the present locks.
 
 On x86-64 the boot CPU starts up to seven more CPUs from the MADT. Each secondary CPU
@@ -453,8 +454,9 @@ can use the driver's root. The call that closes the last device handle waits
 for those confirmations. Device reset waits for withdrawal as well.
 A mediated serial input grant lets one process
 own the receiver through an interrupt handle and read bytes with `port_read`.
-The kernel keeps output and takes input back when that interrupt closes. The
-serial grant is available in test images only.
+One IRQ-safe receiver lock serializes COM1 input, transmit status reads, and
+publication to the console ring. The kernel keeps output and takes input back
+when that interrupt closes. The serial grant is available in test images only.
 [Direct and mediated ports](adr/0060-device-access-from-user-space.md#ports)
 
 One test program, `disk-driver`, is a whole driver outside the kernel. It uses the library `virtio-blk` as
@@ -585,8 +587,21 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   the native runtime to materialize checked segments in a stopped native or
   foreign address space. Kernel starts use the kernel loader.
   `system/linux/core` owns host-tested `no_std` models for the Linux
-  compatibility service, including single-thread lifecycle and stop holds,
-  the guest memory ledger, and the initial stack and auxiliary vector.
+  compatibility service: single-thread guest lifecycle and stop-hold
+  arbitration, the guest virtual-memory ledger and native effect planner,
+  the initial stack and auxiliary vector planner,
+  the `FileProvider` boundary and read-only in-memory tree, open-file
+  descriptions and descriptor tables, the bounded guest-memory copy trait,
+  x86-64 wire records (`stat`, `linux_dirent64`, `iovec`), and x86-64
+  system-call decoding and dispatch.
+  `tests/compatibility/linux/recipe` owns the host-tested `no_std` parser for
+  version-1 fixture recipes shared by the compatibility replay and canary.
+  `system/linux/server` applies the models through native process and
+  address-space handles. The control thread owns handoff, ends and
+  settlement. Its worker uses the fault port, guest-memory copies and
+  VM effects. `tests/kernel/linux-launcher` applies the start plan from
+  a file in the probe volume. The launcher and the probe entry point
+  of the server are packed only in the `linux-probe` test image.
   `system/device-manager/pci` owns PCI enumeration, the measurement of BARs,
   the validation and programming of message capabilities, the steps of a
   confirmed reset, and the checks before a function, its registers, or its
@@ -603,7 +618,8 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   `disk-client/` speak the private protocol in `disk-protocol/`, which has host tests.
 - `tests/compatibility/linux/` owns the Linux reference runner, fixture recipes,
   BusyBox pins, frame comparator, and original probes. The recipes and frames
-  are shared inputs to the future Axiom comparison.
+  provide the reference for the Axiom probe. The applet comparison is
+  planned.
 - `kernel/acpi-tables/` validates copies of ACPI tables and resolves table
   selection and ISA overrides. Its host tests use captured firmware bytes.
   The x86-64 boot path uses it to read the interrupt and timer tables.

@@ -422,9 +422,9 @@ keyboard controller resets the machine. Their services bring the rows and a
 
 This answers the open question of [ADR 0044](0044-kernel-abi-version-and-entry-library.md). The
 kernel keeps the output and the line settings. One program at a time owns the input.
-Only the boot CPU runs programs and takes COM1, so local interrupt masking serializes the
-receiver. [ADR 0062](0062-several-cpus.md#serial-receiver-before-secondary-scheduling)
-sets the conditions for running those threads on additional CPUs.
+[ADR 0062](0062-several-cpus.md#serial-receiver-before-secondary-scheduling)
+defines the receiver lock used by the handoff, the interrupt, and output status
+polling. The boot CPU still takes COM1 interrupts.
 
 1. `interrupt_create` on the grant moves the input from the kernel to the caller. While that
    interrupt object exists, a second `interrupt_create` is `AlreadyExists`, and `port_read` refuses
@@ -439,7 +439,8 @@ sets the conditions for running those threads on additional CPUs.
    interrupts masked. Otherwise an unread byte would keep the line high, no new edge would come, and
    the input would be dead. The drain takes at most 32 bytes. If the receiver still has data because
    more arrived during the drain, the kernel re-arms the receive edge. A full console ring may drop
-   a byte while the drain continues.
+   a byte while the drain continues. After publishing bytes and releasing the
+   receiver lock, the return wakes the kernel executor and an idle CPU.
 
 The port has a buffer of 16 bytes. At 38,400 baud it fills in about 4 ms, which is less than one
 tick. On real hardware a busy machine can lose pasted input. Bit 9 shows it.

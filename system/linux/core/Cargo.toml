@@ -10,5 +10,8 @@ description = "Host-tested no_std core models for the Axiom Linux compatibility 
 abi = { path = "../../../protocols/kernel-abi" }
 elf-check = { path = "../../process/elf-check" }
 
+[dev-dependencies]
+linux-recipe = { path = "../../../tests/compatibility/linux/recipe" }
+
 [lints]
 workspace = true

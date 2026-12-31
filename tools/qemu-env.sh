@@ -259,6 +259,7 @@ build_fat_disk() {
 #                fixture at $2
 #      fat       the FAT32 volume from tools/mkfatdisk, built once at $2,
 #                attached read-only
+#      linux-probe  a fresh read-only FAT32 volume with the owned Linux probe
 #      fat-rw    the same volume, built fresh at $2, writable
 #      fat-web   the same, with Mozilla's store and the test anchors at
 #                etc/anchors, for interactive sessions
@@ -283,6 +284,11 @@ prepare_data_disk() {
             if [[ ! -f "$disk" ]]; then
                 build_fat_disk "$disk"
             fi
+            readonly=",readonly=on"
+            ;;
+        linux-probe)
+            tests/compatibility/linux/build-probe.sh
+            cargo run -q -p mkfatdisk -- "$disk" write-exit=target/linux-probes/write-exit-build
             readonly=",readonly=on"
             ;;
         fat-rw) build_fat_disk "$disk" ;;
