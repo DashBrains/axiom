@@ -60,7 +60,7 @@ const INITIAL_FLAGS: u64 = 0x202;
 /// 2. Loads xmm0 = rdi, xmm1 = rbx.
 /// 3. Checks fs:[0] == [data + 16] and gs:[0] == [data + 24] (we compare against r8/r9).
 /// 4. Loops rcx from 100 down to 1:
-///    - sets rax = rcx (iteration 1 uses rax = 1, matching native EXIT)
+///    - sets rax = rcx (iteration 2 uses rax = 2, matching native EXIT)
 ///    - int 0x80
 ///    - verifies rax == rcx + 0x1000
 /// 5. Stores r10 (0x4242) to [rsi] (FAULT_ADDR, unmapped page -> page fault).
@@ -101,14 +101,16 @@ const MAIN_CODE: &[u8] = &[
 ];
 
 /// Worker thread / launched child machine code:
-/// Checks kernel-owned rflags bits (IF=1, IOPL=0, NT=0), then executes
-/// `int 0x80` with `rax = 0x7777`.
+/// Reads live ring-3 RFLAGS into `rdx`, checks kernel-owned bits
+/// (bit 1=1, IF=1, IOPL=0, NT=0, RF=0, VM=0), then executes `int 0x80` with
+/// `rax = 0x7777`.
 const WORKER_CODE: &[u8] = &[
-    // pushfq; pop rax; and eax, 0x7200; cmp eax, 0x200; jne fail
+    // pushfq; pop rdx; mov rax, rdx; and eax, 0x37202; cmp eax, 0x202; jne fail
     0x9c, // pushfq
-    0x58, // pop rax
-    0x25, 0x00, 0x72, 0x00, 0x00, // and eax, 0x7200
-    0x3d, 0x00, 0x02, 0x00, 0x00, // cmp eax, 0x200
+    0x5a, // pop rdx
+    0x48, 0x89, 0xd0, // mov rax, rdx
+    0x25, 0x02, 0x72, 0x03, 0x00, // and eax, 0x37202
+    0x3d, 0x02, 0x02, 0x00, 0x00, // cmp eax, 0x202
     0x75, 0x07, // jne +7 -> ud2
     // mov eax, 0x7777; int 0x80
     0xb8, 0x77, 0x77, 0x00, 0x00, // mov eax, 0x7777
@@ -302,10 +304,11 @@ fn run_direct_mode() -> Result<(), AxiomError> {
     assert_eq!((start2.event, start2.flags), (EVENT_START, PROCESS_FOREIGN));
     assert_eq!(start2.thread, thread2.info()?.label);
 
+    let worker_user_flags = USER_FLAGS & !(1 << 8);
     let worker_regs = Registers {
         rip: WORKER_ADDR,
         rsp: STACK_TOP - 256,
-        rflags: (!USER_FLAGS) | 0x45,
+        rflags: (!USER_FLAGS) | worker_user_flags,
         fs_base: 0,
         gs_base: 0,
         ..saved_child1
@@ -322,6 +325,8 @@ fn run_direct_mode() -> Result<(), AxiomError> {
         (EVENT_SYSCALL, SYSCALL_INT80)
     );
     assert_eq!(regs2.rax, WORKER_CALL);
+    assert_eq!(regs2.rdx, worker_user_flags | INITIAL_FLAGS);
+    assert_eq!(regs2.rflags & !USER_FLAGS, INITIAL_FLAGS);
     assert_eq!((regs2.fs_base, regs2.gs_base), (0, 0));
 
     // End thread 2 first; the process stays running until thread 1 also ends.
@@ -385,6 +390,10 @@ fn run_direct_mode() -> Result<(), AxiomError> {
     assert_eq!(
         (c2_call.event, c2_call.detail, regs2.rax),
         (EVENT_SYSCALL, SYSCALL_INT80, WORKER_CALL)
+    );
+    assert_eq!(
+        regs2.rdx,
+        (saved_child1.rflags & USER_FLAGS) | INITIAL_FLAGS
     );
     fault_answer(&port, c2_call.ticket, FaultAction::EndThread)?;
     object_wait(

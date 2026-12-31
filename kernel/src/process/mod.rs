@@ -1233,10 +1233,14 @@ fn start_thread_with(
         slot,
         state,
         limits,
+        is_foreign,
         ..
     } = thread_ref(arena, id)?;
     match state {
         ThreadLife::Created => {}
+        ThreadLife::Live if is_foreign && scheduler::is_slot_marked(slot) => {
+            return Err(AxiomError::NotFound);
+        }
         ThreadLife::Live => return Err(AxiomError::AlreadyExists),
         ThreadLife::Stopped(_) => return Err(AxiomError::NotFound),
     }

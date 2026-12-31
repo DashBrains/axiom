@@ -386,7 +386,9 @@ The first cause that takes effect stays. Threads that never started do not keep 
 The hold that ends the process takes its threads off their fault ports. From
 that hold, ports whose receiver belongs to the process refuse tickets and new
 bindings. The reaper marks those ports before step 3 and moves their stopped threads
-outward in later holds. With foreign execution, step 7 also waits for each
+outward in later holds. When teardown drops the last handle of a live foreign
+process whose fault port has already closed, reason 5 wins over reason 3, while
+any earlier recorded reason stays. With foreign execution, step 7 also waits for each
 process created on those ports. [ADR 0050](0050-exceptions-and-foreign-execution.md#when-a-port-closes)
 
 This runs for every process that has ended, also if handles to it exist. The reaper takes **one step

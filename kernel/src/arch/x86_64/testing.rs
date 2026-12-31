@@ -547,12 +547,13 @@ pub(crate) fn build_trap_page(
 ) -> ([u8; 4096], u64, u64, u64) {
     // 10-byte far pointer: offset 0x1000, selector 0x0028 (invalid ring-3 selector).
     const FAR_PTR: [u8; 10] = [0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0x00];
-    // `mov ecx, ss; pushfq; or qword ptr [rsp], 0x44500; popfq; mov ss, cx`
-    // Preserves `rax` (the native call number).
+    // `mov ecx, ss; pushfq; or qword ptr [rsp], 0x244dd5; popfq; mov ss, cx`
+    // Sets every user-owned flag (CF, PF, AF, ZF, SF, TF, DF, OF, AC, ID) plus NT,
+    // preserving `rax` (the native call number).
     const MOV_SS_PREFIX: &[u8] = &[
         0x8c, 0xd1, // mov ecx, ss
         0x9c, // pushfq
-        0x48, 0x81, 0x0c, 0x24, 0x00, 0x45, 0x04, 0x00, // or qword ptr [rsp], 0x44500
+        0x48, 0x81, 0x0c, 0x24, 0xd5, 0x4d, 0x24, 0x00, // or qword ptr [rsp], 0x244dd5
         0x9d, // popfq
         0x8e, 0xd1, // mov ss, cx
     ];
@@ -602,17 +603,28 @@ pub(crate) fn build_trap_page(
     (page, entry_addr, trap_addr, next_addr)
 }
 
+/// Expected saved `rflags` for every cell of the trap matrix: all ten
+/// user-owned flags (`0x24_0dd5`) plus fixed kernel bits (`0x202`).
+#[cfg(feature = "test-tickets-negative")]
+pub(crate) const EXPECTED_TRAP_RFLAGS: u64 = 0x24_0fd7;
+
+#[cfg(feature = "test-tickets-negative")]
+pub(crate) const fn saved_flags(saved: &super::user::Registers) -> u64 {
+    saved.rflags
+}
+
 #[cfg(feature = "test-tickets-negative")]
 pub(crate) const fn trap_registers(
     (entry, stack): (u64, u64),
     (call_number, arg0): (u64, u64),
     mode: TrapMode,
 ) -> super::user::Registers {
-    // TF (0x100) | DF (0x400) | NT (0x4000) | AC (0x40000)
-    const TRAP_FLAGS: u64 = 0x44500;
+    // All user-owned flags (0x24_0dd5) plus kernel-owned IOPL=3 and NT=1 with IF=0
+    // so the kernel must both keep every user bit and supply the fixed kernel bits.
+    const TRAP_FLAGS: u64 = 0x24_7dd5;
     let rflags = match mode {
         TrapMode::MovSs => 0x202,
-        TrapMode::Flags | TrapMode::LastBytes => 0x202 | TRAP_FLAGS,
+        TrapMode::Flags | TrapMode::LastBytes => TRAP_FLAGS,
     };
     super::user::Registers {
         rax: call_number,

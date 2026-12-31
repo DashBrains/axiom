@@ -72,19 +72,19 @@ Verification
 - `tools/build-image.sh --release` and
   `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel` passed.
 - With `AXIOM_NET_PORT=49981` on x86-64 QEMU 11.1.2 (arm64 macOS, bash
-  3.2.57), `tools/test-serial.sh` passed in debug on the first run for all 21
-  cases (`tickets`, `tickets-negative`, `exceptions`, `user-negative`,
-  `fault-wait`, `fpu-preempt`, `threads`, `threads-negative`, `delegate-end`,
-  `delegate-negative`, `mem-negative`, `stop`, `last-close`, `limits`,
-  `abi-version`, `waitset`, `msg`, `msg-negative`, `smp-holds`, `smp-unmap`,
-  and `shell`). `tickets` took 6 s and `tickets-negative` took 7 s.
-- With the same port, `tools/test-serial.sh --release tickets tickets-negative exceptions delegate-end stop`
-  passed all 5 release cases on the first run (`tickets` 6 s,
-  `tickets-negative` 7 s).
-- Seventeen wrong-kernel mutations in a temporary scratch copy each failed
-  `tickets` or `tickets-negative` at runtime.
-- Deepest measured foreign-path kernel stack with debug info was 11,000 bytes
-  (`fault_answer`) of 16,384 bytes (2,800 bytes in release).
+  3.2.57), `tools/test-serial.sh` passed in debug on the first run for all 9
+  post-merge cases (`tickets`, `tickets-negative`, `exceptions`,
+  `delegate-end`, `delegate-negative`, `threads-negative`, `last-close`,
+  `abi-version`, and `udev-negative`; `tickets` 5 s, `tickets-negative` 5 s),
+  following the 21-case debug run before the ABI 1.23 merge.
+- With the same port, `tools/test-serial.sh --release tickets tickets-negative`
+  passed both release cases on the first run (`tickets` 7 s,
+  `tickets-negative` 8 s), following the 5-case release run before the merge.
+- Wrong-kernel mutations in temporary scratch copies (17 before the merge and
+  14 after) each failed `tickets` or `tickets-negative` at runtime.
+- Deepest measured foreign-path kernel stack with debug info on the merged
+  tree was 11,080 bytes (`fault_answer`) of 16,384 bytes (3,024 bytes in
+  release); `Process` is 448 bytes and `Saved` is 248 bytes.
 - Steps 5b (`syscall` entry), 5c (calls 116 and 117), and 6 (`fault_stop`),
   hosted CI (QEMU 8.2.2), real hardware, KVM, multi-CPU user execution, and
   ARM64 user mode remain unverified.

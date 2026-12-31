@@ -1794,8 +1794,8 @@ check_case() {
             ;;
         tickets)
             expect_status "$status_success"
-            expect_lines '^tickets: .* ok$' 7
-            expect_lines '^test tickets: 7 checks passed$' 1
+            expect_lines '^tickets: .* ok$' 9
+            expect_lines '^test tickets: 9 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         tickets-negative)

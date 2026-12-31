@@ -182,14 +182,14 @@ Measured on x86-64 QEMU 11.1.2 for the foreign-process paths in `tickets`
 
 | Path | Debug stack bytes with debug info | Release stack bytes |
 | --- | ---: | ---: |
-| `process_create` (foreign) | 9,640 | 2,304 |
-| `thread_create` (foreign) | 10,088 | 1,984 |
-| `thread_start` (foreign) | 9,200 | 1,976 |
-| `report_start` | 4,984 | 1,736 |
-| `report_syscall` (`int 0x80`) | 5,240 | 1,736 |
-| `report` (foreign fault) | 5,816 | 2,040 |
-| `fault_receive` | 9,912 | 2,308 |
-| `fault_answer` | 11,000 | 2,800 |
+| `process_create` (foreign) | 9,720 | 2,416 |
+| `thread_create` (foreign) | 10,168 | 2,064 |
+| `thread_start` (foreign) | 9,312 | 2,072 |
+| `report_start` | 4,968 | 1,968 |
+| `report_syscall` (`int 0x80`) | 5,224 | 1,984 |
+| `report` (foreign fault) | 5,816 | 2,320 |
+| `fault_receive` | 9,928 | 2,384 |
+| `fault_answer` | 11,080 | 3,024 |
 
 ### Wide address-space checks
 

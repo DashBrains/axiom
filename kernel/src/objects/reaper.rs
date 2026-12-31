@@ -574,8 +574,15 @@ pub(super) fn drop_handle(
         return false;
     }
 
+    let is_foreign = process.is_foreign;
+    let end_state = if is_foreign && !fault_port::has_live_binding(arena, id) {
+        ProcessState::Finished(UserReturn::FaultPortClosed)
+    } else {
+        ProcessState::Killed
+    };
+
     // From here on a live thread or the reaper has a reference.
-    process::end(arena, id, ProcessState::Killed);
+    process::end(arena, id, end_state);
     if let Some(dropper) = dropper {
         link(arena, id, dropper);
     }

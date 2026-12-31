@@ -78,7 +78,11 @@ impl AddressSpace {
         Self(handle)
     }
 
-    /// Adopts an owned handle to an address space, such as one received on a channel.
+    /// Converts an owned handle into an [`AddressSpace`] wrapper without
+    /// querying the kernel.
+    ///
+    /// Transfers the handle once. If the handle refers to another object kind,
+    /// subsequent address-space calls return `WrongKind`.
     ///
     /// # Errors
     ///

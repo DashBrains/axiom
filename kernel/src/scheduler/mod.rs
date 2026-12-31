@@ -661,9 +661,11 @@ pub(crate) fn is_slot_marked(slot: usize) -> bool {
 /// Whether the running user thread belongs to a foreign process. Checked before
 /// reading any syscall number.
 pub(crate) fn is_foreign_thread() -> bool {
+    let slot = current_slot();
     FOREIGN
-        .get(current_slot())
-        .is_some_and(|flag| flag.load(Ordering::Acquire))
+        .get(slot)
+        .unwrap_or_else(|| panic!("no foreign mark for slot {slot} (U6)"))
+        .load(Ordering::Acquire)
 }
 
 /// The first code of a new thread, on its own stack. The switch to it ends here, before
