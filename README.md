@@ -139,17 +139,19 @@ grant. The service answers ready clients
 in turn. Run `tools/test-serial.sh shm` to see that request and
 the channel waits for queue space, a message, or a deadline.
 
-The provisional kernel ABI 1.20 offers channels with up to 8,192 bytes
+The provisional kernel ABI 1.21 offers channels with up to 8,192 bytes
 and eight handles per message. Each end has one reader. A message can move
-or copy handles with the same or fewer rights. The receiver sees the direct
+or copy handles with the same or fewer rights, including process handles after
+the first start and transferable address-space handles. The receiver sees the direct
 sender's process label. `channel_call` sends a request and waits for its
 reply until a deadline. Both boot services use these operations. Run
 `tools/test-serial.sh msg msg-negative msg-call` to exercise
 the message operations through ring 3.
 
 The same ABI lets a program create a stopped process with separate process and
-address-space handles. The creator maps code and a stack, creates the first
-thread, and starts it. `process_end` requests an end, and `process_exit_info`
+address-space handles. Before starting the first thread, the creator maps
+code and a stack and can use `process_install` to move or copy up to eight
+handles at a time. `process_end` requests an end, and `process_exit_info`
 reads the reason after teardown. Run `tools/test-serial.sh delegate-end delegate-negative`
 to check the lifetime rules and create a child through the runtime.
 

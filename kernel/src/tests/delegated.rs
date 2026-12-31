@@ -2,6 +2,7 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
+use abi::channel::HandleTransfer;
 use abi::memory::Permissions;
 use abi::process::{ExitInfo, Name, ProcessCreated, ProcessRequest, STACK_TOP};
 use abi::{AxiomError, Handle, syscall, user, version};
@@ -31,6 +32,16 @@ pub(super) fn create(p: &mut Proxy, request: ProcessRequest) -> Result<ProcessCr
 
 pub(super) fn end(p: &mut Proxy, child: Handle) -> Result<u64, AxiomError> {
     p.call(syscall::PROCESS_END, [raw(child), 0, 0, 0, 0])
+}
+
+pub(super) fn install_args(p: &mut Proxy, child: Handle, transfers: &[HandleTransfer]) -> [u64; 5] {
+    for (index, transfer) in transfers.iter().enumerate() {
+        p.write(
+            PATH_A + (index * HandleTransfer::SIZE) as u64,
+            &transfer.encode(),
+        );
+    }
+    [raw(child), PATH_A, transfers.len() as u64, PATH_B, 0]
 }
 
 pub(super) fn exit_info(p: &mut Proxy, child: Handle) -> Result<ExitInfo, AxiomError> {

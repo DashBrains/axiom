@@ -162,6 +162,7 @@ mod mem_program;
 mod memory;
 #[cfg(any(
     feature = "test-delegate-end",
+    feature = "test-delegate-negative",
     feature = "test-limits",
     feature = "test-futex",
     feature = "test-ipc",
