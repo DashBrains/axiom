@@ -201,6 +201,7 @@ readonly x86_session_table=(
     'linux-probe|self|batch|-|linux-probe|-|a ring-3 Linux launcher, service and owned guest'
     'linux-applets|self|batch|-|linux-applets|-|four pinned BusyBox applet cases'
     'linux-startup|self|batch|-|linux-startup|-|owned Linux entry, auxiliary vector, TLS and raw exit probe'
+    'linux-io|self|batch|-|linux-io|-|owned Linux file, partial I/O, memory and terminal fault probes'
     'tickets-negative|self|batch|-|-|-|foreign process permissions, no-handle refusals, space limits, register bounds, and trap matrix'
     'cpu-start|self|step|-|-|-|one CPU and return of unused startup frames'
     'cpu-start-2|self|step|-|-|-|two CPUs and a nudge with the secondary timer masked'
@@ -390,7 +391,7 @@ fi
 qemu_pid=""
 watchdog_pid=""
 peer_pid=""
-private_fixture_disk=""
+private_fixture_dir=""
 stop_background() {
     if [[ -n "$watchdog_pid" ]]; then
         pkill -P "$watchdog_pid" 2>/dev/null || true
@@ -402,9 +403,10 @@ stop_background() {
         kill "$qemu_pid" 2>/dev/null || true
         qemu_pid=""
     fi
-    if [[ -n "$private_fixture_disk" ]]; then
-        rm -f "$private_fixture_disk"
-        private_fixture_disk=""
+    if [[ -n "$private_fixture_dir" ]]; then
+        rm -f "$private_fixture_dir/fixture.img"
+        rmdir "$private_fixture_dir"
+        private_fixture_dir=""
     fi
 }
 trap stop_background EXIT
@@ -422,9 +424,15 @@ has_network() {
 # Attaches the loaded session's data disk: sets `data_disk_args`.
 attach_data_disk() {
     local image=$1 disk="target/test-disk-$case.img"
-    if [[ "$session_disk" == fat ]]; then
-        disk=target/test-fat-disk.img
-    fi
+    case "$session_disk" in
+        fat) disk=target/test-fat-disk.img ;;
+        linux-*)
+            local scratch="${RUNNER_TEMP:-target/tmp}"
+            mkdir -p "$scratch" || return
+            private_fixture_dir="$(mktemp -d "$scratch/axiom-linux.XXXXXXXX")" || return
+            disk="$private_fixture_dir/fixture.img"
+            ;;
+    esac
 
     prepare_data_disk "$session_disk" "$disk" "$image"
 }
@@ -647,8 +655,6 @@ run_qemu() {
     case "$session_disk" in
         linux-*)
             local fixture_status=0
-            private_fixture_disk="target/test-disk-$case.img"
-            rm -f "$private_fixture_disk"
             attach_data_disk "$image" || fixture_status=$?
             if ((fixture_status != 0)); then
                 stop_background
@@ -1909,19 +1915,37 @@ check_case() {
             expect_lines '^test tickets: 11 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
-        linux-probe | linux-applets | linux-startup)
+        linux-probe | linux-applets | linux-startup | linux-io)
             local count
             case "$case" in
                 linux-probe) count=35 ;;
                 linux-applets) count=4 ;;
                 linux-startup) count=2 ;;
+                linux-io) count=4 ;;
             esac
             expect_status "$status_success"
             expect_lines "^$case: .* ok$" "$count"
             expect_lines "^test $case: $count checks passed$" 1
             expect_lines 'KERNEL PANIC' 0
-            if ! tr -d '\r' <"$log" | awk '/^LINUX_FRAME /' |
-                cmp -s "tests/compatibility/linux/${case#linux-}.expected.frames" -; then
+            if [[ "$case" == linux-startup ]] && ! awk '
+                $1 == "linux-startup" && $2 == "placement" && $4 ~ /^[0-9]+\r?$/ {
+                    if ($3 == "startup-low") { low = $4; low_seen++ }
+                    if ($3 == "startup-high") { high = $4; high_seen++ }
+                }
+                END { exit !(low_seen == 1 && high_seen == 1 && high - low == 4194304) }
+            ' "$log"; then
+                fail_case "Linux startup writes do not show a 4 MiB PIE bias difference"
+            fi
+            local fixtures=tests/compatibility/linux
+            if [[ "$case" == linux-io ]]; then
+                local candidate="${log%.log}.frames"
+                tr -d '\r' <"$log" | awk '/^LINUX_FRAME /' >"$candidate"
+                if ! python3 -B "$fixtures/reference.py" compare io --axiom \
+                    "$fixtures/io.expected.frames" "$candidate"; then
+                    fail_case "Linux I/O frames differ from the reference"
+                fi
+            elif ! tr -d '\r' <"$log" | awk '/^LINUX_FRAME /' |
+                cmp -s "$fixtures/${case#linux-}.expected.frames" -; then
                 fail_case "Linux ${case#linux-} frames differ from the reference"
             fi
             ;;

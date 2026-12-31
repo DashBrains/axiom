@@ -105,6 +105,31 @@ class FramesTest(unittest.TestCase):
             with self.assertRaisesRegex(FrameError, "echo: transport failure 1"):
                 compare(a, b, self.names)
 
+    def test_approved_differences_require_one_exact_linux_line(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            linux, axiom, differences = (root / name for name in ("linux", "axiom", "changes"))
+            linux.write_bytes(case("echo", b"operation = -14\nother = 65\n"))
+            axiom.write_bytes(case("echo", b"operation = 1\nother = 65\n"))
+            row = b"echo\toperation = -14\toperation = 1\n"
+            differences.write_bytes(row)
+            compare(linux, axiom, ("echo",), differences)
+            for changes, error in (
+                (row * 2, "invalid or duplicate difference"),
+                (row.replace(b"-14", b"-12"), "expected one Linux line"),
+                (row.replace(b"operation = 1", b"another = 1"), "invalid or duplicate difference"),
+            ):
+                differences.write_bytes(changes)
+                with self.subTest(changes=changes), self.assertRaisesRegex(FrameError, error):
+                    compare(linux, axiom, ("echo",), differences)
+            differences.write_bytes(row)
+            axiom.write_bytes(case("echo", b"operation = 1\nother = 97\n"))
+            with self.assertRaisesRegex(FrameError, "other = 65.*other = 97"):
+                compare(linux, axiom, ("echo",), differences)
+            axiom.write_bytes(b"".join(encode("echo", b"operation = 1\nother = 65\n", b"", b"\x00\x01")))
+            with self.assertRaisesRegex(FrameError, "echo result: byte 1 differs"):
+                compare(linux, axiom, ("echo",), differences)
+
 
 class FixtureTest(unittest.TestCase):
     def test_bounds_and_digest(self):
@@ -171,8 +196,12 @@ class FixtureTest(unittest.TestCase):
              patch("fixture.time.sleep") as sleep, patch("fixture.sys.stderr", new_callable=StringIO):
             with self.assertRaises(fixture.FixtureUnavailable):
                 fixture.retry_download(lambda: fixture.download({}))
-            self.assertEqual(load.call_count, 3)
-            self.assertEqual(sleep.call_count, 2)
+            self.assertEqual(load.call_count, 5)
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 4, 8, 16])
+        with patch("fixture.download", side_effect=fixture.FixtureMissing("not found")) as load:
+            with self.assertRaises(fixture.FixtureMissing):
+                fixture.retry_download(lambda: fixture.download({}))
+            load.assert_called_once()
         with patch("fixture.download", side_effect=fixture.BadFixture("wrong bytes")) as load:
             with self.assertRaises(fixture.BadFixture):
                 fixture.retry_download(lambda: fixture.download({}))
@@ -225,7 +254,7 @@ class FixtureTest(unittest.TestCase):
                 reply.__enter__.return_value.read.side_effect = failure
                 with self.assertRaises(fixture.FixtureUnavailable):
                     fixture.retry_download(lambda: fixture.get(fixture.TOKEN_URL, 100))
-                self.assertEqual(build.call_count, 3)
+                self.assertEqual(build.call_count, 5)
 
         raw = BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nshort")
         reply = HTTPResponse(SimpleNamespace(makefile=lambda *_: raw))

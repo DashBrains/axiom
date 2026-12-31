@@ -32,11 +32,33 @@ report properties at the point of observation.
 
 | Property | Observed Linux and Axiom result |
 | --- | --- |
-| Entry stack | The stack pointer is 16-byte aligned and `argc` is 3. The argv and environment pointers name the recipe strings in order, with a null terminator after each vector. |
-| Auxiliary vector | The program-header records and entry agree with the mapped ELF. Page size is 4,096. The base, flags, user and group IDs and secure value are zero. The stack contains the executable name and 16 random bytes with at least one nonzero byte. The vector ends with a zero `AT_NULL` value. |
-| FS base | The base starts at zero. `ARCH_SET_FS` installs the test address. Both `ARCH_GET_FS` and a direct load using FS observe it. |
-| Static PIE | The entry and program headers agree with the live bias. Axiom runs the same image at 0x400000 and 0x800000. Linux selects the addresses. |
+| Entry stack | The stack pointer is 16-byte aligned, `rdx` is zero and `argc` is 3. The argv and environment pointers name the recipe strings in order, with a null terminator after each vector. |
+| Auxiliary vector | The program-header records and entry agree with the mapped ELF. Page size is 4,096. The base, flags, user and group IDs and secure value are zero. The stack contains the executable name and 16 random bytes disjoint from the argument, environment and executable strings, with at least one nonzero byte. The vector ends with a zero `AT_NULL` value. |
+| FS base | The base starts at zero. `ARCH_SET_FS` installs the test address. Both `ARCH_GET_FS` and a direct load using FS observe it. A second `ARCH_GET_FS` confirms that clearing the base restores zero. |
+| Static PIE | The entry and program headers agree with the live bias. Axiom runs the same image at 0x400000 and 0x800000. The first live stdout buffer addresses are 4 MiB apart. Linux selects its own addresses. |
 | Raw thread exit (60) | Argument `0x1234a5` yields exit status 165. |
+
+## I/O and memory probes
+
+The [I/O recipe](io.recipe) runs four fresh guests. The owned [probe
+source](probes/io.rs) reports named results for raw x86-64 syscalls.
+The [Linux frames](io.expected.frames) record Alpine 3.23.8 x86-64
+under QEMU. The [Axiom differences](io.axiom.tsv) list the two precise
+stdout lines expected to differ.
+
+| Case | Observed Linux and Axiom behavior |
+| --- | --- |
+| `io-files` | Raw negative return values expose descriptor, access mode, pointer, length, flag and path error precedence. The probe compares the stable bytes of modes, owners, padding, device number and file size. Device and inode identities, allocation details and timestamps depend on the provider. |
+| `io-partial` | A read into an unmapped page stops after four bytes and the next read resumes at the committed offset. Both single and multiple write vectors emit only their mapped prefix. A 24-byte directory buffer receives one complete record with its length, type and name. The probe checks both `sendfile` output streams and EOF. Inode numbers and directory cookies are provider-specific. |
+| `io-memory` | Growing and shrinking the break retains the first page and discards the released page. Anonymous maps start zero-filled, and unmapping the middle page leaves both neighboring pages intact. Protection changes span adjacent mappings, refuse syscall writes to read-only pages and preserve their contents. |
+| `io-memory`, protection across a hole | Both return `ENOMEM`. Linux already protected the first page, so a subsequent `read` into that page returns `EFAULT` and the byte remains 65. Axiom preflights complete coverage before issuing one native protection operation. The first page stays writable, the read returns 1 and changes the byte to 97. |
+| `io-fault` | Linux terminates with `SIGSEGV` and reports `SEGV_MAPERR` at 0x18000000. Axiom reports a terminal guest memory fault for a write without a mapping at the same address and settles the guest. The fixture adapter encodes that diagnosis as the matching frame. This profile has no Linux signal delivery. |
+
+The reference runner reads the child's fault address using
+[`PTRACE_GETSIGINFO`](https://man7.org/linux/man-pages/man2/ptrace.2.html).
+`SEGV_MAPERR` identifies an unmapped address.
+See [sigaction(2)](https://man7.org/linux/man-pages/man2/sigaction.2.html)
+and [getdents(2)](https://man7.org/linux/man-pages/man2/getdents.2.html).
 
 ## Measured calls
 
@@ -73,7 +95,7 @@ The manual edge checks ran on 2026-12-31 using Alpine Linux
 
 | Linux x86-64 syscall or instruction ABI | Arguments and evidence | Linux result | Axiom | Follow-up |
 | --- | --- | --- | --- | --- |
-| `read` (0), `write` (1), `writev` (20) | Manual edge check, valid zero-length I/O, high raw pointers, and bad fd with zero vectors | Valid zero-length transfers give 0; bad fd or mode gives `EBADF` first; raw pointer above user range gives `EFAULT` before EOF, `EISDIR`, null discard, or zero-length return. Negative signed iovec length gives `EINVAL` before vector range checks; a high base in any vector rejects the whole `writev` with `EFAULT` before writing bytes; one valid vector larger than the transfer cap is capped at `0x7ffff000`. | Host model checks fd and mode first, validates raw user ranges arithmetically against the guest ceiling before capping or early returns, checks all signed iovec lengths before vector ranges, and commits only mapped page prefixes. | Verify against live foreign guest copies. |
+| `read` (0), `write` (1), `writev` (20) | Manual edge check, valid zero-length I/O, high raw pointers, and bad fd with zero vectors | Valid zero-length transfers give 0; bad fd or mode gives `EBADF` first; raw pointer above user range gives `EFAULT` before EOF, `EISDIR`, null discard, or zero-length return. Negative signed iovec length gives `EINVAL` before vector range checks; a high base in any vector rejects the whole `writev` with `EFAULT` before writing bytes; one valid vector larger than the transfer cap is capped at `0x7ffff000`. | Host model checks fd and mode first, validates raw user ranges arithmetically against the guest ceiling before capping or early returns, checks all signed iovec lengths before vector ranges, and commits only mapped page prefixes. | The owned I/O probes verify the raw range refusals and committed read and writev prefixes. |
 | `write` (1), `writev` (20) | Bounded output capture sink full | Real files return a short write or `ENOSPC`; pipes block or return `EPIPE`. | `BoundedSink` returns a short write for remaining capacity and `ENOSPC` when full. | Replace `BoundedSink` with a granted native console or pipe `ByteSink` adapter. |
 | `open` (2) | Manual edge check, writable null | Open succeeds. | Permits writable opens of `/dev/null`. | Keep `/dev/null` open behavior across native providers. |
 | `open` (2) | Write or truncate flags on regular fixture files, `O_CREAT`, or `O_CREAT\|O_DIRECTORY` | Writable filesystems allow writes and creation; read-only filesystems return `EROFS`. `O_CREAT\|O_DIRECTORY` returns `EINVAL` before copying the pathname; `O_CREAT` on an existing directory (including `O_CREAT\|O_EXCL` with a trailing slash) returns `EISDIR`; empty path returns `ENOENT` before `EMFILE`. | Read-only fixture tree matches flag, empty-path, and capacity precedence, returning `EINVAL` for `O_CREAT\|O_DIRECTORY`, `EROFS` for regular-file writes/truncation/creation, `EISDIR` for directory writes/truncation or directory creation, and `EEXIST` for `O_CREAT\|O_EXCL` on an existing entry without a trailing slash. | Swap `FixtureTree` for granted writable directories when writable environments are added. |

@@ -17,7 +17,7 @@ mod frames;
 mod layout;
 
 pub use fixture::Fixture;
-pub use frames::emit;
+pub use frames::{Capture, Terminal};
 pub use layout::{ledger, test_span, tree};
 pub use linux_recipe::FixtureRecipe;
 

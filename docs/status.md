@@ -1,5 +1,60 @@
 # Axiom status
 
+## M43 Linux compatibility, step 11
+
+Complete. The owned I/O probe compares named file, transfer and memory checks
+with x86-64 Linux. Each of its four cases runs in a fresh guest.
+The kernel checks resources and wait registrations after settlement.
+
+Changed files
+
+- `tests/compatibility/linux/` adds the I/O probe, its recipe, Linux
+  reference frames and the two output lines affected by Axiom's
+  protection policy. It captures signal information from the Linux
+  fault probe.
+- `tests/kernel/linux-server/`, `kernel/` and `tools/` run the
+  `linux-io` suite through the existing fixture service and attach
+  the probe and recipe on a private read-only disk.
+- The startup probe checks entry `rdx`, distinct stack string and
+  random-byte ranges, and clearing the FS base. Axiom verifies
+  that the two live PIE placements are 4 MiB apart. The startup
+  reference frames were recorded again on Linux.
+- The fixture fetch retries transient failures within 90 seconds.
+  Hosted jobs keep the fixture cache and disks under `RUNNER_TEMP`.
+  CI keeps the applets in its required QEMU checks.
+- The README, development guide, behavior matrix and forwarding
+  ADR document the comparisons. No dependency or kernel ABI changed.
+
+Decisions and limits
+
+- Axiom checks complete mapping coverage before calling native
+  protection. Linux can protect a prefix before returning `ENOMEM`
+  for a hole. The Axiom difference list covers the resulting
+  return and byte values. The Linux frame file records Linux as run.
+- Linux terminates the unmapped-store probe with `SIGSEGV` and
+  `SEGV_MAPERR`. Axiom reports a terminal memory fault for a write
+  without a mapping. Both record address `0x18000000`. The Axiom
+  profile ends the guest without Linux signal delivery.
+
+Verification
+
+- `/bin/bash tools/ci.sh checks` passed the workspace and kernel-feature
+  lints, host tests, release image checks and notices.
+- `/bin/bash tools/ci.sh linux-reference` passed 21 harness tests and all
+  four Linux reference comparisons. The pinned Linux leg runs Alpine
+  3.23.8 on x86-64 QEMU.
+- With `AXIOM_NET_PORT=50161` and `AXIOM_CPUS` set to 1 and 4,
+  `/bin/bash tools/test-serial.sh CASE` passed for `linux-io`,
+  `linux-startup`, `linux-probe`, `linux-applets` and `tickets` on
+  QEMU 11.1.2 and 8.2.2. The same cases passed with `--release` on
+  QEMU 11.1.2. All 30 boots exited 33.
+- Four I/O mutations changed descriptor order, short-read reporting,
+  protection errors or the terminal address. Each triggered its named
+  comparison failure. Reusing the same startup bias also failed.
+- `git diff --check origin/main` passed.
+
+The stop and cost cases are unstarted.
+
 ## M43 Linux compatibility, steps 9 and 10
 
 Complete. Four pinned BusyBox cases and two runs of an owned startup
