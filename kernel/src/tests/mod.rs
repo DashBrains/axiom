@@ -77,6 +77,10 @@ mod cpu_data;
 mod deadlines;
 #[cfg(feature = "test-delegate-end")]
 mod delegate_end;
+#[cfg(feature = "test-delegate-negative")]
+mod delegate_negative;
+#[cfg(any(feature = "test-delegate-end", feature = "test-delegate-negative"))]
+mod delegated;
 #[cfg(feature = "test-device-reset")]
 mod device_reset;
 #[cfg(any(
@@ -131,6 +135,7 @@ mod ipc;
     feature = "test-futex",
     feature = "test-mem-program",
     feature = "test-thread-program",
+    feature = "test-delegate-negative",
     feature = "test-tls",
     feature = "test-timers",
     feature = "test-waitset"
@@ -484,6 +489,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-stop") as usize
     + cfg!(feature = "test-last-close") as usize
     + cfg!(feature = "test-delegate-end") as usize
+    + cfg!(feature = "test-delegate-negative") as usize
     + cfg!(feature = "test-limits") as usize
     + cfg!(feature = "test-fault-wait") as usize
     + cfg!(feature = "test-msg-call") as usize
@@ -662,6 +668,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     last_close::run();
     #[cfg(feature = "test-delegate-end")]
     delegate_end::run();
+    #[cfg(feature = "test-delegate-negative")]
+    delegate_negative::run();
     #[cfg(feature = "test-limits")]
     limits::run();
     #[cfg(feature = "test-fault-wait")]

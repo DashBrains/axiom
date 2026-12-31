@@ -1,4 +1,4 @@
-//! The `spawn` and `wait` syscalls.
+//! The calls to create, start, end, and wait for a process.
 //!
 //! Both validate in the usual order (U6): the handle through the caller's
 //! own table (slot, generation, kind, rights), then counts and lengths,
@@ -8,8 +8,11 @@
 //! table (H4). `wait` blocks, with no lock held (S2), until the child is settled:
 //! its threads have stopped, and its handles and its memory are gone.
 
-use abi::process::{ExitStatus, Grant, MAX_ARGS, MAX_GRANTS, PROCESS_RIGHTS};
-use abi::{AxiomError, Handle, ObjectKind, Rights};
+use abi::process::{
+    ExitInfo, ExitStatus, Grant, MAX_ARGS, MAX_GRANTS, Name, PROCESS_RIGHTS, ProcessCreated,
+    ProcessRequest,
+};
+use abi::{AxiomError, Handle, ObjectKind, Rights, version};
 use elf_check::ElfError;
 use handle_table::Access;
 use object_arena::ObjectId;
@@ -17,11 +20,12 @@ use object_arena::ObjectId;
 use super::fs::Held;
 use super::user_memory::{Read, Record, Stop, UserBuffer, Write, complete, copy_in};
 use super::{check_granted_rights, user_handle, with_own_handles};
-use crate::objects::undo_insert;
 use crate::objects::wait::{self, CallError, Event, NEVER};
+use crate::objects::{ProcessHandles, ProcessState, undo_insert};
 use crate::process::loader::{self, LoadError};
 use crate::process::{
-    self, GrantSource, NewProcess, ProgramImage, create, resolve_spawn_grant, start_locked,
+    self, EmptyProcess, GrantSource, NewProcess, ProgramImage, create, resolve_spawn_grant,
+    start_locked,
 };
 use crate::scheduler::Block;
 
@@ -108,6 +112,7 @@ pub(super) fn spawn(
     drop(turn);
     let child = create(NewProcess {
         image: ProgramImage::Elf(&image),
+        name: Name::EMPTY,
         args,
         source: GrantSource::Process(caller),
         grants,
@@ -148,6 +153,85 @@ pub(super) fn wait(caller: ObjectId, process: u64, pointer: u64) -> Result<u64, 
         let present = round.memory.ready()?;
 
         destination.write_from(&present, &result.status().encode())?;
+        Ok(0)
+    })
+}
+
+/// The two optional handles are checked for existence before checking kind.
+/// Jobs and fault ports have no object kind in this version.
+fn check_context(handles: &ProcessHandles, request: ProcessRequest) -> Result<(), AxiomError> {
+    for raw in [request.job, request.fault_port] {
+        if raw != 0 {
+            handles.resolve(user_handle(raw)?)?;
+        }
+    }
+    if request.job != 0 || request.fault_port != 0 {
+        return Err(AxiomError::WrongKind);
+    }
+    Ok(())
+}
+
+pub(super) fn create_empty(caller: ObjectId, request: u64, result: u64) -> Result<u64, CallError> {
+    let source = UserBuffer::<Read>::new(request, ProcessRequest::SIZE as u64)?;
+    let result = UserBuffer::<Write>::new(result, ProcessCreated::SIZE as u64)?;
+    let request = complete(caller, |round| {
+        let source = round.memory.check(round.arena, &source)?;
+        let present = round.memory.ready()?;
+        let mut record = [0; ProcessRequest::SIZE];
+        source.read_to(&present, &mut record)?;
+        let request = ProcessRequest::decode(&record)?;
+        if request.fault_port == 0
+            && (request.version == version::LEGACY || !version::CURRENT.serves(request.version))
+        {
+            return Err(AxiomError::AbiMismatch.into());
+        }
+
+        round.memory.check(round.arena, &result)?;
+        round.memory.settled()?;
+        check_context(round.handles, request)?;
+        EmptyProcess::check_room(round.arena, round.handles)?;
+        Ok(request)
+    })?;
+    let mut child = EmptyProcess::new(request)?;
+    complete(caller, |round| {
+        let destination = round.memory.check(round.arena, &result)?;
+        round.memory.settled()?;
+        check_context(round.handles, request)?;
+        EmptyProcess::check_room(round.arena, round.handles)?;
+        let present = round.memory.ready()?;
+
+        let created = child.publish(round.arena, round.handles);
+        destination.write_validated(&present, &created.encode());
+        Ok(0)
+    })
+}
+
+pub(super) fn end(caller: ObjectId, target: u64) -> Result<u64, CallError> {
+    let handle = user_handle(target)?;
+    let id = with_own_handles(caller, |arena, handles| {
+        let id = handles.get(handle, Access::new(ObjectKind::Process, Rights::ADMIN))?;
+        process::end(arena, id, ProcessState::Killed);
+        Ok(id)
+    })?;
+    if id == caller {
+        return Err(CallError::Ended);
+    }
+    Ok(0)
+}
+
+pub(super) fn exit_info(caller: ObjectId, target: u64, pointer: u64) -> Result<u64, CallError> {
+    let handle = user_handle(target)?;
+    let child = Access::new(ObjectKind::Process, Rights::READ);
+    let output = UserBuffer::<Write>::new(pointer, ExitInfo::SIZE as u64)?;
+
+    complete(caller, |round| {
+        let id = round.handles.get(handle, child)?;
+        let output = round.memory.check(round.arena, &output)?;
+        round.memory.settled()?;
+        let result = process::ended(round.arena, id)?.ok_or(AxiomError::Busy)?;
+        let present = round.memory.ready()?;
+
+        output.write_validated(&present, &result.exit_info().encode());
         Ok(0)
     })
 }

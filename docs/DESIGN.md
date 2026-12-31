@@ -830,15 +830,17 @@ The application-facing `ProcessBuilder` is a library abstraction. The process
 loader performs the orchestration, while the kernel handles protected objects
 and execution primitives. The memory limit becomes a quota on the job.
 
-The kernel will have a few calls for this. One creates a stopped process and its
-address space as two objects. The creator maps memory there, installs handles,
-creates a thread, and starts it. The kernel reads no file for it. The program
-finds its handles and arguments in a start record. A process ends with its last
-handle, unless its creator asked that it outlive them. Its end becomes visible
-when its handles and its memory are gone. [Delegated process
-control](adr/0063-delegated-process-control.md) has the design. The start record
-and the end of a process already work this way. The calls are not built yet, and
-`spawn` still loads programs inside the kernel.
+ABI 1.20 provides `process_create` for a stopped process and an empty address
+space. The creator maps memory there, creates the first thread, and starts it.
+The kernel reads no file for it. A process ends with its last handle by default.
+A creator can permit a running process to outlive its handles. `process_end`
+requests an end using `ADMIN`, and `process_exit_info` reports the reason after the
+reaper frees handles, mappings, and page tables. An address-space handle can
+keep the empty object alive, and its operations return `NotFound` after argument
+validation. Production launches still use `spawn`. Installing handles in a created
+process and a loader library are planned. The program will find its handles and
+arguments in the start record already used by `spawn`.
+[Delegated process control](adr/0063-delegated-process-control.md)
 
 When a thread faults, the kernel reports the fault to a handler in user space.
 The handler receives the report from a fault port, with a ticket for one
@@ -955,11 +957,13 @@ allows it.
 A system call that reads or writes user memory takes effect at once or not at
 all. It holds no page while it waits for one, so a pager that never answers
 cannot delay a revocation. The kernel's system calls follow this rule today.
-A program can create anonymous objects, map them in its own address space,
+A program can create anonymous objects, map them in an address space it can write,
 change the permissions of its mappings, and share an object with another
 program through a message or at spawn. The driver of a device can also map its
-registers, as uncached memory that no system call reads or writes. Copy-on-write
-is not implemented yet.
+registers, as uncached memory that no system call reads or writes. Once a mapping
+change begins, it holds a reference to its target address space. A call that finds
+a changing range waits at that address space. If the target ends during a change, the reaper frees its remaining
+mappings. Copy-on-write is not implemented yet.
 [ADR 0045](adr/0045-memory-objects-and-user-copy.md)
 defines memory objects, mappings, and these rules. It also says
 [in what order a mapping changes](adr/0045-memory-objects-and-user-copy.md#changing-a-mapping),

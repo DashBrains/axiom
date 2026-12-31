@@ -16,7 +16,7 @@
 use alloc::vec::Vec;
 
 use abi::memory::Permissions as MappingPermissions;
-use abi::process::{MAX_PROGRAM_BYTES, NETWORK_SLOT, SERVICES_SLOT};
+use abi::process::{MAX_PROGRAM_BYTES, NETWORK_SLOT, Name, SERVICES_SLOT};
 use abi::{AxiomError, Handle, Rights, user, version};
 use elf_check::{ElfError, LoadPlan, Permissions, Policy, Segment};
 use initramfs::{Archive, ArchiveError};
@@ -34,7 +34,7 @@ use crate::process::services::Service;
 use crate::process::usermode;
 #[cfg(feature = "qemu-test")]
 use crate::process::usermode::UserContext;
-use crate::process::{self, ProgramImage};
+use crate::process::{self, GrantSource, NewProcess, ProgramImage};
 
 /// Largest number of pages a program's segments may use.
 pub(crate) const MAX_PROGRAM_PAGES: u64 = abi::process::MAX_PROGRAM_PAGES;
@@ -285,7 +285,13 @@ pub(crate) fn start_program(name: &str, args: &[u8]) -> Result<Handle, LoadError
     }
 
     let grants = grants.get(..count).unwrap_or_default();
-    let process = process::spawn_with_args(ProgramImage::Elf(&image), grants, args)?;
+    let process = process::spawn_kernel(NewProcess {
+        image: ProgramImage::Elf(&image),
+        name: Name::new(name).unwrap_or(Name::EMPTY),
+        source: GrantSource::Kernel,
+        grants,
+        args,
+    })?;
     process::start_owned(process)
 }
 

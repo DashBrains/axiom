@@ -320,7 +320,7 @@ impl Victim {
                 assert_eq!(page, Some(FREE), "a fault elsewhere");
                 false
             }
-            UserReturn::Exited(_) => {
+            UserReturn::Exited(_) | UserReturn::Ended => {
                 assert_eq!(end, passed, "another end");
                 true
             }

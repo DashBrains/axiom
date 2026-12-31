@@ -13,7 +13,8 @@
 //!
 //! **Turns.** The processes on the list get one step each in turn, and [`Stage`]
 //! says in each of them how far it is. So one with much to close does not hold up
-//! another one. Each step ends with at most one release after its hold.
+//! another one. Each step ends with at most one release after its hold. The release
+//! of a file or directory can wait for the disk turn, and then all others wait too.
 //!
 //! **References.** Outside a hold of `OBJECTS`, the references to a process are
 //! its handles, its live threads, and one of the reaper from [`begin`] to
@@ -28,8 +29,9 @@
 //!
 //! **Devices.** The first steps of [`tear_down`] stop the devices that the process
 //! drives. Nothing here waits for their resets. Each turn ends with one step for
-//! every device that is being reset ([`device::run`]). So a long teardown does not
-//! hold up a device, and a slow device does not hold up the end of a process.
+//! every device that is being reset ([`device::run`]). So a long teardown holds
+//! up a device only while it waits for the disk turn, and a slow device does not hold
+//! up the end of a process.
 //!
 //! Nothing here allocates or needs a free slot of any table.
 
@@ -139,6 +141,7 @@ pub(crate) fn run() {
 /// Runs one step, as [`run`] does if the tick count changes during the first one.
 #[cfg(any(
     feature = "test-delegate-end",
+    feature = "test-delegate-negative",
     feature = "test-limits",
     feature = "test-stop",
     feature = "test-timers",
@@ -246,13 +249,21 @@ fn tear_down(arena: &mut ObjectArena) -> Option<(ObjectId, Released)> {
         Stage::Signals { next } => release_channel(arena, id, next),
         Stage::Handles { next } => release_handle(arena, id, next),
         Stage::Memory => {
-            // A handle to the address space cannot leave the process, so this is the
-            // last reference, and the object goes too.
-            let space = process(arena, id).address_space.take();
-            let part = space.map_or(Released::NOTHING, |space| {
-                release_object(arena, space, None)
+            let object = process(arena, id).address_space.take().map(|space| {
+                let Ok(Object::AddressSpace(address_space)) = arena.get_mut(space) else {
+                    panic!("the reaper lost the process's address space");
+                };
+                let memory = address_space.detach();
+                drop_reference(arena, space);
+                Object::AddressSpace(memory)
             });
-            (part, Stage::Settling)
+            (
+                Released {
+                    object,
+                    ..Released::NOTHING
+                },
+                Stage::Settling,
+            )
         }
         Stage::Settling => {
             settle(arena, id);
@@ -371,6 +382,7 @@ fn close_from(
 /// wait for that.
 fn settle(arena: &mut ObjectArena, id: ObjectId) {
     process(arena, id).teardown.stage = Stage::Settled;
+    process::settled();
     conditions::changed(arena, id, Conditions::SETTLED);
 
     // Otherwise the last of the dropped processes puts this one on the list again.
@@ -424,6 +436,12 @@ pub(super) fn drop_handle(
     }
     if process(arena, id).teardown.stage == Stage::Left {
         release_settled(arena, id);
+        return false;
+    }
+
+    let process = process(arena, id);
+    if process.outlives_handles && process.state == ProcessState::Running {
+        drop_reference(arena, id);
         return false;
     }
 

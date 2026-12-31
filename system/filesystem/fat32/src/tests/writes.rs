@@ -22,6 +22,8 @@ struct RwDisk {
     flushes: Rc<Cell<u64>>,
     /// Fail every read once this many writes have succeeded.
     fail_reads_from: Rc<Cell<Option<u64>>>,
+    /// With `fail_reads_from`, fail only the reads below this sector.
+    fail_reads_below: Rc<Cell<u64>>,
 }
 
 impl Disk for RwDisk {
@@ -29,7 +31,7 @@ impl Disk for RwDisk {
         if self
             .fail_reads_from
             .get()
-            .is_some_and(|from| self.writes.get() >= from)
+            .is_some_and(|from| self.writes.get() >= from && first < self.fail_reads_below.get())
         {
             return Err(AxiomError::Io);
         }
@@ -85,6 +87,7 @@ struct Rig {
     writes: Rc<Cell<u64>>,
     flushes: Rc<Cell<u64>>,
     fail_reads_from: Rc<Cell<Option<u64>>>,
+    fail_reads_below: Rc<Cell<u64>>,
 }
 
 impl Rig {
@@ -94,6 +97,7 @@ impl Rig {
             writes: Rc::new(Cell::new(0)),
             flushes: Rc::new(Cell::new(0)),
             fail_reads_from: Rc::new(Cell::new(None)),
+            fail_reads_below: Rc::new(Cell::new(u64::MAX)),
         }
     }
 
@@ -106,6 +110,7 @@ impl Rig {
             writes: Rc::clone(&self.writes),
             flushes: Rc::clone(&self.flushes),
             fail_reads_from: Rc::clone(&self.fail_reads_from),
+            fail_reads_below: Rc::clone(&self.fail_reads_below),
         }
     }
 
@@ -779,6 +784,49 @@ fn a_read_failure_degrades_only_after_the_operation_changed_something() {
 }
 
 #[test]
+fn a_read_failure_in_sync_degrades() {
+    let rig = Rig::new(image());
+    let mut fs = rig.mount();
+    let hello = node(&fs, "hello.txt").unwrap();
+    fs.write(Position::new(hello, 0), b"H").unwrap();
+    // The check reads the whole FAT, so its first sector leaves the cache.
+    healthy(&fs);
+
+    rig.fail_reads_from.set(Some(0));
+    assert_eq!(fs.sync(), Err(AxiomError::Io));
+    rig.fail_reads_from.set(None);
+    assert!(fs.degraded());
+    assert_eq!(fs.sync(), Err(AxiomError::Io), "never marked clean");
+    assert_eq!(rig.mount().mode(), Mode::ReadOnlyUnclean);
+}
+
+#[test]
+fn a_directory_that_cannot_give_its_cluster_back_degrades() {
+    let rig = Rig::new(image());
+    let mut fs = rig.mount();
+    let root = fs.root();
+    // A directory with more sectors than the cache, and no slot left.
+    fs.mkdir(root, "wide").unwrap();
+    let wide = node(&fs, "wide").unwrap();
+    for index in 0..14 + 16 * CACHE_SECTORS {
+        fs.create(wide, &format!("F{index:03}.TXT")).unwrap();
+    }
+    fs.create(root, "fill.bin").unwrap();
+    let fill = node(&fs, "fill.bin").unwrap();
+    let left = u64::from(fs.free_clusters().unwrap()) - 1;
+    fs.truncate(fill, left * fs.geometry.cluster_bytes())
+        .unwrap();
+    assert_eq!(fs.free_clusters().unwrap(), 1);
+
+    // `mkdir` writes both FAT copies once, and then reads the FAT only to give the
+    // cluster back.
+    rig.fail_reads_from.set(Some(rig.writes.get() + 2));
+    rig.fail_reads_below.set(u64::from(fs.geometry.data_start));
+    assert_eq!(fs.mkdir(wide, "nospace"), Err(AxiomError::NoSpace));
+    assert!(fs.degraded(), "a cluster is lost");
+}
+
+#[test]
 fn rename_grows_destination_directory_and_cleans_source_lfn() {
     let rig = Rig::new(image());
     let mut fs = rig.mount();
@@ -921,5 +969,6 @@ fn mkdir_does_not_add_to_a_directory_that_it_cut_off() {
 
     let mut fs = rig.mount();
     let below = node(&fs, "above/below").unwrap();
-    assert_eq!(fs.mkdir(below, "new"), Err(AxiomError::NotFound));
+    assert_eq!(fs.mkdir(below, "new"), Err(AxiomError::Corrupted));
+    assert!(fs.degraded(), "the damage is never marked clean");
 }

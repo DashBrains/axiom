@@ -362,6 +362,7 @@ fn refused_instructions() {
                 assert_eq!(fault.class, FaultClass::InvalidInstruction, "{program:?}");
             }
             UserReturn::Exited(code) => panic!("{program:?} ran and exited with {code}"),
+            UserReturn::Ended => panic!("{program:?} ended without a fault"),
         }
     }
 }

@@ -834,6 +834,11 @@ impl<D: Disk> Fat32<D> {
         self.inner.borrow().degraded
     }
 
+    /// Whether the volume is marked unclean until the next [`sync`](Self::sync).
+    pub fn dirty(&self) -> bool {
+        self.inner.borrow().dirty
+    }
+
     /// Whether `node` is open.
     fn pinned(&self, node: u64) -> bool {
         self.inner

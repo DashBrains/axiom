@@ -108,7 +108,8 @@ readonly x86_session_table=(
     'msg-negative|self|batch|-|fat|-|message validation, resource limits, and cycle rules'
     'stop|self|batch|peer|fat|-|a thread stops from every wait and from the middle of a change, and leaves nothing'
     'last-close|self|batch|-|fat|-|the close of the last handle returns when the process and all that went with it are gone'
-    'delegate-end|self|batch|-|fat|-|an ended process gives back all it has, one step in each turn, and is settled last'
+    'delegate-end|self|batch|-|fat|-|process teardown, ended address spaces, and changes and waits in another process'
+    'delegate-negative|self|batch|-|fat|-|delegated process refusals, resource limits, and creation through the runtime'
     'limits|self|batch|-|fat|-|programs use 256 handles each and all 1,024 objects, and the heap has no room for a process'
     'fault-wait|self|batch|-|fat|-|a program that touches an unfinished change waits, or faults at once'
     'threads|self|batch|-|fat|-|several threads in one program start, end, wait, and work beside each other'
@@ -1577,8 +1578,8 @@ check_case() {
         fat-write)
             expect_status "$status_success"
             expect_lines '^Axiom: /disk: FAT32, [0-9]+ clusters of 512 bytes, read-write$' 1
-            expect_lines '^(axiom[$>] )*fat-write: .* ok$' 84
-            expect_lines '^test fat-write: 84 checks passed$' 1
+            expect_lines '^(axiom[$>] )*fat-write: .* ok$' 85
+            expect_lines '^test fat-write: 85 checks passed$' 1
             # The one close whose sync met the degraded volume.
             expect_lines '^objects: sync on close failed: Io$' 1
             expect_lines 'KERNEL PANIC' 0
@@ -1649,8 +1650,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 23
             expect_lines '^test abi-version: 23 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.20, this kernel has 1\.19$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.19$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.21, this kernel has 1\.20$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.20$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1710,12 +1711,13 @@ check_case() {
             expect_lines "^test $session: $message_checks checks passed$" 1
             expect_lines 'KERNEL PANIC' 0
             ;;
-        stop | last-close | delegate-end | limits | fault-wait | threads | threads-negative | thread-program | tls | futex | waitset | timers)
+        stop | last-close | delegate-end | delegate-negative | limits | fault-wait | threads | threads-negative | thread-program | tls | futex | waitset | timers)
             local stop_checks=0
             case "$session" in
                 stop) stop_checks=137 ;;
                 last-close) stop_checks=22 ;;
-                delegate-end) stop_checks=63 ;;
+                delegate-end) stop_checks=167 ;;
+                delegate-negative) stop_checks=90 ;;
                 limits) stop_checks=41 ;;
                 fault-wait) stop_checks=31 ;;
                 threads) stop_checks=159 ;;
@@ -1730,6 +1732,9 @@ check_case() {
             expect_lines "^(axiom[\$>] )*$session: .* ok\$" "$stop_checks"
             expect_lines "^test $session: $stop_checks checks passed\$" 1
             expect_lines 'KERNEL PANIC' 0
+            if [[ "$session" == delegate-negative ]]; then
+                expect_lines '^Axiom: fault in process [0-9]+ "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", thread [0-9]+ "child-entry" at .*: MemoryAccess$' 1
+            fi
             if [[ "$session" == stop || "$session" == waitset ]]; then
                 expect_peer_lines 'quit' 1
                 expect_clean_peer

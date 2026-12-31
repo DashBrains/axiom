@@ -1,20 +1,21 @@
 //! The calls for the threads of a program (ADR 0059). They are provisional, so
 //! only a program built for this ABI version reaches them.
 //!
-//! A program can name only its own threads: no message and no grant carries a
-//! handle to one. The first thread of a process has no special role.
+//! A process handle permits creating threads before another process starts.
+//! No message or grant carries a thread handle.
 
 use abi::clock::tick_of_deadline;
+use abi::process::Name;
 use abi::thread::{RIGHTS, ThreadExit};
 use abi::{AxiomError, ObjectKind, Rights};
 use handle_table::Access;
 use object_arena::ObjectId;
 
-use super::user_memory::{Read, Record, Stop, UserBuffer, Write, complete_before, copy_in};
+use super::user_memory::{Read, Stop, UserBuffer, Write, complete, complete_before};
 use super::{user_handle, with_own_handles};
 use crate::arch::user::UserEntry;
 use crate::objects::wait::{CallError, Event, NEVER};
-use crate::objects::{ThreadLife, arena_error, delegate_resolved};
+use crate::objects::{ProcessHandles, ThreadLife, arena_error, delegate_resolved};
 use crate::process;
 use crate::scheduler::{self, Block, ThreadEnd, clock};
 
@@ -31,17 +32,52 @@ pub(super) fn own(caller: ObjectId) -> Result<u64, AxiomError> {
     })
 }
 
-/// `thread_create(process, flags)`: a thread of the caller's process that waits
-/// for `thread_start`.
-pub(super) fn create(caller: ObjectId, target: u64, flags: u64) -> Result<u64, AxiomError> {
-    if target != 0 || flags != 0 {
-        return Err(AxiomError::InvalidArgument);
+/// Resolves the optional process and the rights it can give to a thread.
+fn resolve_target(
+    handles: &ProcessHandles,
+    caller: ObjectId,
+    target: Option<abi::Handle>,
+) -> Result<(ObjectId, Rights), AxiomError> {
+    let Some(target) = target else {
+        return Ok((caller, RIGHTS));
+    };
+    let (kind, rights, process) = handles.resolve(target)?;
+    if kind != ObjectKind::Process {
+        return Err(AxiomError::WrongKind);
     }
+    if !rights.contains(Rights::WRITE) {
+        return Err(AxiomError::AccessDenied);
+    }
+    Ok((process, RIGHTS.intersection(rights)))
+}
 
-    with_own_handles(caller, |arena, handles| {
-        let thread = process::create_thread(arena, caller)?;
-        let handle = delegate_resolved(arena, (thread_with(RIGHTS), thread), handles)
-            .inspect_err(|_| process::stop_created(arena, caller, thread))?;
+/// `thread_create(process, flags, name)`.
+pub(super) fn create(caller: ObjectId, [target, flags, name]: [u64; 3]) -> Result<u64, CallError> {
+    let target = (target != 0).then(|| user_handle(target)).transpose()?;
+    let name = (name != 0)
+        .then(|| UserBuffer::<Read>::new(name, Name::SIZE as u64))
+        .transpose()?;
+
+    #[cfg(feature = "test-smp-holds")]
+    crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Hold);
+    complete(caller, |round| {
+        let (target, rights) = resolve_target(round.handles, caller, target)?;
+        if flags != 0 {
+            return Err(AxiomError::InvalidArgument.into());
+        }
+        let name = if let Some(name) = &name {
+            let source = round.memory.check(round.arena, name)?;
+            let present = round.memory.ready()?;
+            let mut bytes = [0; Name::SIZE];
+            source.read_to(&present, &mut bytes)?;
+            Name::decode(bytes)?
+        } else {
+            Name::EMPTY
+        };
+
+        let thread = process::create_thread(round.arena, (caller, target), name)?;
+        let handle = delegate_resolved(round.arena, (thread_with(rights), thread), round.handles)
+            .inspect_err(|_| process::stop_created(round.arena, target, thread))?;
         Ok(u64::from(handle.to_raw()))
     })
 }
@@ -50,24 +86,22 @@ pub(super) fn create(caller: ObjectId, target: u64, flags: u64) -> Result<u64, A
 pub(super) fn start(caller: ObjectId, thread: u64, pointer: u64) -> Result<u64, CallError> {
     let handle = user_handle(thread)?;
     let startable = thread_with(Rights::ADMIN);
-    with_own_handles(caller, |_, handles| handles.get(handle, startable))?;
+    let source = UserBuffer::<Read>::new(pointer, UserEntry::RECORD_SIZE as u64)?;
 
-    let mut record = [0; UserEntry::RECORD_SIZE];
-    let copied = Record {
-        source: UserBuffer::<Read>::new(pointer, UserEntry::RECORD_SIZE as u64)?,
-        destination: &mut record,
-        deadline: NEVER,
-    };
-    copy_in(caller, copied, |handles| {
-        handles.get(handle, startable).map(|_| ())
-    })?;
-    let entry = UserEntry::from_record(&record)?;
+    #[cfg(feature = "test-smp-holds")]
+    crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Hold);
+    complete(caller, |round| {
+        let id = round.handles.get(handle, startable)?;
+        let source = round.memory.check(round.arena, &source)?;
+        let present = round.memory.ready()?;
+        let mut record = [0; UserEntry::RECORD_SIZE];
+        source.read_to(&present, &mut record)?;
+        let limits = process::thread_limits(round.arena, id)?;
+        let entry = UserEntry::from_record(&record, limits)?;
 
-    with_own_handles(caller, |arena, handles| {
-        let id = handles.get(handle, startable)?;
-        process::start_thread(arena, id, &entry)
-    })?;
-    Ok(0)
+        process::start_thread(round.arena, (caller, id), &entry)?;
+        Ok(0)
+    })
 }
 
 /// `thread_wait(thread, deadline, pointer)`. Several threads can wait for one, and

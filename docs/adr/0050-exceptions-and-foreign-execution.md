@@ -19,7 +19,7 @@ also fixes the exit record and the error `AuditUnavailable`.
 | The library `kernel/fault-port/` with the states of stopped threads, the order at a port, the way outward, and the count of tickets | Built and tested on the host. Nothing calls it. |
 | The [x86-64 entry](#the-x86-64-entry) with rules E1, E2, E5, E7 to E10, and E12, without the `syscall` entry, the request of `fault_stop`, and the work on ports | Decided here and built. The case `exceptions` checks it. |
 | Fault ports for threads and processes, reports, tickets, foreign processes, their memory, stop, the `syscall` entry | Decided here, not built. The [order of work](#order-of-work) has the steps. |
-| `process_exit_info` | Comes with [ADR 0063](0063-delegated-process-control.md). The record is below. |
+| `process_exit_info` | Built in ABI 1.20 with [ADR 0063](0063-delegated-process-control.md). |
 | Fault ports for jobs, causes 4 and 5, the policy for foreign execution. Guards on ports and bindings, `Revoked` | Later, with jobs and quotas ([ADR 0048](0048-jobs-and-quotas.md)), and with revocation domains ([ADR 0049](0049-revocation-domains.md)) |
 | `AuditUnavailable` | Later, with the audit service ([ADR 0053](0053-event-log-and-audit.md)) |
 | Vector registers of a stopped thread | Later, with the first program that needs them, see [below](#what-stays-open-for-the-linux-service) |
@@ -103,7 +103,8 @@ A foreign process has only the port it was created with. The kernel has no timeo
 because a slow one and a hung one look the same. A thread whose fault nobody answers stays stopped
 until its process is ended from outside. Whoever has a handle to it can do that, and later its job.
 
-A page fault in a range that is changing waits for that change first, as today.
+A page fault in a changing range waits when the final permissions allow the access.
+Otherwise it reports cause 2, also when the change is an unmap.
 
 ### When a port closes
 
@@ -501,7 +502,7 @@ These rules bind the kernel. "3A" and "2" are volumes of Intel's manual, version
 | | Rule | Source | State |
 | --- | --- | --- | --- |
 | E1 | **Every entry from ring 3 saves all general registers in one frame, and one path returns there.** A nudge or a device interrupt can be the entry that makes the report. In debug builds the common code checks that the frame lies in the kernel stack of the running thread. An NMI, a double fault, and a machine check are the exceptions. Their frame stays on an emergency stack (E9), and they never go back to ring 3. | | Built. An entry from ring 0 has the same frame. Entries from both rings share their code until the way back, so there is one form to check. |
-| E2 | Every entry, **from any ring**, clears AC and DF before ordinary kernel code, because it can interrupt a stub that has not done so yet. The stub loads the flags with the constant 2 by `popfq`. Gates clear TF, NT, and RF, and neither of these two. `clac` raises `#UD` on a CPU without SMAP. Every gate is an interrupt gate, also that of `int 0x80`. Common code turns interrupts on again for a call and for a fault that may wait. | 3A 7.12.1.3; 2 `CLAC` | Built. A call and a page fault turn interrupts on. AC does no harm until SMAP is on. |
+| E2 | Every entry, **from any ring**, clears AC and DF before ordinary kernel code, because it can interrupt a stub that has not done so yet. The stub loads the flags with the constant 2 by `popfq`. Gates clear TF, NT, and RF, and neither of these two. `clac` raises `#UD` on a CPU without SMAP. Every gate is an interrupt gate, also that of `int 0x80`. The handler turns interrupts on for a call or a contained user fault, and off before stopping or returning. | 3A 7.12.1.3; 2 `CLAC` | Built. Calls and contained user faults turn interrupts on after their frames are safe on the thread stack. AC does no harm until SMAP is on. |
 | E3 | The mask for `syscall` clears TF, IF, DF, IOPL, NT, RF, and AC. `syscall` clears only what the mask names, and `iretq` with NT set faults. `IA32_STAR` names the kernel's code segment, whose data segment follows it in the GDT. Its field for `sysretq` is 0. | 2 `SYSCALL`, `IRET` | Not built. The function of E7 turns `syscall` off (`EFER.SCE` is 0), so the kernel does not rely on the firmware for that. |
 | E4 | The kernel returns with `iretq`, never with `sysretq`. On Intel CPUs `sysretq` to an address that is not canonical faults in the kernel with the stack pointer of the user. | 3A 6.8.8; [Xen advisory 7](https://xenbits.xen.org/xsa/advisory-7.html) | Holds |
 | E5 | All returns to ring 3, also the first one of a thread, use one `iretq`, and returns to ring 0 another one. A `#GP`, `#NP`, or `#SS` of the first ends the process with reason 2, also a foreign one, because its frame cannot be trusted. The handler knows its address. Any other exception of the first, and every one of the second, stays fatal. | 2 `IRET` | Built, see [below](#a-return-that-the-cpu-refuses). A new thread takes the same way after the last step of the switch to it. |
@@ -725,7 +726,7 @@ Every case passes after each step, and each step is right without the later ones
 | Step | Content | Needs | Files | Can run beside |
 | --- | --- | --- | --- | --- |
 | 1 | The library with the table of states, the order at a port, the way outward, and tickets, with [its results](#what-the-library-returns) and host tests, without a caller | | New `kernel/fault-port/`, `Cargo.toml`, `tools/check-layout.sh`, `docs/ARCHITECTURE.md` | Everything |
-| 2, built | Rules E1, E2, E5, E7 to E10, and E12: one frame, one return to ring 3, the third emergency stack, the breakpoint gate with 13 in the old `wait`, and one function that sets the registers of E7 on a CPU. The case `exceptions` with its rows without a port. It reads class, address, and vector from the kernel's own record, because `ExitInfo` does not exist yet. | ADR 0062 step 2 | New `arch/x86_64/entry.rs`, `interrupts.rs`, `user.rs`, `gdt.rs`, `testing/`, `scheduler/mod.rs`, new `tests/exceptions.rs`, `user_negative.rs` | ADR 0061 step 8, and ADR 0063 steps 3 and 4b. The other steps of ADR 0062, and steps 2b to 6 of ADR 0060, share `arch/x86_64/` or the scheduler. ADR 0063 steps 1b and 4a share `user.rs`. |
+| 2, built | Rules E1, E2, E5, E7 to E10, and E12: one frame, one return to ring 3, the third emergency stack, the breakpoint gate with 13 in the old `wait`, and one function that sets the registers of E7 on a CPU. The case `exceptions` with its rows without a port. It reads class, address, and vector from the kernel's own record. | ADR 0062 step 2 | New `arch/x86_64/entry.rs`, `interrupts.rs`, `user.rs`, `gdt.rs`, `testing/`, `scheduler/mod.rs`, new `tests/exceptions.rs`, `user_negative.rs` | ADR 0061 step 8, and ADR 0063 steps 3 and 4b. The other steps of ADR 0062, and steps 2b to 6 of ADR 0060, share `arch/x86_64/` or the scheduler. ADR 0063 steps 1b and 4a share `user.rs`. |
 | 3 | Ports, 112 to 115, both conditions, bindings to threads and processes, the way outward, the port that a fault skips, the base of `gs`, cause and access of a fault, and the checks of `ExitInfo` | 1, 2; ADR 0063 step 4a | `protocols/kernel-abi/`, `runtime/native/`, new `objects/fault_port.rs`, `objects/mod.rs`, `wait.rs`, `reaper.rs`, `process/mod.rs`, `scheduler/mod.rs`, new `syscall/fault.rs`, `syscall/mod.rs`, `object_wait.rs`, `messages.rs`, `handles.rs`, `arch/x86_64/vector.rs`, `user.rs`, `tests/exceptions.rs`, a program in `tests/kernel/`, `Cargo.toml`, `tools/programs.sh`, `tools/build-image.sh` | ADR 0060 step 7, where one of the two merges first, because both change `Cargo.toml` and `tools/build-image.sh`. All others share the process, the waits, `arch/x86_64/`, or the interface crate. |
 | 4 | Address spaces with a range of their own and a count of page tables. A test kernel creates one from 0x10000 to one page below 2^46. | ADR 0063 step 3 | `objects/address_space.rs`, `memory/`, `arch/x86_64/paging.rs`, `syscall/user_memory.rs`, `memory.rs`, `kernel/mapping-table/`, `tests/mem_negative.rs` | ADR 0061 steps 7 and 8, ADR 0063 step 5. ADR 0060 step 3 and ADR 0062 steps 3a and 5b share `memory/`. |
 | 5a | Foreign processes: the port in `process_create`, the permission, the mode before every number, `thread_create` and `thread_start`, the event start, faults and `int 0x80`, action 3, the end with the serving process and its count. `syscall` is still an invalid instruction. | 3, 4; ADR 0063 step 4b | `process/`, `objects/`, `syscall/process.rs`, `threads.rs`, `fault.rs`, `mod.rs`, `arch/x86_64/user.rs`, `protocols/kernel-abi/`, `runtime/native/`, new `tests/tickets.rs`, `tickets_negative.rs`, a program in `tests/kernel/`, `Cargo.toml`, `tools/programs.sh`, `tools/build-image.sh` | As step 3 |
@@ -737,6 +738,15 @@ Every case passes after each step, and each step is right without the later ones
 Paths without a leading folder are in `kernel/src/`. A step with a new case also changes
 `kernel/Cargo.toml` and `tools/test-serial.sh`. Each step updates the invariants that it changes. If
 ADR 0061 step 6 comes after step 3, it adds the conditions to sets.
+
+- In step 3, print the process and thread names only for a fault that remains unhandled
+  after walking the ports. Measure kernel stacks when adding the stop record, particularly
+  the thread allocation path. The record can stay in an allocation owned by the thread.
+- In step 4, start the test thread at an address outside the original user window. Both
+  the record check and kernel stack preparation already take the target's limits.
+- In step 5a, validate the port in both holds of `process_create` and verify it is open
+  before publication and before counting the foreign process against its server.
+  Map reason 5 to the legacy ended status, as for reason 4 when jobs can end a process.
 
 ## Tests and evidence
 

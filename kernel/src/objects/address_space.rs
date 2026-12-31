@@ -16,8 +16,9 @@
 //!    the program can not read them any more.
 //!
 //! The caller may give up the CPU between two holds. Until the mark is gone,
-//! every other call that touches the range waits. A change that has begun is
-//! always finished: the thread that runs it looks at its mark only afterward.
+//! every other call that touches the range waits at this address space. The
+//! changer finishes its work even if it has to stop, unless the target ended.
+//! In that case the reaper gives back the ranges and pages still in the table.
 //!
 //! The registers of a device leave its driver with the same steps ([`withdraw`]),
 //! but the kernel thread runs them, and nothing in them can fail.
@@ -62,8 +63,9 @@ const WINDOW: Span = match Span::new(user::WINDOW_START, user::WINDOW_END - user
 
 /// The root of the page tables, and the ranges in use.
 pub(crate) struct AddressSpace {
-    root: u64,
+    root: Option<u64>,
     mappings: MappingTable<ObjectId>,
+    ended: bool,
     /// Threads that wait for a page, or for the end of a change.
     waiters: ThreadSet,
     /// Threads that wait for a word, whoever can wake them. They are apart from
@@ -73,11 +75,26 @@ pub(crate) struct AddressSpace {
 
 impl AddressSpace {
     pub(crate) const fn root(&self) -> u64 {
-        self.root
+        match self.root {
+            Some(root) => root,
+            None => panic!("an address space without its page tables was given out"),
+        }
     }
 
     pub(crate) const fn mappings(&self) -> &MappingTable<ObjectId> {
         &self.mappings
+    }
+
+    pub(crate) const fn limits(&self) -> Span {
+        self.mappings.limits()
+    }
+
+    /// Checks whether this address space can be read or changed.
+    pub(super) fn check_live(&self) -> Result<(), AxiomError> {
+        if self.ended {
+            return Err(AxiomError::NotFound);
+        }
+        Ok(())
     }
 
     pub(crate) const fn waiters(&mut self) -> &mut ThreadSet {
@@ -104,10 +121,35 @@ impl AddressSpace {
         scheduler::wake(core::mem::take(&mut self.waiters));
     }
 
+    /// Marks the address space and wakes its waiters. The caller marks every
+    /// live thread of the process in the same hold, so a page fault round
+    /// refuses the thread before it looks up the ended address space (O6).
+    pub(crate) fn end(&mut self) {
+        self.ended = true;
+        self.wake();
+    }
+
+    /// Leaves an empty object with the same limits. The reaper frees the
+    /// detached page tables and mappings outside this hold.
+    pub(super) fn detach(&mut self) -> Self {
+        assert!(self.ended, "the reaper took a live address space");
+        let limits = self.limits();
+        Self {
+            root: self.root.take(),
+            mappings: core::mem::replace(&mut self.mappings, MappingTable::new(limits)),
+            ended: true,
+            waiters: ThreadSet::EMPTY,
+            word_waiters: ThreadSet::EMPTY,
+        }
+    }
+
     /// Frees the page tables, and then gives back the mapped objects. Holds no
-    /// lock (O3).
+    /// lock (O3). An empty object has already given them back.
     pub(super) fn destroy(self) {
-        if let Err(error) = memory::destroy_address_space(self.root) {
+        let Some(root) = self.root else {
+            return;
+        };
+        if let Err(error) = memory::destroy_address_space(root) {
             // The page tables may still show the objects, so they stay.
             console::write_fmt(format_args!(
                 "objects: address space teardown failed: {error:?}\n"
@@ -176,26 +218,50 @@ pub(crate) struct NewMapping {
     pub(crate) mapping: Mapping<ObjectId>,
 }
 
+/// An empty space whose page tables are owned here until it enters the arena.
+pub(crate) struct Unpublished(Option<AddressSpace>);
+
+impl Unpublished {
+    pub(crate) fn new() -> Result<Self, AxiomError> {
+        let root = memory::create_address_space()?;
+        Ok(Self(Some(AddressSpace {
+            root: Some(root),
+            mappings: MappingTable::new(WINDOW),
+            ended: false,
+            waiters: ThreadSet::EMPTY,
+            word_waiters: ThreadSet::EMPTY,
+        })))
+    }
+
+    /// The caller checked space in the arena in this hold.
+    pub(crate) fn publish(&mut self, arena: &mut ObjectArena) -> ObjectId {
+        let space = self
+            .0
+            .take()
+            .unwrap_or_else(|| panic!("the address space is published once"));
+        arena
+            .insert(Object::AddressSpace(space))
+            .unwrap_or_else(|_| panic!("the checked address-space object slot is free"))
+    }
+}
+
+impl Drop for Unpublished {
+    fn drop(&mut self) {
+        if let Some(space) = self.0.take() {
+            space.destroy();
+        }
+    }
+}
+
 /// Creates an address space with no ranges. The caller owns its reference.
 pub(crate) fn create() -> Result<ObjectId, AxiomError> {
-    let root = memory::create_address_space()?;
-    let space = AddressSpace {
-        root,
-        mappings: MappingTable::new(WINDOW),
-        waiters: ThreadSet::EMPTY,
-        word_waiters: ThreadSet::EMPTY,
-    };
-
-    with_objects(|arena, _| arena.insert(Object::AddressSpace(space)))
-        .map_err(arena_error)
-        .inspect_err(|_| {
-            // It was never activated, so its teardown cannot fail.
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "an address space that no thread used is never active"
-            )]
-            let _ = memory::destroy_address_space(root);
-        })
+    let mut space = Unpublished::new()?;
+    with_objects(|arena, _| {
+        if !arena.has_free_slot() {
+            return Err(AxiomError::OutOfMemory);
+        }
+        Ok(space.publish(arena))
+    })
 }
 
 fn space_mut(arena: &mut ObjectArena, id: ObjectId) -> Result<&mut AddressSpace, AxiomError> {
@@ -252,7 +318,7 @@ pub(crate) fn begin_map(
     let place_in = space_mut(arena, space)?;
     let span = place(place_in, target, length)?;
     place_in.mappings.check_map(span, placement)?;
-    let root = place_in.root;
+    let root = place_in.root();
 
     arena.retain(mapping.object).map_err(arena_error)?;
     let page = UserPage::new(mapping.permissions);
@@ -273,13 +339,16 @@ pub(crate) fn begin_map(
     space_mut(arena, space)?
         .mappings
         .begin_map(region, placement)?;
-    Ok(Change {
-        space,
-        span,
-        done: 0,
-        pass: Pass::Give,
-        kind: ChangeKind::Map { mapping, page },
-    })
+    Ok(Change::new(
+        arena,
+        Change {
+            space,
+            span,
+            done: 0,
+            pass: Pass::Give,
+            kind: ChangeKind::Map { mapping, page },
+        },
+    ))
 }
 
 /// Reserves `length` bytes at `target` and returns the range.
@@ -314,13 +383,16 @@ pub(crate) fn begin_unmap(
     retain_split(arena, split)?;
 
     space_mut(arena, space)?.mappings.begin_unmap(span)?;
-    Ok(Change {
-        space,
-        span,
-        done: 0,
-        pass: Pass::Take,
-        kind: ChangeKind::Unmap(afterward),
-    })
+    Ok(Change::new(
+        arena,
+        Change {
+            space,
+            span,
+            done: 0,
+            pass: Pass::Take,
+            kind: ChangeKind::Unmap(afterward),
+        },
+    ))
 }
 
 /// Prepares new `permissions`, which are mappable, for `span` in the address
@@ -341,7 +413,7 @@ pub(crate) fn begin_protect(
     let split = place_in.mappings.check_protect(span, permissions)?;
     if UserPage::new(permissions).is_some() {
         // A mapping that had no permissions may have no page tables yet.
-        let root = place_in.root;
+        let root = place_in.root();
         memory::prepare_user_range(UserRange { root, span }).map_err(AxiomError::from)?;
     }
     retain_split(arena, split)?;
@@ -355,13 +427,16 @@ pub(crate) fn begin_protect(
     };
     let gives = old().any(|old| !old.contains(permissions));
     let takes = old().any(|old| !permissions.contains(old));
-    Ok(Change {
-        space,
-        span,
-        done: 0,
-        pass: if takes { Pass::Take } else { Pass::Give },
-        kind: ChangeKind::Protect { permissions, gives },
-    })
+    Ok(Change::new(
+        arena,
+        Change {
+            space,
+            span,
+            done: 0,
+            pass: if takes { Pass::Take } else { Pass::Give },
+            kind: ChangeKind::Protect { permissions, gives },
+        },
+    ))
 }
 
 /// Checks that the devices whose registers `span` shows are running, also in a part
@@ -416,8 +491,8 @@ enum Pass {
     Give,
 }
 
-/// A prepared change of a marked range. The caller keeps the address space
-/// alive and calls [`complete`](Self::complete).
+/// A prepared change of a marked range. It owns a reference to the address
+/// space until [`complete`](Self::complete) returns.
 #[must_use = "the range stays marked until the change is complete"]
 #[derive(Debug)]
 pub(crate) struct Change {
@@ -430,17 +505,32 @@ pub(crate) struct Change {
 }
 
 impl Change {
+    fn new(arena: &mut ObjectArena, change: Self) -> Self {
+        if arena.retain(change.space).is_err() {
+            panic!("a live address space has more references than the kernel can hold");
+        }
+        change
+    }
+
     pub(crate) const fn span(&self) -> Span {
         self.span
     }
 
     /// Carries the change out. Runs `pause` between two holds of the lock. A
-    /// mark on the thread does not end it.
+    /// mark on the thread does not end it while the target lives.
     ///
     /// # Errors
     ///
-    /// `InvalidHandle` if the address space is gone.
+    /// `NotFound` if the target ended. Its teardown owns any mappings that
+    /// are still in the table.
     pub(crate) fn complete(mut self, pause: impl Fn()) -> Result<(), AxiomError> {
+        let result = self.run(pause);
+        // A live address space has another owner. A shell has nothing to free.
+        with_objects(|arena, _| drop_reference(arena, self.space));
+        result
+    }
+
+    fn run(&mut self, pause: impl Fn()) -> Result<(), AxiomError> {
         while let Some(part) = self.next_part() {
             self.change_entries(part)?;
             if self.next_part().is_some() {
@@ -450,10 +540,16 @@ impl Change {
 
         if matches!(self.kind, ChangeKind::Unmap(_)) {
             while let Some(object) = self.take_object()? {
+                #[cfg(feature = "test-delegate-end")]
+                crate::tests::hooks::pause_mapping(
+                    crate::tests::hooks::MappingPause::AfterUnmapTake,
+                );
                 release_mapped(object);
             }
         }
 
+        #[cfg(any(feature = "test-delegate-end", feature = "test-delegate-negative"))]
+        crate::tests::hooks::pause_mapping(crate::tests::hooks::MappingPause::BeforeFinish);
         with_objects(|arena, _| {
             let space = space_mut(arena, self.space)?;
             match self.kind {
@@ -498,8 +594,12 @@ impl Change {
 
     fn change_entries(&mut self, part: Span) -> Result<(), AxiomError> {
         let changed = with_objects(|arena, _| -> Result<_, AxiomError> {
+            let space = arena
+                .get(self.space)
+                .map_err(arena_error)?
+                .as_address_space()?;
             let range = UserRange {
-                root: space_mut(arena, self.space)?.root,
+                root: space.root(),
                 span: part,
             };
             match self.kind {
@@ -520,9 +620,7 @@ impl Change {
                 }
                 ChangeKind::Map { page: None, .. } => Ok(Ok(())),
                 ChangeKind::Protect { permissions, .. } => {
-                    let space = arena.get(self.space).map_err(arena_error)?;
-                    let mappings = space.as_address_space()?.mappings();
-                    for (span, mapping) in mappings.changing_mappings(part) {
+                    for (span, mapping) in space.mappings().changing_mappings(part) {
                         let part = ProtectPart {
                             range: UserRange { span, ..range },
                             pass: self.pass,
@@ -630,7 +728,7 @@ pub(crate) struct Withdrawn {
 pub(crate) enum WithdrawalStep {
     /// The next step goes on with this range, or looks for one.
     Next(Option<Withdrawn>),
-    /// No page shows the registers any more.
+    /// The reset can proceed because there are no register mappings or no live threads.
     Done,
 }
 
@@ -646,12 +744,22 @@ pub(crate) enum WithdrawalStep {
 ///
 /// # Errors
 ///
-/// `InvalidHandle` if the address space is gone, and with it the mappings.
+/// `InvalidHandle` or `WrongKind` if the address space or a mapped object is
+/// stale or has the wrong kind. This breaks D12 while the driver has live
+/// threads. An ended address space returns `Next(current)`.
 pub(super) fn withdraw(
     arena: &mut ObjectArena,
     (space, device): (ObjectId, ObjectId),
     current: Option<Withdrawn>,
 ) -> Result<WithdrawalStep, AxiomError> {
+    match space_mut(arena, space) {
+        // An ended driver can still have a thread on a CPU. Wait for its last
+        // thread to stop, after which the device needs no withdrawal.
+        Err(AxiomError::NotFound) => return Ok(WithdrawalStep::Next(current)),
+        Err(error) => return Err(error),
+        Ok(_) => {}
+    }
+
     let Withdrawn { span, done } = match current {
         Some(current) => current,
         None => match next_registers(arena, space, device)? {
@@ -667,7 +775,7 @@ pub(super) fn withdraw(
         },
     };
 
-    let root = space_mut(arena, space)?.root;
+    let root = space_mut(arena, space)?.root();
     let length = next_group(span.length() - done);
     if let Some(part) = Span::new(span.start() + done, length)
         && let Err(error) = memory::unmap_user_range(UserRange { root, span: part })

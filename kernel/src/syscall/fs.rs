@@ -305,15 +305,7 @@ pub(super) fn open(
         let path = buffer
             .get(..source.len())
             .ok_or(AxiomError::InvalidArgument)?;
-        filesystem::on_disk(|fs| {
-            let opened = vfs::open(fs, Location::new(base.node(), path), options);
-            if changes_volume && opened.is_err() {
-                // FAT32 can clear its clean flag before refusing a change.
-                // The caller gets the original error even if sync fails too.
-                filesystem::sync_volume(fs).ok();
-            }
-            opened
-        })
+        filesystem::on_disk(|fs| vfs::open(fs, Location::new(base.node(), path), options))
     });
     let (node, kind) = match opened {
         Ok(opened) => opened,
@@ -487,12 +479,10 @@ pub(super) fn truncate(process: ObjectId, handle: u64, length: u64) -> Result<u6
         // A truncate that fails partway may already have changed the volume.
         description.mark_written();
         file.store(description)?;
-        let changed = fs.truncate(file.node(), length);
+        fs.truncate(file.node(), length)?;
         #[cfg(feature = "test-smp-files")]
-        if changed.is_ok() {
-            crate::tests::smp_files::at(crate::tests::smp_files::Point::Changed);
-        }
-        changed.and(fs.sync(file.node()))
+        crate::tests::smp_files::at(crate::tests::smp_files::Point::Changed);
+        fs.sync(file.node())
     })?;
     Ok(0)
 }
@@ -516,15 +506,13 @@ pub(super) fn sync(process: ObjectId, handle: u64) -> Result<u64, AxiomError> {
     with_fs(|fs| filesystem::sync_volume(fs)).map(|()| 0)
 }
 
-/// Syncs after a namespace change attempt and reports the operation's error first.
+/// Changes the namespace and syncs the change before the call returns.
 fn synced(change: impl FnOnce(&mut Namespace) -> Result<(), AxiomError>) -> Result<u64, CallError> {
     with_fs(|fs| {
-        let changed = change(fs);
+        change(fs)?;
         #[cfg(feature = "test-smp-files")]
-        if changed.is_ok() {
-            crate::tests::smp_files::at(crate::tests::smp_files::Point::Changed);
-        }
-        changed.and(filesystem::sync_volume(fs))
+        crate::tests::smp_files::at(crate::tests::smp_files::Point::Changed);
+        filesystem::sync_volume(fs)
     })?;
     Ok(0)
 }
