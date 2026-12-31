@@ -1828,8 +1828,9 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     before the device sees a request.
 - **D4 — Device waits are bounded and never in interrupt context.**
   - Every request is polled for at most `TIMEOUT_TICKS` ticks (plus a
-    poll-count backstop), and a timeout resets the device. The driver of a program brings its own
-    wait (`virtio_blk::Wait`), with a time limit too.
+    poll-count backstop), and a timeout resets the device. The userspace disk driver brings its own
+    wait (`virtio_blk::Wait`). After an interrupt leaves the ring empty, it checks the same absolute
+    deadline before asking for another interrupt.
   - No interrupt handler touches PCI configuration space, DMA, or the `BLOCK` or `NET`
     lock. The only access to a BAR is the write of a mask word (I1). The network device is polled when it is used,
     and a thread

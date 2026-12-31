@@ -265,6 +265,7 @@ pub enum Fault {
 enum State {
     Ready,
     Failed,
+    Gone,
 }
 
 /// Which way data moves.
@@ -372,15 +373,19 @@ impl<R: Registers, W: Wait> VirtioBlk<R, W> {
     /// Whether a timeout or malformed completion reset the device, or it was
     /// taken away.
     pub fn failed(&self) -> bool {
-        self.state == State::Failed
+        self.state != State::Ready
     }
 
-    /// Resets the device and sets it up again (after `Failed`).
+    /// Resets the device and sets it up again.
     ///
     /// # Errors
     ///
-    /// The same setup errors as [`VirtioBlk::new`].
+    /// `Gone` if the device was taken away, and the setup errors of [`VirtioBlk::new`].
     pub fn reinitialize(&mut self) -> Result<(), Error> {
+        if self.state == State::Gone {
+            return Err(Error::Gone);
+        }
+
         self.initialize()
     }
 
@@ -415,6 +420,9 @@ impl<R: Registers, W: Wait> VirtioBlk<R, W> {
             return Err(Error::ReadOnly);
         }
         let len = self.check_range(sector, buffer.len())?;
+        if self.failed() {
+            return Err(Error::Failed);
+        }
 
         self.copy_in(buffer);
         self.request(Request {
@@ -671,7 +679,7 @@ impl<R: Registers, W: Wait> VirtioBlk<R, W> {
                 Error::Timeout
             }
             WaitError::Gone => {
-                self.state = State::Failed;
+                self.state = State::Gone;
                 Error::Gone
             }
         }

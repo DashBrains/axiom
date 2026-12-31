@@ -62,7 +62,8 @@ pub enum Request {
     Read(Range),
     /// The start of the shared memory goes to these sectors.
     Write(Range),
-    /// Every write that was confirmed becomes durable.
+    /// Makes completed writes durable. For a write with an unknown outcome, the client
+    /// must read back the data or reconcile it with its own records.
     Flush,
 }
 

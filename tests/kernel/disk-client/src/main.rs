@@ -92,6 +92,13 @@ fn work(job: &str, driver: &mut Driver, directory: Handle) -> Outcome<String> {
             let connection = Connection::new(&driver.entry()?)?;
             return done(driver.connection.insert(connection).open());
         }
+        "hello-no-handles" => {
+            let entry = driver
+                .entry
+                .as_ref()
+                .ok_or_else(|| String::from("there is a connection"))?;
+            return done(hostile::no_handle_room(entry));
+        }
         "nonsense" => {
             driver.connection = Some(hostile::nonsense(&driver.entry()?)?);
             return done(Ok(()));

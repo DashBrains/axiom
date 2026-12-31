@@ -15,6 +15,7 @@ pub(crate) struct InterruptWait {
     /// The deliveries that the driver knows of.
     seen: u64,
     deadline: Deadline,
+    woke: bool,
 }
 
 impl InterruptWait {
@@ -25,6 +26,7 @@ impl InterruptWait {
             limit,
             seen: 0,
             deadline: Deadline::PASSED,
+            woke: false,
         }
     }
 
@@ -56,10 +58,19 @@ impl Wait for InterruptWait {
         }
 
         self.deadline = Deadline::after(self.limit);
+        self.woke = false;
         Ok(())
     }
 
     fn wait(&mut self) -> Result<(), WaitError> {
-        self.next(self.deadline)
+        // The ring is still empty after a wake. A syscall can report a newer delivery
+        // even past its deadline, so check the clock before asking for another delivery.
+        if self.woke && self.deadline.has_passed() {
+            return Err(WaitError::Expired);
+        }
+
+        self.next(self.deadline)?;
+        self.woke = true;
+        Ok(())
     }
 }

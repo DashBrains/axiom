@@ -835,11 +835,49 @@ fn a_device_that_refuses_the_vector_is_refused() {
 }
 
 #[test]
+fn invalid_notify_alignment_and_the_no_vector_sentinel_refuse_setup() {
+    let rig = Rig::new(64);
+    let page = rig.pages.as_ref().unwrap().queue;
+    for (multiplier, vector, error) in [
+        (1, None, SetupError::BadRegion),
+        (
+            MULTIPLIER,
+            Some(common::NO_VECTOR),
+            SetupError::VectorRefused,
+        ),
+    ] {
+        let mut regions = rig.regions(64, 4096);
+        regions.notify_multiplier = multiplier;
+        let transport = Transport::new(regions, 8).unwrap();
+        let setup = QueueSetup {
+            index: 0,
+            limit: QUEUE_SIZE,
+            minimum: CHAIN,
+            page,
+            vector,
+        };
+        assert_eq!(transport.setup_queue(&setup), Err(error));
+        let device = rig.device.borrow();
+        assert_eq!(
+            (
+                device.desc,
+                device.driver,
+                device.device_area,
+                device.queue_enable
+            ),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(device.vector_writes, 0);
+    }
+}
+
+#[test]
 fn a_device_that_was_taken_away_is_not_touched() {
     // Before the request, during the first wait, and during the second one. The simulated
     // registers fail the test at any access after that.
     for (gone_at, handed_over) in [(0, 0), (1, 1), (2, 1)] {
         let mut rig = Rig::new(64);
+        let data = rig.pages.as_ref().unwrap().data[0].phys;
         let (driver, _) = by_interrupt(&mut rig, (2, Some(gone_at)));
         let mut driver = driver.unwrap();
         let mut sector = [0u8; SECTOR_SIZE];
@@ -847,6 +885,10 @@ fn a_device_that_was_taken_away_is_not_touched() {
         assert_eq!(driver.requests(), handed_over);
         assert!(driver.failed());
         assert_eq!(driver.read(1, &mut sector), Err(Error::Failed));
+        assert_eq!(driver.reinitialize(), Err(Error::Gone));
+        let before = rig.device.borrow().read::<u8>(data);
+        assert_eq!(driver.write(1, &[!before; SECTOR_SIZE]), Err(Error::Failed));
+        assert_eq!(rig.device.borrow().read::<u8>(data), before);
     }
 }
 

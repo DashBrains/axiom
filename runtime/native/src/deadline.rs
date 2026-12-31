@@ -2,7 +2,7 @@
 
 use core::time::Duration;
 
-use abi::clock::{MONOTONIC, deadline_after, tick_start};
+use abi::clock::{MONOTONIC, deadline_after, tick_of_deadline, tick_start};
 use abi::syscall as numbers;
 
 use crate::syscall;
@@ -38,6 +38,11 @@ impl Deadline {
     /// that keeps its times in ticks.
     pub const fn at_tick(tick: u64) -> Self {
         Self(tick_start(tick))
+    }
+
+    /// Checks the same monotonic deadline used by the kernel's wait calls.
+    pub fn has_passed(self) -> bool {
+        self != Self::NEVER && crate::ticks() >= tick_of_deadline(self.0)
     }
 
     pub(crate) const fn to_raw(self) -> u64 {

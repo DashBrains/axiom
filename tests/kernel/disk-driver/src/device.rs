@@ -1,6 +1,7 @@
 //! The setup of the disk: what it says about itself, its registers, its memory, and its
 //! interrupt.
 
+use core::cell::Cell;
 use core::time::Duration;
 
 use disk_protocol::Exit;
@@ -36,7 +37,7 @@ const RESET_LIMIT: Duration = Duration::from_secs(20);
 /// pinned here once.
 pub(crate) fn set_up(
     device: &OwnedHandle,
-    limit: Duration,
+    (limit, notifications): (Duration, Option<u16>),
 ) -> Result<VirtioBlk<Region, InterruptWait>, Exit> {
     let info = device_info(device, 0).map_err(|_| Exit::Refused)?;
     if info.vendor != VIRTIO_VENDOR || !DISKS.contains(&info.device) {
@@ -50,6 +51,7 @@ pub(crate) fn set_up(
     device_start(device).map_err(|_| Exit::Refused)?;
 
     let regions = regions(device, &info)?;
+    regions.notify.notifications.set(notifications);
     let pages = pages(device).map_err(|_| Exit::Refused)?;
     let interrupt = interrupt_create(device, ENTRY.into()).map_err(|_| Exit::Refused)?;
     let wait = InterruptWait::new((interrupt, ENTRY), limit);
@@ -93,12 +95,14 @@ fn regions(device: &OwnedHandle, info: &DeviceInfo) -> Result<Regions<Region>, E
     }
     let found = found.ok_or(Exit::NotADisk)?;
 
-    let region = |structure, minimum| Region::map((device, info), structure, minimum);
+    let region = |structure, layout| Region::map((device, info), structure, layout);
+    // VIRTIO 1.3 §§4.1.4.3.1, 4.1.4.4.1 and 4.1.4.6.1. The driver uses 32-bit
+    // common and device fields and 16-bit notifications without NOTIFICATION_DATA.
     Ok(Regions {
-        common: region(found.common, common::LENGTH)?,
-        notify: region(found.notify, size_of::<u16>())?,
+        common: region(found.common, (common::LENGTH, 4))?,
+        notify: region(found.notify, (size_of::<u16>(), 2))?,
         notify_multiplier: found.notify_multiplier,
-        device: region(found.device, DISK_CONFIG)?,
+        device: region(found.device, (DISK_CONFIG, 4))?,
     })
 }
 
@@ -106,6 +110,8 @@ fn regions(device: &OwnedHandle, info: &DeviceInfo) -> Result<Regions<Region>, E
 pub(crate) struct Region {
     start: *mut u8,
     length: usize,
+    /// The test can let only the first requests notify the disk, then take over.
+    notifications: Cell<Option<u16>>,
 }
 
 impl Region {
@@ -114,7 +120,7 @@ impl Region {
     fn map(
         (device, info): (&OwnedHandle, &DeviceInfo),
         structure: VirtioStructure,
-        minimum: usize,
+        (minimum, alignment): (usize, u64),
     ) -> Result<Self, Exit> {
         const PAGE: u64 = user::PAGE_SIZE;
         const RW: Rights = Rights::READ.union(Rights::WRITE);
@@ -125,7 +131,7 @@ impl Region {
             .ok_or(Exit::NotADisk)?;
         let (offset, length) = structure
             .region_in(bar.length, minimum)
-            .filter(|(offset, _)| offset.is_multiple_of(8))
+            .filter(|(offset, _)| offset.is_multiple_of(alignment))
             .ok_or(Exit::NotADisk)?;
 
         let length = length.min(MAX_REGION);
@@ -146,6 +152,7 @@ impl Region {
         Ok(Self {
             start: start.wrapping_add(within),
             length,
+            notifications: Cell::new(None),
         })
     }
 
@@ -193,6 +200,13 @@ impl Registers for Region {
     }
 
     fn write16(&self, offset: usize, value: u16) {
+        if let Some(remaining) = self.notifications.get() {
+            let Some(next) = remaining.checked_sub(1) else {
+                return;
+            };
+            self.notifications.set(Some(next));
+        }
+
         self.write(offset, value);
     }
 

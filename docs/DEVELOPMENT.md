@@ -89,7 +89,7 @@ Ubuntu 24.04 jobs, and a fourth job for the release cases:
   Ubuntu 24.04 image. `tools/ci.sh checks` runs the ext4 Rust tests,
   which read the committed volumes, without these tools.
 - `tools/ci.sh miri` runs the host tests of `virtio-core`, `virtio-blk`,
-  `virtio-net`, `program-heap`, and the runtime lock fixture under Miri. The
+  `virtio-net`, `disk-protocol`, `program-heap`, and the runtime lock fixture under Miri. The
   wrap tests use fewer requests there, the simulated block disk is smaller, and
   the heap tests use fewer sizes and rounds. `program-heap` adds about half a
   minute.
@@ -188,14 +188,15 @@ for minutes. The test kernel ends the program meanwhile.
 
 `udev-driver` runs a driver outside the kernel, `tests/kernel/disk-driver`, and its client,
 `tests/kernel/disk-client`. The test kernel sends the client jobs as text, such as `write 384 64 1`.
-The runner limits the second disk as for `udev-blk`. Afterward the host compares three things: `big.bin` and
-`copy.bin` on the writable volume, which `mkfatdisk --read` writes to files, and the sectors from 1,024 on of
+For checks that need a request in flight, the driver publishes it and the test controls when
+the disk is notified. Afterward the host compares `big.bin` and `copy.bin` on the writable
+volume using `mkfatdisk --read`, and the sectors from 1,024 on of
 `target/test-port-disk-1.img`. `cargo test -p disk-protocol` gives the parser of the requests random and
 changed messages.
 
 The last part of the case measures reads through this driver and through the one of the kernel. It prints
-the least, the median, and the most time, and how many calls, switches, and interrupts all requests together
-took. A debug build makes 50 requests of each kind, to check that the measurement works, and a release build
+the least, median, and most time for the samples. For client jobs it prints totals from
+dispatch through receipt of the timing report for calls, switches, and interrupts. A debug build makes 50 requests of each kind, to check that the measurement works, and a release build
 1,000. No check depends on a time. For numbers that mean something, run it alone on an idle host:
 
 ```sh

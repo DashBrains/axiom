@@ -1,5 +1,7 @@
 //! Memory that the driver and its client have mapped at the same time.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use crate::message::{MAX_SECTORS, SECTOR_BYTES};
 
 /// Its size, which is that of the longest request.
@@ -16,7 +18,8 @@ impl SharedMemory {
     /// # Safety
     ///
     /// [`SHARED_BYTES`] bytes at `start` are mapped, readable and writable, for as long as the
-    /// value lives, and `start` is a multiple of 8. This program has no reference to them.
+    /// value lives, and `start` is aligned for [`AtomicU64`]. Both programs use atomic
+    /// accesses of the same width while sharing this mapping.
     pub const unsafe fn new(start: *mut u64) -> Self {
         Self(start)
     }
@@ -32,9 +35,10 @@ impl SharedMemory {
 
         for (index, word) in words.iter_mut().take(SHARED_BYTES / WORD).enumerate() {
             let place = self.0.wrapping_add(index);
-            // SAFETY: the index is below the number of words that `new` was promised, and
-            // the access is volatile because another program can write there.
-            *word = unsafe { place.read_volatile() }.to_ne_bytes();
+            // SAFETY: `new` guarantees aligned, live words accessed atomically by both
+            // programs. Relaxed loads prevent races without promising a snapshot.
+            let shared = unsafe { AtomicU64::from_ptr(place) };
+            *word = shared.load(Ordering::Relaxed).to_ne_bytes();
         }
     }
 
@@ -50,7 +54,8 @@ impl SharedMemory {
         for (index, &word) in words.iter().take(SHARED_BYTES / WORD).enumerate() {
             let place = self.0.wrapping_add(index);
             // SAFETY: as in `read`.
-            unsafe { place.write_volatile(u64::from_ne_bytes(word)) };
+            let shared = unsafe { AtomicU64::from_ptr(place) };
+            shared.store(u64::from_ne_bytes(word), Ordering::Relaxed);
         }
     }
 }

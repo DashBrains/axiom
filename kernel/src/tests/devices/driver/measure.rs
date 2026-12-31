@@ -2,9 +2,8 @@
 //! same disk. The case prints the times and checks none of them, because they are those of
 //! the host.
 //!
-//! What a request costs without the disk is there too: a round trip with a request that the
-//! driver refuses, and one copy of the shared memory. The driver of the kernel waits for its
-//! disk in a loop, with no call, interrupt, or switch.
+//! The case also times a refused request, a shared-memory copy, and reading a file.
+//! The client jobs include counters from dispatch through receipt of the timing report.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -77,7 +76,7 @@ fn parse(reply: &str) -> Option<[u64; 3]> {
     times?.try_into().ok()
 }
 
-/// What all requests of one kind took.
+/// Totals from before sending a job through receipt of the client's timing report.
 struct Counts {
     /// Calls and switches of the client, and of the driver.
     programs: [[u64; 2]; 2],
@@ -111,7 +110,7 @@ impl Counts {
             [driver_calls, driver_switches],
         ] = programs;
         alloc::format!(
-            "calls {client_calls} + {driver_calls}, switches {client_switches} + \
+            "job totals: calls {client_calls} + {driver_calls}, switches {client_switches} + \
              {driver_switches}, interrupts {}",
             self.interrupts - before.interrupts,
         )
@@ -147,17 +146,19 @@ impl Clock {
     fn new() -> Self {
         /// Ticks that it is compared with.
         const TICKS: u64 = 50;
-        let next_tick = |after: u64| {
-            while clock::ticks() <= after {
+        let at_or_after = |target| {
+            loop {
+                let tick = clock::ticks();
+                if tick >= target {
+                    break (tick, time_stamp());
+                }
                 core::hint::spin_loop();
             }
-            time_stamp()
         };
-        let tick = clock::ticks();
-        let start = next_tick(tick);
-        let end = next_tick(tick + TICKS);
+        let (first, start) = at_or_after(clock::ticks() + 1);
+        let (last, end) = at_or_after(first + TICKS);
         Self {
-            steps_per_second: (end - start) * u64::from(arch::TICK_HZ) / TICKS,
+            steps_per_second: (end - start) * u64::from(arch::TICK_HZ) / (last - first),
         }
     }
 

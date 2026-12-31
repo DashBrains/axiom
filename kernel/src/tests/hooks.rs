@@ -375,10 +375,27 @@ static USER_CALLS: [AtomicU64; KERNEL_STACK_SLOTS] =
 
 /// Called at each system call.
 #[cfg(feature = "test-udev-driver")]
-pub(crate) fn note_user_call() {
-    if let Some(calls) = USER_CALLS.get(scheduler::current_slot()) {
+pub(crate) fn note_user_call(number: u64) {
+    let slot = scheduler::current_slot();
+    if let Some(calls) = USER_CALLS.get(slot) {
         calls.fetch_add(1, Ordering::Relaxed);
     }
+    if number == abi::syscall::INTERRUPT_WAIT
+        && let Some(waits) = INTERRUPT_WAITS.get(slot)
+    {
+        waits.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "test-udev-driver")]
+static INTERRUPT_WAITS: [AtomicU64; KERNEL_STACK_SLOTS] =
+    [const { AtomicU64::new(0) }; KERNEL_STACK_SLOTS];
+
+#[cfg(feature = "test-udev-driver")]
+pub(super) fn interrupt_waits(slot: usize) -> u64 {
+    INTERRUPT_WAITS
+        .get(slot)
+        .map_or(0, |waits| waits.load(Ordering::Relaxed))
 }
 
 #[cfg(feature = "test-udev-driver")]

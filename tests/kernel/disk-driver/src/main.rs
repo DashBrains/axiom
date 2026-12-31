@@ -1,7 +1,8 @@
 //! `disk-driver`: drives one VirtIO disk and serves one client (`disk-protocol`).
 //!
 //! **What it is started with.** Slot 0 is the device, with `READ` and `WRITE`, and slot 1 the
-//! end of a channel, with `WRITE`. The argument is the time limit of a request in seconds.
+//! end of a channel, with `WRITE`. The first argument is the request time limit in seconds.
+//! The test can give a second argument, the number of requests allowed to notify the disk.
 //! It gets neither the devices root nor a console, so it cannot take another device, stop or
 //! pass on this one, or read a file. Its exit status says why it ended ([`Exit`]).
 //!
@@ -23,7 +24,7 @@
 
 #![no_std]
 #![no_main]
-#![expect(unsafe_code, reason = "registers and shared memory are volatile")]
+#![expect(unsafe_code, reason = "device register access and raw shared mappings")]
 #![warn(clippy::indexing_slicing, clippy::string_slice)]
 
 mod device;
@@ -41,8 +42,9 @@ use user_runtime::abi::conditions::Conditions;
 use user_runtime::abi::process::Grant;
 use user_runtime::abi::{AxiomError, Rights};
 use user_runtime::{
-    Deadline, MessageTransfer, OwnedHandle, Start, Static, accept_service, channel_create,
-    channel_receive, channel_send, memory, object_wait,
+    Deadline, MessageTransfer, OwnedHandle, ServiceReplyCapacity, Start, Static,
+    accept_service_with_capacity, channel_create, channel_receive, channel_send, memory,
+    object_wait,
 };
 use virtio_blk::{Error, VirtioBlk};
 
@@ -84,10 +86,10 @@ fn serve(start: &Start) -> Result<Never, Exit> {
     let handle = |slot| start.handle(slot).map(OwnedHandle::adopt);
     let device = handle(DEVICE_SLOT).ok_or(Exit::BadStart)?;
     let starter = handle(STARTER_SLOT).ok_or(Exit::BadStart)?;
-    let limit = time_limit(start).ok_or(Exit::BadStart)?;
+    let (limit, notifications) = options(start).ok_or(Exit::BadStart)?;
     let Buffers { message, data } = BUFFERS.take().ok_or(Exit::BadStart)?;
 
-    let disk = device::set_up(&device, limit)?;
+    let disk = device::set_up(&device, (limit, notifications))?;
     let mut service = Service {
         disk,
         client: first_client(starter)?,
@@ -103,11 +105,18 @@ fn serve(start: &Start) -> Result<Never, Exit> {
     }
 }
 
-fn time_limit(start: &Start) -> Option<Duration> {
-    let seconds: u64 = start.args()?.parse().ok()?;
-    (1..=MAX_LIMIT)
-        .contains(&seconds)
-        .then(|| Duration::from_secs(seconds))
+fn options(start: &Start) -> Option<(Duration, Option<u16>)> {
+    let mut args = start.args()?.split_ascii_whitespace();
+    let seconds: u64 = args.next()?.parse().ok()?;
+    let notifications = match args.next() {
+        Some(count) => Some(count.parse().ok()?),
+        None => None,
+    };
+    if !(1..=MAX_LIMIT).contains(&seconds) || args.next().is_some() {
+        return None;
+    }
+
+    Some((Duration::from_secs(seconds), notifications))
 }
 
 /// Sends the connect end to the starter, and waits until a client has connected. The end of
@@ -124,10 +133,13 @@ fn first_client(starter: OwnedHandle) -> Result<OwnedHandle, Exit> {
     sent.map_err(|error| ended_or_refused(error, Exit::Served))?;
     drop((starter, connect));
 
+    let capacity = ServiceReplyCapacity {
+        bytes: MESSAGE_BYTES,
+        handles: 1,
+    };
     loop {
         wait_for_message(&entry)?;
-        let room = (MESSAGE_BYTES, ClientRoom::Available);
-        match accept_service(&entry, VERSION, room) {
+        match accept_service_with_capacity(&entry, VERSION, (capacity, ClientRoom::Available)) {
             Ok(Some((client, _))) => return Ok(client),
             // A hello that is none.
             Ok(None) | Err(AxiomError::Busy) => {}

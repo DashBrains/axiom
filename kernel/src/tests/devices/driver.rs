@@ -14,11 +14,12 @@
 //! - **50 starts and ends** leave nothing.
 //! - **The measurement** ([`measure`]), which no check depends on.
 //!
-//! A request that has to be under way for a check is *muted*: the disk does it, and sends no
-//! interrupt, because the case has taken the entry from its queue. So the driver waits.
+//! For in-flight checks, the driver publishes the request and leaves notification to the
+//! test. The test checks the ring and both threads before it lets the disk complete it.
 
 mod measure;
 
+use abi::conditions::Conditions;
 use abi::device::{DeviceState, ROOT_RIGHTS};
 use abi::process::ExitStatus;
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall};
@@ -27,7 +28,8 @@ use alloc::vec::Vec;
 use disk_protocol::Exit;
 use handle_table::Access;
 use object_arena::ObjectId;
-use virtio_core::{USED, common};
+use pci::{ConfigRead, Register, VirtioStructures};
+use virtio_core::{AVAIL, USED, common};
 
 use super::disk::{mapped_pages, physical, settled, spare_disk};
 use super::{Disks, Place, Root, assign, stop};
@@ -38,18 +40,15 @@ use crate::memory;
 use crate::memory::mmio::{self, MmioRegion};
 use crate::objects::{self, with_objects};
 use crate::process::{self, usermode::KERNEL_STACK_SLOTS};
-use crate::scheduler::clock;
+use crate::scheduler::{self, Block, ThreadState, clock};
 use crate::tests::checks::Checks;
-use crate::tests::hooks::{resources, settles, warm_up};
+use crate::tests::hooks::{interrupt_waits, resources, settles, waits_in, warm_up};
 use crate::tests::proxy::{DATA, Proxy, raw};
 
-const PAGE: u64 = abi::user::PAGE_SIZE;
 const RW: Rights = Rights::READ.union(Rights::WRITE);
 const COPY: Rights = Rights::DUPLICATE.union(Rights::TRANSFER);
 /// The time limit of a request in seconds, where the case does not wait for its end.
 const PATIENT: u64 = 60;
-/// The same for the disk that does not answer.
-const SHORT: u64 = 2;
 /// Rounds of the last check, with both disks each.
 const ROUNDS: usize = 25;
 /// Where the copy goes on the first disk. `tools/test-serial.sh` looks there.
@@ -60,7 +59,7 @@ pub(in crate::tests) fn run() {
     let mut c = Checks::new("udev-driver");
     warm_up();
     let disks = Disks::find();
-    let mut disk = Disk::new(disks.modern);
+    let mut disk = Disk::new(disks);
 
     // The first use of each disk maps its interrupt table for good, and the file system
     // keeps some room for a new file.
@@ -96,41 +95,85 @@ pub(in crate::tests) fn run() {
     c.finish();
 }
 
-/// The first disk, as the kernel can use it, and its registers.
+/// The first disk, as the kernel can use it, and both test queues.
 struct Disk {
     place: Place,
     spare: SpareDisk,
-    registers: MmioRegion,
+    queue: TestQueue,
+    other: TestQueue,
 }
 
 impl Disk {
+    fn new(disks: Disks) -> Self {
+        Self {
+            place: disks.modern,
+            spare: spare_disk(disks.modern),
+            queue: TestQueue::new(disks.modern),
+            other: TestQueue::new(disks.transitional),
+        }
+    }
+}
+
+struct TestConfig;
+
+impl ConfigRead for TestConfig {
+    fn read32(&mut self, register: Register) -> u32 {
+        registry::read_config(register.address, register.offset).expect("a test disk")
+    }
+}
+
+/// The registers used to release a request after the driver has parked.
+struct TestQueue {
+    place: Place,
+    common: MmioRegion,
+    notify: MmioRegion,
+    multiplier: usize,
+}
+
+impl TestQueue {
     fn new(place: Place) -> Self {
-        let spare = spare_disk(place);
-        let registers = mmio::map(physical(place), PAGE)
-            .ok()
-            .and_then(|page| page.region(0, common::LENGTH))
-            .expect("the registers of the disk");
+        let found = VirtioStructures::find(&mut TestConfig, place.address).expect("a test disk");
+        let region = |structure: pci::VirtioStructure| {
+            assert_eq!(structure.bar, 4, "the test BAR");
+            let length = usize::try_from(structure.length).expect("region length");
+            let end = u64::from(structure.offset) + u64::from(structure.length);
+            mmio::map(physical(place), end)
+                .expect("the test BAR")
+                .region(u64::from(structure.offset), length)
+                .expect("a region of the test BAR")
+        };
         Self {
             place,
-            spare,
-            registers,
+            common: region(found.common),
+            notify: region(found.notify),
+            multiplier: usize::try_from(found.notify_multiplier).expect("the notify multiplier"),
         }
     }
 
-    /// From now on the disk of a running driver sends no interrupt.
-    fn mute(&self) {
-        self.registers.write16(common::QUEUE_SELECT, 0);
-        self.registers
-            .write16(common::QUEUE_VECTOR, common::NO_VECTOR);
-        let entry = self.registers.read16(common::QUEUE_VECTOR);
-        assert_eq!(entry, common::NO_VECTOR, "the queue has no entry");
+    /// Releases the published request, with the disk's interrupt muted.
+    fn complete(&self, ring: Ring) {
+        let before = ring.used();
+        self.common.write16(common::QUEUE_VECTOR, common::NO_VECTOR);
+        assert_eq!(
+            self.common.read16(common::QUEUE_VECTOR),
+            common::NO_VECTOR,
+            "the queue has no entry"
+        );
+
+        let offset = usize::from(self.common.read16(common::QUEUE_NOTIFY_OFF)) * self.multiplier;
+        self.notify.write16(offset, 0);
+        assert!(
+            settles(|| ring.used() != before),
+            "the disk completes the request"
+        );
     }
 
-    /// The ring in which the disk reports requests, in the memory of the driver.
+    /// The queue page in the memory of the driver.
     fn ring(&self, driver: ObjectId) -> Ring {
-        let [low, high] = [0, 4].map(|at| self.registers.read32(common::QUEUE_DEVICE + at));
+        self.common.write16(common::QUEUE_SELECT, 0);
+        let [low, high] = [0, 4].map(|at| self.common.read32(common::QUEUE_DEVICE + at));
         let place = u64::from(high) << 32 | u64::from(low);
-        let size = self.registers.read16(common::QUEUE_SIZE);
+        let size = self.common.read16(common::QUEUE_SIZE);
         let page = place - USED as u64;
 
         let (root, spans) = with_objects(|arena, _| {
@@ -144,10 +187,7 @@ impl Disk {
             .find(|&virt| memory::user_frame(root, virt) == Some(page))
             .expect("the driver has the queue mapped");
         Ring {
-            used: UserAddress {
-                root,
-                virt: virt + USED as u64,
-            },
+            page: UserAddress { root, virt },
             size,
         }
     }
@@ -156,37 +196,41 @@ impl Disk {
 /// The used ring of the queue: flags, the index, and entries of an identifier and a length.
 #[derive(Clone, Copy)]
 struct Ring {
-    used: UserAddress,
+    page: UserAddress,
     size: u16,
 }
 
 impl Ring {
     fn at(self, offset: u64) -> UserAddress {
         UserAddress {
-            virt: self.used.virt + offset,
-            ..self.used
+            virt: self.page.virt + offset,
+            ..self.page
         }
     }
 
-    /// How many requests the disk has completed.
-    fn index(self) -> u16 {
+    fn index(self, ring: usize) -> u16 {
         let mut index = [0; 2];
-        memory::peek_user(self.at(2), &mut index).expect("a page of the driver");
+        memory::peek_user(self.at(ring as u64 + 2), &mut index).expect("a page of the driver");
         u16::from_le_bytes(index)
     }
 
-    fn set_index(self, index: u16) {
-        memory::poke_user(self.at(2), &index.to_le_bytes()).expect("a page of the driver");
+    fn used(self) -> u16 {
+        self.index(USED)
+    }
+
+    fn set_used(self, index: u16) {
+        let at = self.at(USED as u64 + 2);
+        memory::poke_user(at, &index.to_le_bytes()).expect("a page of the driver");
     }
 
     /// Changes the identifier of the last entry, or the length behind it.
     fn set_last(self, field: Field, value: u32) {
-        let entry = self.index().wrapping_sub(1) % self.size;
+        let entry = self.used().wrapping_sub(1) % self.size;
         let within = match field {
             Field::Id => 0,
             Field::Length => 4,
         };
-        let at = self.at(4 + 8 * u64::from(entry) + within);
+        let at = self.at(USED as u64 + 4 + 8 * u64::from(entry) + within);
         memory::poke_user(at, &value.to_le_bytes()).expect("a page of the driver");
     }
 }
@@ -261,10 +305,21 @@ impl Manager {
 
     /// Starts only the driver, which sets the disk up meanwhile.
     fn start(&mut self, place: Place, limit: u64) -> Started {
+        self.start_with(place, &alloc::format!("{limit}"))
+    }
+
+    /// Starts a driver whose queue stops notifying the disk after `count` requests.
+    fn held_pair(&mut self, place: Place, count: u16) -> Pair {
+        let started = self.start_with(place, &alloc::format!("{PATIENT} {count}"));
+        let pair = self.connect(started);
+        assert_eq!(self.ask(&pair, "open"), "ok", "open the disk");
+        pair
+    }
+
+    fn start_with(&mut self, place: Place, args: &str) -> Started {
         let device = assign(&mut self.p, self.list, place.number()).expect("device_assign");
         let (ready, starter) = self.p.channel().expect("channel");
-        let limit = alloc::format!("{limit}");
-        let driver = self.driver(&[(device, RW), (starter, Rights::WRITE)], &limit);
+        let driver = self.driver(&[(device, RW), (starter, Rights::WRITE)], args);
         self.p.close(starter).expect("close");
         Started {
             device,
@@ -326,16 +381,43 @@ impl Manager {
         self.reply(pair)
     }
 
-    /// Mutes the disk, gives the client a write, and returns once the disk has done it. The
-    /// driver does not know that.
-    fn begin_write(&mut self, (disk, pair): (&Disk, &Pair), job: &str) -> Ring {
-        let ring = disk.ring(self.behind(pair.driver));
-        let before = ring.index();
-        disk.mute();
+    /// Waits for a published request with the driver parked and the client's reply pending.
+    fn in_flight(&mut self, (queue, pair): (&TestQueue, &Pair), job: &str) -> (Ring, usize) {
+        let driver = self.behind(pair.driver);
+        let slot = slot_of(driver);
+        let ring = queue.ring(driver);
+        let before = ring.used();
+        let (source, _) = registry::interrupt_entry(queue.place.address, 0).expect("its source");
         self.tell(pair, job);
-        let is_done = settles(|| ring.index() != before);
-        assert!(is_done, "the disk completes the write");
-        ring
+        assert!(
+            waits_in(
+                slot,
+                |block| matches!(block, Block::Interrupt { source: waiting, .. } if waiting == source)
+            ),
+            "the driver parks for its disk interrupt"
+        );
+
+        let client = slot_of(self.behind(pair.client));
+        let readable = [raw(pair.jobs), Conditions::READABLE.bits().into(), 0, 0, 0];
+        assert_eq!(
+            self.p.call(syscall::OBJECT_WAIT, readable),
+            Err(AxiomError::TimedOut),
+            "no job reply yet"
+        );
+        assert!(
+            matches!(
+                scheduler::state(client),
+                ThreadState::Blocked(Block::Message { .. })
+            ),
+            "the client is waiting"
+        );
+        assert_eq!(
+            ring.index(AVAIL),
+            before.wrapping_add(1),
+            "the request is submitted"
+        );
+        assert_eq!(ring.used(), before, "the disk has not completed it");
+        (ring, slot)
     }
 
     /// Waits for the end of a program that ends by itself.
@@ -424,6 +506,8 @@ fn bad_requests(c: &mut Checks, disk: &mut Disk) {
     let mut manager = Manager::new(&root);
     let started = manager.start(disk.place, PATIENT);
     let pair = manager.connect(started);
+    c.check("the driver refuses a HELLO without room for a reply handle")
+        .equals(manager.ask(&pair, "hello-no-handles").as_str(), "ok");
     c.check("the driver refuses nonsense and goes on")
         .equals(manager.ask(&pair, "nonsense").as_str(), "ok");
     c.check("and keeps none of the handles that came with it")
@@ -471,7 +555,7 @@ fn bad_clients(c: &mut Checks, disk: &mut Disk) {
     let root = Root::new();
     let mut manager = Manager::new(&root);
     let pair = manager.pair(disk.place, PATIENT);
-    c.check("a driver whose client goes away during a request ends as after the last one")
+    c.check("a driver ends when its client queues a write and closes the channel")
         .equals(
             (
                 manager.ask(&pair, "leave 256").as_str(),
@@ -492,12 +576,13 @@ fn bad_clients(c: &mut Checks, disk: &mut Disk) {
 fn killed(c: &mut Checks, disk: &mut Disk) {
     let root = Root::new();
     let mut manager = Manager::new(&root);
-    let pair = manager.pair(disk.place, PATIENT);
+    let pair = manager.held_pair(disk.place, 3);
     for job in ["write 320 64 1", "write 384 64 2", "flush"] {
         assert_eq!(manager.ask(&pair, job), "ok", "{job}");
     }
 
-    manager.begin_write((disk, &pair), "write 384 64 3");
+    let (ring, _) = manager.in_flight((&disk.queue, &pair), "write 384 64 3");
+    disk.queue.complete(ring);
     manager.p.close(pair.driver).expect("close");
     c.check("a client whose driver is killed learns that the outcome is unknown")
         .equals(
@@ -543,8 +628,8 @@ fn taken_away(c: &mut Checks, disk: &mut Disk) {
         );
     assert!(disk.place.settles_as(DeviceState::Free), "it ends");
 
-    let pair = manager.pair(disk.place, PATIENT);
-    manager.begin_write((disk, &pair), "write 384 64 5");
+    let pair = manager.held_pair(disk.place, 0);
+    manager.in_flight((&disk.queue, &pair), "write 384 64 5");
     stop(&mut manager.p, pair.device).expect("device_stop");
     c.check("so is a request during the stop").equals(
         (manager.reply(&pair).as_str(), manager.finish(pair)),
@@ -564,11 +649,13 @@ fn wrong_answers(c: &mut Checks, disk: &mut Disk) {
             ring.set_last(Field::Length, 1 << 20);
         }),
         ("and one that completes requests that nobody made", |ring| {
-            ring.set_index(ring.index().wrapping_add(7));
+            ring.set_used(ring.used().wrapping_add(7));
         }),
     ] {
-        let pair = manager.pair(disk.place, PATIENT);
-        forge(manager.begin_write((disk, &pair), "write 384 64 6"));
+        let pair = manager.held_pair(disk.place, 0);
+        let (ring, _) = manager.in_flight((&disk.queue, &pair), "write 384 64 6");
+        disk.queue.complete(ring);
+        forge(ring);
         let (source, _) = registry::interrupt_entry(disk.place.address, 0).expect("its source");
         arch::testing::send_message(source);
         c.check(name).equals(
@@ -579,32 +666,51 @@ fn wrong_answers(c: &mut Checks, disk: &mut Disk) {
     }
 }
 
-/// The second disk makes a read wait for a minute once the ones before it were long enough
-/// (`tools/test-serial.sh`).
-fn no_answer(c: &mut Checks, _: &mut Disk) {
-    /// More reads than the disk does at once.
-    const READS: usize = 8;
-
+fn no_answer(c: &mut Checks, disk: &mut Disk) {
     let root = Root::new();
     let mut manager = Manager::new(&root);
-    let pair = manager.pair(Disks::find().transitional, SHORT);
+    let queue = &disk.other;
+    let pair = manager.held_pair(queue.place, 2);
     assert_eq!(manager.ask(&pair, "write 0 64 7"), "ok", "write");
-    let mut start = 0;
-    let last = (0..READS)
-        .map(|_| {
-            start = clock::ticks();
-            manager.ask(&pair, "read 0 64 7")
-        })
-        .find(|reply| reply != "ok");
-    let limit = SHORT * u64::from(arch::TICK_HZ);
-    c.check("a request without an answer is lost after the time limit, and the driver ends")
+    c.check("a read on the second disk succeeds before the timeout check")
+        .equals(manager.ask(&pair, "read 0 64 7").as_str(), "ok");
+
+    let (ring, slot) = manager.in_flight((queue, &pair), "read 0 64 7");
+    let before = ring.used();
+    let waits = interrupt_waits(slot);
+    let ThreadState::Blocked(Block::Interrupt {
+        source,
+        seen,
+        deadline,
+    }) = scheduler::state(slot)
+    else {
+        panic!("the driver is waiting for a disk interrupt");
+    };
+
+    arch::testing::count_message(source);
+    assert!(
+        waits_in(
+            slot,
+            |block| matches!(block, Block::Interrupt { seen: after, .. } if after > seen)
+        ),
+        "the first hint makes the driver look again"
+    );
+    assert_eq!(
+        ring.used(),
+        before,
+        "there is no completion after the first hint"
+    );
+
+    clock::advance_to(deadline.saturating_add(1));
+    arch::testing::count_message(source);
+    c.check("another hint after the deadline ends the request without another wait")
         .equals(
             (
-                last.as_deref(),
-                clock::ticks() - start >= limit,
+                manager.reply(&pair).as_str(),
+                interrupt_waits(slot) - waits,
                 manager.finish(pair),
             ),
-            (Some(LOST), true, ends(Exit::TimedOut)),
+            (LOST, 1, ends(Exit::TimedOut)),
         );
 }
 

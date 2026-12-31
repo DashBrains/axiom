@@ -425,10 +425,9 @@ attach_port_disks() {
             vectors=2
         fi
         # The first 100 KiB of reads are free, and the firmware needs fewer. A read is
-        # never cut, so one can go over that: the first one of udev-blk by at least 148 KiB,
-        # and the last good one of udev-driver by up to 32 KiB. The read after it waits until
-        # that is made up for. The driver there gives up after two seconds.
-        if ((number == 2)) && [[ "$session" == udev-blk || "$session" == udev-driver ]]; then
+        # never cut, so the first one of the driver goes over that by at least 148 KiB.
+        # The read after it waits until that is made up for, which takes longer than the case.
+        if ((number == 2)) && [[ "$session" == udev-blk ]]; then
             limit=",throttling.bps-read=512,throttling.bps-read-max=102400"
         fi
         device_args+=(
@@ -1981,8 +1980,8 @@ check_case() {
             ;;
         udev-driver)
             expect_status "$status_success"
-            expect_lines '^udev-driver: .* ok$' 44
-            expect_lines '^test udev-driver: 44 checks passed$' 1
+            expect_lines '^udev-driver: .* ok$' 46
+            expect_lines '^test udev-driver: 46 checks passed$' 1
             # The programs write nothing, also when they panic.
             expect_lines '^panicked' 0
             host_check clean

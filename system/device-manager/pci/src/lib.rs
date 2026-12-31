@@ -475,26 +475,39 @@ pub fn capabilities(
     address: Address,
     out: &mut [Capability],
 ) -> usize {
+    let mut count = 0;
+    walk_capabilities(config, (address, out.len()), |_, offset, header| {
+        if let Some(slot) = out.get_mut(count) {
+            *slot = Capability {
+                id: low_byte(header),
+                offset,
+            };
+            count += 1;
+        }
+    });
+    count
+}
+
+/// Visits each capability with the same header read that links it into the list.
+fn walk_capabilities<C: ConfigRead>(
+    config: &mut C,
+    (address, limit): (Address, usize),
+    mut visit: impl FnMut(&mut C, u8, u32),
+) {
     let command_and_status = config.read32(address.register(COMMAND));
     if command_and_status & STATUS_CAPABILITIES == 0 {
-        return 0;
+        return;
     }
 
     let mut pointer = read8(config, address, CAPABILITIES_POINTER) & !3;
-    let mut count = 0;
-    while pointer >= 0x40 && count < MAX_CAPABILITIES {
-        let header = config.read32(address.register(pointer));
-        let Some(slot) = out.get_mut(count) else {
+    for _ in 0..limit.min(MAX_CAPABILITIES) {
+        if pointer < 0x40 {
             break;
-        };
-        *slot = Capability {
-            id: low_byte(header),
-            offset: pointer,
-        };
-        count += 1;
+        }
+        let header = config.read32(address.register(pointer));
+        visit(config, pointer, header);
         pointer = low_byte(header >> 8) & !3;
     }
-    count
 }
 
 #[cfg(test)]

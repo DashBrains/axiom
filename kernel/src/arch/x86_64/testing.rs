@@ -46,7 +46,11 @@ pub(crate) fn send_message(source: super::message_interrupts::InterruptSource) {
 
 /// Counts a message of a device source, as the handler of another CPU would. It wakes
 /// nobody.
-#[cfg(any(feature = "test-smp-ipc", feature = "test-udev-set"))]
+#[cfg(any(
+    feature = "test-smp-ipc",
+    feature = "test-udev-driver",
+    feature = "test-udev-set"
+))]
 pub(crate) fn count_message(source: super::message_interrupts::InterruptSource) {
     let had_interrupts = super::interrupts_enabled();
     super::disable_interrupts();

@@ -136,7 +136,7 @@ pub enum SetupError {
 impl fmt::Display for SetupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
-            Self::BadRegion => "a device region is too small or the notify location is outside it",
+            Self::BadRegion => "a device region is too small or its notify location is invalid",
             Self::ResetTimeout => "the device did not finish a reset",
             Self::NotModern => "the device lacks VIRTIO_F_VERSION_1",
             Self::FeaturesRejected => "the device refused the negotiated features",
@@ -243,8 +243,8 @@ impl<R: Registers> Transport<R> {
     /// # Errors
     ///
     /// `BadQueue` if the device has no such queue or offers one smaller than
-    /// `minimum`; `BadRegion` if the queue's notify location falls outside
-    /// the notify region; `VectorRefused` if the device does not take
+    /// `minimum`; `BadRegion` if the queue's notify location is unaligned
+    /// or falls outside the notify region; `VectorRefused` if the device does not take
     /// `vector`.
     pub fn setup_queue(&self, queue: &QueueSetup) -> Result<(u16, usize), SetupError> {
         let QueueSetup {
@@ -254,6 +254,10 @@ impl<R: Registers> Transport<R> {
             page,
             vector,
         } = *queue;
+        if vector == Some(common::NO_VECTOR) {
+            return Err(SetupError::VectorRefused);
+        }
+
         let common = &self.regions.common;
         if common.read16(common::NUM_QUEUES) <= index {
             return Err(SetupError::BadQueue);
@@ -272,9 +276,10 @@ impl<R: Registers> Transport<R> {
         let notify = usize::from(common.read16(common::QUEUE_NOTIFY_OFF))
             .checked_mul(multiplier)
             .filter(|&offset| {
-                offset
-                    .checked_add(2)
-                    .is_some_and(|end| end <= self.regions.notify.size())
+                offset.is_multiple_of(size_of::<u16>())
+                    && offset
+                        .checked_add(size_of::<u16>())
+                        .is_some_and(|end| end <= self.regions.notify.size())
             })
             .ok_or(SetupError::BadRegion)?;
         common.write16(common::QUEUE_SIZE, size);

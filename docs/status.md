@@ -42,21 +42,29 @@ Decisions:
 - `virtio-core` no longer has the trait `Deadline` and the type `Capability`. `Wait` and `pci` replace them.
 - No outside dependency was added. The three new crates are part of the workspace.
 
-Changed expectations: none. `udev-blk` still has 67 checks. The rows of ADR 0060 about `/disk` beside a driver and
-about 50 rounds are in `udev-driver`, which has 44 checks.
+The case `udev-driver` has 46 checks, including HELLO capacity and an interrupt beyond the
+deadline with the used ring empty. The case `udev-blk` has 67 checks.
 
-Measurement, 1,000 reads of each kind in release, in microseconds:
+Measurement after the review fixes, 1,000 reads of each kind in release on QEMU 11.1.2.
+Times are in microseconds.
 
 | Read | Least | Median | Most |
 | --- | --- | --- | --- |
-| 512 bytes in the kernel | 16.0 | 26.0 | 105.2 |
-| 512 bytes through the driver | 152.3 | 171.3 | 1,543.2 |
-| 32 KiB in the kernel | 69.1 | 77.1 | 245.5 |
-| 32 KiB through the driver | 284.5 | 312.6 | 675.4 |
+| 512 bytes in the kernel | 13.9 | 18.9 | 97.9 |
+| 32 KiB in the kernel | 75.9 | 81.9 | 275.9 |
+| 512 bytes through the driver | 193.9 | 207.9 | 1609.5 |
+| 32 KiB through the driver | 301.9 | 317.9 | 641.8 |
 
-Each request through the driver takes 7 calls, 3 switches, and 1 interrupt. The kernel polls and needs none of
-them. About 99 of the 171 µs of a short request are the round trip between client and driver. ADR 0060 has the other
-parts. This is the fastest of three runs, and with more work on the host the medians were up to 2.2 times as long.
+Both jobs through the driver recorded 1,002 client calls and 6,000 driver calls, with 1,000
+interrupts per job. The 512-byte job recorded 1,002 client switches and 2,000 driver switches.
+The 32 KiB job recorded 1,001 client switches and 2,000 driver switches. The counters cover
+dispatch through receipt of the timing report.
+
+A read with one blocking interrupt wait uses `channel_call` in the client. The driver's calls
+are `object_wait`, `channel_receive`, `interrupt_wait` with a zero deadline, `clock_read` for
+the deadline, the blocking `interrupt_wait`, and `channel_send`. A completion already in
+the ring can skip the wait. A hint without a completion can add calls. ADR 0060 records the
+other measured jobs and what they cover.
 
 Checks before the merge on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 
@@ -92,6 +100,25 @@ Checks on the resolved merge with the same tools:
 - Separate debug runs of `tools/test-serial.sh` passed for `udev-driver` (44 checks and the
   host file comparisons), `udev-set` (112), `udev-blk` (67), `block` (46), and `boot`.
   Each boot exited QEMU with status 33. Release tests ran before the merge.
+
+Checks after the review fixes on the same arm64 Mac:
+
+- `cargo test -p pci -p virtio-core -p virtio-blk -p virtio-net -p disk-protocol -p user-runtime`
+  passed. The five crates with host tests passed 99, 6, 16, 11, and 8 tests, respectively.
+- `cargo miri test -p virtio-core` passed 6 tests and `cargo miri test -p disk-protocol` passed
+  8 tests in 8.39 seconds of wall time. CI now includes the latter. The final `virtio-blk` Miri
+  run is left to hosted CI.
+- Clippy passed with `cargo clippy --workspace --all-targets -- -D warnings`, and with
+  `--features` listing `kernel/lint-all-cases` and all kernel test features. The programs'
+  Clippy step from `tools/ci.sh` passed. The ARM64 kernel Clippy command above passed for
+  each of the same four feature selections. Cargo reported existing ARM64 manifest warnings.
+- `cargo fmt --all --check`, `rustfmt --edition 2024 --check runtime/native/tests/sync.rs`,
+  `tools/check-layout.sh`, `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`,
+  `cargo metadata --locked --offline --format-version 1`, and `git diff --check` passed.
+- Separate debug runs of `tools/test-serial.sh` passed for `udev-driver` three times,
+  `udev-blk`, `udev-set`, `block`, `net`, and `boot`. `tools/test-serial.sh --release
+  udev-driver` passed. The runner checked 46 driver assertions and both file comparisons
+  in each driver run. All these QEMU boots exited with status 33.
 
 Limits:
 

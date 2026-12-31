@@ -260,3 +260,24 @@ fn a_copy_stays_in_the_shared_memory() {
     );
     assert_eq!(words[WORDS - 1], 0x1111_1111_1111_1111);
 }
+
+#[test]
+fn both_processes_can_write_shared_words() {
+    use std::sync::atomic::AtomicU64;
+
+    let mapping: Vec<_> = (0..SHARED_BYTES / 8).map(|_| AtomicU64::new(0)).collect();
+    std::thread::scope(|scope| {
+        let mapping = &mapping;
+        for value in [1, 2] {
+            scope.spawn(move || {
+                let pointer = mapping.as_ptr().cast_mut().cast();
+                // SAFETY: the mapping stays live until both threads join and all
+                // accesses use the same aligned atomic word size.
+                let shared = unsafe { SharedMemory::new(pointer) };
+                shared.write(&[value; 8]);
+            });
+        }
+    });
+    let first = mapping[0].load(std::sync::atomic::Ordering::Relaxed);
+    assert!([[1; 8], [2; 8]].contains(&first.to_ne_bytes()));
+}

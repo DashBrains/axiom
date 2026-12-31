@@ -10,6 +10,7 @@ const AT: Address = Address {
 struct ReadOnly {
     regs: [u32; 64],
     reads: usize,
+    change_header: Option<(u8, u32)>,
 }
 
 impl ConfigRead for ReadOnly {
@@ -17,11 +18,16 @@ impl ConfigRead for ReadOnly {
         assert_eq!(register.address, AT);
         assert!(register.offset.is_multiple_of(4));
         self.reads += 1;
-        self.regs[usize::from(register.offset / 4)]
+        let slot = &mut self.regs[usize::from(register.offset / 4)];
+        if let Some((_, new)) = self.change_header.take_if(|(at, _)| *at == register.offset) {
+            return core::mem::replace(slot, new);
+        }
+        *slot
     }
 }
 
 /// One capability of a list: its offset, its type and length, and the rest of it.
+#[derive(Clone, Copy)]
 struct Cap {
     at: u8,
     kind: u8,
@@ -61,7 +67,11 @@ fn function(caps: &[Cap]) -> ReadOnly {
             *slot = word;
         }
     }
-    ReadOnly { regs, reads: 0 }
+    ReadOnly {
+        regs,
+        reads: 0,
+        change_header: None,
+    }
 }
 
 fn usual() -> [Cap; 4] {
@@ -139,13 +149,30 @@ fn a_missing_or_malformed_structure_is_an_absent_one() {
 
 #[test]
 fn a_structure_never_leaves_configuration_space() {
-    // 0xec + 20 is the end of the 256 bytes.
-    let at_end = |at| {
-        let [common, notify, isr, device] = usual();
-        find(&[common, notify, isr, Cap { at, ..device }])
+    let [common, notify, isr, device] = usual();
+    let device_at_end = Cap { at: 0xf0, ..device };
+    assert!(find(&[common, notify, isr, device_at_end]).is_some());
+    let long_device = Cap {
+        length: 17,
+        ..device_at_end
     };
-    assert!(at_end(0xec).is_some());
-    assert_eq!(at_end(0xf0), None);
+    assert_eq!(find(&[common, notify, isr, long_device]), None);
+
+    assert!(find(&[common, isr, Cap { at: 0xec, ..notify }, device]).is_some());
+    assert_eq!(
+        find(&[common, isr, Cap { at: 0xf0, ..notify }, device]),
+        None
+    );
+}
+
+#[test]
+fn the_header_used_for_the_links_is_also_used_for_the_structure() {
+    let mut config = function(&usual());
+    config.change_header = Some((0x74, 0xffff_ffff));
+
+    let found = VirtioStructures::find(&mut config, AT).unwrap();
+    assert_eq!(found.device.offset, 0x2000);
+    assert!(config.change_header.is_none());
 }
 
 #[test]
@@ -160,6 +187,7 @@ fn a_hostile_list_ends() {
     let mut gone = ReadOnly {
         regs: [u32::MAX; 64],
         reads: 0,
+        change_header: None,
     };
     assert_eq!(VirtioStructures::find(&mut gone, AT), None);
 }

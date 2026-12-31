@@ -3,11 +3,18 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::time::Duration;
 
-use disk_protocol::{Disk, Hello, MESSAGE_BYTES, Range, Request, SECTOR_BYTES, Status, VERSION};
+use disk_protocol::{
+    Disk, Hello, HelloReply, MESSAGE_BYTES, Range, Request, SECTOR_BYTES, Status, VERSION,
+};
 use user_runtime::abi::channel::{MESSAGE_BYTES as MAX_BYTES, MESSAGE_HANDLES};
+use user_runtime::abi::conditions::Conditions;
 use user_runtime::abi::{AxiomError, Rights, user};
-use user_runtime::{MessageTransfer, OwnedHandle, channel_create, memory, yield_now};
+use user_runtime::{
+    Deadline, MessageTransfer, OwnedHandle, channel_create, channel_receive, memory, object_wait,
+    yield_now,
+};
 
 use crate::connection::{Connection, send_hello};
 use crate::{Outcome, content, range, step};
@@ -19,6 +26,37 @@ pub(crate) fn nonsense(entry: &OwnedHandle) -> Outcome<Connection> {
     let mut connection = Connection::new(entry)?;
     bad_messages(&mut connection)?;
     Ok(connection)
+}
+
+/// A channel can carry a HELLO reply without being able to carry the handle for Open.
+pub(crate) fn no_handle_room(entry: &OwnedHandle) -> Outcome {
+    let bytes = u32::try_from(MESSAGE_BYTES).map_err(|_| String::from("message size"))?;
+    let (near, mut far) = step("channel_create", channel_create(bytes, 0))?;
+    let hello = Hello::new(VERSION);
+    let transfer = MessageTransfer::Move(&mut far, Rights::READ | Rights::WRITE);
+    step("hello", send_hello(entry, &hello.encode(), &mut [transfer]))?;
+    let near_handle = step("the channel", near.as_handle())?;
+    step(
+        "wait for refusal",
+        object_wait(
+            near_handle,
+            Conditions::READABLE,
+            Deadline::after(Duration::from_secs(5)),
+        ),
+    )?;
+
+    let mut bytes = [0; HelloReply::SIZE];
+    let message = step(
+        "receive refusal",
+        channel_receive(&near, &mut bytes, &mut []),
+    )?;
+    let reply = HelloReply::decode(
+        hello,
+        bytes.get(..message.bytes).unwrap_or_default(),
+        message.handles,
+    )
+    .map_err(|error| format!("hello reply: {error:?}"))?;
+    expect("a HELLO without room for a handle", reply.accepted(), false)
 }
 
 /// No reply comes to any of these, and the driver goes on waiting for a client.
@@ -215,7 +253,7 @@ pub(crate) fn flood(connection: &Connection) -> Outcome {
     }
 }
 
-/// Goes away with a request under way.
+/// Queues a write and closes the channel without waiting for its reply.
 pub(crate) fn leave(connection: Connection, first: Option<u64>) -> Outcome {
     let range: Range = range(first.unwrap_or(0), 64)?;
     connection.shared()?.write(&content(range, 30));

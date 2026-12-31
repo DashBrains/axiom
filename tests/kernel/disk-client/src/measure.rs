@@ -13,7 +13,7 @@ use crate::connection::Connection;
 use crate::files::{SOURCE, fill};
 use crate::{Outcome, step};
 
-/// Reads the sectors of `range` `count` times.
+/// Times requests for `range` through receipt of each reply. The bytes stay in shared memory.
 pub(crate) fn requests(connection: &Connection, range: Range, count: u64) -> Outcome<String> {
     times(count, || connection.done(Request::Read(range)))
 }
@@ -30,7 +30,7 @@ pub(crate) fn refusals(connection: &Connection, count: u64) -> Outcome<String> {
     })
 }
 
-/// Copies the whole shared memory, as the driver does once for each long request.
+/// Times a copy into shared memory in a tight client loop.
 pub(crate) fn copies(connection: &Connection, count: u64) -> Outcome<String> {
     let mut buffer = alloc::vec![0; disk_protocol::SHARED_BYTES];
     times(count, || {
@@ -40,7 +40,7 @@ pub(crate) fn copies(connection: &Connection, count: u64) -> Outcome<String> {
     })
 }
 
-/// Reads the start of a file of `/disk`.
+/// Times seeking and reading the start of a file of `/disk` after opening it.
 pub(crate) fn file(directory: Handle, bytes: u64, count: u64) -> Outcome<String> {
     let file = step("open", open(directory, SOURCE, Rights::READ.bits().into()))?;
     let length = usize::try_from(bytes).map_err(|_| String::from("the length"))?;

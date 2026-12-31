@@ -7,12 +7,17 @@
 //! its client.
 //!
 //! The requests are messages, which the kernel copies. So a client cannot change one after
-//! the driver has checked it. It can change the shared memory at any time.
+//! the driver has checked it. It can change the shared memory at any time. A request queued
+//! before the client closes can still run.
+//!
+//! The kernel reserves identifiers 0x8000 through 0xffff for `channel_call`. A client must
+//! leave that range to the kernel. If it sends a raw message using a reserved identifier,
+//! the earlier reply can reach a later call on its own connection.
 
 #![cfg_attr(not(test), no_std)]
 #![expect(
     unsafe_code,
-    reason = "volatile access to memory that another program can change"
+    reason = "atomic access to memory shared by the driver and client"
 )]
 #![warn(clippy::indexing_slicing, clippy::string_slice)]
 

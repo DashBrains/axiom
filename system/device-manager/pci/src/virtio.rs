@@ -1,12 +1,10 @@
 //! Where a VirtIO device has its registers. Its vendor capabilities say so, and all that
 //! they say is a claim of the device.
 
-use crate::{Address, Capability, ConfigRead, MAX_CAPABILITIES, capabilities};
+use crate::{Address, ConfigRead, MAX_CAPABILITIES, walk_capabilities};
 
 /// The vendor-specific capability, which holds a VirtIO structure.
 const CAP_VENDOR: u8 = 0x09;
-/// Bytes of the longest structure, the one that has the notify multiplier.
-const LENGTH: usize = 20;
 const CONFIG_SIZE: usize = 256;
 
 /// The structures that a driver uses.
@@ -52,30 +50,43 @@ impl VirtioStructures {
     /// The first structure of each type in the capability list. `None` if the function lacks
     /// one of them. A malformed capability counts as absent.
     pub fn find(config: &mut impl ConfigRead, address: Address) -> Option<Self> {
-        let mut list = [Capability { id: 0, offset: 0 }; MAX_CAPABILITIES];
-        let count = capabilities(config, address, &mut list);
         let mut common = None;
         let mut notify = None;
         let mut device = None;
 
-        for capability in list.iter().take(count) {
-            if capability.id != CAP_VENDOR || usize::from(capability.offset) + LENGTH > CONFIG_SIZE
-            {
-                continue;
+        walk_capabilities(config, (address, MAX_CAPABILITIES), |config, at, header| {
+            let [id, _, length, kind] = header.to_le_bytes();
+            if id != CAP_VENDOR {
+                return;
             }
-            let dwords = [0u8, 4, 8, 12, 16]
-                .map(|delta| config.read32(address.register(capability.offset + delta)));
 
-            match parse(dwords) {
-                Some((TYPE_COMMON, structure)) => common = common.or(Some(structure)),
-                Some((TYPE_NOTIFY, structure)) => {
-                    let [.., multiplier] = dwords;
-                    notify = notify.or(Some((structure, multiplier)));
-                }
-                Some((TYPE_DEVICE, structure)) => device = device.or(Some(structure)),
-                Some(_) | None => {}
+            let minimum = match kind {
+                TYPE_COMMON | TYPE_DEVICE => 16,
+                TYPE_NOTIFY => 20,
+                _ => return,
+            };
+            if length < minimum || usize::from(at) + usize::from(length) > CONFIG_SIZE {
+                return;
             }
-        }
+
+            let mut read = |delta| config.read32(address.register(at + delta));
+            let [bar, ..] = read(4).to_le_bytes();
+            if bar > 5 {
+                return;
+            }
+            let structure = VirtioStructure {
+                bar,
+                offset: read(8),
+                length: read(12),
+            };
+
+            match kind {
+                TYPE_COMMON => common = common.or(Some(structure)),
+                TYPE_NOTIFY => notify = notify.or_else(|| Some((structure, read(16)))),
+                TYPE_DEVICE => device = device.or(Some(structure)),
+                _ => {}
+            }
+        });
 
         let (notify, notify_multiplier) = notify?;
         Some(Self {
@@ -85,25 +96,4 @@ impl VirtioStructures {
             device: device?,
         })
     }
-}
-
-/// The type of a structure, and where it is. `None` for a capability that is too short for
-/// its type, and for a BAR that no function has.
-fn parse(dwords: [u32; 5]) -> Option<(u8, VirtioStructure)> {
-    let [first, second, offset, length, _] = dwords;
-    let [_, _, capability_length, kind] = first.to_le_bytes();
-    let [bar, ..] = second.to_le_bytes();
-    let minimum = if kind == TYPE_NOTIFY { 20 } else { 16 };
-    if capability_length < minimum || bar > 5 {
-        return None;
-    }
-
-    Some((
-        kind,
-        VirtioStructure {
-            bar,
-            offset,
-            length,
-        },
-    ))
 }

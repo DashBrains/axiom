@@ -1,4 +1,4 @@
-//! Copies between `/disk` and the disk of the driver, with both of them at work at once.
+//! Pipelines copies between `/disk` and the disk of the driver.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -24,8 +24,8 @@ struct Part {
     length: usize,
 }
 
-/// Copies the file to the sectors from `first` on, and then those to a new file. While the
-/// disk of the driver has a request, the program uses `/disk`.
+/// Copies the file to sectors starting at `first` and reads them back into a new file.
+/// Each loop starts the next driver request before the next operation on `/disk`.
 pub(crate) fn copy(connection: &Connection, directory: Handle, first: u64) -> Outcome {
     let source = step("open", open(directory, SOURCE, Rights::READ.bits().into()))?;
     let mut parts = Vec::new();
@@ -62,25 +62,20 @@ pub(crate) fn copy(connection: &Connection, directory: Handle, first: u64) -> Ou
 
     let flags = fs::CREATE | fs::EXCLUSIVE | u64::from(Rights::WRITE.bits());
     let copy = step("create", open(directory, COPY, flags))?;
-    let mut last: &[u8] = &[];
-    let mut buffers = [alloc::vec![], alloc::vec![]];
+    let mut read_back = Vec::new();
     for part in &parts {
         step("read", connection.begin(Request::Read(part.range)))?;
-        step("write_all", write_all(copy, last))?;
+        step("write_all", write_all(copy, &read_back))?;
         connection.end()?;
 
-        // The buffer before this one is in the file now.
-        buffers.rotate_left(1);
-        let [_, buffer] = &mut buffers;
-        buffer.clear();
-        buffer.resize(part.bytes.len(), 0);
-        connection.shared()?.read(buffer);
-        if *buffer != part.bytes {
+        read_back.resize(part.bytes.len(), 0);
+        connection.shared()?.read(&mut read_back);
+        if read_back != part.bytes {
             return Err(String::from("the disk has another content"));
         }
-        last = &part.bytes[..part.length];
+        read_back.truncate(part.length);
     }
-    step("write_all", write_all(copy, last))?;
+    step("write_all", write_all(copy, &read_back))?;
     step("sync", sync(copy))
 }
 
