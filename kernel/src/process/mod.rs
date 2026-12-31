@@ -265,6 +265,12 @@ pub(crate) fn settled() {
     );
 }
 
+/// The number of published processes that still have a place.
+#[cfg(feature = "test-delegate-negative")]
+pub(crate) fn unsettled_for_test() -> usize {
+    UNSETTLED.load(Ordering::Relaxed)
+}
+
 fn check_place() -> Result<(), AxiomError> {
     if UNSETTLED.load(Ordering::Relaxed) >= MAX_UNSETTLED {
         return Err(AxiomError::OutOfMemory);
@@ -281,6 +287,7 @@ fn make_process(
         address_space: None,
         threads: [None; PROCESS_THREADS],
         state: ProcessState::Ready,
+        started: false,
         version: request.version,
         label: new_label()?,
         name: request.name,
@@ -677,7 +684,8 @@ fn allocate_thread(
 ///
 /// # Errors
 ///
-/// `NotFound` if the process has ended. `OutOfMemory` if it has all the threads it can
+/// `NotFound` if the process has ended. `Busy` if a process other than the
+/// caller is already running. `OutOfMemory` if it has all the threads it can
 /// have, if no thread slot or object is free, or if the heap has no room for the thread.
 pub(crate) fn create_thread(
     arena: &mut ObjectArena,
@@ -711,7 +719,8 @@ pub(crate) fn create_thread(
 ///
 /// # Errors
 ///
-/// `NotFound` if it has ended.
+/// `NotFound` if it has ended. `Busy` if a process other than the caller is
+/// already running.
 fn check_thread_target(
     arena: &ObjectArena,
     (caller, id): (ObjectId, ObjectId),
@@ -1010,8 +1019,9 @@ pub(crate) fn resolve_spawn_grant(
     ))
 }
 
-/// Only kinds whose outgoing references cannot form a cycle can travel.
-/// Channel references also need the queue checks in X5.
+/// Kinds shared by the legacy and native transfer paths. Native transfers
+/// and installs also accept started processes and transferable address
+/// spaces. Channel references in messages follow the queue checks in X5.
 pub(crate) const fn check_can_leave(kind: ObjectKind) -> Result<(), AxiomError> {
     match kind {
         ObjectKind::Channel
@@ -1084,16 +1094,20 @@ pub(crate) fn start_locked(arena: &mut ObjectArena, id: ObjectId) -> Result<(), 
 /// # Errors
 ///
 /// `AlreadyExists` if the thread is live, and `NotFound` if it has stopped or its
-/// process has ended.
+/// process has ended. `Busy` if a process other than the caller is already running.
 pub(crate) fn start_thread(
     arena: &mut ObjectArena,
     (caller, id): (ObjectId, ObjectId),
     entry: &UserEntry,
 ) -> Result<(), AxiomError> {
-    let thread = thread_ref(arena, id)?;
-    let slot = thread.slot;
-    let process = thread.process;
-    match thread.state {
+    let &Thread {
+        process,
+        slot,
+        state,
+        limits,
+        ..
+    } = thread_ref(arena, id)?;
+    match state {
         ThreadLife::Created => {}
         ThreadLife::Live => return Err(AxiomError::AlreadyExists),
         ThreadLife::Stopped(_) => return Err(AxiomError::NotFound),
@@ -1107,6 +1121,7 @@ pub(crate) fn start_thread(
         process,
         thread: id,
         root,
+        limits,
         entry,
     });
     if let Err(error) = started {
@@ -1116,7 +1131,9 @@ pub(crate) fn start_thread(
 
     fault_port::start(arena, objects::fault_port::thread_id(id));
     thread_mut(arena, id)?.state = ThreadLife::Live;
-    process_mut(arena, process)?.state = ProcessState::Running;
+    let process = process_mut(arena, process)?;
+    process.state = ProcessState::Running;
+    process.started = true;
     Ok(())
 }
 

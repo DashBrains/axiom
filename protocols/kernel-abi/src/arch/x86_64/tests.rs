@@ -459,3 +459,51 @@ fn fault_registers_follow_the_wire_order() {
     assert_eq!(fields, expected);
     assert_eq!(regs.encode(), wire);
 }
+
+#[test]
+fn thread_start_uses_the_targets_limits_for_all_three_addresses() {
+    let limits = 0x1_0000..0x4000_0000_0000;
+    let start = ThreadStart {
+        entry: limits.start,
+        stack: limits.end,
+        thread_pointer: limits.end - 1,
+        ..ThreadStart::default()
+    };
+    assert_eq!(start.check_in(limits.clone()), Ok(()));
+    assert_eq!(
+        ThreadStart {
+            thread_pointer: 0,
+            ..start
+        }
+        .check_in(limits.clone()),
+        Ok(())
+    );
+
+    for invalid in [
+        ThreadStart {
+            entry: limits.start - 1,
+            ..start
+        },
+        ThreadStart {
+            entry: limits.end,
+            ..start
+        },
+        ThreadStart {
+            stack: limits.start,
+            ..start
+        },
+        ThreadStart {
+            stack: limits.end + 16,
+            ..start
+        },
+        ThreadStart {
+            thread_pointer: limits.end,
+            ..start
+        },
+    ] {
+        assert_eq!(
+            invalid.check_in(limits.clone()),
+            Err(AxiomError::InvalidArgument)
+        );
+    }
+}

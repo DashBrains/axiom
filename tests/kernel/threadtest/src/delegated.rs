@@ -1,5 +1,6 @@
 //! Build a program using the public process, address space, and thread calls.
 
+use core::arch::global_asm;
 use core::ptr;
 
 use user_runtime::abi::arch::x86_64::ThreadStart;
@@ -10,7 +11,8 @@ use user_runtime::abi::process::{
 use user_runtime::abi::{AxiomError, Rights, syscall, user, version};
 use user_runtime::memory::{self, AddressSpace, Afterward};
 use user_runtime::{
-    OwnedHandle, process_create, process_exit_info, thread_create_for, thread_start, wait,
+    MessageTransfer, OwnedHandle, channel_create, channel_receive, channel_send, process_create,
+    process_exit_info, process_install, thread_create_for, thread_start, wait,
 };
 
 use super::jobs::{Outcome, expect, step};
@@ -31,6 +33,29 @@ pub(super) fn round_trip() -> Outcome {
         "the child is created",
         process_exit_info(&child.process),
         Err(AxiomError::Busy),
+    )?;
+
+    let (parent, mut reader) = step("create the control channel", channel_create(1, 0))?;
+    step(
+        "queue a byte before install",
+        channel_send(&parent, b"q", &mut []),
+    )?;
+    let mut installed = [0; 2];
+    step(
+        "install the control end and copy a writer",
+        process_install(
+            &child.process,
+            &mut [
+                MessageTransfer::Move(&mut reader, Rights::READ | Rights::WRITE),
+                MessageTransfer::Copy(&parent, Rights::WRITE),
+            ],
+            &mut installed,
+        ),
+    )?;
+    expect(
+        "the moved owner is empty",
+        reader.as_handle(),
+        Err(AxiomError::InvalidHandle),
     )?;
 
     let entry = code(&child.address_space)?;
@@ -61,7 +86,7 @@ pub(super) fn round_trip() -> Outcome {
     let start = ThreadStart {
         entry,
         stack: STACK_TOP,
-        args: [72, 0],
+        args: installed,
         ..ThreadStart::default()
     };
     // SAFETY: the code exits and never returns. It has its own mapped stack,
@@ -74,6 +99,16 @@ pub(super) fn round_trip() -> Outcome {
         "legacy wait reads the exit",
         wait(handle),
         Ok(ExitStatus::Exited(72)),
+    )?;
+    let mut response = [0];
+    let received = step(
+        "read the child's answer",
+        channel_receive(&parent, &mut response, &mut []),
+    )?;
+    expect(
+        "the child echoed the queued byte",
+        (received.bytes, response),
+        (1, *b"q"),
     )?;
     expect(
         "exit info reads the same code",
@@ -102,12 +137,12 @@ fn code(target: &AddressSpace) -> Result<u64, alloc::string::String> {
     };
     let local = step("map writable code here", source.map(&request))?;
 
-    // mov eax, EXIT; int 0x80; ud2. The exit code is already in rdi.
-    let [a, b, c, d, ..] = syscall::EXIT.to_le_bytes();
-    let bytes = [0xb8, a, b, c, d, 0xcd, 0x80, 0x0f, 0x0b];
-    // SAFETY: this is a new writable page that only this thread uses. The
-    // bytes fit in it, and no reference to the page remains after the copy.
-    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), local as *mut u8, bytes.len()) };
+    let first = (&raw const delegated_entry).cast::<u8>();
+    let length = (&raw const delegated_entry_end).addr() - first.addr();
+    assert!(u64::try_from(length).is_ok_and(|length| length <= user::PAGE_SIZE));
+    // SAFETY: The symbols delimit one initialized assembly routine. The
+    // destination is a separate, writable page that only this thread uses.
+    unsafe { ptr::copy_nonoverlapping(first, local as *mut u8, length) };
     // SAFETY: the page no longer has a user, and the child's map comes next.
     step("unmap writable code", unsafe {
         source.unmap(local, user::PAGE_SIZE, Afterward::Free)
@@ -122,3 +157,46 @@ fn code(target: &AddressSpace) -> Result<u64, alloc::string::String> {
         }),
     )
 }
+
+unsafe extern "C" {
+    static delegated_entry: u8;
+    static delegated_entry_end: u8;
+}
+
+// Position-independent child. Its first argument is the installed reader,
+// which also writes back to the parent. The move must preserve its queue.
+global_asm!(
+    ".pushsection .rodata.delegated_entry, \"a\"",
+    ".global delegated_entry, delegated_entry_end",
+    "delegated_entry:",
+    "sub rsp, 48",
+    "lea rsi, [rsp + 32]",
+    "mov edx, 1",
+    "xor r10d, r10d",
+    "xor r8d, r8d",
+    "mov r9, rsp",
+    "mov eax, {receive}",
+    "int 0x80",
+    "test rax, rax",
+    "jnz 2f",
+    "cmp dword ptr [rsp], 1",
+    "jne 2f",
+    "mov edx, 1",
+    "mov eax, {send}",
+    "int 0x80",
+    "test rax, rax",
+    "jnz 2f",
+    "mov edi, 72",
+    "jmp 3f",
+    "2:",
+    "mov edi, 73",
+    "3:",
+    "mov eax, {exit}",
+    "int 0x80",
+    "ud2",
+    "delegated_entry_end:",
+    ".popsection",
+    receive = const syscall::CHANNEL_RECEIVE,
+    send = const syscall::CHANNEL_SEND,
+    exit = const syscall::EXIT,
+);

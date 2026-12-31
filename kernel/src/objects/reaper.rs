@@ -13,7 +13,8 @@
 //!
 //! **Turns.** The processes on the list get one step each in turn, and [`Stage`]
 //! says in each of them how far it is. So one with much to close does not hold up
-//! another one. Each step ends with at most one release after its hold.
+//! another one. Each step ends with at most one release after its hold. The release
+//! of a file or directory can wait for the disk turn, and then all others wait too.
 //!
 //! **References.** Outside a hold of `OBJECTS`, the references to a process are
 //! its handles, its live threads, and one of the reaper from [`begin`] to
@@ -28,8 +29,9 @@
 //!
 //! **Devices.** The first steps of [`tear_down`] stop the devices that the process
 //! drives. Nothing here waits for their resets. Each turn ends with one step for
-//! every device that is being reset ([`device::run`]). So a long teardown does not
-//! hold up a device, and a slow device does not hold up the end of a process.
+//! every device that is being reset ([`device::run`]). So a long teardown holds
+//! up a device only while it waits for the disk turn, and a slow device does not hold
+//! up the end of a process.
 //!
 //! Nothing here allocates or needs a free slot of any table.
 
@@ -478,9 +480,10 @@ pub(super) fn drop_handle(
 /// Records that `dropper` is not gone before `id`.
 ///
 /// If the walk along the links from `dropper` meets `id`, there is no link, because
-/// it would close a circle. A process with a link has lost its last handle, and so
-/// has `id`. So none of the threads of a process on such a circle returns from the
-/// `close` that would wait.
+/// it would close a circle. A process that still has a handle has no link of its
+/// own. Every process on a circle would have lost its last handle, so none of
+/// its threads would return from the `close` that waits.
+/// Settled processes can stay in the chain, so the arena capacity bounds the walk.
 fn link(arena: &mut ObjectArena, id: ObjectId, dropper: ObjectId) {
     let mut next = Some(dropper);
     while let Some(at) = next {

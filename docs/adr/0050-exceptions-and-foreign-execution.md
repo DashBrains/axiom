@@ -18,7 +18,7 @@ also fixes the exit record and the error `AuditUnavailable`.
 | --- | --- |
 | The library `kernel/fault-port/` with the states of stopped threads, the order at a port, the way outward, and the count of tickets | Used by the kernel and tested on the host. |
 | The [x86-64 entry](#the-x86-64-entry) with rules E1, E2, E5, E7 to E10, and E12, without the `syscall` entry, the request of `fault_stop`, and the work on ports | Decided here and built. The case `exceptions` checks it. |
-| Fault ports for native threads and processes, reports, tickets, and the readable and closed conditions | Built on x86-64 in ABI 1.21. |
+| Fault ports for native threads and processes, reports, tickets, and the readable and closed conditions | Built on x86-64 in ABI 1.22. |
 | Foreign processes, their memory, stop requests, and the `syscall` entry | Decided here. The [order of work](#order-of-work) has the steps. |
 | `process_exit_info` | Built in ABI 1.20 with [ADR 0063](0063-delegated-process-control.md). |
 | Fault ports for jobs, causes 4 and 5, the policy for foreign execution. Guards on ports and bindings, `Revoked` | Later, with jobs and quotas ([ADR 0048](0048-jobs-and-quotas.md)), and with revocation domains ([ADR 0049](0049-revocation-domains.md)) |
@@ -104,7 +104,8 @@ A foreign process has only the port it was created with. The kernel has no timeo
 because a slow one and a hung one look the same. A thread whose fault nobody answers stays stopped
 until its process is ended from outside. Whoever has a handle to it can do that, and later its job.
 
-A page fault in a range that is changing waits for that change first, as today.
+A page fault in a changing range waits when the final permissions allow the access.
+Otherwise it reports cause 2, also when the change is an unmap.
 
 ### When a port closes
 
@@ -390,7 +391,7 @@ a report. A copy whose ticket is gone writes nothing, so it never reaches a resu
 `process_create` of ADR 0063 creates a process for foreign execution if the request has a port with
 `WRITE`. The choice is fixed for the life of the process. No mark in a program file makes it.
 
-- The process never has a handle, an entry library, or a start record.
+- The process has no handles in its own table, no entry library, and no start record.
 - **Its range starts at 0x10000 and ends one page below the end of the lower half**, which is 2^46 on
   x86-64 and 2^47 on ARM64. `address_space_info` shows these two addresses. So the instruction after
   any system call has an address that an answer may contain. The upper half stays free, as ADR 0045
@@ -503,7 +504,7 @@ These rules bind the kernel. "3A" and "2" are volumes of Intel's manual, version
 | | Rule | Source | State |
 | --- | --- | --- | --- |
 | E1 | **Every entry from ring 3 saves all general registers in one frame, and one path returns there.** A nudge or a device interrupt can be the entry that makes the report. In debug builds the common code checks that the frame lies in the kernel stack of the running thread. An NMI, a double fault, and a machine check are the exceptions. Their frame stays on an emergency stack (E9), and they never go back to ring 3. | | Built. An entry from ring 0 has the same frame. Entries from both rings share their code until the way back, so there is one form to check. |
-| E2 | Every entry, **from any ring**, clears AC and DF before ordinary kernel code, because it can interrupt a stub that has not done so yet. The stub loads the flags with the constant 2 by `popfq`. Gates clear TF, NT, and RF, and neither of these two. `clac` raises `#UD` on a CPU without SMAP. Every gate is an interrupt gate, also that of `int 0x80`. Common code turns interrupts on again for a call and for a fault that may wait. | 3A 7.12.1.3; 2 `CLAC` | Built. A call and a page fault turn interrupts on. AC does no harm until SMAP is on. |
+| E2 | Every entry, **from any ring**, clears AC and DF before ordinary kernel code, because it can interrupt a stub that has not done so yet. The stub loads the flags with the constant 2 by `popfq`. Gates clear TF, NT, and RF, and neither of these two. `clac` raises `#UD` on a CPU without SMAP. Every gate is an interrupt gate, also that of `int 0x80`. The handler turns interrupts on for a call or a contained user fault, and off before stopping or returning. | 3A 7.12.1.3; 2 `CLAC` | Built. Calls and contained user faults turn interrupts on after their frames are safe on the thread stack. AC does no harm until SMAP is on. |
 | E3 | The mask for `syscall` clears TF, IF, DF, IOPL, NT, RF, and AC. `syscall` clears only what the mask names, and `iretq` with NT set faults. `IA32_STAR` names the kernel's code segment, whose data segment follows it in the GDT. Its field for `sysretq` is 0. | 2 `SYSCALL`, `IRET` | Not built. The function of E7 turns `syscall` off (`EFER.SCE` is 0), so the kernel does not rely on the firmware for that. |
 | E4 | The kernel returns with `iretq`, never with `sysretq`. On Intel CPUs `sysretq` to an address that is not canonical faults in the kernel with the stack pointer of the user. | 3A 6.8.8; [Xen advisory 7](https://xenbits.xen.org/xsa/advisory-7.html) | Holds |
 | E5 | All returns to ring 3, also the first one of a thread, use one `iretq`, and returns to ring 0 another one. A `#GP`, `#NP`, or `#SS` of the first ends the process with reason 2, also a foreign one, because its frame cannot be trusted. The handler knows its address. Any other exception of the first, and every one of the second, stays fatal. | 2 `IRET` | Built, see [below](#a-return-that-the-cpu-refuses). A new thread takes the same way after the last step of the switch to it. |
@@ -739,6 +740,23 @@ Every case passes after each step, and each step is right without the later ones
 Paths without a leading folder are in `kernel/src/`. A step with a new case also changes
 `kernel/Cargo.toml` and `tools/test-serial.sh`. Each step updates the invariants that it changes. The ports use the shared
 condition table of `object_wait` and wait sets.
+
+- In step 3, print the process and thread names only for a fault that remains unhandled
+  after walking the ports. Measure kernel stacks when adding the stop record, particularly
+  the thread allocation path. The record can stay in an allocation owned by the thread.
+- In step 4, start the test thread at an address outside the original user window. Both
+  the record check and kernel stack preparation already take the target's limits.
+- In step 5a, validate the port in both holds of `process_create` and verify it is open
+  before publication and before counting the foreign process against its server.
+  Map reason 5 to the legacy ended status, as for reason 4 when jobs can end a process.
+- Refuse an install into a foreign target with `Unsupported` after checking sources
+  and before checking target state. A foreign process can use an empty table without
+  allocating the native table. In the transfer rights check, refuse copies that ask
+  for a fault-port receiver's `READ` and all moves of a receiver. Record a foreign
+  process's first successful start so its process handle can travel.
+- Settlement of a foreign process decrements its server's foreign-process count and
+  lets the server resume settling. If teardown also made a last-handle link, freeing
+  that foreign process decrements the server's drop count separately.
 
 ## Tests and evidence
 

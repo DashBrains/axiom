@@ -104,7 +104,9 @@ ABI 1.20 adds `process_create`, `process_end`, and `process_exit_info`.
 A creator gets handles to a stopped process and its empty address space in one hold.
 It can map code and a stack, then create and start its first thread. A process handle
 limits the rights of threads made with it. Another process can create a thread only
-before the first start. The limit of 32 processes includes created and ended processes
+before the first start. ABI 1.21 adds `process_install`, which uses `WRITE` on the
+target to install a batch of up to eight handles in one hold before the first start.
+The limit of 32 processes includes created and ended processes
 until they settle. `spawn` shares this limit and gives its caller a read-only process handle.
 [Delegated process control](adr/0063-delegated-process-control.md)
 
@@ -152,7 +154,7 @@ instruction, and the kernel looks only at the copy, so the program can also chan
 it. File calls and frame sends do their device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.21 can create memory objects and map, reserve,
+A program built for ABI version 1.22 can create memory objects and map, reserve,
 protect, unmap, and query ranges of the address space named by its handle. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -286,7 +288,8 @@ after the request is queued returns `OutcomeUnknown`.
 ABI 1.7 adds `thread_self`, `thread_create`, `thread_start`, `thread_exit`,
 `thread_wait`, and `thread_set_pointer`. A handle to a thread cannot be sent or
 granted. Several threads can call or wait at one endpoint, and each message or reply
-goes to one of them.
+goes to one of them. ABI 1.20 extends `thread_create` with a process handle
+and a name.
 
 ABI 1.8 adds `device_info`, `device_assign`, and `device_wait`. A handle to the devices
 root lists every PCI function of the boot scan and assigns one of them. The result is a
@@ -387,6 +390,14 @@ entries behind these bits to the ready list and then checks the counts. An event
 `interrupt_wait` with the deadline 0 does that. `arch/x86_64/interrupt_signals.rs` has the bits, and
 `objects/interrupt_entries.rs` brings them to the entries.
 [Interrupts in sets](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#interrupts)
+
+ABI 1.20 adds `process_create`, `process_end`, and `process_exit_info`.
+A creator gets separate handles to a stopped process and its address space.
+ABI 1.21 adds `process_install` and lets native channels carry a process
+that has started and an address space with `TRANSFER`.
+The first `thread_start` moves the process to running. `process_end` requests
+an end, and `process_exit_info` reads the report after settlement.
+[Delegated process control](adr/0063-delegated-process-control.md)
 
 One test program, `disk-driver`, is a whole driver outside the kernel. It uses the library `virtio-blk` as
 the kernel does, waits for its interrupt instead of polling, and serves one client over a channel and

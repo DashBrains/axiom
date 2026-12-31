@@ -152,7 +152,8 @@ impl ThreadStart {
         self.check_in(user::WINDOW_START..user::WINDOW_END)
     }
 
-    /// Checks the entry and stack against the limits of the target space.
+    /// Checks the entry, stack, and thread pointer against the limits of the
+    /// target space.
     ///
     /// # Errors
     ///
@@ -163,7 +164,7 @@ impl ThreadStart {
             self.stack.is_multiple_of(16) && limits.start < self.stack && self.stack <= limits.end;
         let is_accepted = has_entry
             && has_stack
-            && is_thread_pointer(self.thread_pointer)
+            && self.thread_pointer < limits.end
             && self.flags == 0
             && self.reserved == 0;
 

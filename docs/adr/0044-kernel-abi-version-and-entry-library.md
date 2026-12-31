@@ -17,7 +17,7 @@ says what exists.
 | Part | Built by |
 | --- | --- |
 | Version constant, program note, loader check, provisional numbers | Memory objects and mappings, Mechanisms stage |
-| Native fault ports, calls 112 to 115 | Built in ABI 1.21, see [ADR 0050](0050-exceptions-and-foreign-execution.md) |
+| Native fault ports, calls 112 to 115 | Built in ABI 1.22, see [ADR 0050](0050-exceptions-and-foreign-execution.md) |
 | Routing of a foreign program's traps, see [ADR 0050](0050-exceptions-and-foreign-execution.md) | First static Linux program, Mechanisms stage |
 | Entry library, `console_write`, and the candidate | Kernel interface candidate, Service boundary stage |
 | New source for `time` | Move of the clock to a service, Service boundary stage |
@@ -204,6 +204,8 @@ These rules apply to every new call.
   call. The record tables of ADR 0045 and [ADR 0046](0046-handles-and-messages.md)
   write this type as `Handle`. Until the break the kernel issues only values
   that fit in 32 bits, so the old calls and records keep working.
+  The result array of `process_install` uses the same width. Each entry names
+  a handle in the stopped target process, for use in its start record.
 - **Records.** Fields have fixed widths, little-endian order, and natural
   alignment inside the record. The type is `#[repr(C)]` with no hidden padding.
   A layout test pins its size and offsets. The kernel copies bytes, so a

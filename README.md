@@ -139,17 +139,19 @@ grant. The service answers ready clients
 in turn. Run `tools/test-serial.sh shm` to see that request and
 the channel waits for queue space, a message, or a deadline.
 
-The provisional kernel ABI 1.21 offers channels with up to 8,192 bytes
+The provisional kernel ABI 1.22 offers channels with up to 8,192 bytes
 and eight handles per message. Each end has one reader. A message can move
-or copy handles with the same or fewer rights. The receiver sees the direct
+or copy handles with the same or fewer rights, including process handles after
+the first start and transferable address-space handles. The receiver sees the direct
 sender's process label. `channel_call` sends a request and waits for its
 reply until a deadline. Both boot services use these operations. Run
 `tools/test-serial.sh msg msg-negative msg-call` to exercise
 the message operations through ring 3.
 
 The same ABI lets a program create a stopped process with separate process and
-address-space handles. The creator maps code and a stack, creates the first
-thread, and starts it. `process_end` requests an end, and `process_exit_info`
+address-space handles. Before starting the first thread, the creator maps
+code and a stack and can use `process_install` to move or copy up to eight
+handles at a time. `process_end` requests an end, and `process_exit_info`
 reads the reason after teardown. Run `tools/test-serial.sh delegate-end delegate-negative`
 to check the lifetime rules and create a child through the runtime.
 
@@ -377,7 +379,7 @@ Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 | `spawn` | 127 checks, through a ring-3 syscall proxy acting as a user parent: `/bin` programs run with arguments and report their status; `crash` is contained; a child holds exactly its grants, and rights never grow; malformed requests and non-program files are refused with nothing built; 30 spawn/wait cycles and a scripted `sh` running 20 programs leak nothing; closing a child's handle, or destroying its parent, kills it; running out of threads is `OutOfMemory`; the registers and each byte of the start record of a new program, and the registers of an archived 1.0 program, for up to four grants and arguments of 0 to 256 bytes, also bytes that are no text; only zeros above the record; a damaged start record or a wrong address for it ends the program with 101; a start that lacks an object, a frame, a kernel stack, or a handle slot at any step leaves nothing, not even heap memory; lines typed ahead of `usermode sh` reach `sh`, not the kernel shell | 33 |
 | `fat` | 44 checks on the read-only FAT32 volume at `/disk`, from ring 3: the root lists the fixture in disk order; `big.bin` (196 clusters) and a fragmented file read back exactly in 1,000-byte syscalls (at most 3 block requests each); windows across cluster boundaries; case-insensitive lookup, the 8.3 alias of an over-long name, and a `/disk` base handle that cannot climb out; every mutation `Unsupported`; the mount point cannot be removed or renamed; `/disk/bin/hello` spawns; a failed device gives `Io` and recovers; counts and disk pins at baseline | 33 |
 | `disk` | Interactive: M12's `ls`, `cat`, and `stat` on the volume through `sh` (including case-insensitive paths and refused writes), then the host lists the same image with `fatfs` and sees the same files and sizes | 0 (reset) |
-| `fat-write` | Two boots of one writable, nearly-full volume (64 free clusters). Boot 1, 84 checks from ring 3: overwrite, extend, and create with exact case (long names and a plain 8.3 name); `mkdir`, `rmdir`, rename across directories, into a directory that grows, and onto a file, a directory move; open files cannot be unlinked or renamed (`Busy`); with 128 files and directories open, one more is refused before anything is created; writes stop with `NoSpace`, all or nothing; truncate down and up; the last close, namespace changes, and `sync` leave the volume clean; a remount reads everything back; an injected device write failure degrades the volume, and the next mount is read-only; counts at baseline. The host check then finds the volume consistent but unclean. Boot 2, interactive: it mounts read-only (not cleanly unmounted), reads work, writes are refused | 33, then 0 |
+| `fat-write` | Two boots of one writable, nearly-full volume (64 free clusters). Boot 1, 85 checks from ring 3: overwrite, extend, and create with exact case (long names and a plain 8.3 name); `mkdir`, `rmdir`, rename across directories, into a directory that grows, and onto a file, a directory move; open files cannot be unlinked or renamed (`Busy`); with 128 files and directories open, one more is refused before anything is created; writes stop with `NoSpace`, all or nothing; truncate down and up; the last close, namespace changes, and `sync` leave the volume clean; a remount reads everything back; an injected device write failure degrades the volume, and the next mount is read-only; counts at baseline. The host check then finds the volume consistent but unclean. Boot 2, interactive: it mounts read-only (not cleanly unmounted), reads work, writes are refused | 33, then 0 |
 | `edit` | The editor from keys injected into the console ring, on a writable, nearly-full volume (29 checks): create, edit with arrows, Home/End, and Delete, reopen, save as, edits on the RAM file system, quit warnings (a second Ctrl-Q discards, any other key keeps editing), an existing `.EDIT-0.TMP` never touched, files over 64 KiB and directories not opened, a full buffer taking only what fits, and saves that fail on a full disk (`NoSpace`), a failing device (`Io`), and the remounted read-only volume (`Unsupported`), each leaving the file unchanged with no temporary file; the status-line messages appear; counts at baseline; the host check finds the volume consistent | 33 |
 | `editor` | Two interactive boots of one writable volume. Boot 1: `edit` through `sh` with raw keystrokes (End, typing, Ctrl-S), then a change discarded with a second Ctrl-Q; `cat` shows the saved text, and the host check passes, clean. Boot 2: the edit is still there | 0, then 0 |
 | `persist` | Two interactive boots of one writable volume. Boot 1: `sh` creates `/disk/notes/hello.txt` and `MixedCase.md`, removes a file and a directory, refuses a non-empty `rmdir`, runs `sync`, and the kernel shell reboots. The host lists the exact names and case, and its check passes, clean. Boot 2: the same content reads back, read-write | 0, then 0 |

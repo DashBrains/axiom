@@ -774,6 +774,10 @@ pub mod syscall {
     /// empty address space. See [`crate::process::ProcessRequest`] and
     /// [`crate::process::ProcessCreated`].
     pub const PROCESS_CREATE: u64 = PROVISIONAL + 44;
+    /// `process_install(process, transfers, count, handles)`: installs 1 to 8
+    /// [`crate::channel::HandleTransfer`] entries in a stopped process with
+    /// `WRITE`. Returns their target-local values as an array of `u64`.
+    pub const PROCESS_INSTALL: u64 = PROVISIONAL + 45;
     /// `process_end(process)`: ends the process with `ADMIN` and returns
     /// without waiting. A process that ends itself does not return.
     pub const PROCESS_END: u64 = PROVISIONAL + 46;
@@ -1452,10 +1456,11 @@ mod tests {
         assert_eq!(
             [
                 syscall::PROCESS_CREATE,
+                syscall::PROCESS_INSTALL,
                 syscall::PROCESS_END,
                 syscall::PROCESS_EXIT_INFO
             ],
-            [108, 110, 111]
+            [108, 109, 110, 111]
         );
         assert_eq!(
             [
@@ -1535,7 +1540,7 @@ mod tests {
         for retired in RETIRED {
             assert!(!numbers.contains(&retired), "{retired} is used again");
         }
-        assert_eq!(numbers.len(), 76);
+        assert_eq!(numbers.len(), 77);
         assert_eq!(numbers.first(), Some(&syscall::WRITE));
         assert_eq!(numbers.last(), Some(&syscall::FAULT_ANSWER));
     }

@@ -117,6 +117,8 @@ A CPU that waits for the kernel lock also waits for whatever its holder waits fo
 | A round of `wait_set_wait` | 128 looks, and 64 events with 2 KiB to copy. Before that, one entry for each interrupt that has its bit set | 125,000 with timers that are due, and 56,000 with channels. 260,000 with 190 interrupts, [calculated](#a-round-with-interrupts) | 3.1 million, and 0.9 million. Not measured with interrupts |
 | A change of one object with sets, such as a send | A walk of 128 entries, and one wake of up to 32 threads | 33,000 for 112 entries and 28 threads | 400,000 |
 | A send or a call that moves 8 channel ends | Walks of 2,176 entries together | Not measured at this size. The row above says 600,000. | 8 million, in the same way |
+| A `process_install` that fills the last eight slots | Eight moves from a full caller table, with no wait set entries | 49,061 | Not counted |
+| The same install with eight watched readers losing `READ` | 1,984 wait set entry visits across both ends, with a full caller table | 287,291 | Not counted |
 | The end of a process | First 15 threads that never started. Then 256 handles, without a walk. Then in each hold 64 entries of a set, or one end with 128 entries. The same for a process that never had a live thread. | 41,000 | 570,000 |
 | A `close` or another call on one handle | A set or a process that goes onto the list of the reaper, or one end with its entries | 64,000 | 510,000 |
 | An `open` with create | The longest hold in a RAM file create, including reservation and publication of the slots | 4,214 | 44,009 |
@@ -127,8 +129,14 @@ A CPU that waits for the kernel lock also waits for whatever its holder waits fo
 
 The rows on wait sets and on the end of a process are from
 [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#together-with-several-cpus), which also lists
-the shorter ones. These came later and are short in release too:
+the shorter ones. These came later:
 
+- The install rows use QEMU instruction counting. With a created target, at most 31
+  processes can have wait set entries. Eight moved readers visit up to 992 entries
+  during removal and 992 on their peers during notification.
+- Two ordinary QEMU boots, measured with the ACPI timer, sampled six such installs each.
+  Their first samples took 1.254 ms and 1.422 ms. The other samples took 0.326 to
+  0.429 ms.
 - One step of the withdrawal of registers and one step of the reset of a device stayed below 30,000
   instructions in the cases that use them.
 - The first hold of a protect over 256 mappings takes 38,000. For registers it also reads the state of their
@@ -643,8 +651,9 @@ through the function for its own handle table**, because a marked thread does no
 
 The mark of the caller says nothing about another process. So a hold that adds something to another process has to look
 at the state of that one. What the teardown of that process or its marked thread gives back by itself needs no look: a
-message in its queue, or a reply in its call record. The functions that create and start a thread do it already,
-although every caller names its own process or a new child today. The mapping operations check
+message in its queue, or a reply in its call record. The functions that create and start a thread check the target.
+`process_install` checks that the target is still created in the same hold that moves or copies
+every entry and writes the result. The mapping operations check
 their target through the address space state check, including when the kernel loads a program.
 
 A user fault enters the same wait loop and checks the mark before joining a port.
@@ -695,9 +704,8 @@ A new owner that was asleep runs at the latest after one round of a CPU, and all
 The waiters occupy one slot per scheduler thread and one for the kernel thread. The disk owner lives in an
 atomic so the kernel thread can check without the kernel lock. Writes keep deferred durability through
 `sync` or last close. A successful creating or truncating `open` also keeps its last-close sync.
-A refused change can have cleared FAT32's clean flag. Namespace changes, standalone truncation,
-and a failed changing open attempt their sync before handing over the disk. The change's error takes
-precedence if the sync fails too. A set-relative or current-relative seek needs only the file turn.
+A refused change can have cleared FAT32's clean flag. The call that has cleared it syncs the
+volume before it hands over the disk. The change's error takes precedence if the sync fails too. A set-relative or current-relative seek needs only the file turn.
 
 **The kernel thread can wait here.** With several CPUs and all 32 user slots live, the owner and
 up to 31 waiting user threads can be ahead of the kernel thread. One disk request has a deadline, but one turn can
@@ -877,9 +885,9 @@ Every case passes with one CPU after each step, and each step is right without t
 | 3a | Atomic copies and entries, the two roots and the check before tables are freed, faults on old translations, the longest holds | `memory/`, `arch/x86_64/paging.rs`, `objects/address_space.rs`, `syscall/user_memory.rs`, `scheduler/` |
 | 3b | The mark and the state of the process in holds that add something, the mark at every return (built with ADR 0050), queued endpoints, console output after the hold, console input | `process/`, `objects/mod.rs`, `ipc/`, `syscall/`, `console/` |
 | 4 | Turns, the park that a mark does not end, reserved slots for `open`, a change and its sync in one turn, `reboot` with the turn | `filesystem/`, `syscall/fs.rs`, `devices/block.rs`, `objects/mod.rs`, `wait.rs`, `reaper.rs`, `scheduler/mod.rs`, `process/loader.rs`, `console/shell.rs`, `kernel/object-arena/` |
-| 5a | First `device_start` is split or shown to be short, see [below](#device_start-before-a-second-cpu). The wait of a round for a step of a reset is looked at, see [A round with interrupts](#a-round-with-interrupts). Then MADT entries, the five frames, start page, bring-up, comparison, nudge, the halt for a panic and for `reboot`. The other CPUs idle and run no thread. The harness sets the CPU thread mode. | `kernel/acpi-tables/`, `arch/x86_64/`, `memory/mod.rs`, `boot/mod.rs`, `console/shell.rs`, `tools/qemu-env.sh` |
+| 5a | First `device_start` is split or shown to be short, see [below](#device_start-before-a-second-cpu). The wait of a round for a step of a reset is looked at, see [A round with interrupts](#a-round-with-interrupts). Each idle CPU gets a slot value of its own, and `reboot` takes no lock after the halt. Then MADT entries, the five frames, start page, bring-up, comparison, nudge, the halt for a panic and for `reboot`. The other CPUs idle and run no thread. The harness sets the CPU thread mode. | `kernel/acpi-tables/`, `arch/x86_64/`, `memory/mod.rs`, `boot/mod.rs`, `console/shell.rs`, `tools/qemu-env.sh` |
 | 5b | Confirmation, the answer in the relax function, the end of a change. A hook loads a test root on another CPU. | `arch/x86_64/paging.rs`, `memory/`, `objects/address_space.rs`, `synchronization/`, `kernel/cpu-state/` |
-| 6 | First the wait of the kernel thread for the console is settled, see [Console output](#console-output). Then the other CPUs run threads. The five cases below, and the suite with four CPUs. CI time is measured here, and then its budget is set. | `scheduler/`, `console/`, `tests/`, `tools/`, `.github/` |
+| 6 | First the waits of the kernel thread are settled, for the console (see [Console output](#console-output)) and for the disk turn. Then the other CPUs run threads. The five cases below, and the suite with four CPUs. CI time is measured here, and then its budget is set. | `scheduler/`, `console/`, `tests/`, `tools/`, `.github/` |
 | 7 | The run under KVM, and what it finds | `docs/`, `tools/` |
 
 The direct ports get their rule in 5b, or in step 6 of ADR 0060 if that comes later. Step 5a needs only 1

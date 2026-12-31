@@ -10,10 +10,11 @@
 
 use core::arch::naked_asm;
 
+use abi::AxiomError;
 pub(crate) use abi::arch::x86_64::{Registers, THREAD_SET_POINTER, ThreadStart};
 use abi::memory::Permissions;
 use abi::process::ExitFault;
-use abi::{AxiomError, user};
+use mapping_table::Span;
 use x86_64::VirtAddr;
 
 use super::entry::{self, Frame};
@@ -43,7 +44,7 @@ impl UserEntry {
     /// `InvalidArgument` for a field with a value that is not accepted.
     pub(crate) fn from_record(
         record: &[u8; Self::RECORD_SIZE],
-        limits: mapping_table::Span,
+        limits: Span,
     ) -> Result<Self, AxiomError> {
         let start = ThreadStart::decode(record);
         start.check_in(limits.start()..limits.end())?;
@@ -256,9 +257,16 @@ const SWITCH_WORDS: usize = 8;
 pub(crate) unsafe fn prepare_user_stack(
     stack_top: u64,
     entry: &UserEntry,
+    limits: Span,
 ) -> Result<u64, AxiomError> {
-    user::range(entry.instruction_pointer, 1)?;
-    user::range(entry.stack_pointer.wrapping_sub(8), 8)?;
+    let entry_in_range = (limits.start()..limits.end()).contains(&entry.instruction_pointer);
+    let stack_in_range = entry.stack_pointer.checked_sub(8).is_some_and(|last_word| {
+        last_word >= limits.start() && entry.stack_pointer <= limits.end()
+    });
+    if !entry_in_range || !stack_in_range {
+        return Err(AxiomError::InvalidArgument);
+    }
+
     let frame = Frame::first(entry).ok_or(AxiomError::Busy)?;
 
     let place = VirtAddr::new_truncate(stack_top)
@@ -340,8 +348,11 @@ fn finish_fault(frame: &mut Frame, fault: Option<UserFault>) {
 }
 
 /// Ends the running process because the CPU has refused its return to ring 3 (E5). The
-/// thread cannot go back that way, so it stops here. Like [`contain_fault`], this happens
-/// where the thread holds nothing.
+/// thread stops here. The exception frame is below the refused frame on the current
+/// thread's kernel stack. Read the refused instruction pointer before enabling IRQs.
+/// The TSS still names that stack and the thread still owns the CPU's vector state.
+/// Nested IRQs enter from ring 0 and neither switch threads nor use vector registers.
+/// `contain_fault` masks interrupts again before the marked thread stops.
 pub(super) fn contain_refused_return(kind: FaultKind, error: u64) -> ! {
     let site = FaultSite {
         rip: entry::refused_instruction_pointer(),

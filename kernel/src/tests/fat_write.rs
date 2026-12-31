@@ -566,6 +566,14 @@ fn disk_full(c: &mut Checks, p: &mut Proxy, root: Handle) {
             (Err(AxiomError::NoSpace), true),
         );
 
+    let unwritten = p
+        .open(root, "disk/full.bin", WRITE | APPEND)
+        .expect("another description of the full file");
+    let refused = p.write_file(unwritten, DATA, &pattern(512, 0));
+    p.close(unwritten).expect("close");
+    c.check("a refused write leaves the full volume clean after the last close")
+        .equals((refused, consistent()), (Err(AxiomError::NoSpace), true));
+
     p.close(file).expect("close");
     c.check("a full volume is consistent")
         .equals(consistent(), true);

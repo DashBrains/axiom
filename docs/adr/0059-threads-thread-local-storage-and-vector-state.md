@@ -70,8 +70,8 @@ The kernel checks only the number. When `thread_wait` returns 0, the caller can 
 | The last handle to the process goes | The process is killed. |
 | The last handle to a created thread goes | That thread stops, because nobody can start it. |
 
-[ADR 0063](0063-delegated-process-control.md) adds processes that outlive their handles, and a call
-that ends a process. Neither is built yet.
+ABI 1.20 implements the flag for a running process to outlive its handles and the
+`process_end` call from [ADR 0063](0063-delegated-process-control.md).
 
 The hold that ends a process stores the first reason, marks every live thread, and stops every
 created one. An unhandled fault ends the whole process, because the faulting thread could hold a lock. Closing
@@ -601,7 +601,12 @@ in every round.
 
 | `thread_create` | Result |
 | --- | --- |
-| A process or a flag that is not 0 | `InvalidArgument` |
+| A stale process handle, another kind, or no `WRITE` | `InvalidHandle`, `WrongKind`, `AccessDenied` |
+| A flag that is not 0, or a name outside the caller's range, unmapped, or unreadable | `InvalidArgument` |
+| A page of the name cannot be supplied | `PageUnavailable` |
+| A name with an unaccepted byte or padding | `InvalidArgument` |
+| The target has ended | `NotFound` |
+| A process other than the caller is already running | `Busy` |
 | 16 threads in the process, or no free thread slot, object, or handle slot | `OutOfMemory` |
 
 | `thread_start` | Result |
@@ -612,6 +617,7 @@ in every round.
 | A field with a value that is not accepted | `InvalidArgument` |
 | The thread has stopped | `NotFound` |
 | The thread is live | `AlreadyExists` |
+| An unstarted thread belongs to a process other than the caller that is already running | `Busy` |
 
 | `thread_wait` | Result |
 | --- | --- |

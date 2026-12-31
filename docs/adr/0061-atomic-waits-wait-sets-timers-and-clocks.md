@@ -23,7 +23,7 @@ deadlines of provisional calls are points on the monotonic clock, in nanoseconds
 | [Interrupts](#interrupts) and devices in sets | Decided here and built, in ABI version 1.19. No call and no record is new. The runtime has `Event::deliveries`. |
 | Everything else below, unless a row names other work | Decided here, not built |
 | The clock object, `clock_set`, and reading clock 3 | Later, with the move of the clock to a service in the Service boundary stage |
-| Readable and closed for a fault port, in `object_wait` and wait sets | Built in ABI 1.21 with [ADR 0050](0050-exceptions-and-foreign-execution.md). |
+| Readable and closed for a fault port, in `object_wait` and wait sets | Built in ABI 1.22 with [ADR 0050](0050-exceptions-and-foreign-execution.md). |
 | The conditions of jobs, domains, and record queues | Later, with the work that builds each object |
 | The policy bit for the date, and the charge for entries | Later, with jobs and quotas in the Service boundary stage |
 | Counting the time asleep | Later, with system sleep |
@@ -402,7 +402,7 @@ cannot be supplied.
 
 | What happened to the handle in the entry | The entry |
 | --- | --- |
-| The program closed it, moved it in a message or a reply, or used `handle_replace` | Is removed in the same hold, without a report. This also holds in a set that is being closed. |
+| The program closed it, moved it in a message, reply, or `process_install`, or used `handle_replace` | Is removed in the same hold, without a report. This also holds in a set that is being closed. |
 | A guard of the handle was revoked | Is reported once as lost, with its key, and is then gone. A paused entry too |
 | Another handle to the same object was closed or revoked | Stays |
 | A send with this handle failed, and the handle stays | Stays |

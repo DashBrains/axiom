@@ -2,7 +2,7 @@
 
 ## M42 exceptions, step 3
 
-Complete. ABI 1.21 adds native x86-64 fault ports, thread and
+Complete. ABI 1.22 adds native x86-64 fault ports, thread and
 process bindings, reports, and ticketed answers. A handler can replace saved
 registers, resume a thread, or pass its report outward. An unhandled fault ends
 the process and appears in `process_exit_info`.
@@ -10,7 +10,7 @@ the process and appears in `process_exit_info`.
 Changed files
 
 - `protocols/kernel-abi/` defines calls 112 to 115, object kind 22, the wire
-  records, and ABI 1.21. `runtime/native/` exposes the four calls.
+  records, and ABI 1.22. `runtime/native/` exposes the four calls.
 - `kernel/src/objects/`, `kernel/src/process/`, and `kernel/src/syscall/`
   integrate the fault-port state rules with handles, process teardown, checked
   user copies, and both wait APIs. `kernel/object-arena/` adds lookup by live
@@ -70,6 +70,73 @@ Verification
 
 The next step, per-address-space user ranges, remains unstarted.
 
+## M41 delegated process control, step 4b
+
+Complete. ABI 1.21 adds `process_install` as call 109. A caller with `WRITE`
+can move or copy up to eight handles into a created process in one batch.
+The call returns the target's handle values in input order. A move removes
+the source handle from its wait sets and wakes siblings that wait on it.
+Native channels can carry a process handle after the first start and an
+address-space handle with `TRANSFER`. Legacy `send` and `spawn` refuse both
+kinds.
+
+Changed files
+
+- `kernel/src/syscall/{process,mod,messages,message_call}.rs` adds the call
+  and shares transfer source checks and move accounting with native IPC.
+  `kernel/src/process/mod.rs` and `kernel/src/objects/mod.rs` remember a
+  successful first start. `kernel/src/objects/reaper.rs` documents how a
+  close walks the existing links when a teardown discards process handles.
+- `protocols/kernel-abi/` defines the number and version. `runtime/native/`
+  adds the owning wrapper for moves and copies. The architecture and ABI
+  comments describe interrupts at a contained fault and the thread-pointer
+  check at start.
+- `kernel/src/tests/`, `tests/kernel/threadtest/`, and `tools/test-serial.sh`
+  cover failure precedence, capacity, first start, waiters, a queued handle
+  to the reader's own process, and queues discarded with and without teardown.
+  A guest installs a channel reader and its child echoes a queued byte.
+- ADRs 0044, 0046, 0061, 0062, and 0063, the architecture, design, development
+  guide, invariants, roadmap, and README describe the calls and their limits.
+
+Decisions
+
+- The first start and the install commit use the same object lock. The
+  install checks state and room before modifying either table. A process
+  that has never started cannot travel, even after it ends.
+- A moved reader keeps its queue if the move keeps `READ`. Dropping a queue
+  in teardown links processes whose last handles were in it. Ordinary
+  queue discard adds no link.
+- No dependency was added.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and `git diff --check`
+  passed.
+- `cargo test -p kernel -p abi -p user-runtime -p handle-table -p wait-set`
+  passed all 150 host tests. Workspace Clippy passed with warnings denied,
+  both by default and with `kernel/lint-all-cases` and every kernel test
+  feature.
+- With `AXIOM_NET_PORT=49921`, debug `tools/test-serial.sh` passed
+  `delegate-negative`, `delegate-end`, `msg`, `msg-call`, `msg-negative`,
+  `waitset`, `last-close`, `stop`, `spawn`, and `abi-version`.
+  Release passed `delegate-negative`, `delegate-end`, and `msg-call`.
+  These three cases run 160, 175, and 152 checks, respectively.
+- With full tables and 1,984 wait set entry visits, the longest release
+  install hold measured 287,291 instructions under QEMU instruction
+  counting. The longest elapsed sample was 1.422 ms. The ten samples after
+  the first install of each boot took 0.326 to 0.429 ms.
+- Compared with the merge head before these checks were added, the three
+  affected QEMU boots took 3.69 seconds longer in debug and 0.15 seconds
+  less in release locally.
+
+Limits. A process can keep itself or another process alive through a handle
+after start. Teardown breaks the links when a process ends. Jobs, revocation
+guards, foreign process control, and multi-CPU testing of these calls remain
+future work. Hosted CI has not run these changes.
+
+Next. The process builder library is not started.
+
 ## M41 delegated process control, step 4a
 
 Complete. ABI 1.20 adds `process_create`, `process_end`, `process_exit_info`,
@@ -108,47 +175,93 @@ Decisions
 - A direct creation prepares its page tables and process state privately.
   The second hold validates the output again before publishing both
   handles. The unpublished page tables and the reaper use the same
-  address-space destruction path.
+  address-space destruction path. Both holds wait for a changing
+  output before checking context and capacity.
+- Contained user faults record their reason and write the console line
+  with interrupts enabled. The x86-64 handler masks interrupts before
+  stopping or returning.
 - The reaper returns the process place at settlement. Freeing the root in
   an earlier step does not return that place.
 - A kernel launch uses its file name when it fits the process-name rules.
   Other file names leave the process name empty.
 - No dependency was added. No system service sets the outlive flag.
 
+Known limitations
+
+- A flagged running process can keep its place after its last handle closes.
+  It can run until it ends or the machine restarts. It still needs one of the
+  32 process places and one of the 32 thread slots.
+- A caller can take the remaining process places and make `spawn` return
+  `OutOfMemory` for other programs. Mapping sparsely in 31 targets can
+  consume more page tables than the 1,024-frame reserve. An in-flight
+  creation waiting to publish uses a root before it takes a process place.
+- `process_install` and transfer of process and address-space handles
+  are unstarted. User-mode builders and fault ports are unstarted here.
+
 Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57
 
-- `cargo test -p abi -p user-runtime` passed. It ran 99 ABI tests.
-- `cargo clippy --workspace --all-targets -- -D warnings` passed with
-  default features, and with `kernel/lint-all-cases`, `kernel/qemu-test`,
-  and all kernel test features. The program command in `tools/ci.sh`
-  passed for `x86_64-axiom-user`. The ARM64 kernel Clippy checks passed in
-  the default, `qemu-test`, `test-breakpoint`, and `test-panic` configurations
-  and reported the same 19 unused manifest dependencies as the base.
 - `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
-  `cargo metadata --locked --offline --format-version 1`, and `git diff --check`
-  passed. `tools/build-image.sh --release`, `tools/check-vector-use.sh
-  target/x86_64-unknown-none/release/kernel`, and `tools/check-programs.sh`
-  passed.
-- With `AXIOM_NET_PORT=49861`, `tools/test-serial.sh CASE` passed for
-  `delegate-end`, `delegate-negative`, `abi-version`, `last-close`,
-  `stop`, `process`, `spawn`, `threads`, `threads-negative`, `limits`,
-  `userland`, `services`, `shell`, `boot`, `smp-holds`, and
-  `thread-program`. `fault-wait`, `mem-negative`, `exceptions`,
-  `fpu-preempt`, and `smp-unmap` passed before the thread calls were
-  reduced to one hold.
-- With the same port, `tools/test-serial.sh --release CASE` passed for
-  `delegate-end`, `delegate-negative`, `stop`, and `spawn`.
-- `delegate-end` runs 163 checks in its existing boot. `delegate-negative`
-  runs 51 checks in one extra boot. The serial runner reported 8 seconds
-  in debug, and 8 seconds in release, including the image build.
-- With debug info enabled, the largest measured kernel-stack usage was
-  8,808 bytes for `process_create`, 4,232 for `process_end`, and 7,720 for
-  `process_exit_info`. The thread calls reached 10,296 bytes for creation
-  and 8,448 for start. `spawn` reached 12,880 bytes. These are high-water
-  measurements of the tested paths on a 16,384-byte stack.
-- Scratch builds rejected 18 deliberately incorrect changes. They exercised
-  creation error precedence, names, thread authority and entry checks,
-  device mappings, process counting, and the lifetime and exit rules.
+  and `git diff --check` passed.
+- `cargo test -p abi -p user-runtime` passed with 100 ABI tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed with
+  default features and with `kernel/lint-all-cases`, `kernel/qemu-test`,
+  and every kernel test feature. The program Clippy command from
+  `tools/ci.sh` passed for `x86_64-axiom-user`.
+- `tools/build-image.sh --release` and `tools/check-vector-use.sh
+  target/x86_64-unknown-none/release/kernel` passed. `tools/check-programs.sh`
+  passed for the shipped programs and `user-threadtest`.
+- `tools/test-serial.sh CASE` passed for `delegate-negative`, `delegate-end`,
+  `threads`, `threads-negative`, `fault-wait`, `mem-negative`, `exceptions`,
+  `fpu-preempt`, `smp-unmap`, `smp-holds`, `smp-files`, `stop`, `spawn`,
+  `process`, `limits`, `last-close`, `abi-version`, `thread-program`, and
+  `user-negative`.
+- `tools/test-serial.sh --release CASE` passed for `delegate-negative`,
+  `delegate-end`, `exceptions`, `stop`, and `spawn`. Both sets ran with
+  `AXIOM_NET_PORT=49861` and `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`.
+- `delegate-negative` runs 90 checks. `delegate-end` runs 167 checks.
+  Both cases check resource counts after the new refusals and teardown
+  paths.
+- The process record measures 312 bytes. In debug with debug info, the
+  syscall stack probes measured up to 8,936 bytes for `process_create`,
+  4,312 for `process_end`, 7,832 for `process_exit_info`, 10,424 for
+  `thread_create`, 8,608 for `thread_start`, and 12,680 for `spawn`.
+  The development guide includes the measurements without debug info.
+- The delegated cases rejected ten scratch kernels that changed rights,
+  validation order, slot capacity checks, or the timing of settlement.
+
+## A full FAT32 volume stays clean after a refused write
+
+Complete. A FAT32 change clears the clean flag of the volume before it looks for space. A write that a full volume
+refused left the flag cleared, and the last close did not set it again. After a loss of power, the volume would then
+have been mounted read-only, although nothing in it had changed.
+
+Changed files:
+
+- `kernel/src/filesystem/mod.rs` has the rule in one place: a failed call that has cleared the flag syncs the volume in
+  the same disk turn. `kernel/src/syscall/fs.rs` loses its own syncs after refused changes.
+- `system/filesystem/fat32/` says whether the volume is marked unclean. Three failures now count as a failed write, after
+  which the volume is never marked clean: a failed read while `sync` sets the flag, a new directory whose cluster
+  cannot be given back, and a new directory whose parent was cut off by its own cluster on a damaged volume. The
+  last one returns `Corrupted` instead of `NotFound`.
+- `kernel/src/tests/fat_write.rs` checks a refused write. `tools/test-serial.sh` and the README have the new count.
+- The invariant V14, ADR 0062, and the comments of the reaper and the disk turn are more exact.
+
+Decisions:
+
+- A refused call syncs only if it has cleared the flag itself, and never on a volume with a failed write. So a refused
+  call for a file in memory costs no disk request.
+- No dependency, system call, or interface version changed.
+
+Checks, on QEMU 11.1.2 and arm64 macOS:
+
+- `tools/test-serial.sh fat-write` failed at the new check without the fix and passed all 85 checks with it.
+- `cargo test -p fat32` passed 34 tests. The three for the failures above failed without the change.
+- On the final code, `fat-write`, `smp-files`, `persist`, `edit`, `last-close`, and `delegate-end` passed in debug, and
+  `fat-write` in release. `fs` in debug and `smp-files` in release passed before the last changes in `fat32`.
+- Clippy for the workspace, plain and with all test features, `cargo fmt --all --check`, `tools/check-layout.sh`, and
+  `shellcheck tools/*.sh` passed.
+
+Limits: `/disk` mounts only FAT32, so no case covers the same calls on ext4.
 
 ## M41 delegated process control, step 3
 

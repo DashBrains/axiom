@@ -156,7 +156,7 @@ impl ProcessCreated {
         let process = Handle::from_raw(u32::try_from(record.long()).ok()?);
         let address_space = Handle::from_raw(u32::try_from(record.long()).ok()?);
         let entry_library = record.long();
-        (record.long() == 0).then_some(Self {
+        Some(Self {
             process,
             address_space,
             entry_library,
@@ -227,10 +227,6 @@ impl ExitInfo {
         let cause = record.word();
         let access = record.word();
         let flags = record.word();
-        if record.word() != 0 {
-            return None;
-        }
-
         if reason == 2 {
             let address = match flags {
                 0 if address == 0 => None,
