@@ -381,6 +381,9 @@ pub(super) extern "sysv64" fn timer(frame: &mut Frame) {
 pub(super) extern "sysv64" fn nudge(_frame: &mut Frame) {
     let _handler = synchronization::enter_handler();
     local().acknowledge();
+    super::paging::answer_confirmation();
+    #[cfg(feature = "test-smp-lock")]
+    crate::tests::smp_lock::in_handler(NUDGE_VECTOR);
     #[cfg(any(feature = "test-cpu-start", feature = "test-cpu-start-late"))]
     {
         assert!(
@@ -395,6 +398,7 @@ fn count_tick() {
     let _handler = synchronization::enter_handler();
     let cpu = gdt::cpu_index();
     cpu_start::count_tick(cpu);
+    super::paging::answer_confirmation();
     if cpu == CpuIndex::BOOT {
         clock::tick();
         task::wake_here();
@@ -402,7 +406,9 @@ fn count_tick() {
 
     let local = local();
     #[cfg(feature = "test-apic")]
-    check_spurious(local);
+    if cpu == CpuIndex::BOOT {
+        check_spurious(local);
+    }
     local.acknowledge();
     #[cfg(feature = "qemu-test")]
     assert!(
@@ -886,6 +892,7 @@ pub(super) fn send_to_self(vector: u8) {
 #[cfg(any(
     feature = "test-smp-files",
     feature = "test-smp-ipc",
+    feature = "test-smp-unmap",
     feature = "test-udev-negative"
 ))]
 pub(super) fn stop_timer() {
@@ -898,6 +905,7 @@ pub(super) fn stop_timer() {
 #[cfg(any(
     feature = "test-smp-files",
     feature = "test-smp-ipc",
+    feature = "test-smp-unmap",
     feature = "test-udev-negative"
 ))]
 pub(super) fn resume_timer() {

@@ -142,7 +142,8 @@ cited below.
   - A CPU publishes a root as "loading" before it loads it, and as the one that it has
     afterward (`cpu_state::Confirmations`). A secondary CPU loads the kernel root in
     its stackless entry and publishes it before it reports ready. `paging::switch_root`
-    is the only place that loads a root after CPU bring-up. It skips one the CPU already uses.
+    is the only place that changes roots after CPU bring-up. It skips one the CPU already uses.
+    Confirmation may reload that same root to discard its translations.
   - A root is active while any CPU has it or loads it. The kernel looks at both of every CPU
     before it frees the first page table of an address space. An active root there is a panic
     that names it, because S5 rules it out. The kernel's own root is refused with an error.
@@ -240,13 +241,15 @@ cited below.
     for one step at a time. It prints nothing (C7). A change of a mapping holds `OBJECTS` for
     its record and takes `MEMORY` for its page tables (G4). Wakes and marks are set under
     `OBJECTS`. Scheduler waits and the choice of the next thread take no object lock (X3, S6).
-    With only the boot CPU scheduling, a switch that changes direct port permissions takes
-    `OBJECTS` after releasing the scheduler lock. Object destruction that needs `MEMORY` runs
-    after `OBJECTS` is released (O3). The list of references to release is a local value and
-    has no lock (X2).
+    The object hold can update the scheduler's copy of a driver's port ranges.
+    The switch takes no object lock. Object destruction that needs `MEMORY` runs
+    after `OBJECTS` is released (O3). The list of references to release is a local
+    value and has no lock (X2).
   - Nothing is taken under the locks of rank 7, although the console has a higher rank: a
     program on another CPU would wait for the serial port with them. The global allocator
     takes only the heap lock. The checker does not know these two rules.
+  - The ticket-lock wait answers pending access confirmations without taking a lock, even
+    with interrupts off.
   - The lock of an interrupt source is held with interrupts off, for a few steps that take no
     other lock. It is the only lock that a handler takes from ring 0 (I3).
   - `spin::Once` has no rank, and a CPU that waits for one checks nothing. Each is
@@ -277,7 +280,8 @@ cited below.
 - **I1. Runtime IRQ handlers touch atomics, the local APIC, and the UART.**
   - The code of an entry, before and after its handler, uses only the stack, and in the
     end the mark of the thread (S4). `arch/x86_64/entry.rs` has it for every vector.
-  - The timer handler (vector 240) counts a local tick and sends EOI. Only the boot CPU
+  - The timer handler (vector 240) counts a local tick, answers pending access confirmations,
+    and sends EOI. Only the boot CPU
     advances the system clock and wakes the executor. If the timer interrupted ring 3, it then charges the tick and can
     switch threads (S1). Test images check that its in-service bit is clear
     before the scheduler can switch.
@@ -291,7 +295,8 @@ cited below.
     the kernel's mapping. The handler reads nothing from a device and touches no
     configuration space.
   - The local APIC error handler (vector 241) records the error bits and
-    sends EOI. The nudge handler (vector 242) sends EOI. Spurious vector 255 returns without EOI.
+    sends EOI. The nudge handler (vector 242) sends EOI and answers pending access
+    confirmations. Spurious vector 255 returns without EOI.
   - These handlers allocate nothing and run no task code. The timer's switch
     runs in thread context after it acknowledges an interrupt from ring 3
     (I3, S2). A message vector takes only the lock of its source (I3).
@@ -312,11 +317,9 @@ cited below.
   without risking a deadlock. A handler that wakes an idle CPU changes a mask with one
   atomic operation (I4). The scheduler lock is taken by the timer only from
   ring 3, and by kernel code otherwise. It does so after it has acknowledged the
-  interrupt, when the handler is over and its CPU is in thread context. With
-  only the boot CPU scheduling, a switch between processes also takes `OBJECTS`
-  if either one has direct ports (A6). The scheduler lock is released first. The
-  timer reaches that hold only after an interrupt from ring 3 and after the
-  handler has ended. In a debug build every
+  interrupt, when the handler is over and its CPU is in thread context. Port
+  confirmation takes no lock. A pending bitmap renewal on return to ring 3
+  reads the scheduler copy before the last mark check. In a debug build every
   interrupt handler that returns, and that of a breakpoint of the kernel, tells the
   checker (A6) from its start until then,
   and a lock that is asked for meanwhile is a panic with its name and that of a lock
@@ -487,22 +490,46 @@ cited below.
   exceptions taken in ring 3, and `int 0x80`, switch to `RSP0`:
   the running thread's own guarded ring-0 stack, set on every switch in the TSS of
   the running CPU. Only the four exceptions with an emergency stack do not (I6).
+  For `syscall`, each CPU has its own entry stub in `IA32_LSTAR` and its own
+  cache-line-aligned stack block (`arch::x86_64::entry::SYSCALL_STACKS`), updated
+  in `set_kernel_entry_stack` alongside `RSP0`. Before pushing any word, the stub
+  saves the untrusted user `rsp` into that CPU's scratch slot and loads the
+  thread's kernel stack top, then builds the same 22-word `Frame` and returns
+  through the single `iretq` of E5. No `swapgs` or `gs`-relative memory access is
+  used.
   - Every entry saves all general registers in one frame, which from ring 3 lies at the
     top of this stack. That of a debug trap moves there first. That of an NMI, a double
     fault, or a machine check stays on the emergency stack, because none of them goes back
-    to the program. A debug build checks the place of every other frame. Then the entry
-    loads the flags with a constant, because no gate clears AC and DF. It does this from any
-    ring, because it can interrupt an entry that has not done so yet.
-  - Every gate turns interrupts off. A system call and a user fault that may wait turn
-    them on again, and off before they return. A debug build checks that such a page fault
-    runs with interrupts on, and the `exceptions` case checks it for a system call.
-  - `sysenter` and `syscall` are only faults, no selector names a local descriptor, and
-    no address raises a debug trap. `arch::init` sets
-    `IA32_SYSENTER_CS` to 0, turns `syscall` off in `EFER`, loads a null selector for the
-    local descriptor table, and clears the breakpoints in `DR7`. It does not rely on the
-    firmware for any of them.
-  - Checked by the `exceptions` case. Its hook first sets all four registers to other
-    values, and an NMI comes before the first instruction of each system call.
+    to the program. A debug build and the entry and foreign test builds check the place of
+    every other frame. Gate entries load the flags with a constant, because no gate clears
+    AC and DF; they do this from any ring because they can interrupt an entry that has not
+    done so yet. `syscall` clears TF, IF, DF, IOPL, NT, RF, and AC before the first
+    instruction of its stub through `IA32_FMASK`.
+  - Every gate turns interrupts off, and `IA32_FMASK` turns interrupts off on `syscall`.
+    A system call and a user fault that may wait turn them on again, and off before they
+    return. A debug build checks that such a page fault runs with interrupts on, and the
+    `exceptions` case checks it for a system call.
+  - `sysenter` stays disabled, no selector names a local descriptor, and no address raises
+    a debug trap. `arch::init` (and secondary CPU bring-up) sets `IA32_SYSENTER_CS` to 0,
+    loads a null selector for the local descriptor table, clears the breakpoints in `DR7`,
+    and when CPUID reports `SYSCALL` support writes `IA32_STAR` (kernel code segment with
+    0 in the `sysretq` field), `IA32_FMASK` (`0x5_7700`), and this CPU's `IA32_LSTAR`
+    before setting `EFER.SCE`. Without `SYSCALL` support `EFER.SCE` stays cleared.
+    `cpu_start` compares `IA32_STAR`, `IA32_FMASK`, `EFER`, and `IA32_SYSENTER_CS` across
+    CPUs while each CPU keeps its own `IA32_LSTAR`.
+  - A `syscall` from a foreign thread reports `EVENT_SYSCALL` with detail 0 without reading
+    any native syscall number. A `syscall` from a native thread reports an invalid
+    instruction fault (class 3, vector 6) naming the two-byte `0f 05` opcode (`rcx - 2`,
+    without prefix bytes) while leaving `rcx` and `r11` as the CPU changed them.
+  - Checked by the `exceptions`, `tickets`, `tickets-negative`, `cpu-start`, and
+    `cpu-start-late` cases. `exceptions` seeds wrong values into `IA32_SYSENTER_CS`,
+    `EFER.SCE`, `IA32_STAR`, `IA32_FMASK`, `IA32_LSTAR`, `LDTR`, and `DR7` before `init`
+    and injects an NMI before the first instruction of `int 0x80` and CPU 0's `syscall`
+    stub. `tickets` checks 100 `syscall` calls and two foreign threads taking turns on one
+    CPU with checked entry stacks, `tickets-negative` checks `syscall` across all flag,
+    `mov ss`, and last-bytes modes for both foreign and native processes, and `cpu-start`
+    checks every secondary CPU's `IA32_LSTAR` and executes a controlled `syscall` probe
+    with an unmapped stack pointer on CPU 1.
 
   Syscalls run with interrupts enabled; they may take normal locks, because
   the timer never preempts ring 0 (S1) and no thread gives up the CPU while
@@ -664,7 +691,8 @@ the `abi`/`handle-table` host tests check these rules.
     `USER_ACCESSIBLE` pages only in the limits of their own space. Every
     kernel mapping, the heap, and the physical alias stay supervisor-only.
   - Address-space operations check the target's limits. Syscall buffers
-    and atomic words check the caller's. The range calculation checks for
+    and atomic words check the caller's. A ticketed copy also checks the
+    stopped process's range against that process's limits. The range calculation checks for
     overflow and permits an empty buffer at the exclusive end.
 - **U2 — W^X holds for each user mapping.** User code pages are present,
   user, and executable, with no write permission. Registers of a device are
@@ -720,8 +748,11 @@ the `abi`/`handle-table` host tests check these rules.
   registers have their initial state (I7). IOPL stays zero. Each CPU has a TSS bitmap with an all-ones closing
   byte inside the TSS limit. The bitmap offset is past that limit when no range is
   open. When a range is open, the bitmap denies every port outside the running
-  process's granted ranges. A switch closes the old process's ranges before the next
-  process can execute in ring 3. Accesses that need any denied byte raise #GP.
+  process's granted ranges. A switch closes the old process's ranges, and the kernel
+  opens ports only at the return to user mode. Closing the last device handle closes
+  the local bitmap in the object hold and confirms withdrawal with peers before the
+  call returns. The kernel thread confirms any withdrawal left by a dropped message or
+  an ended driver before reset. Accesses that need any denied byte raise #GP.
   `TSS.RSP0` points at the running thread's 16 KiB
   ring-0 stack, which has an unmapped guard page below it.
 - **U5 — No kernel locks are held in ring 3.** A thread enters or resumes
@@ -747,6 +778,9 @@ the `abi`/`handle-table` host tests check these rules.
   syscall number, so a foreign thread never reaches native dispatch and reports
   a system call event instead. `tickets` and `tickets-negative` check foreign
   creation, traps, and refusal order.
+  A ticketed copy checks the caller's buffer before looking up its ticket.
+  The live ticket authorizes access to the stopped foreign process, so the
+  kernel checks the remote mapping only after it finds that ticket.
   The calls for devices are in ADR 0060, and `udev-negative` checks them. Those of the two calls for
   a word are in ADR 0061, and `futex` checks them. `object_wait` has the other exception.
   The conditions decide which right it needs and whether the object supports them, so
@@ -771,6 +805,10 @@ the `abi`/`handle-table` host tests check these rules.
     ranges, because only then their access is known.
   - A round that copies a record or an array first checks the handles among the
     arguments again, as every other round does.
+  - A ticketed copy checks every page in both spaces before the first store.
+    It reads its source into a kernel buffer owned by `OBJECTS`, then writes its
+    destination through the physical mapping. A failure stores no bytes.
+    Running threads can still access shared memory during a successful copy.
   - `atomic_wait` reads its word in one atomic load of four bytes, through the same
     physical mapping. It settles a wait for the page differently: a page that has
     come is used also after the deadline, so another value of the word ends the call
@@ -782,10 +820,10 @@ the `abi`/`handle-table` host tests check these rules.
     page is there by then. The first of these outcomes stays, whatever wake comes
     later, and a refusal after the deadline is `TimedOut`. A wake never moves a
     deadline.
-  - The next round settles that outcome directly after it has checked the handles
-    and the buffers again, and before it takes effect or waits. So a closed
-    handle or a buffer that is no longer mapped is reported first. A refusal does
-    not end a wait for a range that is changing.
+  - The next round checks the handles and buffers again. It waits for changing
+    ranges before it asks for a page or reports an earlier page refusal. So a closed
+    handle or a buffer that is no longer mapped is reported first. The refusal
+    stays pending across the mapping wait.
   - `channel_call` settles a passed deadline later in two rounds. The round that
     queues the request first allocates its memory, because `OutOfMemory` comes
     before `TimedOut`. The round that delivers the reply ends only if a page is
@@ -1175,10 +1213,11 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
     exceeded, the count stops and the call returns `OutOfMemory`. The
     same memory hold installs up to 514 new tables once the range is marked.
     A split would first need a promise of the frames, as a memory object has.
-  - It then changes at most 512 page-table entries in each hold. An unmap makes
-    every CPU forget the old translations in the hold that clears the entries.
-    `arch::x86_64::paging::forget_translations` is the one place that does this,
-    and the one to extend for several CPUs.
+  - It changes at most 512 page-table entries in each hold and discards affected
+    translations on the local CPU. After the last changed group of a removal
+    pass, it asks every peer that has or is loading the target root to discard
+    its translations. It asks once, even across gaps. A pass that changed
+    nothing sends no request.
   - A protect never goes above the maximum of a mapping, and never makes a page
     writable and executable. It passes over the range up to two times. The first
     pass takes the lost access away and makes every CPU forget the old
@@ -1188,8 +1227,9 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
     still be written through it. The record
     shows the old permissions until the whole range has the new ones.
   - Unmap and the removal pass of protect skip ranges without leaf entries.
-    Each removal group ends at the last contiguous page it changes. It gives back its objects only when all entries are gone. The
-    last step removes the mark and wakes the calls that wait for the range. If the
+    Each removal group ends at the last contiguous page it changes. Unmap gives
+    back its objects only after all entries are gone and every reply has arrived.
+    The last step removes the mark and wakes the calls that wait for the range. If the
     program cannot read the range any more, it also ends the waits for the words in
     it (W1).
   - Until then, every other call that touches the range waits (U7), and so does a
@@ -1197,9 +1237,10 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   - The change holds the address space object. The table holds its reserves and
     mapping references, except for a reference an unmap already took out. The
     changer releases that reference itself. Every hold checks the target state. If
-    the target ends, its teardown frees what remains. If only the caller ends, the
-    changer finishes and then stops (U9).
-  - Checked by the `stop`, `fault-wait`, and `delegate-end` cases.
+    the target ends, the changer confirms any entries it already removed and
+    teardown frees what remains. If only the caller ends, the changer finishes
+    and then stops (U9).
+  - Checked by the `stop`, `fault-wait`, `delegate-end`, and `smp-unmap` cases.
 - **G5. Page tables stay until the address space is torn down.** Unmap and
   protect keep empty tables charged, at most 515 including the root. The
   charge excludes the shared kernel tables. Teardown checks the count of
@@ -1247,8 +1288,13 @@ rules.
   saves or loads anything (I7), and switches run with interrupts disabled. The last step
   of a switch takes it once more, on the stack of the new thread. On one CPU,
   every lock is therefore deadlock-free. In a debug build a park, a switch, and the
-  return to user mode panic if this CPU holds a lock (A6). Checked by the `smp-lock`
-  case. A resumed syscall performs only its own work. All work for a stopped thread or
+  return to user mode panic if this CPU holds a lock (A6). An access confirmation
+  waits with no lock and with interrupts enabled. A debug kernel checks both
+  conditions. The wait answers incoming requests and keeps retrying outstanding
+  peers at each local tick. After 1,000 ticks, and every 6,000 ticks afterward,
+  the wait tries the console lock once per tick until it can report the pending
+  peer. Checked by `smp-lock` and `smp-unmap`.
+  A resumed syscall performs only its own work. All work for a stopped thread or
   an ended process runs in the reaper, on the kernel thread (O7).
 - **S3 — The kernel thread always gets a turn.** It is ready whenever it is
   not running, so every round-robin cycle of the boot CPU reaches it: it waits at most one
@@ -1293,6 +1339,11 @@ rules.
   - A fault wait registers at the stopped thread in the same hold that joins
     the port. A valid resume removes the ticket and wakes that thread. A pass
     or unbind can move the report while the thread stays asleep.
+  - A copy that waits with a ticket registers at the stopped thread and at
+    both address spaces. It wakes when that ticket is answered or withdrawn,
+    either address space changes, or the receiver closes. The next round starts
+    with the handle check and resolves the ticket again. A refusal from a
+    space where it did not ask for a page also wakes the copy to retry.
   - A registration names an object and not a handle, so it goes away even if the
     handle was closed meanwhile. A page or an unfinished change is waited for at
     its own address space. Ending a process wakes those who wait at its address
@@ -2165,12 +2216,12 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     is right only where the firmware's memory type registers make the range uncached, as
     [ADR 0055](adr/0055-x86-64-interrupts-and-acpi.md) says.
   - The withdrawal takes every such mapping out of the address space of the driver. The
-    kernel thread runs it, with at most 512 entries in each hold, and every CPU forgets
-    the old translations in the hold that clears them. It takes whole ranges, so it needs
-    no memory and cannot fail. If another thread is changing a range, it waits for the
-    end of that change.
-  - The reset does not begin before the last entry is gone, or the address space is, or
-    the last thread of the driver has stopped. The mark of an ended process is not enough.
+    kernel thread runs it, with at most 512 entries in each hold. It keeps each range
+    marked until the CPUs that have or are loading the driver's root have confirmed.
+    It takes whole ranges and needs no memory. If another thread is changing a range,
+    it waits for the end of that change.
+  - Reset waits until all withdrawn entries have been confirmed, or the driver's
+    address space is gone or has ended and its last thread has stopped.
   - A withdrawn range is reserved. The kernel never chooses an address in it, and a mapping
     gets it only if the program unmaps it first, or names the address and asks for a
     reserved range. Otherwise a late access faults and ends the program that makes it.
@@ -2178,10 +2229,12 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
   - `device_ports` opens one safe I/O BAR for a running driver. It copies no
     authority into another process or handle. It requires enabled I/O decoding and
     rejects a range if a firmware block or another function can use any part of it.
-    Each process has at most eight ranges. The first stage of teardown closes the
-    device's ranges and leaves those of other devices open. The registry and the
-    process agree on the assignment under `OBJECTS`. The switch takes no object
-    lock for port permissions when neither process has grants.
+    Each process has at most eight ranges. The process and its scheduler copy
+    change in the same object hold. A CPU answers by closing its TSS bitmap and
+    marking it for renewal. The return to user mode closes all formerly loaded
+    ranges and installs the current copy, including the grants of other devices.
+    `device_ports`, `device_stop`, and reset wait for the required confirmation
+    outside the object and PCI holds.
 - **D13. An interrupt of a device belongs to its driver, and no message is lost between a check
   and a wait (ADR 0060).**
   - `interrupt_create` makes an object for one entry of the MSI-X table, for the running driver

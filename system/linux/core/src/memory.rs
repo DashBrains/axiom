@@ -1,21 +1,31 @@
-//! Guest virtual-memory ledger and step-by-step native effect planner.
+//! Guest virtual-memory ledger and synchronous native effect executor.
 //!
-//! [`MemoryLedger`] models `brk`, `mmap`, `munmap`, and `mprotect` for a
-//! single-threaded Linux guest without issuing native syscalls or holding
-//! kernel handles. Every mutating operation returns a [`VmStep`] that yields
-//! one [`VmEffect`] at a time; the caller executes each effect against the
-//! native address space and reports success or failure via
-//! [`PendingStep::report`]. The ledger updates its state only for effects that
-//! succeeded.
+//! # Synchronous worker contract
+//!
+//! One worker thread owns [`MemoryLedger`] and runs each Linux VM call (`brk`,
+//! `mmap`, `munmap`, `mprotect`) synchronously through [`VmExecutor`]. The
+//! ledger validates the request, invokes [`VmExecutor::execute`] for one native
+//! [`VmEffect`] at a time, and updates ledger state only after that effect
+//! returns `Ok(())`.
+//!
+//! If [`VmExecutor::execute`] returns [`VmExecError::TargetEnded`] or
+//! [`VmExecError::LedgerBroken`], the ledger closes ([`MemoryLedger::is_closed`]),
+//! performs no further native calls, and returns the matching [`VmOutcome`].
+//! On [`VmOutcome::TargetEnded`], the worker feeds `LifecycleEvent::TargetEnded`
+//! and waits for settlement; on [`VmOutcome::LedgerBroken`], it feeds
+//! `Disposition::Abort` so the service ends the guest before waiting for
+//! settlement. When an adapter cannot tell whether the target ended or drifted,
+//! it reports [`VmExecError::LedgerBroken`].
 //!
 //! # Tracked invariants
 //!
 //! - Ledger ranges stay sorted, non-overlapping, and never auto-merged,
 //!   mirroring Axiom's native address-space range table.
-//! - Underlying memory objects track their full committed page count until the
-//!   last mapping referencing an object is removed (retained backing).
-//! - Private x86-64 four-level page-table frames are accounted monotonically
-//!   until teardown.
+//! - Underlying memory objects charge their full committed page count until
+//!   the last mapping referencing the object is removed (retained backing).
+//! - Private x86-64 four-level page-table frames are charged only when access
+//!   is first granted (accessible maps and accessible `mprotect`s) and stay
+//!   charged until process teardown.
 //! - Write-only promotes to read-write, execute-only promotes to read-execute,
 //!   `PROT_NONE` is preserved, and write+execute is always refused with
 //!   [`Errno::Eacces`].
@@ -31,15 +41,16 @@ mod types;
 
 use page_tables::PageTableBudget;
 pub use types::{
-    BackingId, BrkRefusal, BrkResult, ConfigError, ExecPolicy, FileMmapKind, GuestAddr,
-    InitialMappingRequest, InitialRecordError, LedgerRegion, LinuxProt, MAP_ANONYMOUS, MAP_FIXED,
-    MAP_PRIVATE, MAP_SHARED, MAP_SHARED_VALIDATE, MAP_TYPE_MASK, MappedRegion, MappingOrigin,
-    MaxPermissions, MmapBacking, MmapRequest, MprotectRequest, MunmapRequest, NativePermissions,
-    NativeVmError, NonZeroPageCount, PAGE_SIZE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
-    PageAddr, PageCount, PageSpan, RegionKind, ReservationKind, VmBudget, VmConfig,
+    BackingId, ConfigError, ExecPolicy, FileMmapKind, GuestAddr, InitialMappingRequest,
+    InitialRecordError, LinuxProt, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED,
+    MAP_SHARED_VALIDATE, MAP_TYPE_MASK, MaxPermissions, MmapBacking, MmapRequest, MprotectRequest,
+    MunmapRequest, NativePermissions, NativeRefusal, NonZeroPageCount, PAGE_SIZE, PROT_EXEC,
+    PROT_NONE, PROT_READ, PROT_WRITE, PageAddr, PageCount, PageSpan, ReservationKind, VmBudget,
+    VmConfig, VmExecError, VmOutcome,
 };
+use types::{LedgerRegion, MappedRegion, RegionKind};
 
-/// One native address-space operation planned by [`MemoryLedger`].
+/// One native address-space operation requested by [`MemoryLedger`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum VmEffect {
     /// Allocate a zeroed anonymous memory object for `span` and map it into
@@ -71,167 +82,24 @@ pub enum VmEffect {
     },
 }
 
-/// Executes native [`VmEffect`]s on behalf of [`VmStep::run`].
+/// Executes native [`VmEffect`]s synchronously on behalf of [`MemoryLedger`].
 pub trait VmExecutor {
     /// Carries out one native VM effect.
     ///
     /// # Errors
     ///
-    /// Returns [`NativeVmError`] if the native operation failed without taking
-    /// effect.
-    fn execute(&mut self, effect: VmEffect) -> Result<(), NativeVmError>;
+    /// Returns [`VmExecError::Refused`] if the live target refused the effect
+    /// without changing mappings, [`VmExecError::TargetEnded`] if the target
+    /// address space is confirmed ended, or [`VmExecError::LedgerBroken`] on
+    /// drift or an unexpected native failure whose target liveness is unknown.
+    fn execute(&mut self, effect: VmEffect) -> Result<(), VmExecError>;
 }
 
-/// One step of a VM operation borrowing [`MemoryLedger`].
-///
-/// The mutable borrow prevents starting another VM operation until every
-/// planned native effect has been reported or the step is dropped.
-pub enum VmStep<'a, R: StepOutput> {
-    /// The operation completed with result `R`.
-    Done(R),
-    /// Execute `effect`, then pass its result to `proceed`.
-    Effect {
-        effect: VmEffect,
-        proceed: PendingStep<'a, R>,
-    },
-}
-
-impl<R: StepOutput> VmStep<'_, R> {
-    /// Drives all effects of this operation using `executor` until completion.
-    pub fn run<E: VmExecutor>(mut self, executor: &mut E) -> R {
-        loop {
-            match self {
-                Self::Done(result) => return result,
-                Self::Effect { effect, proceed } => {
-                    let outcome = executor.execute(effect);
-                    self = proceed.report(outcome);
-                }
-            }
-        }
-    }
-}
-
-mod sealed {
-    use super::{
-        BrkResult, Errno, GuestAddr, MaxPermissions, MemoryLedger, NativePermissions,
-        NativeVmError, PageAddr, PageSpan, VmStep,
-    };
-
-    pub enum BrkPending {
-        Grow {
-            span: PageSpan,
-            target: GuestAddr,
-            maximum: MaxPermissions,
-        },
-        Shrink {
-            current_span: PageSpan,
-            remaining_end: PageAddr,
-            target: GuestAddr,
-        },
-    }
-
-    pub enum MmapPending {
-        Create {
-            span: PageSpan,
-            permissions: NativePermissions,
-            maximum: MaxPermissions,
-        },
-        ReserveGuard {
-            span: PageSpan,
-        },
-        ReplaceWithGuard {
-            span: PageSpan,
-        },
-    }
-
-    pub enum UnitPending {
-        MunmapSpan {
-            current_span: PageSpan,
-            remaining_end: PageAddr,
-        },
-        MprotectMapped {
-            span: PageSpan,
-            permissions: NativePermissions,
-        },
-        MprotectEnableGuard {
-            span: PageSpan,
-            permissions: NativePermissions,
-            maximum: MaxPermissions,
-        },
-    }
-
-    pub trait StepOutput: Sized {
-        type State;
-
-        fn advance(
-            ledger: &mut MemoryLedger,
-            state: Self::State,
-            outcome: Result<(), NativeVmError>,
-        ) -> VmStep<'_, Self>;
-    }
-
-    impl StepOutput for BrkResult {
-        type State = BrkPending;
-
-        fn advance(
-            ledger: &mut MemoryLedger,
-            state: Self::State,
-            outcome: Result<(), NativeVmError>,
-        ) -> VmStep<'_, Self> {
-            ledger.advance_brk(state, outcome)
-        }
-    }
-
-    impl StepOutput for Result<PageAddr, Errno> {
-        type State = MmapPending;
-
-        fn advance(
-            ledger: &mut MemoryLedger,
-            state: Self::State,
-            outcome: Result<(), NativeVmError>,
-        ) -> VmStep<'_, Self> {
-            ledger.advance_mmap(state, outcome)
-        }
-    }
-
-    impl StepOutput for Result<(), Errno> {
-        type State = UnitPending;
-
-        fn advance(
-            ledger: &mut MemoryLedger,
-            state: Self::State,
-            outcome: Result<(), NativeVmError>,
-        ) -> VmStep<'_, Self> {
-            ledger.advance_unit(state, outcome)
-        }
-    }
-}
-
-use sealed::{BrkPending, MmapPending, StepOutput, UnitPending};
-
-/// Continuation waiting for the outcome of a single emitted [`VmEffect`].
-pub struct PendingStep<'a, R: StepOutput> {
-    ledger: &'a mut MemoryLedger,
-    state: R::State,
-}
-
-impl<'a, R: StepOutput> PendingStep<'a, R> {
-    /// Reports whether the emitted native effect succeeded and advances the
-    /// operation.
-    pub fn report(self, outcome: Result<(), NativeVmError>) -> VmStep<'a, R> {
-        R::advance(self.ledger, self.state, outcome)
-    }
-}
-
-fn map_native_error(error: NativeVmError) -> Errno {
-    match error {
-        NativeVmError::AccessDenied => Errno::Eacces,
-        NativeVmError::OutOfMemory
-        | NativeVmError::NotFound
-        | NativeVmError::AlreadyExists
-        | NativeVmError::InvalidArgument
-        | NativeVmError::ProcessEnded => Errno::Enomem,
-    }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LedgerState {
+    Live,
+    ClosedEnded,
+    ClosedBroken,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -245,6 +113,7 @@ struct BackingRecord {
 #[derive(Clone, Debug)]
 pub struct MemoryLedger {
     config: VmConfig,
+    state: LedgerState,
     brk_current: GuestAddr,
     regions: Vec<LedgerRegion>,
     backings: Vec<BackingRecord>,
@@ -280,6 +149,7 @@ impl MemoryLedger {
 
         Ok(Self {
             config,
+            state: LedgerState::Live,
             brk_current: config.brk_base.as_guest_addr(),
             regions: Vec::new(),
             backings: Vec::new(),
@@ -309,11 +179,11 @@ impl MemoryLedger {
         if self.has_overlap(request.span) {
             return Err(InitialRecordError::Overlap);
         }
-        if !self.can_add_new_mapping(request.span) {
-            return Err(InitialRecordError::BudgetExceeded);
-        }
-        if self.reserve_ledger_capacity(1, 1).is_err()
-            || self.page_tables.reserve_for(request.span).is_err()
+        if !self.can_add_new_mapping(request.span, request.permissions)
+            || self.reserve_ledger_capacity(1, 1).is_err()
+            || self
+                .reserve_tables(request.span, request.permissions)
+                .is_err()
         {
             return Err(InitialRecordError::BudgetExceeded);
         }
@@ -340,15 +210,28 @@ impl MemoryLedger {
         if self.has_overlap(span) {
             return Err(InitialRecordError::Overlap);
         }
-        if self.regions.len() >= self.config.budget.max_ranges {
-            return Err(InitialRecordError::BudgetExceeded);
-        }
-        if self.reserve_ledger_capacity(1, 0).is_err() {
+        if self.regions.len() >= self.config.budget.max_ranges
+            || self.reserve_ledger_capacity(1, 0).is_err()
+        {
             return Err(InitialRecordError::BudgetExceeded);
         }
 
         self.commit_reserve(span, kind);
         Ok(())
+    }
+
+    /// Whether the ledger closed after [`VmExecError::TargetEnded`] or
+    /// [`VmExecError::LedgerBroken`].
+    pub const fn is_closed(&self) -> bool {
+        !matches!(self.state, LedgerState::Live)
+    }
+
+    const fn closed_outcome<T>(&self) -> Option<VmOutcome<T>> {
+        match self.state {
+            LedgerState::Live => None,
+            LedgerState::ClosedEnded => Some(VmOutcome::TargetEnded),
+            LedgerState::ClosedBroken => Some(VmOutcome::LedgerBroken),
+        }
     }
 
     /// Current guest byte break.
@@ -389,13 +272,7 @@ impl MemoryLedger {
         self.page_tables.used()
     }
 
-    /// All non-free ledger ranges in ascending address order.
-    pub fn regions(&self) -> &[LedgerRegion] {
-        &self.regions
-    }
-
-    /// Ledger range containing `addr`, if mapped or reserved.
-    pub fn region_at(&self, addr: GuestAddr) -> Option<LedgerRegion> {
+    fn find_region_at(&self, addr: GuestAddr) -> Option<LedgerRegion> {
         let idx = self
             .regions
             .partition_point(|region| region.span.end().raw() <= addr.raw());
@@ -405,255 +282,229 @@ impl MemoryLedger {
             .filter(|region| region.span.contains_addr(addr))
     }
 
-    /// Committed size of a live backing object.
-    pub fn backing_pages(&self, id: BackingId) -> Option<NonZeroPageCount> {
-        let idx = self
-            .backings
-            .binary_search_by_key(&id, |record| record.id)
-            .ok()?;
-        self.backings.get(idx).map(|record| record.committed_pages)
-    }
+    /// Executes a Linux `brk` call and returns the resulting break address, or
+    /// a terminal [`VmOutcome`] if the ledger closed.
+    pub fn brk<E: VmExecutor>(
+        &mut self,
+        requested: GuestAddr,
+        executor: &mut E,
+    ) -> VmOutcome<GuestAddr> {
+        if let Some(closed) = self.closed_outcome() {
+            return closed;
+        }
 
-    /// Plans a Linux `brk` call.
-    pub fn begin_brk(&mut self, requested: GuestAddr) -> VmStep<'_, BrkResult> {
         let current = self.brk_current;
-        if requested.raw() == 0 {
-            return VmStep::Done(BrkResult::Unchanged {
-                current,
-                reason: BrkRefusal::Query,
-            });
-        }
-        if requested.raw() < self.config.brk_base.raw() {
-            return VmStep::Done(BrkResult::Unchanged {
-                current,
-                reason: BrkRefusal::BelowBase,
-            });
-        }
-        if requested.raw() > self.config.brk_limit.raw() {
-            return VmStep::Done(BrkResult::Unchanged {
-                current,
-                reason: BrkRefusal::AboveLimit,
-            });
+        if requested.raw() == 0
+            || requested.raw() < self.config.brk_base.raw()
+            || requested.raw() > self.config.brk_limit.raw()
+        {
+            return VmOutcome::Guest(current);
         }
 
-        let Some(old_page_end) = current.checked_page_up() else {
-            return VmStep::Done(BrkResult::Unchanged {
-                current,
-                reason: BrkRefusal::AboveLimit,
-            });
-        };
-        let Some(new_page_end) = requested.checked_page_up() else {
-            return VmStep::Done(BrkResult::Unchanged {
-                current,
-                reason: BrkRefusal::AboveLimit,
-            });
+        let (Some(old_page_end), Some(new_page_end)) =
+            (current.checked_page_up(), requested.checked_page_up())
+        else {
+            return VmOutcome::Guest(current);
         };
 
         if new_page_end == old_page_end {
             self.brk_current = requested;
-            return VmStep::Done(BrkResult::Updated(requested));
+            return VmOutcome::Guest(requested);
         }
 
         if new_page_end > old_page_end {
             let Some(grow_span) = PageSpan::from_bounds(old_page_end, new_page_end) else {
-                return VmStep::Done(BrkResult::Unchanged {
-                    current,
-                    reason: BrkRefusal::AboveLimit,
-                });
+                return VmOutcome::Guest(current);
             };
-            if self.has_overlap(grow_span) {
-                return VmStep::Done(BrkResult::Unchanged {
-                    current,
-                    reason: BrkRefusal::Overlap,
-                });
-            }
-            if !self.can_add_new_mapping(grow_span)
+            if self.has_overlap(grow_span)
+                || !self.can_add_new_mapping(grow_span, NativePermissions::ReadWrite)
                 || self.reserve_ledger_capacity(1, 1).is_err()
                 || self.page_tables.reserve_for(grow_span).is_err()
             {
-                return VmStep::Done(BrkResult::Unchanged {
-                    current,
-                    reason: BrkRefusal::BudgetExceeded,
-                });
+                return VmOutcome::Guest(current);
             }
 
             let maximum = MaxPermissions::ReadWrite;
-            return VmStep::Effect {
-                effect: VmEffect::CreateAndMap {
-                    span: grow_span,
-                    permissions: NativePermissions::ReadWrite,
-                    maximum,
-                },
-                proceed: PendingStep {
-                    ledger: self,
-                    state: BrkPending::Grow {
-                        span: grow_span,
-                        target: requested,
-                        maximum,
-                    },
-                },
+            let effect = VmEffect::CreateAndMap {
+                span: grow_span,
+                permissions: NativePermissions::ReadWrite,
+                maximum,
             };
+            return map_outcome(self.run_effect(effect, executor), |res| match res {
+                Ok(()) => {
+                    let _ = self.commit_new_mapping(InitialMappingRequest {
+                        span: grow_span,
+                        permissions: NativePermissions::ReadWrite,
+                        maximum,
+                    });
+                    self.brk_current = requested;
+                    requested
+                }
+                Err(_) => current,
+            });
         }
 
-        // Shrinking releases full pages in `[new_page_end, old_page_end)`.
         let Some(shrink_span) = PageSpan::from_bounds(new_page_end, old_page_end) else {
-            return VmStep::Done(BrkResult::Unchanged {
-                current,
-                reason: BrkRefusal::BelowBase,
-            });
+            return VmOutcome::Guest(current);
         };
-        if !self.preflight_unmap_splits(shrink_span) || self.reserve_ledger_capacity(2, 0).is_err()
-        {
-            return VmStep::Done(BrkResult::Unchanged {
-                current,
-                reason: BrkRefusal::BudgetExceeded,
-            });
-        }
-
-        if let Some(first_span) = self.next_non_hole_span(shrink_span.start(), shrink_span.end()) {
-            VmStep::Effect {
-                effect: VmEffect::Unmap { span: first_span },
-                proceed: PendingStep {
-                    ledger: self,
-                    state: BrkPending::Shrink {
-                        current_span: first_span,
-                        remaining_end: shrink_span.end(),
-                        target: requested,
-                    },
-                },
-            }
-        } else {
-            self.brk_current = requested;
-            VmStep::Done(BrkResult::Updated(requested))
-        }
+        map_outcome(
+            self.unmap_span_range(shrink_span, executor),
+            |res| match res {
+                Ok(()) => {
+                    self.brk_current = requested;
+                    requested
+                }
+                Err(_) => current,
+            },
+        )
     }
 
-    /// Plans a Linux `mmap` call.
-    pub fn begin_mmap(&mut self, req: MmapRequest) -> VmStep<'_, Result<PageAddr, Errno>> {
+    /// Executes a Linux `mmap` call.
+    ///
+    /// Validation order:
+    /// 1. `length == 0` (`EINVAL`) and page-rounding overflow (`ENOMEM`).
+    /// 2. Unaligned `offset` (`EINVAL`) and unknown `prot` bits (`EINVAL`).
+    /// 3. Unsupported sharing type or unknown flags (`EINVAL`).
+    /// 4. W+X protection refusal (`EACCES`).
+    /// 5. Fixed-form checks (`MAP_FIXED` requires page alignment, one page,
+    ///    `PROT_NONE`, and `MAP_ANONYMOUS`, otherwise `EINVAL`).
+    /// 6. File-backed requests (`EBADF` or `ENODEV`, or `EINVAL` if missing
+    ///    `MAP_ANONYMOUS` with anonymous backing).
+    /// 7. Anonymous execution policy (`EACCES`), address bounds, and VM budgets
+    ///    (`ENOMEM`).
+    pub fn mmap<E: VmExecutor>(
+        &mut self,
+        req: MmapRequest,
+        executor: &mut E,
+    ) -> VmOutcome<Result<PageAddr, Errno>> {
+        if let Some(closed) = self.closed_outcome() {
+            return closed;
+        }
         if req.length == 0 {
-            return VmStep::Done(Err(Errno::Einval));
+            return VmOutcome::Guest(Err(Errno::Einval));
         }
         let Some(pages) = NonZeroPageCount::from_bytes_ceil(req.length) else {
-            return VmStep::Done(Err(Errno::Enomem));
+            return VmOutcome::Guest(Err(Errno::Enomem));
         };
         if !req.offset.is_multiple_of(PAGE_SIZE) {
-            return VmStep::Done(Err(Errno::Einval));
+            return VmOutcome::Guest(Err(Errno::Einval));
         }
 
         let linux_prot = match LinuxProt::from_raw(req.prot) {
             Ok(prot) => prot,
-            Err(err) => return VmStep::Done(Err(err)),
+            Err(err) => return VmOutcome::Guest(Err(err)),
         };
 
         let share_type = req.flags & MAP_TYPE_MASK;
-        if !matches!(share_type, MAP_SHARED | MAP_PRIVATE | MAP_SHARED_VALIDATE) {
-            return VmStep::Done(Err(Errno::Einval));
-        }
-
-        if req.flags & MAP_ANONYMOUS == 0 {
-            return match req.backing {
-                MmapBacking::File(FileMmapKind::BadFd) => VmStep::Done(Err(Errno::Ebadf)),
-                MmapBacking::File(FileMmapKind::UnsupportedDevice) => {
-                    VmStep::Done(Err(Errno::Enodev))
-                }
-                MmapBacking::Anonymous => VmStep::Done(Err(Errno::Einval)),
-            };
-        }
-
-        // Anonymous mapping: only private anonymous (with optional 1-page fixed none guard).
-        let allowed_anon_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
-        if share_type != MAP_PRIVATE || req.flags & !allowed_anon_flags != 0 {
-            return VmStep::Done(Err(Errno::Einval));
+        let allowed_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+        if share_type != MAP_PRIVATE || req.flags & !allowed_flags != 0 {
+            return VmOutcome::Guest(Err(Errno::Einval));
         }
 
         let native_perm = match linux_prot.to_native() {
             Ok(perm) => perm,
-            Err(err) => return VmStep::Done(Err(err)),
+            Err(err) => return VmOutcome::Guest(Err(err)),
         };
 
         if req.flags & MAP_FIXED != 0 {
-            return self.plan_fixed_guard((req.addr, pages, native_perm));
+            if req.flags & MAP_ANONYMOUS == 0 {
+                return VmOutcome::Guest(Err(Errno::Einval));
+            }
+            return self.mmap_fixed_guard((req.addr, pages, native_perm), executor);
+        }
+
+        if req.flags & MAP_ANONYMOUS == 0 {
+            return match req.backing {
+                MmapBacking::File(FileMmapKind::BadFd) => VmOutcome::Guest(Err(Errno::Ebadf)),
+                MmapBacking::File(FileMmapKind::UnsupportedDevice) => {
+                    VmOutcome::Guest(Err(Errno::Enodev))
+                }
+                MmapBacking::Anonymous => VmOutcome::Guest(Err(Errno::Einval)),
+            };
         }
 
         if native_perm.is_executable() && self.config.exec_policy == ExecPolicy::RefuseAnonExec {
-            return VmStep::Done(Err(Errno::Eacces));
+            return VmOutcome::Guest(Err(Errno::Eacces));
         }
 
         if !self.can_fit_object_and_pages(pages)
             || self.regions.len() >= self.config.budget.max_ranges
         {
-            return VmStep::Done(Err(Errno::Enomem));
+            return VmOutcome::Guest(Err(Errno::Enomem));
         }
 
-        let Some(span) = self.choose_non_fixed_span(req.addr, pages) else {
-            return VmStep::Done(Err(Errno::Enomem));
+        let Some(span) = self.choose_non_fixed_span((req.addr, pages), native_perm) else {
+            return VmOutcome::Guest(Err(Errno::Enomem));
         };
 
         if self.reserve_ledger_capacity(1, 1).is_err()
-            || self.page_tables.reserve_for(span).is_err()
+            || self.reserve_tables(span, native_perm).is_err()
         {
-            return VmStep::Done(Err(Errno::Enomem));
+            return VmOutcome::Guest(Err(Errno::Enomem));
         }
 
         let maximum = self.anon_maximum();
-        VmStep::Effect {
-            effect: VmEffect::CreateAndMap {
-                span,
-                permissions: native_perm,
-                maximum,
-            },
-            proceed: PendingStep {
-                ledger: self,
-                state: MmapPending::Create {
+        let effect = VmEffect::CreateAndMap {
+            span,
+            permissions: native_perm,
+            maximum,
+        };
+        map_outcome(self.run_effect(effect, executor), |res| {
+            res.map(|()| {
+                let _ = self.commit_new_mapping(InitialMappingRequest {
                     span,
                     permissions: native_perm,
                     maximum,
-                },
-            },
-        }
+                });
+                span.start()
+            })
+        })
     }
 
-    fn plan_fixed_guard(
+    fn mmap_fixed_guard<E: VmExecutor>(
         &mut self,
         input: (GuestAddr, NonZeroPageCount, NativePermissions),
-    ) -> VmStep<'_, Result<PageAddr, Errno>> {
+        executor: &mut E,
+    ) -> VmOutcome<Result<PageAddr, Errno>> {
         let (addr, pages, permissions) = input;
         let Some(page) = PageAddr::new(addr.raw()) else {
-            return VmStep::Done(Err(Errno::Einval));
+            return VmOutcome::Guest(Err(Errno::Einval));
         };
         if pages != NonZeroPageCount::ONE || permissions != NativePermissions::None {
-            return VmStep::Done(Err(Errno::Einval));
+            return VmOutcome::Guest(Err(Errno::Einval));
         }
         let Some(span) = PageSpan::new(page, NonZeroPageCount::ONE) else {
-            return VmStep::Done(Err(Errno::Enomem));
+            return VmOutcome::Guest(Err(Errno::Enomem));
         };
         if !self.config.bounds.contains(span) {
-            return VmStep::Done(Err(Errno::Enomem));
+            return VmOutcome::Guest(Err(Errno::Enomem));
         }
 
-        match self.region_at(page.as_guest_addr()) {
+        match self.find_region_at(page.as_guest_addr()) {
             None => {
                 if self.regions.len() >= self.config.budget.max_ranges
                     || self.reserve_ledger_capacity(1, 0).is_err()
                 {
-                    return VmStep::Done(Err(Errno::Enomem));
+                    return VmOutcome::Guest(Err(Errno::Enomem));
                 }
-                VmStep::Effect {
-                    effect: VmEffect::Reserve { span },
-                    proceed: PendingStep {
-                        ledger: self,
-                        state: MmapPending::ReserveGuard { span },
+                map_outcome(
+                    self.run_effect(VmEffect::Reserve { span }, executor),
+                    |res| {
+                        res.map(|()| {
+                            self.commit_reserve(span, ReservationKind::AnonymousGuard);
+                            page
+                        })
                     },
-                }
+                )
             }
             Some(LedgerRegion {
                 kind: RegionKind::Reserved(ReservationKind::AnonymousGuard),
                 ..
-            }) => VmStep::Done(Ok(page)),
+            }) => VmOutcome::Guest(Ok(page)),
             Some(LedgerRegion {
                 kind: RegionKind::Reserved(ReservationKind::FixedGuard),
                 ..
-            }) => VmStep::Done(Err(Errno::Enomem)),
+            }) => VmOutcome::Guest(Err(Errno::Enomem)),
             Some(LedgerRegion {
                 span: existing,
                 kind: RegionKind::Mapped(_),
@@ -665,90 +516,134 @@ impl MemoryLedger {
                     .len()
                     .checked_add(cut_ends)
                     .is_none_or(|total| total > self.config.budget.max_ranges)
-                    || self.reserve_ledger_capacity(cut_ends, 0).is_err()
                 {
-                    return VmStep::Done(Err(Errno::Enomem));
+                    return VmOutcome::Guest(Err(Errno::Enomem));
                 }
-                VmStep::Effect {
-                    effect: VmEffect::UnmapToReserved { span },
-                    proceed: PendingStep {
-                        ledger: self,
-                        state: MmapPending::ReplaceWithGuard { span },
+                if cut_ends > 0 && self.reserve_ledger_capacity(cut_ends, 0).is_err() {
+                    return VmOutcome::Guest(Err(Errno::Enomem));
+                }
+                map_outcome(
+                    self.run_effect(VmEffect::UnmapToReserved { span }, executor),
+                    |res| {
+                        res.map(|()| {
+                            self.replace_range(
+                                span,
+                                Some(LedgerRegion {
+                                    span,
+                                    kind: RegionKind::Reserved(ReservationKind::AnonymousGuard),
+                                }),
+                            );
+                            page
+                        })
                     },
-                }
+                )
             }
         }
     }
 
-    /// Plans a Linux `munmap` call.
-    pub fn begin_munmap(&mut self, req: MunmapRequest) -> VmStep<'_, Result<(), Errno>> {
+    /// Executes a Linux `munmap` call.
+    pub fn munmap<E: VmExecutor>(
+        &mut self,
+        req: MunmapRequest,
+        executor: &mut E,
+    ) -> VmOutcome<Result<(), Errno>> {
+        if let Some(closed) = self.closed_outcome() {
+            return closed;
+        }
         let Some(start) = PageAddr::new(req.addr.raw()) else {
-            return VmStep::Done(Err(Errno::Einval));
+            return VmOutcome::Guest(Err(Errno::Einval));
         };
         let Some(pages) = NonZeroPageCount::from_bytes_ceil(req.length) else {
-            return VmStep::Done(Err(Errno::Einval));
+            return VmOutcome::Guest(Err(Errno::Einval));
         };
         let Some(span) = PageSpan::new(start, pages) else {
-            return VmStep::Done(Err(Errno::Einval));
+            return VmOutcome::Guest(Err(Errno::Einval));
         };
         if span.end() > self.config.bounds.end() {
-            return VmStep::Done(Err(Errno::Einval));
+            return VmOutcome::Guest(Err(Errno::Einval));
         }
 
-        if !self.preflight_unmap_splits(span) || self.reserve_ledger_capacity(2, 0).is_err() {
-            return VmStep::Done(Err(Errno::Enomem));
-        }
+        self.unmap_span_range(span, executor)
+    }
 
-        let Some(first_span) = self.next_non_hole_span(span.start(), span.end()) else {
-            return VmStep::Done(Ok(()));
+    /// Shared unmap walk for `munmap` and shrinking `brk`. Skips holes without
+    /// allocating, preflights split peaks, reserves only exact split growth,
+    /// commits each contiguous unmap immediately, and preserves prior removals
+    /// on a later live-target refusal.
+    fn unmap_span_range<E: VmExecutor>(
+        &mut self,
+        target: PageSpan,
+        executor: &mut E,
+    ) -> VmOutcome<Result<(), Errno>> {
+        let Some(first_span) = self.next_non_hole_span(target.start(), target.end()) else {
+            return VmOutcome::Guest(Ok(()));
         };
 
-        VmStep::Effect {
-            effect: VmEffect::Unmap { span: first_span },
-            proceed: PendingStep {
-                ledger: self,
-                state: UnitPending::MunmapSpan {
-                    current_span: first_span,
-                    remaining_end: span.end(),
-                },
-            },
+        let Some(extra_capacity) = self.preflight_unmap_splits(target) else {
+            return VmOutcome::Guest(Err(Errno::Enomem));
+        };
+        if extra_capacity > 0 && self.reserve_ledger_capacity(extra_capacity, 0).is_err() {
+            return VmOutcome::Guest(Err(Errno::Enomem));
+        }
+
+        let mut current = first_span;
+        loop {
+            match self.run_effect(VmEffect::Unmap { span: current }, executor) {
+                VmOutcome::Guest(Ok(())) => {
+                    self.replace_range(current, None);
+                    let Some(next) = self.next_non_hole_span(current.end(), target.end()) else {
+                        return VmOutcome::Guest(Ok(()));
+                    };
+                    current = next;
+                }
+                VmOutcome::Guest(Err(_)) => return VmOutcome::Guest(Err(Errno::Enomem)),
+                VmOutcome::TargetEnded => return VmOutcome::TargetEnded,
+                VmOutcome::LedgerBroken => return VmOutcome::LedgerBroken,
+            }
         }
     }
 
-    /// Plans a Linux `mprotect` call.
-    pub fn begin_mprotect(&mut self, req: MprotectRequest) -> VmStep<'_, Result<(), Errno>> {
+    /// Executes a Linux `mprotect` call.
+    pub fn mprotect<E: VmExecutor>(
+        &mut self,
+        req: MprotectRequest,
+        executor: &mut E,
+    ) -> VmOutcome<Result<(), Errno>> {
+        if let Some(closed) = self.closed_outcome() {
+            return closed;
+        }
         let Some(start) = PageAddr::new(req.addr.raw()) else {
-            return VmStep::Done(Err(Errno::Einval));
+            return VmOutcome::Guest(Err(Errno::Einval));
         };
         let linux_prot = match LinuxProt::from_raw(req.prot) {
             Ok(prot) => prot,
-            Err(err) => return VmStep::Done(Err(err)),
+            Err(err) => return VmOutcome::Guest(Err(err)),
         };
         let native_perm = match linux_prot.to_native() {
             Ok(perm) => perm,
-            Err(err) => return VmStep::Done(Err(err)),
+            Err(err) => return VmOutcome::Guest(Err(err)),
         };
 
         if req.length == 0 {
-            return VmStep::Done(Ok(()));
+            return VmOutcome::Guest(Ok(()));
         }
         let Some(pages) = NonZeroPageCount::from_bytes_ceil(req.length) else {
-            return VmStep::Done(Err(Errno::Enomem));
+            return VmOutcome::Guest(Err(Errno::Enomem));
         };
         let Some(span) = PageSpan::new(start, pages) else {
-            return VmStep::Done(Err(Errno::Enomem));
+            return VmOutcome::Guest(Err(Errno::Enomem));
         };
         if !self.config.bounds.contains(span) {
-            return VmStep::Done(Err(Errno::Enomem));
+            return VmOutcome::Guest(Err(Errno::Enomem));
         }
 
         let (first_idx, end_idx) = self.touched_indices(span);
         let touched = self.regions.get(first_idx..end_idx).unwrap_or_default();
         if !covers_completely(touched, span) {
-            return VmStep::Done(Err(Errno::Enomem));
+            return VmOutcome::Guest(Err(Errno::Enomem));
         }
 
-        // Case 1: exact whole anonymous guard reservation.
+        // Case 1: whole anonymous guard reservation.
         if let [single] = touched
             && single.span == span
             && matches!(
@@ -756,45 +651,44 @@ impl MemoryLedger {
                 RegionKind::Reserved(ReservationKind::AnonymousGuard)
             )
         {
-            if native_perm == NativePermissions::None {
-                return VmStep::Done(Ok(()));
+            if !native_perm.is_accessible() {
+                return VmOutcome::Guest(Ok(()));
             }
             if native_perm.is_executable() && self.config.exec_policy == ExecPolicy::RefuseAnonExec
             {
-                return VmStep::Done(Err(Errno::Eacces));
+                return VmOutcome::Guest(Err(Errno::Eacces));
             }
             if !self.can_fit_object_and_pages(span.pages())
                 || !self.page_tables.fits(span)
                 || self.reserve_ledger_capacity(0, 1).is_err()
                 || self.page_tables.reserve_for(span).is_err()
             {
-                return VmStep::Done(Err(Errno::Enomem));
+                return VmOutcome::Guest(Err(Errno::Enomem));
             }
 
             let maximum = self.anon_maximum();
-            return VmStep::Effect {
-                effect: VmEffect::CreateAndMapInReserved {
-                    span,
-                    permissions: native_perm,
-                    maximum,
-                },
-                proceed: PendingStep {
-                    ledger: self,
-                    state: UnitPending::MprotectEnableGuard {
+            let effect = VmEffect::CreateAndMapInReserved {
+                span,
+                permissions: native_perm,
+                maximum,
+            };
+            return map_outcome(self.run_effect(effect, executor), |res| {
+                res.map(|()| {
+                    let _ = self.commit_enable_guard(InitialMappingRequest {
                         span,
                         permissions: native_perm,
                         maximum,
-                    },
-                },
-            };
+                    });
+                })
+            });
         }
 
-        // Case 2: mixed or reserved ranges outside whole anonymous guard.
+        // Case 2: mixed or non-guard reserved ranges.
         if touched
             .iter()
             .any(|region| matches!(region.kind, RegionKind::Reserved(_)))
         {
-            return VmStep::Done(Err(Errno::Enomem));
+            return VmOutcome::Guest(Err(Errno::Enomem));
         }
 
         // Case 3: wholly mapped span.
@@ -802,7 +696,7 @@ impl MemoryLedger {
             if let RegionKind::Mapped(mapped) = region.kind
                 && !native_perm.is_within(mapped.maximum)
             {
-                return VmStep::Done(Err(Errno::Eacces));
+                return VmOutcome::Guest(Err(Errno::Eacces));
             }
         }
 
@@ -812,174 +706,46 @@ impl MemoryLedger {
             .len()
             .checked_add(cut_ends)
             .is_none_or(|total| total > self.config.budget.max_ranges)
-            || self.reserve_ledger_capacity(cut_ends, 0).is_err()
         {
-            return VmStep::Done(Err(Errno::Enomem));
+            return VmOutcome::Guest(Err(Errno::Enomem));
+        }
+        if !self.tables_allow(span, native_perm)
+            || (cut_ends > 0 && self.reserve_ledger_capacity(cut_ends, 0).is_err())
+            || self.reserve_tables(span, native_perm).is_err()
+        {
+            return VmOutcome::Guest(Err(Errno::Enomem));
         }
 
-        VmStep::Effect {
-            effect: VmEffect::Protect {
-                span,
-                permissions: native_perm,
-            },
-            proceed: PendingStep {
-                ledger: self,
-                state: UnitPending::MprotectMapped {
-                    span,
-                    permissions: native_perm,
-                },
-            },
-        }
+        let effect = VmEffect::Protect {
+            span,
+            permissions: native_perm,
+        };
+        map_outcome(self.run_effect(effect, executor), |res| {
+            res.map(|()| self.commit_protect(span, native_perm))
+        })
     }
 
-    fn advance_brk(
+    fn run_effect<E: VmExecutor>(
         &mut self,
-        state: BrkPending,
-        outcome: Result<(), NativeVmError>,
-    ) -> VmStep<'_, BrkResult> {
-        match state {
-            BrkPending::Grow {
-                span,
-                target,
-                maximum,
-            } => match outcome {
-                Ok(()) => {
-                    let _ = self.commit_new_mapping(InitialMappingRequest {
-                        span,
-                        permissions: NativePermissions::ReadWrite,
-                        maximum,
-                        origin: MappingOrigin::Heap,
-                    });
-                    self.brk_current = target;
-                    VmStep::Done(BrkResult::Updated(target))
-                }
-                Err(err) => VmStep::Done(BrkResult::Unchanged {
-                    current: self.brk_current,
-                    reason: BrkRefusal::NativeFailed(err),
-                }),
-            },
-            BrkPending::Shrink {
-                current_span,
-                remaining_end,
-                target,
-            } => match outcome {
-                Ok(()) => {
-                    self.commit_unmap(current_span);
-                    if let Some(next_span) =
-                        self.next_non_hole_span(current_span.end(), remaining_end)
-                    {
-                        VmStep::Effect {
-                            effect: VmEffect::Unmap { span: next_span },
-                            proceed: PendingStep {
-                                ledger: self,
-                                state: BrkPending::Shrink {
-                                    current_span: next_span,
-                                    remaining_end,
-                                    target,
-                                },
-                            },
-                        }
-                    } else {
-                        self.brk_current = target;
-                        VmStep::Done(BrkResult::Updated(target))
-                    }
-                }
-                Err(err) => VmStep::Done(BrkResult::Unchanged {
-                    current: self.brk_current,
-                    reason: BrkRefusal::NativeFailed(err),
-                }),
-            },
-        }
-    }
-
-    fn advance_mmap(
-        &mut self,
-        state: MmapPending,
-        outcome: Result<(), NativeVmError>,
-    ) -> VmStep<'_, Result<PageAddr, Errno>> {
-        match state {
-            MmapPending::Create {
-                span,
-                permissions,
-                maximum,
-            } => match outcome {
-                Ok(()) => {
-                    let _ = self.commit_new_mapping(InitialMappingRequest {
-                        span,
-                        permissions,
-                        maximum,
-                        origin: MappingOrigin::Anonymous,
-                    });
-                    VmStep::Done(Ok(span.start()))
-                }
-                Err(err) => VmStep::Done(Err(map_native_error(err))),
-            },
-            MmapPending::ReserveGuard { span } => match outcome {
-                Ok(()) => {
-                    self.commit_reserve(span, ReservationKind::AnonymousGuard);
-                    VmStep::Done(Ok(span.start()))
-                }
-                Err(err) => VmStep::Done(Err(map_native_error(err))),
-            },
-            MmapPending::ReplaceWithGuard { span } => match outcome {
-                Ok(()) => {
-                    self.commit_unmap_to_reserved(span, ReservationKind::AnonymousGuard);
-                    VmStep::Done(Ok(span.start()))
-                }
-                Err(err) => VmStep::Done(Err(map_native_error(err))),
-            },
-        }
-    }
-
-    fn advance_unit(
-        &mut self,
-        state: UnitPending,
-        outcome: Result<(), NativeVmError>,
-    ) -> VmStep<'_, Result<(), Errno>> {
-        match state {
-            UnitPending::MunmapSpan {
-                current_span,
-                remaining_end,
-            } => match outcome {
-                Ok(()) => {
-                    self.commit_unmap(current_span);
-                    if let Some(next_span) =
-                        self.next_non_hole_span(current_span.end(), remaining_end)
-                    {
-                        VmStep::Effect {
-                            effect: VmEffect::Unmap { span: next_span },
-                            proceed: PendingStep {
-                                ledger: self,
-                                state: UnitPending::MunmapSpan {
-                                    current_span: next_span,
-                                    remaining_end,
-                                },
-                            },
-                        }
-                    } else {
-                        VmStep::Done(Ok(()))
-                    }
-                }
-                Err(_) => VmStep::Done(Err(Errno::Enomem)),
-            },
-            UnitPending::MprotectMapped { span, permissions } => match outcome {
-                Ok(()) => {
-                    self.commit_protect(span, permissions);
-                    VmStep::Done(Ok(()))
-                }
-                Err(err) => VmStep::Done(Err(map_native_error(err))),
-            },
-            UnitPending::MprotectEnableGuard {
-                span,
-                permissions,
-                maximum,
-            } => match outcome {
-                Ok(()) => {
-                    let _ = self.commit_enable_guard((span, permissions, maximum));
-                    VmStep::Done(Ok(()))
-                }
-                Err(err) => VmStep::Done(Err(map_native_error(err))),
-            },
+        effect: VmEffect,
+        executor: &mut E,
+    ) -> VmOutcome<Result<(), Errno>> {
+        match executor.execute(effect) {
+            Ok(()) => VmOutcome::Guest(Ok(())),
+            Err(VmExecError::Refused(NativeRefusal::OutOfMemory)) => {
+                VmOutcome::Guest(Err(Errno::Enomem))
+            }
+            Err(VmExecError::Refused(NativeRefusal::AccessDenied)) => {
+                VmOutcome::Guest(Err(Errno::Eacces))
+            }
+            Err(VmExecError::TargetEnded) => {
+                self.state = LedgerState::ClosedEnded;
+                VmOutcome::TargetEnded
+            }
+            Err(VmExecError::LedgerBroken) => {
+                self.state = LedgerState::ClosedBroken;
+                VmOutcome::LedgerBroken
+            }
         }
     }
 
@@ -999,10 +765,27 @@ impl MemoryLedger {
             .is_some_and(|total| total <= self.config.budget.max_committed_pages)
     }
 
-    fn can_add_new_mapping(&self, span: PageSpan) -> bool {
+    fn tables_allow(&self, span: PageSpan, permissions: NativePermissions) -> bool {
+        !permissions.is_accessible() || self.page_tables.fits(span)
+    }
+
+    fn reserve_tables(
+        &mut self,
+        span: PageSpan,
+        permissions: NativePermissions,
+    ) -> Result<(), Errno> {
+        if permissions.is_accessible() {
+            self.page_tables
+                .reserve_for(span)
+                .map_err(|_| Errno::Enomem)?;
+        }
+        Ok(())
+    }
+
+    fn can_add_new_mapping(&self, span: PageSpan, permissions: NativePermissions) -> bool {
         self.regions.len() < self.config.budget.max_ranges
             && self.can_fit_object_and_pages(span.pages())
-            && self.page_tables.fits(span)
+            && self.tables_allow(span, permissions)
     }
 
     fn reserve_ledger_capacity(
@@ -1010,12 +793,16 @@ impl MemoryLedger {
         extra_regions: usize,
         extra_backings: usize,
     ) -> Result<(), Errno> {
-        self.regions
-            .try_reserve(extra_regions)
-            .map_err(|_| Errno::Enomem)?;
-        self.backings
-            .try_reserve(extra_backings)
-            .map_err(|_| Errno::Enomem)?;
+        if extra_regions > 0 {
+            self.regions
+                .try_reserve(extra_regions)
+                .map_err(|_| Errno::Enomem)?;
+        }
+        if extra_backings > 0 {
+            self.backings
+                .try_reserve(extra_backings)
+                .map_err(|_| Errno::Enomem)?;
+        }
         Ok(())
     }
 
@@ -1034,47 +821,40 @@ impl MemoryLedger {
         first < end
     }
 
-    fn choose_non_fixed_span(&self, hint: GuestAddr, pages: NonZeroPageCount) -> Option<PageSpan> {
+    fn choose_non_fixed_span(
+        &self,
+        request: (GuestAddr, NonZeroPageCount),
+        permissions: NativePermissions,
+    ) -> Option<PageSpan> {
+        let (hint, pages) = request;
+        let window = self.config.mmap_window;
+        let fits_gap = |start: PageAddr, limit: PageAddr| -> Option<PageSpan> {
+            let candidate = PageSpan::new(start, pages)?;
+            (start < limit && candidate.end() <= limit && self.tables_allow(candidate, permissions))
+                .then_some(candidate)
+        };
+
         if hint.raw() != 0 {
             let hint_page = hint.page_down();
-            if let Some(candidate) = PageSpan::new(hint_page, pages)
-                && self.config.mmap_window.contains(candidate)
+            if let Some(candidate) = fits_gap(hint_page, window.end())
+                && window.contains(candidate)
                 && !self.has_overlap(candidate)
-                && self.page_tables.fits(candidate)
             {
                 return Some(candidate);
             }
         }
 
-        let window = self.config.mmap_window;
         let mut cursor = window.start();
-
         let (first, end) = self.touched_indices(window);
-        let in_window = self.regions.get(first..end).unwrap_or_default();
-
-        for region in in_window {
+        for region in self.regions.get(first..end).unwrap_or_default() {
             let gap_end = region.span.start().min(window.end());
-            if cursor < gap_end
-                && let Some(candidate) = PageSpan::new(cursor, pages)
-                && candidate.end() <= gap_end
-                && self.page_tables.fits(candidate)
-            {
+            if let Some(candidate) = fits_gap(cursor, gap_end) {
                 return Some(candidate);
             }
-            if region.span.end() > cursor {
-                cursor = region.span.end().min(window.end());
-            }
+            cursor = cursor.max(region.span.end().min(window.end()));
         }
 
-        if cursor < window.end()
-            && let Some(candidate) = PageSpan::new(cursor, pages)
-            && candidate.end() <= window.end()
-            && self.page_tables.fits(candidate)
-        {
-            return Some(candidate);
-        }
-
-        None
+        fits_gap(cursor, window.end())
     }
 
     fn next_non_hole_span(&self, from: PageAddr, limit_end: PageAddr) -> Option<PageSpan> {
@@ -1102,10 +882,13 @@ impl MemoryLedger {
         PageSpan::from_bounds(span_start, span_end)
     }
 
-    /// Simulates the sequence of native unmap calls for `target` and verifies
-    /// that each call's split peak stays within `max_ranges`.
-    fn preflight_unmap_splits(&self, target: PageSpan) -> bool {
-        let mut sim_count = self.regions.len();
+    /// Simulates the sequence of native unmap calls for `target`. Returns the
+    /// exact additional vector capacity needed by `self.regions`, or `None` if
+    /// any native split peak exceeds `max_ranges`.
+    fn preflight_unmap_splits(&self, target: PageSpan) -> Option<usize> {
+        let initial_len = self.regions.len();
+        let mut sim_count = initial_len;
+        let mut max_post_len = initial_len;
         let mut cursor = target.start();
 
         while let Some(sub) = self.next_non_hole_span(cursor, target.end()) {
@@ -1113,17 +896,18 @@ impl MemoryLedger {
             let touched = self.regions.get(first..end).unwrap_or_default();
             let cut_ends = count_cut_ends(touched, sub);
 
-            let Some(peak) = sim_count.checked_add(cut_ends) else {
-                return false;
-            };
+            let peak = sim_count.checked_add(cut_ends)?;
             if peak > self.config.budget.max_ranges {
-                return false;
+                return None;
             }
             sim_count = peak.saturating_sub(touched.len());
+            if sim_count > max_post_len {
+                max_post_len = sim_count;
+            }
             cursor = sub.end();
         }
 
-        true
+        Some(max_post_len.saturating_sub(initial_len))
     }
 
     fn allocate_backing(&mut self, committed_pages: NonZeroPageCount) -> Option<BackingId> {
@@ -1172,111 +956,80 @@ impl MemoryLedger {
         }
     }
 
-    fn commit_new_mapping(&mut self, request: InitialMappingRequest) -> Option<BackingId> {
+    fn prepare_mapped_region(&mut self, request: InitialMappingRequest) -> Option<MappedRegion> {
         let backing = self.allocate_backing(request.span.pages())?;
-        self.page_tables.record_reserved(request.span);
+        if request.permissions.is_accessible() {
+            self.page_tables.record_reserved(request.span);
+        }
+        Some(MappedRegion {
+            backing,
+            offset_pages: PageCount::ZERO,
+            permissions: request.permissions,
+            maximum: request.maximum,
+        })
+    }
 
+    fn insert_region(&mut self, region: LedgerRegion) {
         let pos = self
             .regions
-            .partition_point(|region| region.span.start() < request.span.start());
-        self.regions.insert(
-            pos,
-            LedgerRegion {
-                span: request.span,
-                kind: RegionKind::Mapped(MappedRegion {
-                    backing,
-                    offset_pages: PageCount::ZERO,
-                    permissions: request.permissions,
-                    maximum: request.maximum,
-                    origin: request.origin,
-                }),
-            },
-        );
-        Some(backing)
+            .partition_point(|existing| existing.span.start() < region.span.start());
+        self.regions.insert(pos, region);
+    }
+
+    fn commit_new_mapping(&mut self, request: InitialMappingRequest) -> Option<BackingId> {
+        let mapped = self.prepare_mapped_region(request)?;
+        self.insert_region(LedgerRegion {
+            span: request.span,
+            kind: RegionKind::Mapped(mapped),
+        });
+        Some(mapped.backing)
     }
 
     fn commit_reserve(&mut self, span: PageSpan, kind: ReservationKind) {
-        let pos = self
-            .regions
-            .partition_point(|region| region.span.start() < span.start());
-        self.regions.insert(
-            pos,
-            LedgerRegion {
-                span,
-                kind: RegionKind::Reserved(kind),
-            },
-        );
-    }
-
-    fn commit_unmap(&mut self, span: PageSpan) {
-        self.replace_range(span, None);
-    }
-
-    fn commit_unmap_to_reserved(&mut self, span: PageSpan, kind: ReservationKind) {
-        self.replace_range(
+        self.insert_region(LedgerRegion {
             span,
-            Some(LedgerRegion {
-                span,
-                kind: RegionKind::Reserved(kind),
-            }),
-        );
+            kind: RegionKind::Reserved(kind),
+        });
     }
 
-    fn commit_enable_guard(
-        &mut self,
-        input: (PageSpan, NativePermissions, MaxPermissions),
-    ) -> Option<BackingId> {
-        let (span, permissions, maximum) = input;
-        let backing = self.allocate_backing(span.pages())?;
-        self.page_tables.record_reserved(span);
-
-        let (first, end) = self.touched_indices(span);
+    fn commit_enable_guard(&mut self, request: InitialMappingRequest) -> Option<BackingId> {
+        let mapped = self.prepare_mapped_region(request)?;
+        let (first, end) = self.touched_indices(request.span);
         if end == first + 1
             && let Some(entry) = self.regions.get_mut(first)
         {
-            entry.kind = RegionKind::Mapped(MappedRegion {
-                backing,
-                offset_pages: PageCount::ZERO,
-                permissions,
-                maximum,
-                origin: MappingOrigin::Anonymous,
-            });
+            entry.kind = RegionKind::Mapped(mapped);
         }
-        Some(backing)
+        Some(mapped.backing)
+    }
+
+    fn bump_overhang_refs(&mut self, left: Option<LedgerRegion>, right: Option<LedgerRegion>) {
+        for region in [left, right].into_iter().flatten() {
+            if let RegionKind::Mapped(mapped) = region.kind {
+                self.inc_backing_ref(mapped.backing);
+            }
+        }
     }
 
     fn commit_protect(&mut self, span: PageSpan, permissions: NativePermissions) {
+        if permissions.is_accessible() {
+            self.page_tables.record_reserved(span);
+        }
+
         let (first, end) = self.touched_indices(span);
         let touched = self.regions.get(first..end).unwrap_or_default();
         let (left, right) = split_overhangs(touched, span);
+        self.bump_overhang_refs(left, right);
 
-        if let Some(ref left_region) = left
-            && let RegionKind::Mapped(mapped) = left_region.kind
-        {
-            self.inc_backing_ref(mapped.backing);
-        }
-        if let Some(ref right_region) = right
-            && let RegionKind::Mapped(mapped) = right_region.kind
-        {
-            self.inc_backing_ref(mapped.backing);
-        }
-
-        // Update existing touched entries in place (clipping ends to `span`).
         for idx in first..end {
             if let Some(region) = self.regions.get_mut(idx)
                 && let Some(clipped) = region.span.intersection(span)
             {
                 if let RegionKind::Mapped(ref mut mapped) = region.kind {
-                    let delta = region
-                        .span
-                        .start()
-                        .pages_until(clipped.start())
-                        .unwrap_or(PageCount::ZERO);
-                    mapped.offset_pages = mapped
-                        .offset_pages
-                        .checked_add(delta)
-                        .unwrap_or(mapped.offset_pages);
-                    mapped.permissions = permissions;
+                    *mapped = MappedRegion {
+                        permissions,
+                        ..advance_offset(*mapped, region.span.start(), clipped.start())
+                    };
                 }
                 region.span = clipped;
             }
@@ -1296,19 +1049,7 @@ impl MemoryLedger {
         let (first, end) = self.touched_indices(span);
         let touched = self.regions.get(first..end).unwrap_or_default();
         let (left, right) = split_overhangs(touched, span);
-
-        // Increment backing references for retained split ends before dropping
-        // the original entries so live backings never drop to zero in between.
-        if let Some(ref left_region) = left
-            && let RegionKind::Mapped(mapped) = left_region.kind
-        {
-            self.inc_backing_ref(mapped.backing);
-        }
-        if let Some(ref right_region) = right
-            && let RegionKind::Mapped(mapped) = right_region.kind
-        {
-            self.inc_backing_ref(mapped.backing);
-        }
+        self.bump_overhang_refs(left, right);
 
         for idx in first..end {
             if let Some(LedgerRegion {
@@ -1321,18 +1062,20 @@ impl MemoryLedger {
         }
         self.regions.drain(first..end);
 
-        let mut insert_at = first;
-        if let Some(left_region) = left {
-            self.regions.insert(insert_at, left_region);
-            insert_at += 1;
+        for (insert_at, region) in (first..).zip([left, replacement, right].into_iter().flatten()) {
+            self.regions.insert(insert_at, region);
         }
-        if let Some(middle) = replacement {
-            self.regions.insert(insert_at, middle);
-            insert_at += 1;
-        }
-        if let Some(right_region) = right {
-            self.regions.insert(insert_at, right_region);
-        }
+    }
+}
+
+fn advance_offset(mapped: MappedRegion, from: PageAddr, to: PageAddr) -> MappedRegion {
+    let delta = from.pages_until(to).unwrap_or(PageCount::ZERO);
+    MappedRegion {
+        offset_pages: mapped
+            .offset_pages
+            .checked_add(delta)
+            .unwrap_or(mapped.offset_pages),
+        ..mapped
     }
 }
 
@@ -1379,18 +1122,7 @@ fn split_overhangs(
         let kind = match last.kind {
             RegionKind::Reserved(kind) => RegionKind::Reserved(kind),
             RegionKind::Mapped(mapped) => {
-                let delta = last
-                    .span
-                    .start()
-                    .pages_until(span.end())
-                    .unwrap_or(PageCount::ZERO);
-                RegionKind::Mapped(MappedRegion {
-                    offset_pages: mapped
-                        .offset_pages
-                        .checked_add(delta)
-                        .unwrap_or(mapped.offset_pages),
-                    ..mapped
-                })
+                RegionKind::Mapped(advance_offset(mapped, last.span.start(), span.end()))
             }
         };
         Some(LedgerRegion {
@@ -1400,4 +1132,12 @@ fn split_overhangs(
     });
 
     (left, right)
+}
+
+fn map_outcome<T, U>(outcome: VmOutcome<T>, f: impl FnOnce(T) -> U) -> VmOutcome<U> {
+    match outcome {
+        VmOutcome::Guest(value) => VmOutcome::Guest(f(value)),
+        VmOutcome::TargetEnded => VmOutcome::TargetEnded,
+        VmOutcome::LedgerBroken => VmOutcome::LedgerBroken,
+    }
 }

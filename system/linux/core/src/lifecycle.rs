@@ -1,30 +1,60 @@
 //! Single-thread guest lifecycle and stop-hold arbitration.
 //!
-//! [`GuestLifecycle`] models one foreign guest thread and its owning process
-//! from worker reservation through handoff, stop holds, event dispatch,
-//! staged exit confirmation, and kernel settlement. It receives typed
-//! [`LifecycleEvent`]s and returns bounded [`Effects`] without holding native
-//! handles, allocating heap memory, or issuing syscalls.
+//! # Ownership and synchronous control/worker contract
+//!
+//! Until the service accepts the guest, the launcher keeps a process handle
+//! with `ADMIN` and `READ` and sends a duplicate with the rights the service
+//! needs. If handoff fails, the launcher ends the guest and waits for
+//! settlement; on acceptance it drops its handle so the service holds the only
+//! one and last-close cleanup ends the guest if the whole service dies.
+//!
+//! If the launcher dies before sending a process handle and the handoff
+//! channel is drained and closed with no handle received, feeding
+//! [`LifecycleEvent::LauncherLost`] finalizes the run at once (keeping any
+//! earlier cause) without claiming a guest existed or settled. That is safe
+//! because the kernel ends a process on the drop of its last handle, and
+//! [`LifecycleEffect::ReleaseResources`] closes the guest's fault port, which
+//! ends every guest bound to it so nothing can run on. The service's own
+//! settlement waits for its foreign children, and that is what a supervisor
+//! waits for.
+//!
+//! Inside the service, a control thread owns [`GuestLifecycle`], the guest
+//! process handle, and all surviving effects: [`LifecycleEffect::StopReply`],
+//! [`LifecycleEffect::HoldRevoked`], [`LifecycleEffect::EndProcess`],
+//! [`LifecycleEffect::ReleaseResources`], and
+//! [`LifecycleEffect::ReportOutcome`]. Every [`Effects`] batch places all
+//! control-thread effects before at most one worker effect, so the control
+//! thread delivers every accepted reply and revocation itself before handing
+//! ticket or port work to the worker thread:
+//!
+//! - [`LifecycleEffect::RequestStop`]: worker calls `fault_stop`; on
+//!   `NotFound`, feed [`LifecycleEvent::StopRequestFailed`].
+//! - [`LifecycleEffect::DispatchEvent`]: worker runs the handler (including VM
+//!   effects and guest copies), then feeds [`LifecycleEvent::Disposition`],
+//!   [`LifecycleEvent::TicketVoid`], or [`LifecycleEvent::TargetEnded`]. Feed
+//!   [`Disposition::Abort`] when the VM ledger returns `LedgerBroken` so the
+//!   control thread ends a live guest.
+//! - [`LifecycleEffect::Answer`]: worker calls `fault_answer` and feeds
+//!   [`LifecycleEvent::AnswerResult`] before reading the next port report or
+//!   settlement wake.
+//!
+//! External events while a handler or native answer is in flight return
+//! [`LifecycleError`] without modifying state. [`LifecycleEvent::WorkerLost`]
+//! may arrive from the control thread at any point; if an `EndThread` answer
+//! was in flight, its exit status stays staged so native reason 1 code 0
+//! confirms it.
 //!
 //! # Guarantees
 //!
-//! - Every accepted [`LifecycleEvent::StopRequested`] receives at most and
-//!   at least one [`LifecycleEffect::StopReply`] (`Held`, `Cancelled`, or
-//!   `Failed`).
-//! - One [`LifecycleEffect::RequestStop`] is issued per pending hold cycle;
-//!   additional callers join until a marked report (`SATISFIES_REQUEST`) is
-//!   classified. An empty pending hold remains pending until its marked report
-//!   arrives.
-//! - A marked report with active callers holds its underlying event until all
-//!   of those callers release or cancel (or a terminal event tears down the
-//!   guest).
+//! - Each accepted [`LifecycleEvent::StopRequested`] gets one
+//!   [`LifecycleEffect::StopReply`], and each pending hold cycle emits one
+//!   [`LifecycleEffect::RequestStop`].
+//! - A marked report with active callers holds its event until all callers
+//!   release or cancel, or a terminal event revokes the hold.
 //! - Any delivered ticket receives at most one [`LifecycleEffect::Answer`].
-//! - Administrative ends are serialized so at most one
-//!   [`LifecycleEffect::EndProcess`] is emitted.
-//! - A staged Linux exit status confirms only after `EndThread` (action 3)
-//!   commits and the kernel settles with native reason 1, code 0.
-//! - Every run emits at most one [`LifecycleEffect::ReportOutcome`], and once
-//!   settled no callers, holds, or delivered tickets remain.
+//! - Final effects ([`LifecycleEffect::ReleaseResources`] and
+//!   [`LifecycleEffect::ReportOutcome`]) fire once, only after settlement,
+//!   confirmation that no guest was created, or [`LifecycleEvent::LauncherLost`].
 
 use core::fmt;
 use core::num::NonZeroU64;
@@ -44,62 +74,41 @@ pub const MAX_STOP_CALLERS: usize = 16;
 /// Maximum effects one [`GuestLifecycle::step`] call can emit.
 pub const MAX_EFFECTS: usize = MAX_STOP_CALLERS + 4;
 
-/// Non-zero kernel label identifying a foreign guest process.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct ProcessLabel(NonZeroU64);
+macro_rules! nonzero_id {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+        pub struct $name(NonZeroU64);
 
-impl ProcessLabel {
-    /// Creates a process label from a non-zero kernel label.
-    pub const fn new(raw: u64) -> Option<Self> {
-        match NonZeroU64::new(raw) {
-            Some(value) => Some(Self(value)),
-            None => None,
+        impl $name {
+            /// Wraps a non-zero kernel identifier.
+            pub const fn new(raw: u64) -> Option<Self> {
+                match NonZeroU64::new(raw) {
+                    Some(value) => Some(Self(value)),
+                    None => None,
+                }
+            }
+
+            /// Raw identifier value.
+            pub const fn raw(self) -> u64 {
+                self.0.get()
+            }
         }
-    }
-
-    /// Raw kernel label value.
-    pub const fn raw(self) -> u64 {
-        self.0.get()
-    }
+    };
 }
 
-/// Non-zero kernel label identifying a foreign guest thread.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct ThreadLabel(NonZeroU64);
-
-impl ThreadLabel {
-    /// Creates a thread label from a non-zero kernel label.
-    pub const fn new(raw: u64) -> Option<Self> {
-        match NonZeroU64::new(raw) {
-            Some(value) => Some(Self(value)),
-            None => None,
-        }
-    }
-
-    /// Raw kernel label value.
-    pub const fn raw(self) -> u64 {
-        self.0.get()
-    }
-}
-
-/// Non-zero kernel ticket identifying one fault-port delivery.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct Ticket(NonZeroU64);
-
-impl Ticket {
-    /// Creates a ticket from a non-zero kernel ticket value.
-    pub const fn new(raw: u64) -> Option<Self> {
-        match NonZeroU64::new(raw) {
-            Some(value) => Some(Self(value)),
-            None => None,
-        }
-    }
-
-    /// Raw kernel ticket value.
-    pub const fn raw(self) -> u64 {
-        self.0.get()
-    }
-}
+nonzero_id!(
+    /// Non-zero kernel label identifying a foreign guest process.
+    ProcessLabel
+);
+nonzero_id!(
+    /// Non-zero kernel label identifying a foreign guest thread.
+    ThreadLabel
+);
+nonzero_id!(
+    /// Non-zero kernel ticket identifying one fault-port delivery.
+    Ticket
+);
 
 /// Caller-supplied identifier for one stop request.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -208,8 +217,7 @@ pub struct DeliveredReport {
     pub mark: StopMark,
 }
 
-/// Why a raw kernel [`FaultReport`] could not be decoded into a
-/// [`DeliveredReport`].
+/// Why a raw kernel [`FaultReport`] could not be decoded.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ReportDecodeError {
     ZeroTicket,
@@ -263,17 +271,14 @@ impl DeliveredReport {
         };
 
         let kind = match raw.event {
-            EVENT_FAULT => {
-                let address = (raw.flags & ADDRESS_VALID != 0).then_some(raw.address);
-                ReportKind::Fault(FaultDetails {
-                    address,
-                    instruction: raw.instruction,
-                    detail: raw.detail,
-                    class: raw.class,
-                    cause: raw.cause,
-                    access: raw.access,
-                })
-            }
+            EVENT_FAULT => ReportKind::Fault(FaultDetails {
+                address: (raw.flags & ADDRESS_VALID != 0).then_some(raw.address),
+                instruction: raw.instruction,
+                detail: raw.detail,
+                class: raw.class,
+                cause: raw.cause,
+                access: raw.access,
+            }),
             EVENT_SYSCALL => ReportKind::Syscall {
                 instruction: raw.instruction,
                 abi: SyscallAbi::from_detail(raw.detail),
@@ -293,6 +298,15 @@ impl DeliveredReport {
     }
 }
 
+/// Whether the launcher already created a guest process when handoff failed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GuestPresence {
+    /// No foreign process was created; no settlement is pending.
+    NoGuest,
+    /// A foreign process exists and must settle before releasing resources.
+    GuestExists,
+}
+
 /// Event dispatched to the Linux handler once no stop caller holds the report.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DispatchableEvent {
@@ -300,16 +314,11 @@ pub enum DispatchableEvent {
     Syscall { instruction: u64, abi: SyscallAbi },
 }
 
-/// Service-side reason for ending a guest administratively.
+/// Administrative reason a service owner ends a guest.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AdminEndCause {
     Timeout,
     Cancelled,
-    WorkerLost,
-    LabelMismatch,
-    ProtocolError,
-    AnswerRejected,
-    HandlerAbort,
 }
 
 /// Handler decision after processing a [`DispatchableEvent`].
@@ -319,8 +328,8 @@ pub enum Disposition {
     Resume,
     /// Stage the exit byte and end the guest thread with action 3.
     Exit(ExitStatus),
-    /// Abort the guest administratively without resuming.
-    Terminate(AdminEndCause),
+    /// Abort the guest after an unrecoverable handler error.
+    Abort,
 }
 
 /// Native fault-answer action emitted by the state machine.
@@ -351,15 +360,6 @@ pub enum AnswerOutcome {
     TicketVoid,
     /// Kernel rejected the answer payload (for example, invalid registers).
     Rejected,
-}
-
-/// Outcome of the native `fault_stop` call.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum StopRequestOutcome {
-    /// Kernel accepted the stop request.
-    Accepted,
-    /// Kernel returned `NotFound` because the thread or port ended.
-    NotFound,
 }
 
 /// End reason reported by the kernel when the guest process settles.
@@ -411,6 +411,7 @@ pub enum EndCause {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TransportFailure {
     IncompleteHandoff,
+    LauncherLost,
     WorkerLost,
     LabelMismatch,
     ProtocolError,
@@ -457,14 +458,19 @@ pub enum StopOutcome {
 /// Inputs fed into [`GuestLifecycle::step`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LifecycleEvent {
-    /// Launcher completed handoff with validated process and thread labels.
+    /// Launcher completed handoff and transferred ownership to the worker.
     HandoffCompleted {
         process: ProcessLabel,
         thread: ThreadLabel,
     },
-    /// Launcher closed or failed before delivering a valid handoff.
-    HandoffIncomplete,
-    /// Worker thread died or disconnected.
+    /// Launcher failed or closed before completing handoff.
+    HandoffIncomplete(GuestPresence),
+    /// Surviving launcher confirms no guest was created after a pre-handoff end.
+    NoGuestToSettle,
+    /// Handoff channel drained and closed with no process handle received
+    /// (launcher died before completing handoff; creation is unconfirmed).
+    LauncherLost,
+    /// Worker thread died or disconnected (reported by the control thread).
     WorkerLost,
     /// A stop caller asks to hold the guest at a marked boundary.
     StopRequested(RequestId),
@@ -472,8 +478,8 @@ pub enum LifecycleEvent {
     CancelStop(RequestId),
     /// A held caller releases its hold so the underlying event may proceed.
     ReleaseStop(RequestId),
-    /// Result of an earlier [`LifecycleEffect::RequestStop`].
-    StopRequestResult(StopRequestOutcome),
+    /// Native `fault_stop` returned `NotFound` because the thread or port ended.
+    StopRequestFailed,
     /// A fault-port report was received for the guest.
     ReportReceived(DeliveredReport),
     /// The Linux handler finished processing a dispatched event.
@@ -488,6 +494,8 @@ pub enum LifecycleEvent {
     },
     /// A ticket operation (such as a memory copy) observed `NotFound`.
     TicketVoid(Ticket),
+    /// A VM operation observed that the target address space ended.
+    TargetEnded,
     /// Administrative request to terminate the guest.
     AdminEnd(AdminEndCause),
     /// Wait set observed fault-port closure.
@@ -496,11 +504,11 @@ pub enum LifecycleEvent {
     ProcessSettled(KernelEnd),
 }
 
-/// Effects returned by [`GuestLifecycle::step`] for the host runner to carry out.
+/// Effects returned by [`GuestLifecycle::step`]: control-thread effects
+/// always precede at most one worker-thread effect (`RequestStop`,
+/// `DispatchEvent`, or `Answer`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LifecycleEffect {
-    /// Handoff is validated; the worker may now poll the fault port.
-    BeginPollingPort,
     /// Issue one native `fault_stop` for the guest thread.
     RequestStop,
     /// Single reply to an accepted stop caller.
@@ -517,9 +525,9 @@ pub enum LifecycleEffect {
         ticket: Ticket,
         action: AnswerAction,
     },
-    /// Issue one native `process_end` on the guest process handle.
+    /// Issue native `process_end` through the surviving administrative owner.
     EndProcess,
-    /// Settlement finished; release worker and guest handles.
+    /// Settlement finished (or no guest existed); release handles and worker.
     ReleaseResources,
     /// Final guest outcome, emitted once per run.
     ReportOutcome(GuestOutcome),
@@ -528,18 +536,13 @@ pub enum LifecycleEffect {
 /// Contract violations rejected by [`GuestLifecycle::step`] without mutating state.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LifecycleError {
-    /// Handoff event arrived after handoff already completed or failed.
     UnexpectedHandoff,
-    /// Stop request reused an identifier that is already active.
     DuplicateRequestId(RequestId),
-    /// `ReleaseStop` named a caller that is still pending rather than held.
     NotYetHeld(RequestId),
-    /// Report arrived while another report is already delivered for this thread,
-    /// or before handoff completed.
+    HandlerInFlight,
+    AnswerInFlight,
     UnexpectedReport,
-    /// Handler disposition did not match an active dispatched ticket.
     UnexpectedDisposition,
-    /// Answer result did not match an in-flight answer ticket.
     UnexpectedAnswerResult,
 }
 
@@ -547,12 +550,10 @@ impl fmt::Display for LifecycleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnexpectedHandoff => f.write_str("unexpected handoff event"),
-            Self::DuplicateRequestId(id) => {
-                write!(f, "duplicate active stop request id {}", id.raw())
-            }
-            Self::NotYetHeld(id) => {
-                write!(f, "release for pending stop request id {}", id.raw())
-            }
+            Self::DuplicateRequestId(id) => write!(f, "duplicate stop request id {}", id.raw()),
+            Self::NotYetHeld(id) => write!(f, "release for pending request id {}", id.raw()),
+            Self::HandlerInFlight => f.write_str("event arrived while handler is in flight"),
+            Self::AnswerInFlight => f.write_str("event arrived while native answer is in flight"),
             Self::UnexpectedReport => f.write_str("unexpected fault report"),
             Self::UnexpectedDisposition => f.write_str("unexpected handler disposition"),
             Self::UnexpectedAnswerResult => f.write_str("unexpected answer result"),
@@ -623,10 +624,7 @@ impl CallerSet {
     }
 
     fn contains(&self, id: RequestId) -> bool {
-        self.ids
-            .iter()
-            .take(self.len())
-            .any(|&existing| existing == id)
+        self.ids.iter().take(self.len()).any(|&x| x == id)
     }
 
     fn push(&mut self, id: RequestId) -> Option<()> {
@@ -639,24 +637,15 @@ impl CallerSet {
 
     fn remove(&mut self, id: RequestId) -> Option<RequestId> {
         let len = self.len();
-        let position = self
-            .ids
-            .iter()
-            .take(len)
-            .position(|&existing| existing == id)?;
-
-        let last_index = len - 1;
-        for index in position..last_index {
-            if let Some(&next_value) = self.ids.get(index + 1)
-                && let Some(slot) = self.ids.get_mut(index)
-            {
-                *slot = next_value;
-            }
+        let pos = self.ids.iter().take(len).position(|&x| x == id)?;
+        if let Some(slice) = self.ids.get_mut(pos..len) {
+            slice.rotate_left(1);
         }
-        if let Some(last_slot) = self.ids.get_mut(last_index) {
-            *last_slot = RequestId::new(0);
+        let last = len - 1;
+        if let Some(slot) = self.ids.get_mut(last) {
+            *slot = RequestId::new(0);
         }
-        self.len = u8::try_from(last_index).ok()?;
+        self.len = u8::try_from(last).ok()?;
         Some(id)
     }
 
@@ -700,36 +689,22 @@ struct ActiveState {
 }
 
 impl ActiveState {
-    fn active_caller_count(&self) -> usize {
-        let pending = self.pending_hold.map_or(0, |hold| hold.len());
-        let held = match self.thread_phase {
-            ThreadPhase::HeldReport { holders, .. } => holders.len(),
+    fn held_callers(&self) -> Option<&CallerSet> {
+        match self.thread_phase {
+            ThreadPhase::HeldReport { ref holders, .. } => Some(holders),
             ThreadPhase::Running
             | ThreadPhase::InHandler { .. }
-            | ThreadPhase::Answering { .. } => 0,
-        };
-        pending + held
+            | ThreadPhase::Answering { .. } => None,
+        }
+    }
+
+    fn active_caller_count(&self) -> usize {
+        self.pending_hold.map_or(0, |h| h.len()) + self.held_callers().map_or(0, |h| h.len())
     }
 
     fn contains_caller(&self, id: RequestId) -> bool {
-        let in_pending = self.pending_hold.is_some_and(|hold| hold.contains(id));
-        let in_held = match self.thread_phase {
-            ThreadPhase::HeldReport { holders, .. } => holders.contains(id),
-            ThreadPhase::Running
-            | ThreadPhase::InHandler { .. }
-            | ThreadPhase::Answering { .. } => false,
-        };
-        in_pending || in_held
-    }
-
-    fn delivered_ticket(&self) -> Option<Ticket> {
-        match self.thread_phase {
-            ThreadPhase::Running => None,
-            ThreadPhase::HeldReport { report, .. } => Some(report.ticket),
-            ThreadPhase::InHandler { ticket } | ThreadPhase::Answering { ticket, .. } => {
-                Some(ticket)
-            }
-        }
+        self.pending_hold.is_some_and(|h| h.contains(id))
+            || self.held_callers().is_some_and(|h| h.contains(id))
     }
 
     fn fail_pending_hold(&mut self, reason: StopFailure, effects: &mut Effects) {
@@ -744,7 +719,7 @@ impl ActiveState {
     }
 
     fn teardown_all_holds(&mut self, reason: StopFailure, effects: &mut Effects) {
-        if let ThreadPhase::HeldReport { holders, .. } = self.thread_phase {
+        if let Some(holders) = self.held_callers().copied() {
             for id in holders.iter() {
                 effects.push(LifecycleEffect::HoldRevoked { id, reason });
             }
@@ -757,24 +732,59 @@ impl ActiveState {
 enum EndingCause {
     ConfirmedExit {
         status: ExitStatus,
-        fallback_admin: Option<AdminEndCause>,
+        fallback: Option<GuestOutcome>,
     },
     RecordedFault(FaultDetails),
-    Admin(AdminEndCause),
+    Ended(EndCause),
+    Transport(TransportFailure),
     PortClosed,
     External,
 }
 
+impl EndingCause {
+    const fn to_outcome(self) -> GuestOutcome {
+        match self {
+            Self::ConfirmedExit { status, .. } => GuestOutcome::Exited(status),
+            Self::RecordedFault(fault) => GuestOutcome::Faulted {
+                fault,
+                source: FaultSource::Reported,
+            },
+            Self::Ended(cause) => GuestOutcome::Ended(cause),
+            Self::Transport(failure) => GuestOutcome::TransportFailed(failure),
+            Self::PortClosed => GuestOutcome::PortClosed,
+            Self::External => GuestOutcome::Ended(EndCause::External),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum EndProcessSent {
-    NotSent,
-    Sent,
+enum EndingTarget {
+    /// Guest creation has not yet reported whether a process exists.
+    AwaitingCreation { end_when_created: bool },
+    /// A guest exists and must settle; tracks whether `EndProcess` was emitted.
+    MustSettle { end_sent: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct EndingState {
     cause: EndingCause,
-    end_sent: EndProcessSent,
+    target: EndingTarget,
+}
+
+impl EndingState {
+    const fn must_settle(cause: EndingCause) -> Self {
+        Self {
+            cause,
+            target: EndingTarget::MustSettle { end_sent: true },
+        }
+    }
+
+    const fn passive(cause: EndingCause) -> Self {
+        Self {
+            cause,
+            target: EndingTarget::MustSettle { end_sent: false },
+        }
+    }
 }
 
 #[expect(
@@ -809,7 +819,8 @@ impl GuestLifecycle {
         }
     }
 
-    /// Whether the guest has reached terminal settlement.
+    /// Whether the lifecycle reached a final outcome (settled, confirmed no
+    /// guest, or launcher lost).
     pub const fn is_settled(&self) -> bool {
         matches!(self.phase, Phase::Settled(_))
     }
@@ -822,84 +833,43 @@ impl GuestLifecycle {
         }
     }
 
-    /// Number of callers waiting in a pending or next hold.
-    pub const fn pending_caller_count(&self) -> usize {
-        match self.phase {
-            Phase::Active(active) => match active.pending_hold {
-                Some(hold) => hold.len(),
-                None => 0,
-            },
-            Phase::AwaitingHandoff | Phase::Ending(_) | Phase::Settled(_) => 0,
-        }
-    }
-
-    /// Number of callers currently holding a classified marked report.
-    pub const fn held_caller_count(&self) -> usize {
-        match self.phase {
-            Phase::Active(active) => match active.thread_phase {
-                ThreadPhase::HeldReport { holders, .. } => holders.len(),
-                ThreadPhase::Running
-                | ThreadPhase::InHandler { .. }
-                | ThreadPhase::Answering { .. } => 0,
-            },
-            Phase::AwaitingHandoff | Phase::Ending(_) | Phase::Settled(_) => 0,
-        }
-    }
-
-    /// Whether an unsatisfied native stop request is currently pending.
-    pub const fn has_pending_stop_request(&self) -> bool {
-        match self.phase {
-            Phase::Active(active) => active.pending_hold.is_some(),
-            Phase::AwaitingHandoff | Phase::Ending(_) | Phase::Settled(_) => false,
-        }
-    }
-
-    /// Currently delivered ticket, if any.
-    pub const fn delivered_ticket(&self) -> Option<Ticket> {
-        match self.phase {
-            Phase::Active(active) => match active.thread_phase {
-                ThreadPhase::Running => None,
-                ThreadPhase::HeldReport { report, .. } => Some(report.ticket),
-                ThreadPhase::InHandler { ticket } | ThreadPhase::Answering { ticket, .. } => {
-                    Some(ticket)
-                }
-            },
-            Phase::AwaitingHandoff | Phase::Ending(_) | Phase::Settled(_) => None,
-        }
-    }
-
     /// Advances the state machine by one [`LifecycleEvent`].
     ///
     /// # Errors
     ///
     /// Returns [`LifecycleError`] without modifying state if the event
-    /// violates the caller contract (for example, a duplicate active stop ID,
-    /// an unexpected report while another report is still delivered, or a
-    /// mismatched handler disposition).
+    /// violates the synchronous worker contract.
     pub fn step(&mut self, event: LifecycleEvent) -> Result<Effects, LifecycleError> {
+        self.check_synchronous_guard(event)?;
         let mut effects = Effects::new();
 
         match event {
             LifecycleEvent::HandoffCompleted { process, thread } => {
                 self.on_handoff_completed((process, thread), &mut effects)?;
             }
-            LifecycleEvent::HandoffIncomplete => {
-                self.on_handoff_incomplete(&mut effects)?;
+            LifecycleEvent::HandoffIncomplete(presence) => {
+                self.on_handoff_incomplete(presence, &mut effects)?;
             }
+            LifecycleEvent::NoGuestToSettle => self.on_no_guest_to_settle(&mut effects)?,
+            LifecycleEvent::LauncherLost => self.on_launcher_lost(&mut effects)?,
             LifecycleEvent::WorkerLost => {
-                self.on_worker_lost(&mut effects);
+                self.on_owner_end(
+                    EndingCause::Transport(TransportFailure::WorkerLost),
+                    &mut effects,
+                );
             }
-            LifecycleEvent::StopRequested(id) => {
-                self.on_stop_requested(id, &mut effects)?;
+            LifecycleEvent::AdminEnd(cause) => {
+                let end_cause = match cause {
+                    AdminEndCause::Timeout => EndCause::Timeout,
+                    AdminEndCause::Cancelled => EndCause::Cancelled,
+                };
+                self.on_owner_end(EndingCause::Ended(end_cause), &mut effects);
             }
-            LifecycleEvent::CancelStop(id) => {
-                self.on_cancel_stop(id, &mut effects);
-            }
-            LifecycleEvent::ReleaseStop(id) => {
-                self.on_release_stop(id, &mut effects)?;
-            }
-            LifecycleEvent::StopRequestResult(outcome) => {
-                self.on_stop_request_result(outcome, &mut effects);
+            LifecycleEvent::StopRequested(id) => self.on_stop_requested(id, &mut effects)?,
+            LifecycleEvent::CancelStop(id) => self.on_cancel_stop(id, &mut effects),
+            LifecycleEvent::ReleaseStop(id) => self.on_release_stop(id, &mut effects)?,
+            LifecycleEvent::StopRequestFailed | LifecycleEvent::TargetEnded => {
+                self.enter_external_end(&mut effects);
             }
             LifecycleEvent::ReportReceived(report) => {
                 self.on_report_received(report, &mut effects)?;
@@ -907,21 +877,18 @@ impl GuestLifecycle {
             LifecycleEvent::Disposition {
                 ticket,
                 disposition,
-            } => {
-                self.on_disposition((ticket, disposition), &mut effects)?;
-            }
+            } => self.on_disposition((ticket, disposition), &mut effects)?,
             LifecycleEvent::AnswerResult { ticket, outcome } => {
                 self.on_answer_result((ticket, outcome), &mut effects)?;
             }
             LifecycleEvent::TicketVoid(ticket) => {
-                self.on_ticket_void(ticket, &mut effects);
+                if let Phase::Active(active) = self.phase
+                    && matches!(active.thread_phase, ThreadPhase::InHandler { ticket: t } if t == ticket)
+                {
+                    self.enter_external_end(&mut effects);
+                }
             }
-            LifecycleEvent::AdminEnd(cause) => {
-                self.on_admin_end(cause, &mut effects);
-            }
-            LifecycleEvent::PortClosed => {
-                self.on_port_closed(&mut effects);
-            }
+            LifecycleEvent::PortClosed => self.on_port_closed(&mut effects),
             LifecycleEvent::ProcessSettled(kernel_end) => {
                 self.on_process_settled(kernel_end, &mut effects);
             }
@@ -930,66 +897,196 @@ impl GuestLifecycle {
         Ok(effects)
     }
 
+    fn check_synchronous_guard(&self, event: LifecycleEvent) -> Result<(), LifecycleError> {
+        let Phase::Active(active) = self.phase else {
+            return Ok(());
+        };
+        match active.thread_phase {
+            ThreadPhase::Running | ThreadPhase::HeldReport { .. } => Ok(()),
+            ThreadPhase::InHandler { .. }
+                if matches!(
+                    event,
+                    LifecycleEvent::Disposition { .. }
+                        | LifecycleEvent::TicketVoid(_)
+                        | LifecycleEvent::TargetEnded
+                        | LifecycleEvent::WorkerLost
+                ) =>
+            {
+                Ok(())
+            }
+            ThreadPhase::InHandler { .. } => Err(LifecycleError::HandlerInFlight),
+            ThreadPhase::Answering { .. }
+                if matches!(
+                    event,
+                    LifecycleEvent::AnswerResult { .. } | LifecycleEvent::WorkerLost
+                ) =>
+            {
+                Ok(())
+            }
+            ThreadPhase::Answering { .. } => Err(LifecycleError::AnswerInFlight),
+        }
+    }
+
+    fn confirm_created_guest(&mut self, ending: EndingState, effects: &mut Effects) {
+        let end_sent = matches!(
+            ending.target,
+            EndingTarget::AwaitingCreation {
+                end_when_created: true
+            }
+        );
+        if end_sent {
+            effects.push(LifecycleEffect::EndProcess);
+        }
+        self.phase = Phase::Ending(EndingState {
+            cause: ending.cause,
+            target: EndingTarget::MustSettle { end_sent },
+        });
+    }
+
     fn on_handoff_completed(
         &mut self,
         labels: (ProcessLabel, ThreadLabel),
         effects: &mut Effects,
     ) -> Result<(), LifecycleError> {
         let (process, thread) = labels;
-        if !matches!(self.phase, Phase::AwaitingHandoff) {
-            return Err(LifecycleError::UnexpectedHandoff);
-        }
-
-        self.phase = Phase::Active(ActiveState {
-            process,
-            thread,
-            thread_phase: ThreadPhase::Running,
-            pending_hold: None,
-        });
-        effects.push(LifecycleEffect::BeginPollingPort);
-        Ok(())
-    }
-
-    fn on_handoff_incomplete(&mut self, effects: &mut Effects) -> Result<(), LifecycleError> {
-        if !matches!(self.phase, Phase::AwaitingHandoff) {
-            return Err(LifecycleError::UnexpectedHandoff);
-        }
-
-        self.settle(
-            GuestOutcome::TransportFailed(TransportFailure::IncompleteHandoff),
-            effects,
-        );
-        Ok(())
-    }
-
-    fn on_worker_lost(&mut self, effects: &mut Effects) {
         match self.phase {
             Phase::AwaitingHandoff => {
-                self.settle(
-                    GuestOutcome::TransportFailed(TransportFailure::WorkerLost),
-                    effects,
-                );
+                self.phase = Phase::Active(ActiveState {
+                    process,
+                    thread,
+                    thread_phase: ThreadPhase::Running,
+                    pending_hold: None,
+                });
+                Ok(())
             }
-            Phase::Active(mut active) => {
-                active.teardown_all_holds(StopFailure::WorkerLost, effects);
+            Phase::Ending(ending)
+                if matches!(ending.target, EndingTarget::AwaitingCreation { .. }) =>
+            {
+                self.confirm_created_guest(ending, effects);
+                Ok(())
+            }
+            Phase::Active(_) | Phase::Ending(_) | Phase::Settled(_) => {
+                Err(LifecycleError::UnexpectedHandoff)
+            }
+        }
+    }
+
+    fn on_handoff_incomplete(
+        &mut self,
+        presence: GuestPresence,
+        effects: &mut Effects,
+    ) -> Result<(), LifecycleError> {
+        match (self.phase, presence) {
+            (Phase::AwaitingHandoff, GuestPresence::NoGuest) => self.settle(
+                GuestOutcome::TransportFailed(TransportFailure::IncompleteHandoff),
+                effects,
+            ),
+            (Phase::AwaitingHandoff, GuestPresence::GuestExists) => {
                 effects.push(LifecycleEffect::EndProcess);
+                self.phase = Phase::Ending(EndingState::must_settle(EndingCause::Transport(
+                    TransportFailure::IncompleteHandoff,
+                )));
+            }
+            (Phase::Ending(ending), GuestPresence::NoGuest)
+                if matches!(ending.target, EndingTarget::AwaitingCreation { .. }) =>
+            {
+                self.settle(ending.cause.to_outcome(), effects);
+            }
+            (Phase::Ending(ending), GuestPresence::GuestExists)
+                if matches!(ending.target, EndingTarget::AwaitingCreation { .. }) =>
+            {
+                self.confirm_created_guest(ending, effects);
+            }
+            (
+                Phase::Active(_) | Phase::Ending(_) | Phase::Settled(_),
+                GuestPresence::NoGuest | GuestPresence::GuestExists,
+            ) => {
+                return Err(LifecycleError::UnexpectedHandoff);
+            }
+        }
+        Ok(())
+    }
+
+    fn on_no_guest_to_settle(&mut self, effects: &mut Effects) -> Result<(), LifecycleError> {
+        let Phase::Ending(EndingState {
+            cause,
+            target: EndingTarget::AwaitingCreation { .. },
+        }) = self.phase
+        else {
+            return Err(LifecycleError::UnexpectedHandoff);
+        };
+        self.settle(cause.to_outcome(), effects);
+        Ok(())
+    }
+
+    fn on_launcher_lost(&mut self, effects: &mut Effects) -> Result<(), LifecycleError> {
+        let outcome = match self.phase {
+            Phase::AwaitingHandoff => GuestOutcome::TransportFailed(TransportFailure::LauncherLost),
+            Phase::Ending(EndingState {
+                cause,
+                target: EndingTarget::AwaitingCreation { .. },
+            }) => cause.to_outcome(),
+            Phase::Active(_) | Phase::Ending(_) | Phase::Settled(_) => {
+                return Err(LifecycleError::UnexpectedHandoff);
+            }
+        };
+        self.settle(outcome, effects);
+        Ok(())
+    }
+
+    fn on_owner_end(&mut self, cause: EndingCause, effects: &mut Effects) {
+        let is_worker_loss = matches!(cause, EndingCause::Transport(TransportFailure::WorkerLost));
+        let stop_reason = if is_worker_loss {
+            StopFailure::WorkerLost
+        } else {
+            StopFailure::GuestEnding
+        };
+
+        match self.phase {
+            Phase::AwaitingHandoff => {
                 self.phase = Phase::Ending(EndingState {
-                    cause: EndingCause::Admin(AdminEndCause::WorkerLost),
-                    end_sent: EndProcessSent::Sent,
+                    cause,
+                    target: EndingTarget::AwaitingCreation {
+                        end_when_created: true,
+                    },
                 });
             }
+            Phase::Active(mut active) => {
+                active.teardown_all_holds(stop_reason, effects);
+                effects.push(LifecycleEffect::EndProcess);
+                let ending_cause = if is_worker_loss
+                    && let ThreadPhase::Answering {
+                        action: PendingAnswer::EndThread(status),
+                        ..
+                    } = active.thread_phase
+                {
+                    EndingCause::ConfirmedExit {
+                        status,
+                        fallback: Some(cause.to_outcome()),
+                    }
+                } else {
+                    cause
+                };
+                self.phase = Phase::Ending(EndingState::must_settle(ending_cause));
+            }
             Phase::Ending(mut ending) => {
-                if matches!(ending.end_sent, EndProcessSent::NotSent) {
-                    effects.push(LifecycleEffect::EndProcess);
-                    ending.end_sent = EndProcessSent::Sent;
+                match &mut ending.target {
+                    EndingTarget::AwaitingCreation { end_when_created } => {
+                        *end_when_created = true;
+                    }
+                    EndingTarget::MustSettle { end_sent } => {
+                        if is_worker_loss || !*end_sent {
+                            effects.push(LifecycleEffect::EndProcess);
+                            *end_sent = true;
+                        }
+                    }
                 }
                 if let EndingCause::ConfirmedExit {
-                    ref mut fallback_admin,
-                    ..
+                    ref mut fallback, ..
                 } = ending.cause
-                    && fallback_admin.is_none()
+                    && fallback.is_none()
                 {
-                    *fallback_admin = Some(AdminEndCause::WorkerLost);
+                    *fallback = Some(cause.to_outcome());
                 }
                 self.phase = Phase::Ending(ending);
             }
@@ -1002,71 +1099,42 @@ impl GuestLifecycle {
         id: RequestId,
         effects: &mut Effects,
     ) -> Result<(), LifecycleError> {
-        match &mut self.phase {
-            Phase::AwaitingHandoff => {
-                effects.push(LifecycleEffect::StopReply {
-                    id,
-                    outcome: StopOutcome::Failed(StopFailure::BeforeHandoff),
-                });
-                Ok(())
-            }
+        let failure = match &mut self.phase {
+            Phase::AwaitingHandoff => Some(StopFailure::BeforeHandoff),
+            Phase::Ending(_) => Some(StopFailure::GuestEnding),
+            Phase::Settled(_) => Some(StopFailure::AlreadySettled),
             Phase::Active(active) => {
                 if active.contains_caller(id) {
                     return Err(LifecycleError::DuplicateRequestId(id));
                 }
-                if matches!(
-                    active.thread_phase,
-                    ThreadPhase::Answering {
-                        action: PendingAnswer::EndThread(_),
-                        ..
-                    }
-                ) {
-                    effects.push(LifecycleEffect::StopReply {
-                        id,
-                        outcome: StopOutcome::Failed(StopFailure::GuestEnding),
-                    });
-                    return Ok(());
-                }
                 if active.active_caller_count() >= MAX_STOP_CALLERS {
-                    effects.push(LifecycleEffect::StopReply {
-                        id,
-                        outcome: StopOutcome::Failed(StopFailure::CapacityReached),
-                    });
-                    return Ok(());
-                }
-
-                if let Some(hold) = &mut active.pending_hold {
-                    let _ = hold.push(id);
+                    Some(StopFailure::CapacityReached)
                 } else {
-                    let mut hold = CallerSet::new();
-                    let _ = hold.push(id);
-                    active.pending_hold = Some(hold);
-                    effects.push(LifecycleEffect::RequestStop);
+                    if let Some(hold) = &mut active.pending_hold {
+                        let _ = hold.push(id);
+                    } else {
+                        let mut hold = CallerSet::new();
+                        let _ = hold.push(id);
+                        active.pending_hold = Some(hold);
+                        effects.push(LifecycleEffect::RequestStop);
+                    }
+                    None
                 }
-                Ok(())
             }
-            Phase::Ending(_) => {
-                effects.push(LifecycleEffect::StopReply {
-                    id,
-                    outcome: StopOutcome::Failed(StopFailure::GuestEnding),
-                });
-                Ok(())
-            }
-            Phase::Settled(_) => {
-                effects.push(LifecycleEffect::StopReply {
-                    id,
-                    outcome: StopOutcome::Failed(StopFailure::AlreadySettled),
-                });
-                Ok(())
-            }
+        };
+        if let Some(reason) = failure {
+            effects.push(LifecycleEffect::StopReply {
+                id,
+                outcome: StopOutcome::Failed(reason),
+            });
         }
+        Ok(())
     }
 
     fn on_cancel_stop(&mut self, id: RequestId, effects: &mut Effects) {
         let Phase::Active(mut active) = self.phase else {
             return;
         };
-
         if let Some(hold) = &mut active.pending_hold
             && hold.remove(id).is_some()
         {
@@ -1077,23 +1145,7 @@ impl GuestLifecycle {
             self.phase = Phase::Active(active);
             return;
         }
-
-        if let ThreadPhase::HeldReport {
-            report,
-            mut holders,
-        } = active.thread_phase
-            && holders.remove(id).is_some()
-        {
-            if holders.is_empty() {
-                self.dispatch_report_event((active, report), effects);
-            } else {
-                active.thread_phase = ThreadPhase::HeldReport { report, holders };
-                self.phase = Phase::Active(active);
-            }
-            return;
-        }
-
-        self.phase = Phase::Active(active);
+        self.remove_held_caller((active, id), effects);
     }
 
     fn on_release_stop(
@@ -1101,14 +1153,18 @@ impl GuestLifecycle {
         id: RequestId,
         effects: &mut Effects,
     ) -> Result<(), LifecycleError> {
-        let Phase::Active(mut active) = self.phase else {
+        let Phase::Active(active) = self.phase else {
             return Ok(());
         };
-
         if active.pending_hold.is_some_and(|hold| hold.contains(id)) {
             return Err(LifecycleError::NotYetHeld(id));
         }
+        self.remove_held_caller((active, id), effects);
+        Ok(())
+    }
 
+    fn remove_held_caller(&mut self, input: (ActiveState, RequestId), effects: &mut Effects) {
+        let (mut active, id) = input;
         if let ThreadPhase::HeldReport {
             report,
             mut holders,
@@ -1121,30 +1177,50 @@ impl GuestLifecycle {
                 active.thread_phase = ThreadPhase::HeldReport { report, holders };
                 self.phase = Phase::Active(active);
             }
-            return Ok(());
+            return;
         }
-
         self.phase = Phase::Active(active);
-        Ok(())
     }
 
-    fn on_stop_request_result(&mut self, outcome: StopRequestOutcome, effects: &mut Effects) {
+    fn enter_external_end(&mut self, effects: &mut Effects) {
         let Phase::Active(mut active) = self.phase else {
             return;
         };
+        active.teardown_all_holds(StopFailure::GuestEnding, effects);
+        self.phase = Phase::Ending(EndingState::passive(EndingCause::External));
+    }
 
-        match outcome {
-            StopRequestOutcome::Accepted => {
-                self.phase = Phase::Active(active);
-            }
-            StopRequestOutcome::NotFound => {
-                active.teardown_all_holds(StopFailure::GuestEnding, effects);
-                self.phase = Phase::Ending(EndingState {
-                    cause: EndingCause::External,
-                    end_sent: EndProcessSent::NotSent,
-                });
-            }
+    fn abort_active_protocol(
+        &mut self,
+        input: (ActiveState, TransportFailure),
+        effects: &mut Effects,
+    ) {
+        let (mut active, failure) = input;
+        active.teardown_all_holds(StopFailure::GuestEnding, effects);
+        effects.push(LifecycleEffect::EndProcess);
+        self.phase = Phase::Ending(EndingState::must_settle(EndingCause::Transport(failure)));
+    }
+
+    fn active_or_done(&self, err: LifecycleError) -> Result<Option<ActiveState>, LifecycleError> {
+        match self.phase {
+            Phase::Active(active) => Ok(Some(active)),
+            Phase::Ending(_) | Phase::Settled(_) => Ok(None),
+            Phase::AwaitingHandoff => Err(err),
         }
+    }
+
+    fn start_answer(&mut self, input: (ActiveState, Ticket, PendingAnswer), effects: &mut Effects) {
+        let (mut active, ticket, pending) = input;
+        let action = match pending {
+            PendingAnswer::Resume => AnswerAction::Resume,
+            PendingAnswer::EndThread(_) => AnswerAction::EndThread,
+        };
+        active.thread_phase = ThreadPhase::Answering {
+            ticket,
+            action: pending,
+        };
+        self.phase = Phase::Active(active);
+        effects.push(LifecycleEffect::Answer { ticket, action });
     }
 
     fn on_report_received(
@@ -1152,52 +1228,27 @@ impl GuestLifecycle {
         report: DeliveredReport,
         effects: &mut Effects,
     ) -> Result<(), LifecycleError> {
-        let Phase::Active(mut active) = self.phase else {
-            return match self.phase {
-                Phase::AwaitingHandoff => Err(LifecycleError::UnexpectedReport),
-                Phase::Ending(_) | Phase::Settled(_) => Ok(()),
-                Phase::Active(_) => Ok(()),
-            };
+        let Some(mut active) = self.active_or_done(LifecycleError::UnexpectedReport)? else {
+            return Ok(());
         };
-
         if !matches!(active.thread_phase, ThreadPhase::Running) {
             return Err(LifecycleError::UnexpectedReport);
         }
-
         if report.process != active.process || report.thread != active.thread {
-            active.teardown_all_holds(StopFailure::GuestEnding, effects);
-            effects.push(LifecycleEffect::EndProcess);
-            self.phase = Phase::Ending(EndingState {
-                cause: EndingCause::Admin(AdminEndCause::LabelMismatch),
-                end_sent: EndProcessSent::Sent,
-            });
+            self.abort_active_protocol((active, TransportFailure::LabelMismatch), effects);
             return Ok(());
         }
 
         match report.mark {
-            StopMark::Unmarked => {
-                if matches!(report.kind, ReportKind::Stopped) {
-                    active.teardown_all_holds(StopFailure::GuestEnding, effects);
-                    effects.push(LifecycleEffect::EndProcess);
-                    self.phase = Phase::Ending(EndingState {
-                        cause: EndingCause::Admin(AdminEndCause::ProtocolError),
-                        end_sent: EndProcessSent::Sent,
-                    });
-                    return Ok(());
-                }
-                self.dispatch_report_event((active, report), effects);
+            StopMark::Unmarked if matches!(report.kind, ReportKind::Stopped) => {
+                self.abort_active_protocol((active, TransportFailure::ProtocolError), effects);
             }
+            StopMark::Unmarked => self.dispatch_report_event((active, report), effects),
             StopMark::SatisfiesRequest => {
                 let Some(hold) = active.pending_hold.take() else {
-                    active.teardown_all_holds(StopFailure::GuestEnding, effects);
-                    effects.push(LifecycleEffect::EndProcess);
-                    self.phase = Phase::Ending(EndingState {
-                        cause: EndingCause::Admin(AdminEndCause::ProtocolError),
-                        end_sent: EndProcessSent::Sent,
-                    });
+                    self.abort_active_protocol((active, TransportFailure::ProtocolError), effects);
                     return Ok(());
                 };
-
                 if hold.is_empty() {
                     self.dispatch_report_event((active, report), effects);
                 } else {
@@ -1215,7 +1266,6 @@ impl GuestLifecycle {
                 }
             }
         }
-
         Ok(())
     }
 
@@ -1226,44 +1276,31 @@ impl GuestLifecycle {
     ) {
         let (mut active, report) = input;
         match report.kind {
-            ReportKind::Start => {
+            ReportKind::Start | ReportKind::Syscall { .. } => {
+                let event = match report.kind {
+                    ReportKind::Start => DispatchableEvent::Start,
+                    ReportKind::Syscall { instruction, abi } => {
+                        DispatchableEvent::Syscall { instruction, abi }
+                    }
+                    ReportKind::Stopped | ReportKind::Fault(_) => return,
+                };
                 active.thread_phase = ThreadPhase::InHandler {
                     ticket: report.ticket,
                 };
                 self.phase = Phase::Active(active);
                 effects.push(LifecycleEffect::DispatchEvent {
                     ticket: report.ticket,
-                    event: DispatchableEvent::Start,
-                });
-            }
-            ReportKind::Syscall { instruction, abi } => {
-                active.thread_phase = ThreadPhase::InHandler {
-                    ticket: report.ticket,
-                };
-                self.phase = Phase::Active(active);
-                effects.push(LifecycleEffect::DispatchEvent {
-                    ticket: report.ticket,
-                    event: DispatchableEvent::Syscall { instruction, abi },
+                    event,
                 });
             }
             ReportKind::Stopped => {
-                active.thread_phase = ThreadPhase::Answering {
-                    ticket: report.ticket,
-                    action: PendingAnswer::Resume,
-                };
-                self.phase = Phase::Active(active);
-                effects.push(LifecycleEffect::Answer {
-                    ticket: report.ticket,
-                    action: AnswerAction::Resume,
-                });
+                self.start_answer((active, report.ticket, PendingAnswer::Resume), effects);
             }
             ReportKind::Fault(fault) => {
                 active.fail_pending_hold(StopFailure::GuestEnding, effects);
                 effects.push(LifecycleEffect::EndProcess);
-                self.phase = Phase::Ending(EndingState {
-                    cause: EndingCause::RecordedFault(fault),
-                    end_sent: EndProcessSent::Sent,
-                });
+                self.phase =
+                    Phase::Ending(EndingState::must_settle(EndingCause::RecordedFault(fault)));
             }
         }
     }
@@ -1274,56 +1311,25 @@ impl GuestLifecycle {
         effects: &mut Effects,
     ) -> Result<(), LifecycleError> {
         let (ticket, disposition) = input;
-        let Phase::Active(mut active) = self.phase else {
-            return match self.phase {
-                Phase::Ending(_) | Phase::Settled(_) => Ok(()),
-                Phase::AwaitingHandoff | Phase::Active(_) => {
-                    Err(LifecycleError::UnexpectedDisposition)
-                }
-            };
+        let Some(mut active) = self.active_or_done(LifecycleError::UnexpectedDisposition)? else {
+            return Ok(());
         };
-
-        let ThreadPhase::InHandler { ticket: expected } = active.thread_phase else {
-            return Err(LifecycleError::UnexpectedDisposition);
-        };
-        if ticket != expected {
+        if !matches!(active.thread_phase, ThreadPhase::InHandler { ticket: t } if t == ticket) {
             return Err(LifecycleError::UnexpectedDisposition);
         }
 
         match disposition {
             Disposition::Resume => {
-                active.thread_phase = ThreadPhase::Answering {
-                    ticket,
-                    action: PendingAnswer::Resume,
-                };
-                self.phase = Phase::Active(active);
-                effects.push(LifecycleEffect::Answer {
-                    ticket,
-                    action: AnswerAction::Resume,
-                });
+                self.start_answer((active, ticket, PendingAnswer::Resume), effects);
             }
             Disposition::Exit(status) => {
                 active.fail_pending_hold(StopFailure::GuestEnding, effects);
-                active.thread_phase = ThreadPhase::Answering {
-                    ticket,
-                    action: PendingAnswer::EndThread(status),
-                };
-                self.phase = Phase::Active(active);
-                effects.push(LifecycleEffect::Answer {
-                    ticket,
-                    action: AnswerAction::EndThread,
-                });
+                self.start_answer((active, ticket, PendingAnswer::EndThread(status)), effects);
             }
-            Disposition::Terminate(cause) => {
-                active.fail_pending_hold(StopFailure::GuestEnding, effects);
-                effects.push(LifecycleEffect::EndProcess);
-                self.phase = Phase::Ending(EndingState {
-                    cause: EndingCause::Admin(cause),
-                    end_sent: EndProcessSent::Sent,
-                });
+            Disposition::Abort => {
+                self.abort_active_protocol((active, TransportFailure::HandlerAbort), effects);
             }
         }
-
         Ok(())
     }
 
@@ -1333,15 +1339,9 @@ impl GuestLifecycle {
         effects: &mut Effects,
     ) -> Result<(), LifecycleError> {
         let (ticket, outcome) = input;
-        let Phase::Active(mut active) = self.phase else {
-            return match self.phase {
-                Phase::Ending(_) | Phase::Settled(_) => Ok(()),
-                Phase::AwaitingHandoff | Phase::Active(_) => {
-                    Err(LifecycleError::UnexpectedAnswerResult)
-                }
-            };
+        let Some(mut active) = self.active_or_done(LifecycleError::UnexpectedAnswerResult)? else {
+            return Ok(());
         };
-
         let ThreadPhase::Answering {
             ticket: expected,
             action,
@@ -1361,168 +1361,60 @@ impl GuestLifecycle {
                 }
                 PendingAnswer::EndThread(status) => {
                     active.fail_pending_hold(StopFailure::GuestEnding, effects);
-                    self.phase = Phase::Ending(EndingState {
-                        cause: EndingCause::ConfirmedExit {
-                            status,
-                            fallback_admin: None,
-                        },
-                        end_sent: EndProcessSent::NotSent,
-                    });
+                    self.phase = Phase::Ending(EndingState::passive(EndingCause::ConfirmedExit {
+                        status,
+                        fallback: None,
+                    }));
                 }
             },
-            AnswerOutcome::TicketVoid => {
-                active.fail_pending_hold(StopFailure::GuestEnding, effects);
-                self.phase = Phase::Ending(EndingState {
-                    cause: EndingCause::External,
-                    end_sent: EndProcessSent::NotSent,
-                });
-            }
+            AnswerOutcome::TicketVoid => self.enter_external_end(effects),
             AnswerOutcome::Rejected => {
-                active.fail_pending_hold(StopFailure::GuestEnding, effects);
-                effects.push(LifecycleEffect::EndProcess);
-                self.phase = Phase::Ending(EndingState {
-                    cause: EndingCause::Admin(AdminEndCause::AnswerRejected),
-                    end_sent: EndProcessSent::Sent,
-                });
+                self.abort_active_protocol((active, TransportFailure::AnswerRejected), effects);
             }
         }
-
         Ok(())
-    }
-
-    fn on_ticket_void(&mut self, ticket: Ticket, effects: &mut Effects) {
-        let Phase::Active(mut active) = self.phase else {
-            return;
-        };
-
-        if active.delivered_ticket() != Some(ticket) {
-            return;
-        }
-
-        active.teardown_all_holds(StopFailure::GuestEnding, effects);
-        self.phase = Phase::Ending(EndingState {
-            cause: EndingCause::External,
-            end_sent: EndProcessSent::NotSent,
-        });
-    }
-
-    fn on_admin_end(&mut self, cause: AdminEndCause, effects: &mut Effects) {
-        match self.phase {
-            Phase::AwaitingHandoff => {
-                self.settle(outcome_from_admin(cause), effects);
-            }
-            Phase::Active(mut active) => {
-                let stop_reason = match cause {
-                    AdminEndCause::WorkerLost => StopFailure::WorkerLost,
-                    AdminEndCause::Timeout
-                    | AdminEndCause::Cancelled
-                    | AdminEndCause::LabelMismatch
-                    | AdminEndCause::ProtocolError
-                    | AdminEndCause::AnswerRejected
-                    | AdminEndCause::HandlerAbort => StopFailure::GuestEnding,
-                };
-                active.teardown_all_holds(stop_reason, effects);
-                effects.push(LifecycleEffect::EndProcess);
-                self.phase = Phase::Ending(EndingState {
-                    cause: EndingCause::Admin(cause),
-                    end_sent: EndProcessSent::Sent,
-                });
-            }
-            Phase::Ending(mut ending) => {
-                if matches!(ending.end_sent, EndProcessSent::NotSent) {
-                    effects.push(LifecycleEffect::EndProcess);
-                    ending.end_sent = EndProcessSent::Sent;
-                }
-                if let EndingCause::ConfirmedExit {
-                    ref mut fallback_admin,
-                    ..
-                } = ending.cause
-                    && fallback_admin.is_none()
-                {
-                    *fallback_admin = Some(cause);
-                }
-                self.phase = Phase::Ending(ending);
-            }
-            Phase::Settled(_) => {}
-        }
     }
 
     fn on_port_closed(&mut self, effects: &mut Effects) {
         match self.phase {
             Phase::AwaitingHandoff => {
-                self.settle(GuestOutcome::PortClosed, effects);
+                self.phase = Phase::Ending(EndingState {
+                    cause: EndingCause::PortClosed,
+                    target: EndingTarget::AwaitingCreation {
+                        end_when_created: false,
+                    },
+                });
             }
             Phase::Active(mut active) => {
                 active.teardown_all_holds(StopFailure::PortClosed, effects);
-                self.phase = Phase::Ending(EndingState {
-                    cause: EndingCause::PortClosed,
-                    end_sent: EndProcessSent::NotSent,
-                });
+                self.phase = Phase::Ending(EndingState::passive(EndingCause::PortClosed));
             }
             Phase::Ending(_) | Phase::Settled(_) => {}
         }
     }
 
     fn on_process_settled(&mut self, kernel_end: KernelEnd, effects: &mut Effects) {
-        let outcome = match self.phase {
+        let cause = match self.phase {
             Phase::Settled(_) => return,
-            Phase::AwaitingHandoff => resolve_unclassified(kernel_end),
+            Phase::AwaitingHandoff => EndingCause::External,
             Phase::Active(mut active) => {
-                let stop_reason = match kernel_end {
-                    KernelEnd::PortClosed => StopFailure::PortClosed,
-                    KernelEnd::Exited(_)
-                    | KernelEnd::Faulted(_)
-                    | KernelEnd::EndedByHandle
-                    | KernelEnd::JobEnded => StopFailure::GuestEnding,
+                let stop_reason = if matches!(kernel_end, KernelEnd::PortClosed) {
+                    StopFailure::PortClosed
+                } else {
+                    StopFailure::GuestEnding
                 };
                 active.teardown_all_holds(stop_reason, effects);
-                resolve_unclassified(kernel_end)
+                EndingCause::External
             }
-            Phase::Ending(ending) => resolve_ending(ending.cause, kernel_end),
+            Phase::Ending(ending) => ending.cause,
         };
-
-        self.settle(outcome, effects);
+        self.settle(resolve_ending(cause, kernel_end), effects);
     }
 
     fn settle(&mut self, outcome: GuestOutcome, effects: &mut Effects) {
         self.phase = Phase::Settled(outcome);
         effects.push(LifecycleEffect::ReleaseResources);
         effects.push(LifecycleEffect::ReportOutcome(outcome));
-    }
-}
-
-fn outcome_from_admin(cause: AdminEndCause) -> GuestOutcome {
-    match cause {
-        AdminEndCause::Timeout => GuestOutcome::Ended(EndCause::Timeout),
-        AdminEndCause::Cancelled => GuestOutcome::Ended(EndCause::Cancelled),
-        AdminEndCause::WorkerLost => GuestOutcome::TransportFailed(TransportFailure::WorkerLost),
-        AdminEndCause::LabelMismatch => {
-            GuestOutcome::TransportFailed(TransportFailure::LabelMismatch)
-        }
-        AdminEndCause::ProtocolError => {
-            GuestOutcome::TransportFailed(TransportFailure::ProtocolError)
-        }
-        AdminEndCause::AnswerRejected => {
-            GuestOutcome::TransportFailed(TransportFailure::AnswerRejected)
-        }
-        AdminEndCause::HandlerAbort => {
-            GuestOutcome::TransportFailed(TransportFailure::HandlerAbort)
-        }
-    }
-}
-
-fn resolve_unclassified(kernel_end: KernelEnd) -> GuestOutcome {
-    match kernel_end {
-        KernelEnd::Exited(code) => {
-            GuestOutcome::TransportFailed(TransportFailure::UnexpectedNativeExit(code))
-        }
-        KernelEnd::Faulted(fault) => GuestOutcome::Faulted {
-            fault,
-            source: FaultSource::KernelReturn,
-        },
-        KernelEnd::EndedByHandle => GuestOutcome::Ended(EndCause::External),
-        KernelEnd::JobEnded => GuestOutcome::Ended(EndCause::Job),
-        KernelEnd::PortClosed => GuestOutcome::PortClosed,
     }
 }
 
@@ -1534,53 +1426,36 @@ fn resolve_ending(cause: EndingCause, kernel_end: KernelEnd) -> GuestOutcome {
             source: FaultSource::KernelReturn,
         },
         KernelEnd::JobEnded => match cause {
-            EndingCause::RecordedFault(fault) => GuestOutcome::Faulted {
-                fault,
-                source: FaultSource::Reported,
-            },
+            EndingCause::RecordedFault(_) => cause.to_outcome(),
             EndingCause::ConfirmedExit { .. }
-            | EndingCause::Admin(_)
+            | EndingCause::Ended(_)
+            | EndingCause::Transport(_)
             | EndingCause::PortClosed
             | EndingCause::External => GuestOutcome::Ended(EndCause::Job),
         },
-        KernelEnd::Exited(0) => match cause {
-            EndingCause::ConfirmedExit { status, .. } => GuestOutcome::Exited(status),
-            EndingCause::RecordedFault(fault) => GuestOutcome::Faulted {
-                fault,
-                source: FaultSource::Reported,
-            },
-            EndingCause::Admin(_) | EndingCause::PortClosed | EndingCause::External => {
-                GuestOutcome::TransportFailed(TransportFailure::UnexpectedNativeExit(0))
-            }
-        },
-        KernelEnd::Exited(nonzero) => match cause {
-            EndingCause::RecordedFault(fault) => GuestOutcome::Faulted {
-                fault,
-                source: FaultSource::Reported,
-            },
-            EndingCause::ConfirmedExit { .. }
-            | EndingCause::Admin(_)
-            | EndingCause::PortClosed
-            | EndingCause::External => {
-                GuestOutcome::TransportFailed(TransportFailure::UnexpectedNativeExit(nonzero))
+        KernelEnd::Exited(code) => match (code, cause) {
+            (0, EndingCause::ConfirmedExit { status, .. }) => GuestOutcome::Exited(status),
+            (_, EndingCause::RecordedFault(_)) => cause.to_outcome(),
+            (_, EndingCause::ConfirmedExit { .. })
+            | (_, EndingCause::Ended(_))
+            | (_, EndingCause::Transport(_))
+            | (_, EndingCause::PortClosed)
+            | (_, EndingCause::External) => {
+                GuestOutcome::TransportFailed(TransportFailure::UnexpectedNativeExit(code))
             }
         },
         KernelEnd::EndedByHandle => match cause {
-            EndingCause::RecordedFault(fault) => GuestOutcome::Faulted {
-                fault,
-                source: FaultSource::Reported,
-            },
-            EndingCause::Admin(admin) => outcome_from_admin(admin),
             EndingCause::ConfirmedExit {
-                fallback_admin: Some(admin),
+                fallback: Some(outcome),
                 ..
-            } => outcome_from_admin(admin),
-            EndingCause::ConfirmedExit {
-                fallback_admin: None,
-                ..
+            } => outcome,
+            EndingCause::ConfirmedExit { fallback: None, .. } | EndingCause::PortClosed => {
+                GuestOutcome::Ended(EndCause::External)
             }
-            | EndingCause::PortClosed
-            | EndingCause::External => GuestOutcome::Ended(EndCause::External),
+            EndingCause::RecordedFault(_)
+            | EndingCause::Ended(_)
+            | EndingCause::Transport(_)
+            | EndingCause::External => cause.to_outcome(),
         },
     }
 }

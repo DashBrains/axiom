@@ -70,6 +70,8 @@ pub(crate) const PROCESS_THREADS: usize = 16;
 pub(crate) struct ObjectArena {
     objects: Arena<Object>,
     tickets: ::fault_port::Tickets,
+    /// Stages one ticketed copy so physical aliases can overlap in any order.
+    pub(crate) ticket_copy: [u8; abi::fault::MAX_MEMORY_COPY as usize],
 }
 
 impl Deref for ObjectArena {
@@ -597,6 +599,7 @@ static OBJECTS: Lock<Objects> = Lock::new(
         arena: ObjectArena {
             objects: Arena::empty(),
             tickets: ::fault_port::Tickets::new(),
+            ticket_copy: [0; abi::fault::MAX_MEMORY_COPY as usize],
         },
         kernel: HandleTable::empty(),
         turns: filesystem::turn::Waiters::new(),
@@ -695,10 +698,8 @@ pub(crate) fn init() -> Result<(), AxiomError> {
 
 fn init_with_root(root: vfs::NodeId) -> Result<(), AxiomError> {
     let mut objects = OBJECTS.lock();
-    objects.arena = ObjectArena {
-        objects: Arena::with_slots::<OBJECT_CAPACITY>().map_err(|_| AxiomError::OutOfMemory)?,
-        tickets: ::fault_port::Tickets::new(),
-    };
+    objects.arena.objects =
+        Arena::with_slots::<OBJECT_CAPACITY>().map_err(|_| AxiomError::OutOfMemory)?;
     objects.kernel = HandleTable::with_slots::<CAPACITY>()?;
 
     let console = register(
@@ -941,8 +942,10 @@ pub(crate) fn close_handle(
 /// `InvalidHandle` if the handle is stale.
 pub(crate) fn close_kernel_handle(handle: Handle) -> Result<(), AxiomError> {
     let released = with_objects(|arena, handles| close_handle(arena, handles, handle, None))?;
-    if let Some(Ending::Process(process)) = released.finish() {
-        reaper::drive_until_gone(process);
+    match released.finish() {
+        Some(Ending::Process(process)) => reaper::drive_until_gone(process),
+        Some(Ending::DevicePorts(ports)) => ports.complete(),
+        Some(Ending::WaitSet(_)) | None => {}
     }
     Ok(())
 }
@@ -953,6 +956,8 @@ pub(crate) enum Ending {
     Process(ObjectId),
     /// A wait set, which is on the list of the closed ones.
     WaitSet(ObjectId),
+    /// Port withdrawal can finish on a closing thread outside the object lock.
+    DevicePorts(device::PortWithdrawal),
 }
 
 /// What a released reference kept alive. It is destroyed after the hold (O3).
@@ -1029,8 +1034,8 @@ pub(crate) fn release_in(
         };
     }
 
-    if device::drop_last_handle(arena, id) {
-        return Released::NOTHING;
+    if let Some(released) = device::drop_last_handle(arena, id) {
+        return released;
     }
 
     device::close_if_last_handle(arena, id);

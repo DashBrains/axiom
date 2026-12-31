@@ -247,3 +247,78 @@ fn relr_can_accompany_an_empty_rela_table() {
         LinuxError::BadRelocation
     );
 }
+
+#[test]
+fn load_requires_a_linux_permission() {
+    let mut bytes = fixture(TYPE_EXECUTABLE);
+    let native_policy = Policy {
+        kernel_abi: abi::version::CURRENT,
+        window_start: WINDOW.start,
+        window_end: WINDOW.end,
+        reserved: &[],
+        max_pages: 2,
+    };
+    for flags in [0, 0x8000_0000_u32] {
+        put(
+            &mut bytes,
+            SECOND,
+            (u64::from(flags) << 32) | u64::from(PT_LOAD),
+        );
+        assert_eq!(
+            validate(&bytes, 0, 2).unwrap_err(),
+            LinuxError::InaccessibleSegment
+        );
+        let native = crate::validate(&bytes, &native_policy).unwrap();
+        assert_eq!(
+            native.segments().nth(1).unwrap().permissions,
+            crate::Permissions::Read
+        );
+    }
+}
+
+#[test]
+fn program_header_table_requires_eight_byte_alignment() {
+    let mut bytes = fixture(TYPE_EXECUTABLE);
+    put(&mut bytes, PHDR, 0);
+    bytes.copy_within(FIRST..DYNAMIC, FIRST + 1);
+    put(&mut bytes, 32, FIRST as u64 + 1);
+
+    assert_eq!(
+        validate(&bytes, 0, 2).unwrap_err(),
+        LinuxError::BadProgramHeaderMapping
+    );
+}
+
+#[test]
+fn tls_alignment_is_independent_of_bias_and_empty_tls_needs_no_file_bytes() {
+    let mut bytes = fixture(ET_DYN);
+    let bias = BASE + PAGE_SIZE;
+    for fields in [
+        [DATA + 16, DATA + 16, 8, 64, 2 * PAGE_SIZE],
+        [u64::MAX, DATA, 0, 64, 64],
+    ] {
+        header(&mut bytes, (STACK, PF_R, PT_TLS), fields);
+        let image = validate(&bytes, bias, 2).unwrap();
+        assert_eq!(image.segments().count(), 2);
+    }
+}
+
+#[test]
+fn tls_rejects_invalid_alignment_sizes_and_file_spans() {
+    for (fields, error) in [
+        ([DATA, DATA, 8, 64, 3], ElfError::BadThreadLocalAlignment),
+        ([DATA, DATA, 64, 8, 8], ElfError::FileSizeExceedsMemorySize),
+        ([DATA, DATA, 0, 2 * PAGE_SIZE + 1, 8], ElfError::TooLarge),
+        ([0x21f8, 0x21f8, 16, 64, 8], ElfError::FileRangeOutOfBounds),
+        ([0x1000, 0x1000, 8, 64, 8], ElfError::ThreadLocalNotLoaded),
+        ([DATA, DATA + 1, 8, 64, 8], ElfError::Misaligned),
+    ] {
+        let mut bytes = fixture(ET_DYN);
+        header(&mut bytes, (STACK, PF_R, PT_TLS), fields);
+        assert_eq!(
+            validate(&bytes, BASE + PAGE_SIZE, 2).unwrap_err(),
+            error.into(),
+            "{fields:?}"
+        );
+    }
+}

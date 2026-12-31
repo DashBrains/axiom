@@ -102,10 +102,13 @@ pub(super) fn start(caller: ObjectId, device: u64) -> Result<u64, AxiomError> {
 /// `device_stop(device)`. Any process with the right can stop it.
 pub(super) fn stop(caller: ObjectId, device: u64) -> Result<u64, AxiomError> {
     let handle = user_handle(device)?;
-    with_own_handles(caller, |arena, handles| {
+    let ports = with_own_handles(caller, |arena, handles| {
         let id = handles.get(handle, Access::new(ObjectKind::Device, Rights::ADMIN))?;
         device::stop(arena, id)
     })?;
+    if let Some(ports) = ports {
+        ports.complete();
+    }
     Ok(0)
 }
 
@@ -151,11 +154,13 @@ pub(super) fn memory(
 /// `device_ports(device, bar)`.
 pub(super) fn ports(caller: ObjectId, device: u64, bar: u64) -> Result<u64, AxiomError> {
     let handle = user_handle(device)?;
-    with_own_handles(caller, |arena, handles| {
+    let (first, root) = with_own_handles(caller, |arena, handles| {
         let id = handles.get(handle, Access::new(ObjectKind::Device, Rights::WRITE))?;
         let [bar] = narrow([bar])?;
-        device::open_ports(arena, (id, caller), bar).map(u64::from)
-    })
+        device::open_ports(arena, (id, caller), bar)
+    })?;
+    crate::arch::paging::confirm(root);
+    Ok(u64::from(first))
 }
 
 /// `device_pin(device, request)`. The addresses are written after everything that can fail,

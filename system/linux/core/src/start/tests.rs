@@ -24,6 +24,18 @@ fn elf() -> [u8; 512] {
     bytes
 }
 
+fn checked_image(bytes: &[u8]) -> LinuxImage<'_> {
+    LinuxImage::new(
+        bytes,
+        LinuxPlacement {
+            bias: 0,
+            window: WINDOW,
+            max_pages: 1,
+        },
+    )
+    .unwrap()
+}
+
 fn sample() -> StackInput<'static> {
     StackInput {
         argv: &[b"bb", b"echo"],
@@ -36,15 +48,7 @@ fn sample() -> StackInput<'static> {
 #[test]
 fn complete_stack_matches_the_psabi_word_layout() {
     let elf = elf();
-    let image = LinuxImage::new(
-        &elf,
-        LinuxPlacement {
-            bias: 0,
-            window: WINDOW,
-            max_pages: 1,
-        },
-    )
-    .unwrap();
+    let image = checked_image(&elf);
     let plan = plan_start(&image, STACK, &sample()).unwrap();
 
     // Hand-derived from psABI section 3.4.1: six argument/environment words,
@@ -70,15 +74,7 @@ fn complete_stack_matches_the_psabi_word_layout() {
 #[test]
 fn layout_rejects_overlap_bad_bounds_and_outsize_payloads() {
     let elf = elf();
-    let image = LinuxImage::new(
-        &elf,
-        LinuxPlacement {
-            bias: 0,
-            window: WINDOW,
-            max_pages: 1,
-        },
-    )
-    .unwrap();
+    let image = checked_image(&elf);
     for stack in [
         0x40_1000..0x40_2000,                   // image collides with guard
         0x3f_f000..0x40_1000,                   // image collides with stack
@@ -136,9 +132,75 @@ fn layout_rejects_overlap_bad_bounds_and_outsize_payloads() {
         plan_start(&image, large_stack, &input).unwrap_err(),
         Errno::E2big
     );
-    input.argv = &[b"x\0y"];
-    assert_eq!(
-        plan_start(&image, STACK, &input).unwrap_err(),
-        Errno::Einval
-    );
+}
+
+#[test]
+fn empty_and_odd_word_vectors_keep_terminators_and_auxv_pointers() {
+    let elf = elf();
+    let image = checked_image(&elf);
+    for (argv, envp, prefix, stack_pointer, payload) in [
+        (
+            &[][..],
+            &[][..],
+            &[0, 0, 0][..],
+            0x80_0ee0,
+            b"/bin/bb\0abcdefghijklmnop".as_slice(),
+        ),
+        (
+            &[b"bb".as_slice()][..],
+            &[b"A=B".as_slice()][..],
+            &[1, 0x80_0fe1, 0, 0x80_0fe4, 0][..],
+            0x80_0ec0,
+            b"bb\0A=B\0/bin/bb\0abcdefghijklmnop".as_slice(),
+        ),
+    ] {
+        let input = StackInput {
+            argv,
+            envp,
+            ..sample()
+        };
+        let plan = plan_start(&image, STACK, &input).unwrap();
+        let words = prefix.len() + 30;
+        let (vector, tail) = plan.bytes().split_at(words * 8);
+        let vector: Vec<u64> = vector
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .copied()
+            .map(u64::from_le_bytes)
+            .collect();
+
+        assert_eq!(plan.rsp(), stack_pointer);
+        assert_eq!(plan.rsp() % 16, 0);
+        assert_eq!(&vector[..prefix.len()], prefix);
+        assert_eq!(&vector[words - 6..], &[25, 0x80_0ff0, 31, 0x80_0fe8, 0, 0]);
+        let (padding, data) = tail.split_at(tail.len() - payload.len());
+        assert!(padding.iter().all(|&byte| byte == 0));
+        assert_eq!(data, payload);
+    }
+}
+
+#[test]
+fn all_stack_string_groups_reject_embedded_nul() {
+    let elf = elf();
+    let image = checked_image(&elf);
+    for input in [
+        StackInput {
+            argv: &[b"x\0y"],
+            ..sample()
+        },
+        StackInput {
+            envp: &[b"X=y\0z"],
+            ..sample()
+        },
+        StackInput {
+            execfn: b"/bin/bb\0x",
+            ..sample()
+        },
+    ] {
+        assert_eq!(
+            plan_start(&image, STACK, &input).unwrap_err(),
+            Errno::Einval
+        );
+    }
 }

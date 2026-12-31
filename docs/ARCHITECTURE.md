@@ -64,6 +64,12 @@ names the kernel interface version the program was built for. The image packer
 and the loader read it with the same parser and refuse a version they do not
 serve. [Kernel ABI version](adr/0044-kernel-abi-version-and-entry-library.md)
 
+On x86-64, a pass that removes access asks the CPUs that have or are loading
+the target root to drop their translations. The caller reloads its own root if
+it still has the target loaded and another CPU removed any group. The range
+stays marked and its frames stay owned until all replies arrive. Device register withdrawal uses
+the same confirmation before reset. [Several CPUs](adr/0062-several-cpus.md#taking-access-away)
+
 The scheduler runs up to 32 user threads, 16 of them in one process, and a kernel
 thread that runs the cooperative executor and idle
 loop. The 100 Hz local APIC timer preempts only ring 3. Blocking kernel paths switch
@@ -77,9 +83,17 @@ kernel ends the process. ABI 1.24 adds foreign processes on x86-64. An authorize
 caller passes an open fault port with `WRITE` to `process_create`. The foreign
 process starts with an empty handle table, the wide address range, and no entry
 library. Each new thread reports a start event before running user code, and
-every `int 0x80` enters the port as a system call event without checking native
-call numbers. Its serving process can create threads while it runs, resume
+every `int 0x80` or `syscall` enters the port as a system call event without
+checking native call numbers. On x86-64 each CPU has its own `syscall` entry
+stub in `IA32_LSTAR` and its own stack block updated beside `RSP0`, builds the
+same frame without `swapgs`, and returns through the single `iretq`; native
+threads executing `syscall` receive an invalid-instruction fault at the
+instruction address with `rcx` and `r11` left as the CPU changed them. Its
+serving process can create threads while it runs, resume
 stopped threads with checked registers, or end a stopped thread with action 3.
+ABI 1.25 also lets the receiver copy up to 8,192 bytes to or from the stopped
+foreign process with its ticket. Each round checks both address spaces under
+the object lock before moving bytes.
 If the port closes or the serving process ends, each foreign child ends with
 reason 5 and settles before its server settles. The library `kernel/fault-port/`
 owns the report order and the ticket transitions. [Exceptions and foreign execution](adr/0050-exceptions-and-foreign-execution.md)
@@ -98,9 +112,8 @@ failed NMI sends for up to 10 seconds. Once it has sent every needed NMI, it can
 assigned devices and reset even if a peer never acknowledges. See [Invariant I5](invariants.md).
 The crate `cpu-state` has the claims of threads, the mask of idle CPUs, and the page tables that each CPU
 uses or is about to use. The kernel looks at the last ones before it frees the page tables of a program.
-The crate also has the counters with which a CPU will ask others to drop old translations. Nothing but its
-tests uses those yet. A page-table entry changes in one atomic operation, because the page walker of another
-CPU can set bits in it meanwhile.
+The crate also has the request and reply counters for access removal. A page-table entry changes
+in one atomic operation, because the page walker of another CPU can set bits in it meanwhile.
 [Several CPUs behind one kernel lock](adr/0062-several-cpus.md) has the design for more CPUs and
 names what is built. A thread that has to stop adds nothing in a later hold of its call, and an ended process
 gets no thread. [Invariants I4, I7, S4, and U9](invariants.md) have the present rules.
@@ -172,7 +185,7 @@ instruction, and the kernel looks only at the copy, so the program can also chan
 it. File calls and frame sends do their device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.24 can create memory objects and map, reserve,
+A program built for ABI version 1.25 can create memory objects and map, reserve,
 protect, unmap, and query ranges of the address space named by its handle. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -426,14 +439,19 @@ port from an authorized caller, `thread_create` accepts a running foreign
 process, `thread_start` accepts pointer 0 for a foreign thread, `int 0x80`
 delivers system call reports instead of native calls, and `fault_answer`
 accepts action 3 to end a foreign thread.
+ABI 1.25 adds `fault_memory_read` and `fault_memory_write` for a live ticket
+from the foreign thread's port.
 The first `thread_start` moves the process to running. `process_end` requests
 an end, and `process_exit_info` reads the report after settlement.
 [Delegated process control](adr/0063-delegated-process-control.md)
 
 ABI 1.23 adds `device_ports` and `port_read`. On x86-64, a running PCI driver
 can open up to eight I/O BARs. The CPU checks access through its TSS bitmap.
-A change of process replaces the open ranges and device teardown closes the
-device's ranges before reset. A mediated serial input grant lets one process
+A switch closes the CPU's port bitmap. The return to user mode restores ranges
+from the scheduler's copy. Grants and withdrawals confirm with any CPU that
+can use the driver's root. The call that closes the last device handle waits
+for those confirmations. Device reset waits for withdrawal as well.
+A mediated serial input grant lets one process
 own the receiver through an interrupt handle and read bytes with `port_read`.
 The kernel keeps output and takes input back when that interrupt closes. The
 serial grant is available in test images only.
@@ -583,6 +601,9 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   `kernel/src/`.
 - `tests/kernel/` owns the programs that only test cases pack. `disk-driver/` and
   `disk-client/` speak the private protocol in `disk-protocol/`, which has host tests.
+- `tests/compatibility/linux/` owns the Linux reference runner, fixture recipes,
+  BusyBox pins, frame comparator, and original probes. The recipes and frames
+  are shared inputs to the future Axiom comparison.
 - `kernel/acpi-tables/` validates copies of ACPI tables and resolves table
   selection and ISA overrides. Its host tests use captured firmware bytes.
   The x86-64 boot path uses it to read the interrupt and timer tables.

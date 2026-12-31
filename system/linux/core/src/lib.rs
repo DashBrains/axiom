@@ -7,7 +7,7 @@
 //! - [`lifecycle`]: Single-thread guest lifecycle, stop-hold arbitration,
 //!   staged exit confirmation, and terminal settlement.
 //! - [`memory`]: Guest virtual-memory ledger, permission policy, retained
-//!   backing and page-table accounting, and step-by-step native effect plans.
+//!   backing and page-table accounting, and synchronous native effect execution.
 //! - [`start`]: Initial stack and auxiliary vector planning for a checked ELF image.
 
 #![cfg_attr(not(test), no_std)]

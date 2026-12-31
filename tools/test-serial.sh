@@ -177,6 +177,8 @@ readonly x86_session_table=(
     'smp-lock-10|self|step|-|-|-|boot 10: the lock of an interrupt source with interrupts on panics'
     'smp-lock-11|self|step|-|-|-|boot 11: so do interrupts that are on when it is released'
     'smp-lock-12|self|step|-|-|-|boot 12: a message on a vector that no device has had stops every kernel'
+    'smp-lock-13|self|step|-|-|-|boot 13: confirmation with a lock panics'
+    'smp-lock-14|self|step|-|-|-|boot 14: confirmation with interrupts off panics'
     'cpu-data|self|step|-|-|-|boot 1: the kernel sets the registers of a CPU itself, and each CPU has its own stacks'
     'cpu-data-2|self|step|-|-|-|boot 2: the kernel cannot write to a read-only page'
     'cpu-data-3|self|step|-|-|-|boot 3: an NMI has a stack of its own'
@@ -191,7 +193,7 @@ readonly x86_session_table=(
     'exceptions-8|self|step|-|-|-|boot 8: the handler of an NMI cannot go back to a program'
     'exceptions-9|self|step|-|-|-|boot 9: a debug trap at the return to a program panics'
     'exceptions-10|self|step|-|-|-|boot 10: fault-port authority, report ordering, retries, and teardown'
-    'tickets|self|batch|-|-|-|foreign processes: start reports, 100 int 0x80 calls, page faults, separate launcher, server teardown, and legacy wait'
+    'tickets|self|batch|-|-|-|foreign processes: start reports, 100 int 0x80 and 100 syscall calls, alternating threads, page faults, separate launcher, server teardown, and legacy wait'
     'tickets-negative|self|batch|-|-|-|foreign process permissions, no-handle refusals, space limits, register bounds, and trap matrix'
     'cpu-start|self|step|-|-|-|one CPU and return of unused startup frames'
     'cpu-start-2|self|step|-|-|-|two CPUs and a nudge with the secondary timer masked'
@@ -220,6 +222,7 @@ readonly x86_session_table=(
     'smp-unmap-5|self|step|-|-|-|boot 5: page tables that a CPU uses are not freed'
     'smp-unmap-6|self|step|-|-|-|boot 6: nor are those that it is about to use'
     'smp-unmap-7|self|step|-|-|-|boot 7: an entry that is executable over a read-only record panics'
+    'smp-unmap-8|self|step|-|-|-|boot 8: eight CPUs confirm changes to access'
     'framebuffer-panic|self|screen|-|-|-|a panic interrupts a framebuffer write and appears below the boot log'
     'framebuffer-boot|normal|screen|-|-|-|the production image shows its boot log through shell startup without a serial port'
 )
@@ -645,10 +648,11 @@ run_qemu() {
         local cpus
         case "$session" in
             cpu-start) cpus=1 ;;
-            cpu-start-2 | cpu-start-5 | cpu-start-7 | cpu-start-8 | cpu-start-9 | cpu-start-1[0-3] | cpu-start-no-frame) cpus=2 ;;
+            cpu-start-2 | cpu-start-5 | cpu-start-7 | cpu-start-8 | cpu-start-9 | cpu-start-1[0-3] | cpu-start-no-frame | udev-negative) cpus=2 ;;
             cpu-start-6) cpus=3 ;;
             cpu-start-late-3) cpus=6 ;;
             cpu-start-3) cpus=8 ;;
+            smp-unmap-8) cpus=8 ;;
             cpu-start-4) cpus=9 ;;
             cpu-start-late) cpus=4 ;;
             cpu-start-late-2) cpus=5 ;;
@@ -1432,6 +1436,8 @@ check_case() {
             expect_one_panic 'unexpected interrupt vector 239'
             expect_lines '^test smp-lock: went on$' 0
             ;;
+        smp-lock-13) expect_lock_panic 'lock Test held at access confirmation \(S2\)' ;;
+        smp-lock-14) expect_lock_panic 'access confirmation with interrupts off \(S2\)' ;;
         cpu-data)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
@@ -1447,8 +1453,8 @@ check_case() {
         exceptions)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^exceptions: .* ok$' 33
-            expect_lines '^test exceptions: 33 checks passed$' 1
+            expect_lines '^exceptions: .* ok$' 34
+            expect_lines '^test exceptions: 34 checks passed$' 1
             expect_lines '^Axiom: fault in .*thread [0-9]+ "recoverable" .*' 0
             ;;
         exceptions-10)
@@ -1499,6 +1505,13 @@ check_case() {
         smp-unmap-4) expect_one_panic 'the page tables at 0x[0-9a-f]+ have no page at 0x[0-9a-f]+, whose record is ReadOnly \(P3\)' ;;
         smp-unmap-[56]) expect_one_panic 'the page tables at 0x[0-9a-f]+ go while a CPU uses them \(P7\)' ;;
         smp-unmap-7) expect_one_panic 'the page tables at 0x[0-9a-f]+ allow UserAccess \{ writable: false, executable: true \} at 0x[0-9a-f]+, whose record is Some\(ReadOnly\) \(P3\)' ;;
+        smp-unmap-8)
+            expect_status "$status_success"
+            expect_lines '^Axiom: CPUs: 8 entries, 8 up, 0 skipped$' 1
+            expect_lines '^smp-unmap: diagnostic ticks and busy console passed$' 1
+            expect_lines '^smp-unmap: local translation after migration passed$' 1
+            expect_lines '^test smp-unmap: confirmations passed$' 1
+            ;;
         breakpoint)
             expect_status "$status_success"
             expect_lines '^EXCEPTION: BREAKPOINT at 0x[0-9a-f]+$' 1
@@ -1788,21 +1801,21 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 23
             expect_lines '^test abi-version: 23 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.25, this kernel has 1\.24$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.24$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.26, this kernel has 1\.25$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.25$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
         tickets)
             expect_status "$status_success"
-            expect_lines '^tickets: .* ok$' 9
-            expect_lines '^test tickets: 9 checks passed$' 1
+            expect_lines '^tickets: .* ok$' 11
+            expect_lines '^test tickets: 11 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         tickets-negative)
             expect_status "$status_success"
-            expect_lines '^tickets-negative: .* ok$' 4
-            expect_lines '^test tickets-negative: 4 checks passed$' 1
+            expect_lines '^tickets-negative: .* ok$' 12
+            expect_lines '^test tickets-negative: 12 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         user-copy)
@@ -2253,10 +2266,10 @@ check_case() {
             ;;
         udev-negative)
             expect_status "$status_success"
-            expect_lines '^udev-negative: .* ok$' 341
-            expect_lines '^test udev-negative: 341 checks passed$' 1
+            expect_lines '^udev-negative: .* ok$' 350
+            expect_lines '^test udev-negative: 350 checks passed$' 1
             # A refused call does not log an assignment.
-            expect_lines '^devices: PCI .* is assigned and trusted$' 70
+            expect_lines '^devices: PCI .* is assigned and trusted$' 74
             ;;
         spawn)
             expect_status "$status_success"

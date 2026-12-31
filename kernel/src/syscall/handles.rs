@@ -14,6 +14,7 @@ use crate::{ipc, process};
 /// If it was the last handle to a process, that process is killed, and the call
 /// returns when it is gone, with every process whose last handle went with it. If
 /// it was the last handle to a wait set, no object has an entry of it any more.
+/// If it was the last handle to a device, the call confirms port withdrawal.
 pub(crate) fn close(process: ObjectId, handle: u64) -> Result<(), CallError> {
     let handle = user_handle(handle)?;
     let released = with_own_handles(process, |arena, handles| {
@@ -27,6 +28,10 @@ pub(crate) fn close(process: ObjectId, handle: u64) -> Result<(), CallError> {
     match released.finish() {
         Some(Ending::Process(ending)) => wait::until_gone(ending),
         Some(Ending::WaitSet(set)) => wait_set::finish_closed(set),
+        Some(Ending::DevicePorts(ports)) => {
+            ports.complete();
+            Ok(())
+        }
         None => Ok(()),
     }
 }

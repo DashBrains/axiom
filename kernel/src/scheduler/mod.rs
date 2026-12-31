@@ -30,7 +30,8 @@ use cpu_state::Claims;
 use object_arena::ObjectId;
 
 use crate::arch::user::{self, UserEntry};
-use crate::arch::{InterruptSource, SaveArea, SourceSet};
+use crate::arch::{InterruptSource, PortRanges, SaveArea, SourceSet};
+use crate::objects::OBJECT_CAPACITY;
 use crate::process::usermode;
 use crate::synchronization::{self, Lock, LockName};
 use crate::{arch, console};
@@ -163,8 +164,8 @@ pub(crate) enum ThreadEnd {
 enum PageWait {
     /// It waits for no page. The change of a mapping is none.
     None,
-    /// It waits until this tick count (`u64::MAX`: without end).
-    Until(u64),
+    /// It waits for a page of this space until the deadline (`u64::MAX`: without end).
+    Until { space: ObjectId, deadline: u64 },
     /// The page cannot be supplied. That was known before the deadline.
     Refused,
 }
@@ -218,6 +219,7 @@ impl Slot {
 struct Scheduler {
     slots: [Slot; THREADS],
     claims: Claims<THREADS>,
+    ports: [PortRanges; OBJECT_CAPACITY],
 }
 
 impl Scheduler {
@@ -241,8 +243,44 @@ static SCHEDULER: Lock<Scheduler> = Lock::new(
     Scheduler {
         slots: [FREE; THREADS],
         claims: Claims::new(KERNEL_THREAD),
+        ports: [[None; 8]; OBJECT_CAPACITY],
     },
 );
+
+/// Publishes the ranges of a process in the same OBJECTS hold that changed them.
+pub(crate) fn set_ports(process: ObjectId, ranges: PortRanges) {
+    let mut scheduler = SCHEDULER.lock();
+    let Some(copy) = scheduler.ports.get_mut(usize::from(process.index())) else {
+        panic!("a driver has an object slot");
+    };
+    *copy = ranges;
+}
+
+/// Refreshes the active process's bitmap after its root was published.
+#[inline]
+pub(crate) fn restore_ports_for_return() {
+    if arch::port_refresh_pending() {
+        let cpu = arch::cpu_index();
+        restore_ports(cpu, running_process());
+    }
+}
+
+/// Refreshes this CPU if a switch or confirmation closed its bitmap.
+pub(crate) fn restore_ports(cpu: cpu_state::CpuIndex, process: Option<ObjectId>) {
+    if !arch::ports_need_refresh(cpu) {
+        return;
+    }
+
+    let ranges = process.map_or([None; 8], |process| {
+        let scheduler = SCHEDULER.lock();
+        scheduler
+            .ports
+            .get(usize::from(process.index()))
+            .copied()
+            .unwrap_or([None; 8])
+    });
+    arch::restore_ports(cpu, ranges);
+}
 
 /// Saved kernel stack pointer of each thread that is not running.
 static CONTEXTS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
@@ -467,7 +505,12 @@ pub(crate) fn current_slot() -> usize {
 }
 
 /// The top of the kernel stack of the running user thread.
-#[cfg(any(debug_assertions, feature = "test-exceptions"))]
+#[cfg(any(
+    debug_assertions,
+    feature = "test-exceptions",
+    feature = "test-tickets",
+    feature = "test-tickets-negative"
+))]
 pub(crate) fn current_kernel_stack() -> u64 {
     usermode::kernel_stack_top(current_slot())
 }
@@ -538,8 +581,8 @@ pub(crate) fn clear_wake() {
 
 /// The running thread is about to wait for an absent page until the tick count
 /// `deadline`. Called in the hold in which it registers.
-pub(crate) fn expect_page(deadline: u64) {
-    with_current(|slot| slot.page_wait = PageWait::Until(deadline));
+pub(crate) fn expect_page(space: ObjectId, deadline: u64) {
+    with_current(|slot| slot.page_wait = PageWait::Until { space, deadline });
 }
 
 /// Wakes `threads`: something changed that they wait for. Each checks its call
@@ -583,10 +626,9 @@ pub(crate) fn members(threads: ThreadSet) -> [Option<Member>; USER_THREADS] {
     })
 }
 
-/// Wakes `threads`, because no page can be supplied. This ends the call of a
-/// thread that waits for a page, unless its deadline has passed, whether it has
-/// parked, has not parked yet, or can run again. A thread that waits for the
-/// change of a mapping looks again.
+/// Wakes `threads` because a page of `space` could not be supplied. This
+/// refuses the wait of a thread expecting a page of `space` within its
+/// deadline. All other threads look again.
 #[cfg(any(
     feature = "test-futex",
     feature = "test-exceptions",
@@ -598,13 +640,16 @@ pub(crate) fn members(threads: ThreadSet) -> [Option<Member>; USER_THREADS] {
     feature = "test-udev-negative",
     feature = "test-udev-set",
     feature = "test-timers",
+    feature = "test-tickets-negative",
     feature = "test-waitset"
 ))]
-pub(crate) fn refuse_page(threads: ThreadSet) {
+pub(crate) fn refuse_page(space: ObjectId, threads: ThreadSet) {
     let mut scheduler = SCHEDULER.lock();
     for (index, slot) in scheduler.slots.iter_mut().enumerate() {
         if threads.contains(index) {
-            if matches!(slot.page_wait, PageWait::Until(deadline) if clock::ticks() < deadline) {
+            if matches!(slot.page_wait, PageWait::Until { space: waiting_for, deadline }
+                if waiting_for == space && clock::ticks() < deadline)
+            {
                 slot.page_wait = PageWait::Refused;
             }
             slot.is_woken = true;

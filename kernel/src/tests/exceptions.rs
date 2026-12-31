@@ -67,10 +67,15 @@ fn programs_and_entries() {
     let baseline = counts();
 
     c.check("the kernel sets the registers for entries itself")
-        .equals(exceptions::registers(), Registers::WANTED);
+        .equals(exceptions::registers(), Registers::wanted());
     c.check("each gate turns interrupts off, two are for programs, four have a stack")
         .equals(exceptions::gates(), Gates::WANTED);
     faults(&mut c);
+    c.check("an NMI before the syscall stub switches stacks sees masked flags")
+        .equals(
+            exceptions::syscall_early_nmis() >= 1,
+            exceptions::has_syscall(),
+        );
     steady_programs(&mut c);
     interrupted_call(&mut c);
     marks(&mut c);
@@ -85,7 +90,7 @@ fn programs_and_entries() {
     c.check("a program runs after all of them")
         .equals(usermode::run_hello(), Ok(UserReturn::Exited(7)));
     c.check("the registers for entries are as before")
-        .equals(exceptions::registers(), Registers::WANTED);
+        .equals(exceptions::registers(), Registers::wanted());
     c.check("counts at baseline").equals(counts(), baseline);
     c.finish();
 }

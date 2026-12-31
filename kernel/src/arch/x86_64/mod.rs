@@ -40,7 +40,10 @@ use x86_64::structures::DescriptorTablePointer;
 
 pub(crate) use calibration::TICK_HZ;
 pub(crate) use cpu_start::stop_for_panic;
-pub(crate) use gdt::{PortMap, PortRange, cpu_index, replace_ports, revoke_ports};
+pub(crate) use gdt::{
+    PortRange, PortRanges, cpu_index, invalidate_ports, mark_ports_dirty, port_refresh_pending,
+    ports_enabled, ports_need_refresh, restore_ports,
+};
 pub(crate) use interrupts::{firmware_ranges, start_interrupts};
 pub(crate) use vector::SaveArea;
 
@@ -84,8 +87,8 @@ pub(crate) unsafe fn switch_address_space(cpu: CpuIndex, root: u64) {
     unsafe { paging::switch_root(cpu, root) };
 }
 
-/// Sets `RSP0` of `cpu`, the running one: the stack used when ring-3 code enters
-/// the kernel.
+/// Sets `RSP0` and the `syscall` entry stack of `cpu`, the running one: the
+/// stack used when ring-3 code enters the kernel.
 ///
 /// # Safety
 ///
@@ -95,6 +98,8 @@ pub(crate) unsafe fn switch_address_space(cpu: CpuIndex, root: u64) {
 pub(crate) unsafe fn set_kernel_entry_stack(cpu: CpuIndex, top: u64) {
     // SAFETY: forwarded from this function's contract.
     unsafe { gdt::set_kernel_entry_stack(cpu, top) };
+    // SAFETY: forwarded from this function's contract.
+    unsafe { entry::set_syscall_stack(cpu, top) };
 }
 
 /// Masks maskable interrupts.

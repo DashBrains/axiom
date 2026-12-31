@@ -3,7 +3,7 @@
 use core::{fmt, ops::Range};
 
 use super::{
-    ElfError, LoadPlan, MAX_SEGMENTS, PAGE_SIZE, PF_R, PF_X, PROGRAM_HEADER_SIZE, PT_DYNAMIC,
+    ElfError, LoadPlan, MAX_SEGMENTS, PAGE_SIZE, PF_R, PF_W, PF_X, PROGRAM_HEADER_SIZE, PT_DYNAMIC,
     PT_INTERP, PT_LOAD, PT_SHLIB, PT_TLS, Policy, Segment, SegmentHeader, TYPE_EXECUTABLE,
     add_pages, load_segment, read_header, read_u16, read_u32,
 };
@@ -20,6 +20,7 @@ pub enum LinuxError {
     Elf(ElfError),
     BadBias,
     BadProgramHeaderMapping,
+    InaccessibleSegment,
     ExecutableStack,
     BadDynamicTable,
     UnsupportedDynamicTag(u64),
@@ -39,6 +40,9 @@ impl fmt::Display for LinuxError {
             Self::Elf(error) => error.fmt(f),
             Self::BadBias => f.write_str("load bias disagrees with ELF type or alignment"),
             Self::BadProgramHeaderMapping => f.write_str("bad in-memory program header table"),
+            Self::InaccessibleSegment => {
+                f.write_str("load segment requires at least one permission")
+            }
             Self::ExecutableStack => f.write_str("executable stacks are unsupported"),
             Self::BadDynamicTable => f.write_str("invalid dynamic table"),
             Self::UnsupportedDynamicTag(tag) => write!(f, "unsupported dynamic tag {tag:#x}"),
@@ -92,6 +96,9 @@ impl<'a> LinuxImage<'a> {
         if read_u16(bytes, 52) != Some(64) || header.table_offset < 64 {
             return Err(ElfError::ProgramHeadersOutOfBounds.into());
         }
+        if !header.table_offset.is_multiple_of(8) {
+            return Err(LinuxError::BadProgramHeaderMapping);
+        }
         if !bias.is_multiple_of(PAGE_SIZE) || (header.kind == TYPE_EXECUTABLE && bias != 0) {
             return Err(LinuxError::BadBias);
         }
@@ -128,6 +135,9 @@ impl<'a> LinuxImage<'a> {
             match kind {
                 PT_LOAD => {
                     let segment = biased_header(raw, bias)?;
+                    if segment.flags & (PF_R | PF_W | PF_X) == 0 {
+                        return Err(LinuxError::InaccessibleSegment);
+                    }
                     let segment = load_segment(bytes, segment, &policy)?;
                     total_pages = add_pages(total_pages, &segment, max_pages)?;
                     plan.push(segment)?;
@@ -143,7 +153,7 @@ impl<'a> LinuxImage<'a> {
                     }
                 }
                 PT_TLS => {
-                    if tls.replace(biased_header(raw, bias)?).is_some() {
+                    if tls.replace(SegmentHeader::parse(raw)?).is_some() {
                         return Err(ElfError::DuplicateThreadLocal.into());
                     }
                 }
@@ -172,7 +182,7 @@ impl<'a> LinuxImage<'a> {
             return Err(LinuxError::BadProgramHeaderMapping);
         }
         if let Some(tls) = tls {
-            check_tls(&plan, &policy, &tls)?;
+            check_tls(&tls, (bytes, &plan, &policy), bias)?;
         }
         if let Some(dynamic) = dynamic {
             dynamic::check((&plan, bytes), &dynamic, bias)?;
@@ -231,9 +241,17 @@ fn biased_header(raw: &[u8], bias: u64) -> Result<SegmentHeader, LinuxError> {
     Ok(header)
 }
 
-fn check_tls(plan: &LoadPlan, policy: &Policy<'_>, tls: &SegmentHeader) -> Result<(), ElfError> {
+fn check_tls(
+    tls: &SegmentHeader,
+    (image, plan, policy): (&[u8], &LoadPlan, &Policy<'_>),
+    bias: u64,
+) -> Result<(), ElfError> {
     if tls.flags & PF_X != 0 || tls.flags & PF_R == 0 {
         return Err(ElfError::BadThreadLocalFlags);
+    }
+    let align = tls.align.max(1);
+    if !align.is_power_of_two() {
+        return Err(ElfError::BadThreadLocalAlignment);
     }
     if tls.filesz > tls.memsz {
         return Err(ElfError::FileSizeExceedsMemorySize);
@@ -241,17 +259,34 @@ fn check_tls(plan: &LoadPlan, policy: &Policy<'_>, tls: &SegmentHeader) -> Resul
     if tls.memsz > policy.max_pages.saturating_mul(PAGE_SIZE) {
         return Err(ElfError::TooLarge);
     }
-    let end = tls
+    let address = tls
         .vaddr
+        .checked_add(bias)
+        .ok_or(ElfError::AddressOverflow)?;
+    let end = address
         .checked_add(tls.memsz)
         .ok_or(ElfError::AddressOverflow)?;
-    if tls.vaddr < policy.window_start || end > policy.window_end {
+    if address < policy.window_start || end > policy.window_end {
         return Err(ElfError::OutsideWindow);
     }
-    if tls.filesz != 0
-        && !plan
-            .segments()
-            .any(|segment| segment.address_for_file(tls.file_offset, tls.filesz) == Some(tls.vaddr))
+    if tls.filesz == 0 {
+        return Ok(());
+    }
+
+    // The guest copies the template into a TLS block with its own alignment.
+    let file_end = tls
+        .file_offset
+        .checked_add(tls.filesz)
+        .ok_or(ElfError::AddressOverflow)?;
+    if file_end > image.len() as u64 {
+        return Err(ElfError::FileRangeOutOfBounds);
+    }
+    if tls.file_offset % align != tls.vaddr % align {
+        return Err(ElfError::Misaligned);
+    }
+    if !plan
+        .segments()
+        .any(|segment| segment.address_for_file(tls.file_offset, tls.filesz) == Some(address))
     {
         return Err(ElfError::ThreadLocalNotLoaded);
     }

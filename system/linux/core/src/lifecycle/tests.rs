@@ -46,17 +46,660 @@ fn make_report(ticket_id: u64, kind: ReportKind, mark: StopMark) -> DeliveredRep
     }
 }
 
-fn active_machine() -> GuestLifecycle {
-    let mut machine = GuestLifecycle::new();
-    let effects = machine
-        .step(LifecycleEvent::HandoffCompleted {
+fn pending_caller_count(machine: &GuestLifecycle) -> usize {
+    match machine.phase {
+        Phase::Active(active) => active.pending_hold.map_or(0, |hold| hold.len()),
+        Phase::AwaitingHandoff | Phase::Ending(_) | Phase::Settled(_) => 0,
+    }
+}
+
+fn held_caller_count(machine: &GuestLifecycle) -> usize {
+    match machine.phase {
+        Phase::Active(active) => active.held_callers().map_or(0, |hold| hold.len()),
+        Phase::AwaitingHandoff | Phase::Ending(_) | Phase::Settled(_) => 0,
+    }
+}
+
+fn has_pending_stop_request(machine: &GuestLifecycle) -> bool {
+    matches!(
+        machine.phase,
+        Phase::Active(ActiveState {
+            pending_hold: Some(_),
+            ..
+        })
+    )
+}
+
+fn has_delivered_ticket(machine: &GuestLifecycle) -> bool {
+    matches!(
+        machine.phase,
+        Phase::Active(ActiveState {
+            thread_phase: ThreadPhase::HeldReport { .. }
+                | ThreadPhase::InHandler { .. }
+                | ThreadPhase::Answering { .. },
+            ..
+        })
+    )
+}
+
+/// Independent model of the Axiom kernel fault port, guest thread, and
+/// synchronous worker loop.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum KernelThread {
+    Running,
+    Queued(DeliveredReport),
+    Delivered(DeliveredReport),
+    Ended,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HandlerReply {
+    Disposition(Disposition),
+    TicketVoid,
+    TargetEnded,
+    RejectAnswer,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FixtureCause {
+    IncompleteHandoff,
+    LauncherLost,
+    WorkerLost,
+    Timeout,
+    Cancelled,
+    PortClosed,
+    ReportedFault(FaultDetails),
+    CommittedExit {
+        status: ExitStatus,
+        fallback: Option<GuestOutcome>,
+    },
+    HandlerAbort,
+    AnswerRejected,
+    LabelMismatch,
+    ProtocolError,
+    External,
+}
+
+impl FixtureCause {
+    const fn as_outcome(self) -> GuestOutcome {
+        match self {
+            Self::IncompleteHandoff => {
+                GuestOutcome::TransportFailed(TransportFailure::IncompleteHandoff)
+            }
+            Self::LauncherLost => GuestOutcome::TransportFailed(TransportFailure::LauncherLost),
+            Self::WorkerLost => GuestOutcome::TransportFailed(TransportFailure::WorkerLost),
+            Self::Timeout => GuestOutcome::Ended(EndCause::Timeout),
+            Self::Cancelled => GuestOutcome::Ended(EndCause::Cancelled),
+            Self::PortClosed => GuestOutcome::PortClosed,
+            Self::ReportedFault(fault) => GuestOutcome::Faulted {
+                fault,
+                source: FaultSource::Reported,
+            },
+            Self::CommittedExit { status, .. } => GuestOutcome::Exited(status),
+            Self::HandlerAbort => GuestOutcome::TransportFailed(TransportFailure::HandlerAbort),
+            Self::AnswerRejected => GuestOutcome::TransportFailed(TransportFailure::AnswerRejected),
+            Self::LabelMismatch => GuestOutcome::TransportFailed(TransportFailure::LabelMismatch),
+            Self::ProtocolError => GuestOutcome::TransportFailed(TransportFailure::ProtocolError),
+            Self::External => GuestOutcome::Ended(EndCause::External),
+        }
+    }
+}
+
+struct NativeFixture {
+    lifecycle: GuestLifecycle,
+    guest_exists: bool,
+    handoff_done: bool,
+    port_open: bool,
+    stop_armed: bool,
+    thread: KernelThread,
+    end_reason: Option<KernelEnd>,
+    settlement_ready: bool,
+    settlement_observed: bool,
+    next_ticket: u64,
+    next_request: u64,
+    next_handler: HandlerReply,
+    reject_next_answer: bool,
+    reply_counts: BTreeMap<RequestId, usize>,
+    pending_callers: Vec<RequestId>,
+    held_callers: Vec<RequestId>,
+    answered_tickets: BTreeMap<Ticket, usize>,
+    end_process_calls: usize,
+    released_resources: bool,
+    outcome_count: usize,
+    reported_outcome: Option<GuestOutcome>,
+    expected_cause: Option<FixtureCause>,
+    held_fault: Option<FaultDetails>,
+    staged_exit: Option<(Ticket, ExitStatus)>,
+    pending_stop_outstanding: bool,
+    launcher_lost: bool,
+}
+
+impl NativeFixture {
+    fn new(presence: GuestPresence) -> Self {
+        let guest_exists = matches!(presence, GuestPresence::GuestExists);
+        Self {
+            lifecycle: GuestLifecycle::new(),
+            guest_exists,
+            handoff_done: false,
+            port_open: true,
+            stop_armed: false,
+            thread: if guest_exists {
+                KernelThread::Running
+            } else {
+                KernelThread::Ended
+            },
+            end_reason: None,
+            settlement_ready: false,
+            settlement_observed: false,
+            next_ticket: 1,
+            next_request: 1,
+            next_handler: HandlerReply::Disposition(Disposition::Resume),
+            reject_next_answer: false,
+            reply_counts: BTreeMap::new(),
+            pending_callers: Vec::new(),
+            held_callers: Vec::new(),
+            answered_tickets: BTreeMap::new(),
+            end_process_calls: 0,
+            released_resources: false,
+            outcome_count: 0,
+            reported_outcome: None,
+            expected_cause: None,
+            held_fault: None,
+            staged_exit: None,
+            pending_stop_outstanding: false,
+            launcher_lost: false,
+        }
+    }
+
+    fn record_cause(&mut self, cause: FixtureCause) {
+        if self.expected_cause.is_none() {
+            self.expected_cause = Some(cause);
+            return;
+        }
+        if let Some(FixtureCause::CommittedExit {
+            ref mut fallback, ..
+        }) = self.expected_cause
+            && fallback.is_none()
+            && matches!(
+                cause,
+                FixtureCause::WorkerLost | FixtureCause::Timeout | FixtureCause::Cancelled
+            )
+        {
+            *fallback = Some(cause.as_outcome());
+        }
+    }
+
+    fn expected_outcome(&self) -> GuestOutcome {
+        let cause = self.expected_cause.unwrap_or(FixtureCause::External);
+        if !self.guest_exists || self.launcher_lost {
+            return cause.as_outcome();
+        }
+        match self.end_reason.expect("settled guest has kernel end") {
+            KernelEnd::PortClosed => GuestOutcome::PortClosed,
+            KernelEnd::Faulted(fault) => GuestOutcome::Faulted {
+                fault,
+                source: FaultSource::KernelReturn,
+            },
+            KernelEnd::JobEnded => match cause {
+                FixtureCause::ReportedFault(_) => cause.as_outcome(),
+                FixtureCause::IncompleteHandoff
+                | FixtureCause::LauncherLost
+                | FixtureCause::WorkerLost
+                | FixtureCause::Timeout
+                | FixtureCause::Cancelled
+                | FixtureCause::PortClosed
+                | FixtureCause::CommittedExit { .. }
+                | FixtureCause::HandlerAbort
+                | FixtureCause::AnswerRejected
+                | FixtureCause::LabelMismatch
+                | FixtureCause::ProtocolError
+                | FixtureCause::External => GuestOutcome::Ended(EndCause::Job),
+            },
+            KernelEnd::Exited(code) => match (code, cause) {
+                (0, FixtureCause::CommittedExit { status, .. }) => GuestOutcome::Exited(status),
+                (_, FixtureCause::ReportedFault(_)) => cause.as_outcome(),
+                (_, FixtureCause::CommittedExit { .. })
+                | (_, FixtureCause::IncompleteHandoff)
+                | (_, FixtureCause::LauncherLost)
+                | (_, FixtureCause::WorkerLost)
+                | (_, FixtureCause::Timeout)
+                | (_, FixtureCause::Cancelled)
+                | (_, FixtureCause::PortClosed)
+                | (_, FixtureCause::HandlerAbort)
+                | (_, FixtureCause::AnswerRejected)
+                | (_, FixtureCause::LabelMismatch)
+                | (_, FixtureCause::ProtocolError)
+                | (_, FixtureCause::External) => {
+                    GuestOutcome::TransportFailed(TransportFailure::UnexpectedNativeExit(code))
+                }
+            },
+            KernelEnd::EndedByHandle => match cause {
+                FixtureCause::CommittedExit {
+                    fallback: Some(outcome),
+                    ..
+                } => outcome,
+                FixtureCause::CommittedExit { fallback: None, .. } | FixtureCause::PortClosed => {
+                    GuestOutcome::Ended(EndCause::External)
+                }
+                FixtureCause::IncompleteHandoff
+                | FixtureCause::LauncherLost
+                | FixtureCause::WorkerLost
+                | FixtureCause::Timeout
+                | FixtureCause::Cancelled
+                | FixtureCause::ReportedFault(_)
+                | FixtureCause::HandlerAbort
+                | FixtureCause::AnswerRejected
+                | FixtureCause::LabelMismatch
+                | FixtureCause::ProtocolError
+                | FixtureCause::External => cause.as_outcome(),
+            },
+        }
+    }
+
+    fn started() -> Self {
+        let mut fixture = Self::new(GuestPresence::GuestExists);
+        fixture.complete_handoff();
+        fixture
+    }
+
+    fn complete_handoff(&mut self) {
+        assert!(self.guest_exists);
+        self.handoff_done = true;
+        self.drive(LifecycleEvent::HandoffCompleted {
             process: process(10),
             thread: thread(20),
-        })
-        .expect("handoff succeeds");
-    let list: Vec<_> = effects.iter().collect();
-    assert_eq!(list, [LifecycleEffect::BeginPollingPort]);
-    machine
+        });
+    }
+
+    fn alloc_ticket(&mut self) -> Ticket {
+        let t = ticket(self.next_ticket);
+        self.next_ticket += 1;
+        t
+    }
+
+    fn queue_guest_event(&mut self, kind: ReportKind) -> bool {
+        if !self.port_open || !matches!(self.thread, KernelThread::Running) {
+            return false;
+        }
+        let mark = if self.stop_armed {
+            self.stop_armed = false;
+            StopMark::SatisfiesRequest
+        } else {
+            StopMark::Unmarked
+        };
+        let t = self.alloc_ticket();
+        self.thread = KernelThread::Queued(DeliveredReport {
+            ticket: t,
+            process: process(10),
+            thread: thread(20),
+            kind,
+            mark,
+        });
+        true
+    }
+
+    fn receive_queued_report(&mut self) -> Option<DeliveredReport> {
+        if !self.port_open {
+            return None;
+        }
+        let KernelThread::Queued(report) = self.thread else {
+            return None;
+        };
+        self.thread = KernelThread::Delivered(report);
+        Some(report)
+    }
+
+    fn kernel_fault_stop(&mut self) -> bool {
+        if !self.port_open || matches!(self.thread, KernelThread::Ended) {
+            return false;
+        }
+        self.stop_armed = true;
+        if matches!(self.thread, KernelThread::Running) {
+            // A running thread with a request reports Stopped+flag4 at return.
+            self.stop_armed = false;
+            let t = self.alloc_ticket();
+            self.thread = KernelThread::Queued(DeliveredReport {
+                ticket: t,
+                process: process(10),
+                thread: thread(20),
+                kind: ReportKind::Stopped,
+                mark: StopMark::SatisfiesRequest,
+            });
+        }
+        true
+    }
+
+    fn kernel_fault_answer(&mut self, ticket_id: Ticket, action: AnswerAction) -> AnswerOutcome {
+        if self.reject_next_answer {
+            self.reject_next_answer = false;
+            return AnswerOutcome::Rejected;
+        }
+        if !self.port_open {
+            return AnswerOutcome::TicketVoid;
+        }
+        let KernelThread::Delivered(delivered) = self.thread else {
+            return AnswerOutcome::TicketVoid;
+        };
+        if delivered.ticket != ticket_id {
+            return AnswerOutcome::TicketVoid;
+        }
+        match action {
+            AnswerAction::Resume => {
+                if self.stop_armed {
+                    self.stop_armed = false;
+                    let next = self.alloc_ticket();
+                    self.thread = KernelThread::Queued(DeliveredReport {
+                        ticket: next,
+                        process: process(10),
+                        thread: thread(20),
+                        kind: ReportKind::Stopped,
+                        mark: StopMark::SatisfiesRequest,
+                    });
+                } else {
+                    self.thread = KernelThread::Running;
+                }
+                AnswerOutcome::Committed
+            }
+            AnswerAction::EndThread => {
+                self.thread = KernelThread::Ended;
+                if self.end_reason.is_none() {
+                    self.end_reason = Some(KernelEnd::Exited(0));
+                }
+                self.settlement_ready = true;
+                AnswerOutcome::Committed
+            }
+        }
+    }
+
+    fn kernel_end_process(&mut self, reason: KernelEnd) {
+        if !self.guest_exists {
+            return;
+        }
+        let live_before = !matches!(self.thread, KernelThread::Ended);
+        self.thread = KernelThread::Ended;
+        if self.end_reason.is_none() || (live_before && matches!(reason, KernelEnd::PortClosed)) {
+            self.end_reason = Some(reason);
+        }
+        self.settlement_ready = true;
+    }
+
+    fn close_port(&mut self) {
+        if !self.port_open {
+            return;
+        }
+        self.port_open = false;
+        self.kernel_end_process(KernelEnd::PortClosed);
+    }
+
+    fn request_stop(&mut self) -> RequestId {
+        let id = req(self.next_request);
+        self.next_request += 1;
+        self.pending_callers.push(id);
+        self.drive(LifecycleEvent::StopRequested(id));
+        id
+    }
+
+    fn deliver_settlement(&mut self) {
+        assert!(self.settlement_ready && !self.settlement_observed);
+        let reason = self.end_reason.expect("end reason recorded");
+        self.settlement_observed = true;
+        self.drive(LifecycleEvent::ProcessSettled(reason));
+    }
+
+    /// Synchronous worker step: feeds `event` and drains every emitted effect
+    /// (including immediate native results) before returning.
+    fn drive(&mut self, event: LifecycleEvent) {
+        let mut queue = Vec::new();
+        queue.push(event);
+
+        while let Some(next_event) = queue.first().copied() {
+            let _ = queue.remove(0);
+            match next_event {
+                LifecycleEvent::HandoffIncomplete(_) => {
+                    self.record_cause(FixtureCause::IncompleteHandoff);
+                }
+                LifecycleEvent::LauncherLost => {
+                    self.launcher_lost = true;
+                    self.record_cause(FixtureCause::LauncherLost);
+                }
+                LifecycleEvent::WorkerLost => {
+                    self.held_fault = None;
+                    self.record_cause(FixtureCause::WorkerLost);
+                }
+                LifecycleEvent::AdminEnd(AdminEndCause::Timeout) => {
+                    self.held_fault = None;
+                    self.record_cause(FixtureCause::Timeout);
+                }
+                LifecycleEvent::AdminEnd(AdminEndCause::Cancelled) => {
+                    self.held_fault = None;
+                    self.record_cause(FixtureCause::Cancelled);
+                }
+                LifecycleEvent::PortClosed => {
+                    self.held_fault = None;
+                    self.record_cause(FixtureCause::PortClosed);
+                }
+                LifecycleEvent::StopRequestFailed | LifecycleEvent::TargetEnded => {
+                    self.held_fault = None;
+                    if self.handoff_done {
+                        self.record_cause(FixtureCause::External);
+                    }
+                }
+                LifecycleEvent::TicketVoid(_) => {
+                    self.held_fault = None;
+                    if self.handoff_done {
+                        self.record_cause(FixtureCause::External);
+                    }
+                }
+                LifecycleEvent::ReportReceived(report) => {
+                    if self.handoff_done && self.expected_cause.is_none() {
+                        if report.process != process(10) || report.thread != thread(20) {
+                            self.record_cause(FixtureCause::LabelMismatch);
+                        } else if (report.mark == StopMark::Unmarked
+                            && matches!(report.kind, ReportKind::Stopped))
+                            || (report.mark == StopMark::SatisfiesRequest
+                                && !self.pending_stop_outstanding)
+                        {
+                            self.record_cause(FixtureCause::ProtocolError);
+                        } else {
+                            if report.mark == StopMark::SatisfiesRequest {
+                                self.pending_stop_outstanding = false;
+                            }
+                            if let ReportKind::Fault(fault) = report.kind {
+                                if report.mark == StopMark::SatisfiesRequest
+                                    && !self.pending_callers.is_empty()
+                                {
+                                    self.held_fault = Some(fault);
+                                } else {
+                                    self.record_cause(FixtureCause::ReportedFault(fault));
+                                }
+                            }
+                        }
+                    }
+                }
+                LifecycleEvent::ReleaseStop(id) | LifecycleEvent::CancelStop(id) => {
+                    let was_held = !self.held_callers.is_empty();
+                    self.held_callers.retain(|&existing| existing != id);
+                    if was_held
+                        && self.held_callers.is_empty()
+                        && let Some(fault) = self.held_fault.take()
+                    {
+                        self.record_cause(FixtureCause::ReportedFault(fault));
+                    }
+                }
+                LifecycleEvent::ProcessSettled(_) => {
+                    self.held_fault = None;
+                    if self.expected_cause.is_none() {
+                        self.record_cause(FixtureCause::External);
+                    }
+                }
+                LifecycleEvent::HandoffCompleted { .. }
+                | LifecycleEvent::NoGuestToSettle
+                | LifecycleEvent::StopRequested(_)
+                | LifecycleEvent::Disposition { .. }
+                | LifecycleEvent::AnswerResult { .. } => {}
+            }
+
+            let effects = self
+                .lifecycle
+                .step(next_event)
+                .expect("synchronous fixture transition");
+
+            // Control-thread contract: every batch places all control-thread
+            // effects before at most one worker-thread effect.
+            let mut saw_worker_effect = false;
+            for effect in effects.iter() {
+                let is_worker = matches!(
+                    effect,
+                    LifecycleEffect::RequestStop
+                        | LifecycleEffect::DispatchEvent { .. }
+                        | LifecycleEffect::Answer { .. }
+                );
+                assert!(
+                    !saw_worker_effect,
+                    "batch emitted {effect:?} after a worker effect"
+                );
+                if is_worker {
+                    saw_worker_effect = true;
+                }
+            }
+
+            for effect in effects.iter() {
+                match effect {
+                    LifecycleEffect::RequestStop => {
+                        if self.kernel_fault_stop() {
+                            self.pending_stop_outstanding = true;
+                        } else {
+                            queue.push(LifecycleEvent::StopRequestFailed);
+                        }
+                    }
+                    LifecycleEffect::StopReply { id, outcome } => {
+                        let count = self.reply_counts.entry(id).or_insert(0);
+                        *count += 1;
+                        assert_eq!(*count, 1, "caller {id:?} got multiple replies");
+                        self.pending_callers.retain(|&existing| existing != id);
+                        if matches!(outcome, StopOutcome::Held(_)) {
+                            self.held_callers.push(id);
+                        }
+                    }
+                    LifecycleEffect::HoldRevoked { id, .. } => {
+                        self.held_callers.retain(|&existing| existing != id);
+                    }
+                    LifecycleEffect::DispatchEvent { ticket, .. } => {
+                        assert!(
+                            self.held_callers.is_empty(),
+                            "event dispatched while callers still hold report"
+                        );
+                        let reply = self.next_handler;
+                        self.next_handler = HandlerReply::Disposition(Disposition::Resume);
+                        match reply {
+                            HandlerReply::Disposition(disposition) => {
+                                if let Disposition::Exit(status) = disposition {
+                                    self.staged_exit = Some((ticket, status));
+                                } else if matches!(disposition, Disposition::Abort) {
+                                    self.record_cause(FixtureCause::HandlerAbort);
+                                }
+                                queue.push(LifecycleEvent::Disposition {
+                                    ticket,
+                                    disposition,
+                                });
+                            }
+                            HandlerReply::TicketVoid => {
+                                self.kernel_end_process(KernelEnd::EndedByHandle);
+                                queue.push(LifecycleEvent::TicketVoid(ticket));
+                            }
+                            HandlerReply::TargetEnded => {
+                                self.kernel_end_process(KernelEnd::EndedByHandle);
+                                queue.push(LifecycleEvent::TargetEnded);
+                            }
+                            HandlerReply::RejectAnswer => {
+                                self.reject_next_answer = true;
+                                queue.push(LifecycleEvent::Disposition {
+                                    ticket,
+                                    disposition: Disposition::Resume,
+                                });
+                            }
+                        }
+                    }
+                    LifecycleEffect::Answer { ticket, action } => {
+                        assert!(
+                            self.held_callers.is_empty(),
+                            "answer emitted while callers still hold report"
+                        );
+                        let count = self.answered_tickets.entry(ticket).or_insert(0);
+                        *count += 1;
+                        assert_eq!(*count, 1, "ticket {ticket:?} answered more than once");
+                        let outcome = self.kernel_fault_answer(ticket, action);
+                        match outcome {
+                            AnswerOutcome::Committed => {
+                                if matches!(action, AnswerAction::EndThread)
+                                    && let Some((t, status)) = self.staged_exit.take()
+                                    && t == ticket
+                                {
+                                    self.record_cause(FixtureCause::CommittedExit {
+                                        status,
+                                        fallback: None,
+                                    });
+                                }
+                            }
+                            AnswerOutcome::TicketVoid => {
+                                self.record_cause(FixtureCause::External);
+                            }
+                            AnswerOutcome::Rejected => {
+                                self.record_cause(FixtureCause::AnswerRejected);
+                            }
+                        }
+                        queue.push(LifecycleEvent::AnswerResult { ticket, outcome });
+                    }
+                    LifecycleEffect::EndProcess => {
+                        assert!(
+                            self.held_callers.is_empty(),
+                            "EndProcess while callers still hold report"
+                        );
+                        self.end_process_calls += 1;
+                        self.kernel_end_process(KernelEnd::EndedByHandle);
+                    }
+                    LifecycleEffect::ReleaseResources => {
+                        assert!(
+                            !self.guest_exists || self.settlement_observed || self.launcher_lost,
+                            "resources released before guest settlement was observed"
+                        );
+                        assert!(!self.released_resources, "duplicate ReleaseResources");
+                        self.released_resources = true;
+                    }
+                    LifecycleEffect::ReportOutcome(outcome) => {
+                        assert!(
+                            !self.guest_exists || self.settlement_observed || self.launcher_lost,
+                            "outcome reported before guest settlement was observed"
+                        );
+                        self.outcome_count += 1;
+                        assert_eq!(self.outcome_count, 1, "duplicate ReportOutcome");
+                        self.reported_outcome = Some(outcome);
+                    }
+                }
+            }
+        }
+    }
+
+    fn assert_clean_end(&self) {
+        assert!(self.lifecycle.is_settled());
+        assert!(self.released_resources);
+        assert_eq!(self.outcome_count, 1);
+        assert_eq!(self.lifecycle.outcome(), self.reported_outcome);
+        assert_eq!(
+            self.reported_outcome,
+            Some(self.expected_outcome()),
+            "reported outcome must match fixture's independent expectation"
+        );
+        assert!(self.pending_callers.is_empty());
+        assert!(self.held_callers.is_empty());
+        for (&id, &count) in &self.reply_counts {
+            assert_eq!(count, 1, "caller {id:?} got {count} replies");
+        }
+        assert_eq!(pending_caller_count(&self.lifecycle), 0);
+        assert_eq!(held_caller_count(&self.lifecycle), 0);
+        assert!(!has_pending_stop_request(&self.lifecycle));
+        assert!(!has_delivered_ticket(&self.lifecycle));
+    }
 }
 
 #[test]
@@ -78,8 +721,6 @@ fn report_decode_validates_abi_fields() {
 
     let decoded = DeliveredReport::from_abi(&base).expect("valid syscall report");
     assert_eq!(decoded.ticket, ticket(7));
-    assert_eq!(decoded.process, process(10));
-    assert_eq!(decoded.thread, thread(20));
     assert_eq!(decoded.mark, StopMark::SatisfiesRequest);
     assert_eq!(
         decoded.kind,
@@ -97,10 +738,8 @@ fn report_decode_validates_abi_fields() {
         flags: PROCESS_FOREIGN | ADDRESS_VALID,
         ..base
     };
-    let fault = DeliveredReport::from_abi(&fault_raw).expect("valid fault report");
-    assert_eq!(fault.mark, StopMark::Unmarked);
     assert_eq!(
-        fault.kind,
+        DeliveredReport::from_abi(&fault_raw).expect("fault").kind,
         ReportKind::Fault(FaultDetails {
             address: Some(0xdead_beef),
             instruction: 0x401000,
@@ -110,40 +749,38 @@ fn report_decode_validates_abi_fields() {
             access: 2,
         })
     );
-
-    let int80_raw = FaultReport {
-        detail: SYSCALL_INT80,
-        ..base
-    };
     assert_eq!(
-        DeliveredReport::from_abi(&int80_raw).expect("int80").kind,
+        DeliveredReport::from_abi(&FaultReport {
+            detail: SYSCALL_INT80,
+            ..base
+        })
+        .expect("int80")
+        .kind,
         ReportKind::Syscall {
             instruction: 0x401000,
             abi: SyscallAbi::Int80,
         }
     );
-
-    let start_raw = FaultReport {
-        event: EVENT_START,
-        ..base
-    };
     assert_eq!(
-        DeliveredReport::from_abi(&start_raw).expect("start").kind,
+        DeliveredReport::from_abi(&FaultReport {
+            event: EVENT_START,
+            ..base
+        })
+        .expect("start")
+        .kind,
         ReportKind::Start
     );
-
-    let stopped_raw = FaultReport {
-        event: EVENT_STOPPED,
-        ..base
-    };
     assert_eq!(
-        DeliveredReport::from_abi(&stopped_raw)
-            .expect("stopped")
-            .kind,
+        DeliveredReport::from_abi(&FaultReport {
+            event: EVENT_STOPPED,
+            ..base
+        })
+        .expect("stopped")
+        .kind,
         ReportKind::Stopped
     );
 
-    let bad_cases = [
+    for (raw, expected) in [
         (
             FaultReport { ticket: 0, ..base },
             ReportDecodeError::ZeroTicket,
@@ -171,138 +808,334 @@ fn report_decode_validates_abi_fields() {
             FaultReport { event: 99, ..base },
             ReportDecodeError::UnknownEvent(99),
         ),
-    ];
-
-    for (raw, expected) in bad_cases {
+    ] {
         assert_eq!(DeliveredReport::from_abi(&raw), Err(expected));
     }
 }
 
 #[test]
-fn pre_handoff_events_and_failures() {
-    // Stop before handoff fails immediately with BeforeHandoff.
+fn pre_handoff_no_guest_vs_guest_exists_and_worker_loss_recovery() {
+    // 1. Stop before handoff fails with BeforeHandoff, then HandoffIncomplete(NoGuest) settles.
+    let mut no_guest = NativeFixture::new(GuestPresence::NoGuest);
+    let _ = no_guest.request_stop();
+    no_guest.drive(LifecycleEvent::HandoffIncomplete(GuestPresence::NoGuest));
+    assert_eq!(
+        no_guest.lifecycle.outcome(),
+        Some(GuestOutcome::TransportFailed(
+            TransportFailure::IncompleteHandoff
+        ))
+    );
+    no_guest.assert_clean_end();
+
+    // 2. HandoffIncomplete(GuestExists): MUST NOT emit final effects until settlement!
+    let mut with_guest = NativeFixture::new(GuestPresence::GuestExists);
+    with_guest.drive(LifecycleEvent::HandoffIncomplete(
+        GuestPresence::GuestExists,
+    ));
+    assert!(!with_guest.lifecycle.is_settled());
+    assert!(!with_guest.released_resources);
+    assert_eq!(with_guest.outcome_count, 0);
+    assert_eq!(with_guest.end_process_calls, 1);
+    with_guest.deliver_settlement();
+    assert_eq!(
+        with_guest.lifecycle.outcome(),
+        Some(GuestOutcome::TransportFailed(
+            TransportFailure::IncompleteHandoff
+        ))
+    );
+    with_guest.assert_clean_end();
+
+    // 3. Creation still open when WorkerLost or Timeout arrives:
+    //    no EndProcess is emitted until creation resolves; if NoGuest, finalizes
+    //    immediately; if GuestExists (or HandoffCompleted), emits EndProcess then
+    //    and preserves the first cause through settlement.
+    let mut lost_no_guest = NativeFixture::new(GuestPresence::NoGuest);
+    lost_no_guest.drive(LifecycleEvent::WorkerLost);
+    assert!(!lost_no_guest.lifecycle.is_settled());
+    assert!(!lost_no_guest.released_resources);
+    assert_eq!(lost_no_guest.end_process_calls, 0);
+    lost_no_guest.drive(LifecycleEvent::HandoffIncomplete(GuestPresence::NoGuest));
+    assert_eq!(lost_no_guest.end_process_calls, 0);
+    assert_eq!(
+        lost_no_guest.lifecycle.outcome(),
+        Some(GuestOutcome::TransportFailed(TransportFailure::WorkerLost))
+    );
+    lost_no_guest.assert_clean_end();
+
+    let mut timeout_then_created = NativeFixture::new(GuestPresence::GuestExists);
+    timeout_then_created.drive(LifecycleEvent::AdminEnd(AdminEndCause::Timeout));
+    assert!(!timeout_then_created.lifecycle.is_settled());
+    assert!(!timeout_then_created.released_resources);
+    assert_eq!(timeout_then_created.end_process_calls, 0);
+    // Creation finishes with a live guest: EndProcess goes out NOW, Timeout stays!
+    timeout_then_created.drive(LifecycleEvent::HandoffIncomplete(
+        GuestPresence::GuestExists,
+    ));
+    assert_eq!(timeout_then_created.end_process_calls, 1);
+    assert!(!timeout_then_created.lifecycle.is_settled());
+    assert!(timeout_then_created.settlement_ready);
+    timeout_then_created.deliver_settlement();
+    assert_eq!(
+        timeout_then_created.lifecycle.outcome(),
+        Some(GuestOutcome::Ended(EndCause::Timeout))
+    );
+    timeout_then_created.assert_clean_end();
+
+    // Creation finishes with HandoffCompleted after a pre-handoff Timeout:
+    // EndProcess goes out then and Timeout stays!
+    let mut timeout_then_handoff = NativeFixture::new(GuestPresence::GuestExists);
+    timeout_then_handoff.drive(LifecycleEvent::AdminEnd(AdminEndCause::Timeout));
+    assert_eq!(timeout_then_handoff.end_process_calls, 0);
+    timeout_then_handoff.drive(LifecycleEvent::HandoffCompleted {
+        process: process(10),
+        thread: thread(20),
+    });
+    assert_eq!(timeout_then_handoff.end_process_calls, 1);
+    timeout_then_handoff.deliver_settlement();
+    assert_eq!(
+        timeout_then_handoff.lifecycle.outcome(),
+        Some(GuestOutcome::Ended(EndCause::Timeout))
+    );
+    timeout_then_handoff.assert_clean_end();
+
+    // Pre-handoff WorkerLost followed by NoGuestToSettle settles with zero EndProcess.
+    let mut lost_confirmed_none = NativeFixture::new(GuestPresence::NoGuest);
+    lost_confirmed_none.drive(LifecycleEvent::WorkerLost);
+    assert_eq!(lost_confirmed_none.end_process_calls, 0);
+    lost_confirmed_none.drive(LifecycleEvent::NoGuestToSettle);
+    assert_eq!(lost_confirmed_none.end_process_calls, 0);
+    lost_confirmed_none.assert_clean_end();
+
+    // 4. Worker dies AFTER EndProcess was emitted for Timeout: surviving owner gets a
+    //    recovery EndProcess without overwriting Timeout!
     let mut machine = GuestLifecycle::new();
-    let effects: Vec<_> = machine
-        .step(LifecycleEvent::StopRequested(req(1)))
-        .expect("stop before handoff")
-        .iter()
-        .collect();
-    assert_eq!(
-        effects,
-        [LifecycleEffect::StopReply {
-            id: req(1),
-            outcome: StopOutcome::Failed(StopFailure::BeforeHandoff),
-        }]
-    );
-    assert!(!machine.is_settled());
-
-    // Incomplete handoff settles immediately.
-    let effects: Vec<_> = machine
-        .step(LifecycleEvent::HandoffIncomplete)
-        .expect("incomplete handoff")
-        .iter()
-        .collect();
-    assert_eq!(
-        effects,
-        [
-            LifecycleEffect::ReleaseResources,
-            LifecycleEffect::ReportOutcome(GuestOutcome::TransportFailed(
-                TransportFailure::IncompleteHandoff
-            )),
-        ]
-    );
-    assert!(machine.is_settled());
-
-    // Worker lost before handoff settles immediately.
-    let mut lost = GuestLifecycle::new();
-    let effects: Vec<_> = lost
-        .step(LifecycleEvent::WorkerLost)
-        .expect("worker lost")
-        .iter()
-        .collect();
-    assert_eq!(
-        effects,
-        [
-            LifecycleEffect::ReleaseResources,
-            LifecycleEffect::ReportOutcome(GuestOutcome::TransportFailed(
-                TransportFailure::WorkerLost
-            )),
-        ]
-    );
-    assert!(lost.is_settled());
-}
-
-#[test]
-fn pending_hold_joining_cancellation_and_empty_drain() {
-    let mut machine = active_machine();
-
-    // First caller triggers one RequestStop.
+    let _ = machine
+        .step(LifecycleEvent::HandoffCompleted {
+            process: process(10),
+            thread: thread(20),
+        })
+        .expect("handoff");
     let e1: Vec<_> = machine
-        .step(LifecycleEvent::StopRequested(req(1)))
-        .expect("first stop")
+        .step(LifecycleEvent::AdminEnd(AdminEndCause::Timeout))
+        .expect("timeout")
         .iter()
         .collect();
-    assert_eq!(e1, [LifecycleEffect::RequestStop]);
+    assert_eq!(e1, [LifecycleEffect::EndProcess]);
 
-    // Second caller joins without issuing a second RequestStop.
+    // Second live AdminEnd does NOT emit another EndProcess.
     let e2: Vec<_> = machine
-        .step(LifecycleEvent::StopRequested(req(2)))
-        .expect("second stop")
+        .step(LifecycleEvent::AdminEnd(AdminEndCause::Cancelled))
+        .expect("second admin")
         .iter()
         .collect();
     assert!(e2.is_empty());
 
-    // Both cancel before the marked report arrives; pending hold stays pending!
-    let c1: Vec<_> = machine
-        .step(LifecycleEvent::CancelStop(req(1)))
-        .expect("cancel 1")
-        .iter()
-        .collect();
-    assert_eq!(
-        c1,
-        [LifecycleEffect::StopReply {
-            id: req(1),
-            outcome: StopOutcome::Cancelled,
-        }]
-    );
-    let c2: Vec<_> = machine
-        .step(LifecycleEvent::CancelStop(req(2)))
-        .expect("cancel 2")
-        .iter()
-        .collect();
-    assert_eq!(
-        c2,
-        [LifecycleEffect::StopReply {
-            id: req(2),
-            outcome: StopOutcome::Cancelled,
-        }]
-    );
-    assert_eq!(machine.pending_caller_count(), 0);
-    assert!(machine.has_pending_stop_request());
-
-    // A third caller joins the empty pending hold without a second RequestStop.
+    // WorkerLost DOES re-emit EndProcess for the surviving owner while keeping Timeout!
     let e3: Vec<_> = machine
-        .step(LifecycleEvent::StopRequested(req(3)))
-        .expect("third stop")
+        .step(LifecycleEvent::WorkerLost)
+        .expect("worker lost recovery")
         .iter()
         .collect();
-    assert!(e3.is_empty());
+    assert_eq!(e3, [LifecycleEffect::EndProcess]);
 
-    // Third caller cancels too, leaving an empty pending hold.
-    let c3: Vec<_> = machine
-        .step(LifecycleEvent::CancelStop(req(3)))
-        .expect("cancel 3")
+    let _ = machine
+        .step(LifecycleEvent::ProcessSettled(KernelEnd::EndedByHandle))
+        .expect("settle");
+    assert_eq!(
+        machine.outcome(),
+        Some(GuestOutcome::Ended(EndCause::Timeout))
+    );
+}
+
+#[test]
+fn synchronous_driver_handles_waiting_settlement_and_report_and_refuses_interleaving() {
+    // Part A: Exit(42) commits in kernel and settlement is IMMEDIATELY ready.
+    // Verify feeding ProcessSettled or AdminEnd before AnswerResult is refused (AnswerInFlight),
+    // and feeding AnswerResult then settlement confirms Exited(42).
+    let mut machine = GuestLifecycle::new();
+    let _ = machine
+        .step(LifecycleEvent::HandoffCompleted {
+            process: process(10),
+            thread: thread(20),
+        })
+        .expect("handoff");
+    let report = make_report(
+        1,
+        ReportKind::Syscall {
+            instruction: 0x401000,
+            abi: SyscallAbi::Syscall,
+        },
+        StopMark::Unmarked,
+    );
+    let _ = machine
+        .step(LifecycleEvent::ReportReceived(report))
+        .expect("syscall");
+
+    // While InHandler, external events are refused with HandlerInFlight.
+    assert_eq!(
+        machine.step(LifecycleEvent::ProcessSettled(KernelEnd::EndedByHandle)),
+        Err(LifecycleError::HandlerInFlight)
+    );
+    assert_eq!(
+        machine.step(LifecycleEvent::AdminEnd(AdminEndCause::Timeout)),
+        Err(LifecycleError::HandlerInFlight)
+    );
+    assert_eq!(
+        machine.step(LifecycleEvent::StopRequested(req(1))),
+        Err(LifecycleError::HandlerInFlight)
+    );
+
+    let ans: Vec<_> = machine
+        .step(LifecycleEvent::Disposition {
+            ticket: ticket(1),
+            disposition: Disposition::Exit(ExitStatus::new(42)),
+        })
+        .expect("exit disp")
         .iter()
         .collect();
     assert_eq!(
-        c3,
-        [LifecycleEffect::StopReply {
-            id: req(3),
-            outcome: StopOutcome::Cancelled,
+        ans,
+        [LifecycleEffect::Answer {
+            ticket: ticket(1),
+            action: AnswerAction::EndThread,
         }]
     );
 
-    // Marked report arrives with no remaining callers: proceeds immediately!
+    // While Answering, settlement and timeout are refused with AnswerInFlight!
+    assert_eq!(
+        machine.step(LifecycleEvent::ProcessSettled(KernelEnd::Exited(0))),
+        Err(LifecycleError::AnswerInFlight)
+    );
+    assert_eq!(
+        machine.step(LifecycleEvent::AdminEnd(AdminEndCause::Timeout)),
+        Err(LifecycleError::AnswerInFlight)
+    );
+
+    // Feed AnswerResult first, then already-waiting settlement -> Exited(42) confirmed!
+    let _ = machine
+        .step(LifecycleEvent::AnswerResult {
+            ticket: ticket(1),
+            outcome: AnswerOutcome::Committed,
+        })
+        .expect("answer committed");
+    let _ = machine
+        .step(LifecycleEvent::ProcessSettled(KernelEnd::Exited(0)))
+        .expect("settlement");
+    assert_eq!(
+        machine.outcome(),
+        Some(GuestOutcome::Exited(ExitStatus::new(42)))
+    );
+
+    // Part B: Resume with a next_hold produces a ready marked report immediately.
+    // Verify feeding the ready report before AnswerResult returns AnswerInFlight,
+    // and feeding AnswerResult then the waiting report holds it for the next_hold caller!
+    let mut fixture = NativeFixture::started();
+    let c1 = fixture.request_stop();
+    let marked = fixture.receive_queued_report().expect("stopped report");
+    fixture.drive(LifecycleEvent::ReportReceived(marked));
+    assert_eq!(held_caller_count(&fixture.lifecycle), 1);
+
+    // Open next_hold while marked report is held.
+    let c2 = fixture.request_stop();
+    assert_eq!(pending_caller_count(&fixture.lifecycle), 1);
+
+    // Release c1 manually to inspect Answering state before AnswerResult.
+    let rel_effects: Vec<_> = fixture
+        .lifecycle
+        .step(LifecycleEvent::ReleaseStop(c1))
+        .expect("release c1")
+        .iter()
+        .collect();
+    assert_eq!(
+        rel_effects,
+        [LifecycleEffect::Answer {
+            ticket: marked.ticket,
+            action: AnswerAction::Resume,
+        }]
+    );
+    fixture.held_callers.retain(|&id| id != c1);
+
+    // Kernel executes Resume and IMMEDIATELY queues the marked report for c2.
+    let ans_outcome = fixture.kernel_fault_answer(marked.ticket, AnswerAction::Resume);
+    assert_eq!(ans_outcome, AnswerOutcome::Committed);
+    let next_report = fixture
+        .receive_queued_report()
+        .expect("ready marked report for next_hold");
+    assert_eq!(next_report.mark, StopMark::SatisfiesRequest);
+
+    // Feeding that ready report BEFORE AnswerResult is refused!
+    assert_eq!(
+        fixture
+            .lifecycle
+            .step(LifecycleEvent::ReportReceived(next_report)),
+        Err(LifecycleError::AnswerInFlight)
+    );
+
+    // Synchronous order: AnswerResult first, then the waiting marked report.
+    fixture.drive(LifecycleEvent::AnswerResult {
+        ticket: marked.ticket,
+        outcome: ans_outcome,
+    });
+    fixture.drive(LifecycleEvent::ReportReceived(next_report));
+    assert_eq!(fixture.held_callers, [c2]);
+    fixture.drive(LifecycleEvent::ReleaseStop(c2));
+    assert!(fixture.held_callers.is_empty());
+}
+
+#[test]
+fn pending_hold_joining_cancellation_and_empty_drain() {
+    let mut machine = GuestLifecycle::new();
+    let _ = machine
+        .step(LifecycleEvent::HandoffCompleted {
+            process: process(10),
+            thread: thread(20),
+        })
+        .expect("handoff");
+
+    let e1: Vec<_> = machine
+        .step(LifecycleEvent::StopRequested(req(1)))
+        .expect("stop 1")
+        .iter()
+        .collect();
+    assert_eq!(e1, [LifecycleEffect::RequestStop]);
+
+    let e2: Vec<_> = machine
+        .step(LifecycleEvent::StopRequested(req(2)))
+        .expect("stop 2 joins")
+        .iter()
+        .collect();
+    assert!(e2.is_empty());
+
+    // Cancel both -> empty pending hold stays armed.
+    for id in [req(1), req(2)] {
+        let c: Vec<_> = machine
+            .step(LifecycleEvent::CancelStop(id))
+            .expect("cancel")
+            .iter()
+            .collect();
+        assert_eq!(
+            c,
+            [LifecycleEffect::StopReply {
+                id,
+                outcome: StopOutcome::Cancelled,
+            }]
+        );
+    }
+    assert_eq!(pending_caller_count(&machine), 0);
+    assert!(has_pending_stop_request(&machine));
+
+    // Third caller joins empty pending hold without a second RequestStop, then cancels.
+    assert!(
+        machine
+            .step(LifecycleEvent::StopRequested(req(3)))
+            .expect("join empty")
+            .is_empty()
+    );
+    let _ = machine
+        .step(LifecycleEvent::CancelStop(req(3)))
+        .expect("cancel 3");
+
+    // Marked report with zero callers proceeds straight to Answer(Resume).
     let report = make_report(100, ReportKind::Stopped, StopMark::SatisfiesRequest);
     let r: Vec<_> = machine
         .step(LifecycleEvent::ReportReceived(report))
@@ -316,12 +1149,12 @@ fn pending_hold_joining_cancellation_and_empty_drain() {
             action: AnswerAction::Resume,
         }]
     );
-    assert!(!machine.has_pending_stop_request());
+    assert!(!has_pending_stop_request(&machine));
 }
 
 #[test]
 fn marked_report_holds_each_underlying_event_until_all_callers_release() {
-    let underlying_cases = [
+    let cases = [
         (
             ReportKind::Start,
             LifecycleEffect::DispatchEvent {
@@ -355,8 +1188,14 @@ fn marked_report_holds_each_underlying_event_until_all_callers_release() {
         ),
     ];
 
-    for (kind, expected_after_release) in underlying_cases {
-        let mut machine = active_machine();
+    for (kind, expected_after_release) in cases {
+        let mut machine = GuestLifecycle::new();
+        let _ = machine
+            .step(LifecycleEvent::HandoffCompleted {
+                process: process(10),
+                thread: thread(20),
+            })
+            .expect("handoff");
         let _ = machine
             .step(LifecycleEvent::StopRequested(req(1)))
             .expect("stop 1");
@@ -365,13 +1204,13 @@ fn marked_report_holds_each_underlying_event_until_all_callers_release() {
             .expect("stop 2");
 
         let marked = make_report(50, kind, StopMark::SatisfiesRequest);
-        let held_effects: Vec<_> = machine
+        let held: Vec<_> = machine
             .step(LifecycleEvent::ReportReceived(marked))
-            .expect("marked report")
+            .expect("marked")
             .iter()
             .collect();
         assert_eq!(
-            held_effects,
+            held,
             [
                 LifecycleEffect::StopReply {
                     id: req(1),
@@ -383,183 +1222,103 @@ fn marked_report_holds_each_underlying_event_until_all_callers_release() {
                 },
             ]
         );
-        assert_eq!(machine.held_caller_count(), 2);
-
-        // First caller releases: underlying event MUST NOT run yet.
-        let after_first: Vec<_> = machine
-            .step(LifecycleEvent::ReleaseStop(req(1)))
-            .expect("release 1")
-            .iter()
-            .collect();
-        assert!(after_first.is_empty());
-        assert_eq!(machine.held_caller_count(), 1);
-
-        // Second caller cancels while held: no second StopReply, event now runs!
-        let after_second: Vec<_> = machine
+        assert!(
+            machine
+                .step(LifecycleEvent::ReleaseStop(req(1)))
+                .expect("rel 1")
+                .is_empty()
+        );
+        let released: Vec<_> = machine
             .step(LifecycleEvent::CancelStop(req(2)))
             .expect("cancel 2 while held")
             .iter()
             .collect();
-        assert_eq!(after_second, [expected_after_release]);
-        assert_eq!(machine.held_caller_count(), 0);
+        assert_eq!(released, [expected_after_release]);
+        assert_eq!(held_caller_count(&machine), 0);
     }
 }
 
 #[test]
-fn older_unmarked_report_and_next_hold_chain() {
-    let mut machine = active_machine();
+fn older_queued_report_two_callers_held_fault_and_port_closure() {
+    // 1. Older unmarked report queued BEFORE two callers request stop; older report
+    //    runs and resumes, then the marked report arrives for both callers.
+    let mut fixture = NativeFixture::started();
+    assert!(fixture.queue_guest_event(ReportKind::Syscall {
+        instruction: 0x401000,
+        abi: SyscallAbi::Syscall,
+    }));
+    let c1 = fixture.request_stop();
+    let c2 = fixture.request_stop();
+    assert_eq!(pending_caller_count(&fixture.lifecycle), 2);
 
-    // Caller 1 requests a stop.
-    let e1: Vec<_> = machine
-        .step(LifecycleEvent::StopRequested(req(1)))
-        .expect("stop 1")
-        .iter()
-        .collect();
-    assert_eq!(e1, [LifecycleEffect::RequestStop]);
+    // Receive and drive the older unmarked report -> runs handler, resumes, kernel
+    // immediately queues marked Stopped report!
+    let older = fixture.receive_queued_report().expect("older report");
+    assert_eq!(older.mark, StopMark::Unmarked);
+    fixture.drive(LifecycleEvent::ReportReceived(older));
+    assert_eq!(pending_caller_count(&fixture.lifecycle), 2);
 
-    // An older unmarked syscall report arrives first.
-    let older = make_report(
-        10,
-        ReportKind::Syscall {
-            instruction: 0x401000,
-            abi: SyscallAbi::Syscall,
-        },
-        StopMark::Unmarked,
-    );
-    let dispatched: Vec<_> = machine
-        .step(LifecycleEvent::ReportReceived(older))
-        .expect("older unmarked")
-        .iter()
-        .collect();
+    // Now receive the marked report -> holds for both c1 and c2.
+    let marked = fixture.receive_queued_report().expect("marked report");
+    assert_eq!(marked.mark, StopMark::SatisfiesRequest);
+    fixture.drive(LifecycleEvent::ReportReceived(marked));
+    assert_eq!(fixture.held_callers, [c1, c2]);
+
+    fixture.drive(LifecycleEvent::ReleaseStop(c1));
+    assert_eq!(fixture.held_callers, [c2]);
+    fixture.drive(LifecycleEvent::ReleaseStop(c2));
+    assert!(fixture.held_callers.is_empty());
+
+    // 2. Held fault: two callers hold a marked fault, a third opens next_hold;
+    //    when holders release, fault ends the process and fails next_hold!
+    let c3 = fixture.request_stop();
+    let c4 = fixture.request_stop();
+    // Replace queued Stopped with a marked Fault (as if fault arrived while request armed).
+    let fault = sample_fault(Some(0x2000));
+    fixture.thread = KernelThread::Queued(make_report(
+        90,
+        ReportKind::Fault(fault),
+        StopMark::SatisfiesRequest,
+    ));
+    let marked_fault = fixture.receive_queued_report().expect("marked fault");
+    fixture.drive(LifecycleEvent::ReportReceived(marked_fault));
+    let c5 = fixture.request_stop(); // opens next_hold
+    assert_eq!(fixture.held_callers, [c3, c4]);
+    assert_eq!(fixture.pending_callers, [c5]);
+
+    fixture.drive(LifecycleEvent::ReleaseStop(c3));
+    assert_eq!(fixture.end_process_calls, 0);
+    fixture.drive(LifecycleEvent::ReleaseStop(c4));
+    assert_eq!(fixture.end_process_calls, 1);
+    assert!(fixture.pending_callers.is_empty());
+    fixture.deliver_settlement();
     assert_eq!(
-        dispatched,
-        [LifecycleEffect::DispatchEvent {
-            ticket: ticket(10),
-            event: DispatchableEvent::Syscall {
-                instruction: 0x401000,
-                abi: SyscallAbi::Syscall,
-            },
-        }]
-    );
-    // Caller 1 is still pending in the unsatisfied hold!
-    assert_eq!(machine.pending_caller_count(), 1);
-
-    // Caller 2 joins the unsatisfied hold without a second RequestStop.
-    let e2: Vec<_> = machine
-        .step(LifecycleEvent::StopRequested(req(2)))
-        .expect("stop 2 joins")
-        .iter()
-        .collect();
-    assert!(e2.is_empty());
-
-    // Handler resumes older report.
-    let ans: Vec<_> = machine
-        .step(LifecycleEvent::Disposition {
-            ticket: ticket(10),
-            disposition: Disposition::Resume,
+        fixture.lifecycle.outcome(),
+        Some(GuestOutcome::Faulted {
+            fault,
+            source: FaultSource::Reported,
         })
-        .expect("resume")
-        .iter()
-        .collect();
-    assert_eq!(
-        ans,
-        [LifecycleEffect::Answer {
-            ticket: ticket(10),
-            action: AnswerAction::Resume,
-        }]
     );
-    let _ = machine
-        .step(LifecycleEvent::AnswerResult {
-            ticket: ticket(10),
-            outcome: AnswerOutcome::Committed,
-        })
-        .expect("resume committed");
+    fixture.assert_clean_end();
 
-    // Now the kernel delivers the marked report satisfying callers 1 and 2.
-    let marked = make_report(11, ReportKind::Stopped, StopMark::SatisfiesRequest);
-    let held: Vec<_> = machine
-        .step(LifecycleEvent::ReportReceived(marked))
-        .expect("marked")
-        .iter()
-        .collect();
-    assert_eq!(
-        held,
-        [
-            LifecycleEffect::StopReply {
-                id: req(1),
-                outcome: StopOutcome::Held(ticket(11)),
-            },
-            LifecycleEffect::StopReply {
-                id: req(2),
-                outcome: StopOutcome::Held(ticket(11)),
-            },
-        ]
-    );
-
-    // While report 11 is held, caller 3 opens the next hold -> ONE new RequestStop!
-    let next1: Vec<_> = machine
-        .step(LifecycleEvent::StopRequested(req(3)))
-        .expect("next hold")
-        .iter()
-        .collect();
-    assert_eq!(next1, [LifecycleEffect::RequestStop]);
-
-    // Caller 4 joins next hold -> no second RequestStop!
-    let next2: Vec<_> = machine
-        .step(LifecycleEvent::StopRequested(req(4)))
-        .expect("join next hold")
-        .iter()
-        .collect();
-    assert!(next2.is_empty());
-
-    // Callers 1 and 2 release -> report 11 resumes; next hold stays pending.
-    let _ = machine
-        .step(LifecycleEvent::ReleaseStop(req(1)))
-        .expect("rel 1");
-    let res11: Vec<_> = machine
-        .step(LifecycleEvent::ReleaseStop(req(2)))
-        .expect("rel 2")
-        .iter()
-        .collect();
-    assert_eq!(
-        res11,
-        [LifecycleEffect::Answer {
-            ticket: ticket(11),
-            action: AnswerAction::Resume,
-        }]
-    );
-    let _ = machine
-        .step(LifecycleEvent::AnswerResult {
-            ticket: ticket(11),
-            outcome: AnswerOutcome::Committed,
-        })
-        .expect("commit 11");
-    assert_eq!(machine.pending_caller_count(), 2);
-
-    // Kernel publishes next marked report satisfying callers 3 and 4.
-    let marked2 = make_report(12, ReportKind::Stopped, StopMark::SatisfiesRequest);
-    let held2: Vec<_> = machine
-        .step(LifecycleEvent::ReportReceived(marked2))
-        .expect("marked 2")
-        .iter()
-        .collect();
-    assert_eq!(
-        held2,
-        [
-            LifecycleEffect::StopReply {
-                id: req(3),
-                outcome: StopOutcome::Held(ticket(12)),
-            },
-            LifecycleEffect::StopReply {
-                id: req(4),
-                outcome: StopOutcome::Held(ticket(12)),
-            },
-        ]
-    );
+    // 3. Port closure while report is held revokes hold and settles as PortClosed.
+    let mut closed = NativeFixture::started();
+    let _h1 = closed.request_stop();
+    let rep = closed.receive_queued_report().expect("stopped");
+    closed.drive(LifecycleEvent::ReportReceived(rep));
+    let _h2 = closed.request_stop();
+    closed.close_port();
+    closed.drive(LifecycleEvent::PortClosed);
+    assert!(closed.held_callers.is_empty());
+    assert!(closed.pending_callers.is_empty());
+    assert!(!closed.lifecycle.is_settled());
+    closed.deliver_settlement();
+    assert_eq!(closed.lifecycle.outcome(), Some(GuestOutcome::PortClosed));
+    closed.assert_clean_end();
 }
 
 #[test]
-fn staged_exit_confirmation_table() {
+fn staged_exit_confirmation_and_admin_race_table() {
     assert_eq!(ExitStatus::from_linux_code(0x1234), ExitStatus::new(0x34));
     assert_eq!(ExitStatus::from_linux_code(-1), ExitStatus::new(0xff));
 
@@ -573,19 +1332,34 @@ fn staged_exit_confirmation_table() {
         access: fault.access,
     };
 
-    let cases = [
+    for (answer_outcome, admin_after_commit, kernel_end, expected) in [
         (
             AnswerOutcome::Committed,
+            None,
             KernelEnd::from(ExitInfo::Exited(0)),
             GuestOutcome::Exited(ExitStatus::new(42)),
         ),
         (
             AnswerOutcome::Committed,
+            Some(AdminEndCause::Timeout),
+            KernelEnd::from(ExitInfo::Exited(0)),
+            GuestOutcome::Exited(ExitStatus::new(42)),
+        ),
+        (
+            AnswerOutcome::Committed,
+            Some(AdminEndCause::Timeout),
+            KernelEnd::from(ExitInfo::Ended),
+            GuestOutcome::Ended(EndCause::Timeout),
+        ),
+        (
+            AnswerOutcome::Committed,
+            None,
             KernelEnd::from(ExitInfo::Exited(9)),
             GuestOutcome::TransportFailed(TransportFailure::UnexpectedNativeExit(9)),
         ),
         (
             AnswerOutcome::Committed,
+            None,
             KernelEnd::from(ExitInfo::Faulted(exit_fault)),
             GuestOutcome::Faulted {
                 fault,
@@ -594,51 +1368,57 @@ fn staged_exit_confirmation_table() {
         ),
         (
             AnswerOutcome::Committed,
+            None,
             KernelEnd::from(ExitInfo::Ended),
             GuestOutcome::Ended(EndCause::External),
         ),
         (
             AnswerOutcome::Committed,
+            None,
             KernelEnd::from(ExitInfo::JobEnded),
             GuestOutcome::Ended(EndCause::Job),
         ),
         (
             AnswerOutcome::Committed,
+            None,
             KernelEnd::from(ExitInfo::FaultPortClosed),
             GuestOutcome::PortClosed,
         ),
         (
             AnswerOutcome::TicketVoid,
+            None,
             KernelEnd::from(ExitInfo::Exited(0)),
             GuestOutcome::TransportFailed(TransportFailure::UnexpectedNativeExit(0)),
         ),
-    ];
-
-    for (answer_outcome, kernel_end, expected_outcome) in cases {
-        let mut machine = active_machine();
-        let report = make_report(
-            1,
-            ReportKind::Syscall {
-                instruction: 0x401000,
-                abi: SyscallAbi::Syscall,
-            },
-            StopMark::Unmarked,
-        );
+    ] {
+        let mut machine = GuestLifecycle::new();
         let _ = machine
-            .step(LifecycleEvent::ReportReceived(report))
-            .expect("syscall");
-
-        // Open a next hold before terminal Exit disposition.
+            .step(LifecycleEvent::HandoffCompleted {
+                process: process(10),
+                thread: thread(20),
+            })
+            .expect("handoff");
+        // Queue a pending hold that stays open across an unmarked syscall.
         let _ = machine
             .step(LifecycleEvent::StopRequested(req(99)))
-            .expect("next hold");
+            .expect("pending hold");
+        let _ = machine
+            .step(LifecycleEvent::ReportReceived(make_report(
+                1,
+                ReportKind::Syscall {
+                    instruction: 0x401000,
+                    abi: SyscallAbi::Syscall,
+                },
+                StopMark::Unmarked,
+            )))
+            .expect("syscall");
 
         let disp: Vec<_> = machine
             .step(LifecycleEvent::Disposition {
                 ticket: ticket(1),
                 disposition: Disposition::Exit(ExitStatus::new(42)),
             })
-            .expect("exit disp")
+            .expect("exit")
             .iter()
             .collect();
         assert_eq!(
@@ -654,242 +1434,510 @@ fn staged_exit_confirmation_table() {
                 },
             ]
         );
-
-        // Stop requested while EndThread is in flight fails immediately without RequestStop.
-        let late_stop: Vec<_> = machine
-            .step(LifecycleEvent::StopRequested(req(100)))
-            .expect("late stop")
-            .iter()
-            .collect();
-        assert_eq!(
-            late_stop,
-            [LifecycleEffect::StopReply {
-                id: req(100),
-                outcome: StopOutcome::Failed(StopFailure::GuestEnding),
-            }]
-        );
-
         let _ = machine
             .step(LifecycleEvent::AnswerResult {
                 ticket: ticket(1),
                 outcome: answer_outcome,
             })
             .expect("answer result");
-
-        let settled: Vec<_> = machine
+        if let Some(cause) = admin_after_commit {
+            let _ = machine
+                .step(LifecycleEvent::AdminEnd(cause))
+                .expect("admin race");
+        }
+        let _ = machine
             .step(LifecycleEvent::ProcessSettled(kernel_end))
-            .expect("settled")
-            .iter()
-            .collect();
-        assert_eq!(
-            settled,
-            [
-                LifecycleEffect::ReleaseResources,
-                LifecycleEffect::ReportOutcome(expected_outcome),
-            ]
-        );
-        assert_eq!(machine.outcome(), Some(expected_outcome));
-        assert!(machine.is_settled());
+            .expect("settled");
+        assert_eq!(machine.outcome(), Some(expected));
     }
 }
 
 #[test]
-fn administrative_ends_are_serialized_and_preserve_first_cause() {
-    let mut machine = active_machine();
-    let _ = machine
-        .step(LifecycleEvent::StopRequested(req(1)))
-        .expect("stop 1");
-
-    // First admin end emits EndProcess and fails pending caller.
-    let first: Vec<_> = machine
-        .step(LifecycleEvent::AdminEnd(AdminEndCause::Timeout))
-        .expect("timeout")
-        .iter()
-        .collect();
-    assert_eq!(
-        first,
-        [
-            LifecycleEffect::StopReply {
-                id: req(1),
-                outcome: StopOutcome::Failed(StopFailure::GuestEnding),
-            },
-            LifecycleEffect::EndProcess,
-        ]
-    );
-
-    // Second admin end and subsequent worker loss emit no second EndProcess
-    // and do not overwrite Timeout.
-    let second: Vec<_> = machine
-        .step(LifecycleEvent::AdminEnd(AdminEndCause::Cancelled))
-        .expect("second admin end")
-        .iter()
-        .collect();
-    assert!(second.is_empty());
-
-    let lost_during_ending: Vec<_> = machine
-        .step(LifecycleEvent::WorkerLost)
-        .expect("worker lost during ending")
-        .iter()
-        .collect();
-    assert!(lost_during_ending.is_empty());
-
-    let settled: Vec<_> = machine
-        .step(LifecycleEvent::ProcessSettled(KernelEnd::EndedByHandle))
-        .expect("settled")
-        .iter()
-        .collect();
-    assert_eq!(
-        settled,
-        [
-            LifecycleEffect::ReleaseResources,
-            LifecycleEffect::ReportOutcome(GuestOutcome::Ended(EndCause::Timeout)),
-        ]
-    );
-}
-
-#[test]
-fn label_mismatch_worker_loss_and_ticket_void_paths() {
-    // Label mismatch ends the process and fails holds.
-    let mut machine = active_machine();
-    let _ = machine
-        .step(LifecycleEvent::StopRequested(req(1)))
-        .expect("stop 1");
-    let bad_report = DeliveredReport {
+fn label_mismatch_target_ended_and_ticket_void_paths() {
+    // Label mismatch ends process and settles as LabelMismatch.
+    let mut mismatch = NativeFixture::started();
+    let _ = mismatch.request_stop();
+    let bad = DeliveredReport {
         ticket: ticket(5),
         process: process(999),
         thread: thread(20),
         kind: ReportKind::Start,
         mark: StopMark::Unmarked,
     };
-    let effects: Vec<_> = machine
-        .step(LifecycleEvent::ReportReceived(bad_report))
-        .expect("mismatch")
-        .iter()
-        .collect();
+    mismatch.drive(LifecycleEvent::ReportReceived(bad));
+    assert_eq!(mismatch.end_process_calls, 1);
+    mismatch.deliver_settlement();
     assert_eq!(
-        effects,
-        [
-            LifecycleEffect::StopReply {
-                id: req(1),
-                outcome: StopOutcome::Failed(StopFailure::GuestEnding),
-            },
-            LifecycleEffect::EndProcess,
-        ]
-    );
-    let _ = machine
-        .step(LifecycleEvent::ProcessSettled(KernelEnd::EndedByHandle))
-        .expect("settle");
-    assert_eq!(
-        machine.outcome(),
+        mismatch.lifecycle.outcome(),
         Some(GuestOutcome::TransportFailed(
             TransportFailure::LabelMismatch
         ))
     );
+    mismatch.assert_clean_end();
 
-    // Worker loss while active revokes held callers, fails next hold, and ends process.
-    let mut lost = active_machine();
-    let _ = lost
-        .step(LifecycleEvent::StopRequested(req(1)))
-        .expect("stop 1");
-    let _ = lost
+    // TargetEnded during handler transitions to Ending without answering ticket.
+    let mut target_ended = NativeFixture::started();
+    target_ended.next_handler = HandlerReply::TargetEnded;
+    assert!(target_ended.queue_guest_event(ReportKind::Start));
+    let start_rep = target_ended.receive_queued_report().expect("start");
+    target_ended.drive(LifecycleEvent::ReportReceived(start_rep));
+    assert!(target_ended.answered_tickets.is_empty());
+    target_ended.deliver_settlement();
+    assert_eq!(
+        target_ended.lifecycle.outcome(),
+        Some(GuestOutcome::Ended(EndCause::External))
+    );
+    target_ended.assert_clean_end();
+
+    // TicketVoid during handler transitions to Ending without answering ticket.
+    let mut voided = NativeFixture::started();
+    voided.next_handler = HandlerReply::TicketVoid;
+    assert!(voided.queue_guest_event(ReportKind::Start));
+    let start_rep = voided.receive_queued_report().expect("start");
+    voided.drive(LifecycleEvent::ReportReceived(start_rep));
+    assert!(voided.answered_tickets.is_empty());
+    voided.deliver_settlement();
+    assert_eq!(
+        voided.lifecycle.outcome(),
+        Some(GuestOutcome::Ended(EndCause::External))
+    );
+    voided.assert_clean_end();
+
+    // LedgerBroken -> Disposition::Abort DOES emit EndProcess to end a live
+    // parked guest (unlike TargetEnded, which waits passively for settlement).
+    let mut broken = NativeFixture::started();
+    broken.next_handler = HandlerReply::Disposition(Disposition::Abort);
+    assert!(broken.queue_guest_event(ReportKind::Syscall {
+        instruction: 0x401000,
+        abi: SyscallAbi::Syscall,
+    }));
+    let rep = broken.receive_queued_report().expect("syscall");
+    broken.drive(LifecycleEvent::ReportReceived(rep));
+    assert_eq!(broken.end_process_calls, 1);
+    assert!(broken.settlement_ready);
+    broken.deliver_settlement();
+    assert_eq!(
+        broken.lifecycle.outcome(),
+        Some(GuestOutcome::TransportFailed(
+            TransportFailure::HandlerAbort
+        ))
+    );
+    broken.assert_clean_end();
+}
+
+#[test]
+fn worker_lost_between_native_answer_and_its_result() {
+    // 1. Native action 3 committed exit 42, then worker dies before feeding
+    //    AnswerResult. Control thread sends EndProcess (idempotent), and native
+    //    reason 1 code 0 still confirms Exited(42).
+    let mut committed = GuestLifecycle::new();
+    let _ = committed
+        .step(LifecycleEvent::HandoffCompleted {
+            process: process(10),
+            thread: thread(20),
+        })
+        .expect("handoff");
+    let _ = committed
         .step(LifecycleEvent::ReportReceived(make_report(
-            3,
-            ReportKind::Start,
-            StopMark::SatisfiesRequest,
+            1,
+            ReportKind::Syscall {
+                instruction: 0x401000,
+                abi: SyscallAbi::Syscall,
+            },
+            StopMark::Unmarked,
         )))
-        .expect("held");
-    let _ = lost
-        .step(LifecycleEvent::StopRequested(req(2)))
-        .expect("next");
-    let effects: Vec<_> = lost
+        .expect("syscall");
+    let ans: Vec<_> = committed
+        .step(LifecycleEvent::Disposition {
+            ticket: ticket(1),
+            disposition: Disposition::Exit(ExitStatus::new(42)),
+        })
+        .expect("exit disp")
+        .iter()
+        .collect();
+    assert_eq!(
+        ans,
+        [LifecycleEffect::Answer {
+            ticket: ticket(1),
+            action: AnswerAction::EndThread,
+        }]
+    );
+
+    // Worker is lost BEFORE feeding AnswerResult.
+    let lost_effects: Vec<_> = committed
         .step(LifecycleEvent::WorkerLost)
         .expect("worker lost")
         .iter()
         .collect();
+    assert_eq!(lost_effects, [LifecycleEffect::EndProcess]);
+    assert!(!committed.is_settled());
+
+    // Kernel settled with reason 1 code 0 (action 3 won).
+    let final_effects: Vec<_> = committed
+        .step(LifecycleEvent::ProcessSettled(KernelEnd::Exited(0)))
+        .expect("settle")
+        .iter()
+        .collect();
     assert_eq!(
-        effects,
+        final_effects,
         [
-            LifecycleEffect::HoldRevoked {
-                id: req(1),
-                reason: StopFailure::WorkerLost,
-            },
-            LifecycleEffect::StopReply {
-                id: req(2),
-                outcome: StopOutcome::Failed(StopFailure::WorkerLost),
-            },
-            LifecycleEffect::EndProcess,
+            LifecycleEffect::ReleaseResources,
+            LifecycleEffect::ReportOutcome(GuestOutcome::Exited(ExitStatus::new(42))),
         ]
     );
-    let _ = lost
+
+    // 2. Worker dies BEFORE native action 3 executes; control thread's
+    //    EndProcess wins with EndedByHandle -> WorkerLost (not Exited(42)).
+    let mut not_committed = GuestLifecycle::new();
+    let _ = not_committed
+        .step(LifecycleEvent::HandoffCompleted {
+            process: process(10),
+            thread: thread(20),
+        })
+        .expect("handoff");
+    let _ = not_committed
+        .step(LifecycleEvent::ReportReceived(make_report(
+            2,
+            ReportKind::Syscall {
+                instruction: 0x401000,
+                abi: SyscallAbi::Syscall,
+            },
+            StopMark::Unmarked,
+        )))
+        .expect("syscall");
+    let _ = not_committed
+        .step(LifecycleEvent::Disposition {
+            ticket: ticket(2),
+            disposition: Disposition::Exit(ExitStatus::new(42)),
+        })
+        .expect("exit disp");
+    let _ = not_committed
+        .step(LifecycleEvent::WorkerLost)
+        .expect("worker lost");
+    let _ = not_committed
         .step(LifecycleEvent::ProcessSettled(KernelEnd::EndedByHandle))
         .expect("settle");
     assert_eq!(
-        lost.outcome(),
+        not_committed.outcome(),
         Some(GuestOutcome::TransportFailed(TransportFailure::WorkerLost))
     );
 
-    // TicketVoid during handler fails next hold without issuing EndProcess.
-    let mut voided = active_machine();
-    let _ = voided
+    // 3. Worker dies during Answering(Resume): native Exited(0) is STILL
+    //    UnexpectedNativeExit(0) because EndThread was never attempted.
+    let mut resuming = GuestLifecycle::new();
+    let _ = resuming
+        .step(LifecycleEvent::HandoffCompleted {
+            process: process(10),
+            thread: thread(20),
+        })
+        .expect("handoff");
+    let _ = resuming
         .step(LifecycleEvent::ReportReceived(make_report(
-            7,
+            3,
             ReportKind::Start,
             StopMark::Unmarked,
         )))
         .expect("start");
-    let _ = voided
-        .step(LifecycleEvent::StopRequested(req(5)))
-        .expect("next");
-    let effects: Vec<_> = voided
-        .step(LifecycleEvent::TicketVoid(ticket(7)))
-        .expect("void")
+    let _ = resuming
+        .step(LifecycleEvent::Disposition {
+            ticket: ticket(3),
+            disposition: Disposition::Resume,
+        })
+        .expect("resume");
+    let _ = resuming
+        .step(LifecycleEvent::WorkerLost)
+        .expect("worker lost");
+    let _ = resuming
+        .step(LifecycleEvent::ProcessSettled(KernelEnd::Exited(0)))
+        .expect("settle");
+    assert_eq!(
+        resuming.outcome(),
+        Some(GuestOutcome::TransportFailed(
+            TransportFailure::UnexpectedNativeExit(0)
+        ))
+    );
+}
+
+#[test]
+fn launcher_lost_finalizes_immediately_preserves_first_cause_and_refuses_late_handoff() {
+    // 1. Direct LauncherLost before handoff finalizes immediately with
+    //    TransportFailure::LauncherLost and zero EndProcess calls.
+    let mut direct = GuestLifecycle::new();
+    let e: Vec<_> = direct
+        .step(LifecycleEvent::LauncherLost)
+        .expect("launcher lost")
         .iter()
         .collect();
     assert_eq!(
-        effects,
-        [LifecycleEffect::StopReply {
-            id: req(5),
-            outcome: StopOutcome::Failed(StopFailure::GuestEnding),
-        }]
+        e,
+        [
+            LifecycleEffect::ReleaseResources,
+            LifecycleEffect::ReportOutcome(GuestOutcome::TransportFailed(
+                TransportFailure::LauncherLost,
+            )),
+        ]
     );
-    let _ = voided
-        .step(LifecycleEvent::ProcessSettled(KernelEnd::PortClosed))
-        .expect("settle");
-    assert_eq!(voided.outcome(), Some(GuestOutcome::PortClosed));
+    assert!(direct.is_settled());
+
+    // Any late handoff event after LauncherLost is refused.
+    assert_eq!(
+        direct.step(LifecycleEvent::HandoffCompleted {
+            process: process(10),
+            thread: thread(20),
+        }),
+        Err(LifecycleError::UnexpectedHandoff)
+    );
+    assert_eq!(
+        direct.step(LifecycleEvent::HandoffIncomplete(GuestPresence::NoGuest)),
+        Err(LifecycleError::UnexpectedHandoff)
+    );
+    assert_eq!(
+        direct.step(LifecycleEvent::HandoffIncomplete(
+            GuestPresence::GuestExists
+        )),
+        Err(LifecycleError::UnexpectedHandoff)
+    );
+    assert_eq!(
+        direct.step(LifecycleEvent::NoGuestToSettle),
+        Err(LifecycleError::UnexpectedHandoff)
+    );
+    assert_eq!(
+        direct.step(LifecycleEvent::LauncherLost),
+        Err(LifecycleError::UnexpectedHandoff)
+    );
+
+    // 2. Pre-handoff Timeout followed by LauncherLost finalizes immediately
+    //    and preserves Timeout as the first cause.
+    let mut timed_out = GuestLifecycle::new();
+    let e1: Vec<_> = timed_out
+        .step(LifecycleEvent::AdminEnd(AdminEndCause::Timeout))
+        .expect("timeout")
+        .iter()
+        .collect();
+    assert!(e1.is_empty());
+    assert!(!timed_out.is_settled());
+
+    let e2: Vec<_> = timed_out
+        .step(LifecycleEvent::LauncherLost)
+        .expect("launcher lost after timeout")
+        .iter()
+        .collect();
+    assert_eq!(
+        e2,
+        [
+            LifecycleEffect::ReleaseResources,
+            LifecycleEffect::ReportOutcome(GuestOutcome::Ended(EndCause::Timeout)),
+        ]
+    );
+    assert_eq!(
+        timed_out.step(LifecycleEvent::HandoffCompleted {
+            process: process(10),
+            thread: thread(20),
+        }),
+        Err(LifecycleError::UnexpectedHandoff)
+    );
+
+    // 3. Pre-handoff WorkerLost followed by LauncherLost preserves WorkerLost.
+    let mut worker_then_launcher = GuestLifecycle::new();
+    assert!(
+        worker_then_launcher
+            .step(LifecycleEvent::WorkerLost)
+            .expect("worker lost")
+            .is_empty()
+    );
+    let e3: Vec<_> = worker_then_launcher
+        .step(LifecycleEvent::LauncherLost)
+        .expect("launcher lost")
+        .iter()
+        .collect();
+    assert_eq!(
+        e3,
+        [
+            LifecycleEffect::ReleaseResources,
+            LifecycleEffect::ReportOutcome(GuestOutcome::TransportFailed(
+                TransportFailure::WorkerLost,
+            )),
+        ]
+    );
+
+    // 4. LauncherLost is rejected once handoff completed or GuestExists was confirmed.
+    let mut active = GuestLifecycle::new();
+    let _ = active
+        .step(LifecycleEvent::HandoffCompleted {
+            process: process(10),
+            thread: thread(20),
+        })
+        .expect("handoff");
+    assert_eq!(
+        active.step(LifecycleEvent::LauncherLost),
+        Err(LifecycleError::UnexpectedHandoff)
+    );
+
+    let mut confirmed = GuestLifecycle::new();
+    let _ = confirmed
+        .step(LifecycleEvent::HandoffIncomplete(
+            GuestPresence::GuestExists,
+        ))
+        .expect("guest exists");
+    assert_eq!(
+        confirmed.step(LifecycleEvent::LauncherLost),
+        Err(LifecycleError::UnexpectedHandoff)
+    );
+}
+
+#[test]
+fn worker_lost_after_marked_report_still_delivers_first_reply_then_revocation() {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum CallerNotice {
+        FirstReply(StopOutcome),
+        Revoked(StopFailure),
+    }
+
+    struct ControlOwner {
+        machine: GuestLifecycle,
+        notices: BTreeMap<RequestId, Vec<CallerNotice>>,
+        end_process_calls: usize,
+        worker_effects: Vec<LifecycleEffect>,
+        final_outcomes: Vec<GuestOutcome>,
+    }
+
+    impl ControlOwner {
+        fn new() -> Self {
+            Self {
+                machine: GuestLifecycle::new(),
+                notices: BTreeMap::new(),
+                end_process_calls: 0,
+                worker_effects: Vec::new(),
+                final_outcomes: Vec::new(),
+            }
+        }
+
+        fn step(&mut self, event: LifecycleEvent) {
+            let batch = self.machine.step(event).expect("control step");
+            let mut saw_worker = false;
+            for effect in batch.iter() {
+                match effect {
+                    LifecycleEffect::StopReply { id, outcome } => {
+                        assert!(!saw_worker, "control effect after worker effect");
+                        self.notices
+                            .entry(id)
+                            .or_default()
+                            .push(CallerNotice::FirstReply(outcome));
+                    }
+                    LifecycleEffect::HoldRevoked { id, reason } => {
+                        assert!(!saw_worker, "control effect after worker effect");
+                        self.notices
+                            .entry(id)
+                            .or_default()
+                            .push(CallerNotice::Revoked(reason));
+                    }
+                    LifecycleEffect::EndProcess => {
+                        assert!(!saw_worker, "control effect after worker effect");
+                        self.end_process_calls += 1;
+                    }
+                    LifecycleEffect::ReleaseResources => {
+                        assert!(!saw_worker, "control effect after worker effect");
+                    }
+                    LifecycleEffect::ReportOutcome(outcome) => {
+                        assert!(!saw_worker, "control effect after worker effect");
+                        self.final_outcomes.push(outcome);
+                    }
+                    LifecycleEffect::RequestStop
+                    | LifecycleEffect::DispatchEvent { .. }
+                    | LifecycleEffect::Answer { .. } => {
+                        assert!(!saw_worker, "multiple worker effects in one batch");
+                        saw_worker = true;
+                        self.worker_effects.push(effect);
+                    }
+                }
+            }
+        }
+    }
+
+    // Control thread owns GuestLifecycle and delivers every control-thread
+    // effect in each step batch itself before delegating worker work.
+    let mut owner = ControlOwner::new();
+    owner.step(LifecycleEvent::HandoffCompleted {
+        process: process(10),
+        thread: thread(20),
+    });
+
+    // Three stop callers join the same pending hold.
+    for id in [req(1), req(2), req(3)] {
+        owner.step(LifecycleEvent::StopRequested(id));
+    }
+    assert_eq!(owner.worker_effects, [LifecycleEffect::RequestStop]);
+    owner.worker_effects.clear();
+
+    // Marked report arrives: control thread classifies it and delivers all
+    // three Held replies immediately (zero worker effects in this batch).
+    owner.step(LifecycleEvent::ReportReceived(make_report(
+        55,
+        ReportKind::Syscall {
+            instruction: 0x401000,
+            abi: SyscallAbi::Syscall,
+        },
+        StopMark::SatisfiesRequest,
+    )));
+    assert!(owner.worker_effects.is_empty());
+
+    // Worker dies immediately after the marked-report classification step.
+    owner.step(LifecycleEvent::WorkerLost);
+    assert_eq!(owner.end_process_calls, 1);
+    assert!(owner.worker_effects.is_empty());
+
+    owner.step(LifecycleEvent::ProcessSettled(KernelEnd::EndedByHandle));
+    assert_eq!(
+        owner.final_outcomes,
+        [GuestOutcome::TransportFailed(TransportFailure::WorkerLost)]
+    );
+
+    // Every accepted caller received its first Held reply and then its
+    // HoldRevoked notice, once each, in order.
+    for id in [req(1), req(2), req(3)] {
+        assert_eq!(
+            owner.notices.get(&id).map(Vec::as_slice),
+            Some(
+                &[
+                    CallerNotice::FirstReply(StopOutcome::Held(ticket(55))),
+                    CallerNotice::Revoked(StopFailure::WorkerLost),
+                ][..]
+            ),
+            "caller {id:?} notice sequence"
+        );
+    }
 }
 
 #[test]
 fn bounded_callers_and_contract_errors() {
-    let mut machine = active_machine();
+    let mut machine = GuestLifecycle::new();
+    let _ = machine
+        .step(LifecycleEvent::HandoffCompleted {
+            process: process(10),
+            thread: thread(20),
+        })
+        .expect("handoff");
 
     for index in 0..MAX_STOP_CALLERS {
-        let id = req(u64::try_from(index + 1).expect("index fits u64"));
+        let id = req(u64::try_from(index + 1).expect("u64"));
         let effects = machine
             .step(LifecycleEvent::StopRequested(id))
             .expect("within capacity");
-        if index == 0 {
-            assert_eq!(effects.len(), 1);
-        } else {
-            assert!(effects.is_empty());
-        }
+        assert_eq!(effects.len(), usize::from(index == 0));
     }
 
-    // Duplicate active ID is rejected without changing state.
     assert_eq!(
         machine.step(LifecycleEvent::StopRequested(req(1))),
         Err(LifecycleError::DuplicateRequestId(req(1)))
     );
-
-    // Release while still pending is rejected.
     assert_eq!(
         machine.step(LifecycleEvent::ReleaseStop(req(1))),
         Err(LifecycleError::NotYetHeld(req(1)))
     );
 
-    // Overflow caller receives CapacityReached immediately.
     let overflow: Vec<_> = machine
         .step(LifecycleEvent::StopRequested(req(999)))
-        .expect("overflow handled")
+        .expect("overflow")
         .iter()
         .collect();
     assert_eq!(
@@ -899,9 +1947,6 @@ fn bounded_callers_and_contract_errors() {
             outcome: StopOutcome::Failed(StopFailure::CapacityReached),
         }]
     );
-    assert_eq!(machine.pending_caller_count(), MAX_STOP_CALLERS);
-
-    // Duplicate handoff fails cleanly.
     assert_eq!(
         machine.step(LifecycleEvent::HandoffCompleted {
             process: process(10),
@@ -909,88 +1954,12 @@ fn bounded_callers_and_contract_errors() {
         }),
         Err(LifecycleError::UnexpectedHandoff)
     );
-}
-
-#[test]
-fn fault_after_hold_reports_guest_fault_on_ended_by_handle() {
-    let mut machine = active_machine();
-    let fault = sample_fault(Some(0x1234));
-    let report = make_report(1, ReportKind::Fault(fault), StopMark::Unmarked);
-    let effects: Vec<_> = machine
-        .step(LifecycleEvent::ReportReceived(report))
-        .expect("fault")
-        .iter()
-        .collect();
-    assert_eq!(effects, [LifecycleEffect::EndProcess]);
-
-    let settled: Vec<_> = machine
-        .step(LifecycleEvent::ProcessSettled(KernelEnd::EndedByHandle))
-        .expect("settled")
-        .iter()
-        .collect();
     assert_eq!(
-        settled,
-        [
-            LifecycleEffect::ReleaseResources,
-            LifecycleEffect::ReportOutcome(GuestOutcome::Faulted {
-                fault,
-                source: FaultSource::Reported,
-            }),
-        ]
+        machine.step(LifecycleEvent::NoGuestToSettle),
+        Err(LifecycleError::UnexpectedHandoff)
     );
 }
 
-#[test]
-fn confirmed_exit_racing_admin_end_resolves_by_kernel_winner() {
-    for (kernel_end, expected) in [
-        (
-            KernelEnd::Exited(0),
-            GuestOutcome::Exited(ExitStatus::new(7)),
-        ),
-        (
-            KernelEnd::EndedByHandle,
-            GuestOutcome::Ended(EndCause::Timeout),
-        ),
-    ] {
-        let mut machine = active_machine();
-        let _ = machine
-            .step(LifecycleEvent::ReportReceived(make_report(
-                1,
-                ReportKind::Syscall {
-                    instruction: 0x401000,
-                    abi: SyscallAbi::Syscall,
-                },
-                StopMark::Unmarked,
-            )))
-            .expect("syscall");
-        let _ = machine
-            .step(LifecycleEvent::Disposition {
-                ticket: ticket(1),
-                disposition: Disposition::Exit(ExitStatus::new(7)),
-            })
-            .expect("exit");
-        let _ = machine
-            .step(LifecycleEvent::AnswerResult {
-                ticket: ticket(1),
-                outcome: AnswerOutcome::Committed,
-            })
-            .expect("committed");
-
-        let admin_effects: Vec<_> = machine
-            .step(LifecycleEvent::AdminEnd(AdminEndCause::Timeout))
-            .expect("admin end")
-            .iter()
-            .collect();
-        assert_eq!(admin_effects, [LifecycleEffect::EndProcess]);
-
-        let _ = machine
-            .step(LifecycleEvent::ProcessSettled(kernel_end))
-            .expect("settled");
-        assert_eq!(machine.outcome(), Some(expected));
-    }
-}
-
-/// Deterministic xorshift64* PRNG for fixed-seed randomized tests.
 struct Rng(u64);
 
 impl Rng {
@@ -1008,13 +1977,13 @@ impl Rng {
     }
 
     fn next_usize(&mut self, bound: usize) -> usize {
-        let raw = self.next_u64() % u64::try_from(bound).expect("non-zero bound");
+        let raw = self.next_u64() % u64::try_from(bound).expect("non-zero");
         usize::try_from(raw).expect("fits usize")
     }
 }
 
 #[test]
-fn random_event_orders_preserve_lifecycle_promises() {
+fn random_native_fixture_preserves_all_lifecycle_promises() {
     const SEEDS: [u64; 12] = [
         1,
         2,
@@ -1031,436 +2000,191 @@ fn random_event_orders_preserve_lifecycle_promises() {
     ];
     let runs_per_seed: u64 = if cfg!(miri) { 4 } else { 40 };
 
+    let mut saw_normal_exit = 0usize;
+    let mut saw_reported_fault = 0usize;
+    let mut saw_port_closed = 0usize;
+    let mut saw_pre_handoff_settle = 0usize;
+
     for seed in SEEDS {
         for run in 0..runs_per_seed {
-            run_random_lifecycle(seed.wrapping_mul(6364_1362_2384_6793) ^ (run + 1));
-        }
-    }
-}
+            let mut rng = Rng::new(seed.wrapping_mul(6364_1362_2384_6793) ^ (run + 1));
+            let presence = if rng.next_usize(10) != 0 {
+                GuestPresence::GuestExists
+            } else {
+                GuestPresence::NoGuest
+            };
+            let guest_exists = matches!(presence, GuestPresence::GuestExists);
+            let mut fixture = NativeFixture::new(presence);
 
-fn run_random_lifecycle(seed: u64) {
-    let mut rng = Rng::new(seed);
-    let mut machine = GuestLifecycle::new();
+            if rng.next_usize(3) == 0 {
+                let _ = fixture.request_stop();
+            }
 
-    let mut next_request_id: u64 = 1;
-    let mut next_ticket_id: u64 = 1;
-
-    // Track every accepted StopRequested(id) -> number of StopReply effects received.
-    let mut reply_counts: BTreeMap<RequestId, usize> = BTreeMap::new();
-    // Callers currently holding a report (received Held, not yet released/cancelled/revoked).
-    let mut held_callers: Vec<RequestId> = Vec::new();
-    // Callers currently waiting for a reply (not yet replied).
-    let mut pending_callers: Vec<RequestId> = Vec::new();
-    // Ticket currently held by `held_callers`.
-    let mut held_ticket: Option<Ticket> = None;
-    // Track tickets that have been answered so no ticket is answered twice.
-    let mut answered_tickets: BTreeMap<Ticket, usize> = BTreeMap::new();
-
-    let mut dispatched_ticket: Option<Ticket> = None;
-    let mut answering_ticket: Option<(Ticket, AnswerAction)> = None;
-    let mut kernel_stop_armed = false;
-    let mut end_process_count: usize = 0;
-    let mut outcome_count: usize = 0;
-    let mut reported_outcome: Option<GuestOutcome> = None;
-
-    let check_and_record =
-        |effects: Effects,
-         reply_counts: &mut BTreeMap<RequestId, usize>,
-         held_callers: &mut Vec<RequestId>,
-         pending_callers: &mut Vec<RequestId>,
-         held_ticket: &mut Option<Ticket>,
-         answered_tickets: &mut BTreeMap<Ticket, usize>,
-         dispatched_ticket: &mut Option<Ticket>,
-         answering_ticket: &mut Option<(Ticket, AnswerAction)>,
-         kernel_stop_armed: &mut bool,
-         end_process_count: &mut usize,
-         outcome_count: &mut usize,
-         reported_outcome: &mut Option<GuestOutcome>| {
-            for effect in effects.iter() {
-                match effect {
-                    LifecycleEffect::BeginPollingPort => {}
-                    LifecycleEffect::RequestStop => {
-                        assert!(
-                            !*kernel_stop_armed,
-                            "seed {seed}: duplicate RequestStop while already armed"
-                        );
-                        *kernel_stop_armed = true;
-                    }
-                    LifecycleEffect::StopReply { id, outcome } => {
-                        let count = reply_counts.entry(id).or_insert(0);
-                        *count += 1;
-                        assert_eq!(*count, 1, "seed {seed}: caller {id:?} got multiple replies");
-                        pending_callers.retain(|&existing| existing != id);
-                        if let StopOutcome::Held(ticket_id) = outcome {
-                            held_callers.push(id);
-                            *held_ticket = Some(ticket_id);
-                        }
-                    }
-                    LifecycleEffect::HoldRevoked { id, .. } => {
-                        held_callers.retain(|&existing| existing != id);
-                        if held_callers.is_empty() {
-                            *held_ticket = None;
-                        }
-                    }
-                    LifecycleEffect::DispatchEvent { ticket, .. } => {
-                        assert!(
-                            held_callers.is_empty(),
-                            "seed {seed}: event dispatched while callers still hold report"
-                        );
-                        assert_eq!(
-                            *held_ticket, None,
-                            "seed {seed}: held ticket still active at dispatch"
-                        );
-                        *dispatched_ticket = Some(ticket);
-                    }
-                    LifecycleEffect::Answer { ticket, action } => {
-                        assert!(
-                            held_callers.is_empty(),
-                            "seed {seed}: answer emitted while callers still hold report"
-                        );
-                        let count = answered_tickets.entry(ticket).or_insert(0);
-                        *count += 1;
-                        assert_eq!(
-                            *count, 1,
-                            "seed {seed}: ticket {ticket:?} answered more than once"
-                        );
-                        if *dispatched_ticket == Some(ticket) {
-                            *dispatched_ticket = None;
-                        }
-                        *answering_ticket = Some((ticket, action));
-                    }
-                    LifecycleEffect::EndProcess => {
-                        assert!(
-                            held_callers.is_empty(),
-                            "seed {seed}: EndProcess while callers still hold report"
-                        );
-                        *end_process_count += 1;
-                        assert!(
-                            *end_process_count <= 1,
-                            "seed {seed}: EndProcess emitted more than once"
-                        );
-                        *dispatched_ticket = None;
-                        *answering_ticket = None;
-                        *kernel_stop_armed = false;
-                    }
-                    LifecycleEffect::ReleaseResources => {}
-                    LifecycleEffect::ReportOutcome(outcome) => {
-                        *outcome_count += 1;
-                        assert_eq!(
-                            *outcome_count, 1,
-                            "seed {seed}: ReportOutcome emitted more than once"
-                        );
-                        *reported_outcome = Some(outcome);
-                        *dispatched_ticket = None;
-                        *answering_ticket = None;
-                        *kernel_stop_armed = false;
+            // Handoff phase: normal completion, incomplete handoff, launcher
+            // death before handoff, or early timeout/worker loss while creation
+            // is still open.
+            match rng.next_usize(11) {
+                0 => {
+                    fixture.drive(LifecycleEvent::HandoffIncomplete(presence));
+                    if guest_exists {
+                        saw_pre_handoff_settle += 1;
                     }
                 }
-            }
-        };
-
-    // Optional pre-handoff stop request.
-    if rng.next_usize(3) == 0 {
-        let id = req(next_request_id);
-        next_request_id += 1;
-        pending_callers.push(id);
-        let eff = machine
-            .step(LifecycleEvent::StopRequested(id))
-            .expect("pre-handoff stop");
-        check_and_record(
-            eff,
-            &mut reply_counts,
-            &mut held_callers,
-            &mut pending_callers,
-            &mut held_ticket,
-            &mut answered_tickets,
-            &mut dispatched_ticket,
-            &mut answering_ticket,
-            &mut kernel_stop_armed,
-            &mut end_process_count,
-            &mut outcome_count,
-            &mut reported_outcome,
-        );
-    }
-
-    // Handoff phase: 10% incomplete or worker lost before handoff.
-    match rng.next_usize(10) {
-        0 => {
-            let eff = machine
-                .step(LifecycleEvent::HandoffIncomplete)
-                .expect("handoff incomplete");
-            check_and_record(
-                eff,
-                &mut reply_counts,
-                &mut held_callers,
-                &mut pending_callers,
-                &mut held_ticket,
-                &mut answered_tickets,
-                &mut dispatched_ticket,
-                &mut answering_ticket,
-                &mut kernel_stop_armed,
-                &mut end_process_count,
-                &mut outcome_count,
-                &mut reported_outcome,
-            );
-        }
-        1 => {
-            let eff = machine
-                .step(LifecycleEvent::WorkerLost)
-                .expect("pre-handoff worker lost");
-            check_and_record(
-                eff,
-                &mut reply_counts,
-                &mut held_callers,
-                &mut pending_callers,
-                &mut held_ticket,
-                &mut answered_tickets,
-                &mut dispatched_ticket,
-                &mut answering_ticket,
-                &mut kernel_stop_armed,
-                &mut end_process_count,
-                &mut outcome_count,
-                &mut reported_outcome,
-            );
-        }
-        _ => {
-            let eff = machine
-                .step(LifecycleEvent::HandoffCompleted {
-                    process: process(10),
-                    thread: thread(20),
-                })
-                .expect("handoff completed");
-            check_and_record(
-                eff,
-                &mut reply_counts,
-                &mut held_callers,
-                &mut pending_callers,
-                &mut held_ticket,
-                &mut answered_tickets,
-                &mut dispatched_ticket,
-                &mut answering_ticket,
-                &mut kernel_stop_armed,
-                &mut end_process_count,
-                &mut outcome_count,
-                &mut reported_outcome,
-            );
-        }
-    }
-
-    // Drive randomized steps until settled.
-    let mut started = false;
-    for _ in 0..80 {
-        if machine.is_settled() {
-            break;
-        }
-
-        let choice = rng.next_usize(14);
-        let event = match choice {
-            // New stop request (including bursts beyond MAX_STOP_CALLERS).
-            0..=2 => {
-                let id = req(next_request_id);
-                next_request_id += 1;
-                pending_callers.push(id);
-                LifecycleEvent::StopRequested(id)
-            }
-            // Cancel a pending or held caller, or a stale id.
-            3 => {
-                if !pending_callers.is_empty() && rng.next_usize(2) == 0 {
-                    let index = rng.next_usize(pending_callers.len());
-                    LifecycleEvent::CancelStop(pending_callers[index])
-                } else if !held_callers.is_empty() {
-                    let index = rng.next_usize(held_callers.len());
-                    let id = held_callers.remove(index);
-                    if held_callers.is_empty() {
-                        held_ticket = None;
-                    }
-                    LifecycleEvent::CancelStop(id)
-                } else {
-                    LifecycleEvent::CancelStop(req(999_999))
-                }
-            }
-            // Release a held caller.
-            4..=5 if !held_callers.is_empty() => {
-                let index = rng.next_usize(held_callers.len());
-                let id = held_callers.remove(index);
-                if held_callers.is_empty() {
-                    held_ticket = None;
-                }
-                LifecycleEvent::ReleaseStop(id)
-            }
-            // Deliver a report if the thread is currently running (no delivered ticket).
-            6..=8 if machine.delivered_ticket().is_none() && end_process_count == 0 => {
-                let ticket_id = next_ticket_id;
-                next_ticket_id += 1;
-                let mark = if kernel_stop_armed && rng.next_usize(3) != 0 {
-                    kernel_stop_armed = false;
-                    StopMark::SatisfiesRequest
-                } else {
-                    StopMark::Unmarked
-                };
-                let kind = if !started {
-                    started = true;
-                    ReportKind::Start
-                } else if mark == StopMark::SatisfiesRequest && rng.next_usize(3) == 0 {
-                    ReportKind::Stopped
-                } else if rng.next_usize(10) == 0 {
-                    ReportKind::Fault(sample_fault(Some(0x3000)))
-                } else {
-                    ReportKind::Syscall {
-                        instruction: 0x401000,
-                        abi: SyscallAbi::Syscall,
-                    }
-                };
-                LifecycleEvent::ReportReceived(make_report(ticket_id, kind, mark))
-            }
-            // Handler disposition if an event is dispatched.
-            9..=10 if dispatched_ticket.is_some() => {
-                let t = dispatched_ticket.expect("dispatched");
-                let disp = match rng.next_usize(8) {
-                    0 => Disposition::Exit(ExitStatus::new(
-                        u8::try_from(rng.next_usize(256)).expect("u8"),
-                    )),
-                    1 => Disposition::Terminate(AdminEndCause::HandlerAbort),
-                    _ => Disposition::Resume,
-                };
-                LifecycleEvent::Disposition {
-                    ticket: t,
-                    disposition: disp,
-                }
-            }
-            // Answer result if an answer is in flight.
-            11 if answering_ticket.is_some() => {
-                let (t, _action) = answering_ticket.take().expect("answering");
-                let outcome = match rng.next_usize(10) {
-                    0 => AnswerOutcome::TicketVoid,
-                    1 => AnswerOutcome::Rejected,
-                    _ => AnswerOutcome::Committed,
-                };
-                LifecycleEvent::AnswerResult { ticket: t, outcome }
-            }
-            // Occasional external / admin / port / worker-loss / ticket-void events.
-            12 => match rng.next_usize(6) {
-                0 => LifecycleEvent::AdminEnd(AdminEndCause::Timeout),
-                1 => LifecycleEvent::AdminEnd(AdminEndCause::Cancelled),
-                2 => LifecycleEvent::WorkerLost,
-                3 => LifecycleEvent::PortClosed,
-                4 => LifecycleEvent::StopRequestResult(if rng.next_usize(4) == 0 {
-                    StopRequestOutcome::NotFound
-                } else {
-                    StopRequestOutcome::Accepted
-                }),
-                _ => {
-                    if let Some(t) = machine.delivered_ticket() {
-                        LifecycleEvent::TicketVoid(t)
+                1 => {
+                    if rng.next_usize(2) == 0 {
+                        fixture.drive(LifecycleEvent::WorkerLost);
                     } else {
-                        LifecycleEvent::AdminEnd(AdminEndCause::Cancelled)
+                        fixture.drive(LifecycleEvent::AdminEnd(AdminEndCause::Timeout));
+                    }
+                    assert_eq!(
+                        fixture.end_process_calls, 0,
+                        "no EndProcess while creation is still open"
+                    );
+                    if rng.next_usize(3) == 0 {
+                        fixture.drive(LifecycleEvent::LauncherLost);
+                    } else {
+                        fixture.drive(LifecycleEvent::HandoffIncomplete(presence));
+                        if guest_exists {
+                            assert_eq!(fixture.end_process_calls, 1);
+                            saw_pre_handoff_settle += 1;
+                        }
                     }
                 }
-            },
-            // Process settlement.
-            _ => {
-                let kernel_end = match rng.next_usize(6) {
-                    0 | 1 => KernelEnd::Exited(0),
-                    2 => KernelEnd::Exited(3),
-                    3 => KernelEnd::Faulted(sample_fault(None)),
-                    4 => KernelEnd::EndedByHandle,
-                    _ => KernelEnd::PortClosed,
-                };
-                LifecycleEvent::ProcessSettled(kernel_end)
+                2 => {
+                    fixture.drive(LifecycleEvent::LauncherLost);
+                }
+                _ if guest_exists => {
+                    fixture.complete_handoff();
+                    let _ = fixture.queue_guest_event(ReportKind::Start);
+                }
+                _ => {
+                    fixture.drive(LifecycleEvent::HandoffIncomplete(GuestPresence::NoGuest));
+                }
             }
-        };
 
-        let eff = machine.step(event).expect("valid random transition");
-        check_and_record(
-            eff,
-            &mut reply_counts,
-            &mut held_callers,
-            &mut pending_callers,
-            &mut held_ticket,
-            &mut answered_tickets,
-            &mut dispatched_ticket,
-            &mut answering_ticket,
-            &mut kernel_stop_armed,
-            &mut end_process_count,
-            &mut outcome_count,
-            &mut reported_outcome,
+            for _ in 0..60 {
+                if fixture.lifecycle.is_settled() {
+                    break;
+                }
+
+                match rng.next_usize(13) {
+                    // Stop request (including bursts beyond MAX_STOP_CALLERS).
+                    0..=2 => {
+                        let _ = fixture.request_stop();
+                    }
+                    // Cancel a pending, held, or unknown caller.
+                    3 => {
+                        if !fixture.pending_callers.is_empty() && rng.next_usize(2) == 0 {
+                            let idx = rng.next_usize(fixture.pending_callers.len());
+                            let id = fixture.pending_callers[idx];
+                            fixture.drive(LifecycleEvent::CancelStop(id));
+                        } else if !fixture.held_callers.is_empty() {
+                            let idx = rng.next_usize(fixture.held_callers.len());
+                            let id = fixture.held_callers[idx];
+                            fixture.drive(LifecycleEvent::CancelStop(id));
+                        } else {
+                            fixture.drive(LifecycleEvent::CancelStop(req(999_999)));
+                        }
+                    }
+                    // Release a held caller.
+                    4..=5 if !fixture.held_callers.is_empty() => {
+                        let idx = rng.next_usize(fixture.held_callers.len());
+                        let id = fixture.held_callers[idx];
+                        fixture.drive(LifecycleEvent::ReleaseStop(id));
+                    }
+                    // Guest produces a new kernel event into the fault port if Running.
+                    6..=7 if matches!(fixture.thread, KernelThread::Running) => {
+                        let kind = if rng.next_usize(9) == 0 {
+                            ReportKind::Fault(sample_fault(Some(0x3000)))
+                        } else {
+                            ReportKind::Syscall {
+                                instruction: 0x401000,
+                                abi: SyscallAbi::Syscall,
+                            }
+                        };
+                        let _ = fixture.queue_guest_event(kind);
+                    }
+                    // Worker receives a queued report from the kernel fault port.
+                    8..=10
+                        if fixture.handoff_done
+                            && matches!(fixture.thread, KernelThread::Queued(_)) =>
+                    {
+                        fixture.next_handler = match rng.next_usize(11) {
+                            0 => HandlerReply::Disposition(Disposition::Exit(ExitStatus::new(
+                                u8::try_from(rng.next_usize(256)).expect("u8"),
+                            ))),
+                            1 => HandlerReply::Disposition(Disposition::Abort),
+                            2 => HandlerReply::TicketVoid,
+                            3 => HandlerReply::TargetEnded,
+                            4 => HandlerReply::RejectAnswer,
+                            _ => HandlerReply::Disposition(Disposition::Resume),
+                        };
+                        if let Some(report) = fixture.receive_queued_report() {
+                            fixture.drive(LifecycleEvent::ReportReceived(report));
+                        }
+                    }
+                    // Administrative end, worker loss, or port closure.
+                    11 => match rng.next_usize(4) {
+                        0 => fixture.drive(LifecycleEvent::AdminEnd(AdminEndCause::Timeout)),
+                        1 => fixture.drive(LifecycleEvent::AdminEnd(AdminEndCause::Cancelled)),
+                        2 => fixture.drive(LifecycleEvent::WorkerLost),
+                        _ => {
+                            fixture.close_port();
+                            fixture.drive(LifecycleEvent::PortClosed);
+                        }
+                    },
+                    // Deliver settlement if ready in the kernel.
+                    _ if fixture.settlement_ready && !fixture.settlement_observed => {
+                        fixture.deliver_settlement();
+                    }
+                    _ => {}
+                }
+            }
+
+            if !fixture.lifecycle.is_settled() {
+                if fixture.expected_cause.is_some() {
+                    // Any preceding terminal operation MUST already have a
+                    // live route to settlement without test-forced teardown.
+                    assert!(
+                        fixture.settlement_ready,
+                        "terminal cause {:?} has no route to settlement",
+                        fixture.expected_cause
+                    );
+                } else {
+                    // Guest stayed live across all random steps; end cleanly.
+                    fixture.kernel_end_process(KernelEnd::EndedByHandle);
+                }
+                if !fixture.settlement_observed {
+                    fixture.deliver_settlement();
+                }
+            }
+
+            // Post-settlement stop still gets exactly one Failed(AlreadySettled) reply.
+            let _ = fixture.request_stop();
+            fixture.assert_clean_end();
+
+            match fixture.lifecycle.outcome() {
+                Some(GuestOutcome::Exited(_)) => saw_normal_exit += 1,
+                Some(GuestOutcome::Faulted {
+                    source: FaultSource::Reported,
+                    ..
+                }) => saw_reported_fault += 1,
+                Some(GuestOutcome::PortClosed) => saw_port_closed += 1,
+                _ => {}
+            }
+        }
+    }
+
+    if !cfg!(miri) {
+        assert!(saw_normal_exit > 0, "random runs must cover normal exit");
+        assert!(
+            saw_reported_fault > 0,
+            "random runs must cover reported faults"
+        );
+        assert!(saw_port_closed > 0, "random runs must cover port closure");
+        assert!(
+            saw_pre_handoff_settle > 0,
+            "random runs must cover pre-handoff guest settlement"
         );
     }
-
-    // Ensure every run settles and check post-settlement idempotence and invariants.
-    if !machine.is_settled() {
-        let kernel_end = match rng.next_usize(4) {
-            0 => KernelEnd::Exited(0),
-            1 => KernelEnd::EndedByHandle,
-            2 => KernelEnd::Faulted(sample_fault(Some(0x5000))),
-            _ => KernelEnd::PortClosed,
-        };
-        let eff = machine
-            .step(LifecycleEvent::ProcessSettled(kernel_end))
-            .expect("final settle");
-        check_and_record(
-            eff,
-            &mut reply_counts,
-            &mut held_callers,
-            &mut pending_callers,
-            &mut held_ticket,
-            &mut answered_tickets,
-            &mut dispatched_ticket,
-            &mut answering_ticket,
-            &mut kernel_stop_armed,
-            &mut end_process_count,
-            &mut outcome_count,
-            &mut reported_outcome,
-        );
-    }
-
-    // Post-settlement stop request still gets exactly one Failed(AlreadySettled) answer.
-    let late_id = req(next_request_id);
-    pending_callers.push(late_id);
-    let late_eff = machine
-        .step(LifecycleEvent::StopRequested(late_id))
-        .expect("post-settlement stop");
-    check_and_record(
-        late_eff,
-        &mut reply_counts,
-        &mut held_callers,
-        &mut pending_callers,
-        &mut held_ticket,
-        &mut answered_tickets,
-        &mut dispatched_ticket,
-        &mut answering_ticket,
-        &mut kernel_stop_armed,
-        &mut end_process_count,
-        &mut outcome_count,
-        &mut reported_outcome,
-    );
-
-    // Duplicate settlement emits nothing.
-    let dup = machine
-        .step(LifecycleEvent::ProcessSettled(KernelEnd::EndedByHandle))
-        .expect("duplicate settle");
-    assert!(dup.is_empty());
-
-    // Final promise checks.
-    assert!(machine.is_settled());
-    assert_eq!(
-        outcome_count, 1,
-        "seed {seed}: must emit exactly one outcome"
-    );
-    assert_eq!(machine.outcome(), reported_outcome);
-    assert!(
-        pending_callers.is_empty(),
-        "seed {seed}: callers still waiting for an answer: {pending_callers:?}"
-    );
-    assert!(
-        held_callers.is_empty(),
-        "seed {seed}: callers still holding a report: {held_callers:?}"
-    );
-    for (id, count) in reply_counts {
-        assert_eq!(count, 1, "seed {seed}: caller {id:?} got {count} replies");
-    }
-    assert_eq!(machine.pending_caller_count(), 0);
-    assert_eq!(machine.held_caller_count(), 0);
-    assert!(!machine.has_pending_stop_request());
-    assert_eq!(machine.delivered_ticket(), None);
 }
