@@ -13,7 +13,7 @@ use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::mem::offset_of;
 use core::ops::Range;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use cpu_state::{CpuIndex, MAX_CPUS, PerCpu};
 use spin::Once;
@@ -26,6 +26,7 @@ use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable, SegmentSelector
 use x86_64::structures::tss::TaskStateSegment;
 
 use crate::memory::frame::FRAME_BYTES;
+use crate::objects::ports;
 
 /// IST slots of the handlers with stacks of their own. A debug trap from ring 3 leaves its
 /// stack before its handler starts, and one from ring 0 and a machine check never return.
@@ -129,66 +130,84 @@ impl PortRange {
     }
 }
 
-/// Closes the old ranges and opens the new ones. An empty new list disables
-/// the bitmap. To add a range in the same process, pass an empty old list.
-///
-/// # Safety
-///
-/// `cpu` is the running CPU, and interrupts must stay masked. Neither iterator
-/// may give up the CPU. The caller supplies the complete set of ranges that
-/// the CPU must close before any user code runs with the new permissions.
-pub(crate) unsafe fn replace_ports(
-    cpu: CpuIndex,
-    old: impl Iterator<Item = PortRange>,
-    mut new: impl Iterator<Item = PortRange>,
-) {
+pub(crate) type PortRanges = [Option<PortRange>; 8];
+
+static PORT_ENABLED: PerCpu<AtomicBool> = PerCpu::new([const { AtomicBool::new(false) }; MAX_CPUS]);
+static PORT_RENEW: AtomicU8 = AtomicU8::new(0);
+const _: () = assert!(MAX_CPUS <= u8::BITS as usize);
+static PORT_BITMAPS: PerCpu<CpuOwned<PortRanges>> =
+    PerCpu::new([const { CpuOwned(UnsafeCell::new([None; 8])) }; MAX_CPUS]);
+
+/// Whether the running CPU has its bitmap enabled.
+#[inline]
+pub(crate) fn ports_enabled(cpu: CpuIndex) -> bool {
+    PORT_ENABLED.get(cpu).load(Ordering::Relaxed)
+}
+
+/// Marks the bitmap for renewal on the next return to user mode.
+pub(crate) fn mark_ports_dirty(cpu: CpuIndex) {
+    if !ports_need_refresh(cpu) {
+        PORT_RENEW.fetch_or(1 << cpu.get(), Ordering::Relaxed);
+    }
+}
+
+/// Closes this CPU's port bitmap without taking a lock, including in an answer.
+/// The cached list stays so a return can erase every bit it set.
+pub(crate) fn invalidate_ports(cpu: CpuIndex) {
+    debug_assert_eq!(cpu, cpu_index());
+    debug_assert!(!super::interrupts_enabled());
+
+    if ports_enabled(cpu) {
+        set_map_base(TSS.get(cpu).0.get(), Tss::CLOSED);
+        PORT_ENABLED.get(cpu).store(false, Ordering::Relaxed);
+        ports::bitmap_closed();
+        mark_ports_dirty(cpu);
+    } else if ports::active() {
+        mark_ports_dirty(cpu);
+    }
+}
+
+/// A fast check for the common return path before it finds its CPU.
+#[inline]
+pub(crate) fn port_refresh_pending() -> bool {
+    PORT_RENEW.load(Ordering::Relaxed) != 0
+}
+
+pub(crate) fn ports_need_refresh(cpu: CpuIndex) -> bool {
+    PORT_RENEW.load(Ordering::Relaxed) & (1 << cpu.get()) != 0
+}
+
+/// Installs the current process's complete range snapshot on this CPU.
+/// Interrupts are masked from the snapshot through this update.
+pub(crate) fn restore_ports(cpu: CpuIndex, ranges: PortRanges) {
     debug_assert_eq!(cpu, cpu_index());
     debug_assert!(!super::interrupts_enabled());
 
     let tss = TSS.get(cpu).0.get();
     let bitmap = bitmap_address(tss);
-    for range in old {
-        set_ports(bitmap, range, u8::MAX);
+    // SAFETY: only the running CPU reads or writes its cached list, with
+    // interrupts masked. The hardware uses the separate TSS bitmap.
+    let loaded = unsafe { &mut *PORT_BITMAPS.get(cpu).0.get() };
+    for range in loaded.iter().flatten() {
+        set_ports(bitmap, *range, u8::MAX);
     }
-
-    let Some(first) = new.next() else {
-        set_map_base(tss, Tss::CLOSED);
-        return;
-    };
-    set_ports(bitmap, first, 0);
-    for range in new {
-        set_ports(bitmap, range, 0);
+    for range in ranges.iter().flatten() {
+        set_ports(bitmap, *range, 0);
     }
-    set_map_base(tss, Tss::BASE);
-}
+    *loaded = ranges;
 
-/// Whether the bitmap still has grants after withdrawing a device.
-pub(crate) enum PortMap {
-    KeepEnabled,
-    Disable,
-}
-
-/// Denies just the withdrawn ports. Other grants in the same byte are preserved.
-///
-/// # Safety
-///
-/// `cpu` is the running CPU, interrupts are masked, and the iterator does not
-/// give up the CPU. No live grant may overlap a withdrawn port.
-pub(crate) unsafe fn revoke_ports(
-    cpu: CpuIndex,
-    ranges: impl Iterator<Item = PortRange>,
-    map: PortMap,
-) {
-    debug_assert_eq!(cpu, cpu_index());
-    debug_assert!(!super::interrupts_enabled());
-
-    let tss = TSS.get(cpu).0.get();
-    let bitmap = bitmap_address(tss);
-    for range in ranges {
-        set_ports(bitmap, range, u8::MAX);
+    let enabled = loaded.iter().any(Option::is_some);
+    let was_enabled = ports_enabled(cpu);
+    if enabled && !was_enabled {
+        ports::bitmap_opening();
     }
-    if matches!(map, PortMap::Disable) {
-        set_map_base(tss, Tss::CLOSED);
+    set_map_base(tss, if enabled { Tss::BASE } else { Tss::CLOSED });
+    if was_enabled && !enabled {
+        ports::bitmap_closed();
+    }
+    PORT_ENABLED.get(cpu).store(enabled, Ordering::Relaxed);
+    if ports_need_refresh(cpu) {
+        PORT_RENEW.fetch_and(!(1 << cpu.get()), Ordering::Relaxed);
     }
 }
 
@@ -200,7 +219,7 @@ fn bitmap_address(tss: *mut Tss) -> *mut u8 {
 
 /// Closes the running CPU's bitmap before resetting the machine.
 pub(super) fn disable_port_bitmap() {
-    set_map_base(TSS.get(cpu_index()).0.get(), Tss::CLOSED);
+    invalidate_ports(cpu_index());
 }
 
 fn set_map_base(tss: *mut Tss, base: u16) {
@@ -462,6 +481,23 @@ pub(crate) fn bitmap_layout() -> (u64, u16, u8) {
     (limit, base, terminator)
 }
 
+/// Reads the bit and the offset that ring 3 would use to access this port.
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn test_port_open(port: u16) -> bool {
+    super::without_interrupts(|| {
+        let tss = TSS.get(cpu_index()).0.get();
+        // SAFETY: the boot CPU asks through the peer's own idle-stack
+        // mailbox. Only this CPU touches its TSS with interrupts masked.
+        let base = unsafe { (*tss).state.iomap_base };
+        let bitmap = bitmap_address(tss);
+        // SAFETY: every u16 port is within the bitmap.
+        let cell = unsafe { bitmap.add(usize::from(port) / 8) };
+        // SAFETY: the byte belongs to the current CPU and is initialized.
+        let byte = unsafe { cell.read_volatile() };
+        base == Tss::BASE && byte & (1 << (port % 8)) == 0
+    })
+}
+
 /// Exercises two disjoint grants in one bitmap byte on the boot CPU.
 #[cfg(feature = "test-udev-negative")]
 #[expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
@@ -474,18 +510,22 @@ pub(super) fn probe_shared_bitmap_byte() -> [u8; 2] {
     let byte = unsafe { bitmap.add(usize::from(first.first()) / 8) };
 
     super::without_interrupts(|| {
-        // SAFETY: no process has any ranges open. Only this CPU touches the
-        // bitmap, with interrupts masked, and the lists cannot yield.
-        unsafe { replace_ports(cpu, core::iter::empty(), [first, second].into_iter()) };
+        let mut ranges = [None; 8];
+        let mut slots = ranges.iter_mut();
+        *slots.next().expect("first slot") = Some(first);
+        *slots.next().expect("second slot") = Some(second);
+        restore_ports(cpu, ranges);
+        assert!(ports::active(), "an open bitmap keeps port work active");
         // SAFETY: the byte belongs to the current CPU and is initialized.
         let both = unsafe { byte.read_volatile() };
-        // SAFETY: the two ranges occupy different bits. The CPU keeps the
-        // second range until the final revoke below.
-        unsafe { revoke_ports(cpu, core::iter::once(first), PortMap::KeepEnabled) };
-        // SAFETY: as for the first read.
+
+        invalidate_ports(cpu);
+        *ranges.first_mut().expect("first slot") = None;
+        restore_ports(cpu, ranges);
+        // SAFETY: the bitmap is still owned by this CPU.
         let one = unsafe { byte.read_volatile() };
-        // SAFETY: this is the remaining grant, on the current CPU with IRQs off.
-        unsafe { revoke_ports(cpu, core::iter::once(second), PortMap::Disable) };
+        restore_ports(cpu, [None; 8]);
+        assert!(!ports::active(), "the last closed bitmap clears port work");
         [both, one]
     })
 }

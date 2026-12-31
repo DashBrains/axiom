@@ -292,15 +292,17 @@ fixture disk built with `tools/mkfatdisk`, mounted read-only as
 `/disk`. Pass a directory grant to the service. The service reads and
 bounds the recipe and stages the guest executable and RAM tree.
 The test disk needs no boot archive or RAM filesystem changes.
-The recipe and versioned case list specify cwd, argv, env, paths,
-bytes and modes. The same inputs feed a Linux chroot on Ubuntu 24.04.
+The [versioned recipe](../../tests/compatibility/linux/README.md#recipe-version-1)
+specifies cwd, argv, env, paths, bytes, modes and case order. The same
+inputs feed a Linux chroot on Ubuntu 24.04.
 Use `LC_ALL=C`, `TZ=UTC`, `PATH=/bin`, fixed umask and separate
 redirected streams. In debug and release, run
 `tools/test-serial.sh linux-canary` and compare bytes and exit codes.
 The owned comparison runs even when the applet fixture is unavailable.
 The host attaches this fixture disk only to the canary case.
-On macOS use a real x86-64 Linux kernel in a VM if necessary.
-An absent reference leg is incomplete. Use bounded timeouts and
+On macOS use the pinned Alpine x86-64 kernel in QEMU TCG. The guest
+runs the same recipe and chroot code. An absent reference leg is
+incomplete. Use bounded timeouts and
 remove temporary fixture disks.
 
 Emit serial lines `LINUX_FRAME case=<id> stream=<out|err|result> seq=<n> hex=<bytes>`.
@@ -308,15 +310,18 @@ The fields are exact, hexadecimal is lowercase and even-length,
 and each case starts at sequence zero. Hex-encode at most 128 guest
 bytes per output line. The final result starts with a one-byte
 tag. Tag 0 carries the Linux exit byte, tag 1 the fault record and
-tag 2 the transport failure code. The versioned fixture schema fixes
-the widths of the two records. Reject unknown IDs, duplicate
+tag 2 the transport failure code. The [frame schema](../../tests/compatibility/linux/README.md#frame-version-1)
+fixes their widths. The fault record carries a Linux signal, its
+`si_code` and the normalized fault address. Reject unknown IDs, duplicate
 or out-of-order sequences and absent terminal frames. Service
 control messages are private and versioned under
 [ADR 0043](0043-service-message-format.md). One setup runs at a time
 per handoff channel. Explicit cancellation and peer-close release
 outstanding control requests. The runner owns the test deadline.
 
-Build original static musl probes with a pinned toolchain. Compare
+Build original probes with the pinned Rust toolchain. The first
+probe is freestanding, and probes for libc startup use static musl.
+Compare
 their raw return words, output bytes and changed memory. Normalize
 addresses, TIDs and fixture-dependent metadata by property.
 Cover entry stack and auxv, TLS and static PIE, unknown and raw exit

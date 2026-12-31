@@ -10,11 +10,11 @@ use abi::fault::{
     PASS, PROCESS_FOREIGN, RESUME, SYSCALL_INT80,
 };
 use abi::memory::{MapRequest, Permissions};
-use abi::process::{ExitInfo, Name, ProcessRequest};
+use abi::process::{ExitInfo, Name, ProcessCreated, ProcessRequest};
 use abi::version::Version;
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, user};
 
-use crate::arch::paging::USER_LIMITS;
+use crate::arch::paging::{KERNEL_MANAGED_START, PageChange, USER_LIMITS};
 use crate::arch::testing::{
     EXPECTED_TRAP_RFLAGS, FOREIGN_JUMP_TARGET, FOREIGN_SYSCALL_LOOP, TrapKind, TrapMode,
     build_trap_page, foreign_registers, instruction_pointer, invalid_bases, saved_flags,
@@ -24,16 +24,17 @@ use crate::arch::user::Registers;
 use crate::memory::Pages;
 use crate::objects::{self, ProcessState, ThreadLife, address_space};
 use crate::process;
+use crate::scheduler::{self, ThreadEnd};
 use crate::tests::checks::Checks;
 use crate::tests::delegated::{
     REQUEST, behind, create, end, exit_info, install_args, thread_create,
 };
 use crate::tests::hooks::{
-    MappingPause, hold_fault_exit, hold_mapping_at, mapping_is_held, registrations, resources,
-    turns_until, warm_up,
+    MappingPause, Space, hold_fault_exit, hold_mapping_at, is_waiting, mapping_is_held,
+    registrations, resources, rounds, turns_until, waits_in, warm_up,
 };
 use crate::tests::msg::{copying, current, handle, holds, moving, wait_args};
-use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};
+use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, pattern, raw};
 
 const READ: Rights = Rights::READ;
 const WRITE: Rights = Rights::WRITE;
@@ -67,6 +68,32 @@ pub(super) fn run() {
             "all trap instructions obey mode-before-number with flags, mov ss, and last bytes",
             trap_matrix_foreign_and_native,
         ),
+        (
+            "copies check bounds and both sides before writing",
+            copy_bounds_and_refusals,
+        ),
+        (
+            "copies allow overlapping physical aliases",
+            copy_overlapping_aliases,
+        ),
+        (
+            "copies wake for the other mapping",
+            copy_waits_for_both_spaces,
+        ),
+        (
+            "mapping changes settle before a page refusal",
+            copy_settles_before_page_refusal,
+        ),
+        (
+            "page refusals are scoped to the awaited space",
+            copy_refuses_only_awaited_space,
+        ),
+        (
+            "siblings can wait for copies in opposite directions",
+            sibling_copies,
+        ),
+        ("copies wake when their ticket is lost", copy_loses_ticket),
+        ("a native ticket cannot copy memory", copy_native_refusal),
     ] {
         test();
         checks
@@ -74,6 +101,794 @@ pub(super) fn run() {
             .equals((resources(), registrations()), (baseline.clone(), 0));
     }
     checks.finish();
+}
+
+const COPY_REMOTE: u64 = FOREIGN_STACK + 4 * PAGE;
+const COPY_LOCAL: u64 = DATA + 2 * PAGE;
+
+struct CopyFixture {
+    server: Proxy,
+    port: Handle,
+    child: ProcessCreated,
+    thread: Handle,
+    ticket: u64,
+    remote: Space,
+}
+
+impl CopyFixture {
+    fn new() -> Self {
+        let mut server = permitted_proxy();
+        let port = make_port(&mut server);
+        let child = create(&mut server, foreign_request(port)).expect("copy child");
+        let id = behind(&server, child.address_space);
+        let root = objects::with_objects(|arena, _| {
+            arena
+                .get(id)
+                .expect("space")
+                .as_address_space()
+                .expect("address space")
+                .root()
+        });
+        let thread = thread_create(&mut server, child.process, 0).expect("copy target thread");
+        thread_start_foreign(&mut server, thread).expect("start copy target");
+        let (report, _) = receive_ready(&mut server, port);
+        Self {
+            server,
+            port,
+            child,
+            thread,
+            ticket: report.ticket,
+            remote: Space { id, root },
+        }
+    }
+
+    fn args(&self, (remote, local, length): (u64, u64, u64)) -> [u64; 5] {
+        [raw(self.port), self.ticket, remote, local, length]
+    }
+
+    fn call(&mut self, number: u64, buffer: (u64, u64, u64)) -> Result<u64, AxiomError> {
+        self.server.call(number, self.args(buffer))
+    }
+
+    fn wait_for_copy(&mut self, number: u64, (remote, local): (u64, u64)) {
+        self.server.post(number, self.args((remote, local, 8)));
+        assert!(waits_in(self.server.slot(), |block| matches!(
+            block,
+            scheduler::Block::Page
+        )));
+        assert!(!self.server.is_done());
+    }
+}
+
+fn expect_copy_error(server: &mut Proxy, (number, args): (u64, [u64; 5]), error: AxiomError) {
+    server.post(number, args);
+    let slot = server.slot();
+    assert!(turns_until(|| server.is_done() || is_waiting(slot)));
+    assert!(
+        server.is_done(),
+        "the copy waited instead of returning {error:?}"
+    );
+    assert_eq!(server.finish(), Err(error));
+}
+
+fn copy_bounds_and_refusals() {
+    use syscall::{FAULT_MEMORY_READ as READ_COPY, FAULT_MEMORY_WRITE as WRITE_COPY};
+
+    let mut fixture = CopyFixture::new();
+    let other_port = make_port(&mut fixture.server);
+    let local = DATA + 1;
+    let remote = COPY_REMOTE + 3;
+    let maximum = 8192;
+    let bytes = pattern(maximum, 31);
+    fixture.server.write(local, &bytes);
+    for (offset, byte) in [(0, 0x73), (PAGE, 0x74), (2 * PAGE, 0x75)] {
+        fixture.remote.map(COPY_REMOTE + offset, &[byte]);
+    }
+    assert_eq!(
+        fixture.call(WRITE_COPY, (remote, local, maximum as u64)),
+        Ok(0)
+    );
+    let empty = alloc::vec![0; maximum];
+    fixture.server.write(local, &empty);
+    assert_eq!(
+        fixture.call(READ_COPY, (remote, local, maximum as u64)),
+        Ok(0)
+    );
+    let mut result = empty;
+    fixture.server.read(local, &mut result);
+    assert_eq!(result, bytes);
+    copy_receiver_refusals(&mut fixture);
+    copy_local_refusals(&mut fixture);
+
+    // A third page can fail after the first two have passed their checks.
+    let third_page = COPY_REMOTE + 2 * PAGE;
+    fixture.remote.unmap(third_page);
+    fixture.server.write(local, &alloc::vec![0x9b; maximum]);
+    assert_eq!(
+        fixture.call(WRITE_COPY, (remote, local, maximum as u64)),
+        Err(AxiomError::AccessDenied)
+    );
+    let prefix = usize::try_from(third_page - remote).expect("length of first two pages");
+    assert_eq!(
+        fixture.call(READ_COPY, (remote, local, prefix as u64)),
+        Ok(0)
+    );
+    fixture.server.read(local, &mut result);
+    assert_eq!(result.get(..prefix), bytes.get(..prefix));
+
+    let end = USER_LIMITS.end();
+    fixture.remote.map(end - PAGE, &[]);
+    assert_eq!(fixture.call(WRITE_COPY, (end - 1, local, 1)), Ok(0));
+    assert_eq!(fixture.call(READ_COPY, (end - 1, local, 1)), Ok(0));
+    for args in [
+        (remote, local, 0),
+        (remote, local, 8193),
+        (remote, local, 1 << 32),
+        (u64::MAX - 1, local, 2),
+        (remote, u64::MAX, 1),
+    ] {
+        assert_eq!(
+            fixture.call(WRITE_COPY, args),
+            Err(AxiomError::InvalidArgument)
+        );
+    }
+    assert_eq!(
+        fixture.call(READ_COPY, (remote, 0, 1)),
+        Err(AxiomError::InvalidArgument)
+    );
+    for bad in [0, end, KERNEL_MANAGED_START] {
+        assert_eq!(
+            fixture.call(WRITE_COPY, (bad, local, 1)),
+            Err(AxiomError::AccessDenied)
+        );
+    }
+
+    let first = COPY_REMOTE + PAGE - 4;
+    let guard = [0x41; 4];
+    fixture.server.write(PATH_A, &guard);
+    assert_eq!(fixture.call(WRITE_COPY, (first, PATH_A, 4)), Ok(0));
+    fixture.server.write(PATH_A, &[0x92; 8]);
+    fixture
+        .remote
+        .begin_protect((COPY_REMOTE + PAGE, PAGE), Permissions::READ)
+        .complete(|| ())
+        .expect("read-only page");
+    assert_eq!(
+        fixture.call(WRITE_COPY, (first, PATH_A, 8)),
+        Err(AxiomError::AccessDenied)
+    );
+    fixture.remote.unmap(COPY_REMOTE + PAGE);
+    assert_eq!(
+        fixture.call(WRITE_COPY, (first, PATH_A, 8)),
+        Err(AxiomError::AccessDenied)
+    );
+    assert_eq!(
+        fixture.call(READ_COPY, (first, PATH_A, 8)),
+        Err(AxiomError::AccessDenied)
+    );
+    let mut untouched = [0; 8];
+    fixture.server.read(PATH_A, &mut untouched);
+    assert_eq!(untouched, [0x92; 8]);
+    assert_eq!(fixture.call(READ_COPY, (first, PATH_A, 4)), Ok(0));
+    let mut actual = [0; 4];
+    fixture.server.read(PATH_A, &mut actual);
+    assert_eq!(actual, guard);
+    assert_eq!(
+        fixture.call(WRITE_COPY, (end - 1, PATH_A, 2)),
+        Err(AxiomError::AccessDenied)
+    );
+    assert_eq!(fixture.call(READ_COPY, (end - 1, PATH_A, 1)), Ok(0));
+    fixture.server.read(PATH_A, &mut actual);
+    assert_eq!(actual.first(), bytes.first());
+
+    let mut args = fixture.args((remote, local, 1));
+    args[0] = raw(other_port);
+    assert_eq!(
+        fixture.server.call(READ_COPY, args),
+        Err(AxiomError::NotFound)
+    );
+    let change = fixture
+        .server
+        .space()
+        .begin_protect((COPY_LOCAL, PAGE), Permissions::READ);
+    args[0] = raw(fixture.port);
+    args[1] = 0;
+    args[3] = COPY_LOCAL;
+    expect_copy_error(
+        &mut fixture.server,
+        (WRITE_COPY, args),
+        AxiomError::NotFound,
+    );
+    let denied = fixture.args((0, COPY_LOCAL, 1));
+    expect_copy_error(
+        &mut fixture.server,
+        (WRITE_COPY, denied),
+        AxiomError::AccessDenied,
+    );
+    change.complete(|| ()).expect("finish local change");
+}
+
+fn copy_receiver_refusals(fixture: &mut CopyFixture) {
+    let stale = make_port(&mut fixture.server);
+    fixture.server.close(stale).expect("close copy receiver");
+    let write_only = handle(
+        fixture
+            .server
+            .call(
+                syscall::DUPLICATE,
+                [raw(fixture.port), WRITE.bits().into(), 0, 0, 0],
+            )
+            .expect("write-only port"),
+    );
+    for (handle, error) in [
+        (stale, AxiomError::InvalidHandle),
+        (fixture.child.process, AxiomError::WrongKind),
+        (write_only, AxiomError::AccessDenied),
+    ] {
+        for length in [0, 1] {
+            let mut args = fixture.args((COPY_REMOTE, DATA, length));
+            args[0] = raw(handle);
+            expect_copy_error(
+                &mut fixture.server,
+                (syscall::FAULT_MEMORY_READ, args),
+                error,
+            );
+        }
+    }
+}
+
+fn copy_local_refusals(fixture: &mut CopyFixture) {
+    let local = fixture.server.space();
+    let end = user::WINDOW_END;
+    local.map(end - PAGE, &[]);
+    assert_eq!(
+        fixture.call(syscall::FAULT_MEMORY_READ, (COPY_REMOTE, end - 1, 1)),
+        Ok(0)
+    );
+    for (address, length) in [(end - 1, 2), (end, 1), (KERNEL_MANAGED_START, 1)] {
+        assert_eq!(
+            fixture.call(syscall::FAULT_MEMORY_READ, (COPY_REMOTE, address, length)),
+            Err(AxiomError::InvalidArgument)
+        );
+    }
+
+    let guard = pattern(8192, 57);
+    fixture.server.write(DATA, &guard);
+    local
+        .begin_protect((COPY_LOCAL, PAGE), Permissions::READ)
+        .complete(|| ())
+        .expect("read-only output");
+    assert_eq!(
+        fixture.call(syscall::FAULT_MEMORY_READ, (COPY_REMOTE, COPY_LOCAL, 1)),
+        Err(AxiomError::InvalidArgument)
+    );
+    let mut actual = alloc::vec![0; guard.len()];
+    for third_is_mapped in [true, false] {
+        if !third_is_mapped {
+            local.unmap(COPY_LOCAL);
+        }
+        assert_eq!(
+            fixture.call(syscall::FAULT_MEMORY_READ, (COPY_REMOTE, DATA + 1, 8192)),
+            Err(AxiomError::InvalidArgument)
+        );
+        fixture.server.read(DATA, &mut actual);
+        assert_eq!(actual, guard);
+    }
+    local.map(COPY_LOCAL, &[]);
+
+    let mut args = fixture.args((COPY_REMOTE, 0, 1));
+    args[1] = 0;
+    expect_copy_error(
+        &mut fixture.server,
+        (syscall::FAULT_MEMORY_READ, args),
+        AxiomError::InvalidArgument,
+    );
+    assert_eq!(
+        fixture.call(syscall::FAULT_MEMORY_READ, (0, 0, 1)),
+        Err(AxiomError::InvalidArgument)
+    );
+}
+
+fn copy_overlapping_aliases() {
+    let mut fixture = CopyFixture::new();
+    let own = handle(
+        fixture
+            .server
+            .call(syscall::ADDRESS_SPACE_SELF, [0; 5])
+            .expect("local space"),
+    );
+    let object = handle(
+        fixture
+            .server
+            .call(
+                syscall::MEMORY_CREATE,
+                [2 * PAGE, (READ | WRITE).bits().into(), 0, 0, 0],
+            )
+            .expect("shared memory"),
+    );
+    let alias = user::WINDOW_START + 0x70_0000;
+    for (space, base) in [(own, alias), (fixture.child.address_space, COPY_REMOTE)] {
+        let map = MapRequest {
+            object: raw(object),
+            offset: 0,
+            length: 2 * PAGE,
+            address: base,
+            permissions: Permissions::READ_WRITE.bits(),
+            maximum: Permissions::READ_WRITE.bits(),
+            flags: 0,
+            reserved: 0,
+        };
+        fixture.server.write(PATH_A, &map.encode());
+        assert_eq!(
+            fixture
+                .server
+                .call(syscall::ADDRESS_SPACE_MAP, [raw(space), PATH_A, 0, 0, 0]),
+            Ok(base)
+        );
+    }
+
+    let page = usize::try_from(PAGE).expect("page size");
+    let initial = (0..2 * page)
+        .map(|index| u8::try_from(index / 512).expect("small block index"))
+        .collect::<alloc::vec::Vec<_>>();
+    let mut actual = alloc::vec![0; initial.len()];
+    for (number, source, destination, buffer) in [
+        (
+            syscall::FAULT_MEMORY_WRITE,
+            0,
+            page / 2,
+            (COPY_REMOTE + PAGE / 2, alias, PAGE),
+        ),
+        (
+            syscall::FAULT_MEMORY_READ,
+            page / 2,
+            0,
+            (COPY_REMOTE + PAGE / 2, alias, PAGE),
+        ),
+    ] {
+        fixture.server.write(alias, &initial);
+        let mut expected = initial.clone();
+        expected.copy_within(source..source + page, destination);
+        assert_eq!(fixture.call(number, buffer), Ok(0));
+        fixture.server.read(alias, &mut actual);
+        assert!(
+            actual == expected,
+            "copy through an alias changed its own input"
+        );
+    }
+}
+
+fn copy_waits_for_both_spaces() {
+    for wait_in_local_space in [true, false] {
+        let mut fixture = CopyFixture::new();
+        fixture.remote.map(COPY_REMOTE, &[0x52; 8]);
+        fixture.server.write(COPY_LOCAL, &[0x13; 8]);
+        let local = fixture.server.space();
+        let (changing, removed) = if wait_in_local_space {
+            ((local, COPY_LOCAL), (fixture.remote, COPY_REMOTE))
+        } else {
+            ((fixture.remote, COPY_REMOTE), (local, COPY_LOCAL))
+        };
+        let change = changing
+            .0
+            .begin_protect((changing.1, PAGE), Permissions::READ);
+        fixture.wait_for_copy(syscall::FAULT_MEMORY_WRITE, (COPY_REMOTE, COPY_LOCAL));
+        removed.0.unmap(removed.1);
+        assert!(
+            turns_until(|| fixture.server.is_done()),
+            "the other space must wake the copy"
+        );
+        let error = if wait_in_local_space {
+            AxiomError::AccessDenied
+        } else {
+            AxiomError::InvalidArgument
+        };
+        assert_eq!(fixture.server.finish(), Err(error));
+        change.complete(|| ()).expect("finish first change");
+    }
+
+    let mut fixture = CopyFixture::new();
+    fixture.remote.map(COPY_REMOTE, &[0x52; 8]);
+    let change = fixture
+        .remote
+        .begin_protect((COPY_REMOTE, PAGE), Permissions::READ);
+    fixture.wait_for_copy(syscall::FAULT_MEMORY_READ, (COPY_REMOTE, COPY_LOCAL));
+    change.complete(|| ()).expect("settle readable source");
+    assert_eq!(fixture.server.finish(), Ok(0));
+    let mut actual = [0; 8];
+    fixture.server.read(COPY_LOCAL, &mut actual);
+    assert_eq!(actual, [0x52; 8]);
+
+    fixture
+        .remote
+        .begin_protect((COPY_REMOTE, PAGE), Permissions::READ_WRITE)
+        .complete(|| ())
+        .expect("restore target write permission");
+    for (space, page, number) in [
+        (fixture.remote, COPY_REMOTE, syscall::FAULT_MEMORY_READ),
+        (
+            fixture.server.space(),
+            COPY_LOCAL,
+            syscall::FAULT_MEMORY_WRITE,
+        ),
+    ] {
+        space.change(page, PageChange::Leave);
+        fixture.wait_for_copy(number, (COPY_REMOTE, COPY_LOCAL));
+        space.refuse();
+        assert_eq!(fixture.server.finish(), Err(AxiomError::PageUnavailable));
+        space.change(page, PageChange::Arrive);
+    }
+    fixture.server.read(COPY_LOCAL, &mut actual);
+    assert_eq!(actual, [0x52; 8]);
+
+    let local = fixture.server.space();
+    local.change(COPY_LOCAL, PageChange::Leave);
+    fixture.remote.change(COPY_REMOTE, PageChange::Leave);
+    fixture.wait_for_copy(syscall::FAULT_MEMORY_READ, (COPY_REMOTE, COPY_LOCAL));
+    let before = rounds();
+    fixture.remote.change(COPY_REMOTE, PageChange::Arrive);
+    expect_copy_repark(&fixture.server, before);
+    local.change(COPY_LOCAL, PageChange::Arrive);
+    assert_eq!(fixture.server.finish(), Ok(0));
+}
+
+fn expect_copy_repark(server: &Proxy, before: usize) {
+    let slot = server.slot();
+    assert!(turns_until(
+        || server.is_done() || (rounds() != before && is_waiting(slot))
+    ));
+    assert!(
+        !server.is_done(),
+        "the copy returned before its mapping or page was ready"
+    );
+}
+
+fn copy_settles_before_page_refusal() {
+    for local_is_absent in [true, false] {
+        let mut fixture = CopyFixture::new();
+        let local = fixture.server.space();
+        fixture.remote.map(COPY_REMOTE, &[0x52; 8]);
+        let (absent, unmapping, error) = if local_is_absent {
+            (
+                (local, COPY_LOCAL),
+                (fixture.remote, COPY_REMOTE),
+                AxiomError::AccessDenied,
+            )
+        } else {
+            (
+                (fixture.remote, COPY_REMOTE),
+                (local, COPY_LOCAL),
+                AxiomError::InvalidArgument,
+            )
+        };
+        absent.0.change(absent.1, PageChange::Leave);
+        fixture.wait_for_copy(syscall::FAULT_MEMORY_READ, (COPY_REMOTE, COPY_LOCAL));
+        let change = unmapping.0.begin_unmap(unmapping.1, PAGE);
+        let before = rounds();
+        absent.0.refuse();
+        expect_copy_repark(&fixture.server, before);
+        change.complete(|| ()).expect("unmap after page refusal");
+        assert_eq!(fixture.server.finish(), Err(error));
+        absent.0.change(absent.1, PageChange::Arrive);
+    }
+
+    let mut fixture = CopyFixture::new();
+    fixture.remote.map(COPY_REMOTE, &[0x52; 8]);
+    let local = fixture.server.space();
+    let first = COPY_LOCAL - PAGE;
+    fixture.server.write(COPY_LOCAL - 4, &[0x61; 8]);
+    local.change(first, PageChange::Leave);
+    let args = fixture.args((COPY_REMOTE, COPY_LOCAL - 4, 8));
+    fixture.wait_for_copy(syscall::FAULT_MEMORY_READ, (COPY_REMOTE, COPY_LOCAL - 4));
+    let change = local.begin_protect((COPY_LOCAL, PAGE), Permissions::READ);
+    let before = rounds();
+    local.refuse();
+    expect_copy_repark(&fixture.server, before);
+    change.complete(|| ()).expect("protect after page refusal");
+    assert_eq!(fixture.server.finish(), Err(AxiomError::InvalidArgument));
+    local.change(first, PageChange::Arrive);
+    let mut actual = [0; 8];
+    fixture.server.read(COPY_LOCAL - 4, &mut actual);
+    assert_eq!(actual, [0x61; 8]);
+
+    let restore = local.begin_protect((COPY_LOCAL, PAGE), Permissions::READ_WRITE);
+    local.change(first, PageChange::Leave);
+    fixture.wait_for_copy(syscall::FAULT_MEMORY_READ, (COPY_REMOTE, COPY_LOCAL - 4));
+    let before = rounds();
+    local.refuse();
+    expect_copy_repark(&fixture.server, before);
+    let before = rounds();
+    restore
+        .complete(|| ())
+        .expect("finish change before waiting for the page");
+    expect_copy_repark(&fixture.server, before);
+    local.change(first, PageChange::Arrive);
+    assert_eq!(fixture.server.finish(), Ok(0));
+
+    local.change(first, PageChange::Leave);
+    fixture.wait_for_copy(syscall::FAULT_MEMORY_READ, (COPY_REMOTE, COPY_LOCAL - 4));
+    let change = fixture
+        .remote
+        .begin_protect((COPY_REMOTE, PAGE), Permissions::READ);
+    let before = rounds();
+    local.refuse();
+    expect_copy_repark(&fixture.server, before);
+    local.change(first, PageChange::Arrive);
+    change
+        .complete(|| ())
+        .expect("settle readable source after refusal");
+    assert_eq!(fixture.server.finish(), Err(AxiomError::PageUnavailable));
+    assert_eq!(fixture.server.call(syscall::FAULT_MEMORY_READ, args), Ok(0));
+}
+
+fn copy_refuses_only_awaited_space() {
+    let mut fixture = CopyFixture::new();
+    fixture.remote.map(COPY_REMOTE, &[0x52; 8]);
+    let local = fixture.server.space();
+    let remote = fixture.remote;
+    for (absent, other, address) in [(local, remote, COPY_LOCAL), (remote, local, COPY_REMOTE)] {
+        absent.change(address, PageChange::Leave);
+        fixture.wait_for_copy(syscall::FAULT_MEMORY_READ, (COPY_REMOTE, COPY_LOCAL));
+        let before = rounds();
+        other.refuse();
+        expect_copy_repark(&fixture.server, before);
+        absent.change(address, PageChange::Arrive);
+        assert_eq!(fixture.server.finish(), Ok(0));
+    }
+}
+
+fn sibling_copies() {
+    let mut fixture = CopyFixture::new();
+    let mut reader = fixture.server.sibling();
+    let mut writer = fixture.server.sibling();
+    let local = fixture.server.space();
+    let remote = fixture.remote;
+    remote.map(COPY_REMOTE, &[0x52; 8]);
+    remote.map(COPY_REMOTE + PAGE, &[]);
+    fixture.server.write(DATA, &[0x81; 8]);
+    local.change(COPY_LOCAL, PageChange::Leave);
+    remote.change(COPY_REMOTE + PAGE, PageChange::Leave);
+
+    reader.post(
+        syscall::FAULT_MEMORY_READ,
+        fixture.args((COPY_REMOTE, COPY_LOCAL, 8)),
+    );
+    writer.post(
+        syscall::FAULT_MEMORY_WRITE,
+        fixture.args((COPY_REMOTE + PAGE, DATA, 8)),
+    );
+    assert!(turns_until(
+        || is_waiting(reader.slot) && is_waiting(writer.slot)
+    ));
+    remote.change(COPY_REMOTE + PAGE, PageChange::Arrive);
+    assert_eq!(writer.finish(), Ok(0));
+    assert!(!reader.is_done());
+    local.change(COPY_LOCAL, PageChange::Arrive);
+    assert_eq!(reader.finish(), Ok(0));
+
+    let mut actual = [0; 8];
+    fixture.server.read(COPY_LOCAL, &mut actual);
+    assert_eq!(actual, [0x52; 8]);
+    assert_eq!(
+        fixture.call(syscall::FAULT_MEMORY_READ, (COPY_REMOTE + PAGE, PATH_A, 8)),
+        Ok(0)
+    );
+    fixture.server.read(PATH_A, &mut actual);
+    assert_eq!(actual, [0x81; 8]);
+}
+
+#[derive(Clone, Copy)]
+enum TicketLoss {
+    Resume,
+    EndThread,
+    EndProcess,
+    CloseReceiver,
+    EndServer,
+}
+
+fn copy_loses_ticket() {
+    for event in [
+        TicketLoss::Resume,
+        TicketLoss::EndThread,
+        TicketLoss::EndProcess,
+        TicketLoss::CloseReceiver,
+        TicketLoss::EndServer,
+    ] {
+        copy_waits_on_void_ticket(event);
+    }
+    end_only_copy_caller();
+}
+
+fn end_only_copy_caller() {
+    let mut fixture = CopyFixture::new();
+    let mut caller = fixture.server.sibling();
+    fixture.remote.map(COPY_REMOTE, &[0x52; 8]);
+    fixture.remote.change(COPY_REMOTE, PageChange::Leave);
+    caller.post(
+        syscall::FAULT_MEMORY_READ,
+        fixture.args((COPY_REMOTE, COPY_LOCAL, 8)),
+    );
+    assert!(turns_until(|| is_waiting(caller.slot)));
+    objects::with_objects(|_, _| scheduler::mark(caller.slot, ThreadEnd::Exited(19)));
+    assert_eq!(
+        fixture.server.call(
+            syscall::THREAD_WAIT,
+            [raw(caller.thread), u64::MAX, PATH_A, 0, 0]
+        ),
+        Ok(0)
+    );
+    assert!(!caller.is_done());
+
+    fixture.remote.change(COPY_REMOTE, PageChange::Arrive);
+    assert_eq!(
+        fixture.call(syscall::FAULT_MEMORY_READ, (COPY_REMOTE, PATH_A, 8)),
+        Ok(0)
+    );
+}
+
+fn copy_waits_on_void_ticket(event: TicketLoss) {
+    let mut fixture = CopyFixture::new();
+    let mut sibling = fixture.server.sibling();
+    fixture.remote.map(COPY_REMOTE, &[0x35; 8]);
+    fixture.server.write(COPY_LOCAL, &[0x67; 8]);
+    let (space, page) = if matches!(event, TicketLoss::Resume) {
+        (fixture.remote, COPY_REMOTE)
+    } else {
+        (fixture.server.space(), COPY_LOCAL)
+    };
+    let change = space.begin_protect((page, PAGE), Permissions::READ);
+    if matches!(event, TicketLoss::EndThread) {
+        let other = thread_create(&mut fixture.server, fixture.child.process, 0)
+            .expect("other live thread");
+        thread_start_foreign(&mut fixture.server, other).expect("start other thread");
+        // The process stays live when the ticket's thread alone ends.
+        assert_ne!(fixture.thread, other);
+    }
+    let number = if matches!(event, TicketLoss::Resume) {
+        syscall::FAULT_MEMORY_WRITE
+    } else {
+        syscall::FAULT_MEMORY_READ
+    };
+    fixture.wait_for_copy(number, (COPY_REMOTE, COPY_LOCAL));
+
+    let error = match event {
+        TicketLoss::Resume | TicketLoss::EndThread => {
+            let action = if matches!(event, TicketLoss::Resume) {
+                RESUME
+            } else {
+                END_THREAD
+            };
+            let answer = FaultAnswer {
+                ticket: fixture.ticket,
+                action,
+                ..FaultAnswer::default()
+            };
+            fixture.server.write(PATH_A, &answer.encode());
+            assert_eq!(
+                sibling.call(syscall::FAULT_ANSWER, [raw(fixture.port), PATH_A, 0, 0, 0]),
+                Ok(0)
+            );
+            AxiomError::NotFound
+        }
+        TicketLoss::EndProcess => {
+            assert_eq!(
+                sibling.call(
+                    syscall::PROCESS_END,
+                    [raw(fixture.child.process), 0, 0, 0, 0]
+                ),
+                Ok(0)
+            );
+            AxiomError::NotFound
+        }
+        TicketLoss::CloseReceiver => {
+            assert_eq!(
+                sibling.call(syscall::CLOSE, [raw(fixture.port), 0, 0, 0, 0]),
+                Ok(0)
+            );
+            AxiomError::InvalidHandle
+        }
+        TicketLoss::EndServer => {
+            let id = process::object_id(fixture.server.process()).expect("server");
+            crate::tests::hooks::exit_beside(id, 19);
+            assert_eq!(change.complete(|| ()), Err(AxiomError::NotFound));
+            assert_eq!(fixture.server.end(), process::UserReturn::Exited(19));
+            return;
+        }
+    };
+    assert!(
+        turns_until(|| fixture.server.is_done()),
+        "a void ticket must end the copy before the change finishes"
+    );
+    assert_eq!(fixture.server.finish(), Err(error));
+    change.complete(|| ()).expect("finish local change");
+    let mut actual = [0; 8];
+    fixture.server.read(COPY_LOCAL, &mut actual);
+    assert_eq!(actual, [0x67; 8]);
+
+    if matches!(event, TicketLoss::Resume) {
+        let (next, _) = receive_ready(&mut fixture.server, fixture.port);
+        assert_ne!(next.ticket, fixture.ticket);
+        assert_eq!(
+            fixture.call(syscall::FAULT_MEMORY_READ, (COPY_REMOTE, PATH_A, 8)),
+            Err(AxiomError::NotFound)
+        );
+        fixture.ticket = next.ticket;
+        assert_eq!(
+            fixture.call(syscall::FAULT_MEMORY_READ, (COPY_REMOTE, PATH_A, 8)),
+            Ok(0)
+        );
+        fixture.server.read(PATH_A, &mut actual);
+        assert_eq!(actual, [0x35; 8]);
+    }
+}
+
+fn copy_native_refusal() {
+    let (mut server, _) = current(&[]);
+    let port = make_port(&mut server);
+    let child = create(&mut server, REQUEST).expect("native child");
+    assert_eq!(
+        server.call(
+            syscall::FAULT_BIND,
+            [raw(child.process), raw(port), 0, 0, 0]
+        ),
+        Ok(0)
+    );
+    let space = behind(&server, child.address_space);
+    let code_address = user::WINDOW_END - PAGE;
+    let mut code = Pages::new(1).expect("native code page");
+    code.write(0, &[0xcc]).expect("native breakpoint");
+    address_space::map_new_object(space, code_address, Permissions::READ_EXECUTE, code)
+        .expect("map code");
+    let stack = code_address - PAGE;
+    address_space::map_new_object(
+        space,
+        stack,
+        Permissions::READ_WRITE,
+        Pages::new(1).expect("stack"),
+    )
+    .expect("map stack");
+    let thread = thread_create(&mut server, child.process, 0).expect("native thread");
+    let start = crate::arch::user::ThreadStart {
+        entry: code_address,
+        stack: stack + PAGE,
+        thread_pointer: 0,
+        args: [0; 2],
+        flags: 0,
+        reserved: 0,
+    };
+    server.write(PATH_A, &start.encode());
+    assert_eq!(
+        server.call(syscall::THREAD_START, [raw(thread), PATH_A, 0, 0, 0]),
+        Ok(0)
+    );
+    let (report, _) = receive_ready(&mut server, port);
+    expect_copy_error(
+        &mut server,
+        (
+            syscall::FAULT_MEMORY_READ,
+            [raw(port), report.ticket, stack, 0, 1],
+        ),
+        AxiomError::InvalidArgument,
+    );
+    let change = server
+        .space()
+        .begin_protect((COPY_LOCAL, PAGE), Permissions::READ);
+    expect_copy_error(
+        &mut server,
+        (
+            syscall::FAULT_MEMORY_WRITE,
+            [raw(port), report.ticket, stack, COPY_LOCAL, 1],
+        ),
+        AxiomError::Unsupported,
+    );
+    change.complete(|| ()).expect("settle local change");
+    assert_eq!(
+        server.call(
+            syscall::FAULT_MEMORY_READ,
+            [raw(port), report.ticket, stack, PATH_A, 1]
+        ),
+        Err(AxiomError::Unsupported)
+    );
 }
 
 fn permitted_proxy() -> Proxy {

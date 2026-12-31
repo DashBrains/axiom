@@ -91,6 +91,13 @@ succeed:
   e2fsprogs 1.47.0 or later. On macOS the check uses Docker and a pinned
   Ubuntu 24.04 image. `tools/ci.sh checks` runs the ext4 Rust tests,
   which read the committed volumes, without these tools.
+- `tools/ci.sh linux-reference` builds a freestanding Rust probe and
+  compares its result and the four pinned BusyBox cases against expected
+  frame streams. Ubuntu 24.04 x86-64 uses native chroots. macOS uses the
+  pinned Alpine x86-64 kernel in QEMU. The independent CI job has a
+  four-minute limit. It stays outside `tools/ci.sh all` and never uploads
+  the fixture cache. See the [fixture guide](../tests/compatibility/linux/README.md)
+  for prerequisites and comparison commands.
 - `tools/ci.sh miri` runs the host tests of `virtio-core`, `virtio-blk`,
   `virtio-net`, `disk-protocol`, `program-heap`, and the runtime lock fixture under Miri. The
   wrap tests use fewer requests there, the simulated block disk is smaller, and
@@ -136,6 +143,15 @@ run every `M`-th case of the full list starting at the `N`-th in table order. It
 works with `--release` and `--arch`, cannot be combined with named cases, and
 prints how many of all cases ran on the last line.
 
+### Linux reference commands
+
+| Command | Result |
+| --- | --- |
+| `tools/ci.sh linux-reference` | Run the harness tests and both Linux suites. A fixture outage or an absent Linux leg fails the comparison. |
+| `python3 -B tests/compatibility/linux/reference.py fetch` | Fetch or verify the pinned executable in the private cache. |
+| `python3 -B tests/compatibility/linux/reference.py compare applets REFERENCE CANDIDATE` | Validate both complete frame streams and compare output and exit status. Use `probe` for the owned probe. |
+| `tests/compatibility/linux/build-probe.sh lint` | Run Clippy for the freestanding Linux probe. |
+
 ### Delegated process cases
 
 Run `tools/test-serial.sh delegate-end delegate-negative` to check process teardown
@@ -170,11 +186,12 @@ process. `cargo test -p process-builder` checks the ELF plan, validation order,
 and how the record fits in memory.
 
 Run `tools/test-serial.sh tickets tickets-negative` to exercise foreign
-processes in ABI 1.24. `tickets` runs ring-3 programs (`foreign-service` and
+processes and ticketed memory copies in ABI 1.25. `tickets` runs ring-3 programs (`foreign-service` and
 `foreign-launcher`, binaries of `user-threadtest`) to serve a foreign child's
 start, 100 `int 0x80` system calls, a page fault, vector and base preservation,
 a second thread in the running child, a second child started from the first's
-registers, and separate launcher-to-service handoff. It also checks server
+registers, and separate launcher-to-service handoff. The service reads a child's
+write buffer through the ticket and writes back a result the child checks. It also checks server
 death across six lifecycle stages, a closed port with a held reaper, a server
 waiting for a held foreign child with zero reaper steps, server or port closure
 between the two holds of `process_create`, server chains, `OUTLIVE_HANDLES`,
@@ -184,12 +201,18 @@ for `process_install`, `fault_bind`, `thread_start`, and `fault_answer`, wide
 foreign address limits and the 515-table budget, and the trap matrix across
 `syscall`, `int 0x80`, `sysenter`, `int3`, `int1`, another `int`, and a far
 call in both foreign and native processes with `TF`, `NT`, `AC`, and `DF` set,
-after `mov ss`, and from the last mapped bytes.
+after `mov ss`, and from the last mapped bytes. It checks copy refusal order,
+the 8,192-byte bound, all-or-nothing writes, overlapping aliases, changes in
+either address space, and invalidation of a ticket during a wait. Mapping changes
+settle before an absent-page request or refusal. The case checks refusal scope,
+the end of a waiting sibling, and two siblings copying in opposite directions.
 
-Measured at revision `85d64cd` on x86-64 QEMU 11.1.2 for the foreign-process
-paths in `tickets` (16,384-byte kernel stack):
+Measured on x86-64 QEMU 11.1.2 for foreign-process paths in `tickets`, at
+revision `85d64cd`, and in `tickets-negative` for the two copies, at revision
+`2a21297` (16,384-byte kernel stack). Debug figures include debug info
+unless noted.
 
-| Path | Debug stack bytes with debug info | Release stack bytes |
+| Path | Debug stack bytes | Release stack bytes |
 | --- | ---: | ---: |
 | `process_create` (foreign) | 9,720 | 2,416 |
 | `thread_create` (foreign) | 10,168 | 2,064 |
@@ -199,6 +222,8 @@ paths in `tickets` (16,384-byte kernel stack):
 | `report` (foreign fault) | 5,816 | 2,320 |
 | `fault_receive` | 9,928 | 2,384 |
 | `fault_answer` | 11,080 | 3,024 |
+| `fault_memory_read`, unaligned 8 KiB | 7,352 without debug info | 2,032 |
+| `fault_memory_write`, unaligned 8 KiB | 7,368 without debug info | 2,016 |
 
 ### Wide address-space checks
 
@@ -255,7 +280,10 @@ made-up device and clock, and holds the tests of every check.
 Run `tools/test-serial.sh udev-reset udev-stop udev-restart udev-blk udev-driver udev-set udev-negative` to exercise the
 calls for devices through ring 3. The cases have the two disks of `device-reset`. The first one has an
 MSI-X table of 12 entries, which is more than the 8 interrupts that a device can have.
-`udev-negative` adds a second transitional disk for direct I/O checks. Its
+`udev-negative` adds a second transitional disk for direct I/O checks. A secondary
+CPU loads the driver root and inspects the hardware bitmap around grants,
+withdrawal, and reset. It also holds a confirmation while the case inspects a
+marked register range and an ended driver's changed prefix. Its
 ring-3 proxy reads a real VirtIO register immediately after opening its BAR.
 It also checks isolation on a direct switch between two drivers, access widths
 at the boundary, revocation on the return from a stop, and disjoint ranges
@@ -992,6 +1020,12 @@ These notes cover the implementation through 0.8.0. The
   before the last thread stops, the empty object after teardown, and waits at the target.
   It holds map, protect, and unmap between groups until a replacement has the old root.
   A separate hook pauses an unmap after it takes an object out of the target table.
+- The eighth `smp-unmap` boot starts eight CPUs. An idle-stack mailbox loads
+  real roots and reads pages on the secondary CPUs. The test holds replies and
+  root loads at named points. It can suppress nudges and advance the asking CPU's
+  tick count to check retries and diagnostics without a wall-clock assertion.
+  The last two `smp-lock` boots check that confirmation rejects a lock or
+  disabled interrupts in debug builds.
 - `spawn` starts `start-report` and the archived `start-1.0`. Their entry points are not that of the
   runtime. They store all registers first, and write them into a file. The case builds the bytes of the
   record itself, and not with `abi::start`, so a mistake there shows. For the damaged records it changes

@@ -86,7 +86,7 @@ pub(crate) enum Event {
     FaultReadable,
     /// The closed port has passed its stopped threads on.
     FaultClosed,
-    /// The stopped thread was answered and can resume.
+    /// The stopped thread was answered. A copy rechecks its ticket.
     FaultResume,
     /// The reset of a device ended.
     Device,
@@ -108,6 +108,8 @@ pub(crate) struct Wait {
     parked: Option<Block>,
     /// How the last wait for a page ended, if that ends the call.
     outcome: Option<AxiomError>,
+    /// An earlier page refusal kept until a mapping change settles.
+    deferred_refusal: bool,
     /// How the last wait for a word ended, if something ended it.
     word_end: Option<WordEnd>,
 }
@@ -119,6 +121,7 @@ impl Wait {
             registrations: [None; MAX_WAIT],
             parked: None,
             outcome: None,
+            deferred_refusal: false,
             word_end: None,
         }
     }
@@ -127,6 +130,24 @@ impl Wait {
     /// returns it after its checks, and has no effect.
     pub(crate) const fn outcome(&self) -> Option<AxiomError> {
         self.outcome
+    }
+
+    /// Includes a refusal that an unfinished change delayed in an earlier round.
+    pub(crate) const fn page_outcome(&self) -> Option<AxiomError> {
+        if self.deferred_refusal {
+            Some(AxiomError::PageUnavailable)
+        } else {
+            self.outcome
+        }
+    }
+
+    pub(crate) fn begin_page_wait(&mut self, space: ObjectId, deadline: u64) {
+        self.deferred_refusal = false;
+        scheduler::expect_page(space, deadline);
+    }
+
+    pub(crate) fn defer_page_refusal(&mut self) {
+        self.deferred_refusal = matches!(self.page_outcome(), Some(AxiomError::PageUnavailable));
     }
 
     /// How the last wait for a word ended. `None` if the call has not waited for
@@ -358,7 +379,7 @@ pub(crate) fn once<R>(
     let mut after = Some(after);
     until_after_round(
         |arena, wait| {
-            if has_parked && wait.outcome.is_none() {
+            if has_parked && wait.page_outcome().is_none() {
                 return Ok(None);
             }
 

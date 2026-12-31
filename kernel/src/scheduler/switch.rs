@@ -3,7 +3,7 @@
 //! 1. [`choose`] has one hold of the scheduler lock. It takes the last look at the
 //!    running thread, gives it its new state, and claims the next one.
 //! 2. [`perform`] exchanges registers, changes the address space and port bitmap,
-//!    and switches stacks. The boot CPU takes the object lock when either process has port grants.
+//!    and switches stacks. The return to user mode restores the new process's port grants.
 //! 3. [`finish`] is the first thing on the new stack. It drops the claim on the thread
 //!    that the CPU has left, and looks whether that one can run again by now.
 //!
@@ -64,7 +64,7 @@ pub(super) fn choose(leave: Leave) -> Option<Switch> {
     let (index, cpu) = cpu::here();
     let from = cpu.current();
     let mut scheduler = SCHEDULER.lock();
-    let Scheduler { slots, claims } = &mut *scheduler;
+    let Scheduler { slots, claims, .. } = &mut *scheduler;
     let old = match leave {
         Leave::Ready => Old::GoesOn,
         Leave::Parks(block) => {
@@ -152,9 +152,17 @@ pub(super) fn perform(switch: Switch) {
     // this CPU, and interrupts were off since.
     unsafe { arch::switch_address_space(cpu, root) };
 
+    // After the root publication, a grant missed here sees this CPU in
+    // its confirmation scan. IRQs are still masked, and no user instruction
+    // can run before we close the previous process's bitmap.
     let running = cpu::of(cpu);
-    if ports::any_open() {
-        ports::switch(cpu, running.process_raw(), process);
+    if ports::active() && process != running.process_raw() {
+        if arch::ports_enabled(cpu) {
+            arch::invalidate_ports(cpu);
+        }
+        if ports::has_ports(process) {
+            arch::mark_ports_dirty(cpu);
+        }
     }
     running.set_running(to, process);
     #[cfg(feature = "qemu-test")]

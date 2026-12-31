@@ -13,8 +13,9 @@ use handle_table::Access;
 use super::negative::{REFUSED_HANDLES, refused_handles};
 use super::{handle, share};
 use crate::arch::testing::{
-    check_serial_return, serial_claim_fixture, serial_error, serial_irq_enabled, serial_loopback,
-    serial_output_with_errors, serial_ready, serial_rearm_fixture, serial_restore_irq,
+    check_serial_return, serial_claim_fixture, serial_error, serial_loopback,
+    serial_output_with_errors, serial_ready, serial_rearm_fixture, serial_rearmed,
+    serial_restore_irq,
 };
 use crate::console;
 use crate::objects::{self, Object, with_objects};
@@ -131,10 +132,13 @@ pub(super) fn run(c: &mut Checks) {
         .equals(read(&mut first, ports, 0), Ok(0));
     serial_restore_irq();
 
-    serial_rearm_fixture(b'r');
+    serial_rearm_fixture(b'd', b'r');
+    assert!(wait(&mut first, again, (1, FOREVER)).expect("the receive edge") > 1);
     first.close(again).expect("give back input");
+    c.check("the return drains the first byte before rearming")
+        .equals(console::try_read_byte(), Some(b'd'));
     c.check("return rearms the receive interrupt when another byte arrives")
-        .equals(serial_irq_enabled(), true);
+        .equals(serial_rearmed(), true);
     assert!(
         turns_until(console::input_available),
         "the rearmed edge drains the byte"

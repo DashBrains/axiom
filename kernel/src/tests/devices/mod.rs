@@ -22,6 +22,8 @@ pub(super) mod interrupts;
 #[cfg(feature = "test-udev-negative")]
 pub(super) mod negative;
 #[cfg(feature = "test-udev-negative")]
+pub(crate) mod peer;
+#[cfg(feature = "test-udev-negative")]
 mod pin_rows;
 #[cfg(any(
     feature = "test-udev-blk",
@@ -32,7 +34,7 @@ mod pin_rows;
 ))]
 mod pins;
 #[cfg(feature = "test-udev-negative")]
-mod ports;
+pub(crate) mod ports;
 #[cfg(feature = "test-udev-negative")]
 mod registers;
 #[cfg(feature = "test-udev-reset")]

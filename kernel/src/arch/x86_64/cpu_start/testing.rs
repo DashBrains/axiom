@@ -355,7 +355,7 @@ pub(crate) fn run(step: u8) {
             STOP_STEP.store(step, Ordering::Release);
             panic!("cpu-start: panic on the boot CPU");
         }
-        b'6' => console::hold_for_cpu_start(|| {
+        b'6' => console::hold_for_test(|| {
             let Some(writer) = CpuIndex::new(2) else {
                 panic!("cpu-start: no slot for the waiting writer");
             };

@@ -1,5 +1,76 @@
 # Axiom status
 
+## M39 several CPUs, step 5b
+
+Complete. An x86-64 removal pass keeps its range marked and its frames owned
+until the CPUs that have or are loading the target root confirm. If another CPU
+changed entries in a multi-group pass and the caller has the target root loaded,
+the caller reloads CR3 before asking peers. Device register withdrawal confirms
+before reset, including a changed prefix when a driver ends mid-pass. Direct
+port grants and withdrawal wait for the CPUs that can use the driver's root. A
+switch closes the previous bitmap, and the return to user mode restores the
+current ranges from the scheduler copy. An explicit `close` of the last device
+handle closes the local port bitmap in the object hold and waits for peer
+confirmation outside the lock; dropped messages and driver teardown leave any
+pending confirmation to the kernel thread before reset.
+
+Changed files
+
+- `kernel/cpu-state/` skips ticket writes for empty peer scans and refuses
+  ticket exhaustion. `kernel/src/synchronization/` answers confirmations from
+  ticket-lock waits, including with interrupts disabled.
+- `kernel/src/arch/x86_64/` sends and answers requests through the root table,
+  nudge vector, and timer, reloads local CR3 when another CPU removed a group,
+  retries pending diagnostics without blocking on the console lock, manages the
+  TSS port bitmap on switches, answers, and returns to user mode, and rearms
+  serial receive interrupts.
+- `kernel/src/memory/`, `kernel/src/scheduler/`, `kernel/src/devices/registry.rs`,
+  `kernel/src/objects/` (`address_space.rs`, `device.rs`, `ports.rs`, `mod.rs`),
+  and `kernel/src/syscall/` (`device.rs`, `handles.rs`) batch page removals
+  into one confirmation per pass, publish and renew port ranges, confirm
+  register and port withdrawal before reset, confirm port withdrawal on the
+  last device `close`, and preserve grants to the driver's other devices.
+- `kernel/src/tests/` and `tools/test-serial.sh` exercise eight-CPU page
+  confirmation and post-migration local reload (`smp-unmap-8`), lock and
+  interrupt-state debug guards (`smp-lock-13` and `smp-lock-14`), port and
+  register confirmation through real roots and TSS bitmaps on idle secondary
+  CPUs, immediate revocation on last `close`, resource baseline checks for
+  ended-driver register withdrawal, and the UART rearm pulse.
+- ADR 0060, ADR 0062, `docs/invariants.md`, `docs/ARCHITECTURE.md`,
+  `docs/DESIGN.md`, `docs/DEVELOPMENT.md`, and `README.md` describe the
+  confirmation, close, and return-to-user behavior. No new dependency was
+  added; the work uses the existing `cpu-state` crate.
+
+Checks
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  and `git diff --check` passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed normally,
+  with `kernel/test-smp-unmap`, with `kernel/test-udev-negative`, and with
+  `kernel/lint-all-cases` and every kernel test feature together.
+- `cargo clippy -p kernel --target aarch64-unknown-none-softfloat -- -D warnings`
+  passed normally and with `qemu-test`, `test-breakpoint`, and `test-panic`.
+- `cargo test -p cpu-state` passed 36 host tests.
+- With `AXIOM_NET_PORT=49881` on x86-64 QEMU 11.1.2 (ARM64 macOS, Bash 3.2),
+  `tools/test-serial.sh smp-unmap smp-lock udev-negative udev-restart udev-reset mem-negative fault-wait tickets exceptions`
+  passed 9 cases over 38 boots.
+- With the same port, `tools/test-serial.sh --release smp-unmap udev-negative`
+  passed 2 cases over 9 boots.
+- Inside the Ubuntu 24.04 QEMU 8.2.2 container (`AXIOM_TEST_TIMEOUT=240`),
+  `tools/test-serial.sh udev-negative smp-unmap` passed 2 cases over 9 boots.
+- Earlier release measurements for step 5b recorded a longest wait of 5.46 ms
+  and longest hold of 1.79 ms in the eight-CPU probe (911,063 and 59,018
+  instructions in single-threaded TCG), and 40 paired switch samples measured
+  median changes of -0.02% with no grants, +0.01% with a port-holding driver
+  parked, and -0.28% with two ready ring-3 proxies and no grants.
+
+Known limitations and next step
+
+The boot CPU still runs all user threads, and idle secondary stacks exercise
+the root and bitmap checks. Live ring-3 execution and I/O on secondary CPUs,
+full hosted CI, KVM, and real hardware remain unverified. M39 step 6 (user
+scheduling on secondary CPUs) is not started.
+
 ## M43 Linux compatibility, steps 2 and 3
 
 Complete. Added the host-tested `no_std` crate `system/linux/core` (`linux-core`)
@@ -81,6 +152,126 @@ Verification
 
 The next step, syscall dispatch and fixture files in `system/linux/core`,
 remains unstarted.
+
+## M42 exceptions, step 5c
+
+Complete for foreign x86-64 threads. ABI 1.25 adds `fault_memory_read`
+(116) and `fault_memory_write` (117). A receiver can copy 1 to 8,192 bytes
+through a live ticket. Each round checks both address spaces and the ticket
+before it transfers any bytes. A refused copy stores no bytes. A native
+ticket returns `Unsupported`.
+
+Changed files
+
+- `protocols/kernel-abi/` defines the two calls and the copy bound.
+  `runtime/native/` exposes safe wrappers that take slices.
+- `kernel/src/syscall/` checks both ranges under `OBJECTS`. The round waits
+  at both address spaces and at the stopped thread. `kernel/src/objects/`
+  owns the staging buffer and the stopped-thread wake event.
+- `kernel/src/tests/`, the thread test programs, and `tools/test-serial.sh`
+  check the ABI, refusal order, overlapping aliases, mapping changes, and
+  ticket invalidation. The ring-3 service reads a child's write buffer and
+  writes back a result the child checks.
+- The README, architecture, design, development guide, roadmap, invariants,
+  and ADRs 0044, 0045, 0050 and 0063 describe the interface.
+
+Decisions and limits
+
+- One 8 KiB kernel buffer under `OBJECTS` stages the source before any store.
+  Neither the stack nor an allocation supplies the staging bytes. An unaligned
+  transfer can touch three pages in each space. A running thread may see part
+  of a successful copy or write to the same memory while it runs.
+- Each wake starts a new round. The caller's handle, the ticket, and both
+  mappings are checked again. A copy retains no pages across a wait.
+- No dependency was added. The `syscall` entry, `fault_stop`, production
+  paging, and ARM64 user mode are outside this change.
+
+Verification
+
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and `git diff --check` passed.
+- `cargo test -p abi -p user-runtime -p kernel -p user-threadtest` passed
+  108 host tests. Workspace Clippy passed with warnings denied for the default
+  build and `kernel/lint-all-cases` with every case. The programs step of
+  `tools/ci.sh`, the ARM64 loader, and all four ARM64 kernel Clippy builds passed.
+- `tools/build-image.sh --release` and
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel` passed.
+- With `AXIOM_NET_PORT=50061`, `tools/test-serial.sh tickets tickets-negative
+  exceptions user-negative mem-negative mem-objects msg msg-negative delegate-end
+  abi-version limits smp-unmap` passed 12 cases on QEMU 11.1.2. The same runner
+  passed `--release tickets tickets-negative`. A later debug and release run
+  of `tickets-negative` passed with the cancelled-write check.
+- QEMU 8.2.2 passed `tickets` and `tickets-negative` with the `int1`
+  compatibility check from `main`.
+- A follow-up checks changing mappings before page requests or refusals.
+  The page wait records its address space, so a refusal elsewhere wakes the
+  copy to retry. Twenty-two debug cases covering the page-wait paths passed.
+  Three deliberate faults were rejected by the added tests.
+- QEMU instruction counting measured at most 5,941 instructions per release
+  hold and 82,052 per debug hold without debug info for an unaligned 8 KiB copy.
+  The stack used at most 2,032 bytes in release and 7,368 in debug without
+  debug info.
+
+## M43 Linux compatibility, step 1
+
+Complete. The Linux reference harness fetches the pinned amd64 BusyBox fixture
+without Docker, runs four applet cases and one owned Rust probe in chroots, and
+compares their stdout, stderr and exit codes. Ubuntu 24.04 x86-64 runs directly.
+On macOS, the harness boots a pinned Alpine x86-64 kernel in QEMU TCG.
+
+Changed files
+
+- `tests/compatibility/linux/` contains the OCI lock and fetcher, versioned
+  recipes and frame vectors, native and QEMU runners, frame comparator,
+  behavior matrix, original probe and harness tests.
+- `tools/ci.sh` and `.github/workflows/ci.yml` add the independent
+  `linux-reference` target and four-minute job. The development, architecture
+  and Linux system-call design documents describe the host check and the
+  recipe and frame formats.
+
+Decisions
+
+- The host harness uses Python's standard library for HTTPS, archives, chroot
+  setup and byte comparison. Bash remains the CI entry point. The fixture
+  and QEMU ISO stay in a private cache under `target/`.
+- The first probe uses the pinned Rust compiler and the preexisting
+  `x86_64-unknown-none` target. It needs no libc or additional target.
+  The pinned musl target archive measured 41,054,420 bytes compressed,
+  237,019,648 bytes as a tar stream and 4.74 seconds to download.
+  The change adds no Rust or Python packages.
+
+Verification
+
+- `python3 -B -m unittest discover -s tests/compatibility/linux -p 'test_*.py'`
+  passed all 13 tests. Seventeen deliberate changes in scratch copies failed
+  their targeted tests, including required frame errors, OCI validation and
+  recipe path handling.
+- `/bin/bash tools/ci.sh linux-reference` passed the probe and four applet
+  comparisons on arm64 macOS using bash 3.2 and QEMU 11.1.2 TCG, in 31.90 s
+  on the final run. The same target passed in 3.35 s in the Ubuntu 24.04
+  amd64 OrbStack container with the pinned Rust compiler. The container
+  uses an ARM host kernel and supplies a harness check. The QEMU run uses
+  an x86-64 kernel.
+- `cargo fmt --all --check`, `rustfmt --edition 2024 --check
+  tests/compatibility/linux/probes/write_exit.rs`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh
+  tests/compatibility/linux/build-probe.sh`,
+  `tests/compatibility/linux/build-probe.sh lint`, and `git diff --check`
+  passed. The missing-QEMU test returned 5 and reported an incomplete
+  comparison.
+
+The follow-up review round gave each case a fresh tree, unified guarded
+fixture opens, and added process-group cleanup and bounded transport retries.
+`/bin/bash tools/ci.sh linux-reference` passed all 20 tests and all five case
+comparisons on macOS QEMU in 32.55 s. Direct SIGINT and SIGTERM checks removed
+the child and scratch tree on macOS QEMU and on Ubuntu through sudo. Seven
+deliberate changes failed their targeted tests. Layout, formatting, ShellCheck,
+probe Clippy and diff whitespace passed again.
+
+Limits. Hosted CI for the follow-up and the Axiom comparison remain unverified.
+The reference runner reports terminating signals as failed cases. The fault
+probes will supply signal details and exercise the fault frame.
+The lifecycle model is a separate step.
 
 ## M42 exceptions, step 5a
 

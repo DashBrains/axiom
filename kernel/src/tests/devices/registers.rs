@@ -716,11 +716,21 @@ pub(super) fn after_a_stop(c: &mut Checks, disks: Disks) {
     take_events();
     stop(&mut p.proxy, device).expect("device_stop");
     drop(held);
+    let peer = super::peer::Peer::new();
+    peer.load(p.proxy.space());
     let mut seen = alloc::vec![(watched_entries(), take_events())];
-    for _ in 0..=WATCHED_PAGES {
+    for group in 0..=WATCHED_PAGES {
+        if group == WATCHED_PAGES - 1 {
+            let span = mapping_table::Span::new(AT, LENGTH).expect("register range");
+            peer.hold(p.proxy.space(), (span, 0));
+        }
         reaper::run();
+        if group == WATCHED_PAGES - 1 {
+            peer.expect_reply();
+        }
         seen.push((watched_entries(), take_events()));
     }
+    drop(peer);
     c.check("the registers go one group in each step, and then none is left")
         .equals(
             seen,
@@ -972,6 +982,43 @@ pub(super) fn beside_changes(c: &mut Checks, disks: Disks) {
         ),
         (DeviceState::Ended, Ok(STATE_FREE)),
     );
+}
+
+pub(super) fn ended_withdrawal(c: &mut Checks, disks: Disks) {
+    crate::console::println!(
+        "udev-negative: confirming a register withdrawal after the driver ends"
+    );
+    let place = disks.modern;
+    let root = Root::new();
+    let (mut p, _, device) = driver(&root, place);
+    let (mut manager, _) = root.program();
+    let copy = share(&p.proxy, (device, Rights::READ), &manager);
+    map_registers(&mut p, device);
+    take_events();
+    let small = Hooked::on(&SMALL_GROUPS);
+    let held = Hooked::on(&HOLD);
+    stop(&mut p.proxy, device).expect("device_stop");
+    drop(held);
+
+    let peer = super::peer::Peer::new();
+    let space = p.proxy.space();
+    peer.load(space);
+    reaper::run();
+    assert_eq!(watched_entries(), WATCHED_PAGES - 1);
+    let id = process::object_id(p.proxy.process()).expect("driver");
+    with_objects(|arena, _| process::end(arena, id, ProcessState::Finished(UserReturn::Exited(7))));
+
+    let span = mapping_table::Span::new(AT, LENGTH).expect("register range");
+    peer.hold(space, (span, WATCHED_PAGES - 1));
+    reaper::run();
+    peer.expect_reply();
+    c.check("the ended driver's changed prefix is confirmed before reset")
+        .equals(left_at_start(), None);
+    drop(peer);
+    drop(small);
+    assert_eq!(wait(&mut manager, copy, FOREVER), Ok(DeviceState::Ended));
+    assert_eq!(p.proxy.end(), UserReturn::Exited(7));
+    assert!(place.settles_as(DeviceState::Free));
 }
 
 pub(super) fn without_memory(c: &mut Checks, disks: Disks) {
