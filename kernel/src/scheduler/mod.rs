@@ -274,6 +274,8 @@ pub(crate) struct NewThread<'a> {
     pub thread: ObjectId,
     /// Root of the process's address space.
     pub root: u64,
+    /// User address limits of the target process.
+    pub limits: mapping_table::Span,
     /// Where the thread enters user mode on its first switch-in.
     pub entry: &'a UserEntry,
 }
@@ -285,6 +287,7 @@ pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
         process,
         thread,
         root,
+        limits,
         entry,
     } = thread;
     if slot >= USER_THREADS {
@@ -303,7 +306,8 @@ pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
     // SAFETY: the slot is free, so its kernel stack (mapped by
     // `usermode::init` and owned by this thread's `Thread` object) is not in
     // use by any thread.
-    let saved_stack = unsafe { user::prepare_user_stack(usermode::kernel_stack_top(slot), entry)? };
+    let saved_stack =
+        unsafe { user::prepare_user_stack(usermode::kernel_stack_top(slot), entry, limits)? };
     store(&CONTEXTS, slot, saved_stack);
     if let Some(area) = SAVE_AREAS.get(slot) {
         area.reset(entry.thread_pointer);

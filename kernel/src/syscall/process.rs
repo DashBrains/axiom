@@ -187,14 +187,15 @@ pub(super) fn create_empty(caller: ObjectId, request: u64, result: u64) -> Resul
         }
 
         round.memory.check(round.arena, &result)?;
-        check_context(round.handles, request)?;
         round.memory.settled()?;
+        check_context(round.handles, request)?;
         EmptyProcess::check_room(round.arena, round.handles)?;
         Ok(request)
     })?;
     let mut child = EmptyProcess::new(request)?;
     complete(caller, |round| {
         let destination = round.memory.check(round.arena, &result)?;
+        round.memory.settled()?;
         check_context(round.handles, request)?;
         EmptyProcess::check_room(round.arena, round.handles)?;
         let present = round.memory.ready()?;
@@ -221,7 +222,6 @@ pub(super) fn end(caller: ObjectId, target: u64) -> Result<u64, CallError> {
 pub(super) fn exit_info(caller: ObjectId, target: u64, pointer: u64) -> Result<u64, CallError> {
     let handle = user_handle(target)?;
     let child = Access::new(ObjectKind::Process, Rights::READ);
-    with_own_handles(caller, |_, handles| handles.get(handle, child))?;
     let output = UserBuffer::<Write>::new(pointer, ExitInfo::SIZE as u64)?;
 
     complete(caller, |round| {

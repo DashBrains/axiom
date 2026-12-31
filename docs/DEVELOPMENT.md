@@ -455,9 +455,8 @@ These notes cover the implementation through 0.8.0. The
   is. Then the other kinds do not carry the buffer. Message payloads and the reply of
   a `channel_call` use heap memory. Work for a stopped thread or an ended process
   belongs in a step of the reaper, and never on top of a call of another process.
-  These are the deepest stacks measured in debug on QEMU, from the top of the stack.
-  They are measured paths and no upper bounds. The table is for a build without debug info
-  (`CARGO_PROFILE_DEV_DEBUG=0`). A timer interrupt adds up to 488 bytes there at any depth. The
+  These are the deepest stacks observed on the paths exercised in debug on QEMU, measured
+  from the top of the stack. The first table uses `CARGO_PROFILE_DEV_DEBUG=0`. A timer interrupt adds up to 488 bytes there at any depth. The
   probe filled the free part of the stack with a pattern before each call, and looked for the
   lowest changed word after it. It skipped calls in which the clock advanced, unless they had the same
   depth in each run. It also skipped calls in which a test hook ran, because a hook can run a whole
@@ -471,14 +470,9 @@ These notes cover the implementation through 0.8.0. The
   those showed `spawn` unchanged, and up to about 330 bytes more on the other paths that copy user memory or
   change a mapping. The deepest place of `spawn` is the check of the ELF file, in
   `elf_check::SegmentHeader::parse`.
-  With debug info, the address space teardown changes were checked with a stack watermark around
-  the syscall dispatch. The deepest of 92 `spawn` calls without a tick used 13,032 bytes including
-  the probe's frame. That leaves 3,352 bytes before the guard, or 2,680 after reserving the 672 bytes
-  measured earlier for a timer interrupt.
 
   | Path | Bytes |
   | --- | --- |
-  | `spawn` | 11,512 |
   | `channel_call` without a file in a queue | 8,616 |
   | `channel_call` that moves a reader, with a changed file on the FAT32 volume in its queue, or gives back a reply with one | 8,600 |
   | `open` that creates a file on the FAT32 volume | 8,408 |
@@ -497,9 +491,7 @@ These notes cover the implementation through 0.8.0. The
   | `wait_set_change` | 4,736 |
   | `atomic_wake` | 4,728 |
   | `wait_set_add` | 4,664 |
-  | `thread_start` | 4,616 |
   | `wait_set_create` | 4,584 |
-  | `thread_create` | 4,552 |
   | `object_wait` | 4,496 |
   | `atomic_wait` | 4,376 |
   | `thread_wait` | 4,344 |
@@ -508,11 +500,25 @@ These notes cover the implementation through 0.8.0. The
   | `thread_exit` | 1,808 |
   | The reaper on the kernel thread, whose stack has 80 KiB, without what lies above it | 5,208 |
 
-  With a timer interrupt, the deepest of these leaves 4,384 bytes of the 16 KiB. **Debug info makes the
-  frames larger, and an ordinary debug build and CI have it.** There `spawn` takes 12,728 bytes, in the
-  length of the start record, and a timer interrupt 672, so 2,984 bytes are left. Measure both builds again after a change on one of these paths. In debug, each move of
-  a value takes its size again. So a large record in `Object` or in a process makes
-  every path deeper that releases a reference.
+  The process and thread calls below were measured again with a stack watermark
+  around syscall dispatch in `delegate-negative`, `delegate-end`, and `spawn`.
+  The table includes the probe's frame and uses calls during which the clock
+  did not advance.
+
+  | Path | Bytes without debug info | Bytes with debug info |
+  | --- | --- | --- |
+  | `process_create` | 7,464 | 8,936 |
+  | `process_end` | 3,376 | 4,312 |
+  | `process_exit_info` | 6,424 | 7,832 |
+  | `thread_create` | 7,784 | 10,424 |
+  | `thread_start` | 7,184 | 8,608 |
+  | `spawn` | 11,592 | 12,680 |
+
+  **An ordinary debug build and CI include debug info.** Reserving the 672 bytes
+  measured earlier for a timer interrupt leaves 3,032 bytes on the deepest path
+  measured with debug info. Measure both builds again after a change on one of
+  these paths. Each value move in debug takes its size again. A large record in
+  `Object` or in a process deepens every path that releases a reference.
 - The end of a process does not remove its threads. It sets a mark, and each
   thread unwinds and stops at the return to user mode (S4, U9). A call that
   waits uses `objects::wait::until`, or `complete` if it has buffers. The round

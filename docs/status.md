@@ -38,47 +38,59 @@ Decisions
 - A direct creation prepares its page tables and process state privately.
   The second hold validates the output again before publishing both
   handles. The unpublished page tables and the reaper use the same
-  address-space destruction path.
+  address-space destruction path. Both holds wait for a changing
+  output before checking context and capacity.
+- Contained user faults record their reason and write the console line
+  with interrupts enabled. The x86-64 handler masks interrupts before
+  stopping or returning.
 - The reaper returns the process place at settlement. Freeing the root in
   an earlier step does not return that place.
 - A kernel launch uses its file name when it fits the process-name rules.
   Other file names leave the process name empty.
 - No dependency was added. No system service sets the outlive flag.
 
+Known limitations
+
+- A flagged running process can keep its place after its last handle closes.
+  It can run until it ends or the machine restarts. It still needs one of the
+  32 process places and one of the 32 thread slots.
+- A caller can take the remaining process places and make `spawn` return
+  `OutOfMemory` for other programs. Mapping sparsely in 31 targets can
+  consume more page tables than the 1,024-frame reserve. An in-flight
+  creation waiting to publish uses a root before it takes a process place.
+- `process_install` and transfer of process and address-space handles
+  are unstarted. User-mode builders and fault ports are unstarted here.
+
 Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57
 
-- `cargo test -p abi -p user-runtime` passed. It ran 99 ABI tests.
-- `cargo clippy --workspace --all-targets -- -D warnings` passed with
-  default features, and with `kernel/lint-all-cases`, `kernel/qemu-test`,
-  and all kernel test features. The program command in `tools/ci.sh`
-  passed for `x86_64-axiom-user`. The ARM64 kernel Clippy checks passed in
-  the default, `qemu-test`, `test-breakpoint`, and `test-panic` configurations
-  and reported the same 19 unused manifest dependencies as the base.
 - `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
-  `cargo metadata --locked --offline --format-version 1`, and `git diff --check`
-  passed. `tools/build-image.sh --release`, `tools/check-vector-use.sh
-  target/x86_64-unknown-none/release/kernel`, and `tools/check-programs.sh`
-  passed.
-- With `AXIOM_NET_PORT=49861`, `tools/test-serial.sh CASE` passed for
-  `delegate-end`, `delegate-negative`, `abi-version`, `last-close`,
-  `stop`, `process`, `spawn`, `threads`, `threads-negative`, `limits`,
-  `userland`, `services`, `shell`, `boot`, `smp-holds`, and
-  `thread-program`. `fault-wait`, `mem-negative`, `exceptions`,
-  `fpu-preempt`, and `smp-unmap` passed before the thread calls were
-  reduced to one hold.
-- With the same port, `tools/test-serial.sh --release CASE` passed for
-  `delegate-end`, `delegate-negative`, `stop`, and `spawn`.
-- `delegate-end` runs 163 checks in its existing boot. `delegate-negative`
-  runs 51 checks in one extra boot. The serial runner reported 8 seconds
-  in debug, and 8 seconds in release, including the image build.
-- With debug info enabled, the largest measured kernel-stack usage was
-  8,808 bytes for `process_create`, 4,232 for `process_end`, and 7,720 for
-  `process_exit_info`. The thread calls reached 10,296 bytes for creation
-  and 8,448 for start. `spawn` reached 12,880 bytes. These are high-water
-  measurements of the tested paths on a 16,384-byte stack.
-- Scratch builds rejected 18 deliberately incorrect changes. They exercised
-  creation error precedence, names, thread authority and entry checks,
-  device mappings, process counting, and the lifetime and exit rules.
+  and `git diff --check` passed.
+- `cargo test -p abi -p user-runtime` passed with 100 ABI tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed with
+  default features and with `kernel/lint-all-cases`, `kernel/qemu-test`,
+  and every kernel test feature. The program Clippy command from
+  `tools/ci.sh` passed for `x86_64-axiom-user`.
+- `tools/build-image.sh --release` and `tools/check-vector-use.sh
+  target/x86_64-unknown-none/release/kernel` passed. `tools/check-programs.sh`
+  passed for the shipped programs and `user-threadtest`.
+- `tools/test-serial.sh CASE` passed for `delegate-negative`, `delegate-end`,
+  `threads`, `threads-negative`, `fault-wait`, `mem-negative`, `exceptions`,
+  `fpu-preempt`, `smp-unmap`, `smp-holds`, `smp-files`, `stop`, `spawn`,
+  `process`, `limits`, `last-close`, `abi-version`, `thread-program`, and
+  `user-negative`.
+- `tools/test-serial.sh --release CASE` passed for `delegate-negative`,
+  `delegate-end`, `exceptions`, `stop`, and `spawn`. Both sets ran with
+  `AXIOM_NET_PORT=49861` and `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`.
+- `delegate-negative` runs 90 checks. `delegate-end` runs 167 checks.
+  Both cases check resource counts after the new refusals and teardown
+  paths.
+- The process record measures 312 bytes. In debug with debug info, the
+  syscall stack probes measured up to 8,936 bytes for `process_create`,
+  4,312 for `process_end`, 7,832 for `process_exit_info`, 10,424 for
+  `thread_create`, 8,608 for `thread_start`, and 12,680 for `spawn`.
+  The development guide includes the measurements without debug info.
+- The delegated cases rejected ten scratch kernels that changed rights,
+  validation order, slot capacity checks, or the timing of settlement.
 
 ## M41 delegated process control, step 3
 

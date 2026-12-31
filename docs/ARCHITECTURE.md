@@ -282,7 +282,8 @@ after the request is queued returns `OutcomeUnknown`.
 ABI 1.7 adds `thread_self`, `thread_create`, `thread_start`, `thread_exit`,
 `thread_wait`, and `thread_set_pointer`. A handle to a thread cannot be sent or
 granted. Several threads can call or wait at one endpoint, and each message or reply
-goes to one of them.
+goes to one of them. ABI 1.20 extends `thread_create` with a process handle
+and a name.
 
 ABI 1.8 adds `device_info`, `device_assign`, and `device_wait`. A handle to the devices
 root lists every PCI function of the boot scan and assigns one of them. The result is a
@@ -383,6 +384,12 @@ entries behind these bits to the ready list and then checks the counts. An event
 `interrupt_wait` with the deadline 0 does that. `arch/x86_64/interrupt_signals.rs` has the bits, and
 `objects/interrupt_entries.rs` brings them to the entries.
 [Interrupts in sets](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#interrupts)
+
+ABI 1.20 adds `process_create`, `process_end`, and `process_exit_info`.
+A creator gets separate handles to a stopped process and its address space.
+The first `thread_start` moves the process to running. `process_end` requests
+an end, and `process_exit_info` reads the report after settlement.
+[Delegated process control](adr/0063-delegated-process-control.md)
 
 One test program, `disk-driver`, is a whole driver outside the kernel. It uses the library `virtio-blk` as
 the kernel does, waits for its interrupt instead of polling, and serves one client over a channel and

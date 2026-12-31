@@ -15,7 +15,7 @@ The end of a process becomes visible when its handles and its memory are gone.
 | The [states](#states) and [the end of a process](#the-end-of-a-process) for the processes that exist today, with the two changes for 1.0 programs | Decided here and built. No call and no record changes, so the version stays 1.11. |
 | The start record | Decided here and built, since version 1.16. The kernel writes it for each program of a later version than 1.0 that it starts. The runtime reads it, and offers the grants and the first argument. Only the kernel writes one so far, and nothing uses the roles 1 to 3 yet. |
 | An ended address space, the reference of a change, and waits at the target | Built in 1.19. Test kernels could give a program a handle to another address space. `process_create` gives one to the creator in 1.20. |
-| `process_create`, `process_end`, `process_exit_info`, targeted `thread_create`, names, and the limit of 32 unsettled processes | Built in ABI 1.20 |
+| `process_create`, `process_end`, `process_exit_info`, targeted `thread_create`, names, the flag to outlive handles, and the limit of 32 unsettled processes | Built in ABI 1.20 |
 | `process_install` and sending process and address-space handles through new channels | Decided here, not built |
 | A process in another job, and charges | Later, with jobs and quotas ([ADR 0048](0048-jobs-and-quotas.md)). The request has the field. |
 | Foreign execution, fault ports | Later, with [ADR 0050](0050-exceptions-and-foreign-execution.md). The request has the field. |
@@ -181,11 +181,13 @@ decides which calls the new process reaches and whether the kernel maps the entr
 statement harms only the new process. A program of version 1.0 starts through `spawn` alone, because
 its entry registers carry four grants.
 
-`ExitInfo` has the layout and the reasons of ADR 0050.
+`ExitInfo` has the layout and the reasons of ADR 0050. A fault in a changing range
+reports cause 2 if the change's final permissions forbid the access, including during an unmap.
+The program ignores reserved output fields in both `ProcessCreated` and `ExitInfo`.
 
 **Other calls with a target.** The six calls on an address space take any one that the handle names,
-with the limits of that one. `thread_start` checks the entry and the stack against the limits of the
-target's address space. A thread of a foreign process starts without both (ADR 0050). The thread object
+with the limits of that one. `thread_start` checks the entry, stack, and thread pointer against
+the limits of the target's address space. A thread of a foreign process starts without both (ADR 0050). The thread object
 keeps these limits, so the check does not change when the process is gone. `wait` also takes a process
 from `process_create`. `address_space_self`, `thread_self`, `thread_exit`, `thread_set_pointer`, and
 `exit` act on the caller only. Device registers map only into the driver's own address space ([ADR
@@ -532,10 +534,29 @@ For step 4a:
 - `process::ended` reports a settled kill when a handle remains after `process_end`.
 - Each thread stores its target's address limits at creation so `thread_start` can validate the
   entry and stack after the target has ended or gone.
-- A created process owns its address space from publication, and a failed private space
-  uses `objects::release` so its page tables and mappings are finalized.
+- A created process owns its address space from publication. On failure before publication,
+  `process_create` destroys its private space directly. A failed `spawn` releases its space
+  through `objects::release` once the space is in the arena. Both paths use the same destructor.
 - Count unsettled processes separately from live roots, because the reaper gives back the root
   slot before it settles the process.
+
+For step 4b:
+
+- Keep the legacy `send` and `spawn` refusals for process and address-space handles.
+  Check a process handle's state in the native transfer hold. An unstarted process gives
+  `Unsupported`.
+- Check that the install target is created before borrowing its table, because the round
+  already borrowed the caller's table. Check room for every handle. Use `objects::take_handle`
+  for moves so wait set entries leave too. Wake sibling threads through `process::handles_changed`.
+- Keep last-close links in the reaper. The walk stops at a process that still has handles
+  and therefore has no link of its own. Clarify this in the comment on `reaper::link`.
+
+For step 5:
+
+- Match the kernel loader's ELF policy, including the stack region, the program page limit,
+  and the address window. The runtime's `AddressSpace` owns its handle. A loader that needs
+  another handle can duplicate it through `as_handle`. Give any later move an owning
+  conversion so the old wrapper cannot close the transferred handle.
 
 **Step 4 of ADR 0061 splits in two.** Its first half brings 256 handles, 1,024 objects, and the
 limit under `/disk`. Its second half, the end of a process in several holds, is step 2 here and is
@@ -603,15 +624,18 @@ the records that the table names. Host tests cover the sizes and encodings of `P
 
 **Checked in QEMU.** The case `delegate-end` runs the states and the end of a process, step by step,
 and an archived 1.0 program with both changes. It also keeps an address space alive after teardown
-and checks changes and waits that name another process's space. The case `stop` ends a process
+and checks changes and waits that name another process's space. The case `delegate-negative`
+checks production creation, address-space handles, validation order, rights, and limits.
+A guest creates a child, maps its code and stack, starts a thread, and reads its exit
+through the runtime. The case `stop` ends a process
 between groups of its own mapping changes and has the row with 256 channel ends. No call can put
 a process into a message yet, so the test kernel puts eight of them into a queue itself.
 The case `spawn` compares the registers, the stack, the thread pointer, and each byte of the record with
 this text, for up to four grants and for arguments of 0 to 256 bytes. The bytes above the record are 0. It also changes the record of a
 program before its first instruction, and an archived 1.0 program reports its registers beside it.
 
-**Not checked.** Production grants of address spaces and the bound of 63 references with process
-and address space handles in messages depend on later work. No test runs a change in a target on
+**Not checked.** The bound of 63 references with process and address-space handles in messages
+depends on the work that makes them travel. No test runs a change in a target on
 another CPU. The ARM64 column follows from the calling convention and has not run.
 
 ## Sources

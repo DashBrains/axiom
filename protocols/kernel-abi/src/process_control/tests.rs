@@ -46,7 +46,9 @@ fn created_layout() {
         words,
         [0x10001u64, 0x10002, 0x8000, 0].map(u64::to_le_bytes)
     );
-    assert_eq!(ProcessCreated::decode(&bytes), Some(created));
+    let mut with_extension = bytes;
+    with_extension[24..].fill(0xff);
+    assert_eq!(ProcessCreated::decode(&with_extension), Some(created));
 }
 
 #[test]
@@ -79,7 +81,11 @@ fn exit_layout_and_round_trips() {
     ] {
         assert_eq!(ExitInfo::decode(&info.encode()), Some(info));
     }
-    for (at, value) in [(0, 1), (36, 0), (40, 0), (44, 3), (48, 0), (52, 1)] {
+    let mut with_extension = bytes;
+    with_extension[52..].fill(0xff);
+    assert_eq!(ExitInfo::decode(&with_extension), Some(fault));
+
+    for (at, value) in [(0, 1), (36, 0), (40, 0), (44, 3), (48, 0)] {
         let mut bad = bytes;
         bad[at] = value;
         assert_eq!(ExitInfo::decode(&bad), None);

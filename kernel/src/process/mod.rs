@@ -264,6 +264,12 @@ pub(crate) fn settled() {
     );
 }
 
+/// The number of published processes that still have a place.
+#[cfg(feature = "test-delegate-negative")]
+pub(crate) fn unsettled_for_test() -> usize {
+    UNSETTLED.load(Ordering::Relaxed)
+}
+
 fn check_place() -> Result<(), AxiomError> {
     if UNSETTLED.load(Ordering::Relaxed) >= MAX_UNSETTLED {
         return Err(AxiomError::OutOfMemory);
@@ -649,7 +655,8 @@ fn new_thread(
 ///
 /// # Errors
 ///
-/// `NotFound` if the process has ended. `OutOfMemory` if it has all the threads it can
+/// `NotFound` if the process has ended. `Busy` if a process other than the
+/// caller is already running. `OutOfMemory` if it has all the threads it can
 /// have, if no thread slot or object is free, or if the heap has no room for the thread.
 pub(crate) fn create_thread(
     arena: &mut ObjectArena,
@@ -680,7 +687,8 @@ pub(crate) fn create_thread(
 ///
 /// # Errors
 ///
-/// `NotFound` if it has ended.
+/// `NotFound` if it has ended. `Busy` if a process other than the caller is
+/// already running.
 fn check_thread_target(
     arena: &ObjectArena,
     (caller, id): (ObjectId, ObjectId),
@@ -864,9 +872,14 @@ pub(crate) fn exit(id: ObjectId, code: u64) {
 }
 
 /// Ends the running process for a fault that nobody handles. The thread was in
-/// user mode, so it holds no lock. The whole process ends, because the thread
-/// could hold a lock of its program.
+/// user mode or trying to return there. It holds no lock and interrupts are
+/// enabled. The whole process ends because the thread could hold a user lock.
 pub(crate) fn contain_fault(fault: UserFault) {
+    debug_assert!(
+        crate::arch::interrupts_enabled(),
+        "user fault handling needs interrupts on"
+    );
+
     let Some(id) = scheduler::running_process() else {
         panic!("a user fault without a process");
     };
@@ -884,7 +897,7 @@ pub(crate) fn contain_fault(fault: UserFault) {
         Some(names)
     });
     if let Some((process, process_name, thread, thread_name)) = names {
-        crate::console::force_write_fmt(format_args!(
+        crate::console::write_fmt(format_args!(
             "Axiom: fault in process {process} \"{}\", thread {thread} \"{}\" at {:#x}: {:?}\n",
             process_name.as_str(),
             thread_name.as_str(),
@@ -1020,7 +1033,7 @@ pub(crate) fn start_locked(arena: &mut ObjectArena, id: ObjectId) -> Result<(), 
 /// # Errors
 ///
 /// `AlreadyExists` if the thread is live, and `NotFound` if it has stopped or its
-/// process has ended.
+/// process has ended. `Busy` if a process other than the caller is already running.
 pub(crate) fn start_thread(
     arena: &mut ObjectArena,
     (caller, id): (ObjectId, ObjectId),
@@ -1030,6 +1043,7 @@ pub(crate) fn start_thread(
         process,
         slot,
         state,
+        limits,
         ..
     } = thread_ref(arena, id)?;
     match state {
@@ -1046,6 +1060,7 @@ pub(crate) fn start_thread(
         process,
         thread: id,
         root,
+        limits,
         entry,
     });
     if let Err(error) = started {

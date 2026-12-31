@@ -78,7 +78,7 @@ impl ThreadStart {
             self.stack.is_multiple_of(16) && limits.start < self.stack && self.stack <= limits.end;
         let is_accepted = has_entry
             && has_stack
-            && is_thread_pointer(self.thread_pointer)
+            && self.thread_pointer < limits.end
             && self.flags == 0
             && self.reserved == 0;
 

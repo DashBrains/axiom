@@ -17,7 +17,9 @@
 use abi::channel::{FOREVER, MESSAGE_HANDLES};
 use abi::conditions::Conditions;
 use abi::memory::{MapRequest, Permissions, SPACE_RIGHTS};
-use abi::process::{ExitInfo, ExitStatus, OUTLIVE_HANDLES, PROCESS_RIGHTS, ProcessRequest};
+use abi::process::{
+    ExitFault, ExitInfo, ExitStatus, OUTLIVE_HANDLES, PROCESS_RIGHTS, ProcessRequest,
+};
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, user};
 use alloc::vec::Vec;
 use handle_table::Access;
@@ -247,14 +249,7 @@ fn ended_twice(cause: Cause, second: Second) -> (Result<u64, Option<u64>>, Threa
     if matches!(second, Second::Before) {
         exit_beside(id, LATER);
     }
-    match cause {
-        Cause::Exit => p.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]),
-        Cause::LastThread => p.post(syscall::THREAD_EXIT, [ENDED, 0, 0, 0, 0]),
-        Cause::Fault => {
-            p.read_around(0, HOLE);
-            p.post(syscall::TICKS, [0; 5]);
-        }
-    }
+    post_cause(&mut p, cause);
     assert!(turns_until(|| has_stopped(slot)), "its thread stops");
     if matches!(second, Second::After) {
         exit_beside(id, LATER);
@@ -268,6 +263,17 @@ fn ended_twice(cause: Cause, second: Second) -> (Result<u64, Option<u64>>, Threa
     let thread = process::thread_end(record).expect("a thread");
     process::close(record).expect("close");
     (end, thread.expect("it has stopped"))
+}
+
+fn post_cause(p: &mut Proxy, cause: Cause) {
+    match cause {
+        Cause::Exit => p.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]),
+        Cause::LastThread => p.post(syscall::THREAD_EXIT, [ENDED, 0, 0, 0, 0]),
+        Cause::Fault => {
+            p.read_around(0, HOLE);
+            p.post(syscall::TICKS, [0; 5]);
+        }
+    }
 }
 
 /// The last handle ends a process, or finds one that ends already.
@@ -1445,14 +1451,20 @@ fn direct_teardown(c: &mut Checks) {
     c.check("process_end returns during teardown")
         .equals(p.finish(), Ok(0));
 
+    let id = delegated::behind(&p, child.process);
+    let mut steps = 0;
     let mut every_step_busy = true;
-    while !is_settled(delegated::behind(&p, child.process)) {
+    while !is_settled(id) && steps < MANY_STEPS {
         every_step_busy &=
             read(&mut p) == Err(AxiomError::Busy) && !waiter.is_done() && !watcher.is_done();
         reaper::run_one_step();
+        steps += 1;
     }
     c.check("exit info remains busy and both waiters stay parked until settlement")
-        .equals(every_step_busy, true);
+        .equals(
+            (every_step_busy, steps > 0, is_settled(id)),
+            (true, true, true),
+        );
 
     let waited = waiter.finish();
     let watched = watcher.finish();
@@ -1487,37 +1499,10 @@ fn direct_teardown(c: &mut Checks) {
 
 fn explicit_ends(c: &mut Checks) {
     let (mut parent, _) = current(&[]);
-    for end_first in [false, true] {
-        let (mut child, _) = current(&[]);
-        let to_child = process::grant_in(
-            parent.process(),
-            Access::new(ObjectKind::Process, Rights::READ | Rights::ADMIN),
-            child.process(),
-        )
-        .expect("an external process handle");
-        let child_id = id(&child);
-        if end_first {
-            delegated::end(&mut parent, to_child).expect("end");
-            exit_beside(child_id, LATER);
-        } else {
-            child.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
-            assert!(
-                turns_until(|| has_stopped(child.slot())),
-                "exit holds first"
-            );
-            delegated::end(&mut parent, to_child).expect("end");
+    for cause in [Cause::Exit, Cause::LastThread, Cause::Fault] {
+        for explicit in [Second::Before, Second::After] {
+            explicit_end_order(&mut parent, c, (cause, explicit));
         }
-        child.end();
-        c.check("explicit end and exit preserve the first reason")
-            .equals(
-                delegated::exit_info(&mut parent, to_child),
-                Ok(if end_first {
-                    ExitInfo::Ended
-                } else {
-                    ExitInfo::Exited(ENDED)
-                }),
-            );
-        parent.close(to_child).expect("release process handle");
     }
 
     let (mut p, _) = current(&[]);
@@ -1532,6 +1517,61 @@ fn explicit_ends(c: &mut Checks) {
     assert!(turns_until(|| has_stopped(slot)), "the thread stops");
     c.check("a process that ends itself executes no next instruction")
         .equals((p.is_done(), p.end()), (false, UserReturn::Ended));
+}
+
+fn explicit_end_order(parent: &mut Proxy, c: &mut Checks, (cause, explicit): (Cause, Second)) {
+    let (mut child, _) = current(&[]);
+    let to_child = process::grant_in(
+        parent.process(),
+        Access::new(ObjectKind::Process, Rights::READ | Rights::ADMIN),
+        child.process(),
+    )
+    .expect("an external process handle");
+    let request_end = |p: &mut Proxy| {
+        p.post(syscall::PROCESS_END, [raw(to_child), 0, 0, 0, 0]);
+        assert!(
+            turns_until(|| p.is_done()),
+            "process_end takes no reaper turn"
+        );
+        assert_eq!(p.finish(), Ok(0));
+    };
+
+    if matches!(explicit, Second::Before) {
+        request_end(parent);
+        post_cause(&mut child, cause);
+    } else {
+        post_cause(&mut child, cause);
+        assert!(
+            turns_until(|| has_stopped(child.slot())),
+            "the natural cause holds first"
+        );
+        if matches!(cause, Cause::LastThread) {
+            // The reaper records the process's result when it takes the last thread.
+            reaper::run_one_step();
+        }
+        request_end(parent);
+    }
+
+    child.end();
+    let record = delegated::exit_info(parent, to_child);
+    let kept = match (explicit, cause) {
+        (Second::Before, _) => record == Ok(ExitInfo::Ended),
+        (Second::After, Cause::Exit) => record == Ok(ExitInfo::Exited(ENDED)),
+        (Second::After, Cause::LastThread) => record == Ok(ExitInfo::Exited(0)),
+        (Second::After, Cause::Fault) => matches!(
+            record,
+            Ok(ExitInfo::Faulted(ExitFault {
+                address: Some(HOLE),
+                class: 1,
+                cause: 1,
+                access: 1,
+                ..
+            }))
+        ),
+    };
+    c.check("explicit end preserves whichever process reason came first")
+        .equals((kept, record.err()), (true, None));
+    parent.close(to_child).expect("release process handle");
 }
 
 fn outlives_handles(c: &mut Checks) {
