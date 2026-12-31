@@ -196,6 +196,7 @@ readonly x86_session_table=(
     'exceptions-9|self|step|-|-|-|boot 9: a debug trap at the return to a program panics'
     'exceptions-10|self|step|-|-|-|boot 10: fault-port authority, report ordering, retries, and teardown'
     'tickets|self|batch|-|-|-|foreign processes: start reports, 100 int 0x80 and 100 syscall calls, alternating threads, page faults, separate launcher, server teardown, and legacy wait'
+    'linux-probe|self|batch|-|linux-probe|-|a ring-3 Linux launcher, service and owned guest'
     'tickets-negative|self|batch|-|-|-|foreign process permissions, no-handle refusals, space limits, register bounds, and trap matrix'
     'cpu-start|self|step|-|-|-|one CPU and return of unused startup frames'
     'cpu-start-2|self|step|-|-|-|two CPUs and a nudge with the secondary timer masked'
@@ -1849,6 +1850,16 @@ check_case() {
             expect_lines '^tickets: .* ok$' 11
             expect_lines '^test tickets: 11 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
+            ;;
+        linux-probe)
+            expect_status "$status_success"
+            expect_lines '^linux-probe: .* ok$' 34
+            expect_lines '^test linux-probe: 34 checks passed$' 1
+            expect_lines 'KERNEL PANIC' 0
+            if ! tr -d '\r' <"$log" | awk '/^LINUX_FRAME /' |
+                cmp -s tests/compatibility/linux/probe.expected.frames -; then
+                fail_case "Linux probe frames differ from the reference"
+            fi
             ;;
         tickets-negative)
             expect_status "$status_success"

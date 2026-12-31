@@ -155,6 +155,7 @@ test-timers = ["thread-hooks", "proxy-siblings"]
 test-delegate-end = ["thread-hooks", "proxy-siblings"]
 test-delegate-negative = ["thread-hooks", "proxy-siblings"]
 test-tickets = ["thread-hooks", "proxy-siblings"]
+test-linux-probe = ["thread-hooks"]
 test-tickets-negative = ["thread-hooks", "proxy-siblings"]
 test-delegate-spawn = ["thread-hooks"]
 # Lint only, never booted: with every test-* feature, all cases build into

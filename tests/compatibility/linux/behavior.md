@@ -39,7 +39,7 @@ describe properties of the observed values.
 | `getdents64` (217) | Ls, fd 3, buffer 2,048 | 80 bytes for `.`, `..`, and `hello.txt`, then 0. | |
 | `set_tid_address` (218) | All applets, clear-child-tid pointer | Positive TID. | |
 | `exit_group` (231) | All applets, status 0 or 1 | Process exits with the given status. | |
-| `write` (1), `exit` (60) | Owned `write-exit` probe | Stdout `axiom probe\n`, exit 37. | |
+| `write` (1), `exit_group` (231) | Owned `write-exit` probe | Reference frames contain stdout `axiom probe\n` and exit 37. | `linux-probe` returns `EFAULT` for an unmapped buffer, then matches the reference frames in debug and release. |
 
 ## Other call and argument classes
 

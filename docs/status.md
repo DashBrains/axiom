@@ -1,5 +1,87 @@
 # Axiom status
 
+## M43 Linux compatibility, steps 7 and 8
+
+Complete for the owned probe. A ring-3 launcher checks the Linux ELF
+and plans the initial stack before creating the guest. The service
+validates the handoff, answers the start report and runs the source-built
+probe. The probe checks that a write from unmapped memory returns
+`EFAULT`, then emits its line and exits with code 37.
+
+Changed files
+
+- `system/linux/server/` adds the handoff, lifecycle control, fault-port
+  worker, ticket copies and native VM adapter. `tests/kernel/linux-server/`
+  owns the probe binary and fixture. The probe uses the core dispatcher and
+  records initial ELF, stack and guard mappings in the VM ledger.
+- `tests/kernel/linux-launcher/` adds the program-file reader, start
+  planner integration, mapping and handoff. It uses the shared recipe
+  for the executable path, arguments and environment. The kernel test
+  checks outcomes and resources after both native programs settle.
+- `kernel/Cargo.toml`, `kernel/src/process/mod.rs` and
+  `kernel/src/tests/` wire the test feature and grant foreign creation
+  authority only to the named test programs.
+- The workspace manifests, `tools/build-image.sh`, `tools/programs.sh`,
+  `tools/qemu-env.sh` and `tools/test-serial.sh` build the programs and
+  mount a source-built probe on a read-only FAT32 volume. The runner
+  compares the serial frames with the Linux reference. The new crates
+  use existing workspace dependencies.
+- The architecture, design, invariants, development guide and README
+  record the case and the implementation limits.
+
+Decisions and limits
+
+- Control owns the process handle and settlement. A native worker handles
+  the fault port, guest copies and VM operations while the guest is
+  stopped. The service associates the address-space handle with the guest
+  through the private launcher channel because only the process handle
+  exposes a process label.
+- The service builds its read-only tree from the same recipe and captures
+  both output streams. The BusyBox comparison is unstarted. Native stop
+  requests need `fault_stop`. An administrative deadline ends the guest
+  during handoff or an in-flight operation. Control receives a pending
+  worker result before settling the run. Setup or transport errors take
+  the same cleanup path as successful runs.
+- Control keeps the sole receiver handle open through worker join. An
+  unexpected worker return is reported as worker loss. Malformed offers are drained and
+  each transferred process with settlement rights is ended and observed.
+  The kernel checks that control waits for worker return. It compares
+  frame, thread, heap, object and handle counts after a warmup and 20
+  more runs inside one live service and launcher.
+- Before these cleanup changes, a release run on QEMU 11.1.2 with one
+  x86-64 CPU and TCG with `-icount shift=0,sleep=off` counted 248,469 instructions
+  from the native thread-start trap to guest entry. A six-byte write
+  took 103,195 instructions from the Linux trap to the resumed
+  instruction. The counts include Axiom's kernel and native service.
+  The release test service was 153,488 bytes and 38 load pages. The
+  launcher was 73,136 bytes and 18 load pages.
+
+Initial verification
+
+- `tools/ci.sh checks` passed format, layout, ShellCheck, Cargo metadata
+  and dependency checks, workspace and per-case Clippy, program and
+  ARM64 Clippy, host tests and release-image checks.
+- `AXIOM_NET_PORT=50161 /bin/bash tools/test-serial.sh linux-probe tickets tickets-negative delegate-spawn spawn`
+  passed on QEMU 11.1.2. The same command with `--release` passed.
+  `linux-probe` also passed in debug on QEMU 8.2.2. Every case ran on
+  one CPU. The reference harness passed all 20 Python tests.
+- Eleven deliberate failures in a temporary copy caused their expected
+  QEMU assertions to fail. The copy was removed. `git diff --check`
+  passed.
+
+Cleanup and deadline verification
+
+- `/bin/bash tools/ci.sh checks` passed, including per-case Clippy,
+  host tests and release-image checks.
+- `AXIOM_NET_PORT=50121 /bin/bash tools/test-serial.sh linux-probe tickets tickets-negative delegate-spawn`
+  passed on QEMU 11.1.2 in debug and with `--release`. The debug
+  `linux-probe` also passed on QEMU 8.2.2. Both emulators ran the probe's
+  34 checks on one vCPU and matched its reference frames.
+- Twenty-four deliberate faults in a temporary source copy triggered
+  their expected QEMU assertions. These included dropped process handles
+  during rejection, premature receiver closure and worker detachment.
+  `git diff --check` passed.
+
 ## M43 Linux compatibility, step 4
 
 Complete. Extended `system/linux/core` (`linux-core`) with the `FileProvider`

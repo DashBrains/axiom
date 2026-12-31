@@ -1335,6 +1335,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "user-linux-launcher"
+version = "0.8.0"
+dependencies = [
+ "elf-check",
+ "linux-core",
+ "process-builder",
+ "user-linux-probe-server",
+ "user-linux-server",
+ "user-runtime",
+]
+
+[[package]]
+name = "user-linux-probe-server"
+version = "0.8.0"
+dependencies = [
+ "elf-check",
+ "linux-core",
+ "linux-recipe",
+ "user-linux-server",
+ "user-runtime",
+]
+
+[[package]]
+name = "user-linux-server"
+version = "0.8.0"
+dependencies = [
+ "linux-core",
+ "user-runtime",
+]
+
+[[package]]
 name = "user-ls"
 version = "0.8.0"
 dependencies = [
