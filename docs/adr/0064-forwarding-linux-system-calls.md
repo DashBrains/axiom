@@ -172,8 +172,8 @@ start record, grants and entry library.
 then auxv pairs through `AT_NULL`. Put argument bytes and auxv targets
 within the stack and leave a guard page below it. Emit `AT_PHDR`
 as bias plus the load's virtual address plus `e_phoff - p_offset`.
-The entire header table must fit in that file-backed load. Check any
-`PT_PHDR` against the result. Emit `AT_PHENT`, `AT_PHNUM`, `AT_ENTRY`,
+The entire header table must fit in the file bytes of the first load.
+Check any `PT_PHDR` against the result. Emit `AT_PHENT`, `AT_PHNUM`, `AT_ENTRY`,
 `AT_PAGESZ`, `AT_BASE=0`, `AT_FLAGS=0`, `AT_EXECFN`, the uid and gid
 pairs, `AT_SECURE=0` and `AT_RANDOM`. Fill the 16 random bytes through
 the native entropy call and fail the start if it fails. Report only
@@ -182,6 +182,15 @@ can omit optional hardware capability entries. The vDSO and both
 `AT_SYSINFO` forms are absent. Start at the planned entry with zero
 segment bases and `rdx=0`. musl sets its TLS with `ARCH_SET_FS`,
 which updates the guest's saved base only.
+
+The ELF checker now accepts this limited static profile. It checks that
+REL, RELA and RELR tables fit in file-backed loads and their write
+destinations fit in writable loads. It leaves the tables and target
+bytes for the guest. The start planner caps the initial payload at
+128 KiB, including pointers and padding, and leaves room below the
+stack pointer for the 128-byte red zone. Host fixtures cover the ELF
+checks at two biases and the exact initial stack bytes. A launcher
+still needs to apply the plan and boot a Linux image.
 
 ## Files and crate ownership
 

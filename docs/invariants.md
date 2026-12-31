@@ -879,10 +879,10 @@ the `abi`/`handle-table` host tests check these rules.
   boot ramdisk is bootloader-owned memory (non-usable frames, never handed
   out), mapped supervisor-only in the kernel's half. The kernel records it
   once in `loader::init` and only ever reads it. Every byte of an image, and
-  of every program file in `/bin` (which is writable), is treated as hostile
-  until `elf_check::validate` accepts it; each spawn validates again.
-  The ELF notes are part of that input: `elf-check` holds the one parser, and
-  a malformed or second Axiom note is an invalid image.
+  of every native program file in `/bin` (which is writable), is treated as
+  hostile until `elf_check::validate` accepts it. Each spawn validates again.
+  The native ELF policy rejects a malformed or second Axiom ABI note.
+  Linux images use the separate Linux policy in the same parser.
 - **U11 — Validation precedes mapping.** `process::create` allocates and maps
   nothing until the whole image passes validation: header, program header
   table, and every `PT_LOAD` segment against the window, the stack
@@ -896,8 +896,11 @@ the `abi`/`handle-table` host tests check these rules.
   leaves every count unchanged, and a failure after validation releases what
   was created. Checked by the `elf-check` host tests and the `abi-version`,
   `elf-malformed`, and `process` cases. A creator using `process_create` supplies and
-  validates the image itself. The process builder applies the same ELF policy and
-  byte limit before creating a child. The kernel checks the ranges and rights of its mappings.
+  validates the image itself. The process builder applies the same native ELF
+  policy and byte limit before creating a native child. The kernel checks the
+  ranges and rights of its mappings. For Linux, the checker validates load
+  ranges at their final addresses and ties those ranges to the original bytes.
+  If a Linux segment fails to map, the launcher ends the unpublished process.
 - **U12 — Loaded segments keep W^X and zero-fill.**
   - Each segment and the stack is a memory object of its own, which only its
     mapping keeps alive. The most that mapping can ever allow is what it allows
@@ -1916,9 +1919,9 @@ cases check these rules.
 - **R5 — Program limits are shared, not duplicated.** The stack layout,
   program page budget, and the grant and argument limits for `spawn` live in
   `abi::process`. The kernel, the host packer, and the builder use the shared
-  ELF policy. The builder uses an independent read-only mapping when a record
-  is larger than 384 bytes. `abi::start` has the only code
-  that writes and reads a start record, and the kernel never reads one. The runtime
+  native ELF policy. The builder uses an independent read-only mapping when a
+  record is larger than 384 bytes. `abi::start` writes and reads the start
+  record, and the kernel never reads one. The runtime
   checks the whole record before it uses a part, and ends the program with 101 if a
   rule is broken.
 - **R6 — A save never damages the file it replaces (M16, ADR 0019).**

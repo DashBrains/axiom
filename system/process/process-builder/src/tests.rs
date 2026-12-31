@@ -300,3 +300,5 @@ fn record_layout_covers_stack_and_page_boundaries() {
         Err(Error::Record(StartError::LengthTooLarge))
     );
 }
+
+mod segments;

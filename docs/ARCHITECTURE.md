@@ -214,7 +214,7 @@ With `spawn`, programs have one argument byte string and up to four positional g
 The ABI fixes the stack size and program page budget. A program can also use
 `system/process/process-builder` to check an ELF image, create a stopped process,
 map its segments, install grants, and start it. The kernel and the builder share
-the ELF policy. [Delegated process control](adr/0063-delegated-process-control.md)
+the native ELF policy. [Delegated process control](adr/0063-delegated-process-control.md)
 describes the calls and the lifetime of a created process.
 
 A program that says `extern crate alloc` uses the heap of `runtime/native`. The heap
@@ -562,11 +562,13 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   exported calls, on a device that checks each write.
   `tools/mkext4/` generates ext4 test images on the host.
   `system/process/` owns `elf-check`, `initramfs`, and `process-builder`.
-  The builder loads an ELF byte slice through the native runtime and returns a
-  process handle. Kernel starts still use the kernel loader.
+  `elf-check` validates native images and has a separate policy for static
+  Linux executables and self-relocating static PIEs. The process builder uses
+  the native runtime to materialize checked segments in a stopped native or
+  foreign address space. Kernel starts use the kernel loader.
   `system/linux/core` owns host-tested `no_std` models for the Linux
-  compatibility service: single-thread guest lifecycle and stop-hold
-  arbitration, and the guest virtual-memory ledger and native effect planner.
+  compatibility service, including single-thread lifecycle and stop holds,
+  the guest memory ledger, and the initial stack and auxiliary vector.
   `system/device-manager/pci` owns PCI enumeration, the measurement of BARs,
   the validation and programming of message capabilities, the steps of a
   confirmed reset, and the checks before a function, its registers, or its
