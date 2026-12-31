@@ -6,7 +6,7 @@ This roadmap is a plan under review. It carries no dates, and release numbers ca
 
 ## Current state
 
-Today, [Axiom 0.7.0](status.md#070-today) is a prototype that boots in QEMU on x86-64 with a serial console, and shows its boot messages and panics on the screen. Drivers and filesystems still run inside the kernel.
+Today, [Axiom 0.8.0](status.md#080-today) is a prototype that boots in QEMU on x86-64 with a serial console, and shows its boot messages and panics on the screen. Programs can share memory, run several threads, and wait for many objects at once. Drivers and filesystems still run inside the kernel.
 
 | Release | Completed work |
 | --- | --- |
@@ -17,8 +17,9 @@ Today, [Axiom 0.7.0](status.md#070-today) is a prototype that boots in QEMU on x
 | [0.5](releases/v0.5.0.md) | Routing, Internet access through QEMU, HTTPS to public sites, and [0.5.1](releases/v0.5.1.md), [0.5.2](releases/v0.5.2.md), and [0.5.3](releases/v0.5.3.md) fixes. |
 | [0.6](releases/v0.6.0.md) | One message format for the network and counting services, and one interface for the machine-specific kernel code. |
 | [0.7](releases/v0.7.0.md) | A first ARM64 boot in QEMU, and boot messages and panics on the screen on x86-64. |
+| [0.8](releases/v0.8.0.md) | Shared memory and a program heap, threads, larger messages, wait sets, timers, and clocks. An ext4 library that the system does not use yet. |
 
-ADRs [0044](adr/0044-kernel-abi-version-and-entry-library.md), [0045](adr/0045-memory-objects-and-user-copy.md), and [0046](adr/0046-handles-and-messages.md) define the shape of the new kernel interface. ADRs [0048](adr/0048-jobs-and-quotas.md), [0049](adr/0049-revocation-domains.md), and [0050](adr/0050-exceptions-and-foreign-execution.md) add jobs with limits, revocation, and fault handling. ADRs [0051](adr/0051-system-manifest-and-settings.md), [0052](adr/0052-service-lifecycle.md), and [0053](adr/0053-event-log-and-audit.md) define the system manifest, service lifecycle, and audit. ADR [0063](adr/0063-delegated-process-control.md) defines how a program builds and ends another one. The version check, memory objects, and the first mapping calls of ADRs 0044 and 0045 exist in the development tree. The rest is not built yet.
+ADRs [0044](adr/0044-kernel-abi-version-and-entry-library.md), [0045](adr/0045-memory-objects-and-user-copy.md), and [0046](adr/0046-handles-and-messages.md) define the shape of the new kernel interface. ADRs [0048](adr/0048-jobs-and-quotas.md), [0049](adr/0049-revocation-domains.md), and [0050](adr/0050-exceptions-and-foreign-execution.md) add jobs with limits, revocation, and fault handling. ADRs [0051](adr/0051-system-manifest-and-settings.md), [0052](adr/0052-service-lifecycle.md), and [0053](adr/0053-event-log-and-audit.md) define the system manifest, service lifecycle, and audit. ADR [0063](adr/0063-delegated-process-control.md) defines how a program builds and ends another one. ADRs [0059](adr/0059-threads-thread-local-storage-and-vector-state.md), [0060](adr/0060-device-access-from-user-space.md), [0061](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md), and [0062](adr/0062-several-cpus.md) define threads, device access, waiting, and several CPUs. Release 0.8.0 has the version check, memory objects, the new channels, threads, waiting, and clocks. It also has the first steps of device access and of the work on several CPUs. Jobs, revocation, fault handling, the calls with which one program builds and ends another, drivers outside the kernel, the manifest, the service lifecycle, and audit are not built yet.
 
 Axiom also has its own ARM64 UEFI loader and a minimal ARM64 kernel, built
 from source and run in QEMU. The ARM64 canary exercises entry, serial output, and exceptions.

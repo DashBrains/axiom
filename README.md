@@ -53,7 +53,7 @@ looks for RDRAND, which the emulated CPU has (`-cpu qemu64,+rdrand`;
 recovery console:
 
 ```text
-Axiom 0.7.0
+Axiom 0.8.0
 axiom> help
 help  echo  clear  mem  uptime  objects  usermode  devices  sector  reboot
 axiom> echo hello
@@ -448,10 +448,11 @@ carry-less multiply, SHA, or AVX instructions, and no paths of the build machine
 and `tools/notices.sh` (needs cargo-about 0.9.3). `tools/ci.sh ext4` checks the
 generated images at 1, 2, and 4 KiB block sizes and the hashes of the committed ext4
 volumes, and lets `e2fsck` recover the disks of the ext4 crash tests. `tools/ci.sh
-miri` runs the host tests of the VirtIO drivers and of the heap of the programs
-under Miri, with smaller sizes under `cfg(miri)`: the ring-wrap tests go around the
+miri` runs the host tests of the VirtIO drivers and of the heap and the locks of the
+programs under Miri, with smaller sizes under `cfg(miri)`: the ring-wrap tests go around the
 ring a few hundred times instead of past the 16-bit index wrap, and virtio-blk's
-simulated disk has 256 sectors. `tools/ci.sh qemu` runs `tools/test-serial.sh`.
+simulated disk has 256 sectors. `tools/ci.sh qemu` runs `tools/test-serial.sh` for
+x86-64 and for the three ARM64 cases.
 
 Measured on an Apple M2 Pro (12 cores) with a warm cache: `checks` about
 25 s, `miri` about 6 min, `qemu` about 5 min, and `tools/ci.sh all` about
@@ -490,6 +491,7 @@ Releases, each with its notes in `docs/releases/`:
 | v0.5.3 | — | A patch: the same fix in `netd`, licenses, third-party notices |
 | v0.6.0 | M28, M29a, M30 | One message format for services, the design of the new kernel interface, one interface for machine-specific code |
 | v0.7.0 | M29b, M31, M32 | A first ARM64 boot in QEMU, boot messages and panics on the screen, the design of the system manifest, service lifecycle, and audit |
+| v0.8.0 | M33 to M36, M38, M60, M61, and parts of M37 and M39 to M42 | Shared memory and a program heap, threads, larger messages, wait sets, timers, and clocks, an ext4 library that the system does not use yet |
 
 v0.2.0 to v0.4.0 were released after the fact (on 2026-10-17), each from a
 `release/0.N` branch with one release commit on the milestone commit that
@@ -528,13 +530,14 @@ kernel/                     the kernel crate (built for x86_64-unknown-none by d
   object-arena/             no_std reference-counted object arena (host-tested)
   cpu-state/                no_std claims of threads, idle CPUs, and confirmations of several CPUs, with models of their steps (host-tested)
   wait-set/                 no_std entries of wait sets, with their lists (host-tested)
+  fault-port/               no_std rules for stopped threads and their tickets, not used yet (host-tested)
   mapping-table/            no_std table of the ranges of an address space (host-tested)
   message-queue/            no_std bounded message queue for channel endpoints (host-tested)
   cmos-rtc/                 no_std CMOS clock reading and strict decoding (host-tested)
 protocols/kernel-abi/       no_std kernel ABI: handles, rights, kinds, errors, syscalls, records (host-tested)
 protocols/network/          no_std network service protocol, version 2.0 (host-tested)
 protocols/wire/             no_std bounded service message codecs and framing (host-tested)
-protocols/word-count/       no_std counting service protocol, version 2.0 (host-tested)
+protocols/word-count/       no_std counting service protocol, version 2.1 (host-tested)
 system/device-manager/pci/  no_std bounded PCI enumeration, BAR decoding, capability walks (host-tested)
 drivers/virtio/core/        no_std VirtIO 1.x transport and multi-chain split virtqueue (host-tested)
 drivers/storage/virtio-blk/ no_std VirtIO 1.x block driver core, tested against a simulated device
