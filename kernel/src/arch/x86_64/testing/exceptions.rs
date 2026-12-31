@@ -449,7 +449,7 @@ pub(in crate::arch::x86_64) fn takes_nmi(frame: &Frame) -> bool {
         return false;
     }
 
-    if entry::is_in_boot_syscall_stub(frame.instruction_pointer()) {
+    if entry::is_in_syscall_stub(frame.instruction_pointer()) {
         assert_eq!(
             frame.flags() & WANTED_SYSCALL_MASK,
             0,

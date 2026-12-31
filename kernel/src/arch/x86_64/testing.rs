@@ -97,6 +97,7 @@ pub(crate) fn serial_interrupt() {
 
 /// Runs `work` without timer interrupts. The one before it can be pending no more.
 #[cfg(any(
+    feature = "test-smp",
     feature = "test-smp-files",
     feature = "test-smp-ipc",
     feature = "test-udev-negative",

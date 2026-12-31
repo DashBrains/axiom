@@ -187,10 +187,12 @@ fn states(c: &mut Checks) {
     child.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
     assert!(turns_until(|| has_stopped(slot)), "its thread stops");
 
+    let child_id = id(&child);
     let mut steps = 0;
     let mut is_early = false;
-    while !parent.is_done() && steps < MANY_STEPS {
-        is_early |= sibling.is_done() || process::try_wait(child.process()) != Ok(None);
+    while !is_settled(child_id) && steps < MANY_STEPS {
+        is_early |=
+            parent.is_done() || sibling.is_done() || process::try_wait(child.process()) != Ok(None);
         reaper::run_one_step();
         for _ in 0..TURNS {
             turn();
@@ -202,6 +204,10 @@ fn states(c: &mut Checks) {
             (is_early, steps > 5, steps < MANY_STEPS),
             (false, true, true),
         );
+    assert!(
+        turns_until(|| parent.is_done() && sibling.is_done()),
+        "both calls report the settled process"
+    );
     c.check("when wait returns, only the record is left, although two handles exist")
         .equals(counts(), with_record(before));
     c.check("object_wait returns with it").equals(
@@ -1208,11 +1214,9 @@ fn target_waits(c: &mut Checks) {
             .equals(space_waiters([own, space]), [0, 1]);
 
         let outcome = change.complete(|| ());
-        for _ in 0..TURNS {
-            turn();
-        }
+        let done = turns_until(|| caller.proxy.is_done());
         c.check(&alloc::format!("{name} wakes when its target changes"))
-            .equals((outcome, caller.proxy.is_done()), (Ok(()), true));
+            .equals((outcome, done), (Ok(()), true));
         c.check(&alloc::format!("{name} returns its result"))
             .equals(caller.proxy.finish(), wanted);
         if wanted == Ok(FREE) || number == syscall::ADDRESS_SPACE_PROTECT {
@@ -1253,11 +1257,11 @@ fn waits_at_ending_target(c: &mut Checks, caller: &mut Client, target: &mut Clie
         .equals(space_waiters([own, space]), [0, 2]);
 
     exit_beside(id(&target.proxy), ENDED);
-    for _ in 0..TURNS {
-        turn();
-    }
     c.check("the end wakes both queries before the changer resumes")
-        .equals((caller.proxy.is_done(), sibling.is_done()), (true, true));
+        .equals(
+            turns_until(|| caller.proxy.is_done() && sibling.is_done()),
+            true,
+        );
     c.check("both queries return NotFound even though the output page is still absent")
         .equals(
             (caller.proxy.finish(), sibling.finish()),
@@ -1360,38 +1364,19 @@ fn pause_change(
     (number, args): (u64, [u64; 5]),
     (space, pause): (Space, ChangePause),
 ) {
-    match pause {
-        ChangePause::FirstGroup => hold_changes(),
-        ChangePause::GivingAccess => {}
-        ChangePause::BeforeFinish => {
-            hold_mapping_at(Some((caller.slot(), MappingPause::BeforeFinish)));
-        }
-    }
+    let point = match pause {
+        ChangePause::FirstGroup => MappingPause::BetweenGroups,
+        ChangePause::GivingAccess => MappingPause::GivingAccess,
+        ChangePause::BeforeFinish => MappingPause::BeforeFinish,
+    };
+    hold_mapping_at(Some((caller.slot(), point)));
     caller.post(number, args);
-    match pause {
-        ChangePause::FirstGroup => {
-            assert!(
-                turns_until(|| space.is_changing(FREE)),
-                "the first group ran"
-            );
-        }
-        ChangePause::GivingAccess => {
-            let executable = |page| {
-                memory::user_access(space.root, page).is_some_and(|access| access.executable)
-            };
-            assert!(
-                turns_until(|| executable(FREE) && !executable(LAST_PAGE)),
-                "protect gave access in its first group"
-            );
-            hold_changes();
-        }
-        ChangePause::BeforeFinish => {
-            assert!(
-                turns_until(mapping_is_held),
-                "protect reached its final hold"
-            );
-            assert!(space.is_changing(FREE), "the range is still marked");
-        }
+    assert!(turns_until(mapping_is_held), "the change reached its pause");
+    assert!(space.is_changing(FREE), "the range is still marked");
+    if matches!(pause, ChangePause::GivingAccess) {
+        let executable =
+            |page| memory::user_access(space.root, page).is_some_and(|access| access.executable);
+        assert!(executable(FREE) && !executable(LAST_PAGE));
     }
 }
 
@@ -1428,7 +1413,6 @@ fn check_reused_root(
     c.check("the replacement obtained the old root")
         .equals(root, space.root);
 
-    release_changes();
     hold_mapping_at(None);
     c.check("the change gives up without touching the replacement")
         .equals(
@@ -1688,8 +1672,18 @@ fn explicit_end_order(parent: &mut Proxy, c: &mut Checks, (cause, explicit): (Ca
             "the natural cause holds first"
         );
         if matches!(cause, Cause::LastThread) {
-            // The reaper records the process's result when it takes the last thread.
-            reaper::run_one_step();
+            // A stopped thread can still be claimed. Let the reaper take it before
+            // asking for another exit, then leave the other teardown steps pending.
+            let child_id = id(&child);
+            let recorded = turns_until(|| {
+                reaper::run_one_step();
+                with_objects(|arena, _| {
+                    let child = arena.get(child_id).expect("child");
+                    child.as_process().expect("process").state
+                        == ProcessState::Finished(UserReturn::Exited(0))
+                })
+            });
+            assert!(recorded, "the reaper records the natural reason");
         }
         request_end(parent);
     }
@@ -1997,7 +1991,7 @@ fn wide_process(c: &mut Checks) {
 
     parent.close(thread).expect("close running thread handle");
     delegated::end(&mut parent, created.process).expect("end the wide process");
-    finish_reaper();
+    assert!(settles(|| is_settled(child)), "the wide process settles");
     c.check("settlement detaches the wide root while its handle still exists")
         .equals(
             (

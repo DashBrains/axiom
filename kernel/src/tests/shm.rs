@@ -58,6 +58,7 @@ pub(super) fn mapping(length: u64, permissions: Permissions) -> MapRequest {
 #[cfg(feature = "test-shm")]
 mod positive {
     use core::num::NonZeroU16;
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
     use abi::channel::{FOREVER, MAX_BYTES, MAX_WAIT, QUEUE_MESSAGES};
     use abi::conditions::Conditions;
@@ -81,6 +82,22 @@ mod positive {
     use crate::tests::{checks::Checks, counts, deadlines::deadline_in, hooks};
 
     use super::*;
+
+    static PARKS: [AtomicUsize; scheduler::USER_THREADS] =
+        [const { AtomicUsize::new(0) }; scheduler::USER_THREADS];
+
+    pub(crate) fn record_park(slot: usize) {
+        if let Some(parks) = PARKS.get(slot) {
+            parks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn parks(slot: usize) -> usize {
+        PARKS
+            .get(slot)
+            .expect("a user slot")
+            .load(Ordering::Relaxed)
+    }
 
     pub(super) fn run() {
         let baseline = counts();
@@ -447,18 +464,12 @@ mod positive {
             first.send(*write, b"x", &[]).expect("fill the queue");
         }
         let args = wait_args(*write, Conditions::WRITABLE, 0);
-        // A tick can give the thread another turn. A park does it in every try.
-        let polls = [(); 10].map(|()| {
-            let turns = scheduler::switch_ins(first.slot());
-            first.post(syscall::OBJECT_WAIT, args);
-            let result = completed(&mut first, "passed deadline waiter");
-            (result, scheduler::switch_ins(first.slot()) - turns)
-        });
+        let slot = first.slot();
+        let parked = parks(slot);
+        first.post(syscall::OBJECT_WAIT, args);
+        let result = completed(&mut first, "passed deadline waiter");
         c.check("a full-queue poll returns TimedOut without parking")
-            .equals(
-                polls.into_iter().min_by_key(|&(_, turns)| turns),
-                Some((Err(AxiomError::TimedOut), 1)),
-            );
+            .equals((result, parks(slot)), (Err(AxiomError::TimedOut), parked));
         c.check("a channel with a message is ready to receive")
             .equals(
                 poll(&mut reader, *read, Conditions::READABLE),
@@ -473,10 +484,13 @@ mod positive {
         blocked(&first);
         c.check("the last finite deadline stays finite and does not pass")
             .equals(
-                scheduler::state(first.slot()),
-                ThreadState::Blocked(Block::Message {
-                    deadline: tick_of_deadline(FOREVER - 1),
-                }),
+                (scheduler::state(slot), parks(slot)),
+                (
+                    ThreadState::Blocked(Block::Message {
+                        deadline: tick_of_deadline(FOREVER - 1),
+                    }),
+                    parked + 1,
+                ),
             );
         let args = wait_args(*other, Conditions::WRITABLE, FOREVER);
         second.post(syscall::OBJECT_WAIT, args);
@@ -632,6 +646,9 @@ mod positive {
             );
     }
 }
+
+#[cfg(feature = "test-shm")]
+pub(crate) use positive::record_park;
 
 #[cfg(feature = "test-shm")]
 pub(super) fn run() {

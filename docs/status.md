@@ -1,5 +1,53 @@
 # Axiom status
 
+## M39 several CPUs, step 6d
+
+Complete. The x86-64 serial suite defaults to four CPUs. Fixtures that
+depend on an exact topology select it explicitly. The executor gives
+ready user threads and the reaper a turn even when every round wakes it.
+
+- `kernel/src/scheduler/` gives user and reaper work a turn after an
+  executor wake. The four-CPU cases cover a secondary waking the
+  executor each round, sleeps without fixed CPU placement, and one
+  serial interrupt waking two secondary readers with their timers
+  masked.
+- `kernel/src/tests/` checks the actual phase of a mapping change,
+  thread stop, service request, page arrival, or wait-set close before
+  observing its effects. The x86-64 test hooks use the CPU and thread
+  that own the action.
+- `kernel/src/tests/smp_stress.rs` runs four unplaced processes through
+  96 seeded rounds per process, with thread creation and exit, mappings, handle
+  transfers, and file appends. It checks every file record and compares
+  the resource counts before and after the run. The kernel prints seed
+  `0x49b67d123df5ee91`.
+- `tools/test-serial.sh` sets the default topology and balances the three
+  CI shards by case duration. The README, development guide, ADR 0062,
+  and invariants record the checks and the 15-minute shard budget. The
+  change uses the existing workspace dependencies.
+
+Checks
+
+- `tools/ci.sh checks` passed formatting, layout, ShellCheck, dependency
+  policy, per-case and combined Clippy, ARM64 Clippy, host tests,
+  release-image checks, and notices.
+- `tools/ci.sh qemu N/3` and `tools/ci.sh qemu-release N/3` passed all
+  three shards with `AXIOM_CPUS` unset. Each profile ran 96 x86-64 cases
+  and three ARM64 cases on QEMU 11.1.2. The longest measured local shard
+  took 7 minutes 52 seconds.
+- The `AXIOM_CPUS=1` timing runs covered the same cases in both profiles.
+  Local case totals, including fixed topologies and ARM64, were
+  1,214 seconds in debug and 1,066 seconds in release
+  with the one-CPU request, and 1,378 and 1,269 seconds
+  with the four-CPU default.
+- Fifteen debug cases passed 20 runs each with four requested CPUs.
+  Half the runs used eight host CPU load processes.
+- QEMU 8.2.2 passed `smp smp-ipc smp-stress threads futex waitset timers udev-driver`.
+  Deliberate faults in a scratch copy were detected by `smp-stress`,
+  `smp`, and `smp-ipc`.
+
+The hosted QEMU jobs still need a run of this change. The KVM follow-up
+has not started.
+
 ## M43 Linux compatibility, steps 7 and 8
 
 Complete for the owned probe. A ring-3 launcher checks the Linux ELF

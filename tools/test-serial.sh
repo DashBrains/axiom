@@ -37,7 +37,7 @@
 #   AXIOM_TEST_TIMEOUT  seconds before QEMU is killed, per case (default: 60)
 #   AXIOM_STEP_TIMEOUT  seconds to wait for each shell prompt or expected text
 #                       (default: 30)
-#   AXIOM_CPUS          x86-64 CPUs for cases without a fixed topology (default: 1)
+#   AXIOM_CPUS          x86-64 CPUs for cases without a fixed topology (default: 4)
 #   AXIOM_NET_PORT      UDP port of QEMU's end of the test network; netpeer
 #                       uses the next one (default: 47201). Use a different
 #                       value for each of several runs at once.
@@ -223,6 +223,7 @@ readonly x86_session_table=(
     'smp-holds|self|batch|-|fat-rw|-|marks and ends directly before a hold, endpoints in a queue that is released, and the bytes of the console'
     'smp-ipc|self|batch|-|-|-|wakes, marks, and ends at each point of a switch and of the idle steps'
     'smp-ipc-2|self|batch|-|-|-|messages and calls wake peers with their timers masked'
+    'smp-stress|self|batch|-|fat|-|four processes start threads, share memory, and append to a file'
     'smp-unmap|self|step|-|-|-|boot 1: faults on old translations, entries and memory that change meanwhile, and the roots of a CPU'
     'smp-unmap-2|self|step|-|-|-|boot 2: an entry with more access than its record panics'
     'smp-unmap-3|self|step|-|-|-|boot 3: so does a page without a record'
@@ -357,10 +358,84 @@ for arg in ${cases[@]+"${cases[@]}"}; do
         exit 2
     fi
 done
-if ((shard_set)); then
-    for ((shard_i = shard_index - 1; shard_i < ${#all_cases[@]}; shard_i += shard_total)); do
-        cases+=("${all_cases[$shard_i]}")
+
+# One boot and image build usually takes about 12 seconds in CI, with
+# 6 seconds for each additional boot. These cases need different estimates.
+case_seconds() {
+    local name="$1"
+    local boots="$2"
+    case "$name" in
+        cpu-start) echo 96 ;;
+        smp-lock) echo 78 ;;
+        exceptions) echo 60 ;;
+        smp-unmap) echo 51 ;;
+        fat-write) echo 45 ;;
+        limits) echo 39 ;;
+        udev-negative) echo 35 ;;
+        udev-driver) echo 31 ;;
+        udev-stop) echo 30 ;;
+        clock | fpu-preempt | waitset) echo 26 ;;
+        dns | netd) echo 24 ;;
+        tcp) echo 23 ;;
+        udev-blk) echo 22 ;;
+        fs-negative | futex) echo 21 ;;
+        linux-probe) echo 18 ;;
+        threads) echo 17 ;;
+        *) echo "$((12 + 6 * (boots - 1)))" ;;
+    esac
+}
+
+# Assign the longest cases first to the part with the lowest total, then
+# run each part in table order. Every boot of a case stays in the same part.
+select_ci_shard() {
+    local part index row name weight sorted lightest
+    local -a boots weights totals assignment
+    index=-1
+    for row in "${session_table[@]}"; do
+        name="${row%%|*}"
+        if is_case "$name"; then
+            index=$((index + 1))
+            boots[index]=1
+        else
+            boots[index]=$((boots[index] + 1))
+        fi
     done
+    for index in "${!all_cases[@]}"; do
+        weights[index]="$(case_seconds "${all_cases[index]}" "${boots[index]}")"
+    done
+    sorted="$(
+        for index in "${!weights[@]}"; do
+            printf '%s %s\n' "${weights[index]}" "$index"
+        done | LC_ALL=C sort -k1,1nr -k2,2n
+    )"
+
+    totals=(0 0 0)
+    while read -r weight index; do
+        lightest=0
+        for part in 1 2; do
+            if ((totals[part] < totals[lightest])); then
+                lightest="$part"
+            fi
+        done
+        totals[lightest]=$((totals[lightest] + weight))
+        assignment[index]="$lightest"
+    done <<<"$sorted"
+
+    for index in "${!all_cases[@]}"; do
+        if ((assignment[index] == shard_index - 1)); then
+            cases+=("${all_cases[index]}")
+        fi
+    done
+}
+
+if ((shard_set)); then
+    if ((shard_total == 3)); then
+        select_ci_shard
+    else
+        for ((shard_i = shard_index - 1; shard_i < ${#all_cases[@]}; shard_i += shard_total)); do
+            cases+=("${all_cases[$shard_i]}")
+        done
+    fi
 elif ((${#cases[@]} == 0)); then
     cases=("${all_cases[@]}")
 fi
@@ -657,6 +732,18 @@ run_qemu() {
         local cpus
         case "$session" in
             cpu-start | smp-ipc | smp-files) cpus=1 ;;
+            # These fixtures observe the state between actions before a waiter can run.
+            futex | timers | user-copy) cpus=1 ;;
+            # This fixture inspects parked waiters and batches two interrupt counts.
+            udev-set) cpus=1 ;;
+            # These fixtures count individual turns between groups of a memory change.
+            mem-negative | mem-objects | stop) cpus=1 ;;
+            # Two programs switch on one CPU and the test reads its saved vector state.
+            fpu-preempt | fpu-preempt-2) cpus=1 ;;
+            # The creator inspects initial child memory in its thread-start return hook.
+            delegate-spawn) cpus=1 ;;
+            # The debug breakpoint is set in the boot CPU's registers.
+            exceptions-9) cpus=1 ;;
             cpu-start-2 | cpu-start-5 | cpu-start-7 | cpu-start-8 | cpu-start-9 | cpu-start-1[0-3] | cpu-start-no-frame | udev-negative | serial-input) cpus=2 ;;
             cpu-start-6 | serial-input-2) cpus=3 ;;
             smp-lock-15) cpus=3 ;;
@@ -665,9 +752,9 @@ run_qemu() {
             smp-unmap-8) cpus=8 ;;
             cpu-start-4) cpus=9 ;;
             cpu-start-late) cpus=4 ;;
-            smp | smp-ipc-2 | smp-files-2 | smp-unmap-9 | udev-negative-2) cpus=4 ;;
+            smp | smp-ipc-2 | smp-files-2 | smp-stress | smp-unmap-9 | udev-negative-2) cpus=4 ;;
             cpu-start-late-2) cpus=5 ;;
-            *) cpus="${AXIOM_CPUS:-1}" ;;
+            *) cpus="${AXIOM_CPUS:-4}" ;;
         esac
         resolve_cpu_topology "$cpus"
         topology_args=("${qemu_topology_args[@]}")
@@ -1500,8 +1587,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
             expect_lines '^Axiom: CPUs: 4 entries, 4 up, 0 skipped$' 1
-            expect_lines '^smp: .* ok$' 5
-            expect_lines '^test smp: 5 checks passed$' 1
+            expect_lines '^smp: .* ok$' 7
+            expect_lines '^test smp: 7 checks passed$' 1
             ;;
         smp-files | smp-files-2)
             local checks=30
@@ -1532,8 +1619,15 @@ check_case() {
         smp-ipc-2)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^smp-ipc: .* ok$' 6
-            expect_lines '^test smp-ipc: 6 checks passed$' 1
+            expect_lines '^smp-ipc: .* ok$' 7
+            expect_lines '^test smp-ipc: 7 checks passed$' 1
+            ;;
+        smp-stress)
+            expect_status "$status_success"
+            expect_lines 'KERNEL PANIC' 0
+            expect_lines '^Axiom: CPUs: 4 entries, 4 up, 0 skipped$' 1
+            expect_lines '^smp-stress: seed 0x[0-9a-f]{16}$' 1
+            expect_lines '^test smp-stress: 3 checks passed$' 1
             ;;
         smp-unmap)
             expect_status "$status_success"
@@ -2422,6 +2516,9 @@ set_image_args() {
 # Builds, boots, and checks the session `$session` of `$case`.
 run_session() {
     local image
+    if [[ "$session" == smp-stress ]]; then
+        local timeout_secs="${AXIOM_TEST_TIMEOUT:-30}"
+    fi
     load_session "$session"
     set_image_args
     log="target/test-serial-${log_arch}$session.log"

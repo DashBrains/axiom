@@ -753,25 +753,20 @@ mod positive {
     }
 
     fn fault_before_next_call(c: &mut Checks) {
-        // The reaper stops between two steps when a tick comes, and a tick can also
-        // stop the thread before its fault. So only a turn without a tick counts.
-        let turn_without_tick = || {
-            let (mut a, _) = current(&[]);
-            let (mut b, _) = current(&[]);
-            let (_, right) = connect(&mut a, &mut b);
-            a.write_after(user::WINDOW_END);
+        let (mut a, _) = current(&[]);
+        let (mut b, _) = current(&[]);
+        let (_, right) = connect(&mut a, &mut b);
+        a.write_after(user::WINDOW_END);
+        a.post(syscall::TICKS, [0; 5]);
 
-            let start = clock::ticks();
-            a.post(syscall::TICKS, [0; 5]);
-            // One turn of the kernel thread, with the thread's turn before it.
-            scheduler::kernel_yield();
-            (clock::ticks() == start).then_some((a, b, right))
-        };
-        // The faulted process stays until the end, so its last handle does not
-        // withdraw the reader.
-        let (_a, mut b, right) = (0..100)
-            .find_map(|_| turn_without_tick())
-            .expect("a turn without a tick");
+        // Wait for the faulting thread to release its claim, without running the reaper.
+        let end = clock::ticks() + 500;
+        while !scheduler::has_stopped_thread() {
+            assert!(clock::ticks() < end, "the reader did not fault");
+            scheduler::yield_now();
+        }
+        // The live kernel handle keeps the process around through this one reaper turn.
+        clock::with_ticks_paused(scheduler::kernel_yield);
 
         b.post(syscall::HANDLE_INFO, [raw(right), INFO, 0, 0, 0]);
         b.finish().expect("handle info after fault");

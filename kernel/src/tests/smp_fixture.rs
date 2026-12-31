@@ -2,6 +2,8 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
+#[cfg(feature = "test-smp")]
+use core::sync::atomic::AtomicBool;
 #[cfg(any(feature = "test-smp", feature = "test-smp-ipc"))]
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -13,6 +15,8 @@ use crate::scheduler;
 
 #[cfg(any(feature = "test-smp", feature = "test-smp-ipc"))]
 static MASK_TIMER: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "test-smp")]
+static WAKE_EXECUTOR: AtomicBool = AtomicBool::new(false);
 
 pub(super) struct Placement(usize);
 
@@ -40,6 +44,13 @@ pub(super) fn cpu(index: usize) -> CpuIndex {
 
 /// Waits on the boot thread while other CPUs run. The host bounds the test
 /// even when all guest clocks are stopped.
+#[cfg(any(
+    feature = "test-smp",
+    feature = "test-smp-files",
+    feature = "test-smp-ipc",
+    feature = "test-smp-unmap",
+    feature = "test-udev-negative"
+))]
 pub(super) fn spin_until(mut done: impl FnMut() -> bool) {
     while !done() {
         core::hint::spin_loop();
@@ -62,4 +73,22 @@ pub(crate) fn timer_command_pending(cpu: CpuIndex) -> bool {
 #[cfg(any(feature = "test-smp", feature = "test-smp-ipc"))]
 pub(crate) fn timer_stopped() {
     MASK_TIMER.store(0, Ordering::Release);
+}
+
+#[cfg(feature = "test-smp")]
+pub(super) fn wake_executor_from_peer() {
+    WAKE_EXECUTOR.store(true, Ordering::Release);
+    arch::nudge(cpu(1));
+    spin_until(|| !WAKE_EXECUTOR.load(Ordering::Acquire));
+}
+
+#[cfg(feature = "test-smp")]
+pub(crate) fn executor_wake_pending(cpu: CpuIndex) -> bool {
+    cpu.get() == 1 && WAKE_EXECUTOR.load(Ordering::Acquire)
+}
+
+#[cfg(feature = "test-smp")]
+pub(crate) fn wake_executor(_: CpuIndex) {
+    scheduler::task::wake();
+    WAKE_EXECUTOR.store(false, Ordering::Release);
 }

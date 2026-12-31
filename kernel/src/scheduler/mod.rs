@@ -47,7 +47,11 @@ mod thread_set;
 
 use self::switch::Leave;
 pub(crate) use cpu::running_process;
-#[cfg(any(feature = "test-smp-ipc", feature = "test-serial-input"))]
+#[cfg(any(
+    feature = "test-smp",
+    feature = "test-smp-ipc",
+    feature = "test-serial-input"
+))]
 pub(crate) use idle::idle_mask;
 #[cfg(feature = "test-smp-ipc")]
 pub(crate) use idle::nudge_kernel_thread;
@@ -231,15 +235,17 @@ impl Scheduler {
     /// A thread that has stopped and that no CPU claims. A CPU with a claim can still
     /// stand on the stack of the thread.
     fn stopped(&self) -> Option<(usize, ThreadEnd)> {
-        let is_stopped = |(slot, entry): (usize, &Slot)| {
-            matches!(entry.state, ThreadState::Stopped(_)) && self.claims.holder(slot).is_none()
-        };
+        self.slots
+            .iter()
+            .enumerate()
+            .find_map(|(slot, entry)| self.unclaimed_stop(slot, entry).map(|end| (slot, end)))
+    }
 
-        let slot = self.slots.iter().enumerate().position(is_stopped)?;
-        let ThreadState::Stopped(end) = self.slots.get(slot)?.state else {
+    fn unclaimed_stop(&self, slot: usize, entry: &Slot) -> Option<ThreadEnd> {
+        let ThreadState::Stopped(end) = entry.state else {
             return None;
         };
-        Some((slot, end))
+        self.claims.holder(slot).is_none().then_some(end)
     }
 }
 
@@ -446,6 +452,18 @@ pub(crate) fn state(slot: usize) -> ThreadState {
         .map_or(ThreadState::Free, |slot| slot.state)
 }
 
+/// Whether a test waiter is parked on its set with no wake to take.
+#[cfg(any(
+    feature = "test-timers",
+    feature = "test-udev-set",
+    feature = "test-waitset"
+))]
+pub(crate) fn is_parked_on_set(slot: usize) -> bool {
+    SCHEDULER.lock().slots.get(slot).is_some_and(|entry| {
+        matches!(entry.state, ThreadState::Blocked(Block::Set { .. })) && !entry.is_woken
+    })
+}
+
 /// The CPU that claims this slot, including during the switch off its stack.
 #[cfg(feature = "smp-user-hooks")]
 pub(crate) fn claimed_on(slot: usize) -> Option<cpu_state::CpuIndex> {
@@ -488,6 +506,16 @@ pub(crate) fn take_stopped() -> Option<StoppedThread> {
 /// Whether [`take_stopped`] would find a thread.
 pub(crate) fn has_stopped_thread() -> bool {
     SCHEDULER.lock().stopped().is_some()
+}
+
+/// Whether the reaper can take this test thread.
+#[cfg(feature = "test-waitset")]
+pub(crate) fn is_reapable(slot: usize) -> bool {
+    let scheduler = SCHEDULER.lock();
+    scheduler
+        .slots
+        .get(slot)
+        .is_some_and(|entry| scheduler.unclaimed_stop(slot, entry).is_some())
 }
 
 /// Counts a timer tick against the running user thread. Lock-free; called by

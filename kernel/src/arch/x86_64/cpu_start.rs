@@ -589,6 +589,10 @@ pub(super) fn enable_test_scheduling() {
 
 fn idle_action(cpu: CpuIndex) -> Option<fn(CpuIndex)> {
     match cpu {
+        #[cfg(feature = "test-smp")]
+        cpu if crate::tests::smp_fixture::executor_wake_pending(cpu) => {
+            Some(crate::tests::smp_fixture::wake_executor)
+        }
         #[cfg(any(feature = "test-smp", feature = "test-smp-ipc"))]
         cpu if crate::tests::smp_fixture::timer_command_pending(cpu) => Some(|_| {
             super::interrupts::stop_timer();

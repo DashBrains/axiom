@@ -138,10 +138,12 @@ The network cases use UDP ports
 to that port and the next one for parallel runs. `tools/qemu-env.sh` reads it
 for both the test runner and `tools/run-qemu.sh --net`. Use separate checkouts
 for simultaneous runs. Images, logs, and FIFOs use fixed paths within each
-checkout. Pass `--shard N/M` to `tools/test-serial.sh` (with `1 <= N <= M`) to
-run every `M`-th case of the full list starting at the `N`-th in table order. It
-works with `--release` and `--arch`, cannot be combined with named cases, and
-prints how many of all cases ran on the last line.
+checkout. Pass `--shard N/M` to `tools/test-serial.sh` (with `1 <= N <= M`).
+The three CI shards assign the longest cases first to the shard with the
+lowest estimated time. Cases run in table order within each shard. Other
+shard counts select every `M`-th case starting at the `N`-th. Use this
+option with `--release` or `--arch`. The runner accepts either a shard or
+named cases and reports the number of cases in the shard.
 
 ### Linux reference commands
 
@@ -172,7 +174,7 @@ a reported guest fault, refused and void answers, an external end
 before address-space settlement, and ledger drift. The VM case also
 exercises map, unmap-to-reservation, protection and ticket copies. A
 second source-built probe verifies that an `ARCH_SET_FS` result reaches
-the hardware FS base. The case runs on one CPU by default.
+the hardware FS base. The case uses the runner's requested CPU count.
 
 ### Delegated process cases
 
@@ -1012,13 +1014,17 @@ These notes cover the implementation through 0.8.0. The
   different MXCSR mask, then starts another CPU, and checks `Settings` comparisons including
   `IA32_STAR` and `IA32_FMASK`. A second boot panics while a CPU is still
   in the startup page. `cpu-start-no-frame` makes the allocator decline the low page.
-- The x86-64 harness uses one TCG thread per virtual CPU. `AXIOM_CPUS` overrides the
-  default of one for cases without a fixed topology. The interactive
-  `tools/run-qemu.sh` defaults to four x86-64 CPUs.
+- The x86-64 harness uses one TCG thread per virtual CPU and defaults to four virtual CPUs.
+  `AXIOM_CPUS` overrides the count for cases without a fixed topology. A short
+  one-CPU regression run is `AXIOM_CPUS=1 tools/test-serial.sh boot sched threads`.
+  The interactive `tools/run-qemu.sh` also defaults to four x86-64 CPUs.
 - `smp` boots four CPUs. It checks per-CPU ring-3 execution and the return of the
   startup frames. It checks 100 local ticks without a switch on a lone CPU and
   forces a thread to migrate between two secondary CPUs across 32 sleeps.
-  Ring 3 checks its vector state and thread pointer. The last test masks a
+  Ring 3 checks its vector state and thread pointer. Six threads without fixed
+  placement finish their sleeps while the boot CPU stays in the test. An idle
+  secondary wakes the executor every round while the test checks that a boot
+  CPU user thread runs and the reaper collects a stopped thread. The last test masks a
   secondary timer and uses a nudge to stop its spinning program.
 - The first `smp-ipc` boot has one CPU. `at` in `kernel/src/tests/smp_ipc.rs` is called at each point of a switch
   and of the idle steps, and a check plans what happens at one of them. A nudge of this CPU becomes a
@@ -1028,12 +1034,18 @@ These notes cover the implementation through 0.8.0. The
   The second boot runs messages and calls between secondary CPUs with the
   participating timers masked. It holds a receiver on its old stack while a
   message arrives and holds a stopped thread until the kernel thread goes idle.
-- `smp-holds` has one CPU too. `at` in `kernel/src/tests/smp_holds.rs` is called before a hold of a call
+  It also publishes two input bytes and delivers one interrupt. Both readers
+  run on secondary CPUs before a timer interrupt can arrive.
+- `smp-stress` runs four processes without fixed placement and prints its seed.
+  The processes start and join threads, send memory handles around a ring, and
+  append to one file. The case checks each received region, every file record,
+  and the final resource counts. Its default QEMU timeout is 30 seconds.
+- In `smp-holds`, `at` in `kernel/src/tests/smp_holds.rs` is called before a hold of a call
   that has no rounds, before a release, before a `write` prints, and before a reader takes a byte. A check
   plans one action for one thread at one of these points, after a number of times there. If a call gets one
   more hold before that point, the number in the check changes with it. Write a new hold on the caller's
   handle table with `with_own_handles`, which refuses a marked thread, and never use it to clean up.
-- The first seven `smp-unmap` boots have one CPU. Hooks do what another one
+- The first seven `smp-unmap` boots use the requested topology. Hooks do what another CPU
   would do: change a mapping between a fault and the first hold of its handler, set the accessed and the dirty
   bit between a load and a store of an entry, and write to a page after a chosen word of a copy. That write
   splits the copy in two. All other copies run as in a normal kernel. `watch_holds` notes the frames in use
