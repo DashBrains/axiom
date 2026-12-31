@@ -25,6 +25,7 @@ const ESR: usize = 0x280;
 const CMCI: usize = 0x2f0;
 #[cfg(any(
     feature = "test-apic",
+    feature = "test-exceptions",
     feature = "test-smp-lock",
     feature = "test-smp-ipc"
 ))]
@@ -176,6 +177,7 @@ impl LocalApic {
 
     #[cfg(any(
         feature = "test-apic",
+        feature = "test-exceptions",
         feature = "test-smp-lock",
         feature = "test-smp-ipc"
     ))]

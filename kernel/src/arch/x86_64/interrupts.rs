@@ -1,4 +1,5 @@
-//! Exception entry, the interrupt-controller takeover, and the final IDT.
+//! The IDT, the handlers of its vectors, and the interrupt-controller takeover. The code
+//! that calls a handler and returns from it is in `entry.rs`.
 
 mod firmware;
 
@@ -11,16 +12,17 @@ use cpu_state::{CpuIndex, MAX_CPUS, PerCpu};
 use spin::Once;
 use x86_64::instructions::interrupts as cpu_interrupts;
 use x86_64::registers::control::Cr2;
-use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
+use x86_64::structures::idt::{InterruptDescriptorTable, PageFaultErrorCode};
 use x86_64::{PrivilegeLevel, VirtAddr};
 
 use super::calibration::{self, Device};
-use super::gdt::{self, DOUBLE_FAULT_IST_INDEX, NMI_IST_INDEX};
+use super::entry::{self, Frame};
+use super::gdt::{self, DEBUG_IST_INDEX, DOUBLE_FAULT_IST_INDEX, NMI_IST_INDEX};
 use super::io_apic::Controller;
 use super::local_apic::LocalApic;
 use super::message_interrupts;
 use super::pic;
-use super::user::{self, FaultKind, FaultSite, SyscallFrame};
+use super::user::{self, FaultKind, FaultSite};
 use crate::arch::FirmwareRanges;
 use crate::console;
 use crate::memory::frame::{FRAME_BYTES, FRAME_SIZE};
@@ -28,6 +30,12 @@ use crate::memory::{MemoryError, mmio};
 use crate::scheduler::{self, clock, task};
 use crate::synchronization;
 
+pub(super) const DEBUG_VECTOR: u8 = 1;
+pub(super) const NMI_VECTOR: u8 = 2;
+pub(super) const BREAKPOINT_VECTOR: u8 = 3;
+pub(super) const DOUBLE_FAULT_VECTOR: u8 = 8;
+pub(super) const PAGE_FAULT_VECTOR: u8 = 14;
+pub(super) const MACHINE_CHECK_VECTOR: u8 = 18;
 pub(super) const COM1_VECTOR: u8 = 48;
 pub(super) const TIMER_VECTOR: u8 = 240;
 pub(super) const ERROR_VECTOR: u8 = 241;
@@ -71,48 +79,68 @@ pub(super) fn init() {
     TAKEOVER_IDT.call_once(idt::<true>).load();
 }
 
+/// The address of an entry, for its gate.
+fn address(entry: unsafe extern "sysv64" fn()) -> VirtAddr {
+    VirtAddr::new(entry as usize as u64)
+}
+
+/// Every gate is an interrupt gate, so an entry starts with interrupts off (E2).
 fn idt<const TAKEOVER: bool>() -> InterruptDescriptorTable {
     let mut idt = InterruptDescriptorTable::new();
-    idt.breakpoint.set_handler_fn(breakpoint_handler);
-    idt.page_fault.set_handler_fn(page_fault_handler);
-    idt.divide_error.set_handler_fn(divide_error_handler);
-    idt.debug.set_handler_fn(debug_handler);
-    idt.overflow.set_handler_fn(overflow_handler);
-    idt.bound_range_exceeded.set_handler_fn(bound_range_handler);
-    idt.invalid_opcode.set_handler_fn(invalid_opcode_handler);
-    idt.device_not_available
-        .set_handler_fn(device_not_available_handler);
-    idt.invalid_tss.set_handler_fn(invalid_tss_handler);
-    idt.segment_not_present
-        .set_handler_fn(segment_not_present_handler);
-    idt.stack_segment_fault
-        .set_handler_fn(stack_segment_handler);
-    idt.general_protection_fault
-        .set_handler_fn(general_protection_handler);
-    idt.x87_floating_point
-        .set_handler_fn(x87_floating_point_handler);
-    idt.alignment_check.set_handler_fn(alignment_check_handler);
-    idt.simd_floating_point
-        .set_handler_fn(simd_floating_point_handler);
 
-    // SAFETY: gdt::init gave each CPU a stack for this handler.
-    unsafe {
-        idt.double_fault
-            .set_handler_fn(double_fault_handler)
-            .set_stack_index(DOUBLE_FAULT_IST_INDEX);
+    macro_rules! exceptions {
+        ($($gate:ident => $entry:path;)*) => { $(
+            // SAFETY: the entry is for this vector, saves every register, and returns with
+            // `iretq` if its handler returns.
+            unsafe { idt.$gate.set_handler_addr(address($entry)) };
+        )* };
+    }
+    exceptions! {
+        divide_error => entry::exception::<0>;
+        overflow => entry::exception::<4>;
+        bound_range_exceeded => entry::exception::<5>;
+        invalid_opcode => entry::exception::<6>;
+        device_not_available => entry::exception::<7>;
+        invalid_tss => entry::exception_with_error::<10>;
+        segment_not_present => entry::exception_with_error::<11>;
+        stack_segment_fault => entry::exception_with_error::<12>;
+        general_protection_fault => entry::exception_with_error::<13>;
+        page_fault => entry::page_fault;
+        x87_floating_point => entry::exception::<16>;
+        alignment_check => entry::exception_with_error::<17>;
+        simd_floating_point => entry::exception::<19>;
     }
 
-    // SAFETY: as above, and it is another stack.
-    unsafe {
-        idt.non_maskable_interrupt
-            .set_handler_fn(nmi_handler)
-            .set_stack_index(NMI_IST_INDEX);
+    // SAFETY: as for the other exceptions. The handler looks at where the breakpoint comes
+    // from, so ring 3 can use the gate (E8).
+    unsafe { idt.breakpoint.set_handler_addr(address(entry::breakpoint)) }
+        .set_privilege_level(PrivilegeLevel::Ring3);
+
+    // These can come while the stack pointer is not the kernel's (E9).
+    macro_rules! on_own_stack {
+        ($($gate:ident => $entry:path, $stack:expr;)*) => { $(
+            // SAFETY: as for the other exceptions, and `gdt::init` gave each CPU this
+            // stack. A handler that shares it with another one never returns on it.
+            unsafe { idt.$gate.set_handler_addr(address($entry)).set_stack_index($stack) };
+        )* };
+    }
+    on_own_stack! {
+        double_fault => entry::double_fault, DOUBLE_FAULT_IST_INDEX;
+        non_maskable_interrupt => entry::nmi, NMI_IST_INDEX;
+        debug => entry::debug, DEBUG_IST_INDEX;
+        machine_check => entry::machine_check, DEBUG_IST_INDEX;
     }
 
     macro_rules! vectors {
-        ($base:literal, $($offset:literal),+ $(,)?) => { $(
-            idt[$base + $offset].set_handler_fn(external::<TAKEOVER, { $base + $offset }>);
-        )+ };
+        ($base:literal, $($offset:literal),+ $(,)?) => { $({
+            let entry = if TAKEOVER {
+                entry::takeover::<{ $base + $offset }>
+            } else {
+                entry::message::<{ $base + $offset }>
+            };
+            // SAFETY: as for the exceptions.
+            unsafe { idt[$base + $offset].set_handler_addr(address(entry)) };
+        })+ };
     }
     macro_rules! vector_blocks {
         ($($base:literal),+ $(,)?) => { $(
@@ -130,152 +158,154 @@ fn idt<const TAKEOVER: bool>() -> InterruptDescriptorTable {
 }
 
 fn install_runtime_gates(idt: &mut InterruptDescriptorTable) {
-    // SAFETY: syscall_entry saves registers, invokes the dispatcher and
-    // returns with iretq. Ring 3 uses this trap gate with interrupts enabled.
-    let gate = unsafe {
-        idt[abi::syscall::VECTOR].set_handler_addr(VirtAddr::new(user::syscall_entry_address()))
-    };
-    gate.set_privilege_level(PrivilegeLevel::Ring3)
-        .disable_interrupts(false);
+    // SAFETY: the entry saves every register, and returns with `iretq` to ring 3, which is
+    // the only caller that its handler accepts.
+    unsafe { idt[abi::syscall::VECTOR].set_handler_addr(address(entry::system_call)) }
+        .set_privilege_level(PrivilegeLevel::Ring3);
 
-    // SAFETY: timer_entry is an interrupt stub that saves registers,
-    // calls the handler with IRQs masked, and returns with iretq.
-    unsafe {
-        idt[TIMER_VECTOR].set_handler_addr(VirtAddr::new(
-            timer_entry as unsafe extern "sysv64" fn() as usize as u64,
-        ));
+    macro_rules! interrupts {
+        ($($vector:expr => $entry:path;)*) => { $(
+            // SAFETY: the entry is for this vector, saves every register, and returns with
+            // `iretq`.
+            unsafe { idt[$vector].set_handler_addr(address($entry)) };
+        )* };
     }
-    idt[COM1_VECTOR].set_handler_fn(com1_handler);
-    idt[ERROR_VECTOR].set_handler_fn(error_handler);
+    interrupts! {
+        TIMER_VECTOR => entry::timer;
+        COM1_VECTOR => entry::serial;
+        ERROR_VECTOR => entry::apic_error;
+    }
 }
 
-extern "x86-interrupt" fn external<const TAKEOVER: bool, const VECTOR: u8>(
-    _frame: InterruptStackFrame,
-) {
+/// Every external vector while the kernel takes the controllers over.
+pub(super) extern "sysv64" fn takeover_interrupt(frame: &mut Frame) {
+    let vector = frame.vector();
     let _handler = synchronization::enter_handler();
-    if TAKEOVER {
-        if let Some(count) = TAKEOVER_COUNTS.get(usize::from(VECTOR)) {
-            count.fetch_add(1, Ordering::Relaxed);
-        }
-        #[cfg(feature = "test-apic")]
-        if VECTOR == HELD_VECTOR && HOLD_INTERRUPT.swap(false, Ordering::Relaxed) {
-            return;
-        }
-        if VECTOR != SPURIOUS_VECTOR && local().in_service(VECTOR) {
-            local().acknowledge();
-        }
-    } else if VECTOR != SPURIOUS_VECTOR {
-        if !message_interrupts::count_delivery(VECTOR) {
-            panic!("unexpected interrupt vector {VECTOR}");
+    if let Some(count) = TAKEOVER_COUNTS.get(usize::from(vector)) {
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(feature = "test-apic")]
+    if vector == HELD_VECTOR && HOLD_INTERRUPT.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    if vector != SPURIOUS_VECTOR && local().in_service(vector) {
+        local().acknowledge();
+    }
+}
+
+/// Every external vector that has no handler of its own: the messages of devices, and the
+/// spurious vector.
+pub(super) extern "sysv64" fn message(frame: &mut Frame) {
+    let vector = frame.vector();
+    let _handler = synchronization::enter_handler();
+    if vector != SPURIOUS_VECTOR {
+        if !message_interrupts::count_delivery(vector) {
+            panic!("unexpected interrupt vector {vector}");
         }
         wake_for_device();
         local().acknowledge();
         #[cfg(feature = "test-apic")]
-        assert!(!local().in_service(VECTOR), "message interrupt missed EOI");
+        assert!(!local().in_service(vector), "message interrupt missed EOI");
     }
 
     #[cfg(feature = "test-smp-lock")]
-    crate::tests::smp_lock::in_handler(VECTOR);
+    crate::tests::smp_lock::in_handler(vector);
 }
 
 /// Wakes whoever waits for what a device has just reported: the kernel thread, and one
-/// idle CPU for the threads. All handlers of message vectors share this one copy.
-#[inline(never)]
+/// idle CPU for the threads.
 fn wake_for_device() {
     task::wake();
     scheduler::wake_one_cpu();
 }
 
-extern "x86-interrupt" fn nmi_handler(_frame: InterruptStackFrame) {
+pub(super) extern "sysv64" fn nmi(frame: &mut Frame) {
     #[cfg(feature = "test-cpu-data")]
     if super::testing::cpu_data::takes_nmi() {
         return;
     }
+    #[cfg(feature = "test-exceptions")]
+    if super::testing::exceptions::takes_nmi(frame) {
+        return;
+    }
+    #[cfg(not(feature = "test-exceptions"))]
+    let _ = frame;
 
     panic!("EXCEPTION: NMI");
 }
 
-extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {
+/// `protection::init` turns machine checks on. The kernel recovers from none, so this only
+/// names one that comes.
+pub(super) extern "sysv64" fn machine_check(frame: &mut Frame) {
+    panic!(
+        "EXCEPTION: MACHINE CHECK, ip {:#x}, sp {:#x}",
+        frame.instruction_pointer(),
+        frame.stack_pointer()
+    );
+}
+
+/// `int3`, which any ring can use. In a program it is a fault, and one of the kernel is
+/// only reported.
+pub(super) extern "sysv64" fn breakpoint(frame: &mut Frame) {
+    if frame.is_from_user() {
+        user::contain_fault(FaultKind::Breakpoint, FaultSite::of(frame));
+        return;
+    }
+
     let _handler = synchronization::enter_handler();
     console::force_write_fmt(format_args!(
         "EXCEPTION: BREAKPOINT at {:#x}\n",
-        frame.instruction_pointer.as_u64()
+        frame.instruction_pointer()
     ));
 
+    #[cfg(feature = "test-exceptions")]
+    super::testing::exceptions::after_breakpoint(frame);
     #[cfg(feature = "test-smp-lock")]
     crate::tests::smp_lock::in_handler(BREAKPOINT_VECTOR);
 }
 
-fn from_user(frame: &InterruptStackFrame) -> bool {
-    frame.code_segment.rpl() == PrivilegeLevel::Ring3
-}
-
-/// Contains an exception taken at CPL 3; otherwise reports it fatally.
-fn exception(frame: &InterruptStackFrame, kind: FaultKind, error: u64) {
-    if from_user(frame) {
-        let site = FaultSite {
-            rip: frame.instruction_pointer.as_u64(),
-            address: None,
-            error,
-        };
-        user::contain_fault(kind, site);
+/// Contains an exception taken at CPL 3, and one of the return to it. Any other one is
+/// fatal, also a debug trap, which no program can cause in the kernel (E10).
+pub(super) extern "sysv64" fn exception(frame: &mut Frame) {
+    let vector = frame.vector();
+    let Some(kind) = FaultKind::from_vector(vector) else {
+        panic!("exception vector {vector} has no fault kind");
+    };
+    if frame.is_from_user() {
+        user::contain_fault(kind, FaultSite::of(frame));
+        return;
+    }
+    // Only these three say that the CPU has refused the frame, and they have no stack of the
+    // CPU. The thread stops below, which it must not do on such a stack (E10).
+    let is_refusal = matches!(
+        kind,
+        FaultKind::GeneralProtection | FaultKind::SegmentNotPresent | FaultKind::StackSegment
+    );
+    if is_refusal && frame.instruction_pointer() == entry::return_to_user() {
+        user::contain_refused_return(kind, frame.error());
     }
 
     panic!(
-        "EXCEPTION: {}, error {error:#x}, ip {:#x}, sp {:#x}",
+        "EXCEPTION: {}, error {:#x}, ip {:#x}, sp {:#x}",
         kind.name(),
-        frame.instruction_pointer.as_u64(),
-        frame.stack_pointer.as_u64()
+        frame.error(),
+        frame.instruction_pointer(),
+        frame.stack_pointer()
     );
 }
 
-macro_rules! exception_handlers {
-    ($($handler:ident => $kind:ident;)*) => {$(
-        extern "x86-interrupt" fn $handler(frame: InterruptStackFrame) {
-            exception(&frame, FaultKind::$kind, 0);
-        }
-    )*};
-}
-
-macro_rules! exception_handlers_with_error {
-    ($($handler:ident => $kind:ident;)*) => {$(
-        extern "x86-interrupt" fn $handler(frame: InterruptStackFrame, error: u64) {
-            exception(&frame, FaultKind::$kind, error);
-        }
-    )*};
-}
-
-exception_handlers! {
-    divide_error_handler => DivideError;
-    debug_handler => Debug;
-    overflow_handler => Overflow;
-    bound_range_handler => BoundRange;
-    invalid_opcode_handler => InvalidOpcode;
-    device_not_available_handler => DeviceNotAvailable;
-    x87_floating_point_handler => X87FloatingPoint;
-    simd_floating_point_handler => SimdFloatingPoint;
-}
-
-exception_handlers_with_error! {
-    invalid_tss_handler => InvalidTss;
-    segment_not_present_handler => SegmentNotPresent;
-    stack_segment_handler => StackSegment;
-    general_protection_handler => GeneralProtection;
-    alignment_check_handler => AlignmentCheck;
-}
-
-extern "x86-interrupt" fn page_fault_handler(
-    frame: InterruptStackFrame,
-    error: PageFaultErrorCode,
-) {
-    if from_user(&frame) {
+/// A page fault of the kernel is always fatal, also at the return to ring 3: it says
+/// nothing about the frame there, but that the stack or the GDT is not mapped.
+pub(super) extern "sysv64" fn page_fault(frame: &mut Frame) {
+    let error = PageFaultErrorCode::from_bits_truncate(frame.error());
+    if frame.is_from_user() {
         let site = FaultSite {
-            rip: frame.instruction_pointer.as_u64(),
             address: Some(Cr2::read_raw()),
-            error: error.bits(),
+            ..FaultSite::of(frame)
         };
         if error.contains(PageFaultErrorCode::MALFORMED_TABLE) {
             user::contain_fault(FaultKind::PageFault, site);
+            return;
         }
         let access = if error.contains(PageFaultErrorCode::INSTRUCTION_FETCH) {
             Permissions::EXECUTE
@@ -293,83 +323,37 @@ extern "x86-interrupt" fn page_fault_handler(
             "EXCEPTION: PAGE FAULT accessing {:#x}, error {:?}, ip {:#x}, sp {:#x}",
             addr.as_u64(),
             error,
-            frame.instruction_pointer.as_u64(),
-            frame.stack_pointer.as_u64()
+            frame.instruction_pointer(),
+            frame.stack_pointer()
         ),
         Err(_) => panic!(
             "EXCEPTION: PAGE FAULT at non-canonical address, error {:?}, ip {:#x}",
             error,
-            frame.instruction_pointer.as_u64()
+            frame.instruction_pointer()
         ),
     }
 }
 
-extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, _error: u64) -> ! {
+pub(super) extern "sysv64" fn double_fault(frame: &mut Frame) {
     #[cfg(feature = "test-cpu-data")]
     super::testing::cpu_data::nmi_in_double_fault();
 
     panic!(
         "EXCEPTION: DOUBLE FAULT, ip {:#x}, sp {:#x}",
-        frame.instruction_pointer.as_u64(),
-        frame.stack_pointer.as_u64()
+        frame.instruction_pointer(),
+        frame.stack_pointer()
     );
-}
-
-/// Timer interrupt entry: saves every general register (the same layout as
-/// a syscall frame), calls `timer_interrupt`, restores, and returns. Entered
-/// on a 16-byte-aligned stack: the CPU pushes 5 qwords and the stub 15, so
-/// the `call` is aligned.
-#[unsafe(naked)]
-unsafe extern "sysv64" fn timer_entry() {
-    core::arch::naked_asm!(
-        "cld",
-        "push rax",
-        "push rbx",
-        "push rcx",
-        "push rdx",
-        "push rsi",
-        "push rdi",
-        "push rbp",
-        "push r8",
-        "push r9",
-        "push r10",
-        "push r11",
-        "push r12",
-        "push r13",
-        "push r14",
-        "push r15",
-        "mov rdi, rsp",
-        "call {handler}",
-        "pop r15",
-        "pop r14",
-        "pop r13",
-        "pop r12",
-        "pop r11",
-        "pop r10",
-        "pop r9",
-        "pop r8",
-        "pop rbp",
-        "pop rdi",
-        "pop rsi",
-        "pop rdx",
-        "pop rcx",
-        "pop rbx",
-        "pop rax",
-        "iretq",
-        handler = sym timer_interrupt,
-    )
 }
 
 /// Counts and acknowledges a tick before any ring-3 preemption. After that the
 /// code is no longer part of a handler, so it can take the scheduler lock: no
 /// kernel code was interrupted.
-extern "sysv64" fn timer_interrupt(frame: &SyscallFrame) {
+pub(super) extern "sysv64" fn timer(frame: &mut Frame) {
     count_tick();
 
     if frame.is_from_user() {
         scheduler::charge_tick();
         scheduler::preempt();
-        scheduler::stop_if_marked();
     }
 }
 
@@ -395,7 +379,7 @@ fn count_tick() {
     crate::tests::smp_lock::in_handler(TIMER_VECTOR);
 }
 
-extern "x86-interrupt" fn com1_handler(_frame: InterruptStackFrame) {
+pub(super) extern "sysv64" fn serial(_frame: &mut Frame) {
     let _handler = synchronization::enter_handler();
     console::receive_interrupt();
     wake_for_device();
@@ -405,7 +389,7 @@ extern "x86-interrupt" fn com1_handler(_frame: InterruptStackFrame) {
     crate::tests::smp_lock::in_handler(COM1_VECTOR);
 }
 
-extern "x86-interrupt" fn error_handler(_frame: InterruptStackFrame) {
+pub(super) extern "sysv64" fn apic_error(_frame: &mut Frame) {
     let _handler = synchronization::enter_handler();
     let local = local();
     ERROR_BITS.fetch_or(local.collect_error(), Ordering::Relaxed);
@@ -788,9 +772,6 @@ fn check_error_delivery() {
     cpu_interrupts::enable();
 }
 
-#[cfg(feature = "test-smp-lock")]
-const BREAKPOINT_VECTOR: u8 = 3;
-
 /// Enters every handler that returns, one after the other: the breakpoint, the
 /// spurious vector, the timer, COM1, the APIC error, and `device`, a bound message
 /// vector. Returns the vectors.
@@ -820,7 +801,7 @@ pub(super) fn enter_each_handler(device: u8) -> [u8; 6] {
 }
 
 /// Sends `vector` to this CPU. The handler runs once interrupts are on.
-#[cfg(feature = "test-smp-ipc")]
+#[cfg(any(feature = "test-exceptions", feature = "test-smp-ipc"))]
 pub(super) fn send_to_self(vector: u8) {
     local().send_to_self(vector);
 }

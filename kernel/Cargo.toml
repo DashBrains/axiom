@@ -45,7 +45,7 @@ spin = { version = "=0.12.3", default-features = false, features = ["ticket_mute
 
 # Cargo #12108 blocks target-gating these dependencies in mixed builds.
 bootloader_api = "=0.11.17"
-x86_64 = { version = "=0.15.5", default-features = false, features = ["instructions", "abi_x86_interrupt"] }
+x86_64 = { version = "=0.15.5", default-features = false, features = ["instructions"] }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 boot-handoff = { path = "boot-handoff" }
@@ -132,6 +132,7 @@ test-udev-restart = ["thread-hooks", "proxy-siblings", "device-hooks"]
 test-futex = ["thread-hooks", "proxy-siblings"]
 test-smp-lock = ["thread-hooks"]
 test-cpu-data = ["qemu-test"]
+test-exceptions = ["user-page-hooks"]
 test-smp-ipc = ["thread-hooks", "proxy-siblings"]
 test-waitset = ["thread-hooks", "proxy-siblings"]
 test-timers = ["thread-hooks", "proxy-siblings"]

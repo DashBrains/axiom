@@ -117,7 +117,13 @@ is the base of `fs`. `thread_set_pointer` changes it. The selector registers `ds
 `VectorState` in `abi::arch::x86_64` is the provisional record for stored
 registers. No call uses it yet. [Invariant I7](invariants.md)
 
-User programs enter the kernel through `int 0x80`. A system call checks its
+User programs enter the kernel through `int 0x80`. Every entry on x86-64, also a fault or an
+interrupt, saves all general registers in the same frame, and every way back to a program goes
+through one return. There the thread looks last whether it has to stop. If the CPU refuses the
+return, only the process ends. `arch/x86_64/entry.rs` has this code, and
+[invariants I8, U4, and S4](invariants.md) have the rules.
+
+A system call checks its
 handles, buffers, and objects and takes effect in one hold of the object lock.
 It copies through the kernel's own mapping of physical memory and never uses a
 user address. If a page of a buffer is absent, the call releases the lock, waits,
@@ -406,8 +412,8 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   sits directly under `kernel/src/`. Keep kernel assembly and architecture
   crate imports under `kernel/src/arch/` behind narrow interfaces.
   [Development rule 8](DEVELOPMENT.md#non-negotiable-rules) covers this boundary.
-  The check permits the crate-root target conditions that select the x86-64
-  interrupt ABI, common modules and their test lint, and the emergency panic
+  The check permits the crate-root target conditions that select the
+  common modules and their test lint, and the emergency panic
   writer for each target. The ARM64 memory work removes the module gates.
 - Keep reusable components in their owning areas even when the kernel links
   them. `system/filesystem/` owns `vfs`, `fat32`, and `ext4`. The ext4
