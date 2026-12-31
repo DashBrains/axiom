@@ -1,5 +1,29 @@
 # Axiom status
 
+## 0.8.0 release
+
+Prepared, not published. The workspace version is 0.8.0. The release contains shared memory and the
+program heap, threads with vector state, the new channels, waits, wait sets with timers, and clocks,
+the x86-64 interrupt controllers, the first steps of device access and of the work on several CPUs, and
+the ext4 library. The [release notes](releases/v0.8.0.md) describe it. Wait sets
+cannot watch interrupts or assigned PCI devices yet. That needs kernel objects for interrupts, so it
+comes in a later release. No external
+dependency was added since 0.7.0.
+
+Checks on arm64 macOS with QEMU 11.1.2:
+
+- The interactive smoke test in the release image passed: files, name lookup, ping, HTTP and HTTPS
+  downloads from public sites, a refused and a timed-out connection, exit, and reboot. The shell prints
+  the version 0.8.0, and as many objects are live after it as before.
+- The release boot archive has 1,016,640 bytes and the SHA-256
+  `70133693130d5f49e29d36a10474f5a69f2fe022ede002bd4ae16262347d871c`.
+- Every change before the release commit passed CI in its pull request. CI runs the full check set, the
+  ext4 checks, Miri, and all QEMU cases in debug and release on Ubuntu 24.04. The full QEMU suites were
+  not run on macOS for this release.
+
+The release workflow repeats the full check set and the release cases when the tag is pushed. Opening the
+image with `-serial stdio` and a QEMU window, as the notes describe, was not tried.
+
 ## M37 waits and clocks, step 8
 
 Complete. `netd` and `wcd` each wait with one wait set for as long as they run. `netd` has the network
@@ -3939,102 +3963,142 @@ gone. The guest does not use `rustls`, and the 0.5.3 image is unaffected.
 `cargo deny check` and the 46 `netpeer` tests passed, and CI passed on the
 change.
 
-## 0.7.0 today
+## 0.8.0 today
 
-This section describes Axiom 0.7.0. The [release notes](releases/v0.7.0.md)
-list what changed since [0.6.0](https://github.com/DashBrains/axiom/releases/tag/v0.6.0),
-whose tag marks commit `68273fe`. The release workflow publishes the x86-64
+This section describes Axiom 0.8.0. The [release notes](releases/v0.8.0.md)
+list what changed since [0.7.0](https://github.com/DashBrains/axiom/releases/tag/v0.7.0),
+whose tag marks commit `a82e840`. The release workflow publishes the x86-64
 UEFI image, `THIRD-PARTY-NOTICES.txt`, `RUST-LIBRARY-NOTICES.html`, and
 `SHA256SUMS` when the tag is pushed.
 
 On x86-64, Axiom boots in QEMU with a serial recovery shell and shows its boot
 messages and panics on the screen. On ARM64, a minimal kernel boots, prints to
 the serial port, and handles a breakpoint. The rest of this section describes
-x86-64. The kernel runs validated
-static ELF programs in ring 3, preempts them, and contains their faults.
-Programs can delegate rights through typed handles and exchange messages
-over channels. The user shell and utilities use a writable RAM filesystem
-and a FAT32 data disk that can survive reboot. The editor runs in the serial
-terminal. User-space `netd` provides DHCP, DNS, ping, outbound TCP, and one
-default route. `fetch` handles HTTP and HTTPS, including public sites when a
-data disk supplies trust anchors. The current ABI's last assigned syscall
-is 29, error is 20, and object kind is 10. The last `netd` protocol operation
-is 8. Its last status is 14, and 128 means an unknown outcome. The
-[ADR index](adr/README.md) lists the accepted records for the replacement ABI,
-which is not built.
+x86-64. The kernel runs validated static ELF programs in ring 3, preempts them,
+and contains their faults. Programs can delegate rights through typed handles,
+create and share memory objects, use a heap, run several threads with x87, SSE,
+SSE2, and thread-local storage, exchange messages over native channels, wait on
+atomic words, wait sets, and timers, and read monotonic and UTC clocks in
+nanoseconds. The user shell and utilities use a writable RAM filesystem and a
+FAT32 data disk that can survive reboot. The editor runs in the serial terminal.
+User-space `netd` provides DHCP, DNS, ping, outbound TCP, and one default route.
+`fetch` handles HTTP and HTTPS, including public sites when a data disk supplies
+trust anchors.
+
+The kernel ABI has version 1.13, which is provisional. It keeps calls 1 to 29
+of version 1.0. The new calls have numbers from 64 to 106. Number 73 is not used
+again, and 87, 88, and 90 to 96 are reserved for later device calls. Error codes
+go from 1 to 25, and 128 means an unknown outcome. The highest object kind is 31.
+The operations of the `netd` protocol go up to 8, and its statuses up to 14. The
+counting protocol has version 2.1, and its operations go up to 3.
+
+The
+[ADR index](adr/README.md) lists the accepted records. Jobs, revocation,
+user-space fault handling, delegated process creation, drivers outside the
+kernel, scheduling on several CPUs, and system services are not built yet.
 
 ### Current limitations
 
 - **Platform and authority.** The reference machine is single-CPU x86-64
-  QEMU q35 with UEFI, a legacy PIC and 100 Hz PIT, and a COM1 console. The
-  screen shows only boot messages and panics, and the shell stays on the serial
-  port. The ARM64 kernel has no memory management, devices, or programs, and
-  the release ships no ARM64 image. Physical hardware is
-  unverified. PCI and polled VirtIO drivers, the VFS, filesystems, and the
-  loader run in kernel space. Axiom has no IOMMU isolation, device IRQ
-  delivery, hotplug, generic capability revocation, or service supervisor.
-  The kernel supports one block device and one NIC. It does not restart
-  boot services when they end.
+  QEMU q35 with UEFI, local and I/O APIC, a calibrated 100 Hz local APIC timer
+  (calibrated against the ACPI PM timer or PIT channel 2), and a COM1 console.
+  The screen shows only boot messages and panics, and the shell stays on the
+  serial port. The ARM64 kernel has no memory management, devices, or programs,
+  and the release ships no ARM64 image. Physical hardware is unverified. PCI
+  and polled VirtIO drivers, the VFS, filesystems, and the loader run in kernel
+  space. The x86-64 kernel can bind MSI and MSI-X vectors and assign and reset
+  PCI functions, but VirtIO block and network drivers still poll, no driver
+  runs outside the kernel, no call starts or maps a device, and a normal boot
+  grants no devices-root handle. Kernel locks are ranked ticket locks checked
+  in debug builds, while scheduling remains single-CPU. Axiom has no IOMMU
+  isolation, user-space interrupt delivery, hotplug, generic capability
+  revocation, or service supervisor. The kernel supports one block device and
+  one NIC. It does not restart boot services when they end.
 - **Kernel and programs.** Round-robin preemption covers ring 3. A polled
   block request can hold a syscall for up to a second. The kernel has a 4 MiB
-  heap, 8 user thread slots, 16 address spaces, 64 object slots, and 16
-  handles per process. Each process has one thread, a 64 KiB stack, at
-  most 120 program pages, and up to four grants. The system has no user
-  heap, shared-memory mapping, dynamic loader, signals, or x87/SIMD in
-  user mode. All four shell grant slots are assigned. The console has a
-  255-byte input buffer. The editor handles ASCII on a fixed 80-by-24
-  screen with one 64 KiB buffer. It has no undo or search. Saving needs
-  room for the original and temporary file.
-- **Channels and services.** Messages carry up to 256 bytes and four
-  handles, with four messages per endpoint and eight handles per wait.
-  Transfer restrictions can return `Busy`. A full queue has no wake for
-  newly available space. The wait and receive operations and endpoint
-  identity leave the availability issues listed in [SECURITY.md](../SECURITY.md).
-  A network device passes the waitability check. Its first message receive
-  fails and only that client or connection is dropped.
-- **Filesystems.** RamFs has a 2 MiB data budget. Only the whole-disk
-  FAT32 volume mounts at `/disk`. Indexed directory reads rescan prior
-  entries. Updates are ordered but can leave damaged metadata after a
-  crash, and ordinary file access does not detect volume-wide cross-links.
-  The kernel mounts an unclean volume read-only and does not repair it.
-  Open FAT32 nodes can block removal or rename. Namespace changes and the
-  last close of a written file trigger sync, but close only logs a sync
-  failure. Use `sync` for an explicit result. FAT32 mutation timestamps
-  are fixed at 1980-01-01.
+  heap, 32 user thread slots (up to 16 per process), 32 address spaces, 1,024
+  object slots, 256 handles per process, and 64 kernel handles. Shipped
+  programs still run one thread each. Each initial stack and runtime thread
+  stack is 64 KiB, loaded programs take at most 120 pages, and `spawn` takes up
+  to four grants. Each address space holds at most 256 ranges, memory objects
+  cap at 512 MiB system-wide (leaving 1,024 frames for the kernel), physical
+  memory is tracked below 8 GiB, only the normal cache mode exists, and no
+  live pager exists. Any program can create executable memory. No single mapping
+  is writable and executable, but two mappings of the same memory can be one of
+  each. No limit for each program exists, so one program can take almost all
+  memory, and two can take all threads. The program heap caps at 64 segments per program. User mode
+  supports x87, SSE, and SSE2, while AVX stays disabled and no call exposes
+  stored vector state yet. Thread-local variables have no destructors, and a
+  detached thread keeps its stack until a later spawn, join, handle drop, or
+  process exit reclaims it. The system has no dynamic loader, signals,
+  user-space fault handling (`kernel/fault-port/` is unused), delegated process
+  creation (`abi::start` is unused), or job quotas. All four shell grant slots
+  are assigned. The console has a 255-byte input buffer. The editor handles
+  ASCII on a fixed 80-by-24 screen with one 64 KiB heap buffer. It has no undo
+  or search. Saving needs room for the original and temporary file.
+- **Channels and services.** Legacy channels carry up to 256 bytes and four
+  handles, with four messages per endpoint and eight handles in `wait_any`, and
+  cycle refusals return `Busy`. Native channels carry up to 8,192 bytes and
+  eight handles, with four messages per endpoint, one reader per end, a shared
+  1 MiB payload allowance, and 16 active or abandoned calls per endpoint, with
+  cycle refusals returning `TransferBlocked`. Wait sets hold up to 1,024
+  entries per set, 2,048 per process, and 8,192 system-wide (four per object
+  per process and 128 per object total), return up to 64 events per wait, and
+  do not accept assigned devices or interrupts yet. `wcd` finishes one count before it takes the next
+  request, so a client that counts a large file delays the others. The exhaustion
+  of shared resources in [SECURITY.md](../SECURITY.md) stays until quotas exist.
+- **Filesystems.** RamFs has a 2 MiB data budget. Only the whole-disk FAT32
+  volume mounts at `/disk`, with at most 128 open files and directories
+  together across all programs. `system/filesystem/ext4/` provides a
+  host-tested `no_std` ext4 reader, writer, and journal recovery library, but
+  no service mounts or exposes it yet. The library recovers only what Axiom itself
+  left unfinished, and refuses such a volume from another system. It does not write
+  extended attributes or access lists. No test mounts a volume that it wrote under
+  Linux. Indexed directory reads rescan prior
+  entries. FAT32 updates are ordered but can leave damaged metadata after a
+  crash, and ordinary file access does not detect volume-wide cross-links. The
+  kernel mounts an unclean FAT32 volume read-only and does not repair it. Open
+  FAT32 nodes can block removal or rename. Namespace changes and the last close
+  of a written file trigger sync, but close only logs a sync failure. Use
+  `sync` for an explicit result. FAT32 mutation timestamps are fixed at
+  1980-01-01.
 - **Networking and time.** One NIC and IPv4 interface support one default
-  route, no fragments, IPv6, multicast, or ICMP errors. UDP is internal to
-  the stack. DNS uses UDP and resolves IPv4 addresses. `netd` serves four
-  control clients and two outbound TCP connections, with 4 KiB TCP
-  buffers. There is no TCP listen, reordering buffer, or congestion
-  control beyond retransmission backoff. The kernel reads CMOS once at
-  boot and advances time by ticks. Entropy comes from RDRAND with no
-  fallback. `netd` reports a predictable seed when it must fall back
-  to MAC and ticks. The production image does not reinitialize a failed
-  NIC. Internet-mode ping depends on the host allowing unprivileged ICMP
-  sockets.
-- **Downloads and trust.** `fetch` makes one HTTP GET and reports
-  redirects without following them. It bounds the body and individual
-  waits but has no overall completion deadline. HTTPS uses TLS 1.3 with
-  one cipher suite and key exchange group, and up to five certificates.
-  The pinned TLS library refuses split handshake messages and advertises
-  Ed25519, which the verifier refuses. The locally implemented RSA
-  encoding checks have not been audited. The TLS side-channel advisory
-  remains in [SECURITY.md](../SECURITY.md). Trust anchors are on a writable
-  data disk and update with an explicit `webpki-roots` update. The
-  interactive source-built disk contains the test CA as well as public
-  roots. The release does not ship that disk. There is no revocation
+  route, no fragments, IPv6, multicast, or ICMP errors. UDP is internal to the
+  stack. DNS uses UDP and resolves IPv4 addresses. `netd` serves four control
+  clients and two outbound TCP connections, with 4 KiB TCP buffers. There is no
+  TCP listen, reordering buffer, or congestion control beyond retransmission
+  backoff. `netd` retries queued TCP deliveries each tick when message memory
+  is full instead of waiting for space, and notices a closed full-buffer stream
+  only when space opens or the connection ends. The kernel reads CMOS once at
+  boot. It advances both clocks and the wait-set timers in steps of 10 ms and never
+  adjusts them. If the reading is invalid or after April 2262, there is no date
+  until the next boot, and the calls return `Unavailable`. Entropy comes from RDRAND with no fallback.
+  `netd` reports a predictable seed when it must fall back to MAC and ticks.
+  The production image does not reinitialize a failed NIC. Internet-mode ping
+  depends on the host allowing unprivileged ICMP sockets.
+- **Downloads and trust.** `fetch` makes one HTTP GET and reports redirects
+  without following them. It bounds the body and individual waits but has no
+  overall completion deadline. HTTPS uses TLS 1.3 with one cipher suite and key
+  exchange group, and up to five certificates. The pinned TLS library refuses
+  split handshake messages and advertises Ed25519, which the verifier refuses.
+  The locally implemented RSA encoding checks have not been audited. The TLS
+  side-channel advisory remains in [SECURITY.md](../SECURITY.md). Trust anchors
+  are on a writable data disk and update with an explicit `webpki-roots`
+  update. The interactive source-built disk contains the test CA as well as
+  public roots. The release does not ship that disk. There is no revocation
   checking, Certificate Transparency, or distrust-after policy.
 - **Verification and packaging.** The TLS authentication fix has host
-  regression coverage without a corresponding QEMU case. VirtIO-net's
-  simulator acts on notifications. Public Internet smoke tests depend on
-  remote sites and are excluded from deterministic checks. The QEMU
-  watchdog sends SIGTERM without escalation. The UEFI stage has a
-  separate lockfile outside `cargo deny`'s workspace check. It links an
-  affected `xmas-elf` 0.8.0 (RUSTSEC-2025-0018) while parsing only Axiom's
-  own kernel, as well as unmaintained or yanked crates. Nine notice
-  entries use standard license text with a placeholder copyright line
-  because their crates ship no license file. The manifests and README
-  declare the source licenses.
+  regression coverage without a corresponding QEMU case. VirtIO-net's simulator
+  acts on notifications. Ext4 crash and fuzz tests run against simulated
+  devices and e2fsprogs 1.47.0 rather than a mounted volume on real storage.
+  Lock-order and multi-CPU rules have run only on one CPU in QEMU. Public
+  Internet smoke tests depend on remote sites and are excluded from
+  deterministic checks. The UEFI stage has a separate lockfile outside
+  `cargo deny`'s workspace check. It links an affected `xmas-elf` 0.8.0
+  (RUSTSEC-2025-0018) while parsing only Axiom's own kernel, as well as
+  unmaintained or yanked crates. Nine notice entries use standard license text
+  with a placeholder copyright line because their crates ship no license file.
+  The manifests and README declare the source licenses.
 
 ## Public repository
 
