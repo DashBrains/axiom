@@ -683,8 +683,10 @@ the `abi`/`handle-table` host tests check these rules.
   frame of a memory object. The kernel loader copies segments through the
   physical alias before mapping them. The process builder fills segments
   through temporary writable mappings before mapping them in the child.
-  Both write the start record once the handles have their numbers and before
-  the first thread runs. User code never sees what a frame held before.
+  The kernel loader writes the start record once the handles have their
+  numbers. The process builder writes it without them and adds the values as
+  each batch is installed. Both finish before the first thread runs. User code
+  never sees what a frame held before.
   The `mem-objects` case checks zeroed frames.
 - **U4 — Entering ring 3 grants no privilege.** One `iretq` in
   `arch/x86_64/entry.rs` is the only way to ring 3, also for a thread that has not been

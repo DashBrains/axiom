@@ -470,21 +470,21 @@ pub fn write(
         }
         Ok(entry)
     });
-    let written = write_block(handles, arguments, out).map(|(length, _)| length);
-    if written.is_err() {
-        out.iter_mut().take(HEADER_SIZE).for_each(|byte| *byte = 0);
-    }
+    let (length, _) = write_block(handles, arguments, out)?;
 
-    written
+    Ok(length)
 }
 
 /// Encodes a record before its handles are assigned. The returned slots
 /// accept one little-endian handle value each, in the order of `roles`.
-/// The record can be read after all slots contain nonzero values.
+/// The record can be read after all slots contain nonzero values. After any
+/// error, `out` is cleared as [`write`] does.
 ///
 /// # Errors
 ///
-/// Returns the same size and role errors as [`write`].
+/// Returns the same size and role errors as [`write`], or
+/// [`StartError::LengthMismatch`] if `roles` does not yield the number of
+/// entries it announces.
 pub fn prepare<'a>(
     roles: impl ExactSizeIterator<Item = (Role, u32)>,
     arguments: &[&[u8]],
@@ -506,11 +506,15 @@ impl<'a> Iterator for HandleValues<'a> {
     }
 }
 
+/// Clears the header first and writes it last, so no error leaves a record
+/// that can be read.
 fn write_block<'a>(
-    handles: impl ExactSizeIterator<Item = Result<HandleEntry, StartError>>,
+    mut handles: impl ExactSizeIterator<Item = Result<HandleEntry, StartError>>,
     arguments: &[&[u8]],
     out: &'a mut [u8],
 ) -> Result<(usize, &'a mut [[u8; HANDLE_ENTRY_SIZE]]), StartError> {
+    out.iter_mut().take(HEADER_SIZE).for_each(|byte| *byte = 0);
+
     let count = handles.len();
     let length = encoded_len(count, arguments)?;
     let items = usize::from(count != 0) + usize::from(!arguments.is_empty());
@@ -523,9 +527,11 @@ fn write_block<'a>(
     let arguments_at = handles_at
         .checked_add(handles_size)
         .ok_or(StartError::LengthTooLarge)?;
-    let mut rest = out.get_mut(..length).ok_or(StartError::BufferTooSmall)?;
+    let (mut header, mut rest) = out
+        .get_mut(..length)
+        .and_then(|block| block.split_at_mut_checked(HEADER_SIZE))
+        .ok_or(StartError::BufferTooSmall)?;
 
-    put_words(&mut rest, [FORMAT, to_word(length)?, to_word(items)?, 0])?;
     if count != 0 {
         put_words(
             &mut rest,
@@ -557,10 +563,13 @@ fn write_block<'a>(
         .ok_or(StartError::BufferTooSmall)?;
     let (slots, _) = payload.as_chunks_mut::<HANDLE_ENTRY_SIZE>();
     let mut seen = SeenRoles::default();
-    for (slot, entry) in slots.iter_mut().zip(handles) {
-        let entry = entry?;
+    for slot in slots.iter_mut() {
+        let entry = handles.next().ok_or(StartError::LengthMismatch)??;
         seen.add(entry.role, entry.argument)?;
         *slot = encode_handle_entry(entry);
+    }
+    if handles.next().is_some() {
+        return Err(StartError::LengthMismatch);
     }
     for argument in arguments {
         put(&mut rest, &to_word(argument.len())?.to_le_bytes())?;
@@ -570,6 +579,7 @@ fn write_block<'a>(
     if !rest.is_empty() {
         return Err(StartError::LengthNotExact);
     }
+    put_words(&mut header, [FORMAT, to_word(length)?, to_word(items)?, 0])?;
 
     Ok((length, slots))
 }
@@ -997,6 +1007,95 @@ mod tests {
                 .collect::<Vec<_>>(),
             entries
         );
+    }
+
+    #[test]
+    fn prepared_records_match_written_ones_and_need_every_handle() {
+        let entries = [
+            HandleEntry::from_raw(5, Role::CONTROL, 0),
+            HandleEntry::from_raw(17, Role::GRANT, 3),
+        ];
+        let cases: [(&[HandleEntry], &[&[u8]]); 4] = [
+            (&[], &[]),
+            (&[], &[b"a"]),
+            (&entries, &[]),
+            (&entries, &[b"a"]),
+        ];
+
+        for (entries, arguments) in cases {
+            let mut written = [0xa5; 128];
+            let mut prepared = written;
+            let length = write(entries, arguments, &mut written).unwrap();
+            for filled in 0..=entries.len() {
+                let roles = entries.iter().map(|entry| (entry.role, entry.argument));
+                let slots = prepare(roles, arguments, &mut prepared).unwrap();
+                for (slot, entry) in slots.zip(entries).take(filled) {
+                    *slot = entry.handle.to_le_bytes();
+                }
+
+                let read = StartRecord::parse(&prepared[..length]).err();
+                let missing = (filled < entries.len()).then_some(StartError::ZeroHandle);
+                assert_eq!(read, missing);
+            }
+            assert_eq!(prepared, written);
+        }
+    }
+
+    #[test]
+    fn prepare_refuses_invalid_inputs_and_clears_stale_records() {
+        /// Announces a number of roles that differs from what it yields.
+        struct Miscounted(slice::Iter<'static, (Role, u32)>, usize);
+
+        impl Iterator for Miscounted {
+            type Item = (Role, u32);
+
+            fn next(&mut self) -> Option<Self::Item> {
+                self.0.next().copied()
+            }
+
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                (self.1, Some(self.1))
+            }
+        }
+
+        impl ExactSizeIterator for Miscounted {}
+
+        fn refused(roles: impl ExactSizeIterator<Item = (Role, u32)>, room: usize) -> StartError {
+            let mut out = [0; 128];
+            let good = [HandleEntry::from_raw(5, Role::CONTROL, 0)];
+            let length = write(&good, &[b"ok"], &mut out).unwrap();
+            assert!(StartRecord::parse(&out[..length]).is_ok());
+
+            let refused = prepare(roles, &[b"ok"], &mut out[..room]).err();
+            let cleared = room.min(HEADER_SIZE);
+            assert!(out[..cleared].iter().all(|&byte| byte == 0));
+
+            refused.unwrap()
+        }
+
+        static ROLES: [(Role, u32); 2] = [(Role::CONTROL, 0), (Role::DIRECTORY, 0)];
+        let roles = || ROLES.into_iter();
+        for room in [0, 15, 16, 80] {
+            assert_eq!(refused(roles(), room), StartError::BufferTooSmall);
+        }
+        assert_eq!(
+            refused(vec![(Role::CONTROL, 0); MAX_LENGTH].into_iter(), 128),
+            StartError::LengthTooLarge
+        );
+        assert_eq!(
+            refused([(Role::GRANT, 4)].into_iter(), 128),
+            StartError::InvalidRoleArgument
+        );
+        assert_eq!(
+            refused([(Role::CONTROL, 0); 2].into_iter(), 128),
+            StartError::DuplicateRole
+        );
+        for announced in [1, 3] {
+            assert_eq!(
+                refused(Miscounted(ROLES.iter(), announced), 128),
+                StartError::LengthMismatch
+            );
+        }
     }
 
     #[test]
