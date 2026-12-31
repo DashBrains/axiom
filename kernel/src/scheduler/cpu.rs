@@ -82,6 +82,10 @@ impl Cpu {
         self.current.load(Ordering::Acquire)
     }
 
+    pub(super) fn process_raw(&self) -> u32 {
+        self.process.load(Ordering::Relaxed)
+    }
+
     pub(super) fn set_running(&self, slot: usize, process: u32) {
         self.current.store(slot, Ordering::Release);
         self.process.store(process, Ordering::Release);

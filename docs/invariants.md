@@ -239,9 +239,11 @@ cited below.
   - A round of a system call (U7) holds `OBJECTS` and takes `MEMORY`, the input lock, or `NET`
     for one step at a time. It prints nothing (C7). A change of a mapping holds `OBJECTS` for
     its record and takes `MEMORY` for its page tables (G4). Wakes and marks are set under
-    `OBJECTS`, and the scheduler never takes `OBJECTS` itself (X3, S6). Object destruction that
-    needs `MEMORY` runs after `OBJECTS` is released (O3). The list of references to release is a
-    local value and has no lock (X2).
+    `OBJECTS`. Scheduler waits and the choice of the next thread take no object lock (X3, S6).
+    With only the boot CPU scheduling, a switch that changes direct port permissions takes
+    `OBJECTS` after releasing the scheduler lock. Object destruction that needs `MEMORY` runs
+    after `OBJECTS` is released (O3). The list of references to release is a local value and
+    has no lock (X2).
   - Nothing is taken under the locks of rank 7, although the console has a higher rank: a
     program on another CPU would wait for the serial port with them. The global allocator
     takes only the heap lock. The checker does not know these two rules.
@@ -279,8 +281,10 @@ cited below.
     advances the system clock and wakes the executor. If the timer interrupted ring 3, it then charges the tick and can
     switch threads (S1). Test images check that its in-service bit is clear
     before the scheduler can switch.
-  - The COM1 handler (vector 48) moves at most 32 received bytes into the
-    lock-free input ring, sets the wake flag, wakes one idle CPU, and sends EOI (C1).
+  - The boot CPU takes the COM1 interrupt (vector 48). The handler moves at most
+    32 bytes into the lock-free input ring while the kernel owns the receiver.
+    With a driver, it counts the edge and raises the wait-set bit. Either path
+    sets the wake flag, wakes one idle CPU, and sends EOI (C1).
   - A message vector that a device has had counts the delivery, sets the bit of its source for wait
     sets (W3), wakes the executor and one idle CPU, and sends EOI. For the source of a program it also masks the entry at the
     second delivery without an acknowledgment. That is one write to the MSI-X table through
@@ -288,9 +292,9 @@ cited below.
     configuration space.
   - The local APIC error handler (vector 241) records the error bits and
     sends EOI. The nudge handler (vector 242) sends EOI. Spurious vector 255 returns without EOI.
-  - These handlers allocate nothing and run no task code. The timer takes
-    only the scheduler lock when it preempts ring 3, where no kernel code
-    holds it (S2). A message vector takes only the lock of its source (I3).
+  - These handlers allocate nothing and run no task code. The timer's switch
+    runs in thread context after it acknowledges an interrupt from ring 3
+    (I3, S2). A message vector takes only the lock of its source (I3).
 - **I2. Boot enables normal IRQ delivery after completing takeover.**
   - `arch::init` disables interrupts and loads the takeover IDT.
   - With no lock held, `arch::start_interrupts` masks the PICs and I/O APIC
@@ -308,8 +312,12 @@ cited below.
   without risking a deadlock. A handler that wakes an idle CPU changes a mask with one
   atomic operation (I4). The scheduler lock is taken by the timer only from
   ring 3, and by kernel code otherwise. It does so after it has acknowledged the
-  interrupt, when the handler is over and its CPU is in thread context. In a debug
-  build every interrupt handler that returns, and that of a breakpoint of the kernel, tells the
+  interrupt, when the handler is over and its CPU is in thread context. With
+  only the boot CPU scheduling, a switch between processes also takes `OBJECTS`
+  if either one has direct ports (A6). The scheduler lock is released first. The
+  timer reaches that hold only after an interrupt from ring 3 and after the
+  handler has ended. In a debug build every
+  interrupt handler that returns, and that of a breakpoint of the kernel, tells the
   checker (A6) from its start until then,
   and a lock that is asked for meanwhile is a panic with its name and that of a lock
   that the CPU holds. Checked by the `smp-lock` case, which enters each of them but
@@ -507,7 +515,16 @@ cited below.
 
 - **C1. Serial input has one producer and one consumer at a time.** Boot drains COM1
   once after unmasking its I/O APIC input, with CPU interrupts still disabled.
-  After that, the COM1 handler produces all input, without a lock. Whoever takes bytes
+  Only the boot CPU runs programs and takes the COM1 interrupt. Thus the
+  receive handler and the return drain are one producer, with interrupts masked
+  on that CPU. [ADR 0062](adr/0062-several-cpus.md#serial-receiver-before-secondary-scheduling)
+  gives the conditions for using the receiver from several CPUs.
+  The COM1 handler fills the kernel's buffer without a lock while the kernel owns the
+  receiver. With a serial interrupt object, only its process can read the receiver,
+  through `port_read`. The handler then counts receive edges and takes no byte. The
+  kernel and its old console calls keep the bytes already in their buffer. Closing
+  the interrupt, including at process teardown, returns the receiver and drains it
+  into that buffer before interrupts come back on. Whoever takes buffered bytes
   holds the lock of the input consumer, so each byte goes to one reader. Once a
   user thread has parked in a console `read`, its process owns the input
   (ADR 0012, ADR 0059). The lock holds the number of processes with such a claim, and the
@@ -523,8 +540,10 @@ cited below.
   deterministically by the `sched` case (the claim outlives the `read`),
   the `spawn` case (typed-ahead lines reach `sh`), and the `smp-holds` case (two readers
   and one byte, and a claim between two bytes of the shell).
-- **C2 — Input handling is bounded.** Each receive interrupt moves at most 32
-  bytes. An absent UART reports an all-ones line status and ends the read.
+- **C2. Input handling is bounded.** With the kernel as the receiver's owner, a
+  receive interrupt moves at most 32 bytes. The same bound applies to the drain
+  when an interrupt object returns the receiver to the kernel. The kernel re-arms
+  the receive edge if more input arrived and the receiver still has data. An absent UART reports an all-ones line status and ends the read.
   The input ring holds 255 bytes and drops the rest, and each shell
   poll takes at most 64 bytes, so a flood of input cannot monopolize the
   executor. The line editor stores at most 128
@@ -597,8 +616,8 @@ cited below.
   preserves `TRANSFER` only if the source holds it. A process that has started
   and an address-space handle with `TRANSFER` can travel in a native message
   or an install. Legacy `send` and `spawn` refuse both kinds.
-  The devices root and a device can, with `DUPLICATE` and `TRANSFER` like a file. An
-  interrupt cannot. Its one handle has only `READ` and stays with the driver.
+  The devices root, a device, and a mediated port grant can travel with `DUPLICATE` and
+  `TRANSFER` like a file. An interrupt stays with its driver. Its one handle has only `READ`.
   A thread created through a process handle receives the intersection of that
   handle's rights and the rights of a thread handle.
   Moving requires `TRANSFER` and preserves the owning reference. Only a
@@ -687,9 +706,12 @@ the `abi`/`handle-table` host tests check these rules.
   target's address limits. The entry lies in that range, and the aligned stack
   may end at its upper limit. The thread pointer must be below that limit.
   The kernel checks the addresses without requiring mappings there. The vector registers have their initial
-  state (I7). The TSS has
-  no I/O bitmap, so privileged instructions raise #GP (checked by the
-  `user-negative` case). `TSS.RSP0` points at the running thread's 16 KiB
+  state (I7). IOPL stays zero. Each CPU has a TSS bitmap with an all-ones closing
+  byte inside the TSS limit. The bitmap offset is past that limit when no range is
+  open. When a range is open, the bitmap denies every port outside the running
+  process's granted ranges. A switch closes the old process's ranges before the next
+  process can execute in ring 3. Accesses that need any denied byte raise #GP.
+  `TSS.RSP0` points at the running thread's 16 KiB
   ring-0 stack, which has an unmapped guard page below it.
 - **U5 — No kernel locks are held in ring 3.** A thread enters or resumes
   ring 3 only through the one return of U4, and no kernel path suspends holding a lock (S2). In a debug build the
@@ -1363,7 +1385,8 @@ rules.
     the sources of its interrupts, also of paused entries, and a thread that waits on it goes on if
     one of their bits is set (S6). A round takes the bits first, each word of them in one atomic operation, and puts the
     entries behind them on the ready list as a change does. It looks at the counts only after
-    that. So a message that this round does not count sets its bit again.
+    that. So a message that this round does not count sets its bit again. This also applies to
+    the serial source while a process owns serial input.
   - The hold that adds or removes a source wakes the threads of the set, so that none waits with the
     old ones.
   - An interrupt has one entry at most, and none while a thread waits in `interrupt_wait`. With an
@@ -1380,7 +1403,8 @@ rules.
 - **W4. A wait on a set looks only at entries on the ready list, at timers that are due,
   and at the network device.**
   - A round first moves the entries whose interrupts have a bit set to the back of the ready list.
-    These are 190 at most, one for each vector, and this move does not count as a look.
+    These are at most 191, one for each device vector and one for serial input. This move does
+    not count as a look.
   - A round moves the timers that are due to the back of the ready list, in the order of
     their deadlines. A timer is in the heap or on the list, and never in both. It gets its
     count and its next time in the hold that reports it. So it moves once before each
@@ -2123,6 +2147,13 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     gets it only if the program unmaps it first, or names the address and asks for a
     reserved range. Otherwise a late access faults and ends the program that makes it.
   - Checked by the `udev-negative` and `udev-stop` cases.
+  - `device_ports` opens one safe I/O BAR for a running driver. It copies no
+    authority into another process or handle. It requires enabled I/O decoding and
+    rejects a range if a firmware block or another function can use any part of it.
+    Each process has at most eight ranges. The first stage of teardown closes the
+    device's ranges and leaves those of other devices open. The registry and the
+    process agree on the assignment under `OBJECTS`. The switch takes no object
+    lock for port permissions when neither process has grants.
 - **D13. An interrupt of a device belongs to its driver, and no message is lost between a check
   and a wait (ADR 0060).**
   - `interrupt_create` makes an object for one entry of the MSI-X table, for the running driver
@@ -2138,7 +2169,13 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
   - The count of a source only grows while its object exists. `interrupt_wait` acknowledges what
     the driver has seen and returns when the count is higher. The scheduler checks the count
     itself (S6), so no wake can come too early. An event of a wait set acknowledges nothing.
-  - The handler masks an entry at the second message without an acknowledgment. The
+  - The serial source belongs to one interrupt object and one process. The boot CPU
+    alone runs programs and takes COM1, so local interrupt masking serializes the
+    count, the wait-set bit, and the handoff. The handler takes no lock and leaves the
+    source unmasked. Closing the object returns the receiver in the same hold.
+    Console output, including emergency output, keeps line errors read while the
+    serial driver owns input.
+  - The MSI-X handler masks an entry at the second message without an acknowledgment. The
     acknowledged count, the flag, and the mask word change in one hold of the lock of the
     source, with interrupts off (I3). So the flag and the word never disagree while the source has its
     mask word, and a masked entry delivers again once the driver has seen every message.

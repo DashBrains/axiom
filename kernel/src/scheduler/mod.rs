@@ -257,6 +257,7 @@ const IS_MARKED: u8 = 1 << 0;
 /// Timer ticks taken while each user thread was in user mode.
 static TICKS_CHARGED: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
 /// How many times each thread was switched in.
+#[cfg(feature = "qemu-test")]
 static SWITCH_INS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
 
 /// Registers the running boot context as the kernel thread.
@@ -319,6 +320,7 @@ pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
         area.reset(entry.thread_pointer, limits.end());
     }
     store(&TICKS_CHARGED, slot, 0);
+    #[cfg(feature = "qemu-test")]
     store(&SWITCH_INS, slot, 0);
     if let Some(copy) = MARKS.get(slot) {
         copy.store(0, Ordering::Release);
@@ -430,10 +432,7 @@ pub(crate) fn ticks_charged(slot: usize) -> u64 {
 }
 
 /// How many times the thread in `slot` was switched in since it started.
-#[cfg_attr(
-    not(feature = "qemu-test"),
-    expect(dead_code, reason = "only the test kernels read the switch-in count")
-)]
+#[cfg(feature = "qemu-test")]
 pub(crate) fn switch_ins(slot: usize) -> u64 {
     load(&SWITCH_INS, slot)
 }
