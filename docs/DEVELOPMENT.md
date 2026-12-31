@@ -91,8 +91,8 @@ succeed:
   e2fsprogs 1.47.0 or later. On macOS the check uses Docker and a pinned
   Ubuntu 24.04 image. `tools/ci.sh checks` runs the ext4 Rust tests,
   which read the committed volumes, without these tools.
-- `tools/ci.sh linux-reference` builds a freestanding Rust probe and
-  compares its result and the four pinned BusyBox cases against expected
+- `tools/ci.sh linux-reference` builds two freestanding Rust probes and
+  compares their results and the four pinned BusyBox cases against expected
   frame streams. Ubuntu 24.04 x86-64 uses native chroots. macOS uses the
   pinned Alpine x86-64 kernel in QEMU. The independent CI job has a
   four-minute limit. It stays outside `tools/ci.sh all` and never uploads
@@ -152,7 +152,7 @@ prints how many of all cases ran on the last line.
 | `python3 -B tests/compatibility/linux/reference.py compare applets REFERENCE CANDIDATE` | Validate both complete frame streams and compare output and exit status. Use `probe` for the owned probe. |
 | `tests/compatibility/linux/build-probe.sh lint` | Run Clippy for the freestanding Linux probe. |
 
-### Linux probe in Axiom
+### Linux compatibility in Axiom
 
 Run `tools/test-serial.sh linux-probe` to build the owned static Linux
 probe from Rust source and boot it from a read-only FAT32 volume. The
@@ -167,12 +167,30 @@ resource and handle counts after 20 more guests in the same live service
 and launcher. A separate run holds the worker at return and checks that
 the control thread blocks in join. The test covers malformed handoff and its rejection reply,
 launcher death at each handoff phase, worker error, service death,
-deadlines during handoff and a call, setup failure after handoff,
-a reported guest fault, refused and void answers, an external end
-before address-space settlement, and ledger drift. The VM case also
-exercises map, unmap-to-reservation, protection and ticket copies. A
+an already expired deadline, deadlines during handoff and a call,
+setup failure after handoff, a reported guest fault, refused and void
+answers, an external end before address-space settlement, and ledger
+drift. The VM case exercises reserve, map, unmap-to-reservation,
+protection and ticket copies. A
 second source-built probe verifies that an `ARCH_SET_FS` result reaches
 the hardware FS base. The case runs on one CPU by default.
+
+Run `tools/test-serial.sh linux-applets linux-startup` for the applet
+and startup comparisons. Each run uses a separate read-only FAT32
+volume with the suite's executable and recipe. The service gets file
+content, paths and modes from the recipe and starts with fresh state.
+The startup program reports initial stack, auxv and TLS properties and
+checks the raw thread exit status. The launcher uses two PIE biases.
+The runner checks every frame against the Linux reference, and the
+kernel checks resources after each guest. These cases use one CPU by
+default.
+
+The applet case verifies BusyBox in a private cache under `target/`.
+Missing bytes trigger the bounded fetch. An unavailable fixture fails
+`linux-applets`, and other selected cases still run. The independent Linux
+reference job and the QEMU jobs keep the fixture in private job scratch.
+A runner-owned machine-local cache keyed by the fixture lock would let
+CI reuse the checked binary across jobs without exporting it.
 
 ### Delegated process cases
 

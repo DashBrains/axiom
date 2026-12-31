@@ -1153,6 +1153,8 @@ and `handles` QEMU cases check these rules.
     Service death with a live guest ticket ends the guest with reason 5.
     The supervisor compares resource counts after both native programs
     settle and between consecutive guests served by one live pair.
+    The `linux-applets` and `linux-startup` cases perform the same resource
+    check after every fresh guest.
 - **O8. A thread takes a slot until it has stopped, and an object while it is
   named.** At most 32 user threads exist, and 16 in one process
   (`KERNEL_STACK_SLOTS`, `PROCESS_THREADS`). Created and live ones count, and those

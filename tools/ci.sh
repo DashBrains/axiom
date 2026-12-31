@@ -259,7 +259,7 @@ run_linux_reference() {
     step "Linux reference harness tests"
     python3 -B -m unittest discover -s "$suite" -p 'test_*.py'
 
-    step "Build the owned Linux probe"
+    step "Build the owned Linux probes"
     "$suite/build-probe.sh"
     (umask 077; mkdir -p target/tmp)
 
@@ -268,6 +268,11 @@ run_linux_reference() {
     run_linux_case_suite "${linux[@]}" run probe \
         "$output/write-exit-build" >"$output/probe.frames"
     python3 -B "$runner" compare probe "$suite/probe.expected.frames" "$output/probe.frames"
+
+    step "Run and compare the Linux startup probe"
+    run_linux_case_suite "${linux[@]}" run startup \
+        "$output/startup-build" >"$output/startup.frames"
+    python3 -B "$runner" compare startup "$suite/startup.expected.frames" "$output/startup.frames"
 
     step "Fetch, run and compare the Linux applets"
     binary="$(python3 -B "$runner" fetch)"

@@ -14,6 +14,6 @@ mod handoff;
 mod native;
 mod worker;
 
-pub use control::{GuestAccess, Handler, Offered, RunOptions, serve, serve_offered};
+pub use control::{GuestAccess, Handler, RunOptions, serve};
 pub use handoff::{ACCEPTED, Handoff, PORT_OFFER, REJECTED, receive};
 pub use native::{NativeVm, TicketMemory};

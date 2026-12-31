@@ -259,7 +259,7 @@ build_fat_disk() {
 #                fixture at $2
 #      fat       the FAT32 volume from tools/mkfatdisk, built once at $2,
 #                attached read-only
-#      linux-probe  a fresh read-only FAT32 volume with the owned Linux probe
+#      linux-*   a private read-only FAT32 volume for a Linux fixture suite
 #      fat-rw    the same volume, built fresh at $2, writable
 #      fat-web   the same, with Mozilla's store and the test anchors at
 #                etc/anchors, for interactive sessions
@@ -287,14 +287,31 @@ prepare_data_disk() {
             readonly=",readonly=on"
             ;;
         linux-probe)
-            tests/compatibility/linux/build-probe.sh
+            tests/compatibility/linux/build-probe.sh build probe || return
             rustc --edition 2024 --target x86_64-unknown-none --emit link \
                 -C opt-level=s -C panic=abort -C relocation-model=static \
                 -C link-arg=--no-dynamic-linker -C link-arg=-e -C link-arg=_start \
                 --deny warnings tests/kernel/linux-launcher/probes/fs_base.rs \
-                -o target/linux-probes/fs-base
-            cargo run -q -p mkfatdisk -- "$disk" \
-                write-exit=target/linux-probes/write-exit-build fs-base=target/linux-probes/fs-base
+                -o target/linux-probes/fs-base || return
+            (umask 077; cargo run -q -p mkfatdisk -- "$disk" \
+                write-exit=target/linux-probes/write-exit-build fs-base=target/linux-probes/fs-base) || return
+            readonly=",readonly=on"
+            ;;
+        linux-startup | linux-applets)
+            local suite="${kind#linux-}" binary program fixtures=tests/compatibility/linux
+            case "$suite" in
+                startup)
+                    "$fixtures/build-probe.sh" build startup || return
+                    program=startup
+                    binary=target/linux-probes/startup-build
+                    ;;
+                applets)
+                    program=busybox
+                    binary="$(python3 -B "$fixtures/reference.py" fetch)" || return
+                    ;;
+            esac
+            (umask 077; cargo run -q -p mkfatdisk -- "$disk" \
+                "$program=$binary" "$suite.recipe=$fixtures/$suite.recipe") || return
             readonly=",readonly=on"
             ;;
         fat-rw) build_fat_disk "$disk" ;;

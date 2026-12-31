@@ -158,7 +158,11 @@ mod job_program;
 mod last_close;
 #[cfg(feature = "test-limits")]
 mod limits;
-#[cfg(feature = "test-linux-probe")]
+#[cfg(any(
+    feature = "test-linux-probe",
+    feature = "test-linux-applets",
+    feature = "test-linux-startup"
+))]
 mod linux_probe;
 #[cfg(any(
     feature = "test-mem-objects",
@@ -529,6 +533,8 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-delegate-negative") as usize
     + cfg!(feature = "test-delegate-spawn") as usize
     + cfg!(feature = "test-linux-probe") as usize
+    + cfg!(feature = "test-linux-applets") as usize
+    + cfg!(feature = "test-linux-startup") as usize
     + cfg!(feature = "test-limits") as usize
     + cfg!(feature = "test-fault-wait") as usize
     + cfg!(feature = "test-msg-call") as usize
@@ -748,6 +754,10 @@ fn run_selected_case(acpi_root: Option<u64>) {
     exceptions::run();
     #[cfg(feature = "test-linux-probe")]
     linux_probe::run();
+    #[cfg(feature = "test-linux-applets")]
+    linux_probe::run_fixtures("linux-applets", &["echo", "ls", "cat", "missing"]);
+    #[cfg(feature = "test-linux-startup")]
+    linux_probe::run_fixtures("linux-startup", &["startup-low", "startup-high"]);
     #[cfg(feature = "test-tickets")]
     tickets::run();
     #[cfg(feature = "test-tickets-negative")]

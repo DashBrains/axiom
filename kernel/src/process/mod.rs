@@ -98,7 +98,13 @@ const ALLOWED_FOREIGN_PROGRAMS: &[&str] = &[
     "foreign-launcher",
     #[cfg(feature = "test-linux-probe")]
     "linux-server",
-    #[cfg(feature = "test-linux-probe")]
+    #[cfg(any(feature = "test-linux-applets", feature = "test-linux-startup"))]
+    "linux-fixture-server",
+    #[cfg(any(
+        feature = "test-linux-probe",
+        feature = "test-linux-applets",
+        feature = "test-linux-startup"
+    ))]
     "linux-launcher",
 ];
 
@@ -265,7 +271,12 @@ pub(crate) fn spawn_named(
 }
 
 /// `spawn`, moving one kernel-owned native channel reader into the named process.
-#[cfg(any(feature = "test-tickets", feature = "test-linux-probe"))]
+#[cfg(any(
+    feature = "test-tickets",
+    feature = "test-linux-probe",
+    feature = "test-linux-applets",
+    feature = "test-linux-startup"
+))]
 pub(crate) fn spawn_named_moving(
     image: ProgramImage<'_>,
     name: Name,

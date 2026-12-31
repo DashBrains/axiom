@@ -10,7 +10,7 @@ Each case has five seconds. The host captures exit status and exact
 bytes. The chroot runs only the pinned applets and locally built
 probes. A chroot alone does not isolate a hostile root process.
 
-The target runs the owned probe before fetching BusyBox. Fetch uses
+The target runs the owned probes before fetching BusyBox. Fetch uses
 anonymous HTTPS and the three sizes and SHA-256 digests in
 [`busybox.lock.json`](busybox.lock.json). It checks the cache on every
 use. The fetch has at most three 10-second attempts, with delays of
@@ -46,8 +46,11 @@ first probe writes `axiom probe\n` to stdout and exits with status
 37 through a raw Linux syscall. Its source is MPL-2.0, and the binary
 links Rust target support from the pinned toolchain. A distributor
 of the probe must provide MPL-covered source and the notices for
-linked Rust components. The first probe links no libc or external
-crate. Install `x86_64-unknown-linux-musl` in a probe job when a
+linked Rust components. The owned probes link no libc or external
+crate. The startup probe is a static PIE without runtime relocations.
+Its frames cover the input vector order, promised auxv entries, installed
+FS base and an exit argument of `0x1234a5`, which yields status 165.
+Install `x86_64-unknown-linux-musl` in a probe job when a
 probe needs musl startup or libc. The pinned target archive was
 41,054,420 bytes compressed and 237,019,648 bytes as a tar stream.
 The download took 4.74 seconds on the development host.
@@ -78,9 +81,17 @@ A mode is a zero and three octal digits. Paths are absolute and at
 most 128 bytes. Components use ASCII letters, digits, dot, hyphen
 and underscore. Empty components, trailing slashes, `.` and `..`
 are invalid. The tree has at most 32 entries and no duplicate
-paths. Case IDs match `[a-z][a-z0-9-]{0,31}`. For the applet
-comparison, put `applets.recipe` and the fetched ELF on the private
-fixture disk. The frame vectors stay on the host.
+paths. Case IDs match `[a-z][a-z0-9-]{0,31}`.
+
+## Axiom cases
+
+Run `tools/test-serial.sh linux-applets linux-startup linux-probe` to
+compare all three suites. The runner attaches the suite's recipe and
+executable on a private read-only FAT32 disk. Each case uses a fresh
+guest and builds its file metadata from the recipe. The kernel checks
+that resources return to the baseline after each guest. The runner
+checks the exact frame lines in recipe order and keeps the frame
+vectors on the host. The owned probes run without fetching BusyBox.
 
 ## Frame version 1
 
@@ -108,9 +119,9 @@ each case is its one result frame.
 Multibyte fields are little-endian. The current Linux cases expect
 ordinary exits. The runner reports a terminating signal as a failed
 case and saves tag 1 for fault probes with a source of `siginfo`.
-A tag 2 always fails the comparison. Output chunk boundaries and
-relative order between streams can differ. Order and bytes within
-each stream must match.
+A tag 2 always fails the comparison. The standalone comparison command
+allows different output chunk boundaries and relative order between
+streams. Order and bytes within each stream must match.
 
 The harness writes current frames to `target/linux-probes`. To compare
 an Axiom frame stream later, run:

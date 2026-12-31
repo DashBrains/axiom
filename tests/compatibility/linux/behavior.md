@@ -7,12 +7,36 @@ reference harness checks applet output and exit status. The
 syscall evidence comes from the Alpine trace. The [fixture recipe](applets.recipe) and
 [expected frames](applets.expected.frames) specify the four cases.
 
-| Case | Guest calls | Observed Linux output and status |
-| --- | ---: | --- |
-| `echo axiom` | 10 | Stdout `axiom\n`, exit 0. |
-| `ls -1 /fixtures` | 21 | Stdout `hello.txt\n`, exit 0. |
-| `cat /fixtures/hello.txt /dev/null` | 12 | Stdout `hello from the fixture\n`, exit 0. |
-| `cat /fixtures/missing` | 6 | Stderr `cat: can't open '/fixtures/missing': No such file or directory\n`, exit 1. |
+| Case | Linux calls | Axiom calls | Observed output and status |
+| --- | ---: | ---: | --- |
+| `echo axiom` | 10 | 10 | Stdout `axiom\n`, exit 0. |
+| `ls -1 /fixtures` | 21 | 23 | Stdout `hello.txt\n`, exit 0. |
+| `cat /fixtures/hello.txt /dev/null` | 12 | 12 | Stdout `hello from the fixture\n`, exit 0. |
+| `cat /fixtures/missing` | 6 | 6 | Stderr `cat: can't open '/fixtures/missing': No such file or directory\n`, exit 1. |
+
+The `linux-applets` QEMU case compares every stdout, stderr and exit
+frame with the Linux reference and checks baseline resources after each
+guest settles. The Axiom call counts come from a release boot on
+QEMU 11.1.2 with one x86-64 vCPU and TCG instruction counting.
+This profile has no vDSO, so musl's time lookup in `ls` issues
+`clock_gettime` (228) and falls back to `gettimeofday` (96).
+Axiom's dispatcher returns `ENOSYS` for both. Linux's vDSO supplies
+the time without a syscall. [Linux vDSO](https://man7.org/linux/man-pages/man7/vdso.7.html)
+and [musl clock fallback](https://raw.githubusercontent.com/ifduyue/musl/v1.2.3/src/time/clock_gettime.c).
+
+## Startup probes
+
+The freestanding [startup probe](probes/startup.rs) ran in the Alpine
+x86-64 reference guest and in Axiom. The [startup frames](startup.expected.frames)
+report properties at the point of observation.
+
+| Property | Observed Linux and Axiom result |
+| --- | --- |
+| Entry stack | The stack pointer is 16-byte aligned and `argc` is 3. The argv and environment pointers name the recipe strings in order, with a null terminator after each vector. |
+| Auxiliary vector | The program-header records and entry agree with the mapped ELF. Page size is 4,096. The base, flags, user and group IDs and secure value are zero. The stack contains the executable name and 16 random bytes with at least one nonzero byte. The vector ends with a zero `AT_NULL` value. |
+| FS base | The base starts at zero. `ARCH_SET_FS` installs the test address. Both `ARCH_GET_FS` and a direct load using FS observe it. |
+| Static PIE | The entry and program headers agree with the live bias. Axiom runs the same image at 0x400000 and 0x800000. Linux selects the addresses. |
+| Raw thread exit (60) | Argument `0x1234a5` yields exit status 165. |
 
 ## Measured calls
 
@@ -39,6 +63,7 @@ describe properties of the observed values.
 | `getdents64` (217) | Ls, fd 3, buffer 2,048 | 80 bytes for `.`, `..`, and `hello.txt`, then 0. | |
 | `set_tid_address` (218) | All applets, clear-child-tid pointer | Positive TID. | |
 | `exit_group` (231) | All applets, status 0 or 1 | Process exits with the given status. | |
+| `clock_gettime` (228), `gettimeofday` (96) | Ls time lookup | The vDSO lookup makes no kernel call in the Linux trace. | Both raw calls return `ENOSYS`. The measured output and status still match. |
 | `write` (1), `exit_group` (231) | Owned `write-exit` probe | Reference frames contain stdout `axiom probe\n` and exit 37. | `linux-probe` returns `EFAULT` for an unmapped buffer, then matches the reference frames in debug and release. |
 
 ## Other call and argument classes

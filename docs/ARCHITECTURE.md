@@ -602,15 +602,16 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   x86-64 wire records (`stat`, `linux_dirent64`, `iovec`), and x86-64
   system-call decoding and dispatch.
   `tests/compatibility/linux/recipe` owns the host-tested `no_std` parser for
-  version-1 fixture recipes shared by the compatibility replay and canary.
+  version-1 fixture recipes used by the compatibility replay and QEMU cases.
   `system/linux/server` applies the models through native process and
   address-space handles. The control thread owns the guest process handle,
   handoff, end and settlement. Its worker owns the address-space handle and
   uses the fault port, guest-memory copies and VM effects. The control thread
   retains the receiver until the worker joins. `tests/kernel/linux-launcher`
-  applies the start plan from a file in the probe volume.
-  `tests/kernel/linux-server` provides the probe program and shared fixture.
-  Both programs are packed only in the `linux-probe` test image.
+  applies the start plan using the fixture executable and recipe.
+  `tests/kernel/linux-server` owns the shared fixture code and test server
+  entry points. The launcher and service binaries are packed only in the
+  `linux-probe`, `linux-applets` and `linux-startup` test images.
   `system/device-manager/pci` owns PCI enumeration, the measurement of BARs,
   the validation and programming of message capabilities, the steps of a
   confirmed reset, and the checks before a function, its registers, or its
@@ -626,9 +627,8 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
 - `tests/kernel/` owns the programs that only test cases pack. `disk-driver/` and
   `disk-client/` speak the private protocol in `disk-protocol/`, which has host tests.
 - `tests/compatibility/linux/` owns the Linux reference runner, fixture recipes,
-  BusyBox pins, frame comparator, and original probes. The recipes and frames
-  provide the reference for the Axiom probe. The applet comparison is
-  planned.
+  BusyBox pins, frame comparator, and original probes. The recipes and
+  frames provide the Linux reference for the Axiom applet and probe cases.
 - `kernel/acpi-tables/` validates copies of ACPI tables and resolves table
   selection and ISA overrides. Its host tests use captured firmware bytes.
   The x86-64 boot path uses it to read the interrupt and timer tables.
