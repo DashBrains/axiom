@@ -7,11 +7,15 @@
 
 use core::ops::ControlFlow;
 
-use user_runtime::abi::channel::{FOREVER, MAX_BYTES, MAX_HANDLES, MAX_WAIT};
+use user_runtime::abi::channel::{MAX_BYTES, MAX_HANDLES};
+use user_runtime::abi::conditions::Conditions;
 use user_runtime::abi::memory::{KIND_ANONYMOUS, MapRequest, Permissions};
 use user_runtime::abi::{AxiomError, Handle, ObjectKind, Rights, user};
 use user_runtime::memory::{self, AddressSpace, Afterward};
-use user_runtime::{OwnedHandle, Received, Start, accept_service, channel_receive, channel_send};
+use user_runtime::{
+    Deadline, Event, Interest, OwnedHandle, Received, Start, WaitEntry, WaitSet, accept_service,
+    channel_receive, channel_send,
+};
 use word_count::{
     ClientRoom, Count, CountMemory, Counts, Error, Failure, RequestHeader, Tally, UNSUPPORTED,
     VERSION, Version,
@@ -19,8 +23,10 @@ use word_count::{
 
 user_runtime::main!(run);
 
-/// Connected clients served at once: every channel but slot 0 in one wait.
-const MAX_CLIENTS: usize = MAX_WAIT - 1;
+/// Connected clients served at once.
+const MAX_CLIENTS: usize = 7;
+/// Entries of the wait set: the connect endpoint and the clients.
+const SOURCES: usize = 1 + MAX_CLIENTS;
 
 /// Exit status when the service cannot continue.
 const EXIT_FAILURE: u64 = 1;
@@ -28,68 +34,60 @@ const EXIT_FAILURE: u64 = 1;
 const EXIT_USAGE: u64 = 2;
 
 fn run(start: &Start) -> u64 {
-    let Some(entry) = start.handle(0) else {
+    let Some(connect) = start.handle(0) else {
         return EXIT_USAGE;
     };
 
     let Ok(space) = AddressSpace::own() else {
         return EXIT_FAILURE;
     };
+    let Ok(mut service) = Service::new(OwnedHandle::adopt(connect), space) else {
+        return EXIT_FAILURE;
+    };
 
-    Service::new(OwnedHandle::adopt(entry), space).serve()
-}
-
-/// Which channel a message arrived on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Source {
-    /// Slot 0.
-    Entry,
-    /// The connected client in this slot of [`Service::clients`].
-    Client(usize),
-}
-
-/// The channels one `wait_any` covers, and where each came from.
-struct WaitSet {
-    handles: [Handle; MAX_WAIT],
-    sources: [Source; MAX_WAIT],
-    len: usize,
-}
-
-impl WaitSet {
-    fn handles(&self) -> &[Handle] {
-        self.handles.get(..self.len).unwrap_or(&[])
-    }
-
-    /// The channel at `index` and where it came from.
-    fn member(&self, index: usize) -> Option<Source> {
-        if index >= self.len {
-            return None;
-        }
-
-        self.sources.get(index).copied()
-    }
+    service.serve()
 }
 
 struct Client {
     endpoint: OwnedHandle,
+    entry: WaitEntry,
     version: Version,
 }
 
 struct Service {
-    entry: OwnedHandle,
+    /// The connect endpoint and every client. A client that is dropped closes
+    /// its channel, and its entry goes with the handle.
+    wait_set: WaitSet,
+    connect: OwnedHandle,
+    connect_entry: WaitEntry,
     clients: [Option<Client>; MAX_CLIENTS],
     space: AddressSpace,
-    next_client: usize,
+}
+
+/// Reports the channel for as long as it has a message or has lost its peer.
+fn watch(wait_set: &WaitSet, channel: &OwnedHandle) -> Result<WaitEntry, AxiomError> {
+    let interest = Interest {
+        // The entry number tells the channels apart.
+        key: 0,
+        conditions: Some(Conditions::READABLE),
+        is_once: false,
+    };
+    wait_set.add(channel.as_handle()?, interest)
 }
 
 impl Service {
-    fn new(entry: OwnedHandle, space: AddressSpace) -> Self {
-        Self {
-            entry,
+    fn new(connect: OwnedHandle, space: AddressSpace) -> Result<Self, AxiomError> {
+        let capacity = u16::try_from(SOURCES).map_err(|_| AxiomError::InvalidArgument)?;
+        let wait_set = WaitSet::new(capacity)?;
+        let connect_entry = watch(&wait_set, &connect)?;
+
+        Ok(Self {
+            wait_set,
+            connect,
+            connect_entry,
             clients: [const { None }; MAX_CLIENTS],
             space,
-            next_client: 0,
-        }
+        })
     }
 
     /// Serves until nothing is left to serve (status 0) or a syscall
@@ -102,72 +100,33 @@ impl Service {
         }
     }
 
-    /// Waits for one channel and handles its message.
+    /// Waits for one channel and handles its message. The set reports the
+    /// channels that are ready in turn, so no client hides another one. One
+    /// event at a time is never out of date.
     fn serve_next(&mut self) -> ControlFlow<u64> {
-        let set = self.wait_set();
-        let Ok(ready) = user_runtime::wait_any(set.handles(), FOREVER) else {
+        let mut events = [Event::default()];
+        let Ok([event]) = self.wait_set.wait(&mut events, Deadline::NEVER) else {
             return ControlFlow::Break(EXIT_FAILURE);
         };
-        match set.member(ready) {
-            Some(Source::Entry) => match self.accept() {
-                Ok(()) | Err(AxiomError::Busy) => {}
-                Err(AxiomError::PeerClosed) => return ControlFlow::Break(0),
-                Err(_) => return ControlFlow::Break(EXIT_FAILURE),
-            },
-            Some(Source::Client(index)) => {
-                self.next_client = (index + 1) % MAX_CLIENTS;
-                if let Some(slot) = self.clients.get_mut(index)
-                    && let Some(client) = slot
-                    && !serve_client(client, &self.space)
-                {
-                    *slot = None;
-                }
+
+        if event.entry() == self.connect_entry.number() {
+            return match self.accept() {
+                Ok(()) | Err(AxiomError::Busy) => ControlFlow::Continue(()),
+                Err(AxiomError::PeerClosed) => ControlFlow::Break(0),
+                Err(_) => ControlFlow::Break(EXIT_FAILURE),
+            };
+        }
+
+        let is_source = |client: &mut Client| client.entry.number() == event.entry();
+        for slot in &mut self.clients {
+            if let Some(client) = slot.take_if(is_source)
+                && serve_client(&client, &self.space)
+            {
+                *slot = Some(client);
             }
-            None => return ControlFlow::Break(EXIT_FAILURE),
         }
 
         ControlFlow::Continue(())
-    }
-
-    /// The connect endpoint, then clients starting after the one served last.
-    fn wait_set(&self) -> WaitSet {
-        let mut set = WaitSet {
-            handles: [Handle::from_raw(0); MAX_WAIT],
-            sources: [Source::Entry; MAX_WAIT],
-            len: 0,
-        };
-
-        let entry = self
-            .entry
-            .as_handle()
-            .ok()
-            .map(|handle| (handle, Source::Entry));
-        let clients = self
-            .clients
-            .iter()
-            .enumerate()
-            .cycle()
-            .skip(self.next_client)
-            .take(MAX_CLIENTS)
-            .filter_map(|(index, client)| {
-                client
-                    .as_ref()
-                    .and_then(|client| client.endpoint.as_handle().ok())
-                    .map(|handle| (handle, Source::Client(index)))
-            });
-
-        // The set has room for slot 0 and every client slot, so the zip
-        // never cuts a member off.
-        let slots = set.handles.iter_mut().zip(set.sources.iter_mut());
-        for ((handle_slot, source_slot), (handle, source)) in
-            slots.zip(entry.into_iter().chain(clients))
-        {
-            *handle_slot = handle;
-            *source_slot = source;
-            set.len += 1;
-        }
-
-        set
     }
 
     fn accept(&mut self) -> Result<(), AxiomError> {
@@ -179,9 +138,14 @@ impl Service {
         };
         if let (Some(slot), Some((endpoint, version))) = (
             slot,
-            accept_service(&self.entry, VERSION, (Counts::SIZE, room))?,
+            accept_service(&self.connect, VERSION, (Counts::SIZE, room))?,
         ) {
-            *slot = Some(Client { endpoint, version });
+            // Without an entry the client is closed.
+            *slot = watch(&self.wait_set, &endpoint).ok().map(|entry| Client {
+                endpoint,
+                entry,
+                version,
+            });
         }
         Ok(())
     }

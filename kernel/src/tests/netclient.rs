@@ -15,7 +15,7 @@ use net_protocol::{
 };
 
 use crate::scheduler::{self, clock};
-#[cfg(any(feature = "test-tcp", feature = "test-route"))]
+#[cfg(any(feature = "test-netd", feature = "test-tcp", feature = "test-route"))]
 use crate::tests::msg::create_pair;
 use crate::tests::msg::moving;
 use crate::tests::proxy::Proxy;
@@ -155,14 +155,14 @@ pub(super) fn idle(ticks: u64) {
 }
 
 /// Where a connection goes, and how long opening it may take.
-#[cfg(any(feature = "test-tcp", feature = "test-route"))]
+#[cfg(any(feature = "test-netd", feature = "test-tcp", feature = "test-route"))]
 pub(super) struct Destination {
     to: [u8; 4],
     port: u16,
     timeout: u16,
 }
 
-#[cfg(any(feature = "test-tcp", feature = "test-route"))]
+#[cfg(any(feature = "test-netd", feature = "test-tcp", feature = "test-route"))]
 impl Destination {
     pub(super) fn new(to: [u8; 4], port: u16, timeout: u16) -> Self {
         Self { to, port, timeout }
@@ -170,7 +170,7 @@ impl Destination {
 }
 
 /// A pair for a stream: room for its messages, and for no handles.
-#[cfg(any(feature = "test-tcp", feature = "test-route"))]
+#[cfg(any(feature = "test-netd", feature = "test-tcp", feature = "test-route"))]
 pub(super) fn stream_channel(p: &mut Proxy) -> (Handle, Handle) {
     let bytes = u32::try_from(MAX_MESSAGE).expect("a message size");
     create_pair(p, bytes, 0).expect("stream channel")
@@ -178,7 +178,7 @@ pub(super) fn stream_channel(p: &mut Proxy) -> (Handle, Handle) {
 
 /// Opens a connection to `destination` through `channel`: the status, and
 /// the client's end of the connection's channel (closed unless `Ok`).
-#[cfg(any(feature = "test-tcp", feature = "test-route"))]
+#[cfg(any(feature = "test-netd", feature = "test-tcp", feature = "test-route"))]
 pub(super) fn open(
     p: &mut Proxy,
     channel: Handle,
@@ -199,7 +199,7 @@ pub(super) fn open(
 
 /// Sends `data` on a connection in `stream` messages, waiting while the
 /// service has no room.
-#[cfg(any(feature = "test-tcp", feature = "test-route"))]
+#[cfg(any(feature = "test-netd", feature = "test-tcp", feature = "test-route"))]
 pub(super) fn send_data(p: &mut Proxy, connection: Handle, data: &[u8]) {
     for chunk in data.chunks(250) {
         let mut out = [0; MAX_MESSAGE];
@@ -220,7 +220,7 @@ pub(super) fn send_data(p: &mut Proxy, connection: Handle, data: &[u8]) {
 
 /// Reads a connection until `length` bytes have come, or it ends.
 /// Returns the bytes and the `CLOSE` status, if one came.
-#[cfg(any(feature = "test-tcp", feature = "test-route"))]
+#[cfg(any(feature = "test-netd", feature = "test-tcp", feature = "test-route"))]
 pub(super) fn read_data(
     p: &mut Proxy,
     connection: Handle,
@@ -245,12 +245,12 @@ pub(super) fn read_data(
 }
 
 /// The next message after the data: the `CLOSE` status.
-#[cfg(any(feature = "test-tcp", feature = "test-route"))]
+#[cfg(any(feature = "test-netd", feature = "test-tcp", feature = "test-route"))]
 pub(super) fn read_close(p: &mut Proxy, connection: Handle) -> Option<net_protocol::Status> {
     read_data(p, connection, usize::MAX).1
 }
 
-#[cfg(any(feature = "test-tcp", feature = "test-route"))]
+#[cfg(any(feature = "test-netd", feature = "test-tcp", feature = "test-route"))]
 pub(super) fn connections(p: &mut Proxy, channel: Handle) -> net_protocol::ConnectionsReply {
     let bytes = ask(p, channel, &encode(&Request::Connections)).expect("connections");
     net_protocol::ConnectionsReply::decode(&bytes, 0).expect("a connections reply")

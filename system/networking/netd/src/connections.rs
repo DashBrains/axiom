@@ -11,7 +11,8 @@
 //!   closes, and delivery is retried every tick. The same holds while the
 //!   kernel has no memory left for a message, which says nothing about the
 //!   client. The client's data is read only while the send buffer has room
-//!   for a full message.
+//!   for a full message. Otherwise the channel's entry in the wait set is
+//!   paused.
 //! - **Ending:** once the peer has closed and everything was delivered, a
 //!   `CLOSE Ok`, our FIN, and the channel closed. The `CLOSE` waits for
 //!   room in the client's queue, so the client always gets it (except when
@@ -32,9 +33,9 @@ use net_protocol::{
 };
 use net_stack::{SendError, Sent, tcp};
 use user_runtime::abi::AxiomError;
-use user_runtime::{OwnedHandle, channel_receive, channel_send};
+use user_runtime::{Event, OwnedHandle, channel_receive, channel_send};
 
-use super::{Activity, Service, ignore_failure};
+use super::{Activity, Service, Watch, Watched, ignore_failure};
 
 /// Segments sent for one connection per pass, at most.
 const SEGMENTS_PER_PASS: usize = 8;
@@ -85,7 +86,7 @@ enum Phase {
 pub(super) struct Slot {
     active: bool,
     tcp: tcp::Connection,
-    pub(super) channel: Option<OwnedHandle>,
+    channel: Option<Watched>,
     /// The client whose `OPEN` made the connection.
     owner: usize,
     phase: Phase,
@@ -116,13 +117,14 @@ impl Slot {
 
     fn send(&self, bytes: &[u8]) -> Result<(), AxiomError> {
         let channel = self.channel.as_ref().ok_or(AxiomError::PeerClosed)?;
-        channel_send(channel, bytes, &mut [])
+        channel_send(channel.handle(), bytes, &mut [])
     }
 
-    /// Takes the slot for the connection `open` asks for, on `local_port`.
-    fn begin(&mut self, open: OpenRequest, local_port: u16) {
+    /// Takes the slot for the connection `open` asks for, with its channel and
+    /// its local port.
+    fn begin(&mut self, open: &OpenRequest, (channel, local_port): (Watched, u16)) {
         self.active = true;
-        self.channel = Some(open.channel);
+        self.channel = Some(channel);
         self.owner = open.client;
         self.phase = Phase::Resolving;
         self.deadline = open.now + u64::from(open.timeout);
@@ -134,11 +136,15 @@ impl Slot {
     }
 
     /// Watches the client even after SHUTDOWN to catch a late message or close.
-    pub(super) fn readable(&self) -> bool {
-        self.active
-            && self.phase == Phase::Open
-            && (self.input == stream::InputState::Finished
-                || self.tcp.send_space() >= stream::MAX_DATA)
+    fn watch(&self) -> Watch {
+        let has_room =
+            self.input == stream::InputState::Finished || self.tcp.send_space() >= stream::MAX_DATA;
+
+        if self.phase == Phase::Open && has_room {
+            Watch::Armed
+        } else {
+            Watch::Paused
+        }
     }
 
     pub(super) fn next_deadline(&self) -> Option<u64> {
@@ -182,6 +188,18 @@ impl Connections {
 
     pub(super) fn iter(&self) -> core::slice::Iter<'_, Slot> {
         self.0.iter()
+    }
+
+    /// The connection whose channel the event is for, if it is still there.
+    pub(super) fn behind(&self, event: &Event) -> Option<SlotId> {
+        self.0
+            .iter()
+            .position(|slot| {
+                slot.channel
+                    .as_ref()
+                    .is_some_and(|channel| channel.is_source_of(event))
+            })
+            .map(SlotId)
     }
 
     /// A slot no connection uses.
@@ -232,11 +250,9 @@ pub(super) struct Arrival<'a> {
     pub(super) now: u64,
 }
 
-/// An `OPEN` from client `client`, taken at tick `now`, with `channel` as
-/// the connection's channel.
+/// An `OPEN` from client `client`, taken at tick `now`.
 pub(super) struct OpenRequest {
     pub(super) client: usize,
-    pub(super) channel: OwnedHandle,
     pub(super) to: [u8; 4],
     pub(super) port: u16,
     pub(super) timeout: u16,
@@ -266,8 +282,13 @@ fn tcp_status(error: tcp::Error) -> Status {
 }
 
 impl Service {
-    /// Starts an `OPEN`; the reply now if it fails at once.
-    pub(super) fn start_open(&mut self, open: OpenRequest) -> Option<OpenReply> {
+    /// Starts an `OPEN` with `channel` for the connection; the reply now if it
+    /// fails at once.
+    pub(super) fn start_open(
+        &mut self,
+        open: &OpenRequest,
+        channel: OwnedHandle,
+    ) -> Option<OpenReply> {
         let refuse = |status| Some(OpenReply::failed(status));
         if self.device.is_failed() {
             return refuse(Status::DeviceFailed);
@@ -282,17 +303,23 @@ impl Service {
         let Some(id) = self.connections.free_slot() else {
             return refuse(Status::Busy);
         };
+        // Its entry is armed once the connection is open.
+        let Some(channel) = self
+            .wait_set
+            .and_then(|set| Watched::add(set, channel, Watch::Paused).ok())
+        else {
+            return refuse(Status::Busy);
+        };
         let Some(local_port) = self.stack.bind_ephemeral_tcp(|| self.rng.draw()) else {
             return refuse(Status::Busy);
         };
 
-        let (owner, now) = (open.client, open.now);
-        self.connections[id].begin(open, local_port);
+        self.connections[id].begin(open, (channel, local_port));
         self.tcp_totals.opened = self.tcp_totals.opened.wrapping_add(1);
-        if let Some(Some(client)) = self.clients.get_mut(owner) {
+        if let Some(Some(client)) = self.clients.get_mut(open.client) {
             client.activity = Activity::Opening;
         }
-        self.step_connection(id, now);
+        self.step_connection(id, open.now);
 
         None
     }
@@ -365,9 +392,23 @@ impl Service {
         true
     }
 
-    /// Moves a connection on: opens it, sends and delivers what is due, and
-    /// ends it when TCP has.
+    /// Moves a connection on, and then reads its client or not, as its state
+    /// asks.
     pub(super) fn step_connection(&mut self, id: SlotId, now: u64) {
+        self.move_on(id, now);
+
+        let connection = &mut self.connections[id];
+        let watch = connection.watch();
+        if let Some(channel) = &mut connection.channel
+            && channel.watch(watch).is_err()
+        {
+            self.abort(id);
+        }
+    }
+
+    /// Opens a connection, sends and delivers what is due, and ends it when TCP
+    /// has.
+    fn move_on(&mut self, id: SlotId, now: u64) {
         if !self.connections[id].active || self.device.is_failed() {
             return;
         }
@@ -494,7 +535,7 @@ impl Service {
         let Some(channel) = connection.channel.as_ref() else {
             return;
         };
-        let received = match channel_receive(channel, &mut message, &mut []) {
+        let received = match channel_receive(channel.handle(), &mut message, &mut []) {
             Ok(received) => received,
             Err(AxiomError::Busy) => return,
             Err(_) => {

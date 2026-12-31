@@ -13,7 +13,8 @@
 //!   release chain one level deep frees everything.
 //! - **The boot service:** two clients connected at once are served; a
 //!   client killed mid-request, or one that stops reading (disconnected),
-//!   does not stall the others; a connect that sends a file or an
+//!   does not stall the others, and neither does one that always has a
+//!   request ready; a connect that sends a file or an
 //!   endpoint without `READ` is refused and stops nothing; a connection
 //!   past the limit is refused;
 //!   `wc`, started as `usermode` starts programs, counts through the
@@ -46,6 +47,7 @@ use crate::process::{self, loader, services};
 use crate::scheduler::{self, Block, ThreadState, clock};
 use crate::tests::checks::Checks;
 use crate::tests::counts;
+use crate::tests::held_service::HeldService;
 use crate::tests::proxy::{DATA, Proxy};
 
 const READ: u64 = Rights::READ.bits() as u64;
@@ -55,7 +57,7 @@ const RW: Rights = Rights::READ.union(Rights::WRITE);
 const RWD: Rights = RW.union(Rights::DUPLICATE);
 const QUIET_TICKS: u64 = 10;
 /// The service's connection limit (`wcd::MAX_CLIENTS`).
-const MAX_CLIENTS: usize = MAX_WAIT - 1;
+const MAX_CLIENTS: usize = 7;
 
 fn channels() -> usize {
     objects::stats().live(ObjectKind::Channel)
@@ -456,6 +458,8 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
     c.check("the others are still served")
         .equals(c2.count(x2, "disk/notes/todo.txt"), Ok(todo));
 
+    busy_client(c, boot, connect);
+
     let mut replies = 0;
     while c3.p.receive_native(x3, 64, 0).is_ok() {
         replies += 1;
@@ -619,7 +623,7 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
         );
 
     let running = services::process(Service::Counting).expect("wcd");
-    super::service_ipc::await_handle_count(running, 3);
+    super::service_ipc::await_handle_count(running, 4);
     let baseline = super::service_ipc::handle_count(running);
     for _ in 0..12 {
         let mut short = Client::new(boot, connect);
@@ -717,6 +721,32 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
         .equals(status, UserReturn::Exited(1));
     wc_unknown(c, boot, UnknownCount::Replied);
     wc_unknown(c, boot, UnknownCount::ServiceEnded);
+}
+
+/// The first client always has a request ready. The clients behind it get their
+/// answers.
+fn busy_client(c: &mut Checks, boot: &objects::BootHandles, connect: Handle) {
+    let mut client = Client::new(boot, connect);
+    let [busy, others @ ..] = [(); 4].map(|()| client.connected().expect("connect"));
+    // The service refuses these with a short answer.
+    let request = [3, 0, 9];
+
+    let service = HeldService::new(Service::Counting);
+    // The busy client is ready before the others.
+    client.p.send_native(busy, &request, &[]).expect("request");
+    for channel in others {
+        client
+            .p
+            .send_native(channel, &request, &[])
+            .expect("request");
+    }
+    let answers = service.answers_until((&mut client.p, busy, &request), |p| {
+        others
+            .iter()
+            .all(|&channel| super::service_ipc::queued(p, channel).here == 1)
+    });
+    c.check("a client that always has a request ready gets one answer for each of the others'")
+        .equals(answers <= 2, true);
 }
 
 enum UnknownCount {

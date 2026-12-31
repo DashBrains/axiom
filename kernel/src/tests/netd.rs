@@ -16,7 +16,9 @@
 //!   answered.
 //! - **The protocol:** malformed requests are refused and the client is
 //!   still served; clients are served at once; the 5th connection is
-//!   refused; a client that goes away or does not read is dropped; a
+//!   refused; a client that goes away or does not read is dropped; one that
+//!   always has a request ready holds up nothing; a request behind one in
+//!   progress waits; an event of a wait that is out of date is ignored; a
 //!   connect that sends something other than a readable channel is refused
 //!   and stops nothing.
 //! - **The device:** an injected failure is reported (`DeviceFailed`)
@@ -36,8 +38,8 @@ use abi::channel::PEER_HAS_NO_READER;
 use abi::{AxiomError, Handle, Rights};
 use alloc::vec::Vec;
 use net_protocol::{
-    ArpEntry, ArpState, DropReason, Hello, HelloStatus, MAX_MESSAGE, PING, PingReply, Reply,
-    Request, STATUS, Status, StatusReply, VERSION,
+    ArpEntry, ArpState, DropReason, Hello, HelloStatus, MAX_MESSAGE, OpenReply, PING, PingReply,
+    Reply, Request, STATUS, Status, StatusReply, VERSION,
 };
 
 use crate::devices::net;
@@ -46,12 +48,18 @@ use crate::process::services::{self, Service};
 use crate::scheduler;
 use crate::tests::checks::Checks;
 use crate::tests::counts;
+use crate::tests::held_service::HeldService;
 use crate::tests::msg::{copying, create_pair, moving, query};
 use crate::tests::netclient::{
-    ADDRESS, Echo, MAC, PATIENCE, PEER, PEER_MAC, RW, TIMEOUT, ask, connected, encode, idle, ping,
-    reply, status, wait_configured,
+    ADDRESS, Destination, Echo, MAC, PATIENCE, PEER, PEER_MAC, RW, TIMEOUT, ask, connected, encode,
+    idle, open, ping, read_data, reply, send_data, status, stream_channel, wait_configured,
 };
 use crate::tests::proxy::Proxy;
+use crate::tests::service_ipc::{await_asleep, await_handle_count, queued};
+
+/// Handles of the service with one client: its connect endpoint, the device, its
+/// wait set, and the client's channel.
+const IDLE_HANDLES: usize = 4;
 
 /// The service's entry endpoint, the client channel connected through it,
 /// and a directory (a handle that is not a channel).
@@ -107,6 +115,9 @@ pub(super) fn run() {
         not_channels(&mut c, &mut p, session);
         admission(&mut c, &mut p, session);
         clients(&mut c, &mut p, session);
+        busy_client(&mut c, &mut p, session);
+        in_progress(&mut c, &mut p, session);
+        out_of_date(&mut c, &mut p, session);
         largest_reply(&mut c, &mut p, session);
         device(&mut c, &mut p, ch);
 
@@ -576,15 +587,15 @@ fn admission(c: &mut Checks, p: &mut Proxy, session: Session) {
     p.close(wrong).expect("close wrong-direction client");
 
     let running = services::process(Service::Network).expect("netd process");
-    super::service_ipc::await_handle_count(running, 3);
+    await_handle_count(running, IDLE_HANDLES);
     for _ in 0..12 {
         let next = connected(p, entry).expect("open transient client");
         assert!(status(p, next).device_ok);
         p.close(next).expect("close transient client");
     }
-    super::service_ipc::await_handle_count(running, 3);
+    await_handle_count(running, IDLE_HANDLES);
     c.check("netd returns to its original handle count")
-        .equals(super::service_ipc::handle_count(running), 3);
+        .equals(super::service_ipc::handle_count(running), IDLE_HANDLES);
 
     let offender = connected(p, entry).expect("connect offender");
     let mut fillers = Vec::new();
@@ -780,6 +791,186 @@ fn clients(c: &mut Checks, p: &mut Proxy, session: Session) {
     );
 }
 
+/// `ch`, the first client, always has a request ready. The other clients, two
+/// connections, a frame, and a timeout get their turns. Every entry of the wait
+/// set is in use.
+fn busy_client(c: &mut Checks, p: &mut Proxy, session: Session) {
+    let Session { entry, ch, .. } = session;
+    let others = [(); 3].map(|()| connected(p, entry).expect("connect"));
+    let [pinger, ..] = others;
+    let connections = [others[1], others[2]].map(|channel| {
+        let (opened, conn) = open(p, channel, Destination::new(PEER, ECHO, TIMEOUT));
+        assert_eq!(opened.status, Status::Ok);
+        conn
+    });
+    let request = encode(&Request::Status);
+    let echo = |data, timeout| {
+        encode(&Request::Ping {
+            to: PEER,
+            seq: 40,
+            timeout,
+            data,
+        })
+    };
+
+    let service = HeldService::new(Service::Network);
+    // It looks at the network device at each tick.
+    service.step();
+    p.send_native(ch, &request, &[]).expect("send");
+    for channel in others {
+        p.send_native(channel, &request, &[]).expect("send");
+    }
+    for conn in connections {
+        send_data(p, conn, b"in turn");
+    }
+    let answers = service.answers_until((p, ch, &request), |p| {
+        others.iter().all(|&channel| queued(p, channel).here == 1)
+            && connections.iter().all(|&conn| queued(p, conn).there == 0)
+    });
+    c.check("three clients and two connections get their turns beside one that always asks")
+        .equals(answers <= MOST_ANSWERS, true);
+    for channel in others {
+        reply(p, channel).expect("the status");
+    }
+
+    // The frame with the answer is there before the service goes on.
+    p.send_native(pinger, &echo(b"x", TIMEOUT), &[])
+        .expect("send");
+    service.answers_until((p, ch, &request), |_| net::pending() > 0);
+    let answers = service.answers_until((p, ch, &request), |p| queued(p, pinger).here == 1);
+    c.check("and so does a frame").equals(
+        (
+            answers <= MOST_ANSWERS,
+            reply(p, pinger).map(|bytes| PingReply::decode(&bytes, 0).map(|reply| reply.status)),
+        ),
+        (true, Ok(Ok(Status::Ok))),
+    );
+
+    // The timeout has passed before the service goes on.
+    p.send_native(pinger, &echo(b"axiom:silent", 5), &[])
+        .expect("send");
+    service.answers_until((p, ch, &request), |p| queued(p, pinger).there == 0);
+    // It reads the clock for the deadline after it has taken the request.
+    service.step();
+    idle(10);
+    let answers = service.answers_until((p, ch, &request), |p| queued(p, pinger).here == 1);
+    c.check("and a request whose time is over").equals(
+        (
+            answers <= MOST_ANSWERS,
+            reply(p, pinger).map(|bytes| PingReply::decode(&bytes, 0).map(|reply| reply.status)),
+        ),
+        (true, Ok(Ok(Status::TimedOut))),
+    );
+    drop(service);
+
+    c.check("the connections carry their data").equals(
+        connections.map(|conn| read_data(p, conn, 7).0),
+        [(); 2].map(|()| b"in turn".to_vec()),
+    );
+    for channel in connections.into_iter().chain(others) {
+        p.close(channel).expect("close");
+    }
+    // Read what is left for the busy client.
+    await_asleep(Service::Network);
+    while queued(p, ch).here > 0 {
+        reply(p, ch).expect("a status");
+    }
+    await_handle_count(
+        services::process(Service::Network).expect("netd"),
+        IDLE_HANDLES,
+    );
+}
+
+/// A client with a request in progress is not read, and one that has gone
+/// meanwhile does not keep the service awake.
+fn in_progress(c: &mut Checks, p: &mut Proxy, session: Session) {
+    let [eager, leaving] = [(); 2].map(|()| connected(p, session.entry).expect("connect"));
+    let slow = |host| {
+        encode(&Request::Ping {
+            to: [10, 0, 2, host],
+            seq: 41,
+            timeout: TIMEOUT,
+            data: b"",
+        })
+    };
+
+    p.send_native(eager, &slow(6), &[]).expect("send");
+    p.send_native(eager, &encode(&Request::Status), &[])
+        .expect("send without waiting");
+    p.send_native(leaving, &slow(7), &[]).expect("send");
+    while queued(p, leaving).there > 0 {
+        idle(1);
+    }
+    p.close(leaving).expect("close");
+    await_asleep(Service::Network);
+    let waiting = queued(p, eager);
+    c.check("a request behind one in progress stays in its queue, and the service sleeps")
+        .equals((waiting.here, waiting.there), (0, 1));
+
+    let first = reply(p, eager).map(|bytes| PingReply::decode(&bytes, 0).map(|r| r.status));
+    let second = reply(p, eager).map(|bytes| StatusReply::decode(&bytes, 0).is_ok());
+    c.check("both requests are answered, in their order")
+        .equals((first, second), (Ok(Ok(Status::Unreachable)), Ok(true)));
+
+    p.close(eager).expect("close");
+    await_handle_count(
+        services::process(Service::Network).expect("netd"),
+        IDLE_HANDLES,
+    );
+}
+
+/// One wait returns three events. The first ends a client with its connection, the
+/// second opens a connection in the same place, and the third is for the data of
+/// the old one.
+fn out_of_date(c: &mut Checks, p: &mut Proxy, session: Session) {
+    let [old, new] = [(); 2].map(|()| connected(p, session.entry).expect("connect"));
+    let (opened, ended) = open(p, old, Destination::new(PEER, ECHO, TIMEOUT));
+    assert_eq!(opened.status, Status::Ok);
+    let request = encode(&Request::Open {
+        to: PEER,
+        port: ECHO,
+        timeout: TIMEOUT,
+    });
+    let (conn, theirs) = stream_channel(p);
+
+    let service = HeldService::new(Service::Network);
+    // It looks at the network device at each tick.
+    service.step();
+    p.send_native(old, &[], &[])
+        .expect("a message without an id");
+    p.send_native(new, &request, &[moving(theirs, RW)])
+        .expect("open");
+    send_data(p, conn, b"new");
+    send_data(p, ended, b"old");
+    drop(service);
+
+    let opened = reply(p, new).map(|bytes| OpenReply::decode(&bytes, 0).map(|r| r.status));
+    c.check(
+        "a connection that closes in the same wait as its data takes nothing from the next one",
+    )
+    .equals(
+        (
+            opened,
+            read_data(p, conn, 3).0,
+            reply(p, ended).map(|_| ()),
+            reply(p, old).map(|_| ()),
+        ),
+        (
+            Ok(Ok(Status::Ok)),
+            b"new".to_vec(),
+            Err(AxiomError::PeerClosed),
+            Err(AxiomError::PeerClosed),
+        ),
+    );
+    for channel in [conn, ended, old, new] {
+        p.close(channel).expect("close");
+    }
+    await_handle_count(
+        services::process(Service::Network).expect("netd"),
+        IDLE_HANDLES,
+    );
+}
+
 /// A channel with room for exactly the largest reply is accepted, and
 /// carries that reply: a status with a full ARP table.
 fn largest_reply(c: &mut Checks, p: &mut Proxy, session: Session) {
@@ -871,6 +1062,12 @@ fn device(c: &mut Checks, p: &mut Proxy, ch: Handle) {
             (Status::Ok, true),
         );
 }
+
+/// The port on which `netpeer` returns what it gets.
+const ECHO: u16 = 7;
+/// The most answers for one client before everything else that is ready has had
+/// its turn: one from the turn in which it became ready, and one from the next.
+const MOST_ANSWERS: usize = 2;
 
 /// Ticks for the service to probe a failed device again (its probe
 /// interval, and some).

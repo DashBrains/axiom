@@ -297,7 +297,7 @@ list itself. So the kernel has no list of all timers, and the timer interrupt on
 [Timers](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#timers)
 
 `wait_any` watches up to eight read handles on channels or the network device. It takes
-ticks from now.
+ticks from now. The kernel keeps it for programs of version 1.0, and the runtime does not offer it.
 [Handles and messages](adr/0046-handles-and-messages.md)
 
 `protocols/kernel-abi` defines the raw ABI. `runtime/native` wraps it for
@@ -309,7 +309,7 @@ requests. The protocols share allocation-free encoders and
 decoders from `protocols/wire`. The network protocol is 2.0. File-only
 counting clients propose 2.0. A counting client that proposes 2.1 can
 send a read-only grant of up to 1 MiB of shared memory in a single request.
-The counting service rotates among ready client channels.
+Both services wait with one wait set, which reports ready clients in turn.
 See [ADR 0043](adr/0043-service-message-format.md).
 Shared ABI and protocol types have an explicit representation where callers
 consume their layouts. They stay independent of private kernel structures.

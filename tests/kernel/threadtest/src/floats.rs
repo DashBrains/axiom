@@ -4,6 +4,8 @@
 use core::arch::naked_asm;
 use core::hint::black_box;
 
+use user_runtime::Deadline;
+use user_runtime::abi::conditions::Conditions;
 use user_runtime::abi::{AxiomError, Handle};
 
 use crate::jobs::{Outcome, expect, step};
@@ -24,7 +26,7 @@ pub(crate) fn until_message(seed: u32, channel: Handle) -> Outcome {
         let red_zone = expect("changed words in the red zone", red_zone(seed.into()), 0);
         outcome = outcome.and(sums).and(red_zone);
 
-        match user_runtime::wait_any(&[channel], 0) {
+        match user_runtime::object_wait(channel, Conditions::READABLE, Deadline::PASSED) {
             Ok(_) => break,
             Err(AxiomError::TimedOut) => {}
             Err(error) => step("wait", Err(error))?,
