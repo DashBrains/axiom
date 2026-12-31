@@ -1,0 +1,2 @@
+LINUX_FRAME case=write-exit stream=out seq=0 hex=6178696f6d2070726f62650a
+LINUX_FRAME case=write-exit stream=result seq=1 hex=0025

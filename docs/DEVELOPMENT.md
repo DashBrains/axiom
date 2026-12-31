@@ -91,6 +91,13 @@ succeed:
   e2fsprogs 1.47.0 or later. On macOS the check uses Docker and a pinned
   Ubuntu 24.04 image. `tools/ci.sh checks` runs the ext4 Rust tests,
   which read the committed volumes, without these tools.
+- `tools/ci.sh linux-reference` builds a freestanding Rust probe and
+  compares its result and the four pinned BusyBox cases against expected
+  frame streams. Ubuntu 24.04 x86-64 uses native chroots. macOS uses the
+  pinned Alpine x86-64 kernel in QEMU. The independent CI job has a
+  two-minute limit. It stays outside `tools/ci.sh all` and never uploads
+  the fixture cache. See the [fixture guide](../tests/compatibility/linux/README.md)
+  for prerequisites and comparison commands.
 - `tools/ci.sh miri` runs the host tests of `virtio-core`, `virtio-blk`,
   `virtio-net`, `disk-protocol`, `program-heap`, and the runtime lock fixture under Miri. The
   wrap tests use fewer requests there, the simulated block disk is smaller, and
@@ -135,6 +142,15 @@ checkout. Pass `--shard N/M` to `tools/test-serial.sh` (with `1 <= N <= M`) to
 run every `M`-th case of the full list starting at the `N`-th in table order. It
 works with `--release` and `--arch`, cannot be combined with named cases, and
 prints how many of all cases ran on the last line.
+
+### Linux reference commands
+
+| Command | Result |
+| --- | --- |
+| `tools/ci.sh linux-reference` | Run the harness tests and both Linux suites. A fixture outage or an absent Linux leg fails the comparison. |
+| `python3 -B tests/compatibility/linux/reference.py fetch` | Fetch or verify the pinned executable in the private cache. |
+| `python3 -B tests/compatibility/linux/reference.py compare applets REFERENCE CANDIDATE` | Validate both complete frame streams and compare output and exit status. Use `probe` for the owned probe. |
+| `tests/compatibility/linux/build-probe.sh lint` | Run Clippy for the freestanding Linux probe. |
 
 ### Delegated process cases
 
