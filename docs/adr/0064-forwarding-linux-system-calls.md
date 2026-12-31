@@ -20,21 +20,43 @@ follow-up work.
 Use one fault port per guest process and one service worker per guest
 thread. The service keeps the receiver and gives its launcher a
 `WRITE` copy without `READ`. The test image starts the launcher from
-the kernel's foreign-creation allowlist. The launcher creates the guest
-and first thread, reads the thread's label, and starts it with a null
-start pointer. It sends the label and moves only the process and
-address-space handles in one handoff. It drops the thread handle and its
-port copy. The process handle carries the sole `ADMIN` right after
-handoff and uses last-close cleanup. Thread handles cannot travel.
+the kernel's foreign-creation allowlist. The launcher creates the guest and first thread, reads the thread's
+label, and starts it with a null start pointer. Until the service
+accepts the guest, the launcher keeps a process handle with `ADMIN` and
+`READ`, and sends the label, a duplicate process handle with the rights
+the service needs, and the address-space handle in one handoff. It drops
+the thread handle and its port copy. If the handoff fails, the launcher
+ends the guest and waits for its settlement before releasing guest
+resources. Once the service accepts the guest, the launcher drops its
+process handle so the service holds the only one and the last close ends
+the guest if the whole service dies. If the launcher dies before sending
+the process handle and the handoff channel is drained and closed with no
+handle received, the service finalizes the guest run at once (keeping
+any earlier cause) without claiming a guest existed or settled. That is
+safe because the kernel ends a process on the drop of its last handle,
+and releasing the guest's resources closes its fault port, which ends
+every guest bound to it so nothing can run on. The service's own
+settlement waits for its foreign children, and that is what a supervisor
+waits for. Thread handles cannot travel.
 
-Reserve the worker before starting the guest. It receives and validates
-the handoff before it reads the port. Compare both report labels with
-the process handle and the handoff. An unexpected label fails the run.
-The initial start report can wait in the port throughout handoff.
-The worker owns receive, all uses of the ticket, and the answer.
-Its wait set watches the port, process settlement and its internal
-control channel. A wake can lead to `Busy`. Wait again, and give
-control and terminal events a turn even while the port is readable.
+Inside the service, a control thread owns the lifecycle state, the
+process handle, and all surviving effects: stop replies, revocations,
+`EndProcess`, resource release, and final outcome reporting. It gives a
+worker thread only operations that need the fault port or a delivered
+ticket (port receive, `fault_stop`, handler dispatch, VM effects, guest
+copies, and `fault_answer`) and takes each immediate native result back
+synchronously, so accepted replies and lifecycle state survive a lost
+worker.
+
+Reserve the worker before starting the guest. The control thread
+receives and validates the handoff before the worker reads the port.
+Compare both report labels with the process handle and the handoff. An
+unexpected label fails the run. The initial start report can wait in the
+port throughout handoff. The worker owns receive, all uses of the
+ticket, and the answer. The wait set watches the port, process
+settlement and the internal control channel. A wake can lead to `Busy`.
+Wait again, and give control and terminal events a turn even while the
+port is readable.
 
 The x86-64 decoder takes the number from `rax`, and arguments from
 `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`. Decode field widths per syscall.

@@ -1,0 +1,13 @@
+[package]
+name = "linux-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Host-tested no_std core models for the Axiom Linux compatibility service"
+
+[dependencies]
+abi = { path = "../../../protocols/kernel-abi" }
+
+[lints]
+workspace = true
