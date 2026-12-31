@@ -1,5 +1,58 @@
 # Axiom status
 
+## M43 step 13. Linux canary gap report
+
+Complete. Published the gap report for the first static Linux canary,
+accepted ADR 0064 on this evidence, populated the measured Axiom column in the
+Linux behavior matrix, and corrected stale facts in the public roadmap,
+README test table, and development guide.
+
+No kernel interface gap was found that blocks an additive path after
+the ABI freeze. Every missing native mechanism for multi-threaded
+guests, `fork`, `execve`, signals, file mappings, `epoll`, and
+cancellation either has a reserved slot in `protocols/kernel-abi` or
+can be added without breaking existing callers. Two pre-freeze choices
+are recorded in the report: distinguishing caller vs guest
+`PageUnavailable` on `fault_memory_read`/`fault_memory_write` when
+paging arrives (or keeping service scratch resident), and whether
+`HandleInfo.label` should stay `0` for `AddressSpace` handles.
+
+Changed files
+
+- `docs/reports/linux-canary.md` adds the gap table covering 10 closed
+  gaps, 11 open gaps, and 7 foreseen gaps, the native-mechanism
+  freeze-safety table for the harder shapes, TCG-only forwarding costs
+  before and after worker-local dispatch and handle-table slot
+  counting, binary sizes, and unverified areas.
+- `docs/adr/0064-forwarding-linux-system-calls.md` records what is
+  built, the six concrete changes driven by implementation evidence,
+  measured TCG counts, marks all 13 order-of-work steps built and is
+  accepted.
+- `tests/compatibility/linux/behavior.md` fills in the Axiom column for
+  all 18 measured BusyBox calls, updates the unknown-syscall probe
+  follow-up row to cite `linux-io`, and links the gap report.
+- `docs/roadmap.md`, `README.md`, and `docs/DEVELOPMENT.md` correct
+  facts that contradicted the current code: ABI 1.26, built `syscall`
+  forwarding and `fault_stop`, `system/process/process-builder`, the
+  Linux canary, missing `tickets-stop` and `tickets-stop-smp` rows,
+  `linux-batch` four-boot FIFO handling, and three freestanding probes
+  in `tools/ci.sh linux-reference`.
+
+Decisions and limits
+
+- No code, ABI, or dependency changed. ADR 0064 is accepted.
+- Physical x86-64 hardware, KVM latency and native Linux comparisons,
+  ARM64 user mode, multi-thread guests, live `x32` and `int 0x80` guest
+  refusal probes, and hosted CI remain unverified.
+- The next milestone, the second Linux canary, is not started.
+
+Verification
+
+- `/bin/bash tools/check-layout.sh` passed (`layout: ok`).
+- `git diff --check` passed with zero whitespace errors.
+- Relative markdown link and anchor validation passed across all seven
+  created and modified public markdown files.
+
 ## M43 step 12. Worker-local Linux forwarding
 
 Complete. The worker receives, dispatches and answers ordinary reports
