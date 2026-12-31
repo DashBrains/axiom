@@ -1217,8 +1217,6 @@ pub mod process {
     pub const MAX_PROGRAM_PAGES: u64 = 120;
     /// Largest program file `spawn` reads.
     pub const MAX_PROGRAM_BYTES: u64 = MAX_PROGRAM_PAGES * user::PAGE_SIZE;
-    /// Number of handles in one process table.
-    pub const HANDLE_SLOTS: usize = 256;
     /// Handles `spawn` can pass (one per argument register of a 1.0 program).
     pub const MAX_GRANTS: usize = 4;
     /// Longest argument string, in bytes.
@@ -1864,6 +1862,23 @@ mod tests {
             Rights::READ | Rights::WRITE | Rights::DUPLICATE | Rights::TRANSFER
         );
         assert!(!fs::OPEN_RIGHTS.contains(Rights::ADMIN));
+    }
+
+    #[test]
+    fn initial_stack_pointer_keeps_space_below_the_record() {
+        use process::{STACK_BOTTOM, STACK_TOP, stack_pointer};
+
+        let stack = STACK_TOP - STACK_BOTTOM;
+        for (bytes, expected) in [
+            (0, Some(STACK_TOP)),
+            (1, Some(STACK_TOP - 16)),
+            (373, Some(STACK_TOP - 384)),
+            (stack - 16, Some(STACK_BOTTOM + 16)),
+            (stack - 15, None),
+            (u64::MAX, None),
+        ] {
+            assert_eq!(stack_pointer(bytes), expected);
+        }
     }
 
     #[test]

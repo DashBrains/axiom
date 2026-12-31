@@ -2,8 +2,8 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
-use abi::memory::Permissions;
-use abi::process::{ExitStatus, Name, STACK_REGION, STACK_TOP};
+use abi::memory::{MapRequest, Permissions};
+use abi::process::{ExitStatus, Name, STACK_BOTTOM, STACK_REGION, STACK_TOP};
 use abi::start::{self, Kind, Role, StartRecord, USER_ROLE_BASE};
 use abi::{AxiomError, Handle, ObjectKind, Rights, fs, syscall, user, version};
 use alloc::vec;
@@ -15,7 +15,7 @@ use object_arena::ObjectId;
 use crate::arch::paging::UserAddress;
 use crate::arch::user::ThreadStart;
 use crate::memory::{self, Pages};
-use crate::objects::{self, ProcessState, address_space::CHANGE_GROUP};
+use crate::objects::{self, ObjectArena, ProcessState, address_space::CHANGE_GROUP};
 use crate::process::{
     self, GrantSource, NewProcess, ProgramImage, UserReturn, loader, usermode::UserContext,
 };
@@ -31,7 +31,7 @@ const RW: Rights = Rights::READ.union(Rights::WRITE);
 const SHARE: Rights = Rights::DUPLICATE.union(Rights::TRANSFER);
 const GUEST: &str = "delegate-spawn";
 const REPORT: &str = "delegate-report";
-const CALL_LIMIT: usize = 64;
+const CALL_LIMIT: usize = 128;
 
 #[derive(Clone, Copy)]
 enum Observe {
@@ -46,6 +46,8 @@ struct Watch {
     observe: Observe,
     calls: [u64; CALL_LIMIT],
     count: usize,
+    mapped_bytes: u64,
+    returned: bool,
     stopped: bool,
 }
 
@@ -55,27 +57,29 @@ pub(crate) fn after_call(number: u64, args: [u64; 6]) {
     let Some(caller) = scheduler::running_process() else {
         return;
     };
-    let (stop, observe) = {
+    let (stop, observe, mapped_bytes) = {
         let mut watch = WATCH.lock();
         let Some(watch) = watch.as_mut().filter(|watch| watch.creator == caller) else {
             return;
         };
-        if watch
-            .calls
-            .get(..watch.count)
-            .is_some_and(|calls| calls.contains(&syscall::THREAD_START))
+        let calls = watch.calls.get(..watch.count).expect("recorded calls");
+        if calls.contains(&syscall::THREAD_START) {
+            if number != syscall::YIELD || !matches!(watch.observe, Observe::Child(_)) {
+                return;
+            }
+            watch.returned = true;
+        } else if !matches!(watch.observe, Observe::Dropped { .. })
+            || number == syscall::PROCESS_INSTALL
         {
-            return;
+            *watch
+                .calls
+                .get_mut(watch.count)
+                .expect("room for the creator's calls") = number;
+            watch.count += 1;
         }
-
-        *watch
-            .calls
-            .get_mut(watch.count)
-            .expect("room for the creator's calls") = number;
-        let stop = matches!(watch.observe, Observe::EndAfter(index) if index == watch.count);
-        watch.count += 1;
+        let stop = matches!(watch.observe, Observe::EndAfter(index) if index + 1 == watch.count);
         watch.stopped |= stop;
-        (stop, watch.observe)
+        (stop, watch.observe, watch.mapped_bytes)
     };
 
     if stop {
@@ -83,29 +87,14 @@ pub(crate) fn after_call(number: u64, args: [u64; 6]) {
         return;
     }
     match (number, observe) {
+        (syscall::ADDRESS_SPACE_MAP, Observe::Child(_)) => check_stack_first(caller, args),
+        (syscall::THREAD_CREATE, Observe::Child(_)) => check_space_closed(caller, args),
         (syscall::THREAD_START, Observe::Child(handles)) => inspect_child(caller, args, handles),
+        (syscall::YIELD, Observe::Child(_)) => {
+            check_creator(caller, mapped_bytes, CallerHandles::Started)
+        }
         (syscall::YIELD, Observe::Dropped { handles, baseline }) => {
-            objects::with_objects(|arena, _| {
-                let creator = arena
-                    .get(caller)
-                    .expect("creator")
-                    .as_process()
-                    .expect("process");
-                assert_eq!(
-                    creator.handles.iter().count(),
-                    handles,
-                    "caller handles on return"
-                );
-                let space = process::address_space(arena, caller).expect("creator space");
-                assert_eq!(
-                    space
-                        .mappings()
-                        .region(user::WINDOW_START)
-                        .expect("window")
-                        .usage,
-                    Usage::Free
-                );
-            });
+            check_creator(caller, mapped_bytes, CallerHandles::AfterFailure(handles));
             assert_eq!(
                 super::counts().processes,
                 baseline,
@@ -114,6 +103,113 @@ pub(crate) fn after_call(number: u64, args: [u64; 6]) {
         }
         _ => {}
     }
+}
+
+enum CallerHandles {
+    Started,
+    AfterFailure(usize),
+}
+
+fn check_creator(caller: ObjectId, mapped_bytes: u64, expected: CallerHandles) {
+    objects::with_objects(|arena, _| {
+        let creator = arena
+            .get(caller)
+            .expect("creator")
+            .as_process()
+            .expect("process");
+        let handles = creator.handles.iter().map(|(access, _)| access.kind);
+        match expected {
+            CallerHandles::Started => {
+                let mut processes = 0;
+                let mut sources = 0;
+                for kind in handles {
+                    assert!(
+                        matches!(kind, ObjectKind::Process | ObjectKind::MemoryRegion),
+                        "caller handle on return: {kind:?}"
+                    );
+                    processes += usize::from(kind == ObjectKind::Process);
+                    sources += usize::from(kind == ObjectKind::MemoryRegion);
+                }
+                assert_eq!((processes, sources), (1, 1), "caller handles on return");
+            }
+            CallerHandles::AfterFailure(count) => {
+                assert_eq!(handles.count(), count, "caller handles on return")
+            }
+        }
+        let space = process::address_space(arena, caller).expect("creator space");
+        assert_eq!(
+            space.mappings().mapped_bytes(),
+            mapped_bytes,
+            "creator mappings on return"
+        );
+    });
+}
+
+fn check_stack_first(caller: ObjectId, args: [u64; 6]) {
+    let [target, request, ..] = args;
+    let handle = Handle::from_raw(u32::try_from(target).expect("address space handle"));
+    let target = objects::with_objects(|arena, _| {
+        let creator = arena
+            .get(caller)
+            .expect("creator")
+            .as_process()
+            .expect("process");
+        let (_, _, space) = creator.handles.resolve(handle).expect("space handle");
+        if Some(space) == creator.address_space {
+            return None;
+        }
+
+        let root = process::address_space(arena, caller)
+            .expect("creator space")
+            .root();
+        let target = arena
+            .get(space)
+            .expect("target space")
+            .as_address_space()
+            .expect("address space");
+        let stack = target
+            .mappings()
+            .region(STACK_BOTTOM)
+            .expect("stack region")
+            .usage;
+        Some((root, stack))
+    });
+    let Some((root, stack)) = target else {
+        return;
+    };
+    let mut bytes = [0; MapRequest::SIZE];
+    memory::read_user(
+        UserAddress {
+            root,
+            virt: request,
+        },
+        &mut bytes,
+    )
+    .expect("map request");
+    if MapRequest::decode(&bytes).address == 0 {
+        assert!(
+            matches!(stack, Usage::Mapped(_)),
+            "the stack is mapped before placing the separate record"
+        );
+    }
+}
+
+fn check_space_closed(caller: ObjectId, args: [u64; 6]) {
+    let [target, ..] = args;
+    let handle = Handle::from_raw(u32::try_from(target).expect("process handle"));
+    objects::with_objects(|arena, _| {
+        let creator = arena
+            .get(caller)
+            .expect("creator")
+            .as_process()
+            .expect("process");
+        let (_, _, target) = creator.handles.resolve(handle).expect("child handle");
+        let space = process::address_space_id(arena, target).expect("child space id");
+        assert!(
+            creator.handles.iter().all(|(_, object)| object != space),
+            "child space handle at thread creation"
+        );
+    });
 }
 
 /// The fixture's source image is in a large object for this row. A validated
@@ -152,6 +248,7 @@ pub(super) fn run() {
     let mut probe = Probe::new(image, b"load", Observe::Child(3));
     probe.expect_reply();
     let trace = probe.finish(UserReturn::Exited(42));
+    check_install_order(&trace);
     c.pass("a creator with three handles and no files starts a child with exactly its grants");
     c.check("the first run returns all resources")
         .equals(resources(), initial.clone());
@@ -164,6 +261,7 @@ pub(super) fn run() {
     let mut probe = Probe::new(image, b"batch", Observe::Child(10));
     probe.expect_reply();
     let batch = probe.finish(UserReturn::Exited(42));
+    check_install_order(&batch);
     let installs = batch
         .calls
         .iter()
@@ -172,12 +270,25 @@ pub(super) fn run() {
     assert_eq!(installs.count(), 2);
     c.pass("two install batches and a full size record reach the child in order");
 
-    for (mode, code, handles) in [(b"drop".as_slice(), 43, 2), (b"bad-batch", 44, 0)] {
+    let mut probe = Probe::new(image, b"capacity", Observe::Child(objects::PROCESS_HANDLES));
+    probe.expect_reply();
+    check_install_order(&probe.finish(UserReturn::Exited(42)));
+    c.pass("the kernel accepts a full child table");
+
+    for (mode, code, handles, commits) in [
+        (b"drop".as_slice(), 43, 2, 0),
+        (b"zero-owner", 44, 0, 0),
+        (b"lent-batch", 44, 0, 0),
+        (b"thread-pressure", 44, 0, 0),
+        (b"denied-batch", 44, 0, 1),
+        (b"over-capacity", 44, 0, 32),
+    ] {
         let inspect = Observe::Dropped {
             handles,
             baseline: initial.0.processes + 2,
         };
-        Probe::new(image, mode, inspect).finish(UserReturn::Exited(code));
+        let watch = Probe::new(image, mode, inspect).finish(UserReturn::Exited(code));
+        assert_eq!(watch.count, commits, "committed batches in {mode:?}");
         c.check(core::str::from_utf8(mode).expect("case name"))
             .equals(resources(), initial.clone());
     }
@@ -248,6 +359,33 @@ pub(super) fn run() {
     c.finish();
 }
 
+fn check_install_order(watch: &Watch) {
+    assert!(
+        watch.returned,
+        "creator observed after the builder returned"
+    );
+    let calls = watch.calls.get(..watch.count).expect("calls");
+    let (before, after) = calls.split_at(
+        calls
+            .iter()
+            .position(|&call| call == syscall::PROCESS_INSTALL)
+            .expect("first install"),
+    );
+    assert!(before.contains(&syscall::THREAD_CREATE));
+    for call in [
+        syscall::THREAD_CREATE,
+        syscall::MEMORY_CREATE,
+        syscall::ADDRESS_SPACE_MAP,
+        syscall::ADDRESS_SPACE_RESERVE,
+        syscall::ADDRESS_SPACE_SELF,
+    ] {
+        assert!(
+            !after.contains(&call),
+            "setup call {call} followed the first install"
+        );
+    }
+}
+
 fn archive_object(name: &str, pages: u64) -> Handle {
     let bytes = loader::boot_program(name).expect("the image in the archive");
     let length = (bytes.len() as u64 + 8).div_ceil(PAGE).max(pages);
@@ -297,11 +435,19 @@ impl Probe {
         let creator = UserContext::from_process(creator);
         objects::close_kernel_handle(data).expect("close setup handle");
         let caller = process::object_id(creator.handle()).expect("creator id");
+        let mapped_bytes = objects::with_objects(|arena, _| {
+            process::address_space(arena, caller)
+                .expect("creator space")
+                .mappings()
+                .mapped_bytes()
+        });
         *WATCH.lock() = Some(Watch {
             creator: caller,
             observe,
             calls: [0; CALL_LIMIT],
             count: 0,
+            mapped_bytes,
+            returned: false,
             stopped: false,
         });
         process::start(creator.handle()).expect("start creator");
@@ -442,12 +588,20 @@ fn inspect_child(creator: ObjectId, args: [u64; 6], expected_handles: usize) {
             .handles
             .get(thread, Access::new(ObjectKind::Thread, Rights::ADMIN))
             .expect("thread id");
-        let child = arena
+        let thread = arena
             .get(thread)
             .expect("thread")
             .as_thread()
-            .expect("thread")
-            .process;
+            .expect("thread");
+        let child = thread.process;
+        let name = Name::new("delegate-child").expect("name");
+        let process = arena
+            .get(child)
+            .expect("child")
+            .as_process()
+            .expect("process");
+        assert_eq!(process.name, name, "child name");
+        assert_eq!(thread.name, name, "first thread name");
         let space = process::address_space(arena, child).expect("child space");
         assert_eq!(
             space
@@ -474,7 +628,7 @@ fn inspect_child(creator: ObjectId, args: [u64; 6], expected_handles: usize) {
     let entry = ThreadStart::decode(&entry);
     let [library, record] = entry.args;
     assert_eq!((entry.thread_pointer, library, entry.stack % 16), (0, 0, 0));
-    inspect_record(
+    let length = inspect_record(
         child,
         UserAddress {
             root: child_root,
@@ -482,10 +636,10 @@ fn inspect_child(creator: ObjectId, args: [u64; 6], expected_handles: usize) {
         },
         expected_handles,
     );
-    check_layout(child_root, entry);
+    check_layout(child, child_root, (entry, length));
 }
 
-fn inspect_record(child: ObjectId, address: UserAddress, count: usize) {
+fn inspect_record(child: ObjectId, address: UserAddress, count: usize) -> usize {
     let mut header = [0; start::HEADER_SIZE];
     memory::read_user(address, &mut header).expect("record header");
     let length = start::block_length(&header).expect("record length");
@@ -493,7 +647,7 @@ fn inspect_record(child: ObjectId, address: UserAddress, count: usize) {
     memory::read_user(address, &mut bytes).expect("record");
     let record = StartRecord::parse(&bytes).expect("valid start record");
     assert!(record.kinds().eq([Kind::HANDLES, Kind::ARGUMENTS]));
-    if count > 8 {
+    if count == 10 {
         assert_eq!(length, start::MAX_LENGTH);
         let mut args = record.arguments();
         assert_eq!(args.next(), Some(b"child".as_slice()));
@@ -533,40 +687,41 @@ fn inspect_record(child: ObjectId, address: UserAddress, count: usize) {
             assert_eq!((actual_kind, actual_rights), (kind, rights));
         }
     });
+    length
 }
 
-fn check_layout(root: u64, entry: ThreadStart) {
+fn check_layout(child: ObjectId, root: u64, (entry, length): (ThreadStart, usize)) {
     let image = loader::boot_program(GUEST).expect("image");
     let plan = elf_check::validate(image, &loader::policy()).expect("kernel load plan");
     assert_eq!(entry.entry, plan.entry);
     assert!(memory::user_access(root, STACK_REGION.0).is_none());
-    let page_size = usize::try_from(PAGE).expect("page size");
-    for address in (STACK_REGION.0 + PAGE..STACK_TOP).step_by(page_size) {
-        let access = memory::user_access(root, address).expect("stack mapped");
-        assert!(access.writable && !access.executable);
-    }
-    if entry.stack == STACK_TOP {
-        let access =
-            memory::user_access(root, entry.args.into_iter().last().expect("record address"))
-                .expect("record mapped");
-        assert!(
-            !access.writable && !access.executable,
-            "separate record is read-only"
+    let [_, record] = entry.args;
+    objects::with_objects(|arena, _| {
+        let space = process::address_space(arena, child).expect("child space");
+        let table = space.mappings();
+        check_mapping(
+            arena,
+            table,
+            (STACK_BOTTOM..STACK_TOP, Permissions::READ_WRITE),
         );
+        if entry.stack == STACK_TOP {
+            let size = (length as u64).next_multiple_of(PAGE);
+            check_mapping(arena, table, (record..record + size, Permissions::READ));
+        }
+        for segment in plan.segments() {
+            let (first, end) = segment.pages();
+            check_mapping(arena, table, (first..end, segment.permissions.mapping()));
+        }
+    });
+
+    check_pages(root, STACK_BOTTOM..STACK_TOP, Permissions::READ_WRITE);
+    if entry.stack == STACK_TOP {
+        let size = (length as u64).next_multiple_of(PAGE);
+        check_pages(root, record..record + size, Permissions::READ);
     }
     for segment in plan.segments() {
         let (first, end) = segment.pages();
-        let expected = segment.permissions.mapping();
-        for address in (first..end).step_by(page_size) {
-            let access = memory::user_access(root, address).expect("segment page mapped");
-            assert_eq!(
-                (access.writable, access.executable),
-                (
-                    expected.contains(Permissions::WRITE),
-                    expected.contains(Permissions::EXECUTE)
-                ),
-            );
-        }
+        check_pages(root, first..end, segment.permissions.mapping());
         let mut bytes = vec![0xff; usize::try_from(end - first).expect("segment size")];
         memory::read_user(UserAddress { root, virt: first }, &mut bytes).expect("segment contents");
         let left = usize::try_from(segment.vaddr - first).expect("segment start");
@@ -575,5 +730,50 @@ fn check_layout(root: u64, entry: ThreadStart) {
         let (contents, tail) = contents.split_at(file.len());
         assert_eq!(contents, file);
         assert!(prefix.iter().chain(tail).all(|&byte| byte == 0));
+    }
+}
+
+fn check_mapping(
+    arena: &ObjectArena,
+    table: &mapping_table::MappingTable<ObjectId>,
+    (range, expected): (core::ops::Range<u64>, Permissions),
+) {
+    let region = table.region(range.start).expect("mapped region");
+    assert_eq!(
+        region.span,
+        mapping_table::Span::new(range.start, range.end - range.start).expect("range"),
+        "whole mapped range at {:#x}",
+        range.start
+    );
+    let Usage::Mapped(mapping) = region.usage else {
+        panic!("missing child mapping at {:#x}", range.start);
+    };
+    assert_eq!(mapping.offset, 0);
+    assert_eq!(mapping.permissions, expected);
+    assert_eq!(
+        mapping.maximum, expected,
+        "maximum mapping permissions at {:#x}",
+        range.start
+    );
+    assert_eq!(
+        arena.references(mapping.object),
+        Ok(1),
+        "private child mapping at {:#x}",
+        range.start
+    );
+}
+
+fn check_pages(root: u64, range: core::ops::Range<u64>, expected: Permissions) {
+    let page_size = usize::try_from(PAGE).expect("page size");
+    for address in range.step_by(page_size) {
+        let access = memory::user_access(root, address).expect("mapped page");
+        assert_eq!(
+            (access.writable, access.executable),
+            (
+                expected.contains(Permissions::WRITE),
+                expected.contains(Permissions::EXECUTE)
+            ),
+            "hardware access at {address:#x}",
+        );
     }
 }

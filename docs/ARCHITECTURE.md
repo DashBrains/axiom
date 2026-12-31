@@ -233,8 +233,8 @@ mutex, and callers check their predicate again after every return.
 
 **A new program** finds its handles and its arguments in a start record, with the
 record's address in `rsi`. The kernel and the builder use `abi::start` to write it.
-`spawn` and the builder put records up to the `spawn` limit at the top of the
-stack. The builder puts larger records in a read-only mapping. `runtime/native`
+`spawn` puts its record at the top of the stack. The builder puts records
+of up to 384 bytes there and uses a read-only mapping for larger records. `runtime/native`
 reads the record before calling the program's main function. ABI 1.16 adds this. A program of version 1.0 finds them in its registers instead. Programs of 1.1 to 1.15 did so too,
 and this kernel refuses them. The version in its note decides, for `spawn`, for the
 services, and for the shell. [What a program finds at its

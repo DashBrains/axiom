@@ -8,6 +8,7 @@
     reason = "the fixture reads its private mapping of the archive bytes"
 )]
 
+use core::ptr;
 use process_builder::{Builder, Error, Grant, Image, Options};
 use user_runtime::abi::memory::{MapRequest, Permissions};
 use user_runtime::abi::process::{ExitStatus, Name};
@@ -24,6 +25,8 @@ user_runtime::main!(run);
 const READ: Rights = Rights::READ;
 const WRITE: Rights = Rights::WRITE;
 const RW: Rights = READ.union(WRITE);
+const SHARE: Rights = RW.union(Rights::DUPLICATE).union(Rights::TRANSFER);
+const TABLE_SLOTS: usize = 256;
 // These arguments fill a 64 KiB record with ten handle entries.
 const BIG_ARGS: &[&[u8]] = &[b"child", &[b'z'; 65_313]];
 
@@ -33,7 +36,15 @@ fn run(start: &Start) -> u64 {
         b"report" => report(start),
         mode => creator(start, mode),
     };
-    if matches!(start.arg_bytes(), b"drop" | b"bad-batch") {
+    if matches!(
+        start.arg_bytes(),
+        b"drop"
+            | b"zero-owner"
+            | b"denied-batch"
+            | b"lent-batch"
+            | b"thread-pressure"
+            | b"over-capacity"
+    ) {
         user_runtime::yield_now();
     }
     match result {
@@ -115,63 +126,175 @@ fn creator(start: &Start, mode: &[u8]) -> Result<u64, AxiomError> {
 
     let mut channel = owner(start, 1)?;
     let memory = owner(start, 2)?;
-    let process = if matches!(mode, b"batch" | b"bad-batch") {
-        let share = READ | WRITE | Rights::DUPLICATE | Rights::TRANSFER;
-        let write = memory.duplicate(share)?;
-        let copies = [
-            memory.duplicate(share)?,
-            memory.duplicate(share)?,
-            memory.duplicate(share)?,
-            memory.duplicate(share)?,
-            memory.duplicate(share)?,
-            memory.duplicate(share)?,
-            memory.duplicate(share)?,
-        ];
-        let [a, b, c, d, e, f, g] = &copies;
-        let stale = OwnedHandle::adopt(Handle::from_raw(0));
-        let extra = if mode == b"bad-batch" { &stale } else { f };
-        let extra_grant = |source| Grant {
-            transfer: MessageTransfer::Copy(source, READ),
-            role: Role::from_raw(USER_ROLE_BASE),
-            argument: 7,
-        };
-        let result = builder.start(
-            &mut [
-                grant(MessageTransfer::Move(&mut channel, RW), 0),
-                grant(MessageTransfer::Copy(&memory, READ), 1),
-                grant(MessageTransfer::Copy(&write, WRITE), 2),
-                extra_grant(a),
-                extra_grant(b),
-                extra_grant(c),
-                extra_grant(d),
-                extra_grant(e),
-                extra_grant(extra),
-                extra_grant(g),
-            ],
-            BIG_ARGS,
-        );
-        if mode == b"bad-batch" {
-            if !matches!(result, Err(Error::Kernel(AxiomError::InvalidHandle)))
-                || channel.as_handle().is_ok()
-            {
-                return Err(AxiomError::InvalidArgument);
+    let process = match mode {
+        b"batch" | b"zero-owner" | b"denied-batch" | b"lent-batch" => {
+            let result = batched(builder, (&mut channel, &memory), mode);
+            let failure = match mode {
+                b"zero-owner" => Some((AxiomError::InvalidHandle, SourceAfterFailure::Kept)),
+                b"denied-batch" => Some((AxiomError::AccessDenied, SourceAfterFailure::Moved)),
+                b"lent-batch" => Some((AxiomError::Unsupported, SourceAfterFailure::Kept)),
+                _ => None,
+            };
+            if let Some((error, owned)) = failure {
+                return refused(result, &channel, (error, owned));
             }
-            return Ok(44);
+            result
         }
-        result
-    } else {
-        builder.start(
+        b"thread-pressure" => {
+            let mut slots: [Option<OwnedHandle>; TABLE_SLOTS] = core::array::from_fn(|_| None);
+            let mut last = None;
+            for slot in &mut slots {
+                match memory.duplicate(READ) {
+                    Ok(handle) => {
+                        *slot = Some(handle);
+                        last = Some(slot);
+                    }
+                    Err(AxiomError::OutOfMemory) => break,
+                    Err(error) => return Err(error),
+                }
+            }
+            // Leave enough room for the stack and the temporary address-space
+            // handle, then let the kernel refuse the first thread handle.
+            drop(last.and_then(Option::take));
+            let result = builder.start(
+                &mut [grant(MessageTransfer::Move(&mut channel, RW), 0)],
+                &[b"child"],
+            );
+            return refused(
+                result,
+                &channel,
+                (AxiomError::OutOfMemory, SourceAfterFailure::Kept),
+            );
+        }
+        b"capacity" | b"over-capacity" => {
+            let count = if mode == b"capacity" {
+                TABLE_SLOTS
+            } else {
+                TABLE_SLOTS + 1
+            };
+            let result = capacity(builder, (&mut channel, &memory), count);
+            if mode == b"over-capacity" {
+                return refused(
+                    result,
+                    &channel,
+                    (AxiomError::OutOfMemory, SourceAfterFailure::Moved),
+                );
+            }
+            result
+        }
+        _ => builder.start(
             &mut [
                 grant(MessageTransfer::Move(&mut channel, RW), 0),
                 grant(MessageTransfer::Copy(&memory, READ), 1),
                 grant(MessageTransfer::Copy(&memory, WRITE), 2),
             ],
             &[b"child"],
-        )
+        ),
     }
     .map_err(builder_error)?;
 
+    if matches!(mode, b"load" | b"batch" | b"capacity") {
+        user_runtime::yield_now();
+    }
     wait_code(&process)
+}
+
+enum SourceAfterFailure {
+    Kept,
+    Moved,
+}
+
+fn refused(
+    result: Result<OwnedHandle, Error>,
+    source: &OwnedHandle,
+    (expected, ownership): (AxiomError, SourceAfterFailure),
+) -> Result<u64, AxiomError> {
+    let keeps_source = matches!(ownership, SourceAfterFailure::Kept);
+    match result {
+        Err(Error::Kernel(error))
+            if (error, source.as_handle().is_ok()) == (expected, keeps_source) =>
+        {
+            Ok(44)
+        }
+        Ok(_) => Err(AxiomError::InvalidArgument),
+        Err(error) => Err(builder_error(error)),
+    }
+}
+
+fn batched(
+    builder: Builder,
+    (channel, memory): (&mut OwnedHandle, &OwnedHandle),
+    mode: &[u8],
+) -> Result<OwnedHandle, Error> {
+    let write = memory.duplicate(SHARE)?;
+    let [a, b, c, d, e, f, g] = [
+        memory.duplicate(SHARE)?,
+        memory.duplicate(SHARE)?,
+        memory.duplicate(SHARE)?,
+        memory.duplicate(SHARE)?,
+        memory.duplicate(SHARE)?,
+        memory.duplicate(SHARE)?,
+        memory.duplicate(SHARE)?,
+    ];
+    let zero = OwnedHandle::adopt(Handle::from_raw(0));
+    let ninth = match mode {
+        b"zero-owner" => MessageTransfer::Copy(&zero, READ),
+        b"denied-batch" => MessageTransfer::Copy(&f, Rights::EXECUTE),
+        b"lent-batch" => MessageTransfer::CopyLent(&f, READ),
+        _ => MessageTransfer::Copy(&f, READ),
+    };
+    builder.start(
+        &mut [
+            grant(MessageTransfer::Move(channel, RW), 0),
+            grant(MessageTransfer::Copy(memory, READ), 1),
+            grant(MessageTransfer::Copy(&write, WRITE), 2),
+            extra_grant(MessageTransfer::Copy(&a, READ)),
+            extra_grant(MessageTransfer::Copy(&b, READ)),
+            extra_grant(MessageTransfer::Copy(&c, READ)),
+            extra_grant(MessageTransfer::Copy(&d, READ)),
+            extra_grant(MessageTransfer::Copy(&e, READ)),
+            extra_grant(ninth),
+            extra_grant(MessageTransfer::Copy(&g, READ)),
+        ],
+        BIG_ARGS,
+    )
+}
+
+fn capacity(
+    builder: Builder,
+    (channel, memory): (&mut OwnedHandle, &OwnedHandle),
+    count: usize,
+) -> Result<OwnedHandle, Error> {
+    let copies = [
+        memory.duplicate(SHARE)?,
+        memory.duplicate(SHARE)?,
+        memory.duplicate(SHARE)?,
+        memory.duplicate(SHARE)?,
+        memory.duplicate(SHARE)?,
+        memory.duplicate(SHARE)?,
+        memory.duplicate(SHARE)?,
+        memory.duplicate(SHARE)?,
+    ];
+    let mut cycle = copies.iter().cycle();
+    let mut grants: [Grant<'_>; TABLE_SLOTS + 1] = core::array::from_fn(|_| {
+        extra_grant(MessageTransfer::Copy(cycle.next().unwrap_or(memory), READ))
+    });
+    let [first, second, third, ..] = &mut grants;
+    *first = grant(MessageTransfer::Move(channel, RW), 0);
+    *second = grant(MessageTransfer::Copy(memory, READ), 1);
+    *third = grant(MessageTransfer::Copy(memory, WRITE), 2);
+    builder.start(
+        grants.get_mut(..count).ok_or(AxiomError::InvalidArgument)?,
+        &[b"child"],
+    )
+}
+
+fn extra_grant(transfer: MessageTransfer<'_>) -> Grant<'_> {
+    Grant {
+        transfer,
+        role: Role::from_raw(USER_ROLE_BASE),
+        argument: 7,
+    }
 }
 
 fn grant(transfer: MessageTransfer<'_>, place: u32) -> Grant<'_> {
@@ -195,9 +318,11 @@ fn from_archive(start: &Start, options: Options) -> Result<Builder, AxiomError> 
         ..MapRequest::default()
     })?;
     let length = usize::try_from(size).map_err(|_| AxiomError::InvalidArgument)?;
+    let exposed = usize::try_from(address).map_err(|_| AxiomError::InvalidArgument)?;
     // SAFETY: The object contains the kernel's archive copy. The creator
     // has a read-only mapping and no program holds a writable mapping.
-    let bytes = unsafe { core::slice::from_raw_parts(address as *const u8, length) };
+    let bytes =
+        unsafe { core::slice::from_raw_parts(ptr::with_exposed_provenance(exposed), length) };
     let builder = prepare(bytes, options);
     // SAFETY: prepare does not retain any reference to the source image.
     unsafe { space.unmap(address, size, Afterward::Free) }?;

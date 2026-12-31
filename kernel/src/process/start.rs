@@ -4,13 +4,21 @@
 //! The version in the program's note decides the form. A program of version 1.0 keeps
 //! its registers. Every later one gets a start record.
 
-use abi::process::MAX_GRANTS;
+use abi::process::{MAX_ARGS, MAX_GRANTS};
 use abi::start::{self, HandleEntry, StartError};
 use abi::version::{self, Version};
 use abi::{AxiomError, Handle};
 
 use crate::arch::paging::UserAddress;
 use crate::memory;
+
+/// Largest record that `spawn` writes, including both item headers and one string.
+const RECORD_BYTES: usize = start::HEADER_SIZE
+    + 2 * start::ITEM_SIZE
+    + MAX_GRANTS * start::HANDLE_ENTRY_SIZE
+    + size_of::<u32>()
+    + MAX_ARGS
+    + 1;
 
 /// The version of a new program, and its argument bytes.
 #[derive(Clone, Copy)]
@@ -73,7 +81,7 @@ fn write_record(at: UserAddress, handles: &[Handle], args: &[u8]) -> Result<(), 
         *entry = HandleEntry::grant(handle, place);
     }
 
-    let mut block = [0; start::MAX_SPAWN_LENGTH];
+    let mut block = [0; RECORD_BYTES];
     let length = with_arguments(args, |arguments| {
         start::write(entries, arguments, &mut block)
     })

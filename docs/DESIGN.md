@@ -849,8 +849,10 @@ keep the empty object alive, and its operations return `NotFound` after argument
 validation. Production launches use `spawn`. The `process-builder` library
 validates an ELF image before creating a process, then fills each segment through
 a private writable mapping. It removes that mapping before mapping the segment
-in the child. At start it installs grants in batches, writes their target values
-and the arguments into the start record, and starts the first thread. The builder
+in the child. At start it checks grant owners, maps the stack and record, and
+creates the stopped first thread. It writes the record's roles and arguments
+and fills its handle values as each install batch commits. It removes its
+writable alias before starting the first thread. The builder
 ends a stopped process on failure or drop. Each committed move belongs to the
 child, including if a later batch fails. Archived ABI 1.0 images still start
 through `spawn`.

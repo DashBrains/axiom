@@ -1,5 +1,5 @@
-use abi::process::{HANDLE_SLOTS, STACK_TOP, stack_pointer};
-use abi::start::{self, Role};
+use abi::process::{STACK_TOP, stack_pointer};
+use abi::start;
 use abi::{AxiomError, user};
 
 use crate::Error;
@@ -19,18 +19,14 @@ impl RecordPlacement {
     }
 }
 
-pub(crate) fn start_layout(
-    roles: impl ExactSizeIterator<Item = (Role, u32)>,
-    arguments: &[&[u8]],
-) -> Result<RecordPlacement, Error> {
-    let handles = roles.len();
-    let length = start::encoded_len(handles, arguments)?;
-    start::check_roles(roles)?;
-    if handles > HANDLE_SLOTS {
-        return Err(AxiomError::OutOfMemory.into());
-    }
+/// Keep small records within 384 bytes of the top of the stack. This covers
+/// ordinary launches while keeping the full stack available for larger records.
+const STACK_RECORD_BYTES: usize = 384;
 
-    let placement = if length <= start::MAX_SPAWN_LENGTH {
+pub(crate) fn start_layout(handles: usize, arguments: &[&[u8]]) -> Result<RecordPlacement, Error> {
+    let length = start::encoded_len(handles, arguments)?;
+
+    let placement = if length <= STACK_RECORD_BYTES {
         RecordPlacement::Stack {
             pointer: stack_pointer(length as u64).ok_or(AxiomError::InvalidArgument)?,
         }

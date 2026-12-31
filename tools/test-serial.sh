@@ -1800,7 +1800,7 @@ check_case() {
                 last-close) stop_checks=22 ;;
                 delegate-end) stop_checks=193 ;;
                 delegate-negative) stop_checks=160 ;;
-                delegate-spawn) stop_checks=11 ;;
+                delegate-spawn) stop_checks=16 ;;
                 limits) stop_checks=41 ;;
                 fault-wait) stop_checks=31 ;;
                 threads) stop_checks=159 ;;

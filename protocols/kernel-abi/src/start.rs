@@ -53,13 +53,6 @@ pub const USER_ROLE_BASE: u32 = 0x1000;
 
 /// Per-argument framing: 4-byte little-endian length plus 1 trailing zero byte.
 const ARGUMENT_OVERHEAD: usize = size_of::<u32>() + 1;
-/// Longest record that `spawn` places at the top of its stack.
-pub const MAX_SPAWN_LENGTH: usize = HEADER_SIZE
-    + 2 * ITEM_SIZE
-    + MAX_GRANTS * HANDLE_ENTRY_SIZE
-    + ARGUMENT_OVERHEAD
-    + crate::process::MAX_ARGS;
-
 const _: () = {
     assert!(HEADER_SIZE.is_multiple_of(ALIGNMENT));
     assert!(ITEM_SIZE.is_multiple_of(ALIGNMENT));
@@ -471,7 +464,13 @@ pub fn write(
     arguments: &[&[u8]],
     out: &mut [u8],
 ) -> Result<usize, StartError> {
-    let written = write_block(handles, arguments, out);
+    let handles = handles.iter().copied().map(|entry| {
+        if entry.handle == 0 {
+            return Err(StartError::ZeroHandle);
+        }
+        Ok(entry)
+    });
+    let written = write_block(handles, arguments, out).map(|(length, _)| length);
     if written.is_err() {
         out.iter_mut().take(HEADER_SIZE).for_each(|byte| *byte = 0);
     }
@@ -479,18 +478,46 @@ pub fn write(
     written
 }
 
-fn write_block(
-    handles: &[HandleEntry],
+/// Encodes a record before its handles are assigned. The returned slots
+/// accept one little-endian handle value each, in the order of `roles`.
+/// The record can be read after all slots contain nonzero values.
+///
+/// # Errors
+///
+/// Returns the same size and role errors as [`write`].
+pub fn prepare<'a>(
+    roles: impl ExactSizeIterator<Item = (Role, u32)>,
     arguments: &[&[u8]],
-    out: &mut [u8],
-) -> Result<usize, StartError> {
-    let length = encoded_len(handles.len(), arguments)?;
-    let items = usize::from(!handles.is_empty()) + usize::from(!arguments.is_empty());
+    out: &'a mut [u8],
+) -> Result<HandleValues<'a>, StartError> {
+    let entries = roles.map(|(role, argument)| Ok(HandleEntry::from_raw(0, role, argument)));
+    let (_, handles) = write_block(entries, arguments, out)?;
+    Ok(HandleValues(handles.iter_mut()))
+}
+
+/// Handle values to fill in a record created by [`prepare`].
+pub struct HandleValues<'a>(slice::IterMut<'a, [u8; HANDLE_ENTRY_SIZE]>);
+
+impl<'a> Iterator for HandleValues<'a> {
+    type Item = &'a mut [u8; 8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()?.first_chunk_mut()
+    }
+}
+
+fn write_block<'a>(
+    handles: impl ExactSizeIterator<Item = Result<HandleEntry, StartError>>,
+    arguments: &[&[u8]],
+    out: &'a mut [u8],
+) -> Result<(usize, &'a mut [[u8; HANDLE_ENTRY_SIZE]]), StartError> {
+    let count = handles.len();
+    let length = encoded_len(count, arguments)?;
+    let items = usize::from(count != 0) + usize::from(!arguments.is_empty());
     let handles_at = HEADER_SIZE + items * ITEM_SIZE;
     // Header, item list, and handle entries are all multiples of ALIGNMENT, so
     // the arguments item starts immediately after handles with no gap bytes.
-    let handles_size = handles
-        .len()
+    let handles_size = count
         .checked_mul(HANDLE_ENTRY_SIZE)
         .ok_or(StartError::LengthTooLarge)?;
     let arguments_at = handles_at
@@ -499,12 +526,12 @@ fn write_block(
     let mut rest = out.get_mut(..length).ok_or(StartError::BufferTooSmall)?;
 
     put_words(&mut rest, [FORMAT, to_word(length)?, to_word(items)?, 0])?;
-    if !handles.is_empty() {
+    if count != 0 {
         put_words(
             &mut rest,
             [
                 Kind::HANDLES.to_raw(),
-                to_word(handles.len())?,
+                to_word(count)?,
                 to_word(handles_at)?,
                 to_word(handles_size)?,
             ],
@@ -525,10 +552,15 @@ fn write_block(
         )?;
     }
 
+    let (payload, mut rest) = rest
+        .split_at_mut_checked(handles_size)
+        .ok_or(StartError::BufferTooSmall)?;
+    let (slots, _) = payload.as_chunks_mut::<HANDLE_ENTRY_SIZE>();
     let mut seen = SeenRoles::default();
-    for &entry in handles {
-        validate_handle_entry(entry, &mut seen)?;
-        put(&mut rest, &encode_handle_entry(entry))?;
+    for (slot, entry) in slots.iter_mut().zip(handles) {
+        let entry = entry?;
+        seen.add(entry.role, entry.argument)?;
+        *slot = encode_handle_entry(entry);
     }
     for argument in arguments {
         put(&mut rest, &to_word(argument.len())?.to_le_bytes())?;
@@ -539,7 +571,7 @@ fn write_block(
         return Err(StartError::LengthNotExact);
     }
 
-    Ok(length)
+    Ok((length, slots))
 }
 
 fn put_words(rest: &mut &mut [u8], words: [u32; 4]) -> Result<(), StartError> {
@@ -916,6 +948,55 @@ mod tests {
             Ok(fixture.len())
         );
         assert_eq!(out, fixture);
+    }
+
+    #[test]
+    fn role_checks_accept_only_unique_known_roles_and_grant_places() {
+        use StartError::{DuplicateRole, InvalidRoleArgument};
+
+        for role in [Role::CONTROL, Role::DIRECTORY, Role::DOMAIN] {
+            assert_eq!(check_roles([(role, 0)]), Ok(()));
+            assert_eq!(check_roles([(role, 1)]), Err(InvalidRoleArgument));
+            assert_eq!(check_roles([(role, 0); 2]), Err(DuplicateRole));
+        }
+        assert_eq!(
+            check_roles((0..4).map(|place| (Role::GRANT, place))),
+            Ok(())
+        );
+        assert_eq!(check_roles([(Role::GRANT, 4)]), Err(InvalidRoleArgument));
+        assert_eq!(check_roles([(Role::GRANT, 3); 2]), Err(DuplicateRole));
+        assert_eq!(
+            check_roles([(Role::from_raw(USER_ROLE_BASE), u32::MAX); 2]),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn filling_prepared_handle_values_yields_the_same_wire_record() {
+        let entries = [
+            HandleEntry::from_raw(0x1_2345_6789, Role::CONTROL, 0),
+            HandleEntry::from_raw(17, Role::GRANT, 3),
+        ];
+        let roles = || entries.iter().map(|entry| (entry.role, entry.argument));
+        let mut prepared = [0xa5; 128];
+        let mut written = prepared;
+        let args: &[&[u8]] = &[b"", b"a\0b"];
+        let length = write(&entries, args, &mut written).unwrap();
+        let slots = prepare(roles(), args, &mut prepared).unwrap();
+        let mut count = 0;
+        for (slot, entry) in slots.zip(entries) {
+            *slot = entry.handle.to_le_bytes();
+            count += 1;
+        }
+        assert_eq!(count, entries.len());
+        assert_eq!(prepared, written);
+        assert_eq!(
+            StartRecord::parse(&prepared[..length])
+                .unwrap()
+                .handles()
+                .collect::<Vec<_>>(),
+            entries
+        );
     }
 
     #[test]

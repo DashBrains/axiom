@@ -38,6 +38,12 @@ impl From<AxiomError> for Error {
     }
 }
 
+impl From<ElfError> for Error {
+    fn from(error: ElfError) -> Self {
+        Self::Image(error)
+    }
+}
+
 impl From<StartError> for Error {
     fn from(error: StartError) -> Self {
         Self::Record(error)
@@ -59,6 +65,10 @@ impl core::error::Error for Error {}
 
 /// An image accepted under the kernel's loading policy and ready to map.
 pub struct Image<'a> {
+    #[cfg_attr(
+        not(any(test, all(target_arch = "x86_64", target_os = "none"))),
+        expect(dead_code, reason = "mapping runs on Axiom")
+    )]
     bytes: &'a [u8],
     plan: LoadPlan,
     version: Version,
@@ -73,10 +83,9 @@ impl<'a> Image<'a> {
     /// validation error. [`Error::LegacyImage`] for an accepted 1.0 image.
     pub fn new(bytes: &'a [u8]) -> Result<Self, Error> {
         if bytes.len() as u64 > MAX_PROGRAM_BYTES {
-            return Err(Error::Image(ElfError::TooLarge));
+            return Err(ElfError::TooLarge.into());
         }
-        let plan =
-            elf_check::validate(bytes, &elf_check::program_policy()).map_err(Error::Image)?;
+        let plan = elf_check::validate(bytes, &elf_check::program_policy())?;
         let version = plan.abi_note.unwrap_or(version::LEGACY);
         if version == version::LEGACY {
             return Err(Error::LegacyImage);
@@ -87,11 +96,6 @@ impl<'a> Image<'a> {
             plan,
             version,
         })
-    }
-
-    /// The validated source image.
-    pub const fn bytes(&self) -> &'a [u8] {
-        self.bytes
     }
 
     /// The validated entry point and segments.

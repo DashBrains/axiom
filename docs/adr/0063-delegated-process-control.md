@@ -13,7 +13,7 @@ The end of a process becomes visible when its handles and its memory are gone.
 | Part | State |
 | --- | --- |
 | The [states](#states) and [the end of a process](#the-end-of-a-process) for the processes that exist today, with the two changes for 1.0 programs | Decided here and built. No call and no record changes, so the version stays 1.11. |
-| The start record | Decided here and built, since version 1.16. The kernel writes it for each program of a later version than 1.0 that it starts. The runtime reads it, and offers the grants and the first argument. Only the kernel writes one so far, and nothing uses the roles 1 to 3 yet. |
+| The start record | Decided here and built, since version 1.16. The kernel writes it for each program of a later version than 1.0 that it starts. The runtime reads it, and offers the grants and the first argument. The kernel and the process builder both write start records. |
 | An ended address space, the reference of a change, and waits at the target | Built in 1.19. Test kernels could give a program a handle to another address space. `process_create` gives one to the creator in 1.20. |
 | `process_create`, `process_end`, `process_exit_info`, targeted `thread_create`, names, the flag to outlive handles, and the limit of 32 unsettled processes | Built in ABI 1.20 |
 | `process_install` and sending process and address-space handles through new channels | Built in ABI 1.21 |
@@ -324,8 +324,8 @@ The items follow the header, 16 bytes each, with kind, count, offset, and length
   Its argument bytes are one argument. The runtime keeps offering grants by place. No argument
   bytes are no argument, so a program cannot tell them from one empty argument of another creator.
 - **Memory.** The kernel builds the record on its own stack and copies it into the new stack, before
-  the program can run. Its longest record has 373 bytes. A start that fails after that gives the
-  record back with the stack.
+  the program can run. A start that fails after that gives the record back
+  with the stack.
 - **No secret goes into the arguments.** The creator can read them.
 
 ### Who checks what
@@ -555,14 +555,18 @@ For step 4b:
 
 The process builder shares the kernel's ELF policy, stack region, program page limit,
 and address window. It fills each segment through a temporary writable mapping and
-unmaps it before exposing the segment in the child. It installs grants before writing
-the start record, using the returned values with `HandleEntry::from_raw`. Each batch
-of up to eight distinct source values commits on its own. Closing a stopped target
-after a later failure releases earlier moves. Copies retain their source handle.
-The builder releases its address-space and thread handles after start.
+unmaps it before exposing the segment in the child. It checks grant owners and
+record roles, maps the stack and the record, and creates the stopped first thread
+before installing grants. The first thread takes the process name. Each batch of
+up to eight distinct source values commits on its own and fills the next handle
+values in the record. The kernel checks the handle capacity. Closing a stopped
+target after a later failure releases earlier moves, and those source owners
+remain empty. Copies retain their source handle. The builder closes the child's
+address-space handle before it creates the thread and unmaps its writable view of
+the record before starting it.
 
-The builder keeps records up to the maximum size of a `spawn` record at the top of the
-stack. Larger records get a read-only mapping of their own. The builder refuses archived
+The builder keeps records up to 384 bytes at the top of the stack. Larger records
+get a read-only mapping of their own. The builder refuses archived
 1.0 images because `process_create` refuses 1.0 and delegated `thread_start` supplies
 two arguments. Those images still start through `spawn` with their legacy registers.
 

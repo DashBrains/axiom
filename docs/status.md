@@ -2,49 +2,40 @@
 
 ## M41 delegated process control, step 5
 
-Complete for programs with a start record. The native process builder loads
-a checked ELF image into a stopped child and starts it with its grants and
-arguments. It discards the stopped child on failure or drop. The release
-image still launches programs through `spawn`.
+Complete for programs with a start record. The process builder loads a checked
+ELF image, prepares a stopped child, installs its grants, and starts it. The
+release image launches programs through `spawn`.
 
-Changed files
-
-- `system/process/process-builder/` validates the image, maps the child, and
-  writes its start record with target-local handle values.
-- `system/process/elf-check/`, `protocols/kernel-abi/`, the kernel loader, and
-  `tools/mkinitramfs/` share the ELF policy, segment permissions, and startup
-  layout rules.
-- `kernel/src/tests/delegate_spawn.rs` and `tests/kernel/delegate-spawn/`
-  exercise the builder from ring 3. The image and serial tools include the
-  new test case.
-
-Decisions
-
-- A record up to the `spawn` limit goes on the stack. A larger one has its
-  own read-only mapping and leaves the full 64 KiB stack available.
-- Handle installation commits in batches. Copies leave the source owner
-  intact. The stopped child's teardown releases committed moves if a later
-  operation fails. No external dependency was added.
+- The builder checks grant owners and roles, maps the stack and record, and
+  creates the named first thread before installing. It writes handle values
+  directly into the record as each batch commits, then unmaps the writable
+  view. The kernel reports its own table limits. Teardown closes earlier
+  moves if a later batch fails.
+- The ABI crate shares the record encoder with the kernel loader. The
+  builder keeps records of up to 384 bytes on the stack and maps larger
+  ones read-only. No dependency or ABI version changed.
+- The ring-3 fixture checks caller resources before exit, target names and
+  permissions, and failures before and after a committed batch.
 
 Checks on arm64 macOS with QEMU 11.1.2
 
 - `cargo fmt --all --check`, `tools/check-layout.sh`,
-  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and
-  `git diff --check` passed.
-- `cargo test -p process-builder -p elf-check -p abi -p mkinitramfs -p kernel
-  -p user-delegate-spawn` passed 172 host tests.
-- `cargo clippy --workspace --all-targets -- -D warnings` passed.
-  It also passed with `kernel/lint-all-cases` and every kernel test feature.
-  The `x86_64-axiom-user` program step in `tools/ci.sh` passed.
-- `cargo deny check` and `tools/build-image.sh --release` passed.
-- With `AXIOM_NET_PORT=49921`, debug `tools/test-serial.sh` passed
-  `delegate-spawn delegate-end delegate-negative spawn elf elf-malformed
-  userland threads abi-version`. Release `tools/test-serial.sh --release`
-  passed `delegate-spawn spawn`. The last `delegate-spawn` runs each passed
-  11 checks in one boot. QEMU took 4.85 s in debug and 3.28 s in release.
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and `git diff --check` passed.
+- `cargo test -p abi -p process-builder -p kernel -p user-delegate-spawn`
+  passed 106 host tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed by default
+  and with `kernel/lint-all-cases` and every kernel test feature. The
+  `x86_64-axiom-user` programs step in `tools/ci.sh` passed.
+- `tools/build-image.sh --release` built the release image.
+- With port 49921, `tools/test-serial.sh` passed
+  `delegate-spawn delegate-end delegate-negative spawn elf userland threads
+  abi-version` in debug. `tools/test-serial.sh --release` passed
+  `delegate-spawn spawn`. The separate timed debug boot and the release
+  `delegate-spawn` boot passed all 16 checks, taking 4.73 s and
+  4.65 s of QEMU wall time, respectively.
 
 Limits. Archived ABI 1.0 programs use `spawn`. Delegated creation requires
-a start record and supplies two entry arguments. The test case uses one CPU.
+a start record and supplies two entry arguments. This case uses one CPU.
 
 Next. Delegated process control tests with several CPUs have not started.
 
