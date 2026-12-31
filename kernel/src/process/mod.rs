@@ -1033,7 +1033,7 @@ impl FaultDiagnostic {
         let (process, process_name) = self.process;
         let (thread, thread_name) = self.thread;
         let fault = self.fault;
-        crate::console::write_fmt(format_args!(
+        crate::console::log(format_args!(
             "Axiom: fault in process {process} \"{}\", thread {thread} \"{}\" at {:#x}: {:?}\n",
             process_name.as_str(),
             thread_name.as_str(),

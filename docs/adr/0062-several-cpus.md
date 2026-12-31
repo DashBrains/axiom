@@ -24,6 +24,7 @@ lock. This record keeps all of that and says how.
 | File turns, open reservations, and the disk turn through restart | Built. The shell keeps the disk turn through CPU halt and reset. |
 | Start of other CPUs, nudges, and the halt for panic and reboot | Built on x86-64. Secondary CPUs idle. The boot CPU runs all scheduled threads. |
 | Confirmation after taking away page access | Built on x86-64 for unmap, protect, device register withdrawal, and direct I/O port grants and withdrawal. The counters and memory-order models are in `cpu-state`. |
+| Kernel thread waits | Kernel diagnostics use a bounded ring. Console, disk, and peer waits advance independent work. FAT32 grows a file in disk turns, and device withdrawal polls for replies between reset rounds. |
 | [COM1 receiver](#serial-receiver-before-secondary-scheduling) | Built on x86-64. Claim, read, return, and transmit status polling can run on any CPU. The boot CPU still takes COM1 interrupts and runs all scheduled threads. |
 | Everything else below, unless a row names other work | Decided here, not built |
 | Run queues for each CPU, and finer locks | Later, with the performance gate, if its measurements ask for them |
@@ -255,13 +256,14 @@ A CPU takes a lock only if it comes later in this list than every lock it holds.
 | 6 | The kernel heap | |
 | 7 | Scheduler, kernel stack slots, reaper lists, the fault-port ticket counter, locks of test kernels | One at a time |
 | 8 | Input consumer, console, screen | One at a time |
+| 8.5 | Console diagnostic ring | The producer releases it before output. The panic reader takes no lock. |
 | 9 | The COM1 receiver or one MSI-X source | Always with interrupts off. A returning handler can take only a rank-9 source lock. |
 
 A thread that waits for a turn or for a confirmation, parks, switches, or returns to user mode holds none
 of them.
 
 **Checker.** In debug builds each CPU keeps the ranks it holds. A lock out of order, a lock held at one
-of these points, and a lock of rank 1 to 8 inside a handler are panics that name both locks. "This CPU
+of these points, and any lock other than an interrupt source inside a handler are panics that name both locks. "This CPU
 does not hold the lock" replaces the question whether anyone does, which the tests ask today. Release
 builds contain none of it.
 
@@ -495,7 +497,7 @@ The kernel thread halts in three places. Each follows the steps above with the b
 | --- | --- |
 | Idle step | The wake flag, which the look clears in one operation; user threads; the reaper's work |
 | Wait for the end of a process, or for the reaper | User threads; the reaper's work |
-| Wait for the turn of the file system | Whether it is the owner; user threads |
+| Wait for the turn of the file system | Whether it is the owner, a later tick, or user threads |
 
 **A look does not take the kernel lock.** Interrupts are off, and the boot CPU counts the time. Its APIC
 keeps one tick meanwhile and loses the next one, so two looks in a row have to end within the 10 ms between
@@ -513,8 +515,23 @@ or leaves Running under `OBJECTS`, which also serializes a wait or register mapp
 
 **The wake flag belongs to the idle step alone.** Every tick and every device interrupt of the boot CPU
 sets it, so a wait that looked at it would never halt. The idle step no longer clears it after the halt, which
-could wipe out a wake from another CPU. The last wait does not look at the reaper's work, because the reaper
-can need the same turn.
+could wipe out a wake from another CPU.
+
+A single cooperative step serves the console, disk, and confirmation waits.
+It returns to the same stack after giving ready user threads a turn. With
+interrupts on it advances the reaper and device work. The reaper skips a
+process step that could close the last file or directory reference, including
+one carried by a queued endpoint. It can take apart wait sets and fault
+ports, free stopped thread stacks, withdraw process rights, and settle a
+process after its last release. A process with a deferred step goes to the
+back of its queue. The disk wait looks again at each tick even when no user
+thread is ready.
+
+The reaper may itself have joined the disk queue to finish a release. In that
+wait the outer call remains the owner of the reaper, and only device work and
+user threads advance. No wait polls the shell or the executor. Device progress
+uses neither the console lock nor the disk turn, and the disk owner can finish
+without either the shell or the reaper.
 
 ### Ending threads on other CPUs
 
@@ -589,6 +606,21 @@ and again after another 6,000 ticks. It tries the console lock once per tick whi
 is due. A held lock leaves the line for another tick. A locked writer uses a bounded UART
 poll for this diagnostic. Nothing is freed until the answer comes, so waiting is always safe. A test kernel does the same. In debug
 builds the wait panics if it starts with interrupts off or with a lock.
+
+
+Device register and deferred port withdrawal keep a ticket with the PCI
+function. Each reset round polls it once and can proceed to other devices and
+processes while replies are pending. The explicit last close of a device
+still confirms its own port withdrawal. It can clear the pending state even
+if the kernel thread has sent a separate request. The reset requires the
+ports and register mappings to be withdrawn before issuing any reset step.
+
+A peer with interrupts disabled can confirm as soon as its fixed-size
+interrupt-off path finishes, or sooner if it spins on a ticket lock. A grant,
+close, or withdrawal still depends on the peer being scheduled. The
+[confirmation measurements](#confirmation-measurements) saw up to 911,063
+instructions in single-threaded TCG and 5.46 ms in multi-threaded TCG. These
+are the largest observations in that fixture.
 
 | Question | Answer |
 | --- | --- |
@@ -751,11 +783,11 @@ The turn of a file comes before that of the file system.
 | Topic | Rule |
 | --- | --- |
 | Order | First come, first served. A thread that finds a turn taken gets a number under the kernel lock and sleeps. The thread that gives the turn up makes the one with the lowest number its owner in the same hold, and wakes it. So nobody can take it in between. |
-| The kernel thread | It is one of those that wait for the file system. It runs user threads meanwhile, and does not start the reaper from there. |
+| The kernel thread | It joins the disk queue. Between looks it runs user threads, devices, and reaper work that can finish without a disk turn. |
 | While a thread has a turn | It sleeps for nothing but the turn of the file system. The owner of that one waits only for the device. It polls, as today, on its own CPU. |
 | `read` | It gives up the turn of the file before it waits for an absent output page, and starts again. |
 | `open` that changes the volume | It reserves an arena slot and a handle slot before the device work, and fills or returns them at the end. This replaces "nobody else runs" in V4. |
-| `mkdir`, `unlink`, `rmdir`, `rename`, `truncate` | The change and its sync are in one turn. A mark after the change leaves the sync to the same owner (V15). |
+| `mkdir`, `unlink`, `rmdir`, `rename`, `truncate` | Publication and sync share one turn. Preparation for a growing FAT32 truncate yields the disk between parts. A mark after publication leaves the sync to the same owner (V15). |
 | A mark | It ends the wait for a turn. A thread that got the turn in the same moment passes it on. |
 
 **One park that a mark does not end.** Cleanup needs the turn of the file system also in a thread that
@@ -774,37 +806,73 @@ atomic so the kernel thread can check without the kernel lock. Writes keep defer
 A refused change can have cleared FAT32's clean flag. The call that has cleared it syncs the
 volume before it hands over the disk. The change's error takes precedence if the sync fails too. A set-relative or current-relative seek needs only the file turn.
 
-**The kernel thread can wait here.** With several CPUs and all 32 user slots live, the owner and
-up to 31 waiting user threads can be ahead of the kernel thread. One disk request has a deadline, but one turn can
-make as many requests as the operation needs. A growing FAT32 truncate can zero up to nearly 4 GiB
-in one turn. While the kernel thread waits, it runs user threads. The shell, other reaper work, and
-device withdrawal and reset wait for the disk. A process with many file handles can make the
-reaper join the line again for each last close.
+**Growing a FAT32 file.** The open description keeps its file turn. Each disk
+turn validates or searches up to 1,024 FAT entries, stages one cluster of up
+to 32 KiB, or publishes the new size. The original chain and size stay visible
+through another description until publication. Each prepared cluster is zeroed
+and linked to a detached chain. An intervening sync flushes and records its
+request to restore the clean flag. The last growth completes that request
+after publication or cancellation if no ordinary write intervened. A stop
+between turns gives the old size and a detached chain that the checker counts
+as lost. The last turn clears any gap in the old last cluster, attaches the
+staged chain, publishes
+the size, and syncs. A cut in this last turn has the ordinary FAT32 limits,
+including a chain longer than the entry says.
 
-Before other CPUs run threads, the kernel thread must advance device work between looks, with
-interrupts on. Its idle look will also need to see due device work. Bound each turn of a growing
-truncate by splitting zeroing into fixed-size turns or capping how much a single call can grow.
+A competing mutation through another description invalidates the old chain
+cursor. The grower cancels its staged chain and retries from the new size.
+No space or a mark before publication cancels staging, freeing one cluster in
+each cleanup turn. The cleanup ignores a mark so the thread can unwind without
+leaving allocated clusters. If the volume refuses metadata writes, it remains
+unclean for the checker and mounts read-only. This is the same refusal as for
+a failed write or flush in another FAT32 change.
+
+The ext4 writer already grows by making a hole and clearing at most the old
+last block. It can return `More` to finish an earlier shortening first. The
+kernel mounts FAT32 and the ext4 behavior is exercised by host tests.
+
+### Remaining single-turn disk operations
+
+These bounds describe the current implementation. Dividing these operations
+into shorter turns remains open.
+
+| File operation | Bound in one disk turn |
+| --- | --- |
+| First ordinary free-space count, and later allocation searches | The first allocation that needs a free count scans all FAT entries. A search for one free cluster can also scan the volume. Both examine up to 268,435,444 clusters. A multi-cluster allocation may make another search for each cluster it takes. |
+| Read and overwrite | A program moves up to 1 KiB of data in one call. A cold chain validation and a seek each walk up to 8,388,608 clusters for a 32-bit file size and 512-byte clusters. |
+| Write past the end | A seek can leave a gap of nearly 4 GiB to allocate and zero in one turn. |
+| Shrink, unlink, truncating open, and rename over a file | A validation or free walk can visit up to 8,388,608 file clusters. Freeing each cluster updates up to two FAT copies. |
+| Directory lookup, listing, and long-name creation | One scan visits up to 4,096 slots. One readdir index takes one turn. Long-name alias selection can scan those slots for each of 999 candidates, for up to 4,091,904 slot visits. |
+| Path resolution | A path occupies up to 256 bytes and names up to 16 normalized components. A lookup at each component can inspect 4,096 directory slots. |
+| Read an executable | The loader reads up to 120 pages, or 480 KiB, in one turn. FAT32 also validates the file chain. |
+| Sync | Up to two device flushes and two FAT sector updates to set the clean flag. A sync during staged growth flushes without setting the flag. |
 
 ## Console output
 
-The bytes of one `write` are printed without a break, because the lock of the console is held for all of them. The
-output of one thread keeps its order, because its call returns after the last byte. The writes of threads on two CPUs
-can come in either order, also if one hold came before the other. A program that prints a line in several writes can
-find those of others in between, as it can today. After the hold nothing stops the output: not a `close` of the handle,
-and not the end of the process. So a last line can appear after the end, but not after the process is settled, because
-its thread has not stopped before.
+A program's `write` holds the console for its bytes. Each call returns after the
+last byte, so one thread's calls stay in order. Writes by two CPUs can come in
+either order. A line split across several calls can have other output between
+those calls. Once a write has copied its input, it can finish after the close
+or mark that follows. It finishes before its process settles.
 
-**The kernel thread can wait here.** It takes the same lock to print a line, such as the end of a service, an echo
-of the shell, or a device that is stuck. With 8 CPUs up to 7 writes of 0.53 s can be ahead of it, which is
-3.7 s for each line. It holds no lock meanwhile, but no ended process is settled, no `close` or `wait` for one returns,
-and no device is reset. On one CPU no `write` is under way when the kernel thread runs, so nothing waits today.
-**Before the other CPUs run threads (step 6), this is settled.** Two ways are open:
+Diagnostics from the reaper, device teardown, and service exit reports go
+through a ring of 16 records of up to 320 bytes. Producers format first, take
+only the short producer lock, and publish a complete record. The formatter
+cuts a longer diagnostic at a UTF-8 boundary and adds `...` and a newline.
+A full ring counts one loss for each diagnostic it refuses. The next accepted
+record carries the count. The console owner drains at most one ringful before
+and after each normal write. The kernel thread also tries to drain the ring
+between turns when the console is free. A shell write stays synchronous and dispatches
+independent work between attempts to take the console. Once it starts waiting,
+new program writers yield until it acquires the console. Existing ticket
+holders finish first, so new writes cannot keep the shell out of the queue.
 
-- Release the lock between parts of a long `write`. Then the kernel thread waits for one part of each other CPU. The
-  bytes of one `write` can have others in between.
-- The kernel thread puts its lines into a buffer, and whoever has the console empties it. Then it does not wait, and a
-  `write` stays whole. The buffer needs a limit and a rule for a line that finds it full, and a panic has to print
-  what is in it.
+The panic owner claims published records without a lock after stopping its
+peers and reports any remaining loss count. A record already claimed by a
+writer cannot be claimed again. A sibling's fault line may appear before a
+program write whose bytes were already copied. A CPU stopped partway through
+sending bytes can leave that record or a program's write partial on the wire,
+as with other emergency output.
 
 ## Console input
 
@@ -1005,7 +1073,7 @@ Every case passes with one CPU after each step, and each step is right without t
 | 4 | Turns, the park that a mark does not end, reserved slots for `open`, a change and its sync in one turn, `reboot` with the turn | `filesystem/`, `syscall/fs.rs`, `devices/block.rs`, `objects/mod.rs`, `wait.rs`, `reaper.rs`, `scheduler/mod.rs`, `process/loader.rs`, `console/shell.rs`, `kernel/object-arena/` |
 | 5a | Published device state and reset deadlines, MADT processors, the five startup frames, bring-up and comparison, nudge, and the halt for panic and reboot. Idle CPUs have their own slot value and run no thread. The harness sets the CPU thread mode. Built. | `kernel/acpi-tables/`, `arch/x86_64/`, `memory/`, `devices/`, `console/shell.rs`, `tools/qemu-env.sh` |
 | 5b | Confirmation, the answer in the relax function, the end of a change. A hook loads a test root on another CPU. Built for x86-64 page access, register mappings, and direct ports. | `arch/x86_64/paging.rs`, `arch/x86_64/paging/roots.rs`, `arch/x86_64/gdt.rs`, `arch/x86_64/entry.rs`, `memory/`, `scheduler/`, `objects/address_space.rs`, `objects/device.rs`, `objects/ports.rs`, `devices/registry.rs`, `syscall/device.rs`, `syscall/handles.rs`, `synchronization/`, `kernel/cpu-state/` |
-| 6 | First settle the kernel thread's waits for the console and the disk turn, account for device withdrawal waiting for peers, and satisfy the [serial receiver conditions](#serial-receiver-before-secondary-scheduling). Then the other CPUs run threads. The five cases below, and the suite with four CPUs. CI time is measured here, and then its budget is set. | `scheduler/`, `console/`, `tests/`, `tools/`, `.github/` |
+| 6 | The kernel thread now advances work while waiting for the console, disk, or a peer. FAT32 growth gives up the disk between parts, and device withdrawal polls for replies. The [serial receiver conditions](#serial-receiver-before-secondary-scheduling) are implemented. Scheduling on other CPUs follows. Run the cases below and the suite with four CPUs, then set the CI budget from the measured time. | `scheduler/`, `console/`, `filesystem/`, `objects/`, `tests/`, `tools/`, `.github/` |
 | 7 | The run under KVM, and what it finds | `docs/`, `tools/` |
 
 The confirmation and direct-port return path are built. Step 5a needs only 1
@@ -1027,8 +1095,6 @@ and 2, so it can come before 3 and 4. A step with new cases also changes `kernel
 
 | Decision | Owner | Deadline |
 | --- | --- | --- |
-| Whether a long `write` to the console is split, or the kernel thread prints through a buffer | Step 6 | Before the other CPUs run threads |
-| Device progress while the kernel thread waits for the disk, and whether to split or cap zeroing in `truncate` | Step 6 | Before the other CPUs run threads |
 | Run queues for each CPU, a queue lock, page lists in requests | Performance gate | With its measurements |
 | Affinity, and whether a wake or a device interrupt takes the CPU from a program | Jobs and quotas | Before the freeze |
 | A limit above 8, x2APIC mode, comparison of the MTRRs | First real hardware | Before that support |

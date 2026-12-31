@@ -226,6 +226,88 @@ Checks
 - Six wrong kernels failed as expected. The restored copy passed both
   `serial-input` boots and produced an identical initramfs.
 
+## M39 several CPUs, step 6a
+
+Blocked on ext4 guest coverage. The x86-64 kernel changes and their FAT32
+and console checks passed. The kernel mounts FAT32 at `/disk`, and the
+serial runner has no ext4 case. The ext4 host writer and its crash tests passed.
+
+- `kernel/src/console/`, `kernel/src/arch/x86_64/cpu_start*`, the reaper,
+  and service diagnostics use a bounded ring for kernel lines. The console
+  owner drains records between whole writes. The shell waits for its own
+  output. The panic owner drains pending records without a lock.
+- `kernel/src/scheduler/`, `kernel/src/objects/`, `kernel/src/ipc/`,
+  `kernel/src/arch/x86_64/paging/`, and `kernel/src/devices/registry.rs`
+  advance eligible reaper and reset work during kernel waits. Device
+  withdrawal polls for confirmation between rounds. An explicit last
+  device close still confirms its own port withdrawal.
+- `kernel/src/syscall/fs.rs`, `kernel/src/filesystem/turn.rs`, and
+  `system/filesystem/{fat32,vfs}/` keep the file turn through disk handovers
+  during growth. The old size stays visible until publication. A mark or
+  ordinary error cancels the detached chain in cleanup turns. An active
+  chain keeps the volume unclean through other syncs.
+- `kernel/src/tests/`, the FAT32 host tests, and `tools/test-serial.sh`
+  cover the ring, panic output, a shell wait beside process exit, reset
+  progress during a disk wait, and FAT32 staging and cancellation. ADR 0062,
+  the invariants, architecture, design, and README describe these changes.
+  The syscall ABI and dependencies stay the same.
+
+Verification
+
+- `tools/ci.sh checks` passed with the shared test lock and
+  `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`. It checked workspace
+  Clippy and every test feature, including the combined feature set. ARM64
+  Clippy passed for the ordinary kernel and the three test configurations.
+  The host suite passed, including 36 FAT32 tests, 29 VFS tests, and 269
+  ext4 unit tests alongside the ext4 integration tests.
+- With `AXIOM_NET_PORT=50121` on QEMU 11.1.2, the debug run
+  `tools/test-serial.sh boot shell services panic smp-files smp-lock smp-unmap
+  udev-negative udev-reset fs fat-write cpu-start smp-holds` passed
+  13 cases over 46 boots. `tools/test-serial.sh --release smp-files
+  udev-negative` passed both cases.
+- On QEMU 8.2.2 with a 240-second deadline, `tools/test-serial.sh smp-files
+  udev-reset` passed both cases. A separate attempt at `udev-negative` on
+  that version reached the serial-burst fixture and timed out.
+- A release probe grew a 512 KiB FAT32 file with 512-byte clusters on QEMU
+  11.1.2. It compared the previous single turn with the longest of 1,026
+  staged turns. With the host 94.87% idle before the run, the three samples
+  fell from 163–193 million TSC ticks to 0.56–0.99 million.
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and `git diff --check`
+  passed.
+
+Known limits
+
+FAT32 cannot return clusters if the device refuses the cleanup writes.
+It leaves the disk unclean for offline checking. A seek-past-end write
+can zero nearly 4 GiB in one disk turn under FAT32's file size limit. A
+panic that halts a UART writer can leave partial bytes from the record it
+was sending. Secondary CPU user scheduling has not started.
+
+### Fix round 1
+
+The fixes are complete on the tree joined with the serial receiver and
+interface 1.25. FAT32 completes a deferred sync when the last staged growth
+ends and no ordinary write is left to sync. The filesystem owns the resize
+loop. A truncate that changes the file marks the open description written.
+The console truncates overlong diagnostics at a UTF-8 boundary, counts a
+rejected device report once, and reports pending losses on panic. ADR 0062
+lists the remaining single-turn disk bounds.
+
+- `tools/ci.sh checks` passed, including workspace and ARM64 Clippy and the
+  host suite with 39 FAT32, 29 VFS, and 269 ext4 unit tests.
+- On QEMU 11.1.2 with `AXIOM_NET_PORT=50121`,
+  `tools/test-serial.sh boot shell services panic smp-files smp-lock smp-unmap
+  udev-negative udev-reset fs fat-write cpu-start smp-holds serial-input tickets`
+  passed 15 cases over 49 boots. `tools/test-serial.sh --release smp-files
+  udev-negative` passed both cases.
+- On QEMU 8.2.2, `smp-files`, `udev-reset`, and `serial-input` passed.
+  `udev-negative` passed after the wrapper relayed the Mac FIFO through
+  Docker stdin. With the original wrapper, the burst stayed in the Mac FIFO
+  and the guest wait timed out.
+- All 11 wrong-change trials failed their intended checks. The ext4 guest
+  leg remains blocked. The ext4 host tests passed.
+
 ## M43 Linux compatibility, steps 5 and 6
 
 Complete. The Linux ELF policy checks static x86-64 executables and static

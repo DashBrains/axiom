@@ -575,6 +575,11 @@ pub(crate) fn run(step: u8) {
             while !CONSOLE_WAITER.load(Ordering::Acquire) {
                 core::hint::spin_loop();
             }
+            console::log(format_args!("cpu-start: queued before panic one\n"));
+            console::log(format_args!("cpu-start: queued before panic two\n"));
+            for number in 0..16 {
+                console::log(format_args!("cpu-start: pending record {number}\n"));
+            }
             STOP_STEP.store(step, Ordering::Release);
             COMMAND.store(PANIC, Ordering::Release);
             console::force_write_fmt(format_args!("cpu-start: waiting for the secondary panic\n"));

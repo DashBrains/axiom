@@ -859,7 +859,7 @@ pub(crate) fn delegate_resolved(
 /// the table's invariants and is only reported.
 pub(crate) fn undo_insert(handles: &mut HandleTable<ObjectId>, handle: Handle) {
     if let Err(error) = handles.close(handle) {
-        console::write_fmt(format_args!(
+        console::log(format_args!(
             "objects: undoing a handle insert failed: {error:?}\n"
         ));
     }
@@ -885,7 +885,7 @@ pub(crate) fn check_copy(
 /// endpoint with an empty queue, or a file whose pin the caller releases.
 pub(crate) fn drop_reference(arena: &mut ObjectArena, id: ObjectId) {
     if let Err(error) = arena.release(id) {
-        console::write_fmt(format_args!(
+        console::log(format_args!(
             "objects: giving back a reference to {id:?} failed: {error:?}\n"
         ));
     }
@@ -1047,7 +1047,7 @@ pub(crate) fn release_in(
 
 fn release_object(arena: &mut ObjectArena, id: ObjectId, queue: Option<NativeQueue>) -> Released {
     let mut object = arena.release(id).unwrap_or_else(|error| {
-        console::write_fmt(format_args!(
+        console::log(format_args!(
             "objects: release of {id:?} failed: {error:?}\n"
         ));
         None
@@ -1176,7 +1176,7 @@ pub(super) fn release_mapped(object: ObjectId) {
 /// exception, and with no lock held.
 fn close_file(file: &vfs::OpenFile) {
     if let Err(error) = filesystem::close_file(file) {
-        console::write_fmt(format_args!("objects: sync on close failed: {error:?}\n"));
+        console::log(format_args!("objects: sync on close failed: {error:?}\n"));
     }
 }
 

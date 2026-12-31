@@ -91,6 +91,14 @@ impl Peer {
         ANSWER_HELD.store(true, Ordering::Release);
     }
 
+    pub(super) fn release_reply(&self) {
+        assert_eq!(REPLIES.load(Ordering::Relaxed), 0);
+        ANSWER_HELD.store(false, Ordering::Release);
+        arch::nudge(peer());
+        wait_until(|| REPLIES.load(Ordering::Acquire) != 0);
+        self.expect_reply();
+    }
+
     pub(super) fn query(&self, ports: [u16; 2], driver: Option<ObjectId>) -> u8 {
         let [a, b] = ports;
         QUERIED_PORTS.store(u32::from(a) | (u32::from(b) << 16), Ordering::Relaxed);
@@ -217,6 +225,4 @@ pub(crate) fn asked(root: u64) {
             "the withdrawal stays marked"
         );
     });
-    ANSWER_HELD.store(false, Ordering::Release);
-    arch::nudge(peer());
 }

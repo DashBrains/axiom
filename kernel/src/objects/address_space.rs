@@ -166,7 +166,7 @@ impl AddressSpace {
         };
         if let Err(error) = memory::destroy_address_space(root) {
             // The page tables may still show the objects, so they stay.
-            console::write_fmt(format_args!(
+            console::log(format_args!(
                 "objects: address space teardown failed: {error:?}\n"
             ));
             return;

@@ -151,7 +151,7 @@ impl Turn {
     }
 
     /// Takes the disk turn to finish releasing a node even in a marked thread.
-    pub(super) fn cleanup() -> Self {
+    pub(crate) fn cleanup() -> Self {
         let Some(turn) = Self::wait(Target::Disk, Wait::Cleanup) else {
             panic!("cleanup turn was cancelled");
         };
@@ -203,6 +203,10 @@ impl Turn {
                 if target == Target::Disk {
                     crate::tests::smp_files::at(crate::tests::smp_files::Point::DiskAcquired);
                 }
+                #[cfg(feature = "test-udev-reset")]
+                if target == Target::Disk {
+                    crate::tests::devices::reset::disk_acquired();
+                }
                 return Some(turn);
             }
             queued = true;
@@ -214,6 +218,8 @@ impl Turn {
 
             if scheduler::is_kernel_thread() {
                 assert_eq!(target, Target::Disk, "the kernel only waits for the disk");
+                #[cfg(feature = "test-udev-reset")]
+                crate::tests::devices::reset::kernel_disk_queued();
                 scheduler::kernel_wait_for_disk(slot);
             } else {
                 scheduler::park(match wait {

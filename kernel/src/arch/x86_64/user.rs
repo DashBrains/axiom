@@ -185,6 +185,19 @@ pub(crate) struct UserFault {
 }
 
 impl UserFault {
+    /// Exercises the widest fields of a service fault diagnostic.
+    #[cfg(feature = "test-services")]
+    pub(crate) const fn for_log_test() -> Self {
+        Self {
+            class: FaultClass::UnavailableExecutionState,
+            instruction_pointer: u64::MAX,
+            address: Some(u64::MAX),
+            kind: FaultKind::GeneralProtection,
+            error: u64::MAX,
+            memory: Some((FaultCause::PageUnavailable, Permissions::READ_WRITE)),
+        }
+    }
+
     /// Machine diagnostic for the recovery console.
     pub(crate) fn diagnostic_name(&self) -> impl core::fmt::Debug + '_ {
         &self.kind

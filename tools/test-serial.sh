@@ -1345,6 +1345,14 @@ check_case() {
             expect_one_panic 'cpu-start: panic on a secondary CPU'
             expect_lines '^cpu-start: CPU 1 halted 2 peers$' 1
             expect_lines 'did not halt|waiting writer returned' 0
+            expect_lines '^cpu-start: queued before panic one$' 1
+            expect_lines '^cpu-start: queued before panic two$' 1
+            expect_lines '^Axiom: dropped 2 console lines$' 1
+            expect_lines '^cpu-start: pending record ([0-9]|1[0-3])$' 14
+            expect_lines '^cpu-start: pending record 1[45]$' 0
+            if (( $(first_line '^cpu-start: queued before panic two$') >= $(first_line 'KERNEL PANIC') )); then
+                fail_case 'the panic report preceded the queued lines'
+            fi
             ;;
         cpu-start-7)
             expect_status 0
@@ -1478,8 +1486,8 @@ check_case() {
         smp-files)
             expect_status 0
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^smp-files: .* ok$' 25
-            expect_lines '^test smp-files: 25 checks passed$' 1
+            expect_lines '^smp-files: .* ok$' 30
+            expect_lines '^test smp-files: 30 checks passed$' 1
             expect_lines '^rebooting$' 1
             host_lists '/reboot.txt 6'
             host_check clean
@@ -1513,6 +1521,34 @@ check_case() {
             expect_lines '^Axiom: CPUs: 8 entries, 8 up, 0 skipped$' 1
             expect_lines '^smp-unmap: diagnostic ticks and busy console passed$' 1
             expect_lines '^smp-unmap: local translation after migration passed$' 1
+            expect_lines '^smp-unmap: reaper finished beside the writer$' 1
+            expect_lines '^smp-unmap: shell wrote after the process settled$' 1
+            if ! clean_log | awk '
+                /^W+$/ && length($0) == 4096 { writer = NR }
+                /^smp-unmap: reaper finished beside the writer$/ { reaper = NR }
+                /^reboot: reset the machine$/ { help = NR }
+                /^U+$/ && length($0) == 1023 {
+                    if (!first_user) first_user = NR
+                    users++
+                }
+                END { exit !(writer && reaper == writer + 1 && help > reaper && first_user > help && users == 3) }
+            '; then
+                fail_case 'the whole write, reaper line, shell help and user writes appeared out of order'
+            fi
+            if ! clean_log | awk '
+                /^smp-unmap: ring entry [0-9]+$/ {
+                    if ($NF != next_entry++) invalid = 1
+                }
+                END { exit !(next_entry == 16 && !invalid) }
+            '; then
+                fail_case 'the log ring did not print each complete entry in order'
+            fi
+            expect_lines '^Axiom: dropped 3 console lines$' 1
+            expect_lines '^smp-unmap: after the full ring$' 1
+            if ! clean_log | awk '/^L+[.][.][.]$/ && length($0) == 318 { found++ }
+                END { exit !(found == 1) }'; then
+                fail_case 'the long diagnostic was not cut at the UTF-8 boundary'
+            fi
             expect_lines '^test smp-unmap: confirmations passed$' 1
             ;;
         breakpoint)
@@ -1732,8 +1768,8 @@ check_case() {
         fat-write)
             expect_status "$status_success"
             expect_lines '^Axiom: /disk: FAT32, [0-9]+ clusters of 512 bytes, read-write$' 1
-            expect_lines '^(axiom[$>] )*fat-write: .* ok$' 85
-            expect_lines '^test fat-write: 85 checks passed$' 1
+            expect_lines '^(axiom[$>] )*fat-write: .* ok$' 86
+            expect_lines '^test fat-write: 86 checks passed$' 1
             # The one close whose sync met the degraded volume.
             expect_lines '^objects: sync on close failed: Io$' 1
             expect_lines 'KERNEL PANIC' 0
@@ -2233,9 +2269,9 @@ check_case() {
             ;;
         udev-reset)
             expect_status "$status_success"
-            expect_lines '^udev-reset: .* ok$' 85
-            expect_lines '^test udev-reset: 85 checks passed$' 1
-            expect_lines '^devices: PCI 01:00\.0 is assigned and trusted$' 26
+            expect_lines '^udev-reset: .* ok$' 86
+            expect_lines '^test udev-reset: 86 checks passed$' 1
+            expect_lines '^devices: PCI 01:00\.0 is assigned and trusted$' 27
             expect_lines '^devices: PCI 01:00\.0 is stuck and stays out of use: device kept its state through the reset$' 7
             ;;
         udev-stop)

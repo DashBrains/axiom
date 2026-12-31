@@ -357,9 +357,7 @@ pub(super) fn open(
             });
             drop(turn);
             if let Err(cause) = cleanup {
-                crate::console::write_fmt(format_args!(
-                    "objects: sync on close failed: {cause:?}\n"
-                ));
+                crate::console::log(format_args!("objects: sync on close failed: {cause:?}\n"));
             }
             Err(error.into())
         }
@@ -475,14 +473,9 @@ pub(super) fn truncate(process: ObjectId, handle: u64, length: u64) -> Result<u6
     let file = take_file(process, handle, Rights::WRITE)?;
     let _turn = file.file_turn()?;
     let mut description = file.description()?;
-    with_fs(|fs| {
-        // A truncate that fails partway may already have changed the volume.
+    filesystem::truncate(file.node(), length, || {
         description.mark_written();
-        file.store(description)?;
-        fs.truncate(file.node(), length)?;
-        #[cfg(feature = "test-smp-files")]
-        crate::tests::smp_files::at(crate::tests::smp_files::Point::Changed);
-        fs.sync(file.node())
+        file.store(description)
     })?;
     Ok(0)
 }

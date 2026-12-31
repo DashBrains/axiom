@@ -71,6 +71,15 @@ impl<A: FileSystem, B: FileSystem> Mounted<A, B> {
         self.second.as_ref().map(|(second, _)| second)
     }
 
+    /// The second volume and its local node, if this node belongs to it.
+    pub fn on_second(&self, node: NodeId) -> Option<(&B, NodeId)> {
+        let (volume, inner) = untag(node);
+        if volume == SECOND {
+            return self.second().map(|second| (second, inner));
+        }
+        None
+    }
+
     /// Mounts `second` at the directory `name` in the first file system's
     /// root. The directory must exist and be empty, and nothing may be
     /// mounted yet. The mount point stays pinned while mounted.

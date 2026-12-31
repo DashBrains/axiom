@@ -7,7 +7,7 @@ use cpu_state::{CpuIndex, IdleMask, Left, Steps};
 
 use super::switch::{self, Leave, Switch};
 use crate::objects::reaper;
-use crate::{arch, synchronization};
+use crate::{arch, console, synchronization};
 
 static IDLE: IdleMask = IdleMask::new();
 
@@ -113,31 +113,47 @@ pub(crate) fn kernel_wait(mut condition: impl FnMut() -> bool) -> bool {
 
     if matches!(found, Found::Condition) {
         arch::enable_interrupts();
+        console::flush_log();
         return true;
     }
     do_work(found);
     false
 }
 
-/// Lets user threads run while the kernel thread waits for its disk turn.
-/// The reaper can be the caller, and its next item can need the same turn.
+/// Gives user threads and independent kernel work a turn without entering
+/// the executor or trying to take a disk turn on this stack.
+pub(crate) fn work_while_waiting() {
+    synchronization::assert_no_lock("cooperative wait of the kernel thread");
+    debug_assert!(super::is_kernel_thread() && arch::interrupts_enabled());
+
+    arch::disable_interrupts();
+    if let Some(next) = switch::choose(Leave::Ready) {
+        switch::perform(next);
+    }
+    arch::enable_interrupts();
+    reaper::run_while_waiting();
+}
+
+/// Waits for handover. On an idle CPU a tick opens another turn of work.
 pub(crate) fn kernel_wait_for_disk(slot: usize) {
     synchronization::assert_no_lock("the kernel thread waits for the disk");
-    loop {
+    let owns = || crate::filesystem::turn::owns_disk(slot);
+    while !owns() {
+        work_while_waiting();
         arch::disable_interrupts();
+        let started = super::clock::ticks();
         let next = wait(|| {
-            if crate::filesystem::turn::owns_disk(slot) {
+            if owns() || super::clock::ticks() != started {
                 Some(None)
             } else {
                 switch::choose(Leave::Ready).map(Some)
             }
         });
 
-        let Some(next) = next else {
-            arch::enable_interrupts();
-            return;
-        };
-        switch::perform(next);
+        if let Some(next) = next {
+            switch::perform(next);
+        }
+        arch::enable_interrupts();
     }
 }
 
@@ -156,6 +172,7 @@ fn do_work(found: Found) {
     }
     arch::enable_interrupts();
     reaper::run();
+    console::flush_log();
 }
 
 /// One turn of the user threads and the reaper, without a halt. Returns `false` if they

@@ -19,7 +19,7 @@
 //! A device stays preparing for as long as a check needs, because no reset does
 //! a step meanwhile, or because its transactions never end.
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use abi::channel::FOREVER;
 use abi::conditions::Conditions;
@@ -42,6 +42,7 @@ use crate::devices::registry::{self, OwnerError};
 use crate::devices::reset::hooks::{
     HIDE_CONFIRMATION, HOLD, KEEP_PENDING, SMALL_GROUPS, STARTS, STEPS,
 };
+use crate::filesystem::turn::{Target, Turn};
 use crate::objects::{self, reaper};
 use crate::process;
 use crate::scheduler::{self, clock};
@@ -80,6 +81,7 @@ pub(in crate::tests) fn run() {
     ended_waits(&mut c, disks);
     settled(&mut c, disks, &baseline, "nor do waits that end early");
     turns(&mut c, disks);
+    disk_wait(&mut c, disks);
     settled(
         &mut c,
         disks,
@@ -638,6 +640,56 @@ fn turns(c: &mut Checks, disks: Disks) {
         devices.map(|device| wait(&mut p, device, FOREVER)),
         [Ok(DeviceState::Ready); 2],
     );
+}
+
+static DISK_HOLDER: AtomicUsize = AtomicUsize::new(usize::MAX);
+static DISK_HELD: AtomicBool = AtomicBool::new(false);
+static RESET_BEFORE_DISK: AtomicU64 = AtomicU64::new(0);
+
+/// The program that owns the disk waits for a device reset step. Only the
+/// kernel's disk wait can run the step once the kernel queues.
+pub(crate) fn disk_acquired() {
+    if scheduler::current_slot() != DISK_HOLDER.load(Ordering::Relaxed) {
+        return;
+    }
+    DISK_HELD.store(true, Ordering::Relaxed);
+    let initial = RESET_BEFORE_DISK.load(Ordering::Relaxed);
+    while STEPS.load(Ordering::Relaxed) == initial {
+        scheduler::yield_now();
+    }
+    DISK_HOLDER.store(usize::MAX, Ordering::Relaxed);
+}
+
+pub(crate) fn kernel_disk_queued() {
+    if scheduler::is_kernel_thread() && DISK_HOLDER.load(Ordering::Relaxed) != usize::MAX {
+        HOLD.store(false, Ordering::Relaxed);
+    }
+}
+
+fn disk_wait(c: &mut Checks, disks: Disks) {
+    let device_root = Root::new();
+    let (mut driver, list) = device_root.program();
+    let hold = Hooked::on(&HOLD);
+    let device = assign(&mut driver, list, disks.modern.number()).expect("preparing device");
+    let boot = objects::boot_handles().expect("boot handles");
+    let (mut disk_user, files) =
+        Proxy::for_version(abi::version::CURRENT, &[(boot.root, Rights::WRITE)]);
+    let directory = *files.first().expect("a file system handle");
+
+    let before = STEPS.load(Ordering::Relaxed);
+    RESET_BEFORE_DISK.store(before, Ordering::Relaxed);
+    DISK_HOLDER.store(disk_user.slot(), Ordering::Relaxed);
+    disk_user.post(syscall::SYNC, [raw(directory), 0, 0, 0, 0]);
+    assert!(turns_until(|| DISK_HELD.load(Ordering::Relaxed)));
+    {
+        let _turn = Turn::take(Target::Disk).expect("kernel disk turn");
+        c.check("a device reset advances while the kernel waits for the disk")
+            .equals(STEPS.load(Ordering::Relaxed) > before, true);
+    }
+    drop(hold);
+    assert_eq!(disk_user.finish(), Ok(0));
+    assert_eq!(wait(&mut driver, device, FOREVER), Ok(DeviceState::Ready));
+    driver.close(device).expect("return the device");
 }
 
 /// A driver is killed, and its device does not confirm two resets. Another process keeps a
