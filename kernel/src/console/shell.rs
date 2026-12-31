@@ -239,6 +239,7 @@ fn reboot(inv: &mut Invocation<'_, Kernel>) {
         inv.print(format_args!("reboot: /disk sync failed ({error:?})\n"));
     }
     inv.print(format_args!("rebooting\n"));
+    devices::registry::quiet_assigned();
     arch::reboot();
 }
 

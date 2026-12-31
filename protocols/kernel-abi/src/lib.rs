@@ -639,10 +639,28 @@ pub mod syscall {
     /// function, `Busy` if it has an owner, and `Unsupported` if the kernel
     /// cannot give it out. A stuck device can be assigned again.
     pub const DEVICE_ASSIGN: u64 = PROVISIONAL + 22;
+    /// `device_start(device)`: makes the caller's process the driver of a device
+    /// that is ready (the handle needs `WRITE`). Only the driver can use the
+    /// device. `Busy` while the device is preparing, `AlreadyExists` if it has
+    /// a driver, and `NotFound` once it is stopping, ended, or stuck.
+    pub const DEVICE_START: u64 = PROVISIONAL + 23;
+    /// `device_stop(device)`: ends the use of the device, for any process with
+    /// the handle (it needs `ADMIN`). The kernel resets the device, see
+    /// `device_wait`. If the use is over or the device is stuck, nothing
+    /// changes. A device also stops when its driver ends, or when its last
+    /// handle closes.
+    pub const DEVICE_STOP: u64 = PROVISIONAL + 24;
     /// `device_wait(device, deadline)`: blocks while the device is preparing or
     /// stopping and returns its [`crate::device::DeviceState`] (the handle
     /// needs `READ`). See [`crate::clock`] for the deadline.
     pub const DEVICE_WAIT: u64 = PROVISIONAL + 25;
+    /// `device_config_read(device, function, offset, width)`: returns 1, 2, or 4
+    /// bytes from the first [`crate::device::CONFIG_SIZE`] of the configuration
+    /// space of one function (the handle needs `READ`, and the caller's process
+    /// must be the driver). `InvalidArgument` for another width or an offset
+    /// that is not a multiple of it, `NotFound` if the device is not running
+    /// or has no such function, and `AccessDenied` for another process.
+    pub const DEVICE_CONFIG_READ: u64 = PROVISIONAL + 26;
     /// `clock_read(clock)`: returns the value of [`crate::clock::MONOTONIC`]
     /// or [`crate::clock::UTC`] in nanoseconds. `Unavailable` if the wall clock
     /// has no date, and `InvalidArgument` for any other clock.
@@ -1317,9 +1335,12 @@ mod tests {
             [
                 syscall::DEVICE_INFO,
                 syscall::DEVICE_ASSIGN,
+                syscall::DEVICE_START,
+                syscall::DEVICE_STOP,
                 syscall::DEVICE_WAIT,
+                syscall::DEVICE_CONFIG_READ,
             ],
-            [85, 86, 89]
+            [85, 86, 87, 88, 89, 90]
         );
         assert_eq!([syscall::CLOCK_READ, syscall::CLOCK_INFO], [97, 98]);
         assert_eq!([syscall::ATOMIC_WAIT, syscall::ATOMIC_WAKE], [99, 100]);
@@ -1403,7 +1424,7 @@ mod tests {
         for retired in RETIRED {
             assert!(!numbers.contains(&retired), "{retired} is used again");
         }
-        assert_eq!(numbers.len(), 62);
+        assert_eq!(numbers.len(), 65);
         assert_eq!(numbers.first(), Some(&syscall::WRITE));
         assert_eq!(numbers.last(), Some(&syscall::WAIT_SET_WAIT));
     }

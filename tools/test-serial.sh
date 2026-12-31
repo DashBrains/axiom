@@ -133,6 +133,8 @@ readonly x86_session_table=(
     'block|self|batch|-|fixture|-|the VirtIO block device: reads, write/flush/reread, refusals, errors, recovery'
     'device-reset|self|batch|-|fat|-|two disks behind root ports that no driver owns: owners, checks, resets, and a failed one'
     'udev-reset|self|batch|-|fat|-|a program gets a device: its first reset, a stuck one, last handles, and waits'
+    'udev-stop|self|batch|-|fat|-|one process drives a device, which ends with a stop, its last handle, or its driver'
+    'udev-restart|self|restart|-|fat|-|a restart turns bus mastering off in every device that a program had'
     'udev-negative|self|batch|-|fat|-|the device calls refuse bad arguments, busy and unsupported functions, and full tables in order'
     'fat|self|batch|-|fat|-|the read-only FAT32 volume at /disk from ring 3, with counts at baseline'
     'disk|self|disk|-|fat|-|ls, cat, and stat on the FAT32 volume through sh, and the host listing it'
@@ -368,6 +370,7 @@ drive_guest() {
         editor_reboot) drive_session "${editor_reboot_steps[@]}" ;;
         service) drive_session "${service_steps[@]}" ;;
         ping) drive_session "${ping_steps[@]}" ;;
+        restart) drive_session ;;
         *)
             echo "error: session $session has no driver named $session_drive" >&2
             exit 1
@@ -1418,8 +1421,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 21
             expect_lines '^test abi-version: 21 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.14, this kernel has 1\.13$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.13$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.15, this kernel has 1\.14$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.14$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1825,12 +1828,28 @@ check_case() {
             expect_lines '^devices: PCI 01:00\.0 is assigned and trusted$' 23
             expect_lines '^devices: PCI 01:00\.0 is stuck and stays out of use: device kept its state through the reset$' 5
             ;;
+        udev-stop)
+            expect_status "$status_success"
+            expect_lines '^udev-stop: .* ok$' 82
+            expect_lines '^test udev-stop: 82 checks passed$' 1
+            expect_lines '^devicetest: ' 0
+            expect_lines '^devices: PCI 01:00\.0 is assigned and trusted$' 34
+            expect_lines '^devices: PCI 01:00\.0 is stuck and stays out of use: device kept its state through the reset$' 3
+            ;;
+        udev-restart)
+            # The reset ends QEMU with -no-reboot.
+            expect_status 0
+            expect_lines '^udev-restart: with the shell: (Running|Stuck|Kernel) disk, bus mastering on$' 3
+            # Nobody stopped these two before.
+            expect_lines '^udev-restart: before the reset: (Running|Stuck) disk, bus mastering off$' 2
+            expect_lines '^udev-restart: before the reset: Kernel disk, bus mastering on$' 1
+            ;;
         udev-negative)
             expect_status "$status_success"
-            expect_lines '^udev-negative: .* ok$' 51
-            expect_lines '^test udev-negative: 51 checks passed$' 1
+            expect_lines '^udev-negative: .* ok$' 74
+            expect_lines '^test udev-negative: 74 checks passed$' 1
             # A refused call does not log an assignment.
-            expect_lines '^devices: PCI .* is assigned and trusted$' 6
+            expect_lines '^devices: PCI .* is assigned and trusted$' 15
             ;;
         spawn)
             expect_status "$status_success"

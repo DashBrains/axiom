@@ -24,29 +24,27 @@ use abi::device::{
     BAR_COUNT, BAR_IO, BAR_MEMORY, BAR_PREFETCHABLE, BarInfo, DeviceInfo, DeviceState,
     FLAG_COHERENT, RIGHTS,
 };
-use abi::{AxiomError, Handle, ObjectKind, Rights, syscall};
+use abi::{AxiomError, Handle, Rights, syscall};
 
+use super::disk::{
+    BARS, activity, bars, device_objects, ends_unready, hold_after_start, is_device_wait, settled,
+    spare_disk, works,
+};
 use super::{Disks, Hooked, Place, Root, assign, info, settled_args, state, wait, wait_args};
 use crate::devices::block::{self, SpareDisk};
 use crate::devices::registry::{self, OwnerError};
 use crate::devices::reset::hooks::{HIDE_CONFIRMATION, HOLD, KEEP_PENDING, STARTS, STEPS};
 use crate::objects::{self, reaper};
 use crate::process;
-use crate::scheduler::{self, Block, clock};
+use crate::scheduler::{self, clock};
 use crate::tests::checks::Checks;
 use crate::tests::deadlines::{FAR, TimedCall, deadline_in};
 use crate::tests::hooks::{
     arm, exit_beside, registrations, resources, settles, turns_until, waits_in, warm_up,
 };
-use crate::tests::low_byte;
 use crate::tests::proxy::{Proxy, Sibling, raw};
 
 const READ: Rights = Rights::READ;
-const SECTOR: u64 = 5;
-/// The registers that a reset clears and the kernel puts back, from the first
-/// BAR to the last one.
-const BARS: [u8; 6] = [0x10, 0x14, 0x18, 0x1c, 0x20, 0x24];
-const COMMAND: u8 = 0x04;
 /// The silence after the start of a reset, in ticks.
 const SILENCE: u64 = 12;
 /// Processes that start and end beside a slow device.
@@ -56,9 +54,7 @@ pub(in crate::tests) fn run() {
     let mut c = Checks::new("udev-reset");
     warm_up();
     let disks = Disks::find();
-    let mut spare = SpareDisk::bind(disks.modern.address).expect("bind the disk");
-    spare.write(SECTOR, &pattern()).expect("write a sector");
-    registry::release(disks.modern.address).expect("release the disk");
+    let mut spare = spare_disk(disks.modern);
     let baseline = resources();
 
     list(&mut c, disks);
@@ -87,44 +83,6 @@ pub(in crate::tests) fn run() {
     c.check("the kernel's own disk worked all the time")
         .equals(block::read(0, &mut sector), Ok(()));
     c.finish();
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the check, its name, and what it compares"
-)]
-fn settled(c: &mut Checks, disks: Disks, baseline: &(crate::tests::Counts, usize), name: &str) {
-    assert!(
-        settles(|| disks.states() == [DeviceState::Free; 2]),
-        "{name}: both disks end"
-    );
-    c.check(name)
-        .equals((&resources(), registrations()), (baseline, 0));
-}
-
-fn pattern() -> [u8; virtio_blk::SECTOR_SIZE] {
-    core::array::from_fn(|index| low_byte(index).wrapping_mul(7) ^ 0x5a)
-}
-
-fn contents(disk: &mut SpareDisk) -> Option<[u8; virtio_blk::SECTOR_SIZE]> {
-    let mut buffer = [0; virtio_blk::SECTOR_SIZE];
-    disk.read(SECTOR, &mut buffer).ok()?;
-    Some(buffer)
-}
-
-fn bars(place: Place) -> [u32; BARS.len()] {
-    BARS.map(|offset| registry::read_config(place.address, offset).expect("a known function"))
-}
-
-/// The command bits that let a device answer to addresses and use memory.
-fn activity(place: Place) -> u32 {
-    let active = pci::COMMAND_IO | pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER;
-    registry::read_config(place.address, COMMAND).expect("a known function") & u32::from(active)
-}
-
-/// How many device objects exist.
-fn device_objects() -> usize {
-    objects::stats().live(ObjectKind::Device)
 }
 
 fn list(c: &mut Checks, disks: Disks) {
@@ -268,18 +226,6 @@ fn first_use(c: &mut Checks, disks: Disks, spare: &mut SpareDisk) {
     works(c, place, spare);
 }
 
-/// The disk is usable for a new owner, and does not work for the old one.
-fn works(c: &mut Checks, place: Place, spare: &mut SpareDisk) {
-    registry::claim(place.address).expect("claim the disk");
-    spare.enable().expect("turn decoding on");
-    c.check("the disk has forgotten its queue")
-        .equals(contents(spare), None);
-    spare.reinitialize().expect("set the disk up again");
-    c.check("it works again and has its content")
-        .equals(contents(spare), Some(pattern()));
-    registry::release(place.address).expect("release the disk");
-}
-
 fn stuck(c: &mut Checks, disks: Disks, spare: &mut SpareDisk) {
     let place = disks.modern;
     let root = Root::new();
@@ -358,19 +304,6 @@ fn stuck(c: &mut Checks, disks: Disks, spare: &mut SpareDisk) {
     works(c, place, spare);
 }
 
-/// Lets everything run until the disk is free. Whether it was never ready, and
-/// stopping at the start.
-fn ends_unready(place: Place) -> bool {
-    let mut was_ready = false;
-    let is_stopping = place.state() == DeviceState::Stopping;
-    let ends = settles(|| {
-        let state = place.state();
-        was_ready |= state == DeviceState::Ready;
-        state == DeviceState::Free
-    });
-    is_stopping && ends && !was_ready
-}
-
 fn last_handle(c: &mut Checks, disks: Disks) {
     let place = disks.modern;
     let root = Root::new();
@@ -395,22 +328,16 @@ fn last_handle(c: &mut Checks, disks: Disks) {
     c.check("it answers to no address")
         .equals(activity(place), 0);
 
-    // No step comes after the one that starts the reset, so the silence cannot
-    // end before the handle is closed.
     let starts = STARTS.load(Ordering::Relaxed);
     let device = assign(&mut p, list, place.number()).expect("device_assign");
-    let started = settles(|| {
-        let has_started = STARTS.load(Ordering::Relaxed) > starts;
-        HOLD.store(has_started, Ordering::Relaxed);
-        has_started
-    });
+    let held = hold_after_start(starts);
     let was = place.state();
     p.close(device).expect("close");
-    HOLD.store(false, Ordering::Relaxed);
+    drop(held);
     c.check("a last handle in the middle of a reset lets it end")
         .equals(
-            (started, was, ends_unready(place), device_objects()),
-            (true, DeviceState::Preparing, true, 0),
+            (was, ends_unready(place), device_objects()),
+            (DeviceState::Preparing, true, 0),
         );
     c.check("and no second reset starts")
         .equals(STARTS.load(Ordering::Relaxed) - starts, 1);
@@ -489,10 +416,6 @@ fn drop_messages(mut p: Proxy, ends: [Handle; 2]) -> Option<Proxy> {
 fn end_process(p: Proxy, _: [Handle; 2]) -> Option<Proxy> {
     drop(p);
     None
-}
-
-fn is_device_wait(block: Block) -> bool {
-    matches!(block, Block::Device { .. })
 }
 
 fn waits(c: &mut Checks, disks: Disks) {

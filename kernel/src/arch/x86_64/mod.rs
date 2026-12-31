@@ -111,6 +111,8 @@ const I8042_PULSE_RESET: u8 = 0xFE;
 /// with status 0.
 pub(crate) fn reboot() -> ! {
     cpu_interrupts::disable();
+    #[cfg(feature = "test-udev-restart")]
+    crate::tests::before_reset();
     pulse_reset_line();
     triple_fault()
 }

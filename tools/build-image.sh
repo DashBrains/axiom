@@ -146,6 +146,10 @@ fi
 packages=("${AXIOM_PROGRAMS[@]}")
 programs=("${AXIOM_PROGRAMS[@]}")
 case "$suffix" in
+    -test-udev-stop)
+        packages+=(user-devicetest)
+        programs+=(user-devicetest)
+        ;;
     -test-mem-program | -test-msg)
         packages+=(user-memtest)
         programs+=(user-memtest)

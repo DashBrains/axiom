@@ -180,6 +180,9 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, Ca
         }
         syscall::DEVICE_INFO => device::info(process, arg0, arg1, arg2),
         syscall::DEVICE_ASSIGN => Ok(device::assign(process, arg0, arg1)?),
+        syscall::DEVICE_START => Ok(device::start(process, arg0)?),
+        syscall::DEVICE_STOP => Ok(device::stop(process, arg0)?),
+        syscall::DEVICE_CONFIG_READ => Ok(device::config_read(process, [arg0, arg1, arg2, arg3])?),
         syscall::DEVICE_WAIT => device::wait(process, arg0, arg1),
         syscall::CLOCK_READ => Ok(clock::read(arg0)?),
         syscall::CLOCK_INFO => clock::info(process, arg0, arg1),

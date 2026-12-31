@@ -26,9 +26,10 @@
 //! links form a tree ([`link`]), and marked threads and the reaper wait for nobody,
 //! so the waits have no circle. A process with a handle has no link of its own.
 //!
-//! **Devices.** Each turn ends with one step for every device that is being
-//! reset ([`device::run`]). So a long teardown does not hold up a device, and a
-//! slow device does not hold up the end of a process.
+//! **Devices.** The first steps of [`tear_down`] stop the devices that the process
+//! drives. Nothing here waits for their resets. Each turn ends with one step for
+//! every device that is being reset ([`device::run`]). So a long teardown does not
+//! hold up a device, and a slow device does not hold up the end of a process.
 //!
 //! Nothing here allocates or needs a free slot of any table.
 
@@ -55,8 +56,9 @@ pub(crate) enum Stage {
     /// It has not ended, or one of its threads is still live.
     #[default]
     Threads,
-    /// Closes its wait sets and takes the rights of all its new channel ends away, in
-    /// one hold. Whoever looks from then on sees the loss.
+    /// Stops one of the devices that it drives. Without one left, closes its wait
+    /// sets and takes the rights of all its new channel ends away, in one hold.
+    /// Whoever looks from then on sees the loss.
     Rights,
     /// Takes some entries of one of its wait sets out of the lists of their objects.
     /// So none is left when the handles go.
@@ -139,6 +141,7 @@ pub(crate) fn run() {
     feature = "test-limits",
     feature = "test-stop",
     feature = "test-timers",
+    feature = "test-udev-stop",
     feature = "test-waitset"
 ))]
 pub(crate) fn run_one_step() {
@@ -231,6 +234,7 @@ fn tear_down(arena: &mut ObjectArena) -> Option<(ObjectId, Released)> {
 
     let (part, next) = match process(arena, id).teardown.stage {
         Stage::Threads | Stage::Left => panic!("a process on the list is not the reaper's (O7)"),
+        Stage::Rights if device::stop_one_of(id) => (Released::NOTHING, Stage::Rights),
         Stage::Rights => {
             withdraw(arena, id);
             (Released::NOTHING, Stage::Sets { next: 0 })

@@ -2,8 +2,9 @@
 //! from [`crate::syscall::DEVICE_INFO`] on (ADR 0060). All of them are
 //! provisional.
 //!
-//! The numbers 87, 88, and 90 to 96 are kept for the calls that start, use,
-//! and stop a device. Until they exist they answer like any unknown number.
+//! The numbers 91 to 96 are kept for the calls that give a driver the registers,
+//! ports, memory, and interrupts of its device. Until they exist they answer like
+//! any unknown number.
 
 use crate::Rights;
 use crate::record::{Reader, Writer};
@@ -36,6 +37,9 @@ pub const BAR_IO: u32 = 2;
 /// [`BarInfo::flags`]: reads of the memory have no side effects.
 pub const BAR_PREFETCHABLE: u32 = 4;
 
+/// Bytes of configuration space that a driver can read.
+pub const CONFIG_SIZE: u32 = 256;
+
 /// Base address registers of one function.
 pub const BAR_COUNT: usize = 6;
 
@@ -53,7 +57,7 @@ pub enum DeviceState {
     Preparing = 3,
     /// It is reset and has no driver yet.
     Ready = 4,
-    /// It has a driver.
+    /// It has a driver, the process that has started it.
     Running = 5,
     /// It will end, once the kernel has stopped it.
     Stopping = 6,
@@ -200,6 +204,7 @@ mod tests {
 
         assert_eq!([FLAG_ISOLATED, FLAG_COHERENT], [1, 2]);
         assert_eq!([BAR_MEMORY, BAR_IO, BAR_PREFETCHABLE], [1, 2, 4]);
+        assert_eq!(CONFIG_SIZE, 256);
     }
 
     #[test]

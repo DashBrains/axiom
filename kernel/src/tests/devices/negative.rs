@@ -2,6 +2,7 @@
 //!
 //! - **Versions:** a 1.0 program finds none of the calls, and nobody finds a
 //!   call that has only its number.
+//! - **States:** what a device that is not ready or not running refuses.
 //! - **Rows:** each failure of each call, and pairs of failures in which the
 //!   first row of the table wins.
 //! - **Limits:** the objects of the kernel and the handles of the process.
@@ -11,14 +12,14 @@
 
 use abi::channel::FOREVER;
 use abi::conditions::Conditions;
-use abi::device::{DeviceState, ROOT_RIGHTS};
+use abi::device::{DeviceState, RIGHTS, ROOT_RIGHTS};
 use abi::wait_set::SetEntry;
 use abi::{AxiomError, Handle, Rights, syscall, user, version};
 use alloc::vec::Vec;
 
 use super::{
-    Disks, Hooked, Place, Root, assign, device_rights_without, info, settled_args, state, wait,
-    wait_args,
+    Disks, Hooked, Place, Root, assign, device_rights_without, info, settled_args, share, start,
+    state, stop, wait, wait_args,
 };
 use crate::arch::paging::PageChange;
 use crate::devices::block::{self, VIRTIO_VENDOR};
@@ -71,6 +72,9 @@ pub(in crate::tests) fn run() {
         ("nor does device_assign", assignment),
         ("nor do its limits", limits),
         ("nor does device_wait", waiting),
+        ("nor does device_start", starting),
+        ("nor does device_stop", stopping),
+        ("nor does device_config_read", reading),
     ] {
         group(&mut c, disks);
         assert!(disks.modern.settles_as(DeviceState::Free), "{name}");
@@ -92,20 +96,22 @@ fn versions(c: &mut Checks, disks: Disks) {
             [list, disks.modern.number(), 0, 0, 0],
         ),
         (syscall::DEVICE_WAIT, [list, 0, 0, 0, 0]),
+        (syscall::DEVICE_START, [list, 0, 0, 0, 0]),
+        (syscall::DEVICE_STOP, [list, 0, 0, 0, 0]),
+        (syscall::DEVICE_CONFIG_READ, [list, 0, 0, 4, 0]),
     ];
-    c.check("a 1.0 program finds none of the three calls")
-        .equals(
-            calls.map(|(number, args)| p.call(number, args)),
-            [Err(INVALID); 3],
-        );
+    c.check("a 1.0 program finds none of the six calls").equals(
+        calls.map(|(number, args)| p.call(number, args)),
+        [Err(INVALID); 6],
+    );
     c.check("and none has an effect")
         .equals(disks.modern.state(), DeviceState::Free);
 
     let (mut p, list) = root.program();
-    let later = [87, 88, 90, 91, 92, 93, 94, 95, 96, 97];
+    let later = [91, 92, 93, 94, 95, 96, 97];
     c.check("the numbers of later calls are unknown").equals(
         later.map(|number| p.call(number, [raw(list), 0, DATA, 0, 0])),
-        [Err(INVALID); 10],
+        [Err(INVALID); 7],
     );
 }
 
@@ -314,6 +320,15 @@ fn assignment(c: &mut Checks, disks: Disks) {
     );
     c.check("the refused calls have not changed it")
         .equals(state(&mut p, device), DeviceState::Ready);
+    start(&mut p, device).expect("device_start");
+    c.check("one that is running is busy and goes on").equals(
+        (
+            assign(&mut p, list, number),
+            state(&mut p, device),
+            read(&mut p, device, [0, 0, 4]),
+        ),
+        (Err(BUSY), DeviceState::Running, Ok(0x1042_1af4)),
+    );
 }
 
 fn limits(c: &mut Checks, disks: Disks) {
@@ -420,4 +435,222 @@ fn waiting(c: &mut Checks, disks: Disks) {
         info(&mut p, device, 0).map(|info| info.number),
         Ok(disks.modern.number()),
     );
+}
+
+/// A device in each state in which it can stay, and what a call returns then.
+/// `call` gets the program and the handle.
+fn in_each_state<R>(
+    disks: Disks,
+    mut call: impl FnMut(&mut Proxy, Handle) -> R,
+) -> [(DeviceState, R); 6] {
+    let number = disks.modern.number();
+    let root = Root::new();
+    let (mut p, list) = root.program();
+    let mut look = |p: &mut Proxy, device| (state(p, device), call(p, device));
+
+    let held = Hooked::on(&HOLD);
+    let device = assign(&mut p, list, number).expect("device_assign");
+    let preparing = look(&mut p, device);
+    stop(&mut p, device).expect("device_stop");
+    let stopping = look(&mut p, device);
+    drop(held);
+    let end = wait(&mut p, device, FOREVER);
+    assert_eq!(end, Ok(DeviceState::Ended), "the reset ends");
+    let ended = look(&mut p, device);
+
+    let device = assign(&mut p, list, number).expect("device_assign");
+    let end = wait(&mut p, device, FOREVER);
+    assert_eq!(end, Ok(DeviceState::Ready), "the reset ends");
+    let ready = look(&mut p, device);
+    // The call before can have started it.
+    if state(&mut p, device) == DeviceState::Ready {
+        start(&mut p, device).expect("device_start");
+    }
+    let running = look(&mut p, device);
+
+    let hidden = Hooked::on(&HIDE_CONFIRMATION);
+    stop(&mut p, device).expect("device_stop");
+    let end = wait(&mut p, device, FOREVER);
+    assert_eq!(end, Ok(DeviceState::Stuck), "the reset fails");
+    let stuck = look(&mut p, device);
+    drop(hidden);
+
+    let device = assign(&mut p, list, number).expect("device_assign");
+    let end = wait(&mut p, device, FOREVER);
+    assert_eq!(end, Ok(DeviceState::Ready), "the disk works again");
+    [preparing, ready, running, stopping, ended, stuck]
+}
+
+/// The six states in the order of [`in_each_state`], with the results.
+fn table<R>([preparing, ready, running, stopping, ended, stuck]: [R; 6]) -> [(DeviceState, R); 6] {
+    [
+        (DeviceState::Preparing, preparing),
+        (DeviceState::Ready, ready),
+        (DeviceState::Running, running),
+        (DeviceState::Stopping, stopping),
+        (DeviceState::Ended, ended),
+        (DeviceState::Stuck, stuck),
+    ]
+}
+
+fn starting(c: &mut Checks, disks: Disks) {
+    let root = Root::new();
+    let (mut p, list) = root.program();
+    let device = assign(&mut p, list, disks.modern.number()).expect("device_assign");
+    let end = wait(&mut p, device, FOREVER);
+    assert_eq!(end, Ok(DeviceState::Ready), "the reset ends");
+    let refused = refused_handles(&mut p, (device, device_rights_without(Rights::WRITE)));
+
+    c.check("device_start with a stale handle, another kind, or no WRITE")
+        .equals(refused.map(|bad| start(&mut p, bad)), REFUSED_HANDLES);
+    c.check("the root is no device")
+        .equals(start(&mut p, list), Err(KIND));
+    c.check("none of them has started the device")
+        .equals(state(&mut p, device), DeviceState::Ready);
+    stop(&mut p, device).expect("device_stop");
+    assert_eq!(state(&mut p, device), DeviceState::Ended);
+    c.check("a missing right comes before the end of the device")
+        .equals(start(&mut p, refused[2]), Err(DENIED));
+    drop(p);
+    assert!(disks.modern.settles_as(DeviceState::Free), "it ends");
+
+    c.check("each state but one refuses device_start").equals(
+        in_each_state(disks, start),
+        table([
+            Err(BUSY),
+            Ok(0),
+            Err(AxiomError::AlreadyExists),
+            Err(MISSING),
+            Err(MISSING),
+            Err(MISSING),
+        ]),
+    );
+}
+
+fn stopping(c: &mut Checks, disks: Disks) {
+    let root = Root::new();
+    let (mut p, list) = root.program();
+    let device = assign(&mut p, list, disks.modern.number()).expect("device_assign");
+    let end = wait(&mut p, device, FOREVER);
+    assert_eq!(end, Ok(DeviceState::Ready), "the reset ends");
+    start(&mut p, device).expect("device_start");
+    let refused = refused_handles(&mut p, (device, device_rights_without(Rights::ADMIN)));
+
+    c.check("device_stop with a stale handle, another kind, or no ADMIN")
+        .equals(refused.map(|bad| stop(&mut p, bad)), REFUSED_HANDLES);
+    c.check("the root cannot be stopped")
+        .equals(stop(&mut p, list), Err(KIND));
+    c.check("none of them has stopped the device")
+        .equals(state(&mut p, device), DeviceState::Running);
+    stop(&mut p, device).expect("device_stop");
+    let end = wait(&mut p, device, FOREVER);
+    assert_eq!(end, Ok(DeviceState::Ended), "the reset ends");
+    c.check("a missing right comes before the end of the device")
+        .equals(stop(&mut p, refused[2]), Err(DENIED));
+}
+
+/// `device_config_read` of a function, an offset, and a width.
+fn read(
+    p: &mut Proxy,
+    device: Handle,
+    [function, offset, width]: [u64; 3],
+) -> Result<u64, AxiomError> {
+    p.call(
+        syscall::DEVICE_CONFIG_READ,
+        [raw(device), function, offset, width, 0],
+    )
+}
+
+fn reading(c: &mut Checks, disks: Disks) {
+    /// Functions, offsets, or widths that no device has.
+    const BAD_NUMBERS: [[u64; 3]; 17] = [
+        [0, 0, 0],
+        [0, 0, 3],
+        [0, 0, 5],
+        [0, 0, 8],
+        [0, 0, WIDE | 4],
+        [0, 0, u64::MAX],
+        [0, 1, 2],
+        [0, 1, 4],
+        [0, 2, 4],
+        [0, 255, 2],
+        [0, 255, 4],
+        [0, 256, 1],
+        [0, 256, 4],
+        [0, 0x1_0000_0000 - 4, 4],
+        [0, WIDE, 4],
+        [0, u64::MAX, 1],
+        [WIDE, 0, 4],
+    ];
+    const GOOD: [u64; 3] = [0, 0, 4];
+    /// Functions that the device does not have.
+    const OTHERS: [[u64; 3]; 2] = [[1, 0, 4], [u32::MAX as u64, 0, 4]];
+
+    let root = Root::new();
+    let (mut p, list) = root.program();
+    let (mut other, _) = root.program();
+    let device = assign(&mut p, list, disks.modern.number()).expect("device_assign");
+    let copy = share(&p, (device, RIGHTS), &other);
+    let end = wait(&mut p, device, FOREVER);
+    assert_eq!(end, Ok(DeviceState::Ready), "the reset ends");
+    let refused = refused_handles(&mut p, (device, device_rights_without(READ)));
+
+    c.check("device_config_read with a stale handle, another kind, or no READ")
+        .equals(refused.map(|bad| read(&mut p, bad, GOOD)), REFUSED_HANDLES);
+    c.check("each of them comes before a bad number").equals(
+        refused.map(|bad| read(&mut p, bad, [WIDE, 1, 3])),
+        REFUSED_HANDLES,
+    );
+    c.check("a bad number comes before a device that is not running")
+        .equals(
+            BAD_NUMBERS.map(|numbers| read(&mut p, device, numbers)),
+            [Err(INVALID); BAD_NUMBERS.len()],
+        );
+
+    start(&mut p, device).expect("device_start");
+    c.check("widths, offsets, and functions that do not exist")
+        .equals(
+            BAD_NUMBERS.map(|numbers| read(&mut p, device, numbers)),
+            [Err(INVALID); BAD_NUMBERS.len()],
+        );
+    c.check("the last field of each width can be read").equals(
+        [[0, 255, 1], [0, 254, 2], [0, 252, 4]]
+            .map(|numbers| read(&mut p, device, numbers).is_ok()),
+        [true; 3],
+    );
+    c.check("a function that the device does not have").equals(
+        OTHERS.map(|numbers| read(&mut p, device, numbers)),
+        [Err(MISSING); 2],
+    );
+    c.check("another process gets neither a field nor the number of functions")
+        .equals(
+            [GOOD, OTHERS[0], OTHERS[1]].map(|numbers| read(&mut other, copy, numbers)),
+            [Err(DENIED); 3],
+        );
+    c.check("a bad number comes before a process that is not the driver")
+        .equals(read(&mut other, copy, BAD_NUMBERS[0]), Err(INVALID));
+    stop(&mut p, device).expect("device_stop");
+    c.check("a device that does not run comes before both")
+        .equals(
+            [
+                read(&mut other, copy, GOOD),
+                read(&mut other, copy, OTHERS[0]),
+            ],
+            [Err(MISSING); 2],
+        );
+    drop((p, other));
+    assert!(disks.modern.settles_as(DeviceState::Free), "it ends");
+
+    c.check("each state but one refuses device_config_read")
+        .equals(
+            in_each_state(disks, |p, device| read(p, device, GOOD)),
+            table([
+                Err(MISSING),
+                Err(MISSING),
+                Ok(0x1042_1af4),
+                Err(MISSING),
+                Err(MISSING),
+                Err(MISSING),
+            ]),
+        );
 }

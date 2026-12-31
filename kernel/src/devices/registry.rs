@@ -8,11 +8,14 @@
 //!   and keeps it, also if the setup fails. The function that shows the boot
 //!   screen belongs to the kernel from the start.
 //! - **Assignment:** a device object owns its function from `device_assign` to
-//!   its end, also during the reset before the first use. There is no moment in
-//!   between in which the function is free. The entry has the only copy of the
-//!   state, and it changes in three places: [`assign`], [`abandon`], and
-//!   [`settle`]. A device that did not confirm a reset keeps its entry, so only
-//!   another assignment, which resets it again, can take it.
+//!   its end, also during the resets before and after its use. There is no
+//!   moment in between in which the function is free. The entry has the only copy
+//!   of the state. [`assign`], [`start`], and [`settle`] change it, and
+//!   [`Entry::stop`], which every way to end a use goes through. A device that
+//!   did not confirm a reset keeps its entry, so only another assignment, which
+//!   resets it again, can take it.
+//! - **Teardown:** [`Entry::stop`] is its first step. Then come the steps of the
+//!   reset with its fence ([`step_reset`]), and [`settle`] is the last one.
 //! - **MSI-X table:** it is mapped at its first use, and that mapping stays
 //!   for the life of the kernel.
 //! - **Locking:** `PCI` serializes all access to configuration space. It is
@@ -34,6 +37,8 @@ use pci::{
 use super::information;
 use super::message_interrupts::MessageMaps;
 use super::reset::DeviceReset;
+#[cfg(feature = "device-hooks")]
+use super::reset::hooks;
 use crate::arch::{self, ConfigAccess};
 use crate::boot::MemoryRegionKind;
 use crate::console::boot_log;
@@ -68,17 +73,28 @@ struct Assignment {
     /// The device object. This is no reference, and an object that is gone
     /// never gets its identity back.
     object: ObjectId,
+    /// The reset before the use, and then the one after it.
+    reset: DeviceReset,
     stage: Stage,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
-    Resetting {
-        reset: DeviceReset,
-        /// The last handle has gone. Its reference to the object is the
-        /// reset's now, and the device ends without becoming ready.
-        is_abandoned: bool,
-    },
+    /// The first reset runs. The device is ready after it.
+    Preparing,
     Ready,
+    /// One process uses the device. This is no reference. The process stops the
+    /// device when it ends, before its identity can become stale.
+    Running {
+        driver: ObjectId,
+    },
+    /// A reset runs, and the assignment ends with it. It is the first one if the
+    /// device had not become ready.
+    Stopping {
+        /// The last handle has gone, and its reference to the object is the
+        /// entry's now.
+        has_reference: bool,
+    },
     /// The device did not confirm a reset, so nobody knows whether it still
     /// works for its last owner. The object can be gone.
     Stuck,
@@ -97,16 +113,16 @@ impl Owner {
 impl Stage {
     const fn state(&self) -> DeviceState {
         match self {
-            Self::Resetting {
-                is_abandoned: false,
-                ..
-            } => DeviceState::Preparing,
-            Self::Resetting {
-                is_abandoned: true, ..
-            } => DeviceState::Stopping,
+            Self::Preparing => DeviceState::Preparing,
             Self::Ready => DeviceState::Ready,
+            Self::Running { .. } => DeviceState::Running,
+            Self::Stopping { .. } => DeviceState::Stopping,
             Self::Stuck => DeviceState::Stuck,
         }
+    }
+
+    const fn is_in_reset(&self) -> bool {
+        matches!(self, Self::Preparing | Self::Stopping { .. })
     }
 }
 
@@ -268,6 +284,19 @@ pub(crate) fn read_config(address: pci::Address, offset: u8) -> Result<u32, Owne
     Ok(registry.config.read32(address.register(offset)))
 }
 
+/// Lets a function do what these command bits allow, and neither answer nor use
+/// memory otherwise, whoever owns it. No call does that yet (test kernels).
+#[cfg(feature = "device-hooks")]
+pub(crate) fn set_activity(address: pci::Address, active: u16) -> Result<(), OwnerError> {
+    let mut registry = PCI.lock();
+    let registry = registry.as_mut().ok_or(OwnerError::Unknown)?;
+    find(&mut registry.entries, address)?;
+    let every = pci::COMMAND_IO | pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER;
+    let bits = pci::command(&mut registry.config, address) & !every;
+    pci::set_command(&mut registry.config, address, bits | active);
+    Ok(())
+}
+
 /// Runs `f` with a function that the kernel has claimed, under the `PCI` lock.
 pub(super) fn with_device<R>(
     address: pci::Address,
@@ -294,26 +323,67 @@ impl Entry {
         }
     }
 
-    /// The stage of the device `object`, unless its use of the function is
+    /// The assignment to the device `object`, unless its use of the function is
     /// over.
-    fn stage_of(&mut self, object: ObjectId) -> Option<&mut Stage> {
+    fn assigned_to(&mut self, object: ObjectId) -> Option<&mut Assignment> {
         match &mut self.owner {
-            Owner::Device(assignment) if assignment.object == object => Some(&mut assignment.stage),
+            Owner::Device(assignment) if assignment.object == object => Some(assignment),
             Owner::Nobody | Owner::Kernel | Owner::Device(_) => None,
         }
     }
 
     fn state_of(&mut self, object: ObjectId) -> DeviceState {
-        self.stage_of(object)
-            .map_or(DeviceState::Ended, |stage| stage.state())
+        self.assigned_to(object)
+            .map_or(DeviceState::Ended, |assignment| assignment.stage.state())
     }
 
     fn is_due(&self) -> bool {
         matches!(
             &self.owner,
-            Owner::Device(Assignment { stage: Stage::Resetting { reset, .. }, .. })
-                if reset.is_due()
+            Owner::Device(Assignment { reset, stage, .. })
+                if stage.is_in_reset() && reset.is_due()
         )
+    }
+
+    fn is_driven_by(&self, process: ObjectId) -> bool {
+        matches!(
+            self.owner,
+            Owner::Device(Assignment { stage: Stage::Running { driver }, .. }) if driver == process
+        )
+    }
+
+    /// Begins the end of an assignment, whatever the reason. From here on nobody
+    /// can use the device, and a driver's device begins no DMA. Writes that it has
+    /// begun can still land until the fence. It still answers to its addresses,
+    /// because the reset turns that off.
+    ///
+    /// Returns whether a reset runs now that ends the assignment. A device that is
+    /// ready ends at once, because nothing has used it since its reset.
+    fn stop(&mut self, config: &mut ConfigAccess) -> bool {
+        let Owner::Device(assignment) = &mut self.owner else {
+            return false;
+        };
+
+        match assignment.stage {
+            Stage::Ready => {
+                self.owner = Owner::Nobody;
+                return false;
+            }
+            Stage::Stuck => return false,
+            Stage::Stopping { .. } => return true,
+            // The first reset goes on. A second one never starts inside it.
+            Stage::Preparing => {}
+            Stage::Running { .. } => {
+                pci::stop_bus_master(config, self.survey.function.address);
+                assignment.reset.restart();
+                #[cfg(feature = "device-hooks")]
+                hooks::note(hooks::Event::Closed);
+            }
+        }
+        assignment.stage = Stage::Stopping {
+            has_reference: false,
+        };
+        true
     }
 
     /// Whether both functions have one device number, so that they could only
@@ -397,34 +467,141 @@ pub(crate) fn assign(
     let object = make().map_err(AssignError::NoObject)?;
     entry.owner = Owner::Device(Assignment {
         object,
-        stage: Stage::Resetting {
-            reset,
-            is_abandoned: false,
-        },
+        reset,
+        stage: Stage::Preparing,
     });
     Ok(())
 }
 
+/// Makes the process `driver` the one that uses the device `object`. A thread of
+/// it makes the call, so it has not ended, and [`stop_one_of`] comes later.
+/// Decoding and bus mastering stay off.
+///
+/// # Errors
+///
+/// The state of a device that is not ready.
+pub(crate) fn start(
+    (address, object): (pci::Address, ObjectId),
+    driver: ObjectId,
+) -> Result<(), DeviceState> {
+    let mut registry = PCI.lock();
+    let entry = entry_in(&mut registry, address).ok_or(DeviceState::Ended)?;
+    let assignment = entry.assigned_to(object).ok_or(DeviceState::Ended)?;
+    let Stage::Ready = assignment.stage else {
+        return Err(assignment.stage.state());
+    };
+
+    assignment.stage = Stage::Running { driver };
+    Ok(())
+}
+
+/// Ends the use of the device `object`, unless it is over or the device is stuck.
+pub(crate) fn stop(address: pci::Address, object: ObjectId) {
+    with_assigned((address, object), Entry::stop);
+}
+
 /// Takes note that the last handle to the device `object` goes, in the hold of
 /// `OBJECTS` that closes it. Returns whether a reset keeps the reference of
-/// that handle, until [`settle`]. A device that is ready ends at once, because
-/// nothing has used it since its reset.
+/// that handle, until [`settle`].
 pub(crate) fn abandon(address: pci::Address, object: ObjectId) -> bool {
+    let is_stopping = with_assigned((address, object), |entry, config| {
+        let is_stopping = entry.stop(config);
+        if is_stopping && let Owner::Device(assignment) = &mut entry.owner {
+            assignment.stage = Stage::Stopping {
+                has_reference: true,
+            };
+        }
+        is_stopping
+    });
+    is_stopping == Some(true)
+}
+
+/// Stops one of the devices that the process `driver` uses, whose last thread has
+/// stopped. Returns whether there was one.
+pub(crate) fn stop_one_of(driver: ObjectId) -> bool {
     let mut registry = PCI.lock();
-    let Some(entry) = entry_in(&mut registry, address) else {
+    let Some(Registry {
+        config, entries, ..
+    }) = registry.as_mut()
+    else {
+        return false;
+    };
+    let Some(entry) = entries.iter_mut().find(|entry| entry.is_driven_by(driver)) else {
         return false;
     };
 
-    match entry.stage_of(object) {
-        Some(Stage::Resetting { is_abandoned, .. }) => {
-            *is_abandoned = true;
-            true
+    entry.stop(config);
+    true
+}
+
+/// Runs `f` on the entry of the device `object`. `None` if its use of the
+/// function is over.
+fn with_assigned<R>(
+    (address, object): (pci::Address, ObjectId),
+    f: impl FnOnce(&mut Entry, &mut ConfigAccess) -> R,
+) -> Option<R> {
+    let mut registry = PCI.lock();
+    let Registry {
+        config, entries, ..
+    } = registry.as_mut()?;
+    let entry = find(entries, address).ok()?;
+    entry.assigned_to(object)?;
+
+    Some(f(entry, config))
+}
+
+/// Why a process cannot use a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UseError {
+    NotRunning,
+    /// Another process is the driver.
+    NotDriver,
+}
+
+/// Runs `f` with configuration space for the driver of the device `object`.
+/// `caller` has to be this driver.
+pub(crate) fn with_running<R>(
+    (address, object): (pci::Address, ObjectId),
+    caller: ObjectId,
+    f: impl FnOnce(&mut ConfigAccess) -> R,
+) -> Result<R, UseError> {
+    with_assigned((address, object), |entry, config| match &entry.owner {
+        Owner::Device(Assignment {
+            stage: Stage::Running { driver },
+            ..
+        }) if *driver == caller => Ok(f(config)),
+        Owner::Device(Assignment {
+            stage: Stage::Running { .. },
+            ..
+        }) => Err(UseError::NotDriver),
+        Owner::Device(_) | Owner::Nobody | Owner::Kernel => Err(UseError::NotRunning),
+    })
+    .unwrap_or(Err(UseError::NotRunning))
+}
+
+/// Turns bus mastering off in every assigned device, also in one that is stuck,
+/// so that none of them writes to memory while the machine restarts. The devices
+/// of the kernel stay as they are, and so does one that needs the silence of its
+/// reset, which has turned bus mastering off already. A device whose reset has not
+/// begun can still have it on from the firmware.
+///
+/// For the thread that restarts the machine, which holds no lock and does not give
+/// up the CPU before that.
+pub(crate) fn quiet_assigned() {
+    let mut registry = PCI.lock();
+    let Some(Registry {
+        config, entries, ..
+    }) = registry.as_mut()
+    else {
+        return;
+    };
+
+    for entry in entries {
+        if let Owner::Device(assignment) = &entry.owner
+            && !assignment.reset.needs_silence()
+        {
+            pci::stop_bus_master(config, entry.survey.function.address);
         }
-        Some(Stage::Ready) => {
-            entry.owner = Owner::Nobody;
-            false
-        }
-        Some(Stage::Stuck) | None => false,
     }
 }
 
@@ -432,42 +609,40 @@ pub(crate) fn abandon(address: pci::Address, object: ObjectId) -> bool {
 #[derive(Debug)]
 pub(crate) struct Settled {
     pub object: ObjectId,
-    /// The object has lost its last handle, and its last reference has to be
-    /// dropped.
-    pub is_abandoned: bool,
+    /// The object has lost its last handle, and the caller drops the reference
+    /// of that one.
+    pub has_reference: bool,
     pub result: Result<(), ResetError>,
 }
 
 /// Lets the device leave its reset, if that has ended, in the hold of `OBJECTS`
-/// that wakes those who wait for it.
+/// that wakes those who wait for it. In a teardown this is the last step, after
+/// which the function is free or stuck.
 pub(crate) fn settle(address: pci::Address) -> Option<Settled> {
     let mut registry = PCI.lock();
     let entry = entry_in(&mut registry, address)?;
     let Owner::Device(assignment) = &mut entry.owner else {
         return None;
     };
-    let Stage::Resetting {
-        reset,
-        is_abandoned,
-    } = &assignment.stage
-    else {
-        return None;
+    let has_reference = match assignment.stage {
+        Stage::Preparing => false,
+        Stage::Stopping { has_reference } => has_reference,
+        Stage::Ready | Stage::Running { .. } | Stage::Stuck => return None,
     };
     let settled = Settled {
         object: assignment.object,
-        is_abandoned: *is_abandoned,
-        result: reset.end()?,
+        has_reference,
+        result: assignment.reset.end()?,
     };
 
-    match settled {
-        Settled { result: Err(_), .. } => assignment.stage = Stage::Stuck,
-        Settled {
-            is_abandoned: false,
-            ..
-        } => assignment.stage = Stage::Ready,
-        Settled {
-            is_abandoned: true, ..
-        } => entry.owner = Owner::Nobody,
+    if settled.result.is_err() {
+        assignment.stage = Stage::Stuck;
+    } else if assignment.stage == Stage::Preparing {
+        assignment.stage = Stage::Ready;
+    } else {
+        entry.owner = Owner::Nobody;
+        #[cfg(feature = "device-hooks")]
+        hooks::note(hooks::Event::Released);
     }
     Some(settled)
 }
@@ -497,15 +672,13 @@ pub(crate) fn step_reset(address: pci::Address) -> Option<Progress> {
     let mut registry = PCI.lock();
     let registry = registry.as_mut()?;
     let entry = find(&mut registry.entries, address).ok()?;
-    let Owner::Device(Assignment {
-        stage: Stage::Resetting { reset, .. },
-        ..
-    }) = &mut entry.owner
-    else {
+    let Owner::Device(Assignment { reset, stage, .. }) = &mut entry.owner else {
         return None;
     };
 
-    Some(reset.step(&mut registry.config))
+    stage
+        .is_in_reset()
+        .then(|| reset.step(&mut registry.config))
 }
 
 /// The state of the device `object`, which had this function.

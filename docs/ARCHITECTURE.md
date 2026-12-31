@@ -90,8 +90,8 @@ has begun is finished first. All waits use one loop in `objects::wait`, which
 checks a condition and registers the thread in one hold of the object lock. The
 reaper in `objects::reaper` runs on the kernel thread. It frees the stacks of
 stopped threads. When the last thread of a process has stopped, the reaper takes the
-process apart, whether handles to it exist or not. First every channel end loses the
-rights of the process, in one hold. Then its wait sets give up their entries. Then each step
+process apart, whether handles to it exist or not. First the devices that it drives are
+stopped, one in each step. Then every channel end loses the rights of the process, in one hold. Then its wait sets give up their entries. Then each step
 tells those who watch one end, or closes one other handle. The address space goes last, and then the process is settled and `wait` returns.
 Ended processes get one step each in turn. A settled process keeps only its record, which holds
 its exit. [Threads](adr/0059-threads-thread-local-storage-and-vector-state.md)
@@ -118,7 +118,7 @@ close a handle meanwhile, and the call sees it. File calls and frame sends do th
 device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.13 can create memory objects and map, reserve,
+A program built for ABI version 1.14 can create memory objects and map, reserve,
 protect, unmap, and query ranges of its own address space. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -241,8 +241,7 @@ device object for one use. Its handles can be copied and sent. The kernel thread
 the device, one short step in each turn, and `device_wait` returns when it is ready or
 stuck. A device is stuck if it does not confirm its reset. It then stays out of use until
 another `device_assign` succeeds. The registry in `devices/` has the only copy of this
-state. A program cannot start or use a device yet, and only test images make a handle to
-the root. [Device access from user space](adr/0060-device-access-from-user-space.md)
+state. Only test images make a handle to the root. [Device access from user space](adr/0060-device-access-from-user-space.md)
 
 ABI 1.9 adds `clock_read` and `clock_info`, which need no handle. The monotonic clock is the
 tick count in nanoseconds. The wall clock is the monotonic clock plus one offset, which
@@ -295,6 +294,16 @@ heap of its timers by deadline, in memory that it takes when it is made. A threa
 until the first timer at the latest, and then moves the timers that are due to the back of the ready
 list itself. So the kernel has no list of all timers, and the timer interrupt does nothing for them.
 [Timers](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#timers)
+
+ABI 1.14 adds `device_start`, `device_stop`, and `device_config_read`. The process that starts a
+device is its driver, and only the driver reads the first 256 bytes of its configuration space. A
+stop, the last handle, or the end of the driver ends the use. In one hold the registry marks the
+device as stopping and turns its bus mastering off. The kernel thread then resets it, reads
+configuration space once more as a fence, and frees it. A device that does not confirm this reset is
+stuck. Nothing waits for these steps but `device_wait` and `object_wait`. The kernel shell turns bus
+mastering off in every assigned device before `reboot`. A driver cannot map registers, use memory, or
+get interrupts yet, so decoding and bus mastering stay off.
+[Teardown](adr/0060-device-access-from-user-space.md#teardown)
 
 `wait_any` watches up to eight read handles on channels or the network device. It takes
 ticks from now. The kernel keeps it for programs of version 1.0, and the runtime does not offer it.

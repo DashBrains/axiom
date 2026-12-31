@@ -369,6 +369,8 @@ pub(super) fn turns_until(mut done: impl FnMut() -> bool) -> bool {
     feature = "test-threads-negative",
     feature = "test-udev-negative",
     feature = "test-udev-reset",
+    feature = "test-udev-restart",
+    feature = "test-udev-stop",
     feature = "test-waitset"
 ))]
 pub(super) fn settles(mut done: impl FnMut() -> bool) -> bool {
