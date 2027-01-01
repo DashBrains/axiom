@@ -405,10 +405,7 @@ impl Manager {
             "no job reply yet"
         );
         assert!(
-            matches!(
-                scheduler::state(client),
-                ThreadState::Blocked(Block::Message { .. })
-            ),
+            waits_in(client, |block| matches!(block, Block::Message { .. })),
             "the client is waiting"
         );
         assert_eq!(

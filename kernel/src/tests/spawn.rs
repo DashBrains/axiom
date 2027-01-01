@@ -163,20 +163,28 @@ fn spawn_until_refused(p: &mut Proxy, console: Handle, root: Handle) -> (usize, 
 /// starts: lines typed ahead of `usermode sh` reach `sh`, even though `sh`
 /// has not run (let alone blocked in `read`) when they arrive.
 fn foreground(c: &mut Checks) {
+    use vfs::FileSystem;
+
     let live = || objects::stats().live(ObjectKind::Process);
 
-    console::inject_input(b"usermode sh\rhello\rexit\r");
+    console::inject_input(b"usermode sh\rmkdir /ahead\rhello\rexit\r");
     let mut shell = ShellTask::new();
     let mut executor: Executor<'_, 1> = Executor::new();
     executor.spawn(&mut shell).expect("spawn the kernel shell");
-    executor.run_until(|| live() == 1);
-    c.check("the typed-ahead lines wait for the foreground sh")
-        .equals(console::input_available(), true);
-
     let deadline = clock::ticks() + 500;
-    executor.run_until(|| live() == 0 || clock::ticks() > deadline);
+    let mut started = false;
+    executor.run_until(|| {
+        started |= live() > 0;
+        (started && live() == 0) || clock::ticks() > deadline
+    });
+    let removed = filesystem::with_fs(|fs| {
+        let root = fs.root();
+        fs.rmdir(root, "ahead")
+    });
+    c.check("the typed-ahead lines wait for the foreground sh")
+        .equals(removed, Ok(()));
     c.check("sh ran them and exited; the kernel shell reaped it")
-        .equals(live(), 0);
+        .equals((started, live()), (true, 0));
 }
 
 fn programs(c: &mut Checks, p: &mut Proxy, handles: Handles) {

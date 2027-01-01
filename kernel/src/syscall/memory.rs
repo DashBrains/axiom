@@ -87,6 +87,8 @@ pub(super) fn create(
 
     let mut pages = Pages::promise(size / user::PAGE_SIZE).map_err(AxiomError::from)?;
     while !pages.supply().map_err(AxiomError::from)? {
+        #[cfg(feature = "test-threads")]
+        crate::tests::hooks::between_creates();
         scheduler::yield_now();
         if scheduler::is_marked() {
             return Err(CallError::Ended);
