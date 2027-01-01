@@ -89,13 +89,68 @@ kernel paths active.
 | --- | --- | --- | --- |
 | Message round trip | Two processes echo 32 bytes with a sequence, with one request outstanding and no transferred handles. On Axiom time client `channel_call` from trap to return. The server waits for readability, receives and sends back the bytes with the received reply tag. On Linux time from before the send to after the reply receive over `AF_UNIX SOCK_SEQPACKET`. Both take four guest calls per steady-state exchange. Axiom adds capability and reply checks and can run the boot CPU's kernel thread. Linux has socket bookkeeping. | 512 / 4,096 | **Stop:** p50 ≤10 µs, p99 ≤40 µs, p50 ≤2× Linux. |
 | Shared memory | On guest CPUs 1 and 2 of a four-vCPU VM, time from before writing all 64-bit words in a resident 4 MiB buffer to receipt of an acknowledgement of the consumer's full checksum. Use separate acquire/release sequence and acknowledgement words. Count 4 MiB once. Linux uses a prefaulted shared memfd and the same loops. Map and grant costs sit outside the interval on both. Cache placement affects both. | 32 / 512 | **Stop:** median ≥1 GiB/s and ≥80% of Linux. Publish p99 time. |
-| Context-switch round trip | Use two private 32-bit words and two threads in one process. Time from before A publishes and wakes B to A observing the return turn while waiting on its word. B acknowledges and waits again. Linux uses private futex waits and wakes on the same protocol. Verify both user turns in smoke using test switch-in counters. CPU 0 normally adds a kernel-thread turn when the scan wraps. Secondary CPUs skip it. Repeat with four concurrent pairs, one per vCPU. Both waits and wakes also use the objects lock. | 512 / 4,096 per pair | **Stop:** one vCPU p50/p99 ≤10/40 µs. For four vCPUs use the worst secondary pair, capped at 20/80 µs. Publish CPU 0 separately in the four-CPU run. |
+| Context-switch round trip | Use two private 32-bit words and two threads in one process. Time from before A publishes and wakes B to A observing the return turn while waiting on its word. Both guests run the same exchange with their native wait and wake calls. Verify the user turns with the generation checks and per-thread switch counts. Repeat with four concurrent pairs, one per vCPU. | 512 / 4,096 per pair | **Stop:** one vCPU p50/p99 ≤10/40 µs. For four vCPUs use the worst secondary pair, capped at 20/80 µs. Publish CPU 0 separately in the four-CPU run. |
 | Map and unmap | Time each call separately at 1 and 512 pages. Axiom maps a retained object writable at a fixed free address and unmaps it to free. Linux maps a retained, prepopulated memfd with `MAP_SHARED\|MAP_FIXED_NOREPLACE`, then calls `MADV_POPULATE_WRITE` before the map end stamp, and separately times `munmap`. Linux's extra prefault syscall and possible PTE-table release and reallocation favor Axiom. Use aligned ranges with free neighbors. | 256 / 4,096 per size and operation | **Stop:** p50/p99 ≤8/30 µs for either one-page operation, ≤80/250 µs for the 512-page map, ≤60/200 µs for the 512-page unmap. |
 | Recoverable page fault | Time an initial store to an absent reserved 4 KiB page through the end of the resumed store. A same-process handler checks the write fault, maps an already zeroed retained page in the reservation and answers the fault. Verify one fault and the stored value. Reset outside the interval. Linux times the first write to a fresh private anonymous page. In-kernel resolution favors Linux. Allocating and zeroing in the interval favors Axiom. | 256 / 4,096 | **Stop:** p50 ≤15 µs, p99 ≤60 µs. |
 | Futex wake | The waiter announces a fresh generation immediately before its private wait on an unchanged word. The waker yields, then stamps around `atomic_wake(address, 1, PRIVATE)`. After a zero return it yields and retries, up to 16 attempts per generation. Fail the workload if none wakes a waiter. Count zero returns separately and invalidate the pair if they exceed 1% of attempts. A return of one supplies the sample. Require one waiter acknowledgement before reuse. Linux uses the same protocol and `FUTEX_WAKE_PRIVATE`. Both time the waker's return. The kernels can reschedule at different points. | 512 / 4,096 successful wakes | **Stop:** p50 ≤2 µs, p99 ≤8 µs. |
 | Forwarded Linux syscall | Time a raw x86-64 `getuid` from the foreign trap to user return through the normal Axiom Linux service. Check the UID each time. Linux uses the same raw call and UID. Linux resolves it in kernel. Axiom's fixed UID and lack of copies make this a light service call. | 512 / 4,096 | **Stop:** p50 ≤15 µs, p99 ≤60 µs. |
 | Four-CPU lock contention | In the four-vCPU VM use one or four independent client/server pairs, each pair on its own vCPU. Each client does 64 of the 32-byte RPCs. After every 16 RPCs it duplicates and closes a retained one-page MemoryRegion handle with read, write and duplicate rights, then maps and unmaps that object. Pin and start the pairs together. The CPU 0 client stamps before release of the start flag and after all pairs acknowledge completion. Linux uses the same mix with distinct processes, sockets and retained memfds. Independent Linux descriptor tables avoid the shared object lock. | 16 / 256 blocks per pair count | **Stop:** median aggregate ≥25,000 RPC/s for one pair and ≥100,000 RPC/s for four. Four must also deliver ≥1.25× the one-pair rate. Publish the Linux ratios and p99 block time. |
 | Empty native call | Stamp around native `int 0x80` with unassigned legacy number 0 and verify `InvalidArgument`. This takes the existing entry and empty dispatch path. Linux uses raw x86-64 syscall number −1 and verifies `ENOSYS`. Linux can use a different return path. | 512 / 4,096 | **Publish:** p50/p99 target 1/4 µs and ratio to Linux. |
+
+After warm-up, each same-CPU pair starts its samples at a shared barrier.
+A publishes an odd generation on its return word and wakes B, which
+waits on a separate unchanged word. A waits for its own word to change.
+B checks the request, publishes the next even generation, wakes A and
+waits again. A stamps after reading the reply. If the request wake
+finds B still entering its wait, A yields and retries inside the
+interval, up to 16 attempts.
+
+- Axiom normally delivers two wakes and blocks in two waits between
+  the stamps. A wakes B and blocks. B wakes A and blocks again. The two
+  user turns may include a turn through the kernel thread on CPU 0.
+  Secondary CPUs skip that turn. The waits and wakes use the objects lock.
+- Linux often switches to B as A leaves its request wake. B's reply wake
+  finds nobody and B blocks again. A resumes and its wait returns
+  `EAGAIN`. This path contains four calls, one delivered wake and one
+  blocking sleep. If A blocks first, Linux can switch back during B's
+  reply wake. This path contains three calls, two delivered wakes and
+  one blocking sleep when B's next wait falls after A's end stamp.
+
+Both paths take A to B and back to A. The comparison measures the same
+exchange as a program sees it under each native scheduler. The switch
+stop budgets apply directly to Axiom. A confirms B's wake result after
+the end stamp and before starting the next exchange. The probe checks
+both user turns for each generation and reports per-thread switch
+counts across warm-up, samples and the final exchange. Axiom reads
+switch-ins. Linux reads voluntary plus involuntary switches out with
+`getrusage(RUSAGE_THREAD)` while the calling thread runs. Each role
+needs at least one switch per exchange. The responder uses RDPID for
+its in-sample CPU check when available. Without RDPID, only the checks
+of each thread's CPU before and after the work cover the responder. Both
+guests make them, and A checks both sample tags.
+
+The futex wake smoke probe runs on CPU 0 in both topologies. The one-CPU
+workload has the budget in the table. Each successful sample keeps the
+program-visible time through the waker's return. Linux can schedule
+the waiter before that return. On both guests the waiter records a
+TSC marker after its wait returns. The waker compares it with the end
+stamp after the acknowledgement and tags the sample when the marker
+precedes that stamp. The marker is one RDTSCP. It falls inside the
+interval only in the tagged samples, so it adds its own time to them.
+A waiter that the kernel resumed but that was interrupted before its
+marker counts as not run. The untagged samples are the cost of a wake
+alone. The host reports a count and median for each tag,
+and uses the combined median for the budget. Attempt and acknowledgement
+counts include warm-up and the untimed final generation. Both guests
+finish and report their data when the zero-wake rate exceeds 1%. The
+host then marks the pair invalid.
+
+Both cases end with one untimed exchange, and all switch pairs finish
+sampling before any pair tears down. Setup, output and sample stores
+sit outside the stamps. Each pair's word state occupies its own
+128-byte-aligned storage away from the shared barriers. The Axiom test
+fixture pins threads before start, clears placement after join and
+checks nudges against the CPUs in the current case.
 
 The contention mix exercises service calls and occasional handle and mapping
 work. A loop of only duplicate and close would spend most of its time on
@@ -196,20 +251,22 @@ checks the socket descriptors and reaps the echo process. The client sends one
 untimed exchange after the last measured reply so the server can wait again
 before closing. The server checks its CPU tag before and after the exchanges.
 Axiom's test placement directs wakes to the assigned CPU when it is idle. The
-four-CPU smoke boot checks that the pair sent zero nudges to the secondary CPUs.
-The TCG run checks
+four-CPU smoke boot checks that the message pair sent zero nudges to the
+secondary CPUs. It also checks that the switch and futex wake cases sent
+zero nudges to CPUs outside their placement. The TCG run checks
 workloads and serialization without evaluating timing budgets.
 
-Each serial frame starts on a fresh line with `AXIOM_PERF`. Version 1
-opens with `AXIOM_PERF 1 boot GUEST CPUS`. A case emits `AXIOM_PERF case
+Each serial frame starts on a fresh line with `AXIOM_PERF`. Version 2
+opens with `AXIOM_PERF 2 boot GUEST CPUS`. A case emits `AXIOM_PERF case
 NAME` and `AXIOM_PERF case-end NAME` at the start and end of its work.
 The host can observe those markers to bound the case and read vCPU
 scheduling counters. The guest sends the case's data after `case-end`.
 Each series starts with `AXIOM_PERF series NAME CPU COUNT`, followed by
-`COUNT` frames of the form `AXIOM_PERF sample INDEX TICKS`. Indices start
-at zero in each series. `AXIOM_PERF count NAME CPU VALUE` reports a scalar
-counter, such as zero returns or attempts for futex wake. A name can
-recur on a different CPU. Ticks and counters are unsigned 64-bit values.
+`COUNT` frames of the form `AXIOM_PERF sample INDEX TICKS`. The smoke series name contains the case name and boot CPU count. Indices
+start at zero in each series. Futex wake appends a `0` or `1` tag to
+each sample frame to mark whether the waiter ran. `AXIOM_PERF count NAME
+CPU VALUE` reports a scalar counter. Names can recur on different CPUs.
+Ticks and counters are unsigned 64-bit values.
 
 A boot with clock checks reports `AXIOM_PERF clock INVARIANT RDTSCP LFENCE`
 before the cases. These flags are `0` or `1`. `LFENCE` indicates a
@@ -229,8 +286,8 @@ The live runner also requires QEMU to exit with zero.
 Run `tools/bench-performance.sh --smoke` with Python 3.10 or newer, QEMU,
 OVMF and `bsdtar`. Use `tools/bench-performance.sh --replay RUN` to recompute
 the summaries from the four saved serial logs. Exit codes are `0` for a
-pass, `1` for a budget miss, `3` for an unqualified or unavailable gate, and
-`4` for a harness or workload failure. The smoke manifest leaves affinity
+pass, `1` for a budget miss, `3` for an invalid smoke pair or an
+unqualified or unavailable gate, and `4` for a harness or workload failure. The smoke manifest leaves affinity
 and host controls empty. The gate returns `3` until the workload probes and
 KVM qualification checks are present.
 

@@ -83,7 +83,7 @@ def host_info():
 def qemu_args(qemu, guest, cpus, mode):
     check_guest(guest, cpus)
     if mode == "smoke":
-        accel, cpu = "tcg,thread=multi", "qemu64,+rdrand,+rdtscp"
+        accel, cpu = "tcg,thread=multi", "qemu64,+rdrand,+rdtscp,+rdpid"
     elif mode == "gate":
         accel, cpu = "kvm,kernel-irqchip=on", "host,+invtsc"
     else:
@@ -152,20 +152,20 @@ class Serial:
         self.data.extend(block)
         return block
 
-    def expect(self, marker, deadline):
+    def frame(self, row, deadline):
+        # Include the line ending so a longer case name cannot match a prefix.
+        marker = b"\n" + PREFIX + b" " + row.encode("ascii")
+        pattern = re.compile(re.escape(marker) + rb"\r?\n")
         offset = self.cursor
         while True:
-            end = self.data.find(marker, offset)
-            if end >= 0:
-                self.cursor = end + len(marker)
+            match = pattern.search(self.data, offset)
+            if match is not None:
+                self.cursor = match.end() - 1
                 return
-            offset = max(self.cursor, len(self.data) - len(marker) + 1)
+            offset = max(self.cursor, len(self.data) - len(marker) - 1)
             if not self.read(deadline):
                 self.check_exit(deadline)
                 raise ProtocolError(f"QEMU exited before {marker!r}")
-
-    def frame(self, row, deadline):
-        self.expect(b"\n" + PREFIX + b" " + row.encode("ascii"), deadline)
 
     def check_exit(self, deadline):
         status = self.child.wait(timeout=max(0, deadline - monotonic()))
@@ -217,10 +217,34 @@ def smoke_summary(serial, guest, cpus):
     counters = result.cases["message-round-trip"].counters
     if counters[("untimed-exchanges", 0)] != 1:
         raise ProtocolError("expected one untimed exchange")
-    if counters.get(("secondary-nudges", 0), 0) != 0:
-        raise ProtocolError("Axiom nudged a secondary CPU for the placed pair")
-    return {f"{name}/{cpu}": summarize(ticks)
-            for case in result.cases.values() for (name, cpu), ticks in case.ticks.items()}
+    for case in ("message-round-trip", "switch", "futex-wake"):
+        if result.cases[case].counters.get(("inactive-nudges", 0), 0) != 0:
+            raise ProtocolError(f"{case}: Axiom nudged an inactive CPU")
+    rounds = 512 + 4096 + 1
+    switch = result.cases["switch"].counters
+    for cpu in range(cpus):
+        if min(switch["initiator-switches", cpu], switch["responder-switches", cpu]) < rounds:
+            raise ProtocolError(f"switch: missing turns on CPU {cpu}")
+        if switch["request-zero-wakes", cpu] > 15 * rounds or switch["reply-zero-wakes", cpu] > rounds:
+            raise ProtocolError(f"switch: inconsistent wake counts on CPU {cpu}")
+    summaries = {f"{name}/{cpu}": summarize(ticks)
+                 for case in result.cases.values() for (name, cpu), ticks in case.ticks.items()}
+    wake = result.cases["futex-wake"]
+    attempts, zeros, acks = (wake.counters[name, 0] for name in ("attempts", "zero-wakes", "waiter-acks"))
+    if acks != rounds or attempts != acks + zeros or zeros > 15 * acks:
+        raise ProtocolError("futex-wake: inconsistent wake and acknowledgement counts")
+
+    key = (f"futex-wake-{cpus}", 0)
+    groups = ([], [])
+    for ticks, ran in zip(wake.ticks[key], wake.waiter_ran[key], strict=True):
+        groups[ran].append(ticks)
+    if len(groups[1]) != wake.counters["waiter-ran", 0]:
+        raise ProtocolError("futex-wake: waiter-ran count differs from sample tags")
+    wake_summary = summaries[f"{key[0]}/0"]
+    for name, samples in zip(("waiter-did-not-run", "waiter-ran"), groups, strict=True):
+        wake_summary[name] = {"count": len(samples), "p50": summarize(samples)["p50"] if samples else None}
+    wake_summary.update(attempts=attempts, zero_wakes=zeros, invalid=100 * zeros > attempts)
+    return summaries
 
 
 def capture_pair(*, qemu, variables, image, busybox, probe, work, run, cpus, boots):

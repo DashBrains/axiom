@@ -1470,7 +1470,7 @@ fn first_thread(arena: &ObjectArena, id: ObjectId) -> Result<ObjectId, AxiomErro
 }
 
 /// The scheduler slot of the thread behind `thread` in the process's own table.
-#[cfg(feature = "proxy-siblings")]
+#[cfg(any(feature = "proxy-siblings", feature = "test-performance"))]
 pub(crate) fn slot_behind(process: Handle, thread: Handle) -> Result<usize, AxiomError> {
     with_process(process, Rights::READ, |arena, _, id| {
         let (_, _, thread) = process_ref(arena, id)?.handles.resolve(thread)?;
