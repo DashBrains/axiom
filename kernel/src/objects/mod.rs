@@ -1214,6 +1214,8 @@ pub(crate) fn take_handle(
     let channel = ipc::endpoint(arena, id)
         .and_then(|end| end.pair_owner().ok().map(|pair| (pair, end.peer())));
     let mut pair = channel.as_ref().map(|(owner, peer)| (owner.lock(), *peer));
+    #[cfg(feature = "test-smp-ipc")]
+    let ticket = pair.as_ref().map(|(pair, _)| pair.ticket());
     handles.close(handle)?;
     if let Some((owner, local)) = owner {
         if kind == ObjectKind::Channel
@@ -1250,6 +1252,10 @@ pub(crate) fn take_handle(
     } else {
         lost.difference(Rights::WRITE)
     };
+    #[cfg(feature = "test-smp-ipc")]
+    if let Some(ticket) = ticket {
+        pair.check_commit(ticket);
+    }
     drop(pair);
     if matches!(action, TakeHandle::Close) {
         ipc::tell_loss(arena, id, lost);

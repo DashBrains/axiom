@@ -137,9 +137,10 @@ pub(super) fn copy_writer(link: &Link, holder: Handle) -> Handle {
     with_objects(|arena, kernel| {
         let (_, _, process) = kernel.resolve(holder).expect("a process");
         arena.retain(link.end).expect("a reference");
-        ipc::add_copy(arena, (link.end, access.rights), ipc::ReferencePlace::Table);
-        process::with_handles(arena, process, |_, handles| {
-            handles.insert(access, link.end)
+        process::with_handles(arena, process, |arena, handles| {
+            let copy = handles.insert(access, link.end)?;
+            ipc::add_copy(arena, (link.end, access.rights), ipc::ReferencePlace::Table);
+            Ok(copy)
         })
         .expect("a free slot")
     })

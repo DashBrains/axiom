@@ -879,6 +879,8 @@ pub(crate) fn remove_rights(
     };
     let peer = endpoint.peer;
     let mut pair = owner.lock();
+    #[cfg(feature = "test-smp-ipc")]
+    let ticket = pair.ticket();
     if queued {
         pair.here_mut().leave_queue();
     }
@@ -886,6 +888,8 @@ pub(crate) fn remove_rights(
     if last {
         pair.here_mut().closed = true;
     }
+    #[cfg(feature = "test-smp-ipc")]
+    pair.check_commit(ticket);
     drop(pair);
     tell_loss(arena, id, rights);
     queue
