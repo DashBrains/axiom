@@ -1608,10 +1608,16 @@ rules.
   and the data and claims of 8 CPUs live in fixed arrays. No wake, stop,
   interrupt, or switch allocates. Four intrusive queues (`runnable`, `timed`,
   `polled`, `stopped`) replace full-table scans: newly ready and yielding
-  threads append to `runnable`, `choose` promotes ready polled and expired
-  timed waiters before popping the head, and the boot CPU returns to the kernel
-  thread after at most one turn per live slot, on any tick change, when
-  `runnable` is empty, or when a stopped thread awaits reaping. Each secondary
+  threads append to `runnable`, `choose` walks `polled` only when `POLLED_EPOCH`
+  (raised with Release after every console input or interrupt source state store
+  and loaded with Acquire before the walk) changed or a polled deadline expired,
+  and walks `timed` only when its earliest deadline expired. An expired deadline
+  of a waiter that a CPU still leaves asks for no further walk. A ready waiter
+  still claimed during a walk is promoted by `switch::finish`; a promoted waiter
+  whose condition another consumer cleared returns to its blocked queue with its
+  deadline intact. The boot CPU returns to the kernel thread after at most one
+  turn per live slot, on any tick change, when `runnable` is empty, or when a
+  stopped thread awaits reaping. Each secondary
   has an idle stack and a current place distinct from all threads and from the
   disk turn's no-owner value, saving its idle stack pointer in its CPU block.
   `ThreadSet`, one
@@ -2471,7 +2477,7 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     authority into another process or handle. It requires enabled I/O decoding and
     rejects a range if a firmware block or another function can use any part of it.
     Each process has at most eight ranges. A grant change updates the range
-    copies and hints in all scheduler slots with the driver's full identity,
+    copies and hints in only the driver process's live scheduler slots,
     in the same object hold. Start initializes both before a slot can run.
     The reaper clears both after the last claim is released. The switch
     reads the incoming claimed slot's hint. The return to user mode reads the

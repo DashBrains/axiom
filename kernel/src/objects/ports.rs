@@ -36,6 +36,13 @@ pub(crate) fn ranges(grants: Ranges) -> PortRanges {
     grants.map(|grant| grant.map(|grant| grant.range))
 }
 
+/// Copies the grants to the driver's live threads. It takes the driver's process
+/// lock, so no caller may hold one.
+fn publish(process: &super::Process, driver: ObjectId) {
+    let live = process.lock_handles().local.live;
+    scheduler::set_ports(driver, live, ranges(process.ports));
+}
+
 #[inline]
 pub(crate) fn active() -> bool {
     ACTIVITY.load(Ordering::Acquire) != 0
@@ -69,7 +76,7 @@ pub(super) fn open(
         .ok_or(AxiomError::OutOfMemory)?;
 
     *slot = Some(Grant { device, range });
-    scheduler::set_ports(driver, self::ranges(*ranges));
+    publish(process, driver);
     ACTIVITY.fetch_add(1, Ordering::Release);
 
     Ok(())
@@ -98,7 +105,7 @@ pub(super) fn close(arena: &mut ObjectArena, (driver, device): (ObjectId, Object
         return false;
     }
 
-    scheduler::set_ports(driver, ranges(process.ports));
+    publish(process, driver);
     ACTIVITY.fetch_sub(closed, Ordering::Release);
     true
 }
@@ -126,7 +133,7 @@ pub(crate) fn fill_for_test(driver: ObjectId, device: ObjectId) {
             *slot = Some(Grant { device, range });
             added += 1;
         }
-        scheduler::set_ports(driver, ranges(process.ports));
+        publish(process, driver);
         ACTIVITY.fetch_add(added, Ordering::Release);
     });
 }
