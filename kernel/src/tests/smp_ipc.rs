@@ -23,7 +23,7 @@ use crate::process::usermode::UserContext;
 use crate::scheduler::{self, Block, ThreadEnd, ThreadSet, ThreadState, task};
 use crate::synchronization::{Lock, LockName};
 use crate::tests::checks::Checks;
-use crate::tests::hooks::{has_stopped, registrations, resources, warm_up};
+use crate::tests::hooks::{registrations, resources, warm_up};
 use crate::tests::proxy::{DATA, Proxy, Sibling, raw, start_of};
 use crate::{console, objects, process};
 
@@ -538,8 +538,9 @@ fn stops_in_the_window(c: &mut Checks, slot: usize) {
     };
     reset();
     scheduler::mark(slot, ThreadEnd::Exited(0));
-    plan(Point::LastStep, move || has_stopped(slot), look);
-    plan(Point::Saved, move || has_stopped(slot), look);
+    let is_stopped = move || matches!(scheduler::state(slot), ThreadState::Stopped(_));
+    plan(Point::LastStep, is_stopped, look);
+    plan(Point::Saved, is_stopped, look);
     turn();
     until(|| scheduler::state(slot) == ThreadState::Free);
     c.check("the reaper gets a stopped thread only after the last step")

@@ -29,8 +29,9 @@ use crate::process::{self, UserReturn};
 use crate::scheduler::{self, Block, ThreadState, clock};
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{
-    MappingPause, has_stopped, hold_changes, hold_mapping_at, is_waiting, mapping_is_held,
-    registrations, release_changes, resources, settles, turn, turns_until, waits_in,
+    MappingPause, creates_waiting, has_stopped, hold_changes, hold_creates, hold_mapping_at,
+    is_waiting, mapping_is_held, registrations, release_changes, release_creates, resources,
+    settles, turn, turns_until, waits_in,
 };
 use crate::tests::mem_client::{ALL, ANY, Client, FREE, PAGE, read_write};
 use crate::tests::msg::{self, pair, send};
@@ -364,10 +365,12 @@ pub(super) fn repeated_changes(c: &mut Checks) {
         changed.client.proxy.write(address + BEHIND, &[0]);
         let runner = changed.client.proxy.create_thread().expect("thread_create");
         let (number, args) = changed.client.protect_args((FREE, SIZE), permissions);
+        hold_changes();
         changed.client.proxy.post(number, args);
         assert!(turns_until(|| space.is_changing(address)), "it has begun");
 
         changed.post((access, address), runner);
+        release_changes();
         let done = turns_until(|| {
             if reader.is_done() {
                 reads += 1;
@@ -519,12 +522,14 @@ pub(super) fn new_objects(c: &mut Checks) {
     let rights = u64::from(ALL.bits());
     let sizes = [SIZE, SIZE - PAGE];
     let [first, second] = sizes.map(|size| [size, rights, 0, 0, 0]);
+    hold_creates();
     p.proxy.post(syscall::MEMORY_CREATE, first);
     sibling.post(syscall::MEMORY_CREATE, second);
-    let has_pages = turns_until(|| resources() != before);
+    let has_pages = turns_until(|| resources() != before && creates_waiting() == 2);
     // Each of them needs many turns, one for each 64 pages. This is one more.
     turn();
     let both = (p.proxy.is_done(), sibling.is_done());
+    release_creates();
     let objects = [p.proxy.finish(), sibling.finish()].map(|object| object.map(handle));
     c.check("two threads are in memory_create at the same time")
         .equals((has_pages, both), (true, (false, false)));
@@ -864,6 +869,10 @@ pub(super) fn shared(c: &mut Checks) {
     let [long, short] = &mut others;
     let woken = short.finish();
     let has_slept = clock::ticks() >= start + 3;
+    assert!(
+        waits_in(long.slot, |block| matches!(block, Block::Until(_))),
+        "the other one still sleeps"
+    );
     let ThreadState::Blocked(Block::Until(deadline)) = scheduler::state(long.slot) else {
         panic!("the other one still sleeps");
     };

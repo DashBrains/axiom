@@ -1111,6 +1111,13 @@ These notes cover the implementation through 0.8.0. The
   `AXIOM_CPUS` overrides the count for cases without a fixed topology. A short
   one-CPU regression run is `AXIOM_CPUS=1 tools/test-serial.sh boot sched threads`.
   The interactive `tools/run-qemu.sh` also defaults to four x86-64 CPUs.
+  With several CPUs, a test may not assume:
+  - that a posted call waits for a hook armed afterward (arm before `post`, and use `arm_for` when another thread can hit a round);
+  - that a started program has not read input or finished an unheld change before the test checks (`hold_changes` or `hold_creates` pauses it);
+  - that `finish`, `returned`, or `kernel_yield` leaves ended processes unreaped before a concurrent hook runs;
+  - that a stopped or exited thread can be reaped before its CPU releases its claim (`has_stopped` checks `is_reapable`);
+  - that another thread has parked or moved CPUs after a peer event or `place_test_thread` without waiting for that state;
+  - that two unplaced threads share one CPU or advance at the same rate across virtual CPUs.
 - `smp` boots four CPUs. It checks per-CPU ring-3 execution and the return of the
   startup frames. It checks 100 local ticks without a switch on a lone CPU and
   forces a thread to migrate between two secondary CPUs across 32 sleeps.

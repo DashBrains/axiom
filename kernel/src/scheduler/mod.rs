@@ -537,7 +537,7 @@ pub(crate) fn has_stopped_thread() -> bool {
 }
 
 /// Whether the reaper can take this test thread.
-#[cfg(feature = "test-waitset")]
+#[cfg(feature = "thread-hooks")]
 pub(crate) fn is_reapable(slot: usize) -> bool {
     let scheduler = SCHEDULER.lock();
     scheduler
