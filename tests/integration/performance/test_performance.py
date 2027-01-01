@@ -483,6 +483,15 @@ class HarnessTest(unittest.TestCase):
             with self.subTest(counter=old), self.assertRaisesRegex(ProtocolError, error):
                 smoke_summary(serial.replace(old, new), "axiom", 4)
 
+    def test_smoke_checks_the_end_of_an_axiom_boot(self):
+        serial = transcript("axiom", 1)
+        stack = b"Axiom: stack: deepest 3504 of 16384 bytes\n"
+        smoke_summary(serial.replace(stack, b""), "axiom", 1)
+        for bad in (serial + stack, serial + b"late output\n", serial.replace(stack, b"Axiom: stack\n"),
+                    serial.replace(b"rebooting\n", b"")):
+            with self.subTest(tail=bad[-60:]), self.assertRaisesRegex(ProtocolError, "shutdown transcript"):
+                smoke_summary(bad, "axiom", 1)
+
     def test_smoke_reports_waiter_populations_and_invalid_retry_rate(self):
         wake = smoke_summary(transcript("axiom", 4), "axiom", 4)["futex-wake-4/0"]
         self.assertEqual((wake["count"], wake["p50"]), (4096, 2048))
@@ -568,7 +577,7 @@ def transcript(guest, cpus, *, zeros=0):
         prefix = f"Linux: CPUs online: {online}\n".encode()
         return prefix + data + b"[    1.250000] reboot: Power down\n"
     prefix = f"Axiom: CPUs: {cpus} entries, {cpus} up, 0 skipped\n".encode()
-    return prefix + data + b"rebooting\n"
+    return prefix + data + b"rebooting\nAxiom: stack: deepest 3504 of 16384 bytes\n"
 
 
 def saved_run(run, *, zeros=0):

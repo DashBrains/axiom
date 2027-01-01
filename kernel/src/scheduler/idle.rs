@@ -44,6 +44,17 @@ impl Wake {
         wake
     }
 
+    pub(super) const fn from_counts(
+        any: usize,
+        #[cfg(feature = "smp-user-hooks")] placed: u64,
+    ) -> Self {
+        Self {
+            any,
+            #[cfg(feature = "smp-user-hooks")]
+            placed,
+        }
+    }
+
     pub(super) fn send(self) {
         #[cfg(feature = "smp-user-hooks")]
         nudge_placed(self.placed);

@@ -246,6 +246,8 @@ fn reboot(inv: &mut Invocation<'_, Kernel>) {
         inv.print(format_args!("reboot: /disk sync failed ({error:?})\n"));
     }
     inv.print(format_args!("rebooting\n"));
+    #[cfg(feature = "qemu-test")]
+    process::stack_room::finish();
     #[cfg(feature = "test-smp-files")]
     crate::tests::smp_files::at(crate::tests::smp_files::Point::BeforeReset);
     arch::reboot();

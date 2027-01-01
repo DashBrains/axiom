@@ -732,7 +732,7 @@ pub(crate) fn give_back(taken: Vec<Frame>) {
 }
 
 /// Translates a kernel virtual address to its physical address.
-#[cfg(any(feature = "test-memory", feature = "test-cpu-start"))]
+#[cfg(feature = "qemu-test")]
 pub(crate) fn translate(virt: u64) -> Option<u64> {
     MEMORY.lock().as_ref()?.page_table.translate(virt)
 }

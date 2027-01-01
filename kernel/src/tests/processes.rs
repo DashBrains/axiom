@@ -140,7 +140,7 @@ pub(super) fn copy_writer(link: &Link, holder: Handle) -> Handle {
         process::with_handles(arena, process, |arena, handles| {
             let copy = handles.insert(access, link.end)?;
             ipc::add_copy(arena, (link.end, access.rights), ipc::ReferencePlace::Table);
-            Ok(copy)
+            Ok::<_, abi::AxiomError>(copy)
         })
         .expect("a free slot")
     })

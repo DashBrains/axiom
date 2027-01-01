@@ -91,6 +91,7 @@ pub(crate) mod delegate_spawn;
     feature = "test-delegate-negative",
     feature = "test-delegate-smp",
     feature = "test-exceptions",
+    feature = "test-smp-ipc",
     feature = "test-tickets",
     feature = "test-tickets-stop",
     feature = "test-tickets-negative"
@@ -633,6 +634,7 @@ fn four_cpu_wait_boot() -> bool {
 /// the panic path, which exits with failure.
 pub(crate) fn run(acpi_root: Option<u64>) -> ! {
     run_selected_case(acpi_root);
+    crate::process::stack_room::finish();
 
     arch::testing::exit(arch::testing::ExitCode::Success)
 }

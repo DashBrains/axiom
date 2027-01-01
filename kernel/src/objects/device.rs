@@ -61,12 +61,12 @@ use crate::devices::reset::hooks;
 use crate::memory::MemoryError;
 use crate::memory::frame::{FRAME_SIZE, Frame};
 use crate::process;
-use crate::scheduler::{self, ThreadSet, clock};
+use crate::scheduler::{self, WaitList, clock};
 
 pub(crate) struct Device {
     pub address: pci::Address,
     /// Threads that wait for the end of the reset.
-    pub waiters: ThreadSet,
+    pub waiters: WaitList,
     pub watchers: Watchers,
 }
 
@@ -75,7 +75,7 @@ pub(crate) struct Interrupt {
     target: InterruptTarget,
     pub source: InterruptSource,
     /// The thread that waits, one at most, and none beside an entry.
-    pub waiters: ThreadSet,
+    pub waiters: WaitList,
     /// The entry of a wait set, one at most ([`interrupt_entries`]).
     pub watchers: Watchers,
 }
@@ -119,7 +119,7 @@ fn make(
 ) -> Result<(ObjectId, Handle), AxiomError> {
     let device = Device {
         address,
-        waiters: ThreadSet::default(),
+        waiters: WaitList::EMPTY,
         watchers: Watchers::EMPTY,
     };
     if !arena.has_free_slot() {
@@ -547,7 +547,7 @@ fn insert_interrupt(
     let interrupt = Interrupt {
         target,
         source,
-        waiters: ThreadSet::default(),
+        waiters: WaitList::EMPTY,
         watchers: Watchers::EMPTY,
     };
     if !arena.has_free_slot() {
