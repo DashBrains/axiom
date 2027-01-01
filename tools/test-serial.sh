@@ -112,6 +112,7 @@ readonly x86_session_table=(
     'delegate-spawn|self|batch|-|fat|-|a ring-3 loader, start records, and cleanup after interrupted creation'
     'delegate-negative|self|batch|-|fat|-|delegated process refusals, resource limits, and creation through the runtime'
     'jobs-root|self|batch|-|fat|-|root job charges, reservation and backing release'
+    'delegate-smp|self|batch|-|-|-|four-CPU delegated teardown and remote unmap/protect confirmation'
     'limits|self|batch|-|fat|-|programs use 256 handles each and all 1,024 objects, and the heap has no room for a process'
     'fault-wait|self|batch|-|fat|-|a program that touches an unfinished change waits, or faults at once'
     'threads|self|batch|-|fat|-|several threads in one program start, end, wait, and work beside each other'
@@ -697,7 +698,7 @@ run_qemu() {
             cpu-start-2 | cpu-start-5 | cpu-start-7 | cpu-start-8 | cpu-start-9 | cpu-start-1[0-3] | cpu-start-no-frame | udev-negative | serial-input) cpus=2 ;;
             cpu-start-6 | serial-input-2) cpus=3 ;;
             smp-lock-15) cpus=3 ;;
-            tickets-stop-smp) cpus=4 ;;
+            tickets-stop-smp | delegate-smp) cpus=4 ;;
             cpu-start-late-3) cpus=6 ;;
             cpu-start-3) cpus=8 ;;
             smp-unmap-8) cpus=8 ;;
@@ -2052,7 +2053,7 @@ check_case() {
             expect_lines '^test jobs-root: 4 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
-        stop | last-close | delegate-end | delegate-negative | delegate-spawn | limits | fault-wait | threads | threads-negative | thread-program | tls | futex | waitset | timers)
+        stop | last-close | delegate-end | delegate-negative | delegate-spawn | delegate-smp | limits | fault-wait | threads | threads-negative | thread-program | tls | futex | waitset | timers)
             local stop_checks=0
             case "$session" in
                 stop) stop_checks=137 ;;
@@ -2060,6 +2061,7 @@ check_case() {
                 delegate-end) stop_checks=193 ;;
                 delegate-negative) stop_checks=160 ;;
                 delegate-spawn) stop_checks=16 ;;
+                delegate-smp) stop_checks=7 ;;
                 limits) stop_checks=42 ;;
                 fault-wait) stop_checks=31 ;;
                 threads) stop_checks=159 ;;

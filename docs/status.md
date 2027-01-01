@@ -2,7 +2,7 @@
 
 ## M45 step 1. Root job accounting
 
-Blocked at the four-CPU acceptance gate. The root ledger observes live and
+Complete. The root ledger observes live and
 reserved object slots, boxed records, root-registry entries, and thread
 stacks, saved state and fault reports. A charge follows its owner until
 the backing can be reused. Existing admission checks still govern calls.
@@ -35,6 +35,8 @@ Verification
   the base revision. The release assertions matched on both revisions.
   Debug `stop` failed a map-turn checkpoint on both revisions, and
   `delegate-end` failed at different teardown or wake checkpoints.
+  These fixtures assume one CPU, which is their default. Their four-CPU
+  form is separate work.
 - Three isolated `jobs-root` boots caught a forgotten thread-record refund,
   a duplicate channel-slot debit, and a refund before a root registration
   could be reused. Each deliberate fault exited 35.
@@ -47,6 +49,139 @@ variant increased from 2,095 to 2,281 instructions for thread creation,
 native process.
 
 Handle-table accounting is unstarted.
+
+## M41 step 6. Four-CPU delegated teardown and remote mapping tests
+
+Complete. Added the `delegate-smp` four-CPU QEMU case completing the delegated
+process control test suite with no production kernel behavior change and no new
+dependencies.
+
+Changed files
+
+- `kernel/src/tests/delegate_smp.rs` adds seven four-CPU checks covering both
+  test rows. Three checks run a delegated child with three ring-3 threads on
+  CPUs 1, 2, and 3 writing a shared counter across `exit`, an unhandled
+  `InvalidInstruction` fault, and `process_end` while a test hook keeps the
+  third thread from stopping; the peer on CPU 0 verifies its channel stays open
+  until the held thread stops, then sees closure, clears the counter, and
+  confirms it stays 0 through settlement. Event sequence stamps also verify that
+  CPU 3 drops its scheduler claim on the last worker thread before the child's
+  channel endpoint loses its rights. Four checks run a ring-3 loader on CPU 2
+  unmapping and protecting (`RW` to `R` and `RW` to `RX`) pages of a child
+  running on CPU 1 while test hooks record the confirmation root, requester-side
+  ticket polls, page permissions at request time, and transition sequence order
+  across CPU 1's confirmation answer, frame release, execute grant, and syscall
+  return. For the read-only protect check, the child writes the page in ring 3
+  before protection, the test checks that write permission is cleared at request
+  time and after confirmation, and a post-confirmation ring-3 store faults on
+  that page with a protection write fault. Ending the child from CPU 3 during a
+  held unmap or protect lets teardown settle while CPU 2 keeps polling its
+  ticket until CPU 1 confirms, after which the loader returns `NotFound`.
+- `kernel/Cargo.toml`, `kernel/src/tests/mod.rs`, `kernel/src/tests/proxy.rs`,
+  `kernel/src/tests/hooks.rs`, `kernel/src/scheduler/mod.rs`,
+  `kernel/src/scheduler/switch.rs`, `kernel/src/ipc/mod.rs`,
+  `kernel/src/objects/address_space.rs`, `kernel/src/syscall/mod.rs`,
+  `kernel/src/arch/x86_64/paging/roots.rs`,
+  `kernel/src/arch/x86_64/testing/programs.rs`,
+  `kernel/src/arch/x86_64/testing.rs`, and
+  `kernel/src/arch/x86_64/cpu_start.rs` wire `test-delegate-smp`, its embedded
+  ring-3 fixtures (`DelegateCounter`, `DelegateTouch`), and its test-only hooks.
+- `tools/test-serial.sh` registers `delegate-smp` in `x86_session_table` with a
+  fixed four-CPU topology and checks all seven passed lines and exit status 33.
+- `README.md`, `docs/DEVELOPMENT.md`, and
+  `docs/adr/0063-delegated-process-control.md` document the case and mark step
+  6 built.
+
+Limitations
+
+- ARM64 user-mode delegated process control remains unstarted.
+- Real-hardware x86-64 verification of `delegate-smp` has not run.
+
+Verification
+
+- `AXIOM_NET_PORT=50281 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh delegate-smp`
+  passed on QEMU 11.1.2 (4 CPUs, 7 checks, exit status 33, 8 s).
+- `AXIOM_NET_PORT=50281 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh --release delegate-smp`
+  passed on QEMU 11.1.2 (4 CPUs, 7 checks, exit status 33, 11 s).
+- Twenty consecutive debug runs of `delegate-smp` on QEMU 11.1.2 with 4 CPUs
+  all passed (20/20, exit status 33, 5 to 6 s each).
+- Debug `delegate-smp` on QEMU 8.2.2 in the `axiom-qemu822` container passed
+  (4 CPUs, 7 checks, exit status 33, 18 s).
+- `AXIOM_NET_PORT=50281 AXIOM_CPUS=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh delegate-spawn delegate-negative delegate-end mem-objects fault-wait`
+  passed all five 1-CPU neighbour cases on QEMU 11.1.2 (exit status 33 each).
+- Six wrong-kernel mutations each failed `delegate-smp` with exit status 35 at
+  their targeted assertions and were reverted: withdrawing channel rights when
+  threads are marked, confirming the caller's root instead of the target's,
+  skipping confirmation on `protect`, releasing an unmapped object's frame
+  before confirmation, publishing a confirmation ticket before flushing
+  translations, and withdrawing channel rights on the last thread's stop before
+  CPU 3 drops its scheduler claim. The last two passed the earlier snapshot-only
+  test and fail the sequence-ordered checks.
+- `tools/ci.sh checks` passed (layout, formatting, shellcheck, metadata,
+  cargo-deny, workspace and all kernel test feature Clippy builds including
+  `lint-all-cases`, user program Clippy, ARM64 Clippy, all host tests, release
+  image build, vector-use check, program checks, and third-party notices).
+
+## M43 step 13. Linux canary gap report
+
+Complete. Published the gap report for the first static Linux canary,
+accepted ADR 0064 on this evidence, populated the measured Axiom column in the
+Linux behavior matrix, and corrected stale facts in the public roadmap,
+README test table, and development guide.
+
+The single-thread canary found no mechanism that has been shown to
+require changing a frozen interface. The proposed paths for
+multi-threaded guests, `fork`, `execve`, signals, file mappings,
+`epoll`, and cancellation use new calls or explicit opt-ins that
+preserve existing requests, refusals, and output. The threaded and
+paging cases must test those paths before the freeze assessment is
+complete. Two pre-freeze choices are recorded in the report:
+distinguishing caller vs guest `PageUnavailable` on
+`fault_memory_read`/`fault_memory_write` when paging arrives (or
+keeping service scratch resident), and whether `HandleInfo.label`
+should stay `0` for `AddressSpace` handles.
+
+Changed files
+
+- `docs/reports/linux-canary.md` splits the gaps into three tables (10
+  closed, 11 open, 12 foreseen), details exact additive forms and
+  preserved ABI 1.26 results for each proposed mechanism (including
+  futex wait/exit cleanup, `fork`/`vfork`/`madvise`/`mremap`, signal
+  restart, `ptrace`, `exit_group` during copies, pager truncation,
+  `CLONE_FILES`, and `epoll` edges), separates `getuid` and `write`
+  TCG-only costs, lists unverified areas, and closes with a testable
+  pre-freeze checklist for the second canary.
+- `docs/adr/0064-forwarding-linux-system-calls.md` records what is
+  built (separating host-tested steps, the six QEMU cases, and the four
+  Linux frame comparisons), the six concrete changes driven by
+  evidence, separated `getuid` and 12-byte `write` TCG counts, initial
+  probe binary sizes, the qualified freeze assessment, marks all 13
+  order-of-work steps built, and is accepted.
+- `tests/compatibility/linux/behavior.md` fills in the Axiom column for
+  all 18 measured BusyBox calls, distinguishing applet output/exit
+  matches from owned-probe syscall checks, updates the unknown-syscall
+  row to cite `linux-io`, and links the gap report.
+- `docs/roadmap.md`, `README.md`, and `docs/DEVELOPMENT.md` correct
+  facts that contradicted the current code: ABI 1.26, built `syscall`
+  forwarding and `fault_stop`, `system/process/process-builder`, the
+  Linux canary, missing `tickets-stop` and `tickets-stop-smp` rows,
+  `linux-batch` four-boot FIFO handling, and three freestanding probes
+  in `tools/ci.sh linux-reference`.
+
+Decisions and limits
+
+- No code, ABI, or dependency changed. ADR 0064 is accepted.
+- Physical x86-64 hardware, KVM latency and native Linux comparisons,
+  ARM64 user mode, multi-thread guests, live `x32` and `int 0x80` guest
+  refusal probes, and hosted CI remain unverified.
+- The second Linux canary has not started.
+
+Verification
+
+- `/bin/bash tools/check-layout.sh` passed (`layout: ok`).
+- `git diff --check` passed with zero whitespace errors.
+- Relative markdown link and anchor validation passed across all seven
+  created and modified public markdown files.
 
 ## M43 step 12. Worker-local Linux forwarding
 

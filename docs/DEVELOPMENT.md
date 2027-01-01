@@ -91,7 +91,7 @@ succeed:
   e2fsprogs 1.47.0 or later. On macOS the check uses Docker and a pinned
   Ubuntu 24.04 image. `tools/ci.sh checks` runs the ext4 Rust tests,
   which read the committed volumes, without these tools.
-- `tools/ci.sh linux-reference` builds two freestanding Rust probes and
+- `tools/ci.sh linux-reference` builds three freestanding Rust probes and
   compares their results and the four pinned BusyBox cases against expected
   frame streams. Ubuntu 24.04 x86-64 uses native chroots. macOS uses the
   pinned Alpine x86-64 kernel in QEMU. The independent CI job has a
@@ -221,7 +221,9 @@ fixture checks enabled.
 ### Delegated process cases
 
 Run `tools/test-serial.sh delegate-end delegate-negative` to check process teardown
-and direct creation through ring 3. The tests park waiters and step the reaper
+and direct creation through ring 3. Run `tools/test-serial.sh delegate-smp` on four CPUs
+to check teardown channel withdrawal while a remote thread still runs and confirmation
+of remote unmap and protect requests, including target end while an answer is held back. The tests park waiters and step the reaper
 explicitly. They verify the per-process and system limits, check that validation
 precedes publication, and build a child from a shared memory object through the
 runtime. They install a channel reader with a queued byte before starting the child,

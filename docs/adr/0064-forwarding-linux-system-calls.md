@@ -1,6 +1,6 @@
 # ADR 0064: Forwarding Linux system calls
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-31
 
 ## Decision and scope
@@ -428,8 +428,8 @@ control messages are private and versioned under
 per handoff channel. Explicit cancellation and peer-close release
 outstanding control requests. The runner owns the test deadline.
 
-Build original probes with the pinned Rust toolchain. The write and
-startup probes are freestanding Rust. The startup probe checks stack
+Build original probes with the pinned Rust toolchain. The write,
+startup and I/O probes are freestanding Rust. The startup probe checks stack
 alignment and vector order, required auxv values, the live FS base and
 the low exit byte of a raw thread exit. The probe checks address and
 entropy properties before emitting frames. Linux can supply optional
@@ -455,13 +455,31 @@ and message count on one CPU and reports actual switches, root loads
 and wake requests. Count extra copies, timer entries and retries
 separately. Combining answer and receive could save two entries.
 
+On release QEMU 11.1.2 TCG, the initial two-thread service used 25
+syscall entries, six worker-leader messages, seven wake requests, ten
+thread switches and seven root loads for one empty `getuid` on one vCPU
+(two samples). On a separate 12-byte forwarded `write` workload (25
+samples, single-threaded TCG with `-icount shift=0,sleep=off`), it took
+a median of 96,975 executed instructions after a maintained handle-table
+free-slot count saved 13,864 instructions per write. Moving ordinary
+forwarding onto the worker reduced empty `getuid` to four syscall
+entries, zero messages and two wake requests, with three switches and
+root loads on one vCPU and four of each on four vCPUs, and cut the
+12-byte `write` median to 23,083 instructions (TCG only). On the initial
+release probe builds, the test service was 153,488 bytes (38 load pages)
+and the launcher was 73,136 bytes (18 load pages), both within the
+120-page native limit.
+
 The bounded TCG case `linux-batch` runs 20 samples of 256 checked
 `getuid` calls per guest and an empty-loop baseline. It reports per-guest
 median and p95 in virtual TSC ticks and runs counting in separate boots.
 The workload has one or four simultaneous guests with independent
-services. The measurements apply to the emulator and host. The KVM gate
-calls for larger batches, per-CPU queue delay and a native Linux
-comparison on the same performance host.
+services. Four simultaneous guests completed 20,480 checked calls with
+zero worker-leader messages, at per-guest medians of 75.5 to 75.6 million
+virtual TSC ticks per 256-call batch on one vCPU and 54.1 to 56.8 million
+on four vCPUs (QEMU 11.1.2 TCG only). The measurements apply to the
+emulator and host. The KVM gate calls for larger batches, per-CPU queue
+delay and a native Linux comparison on the same performance host.
 
 The x86-64 limits are 32 user stack slots of 16 KiB each, 248 bytes
 per stop record, 16 threads per process, 32 unsettled processes,
@@ -511,27 +529,79 @@ does not fit, inspect segment and symbol sizes, remove unused code
 or static buffers from the binary, and remeasure. A remaining
 overflow blocks the canary and needs a separate loader-capacity decision.
 
+## What is built and what the evidence changed
+
+All 13 steps of the order of work are complete. Steps 1 to 6 use host
+tests and the Linux reference harness (step 6 also runs native
+`delegate-spawn` in QEMU). Steps 7 to 12 run the six x86-64 QEMU guest
+cases (`linux-probe`, `linux-applets`, `linux-startup`, `linux-io`,
+`linux-stop` and `linux-batch`) in debug and release on one and four
+vCPUs; the first four compare frames against real x86-64 Linux, and the
+last two assert Axiom stop ordering, counts and cleanup. Step 13 is the
+[gap report](../reports/linux-canary.md), which records closed, open
+and foreseen gaps, TCG measurements and unverified areas (physical
+hardware, KVM, ARM64 and multi-thread guests).
+
+Evidence from implementation and differential testing changed the
+initial design in six concrete ways:
+
+- **Fixture pin.** Rolling Alpine `busybox-static` dropped superseded
+  revisions with HTTP 404, and official `1.37.0-musl` failed
+  `tools/check-programs.sh` on SHA instructions. The suite pins Docker
+  Official Image `1.35.0-musl` amd64 by manifest digest without Docker
+  and tests static PIE startup with an owned freestanding probe.
+- **Worker-local ordinary forwarding.** On empty `getuid` (one vCPU),
+  the initial three-exchange worker-leader path took 25 syscall entries,
+  six messages and ten switches; moving ordinary dispatch onto the
+  worker under one `GuestLifecycle` lock cut `getuid` to four entries,
+  zero messages and three switches. On the separate 12-byte `write`
+  workload, the median fell from 96,975 to 23,083 TCG instructions.
+- **Maintained free handle-slot count.** Profiling the forwarded `write`
+  showed a 256-slot scan on every channel receive. Maintaining a free
+  count in `kernel/handle-table` saved 13,864 instructions per 12-byte
+  write.
+- **Stop-control protocol and notice order.** Explicit stop controls
+  were specified in [ADR 0066](0066-linux-service-stop-controls.md),
+  using per-request reply channels, draining worker notices before
+  control transitions, and rejecting queued requests with
+  `BeforeHandoff` on setup errors.
+- **VM failure classification and profile differences.** Because native
+  VM calls return `NotFound` for both an ended space and a missing
+  range, `NativeVm` queries `address_space_info` on error to detect
+  target end before settlement. Differential runs against Alpine
+  x86-64 Linux recorded two `mprotect` preflight lines and one `writev`
+  aggregate-before-range line in `tests/compatibility/linux/io.axiom.tsv`,
+  and two extra `ls` syscalls (`clock_gettime`, `gettimeofday`) from
+  the absent vDSO.
+- **Deferred native additions and freeze assessment.** The single-thread
+  canary found no mechanism that has been shown to require changing a
+  frozen interface. Combined answer-and-receive, per-thread foreign
+  fault ports, `VectorState` calls and other foreseen mechanisms use
+  new calls or explicit opt-ins that preserve existing requests,
+  refusals and output. The threaded and paging cases must test those
+  paths before the freeze assessment is complete. Two pre-freeze
+  choices (`PageUnavailable` on ticketed copies and `HandleInfo.label`
+  on `AddressSpace` handles) are recorded in the gap report.
+
 ## Order of work
 
-Each row is separately testable and sized for a day. Steps 1 and 2
-can run in parallel in disjoint paths. Later host work follows
-without waiting for new kernel calls.
+Each row is separately testable and built.
 
 | Step | Paths and check | Prerequisite |
 | --- | --- | --- |
-| 1. Reference harness | `tests/compatibility/linux/`. Pin OCI bytes and musl tools, define recipe and frame vectors, and verify the Linux comparison and its fail paths. | Host only. |
-| 2. Lifecycle model | `system/linux/core` lifecycle module. Test cancellation, marked event dispatch, the next hold, owner loss and terminal settlement. Own core's crate wiring here. | Host only. Parallel with 1. |
-| 3. VM model | `system/linux/core` VM module. Fake effects test guards, permissions, split ranges, failure and limits. | Host only, after 2. |
-| 4. File and call model | `system/linux/core` files and dispatch. Host-test fixture results and wire records. Probe comparison comes later. | Host only. |
-| 5. Start plan | Extend `system/process/elf-check` and core stack planner. Check ELF policies, malformed spans, both PIE biases and auxv. | Host only. |
-| 6. Segment materializer | Extend `system/process/process-builder`. Exercise the existing native `delegate-spawn` path and image limits after sharing the segment mapper. | Existing native ABI. |
-| 7. Launcher and worker | `system/linux/server`, test launcher, foreign allowlist, build wiring and private handoff. Check start labels and death at both sides of the move. | ADR 0050 step 5a. |
-| 8. Copies and VM effects | `system/linux/server` applies core effects and ticket copies. Check invalid pointers, partial I/O and ledger updates after native errors. | ADR 0050 steps 5a and 5c. |
-| 9. Applet comparison | `tests/compatibility/linux/` and serial harness. Attach read-only FAT fixture, exercise four applet cases in debug and release, and verify frame parsing. | ADR 0050 steps 5a to 5c. |
-| 10. Owned startup probes | `tests/compatibility/linux/`. Compare entry stack, auxv, TLS, two PIE biases and raw exit. | ADR 0050 steps 5a to 5c. |
-| 11. Owned I/O and VM probes | `tests/compatibility/linux/`. Compare bad arguments, file records, partial I/O, mmap, unmap and mprotect. Include one terminal fault. | ADR 0050 steps 5a to 5c. |
-| 12. Stop and cost cases | `system/linux/server` and test runner. Run four-CPU interleavings, one- and four-guest counts and timing, and verify cleanup. | ADR 0050 step 6 and ADR 0062 scheduling support. |
-| 13. Gap report | `docs/status.md` and the matrix. Record reproducer, Linux result, Axiom result, owner, consequence, named test and additive decision or follow-up. Include counts, host settings and unverified checks. | Debug and release evidence. |
+| 1. Reference harness (built) | `tests/compatibility/linux/`. Pin OCI bytes and musl tools, define recipe and frame vectors, and verify the Linux comparison and its fail paths. | Host only. |
+| 2. Lifecycle model (built) | `system/linux/core` lifecycle module. Test cancellation, marked event dispatch, the next hold, owner loss and terminal settlement. Own core's crate wiring here. | Host only. Parallel with 1. |
+| 3. VM model (built) | `system/linux/core` VM module. Fake effects test guards, permissions, split ranges, failure and limits. | Host only, after 2. |
+| 4. File and call model (built) | `system/linux/core` files and dispatch. Host-test fixture results and wire records. Probe comparison comes later. | Host only. |
+| 5. Start plan (built) | Extend `system/process/elf-check` and core stack planner. Check ELF policies, malformed spans, both PIE biases and auxv. | Host only. |
+| 6. Segment materializer (built) | Extend `system/process/process-builder`. Exercise the existing native `delegate-spawn` path and image limits after sharing the segment mapper. | Existing native ABI. |
+| 7. Launcher and worker (built) | `system/linux/server`, test launcher, foreign allowlist, build wiring and private handoff. Check start labels and death at both sides of the move. | ADR 0050 step 5a. |
+| 8. Copies and VM effects (built) | `system/linux/server` applies core effects and ticket copies. Check invalid pointers, partial I/O and ledger updates after native errors. | ADR 0050 steps 5a and 5c. |
+| 9. Applet comparison (built) | `tests/compatibility/linux/` and serial harness. Attach read-only FAT fixture, exercise four applet cases in debug and release, and verify frame parsing. | ADR 0050 steps 5a to 5c. |
+| 10. Owned startup probes (built) | `tests/compatibility/linux/`. Compare entry stack, auxv, TLS, two PIE biases and raw exit. | ADR 0050 steps 5a to 5c. |
+| 11. Owned I/O and VM probes (built) | `tests/compatibility/linux/`. Compare bad arguments, file records, partial I/O, mmap, unmap and mprotect. Include one terminal fault. | ADR 0050 steps 5a to 5c. |
+| 12. Stop and cost cases (built) | `system/linux/server` and test runner. Run four-CPU interleavings, one- and four-guest counts and timing, and verify cleanup. | ADR 0050 step 6 and ADR 0062 scheduling support. |
+| 13. Gap report (built) | `docs/reports/linux-canary.md`, `docs/status.md` and `tests/compatibility/linux/behavior.md`. Record reproducer, Linux result, Axiom result, owner, consequence, named test and additive decision or follow-up. Include counts, host settings and unverified checks. | Debug and release evidence. |
 
 ## Sources
 

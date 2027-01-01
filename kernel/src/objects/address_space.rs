@@ -851,6 +851,10 @@ fn protect_part(
     let Some(kind) = UserPage::new(permissions) else {
         return Ok(Ok(false));
     };
+    #[cfg(feature = "test-delegate-smp")]
+    if permissions.contains(Permissions::EXECUTE) {
+        crate::tests::delegate_smp::execute_granted(range.root, range.span.start());
+    }
     let new = UserMapping {
         range,
         source: shown(arena, (mapping.object, mapping.offset), range.span.length())?,

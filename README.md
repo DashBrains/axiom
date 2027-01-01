@@ -145,7 +145,7 @@ grant. The service answers ready clients
 in turn. Run `tools/test-serial.sh shm` to see that request and
 the channel waits for queue space, a message, or a deadline.
 
-The provisional kernel ABI 1.25 offers channels with up to 8,192 bytes
+The provisional kernel ABI 1.26 offers channels with up to 8,192 bytes
 and eight handles per message. Each end has one reader. A message can move
 or copy handles with the same or fewer rights, including process handles after
 the first start and transferable address-space handles. The receiver sees the direct
@@ -161,7 +161,9 @@ handles at a time. `process_end` requests an end, and `process_exit_info`
 reads the reason after teardown. Run `tools/test-serial.sh delegate-end delegate-negative`
 to check the lifetime rules and create a child through the runtime. The
 `process-builder` library loads an ELF byte slice, installs grants, and starts
-the child. Run `tools/test-serial.sh delegate-spawn` to exercise it.
+the child. Run `tools/test-serial.sh delegate-spawn` to exercise it, and
+`tools/test-serial.sh delegate-smp` for four-CPU teardown and remote mapping
+confirmation.
 
 On x86-64, `device_ports` opens a checked I/O BAR for its running driver.
 A process with the serial input grant can hold the receiver through an interrupt
@@ -402,6 +404,7 @@ Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 | `delegate-end` | Process teardown, waits, the first exit reason, last close, and changes in other address spaces | 33 |
 | `delegate-negative` | Delegated process rights, validation order, process limit, fault names, and a runtime-built child | 33 |
 | `delegate-spawn` | A ring-3 loader starts an archive image with explicit grants, matches the register and record layout of `spawn`, and releases resources when the creator ends | 33 |
+| `delegate-smp` | Four CPUs: three threads of a delegated child write a shared counter across `exit`, a fault, and `process_end` while a hook keeps one thread from stopping (channel stays open until it stops, counter stays 0 through settlement); a ring-3 loader on another CPU unmaps and protects child pages while confirmation is held back (confirming the child root and keeping frames until answered, and returning `NotFound` when the child ends meanwhile). Counts return to baseline after each check | 33 |
 | `handles` | `duplicate` (subset, no escalation, needs `DUPLICATE`, unknown bits), `close` (then double close and write fail), and `yield` from ring 3; references back to baseline | 33 |
 | `sched` | A spinning program does not freeze the kernel (a kernel task keeps being polled, the ELF program runs beside it); two spinners are both charged ticks and both finish; a sleeper beside a spinner is switched in at most 3 times; `read` validation; programs that calculate with SSE and x87 finish; AVX, `xgetbv`, and `rdfsbase` → #UD contained; kills of runnable and blocked threads and every exit return counts to baseline | 33 |
 | `fpu-preempt` | Two boots, on the default CPU and on `-cpu max`, 10 checks each. Programs load a pattern into all x87 and XMM registers and both control registers, and compare it while the kernel switches each of them in 50 times: two programs side by side, and one beside the kernel thread, whose saved registers are checked as well; a program finds its registers unchanged after a `sleep` and after a `yield`, with another program run in between; a program in a used slot starts in the initial state; a pending x87 error ends only the program that caused it; segment selectors and bases do not reach the next program, also when one program is switched directly to another; AVX, `xgetbv`, and `rdfsbase` are contained; the control registers have their settings; counts at baseline | 33, then 33 |
@@ -460,8 +463,10 @@ Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 | `linux-startup` | Run a source-built Linux PIE at two biases. Compare its entry stack, auxiliary vector, FS base and raw exit status with Linux. | 33 |
 | `linux-io` | Compare raw file calls, partial transfers, mapped memory and an unmapped write with x86-64 Linux. | 33 |
 | `linux-stop` | Check Linux service stop holds and cleanup. On one CPU an empty `getuid` takes four call entries and sends no messages to the leader. | 33 |
-| `linux-batch` | Count and time batches of forwarded `getuid` calls for one and four simultaneous guests in separate QEMU TCG boots. Each boot checks cleanup. | 33 |
+| `linux-batch` | Count and time batches of forwarded `getuid` calls for one and four simultaneous guests in separate QEMU TCG boots. Each boot checks cleanup. | 33 (four boots) |
 | `tickets-negative` | Four groups cover foreign-process refusals: permission inheritance, forgery, and port validation; empty handle tables and refusal order for `process_install`, `fault_bind`, `thread_start`, and `fault_answer` across mapping changes and void tickets; wide address-space bounds, the 515-table cap, and register bounds; the two copies with their refusal order, limits, overlapping pages, changing mappings and absent pages on both sides, and each way to lose the ticket; the trap matrix for `syscall`, `int 0x80`, `sysenter`, `int3`, `int1`, another `int`, and a far call in foreign and native processes with all ten user flags and `NT` set, after `mov ss`, and from the last mapped bytes (including foreign `syscall` forwarding, post-`syscall` single-step and flag answers, unmapped range-end resume, and native `#UD` at the `syscall` address with `rcx`/`r11` preserved). Counts return to baseline after each group. | 33 |
+| `tickets-stop` | Foreign stop requests (`fault_stop`), report ordering, native and ABI 1.0 refusals, and resource baselines on one CPU. | 33 |
+| `tickets-stop-smp` | Eleven four-CPU foreign stop ordering cases, including peer CPU confirmation, page-wait and park races, port closure, process end, slot reuse, migration, `syscall`, and debug traps. | 33 |
 | `smp` | Four CPUs run ring-3 programs. A lone thread keeps its CPU through 100 local ticks. A thread migrates 32 times and keeps its XMM, x87, MXCSR, and thread pointer. A sibling exit, a fault, and a kill each stop a remote spinner with its timer masked. | 33 |
 | `smp-ipc` | 22 checks on one CPU, where a hook does what another CPU would do: a thread is woken, marked, gets its byte or the message of a device in its wait set, or stops between the save of its registers and the last step of the switch, and no other CPU can take it before that step; a new thread that is marked before its first turn; a wake directly before a park; a thread, an input byte, a mark, a wake of the kernel thread, and the end of a process at each point between two looks of an idle CPU, with the timer stopped; a wait of the kernel thread halts after each look that finds nothing; the number of idle CPUs that are woken, also by a wake of three threads and by the start of one; the nudge of the CPU whose thread is marked, and none for a thread that has stopped; a closed wait set, a stopped thread, an ended process, and a wake each tell the kernel thread, but the same call for the reset of a device is not checked; one last step for each switch; counts at baseline after each group. A separate four-CPU boot exchanges messages and calls with the clock stopped, checks a wake while a thread is claimed, wakes the kernel thread for an exit, and checks three nudges from a single send. | 33 |
 | `cpu-start` | Boots with 1, 2, 8, and 9 advertised CPUs, checks frames, nudges, per-CPU `IA32_LSTAR` and equal `IA32_STAR`/`IA32_FMASK`, and a secondary-CPU `syscall` probe, stops the peers of a panic, drains pending diagnostic records, and reboots with a clean disk while a stopped CPU owns PCI | 33, 35 on panic, 0 on reboot |
@@ -483,13 +488,13 @@ one data disk, which is never rebuilt between their boots (logs
 `target/test-serial-CASE-N.log` for boot N > 1). Their interactive boots
 use the `disk` image (the kernel shell).
 
-The `shell`, `input`, `userland`, `smp-lock`, `cpu-data`, `exceptions`, and `smp-unmap` cases drive the guest over a FIFO. The
+The `shell`, `input`, `userland`, `smp-lock`, `cpu-data`, `exceptions`, `linux-batch`, `cpu-start`, and `smp-unmap` cases drive the guest over a FIFO. The
 shell case sends each line only after the previous `axiom> ` prompt appears,
 and waits for the asynchronous `usermode: exited` report and the prompt after
 it. The input case sends its line once the guest reports its reader blocked.
-The `smp-lock`, `cpu-data`, `exceptions`, and `smp-unmap` cases send the number of a step at each boot.
+The `smp-lock`, `cpu-data`, `exceptions`, `linux-batch`, `cpu-start`, and `smp-unmap` cases send the number of a step at each boot.
 The userland case waits for the next `axiom> ` or `axiom$ ` prompt, as
-appropriate (`AXIOM_STEP_TIMEOUT`, default 30 s per step). All seven check
+appropriate (`AXIOM_STEP_TIMEOUT`, default 30 s per step). All nine check
 the full transcript.
 
 Every case also requires exactly one boot banner on its checked output.

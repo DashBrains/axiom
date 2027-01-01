@@ -814,6 +814,10 @@ pub(crate) fn stop_if_marked() {
     if !is_marked() {
         return;
     }
+    #[cfg(feature = "test-delegate-smp")]
+    if crate::tests::delegate_smp::hold_stop(current_slot()) {
+        return;
+    }
 
     if let Some(switch) = switch::choose(Leave::Stops) {
         switch::perform(switch);

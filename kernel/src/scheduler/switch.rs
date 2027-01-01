@@ -248,6 +248,8 @@ pub(super) fn finish() {
         if scheduler.claims.release(left, index).is_err() {
             panic!("this CPU left slot {left} without a claim on it (S4)");
         }
+        #[cfg(feature = "test-delegate-smp")]
+        crate::tests::delegate_smp::claim_released(left);
         match scheduler.slots.get(left) {
             Some(slot) if matches!(slot.state, ThreadState::Stopped(_)) => Left::HasStopped,
             Some(slot) if left != KERNEL_THREAD && slot.can_run() => Left::CanRun,
