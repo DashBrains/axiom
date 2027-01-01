@@ -211,8 +211,7 @@ pub(crate) fn read_program(node: NodeId) -> Result<ProgramBytes, AxiomError> {
         let size = to_usize(stat.size);
         let read = || {
             let mut image = Vec::new();
-            image
-                .try_reserve_exact(size)
+            crate::memory::heap::provision(|| image.try_reserve_exact(size))
                 .map_err(|_| AxiomError::OutOfMemory)?;
             image.resize(size, 0);
             if fs.read(Position::new(node, 0), &mut image)? != size {

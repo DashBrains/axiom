@@ -98,7 +98,8 @@ impl Record<MessageQueue> {
     pub(super) fn legacy(arena: &mut ObjectArena) -> Result<Box<Self>, AxiomError> {
         let slots = QUEUE_MESSAGES * size_of::<Message>();
         Self::allocate(arena, slots, || {
-            let queue = MessageQueue::new(QUEUE_MESSAGES).map_err(|_| AxiomError::OutOfMemory)?;
+            let queue = heap::provision(|| MessageQueue::new(QUEUE_MESSAGES))
+                .map_err(|_| AxiomError::OutOfMemory)?;
             assert_eq!(queue.backing_bytes(), slots, "legacy queue charge");
             Ok(queue)
         })

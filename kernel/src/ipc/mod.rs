@@ -99,7 +99,6 @@ pub(crate) struct Limits {
 }
 
 pub(crate) const PAYLOAD_LIMIT: usize = 1024 * 1024;
-const _: () = assert!(PAYLOAD_LIMIT == crate::memory::heap::HEAP_SIZE / 4);
 static PAYLOAD_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// Owns the allocation and its charge, including when a queue is detached.
@@ -131,10 +130,7 @@ impl Payload {
             .map_err(|_| AxiomError::OutOfMemory)?;
         payload.charge = charge;
 
-        payload
-            .bytes
-            .try_reserve_exact(charge)
-            .map_err(|_| AxiomError::OutOfMemory)?;
+        payload.bytes = crate::memory::heap::allocate_bytes(charge)?;
         assert_eq!(
             payload.bytes.capacity(),
             charge,

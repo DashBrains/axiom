@@ -27,7 +27,7 @@ use super::msg::{
 };
 use crate::arch::paging::PageChange;
 use crate::console::println;
-use crate::memory::heap::HEAP_SIZE;
+use crate::memory::{self, heap};
 use crate::objects::{
     self, BOOT_OBJECT_SLOTS, OBJECT_LIMIT, ObjectArena, Thread, fault_port::Saved, reaper,
 };
@@ -41,6 +41,7 @@ use crate::tests::hooks::{
 };
 use crate::tests::proxy::{DATA, Proxy, raw};
 use crate::tests::smp_fixture::cpu;
+use heap::BOOT_HEAP_BYTES;
 use object_arena::ObjectId;
 
 const FULL: AxiomError = AxiomError::OutOfMemory;
@@ -77,7 +78,99 @@ pub(super) fn run() {
         .equals(resources(), baseline);
     arena_growth(&mut c);
     later_slab_withdrawal(&mut c);
+    heap_growth();
     c.finish();
+}
+
+static HEAP_RACE: AtomicUsize = AtomicUsize::new(0);
+const RACE_CPUS: usize = 0b1111;
+const RACE_ARMED: usize = 0b1_0000;
+
+pub(crate) fn at_heap_growth() {
+    let here = 1 << crate::arch::cpu_index().get();
+    if HEAP_RACE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    HEAP_RACE.fetch_or(here, Ordering::AcqRel);
+    let deadline = clock::ticks() + PATIENCE_TICKS;
+    while HEAP_RACE.load(Ordering::Acquire) & RACE_CPUS != RACE_CPUS {
+        assert!(clock::ticks() < deadline, "four CPUs reach heap growth");
+        core::hint::spin_loop();
+    }
+}
+
+fn heap_growth() {
+    let limit = memory::test_heap_partial_growth_rollback();
+    println!("limits: heap_partial_growth_rollback and heap_growth_keeps_emergency_reserve passed");
+
+    if crate::arch::testing::apic_id(cpu(3)).is_some() {
+        let mut callers = [0, 1, 2, 3].map(|index| {
+            let ((proxy, _), placement) = Proxy::on_cpu(cpu(index), &[]);
+            (proxy, placement)
+        });
+        let mut pressure = Vec::with_capacity(BOOT_HEAP_BYTES / REST + 64);
+        take_all(REST, &mut pressure);
+        let before = memory::stats().expect("heap stats").heap_size;
+        HEAP_RACE.store(RACE_ARMED, Ordering::Release);
+        for (caller, _) in &mut callers {
+            caller.post(
+                syscall::MEMORY_CREATE,
+                [2048 * PAGE, READ.bits().into(), 0, 0, 0],
+            );
+        }
+        assert!(turns_until(|| callers
+            .iter()
+            .all(|(caller, _)| caller.is_done())));
+        assert_eq!(HEAP_RACE.swap(0, Ordering::AcqRel), RACE_ARMED | RACE_CPUS);
+        for (caller, _) in &mut callers {
+            let object = handle(caller.finish().expect("memory object"));
+            caller.close(object).expect("release the pages");
+        }
+        drop(pressure);
+        assert!(memory::stats().expect("heap stats").heap_size > before);
+        println!("limits: four CPUs grew the heap together");
+    }
+
+    let (mut p, _) = current(&[]);
+    let (mut next, _) = current(&[]);
+    p.call(
+        syscall::MEMORY_CREATE,
+        [8192 * PAGE, READ.bits().into(), 0, 0, 0],
+    )
+    .expect("process holds a large memory object through exit");
+    let mut blocks = Vec::with_capacity(limit / TABLE);
+    let mut crumbs = Vec::with_capacity(256);
+    let mut taken = Vec::with_capacity(super::to_usize(
+        memory::stats().expect("memory stats").usable_frames,
+    ));
+    while let Ok(block) = heap::provision(|| block(TABLE).ok_or(FULL)) {
+        blocks.push(block);
+    }
+    assert_eq!(memory::stats().expect("heap stats").heap_size, limit);
+    take_all(CRUMB, &mut crumbs);
+    assert_eq!(next.create_thread(), Err(FULL));
+
+    while let Ok(frame) = memory::allocate_frame() {
+        assert!(taken.len() < taken.capacity(), "the frame list is prepaid");
+        taken.push(frame);
+    }
+    let before_exit = memory::stats().expect("memory stats").frames_in_use;
+    p.post(syscall::EXIT, [5, 0, 0, 0, 0]);
+    assert!(turns_until(|| has_stopped(p.slot())));
+    while reaper::has_work() {
+        reaper::run();
+    }
+    assert_eq!(p.end(), UserReturn::Exited(5));
+    let after_exit = memory::stats().expect("memory stats");
+    assert!(before_exit - after_exit.frames_in_use >= 8192);
+    assert_eq!(after_exit.heap_size, limit);
+    memory::give_back(taken);
+    drop(blocks.pop().expect("a table-sized allocation"));
+    let made = next.create_thread().expect("allocation after release");
+    next.close(made).expect("release the object");
+    drop((blocks, crumbs));
+    resources();
+    println!("limits: heap cap, saturated process exit, and reuse passed");
 }
 
 // Disabled outside the two-CPU growth fixture. The first entrant waits
@@ -669,7 +762,7 @@ fn hold_channels(
 /// Prints the bytes of the heap that are in use, which `docs/status.md` states.
 fn report_heap(what: &str) -> usize {
     let used = resources().1;
-    println!("limits: heap with {what}: {used} of {HEAP_SIZE} bytes");
+    println!("limits: heap with {what}: {used} of {BOOT_HEAP_BYTES} bytes");
     used
 }
 
@@ -750,12 +843,13 @@ struct Crowded {
     /// Takes the place of a program's image.
     image: Vec<u8>,
     _rest: Vec<Vec<u8>>,
+    _fixed: memory::FixedHeap,
 }
 
 impl Crowded {
     fn new(image: usize) -> Self {
-        let mut tables = Vec::with_capacity(HEAP_SIZE / TABLE);
-        let mut rest = Vec::with_capacity(HEAP_SIZE / REST);
+        let mut tables = Vec::with_capacity(BOOT_HEAP_BYTES / TABLE);
+        let mut rest = Vec::with_capacity(BOOT_HEAP_BYTES / REST);
         let image = block(image).expect("room for the image");
         take_all(TABLE, &mut tables);
         take_all(REST, &mut rest);
@@ -772,6 +866,7 @@ impl Crowded {
             tables,
             image,
             _rest: rest,
+            _fixed: memory::FixedHeap::new(),
         }
     }
 }
@@ -824,13 +919,14 @@ struct Full {
     /// larger.
     crumbs: Vec<Vec<u8>>,
     _rest: Vec<Vec<u8>>,
+    _fixed: memory::FixedHeap,
 }
 
 impl Full {
     fn new() -> Self {
-        let mut tables = Vec::with_capacity(HEAP_SIZE / TABLE);
+        let mut tables = Vec::with_capacity(BOOT_HEAP_BYTES / TABLE);
         let mut crumbs = Vec::with_capacity(TABLE / CRUMB);
-        let mut rest = Vec::with_capacity(HEAP_SIZE / REST);
+        let mut rest = Vec::with_capacity(BOOT_HEAP_BYTES / REST);
         take_all(TABLE, &mut tables);
         for bytes in [REST, REST / 3, CRUMB] {
             take_all(bytes, &mut rest);
@@ -842,6 +938,7 @@ impl Full {
             tables,
             crumbs,
             _rest: rest,
+            _fixed: memory::FixedHeap::new(),
         }
     }
 }

@@ -117,7 +117,7 @@ A CPU that waits for the kernel lock also waits for whatever its holder waits fo
 | A ticketed memory copy | 8 KiB, unaligned across three pages on each side | 5,941 for a read, 5,940 for a write | 82,048 for a read, 82,052 for a write, without debug info |
 | The load of one segment of a program, under `MEMORY` | Up to 120 pages, 480 KiB, in one copy | 67,000 | 153,000 |
 | Memory for an object, under `MEMORY` | 64 frames to clear, 256 KiB | 42,000 | 90,000 |
-| Release of a large object, under `MEMORY` | 4,096 of up to 131,072 frames | 529,000. All in one hold took 18.5 million. | 3.2 million |
+| Release of a large object, under `MEMORY` | 4,096 of 131,072 test frames | 529,000. All in one hold took 18.5 million. | 3.2 million |
 | Release of a dense native address space, under `MEMORY` | 32 of up to 515 tables, with 512 entries each | 137,000 on the original walk. All in one hold took 2.6 million. | 1.7 million |
 | Release of a sparse wide address space, under `MEMORY` | 32 private tables and at most 2,048 parent slot visits per hold | 171,960 in the 515-table fixture | 1,963,132 without debug info, 2,394,677 with debug info |
 | A round of `wait_set_wait` | 128 looks, and 64 events with 2 KiB to copy. Before that, one entry for each interrupt that has its bit set | 125,000 with timers that are due, and 56,000 with channels. 260,000 with 190 interrupts, [calculated](#a-round-with-interrupts) | 3.1 million, and 0.9 million. Not measured with interrupts |
