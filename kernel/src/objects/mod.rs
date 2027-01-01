@@ -30,7 +30,7 @@ use crate::ipc::calls::Call;
 use crate::ipc::{self, DetachedQueue, Endpoint};
 use crate::memory::Pages;
 use crate::process::{self, UserReturn};
-use crate::scheduler::{ThreadEnd, ThreadSet};
+use crate::scheduler::{self, ThreadEnd, ThreadPlace, ThreadSet};
 use crate::synchronization::{Lock, LockName};
 use abi::version::Version;
 use address_space::AddressSpace;
@@ -68,6 +68,7 @@ pub(crate) const PROCESS_THREADS: usize = 16;
 pub(crate) struct ObjectArena {
     objects: Arena<Charged<Object>, ARENA_SLABS, SLAB_SLOTS>,
     vacant_backing: Option<Charge>,
+    scheduler_vacant: Option<Charge>,
     root_backing: Option<Charge>,
     live_by_kind: [usize; ObjectKind::ALL.len()],
     #[cfg(feature = "qemu-test")]
@@ -165,6 +166,69 @@ impl ObjectArena {
         } else {
             self.vacant_backing = Some(charge);
         }
+    }
+
+    fn add_scheduler_vacant(&mut self, charge: Charge) {
+        if let Some(vacant) = &mut self.scheduler_vacant {
+            vacant.merge(charge);
+        } else {
+            self.scheduler_vacant = Some(charge);
+        }
+    }
+
+    pub(crate) fn install_boot_scheduler_slab(&mut self) -> Result<(), AxiomError> {
+        let staged = self.stage(scheduler::Slab::BYTES, scheduler::stage_slab)?;
+        let charged = staged.commit(self);
+        if let Err(slab) = scheduler::publish_slab(charged.value) {
+            drop(slab);
+            self.give_back(charged.charge);
+            return Err(AxiomError::Busy);
+        }
+        self.add_scheduler_vacant(charged.charge);
+        Ok(())
+    }
+
+    pub(crate) fn reserve_scheduler_slot(
+        &mut self,
+    ) -> Result<(ThreadPlace, jobs::Reservation), AxiomError> {
+        if !scheduler::has_free_slot() {
+            return Err(AxiomError::OutOfMemory);
+        }
+        if scheduler::needs_slab() {
+            let staged = self.stage(scheduler::Slab::BYTES, scheduler::stage_slab)?;
+            let charged = staged.commit(self);
+            if let Err(slab) = scheduler::publish_slab(charged.value) {
+                drop(slab);
+                self.give_back(charged.charge);
+                return Err(AxiomError::OutOfMemory);
+            }
+            self.add_scheduler_vacant(charged.charge);
+        }
+        let place = scheduler::allocate_slot()?;
+        let vacant = self
+            .scheduler_vacant
+            .as_mut()
+            .unwrap_or_else(|| panic!("every installed scheduler slot has backing"));
+        vacant.give_back_part(
+            job_accounting::Usage::memory(scheduler::THREAD_SLOT_BYTES),
+            &mut self.job,
+        );
+        let reserved = self.job.reserve(scheduler::THREAD_SLOT_BYTES);
+        Ok((place, reserved))
+    }
+
+    pub(crate) fn cancel_scheduler_slot(
+        &mut self,
+        place: ThreadPlace,
+        reserved: jobs::Reservation,
+    ) {
+        scheduler::release_created(place);
+        let charge = self.job.commit(reserved);
+        self.add_scheduler_vacant(charge);
+    }
+
+    pub(crate) fn return_scheduler_slot_charge(&mut self, charge: Charge) {
+        self.add_scheduler_vacant(charge);
     }
 
     pub(crate) fn record_root_growth(&mut self, reserved: jobs::Reservation, old_bytes: usize) {
@@ -325,8 +389,8 @@ impl ObjectArena {
                     fault.free_in(self);
                 }
                 assert!(
-                    record.stack_charge.is_none(),
-                    "the thread must return its stack first"
+                    record.stack_charge.is_none() && record.slot_charge.is_none(),
+                    "the thread must return its stack and scheduler slot first"
                 );
                 thread.free_in(self);
             }
@@ -785,11 +849,16 @@ pub(crate) struct Thread {
     /// Reserved while this thread has a kernel stack slot.
     pub fault: Option<Record<fault_port::Saved>>,
     pub stack_charge: Option<Charge>,
+    pub slot_charge: Option<Charge>,
     /// Where the first thread of a process enters its program. `None` for every
     /// other one, which gets its entry from `thread_start`.
     pub first_entry: Option<UserEntry>,
-    /// Its place in the kernel stack pool and in the scheduler, until it stops.
+    /// Its index in the scheduler (matches `place.index()` while live).
     pub slot: usize,
+    /// Its generational place in the scheduler, until it stops.
+    pub place: ThreadPlace,
+    /// Its place in the fixed boot kernel stack pool, until it stops.
+    pub stack_slot: usize,
     pub state: ThreadLife,
     /// Copied from the owning process at creation so checks stay the same after
     /// the process is gone.
@@ -832,6 +901,7 @@ static OBJECTS: Lock<Objects> = Lock::new(
         arena: ObjectArena {
             objects: Arena::empty(),
             vacant_backing: None,
+            scheduler_vacant: None,
             root_backing: None,
             live_by_kind: [0; ObjectKind::ALL.len()],
             #[cfg(feature = "qemu-test")]
@@ -918,11 +988,8 @@ pub(crate) fn insert_memory(
     Ok(arena.fill_reserved(reserved, Object::Memory(memory)))
 }
 
-/// Whether this CPU holds the object lock (the hooks). Only a debug build knows.
-#[cfg(all(
-    debug_assertions,
-    any(feature = "user-page-hooks", feature = "device-hooks")
-))]
+/// Whether this CPU holds the object lock. Only a debug build knows.
+#[cfg(debug_assertions)]
 pub(crate) fn is_held_here() -> bool {
     OBJECTS.is_held_here()
 }

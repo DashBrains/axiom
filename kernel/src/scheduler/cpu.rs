@@ -4,110 +4,119 @@
 //! not preempted, so a reference stays right until the thread gives up the CPU, and
 //! nobody may keep one across a switch.
 
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::ptr;
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
-use cpu_state::{CpuIndex, MAX_CPUS, PerCpu};
+use cpu_state::{CpuIndex, MAX_CPUS, PerCpu, ThreadPlace};
 
-use super::KERNEL_THREAD;
+use super::ThreadSlot;
 use crate::arch;
 #[cfg(debug_assertions)]
 use crate::synchronization::CpuLocks;
-
-/// No thread, in [`Cpu::left`].
-const NOBODY: usize = usize::MAX;
-/// A CPU with no scheduler thread, distinct from thread and turn-owner slots.
-pub(super) const IDLE: usize = KERNEL_THREAD + 1;
 
 /// The data of one CPU. Two of them never share a cache line, or a pair of lines that
 /// the CPU fetches together.
 #[repr(align(128))]
 pub(crate) struct Cpu {
-    /// The slot of the running thread, also for the handler of the timer.
-    current: AtomicUsize,
-    /// The slot of the thread that the CPU has switched away from, until the last step
+    /// The generational place of the running thread, also for the handler of the timer.
+    current: AtomicU64,
+    /// Nonmoving slot pointer of the running user thread, or null for kernel/idle.
+    current_slot: AtomicPtr<ThreadSlot>,
+    /// The place of the thread that the CPU has switched away from, until the last step
     /// of that switch.
-    left: AtomicUsize,
-    /// Where the next scheduling round starts on the secondary's idle stack.
-    last_thread: AtomicUsize,
+    left: AtomicU64,
     pub(super) idle_context: AtomicU64,
     #[cfg(debug_assertions)]
     pub(crate) locks: CpuLocks,
 }
 
 static CPUS: PerCpu<Cpu> = PerCpu::new({
-    let mut cpus = [const { Cpu::new(IDLE) }; MAX_CPUS];
+    let mut cpus = [const { Cpu::new(ThreadPlace::IDLE) }; MAX_CPUS];
     if let Some(boot) = cpus.first_mut() {
-        *boot = Cpu::new(KERNEL_THREAD);
+        *boot = Cpu::new(ThreadPlace::KERNEL);
     }
     cpus
 });
 
 /// The data of the running CPU.
-#[inline]
+#[inline(always)]
 pub(crate) fn this() -> &'static Cpu {
     here().1
 }
 
 /// The index of the running CPU and its data.
-#[inline]
+#[inline(always)]
 pub(super) fn here() -> (CpuIndex, &'static Cpu) {
     let index = arch::cpu_index();
     (index, of(index))
 }
 
 /// The data of `cpu`, the running one, for code that has its index already.
-#[inline]
+#[inline(always)]
 pub(super) fn of(cpu: CpuIndex) -> &'static Cpu {
     CPUS.get(cpu)
 }
 
 #[cfg(feature = "test-cpu-start")]
 pub(crate) fn is_secondary_idle() -> bool {
-    this().current() == IDLE && super::running_caller().is_none()
+    this().current() == ThreadPlace::IDLE && super::running_caller().is_none()
 }
 
 impl Cpu {
-    const fn new(current: usize) -> Self {
+    const fn new(current: ThreadPlace) -> Self {
         Self {
-            current: AtomicUsize::new(current),
-            left: AtomicUsize::new(NOBODY),
-            last_thread: AtomicUsize::new(KERNEL_THREAD),
+            current: AtomicU64::new(current.to_raw()),
+            current_slot: AtomicPtr::new(ptr::null_mut()),
+            left: AtomicU64::new(ThreadPlace::NONE.to_raw()),
             idle_context: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             locks: CpuLocks::new(),
         }
     }
 
-    pub(super) fn current(&self) -> usize {
-        self.current.load(Ordering::Acquire)
+    #[inline(always)]
+    pub(super) fn current(&self) -> ThreadPlace {
+        ThreadPlace::from_raw(self.current.load(Ordering::Relaxed))
     }
 
-    pub(super) fn last_thread(&self) -> usize {
-        self.last_thread.load(Ordering::Relaxed)
+    /// The running user thread's nonmoving slot, or `None` on kernel/idle stack.
+    #[inline(always)]
+    pub(super) fn current_slot(&self) -> Option<&'static ThreadSlot> {
+        let ptr = self.current_slot.load(Ordering::Relaxed);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `set_running` stores only permanent slab pointers while this CPU
+        // holds the claim on that user slot.
+        Some(unsafe { &*ptr })
     }
 
-    pub(super) fn set_running(&self, slot: usize) {
-        self.current.store(slot, Ordering::Release);
+    #[inline(always)]
+    pub(super) fn set_running(&self, place: ThreadPlace, slot: Option<&'static ThreadSlot>) {
+        self.current.store(place.to_raw(), Ordering::Release);
+        let raw = slot.map_or(ptr::null(), ptr::from_ref).cast_mut();
+        self.current_slot.store(raw, Ordering::Relaxed);
     }
 
-    /// Notes that the CPU switches away from the thread in `slot`. Only this CPU touches
+    /// Notes that the CPU switches away from `place`. Only this CPU touches
     /// the note, with interrupts off, so it needs no exchange in one operation.
-    pub(super) fn leave(&self, slot: usize) {
-        let before = self.left.load(Ordering::Relaxed);
+    #[inline(always)]
+    pub(super) fn leave(&self, place: ThreadPlace) {
+        let before = ThreadPlace::from_raw(self.left.load(Ordering::Relaxed));
         assert_eq!(
-            before, NOBODY,
+            before,
+            ThreadPlace::NONE,
             "a switch before the end of the last one (S4)"
         );
-        self.left.store(slot, Ordering::Relaxed);
-        if slot != IDLE {
-            self.last_thread.store(slot, Ordering::Relaxed);
-        }
+        self.left.store(place.to_raw(), Ordering::Relaxed);
     }
 
-    /// Takes the slot that the last switch has left.
-    pub(super) fn take_left(&self) -> Option<usize> {
-        let slot = self.left.load(Ordering::Relaxed);
-        self.left.store(NOBODY, Ordering::Relaxed);
-        (slot != NOBODY).then_some(slot)
+    /// Takes the place that the last switch has left.
+    #[inline(always)]
+    pub(super) fn take_left(&self) -> Option<ThreadPlace> {
+        let place = ThreadPlace::from_raw(self.left.load(Ordering::Relaxed));
+        self.left
+            .store(ThreadPlace::NONE.to_raw(), Ordering::Relaxed);
+        (place != ThreadPlace::NONE).then_some(place)
     }
 }

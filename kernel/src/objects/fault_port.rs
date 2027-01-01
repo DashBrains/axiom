@@ -305,7 +305,7 @@ impl Target {
                 if matches!(thread.state, ThreadLife::Stopped(_))
                     || (thread.is_foreign
                         && thread.state == ThreadLife::Live
-                        && scheduler::is_slot_marked(thread.slot))
+                        && scheduler::is_place_marked(thread.place))
                 {
                     return Err(AxiomError::NotFound);
                 }
@@ -466,7 +466,7 @@ fn apply_stop(arena: &mut ObjectArena, id: ThreadId, stopped: Stopped) -> StopOu
             if satisfies_request {
                 let thread = process::thread_ref(arena, thread_object(id))
                     .unwrap_or_else(|_| panic!("a requested report lost its thread"));
-                scheduler::report_published(thread.slot);
+                scheduler::report_published(thread.place);
             }
             if became_readable {
                 conditions::changed(arena, object(port.get()), Conditions::READABLE);
@@ -549,13 +549,13 @@ pub(crate) fn resume(arena: &mut ObjectArena, id: ThreadId, registers: Option<&R
 /// same hold.
 pub(crate) fn end_thread(arena: &mut ObjectArena, id: ThreadId) {
     let thread_obj = thread_object(id);
-    let (owner, slot) = {
+    let (owner, place) = {
         let thread = process::thread_ref(arena, thread_obj)
             .unwrap_or_else(|_| panic!("an answered foreign thread lost its object"));
-        (thread.process, thread.slot)
+        (thread.process, thread.place)
     };
     ::fault_port::end_thread(arena, id);
-    scheduler::mark(slot, ThreadEnd::Exited(0));
+    scheduler::mark_place(place, ThreadEnd::Exited(0));
     wait::wake(arena, (thread_obj, Event::FaultResume));
 
     let has_other_live = process::process_ref(arena, owner)
@@ -571,7 +571,7 @@ pub(crate) fn end_thread(arena: &mut ObjectArena, id: ThreadId) {
                     other != thread_obj
                         && process::thread_ref(arena, other).is_ok_and(|thread| {
                             thread.state == ThreadLife::Live
-                                && !scheduler::is_slot_marked(thread.slot)
+                                && !scheduler::is_place_marked(thread.place)
                         })
                 })
         });
@@ -663,7 +663,8 @@ pub(crate) fn receive(
 /// covers the interval between ending it and reclaiming its slot.
 pub(crate) fn live_thread(arena: &ObjectArena, id: ObjectId) -> Option<&Thread> {
     let thread = process::thread_ref(arena, id).ok()?;
-    (thread.state == ThreadLife::Live && !scheduler::is_slot_marked(thread.slot)).then_some(thread)
+    (thread.state == ThreadLife::Live && !scheduler::is_place_marked(thread.place))
+        .then_some(thread)
 }
 
 /// Requests a report from a live foreign thread bound to `port`. The running
@@ -677,13 +678,13 @@ pub(crate) fn request(
         return Err(AxiomError::NotFound);
     }
 
-    let (id, slot) = scheduler::members(ThreadSet::ALL)
+    let (id, place) = scheduler::members(ThreadSet::ALL)
         .into_iter()
         .flatten()
         .filter(|member| !member.is_marked)
         .find_map(|member| {
             let thread = live_thread(arena, member.thread)?;
-            (thread.is_foreign && thread.label == label).then_some((member.thread, thread.slot))
+            (thread.is_foreign && thread.label == label).then_some((member.thread, thread.place))
         })
         .ok_or(AxiomError::NotFound)?;
     let ::fault_port::Request::Asked { stands_at_port } =
@@ -697,7 +698,7 @@ pub(crate) fn request(
     } else {
         scheduler::ReportTarget::MayRun
     };
-    Ok((id, scheduler::request_report(slot, target)))
+    Ok((id, scheduler::request_report(place, target)))
 }
 
 pub(crate) fn remember_receiver(arena: &mut ObjectArena, port: PortId) {

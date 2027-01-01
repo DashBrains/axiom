@@ -28,6 +28,7 @@ use super::msg::{
 };
 use crate::arch::paging::PageChange;
 use crate::console::println;
+use crate::memory::frame::FRAME_BYTES;
 use crate::memory::{self, heap};
 use crate::objects::{
     self, BOOT_OBJECT_SLOTS, OBJECT_LIMIT, ObjectArena, PROCESS_BYTES, Process, Thread,
@@ -1215,9 +1216,11 @@ fn no_record(c: &mut Checks) {
         heap.crumbs.pop().expect("a block");
     }
     // One crumb covers the standing-thread list, its binding and the growth of
-    // the thread object. The control and its reply slots are records of their own.
+    // the thread object. The control and its reply slots are records of their own,
+    // and so is the control of the address space.
     let control_crumbs = (PROCESS_BYTES - size_of::<Process>()).div_ceil(CRUMB);
-    let extra = fault_crumbs + 1 + control_crumbs;
+    let space_crumbs = (objects::address_space::ROOT_BYTES - FRAME_BYTES).div_ceil(CRUMB);
+    let extra = fault_crumbs + 1 + control_crumbs + space_crumbs;
     c.check("a process needs room for its records too, and no refusal leaves anything")
         .equals(
             ((7 + extra..20 + extra).contains(&refusals), refusals),

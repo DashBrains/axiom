@@ -789,22 +789,26 @@ pub(super) fn warm_up() {
     p.wait(child).expect("wait");
 }
 
-/// Everything a process can hold, and the heap without the registry of address
-/// spaces, which keeps the size it grew to.
+/// Everything a process can hold, and the heap without the growing registries
+/// that keep the size they grew to (address-space roots and scheduler slabs).
 #[cfg(any(feature = "thread-hooks", feature = "test-spawn"))]
 pub(super) fn resources() -> (super::Counts, usize) {
     let heap = crate::memory::stats().expect("memory stats").heap_used;
-    (super::counts(), heap - crate::memory::root_registry_bytes())
+    let retained = crate::memory::root_registry_bytes() + scheduler::slab_backing_bytes();
+    (super::counts(), heap - retained)
 }
 
 #[cfg(any(feature = "test-limits", feature = "test-stop"))]
 pub(super) fn resources_and_job() -> (super::Counts, usize, job_accounting::Totals) {
     let (counts, heap) = resources();
-    (
-        counts,
-        heap,
-        objects::jobs::assert_recount(objects::jobs::PrivateBacking::default()),
-    )
+    let mut totals = objects::jobs::assert_recount(objects::jobs::PrivateBacking::default());
+    let retained = crate::memory::root_registry_bytes() + scheduler::slab_backing_bytes();
+    totals.committed.memory = totals
+        .committed
+        .memory
+        .checked_sub(retained)
+        .expect("retained registry backing fits in committed job totals");
+    (counts, heap, totals)
 }
 
 /// How many threads are registered in the address spaces.

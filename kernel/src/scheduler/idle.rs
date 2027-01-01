@@ -36,7 +36,7 @@ impl Wake {
             placed: 0,
         };
         for slot in threads.slots() {
-            if let Some(Some(cpu)) = scheduler.placement.get(slot) {
+            if let Some(cpu) = scheduler.inner(slot).and_then(|inner| inner.placement) {
                 wake.placed |= 1 << cpu.get();
                 wake.any -= 1;
             }
