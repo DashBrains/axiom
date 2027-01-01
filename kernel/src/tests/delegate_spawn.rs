@@ -15,6 +15,7 @@ use object_arena::ObjectId;
 use crate::arch::paging::UserAddress;
 use crate::arch::user::ThreadStart;
 use crate::memory::{self, Pages};
+use crate::objects::jobs::{PrivateBacking, assert_recount};
 use crate::objects::{self, ObjectArena, ProcessState, address_space::CHANGE_GROUP};
 use crate::process::{
     self, GrantSource, NewProcess, ProgramImage, UserReturn, loader, usermode::UserContext,
@@ -230,7 +231,9 @@ pub(crate) fn between_map_groups() {
         }
     };
     if stop {
+        let before = assert_recount(PrivateBacking::default());
         end_creator(caller);
+        assert_eq!(assert_recount(PrivateBacking::default()), before);
     }
 }
 
@@ -242,6 +245,7 @@ pub(super) fn run() {
     warm_up();
     let mut c = Checks::new(GUEST);
     let baseline = resources();
+    let ledger = assert_recount(PrivateBacking::default());
 
     let image = archive_object(GUEST, 1);
     let initial = resources();
@@ -254,6 +258,13 @@ pub(super) fn run() {
         .equals(resources(), initial.clone());
 
     parity();
+    let source = loader::program_image("start-report").expect("read a program file");
+    assert_recount(PrivateBacking {
+        source_bytes: source.len(),
+        ..PrivateBacking::default()
+    });
+    drop(source);
+    assert_recount(PrivateBacking::default());
     c.pass(
         "the same image reports identical registers, stack, and start record through both paths",
     );
@@ -356,6 +367,7 @@ pub(super) fn run() {
     );
     c.check("all resources are back at baseline")
         .equals(resources(), baseline);
+    assert_eq!(assert_recount(PrivateBacking::default()), ledger);
     c.finish();
 }
 

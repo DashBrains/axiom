@@ -238,13 +238,13 @@ impl Model {
         if !self.readable(port) {
             return Delivery::Empty;
         }
-        if self.count > u64::MAX >> PLACE_BITS {
+        if self.count > ((1 << 54) - 1) {
             return Delivery::NoTicket;
         }
 
         let line = &self.ports[&port].line;
         let thread = *line.iter().find(|&&thread| self.waits(thread)).unwrap();
-        let ticket = self.count << PLACE_BITS | u64::from(World::place(thread));
+        let ticket = self.count;
         self.count += 1;
         let Now::At { ticket: held, .. } = &mut self.threads.get_mut(&thread).unwrap().now else {
             unreachable!()
@@ -477,7 +477,7 @@ impl Run {
             run.model.outer = outer;
         }
         if seed.is_multiple_of(8) {
-            let count = (u64::MAX >> PLACE_BITS) - 99;
+            let count = ((1 << 54) - 1) - 99;
             run.kernel.tickets = Tickets::starting_at(count);
             run.model.count = count;
         }
@@ -816,7 +816,7 @@ impl Run {
             New::Thread(process) => {
                 // From the middle of the places on, so that all bits are in use.
                 let places = (1_000..1 << PLACE_BITS).chain(500..1_000);
-                let mut free = places.filter(|&place| self.kernel.world.thread_at(place).is_none());
+                let mut free = places.filter(|&place| !self.kernel.world.occupies(place));
                 let place = free.next().unwrap();
                 let generation = self.generations.entry(place).or_default();
                 *generation += 1;
@@ -958,7 +958,9 @@ impl Run {
             assert_eq!(now, expected.now, "{thread:?}");
         }
 
-        // The last tickets, which are those that can still be good, at each port.
+        kernel.world.assert_ticket_trees();
+
+        // Check recent tickets through the public lookup, including withdrawn ones.
         for &(_, ticket) in self.history.iter().rev().take(6) {
             for &port in model.ports.keys() {
                 let held = match look(&kernel.world, port, ticket) {

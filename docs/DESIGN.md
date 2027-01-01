@@ -867,8 +867,10 @@ still map the stack and start the guest.
 ABI 1.22 lets a handler bind a fault port to a native thread or process it
 controls. A fault stops the thread and the first open binding gets the report.
 The receiver can repair the cause and resume the thread, or pass the report
-outward. Each delivery gets its own ticket. Closing the receiver or ending
-its process invalidates those tickets. The reaper moves pending and delivered
+outward. Each delivery gets an opaque ticket from a sequence that reaches
+2^54 - 1 before exhausting. The port looks it up using links reserved in the
+thread's fault record. Closing the receiver or ending its process invalidates
+those tickets. The reaper moves pending and delivered
 reports onward, one process per hold. An unhandled fault ends the faulting
 process. Native programs have no Unix signals. ABI 1.24 adds foreign processes
 on x86-64 with wide address spaces, empty handle tables, start reports,
@@ -883,8 +885,9 @@ when it is made. The receiver coordinates all callers before answering it.
 
 ### Jobs and quotas
 
-The x86-64 kernel observes object and execution records in one internal
-root job. Existing capacity checks still govern admission.
+The x86-64 kernel observes object and execution records, committed memory
+objects, private page tables, range storage, and loader buffers in one
+internal root job. Existing capacity checks still govern admission.
 [Root job accounting](adr/0067-root-job-accounting.md)
 
 Under the quota design, one program cannot exhaust a small shared table for everyone.
@@ -1919,7 +1922,8 @@ creates substantial overhead, adding thousands of lines of higher-level
 services will not resolve the underlying architectural problem.
 The [performance gate plan](adr/0065-performance-gate.md) specifies paired
 measurements of Axiom and Linux. The TCG smoke boots verify the empty call,
-message round trip and serial stream on both guests.
+message round trip, same-CPU thread handovers, private-word wakes and
+serial stream on both guests.
 
 The same rule applies to the kernel ABI. Nothing is frozen that has not run
 first.

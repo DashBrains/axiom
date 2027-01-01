@@ -38,6 +38,12 @@ DMA buffers. QEMU's user networking provides Internet access in
 `tools/run-qemu.sh --internet`. Automated network cases use the controlled
 `netpeer` instead.
 
+The x86-64 root job ledger observes object and thread backing, memory-object
+frames, private address-space tables and range storage, and loader buffers.
+The ledger follows backing through preparation and reclamation. Existing
+admission checks still govern allocation. [ADR 0067](adr/0067-root-job-accounting.md)
+describes the ownership and the frame recount.
+
 ## Execution and authority
 
 Common kernel code calls the target-selected interface in
@@ -102,11 +108,13 @@ the object lock before moving bytes.
 ABI 1.26 adds `fault_stop`. A receiver requests a report by thread label.
 On success the foreign thread has made a new report or makes one before
 its next user instruction. The kernel waits for confirmation only from the
-CPU that claimed the thread. After restoring its I/O ports, each CPU checks
-for a pending request before it returns to user mode.
+CPU that claimed the thread. Each CPU restores its I/O ports from the
+running thread's scheduler slot and checks the full process identity. It
+then checks for a pending request before returning to user mode.
 If the port closes or the serving process ends, each foreign child ends with
 reason 5 and settles before its server settles. The library `kernel/fault-port/`
-owns the report order and the ticket transitions. [Exceptions and foreign execution](adr/0050-exceptions-and-foreign-execution.md)
+owns the report order and the per-port ticket tree. Each thread reserves its
+links when it is created. [Exceptions and foreign execution](adr/0050-exceptions-and-foreign-execution.md)
 
 Kernel locks are ticket locks, which CPUs get in the order in which they asked. Each lock
 has a rank, and a CPU takes them only in rising order. A debug build checks the
@@ -641,8 +649,9 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   `kernel/src/`.
 - `tests/kernel/` owns the programs that only test cases pack. `disk-driver/` and
   `disk-client/` speak the private protocol in `disk-protocol/`, which has host tests.
-  `performance/` owns the ring-3 performance probe and the stamp, payload and
-  sample code shared with the freestanding Linux performance probe.
+  `performance/` owns the ring-3 performance probe and the stamp, payload,
+  private-word workloads and sample code shared with the freestanding Linux
+  performance probe.
 - `tests/compatibility/linux/` owns the Linux reference runner, fixture recipes,
   BusyBox pins, frame comparator, and original probes. The recipes and
   frames provide the Linux reference for the Axiom applet and probe cases.

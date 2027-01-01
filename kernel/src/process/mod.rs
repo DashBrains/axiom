@@ -435,7 +435,7 @@ impl EmptyProcess {
         let (record, root) = objects::with_objects(|arena, _| {
             (
                 arena.reserve_charge(size_of::<Process>()),
-                arena.reserve_charge(crate::memory::SPACE_RECORD_BYTES),
+                arena.reserve_charge(address_space::ROOT_BYTES),
             )
         });
         let process =
@@ -1359,6 +1359,7 @@ fn start_thread_with(
     }
     check_thread_target(arena, (caller, process))?;
     let root = address_space(arena, process)?.root();
+    let ports = objects::ports::ranges(process_ref(arena, process)?.ports);
 
     arena.retain(process).map_err(arena_error)?;
     #[cfg(feature = "test-linux-stop")]
@@ -1372,6 +1373,7 @@ fn start_thread_with(
         root,
         limits,
         entry,
+        ports,
     });
     if let Err(error) = started {
         drop_reference(arena, process);
@@ -1468,7 +1470,7 @@ fn first_thread(arena: &ObjectArena, id: ObjectId) -> Result<ObjectId, AxiomErro
 }
 
 /// The scheduler slot of the thread behind `thread` in the process's own table.
-#[cfg(feature = "proxy-siblings")]
+#[cfg(any(feature = "proxy-siblings", feature = "test-performance"))]
 pub(crate) fn slot_behind(process: Handle, thread: Handle) -> Result<usize, AxiomError> {
     with_process(process, Rights::READ, |arena, _, id| {
         let (_, _, thread) = process_ref(arena, id)?.handles.resolve(thread)?;

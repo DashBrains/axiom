@@ -92,7 +92,7 @@ from ring 3 is in thread context, because no kernel code was interrupted.
 | **Handoff: wake** | The waker changes the state and takes the waiting threads off the object in one hold, sets their wake flags under the scheduler lock, and nudges idle CPUs. |
 | **Handoff: exit** | A hold sets the marks. Each thread stops at its return to user mode with no lock. The reaper takes it only when no CPU claims it. |
 | **Handoff: taking access away** | A hold marks the range, and further ones clear entries. The wait for the CPUs has no lock. Later holds free the frames and remove the mark. |
-| Switch after choosing a thread, idle loop, return to user mode | The switch and idle path carry no lock. A pending port renewal reads the scheduler snapshot before the final mark check on return to user mode. See [Direct ports](#direct-ports). |
+| Switch after choosing a thread, idle loop, return to user mode | The switch and idle path carry no lock. A pending port renewal reads the claimed slot's range copy before the final mark check on return to user mode. See [Direct ports](#direct-ports). |
 
 ### How it is built
 
@@ -255,7 +255,7 @@ A CPU takes a lock only if it comes later in this list than every lock it holds.
 | 4 | `NET` | |
 | 5 | `MEMORY` | |
 | 6 | The kernel heap | |
-| 7 | Scheduler, kernel stack slots, reaper lists, the fault-port ticket counter, locks of test kernels | One at a time |
+| 7 | Scheduler, kernel stack slots, reaper lists, locks of test kernels | One at a time |
 | 8 | Input consumer, console, screen | One at a time |
 | 8.5 | Console diagnostic ring | The producer releases it before output. The panic reader takes no lock. |
 | 9 | The COM1 receiver or one MSI-X source | Always with interrupts off. A returning handler can take only a rank-9 source lock. |
@@ -692,38 +692,45 @@ the same promise. It also needs the caches to agree before copied code runs (`sy
 
 ### Direct ports
 
-The process holds its port grants under `OBJECTS`. The same hold updates a
-copy of its ranges under the scheduler lock. Tests use real driver threads on
-different CPUs and inspect the bitmap separately on an idle secondary.
+The process owns its grants under `OBJECTS`. Each user thread slot has
+a copy of the ranges and an atomic hint. Under the scheduler lock a grant
+change updates every slot whose full process identity matches the driver.
+Thread start holds `OBJECTS` as well. It copies the process's current
+ranges and sets the hint before publishing the slot as runnable. The
+reaper clears both after the slot has stopped and no CPU claims it.
 
 - **An answer closes all ports** on its CPU without a lock. It moves the TSS bitmap
   offset past the limit and marks the bitmap for renewal. The asking CPU does
   the same. A switch between processes closes any enabled bitmap before user code can run.
-  It checks port activity and the new process's grant hint after publishing its
-  root, with no hold of `OBJECTS`. This removes the exceptions in A6 and I3.
+  After publishing its root, the switch checks port activity and the incoming
+  slot's atomic hint against the full process identity. Its CPU claim prevents
+  the slot from being reaped or reused while it reads the hint.
   With no grants or enabled bitmaps, an answer has no bitmap work to record.
   A later grant publishes port activity before asking the peers.
 - **The return to user mode renews the bitmap.** With interrupts masked, the CPU
-  checks the renewal flag and reads the new list under the scheduler lock.
-  After taking that snapshot, it clears every old range recorded in its CPU block,
-  writes the new ranges, and clears the flag. With an empty list it leaves the
-  offset past the limit. A request answered while waiting for the scheduler lock
-  is covered by the snapshot taken after the wait.
+  checks the renewal flag and reads the running slot's range copy under the
+  scheduler lock. The running thread keeps its claim through this read, and
+  the lookup checks its full process identity. The CPU clears every old range
+  recorded in its CPU block, writes the new ranges, and clears the flag. With
+  an empty list it leaves the offset past the limit. A request answered while
+  waiting for the scheduler lock is covered by the copy read after the wait.
 - **`device_ports`** publishes its new range and waits for confirmation outside
   the locks. The next return to user mode installs the grant.
 - **`device_stop` and the last `close`** wait for the CPUs that can still use the
-  revoked ranges. Stopping removes only the device's ranges from the scheduler
-  copy and closes the current bitmap in the same object hold. After a driver
+  revoked ranges. Stopping removes only the device's ranges from the driver's
+  slots and closes the current bitmap in the same object hold. After a driver
   ends or a message drops the last reference, the kernel thread confirms
   withdrawal before reset. The remaining grants come back at the next return to
   user mode.
 
 A request scans `loading` and `has` after the change. The return reads the
 range copy after publishing the root, so a CPU missed by that scan reads the
-updated ranges. Reboot moves the boot CPU's bitmap offset past the limit after
+updated ranges. Tests exercise real driver threads on different CPUs and
+replay an earlier process generation's hint on a secondary after reusing
+the arena place and scheduler slot. Reboot moves the boot CPU's bitmap offset past the limit after
 halting its peers and before quieting devices.
 
-A paired release benchmark ran 40 samples per workload on QEMU 11.1.2.
+The original bitmap handoff ran 40 paired release samples per workload on QEMU 11.1.2.
 For switches with no port grants, the median change was -0.02%. With a
 port-holding driver parked, it was +0.01%. A separate run with two ready
 ring-3 proxies and no grants measured -0.28%. In each run, the middle
@@ -1076,7 +1083,7 @@ Every case passes with one CPU after each step, and each step is right without t
 | 5a | Published device state and reset deadlines, MADT processors, the five startup frames, bring-up and comparison, nudge, and the halt for panic and reboot. Idle CPUs have their own slot value and run no thread. The harness sets the CPU thread mode. Built. | `kernel/acpi-tables/`, `arch/x86_64/`, `memory/`, `devices/`, `console/shell.rs`, `tools/qemu-env.sh` |
 | 5b | Confirmation, the answer in the relax function, the end of a change. A hook loads a test root on another CPU. Built for x86-64 page access, register mappings, and direct ports. | `arch/x86_64/paging.rs`, `arch/x86_64/paging/roots.rs`, `arch/x86_64/gdt.rs`, `arch/x86_64/entry.rs`, `memory/`, `scheduler/`, `objects/address_space.rs`, `objects/device.rs`, `objects/ports.rs`, `devices/registry.rs`, `syscall/device.rs`, `syscall/handles.rs`, `synchronization/`, `kernel/cpu-state/` |
 | 6 | The kernel thread now advances work while waiting for the console, disk, or a peer. FAT32 growth gives up the disk between parts, and device withdrawal polls for replies. The [serial receiver conditions](#serial-receiver-before-secondary-scheduling) are implemented. User scheduling runs on all started x86-64 CPUs. The serial suite uses four x86-64 CPUs by default and balances its three CI shards by measured case durations. | `scheduler/`, `console/`, `filesystem/`, `objects/`, `tests/`, `tools/`, `.github/` |
-| 7 | The runner switch (`AXIOM_ACCEL=kvm`), `tools/ci.sh kvm`, and the on-demand KVM workflow are built. The 100-repeat KVM run on x86-64 Linux has not run yet. | `docs/`, `tools/`, `.github/` |
+| 7 | The runner switch (`AXIOM_ACCEL=kvm`), `tools/ci.sh kvm`, and the on-demand KVM workflow are built. The run with 100 repeats of each of the five cases passed on AMD and Intel hosts. | `docs/`, `tools/`, `.github/` |
 
 The confirmation and direct-port return path are built. Step 5a needs only 1
 and 2, so it can come before 3 and 4. A step with new cases also changes `kernel/Cargo.toml` and
@@ -1269,15 +1276,17 @@ The local QEMU 11.1.2 runs passed both profiles. The wall times include
 | 2 | 472 s | 428 s |
 | 3 | 443 s | 406 s |
 
-The hosted job times still need measurement with this default.
+Hosted, each of the three parts of a suite takes between 9:37 and 12:26 minutes with this default. The
+limit for a part is 15 minutes.
 
-**KVM.** One run of the five cases (`smp`, `smp-ipc`, `smp-unmap`, `smp-files`, `smp-lock`), 100 times each, on an x86-64 Linux host. `tools/ci.sh kvm [REPEATS [CASE...]]` and the on-demand `.github/workflows/kvm.yml` workflow are prepared for this run, which has not been executed yet. The entry in
-`docs/status.md` names the CPU, the kernel, the QEMU version, and the command once the run completes. QEMU's emulation shows a
+**KVM.** One run of the five cases (`smp`, `smp-ipc`, `smp-unmap`, `smp-files`, `smp-lock`), 100 times each, on an x86-64 Linux host. `tools/ci.sh kvm [REPEATS [CASE...]]` and the on-demand `.github/workflows/kvm.yml` workflow make this run. It passed on 2027-01-01 with 2,900 boots. The entry in
+`docs/status.md` names the CPUs, the kernels, the QEMU version, and the command. QEMU's emulation shows a
 missing request, but it does not show store reordering or real timing.
 
 ### Not checked
 
-- Real hardware, KVM, and an AMD CPU. The secondary CPU start, nudge, and halt have been exercised in QEMU.
+- A machine without a hypervisor. The secondary CPU start, nudge, and halt have been exercised in QEMU,
+  in emulation and under KVM on AMD and Intel CPUs.
   The eight-CPU test loads user roots on idle stacks to exercise confirmation. A separate
   four-CPU boot moves an actual unmap call between groups and confirms the old CPU.
 - Forced contention inside the input critical section. The serial wake

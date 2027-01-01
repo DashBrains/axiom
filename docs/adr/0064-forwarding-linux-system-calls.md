@@ -481,7 +481,7 @@ on four vCPUs (QEMU 11.1.2 TCG only). The measurements apply to the
 emulator and host. The KVM gate calls for larger batches, per-CPU queue
 delay and a native Linux comparison on the same performance host.
 
-The x86-64 limits are 32 user stack slots of 16 KiB each, 248 bytes
+The x86-64 limits are 32 user stack slots of 16 KiB each, at most 264 bytes
 per stop record, 16 threads per process, 32 unsettled processes,
 256 handles per process, 1,024 objects, 256 ranges and 515 private
 table frames per address space. Wait sets allow 1,024 entries per

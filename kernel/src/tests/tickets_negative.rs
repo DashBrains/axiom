@@ -96,6 +96,10 @@ pub(super) fn run() {
             sibling_copies,
         ),
         ("copies wake when their ticket is lost", copy_loses_ticket),
+        (
+            "an old ticket is refused after its thread place is reused",
+            ticket_after_place_reuse,
+        ),
         ("a native ticket cannot copy memory", copy_native_refusal),
     ] {
         test();
@@ -1048,6 +1052,67 @@ fn permission_checks() {
     );
 }
 
+fn ticket_after_place_reuse() {
+    let mut server = Proxy::named_current(Name::new("foreign-service").expect("service name"));
+    let port = make_port(&mut server);
+    let child = create(
+        &mut server,
+        ProcessRequest {
+            fault_port: raw(port),
+            version: Version::new(0, 0),
+            ..REQUEST
+        },
+    )
+    .expect("foreign process");
+    let anchor = thread_create(&mut server, child.process, 0).expect("anchor thread");
+    thread_start_foreign(&mut server, anchor).expect("start anchor");
+    let (anchor_report, _) = receive_ready(&mut server, port);
+
+    let old = thread_create(&mut server, child.process, 0).expect("original thread");
+    let place = behind(&server, old);
+    thread_start_foreign(&mut server, old).expect("start original");
+    let (old_report, _) = receive_ready(&mut server, port);
+    assert_eq!(
+        answer(&mut server, (port, old_report.ticket), (END_THREAD, None)),
+        Ok(0)
+    );
+    assert_eq!(
+        server.call(syscall::THREAD_WAIT, [raw(old), u64::MAX, PATH_A, 0, 0]),
+        Ok(0)
+    );
+    server.close(old).expect("free original object place");
+
+    let next = thread_create(&mut server, child.process, 0).expect("new thread");
+    let successor = behind(&server, next);
+    assert_eq!(
+        successor.index(),
+        place.index(),
+        "the thread place was reused"
+    );
+    assert_ne!(successor.generation(), place.generation());
+    thread_start_foreign(&mut server, next).expect("start replacement");
+    let (report, _) = receive_ready(&mut server, port);
+    assert_ne!(report.ticket, old_report.ticket);
+    let bad = foreign_registers(ABOVE_FOREIGN_END, 0);
+    assert_eq!(
+        answer(&mut server, (port, old_report.ticket), (RESUME, Some(bad))),
+        Err(AxiomError::NotFound),
+        "the old ticket loses before the bad register check"
+    );
+    assert_eq!(
+        answer(&mut server, (port, report.ticket), (END_THREAD, None)),
+        Ok(0)
+    );
+    assert_eq!(
+        answer(
+            &mut server,
+            (port, anchor_report.ticket),
+            (END_THREAD, None)
+        ),
+        Ok(0)
+    );
+}
+
 fn no_handles_and_refusal_order() {
     let mut server = permitted_proxy();
     let port = make_port(&mut server);
@@ -1413,35 +1478,19 @@ fn space_limits_and_register_bounds() {
     // table 515 succeeds, and one needing table 516 returns OutOfMemory cleanly.
     const EXPECTED_MAX_TABLES: u64 = 515;
     let fill_to_514 = |space_obj| {
-        let root = objects::with_objects(|arena, _| {
-            arena
-                .get(space_obj)
-                .expect("space")
-                .as_address_space()
-                .expect("live")
-                .root()
-        });
         // Root (1) + PD[0][0] (L3 + L2 + L1 = 3 -> 4) + PD[1][0] (L2 + L1 = 2 -> 6)
         // + 508 more single L1 tables in PD[0][1..=508] = 514 tables.
         // PD[0][509], PD[0][510], and PD[0][511] each need exactly one L1 table.
         for addr in [1u64 << 39, (1u64 << 39) + (1u64 << 30)] {
             let span = mapping_table::Span::new(addr, PAGE).expect("span");
-            crate::memory::prepare_user_range(
-                crate::arch::paging::UserRange { root, span },
-                || Ok::<(), AxiomError>(()),
-            )
-            .expect("prepare base");
+            address_space::prepare_test_tables(space_obj, span).expect("prepare base");
         }
         let mut tables = 6u64;
         let mut l1 = 1u64;
         while tables < EXPECTED_MAX_TABLES - 1 {
             let addr = (1u64 << 39) + (l1 << 21);
             let span = mapping_table::Span::new(addr, PAGE).expect("span");
-            crate::memory::prepare_user_range(
-                crate::arch::paging::UserRange { root, span },
-                || Ok::<(), AxiomError>(()),
-            )
-            .expect("prepare l1");
+            address_space::prepare_test_tables(space_obj, span).expect("prepare l1");
             tables += 1;
             l1 += 1;
         }

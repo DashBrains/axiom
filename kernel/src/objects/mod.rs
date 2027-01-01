@@ -106,10 +106,6 @@ impl ObjectArena {
         self.objects.iter().map(|(id, entry)| (id, &entry.value))
     }
 
-    pub(super) fn id_at(&self, index: u16) -> Option<ObjectId> {
-        self.objects.id_at(index)
-    }
-
     #[cfg(feature = "test-ipc")]
     pub(crate) fn live(&self) -> usize {
         self.objects.live()
@@ -180,10 +176,12 @@ impl ObjectArena {
                     "dropping a live root in OBJECTS"
                 );
             }
+            Object::Memory(memory) => {
+                assert!(memory.pages().is_none(), "dropping owned pages in OBJECTS");
+            }
             Object::Console
             | Object::KernelTask
             | Object::Heap
-            | Object::Memory(_)
             | Object::File(_)
             | Object::Directory(_)
             | Object::Channel(_)
@@ -776,9 +774,10 @@ pub(crate) fn insert_memory(
     arena: &mut ObjectArena,
     pages: &mut Option<Pages>,
 ) -> Result<ObjectId, AxiomError> {
-    let pages = pages
+    let mut pages = pages
         .take_if(|_| arena.has_free_slot())
         .ok_or(AxiomError::OutOfMemory)?;
+    pages.commit(arena);
     let memory = MemoryObject::new(Backing::Pages(pages));
     arena.insert(Object::Memory(memory)).map_err(arena_error)
 }

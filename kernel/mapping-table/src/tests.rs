@@ -63,6 +63,76 @@ fn region(table: &MappingTable<u32>, page: u64) -> Region<u32> {
 }
 
 #[test]
+fn growth_prices_the_installed_capacity() {
+    let mut table = table();
+    for page in 0..5 {
+        let before = table.backing_bytes();
+        let mut charged = 0;
+        table
+            .reserve_with(span(page, 1), |growth| {
+                charged = growth.bytes();
+                growth.allocate()
+            })
+            .expect("reserve");
+        assert_eq!(table.backing_bytes() - before, charged);
+        match page {
+            0 | 4 => assert_eq!(charged, 4 * size_of::<Entry<u32>>()),
+            _ => assert_eq!(charged, 0),
+        }
+    }
+}
+
+#[test]
+fn refused_growth_leaves_all_ranges_and_capacity_unchanged() {
+    fn refuse(growth: Growth<'_, u32>) -> Result<Grown<'_>, Refusal> {
+        assert!(growth.bytes() > 0);
+        Err(Refusal::OutOfMemory)
+    }
+
+    let mut table = table();
+    map(&mut table, span(0, 3), 1).expect("map");
+    for page in [5, 7, 9] {
+        table
+            .reserve(span(page, 1))
+            .expect("fill the initial capacity");
+    }
+    let snapshot = |table: &MappingTable<u32>| {
+        let ranges = (0..PAGES)
+            .map(|page| region(table, page))
+            .collect::<Vec<_>>();
+        (ranges, table.backing_bytes(), table.changes)
+    };
+    let before = snapshot(&table);
+
+    let free = span(4, 1);
+    assert_eq!(table.reserve_with(free, refuse), Err(Refusal::OutOfMemory));
+    assert_eq!(snapshot(&table), before);
+
+    let new = Region {
+        span: free,
+        usage: Usage::Mapped(show(2, 0)),
+    };
+    assert_eq!(
+        table.begin_map_with((new, Placement::InFree), refuse),
+        Err(Refusal::OutOfMemory)
+    );
+    assert_eq!(snapshot(&table), before);
+
+    let interior = span(1, 1);
+    assert_eq!(
+        table.check_unmap_with(interior, refuse),
+        Err(Refusal::OutOfMemory)
+    );
+    assert_eq!(snapshot(&table), before);
+
+    assert_eq!(
+        table.begin_protect_with((interior, Permissions::READ_WRITE), refuse),
+        Err(Refusal::OutOfMemory)
+    );
+    assert_eq!(snapshot(&table), before);
+}
+
+#[test]
 fn a_span_is_whole_pages_that_do_not_wrap() {
     assert_eq!(Span::new(BASE, 0), None);
     assert_eq!(Span::new(BASE + 1, PAGE_SIZE), None);

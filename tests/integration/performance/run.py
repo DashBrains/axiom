@@ -38,7 +38,7 @@ except (Exception, SystemExit) as error:
     sys.exit(failure(error))
 
 
-SUITE_VERSION = 3
+SUITE_VERSION = 5
 
 
 def qemu_version(executable):
@@ -61,6 +61,12 @@ def unavailable_gate():
     if version != KVM_VERSION:
         return f"The performance gate requires QEMU {KVM_VERSION}."
     return "The performance gate requires the full workload suite and KVM qualification checks."
+
+
+def invalid_pairs(pairs):
+    return [cpus for cpus in SHAPES if any(
+        pairs[str(cpus)][guest][f"futex-wake-{cpus}/0"]["invalid"] for guest in GUESTS
+    )]
 
 
 def smoke():
@@ -101,7 +107,8 @@ def smoke():
                     qemu=qemu, variables=variables, image=image, busybox=busybox, probe=probe,
                     work=work, run=run, cpus=cpus, boots=manifest["boots"],
                 )
-        manifest["status"] = int(Result.PASS)
+        invalid = invalid_pairs(manifest["pairs"])
+        manifest["status"] = int(Result.UNQUALIFIED if invalid else Result.PASS)
     except Exception as error:
         manifest["failure"] = {"stage": stage, "kind": type(error).__name__}
         return failure(error, f" during {stage} in {run.relative_to(ROOT)}")
@@ -112,6 +119,11 @@ def smoke():
         if manifest["failure"] is not None:
             manifest["status"] = int(Result.FAILURE)
         (run / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    if invalid:
+        shapes = ", ".join(map(str, invalid))
+        print(f"Performance smoke has invalid pairs with CPU counts {shapes}. "
+              f"More than 1% of wake attempts returned zero. Results in {run.relative_to(ROOT)}.")
+        return Result.UNQUALIFIED
     print(f"Performance smoke passed for both guests with one and four CPUs. Results in {run.relative_to(ROOT)}.")
     return Result.PASS
 
@@ -143,7 +155,7 @@ def replay(run):
         manifest = json.loads(read_bounded(source, 2**20), object_pairs_hook=unique_object,
                               parse_constant=invalid_constant)
     require_fields(manifest, suite_version=SUITE_VERSION, protocol_version=VERSION,
-                   mode="smoke", status=int(Result.PASS))
+                   mode="smoke")
     boots = manifest.get("boots")
     if not isinstance(boots, list) or len(boots) != len(SHAPES) * len(GUESTS):
         raise ProtocolError("expected four saved boots")
@@ -163,6 +175,7 @@ def replay(run):
         pairs[str(cpus)] = summaries
     if json.dumps(pairs, sort_keys=True) != json.dumps(manifest.get("pairs"), sort_keys=True):
         raise ProtocolError("saved paired summary differs from serial data")
+    require_fields(manifest, status=int(Result.UNQUALIFIED if invalid_pairs(pairs) else Result.PASS))
     return pairs
 
 
@@ -183,8 +196,9 @@ def main():
         return Result.UNQUALIFIED
     if args.smoke:
         return smoke()
-    print(json.dumps(replay(args.replay), indent=2))
-    return Result.PASS
+    pairs = replay(args.replay)
+    print(json.dumps(pairs, indent=2))
+    return Result.UNQUALIFIED if invalid_pairs(pairs) else Result.PASS
 
 
 if __name__ == "__main__":
