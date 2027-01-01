@@ -30,7 +30,8 @@ use crate::arch::paging::PageChange;
 use crate::console::println;
 use crate::memory::{self, heap};
 use crate::objects::{
-    self, BOOT_OBJECT_SLOTS, OBJECT_LIMIT, ObjectArena, Thread, fault_port::Saved, reaper,
+    self, BOOT_OBJECT_SLOTS, OBJECT_LIMIT, ObjectArena, ProcessLocal, Thread, fault_port::Saved,
+    reaper,
 };
 use crate::process::usermode::UserContext;
 use crate::process::{self, UserReturn};
@@ -1213,9 +1214,10 @@ fn no_record(c: &mut Checks) {
         refusals += 1;
         heap.crumbs.pop().expect("a block");
     }
-    // The process also gained the standing-thread list and its binding. One
-    // crumb covers those fields and the growth of the thread object.
-    let extra = fault_crumbs + 1;
+    // One crumb covers the standing-thread list, its binding and the growth of
+    // the thread object. The live-slot mask and reply slice header need another.
+    let reply_crumbs = ProcessLocal::REPLY_BYTES.div_ceil(CRUMB);
+    let extra = fault_crumbs + 2 + reply_crumbs;
     c.check("a process needs room for its records too, and no refusal leaves anything")
         .equals(
             ((7 + extra..20 + extra).contains(&refusals), refusals),

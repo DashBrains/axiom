@@ -297,12 +297,15 @@ fn started_after_the_end(c: &mut Checks) {
         let refused = with_objects(|arena, _| {
             let process = arena.get_mut(id).expect("a live process");
             let process = process.as_process_mut().expect("a process");
-            let place = process.threads.iter_mut().find(|place| place.is_none());
-            *place.expect("a free place") = Some(new);
+            {
+                let mut owner = process.lock_handles();
+                let place = owner.local.threads.iter_mut().find(|place| place.is_none());
+                *place.expect("a free place") = Some(new);
+            }
 
             let limits = process::thread_limits(arena, new).expect("the thread's limits");
             let entry = UserEntry::from_record(&start.encode(), limits).expect("a valid record");
-            process::start_thread(arena, (id, new), &entry).err()
+            process::start_thread(arena, (id, new), (Some(&entry), None)).err()
         });
         *FOUND.lock() = refused;
     });
@@ -320,7 +323,12 @@ fn started_after_the_end(c: &mut Checks) {
 fn take_thread(id: ObjectId, slot: usize) -> ObjectId {
     with_objects(|arena, _| {
         let process = arena.get(id).expect("a live process");
-        let threads = process.as_process().expect("a process").threads;
+        let threads = process
+            .as_process()
+            .expect("a process")
+            .lock_handles()
+            .local
+            .threads;
         let place = threads.iter().position(|thread| {
             thread.is_some_and(|thread| {
                 let thread = arena.get(thread).expect("a live thread");
@@ -331,7 +339,11 @@ fn take_thread(id: ObjectId, slot: usize) -> ObjectId {
 
         let process = arena.get_mut(id).expect("a live process");
         let process = process.as_process_mut().expect("a process");
-        let place = process.threads.get_mut(place.expect("a created thread"));
+        let mut owner = process.lock_handles();
+        let place = owner
+            .local
+            .threads
+            .get_mut(place.expect("a created thread"));
         place.and_then(Option::take).expect("the thread")
     })
 }
@@ -663,7 +675,13 @@ fn claimed_between_two_bytes(c: &mut Checks) {
     plan(
         (Point::ShellByte, scheduler::current_slot(), 1),
         move || {
-            with_objects(|arena, _| process::claim_console_input(arena, id)).expect("a claim");
+            with_objects(|arena, _| {
+                process::process_ref(arena, id)
+                    .expect("a reader")
+                    .lock_handles()
+                    .local
+                    .claim_input();
+            });
         },
     );
     run_shell(&mut shell, console::is_input_claimed);

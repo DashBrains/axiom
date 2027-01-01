@@ -22,7 +22,7 @@ use crate::ipc::{
 use crate::objects::jobs::{IpcCharge, IpcPayer, IpcRecord, IpcUsage};
 use crate::objects::wait::{CallError, Event};
 use crate::objects::{self, arena_error, drop_reference};
-use crate::process::with_handles;
+use crate::process::with_handle_state;
 use crate::scheduler::Block;
 
 const ACCESS: Access = Access::new(ObjectKind::Channel, Rights::READ.union(Rights::WRITE));
@@ -287,7 +287,10 @@ fn request_round(
         return Err(AxiomError::TimedOut.into());
     }
 
-    let Some(slots) = call.slots.get_mut(..call.capacity) else {
+    let cleanup = round.local.reply_slots(thread);
+    assert!(cleanup.is_none(), "thread already registered call cleanup");
+    let tokens = cleanup.insert([None; MESSAGE_HANDLES]);
+    let Some(slots) = tokens.get_mut(..call.capacity) else {
         panic!("validated reply slots exceed the limit");
     };
     assert!(
@@ -314,11 +317,11 @@ fn request_round(
     else {
         panic!("committing call lost its thread");
     };
-    assert!(thread_object.call.is_none(), "thread already owns a call");
-    thread_object.call = Some(owner);
+    assert!(thread_object.reply.is_none(), "thread already owns a reply");
+    thread_object.reply = Some(owner);
 
     move_or_copy(
-        (round.arena, round.handles, caller),
+        (round.arena, round.handles, (caller, round.local)),
         input.requests,
         (&transfers, effects),
     );
@@ -355,7 +358,6 @@ fn allocate_reply(
             id: 0,
             original,
             payload,
-            slots: [None; MESSAGE_HANDLES],
             capacity: input.reply.capacity,
             phase: Phase::Waiting,
         },
@@ -414,7 +416,12 @@ fn deliver(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Result<
     };
 
     let (words, _) = encoded.as_chunks_mut::<{ ReceivedHandle::SIZE }>();
-    for ((word, transfer), reserved) in words.iter_mut().zip(reply.handles()).zip(&mut call.slots) {
+    let slots = round
+        .local
+        .reply_slots(thread)
+        .as_mut()
+        .unwrap_or_else(|| panic!("delivery lost its reservation"));
+    for ((word, transfer), reserved) in words.iter_mut().zip(reply.handles()).zip(slots) {
         let Some(token) = reserved.take() else {
             panic!("reply lost its reserved slot")
         };
@@ -446,8 +453,8 @@ fn deliver(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Result<
 #[inline(never)]
 fn finish(caller: ObjectId, thread: ObjectId) {
     let taken = objects::with_objects(|arena, _| {
-        with_handles(arena, caller, |arena, handles| {
-            Ok::<_, AxiomError>(calls::take(arena, thread, handles))
+        with_handle_state(arena, caller, |arena, state| {
+            Ok::<_, AxiomError>(calls::take(arena, thread, state))
         })
     });
     let Ok(Some(owner)) = taken else {

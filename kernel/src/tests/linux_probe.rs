@@ -386,7 +386,7 @@ fn place_spinner(pair: &Pair, placements: &mut alloc::vec::Vec<usize>) {
     objects::with_objects(|arena, handles| {
         let (_, _, service) = handles.resolve(pair.service).expect("service process");
         let service = process::process_ref(arena, service).expect("live service");
-        for id in service.threads.iter().flatten() {
+        for id in service.lock_handles().local.threads.iter().flatten() {
             let slot = process::thread_ref(arena, *id)
                 .expect("native service thread")
                 .slot;

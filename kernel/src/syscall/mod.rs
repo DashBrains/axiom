@@ -15,7 +15,7 @@ use object_arena::ObjectId;
 use crate::arch::user::THREAD_SET_POINTER;
 use crate::devices::{self, entropy};
 use crate::objects::wait::{self, CallError, Pause};
-use crate::objects::{self, ObjectArena, ProcessHandles};
+use crate::objects::{self, HandleState, ObjectArena, ProcessHandles};
 use crate::scheduler::{self, Block, CallerIdentity, clock::ticks};
 use user_memory::{MAX_COPY, UserBuffer, Write, complete};
 
@@ -41,6 +41,7 @@ mod wait_set;
 #[cfg(any(
     feature = "test-user-copy",
     feature = "test-stop",
+    feature = "test-smp-ipc",
     feature = "test-msg-call",
     feature = "test-waitset"
 ))]
@@ -297,11 +298,14 @@ fn with_own_handles<R>(
 /// Keeps OBJECTS through an effect that may take the caller's process lock again.
 fn with_handle_effect<T, R>(
     process: ObjectId,
-    resolve: impl FnOnce(&mut ObjectArena, &mut ProcessHandles) -> Result<T, AxiomError>,
+    resolve: impl FnOnce(&mut ObjectArena, &mut HandleState) -> Result<T, AxiomError>,
     effect: impl FnOnce(&mut ObjectArena, T) -> Result<R, AxiomError>,
 ) -> Result<R, AxiomError> {
     with_handle_objects(|arena| {
-        let resolved = crate::process::with_admitted_handles(arena, process, resolve)?;
+        let resolved = crate::process::with_handle_state(arena, process, |arena, state| {
+            state.admit()?;
+            resolve(arena, state)
+        })?;
         effect(arena, resolved)
     })
 }

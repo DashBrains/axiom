@@ -418,6 +418,15 @@ fn console_reader(c: &mut Checks) {
             (console::input_available(), console::is_input_claimed()),
             (false, false),
         );
+
+    let (mut reader, grants) = current(&[(boot.console, READ)]);
+    let input = raw(*grants.first().expect("one handle"));
+    let slot = reader.slot();
+    exit_beside(id(&reader), ENDED);
+    reader.post(syscall::READ, [input, DATA, 8, 0, 0]);
+    assert!(turns_until(|| has_stopped(slot)), "the reader stops");
+    c.check("a process that ends before a read takes no input claim")
+        .equals(console::is_input_claimed(), false);
 }
 
 /// `close` of the last handle to a process that has settled, or never ran.
@@ -1043,6 +1052,8 @@ fn thread_slot(id: ObjectId) -> usize {
             .as_process()
             .expect("a process");
         let thread = process
+            .lock_handles()
+            .local
             .threads
             .iter()
             .flatten()

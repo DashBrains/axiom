@@ -24,7 +24,7 @@ use spin::Once;
 use ::wait_set::Watchers;
 
 use crate::arch::user::UserEntry;
-use crate::console::{self, InputClaim};
+use crate::console;
 use crate::filesystem;
 use crate::ipc::calls::Call;
 use crate::ipc::{self, DetachedQueue, Endpoint};
@@ -341,7 +341,7 @@ impl ObjectArena {
 }
 
 /// A process's handle table.
-pub(crate) use handles::{HandleControl, HandleState, ProcessHandles};
+pub(crate) use handles::{HandleControl, HandleState, ProcessHandles, ProcessLocal};
 
 /// An open-file description and the scheduler slot that has its turn.
 pub(crate) struct File {
@@ -727,7 +727,6 @@ pub(crate) struct Process {
     pub control: HandleControl,
     /// `None` once the teardown has released it. No thread is left then.
     pub address_space: Option<ObjectId>,
-    pub threads: [Option<ObjectId>; PROCESS_THREADS],
     pub state: ProcessState,
     /// Whether the first thread started, including after the process ends.
     pub started: bool,
@@ -749,9 +748,6 @@ pub(crate) struct Process {
     pub set_entries: u16,
     /// Closed wait sets of this process currently on the wait-set reaper list.
     pub closing_sets: u16,
-    /// Its claim to the console input: one of its threads has waited in a console
-    /// `read`, and it still has a handle to read the console with.
-    pub input_claim: Option<InputClaim>,
     pub(crate) ports: ports::Ranges,
     pub teardown: reaper::Teardown,
     pub faults: ::fault_port::ProcessRecord,
@@ -763,14 +759,6 @@ pub(crate) const PROCESS_BYTES: usize = size_of::<Process>() + handles::CONTROL_
 impl Process {
     pub(crate) fn lock_handles(&self) -> crate::synchronization::LockGuard<'_, HandleState> {
         self.control.lock()
-    }
-}
-
-/// Gives up the `claim` of a process to the console input if none of its `handles` can
-/// read the console any more.
-pub(crate) fn update_input_claim(claim: &mut Option<InputClaim>, handles: &ProcessHandles) {
-    if claim.is_some() && !handles.can_read_console() {
-        *claim = None;
     }
 }
 
@@ -812,10 +800,9 @@ pub(crate) struct Thread {
     /// Threads that wait for its end.
     pub waiters: ThreadSet,
     pub watchers: Watchers,
-    /// The `channel_call` it is in, once the request is queued. The replying
-    /// thread finds it through the entry at the endpoint. The thread itself takes
-    /// it back on every way out of the call, so a stopped thread has none.
-    pub call: Option<jobs::IpcRecord<Call>>,
+    /// Reply routing and payload under OBJECTS. The endpoint names this thread.
+    /// The caller's process control owns its cleanup registration.
+    pub reply: Option<jobs::IpcRecord<Call>>,
     /// Its wait for a word, from the registration until the thread has seen how
     /// the wait ended. A stopped thread has none.
     pub word: Option<WordWait>,
@@ -1142,13 +1129,13 @@ pub(crate) fn drop_reference(arena: &mut ObjectArena, id: ObjectId) {
 pub(crate) fn take_handle(
     arena: &mut ObjectArena,
     handles: &mut ProcessHandles,
-    (handle, owner): (Handle, Option<ObjectId>),
+    (handle, owner): (Handle, Option<(ObjectId, &ProcessLocal)>),
 ) -> Result<HandleRef, AxiomError> {
     let (kind, rights, id) = handles.resolve(handle)?;
     handles.close(handle)?;
-    if let Some(owner) = owner {
+    if let Some((owner, local)) = owner {
         if kind == ObjectKind::Channel && rights.contains(Rights::READ) {
-            ipc::calls::revoke(arena, owner, handle);
+            ipc::calls::revoke(arena, local, handle);
         }
         wait_set::forget(arena, owner, (handle, id));
     }
@@ -1175,8 +1162,12 @@ pub(crate) fn close_process_handle(
     owner: ObjectId,
     handle: Handle,
 ) -> Result<Released, AxiomError> {
-    let reference = process::with_handles(arena, owner, |arena, handles| {
-        take_handle(arena, handles, (handle, Some(owner)))
+    let reference = process::with_handle_state(arena, owner, |arena, state| {
+        take_handle(
+            arena,
+            &mut state.handles,
+            (handle, Some((owner, &state.local))),
+        )
     })?;
     Ok(release_in(arena, reference, Some(owner)))
 }

@@ -11,7 +11,9 @@ use abi::{AxiomError, ObjectKind, Rights};
 use handle_table::Access;
 use object_arena::ObjectId;
 
-use super::user_memory::{Read, Stop, UserBuffer, Write, complete, complete_before};
+use super::user_memory::{
+    Read, Round, Stop, UserBuffer, Write, complete, complete_before, complete_then,
+};
 use super::{user_handle, with_own_handles};
 use crate::arch::user::UserEntry;
 use crate::objects::wait::{CallError, Event, NEVER};
@@ -60,7 +62,7 @@ pub(super) fn create(caller: ObjectId, [target, flags, name]: [u64; 3]) -> Resul
 
     #[cfg(feature = "test-smp-holds")]
     crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Hold);
-    complete(caller, |round| {
+    let resolve = |round: &mut Round<'_>| {
         let (target, rights) = resolve_target(round.handles, caller, target)?;
         if flags != 0 {
             return Err(AxiomError::InvalidArgument.into());
@@ -75,12 +77,18 @@ pub(super) fn create(caller: ObjectId, [target, flags, name]: [u64; 3]) -> Resul
             Name::EMPTY
         };
 
-        let thread =
-            process::create_thread((round.arena, Some(round.handles)), (caller, target), name)?;
-        let handle = delegate_resolved(round.arena, (thread_with(rights), thread), round.handles)
-            .inspect_err(|_| process::stop_created(round.arena, target, thread))?;
-        Ok(u64::from(handle.to_raw()))
-    })
+        let thread = process::create_thread(
+            (round.arena, Some((round.handles, round.local))),
+            (caller, target),
+            name,
+        )?;
+        let handle = delegate_resolved(round.arena, (thread_with(rights), thread), round.handles);
+        Ok((target, thread, handle))
+    };
+    let handle = complete_then(caller, resolve, |arena, (target, thread, handle)| {
+        handle.inspect_err(|_| process::stop_created(arena, target, thread))
+    })??;
+    Ok(u64::from(handle.to_raw()))
 }
 
 /// `thread_start(thread, pointer)`.
@@ -96,7 +104,7 @@ pub(super) fn start(caller: ObjectId, thread: u64, pointer: u64) -> Result<u64, 
             if pointer != 0 {
                 return Err(AxiomError::InvalidArgument.into());
             }
-            process::start_foreign_thread(round.arena, (caller, id))?;
+            process::start_thread(round.arena, (caller, id), (None, Some(round.local)))?;
             return Ok(0);
         }
 
@@ -108,7 +116,7 @@ pub(super) fn start(caller: ObjectId, thread: u64, pointer: u64) -> Result<u64, 
         let limits = process::thread_limits(round.arena, id)?;
         let entry = UserEntry::from_record(&record, limits)?;
 
-        process::start_thread(round.arena, (caller, id), &entry)?;
+        process::start_thread(round.arena, (caller, id), (Some(&entry), Some(round.local)))?;
         Ok(0)
     })
 }

@@ -115,7 +115,8 @@ impl Held {
                 .expect("create sibling");
             let slot = process::thread_ref(arena, thread).expect("sibling").slot;
             let placement = Placement::new(slot, CpuIndex::BOOT);
-            process::start_thread(arena, (id, thread), &entry).expect("start sibling");
+            process::start_thread(arena, (id, thread), (Some(&entry), None))
+                .expect("start sibling");
             placement
         })
     }

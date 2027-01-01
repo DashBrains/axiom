@@ -13,12 +13,14 @@ use handle_table::{Access, HandleTable, SLAB_SLOTS};
 use object_arena::ObjectId;
 
 use super::{
-    ObjectArena,
+    ObjectArena, PROCESS_THREADS,
     jobs::{Charge, Reservation, Staged},
     with_objects,
 };
+use crate::console::InputClaim;
 use crate::ipc::calls::allocate_one;
 use crate::memory::heap;
+use crate::scheduler::ThreadSet;
 use crate::synchronization::{Lock, LockName};
 
 pub(crate) type HandleControl = Arc<Lock<HandleState>, ControlAllocator>;
@@ -26,6 +28,59 @@ pub(crate) type HandleControl = Arc<Lock<HandleState>, ControlAllocator>;
 pub(crate) struct HandleState {
     pub(crate) handles: ProcessHandles,
     pub(crate) ended: bool,
+    pub(crate) local: ProcessLocal,
+}
+
+pub(crate) type ReplySlots = [Option<Handle>; abi::channel::MESSAGE_HANDLES];
+
+pub(crate) struct ProcessLocal {
+    pub(crate) threads: [Option<ObjectId>; PROCESS_THREADS],
+    /// The live slots that may wait for a handle change. Word waits are excluded at wake time.
+    pub(crate) live: ThreadSet,
+    input_claim: Option<InputClaim>,
+    /// One cleanup registration per member with a committed call.
+    replies: Box<[Option<ReplySlots>]>,
+}
+
+impl ProcessLocal {
+    pub(crate) const REPLY_BYTES: usize = PROCESS_THREADS * size_of::<Option<ReplySlots>>();
+
+    pub(crate) fn claim_input(&mut self) {
+        self.input_claim.get_or_insert_with(InputClaim::new);
+    }
+
+    pub(crate) fn update_input_claim(&mut self, handles: &ProcessHandles) {
+        if self.input_claim.is_some() && !handles.can_read_console() {
+            self.input_claim = None;
+        }
+    }
+
+    pub(crate) fn reply_slots(&mut self, thread: ObjectId) -> &mut Option<ReplySlots> {
+        let place = self.threads.iter().position(|entry| *entry == Some(thread));
+        place
+            .and_then(|place| self.replies.get_mut(place))
+            .unwrap_or_else(|| panic!("a call lost its process membership"))
+    }
+
+    pub(crate) fn forget(&mut self, thread: ObjectId, slot: Option<usize>) -> bool {
+        let Some((place, member)) = self
+            .threads
+            .iter_mut()
+            .enumerate()
+            .find(|(_, entry)| **entry == Some(thread))
+        else {
+            return false;
+        };
+        assert!(
+            self.replies.get(place).is_some_and(Option::is_none),
+            "stopped inside a call"
+        );
+        *member = None;
+        if let Some(slot) = slot {
+            self.live.remove(slot);
+        }
+        true
+    }
 }
 
 // The pinned Arc layout. The allocator verifies that the reservation covers the whole request.
@@ -35,7 +90,7 @@ struct ControlBacking {
     value: Lock<HandleState>,
 }
 
-pub(super) const CONTROL_BYTES: usize = size_of::<ControlBacking>();
+pub(super) const CONTROL_BYTES: usize = size_of::<ControlBacking>() + ProcessLocal::REPLY_BYTES;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ControlAllocator;
@@ -62,9 +117,23 @@ unsafe impl Allocator for ControlAllocator {
 
 impl HandleState {
     pub(crate) fn allocate() -> Result<HandleControl, AxiomError> {
+        let mut replies = heap::provision(ProcessLocal::REPLY_BYTES, || {
+            Box::try_new_uninit_slice(PROCESS_THREADS)
+        })
+        .map_err(|_| AxiomError::OutOfMemory)?;
+        for entry in &mut replies {
+            entry.write(None);
+        }
         let state = Self {
             handles: ProcessHandles::empty(),
             ended: false,
+            local: ProcessLocal {
+                threads: [None; PROCESS_THREADS],
+                live: ThreadSet::EMPTY,
+                input_claim: None,
+                // SAFETY: every entry was initialized to None above.
+                replies: unsafe { replies.assume_init() },
+            },
         };
         Arc::try_new_in(Lock::new(LockName::Process, state), ControlAllocator)
             .map_err(|_| AxiomError::OutOfMemory)
@@ -75,6 +144,13 @@ impl HandleState {
             return Err(AxiomError::NotFound);
         }
         Ok(())
+    }
+
+    #[cfg(feature = "job-recount")]
+    pub(super) fn backing_bytes(&self) -> usize {
+        size_of::<ControlBacking>()
+            + size_of_val(self.local.replies.as_ref())
+            + self.handles.backing_bytes()
     }
 }
 

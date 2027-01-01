@@ -17,8 +17,8 @@ use crate::ipc::{self, DetachedQueue, Limits, NativeMessage, Payload, Transfer, 
 use crate::objects::jobs::IpcPayer;
 use crate::objects::wait::{CallError, NEVER};
 use crate::objects::{
-    self, HandleRef, Object, ObjectArena, ProcessHandles, arena_error, conditions::changed,
-    drop_reference,
+    self, HandleRef, Object, ObjectArena, ProcessHandles, ProcessLocal, arena_error,
+    conditions::changed, drop_reference,
 };
 use crate::process;
 
@@ -292,7 +292,7 @@ fn send_round(
     let length = payload.len();
 
     move_or_copy(
-        (round.arena, round.handles, caller),
+        (round.arena, round.handles, (caller, round.local)),
         requests,
         (&transfers, effects),
     );
@@ -350,7 +350,7 @@ fn drop_entry(arena: &mut ObjectArena, end: ObjectId, id: u16) {
 /// handles out of its table.
 pub(super) fn wake_moves(round: &mut Round<'_>, caller: ObjectId, requests: &[Request]) {
     if requests.iter().any(|request| !request.operation.is_copy()) {
-        process::handles_changed(round.arena, caller, round.handles);
+        process::handles_changed(round.arena, caller, (round.handles, round.local));
     }
 }
 
@@ -603,7 +603,11 @@ pub(super) fn copied_ids<'a>(
 /// Commits a send or install. All references and slots have already been
 /// checked or reserved. A move keeps its original reference. `owner` has the table.
 pub(super) fn move_or_copy(
-    (arena, handles, owner): (&mut ObjectArena, &mut ProcessHandles, ObjectId),
+    (arena, handles, owner): (
+        &mut ObjectArena,
+        &mut ProcessHandles,
+        (ObjectId, &ProcessLocal),
+    ),
     requests: &[Request],
     (transfers, effects): (&Transfers, &mut SendEffects),
 ) {

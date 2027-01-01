@@ -445,11 +445,11 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
             let backing = match object {
                 Object::Process(process) => {
                     let [record] = process.as_ref();
-                    PROCESS_BYTES + record.lock_handles().handles.backing_bytes()
+                    size_of_val(process.as_ref()) + record.lock_handles().backing_bytes()
                 }
                 Object::Thread(thread) => {
                     let [record] = thread.as_ref();
-                    if let Some(call) = &record.call {
+                    if let Some(call) = &record.reply {
                         let [state] = call.as_ref();
                         ipc.records += size_of_val(call.as_ref());
                         ipc.payload += state.payload.capacity();

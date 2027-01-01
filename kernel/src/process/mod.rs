@@ -37,7 +37,6 @@ use wait_set::Watchers;
 
 use crate::arch::paging::UserAddress;
 use crate::arch::user::{UserEntry, UserFault};
-use crate::console::InputClaim;
 use crate::ipc;
 use crate::ipc::calls::allocate_one;
 use crate::memory::heap;
@@ -47,8 +46,8 @@ use crate::objects::page_fault::{self, Fault};
 use crate::objects::reaper::{self, Teardown};
 use crate::objects::{
     self, HandleRef, HandleState, Object, ObjectArena, PROCESS_BYTES, PROCESS_THREADS, Process,
-    ProcessHandles, ProcessState, Thread, ThreadLife, arena_error, conditions, drop_reference,
-    update_input_claim,
+    ProcessHandles, ProcessLocal, ProcessState, Thread, ThreadLife, arena_error, conditions,
+    drop_reference,
 };
 use crate::scheduler::{self, NewThread, ThreadEnd, ThreadSet};
 use loader::LoadError;
@@ -393,7 +392,6 @@ fn make_process(
     allocate_one(Process {
         control: HandleState::allocate()?,
         address_space: None,
-        threads: [None; PROCESS_THREADS],
         state: ProcessState::Ready,
         started: false,
         version: request.version,
@@ -404,7 +402,6 @@ fn make_process(
         can_create_foreign: matches!(permission, ForeignPermission::Allowed),
         waiters: ThreadSet::EMPTY,
         watchers: Watchers::EMPTY,
-        input_claim: None,
         ports: objects::ports::EMPTY,
         set_entries: 0,
         closing_sets: 0,
@@ -728,13 +725,15 @@ pub(crate) fn create(
             .arena
             .fill_reserved(thread_slot, Object::Thread(thread));
         let [building] = process.value.as_mut();
-        building.lock_handles().handles = partial
+        let mut state = building.lock_handles();
+        state.handles = partial
             .handles
             .take()
             .unwrap_or_else(|| panic!("the process takes ownership of its handle table"));
-        if let Some(first) = building.threads.first_mut() {
+        if let Some(first) = state.local.threads.first_mut() {
             *first = Some(thread);
         }
+        drop(state);
 
         let process = publish(registration.arena, process, (process_slot, space));
         if let Some(reader) = registration.moved_reader {
@@ -963,7 +962,7 @@ fn allocate_thread(
             limits,
             waiters: ThreadSet::EMPTY,
             watchers: Watchers::EMPTY,
-            call: None,
+            reply: None,
             word: None,
         }],
     ))
@@ -979,23 +978,33 @@ fn allocate_thread(
 /// caller is already running. `OutOfMemory` if it has all the threads it can
 /// have, if no thread slot or object is free, or if the heap has no room for the thread.
 pub(crate) fn create_thread(
-    (arena, handles): (&mut ObjectArena, Option<&mut ProcessHandles>),
+    (arena, own): (
+        &mut ObjectArena,
+        Option<(&mut ProcessHandles, &mut ProcessLocal)>,
+    ),
     (caller, id): (ObjectId, ObjectId),
     name: Name,
 ) -> Result<ObjectId, AxiomError> {
     check_thread_target(arena, (caller, id))?;
     let process = process_ref(arena, id)?;
-    let control = (caller != id || handles.is_none()).then(|| Arc::clone(&process.control));
-    let target = control.as_ref().map(|control| control.lock());
-    if let Some(target) = &target {
+    let control = (caller != id || own.is_none()).then(|| Arc::clone(&process.control));
+    let mut target = control.as_ref().map(|control| control.lock());
+    let (handles, caller_local) = match own {
+        Some((handles, local)) => (Some(handles), Some(local)),
+        None => (None, None),
+    };
+    let local = if let Some(target) = &mut target {
         target.admit()?;
-    }
+        &mut target.local
+    } else {
+        caller_local.unwrap_or_else(|| panic!("self creation lost its process guard"))
+    };
     let mode = if process.is_foreign {
         fault_port::Mode::Foreign
     } else {
         fault_port::Mode::Native
     };
-    let place = process
+    let place = local
         .threads
         .iter()
         .position(Option::is_none)
@@ -1036,7 +1045,7 @@ pub(crate) fn create_thread(
     let stack = stack.commit(arena);
     thread_mut(arena, thread)?.stack_charge = Some(stack.charge);
 
-    if let Some(entry) = process_mut(arena, id)?.threads.get_mut(place) {
+    if let Some(entry) = local.threads.get_mut(place) {
         *entry = Some(thread);
     }
     Ok(thread)
@@ -1100,47 +1109,27 @@ pub(crate) fn stop_if_last_handle(arena: &mut ObjectArena, id: ObjectId) {
 
 /// The slots of the live threads of the process `id`.
 pub(crate) fn live_threads(arena: &ObjectArena, id: ObjectId) -> ThreadSet {
-    let mut live = ThreadSet::EMPTY;
-    let Ok(process) = process_ref(arena, id) else {
-        return live;
-    };
-
-    for &thread in process.threads.iter().flatten() {
-        if let Ok(thread) = thread_ref(arena, thread)
-            && thread.state == ThreadLife::Live
-        {
-            live.insert(thread.slot);
-        }
-    }
-    live
+    process_ref(arena, id).map_or(ThreadSet::EMPTY, |process| {
+        process.lock_handles().local.live
+    })
 }
 
 /// Tells the process `id` that a handle has left its table `handles`, or lost
 /// rights. Each of its threads may wait on that handle, so all of them check
 /// again (S6), except those that wait for a word, which needs no handle. Without a
 /// handle to read the console with, the process gives up its claim to the input.
-pub(crate) fn handles_changed(arena: &mut ObjectArena, id: ObjectId, handles: &ProcessHandles) {
-    if let Ok(process) = process_mut(arena, id) {
-        update_input_claim(&mut process.input_claim, handles);
-    }
-
+pub(crate) fn handles_changed(
+    arena: &ObjectArena,
+    id: ObjectId,
+    (handles, local): (&ProcessHandles, &mut ProcessLocal),
+) {
+    local.update_input_claim(handles);
     let for_words =
         match address_space_id(arena, id).and_then(|space| arena.get(space).map_err(arena_error)) {
             Ok(Object::AddressSpace(space)) => space.word_waiters(),
             _ => ThreadSet::EMPTY,
         };
-    scheduler::wake(live_threads(arena, id).without(for_words));
-}
-
-/// Claims the console input for the process `id`, whose thread is about to wait
-/// for it. Between two reads the input is still its own, so the kernel shell leaves it
-/// alone. The claim ends when the process loses its last handle to read the console
-/// with, at the latest before it is settled.
-pub(crate) fn claim_console_input(arena: &mut ObjectArena, id: ObjectId) -> Result<(), AxiomError> {
-    process_mut(arena, id)?
-        .input_claim
-        .get_or_insert_with(InputClaim::new);
-    Ok(())
+    scheduler::wake(local.live.without(for_words));
 }
 
 /// Immutable identity for the scheduler's runnable slot.
@@ -1210,7 +1199,7 @@ pub(crate) fn end(arena: &mut ObjectArena, id: ObjectId, reason: ProcessState) {
 /// The thread at `place` in the list of the process `id`.
 pub(crate) fn thread_at(arena: &ObjectArena, id: ObjectId, place: usize) -> Option<ObjectId> {
     let process = process_ref(arena, id).ok()?;
-    *process.threads.get(place)?
+    *process.lock_handles().local.threads.get(place)?
 }
 
 /// Takes a thread that has stopped, or never started, off the process `id`,
@@ -1221,9 +1210,12 @@ pub(crate) fn forget_thread(
     id: ObjectId,
     (thread, end): (ObjectId, ThreadEnd),
 ) {
+    let slot = thread_ref(arena, thread).ok().map(|thread| thread.slot);
+    let removed =
+        process_ref(arena, id).is_ok_and(|owner| owner.lock_handles().local.forget(thread, slot));
     if let Ok(stopped) = thread_mut(arena, thread) {
         assert!(
-            stopped.call.is_none() && stopped.word.is_none(),
+            stopped.reply.is_none() && stopped.word.is_none(),
             "a thread stopped inside a call"
         );
         stopped.state = ThreadLife::Stopped(end);
@@ -1245,13 +1237,7 @@ pub(crate) fn forget_thread(
         }
     }
     conditions::changed(arena, thread, Conditions::SETTLED);
-    if let Ok(process) = process_mut(arena, id)
-        && let Some(entry) = process
-            .threads
-            .iter_mut()
-            .find(|entry| **entry == Some(thread))
-    {
-        *entry = None;
+    if removed {
         drop_reference(arena, thread);
     }
 }
@@ -1447,20 +1433,20 @@ pub(crate) fn start_locked(arena: &mut ObjectArena, id: ObjectId) -> Result<(), 
     if process.state != ProcessState::Ready {
         return Err(AxiomError::Busy);
     }
-    let first = process.threads.first().copied().flatten();
+    let control = Arc::clone(&process.control);
+    let mut owner = control.lock();
+    let first = owner.local.threads.first().copied().flatten();
     let first = first.ok_or(AxiomError::Busy)?;
     let entry = thread_ref(arena, first)?
         .first_entry
         .ok_or(AxiomError::Busy)?;
 
-    let control = Arc::clone(&process.control);
-    let owner = control.lock();
     owner.admit()?;
-    start_thread(arena, (id, first), &entry)
+    start_thread(arena, (id, first), (Some(&entry), Some(&mut owner.local)))
 }
 
-/// Makes the native thread `id` runnable at `entry`. From here on it holds a
-/// reference to its process.
+/// Makes the thread `id` runnable at its native entry or foreign start report.
+/// From here on it holds a reference to its process.
 ///
 /// # Errors
 ///
@@ -1469,29 +1455,7 @@ pub(crate) fn start_locked(arena: &mut ObjectArena, id: ObjectId) -> Result<(), 
 pub(crate) fn start_thread(
     arena: &mut ObjectArena,
     (caller, id): (ObjectId, ObjectId),
-    entry: &UserEntry,
-) -> Result<(), AxiomError> {
-    start_thread_with(arena, (caller, id), Some(entry))
-}
-
-/// Makes the foreign thread `id` runnable. Its first turn delivers a start
-/// report before entering user mode.
-///
-/// # Errors
-///
-/// `AlreadyExists` if the thread is live, and `NotFound` if it has stopped or
-/// its process has ended.
-pub(crate) fn start_foreign_thread(
-    arena: &mut ObjectArena,
-    (caller, id): (ObjectId, ObjectId),
-) -> Result<(), AxiomError> {
-    start_thread_with(arena, (caller, id), None)
-}
-
-fn start_thread_with(
-    arena: &mut ObjectArena,
-    (caller, id): (ObjectId, ObjectId),
-    entry: Option<&UserEntry>,
+    (entry, own): (Option<&UserEntry>, Option<&mut ProcessLocal>),
 ) -> Result<(), AxiomError> {
     let &Thread {
         process,
@@ -1511,7 +1475,16 @@ fn start_thread_with(
     }
     check_thread_target(arena, (caller, process))?;
     let identity = caller_identity(arena, (process, id))?;
-    let ports = objects::ports::ranges(process_ref(arena, process)?.ports);
+    let owner = process_ref(arena, process)?;
+    let ports = objects::ports::ranges(owner.ports);
+    let control = (caller != process || own.is_none()).then(|| Arc::clone(&owner.control));
+    let mut target = control.as_ref().map(|control| control.lock());
+    let local = if let Some(target) = &mut target {
+        target.admit()?;
+        &mut target.local
+    } else {
+        own.unwrap_or_else(|| panic!("self start lost its process guard"))
+    };
 
     arena.retain(process).map_err(arena_error)?;
     #[cfg(feature = "test-linux-stop")]
@@ -1532,6 +1505,7 @@ fn start_thread_with(
 
     fault_port::start(arena, objects::fault_port::thread_id(id));
     thread_mut(arena, id)?.state = ThreadLife::Live;
+    local.live.insert(slot);
     let process = process_mut(arena, process)?;
     process.state = ProcessState::Running;
     process.started = true;
@@ -1611,6 +1585,8 @@ pub(crate) fn thread_slot(process: Handle) -> Result<usize, AxiomError> {
 #[cfg(feature = "qemu-test")]
 fn first_thread(arena: &ObjectArena, id: ObjectId) -> Result<ObjectId, AxiomError> {
     process_ref(arena, id)?
+        .lock_handles()
+        .local
         .threads
         .iter()
         .flatten()
