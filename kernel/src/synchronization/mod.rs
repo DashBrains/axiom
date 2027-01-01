@@ -77,6 +77,8 @@ impl<T> Lock<T> {
     /// with interrupts off.
     #[cfg_attr(debug_assertions, track_caller)]
     pub(crate) fn lock(&self) -> LockGuard<'_, T> {
+        #[cfg(feature = "test-smp-ipc")]
+        crate::tests::smp_ipc::before_lock();
         self.place.check();
 
         LockGuard {
@@ -89,6 +91,8 @@ impl<T> Lock<T> {
     /// Tries once without entering the ticket queue.
     #[cfg_attr(debug_assertions, track_caller)]
     pub(crate) fn try_lock(&self) -> Option<LockGuard<'_, T>> {
+        #[cfg(feature = "test-smp-ipc")]
+        crate::tests::smp_ipc::before_lock();
         self.place.check();
         let value = self.ticket.try_lock()?;
         Some(LockGuard {

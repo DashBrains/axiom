@@ -1299,7 +1299,7 @@ fn caller_still_reads(c: &mut Checks) {
             )
             .expect("keep caller's reader");
         let thread = only_thread(arena, id);
-        assert!(ipc::remove_rights(arena, end, WRITE).is_none());
+        assert!(ipc::remove_rights(arena, (end, WRITE), None).is_none());
         calls::get_mut(arena, thread).handle = source;
     });
     wake(&a);

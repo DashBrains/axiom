@@ -7,7 +7,6 @@
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use cpu_state::{CpuIndex, MAX_CPUS, PerCpu};
-use object_arena::ObjectId;
 
 use super::KERNEL_THREAD;
 use crate::arch;
@@ -64,7 +63,7 @@ pub(super) fn of(cpu: CpuIndex) -> &'static Cpu {
 
 #[cfg(feature = "test-cpu-start")]
 pub(crate) fn is_secondary_idle() -> bool {
-    this().current() == IDLE && running_process().is_none()
+    this().current() == IDLE && super::running_caller().is_none()
 }
 
 impl Cpu {
@@ -111,10 +110,4 @@ impl Cpu {
         self.left.store(NOBODY, Ordering::Relaxed);
         (slot != NOBODY).then_some(slot)
     }
-}
-
-/// The process whose thread runs on this CPU. `None` on the kernel thread.
-#[inline]
-pub(crate) fn running_process() -> Option<ObjectId> {
-    super::running_caller().map(|caller| caller.process)
 }

@@ -1312,8 +1312,8 @@ pub(crate) fn page_fault(fault: UserFault, access: Permissions) -> Option<UserFa
         "a page fault that may wait runs with interrupts off (I8)"
     );
 
-    let decision = match (scheduler::running_process(), fault.address) {
-        (Some(id), Some(address)) => page_fault::decide(id, (address, access)),
+    let decision = match (scheduler::running_caller(), fault.address) {
+        (Some(caller), Some(address)) => page_fault::decide(caller.space, (address, access)),
         _ => Fault::Real(page_fault::FaultCause::NoMapping),
     };
     match decision {

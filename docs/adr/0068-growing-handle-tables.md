@@ -10,7 +10,7 @@ A slot retires when its generation would wrap.
 
 The kernel and each process can install up to 1,024 slots in four slabs.
 A full table uses about 32 KiB on x86-64, including its 20 KiB withdrawal
-index. Thirty-two full process tables use about 1.01 MiB of the fixed
+index. Thirty-two full process tables use about 1.01 MiB of the original
 4 MiB kernel heap, with about 32 KiB more for a full kernel table. This cap
 leaves heap space for other subsystems. Other allocations can exhaust the
 heap before a table reaches the cap. The final admission step of job quota
@@ -44,8 +44,8 @@ precedence. Growth waits until the round's user buffers are ready. Every
 syscall batch fits within one slab. Keeping
 the admission in one hold avoids a retry after another CPU changes the
 destination or consumes its free slots. The heap lock comes later in
-[ADR 0062](0062-several-cpus.md#lock-order). The heap remains fixed and
-allocation does not park the caller. Crossing the first slab also
+[ADR 0062](0062-several-cpus.md#lock-order). The caller can provision backing
+under `MEMORY` without parking. Crossing the first slab also
 allocates the withdrawal index. The kernel collects records from at most
 256 slots, sorts them in place, and joins equal identities. Later growth
 allocates one slab and can expand the directory to at most four entries

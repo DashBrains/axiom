@@ -13,7 +13,7 @@ use object_arena::ObjectId;
 use super::ipc::{endpoints, insert_received};
 use super::user_memory::{Read, Round, UserBuffer, Write, complete, complete_before};
 use super::{user_handle, with_own_handles};
-use crate::ipc::{self, Limits, NativeMessage, NativeQueue, Payload, Transfer, calls};
+use crate::ipc::{self, DetachedQueue, Limits, NativeMessage, Payload, Transfer, calls};
 use crate::objects::wait::{CallError, NEVER};
 use crate::objects::{
     self, HandleRef, Object, ObjectArena, ProcessHandles, arena_error, conditions::changed,
@@ -377,8 +377,9 @@ fn mark_carried(arena: &mut ObjectArena, destination: ObjectId, carried: &[Trans
     }
 }
 
+#[must_use = "the send effects must release any detached queues and references"]
 pub(super) struct SendEffects {
-    queues: [Option<NativeQueue>; MESSAGE_HANDLES],
+    queues: [Option<DetachedQueue>; MESSAGE_HANDLES],
     discarded: [Option<HandleRef>; MESSAGE_HANDLES],
 }
 
@@ -619,7 +620,7 @@ pub(super) fn move_or_copy(
                 panic!("validated move source disappeared");
             }
             let lost = source.held.difference(transfer.rights);
-            *dropped = ipc::remove_rights(arena, transfer.id, lost);
+            *dropped = ipc::remove_rights(arena, (transfer.id, lost), None);
         }
     }
 }

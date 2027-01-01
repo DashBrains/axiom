@@ -248,9 +248,28 @@ impl<'a, T> Growth<'a, T> {
     ///
     /// If the backing capacity differs from the reserved capacity.
     pub fn allocate(self) -> Result<Grown<'a>, Refusal> {
-        self.entries
-            .try_reserve_exact(self.capacity - self.entries.len())
-            .map_err(|_| Refusal::OutOfMemory)?;
+        self.allocate_with(|_, reserve| reserve())
+    }
+
+    /// Retries a refused allocation after its owner provides backing.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OutOfMemory` if the allocation fails and the owner stops retrying.
+    ///
+    /// # Panics
+    ///
+    /// If the backing capacity differs from the reserved capacity.
+    pub fn allocate_with(
+        self,
+        provision: impl FnOnce(usize, &mut dyn FnMut() -> bool) -> bool,
+    ) -> Result<Grown<'a>, Refusal> {
+        let additional = self.capacity - self.entries.len();
+        if !provision(self.capacity * size_of::<Entry<T>>(), &mut || {
+            self.entries.try_reserve_exact(additional).is_ok()
+        }) {
+            return Err(Refusal::OutOfMemory);
+        }
         assert_eq!(
             self.entries.capacity(),
             self.capacity,

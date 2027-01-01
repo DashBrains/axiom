@@ -69,6 +69,9 @@ records the choice. Tests and the status log record implementation evidence.
 | [0066](0066-linux-service-stop-controls.md) | Linux service stop controls |
 | [0067](0067-root-job-accounting.md) | Root job accounting |
 | [0068](0068-growing-handle-tables.md) | Growing handle tables |
+| [0069](0069-kernel-heap-backing.md) | Kernel heap backing |
+| [0070](0070-detached-channel-queues.md) | Detached channel queues and reaper readiness |
+| [0071](0071-object-locks.md) | Object locks (proposed) |
 
 [Archived records 0001–0031](../archive/adr/README.md) retain their
 numbers and original decisions. The archive index traces them to the

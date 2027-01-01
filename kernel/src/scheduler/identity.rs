@@ -2,7 +2,7 @@
 
 use core::cell::UnsafeCell;
 
-use abi::version::{self, Version};
+use abi::version::Version;
 use object_arena::ObjectId;
 
 use super::{USER_THREADS, cpu};
@@ -19,24 +19,18 @@ pub(crate) struct CallerIdentity {
     pub(crate) version: Version,
 }
 
-const EMPTY: CallerIdentity = CallerIdentity {
-    process: ObjectId::from_raw(0),
-    thread: ObjectId::from_raw(0),
-    space: ObjectId::from_raw(0),
-    root: 0,
-    label: 0,
-    version: version::LEGACY,
-};
-
-struct Published(UnsafeCell<CallerIdentity>);
+struct Published(UnsafeCell<Option<CallerIdentity>>);
 
 // SAFETY: The scheduler lock serializes writes. A write needs an unclaimed
 // slot. A reader outside that lock must have the CPU's claim on the slot.
 unsafe impl Sync for Published {}
 
 static CALLERS: [Published; USER_THREADS] =
-    [const { Published(UnsafeCell::new(EMPTY)) }; USER_THREADS];
+    [const { Published(UnsafeCell::new(None)) }; USER_THREADS];
 
+/// The identity in a user slot. `None` for a free slot, and for the slots of the
+/// kernel and idle contexts.
+///
 /// # Safety
 ///
 /// Hold the scheduler lock or the CPU's claim on this slot throughout the read.
@@ -44,7 +38,7 @@ static CALLERS: [Published; USER_THREADS] =
 pub(super) unsafe fn at(slot: usize) -> Option<CallerIdentity> {
     let entry = CALLERS.get(slot)?;
     // SAFETY: the caller excludes writes to this entry.
-    Some(unsafe { *entry.0.get() })
+    unsafe { *entry.0.get() }
 }
 
 /// # Safety
@@ -57,7 +51,7 @@ pub(super) unsafe fn publish(slot: usize, identity: Option<CallerIdentity>) {
         .unwrap_or_else(|| panic!("caller identity needs a user slot"));
     // SAFETY: the scheduler lock excludes other writers and the unclaimed
     // slot has no reader outside the lock.
-    unsafe { *entry.0.get() = identity.unwrap_or(EMPTY) };
+    unsafe { *entry.0.get() = identity };
 }
 
 /// The identity of the running user thread, or none on a kernel or idle stack.

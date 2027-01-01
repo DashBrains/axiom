@@ -57,7 +57,7 @@ pub(crate) enum FaultCause {
 /// # Panics
 ///
 /// If the page tables are damaged (P3).
-pub(crate) fn decide(process: ObjectId, (address, access): (u64, Permissions)) -> Fault {
+pub(crate) fn decide(id: ObjectId, (address, access): (u64, Permissions)) -> Fault {
     #[cfg(feature = "test-smp-unmap")]
     crate::tests::smp_unmap::before_first_hold(address);
 
@@ -69,7 +69,6 @@ pub(crate) fn decide(process: ObjectId, (address, access): (u64, Permissions)) -
         if awaited.is_some() && crate::scheduler::report_requested() {
             return Ok(Fault::Retry);
         }
-        let id = crate::process::address_space_id(arena, process)?;
         let space = arena.get(id).map_err(arena_error)?.as_address_space()?;
         let change = space.mappings().change_at(address);
         if let Some(awaited) = awaited

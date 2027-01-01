@@ -380,6 +380,8 @@ The first cause that takes effect stays. Threads that never started do not keep 
 4. One hold withdraws the rights of its channel ends. Then the reaper tells those who watch them,
    one end in each step. The queue of an end goes in its step, if the process had the reader. No
    other handle to the end can take the queue before that, so every process in it gets its link.
+   The detached record carries that teardown dependency while the reaper releases its references
+   [ADR 0070](0070-detached-channel-queues.md).
 5. The reaper closes the other handles, one reference in each step. The claim to the console input
    goes with the console handle.
 6. The reaper takes the mappings and the root out of the address space in one hold and drops the
