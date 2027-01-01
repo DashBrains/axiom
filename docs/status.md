@@ -72,6 +72,67 @@ Verification
   `lint-all-cases`, user program Clippy, ARM64 Clippy, all host tests, release
   image build, vector-use check, program checks, and third-party notices).
 
+## M43 step 13. Linux canary gap report
+
+Complete. Published the gap report for the first static Linux canary,
+accepted ADR 0064 on this evidence, populated the measured Axiom column in the
+Linux behavior matrix, and corrected stale facts in the public roadmap,
+README test table, and development guide.
+
+The single-thread canary found no mechanism that has been shown to
+require changing a frozen interface. The proposed paths for
+multi-threaded guests, `fork`, `execve`, signals, file mappings,
+`epoll`, and cancellation use new calls or explicit opt-ins that
+preserve existing requests, refusals, and output. The threaded and
+paging cases must test those paths before the freeze assessment is
+complete. Two pre-freeze choices are recorded in the report:
+distinguishing caller vs guest `PageUnavailable` on
+`fault_memory_read`/`fault_memory_write` when paging arrives (or
+keeping service scratch resident), and whether `HandleInfo.label`
+should stay `0` for `AddressSpace` handles.
+
+Changed files
+
+- `docs/reports/linux-canary.md` splits the gaps into three tables (10
+  closed, 11 open, 12 foreseen), details exact additive forms and
+  preserved ABI 1.26 results for each proposed mechanism (including
+  futex wait/exit cleanup, `fork`/`vfork`/`madvise`/`mremap`, signal
+  restart, `ptrace`, `exit_group` during copies, pager truncation,
+  `CLONE_FILES`, and `epoll` edges), separates `getuid` and `write`
+  TCG-only costs, lists unverified areas, and closes with a testable
+  pre-freeze checklist for the second canary.
+- `docs/adr/0064-forwarding-linux-system-calls.md` records what is
+  built (separating host-tested steps, the six QEMU cases, and the four
+  Linux frame comparisons), the six concrete changes driven by
+  evidence, separated `getuid` and 12-byte `write` TCG counts, initial
+  probe binary sizes, the qualified freeze assessment, marks all 13
+  order-of-work steps built, and is accepted.
+- `tests/compatibility/linux/behavior.md` fills in the Axiom column for
+  all 18 measured BusyBox calls, distinguishing applet output/exit
+  matches from owned-probe syscall checks, updates the unknown-syscall
+  row to cite `linux-io`, and links the gap report.
+- `docs/roadmap.md`, `README.md`, and `docs/DEVELOPMENT.md` correct
+  facts that contradicted the current code: ABI 1.26, built `syscall`
+  forwarding and `fault_stop`, `system/process/process-builder`, the
+  Linux canary, missing `tickets-stop` and `tickets-stop-smp` rows,
+  `linux-batch` four-boot FIFO handling, and three freestanding probes
+  in `tools/ci.sh linux-reference`.
+
+Decisions and limits
+
+- No code, ABI, or dependency changed. ADR 0064 is accepted.
+- Physical x86-64 hardware, KVM latency and native Linux comparisons,
+  ARM64 user mode, multi-thread guests, live `x32` and `int 0x80` guest
+  refusal probes, and hosted CI remain unverified.
+- The second Linux canary has not started.
+
+Verification
+
+- `/bin/bash tools/check-layout.sh` passed (`layout: ok`).
+- `git diff --check` passed with zero whitespace errors.
+- Relative markdown link and anchor validation passed across all seven
+  created and modified public markdown files.
+
 ## M43 step 12. Worker-local Linux forwarding
 
 Complete. The worker receives, dispatches and answers ordinary reports
