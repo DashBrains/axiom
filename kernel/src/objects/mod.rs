@@ -1134,9 +1134,12 @@ pub(crate) fn take_handle(
     handles: &mut ProcessHandles,
     (handle, owner): (Handle, Option<ObjectId>),
 ) -> Result<HandleRef, AxiomError> {
-    let (_, rights, id) = handles.resolve(handle)?;
+    let (kind, rights, id) = handles.resolve(handle)?;
     handles.close(handle)?;
     if let Some(owner) = owner {
+        if kind == ObjectKind::Channel && rights.contains(Rights::READ) {
+            ipc::calls::revoke(arena, owner, handle);
+        }
         wait_set::forget(arena, owner, (handle, id));
     }
     Ok(HandleRef::new(id, rights))

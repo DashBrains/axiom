@@ -347,8 +347,8 @@ fn allocate_reply(
     let payload = Payload::allocate_buffer(input.reply.bytes.len(), &charge)?;
     IpcRecord::allocate(
         Call {
-            caller: input.caller,
             handle: input.handle,
+            revoked: false,
             end: route.sender,
             peer: route.peer,
             deadline: input.deadline,
@@ -374,7 +374,7 @@ fn reply_round(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Res
         Phase::Waiting => {}
         Phase::Delivered => panic!("delivered call waited for a reply"),
     }
-    if !call.handle_live(round.handles) || !call.peer_open(round.arena) || call.expired() {
+    if call.revoked || !call.peer_open(round.arena) || call.expired() {
         return Err(AxiomError::OutcomeUnknown.into());
     }
 

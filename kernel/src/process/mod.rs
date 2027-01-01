@@ -1178,7 +1178,7 @@ pub(crate) fn end(arena: &mut ObjectArena, id: ObjectId, reason: ProcessState) {
 }
 
 /// The thread at `place` in the list of the process `id`.
-fn thread_at(arena: &ObjectArena, id: ObjectId, place: usize) -> Option<ObjectId> {
+pub(crate) fn thread_at(arena: &ObjectArena, id: ObjectId, place: usize) -> Option<ObjectId> {
     let process = process_ref(arena, id).ok()?;
     *process.threads.get(place)?
 }

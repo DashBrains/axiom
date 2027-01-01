@@ -191,6 +191,13 @@ readonly x86_session_table=(
     'smp-lock-13|self|step|-|-|-|boot 13: confirmation with a lock panics'
     'smp-lock-14|self|step|-|-|-|boot 14: confirmation with interrupts off panics'
     'smp-lock-15|self|step|-|-|-|boot 15: two queued CPUs take the lock before its old owner'
+    'smp-lock-16|self|step|-|-|-|boot 16: two pair locks without OBJECTS panic'
+    'smp-lock-17|self|step|-|-|-|boot 17: a pair instance cannot be acquired again under OBJECTS'
+    'smp-lock-18|self|step|-|-|-|boot 18: a set cannot precede a pair under OBJECTS'
+    'smp-lock-19|self|step|-|-|-|boot 19: OBJECTS cannot leave two pair locks held'
+    'smp-lock-20|self|step|-|-|-|boot 20: a space cannot precede a process under OBJECTS'
+    'smp-lock-21|self|step|-|-|-|boot 21: a pair cannot precede a space under OBJECTS'
+    'smp-lock-22|self|step|-|-|-|boot 22: two locks of another class panic under OBJECTS too'
     'cpu-data|self|step|-|-|-|boot 1: the kernel sets the registers of a CPU itself, and each CPU has its own stacks'
     'cpu-data-2|self|step|-|-|-|boot 2: the kernel cannot write to a read-only page'
     'cpu-data-3|self|step|-|-|-|boot 3: an NMI has a stack of its own'
@@ -350,7 +357,7 @@ load_session() {
 
 # Whether $1 names a case, as opposed to a later boot (`CASE-N`) or nothing.
 is_case() {
-    has_session "$1" && [[ "$1" != *-[2-9] && "$1" != *-1[0-9] ]]
+    has_session "$1" && [[ "$1" != *-[2-9] && "$1" != *-[12][0-9] ]]
 }
 
 # How many boots case $1 takes.
@@ -415,7 +422,7 @@ case_seconds() {
     local boots="$2"
     case "$name" in
         cpu-start) echo 96 ;;
-        smp-lock) echo 78 ;;
+        smp-lock) echo 90 ;;
         exceptions | linux-batch) echo 60 ;;
         smp-unmap) echo 51 ;;
         fat-write) echo 45 ;;
@@ -1023,7 +1030,7 @@ drive_apic() {
 # For a case that boots once for each step: the first boot does step 1, and
 # `CASE-N` does step N. A step is one character, so a, b, and so on follow 9.
 drive_step() {
-    local step=1 letters=abcdefghij
+    local step=1 letters=abcdefghijklm
     if [[ "$session" != "$case" ]]; then
         step="${session##*-}"
     fi
@@ -1591,11 +1598,12 @@ check_case() {
         smp-lock)
             expect_status "$status_success"
             expect_lines '^test smp-lock: went on$' 1
-            # Only a debug kernel has the checker that the last two ask.
+            # A debug kernel also checks ownership, handlers, and object owners.
             if is_release; then
                 expect_lines '^smp-lock: .* ok$' 2
             else
-                expect_lines '^smp-lock: .* ok$' 4
+                expect_lines '^smp-lock: .* ok$' 6
+                expect_lines '^smp-lock: 1024 distinct owners under OBJECTS, released out of order ok$' 1
             fi
             ;;
         smp-lock-2) expect_lock_panic 'lock Memory asked for while this CPU holds Test \(A6\)' ;;
@@ -1619,6 +1627,12 @@ check_case() {
             expect_lines 'KERNEL PANIC' 0
             expect_lines '^smp-lock: two queued CPUs take the lock first in all 1000 rounds$' 1
             ;;
+        smp-lock-16|smp-lock-17) expect_lock_panic 'lock Pair asked for while this CPU holds Pair \(A6\)' ;;
+        smp-lock-18) expect_lock_panic 'lock Pair asked for while this CPU holds Set \(A6\)' ;;
+        smp-lock-19) expect_lock_panic 'lock Objects released while this CPU holds several Pair locks \(A6\)' ;;
+        smp-lock-20) expect_lock_panic 'lock Process asked for while this CPU holds Space \(A6\)' ;;
+        smp-lock-21) expect_lock_panic 'lock Space asked for while this CPU holds Pair \(A6\)' ;;
+        smp-lock-22) expect_lock_panic 'lock Test asked for while this CPU holds Test \(A6\)' ;;
         cpu-data)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
@@ -2160,8 +2174,8 @@ check_case() {
             ;;
         msg-call)
             expect_status "$status_success"
-            expect_lines '^msg-call: .* ok$' 154
-            expect_lines '^test msg-call: 154 checks passed$' 1
+            expect_lines '^msg-call: .* ok$' 157
+            expect_lines '^test msg-call: 157 checks passed$' 1
             expect_lines '^msg-call: quota_three_payer_call_atomic ok$' 1
             expect_lines '^msg-call: quota_late_reply_refunds ok$' 1
             expect_lines 'KERNEL PANIC' 0

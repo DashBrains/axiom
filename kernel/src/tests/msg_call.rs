@@ -317,12 +317,16 @@ fn park(p: &Proxy, blocked: Block) {
     }
 }
 
-fn complete(p: &mut Proxy) -> Result<u64, AxiomError> {
+fn until(what: &str, mut done: impl FnMut() -> bool) {
     let latest = clock::ticks() + PATIENCE;
-    while !p.is_done() {
-        assert!(clock::ticks() < latest, "call did not wake");
+    while !done() {
+        assert!(clock::ticks() < latest, "{what}");
         scheduler::kernel_yield();
     }
+}
+
+fn complete(p: &mut Proxy) -> Result<u64, AxiomError> {
+    until("the call wakes", || p.is_done());
     p.finish()
 }
 
@@ -1295,6 +1299,19 @@ fn send_reply_before_caller(b: &mut Proxy, right: Handle, wire: &[u8]) -> Result
 
 fn arrival_after_loss(c: &mut Checks) {
     let (mut a, left, mut b, right) = fixture();
+    let duplicate = a
+        .duplicate(left, WRITE)
+        .expect("another handle to the caller end");
+    post(&mut a, left, FOREVER);
+    park(&a, Block::Message { deadline: FOREVER });
+    let wire = request(&mut b, right);
+    crate::syscall::close_handle(process_id(&a), raw(duplicate)).expect("close only the duplicate");
+    let sent = send_reply_before_caller(&mut b, right, &wire);
+    c.check("closing a duplicate leaves the call's reply right")
+        .equals((sent, complete(&mut a)), (Ok(0), Ok(0)));
+    drop((a, b));
+
+    let (mut a, left, mut b, right) = fixture();
     let writer = b
         .duplicate(right, WRITE)
         .expect("leave service writer alive");
@@ -1326,9 +1343,42 @@ fn arrival_after_loss(c: &mut Checks) {
     park(&a, Block::Message { deadline: FOREVER });
     let wire = request(&mut b, right);
     move_from_waiter(&mut a, (left, transit));
+    let root = objects::boot_handles().expect("boot handles").root;
+    let reused = (0..=left.index())
+        .map(|_| process::delegate_into(a.process(), root, READ).expect("fill a free slot"))
+        .find(|handle| handle.index() == left.index())
+        .expect("reuse the moved reader's slot");
+    c.check("the moved reader's slot now holds a new handle")
+        .equals(reused == left, false);
     let sent = send_reply_before_caller(&mut b, right, &wire);
-    c.check("a reply after moving the caller handle cannot arrive")
+    c.check("keeping the reader in transit and reusing its old slot cannot admit a reply")
         .equals((sent, complete(&mut a)), (Ok(0), Err(UNKNOWN)));
+    drop((a, b));
+
+    let (mut a, left, mut b, right) = fixture();
+    let (transit, _inbox) = pair(&mut a, 1, 1);
+    let mut sibling = a.sibling();
+    post(&mut a, left, FOREVER);
+    park(&a, Block::Message { deadline: FOREVER });
+    let input = args(&mut a, left, (shape(), FOREVER));
+    sibling.post(syscall::CHANNEL_CALL, input);
+    until("the sibling waits for its reply", || {
+        matches!(
+            scheduler::state(sibling.slot),
+            ThreadState::Blocked(Block::Message { .. })
+        )
+    });
+    let wires = [request(&mut b, right), request(&mut b, right)];
+    move_from_waiter(&mut a, (left, transit));
+    let sent = wires.map(|wire| send_reply_before_caller(&mut b, right, &wire));
+    until("the move wakes both calls", || {
+        a.is_done() && sibling.is_done()
+    });
+    c.check("moving the handle revokes the calls of both threads on it")
+        .equals(
+            (sent, a.finish(), sibling.finish()),
+            ([Ok(0), Ok(0)], Err(UNKNOWN), Err(UNKNOWN)),
+        );
 }
 
 fn caller_still_reads(c: &mut Checks) {
@@ -1550,12 +1600,15 @@ fn caller_end(c: &mut Checks) {
     let (mut a, left, mut b, right) = fixture();
     post(&mut a, left, FOREVER);
     park(&a, Block::Message { deadline: FOREVER });
-    request(&mut b, right);
+    let wire = request(&mut b, right);
     c.check("pending call charges its reply reservation")
         .equals(ipc::payload_bytes(), REPLY as usize);
     drop(a);
-    c.check("ending a caller before arrival frees its reservation")
-        .equals(ipc::payload_bytes(), 0);
+    c.check("ending a caller first frees its reservation and closes its reader")
+        .equals(
+            (ipc::payload_bytes(), send(&mut b, right, &wire, &[])),
+            (0, Err(AxiomError::PeerClosed)),
+        );
 
     let (mut a, left, mut b, right) = fixture();
     let space = a.space();
