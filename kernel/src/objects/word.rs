@@ -87,6 +87,10 @@ pub(crate) fn wake(
     (key, count): (Key, u32),
     private: Option<&mut ThreadSet>,
 ) -> u32 {
+    debug_assert!(
+        private.is_none() || matches!(key, Key::Private { .. }),
+        "private word waiters belong only to a private key"
+    );
     let candidates = match private.as_deref() {
         Some(waiters) => *waiters,
         None => {

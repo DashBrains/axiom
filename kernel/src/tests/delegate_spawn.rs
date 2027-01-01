@@ -665,10 +665,12 @@ fn inspect_child(creator: ObjectId, args: [u64; 6], expected_handles: usize) {
                 .usage,
             Usage::Reserved,
         );
+        let child_root = space.root();
+        drop(space);
         let parent_root = process::address_space(arena, creator)
             .expect("creator space")
             .root();
-        (child, parent_root, space.root())
+        (child, parent_root, child_root)
     });
     let mut entry = [0; ThreadStart::SIZE];
     memory::read_user(
