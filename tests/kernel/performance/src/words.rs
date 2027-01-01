@@ -35,6 +35,11 @@ impl Words for Native {
 
     fn drain() {}
 
+    #[cfg(feature = "lock-study-counters")]
+    fn profile_switch(operation: u64) {
+        fixture(operation, 2, 0);
+    }
+
     fn nudges() -> Option<u64> {
         Some(nudges())
     }

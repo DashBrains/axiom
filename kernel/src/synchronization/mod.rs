@@ -27,6 +27,8 @@ use checked as checker;
 #[cfg(not(debug_assertions))]
 use unchecked as checker;
 
+#[cfg(feature = "lock-study-counters")]
+use crate::tests::performance::locks::{self, Acquisition, Hold};
 #[cfg(debug_assertions)]
 pub(crate) use checker::CpuLocks;
 #[cfg(all(debug_assertions, feature = "test-smp-lock"))]
@@ -39,7 +41,10 @@ struct Relax;
 
 impl spin::RelaxStrategy for Relax {
     fn relax() {
-        crate::arch::answer_kernel_entry(crate::arch::cpu_index());
+        let cpu = crate::arch::cpu_index();
+        #[cfg(feature = "lock-study-counters")]
+        locks::relax(cpu);
+        crate::arch::answer_kernel_entry(cpu);
         crate::arch::paging::answer_confirmation();
         #[cfg(feature = "test-cpu-start")]
         crate::arch::test_cpu_start_lock_wait();
@@ -61,6 +66,8 @@ type TicketGuard<'a, T> = spin::mutex::TicketMutexGuard<'a, T, Relax>;
 pub(crate) struct Lock<T> {
     place: checker::Place,
     ticket: Ticket<T>,
+    #[cfg(feature = "lock-study-counters")]
+    name: LockName,
 }
 
 impl<T> Lock<T> {
@@ -68,6 +75,8 @@ impl<T> Lock<T> {
         Self {
             place: checker::Place::of(name),
             ticket: Ticket::new(value),
+            #[cfg(feature = "lock-study-counters")]
+            name,
         }
     }
 
@@ -79,8 +88,14 @@ impl<T> Lock<T> {
     pub(crate) fn lock(&self) -> LockGuard<'_, T> {
         self.place.check();
 
+        #[cfg(feature = "lock-study-counters")]
+        let acquisition = Acquisition::start();
+        let value = self.ticket.lock();
+
         LockGuard {
-            value: self.ticket.lock(),
+            #[cfg(feature = "lock-study-counters")]
+            _sample: acquisition.map(|sample| sample.acquired(self.name)),
+            value,
             _held: self.place.hold(),
             _stays_here: PhantomData,
         }
@@ -90,8 +105,18 @@ impl<T> Lock<T> {
     #[cfg_attr(debug_assertions, track_caller)]
     pub(crate) fn try_lock(&self) -> Option<LockGuard<'_, T>> {
         self.place.check();
-        let value = self.ticket.try_lock()?;
+        #[cfg(feature = "lock-study-counters")]
+        let acquisition = Acquisition::start();
+        let Some(value) = self.ticket.try_lock() else {
+            #[cfg(feature = "lock-study-counters")]
+            if let Some(sample) = acquisition {
+                sample.refused(self.name);
+            }
+            return None;
+        };
         Some(LockGuard {
+            #[cfg(feature = "lock-study-counters")]
+            _sample: acquisition.map(|sample| sample.acquired(self.name)),
             value,
             _held: self.place.hold(),
             _stays_here: PhantomData,
@@ -114,6 +139,9 @@ pub(crate) struct LockGuard<'a, T> {
     value: TicketGuard<'a, T>,
     /// Dropped after the lock is released.
     _held: checker::Held,
+    /// Samples the end just after the ticket advances.
+    #[cfg(feature = "lock-study-counters")]
+    _sample: Option<Hold>,
     /// The CPU that took the lock releases it, so a guard is not `Send`.
     _stays_here: PhantomData<*const ()>,
 }

@@ -757,6 +757,8 @@ impl Change {
         ))]
         crate::tests::hooks::pause_mapping(crate::tests::hooks::MappingPause::BeforeFinish);
         with_objects(|arena, _| {
+            #[cfg(feature = "test-performance")]
+            let _local = crate::tests::performance::prototype::space_change(self.space);
             let space = space_mut(arena, self.space)?;
             match self.kind {
                 ChangeKind::Map { .. } => space.mappings.finish_map(self.span),
@@ -847,6 +849,8 @@ impl Change {
     /// Returns the end of this group and the root and CPU of a removal.
     pub(crate) fn change_entries(&self, part: Span) -> Result<(u64, Option<RootOn>), AxiomError> {
         with_objects(|arena, _| -> Result<_, AxiomError> {
+            #[cfg(feature = "test-performance")]
+            let _local = crate::tests::performance::prototype::space_change(self.space);
             let space = arena
                 .get(self.space)
                 .map_err(arena_error)?
@@ -939,6 +943,8 @@ impl Change {
 
     fn take_object(&self) -> Result<Option<ObjectId>, AxiomError> {
         with_objects(|arena, _| {
+            #[cfg(feature = "test-performance")]
+            let _local = crate::tests::performance::prototype::space_change(self.space);
             Ok(space_mut(arena, self.space)?
                 .mappings
                 .take_object(self.span))

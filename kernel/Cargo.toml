@@ -134,6 +134,7 @@ test-limits = ["job-recount", "thread-hooks", "proxy-siblings", "smp-user-hooks"
 test-fault-wait = ["thread-hooks", "smp-user-hooks"]
 test-msg-call = ["proxy-siblings"]
 test-performance = ["smp-user-hooks"]
+lock-study-counters = ["test-performance"]
 test-threads = ["thread-hooks", "proxy-siblings"]
 test-threads-negative = ["thread-hooks", "proxy-siblings"]
 test-thread-program = ["user-page-hooks"]

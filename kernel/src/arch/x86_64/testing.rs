@@ -982,3 +982,18 @@ pub(crate) fn check_syscall_direct_answer_flags(saved: &super::user::Registers) 
     assert_eq!(saved.rcx, ANSWERED_RCX);
     assert_eq!(saved.r11, ANSWERED_R11);
 }
+
+/// Reads the clock after older instructions and before younger ones.
+#[cfg(feature = "lock-study-counters")]
+pub(crate) fn performance_stamp() -> u64 {
+    let (low, high): (u32, u32);
+    // SAFETY: the probe checks RDTSCP support before enabling the counters.
+    unsafe {
+        core::arch::asm!(
+            "rdtscp", "mfence",
+            out("eax") low, out("edx") high, out("ecx") _,
+            options(nostack, preserves_flags),
+        );
+    }
+    (u64::from(high) << 32) | u64::from(low)
+}

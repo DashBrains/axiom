@@ -584,6 +584,8 @@ fn run<R>(
         &mut impl FnMut(&mut Round<'_>) -> Result<R, Stop>,
     ),
 ) -> Result<R, Pause> {
+    #[cfg(feature = "test-performance")]
+    let _owners = crate::tests::performance::prototype::process_space(caller);
     let space = process::address_space_id(arena, caller)?;
     let root = process::address_space(arena, caller)?.root();
     #[cfg(feature = "test-user-copy")]

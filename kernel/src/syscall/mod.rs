@@ -86,6 +86,11 @@ pub(crate) fn handle(number: u64, args: [u64; 6]) -> (u64, u64) {
 fn dispatch(number: u64, args: [u64; 6]) -> Result<u64, CallError> {
     let [arg0, arg1, arg2, arg3, arg4, _] = args;
     let process = scheduler::running_process().ok_or(AxiomError::Busy)?;
+    #[cfg(feature = "test-performance")]
+    if let Some(result) = crate::tests::performance::prototype::dispatch(process, number, args) {
+        return result;
+    }
+
     if number >= syscall::PROVISIONAL {
         return provisional(process, number, args);
     }

@@ -188,6 +188,8 @@ const PAGE_SIZE: u32 = user::PAGE_SIZE as u32;
 /// the arguments. Returns the addresses the space can use.
 fn limits(caller: ObjectId, handle: Handle, rights: Rights) -> Result<Span, AxiomError> {
     with_own_handles(caller, |arena, handles| {
+        #[cfg(feature = "test-performance")]
+        let _owners = crate::tests::performance::prototype::process_space(caller);
         let id = handles.get(handle, space_with(rights))?;
         let Object::AddressSpace(space) = arena.get(id).map_err(arena_error)? else {
             return Err(AxiomError::WrongKind);

@@ -9,6 +9,9 @@ use crate::objects::wait::{self, CallError};
 use crate::objects::{self, Ending, arena_error, undo_insert, wait_set};
 use crate::{ipc, process};
 
+#[cfg(feature = "test-performance")]
+use crate::tests::performance::prototype::{self, HandleChange};
+
 /// `close(handle)`: closes a handle in the caller's table and drops its
 /// reference. The calls of the process that wait check their handles again.
 ///
@@ -19,6 +22,8 @@ use crate::{ipc, process};
 pub(crate) fn close(process: ObjectId, handle: u64) -> Result<(), CallError> {
     let handle = user_handle(handle)?;
     let released = with_own_handles(process, |arena, handles| {
+        #[cfg(feature = "test-performance")]
+        let _owners = prototype::handle_change(process, handle, HandleChange::Close);
         let released = objects::close_handle(arena, handles, handle, Some(process))?;
         process::handles_changed(arena, process, handles);
         Ok(released)
@@ -46,6 +51,8 @@ pub(super) fn duplicate(process: ObjectId, handle: u64, rights: u64) -> Result<u
         .and_then(Rights::from_bits)
         .ok_or(AxiomError::InvalidArgument)?;
     with_own_handles(process, |arena, handles| {
+        #[cfg(feature = "test-performance")]
+        let _owners = prototype::handle_change(process, handle, HandleChange::Duplicate);
         let version = check_rights(arena, process, rights)?;
         let (kind, held, object) = handles.resolve(handle)?;
         let rights = process::copied_rights(version, held, rights);

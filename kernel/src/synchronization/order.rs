@@ -9,10 +9,19 @@ macro_rules! lock_order {
             $($(#[doc = $doc])+ $(#[cfg($condition)])? $name,)+
         }
 
-        #[cfg(debug_assertions)]
         impl LockName {
+            #[cfg(any(debug_assertions, feature = "lock-study-counters"))]
             pub(super) const ALL: &[Self] = &[$($(#[cfg($condition)])? Self::$name,)+];
 
+            #[cfg(feature = "lock-study-counters")]
+            pub(crate) const COUNT: usize = Self::ALL.len();
+
+            #[cfg(feature = "lock-study-counters")]
+            pub(crate) const fn all() -> &'static [Self] {
+                Self::ALL
+            }
+
+            #[cfg(debug_assertions)]
             pub(super) const fn rank(self) -> u8 {
                 match self {
                     $($(#[cfg($condition)])? Self::$name => $rank,)+
@@ -30,6 +39,15 @@ lock_order! {
     Services: 10,
     /// `objects::OBJECTS`, the kernel lock
     Objects: 20,
+    /// Per-process lock in the performance prototype.
+    #[cfg(feature = "test-performance")]
+    PrototypeProcess: 21,
+    /// Per-space lock in the performance prototype.
+    #[cfg(feature = "test-performance")]
+    PrototypeSpace: 22,
+    /// Per-pair lock in the performance prototype.
+    #[cfg(feature = "test-performance")]
+    PrototypePair: 23,
     /// `devices::registry::PCI`
     Pci: 30,
     /// `devices::net::NET`

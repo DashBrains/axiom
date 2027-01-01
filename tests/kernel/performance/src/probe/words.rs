@@ -32,6 +32,8 @@ pub(crate) trait Words {
     fn join(thread: Self::Thread);
     fn participants(cpus: u32);
     fn drain();
+    #[cfg(feature = "lock-study-counters")]
+    fn profile_switch(_operation: u64) {}
     fn nudges() -> Option<u64>;
     fn wait(word: &AtomicU32, expected: u32) -> Wait;
     fn wake(word: &AtomicU32) -> u32;
@@ -418,6 +420,8 @@ pub(crate) fn run<P: Words>(
     P::participants(cpus);
     output.case_start(SWITCH)?;
     P::drain();
+    #[cfg(feature = "lock-study-counters")]
+    P::profile_switch(8);
     let mut threads = [const { None }; STACKS.len()];
     for (index, (slot, role)) in threads.iter_mut().zip(1..2 * cpus as usize).enumerate() {
         *slot = Some(P::start(index, role));
@@ -426,6 +430,8 @@ pub(crate) fn run<P: Words>(
     for thread in threads.into_iter().flatten() {
         P::join(thread);
     }
+    #[cfg(feature = "lock-study-counters")]
+    P::profile_switch(9);
     switch_end(output, cpus, P::nudges())?;
 
     P::participants(1);

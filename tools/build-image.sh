@@ -179,6 +179,10 @@ case "$suffix" in
         programs+=(user-linux-server user-linux-launcher)
         ;;
     -test-performance)
+        if [[ "${AXIOM_LOCK_COUNTERS:-0}" == 1 ]]; then
+            cargo_args+=(--features lock-study-counters)
+            program_args+=(--features user-performance/lock-study-counters)
+        fi
         packages+=(user-performance user-linux-probe-server user-linux-launcher)
         programs+=(user-performance user-linux-server user-linux-launcher)
         ;;

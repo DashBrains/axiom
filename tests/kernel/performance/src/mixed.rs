@@ -91,6 +91,12 @@ pub(super) fn run(start: &Start, end: u64, (pairs, cpu, role): (usize, u32, u8))
         0,
         0,
     ];
+    #[cfg(feature = "lock-study-counters")]
+    let profile = if pairs == 1 { 3 } else { 4 };
+    #[cfg(feature = "lock-study-counters")]
+    if cpu == 0 {
+        words::fixture(8, profile, 0);
+    }
     let (counts, overlap) = control.run(
         Client {
             clock: &clock,
@@ -115,6 +121,10 @@ pub(super) fn run(start: &Start, end: u64, (pairs, cpu, role): (usize, u32, u8))
             },
         ),
     );
+    #[cfg(feature = "lock-study-counters")]
+    if cpu == 0 {
+        words::fixture(9, profile, 0);
+    }
 
     assert_eq!(
         words::fixture(7, 0, 0),
