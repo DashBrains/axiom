@@ -96,14 +96,23 @@ impl NativeQueue {
         mut backing: Box<MaybeUninit<Record<NativeMessages>>>,
     ) -> Box<Record<NativeMessages>> {
         let record = backing.as_mut_ptr();
-        // SAFETY: the box owns uninitialized storage for all record fields.
-        unsafe { (&raw mut (*record).charge).write(None) };
-        // SAFETY: the work field belongs to the same uninitialized record.
-        unsafe { (&raw mut (*record).work).write(None) };
-        // SAFETY: these offsets address the uninitialized queue in the box.
-        unsafe { (&raw mut (*record).queue.head).write(0) };
-        // SAFETY: the length field belongs to the same uninitialized queue.
-        unsafe { (&raw mut (*record).queue.len).write(0) };
+        // SAFETY: the box owns storage for the whole record, and a raw reference
+        // to a field reads nothing.
+        let charge = unsafe { &raw mut (*record).charge };
+        // SAFETY: as above.
+        let work = unsafe { &raw mut (*record).work };
+        // SAFETY: as above.
+        let head = unsafe { &raw mut (*record).queue.head };
+        // SAFETY: as above.
+        let len = unsafe { &raw mut (*record).queue.len };
+        // SAFETY: the field is aligned, in the box, and not initialized yet.
+        unsafe { charge.write(None) };
+        // SAFETY: as above.
+        unsafe { work.write(None) };
+        // SAFETY: as above.
+        unsafe { head.write(0) };
+        // SAFETY: as above.
+        unsafe { len.write(0) };
 
         // SAFETY: the array is part of the allocation and this points at its first slot.
         let slots = unsafe { (&raw mut (*record).queue.slots).cast::<Option<NativeMessage>>() };
