@@ -268,7 +268,7 @@ fn send_round(
         }
     }
     if let Some(ReplyRoute::Deliver { id, thread }) = reply {
-        let space = round.memory.copy_space();
+        let space = round.memory.copy_space(&present);
         let mut call = calls::get_mut(round.arena, thread);
         let original = call.original;
         let Some(output) = call.payload.as_mut_slice().get_mut(..payload.len()) else {
@@ -278,7 +278,7 @@ fn send_round(
             panic!("classified reply lacks its prefix");
         };
         *first = original;
-        payload.read_part_in(Some(&space), (2, rest));
+        payload.read_part_in(&space, (2, rest));
         // Copying the payload can span a tick. Check again before commit.
         if call.expired() {
             reply = Some(ReplyRoute::Discard {

@@ -375,9 +375,9 @@ fn deliver(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Result<
     let records = round.memory.check(round.arena, &output.records)?;
     let info = round.memory.check(round.arena, &output.info)?;
     // The reply arrived in time, so the deadline ends only a wait for a page.
-    round.memory.ready_past_deadline()?;
+    let present = round.memory.ready_past_deadline()?;
 
-    let space = round.memory.copy_space();
+    let space = round.memory.copy_space(&present);
     let mut call = calls::get_mut(round.arena, thread);
     let Phase::Arrived(reply) = &call.phase else {
         panic!("delivery has no reply");
@@ -418,9 +418,9 @@ fn deliver(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Result<
         }
         .encode();
     }
-    bytes.write_part_in(Some(&space), (0, payload));
-    records.write_part_in(Some(&space), (0, encoded));
-    info.write_part_in(Some(&space), (0, &header));
+    bytes.write_part_in(&space, (0, payload));
+    records.write_part_in(&space, (0, encoded));
+    info.write_part_in(&space, (0, &header));
 
     let end = call.end;
     let Phase::Arrived(reply) = core::mem::replace(&mut call.phase, Phase::Delivered) else {

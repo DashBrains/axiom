@@ -81,6 +81,7 @@ pub(super) fn run() {
     c.check("nor does a refused record")
         .equals(resources(), baseline);
     arena_growth(&mut c);
+    single_slab_withdrawal(&mut c);
     later_slab_withdrawal(&mut c);
     heap_growth();
     c.finish();
@@ -545,6 +546,98 @@ fn arena_growth(c: &mut Checks) {
     p.close(handle(new)).expect("close the replacement");
     objects::release(rest);
     resources();
+}
+
+fn single_slab_withdrawal(c: &mut Checks) {
+    let (mut owner, _) = current(&[]);
+    let (mut peer, _) = current(&[]);
+
+    // First pair: both ends in owner, plus repeated handles of different rights.
+    let (left, right) = create_pair(&mut owner, 1, 0).expect("both ends in one table");
+    owner.duplicate(left, WRITE).expect("copy writer of left");
+    owner.duplicate(right, WRITE).expect("copy writer of right");
+
+    // A legacy channel and a wait set between two native pairs.
+    owner.call(syscall::CHANNEL, [0; 5]).expect("legacy pair");
+    let set = handle(
+        owner
+            .call(syscall::WAIT_SET_CREATE, [1, 0, 0, 0, 0])
+            .expect("wait set between pairs"),
+    );
+
+    // Second pair and a write-only handle whose reader stays live in peer.
+    let (end, other_end) = connect(&mut owner, &mut peer);
+    owner
+        .duplicate(end, WRITE)
+        .expect("copy writer of connected end");
+    let (peer_read, peer_opposite) = create_pair(&mut peer, 1, 0).expect("peer pair");
+    send(&mut peer, other_end, b"", &[copying(peer_read, WRITE)]).expect("send write-only handle");
+    let (_, received, _) = receive(&mut owner, end, 0, 1).expect("receive write-only handle");
+    let writer_only = handle(received.first().expect("received write-only handle").handle);
+
+    let local = [left, right].map(|end| behind(&owner, end));
+    let end_id = behind(&owner, end);
+    let peer_read_id = behind(&owner, writer_only);
+    let set_id = behind(&owner, set);
+    let pid = process::object_id(owner.process()).expect("proxy process");
+    objects::with_objects(|arena, _| {
+        process::with_handles(arena, pid, |_, handles| {
+            assert_eq!(handles.capacity(), SLAB_SLOTS);
+            Ok::<_, AxiomError>(())
+        })
+        .expect("single-slab handle table");
+    });
+
+    owner.post(syscall::EXIT, [0; 5]);
+    assert!(turns_until(|| has_stopped(owner.slot())));
+    let mut withdrawn = None;
+    for _ in 0..8 {
+        reaper::run_one_step();
+        withdrawn = objects::with_objects(|arena, _| {
+            let channel = |id| {
+                arena
+                    .get(id)
+                    .expect("endpoint still has handles")
+                    .as_channel()
+                    .expect("channel")
+            };
+            if channel(end_id).has_writer() {
+                return None;
+            }
+            let local_closed = local
+                .into_iter()
+                .all(|id| !channel(id).has_writer() && !channel(id).has_reader());
+            let peer_reader_kept =
+                channel(peer_read_id).has_reader() && channel(peer_read_id).has_writer();
+            let set_closed = arena
+                .get_mut(set_id)
+                .expect("set")
+                .as_wait_set_mut()
+                .expect("wait set")
+                .entries
+                .is_closed();
+            Some((
+                arena.references(end_id),
+                local_closed,
+                peer_reader_kept,
+                set_closed,
+            ))
+        });
+        if withdrawn.is_some() {
+            break;
+        }
+    }
+    c.check("single-slab withdrawal keeps peer reader and clears all repeated rights")
+        .equals(withdrawn, Some((Ok(2), true, true, true)));
+    assert_eq!(owner.end(), UserReturn::Exited(0));
+    c.check("the peer sees the withdrawn channel and keeps its own pair open")
+        .equals(
+            (
+                poll(&mut peer, other_end, Conditions::CLOSED),
+                poll(&mut peer, peer_opposite, Conditions::CLOSED),
+            ),
+            (holds(Conditions::CLOSED), Err(AxiomError::TimedOut)),
+        );
 }
 
 fn later_slab_withdrawal(c: &mut Checks) {

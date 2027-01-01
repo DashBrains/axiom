@@ -421,7 +421,12 @@ impl UserMemory {
         control.lock()
     }
 
-    pub(super) fn copy_space(&self) -> CopySpace<'_> {
+    pub(super) fn copy_space(&self, present: &PagesPresent<'_>) -> CopySpace<'_> {
+        let _ = present;
+        debug_assert!(
+            core::ptr::eq(self, present._round),
+            "copy proof belongs to another round"
+        );
         CopySpace {
             memory: self,
             state: self.state(),
@@ -499,14 +504,14 @@ impl<D: Direction> CheckedBuffer<'_, D> {
 impl CheckedBuffer<'_, Read> {
     /// Reads one part of the checked buffer.
     pub(super) fn read_part(&self, _present: &PagesPresent<'_>, part: (usize, &mut [u8])) {
-        self.read_part_in(None, part);
+        self.read_part_with(None, part);
     }
 
-    pub(super) fn read_part_in(
-        &self,
-        space: Option<&CopySpace<'_>>,
-        (offset, output): (usize, &mut [u8]),
-    ) {
+    pub(super) fn read_part_in(&self, space: &CopySpace<'_>, part: (usize, &mut [u8])) {
+        self.read_part_with(Some(space), part);
+    }
+
+    fn read_part_with(&self, space: Option<&CopySpace<'_>>, (offset, output): (usize, &mut [u8])) {
         assert!(
             offset <= self.length && output.len() <= self.length - offset,
             "validated syscall input part is out of range"
@@ -556,15 +561,15 @@ impl CheckedBuffer<'_, Write> {
     }
 
     /// Writes one part of the checked buffer.
-    pub(super) fn write_part(&self, _present: &PagesPresent<'_>, (offset, source): (usize, &[u8])) {
-        self.write_part_in(None, (offset, source));
+    pub(super) fn write_part(&self, _present: &PagesPresent<'_>, part: (usize, &[u8])) {
+        self.write_part_with(None, part);
     }
 
-    pub(super) fn write_part_in(
-        &self,
-        space: Option<&CopySpace<'_>>,
-        (offset, source): (usize, &[u8]),
-    ) {
+    pub(super) fn write_part_in(&self, space: &CopySpace<'_>, part: (usize, &[u8])) {
+        self.write_part_with(Some(space), part);
+    }
+
+    fn write_part_with(&self, space: Option<&CopySpace<'_>>, (offset, source): (usize, &[u8])) {
         assert!(
             offset <= self.length && source.len() <= self.length - offset,
             "validated syscall output part is out of range"

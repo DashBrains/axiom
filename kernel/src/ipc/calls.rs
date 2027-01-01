@@ -342,20 +342,29 @@ pub(crate) fn take(
 ) -> Option<IpcRecord<Backing>> {
     let slots = state.local.reply_slots(thread_id).take()?;
     let thread = arena.get_mut(thread_id).ok()?.as_thread_mut().ok()?;
-    let Active(record) = thread.reply.take()?;
-    let [stored] = record.as_ref();
-    let call = &stored.call;
-
-    match &call.phase {
-        Phase::Waiting => {
-            if let Some(entries) = &mut stored.control.lock().end_mut(stored.side).calls {
-                let [entries] = entries.as_mut();
-                entries.abandon(call.id, thread_id);
+    let active = thread.reply.as_ref()?;
+    {
+        let [stored] = active.0.as_ref();
+        let mut pair = stored.control.lock();
+        let call = &stored.call;
+        match &call.phase {
+            Phase::Waiting => {
+                if let Some(entries) = &mut pair.end_mut(stored.side).calls {
+                    let [entries] = entries.as_mut();
+                    entries.abandon(call.id, thread_id);
+                }
             }
+            Phase::Arrived(reply) => {
+                let count = count_endpoints(reply.handles());
+                if count != 0 {
+                    super::remove_holds(&mut pair.end_mut(stored.side).carries, count);
+                }
+            }
+            Phase::Failed | Phase::Delivered => {}
         }
-        Phase::Arrived(reply) => leave_end(arena, call.end, reply),
-        Phase::Failed | Phase::Delivered => {}
     }
+    let Active(record) = thread.reply.take()?;
+
     for token in slots.into_iter().flatten() {
         state.handles.cancel_reserved(token);
     }

@@ -6,9 +6,22 @@ Complete. Native pairs guard call routes, phases and revocation, and
 each end owns its lazy wire ID table. The caller keeps the allocation
 for cleanup and its process keeps the reply slots. Delivery takes
 Space before Pair and uses the existing global route for carried
-handles. End withdraws native channel counts, closes wait sets and
-releases pair tickets in three walks under `OBJECTS`. The withdrawal
-tests cover both ends and repeated handles through the frozen table.
+handles. `calls::take` inspects the phase and removes the route or
+carry holds under one pair guard before detaching `thread.reply`.
+`UserMemory::copy_space` requires a `PagesPresent` proof, and
+`read_part_in` and `write_part_in` take a non-optional `CopySpace`.
+End withdraws native channel counts, closes wait sets and releases
+pair tickets in three walks under `OBJECTS`. Debug builds check that
+every native pair in the table stays held on the current CPU during
+walk two and is free after walk three. Withdrawal tests in `limits`
+cover both single-slab and later-slab tables with both ends, repeated
+handles of different rights, a write-only handle whose reader stays
+live in the peer, a legacy channel and a wait set between two pairs
+(51 checks in `limits`). Removing iterator chains in `next_run`,
+replacing `Vec::splice` in `MappingTable::replace`, writing the map
+change through an out-parameter with an out-of-line request reader,
+and initializing `HandleState` in place keep the `address_space_map`
+debug call chain 3,776 bytes below the 16 KiB kernel stack limit.
 This change adds no dependency.
 
 With `AXIOM_NET_PORT=50331 CARGO_INCREMENTAL=0`, `/bin/bash tools/test-serial.sh`
@@ -18,14 +31,21 @@ linux-stop linux-applets exceptions delegate-negative services thread-program`
 in 53 boots with default debug info and 53 boots with `--release`.
 The first `limits` boot hit the 60-second timeout in the later heap tests.
 The same test passed on retry. `/bin/bash tools/ci.sh checks` passed.
-Each deliberate fault reached its
-expected check for taking a pair twice, subtracting a count twice or
-releasing an unheld ticket.
+After the follow-up fixes, `AXIOM_NET_PORT=50501 CARGO_INCREMENTAL=0`
+passed `mem-objects limits msg-call stop jobs-root spawn memory` in
+both default debug (without `CARGO_PROFILE_DEV_DEBUG`) and `--release`,
+along with kernel Clippy across all test features, `cargo fmt --all --check`
+and `tools/check-layout.sh`. Deliberate faults for taking a pair twice,
+subtracting a count twice, releasing an unheld ticket, dropping kept
+tickets across walk two, clearing `reader` on a write-only withdrawal
+and skipping repeated same-side handles each failed `limits`.
 
 A one-vCPU QEMU TCG release trace with counters off counted 20,720 to
-20,995 guest instructions per 32-byte echo (+1.33%). The longest
-withdrawal held `OBJECTS` for 140,249 guest instructions in both
-interrupt settings. Local channel and call rounds are unstarted.
+20,995 guest instructions per 32-byte echo (+1.33%) before joining
+with the scheduler slabs, and 20,820 to 20,826 (+0.03%, 169 below
+20,995) after the join and follow-up fixes. The longest withdrawal
+held `OBJECTS` for 140,249 guest instructions in both interrupt
+settings. Local channel and call rounds are unstarted.
 
 ## M45 step 10a, part 1. Growing scheduler slabs, generational claims, and intrusive queues
 

@@ -2208,7 +2208,7 @@ check_case() {
                 delegate-negative) stop_checks=160 ;;
                 delegate-spawn) stop_checks=16 ;;
                 delegate-smp) stop_checks=7 ;;
-                limits) stop_checks=49 ;;
+                limits) stop_checks=51 ;;
                 fault-wait) stop_checks=31 ;;
                 threads) stop_checks=159 ;;
                 threads-negative) stop_checks=61 ;;

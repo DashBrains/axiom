@@ -769,6 +769,34 @@ pub(crate) fn finish_withdrawal(arena: &ObjectArena, id: ObjectId) {
     }
 }
 
+#[cfg(debug_assertions)]
+pub(crate) fn assert_withdrawal_held(arena: &ObjectArena, id: ObjectId) {
+    if let Some(Endpoint {
+        messages: Messages::Native(end),
+        ..
+    }) = endpoint(arena, id)
+    {
+        assert!(
+            end.control.is_held_here(),
+            "native pair was not held during withdrawal walk two"
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn assert_withdrawal_free(arena: &ObjectArena, id: ObjectId) {
+    if let Some(Endpoint {
+        messages: Messages::Native(end),
+        ..
+    }) = endpoint(arena, id)
+    {
+        assert!(
+            !end.control.is_held_here(),
+            "native pair stayed held after withdrawal walk three"
+        );
+    }
+}
+
 /// Does what the loss of the `rights` of one handle to the new channel end `id`
 /// asks for: tells those who watch for it, and detaches the queue if the handle had
 /// `READ`.
