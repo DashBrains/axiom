@@ -1,5 +1,24 @@
 # Axiom status
 
+## M44 object locks, step 2b. Process tables and admission
+
+Complete. The process lock guards the stable handle table and admission
+mark under `OBJECTS`. The root charge includes the shared control and its
+reference counts. Close, end and fault unbind release the caller's
+guard before a possible re-entry. This change adds no dependency.
+
+With `AXIOM_NET_PORT=50331 CARGO_INCREMENTAL=0`, `/bin/bash tools/test-serial.sh`
+passed `msg msg-negative msg-call ipc smp smp-ipc smp-holds smp-lock stop
+threads delegate-end delegate-spawn tickets-stop waitset limits jobs-root
+linux-stop linux-applets exceptions delegate-negative` with default debug
+info. The same cases passed with `--release`. Each profile ran 48 boots.
+`/bin/bash tools/ci.sh checks` passed. Two deliberate faults failed at
+the expected lock-order and admission checks.
+
+In a matched one-vCPU QEMU TCG trace, the 32-byte echo rose from 19,979
+to 20,054 guest instructions (0.38%). Each build held `OBJECTS` 13 times.
+The move of live membership and call cleanup is unstarted.
+
 ## M44 object locks, step 2a. Lock instances and call revocation
 
 Complete. The debug checker identifies each held lock by its instance

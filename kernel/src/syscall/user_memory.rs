@@ -557,6 +557,18 @@ pub(super) fn complete_before<R>(
     wait::until(|arena, wait| run(arena, wait, (caller, deadline, &mut round)))
 }
 
+/// Applies the effect after the caller's process guard leaves, in the same OBJECTS hold.
+pub(super) fn complete_then<T, R>(
+    caller: ObjectId,
+    mut round: impl FnMut(&mut Round<'_>) -> Result<T, Stop>,
+    mut effect: impl FnMut(&mut ObjectArena, T) -> R,
+) -> Result<R, CallError> {
+    wait::until(|arena, wait| {
+        let resolved = run(arena, wait, (caller, NEVER, &mut round))?;
+        Ok(effect(arena, resolved))
+    })
+}
+
 /// Runs one round. `None` means that the round had no effect and that the
 /// wait it asked for is over.
 ///
@@ -593,7 +605,7 @@ fn run<R>(
     let _hidden = crate::tests::user_copy::HiddenUserHalf::new(root);
 
     let outcome = wait.page_outcome();
-    let stop = process::with_handles_taken(arena, caller, |arena, handles| {
+    let stop = process::with_admitted_handles(arena, caller, |arena, handles| {
         Ok::<_, AxiomError>(round(&mut Round {
             arena,
             handles,

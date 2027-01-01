@@ -178,6 +178,7 @@ fn process_and_space(c: &mut Checks) {
             .expect("caller")
             .as_process()
             .expect("process")
+            .lock_handles()
             .handles;
         let originals = [running, space].map(|source| table.resolve(source).expect("original").2);
         let delivered = reply.map(|item| table.resolve(handle(item.handle)).expect("reply").2);
@@ -830,7 +831,11 @@ fn entry_count(p: &Proxy, handle: Handle) -> usize {
             .expect("process")
             .as_process()
             .expect("proxy");
-        let (_, _, end) = process.handles.resolve(handle).expect("channel");
+        let (_, _, end) = process
+            .lock_handles()
+            .handles
+            .resolve(handle)
+            .expect("channel");
         ipc::endpoint(arena, end)
             .expect("endpoint")
             .calls()
@@ -846,6 +851,7 @@ fn free_slots(p: &Proxy) -> usize {
             .expect("process")
             .as_process()
             .expect("proxy")
+            .lock_handles()
             .handles
             .free_slots()
     })
@@ -859,7 +865,11 @@ fn set_next(p: &Proxy, handle: Handle, next: u16) {
             .expect("process")
             .as_process()
             .expect("proxy");
-        let (_, _, end) = process.handles.resolve(handle).expect("channel");
+        let (_, _, end) = process
+            .lock_handles()
+            .handles
+            .resolve(handle)
+            .expect("channel");
         ipc::endpoint_mut(arena, end)
             .expect("endpoint")
             .calls_mut()
@@ -1290,8 +1300,13 @@ fn caller_still_reads(c: &mut Checks) {
             .expect("caller")
             .as_process_mut()
             .expect("process");
-        let end = p.handles.close(left).expect("take the caller's handle");
+        let end = p
+            .lock_handles()
+            .handles
+            .close(left)
+            .expect("take the caller's handle");
         let source = p
+            .lock_handles()
             .handles
             .insert(
                 handle_table::Access::new(abi::ObjectKind::Channel, READ),
@@ -1396,7 +1411,7 @@ fn graph(p: &Proxy, handle: Handle) -> (u32, u32) {
     let process = process_id(p);
     objects::with_objects(|arena, _| {
         let process = arena.get(process).expect("process");
-        let handles = &process.as_process().expect("proxy").handles;
+        let handles = &process.as_process().expect("proxy").lock_handles().handles;
         let (_, _, end) = handles.resolve(handle).expect("channel");
         let end = ipc::endpoint(arena, end).expect("endpoint");
         (end.queued_in(), end.holds())

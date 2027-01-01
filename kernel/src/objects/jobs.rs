@@ -268,7 +268,7 @@ pub(crate) struct PrivateBacking<'a> {
 pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
     use core::mem::size_of_val;
 
-    use super::{Object, Process, ThreadLife, fault_port};
+    use super::{Object, PROCESS_BYTES, ThreadLife, fault_port};
     use crate::{memory, process::usermode, scheduler};
 
     with_objects(|arena, kernel| {
@@ -290,7 +290,7 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
             let backing = match object {
                 Object::Process(process) => {
                     let [record] = process.as_ref();
-                    size_of_val(process.as_ref()) + record.handles.backing_bytes()
+                    PROCESS_BYTES + record.lock_handles().handles.backing_bytes()
                 }
                 Object::Thread(thread) => {
                     let [record] = thread.as_ref();
@@ -386,7 +386,7 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
             ))
             .unwrap_or_else(|| panic!("address space sizes fit"));
         let reserved = Usage::memory(
-            private.processes * size_of::<Process>()
+            private.processes * PROCESS_BYTES
                 + private.handle_backing
                 + private.staged_roots * super::address_space::ROOT_BYTES
                 + draft_bytes

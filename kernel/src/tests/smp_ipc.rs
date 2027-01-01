@@ -262,7 +262,14 @@ fn closed_set_hint(c: &mut Checks) {
     });
     let ids = objects::with_objects(|arena, _| {
         let process = process::process_ref(arena, id).expect("set owner");
-        sets.map(|handle| process.handles.resolve(handle).expect("set identity").2)
+        sets.map(|handle| {
+            process
+                .lock_handles()
+                .handles
+                .resolve(handle)
+                .expect("set identity")
+                .2
+        })
     });
 
     assert!(!reaper::has_work(), "the fixture needs empty reaper queues");
@@ -546,7 +553,7 @@ fn message_in_the_window(c: &mut Checks, bench: &Bench, (slot, set): (usize, Han
     let source = vector.source();
     let process = process::object_id(bench.proxy.process()).expect("its process");
     let watched = objects::with_objects(|arena, _| {
-        let id = process::with_handles_taken(arena, process, |_, handles| {
+        let id = process::with_handles(arena, process, |_, handles| {
             handles.resolve(set).map(|(_, _, id)| id)
         })?;
         let set = arena.get_mut(id).expect("the set").as_wait_set_mut()?;

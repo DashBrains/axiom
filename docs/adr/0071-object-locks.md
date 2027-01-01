@@ -75,6 +75,10 @@ or detached destruction. Interrupt handlers keep their bounded atomic path.
 | `PAYLOAD_BYTES`, `NEXT_LABEL` | Their atomic counters |
 | Driver and interrupt-source state and IRQ signals | The existing driver and source locks and atomics |
 
+The process table and admission mark use the process lock. Live membership,
+input claims, handle-change wakes, call cleanup links and reserved reply
+slots stay under `OBJECTS` until their delivery step below.
+
 ## Lifetime and admission
 
 A running claim supplies the live process, space and thread. Under the
@@ -215,7 +219,8 @@ competing effects and keep helpers outside the owners they coordinate.
 | --- | --- |
 | 1 | Publish caller identity. Check trap entry, ABI compatibility and process end. |
 | 2a | Teach the lock checker about instances. Mark a call when its handle leaves the table, and let replies read the mark. Check both orders of reply and close. |
-| 2b | Move process admission and tables. Fix release and target-owner order. Check rights, growth and end. |
+| 2b | Move process admission and tables into stable, charged controls. Fix release and target-owner order. Check rights, growth and end. |
+| 2c | Move live membership, input claims, handle-change wakes, call cleanup links and reserved reply slots under the process lock. |
 | 3 | Move stable space backing and the guarded alias walk. The copy helpers lock the space for their own work, not for the whole round. Check copy faults, protect, unmap and remote confirmation. |
 | 4 | Install pair controls under the global path. Check each end's independent retirement, carries and sustained backing. |
 | 5 | Put call state in the pair under the global path. Add the withdrawal in three walks and measure it at the cap, with both ends of a pair, repeated handles and sets between pairs. Check routing, ordered rights loss and settlement. |

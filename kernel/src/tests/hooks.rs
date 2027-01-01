@@ -689,11 +689,7 @@ pub(super) fn exit_beside(id: ObjectId, code: u64) {
     feature = "test-waitset"
 ))]
 pub(super) fn drop_handle(id: ObjectId, handle: abi::Handle) {
-    let released = with_objects(|arena, _| {
-        process::with_handles_taken(arena, id, |arena, handles| {
-            objects::close_handle(arena, handles, handle, Some(id))
-        })
-    });
+    let released = with_objects(|arena, _| objects::close_process_handle(arena, id, handle));
     released.expect("a live handle").finish();
 }
 
@@ -701,7 +697,7 @@ pub(super) fn drop_handle(id: ObjectId, handle: abi::Handle) {
 /// it.
 #[cfg(any(feature = "test-delegate-end", feature = "test-last-close"))]
 pub(super) fn drop_kernel_handle(handle: abi::Handle) {
-    let released = with_objects(|arena, kernel| objects::close_handle(arena, kernel, handle, None));
+    let released = with_objects(|arena, kernel| objects::close_handle(arena, kernel, handle));
     released.expect("a live handle").finish();
 }
 

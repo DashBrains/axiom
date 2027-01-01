@@ -802,7 +802,7 @@ mod positive {
                     .as_process()
                     .expect("a process");
                 assert!(
-                    process.handles.resolve(left).is_ok(),
+                    process.lock_handles().handles.resolve(left).is_ok(),
                     "fault cleanup ran on a resumed syscall stack"
                 );
             });

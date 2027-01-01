@@ -98,7 +98,7 @@ fn held(p: &Proxy) -> HeldResources {
             .expect("live caller")
             .as_process()
             .expect("process");
-        caller.handles.free_slots()
+        caller.lock_handles().handles.free_slots()
     });
     let (counts, heap) = resources();
     HeldResources {
@@ -140,7 +140,7 @@ fn fill_handles(p: &Proxy, source: Handle, free: usize) -> Vec<Handle> {
     process::refuse_handle_growth(p.process(), true);
     let id = process::object_id(p.process()).expect("the caller");
     objects::with_objects(|arena, _| {
-        process::with_handles_taken(arena, id, |arena, handles| {
+        process::with_handles(arena, id, |arena, handles| {
             let (kind, _, object) = handles.resolve(source)?;
             (free..handles.free_slots())
                 .map(|_| {
@@ -807,7 +807,7 @@ fn mapping_rights(c: &mut Checks) {
         let space = process::address_space_id(arena, driver).expect("the driver's space");
         let registers = Object::Memory(MemoryObject::test_registers(space));
         let id = arena.insert(registers).expect("register object");
-        process::with_handles_taken(arena, driver, |_, handles| {
+        process::with_handles(arena, driver, |_, handles| {
             handles.insert(
                 Access::new(ObjectKind::MemoryRegion, Rights::READ | Rights::WRITE),
                 id,
@@ -1115,7 +1115,7 @@ fn install_capacity(c: &mut Checks) {
     let target = behind(&p, child.process);
     let object = behind(&p, child.address_space);
     objects::with_objects(|arena, _| {
-        process::with_handles_taken::<_, AxiomError>(arena, target, |arena, handles| {
+        process::with_handles::<_, AxiomError>(arena, target, |arena, handles| {
             for _ in 7..handles.free_slots() {
                 let access = Access::new(ObjectKind::AddressSpace, READ);
                 objects::delegate_resolved(arena, (access, object), handles)?;
@@ -1127,6 +1127,7 @@ fn install_capacity(c: &mut Checks) {
     objects::with_objects(|arena, _| {
         process::process_mut(arena, target)
             .expect("target")
+            .lock_handles()
             .handles
             .refuse_growth(true);
     });
@@ -1150,6 +1151,7 @@ fn install_capacity(c: &mut Checks) {
     objects::with_objects(|arena, _| {
         process::process_mut(arena, target)
             .expect("target")
+            .lock_handles()
             .handles
             .refuse_growth(false);
     });
@@ -1163,6 +1165,7 @@ fn install_capacity(c: &mut Checks) {
             .expect("target")
             .as_process()
             .expect("process")
+            .lock_handles()
             .handles
             .free_slots()
     });
@@ -1188,7 +1191,7 @@ fn install_capacity(c: &mut Checks) {
             .expect("target")
             .as_process()
             .expect("process");
-        installed.map(|handle| child.handles.resolve(handle))
+        installed.map(|handle| child.lock_handles().handles.resolve(handle))
     });
     c.check("eight output words identify the moved handles in order")
         .equals(
@@ -1373,7 +1376,7 @@ fn process_messages(c: &mut Checks) {
             .expect("target")
             .as_process()
             .expect("a process");
-        installed.map(|handle| child.handles.resolve(handle))
+        installed.map(|handle| child.lock_handles().handles.resolve(handle))
     });
     c.check("an install returns the child's ordered handles with exactly the named rights")
         .equals(

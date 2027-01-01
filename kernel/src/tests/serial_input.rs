@@ -72,7 +72,7 @@ fn join() {
 fn claim(process: Handle) -> Handle {
     let owner = process::object_id(process).expect("serial driver process");
     with_objects(|arena, _| {
-        process::with_handles_taken(arena, owner, |arena, handles| {
+        process::with_handles(arena, owner, |arena, handles| {
             device::create_serial_interrupt((arena, handles), owner, 0)
         })
     })

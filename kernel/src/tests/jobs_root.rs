@@ -121,7 +121,7 @@ pub(super) fn run() {
     })
     .expect("unpublished process");
     let draft_bytes =
-        size_of::<crate::objects::Process>() + address_space::ROOT_BYTES + draft.handle_backing();
+        crate::objects::PROCESS_BYTES + address_space::ROOT_BYTES + draft.handle_backing();
     let reserved = assert_recount(PrivateBacking {
         processes: 1,
         handle_backing: draft.handle_backing(),
@@ -434,7 +434,7 @@ fn shared_pages(checks: &mut Checks, baseline: Totals) {
 
     with_objects(|arena, kernel| {
         kernel.close(handle).expect("move the original handle");
-        process::with_handles_taken(arena, creator_id, |_, handles| {
+        process::with_handles(arena, creator_id, |_, handles| {
             handles.insert(Access::new(ObjectKind::MemoryRegion, rights), object)
         })
         .expect("install the original handle in the creator");

@@ -528,9 +528,9 @@ fn next_handle(
     (id, start): (ObjectId, usize),
     is_wanted: impl Fn(&ObjectArena, Access, ObjectId) -> bool,
 ) -> Walk {
-    let handles = &process::process_ref(arena, id)
-        .unwrap_or_else(|_| panic!("the reaper lost the process"))
-        .handles;
+    let owner =
+        process::process_ref(arena, id).unwrap_or_else(|_| panic!("the reaper lost the process"));
+    let handles = &owner.lock_handles().handles;
     let capacity = handles.capacity();
     let end = (start + handle_table::SLAB_SLOTS).min(capacity);
     for index in start..end {
@@ -552,8 +552,10 @@ fn next_handle(
 /// Marks the receivers before this process starts giving its devices and
 /// handles back. Closing does not move any reports in this hold.
 fn close_fault_ports(arena: &mut ObjectArena, id: ObjectId) {
-    for index in 0..process(arena, id).handles.withdrawal_limit() {
-        if let Some(entry) = process(arena, id).handles.withdrawal_at(index)
+    let control = alloc::sync::Arc::clone(&process(arena, id).control);
+    let handles = &control.lock().handles;
+    for index in 0..handles.withdrawal_limit() {
+        if let Some(entry) = handles.withdrawal_at(index)
             && entry.kind == ObjectKind::FaultPort
         {
             fault_port::withdraw_receiver(arena, entry.object, Rights::READ);
@@ -565,8 +567,10 @@ fn close_fault_ports(arena: &mut ObjectArena, id: ObjectId) {
 /// slab, this walks the table's distinct tracked objects and applies each
 /// endpoint's counts together.
 fn withdraw(arena: &mut ObjectArena, id: ObjectId) {
-    for index in 0..process(arena, id).handles.withdrawal_limit() {
-        let Some(entry) = process(arena, id).handles.withdrawal_at(index) else {
+    let control = alloc::sync::Arc::clone(&process(arena, id).control);
+    let handles = &control.lock().handles;
+    for index in 0..handles.withdrawal_limit() {
+        let Some(entry) = handles.withdrawal_at(index) else {
             continue;
         };
         if entry.kind == ObjectKind::Channel {
@@ -595,7 +599,7 @@ fn empty_set(arena: &mut ObjectArena, id: ObjectId, next: usize) -> (Released, S
         return (
             Released::NOTHING,
             Stage::Sets {
-                next: process(arena, id).handles.capacity(),
+                next: process(arena, id).lock_handles().handles.capacity(),
             },
         );
     }
@@ -631,7 +635,7 @@ fn release_handle(arena: &mut ObjectArena, id: ObjectId, next: usize) -> (Releas
     close_entry(arena, id, (handle, object));
     if access.kind == ObjectKind::Console {
         let process = process(arena, id);
-        update_input_claim(&mut process.input_claim, &process.handles);
+        update_input_claim(&mut process.input_claim, &process.control.lock().handles);
     }
     let reference = HandleRef::new(object, access.rights);
     let part = release_for(arena, reference, id);
@@ -641,19 +645,19 @@ fn release_handle(arena: &mut ObjectArena, id: ObjectId, next: usize) -> (Releas
 
 fn close_entry(arena: &mut ObjectArena, id: ObjectId, (handle, object): (Handle, ObjectId)) {
     // Stopping the last thread already took back its call (S8).
-    let result = process(arena, id).handles.close(handle);
+    let result = process(arena, id).lock_handles().handles.close(handle);
     assert_eq!(result, Ok(object), "a handle that the walk just found");
 }
 
 fn release_backing(arena: &mut ObjectArena, id: ObjectId) -> (Released, Stage) {
-    let mut handles = core::mem::take(&mut process(arena, id).handles);
+    let mut handles = core::mem::take(&mut process(arena, id).lock_handles().handles);
     handles.release_slab(arena);
     let next = if handles.capacity() == 0 {
         Stage::Memory
     } else {
         Stage::Backing
     };
-    process(arena, id).handles = handles;
+    process(arena, id).lock_handles().handles = handles;
     (Released::NOTHING, next)
 }
 
@@ -708,6 +712,7 @@ fn release_settled(arena: &mut ObjectArena, id: ObjectId) {
         Ok(Some(_)) | Err(_) => panic!("a settled process is not in its place (O7)"),
     };
     let [record] = gone.as_ref();
+    assert_eq!(alloc::sync::Arc::strong_count(&record.control), 1);
     assert_unwatched(&record.watchers);
     scheduler::wake(record.waiters);
 

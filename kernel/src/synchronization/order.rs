@@ -31,7 +31,6 @@ lock_order! {
     /// `objects::OBJECTS`, the kernel lock
     Objects: 20,
     /// One process's local state.
-    #[cfg(debug_assertions)]
     Process: 21,
     /// One address space's local state.
     #[cfg(debug_assertions)]

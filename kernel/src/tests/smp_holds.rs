@@ -160,7 +160,7 @@ fn free_slots(id: ObjectId) -> usize {
     with_objects(|arena, _| {
         let process = arena.get(id).expect("a live process");
         let process = process.as_process().expect("a process");
-        process.handles.free_slots()
+        process.lock_handles().handles.free_slots()
     })
 }
 

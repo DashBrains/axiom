@@ -4,7 +4,7 @@ use abi::{AxiomError, Rights};
 use handle_table::Access;
 use object_arena::ObjectId;
 
-use super::{check_rights, user_handle, with_own_handles};
+use super::{check_rights, user_handle, with_handle_effect, with_own_handles};
 use crate::objects::wait::{self, CallError};
 use crate::objects::{self, Ending, arena_error, undo_insert, wait_set};
 use crate::{ipc, process};
@@ -18,11 +18,19 @@ use crate::{ipc, process};
 /// If it was the last handle to a device, the call confirms port withdrawal.
 pub(crate) fn close(process: ObjectId, handle: u64) -> Result<(), CallError> {
     let handle = user_handle(handle)?;
-    let released = with_own_handles(process, |arena, handles| {
-        let released = objects::close_handle(arena, handles, handle, Some(process))?;
-        process::handles_changed(arena, process, handles);
-        Ok(released)
-    })?;
+    let released = with_handle_effect(
+        process,
+        |arena, handles| objects::take_handle(arena, handles, (handle, Some(process))),
+        |arena, reference| {
+            let released = objects::release_in(arena, reference, Some(process));
+            process::with_handles(arena, process, |arena, handles| {
+                process::handles_changed(arena, process, handles);
+                Ok::<_, AxiomError>(())
+            })
+            .unwrap_or_else(|_| panic!("the closing caller lost its process"));
+            Ok(released)
+        },
+    )?;
     #[cfg(feature = "thread-hooks")]
     crate::tests::hooks::after_round();
 

@@ -394,6 +394,7 @@ fn behind(p: &Proxy, handle: Handle) -> ObjectId {
     objects::with_objects(|arena, _| {
         process::process_ref(arena, pid)
             .expect("process")
+            .lock_handles()
             .handles
             .resolve(handle)
             .expect("live handle")
@@ -564,7 +565,7 @@ fn later_slab_withdrawal(c: &mut Checks) {
 
     let pid = process::object_id(owner.process()).expect("proxy process");
     objects::with_objects(|arena, _| {
-        process::with_handles_taken(arena, pid, |arena, handles| {
+        process::with_handles(arena, pid, |arena, handles| {
             handles.ensure(arena, SLAB_SLOTS)
         })
         .expect("build the withdrawal index");
