@@ -533,7 +533,7 @@ Every case passes after each step, and each step is right without the later ones
 | 4a | Built. `process_create` with its flag, `thread_create` with a target, `process_end`, `process_exit_info`, names, the limit of 32 | 1b, 3 | `process/mod.rs`, `services.rs`, `objects/mod.rs`, `reaper.rs`, `arch/x86_64/user.rs`, `syscall/process.rs`, `threads.rs`, `mod.rs`, `protocols/kernel-abi/` with its `arch/x86_64.rs`, `runtime/native/`, `tests/threads_negative.rs`, `delegate_end.rs`, new `delegate_negative.rs`, `tools/check-layout.sh` |
 | 4b | Built. `process_install`, process and address-space handles in new messages | 4a | `syscall/process.rs`, `messages.rs`, `message_call.rs`, `objects/mod.rs`, `reaper.rs`, `process/mod.rs`, `protocols/kernel-abi/`, `runtime/native/`, `tests/msg_negative.rs`, `delegate_negative.rs`, `delegate_end.rs` |
 | 5 | Built for images with a start record. The process builder maps the image and installs its grants. The case `delegate-spawn` exercises the library. | 4b | New `system/process/process-builder/`, `tests/kernel/`, new `tests/delegate_spawn.rs`, `Cargo.toml`, `tools/build-image.sh`, `docs/ARCHITECTURE.md` |
-| 6 | The case `delegate-smp` | 5; ADR 0062 step 6 | `tests/`, `tests/kernel/`, `tools/build-image.sh` |
+| 6 | Built. The case `delegate-smp` runs on four CPUs. | 5; ADR 0062 step 6 | `tests/delegate_smp.rs`, `tests/mod.rs`, `tests/proxy.rs`, `tests/hooks.rs`, `scheduler/mod.rs`, `arch/x86_64/paging/roots.rs`, `arch/x86_64/testing/programs.rs`, `arch/x86_64/testing.rs`, `arch/x86_64/cpu_start.rs`, `kernel/Cargo.toml`, `tools/test-serial.sh` |
 
 Paths without a leading folder are in `kernel/src/`. A step with a new case also changes
 `kernel/Cargo.toml` and `tools/test-serial.sh`. Each step updates the invariants that it changes.
@@ -666,10 +666,21 @@ maps the source image in a larger object because a valid program segment is
 smaller than a single mapping group. An opted-in child answers after its creator
 ends.
 
+The `delegate-smp` case runs on four CPUs. Three ring-3 threads of a delegated
+child increment a shared counter across `exit`, an unhandled fault, and
+`process_end` while a hook keeps one thread from stopping. The peer observes
+that its channel stays open until the held thread stops, then sees closure,
+clears the counter, and observes 0 after settlement. A ring-3 loader on another
+CPU unmaps and protects pages of a running child while a hook records the
+confirmation root and holds back the answer. The confirmation names the child's
+root, the call does not return and the unmapped frame stays allocated until the
+answer arrives, and when the child ends during a held answer the changer still
+waits for confirmation and then returns `NotFound`.
+
 **Not checked.** The `smp-holds` case reaches the 63-reference release bound
 with other transferable kinds. The process-handle queues in `delegate-end`
-exercise the reaper links. No test runs a change in a target on another CPU.
-The ARM64 column follows from the calling convention and has not run.
+exercise the reaper links. The ARM64 column follows from the calling convention
+and has not run.
 
 ## Sources
 
