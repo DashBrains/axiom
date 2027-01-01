@@ -113,12 +113,12 @@ pub(crate) fn root(root: u64) {
 }
 
 pub(crate) fn wakes(threads: ThreadSet) {
+    wakes_count(threads.len() as usize);
+}
+
+pub(crate) fn wakes_count(count: usize) {
     if RECORDING.load(Ordering::Relaxed) || batch_active() {
-        note(
-            Kind::Wake,
-            scheduler::current_slot(),
-            u64::from(threads.len()),
-        );
+        note(Kind::Wake, scheduler::current_slot(), count as u64);
     }
 }
 

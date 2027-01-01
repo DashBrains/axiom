@@ -48,7 +48,7 @@ use crate::objects::{
     ProcessHandles, ProcessLocal, ProcessState, Thread, ThreadLife, arena_error, conditions,
     drop_reference,
 };
-use crate::scheduler::{self, NewThread, ThreadEnd, ThreadPlace, ThreadSet};
+use crate::scheduler::{self, NewThread, ThreadEnd, ThreadPlace, ThreadSet, WaitList};
 use loader::LoadError;
 use start::Start;
 
@@ -92,6 +92,7 @@ impl UserReturn {
 /// foreign processes until jobs exist (ADR 0050).
 const ALLOWED_FOREIGN_PROGRAMS: &[&str] = &[
     #[cfg(any(
+        feature = "test-smp-ipc",
         feature = "test-tickets",
         feature = "test-tickets-negative",
         feature = "test-tickets-stop"
@@ -281,6 +282,7 @@ pub(crate) fn spawn_with_args(
 /// `spawn`, with argument bytes and a kernel-chosen name (test kernels).
 #[cfg(any(
     feature = "test-performance",
+    feature = "test-smp-ipc",
     feature = "test-tickets",
     feature = "test-tickets-negative",
     feature = "test-tickets-stop"
@@ -408,7 +410,7 @@ fn make_process(
         outlives_handles: request.flags & OUTLIVE_HANDLES != 0,
         is_foreign: request.fault_port != 0,
         can_create_foreign: matches!(permission, ForeignPermission::Allowed),
-        waiters: ThreadSet::EMPTY,
+        waiters: WaitList::EMPTY,
         watchers: Watchers::EMPTY,
         ports: objects::ports::EMPTY,
         set_entries: 0,
@@ -1053,7 +1055,7 @@ fn allocate_thread(
             process,
             fault_binding: None,
             last_receiver: None,
-            fault_waiters: ThreadSet::EMPTY,
+            fault_waiters: WaitList::EMPTY,
             fault: None,
             stack_charge: None,
             slot_charge: None,
@@ -1066,7 +1068,7 @@ fn allocate_thread(
             label,
             name,
             limits,
-            waiters: ThreadSet::EMPTY,
+            waiters: WaitList::EMPTY,
             watchers: Watchers::EMPTY,
             reply: None,
             word: None,

@@ -308,6 +308,7 @@ impl Proxy {
     /// Starts a proxy spawned directly by the kernel with `name` (for
     /// fixed-list permission tests) at the current ABI version.
     #[cfg(any(
+        feature = "test-smp-ipc",
         feature = "test-tickets",
         feature = "test-tickets-negative",
         feature = "test-tickets-stop"

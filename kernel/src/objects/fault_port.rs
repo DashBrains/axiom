@@ -26,7 +26,7 @@ use super::{
 use crate::arch::user::UserFault;
 use crate::memory::heap;
 use crate::process::{self, FaultDiagnostic, UserReturn};
-use crate::scheduler::{self, Block, ThreadEnd, ThreadSet};
+use crate::scheduler::{self, Block, ThreadEnd, ThreadSet, WaitList};
 use crate::synchronization::{Lock, LockName};
 
 /// The receiver never travels. Its original process determines whether this
@@ -35,8 +35,8 @@ pub(crate) struct Port {
     record: PortRecord,
     receiver: ObjectId,
     phase: Phase,
-    pub(super) readable: ThreadSet,
-    pub(super) closed: ThreadSet,
+    pub(super) readable: WaitList,
+    pub(super) closed: WaitList,
     pub(super) watchers: Watchers,
 }
 
@@ -57,8 +57,8 @@ impl Port {
             record: PortRecord::new(),
             receiver,
             phase: Phase::Open,
-            readable: ThreadSet::EMPTY,
-            closed: ThreadSet::EMPTY,
+            readable: WaitList::EMPTY,
+            closed: WaitList::EMPTY,
             watchers: Watchers::EMPTY,
         }
     }

@@ -36,7 +36,7 @@ use object_arena::ObjectId;
 use super::word::{self, Key, WordEnd, WordWait};
 use super::{Object, ObjectArena, with_objects};
 use crate::ipc::Interest;
-use crate::scheduler::{self, Block, ThreadSet, clock};
+use crate::scheduler::{self, Block, ThreadPlace, ThreadSet, WaitList, clock};
 
 /// No deadline for a wait.
 pub(crate) const NEVER: u64 = u64::MAX;
@@ -102,7 +102,8 @@ pub(crate) enum Event {
 
 /// The wait of the running thread: where it is registered.
 pub(crate) struct Wait {
-    slot: usize,
+    place: ThreadPlace,
+    registered: u8,
     registrations: [Option<(ObjectId, Event)>; MAX_WAIT],
     /// How the thread parked last.
     parked: Option<Block>,
@@ -117,7 +118,8 @@ pub(crate) struct Wait {
 impl Wait {
     fn new() -> Self {
         Self {
-            slot: scheduler::current_slot(),
+            place: scheduler::current_place(),
+            registered: 0,
             registrations: [None; MAX_WAIT],
             parked: None,
             outcome: None,
@@ -179,21 +181,62 @@ impl Wait {
 
     /// Registers the thread at `object`, which the round found live.
     pub(crate) fn register(&mut self, arena: &mut ObjectArena, (object, event): (ObjectId, Event)) {
-        let Some(free) = self.registrations.iter_mut().find(|entry| entry.is_none()) else {
+        if !matches!(event, Event::Channel(_) | Event::Word)
+            && self.registered != 0
+            && self.registrations.iter().flatten().any(|&(id, kind)| {
+                id == object && core::mem::discriminant(&kind) == core::mem::discriminant(&event)
+            })
+        {
+            return;
+        }
+        let Some((link, free)) = self
+            .registrations
+            .iter_mut()
+            .enumerate()
+            .find(|(_, entry)| entry.is_none())
+        else {
             panic!("a wait names more objects than a call can");
         };
 
-        if with_waiters(arena, (object, event), |waiters| waiters.insert(self.slot)).is_some() {
+        let registered = if matches!(event, Event::Channel(_) | Event::Word) {
+            with_waiters(arena, (object, event), |waiters| {
+                waiters.insert(self.place.index());
+            })
+            .is_some()
+        } else {
+            register_wait_list(arena, (object, event), (self.place, link))
+        };
+        if registered {
             *free = Some((object, event));
+            self.registered += 1;
         }
     }
 
-    /// Removes the registrations. Returns the record of a wait for a word.
+    /// Removes the registrations under each owner's lock. Returns the record of
+    /// a wait for a word.
     fn withdraw(&mut self, arena: &mut ObjectArena) -> Option<WordWait> {
+        if self.registered == 0 {
+            return None;
+        }
         let mut has_word = false;
-        for (object, event) in self.registrations.iter_mut().filter_map(Option::take) {
+        let mut remaining = self.registered;
+        self.registered = 0;
+        for (link, entry) in self.registrations.iter_mut().enumerate() {
+            let Some((object, event)) = entry.take() else {
+                continue;
+            };
             has_word |= matches!(event, Event::Word);
-            with_waiters(arena, (object, event), |waiters| waiters.remove(self.slot));
+            if matches!(event, Event::Channel(_) | Event::Word) {
+                with_waiters(arena, (object, event), |waiters| {
+                    waiters.remove(self.place.index());
+                });
+            } else {
+                remove_wait_list(arena, (object, event), (self.place, link));
+            }
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
         }
 
         has_word.then(|| word::take(arena)).flatten()
@@ -258,22 +301,44 @@ impl Wait {
     }
 }
 
-/// The set of threads that wait for `event` at `object`. `None` if the object
-/// is gone.
-pub(super) fn with_waiters<R>(
+#[cfg(debug_assertions)]
+impl Drop for Wait {
+    fn drop(&mut self) {
+        debug_assert!(
+            self.registrations.iter().all(Option::is_none),
+            "Wait dropped with active registrations"
+        );
+    }
+}
+
+#[inline(never)]
+fn register_wait_list(
+    arena: &mut ObjectArena,
+    target: (ObjectId, Event),
+    (place, link): (ThreadPlace, usize),
+) -> bool {
+    with_wait_list(arena, target, |list| list.push_back(place, link)).is_some()
+}
+
+#[inline(never)]
+fn remove_wait_list(
+    arena: &mut ObjectArena,
+    target: (ObjectId, Event),
+    (place, link): (ThreadPlace, usize),
+) {
+    with_wait_list(arena, target, |list| list.remove(place, link));
+}
+
+/// The waiter list of `object` for `event`. `None` if the object is gone.
+fn with_wait_list<R>(
     arena: &mut ObjectArena,
     (object, event): (ObjectId, Event),
-    use_waiters: impl FnOnce(&mut ThreadSet) -> R,
+    use_list: impl FnOnce(&mut WaitList) -> R,
 ) -> Option<R> {
-    let waiters = match (arena.get_mut(object).ok()?, event) {
-        (Object::Channel(endpoint), Event::Channel(interest)) => endpoint.waiters(interest),
+    let list = match (arena.get_mut(object).ok()?, event) {
         (Object::AddressSpace(space), Event::Page) => {
-            return Some(use_waiters(space.lock().waiters()));
+            return Some(use_list(space.lock().waiters()));
         }
-        (Object::AddressSpace(space), Event::Word) => {
-            return Some(use_waiters(space.lock().word_waiters_mut()));
-        }
-        (Object::Memory(memory), Event::Word) => &mut memory.word_waiters,
         (Object::Process(process), Event::Process) => {
             let [process] = process.as_mut();
             &mut process.waiters
@@ -296,14 +361,35 @@ pub(super) fn with_waiters<R>(
         }
         _ => return None,
     };
+    Some(use_list(list))
+}
+
+/// The `ThreadSet` of channel or word waiters at `object`. `None` if the object is gone.
+pub(super) fn with_waiters<R>(
+    arena: &mut ObjectArena,
+    (object, event): (ObjectId, Event),
+    use_waiters: impl FnOnce(&mut ThreadSet) -> R,
+) -> Option<R> {
+    let waiters = match (arena.get_mut(object).ok()?, event) {
+        (Object::Channel(endpoint), Event::Channel(interest)) => endpoint.waiters(interest),
+        (Object::AddressSpace(space), Event::Word) => {
+            return Some(use_waiters(space.lock().word_waiters_mut()));
+        }
+        (Object::Memory(memory), Event::Word) => &mut memory.word_waiters,
+        _ => return None,
+    };
     Some(use_waiters(waiters))
 }
 
 /// Wakes the threads that wait for `event` at `object`. Each registers again if it
 /// has to go on.
 pub(super) fn wake(arena: &mut ObjectArena, (object, event): (ObjectId, Event)) {
-    if let Some(waiters) = with_waiters(arena, (object, event), core::mem::take) {
-        scheduler::wake(waiters);
+    if matches!(event, Event::Channel(_) | Event::Word) {
+        if let Some(waiters) = with_waiters(arena, (object, event), core::mem::take) {
+            scheduler::wake(waiters);
+        }
+    } else {
+        with_wait_list(arena, (object, event), WaitList::wake_all);
     }
 }
 
