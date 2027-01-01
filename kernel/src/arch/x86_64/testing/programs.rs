@@ -62,6 +62,25 @@ core::arch::global_asm!(
     "mov eax, {exit}",
     "int 0x80",
     "ud2",
+    ".if {smp_stress}",
+    // smp_barrier(record, result): publish the CPU's TSS selector, arrive,
+    // and wait for all four threads before returning the seeded result.
+    ".global axiom_user_smp_barrier",
+    "axiom_user_smp_barrier:",
+    "xor eax, eax",
+    "str ax",
+    "mov [rdi], rax",
+    "and rdi, -4096",
+    "lock inc qword ptr [rdi]",
+    ".Lsmp_barrier:",
+    "pause",
+    "cmp qword ptr [rdi], 4",
+    "jne .Lsmp_barrier",
+    "mov rdi, rsi",
+    "mov eax, {thread_exit}",
+    "int 0x80",
+    "ud2",
+    ".endif",
     ".if {smp_fixture}",
     // smp_hold(page, sleep_ticks, cookie): publish the TSS selector and keep
     // vector and TLS state while waiting for the kernel to set word 0.
@@ -861,6 +880,7 @@ core::arch::global_asm!(
     set_pointer = const THREAD_SET_POINTER,
     vector_fixture = const cfg!(feature = "test-fpu-preempt") as u8,
     smp_fixture = const cfg!(feature = "test-smp") as u8,
+    smp_stress = const cfg!(feature = "test-smp-stress") as u8,
     smp_unmap_fixture = const cfg!(feature = "test-smp-unmap") as u8,
     delegate_smp_fixture = const cfg!(feature = "test-delegate-smp") as u8,
     busy_fixture = const cfg!(feature = "test-shm") as u8,
@@ -880,6 +900,8 @@ unsafe extern "C" {
     static axiom_user_end: u8;
     static axiom_user_hello: u8;
     static axiom_user_probe: u8;
+    #[cfg(feature = "test-smp-stress")]
+    static axiom_user_smp_barrier: u8;
     static axiom_user_spin: u8;
     #[cfg(feature = "test-smp")]
     static axiom_user_smp_hold: u8;
@@ -1007,6 +1029,8 @@ pub(crate) enum Program {
     Hello,
     /// `probe(number, a0, a1, a2)`: one syscall, exits with its status.
     Probe,
+    #[cfg(feature = "test-smp-stress")]
+    SmpBarrier,
     /// `spin(iterations)`: loops in ring 3, exits 0.
     Spin,
     #[cfg(feature = "test-smp")]
@@ -1104,6 +1128,8 @@ pub(crate) fn offset(program: Program) -> u64 {
     let symbol = match program {
         Program::Hello => &raw const axiom_user_hello,
         Program::Probe => &raw const axiom_user_probe,
+        #[cfg(feature = "test-smp-stress")]
+        Program::SmpBarrier => &raw const axiom_user_smp_barrier,
         Program::Spin => &raw const axiom_user_spin,
         #[cfg(feature = "test-smp")]
         Program::SmpHold => &raw const axiom_user_smp_hold,

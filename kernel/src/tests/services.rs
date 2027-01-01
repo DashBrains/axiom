@@ -801,7 +801,7 @@ fn wc_unknown(c: &mut Checks, boot: &objects::BootHandles, outcome: UnknownCount
             (true, true, ObjectKind::File as u32),
         );
     server.close(files[0]).expect("close file");
-    match outcome {
+    let peer_end = match outcome {
         UnknownCount::Replied => {
             server
                 .send_native(
@@ -810,16 +810,21 @@ fn wc_unknown(c: &mut Checks, boot: &objects::BootHandles, outcome: UnknownCount
                     &[],
                 )
                 .expect("answer unknown");
-            c.check("wc does not send another count after an unknown outcome")
-                .equals(
-                    server.wait_native(channel, 500),
-                    Err(AxiomError::PeerClosed),
-                );
+            Some(server.wait_native(channel, 500))
         }
-        UnknownCount::ServiceEnded => drop(server),
+        UnknownCount::ServiceEnded => {
+            drop(server);
+            None
+        }
+    };
+    // Wait for wc to finish printing before publishing any test output.
+    let status = parent.wait(wc);
+    if let Some(peer_end) = peer_end {
+        c.check("wc does not send another count after an unknown outcome")
+            .equals(peer_end, Err(AxiomError::PeerClosed));
     }
     c.check("wc reports the unknown count as a failure")
-        .equals(parent.wait(wc), Ok(abi::process::ExitStatus::Exited(1)));
+        .equals(status, Ok(abi::process::ExitStatus::Exited(1)));
     parent.close(wc).expect("close wc");
 }
 

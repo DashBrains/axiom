@@ -46,6 +46,74 @@ and 10,425 to 10,598 (+173) for an empty native process.
 
 Handle-table accounting is unstarted.
 
+## M39 several CPUs, step 6d
+
+Complete. The x86-64 serial suite defaults to four CPUs. Fixtures that
+depend on an exact topology select it explicitly. The executor gives
+ready user threads and the reaper a turn even when every round wakes it.
+
+- `kernel/src/scheduler/` gives user and reaper work a turn after an
+  executor wake. The four-CPU cases cover a secondary waking the
+  executor each round, sleeps without fixed CPU placement, and one
+  serial interrupt waking two secondary readers with their timers
+  masked.
+- `kernel/src/tests/` checks the actual phase of a mapping change,
+  thread stop, service request, page arrival, or wait-set close before
+  observing its effects. The x86-64 test hooks use the CPU and thread
+  that own the action.
+- `kernel/src/tests/smp_stress.rs` runs four unplaced processes on QEMU's
+  `-cpu max`. A thread from each process records its CPU and meets the
+  other three at a barrier in each of 96 rounds. The case requires that
+  several CPUs ran the threads. It batches the ring transfers, checks
+  every appended file record, and compares resource counts. The kernel
+  prints seed `0x49b67d123df5ee91`.
+- `futex`, `timers`, and `udev-set` use a second boot with four CPUs and
+  the real clock for their user programs. The futex test waits for the
+  first worker to park before it starts the second worker's turns.
+  The scheduler's wait-set test query uses the same wake and deadline
+  checks as scheduling.
+- `tools/test-serial.sh` sets the default topology and balances the three
+  CI shards using the actual boot count and estimated case duration.
+  `tools/ci.sh` runs the one-CPU smoke cases in the last shard in both profiles.
+  The README, development guide, ADR 0062,
+  and invariants record the checks and the 15-minute shard budget. The
+  change uses the existing workspace dependencies.
+
+Checks
+
+- `tools/ci.sh checks` passed formatting, layout, ShellCheck, dependency
+  policy, per-case and combined Clippy, ARM64 Clippy, host tests,
+  release-image checks, and notices.
+- `tools/ci.sh qemu N/3` and `tools/ci.sh qemu-release N/3` passed all
+  three shards with `AXIOM_CPUS` unset. Each profile ran 96 x86-64 cases
+  and three ARM64 cases on QEMU 11.1.2. The longest measured local shard
+  took 7 minutes 52 seconds.
+- The `AXIOM_CPUS=1` timing runs covered the same cases in both profiles.
+  Local case totals, including fixed topologies and ARM64, were
+  1,214 seconds in debug and 1,066 seconds in release
+  with the one-CPU request, and 1,378 and 1,269 seconds
+  with the four-CPU default.
+- Fifteen debug cases passed 20 runs each with four requested CPUs.
+  Half the runs used eight host CPU load processes.
+- QEMU 8.2.2 passed `smp smp-ipc smp-stress threads futex waitset timers udev-driver`.
+  Deliberate faults in a scratch copy were detected by `smp-stress`,
+  `smp`, and `smp-ipc`.
+
+The follow-up also passed `tools/ci.sh checks` and
+`tools/test-serial.sh [--release] smp-stress timers futex udev-set waitset fpu-preempt`
+on QEMU 11.1.2. The same commands for `smp-stress timers futex udev-set`
+passed on QEMU 8.2.2. With four CPUs online, a scheduler that ran user threads
+only on CPU 0 failed the CPU observation. Starting the barrier workers
+one at a time and waiting for each to exit failed the watchdog.
+`AXIOM_CPUS=1 tools/test-serial.sh --release boot sched threads` passed in
+24.2 seconds on QEMU 11.1.2 and 24.1 seconds on QEMU 8.2.2.
+Each four-CPU boot of `smp-stress timers futex udev-set` passed ten
+consecutive repeats per QEMU version and build profile, for 160 boots.
+Every stress boot recorded all four CPUs.
+
+The hosted QEMU jobs still need a run of this change. The KVM follow-up
+has not started.
+
 ## M44 step 1. Performance smoke harness
 
 Complete. `tools/bench-performance.sh` boots release Axiom and pinned Alpine

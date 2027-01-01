@@ -35,8 +35,6 @@ pub(super) fn call(caller: ObjectId, args: [u64; 3]) -> Result<u64, CallError> {
     let deadline = tick_of_deadline(deadline);
     let handle = user_handle(raw)?;
     let (thread, reply) = begin(caller, handle, (pointer, deadline))?;
-    #[cfg(any(feature = "test-ipc", feature = "test-netd", feature = "test-services"))]
-    crate::tests::after_call_commit(caller, thread);
     finish_call(caller, thread, (deadline, &reply))
 }
 
@@ -311,6 +309,8 @@ fn request_round(
         },
     );
     wake_moves(round, caller, input.requests);
+    #[cfg(any(feature = "test-ipc", feature = "test-netd", feature = "test-services"))]
+    crate::tests::after_call_commit(round.arena, caller, thread);
     Ok(thread)
 }
 

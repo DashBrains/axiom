@@ -7,7 +7,7 @@ use cpu_state::CpuIndex;
 
 use super::checks::Checks;
 use super::hooks::{resources, turns_until, warm_up};
-use super::smp_fixture::{Placement, cpu, mask_timer};
+use super::smp_fixture::{Placement, cpu, mask_timer, spin_until, wake_executor_from_peer};
 use crate::arch::FaultClass;
 use crate::arch::paging::UserAddress;
 use crate::arch::testing::{
@@ -19,6 +19,7 @@ use crate::memory::{self, Pages};
 use crate::objects::{self, ProcessState};
 use crate::process::usermode::{CODE_BASE, UserContext};
 use crate::process::{self, UserReturn};
+use crate::scheduler::task::{Executor, Task, TaskContext};
 use crate::scheduler::{self, Block, ThreadState, clock};
 
 const PAGE: u64 = user::WINDOW_START + 0x60_0000;
@@ -26,12 +27,13 @@ const END: u64 = 0;
 const SELECTOR: u64 = 8;
 const ROUNDS: u64 = 16;
 const MXCSR: u64 = 24;
+const FAR_SLEEP: u64 = 100_000;
 
 struct Held {
     context: UserContext,
     root: u64,
     slot: usize,
-    placement: Placement,
+    placement: Option<Placement>,
 }
 
 enum Run {
@@ -41,7 +43,7 @@ enum Run {
 }
 
 impl Held {
-    fn start(cpu: CpuIndex, cookie: u64, run: Run) -> Self {
+    fn start(cpu: Option<CpuIndex>, cookie: u64, run: Run) -> Self {
         let mut context = UserContext::new().expect("a process");
         let slot = context.slot().expect("its thread slot");
         let root = context.root().expect("its root");
@@ -49,13 +51,13 @@ impl Held {
         let (end, sleep) = match run {
             Run::Spin => (0_u64, 0),
             Run::Exit => (1, 0),
-            Run::Sleep => (0, 100_000),
+            Run::Sleep => (0, FAR_SLEEP),
         };
         page.write(END, &end.to_le_bytes()).expect("end");
         let mxcsr = 0x1f80_u32 | (1 + u32::try_from(cookie % 3).expect("rounding mode")) << 13;
         page.write(MXCSR, &mxcsr.to_le_bytes()).expect("MXCSR");
         context.map(PAGE, page).expect("map controls");
-        let placement = Placement::new(slot, cpu);
+        let placement = cpu.map(|cpu| Placement::new(slot, cpu));
         context
             .set_version(abi::version::CURRENT)
             .expect("current ABI");
@@ -83,7 +85,7 @@ impl Held {
         u64::from_le_bytes(bytes)
     }
 
-    fn finish(&self) {
+    fn release(&self) {
         memory::write_user(
             UserAddress {
                 root: self.root,
@@ -92,6 +94,10 @@ impl Held {
             &1_u64.to_le_bytes(),
         )
         .expect("release the program");
+    }
+
+    fn finish(&self) {
+        self.release();
         assert_eq!(self.context.wait(), Ok(UserReturn::Exited(0)));
     }
 
@@ -115,12 +121,13 @@ impl Held {
 }
 
 fn all_cpus(checks: &mut Checks) {
-    let [one, two, three] = [1, 2, 3].map(|index| Held::start(cpu(index), index as u64, Run::Spin));
+    let [one, two, three] =
+        [1, 2, 3].map(|index| Held::start(Some(cpu(index)), index as u64, Run::Spin));
     let peers = [&one, &two, &three];
     assert!(turns_until(|| peers
         .iter()
         .all(|peer| peer.word(SELECTOR) != 0)));
-    let boot = Held::start(CpuIndex::BOOT, 4, Run::Exit);
+    let boot = Held::start(Some(CpuIndex::BOOT), 4, Run::Exit);
     assert!(turns_until(|| matches!(
         scheduler::state(boot.slot),
         ThreadState::Stopped(_)
@@ -144,7 +151,7 @@ fn all_cpus(checks: &mut Checks) {
 }
 
 fn lone_thread(checks: &mut Checks) {
-    let program = Held::start(cpu(1), 5, Run::Spin);
+    let program = Held::start(Some(cpu(1)), 5, Run::Spin);
     assert!(turns_until(|| program.word(ROUNDS) != 0));
     let (round, switches, tick) = (
         program.word(ROUNDS),
@@ -176,12 +183,13 @@ fn parked(program: &Held, after: u64) -> u64 {
 }
 
 fn migrate(checks: &mut Checks) {
-    let program = Held::start(cpu(1), 6, Run::Sleep);
+    let program = Held::start(Some(cpu(1)), 6, Run::Sleep);
+    let placement = program.placement.as_ref().expect("placed program");
     let mut deadline = parked(&program, 0);
     for round in 1..=32 {
         let next = if round % 2 == 1 { cpu(2) } else { cpu(1) };
         let before = program.word(SELECTOR);
-        program.placement.set(next);
+        placement.set(next);
         if round == 32 {
             memory::write_user(
                 UserAddress {
@@ -211,7 +219,7 @@ fn remote_end(checks: &mut Checks) {
     mask_timer(target);
 
     let running = || {
-        let program = Held::start(target, 7, Run::Spin);
+        let program = Held::start(Some(target), 7, Run::Spin);
         assert!(turns_until(|| program.word(ROUNDS) != 0));
         assert_eq!(scheduler::ticks_charged(program.slot), 0);
         program
@@ -242,12 +250,71 @@ fn remote_end(checks: &mut Checks) {
     checks.pass("a sibling exit, a fault and a kill each nudge a remote spinner off the CPU");
 }
 
+fn unplaced_deadlines(checks: &mut Checks) {
+    clock::with_ticks_paused(|| {
+        let programs = [8, 9, 10, 11, 12, 13].map(|cookie| Held::start(None, cookie, Run::Sleep));
+        let mut latest = 0;
+        for program in &programs {
+            latest = latest.max(parked(program, 0));
+            program.release();
+        }
+
+        spin_until(|| (1..=3).all(|index| scheduler::idle_mask().contains(cpu(index))));
+        clock::advance_to(latest);
+        // The boot CPU stays in the test. Only ticks on idle secondaries can
+        // start the first waiter after the deadline.
+        spin_until(|| {
+            programs
+                .iter()
+                .all(|program| matches!(scheduler::state(program.slot), ThreadState::Stopped(_)))
+        });
+        for program in &programs {
+            assert_eq!(program.context.wait(), Ok(UserReturn::Exited(0)));
+        }
+    });
+    checks.pass("six unplaced threads finish when idle secondaries observe their deadlines");
+}
+
+fn executor_wakes(checks: &mut Checks) {
+    struct WakeEveryRound;
+
+    impl Task for WakeEveryRound {
+        fn poll(&mut self, _: &mut TaskContext) -> bool {
+            wake_executor_from_peer();
+            false
+        }
+    }
+
+    testing::with_timer_stopped(|| {
+        let remote = Held::start(Some(cpu(2)), 14, Run::Exit);
+        spin_until(scheduler::has_stopped_thread);
+        let boot = Held::start(Some(CpuIndex::BOOT), 15, Run::Exit);
+        assert_eq!(scheduler::switch_ins(boot.slot), 0);
+
+        let mut task = WakeEveryRound;
+        let mut executor = Executor::<1>::new();
+        executor.spawn(&mut task).expect("spawn wake producer");
+        let mut rounds = 0;
+        executor.run_until(|| {
+            rounds += 1;
+            rounds == 3
+        });
+        assert_eq!(scheduler::state(remote.slot), ThreadState::Free);
+        assert!(scheduler::switch_ins(boot.slot) > 0);
+        assert_eq!(remote.context.wait(), Ok(UserReturn::Exited(0)));
+        assert_eq!(boot.context.wait(), Ok(UserReturn::Exited(0)));
+    });
+    checks.pass("repeated executor wakes allow boot CPU user threads and reaping");
+}
+
 pub(super) fn run() {
     warm_up();
     let baseline = resources();
     let mut checks = Checks::new("smp");
     all_cpus(&mut checks);
     lone_thread(&mut checks);
+    unplaced_deadlines(&mut checks);
+    executor_wakes(&mut checks);
     clock::with_ticks_paused(|| migrate(&mut checks));
     remote_end(&mut checks);
     checks

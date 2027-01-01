@@ -69,6 +69,7 @@ pub(in crate::tests) fn run() {
     assert!(disks.modern.settles_as(DeviceState::Free), "it ends");
     let baseline = resources();
     let kept = (arch::bound_vectors(), mapped_pages());
+    let programs_only = crate::tests::four_cpu_wait_boot();
 
     for (name, group) in [
         (
@@ -91,8 +92,13 @@ pub(in crate::tests) fn run() {
         ("nor do ends beside a wait", set_ends::beside),
         ("nor do an entry and a wait together", set_rows::exclusion),
         ("nor do refused entries", set_rows::refusals),
-        ("nor does the program", program),
-    ] {
+    ]
+    .into_iter()
+    .filter(|_| !programs_only)
+    .chain([(
+        "nor does the program",
+        program as fn(&mut Checks, &mut Disk),
+    )]) {
         group(&mut c, &mut disk);
         settled(&mut c, disks, &baseline, name);
         c.check("and every vector is back, and no page of a device was mapped again")

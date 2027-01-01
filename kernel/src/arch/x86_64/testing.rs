@@ -99,6 +99,7 @@ pub(crate) fn serial_interrupt() {
 
 /// Runs `work` without timer interrupts. The one before it can be pending no more.
 #[cfg(any(
+    feature = "test-smp",
     feature = "test-smp-files",
     feature = "test-smp-ipc",
     feature = "test-udev-negative",
@@ -288,9 +289,12 @@ pub(crate) fn serial_loopback(byte: u8) {
 pub(crate) use super::serial::testing as serial_test;
 
 #[cfg(any(
-    feature = "test-tickets-stop",
     feature = "test-delegate-smp",
-    feature = "test-linux-stop"
+    feature = "test-futex",
+    feature = "test-linux-stop",
+    feature = "test-tickets-stop",
+    feature = "test-timers",
+    feature = "test-udev-set"
 ))]
 pub(crate) fn cpu_is_up(cpu: cpu_state::CpuIndex) -> bool {
     super::cpu_start::test_cpu_is_up(cpu)

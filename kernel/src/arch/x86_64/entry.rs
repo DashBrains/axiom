@@ -358,12 +358,12 @@ pub(super) fn syscall_stub_address(cpu: CpuIndex) -> u64 {
     stub as usize as u64
 }
 
-/// Whether `ip` is directly behind the test NMI injected at the start of CPU 0's
+/// Whether `ip` is directly behind the test NMI at the start of this CPU's
 /// `syscall` stub.
 #[cfg(feature = "test-exceptions")]
-pub(super) fn is_in_boot_syscall_stub(ip: u64) -> bool {
-    let stub = syscall_stub_address(CpuIndex::BOOT);
-    // `int 2` is two bytes (`cd 02`) at offset 0 of `syscall_stub::<0>`.
+pub(super) fn is_in_syscall_stub(ip: u64) -> bool {
+    let stub = syscall_stub_address(gdt::cpu_index());
+    // `int 2` is two bytes (`cd 02`) at offset 0 of each stub.
     ip == stub + 2
 }
 

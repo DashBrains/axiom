@@ -1340,7 +1340,9 @@ rules.
   not running, so every round-robin cycle of the boot CPU reaches it: it waits at most one
   tick per ready user thread, which is 320 ms beside 32 busy ones. It runs user
   threads only from its idle step and kernel waits. The reaper runs after user
-  threads in the idle step and in waits for a process or the reaper. A kernel
+  threads in the idle step and in waits for a process or the reaper. When an
+  executor wake ends the idle step, the kernel thread gives ready user threads
+  and the reaper one turn before polling the executor again. A kernel
   wait for the disk, console, or a peer gives user threads and devices a turn.
   It also advances reaper steps that can finish without the disk, unless the
   reaper already owns the outer call. Device withdrawal polls pending tickets

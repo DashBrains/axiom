@@ -274,11 +274,12 @@ pub(crate) unsafe fn switch_root(cpu: CpuIndex, root: u64) {
     #[cfg(feature = "linux-cost-hooks")]
     crate::tests::linux_cost::root(root);
 
+    let target = RootOn { cpu, root };
     #[cfg(feature = "test-smp-unmap")]
     let at = |step| {
-        crate::tests::smp_unmap::at_root(step, current.start_address().as_u64(), root);
+        crate::tests::smp_unmap::at_root(target, step, current.start_address().as_u64());
     };
-    ROOTS.load_root(RootOn { cpu, root }, || {
+    ROOTS.load_root(target, || {
         #[cfg(feature = "test-smp-unmap")]
         at(RootStep::Loading);
         #[cfg(feature = "test-udev-negative")]
@@ -299,7 +300,7 @@ pub(crate) fn is_published(root: u64) -> bool {
     ROOTS.is_used(root)
 }
 
-#[cfg(feature = "test-cpu-start")]
-pub(in crate::arch::x86_64) fn can_use(cpu: CpuIndex, root: u64) -> bool {
+#[cfg(any(feature = "test-cpu-start", feature = "test-smp-unmap"))]
+pub(crate) fn can_use(cpu: CpuIndex, root: u64) -> bool {
     ROOTS.can_use(RootOn { cpu, root })
 }

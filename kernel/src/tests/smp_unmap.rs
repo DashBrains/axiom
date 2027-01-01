@@ -1,6 +1,5 @@
 //! `test-smp-unmap` (interactive): what another CPU could meet while page tables and
-//! user memory change (ADR 0062). One CPU runs, and a hook does at a chosen point what
-//! another one would do.
+//! user memory change (ADR 0062). Hooks choose when another CPU's action takes effect.
 //!
 //! The harness boots the image once for each step and sends its number. The first step
 //! has all checks that end well:
@@ -125,8 +124,12 @@ pub(crate) enum RootStep {
     Published,
 }
 
-/// Called between the steps of a load of the root `to`, with interrupts off.
-pub(crate) fn at_root(step: RootStep, from: u64, to: u64) {
+/// Called between the steps of a root load, with interrupts off.
+pub(crate) fn at_root(
+    cpu_state::RootOn { cpu, root: to }: cpu_state::RootOn,
+    step: RootStep,
+    from: u64,
+) {
     if confirmation::active() {
         confirmation::at_root(step);
         return;
@@ -137,8 +140,8 @@ pub(crate) fn at_root(step: RootStep, from: u64, to: u64) {
         RootStep::Published => (to, false),
     };
     let is_right = paging::active_root() == uses
-        && paging::is_published(to)
-        && paging::is_published(from) == old_counts;
+        && paging::is_published_on(cpu, to)
+        && paging::is_published_on(cpu, from) == old_counts;
     if !is_right {
         WRONG_STEPS.fetch_add(1, Ordering::Relaxed);
     }
