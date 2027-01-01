@@ -103,6 +103,9 @@ pub(super) fn read(
     })?;
     let destination = UserBuffer::<Write>::new(pointer, length)?;
 
+    #[cfg(feature = "test-delegate-end")]
+    crate::tests::hooks::pause_read();
+
     complete(caller, |round| {
         check_console(round, handle, Rights::READ)?;
         let output = round.memory.check(round.arena, &destination)?;

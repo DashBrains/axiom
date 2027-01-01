@@ -423,14 +423,14 @@ close of a changed file.
 | Handles per table | 1,024 | ADR 0068 |
 | Shared object slots | 2,048 | ADR 0067 |
 | Ranges per address space | 1,024 | Temporary cap until jobs replace it; bounds linear scans and shifts in one kernel lock hold (G3, ADR 0067). |
-| Page tables in one address space | 515 | The root and private descendants count against the target, whoever maps. They remain charged until teardown ([ADR 0050](0050-exceptions-and-foreign-execution.md#limits-until-jobs-exist)). |
+| Page tables in one address space | Grantable frames and job charge | The root and private descendants count against the target, whoever maps. Exact preflight promises frames and charge before marking; large builds and postorder teardown run in bounded groups ([ADR 0050](0050-exceptions-and-foreign-execution.md#limits-until-jobs-exist)). |
 
 **One creator can use up everything**, and more easily than with `spawn`:
 
 - `process_create` needs no handle, and `spawn` needs an open program file. So every program can
   take all 32 places. Then `spawn` fails with `OutOfMemory` for all others.
-- With pages far apart in 31 targets it can take 31 times 515 page tables. This is more than the
-  1,024 frames that no object can take.
+- With pages far apart in targets, private page tables can consume all grantable frames above the
+  260-frame emergency reserve until job quotas enforce per-job limits.
 - Settled processes stay as long as a handle to them, also one in a queue. Together they can fill
   the arena's 2,048 slots.
 - With the flag, this can last until the machine restarts.

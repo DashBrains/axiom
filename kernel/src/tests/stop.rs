@@ -33,7 +33,7 @@ use abi::channel::{
 };
 use abi::conditions::Conditions;
 use abi::memory::{MapRequest, Permissions};
-use abi::process::PROCESS_RIGHTS;
+use abi::process::{Name, PROCESS_RIGHTS, ProcessCreated, ProcessRequest};
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, version};
 use alloc::format;
 use alloc::vec::Vec;
@@ -669,6 +669,34 @@ fn console_claims(c: &mut Checks) {
     );
     c.check("so does the request of a call that waits for its reply")
         .equals((before, console::is_input_claimed()), (true, false));
+    drop(p);
+
+    let (mut p, console) = reader();
+    p.duplicate(console, WRITE).expect("duplicate");
+    let request = ProcessRequest {
+        job: 0,
+        fault_port: 0,
+        version: version::CURRENT,
+        flags: 0,
+        name: Name::EMPTY,
+    };
+    p.write(PATH_A, &request.encode());
+    p.call(syscall::PROCESS_CREATE, [PATH_A, PATH_B, 0, 0, 0])
+        .expect("process_create");
+    let mut bytes = [0; ProcessCreated::SIZE];
+    p.read(PATH_B, &mut bytes);
+    let child = ProcessCreated::decode(&bytes).expect("process created");
+    let record = HandleTransfer::new(console, TransferOperation::Move, READ).encode();
+    p.write(PATH_A, &record);
+    let before = console::is_input_claimed();
+    let installed = p.call(
+        syscall::PROCESS_INSTALL,
+        [raw(child.process), PATH_A, 1, PATH_B, 0],
+    );
+    c.check("so does installing it in another process").equals(
+        (before, installed, console::is_input_claimed()),
+        (true, Ok(0), false),
+    );
 }
 
 /// A frame to the peer, which sends one that starts with `E` back, and ends

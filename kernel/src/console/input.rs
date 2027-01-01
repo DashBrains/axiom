@@ -21,15 +21,16 @@ static TAIL: AtomicUsize = AtomicUsize::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// How many processes have claimed the input. Whoever holds this lock is the consumer.
-/// The number changes only while `OBJECTS` is held too, because the claim belongs to a
-/// process.
+/// Each process's claim lives under its process lock, so the count changes only while
+/// that lock is held.
 static CLAIMS: Lock<usize> = Lock::new(LockName::Input, 0);
 
-/// The claim of one process to the console input. Its drop gives the claim back.
+/// The claim of one process to the console input, owned under its process lock.
+/// Its drop gives the claim back.
 pub(crate) struct InputClaim(());
 
 impl InputClaim {
-    /// Takes the input away from the kernel's shell. The caller holds `OBJECTS`.
+    /// Takes the input away from the kernel's shell. The caller holds the process lock.
     pub(crate) fn new() -> Self {
         *CLAIMS.lock() += 1;
         Self(())

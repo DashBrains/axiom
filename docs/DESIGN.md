@@ -1066,8 +1066,10 @@ customization requires a kernel fork.
 
 ### Paging
 
-The kernel owns page tables, faults, and copy-on-write. Each x86-64 space
-can use up to 515 private page tables, including its root. Shared kernel
+The kernel owns page tables, faults, and copy-on-write. Each x86-64 space's
+private page tables, including its root, are bounded by grantable frames and
+job charge; map and protect count and promise needed tables before marking a
+range, and install large counts in bounded holds of at most 32 tables. Shared kernel
 tables have no charge against a space. An unmap keeps empty tables until
 teardown. Each teardown hold frees at most 32 tables and bounds how many
 empty entries can be examined between frees. A removal pass sends one confirmation
