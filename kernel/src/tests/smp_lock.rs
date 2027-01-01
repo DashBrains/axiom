@@ -81,6 +81,12 @@ pub(super) fn run() {
         b'd' => confirm_with_lock(),
         b'e' => confirm_without_interrupts(),
         b'f' => ticket_order(),
+        step @ b'g'..=b'j' => {
+            #[cfg(debug_assertions)]
+            wrong_instance_order(step);
+            #[cfg(not(debug_assertions))]
+            let _ = step;
+        }
         other => panic!("no step {other}"),
     }
     println!("test smp-lock: went on");
@@ -147,6 +153,61 @@ fn allowed() {
     knows_own_locks();
     #[cfg(debug_assertions)]
     knows_handlers();
+    #[cfg(debug_assertions)]
+    object_owners();
+}
+
+#[cfg(debug_assertions)]
+static PAIRS: [Lock<()>; 1024] = [const { Lock::new(LockName::Pair, ()) }; 1024];
+#[cfg(debug_assertions)]
+static SET: Lock<()> = Lock::new(LockName::Set, ());
+
+#[cfg(debug_assertions)]
+fn object_owners() {
+    static PROCESS: Lock<()> = Lock::new(LockName::Process, ());
+    static SPACE: Lock<()> = Lock::new(LockName::Space, ());
+    let mut held = alloc::vec::Vec::with_capacity(PAIRS.len());
+    let last = PAIRS.last().expect("a pair instance");
+    objects::with_objects(|_, _| {
+        let _process = PROCESS.lock();
+        let _space = SPACE.lock();
+        for pair in PAIRS.iter().rev() {
+            held.push(pair.lock());
+        }
+        drop(held.swap_remove(0));
+        assert!(!last.is_held_here());
+        drop(last.lock());
+        drop(SET.lock());
+        held.clear();
+    });
+    drop(last.lock());
+    println!("smp-lock: 1024 distinct owners under OBJECTS, released out of order ok");
+}
+
+#[cfg(debug_assertions)]
+fn wrong_instance_order(step: u8) {
+    let [first, second, ..] = &PAIRS;
+    match step {
+        b'g' => {
+            let _first = first.lock();
+            drop(second.lock());
+        }
+        b'h' => objects::with_objects(|_, _| {
+            let _pair = first.lock();
+            // With a missing checker entry, try_lock returns None and the
+            // host can see the failed check without waiting for a timeout.
+            drop(first.try_lock());
+        }),
+        b'i' => objects::with_objects(|_, _| {
+            let _set = SET.lock();
+            drop(first.lock());
+        }),
+        b'j' => {
+            let held = objects::with_objects(|_, _| (first.lock(), second.lock()));
+            drop(held);
+        }
+        _ => unreachable!("the fixture selects an instance check"),
+    }
 }
 
 /// Frees an armed action. The heap comes before the lock of the hook.

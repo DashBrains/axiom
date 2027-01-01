@@ -252,7 +252,7 @@ fn request_round(
     let Some((prefix, _)) = payload.as_mut_slice().split_first_chunk_mut::<2>() else {
         panic!("validated call request lacks its ID");
     };
-    let mut owner = reserve_reply(caller, input, (route, *prefix))?;
+    let mut owner = reserve_reply(input, (route, *prefix))?;
     let [call] = owner.as_mut();
     round.arena.retain(end).map_err(arena_error)?;
     if let Err(error) = retain_copies(round.arena, input.requests, carried) {
@@ -322,13 +322,12 @@ fn request_round(
 
 #[inline(never)]
 fn reserve_reply(
-    caller: ObjectId,
     input: &Input<'_>,
     (route, original): (Route, [u8; 2]),
 ) -> Result<Box<[Call; 1]>, AxiomError> {
     calls::allocate_one(Call {
-        caller,
         handle: input.handle,
+        revoked: false,
         end: route.sender,
         peer: route.peer,
         deadline: input.deadline,
@@ -352,7 +351,7 @@ fn reply_round(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Res
         Phase::Waiting => {}
         Phase::Delivered => panic!("delivered call waited for a reply"),
     }
-    if !call.handle_live(round.handles) || !call.peer_open(round.arena) || call.expired() {
+    if call.revoked || !call.peer_open(round.arena) || call.expired() {
         return Err(AxiomError::OutcomeUnknown.into());
     }
 

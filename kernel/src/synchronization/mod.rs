@@ -71,8 +71,8 @@ impl<T> Lock<T> {
         }
     }
 
-    /// Waits until this CPU has the lock. The caller holds only locks with a
-    /// lower rank, and it releases the lock before it gives up the CPU. It is in no
+    /// Waits until this CPU has the lock. The caller follows A6 and releases
+    /// the lock before it gives up the CPU. It is in no
     /// interrupt handler, except for the lock of an interrupt source, which it takes
     /// with interrupts off.
     #[cfg_attr(debug_assertions, track_caller)]
@@ -98,8 +98,7 @@ impl<T> Lock<T> {
         })
     }
 
-    /// Whether this CPU holds the lock, or another one with its name. Only a debug
-    /// build knows.
+    /// Whether this CPU holds this instance. Only a debug build knows.
     #[cfg(all(
         debug_assertions,
         any(feature = "user-page-hooks", feature = "device-hooks")
@@ -111,9 +110,9 @@ impl<T> Lock<T> {
 
 /// Access to the value of a [`Lock`], until it is dropped.
 pub(crate) struct LockGuard<'a, T> {
+    /// Clear the checker state before another CPU can acquire the ticket.
+    _held: checker::Held<'a>,
     value: TicketGuard<'a, T>,
-    /// Dropped after the lock is released.
-    _held: checker::Held,
     /// The CPU that took the lock releases it, so a guard is not `Send`.
     _stays_here: PhantomData<*const ()>,
 }

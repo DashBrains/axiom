@@ -1,5 +1,28 @@
 # Axiom status
 
+## M44 object locks, step 2a. Lock instances and call revocation
+
+Complete. The debug checker identifies each held lock by its instance
+and counts owners by class. Under `OBJECTS`, it permits same-class
+owners, rejects recursion and rank inversions, and supports release out
+of order. No production lock uses the new classes yet.
+
+Native calls carry a revocation bit set when their exact handle is
+removed under `OBJECTS`. Reply admission uses that bit. The test uses
+both reply orders and reuses a moved reader's handle slot before reply.
+The change adds no dependency.
+
+With port 50331, the command
+`/bin/bash tools/test-serial.sh msg msg-negative msg-call ipc smp smp-ipc smp-holds smp-lock stop delegate-end tickets-stop waitset limits jobs-root linux-stop`
+passed all 15 cases and 34 boots with debug info enabled. The same
+cases passed with `--release`.
+`/bin/bash tools/test-serial.sh delegate-spawn linux-applets exceptions`
+passed 12 additional debug boots. `/bin/bash tools/ci.sh checks` exited 0.
+The matched one-vCPU echo dropped from 20,822 to 20,723 guest
+instructions, with 17 `OBJECTS` acquisitions in each build. Both
+deliberate faults failed their intended checks.
+The process table step is unstarted.
+
 ## M44 object locks, step 1. Caller identity
 
 Complete. The scheduler publishes one caller record before a user slot

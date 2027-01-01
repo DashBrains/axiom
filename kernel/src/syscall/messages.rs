@@ -224,7 +224,7 @@ fn send_round(
                 let call = calls::get(round.arena, thread);
                 if call.expired_at(calls::arrival_ticks())
                     || !call.peer_open(round.arena)
-                    || !call_handle_live(round, call, caller)
+                    || call.revoked
                     || payload.len() > call.payload.as_slice().len()
                     || carried.len() > call.capacity
                 {
@@ -335,23 +335,6 @@ fn send_round(
 enum ReplyRoute {
     Deliver { id: u16, thread: ObjectId },
     Discard { id: u16, thread: Option<ObjectId> },
-}
-
-fn call_handle_live(round: &Round<'_>, call: &calls::Call, sender: ObjectId) -> bool {
-    let handles = if call.caller == sender {
-        &*round.handles
-    } else {
-        let Ok(process) = round
-            .arena
-            .get(call.caller)
-            .map_err(arena_error)
-            .and_then(Object::as_process)
-        else {
-            return false;
-        };
-        &process.handles
-    };
-    call.handle_live(handles)
 }
 
 fn drop_entry(arena: &mut ObjectArena, end: ObjectId, id: u16) {

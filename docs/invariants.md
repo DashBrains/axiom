@@ -213,14 +213,17 @@ cited below.
   call does (U8). So does the end of a process whose return the CPU has refused.
   Both record and print the fault with interrupts enabled, and mask them before
   stopping or returning. The fault diagnostic goes to the console ring.
-- **A6 — Lock order.** A CPU takes a lock only if its rank is higher than the ranks of
-  all locks that it holds, so it holds at most one of each rank
-  ([ADR 0062](adr/0062-several-cpus.md#lock-order)).
+- **A6 — Lock order.** A CPU takes locks in increasing rank order.
+  Under `OBJECTS` it may take distinct process, space, pair or set locks
+  of the same class in any order. It may also release those instances in
+  any order. It releases all but one instance of each class before it
+  releases `OBJECTS` ([ADR 0062](adr/0062-several-cpus.md#lock-order)).
 
   | Rank | Lock |
   | --- | --- |
   | 1 | `RUNNING` of the boot services, because `services::reap` polls the service under it |
   | 2 | `OBJECTS`, the kernel lock: the object arena, the kernel handle table, and the root job ledger |
+  | 2.1–2.4 | Process, space, pair and set, in that order. These ranks are reserved for the object owners. |
   | 3 | `PCI`: the device registry and configuration space |
   | 4 | `NET`: the network driver |
   | 5 | `MEMORY` |
@@ -234,10 +237,11 @@ cited below.
     without a rank does not compile. `clippy.toml` refuses the lock types of `spin` in the
     rest of the kernel, and CI denies the warning. If the kernel turns on another lock type
     of `spin`, add it there.
-  - In a debug build a checker keeps the locks that this CPU holds. A lock out of order is
-    a panic that names both. A CPU that asks again for a lock that it holds gets this panic
-    too, and not an endless wait. A release build holds none of it. The panic path takes no
-    lock (A5), so it never reaches the checker. Checked by the `smp-lock` case.
+  - The debug checker records each instance's holder and counts the held
+    locks of each class on that CPU. An inverted acquisition or an attempt
+    to take an instance twice panics and names both locks. The panic path
+    takes no lock (A5). The `smp-lock` case holds 1,024 instances and checks
+    release out of order, recursion, and rank violations.
   - A round of a system call (U7) holds `OBJECTS` and takes `MEMORY`, the input lock, or `NET`
     for one step at a time. It prints nothing (C7). A change of a mapping holds `OBJECTS` for
     its record and takes `MEMORY` for its page tables (G4). Wakes and marks are set under
@@ -2051,6 +2055,11 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   matching entry at reply arrival, restores the caller's ID for delivery,
   and discards late, second, and unknown replies. The `msg-call` case
   exercises these rules.
+  - A call records the exact handle used to commit its request. The hold
+    that removes that handle marks its calls before unlocking. A duplicate
+    or a new generation in the same slot has its own identity. Replies
+    check the call's mark. A reply that already arrived stays deliverable.
+    When a caller ends, call cleanup precedes teardown of the table.
 
 ## Programs and user spawn
 
