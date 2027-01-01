@@ -64,6 +64,11 @@ names the kernel interface version the program was built for. The image packer
 and the loader read it with the same parser and refuse a version they do not
 serve. [Kernel ABI version](adr/0044-kernel-abi-version-and-entry-library.md)
 
+The x86-64 kernel keeps one root job ledger under the object lock. It tracks
+live and reserved object slots, boxed records, and the metadata and storage
+owned by address spaces and threads. The existing ABI and capacity checks
+remain in force. [Root job accounting](adr/0067-root-job-accounting.md)
+
 On x86-64, a pass that removes access asks the CPUs that have or are loading
 the target root to drop their translations. The caller reloads its own root if
 it still has the target loaded and another CPU removed any group. The range
@@ -541,7 +546,7 @@ areas, including directories that only appear when they gain code.
 
 | Area | Allowed directories |
 | --- | --- |
-| `kernel/` | `src/`, `handle-table/`, `object-arena/`, `wait-set/`, `cpu-state/`, `mapping-table/`, `message-queue/`, `fault-port/`, `cmos-rtc/`, `acpi-tables/`, `boot-handoff/`, `loader/` with `loader/core/` |
+| `kernel/` | `src/`, `handle-table/`, `job-accounting/`, `object-arena/`, `wait-set/`, `cpu-state/`, `mapping-table/`, `message-queue/`, `fault-port/`, `cmos-rtc/`, `acpi-tables/`, `boot-handoff/`, `loader/` with `loader/core/` |
 | `system/` | `supervisor/`, `process/`, `filesystem/`, `networking/`, `identity/`, `device-manager/`, `logging/`, `shell/`, `utilities/`, `linux/` for the Linux service |
 | `drivers/` | `storage/`, `network/`, `usb/`, `display/`, `virtio/` |
 | `runtime/` | `native/`, `targets/` for the target files of programs, `libc/`, `posix/` |

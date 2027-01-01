@@ -1,0 +1,304 @@
+//! Observe the root job's allocations under OBJECTS.
+
+use abi::AxiomError;
+use alloc::boxed::Box;
+use job_accounting::{Committed, JobStore, Request, Reserved, Totals, Usage};
+
+use super::{ObjectArena, with_objects};
+
+/// The sole job is installed with the boot arena. Its payer has one value.
+pub(super) struct Root(Totals);
+
+impl JobStore for Root {
+    type Id = ();
+
+    fn parent(&self, (): ()) -> Option<Option<()>> {
+        Some(None)
+    }
+
+    fn totals(&mut self, (): ()) -> Option<&mut Totals> {
+        Some(&mut self.0)
+    }
+}
+
+pub(crate) type Charge = Committed<()>;
+
+#[must_use = "prepare or cancel the charge"]
+pub(crate) struct Reservation(Reserved<(), 1>);
+
+impl Root {
+    pub(super) const fn new() -> Self {
+        Self(Totals::EMPTY)
+    }
+
+    pub(super) fn reserve(&mut self, bytes: usize) -> Reservation {
+        let request = Request::new((), Usage::memory(bytes));
+        Reservation(
+            request
+                .reserve(self)
+                .unwrap_or_else(|| panic!("bounded root usage overflowed")),
+        )
+    }
+
+    pub(super) fn commit(&mut self, reserved: Reservation) -> Charge {
+        let [charge] = reserved.0.commit(self);
+        charge
+    }
+
+    pub(super) fn cancel(&mut self, reserved: Reservation) {
+        reserved.0.cancel(self);
+    }
+
+    pub(super) fn give_back(&mut self, charge: Charge) {
+        charge.give_back(self);
+    }
+}
+
+impl Reservation {
+    /// Acquires backing outside OBJECTS. Only a failure retakes the lock.
+    pub(crate) fn prepare<T, E>(
+        self,
+        allocate: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Staged<T>, E> {
+        match allocate() {
+            Ok(value) => Ok(Staged {
+                value,
+                reserved: self,
+            }),
+            Err(error) => {
+                self.cancel();
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn cancel(self) {
+        with_objects(|arena, _| arena.job.cancel(self));
+    }
+}
+
+pub(crate) struct Charged<T> {
+    pub(crate) value: T,
+    pub(crate) charge: Charge,
+}
+
+pub(crate) struct Staged<T> {
+    pub(crate) value: T,
+    reserved: Reservation,
+}
+
+impl<T> Staged<T> {
+    pub(crate) fn commit(self, arena: &mut ObjectArena) -> Charged<T> {
+        Charged {
+            value: self.value,
+            charge: arena.job.commit(self.reserved),
+        }
+    }
+
+    pub(crate) fn cancel(self, free: impl FnOnce(T)) {
+        free(self.value);
+        self.reserved.cancel();
+    }
+}
+
+impl<T: Copy> Staged<T> {
+    /// Cancels after the caller frees the backing named by this copyable value.
+    pub(crate) fn cancel_in(self, arena: &mut ObjectArena) {
+        arena.job.cancel(self.reserved);
+    }
+}
+
+pub(crate) type Record<T> = Charged<Box<[T; 1]>>;
+
+impl<T> Record<T> {
+    pub(crate) fn as_ref(&self) -> &[T; 1] {
+        self.value.as_ref()
+    }
+
+    pub(crate) fn as_mut(&mut self) -> &mut [T; 1] {
+        self.value.as_mut()
+    }
+
+    pub(crate) fn deallocate(self) -> Charge {
+        let Self { value, charge } = self;
+        drop(value);
+        charge
+    }
+
+    pub(crate) fn free_in(self, arena: &mut ObjectArena) {
+        let charge = self.deallocate();
+        arena.give_back(charge);
+    }
+
+    pub(crate) fn free(self) {
+        let charge = self.deallocate();
+        with_objects(|arena, _| arena.give_back(charge));
+    }
+}
+
+impl<T> core::ops::Deref for Record<T> {
+    type Target = [T; 1];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_ref()
+    }
+}
+
+impl<T> core::ops::DerefMut for Record<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.as_mut()
+    }
+}
+
+impl ObjectArena {
+    pub(crate) fn reserve_charge(&mut self, bytes: usize) -> Reservation {
+        self.job.reserve(bytes)
+    }
+
+    /// Reserves before acquiring backing. The resulting charge stays with the
+    /// allocation even when the caller holds it outside the arena.
+    pub(crate) fn stage<T, E>(
+        &mut self,
+        bytes: usize,
+        allocate: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Staged<T>, E> {
+        let reserved = self.job.reserve(bytes);
+        match allocate() {
+            Ok(value) => Ok(Staged { value, reserved }),
+            Err(error) => {
+                self.job.cancel(reserved);
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn allocate_record<T>(
+        &mut self,
+        allocate: impl FnOnce() -> Result<Box<[T; 1]>, AxiomError>,
+    ) -> Result<Record<T>, AxiomError> {
+        let staged = self.stage(size_of::<T>(), allocate)?;
+        Ok(staged.commit(self))
+    }
+
+    pub(crate) fn give_back(&mut self, charge: Charge) {
+        self.job.give_back(charge);
+    }
+}
+
+/// Backing deliberately held outside the arena at a test checkpoint.
+#[cfg(any(
+    feature = "test-jobs-root",
+    feature = "test-limits",
+    feature = "test-stop"
+))]
+#[derive(Default)]
+pub(crate) struct PrivateBacking {
+    pub(crate) processes: usize,
+    pub(crate) staged_roots: usize,
+    pub(crate) detached_roots: usize,
+}
+
+/// Rebuilds the totals while the fixture holds its resources at a known state.
+#[cfg(any(
+    feature = "test-jobs-root",
+    feature = "test-limits",
+    feature = "test-stop"
+))]
+pub(crate) fn assert_recount(private: PrivateBacking) -> Totals {
+    use core::mem::size_of_val;
+
+    use super::{Object, Process, ThreadLife, fault_port};
+    use crate::{memory, process::usermode, scheduler};
+
+    with_objects(|arena, _| {
+        let mut committed = Usage::memory(0);
+        let mut resident_roots = 0;
+        let mut stacks = 0;
+        let mut started = 0;
+        for (_, object) in arena.iter() {
+            let backing = match object {
+                Object::Process(process) => size_of_val(process.as_ref()),
+                Object::Thread(thread) => {
+                    let [record] = thread.as_ref();
+                    let holds_stack = !matches!(record.state, ThreadLife::Stopped(_));
+                    assert_eq!(
+                        record.fault.is_some(),
+                        holds_stack,
+                        "fault backing differs from thread life"
+                    );
+                    if record.state == ThreadLife::Live {
+                        started += 1;
+                    }
+                    let stack_backing = if holds_stack {
+                        stacks += 1;
+                        usermode::KERNEL_STACK_BYTES
+                            + scheduler::THREAD_SLOT_BYTES
+                            + size_of::<fault_port::Saved>()
+                    } else {
+                        0
+                    };
+                    size_of_val(thread.as_ref()) + stack_backing
+                }
+                Object::WaitSet(set) => size_of_val(set.as_ref()),
+                Object::AddressSpace(space) => {
+                    resident_roots += usize::from(space.resident_root().is_some());
+                    0
+                }
+                Object::Console
+                | Object::KernelTask
+                | Object::Heap
+                | Object::Memory(_)
+                | Object::File(_)
+                | Object::Directory(_)
+                | Object::Channel(_)
+                | Object::NetDevice(_)
+                | Object::DevicesRoot
+                | Object::MediatedPorts
+                | Object::Device(_)
+                | Object::Interrupt(_)
+                | Object::FaultPort(_) => 0,
+            };
+            committed = committed
+                .checked_add(Usage::memory(ObjectArena::SLOT_BYTES + backing))
+                .unwrap_or_else(|| panic!("live resource sizes fit"));
+        }
+
+        let registered = memory::stats()
+            .unwrap_or_else(|_| panic!("memory is initialized before the job recount"))
+            .address_spaces;
+        assert_eq!(
+            registered,
+            resident_roots + private.staged_roots + private.detached_roots,
+            "root registry differs from the arena and private roots"
+        );
+        assert_eq!(
+            scheduler::user_slots_in_use(),
+            started,
+            "scheduler slots differ from live threads"
+        );
+        assert_eq!(
+            usermode::kernel_stacks_in_use(),
+            stacks,
+            "recount missed a claimed stack"
+        );
+
+        let root_bytes = (registered - private.staged_roots) * memory::SPACE_RECORD_BYTES;
+        let committed = committed
+            .checked_add(Usage::memory(root_bytes))
+            .unwrap_or_else(|| panic!("address space sizes fit"));
+        let reserved = Usage::memory(
+            private.processes * size_of::<Process>()
+                + private.staged_roots * memory::SPACE_RECORD_BYTES
+                + arena.objects.reserved_slots() * ObjectArena::SLOT_BYTES,
+        );
+        let expected = Totals {
+            reserved,
+            committed,
+        };
+        assert_eq!(
+            arena.job.0, expected,
+            "root charge differs from the live recount"
+        );
+        expected
+    })
+}

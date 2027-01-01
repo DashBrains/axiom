@@ -50,6 +50,10 @@ pub(crate) const STACK_REGION: (u64, u64) = abi::process::STACK_REGION;
 const KERNEL_STACK_BASE: u64 = KERNEL_MANAGED_START + 0x4000_0000;
 const KERNEL_STACK_STRIDE: u64 = 0x1_0000;
 const KERNEL_STACK_PAGES: u64 = 4;
+pub(crate) const KERNEL_STACK_BYTES: usize = {
+    let bytes = KERNEL_STACK_PAGES * user::PAGE_SIZE;
+    usize::from_ne_bytes(bytes.to_ne_bytes())
+};
 /// User threads that can exist at once, created and live. Each has one kernel
 /// stack, and all of them are mapped at boot (P6).
 pub(crate) const KERNEL_STACK_SLOTS: usize = 32;

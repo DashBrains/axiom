@@ -883,7 +883,11 @@ when it is made. The receiver coordinates all callers before answering it.
 
 ### Jobs and quotas
 
-The kernel has no small fixed tables that one program can use up for everyone.
+The x86-64 kernel observes object and execution records in one internal
+root job. Existing capacity checks still govern admission.
+[Root job accounting](adr/0067-root-job-accounting.md)
+
+Under the quota design, one program cannot exhaust a small shared table for everyone.
 Every page, object, handle and queued byte is charged to a job. Jobs nest, and
 a child job cannot exceed its parent.
 

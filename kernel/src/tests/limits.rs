@@ -31,7 +31,9 @@ use crate::process::UserReturn;
 use crate::process::usermode::UserContext;
 use crate::scheduler::{self, ThreadState};
 use crate::tests::checks::Checks;
-use crate::tests::hooks::{Fillers, has_stopped, resources, turns_until, warm_up};
+use crate::tests::hooks::{
+    Fillers, has_stopped, resources_and_job as resources, turns_until, warm_up,
+};
 use crate::tests::proxy::{Proxy, raw};
 
 const FULL: AxiomError = AxiomError::OutOfMemory;
