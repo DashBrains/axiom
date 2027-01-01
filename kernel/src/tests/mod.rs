@@ -299,7 +299,7 @@ mod services;
 ))]
 mod set_client;
 #[cfg(any(feature = "test-shm", feature = "test-shm-negative"))]
-mod shm;
+pub(crate) mod shm;
 #[cfg(feature = "test-shm-negative")]
 mod shm_negative;
 #[cfg(feature = "test-smp")]
@@ -314,6 +314,8 @@ pub(crate) mod smp_holds;
 pub(crate) mod smp_ipc;
 #[cfg(feature = "test-smp-lock")]
 pub(crate) mod smp_lock;
+#[cfg(feature = "test-smp-stress")]
+mod smp_stress;
 #[cfg(feature = "test-smp-unmap")]
 pub(crate) mod smp_unmap;
 #[cfg(feature = "test-spawn")]
@@ -572,6 +574,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-smp-files") as usize
     + cfg!(feature = "test-smp-holds") as usize
     + cfg!(feature = "test-smp-ipc") as usize
+    + cfg!(feature = "test-smp-stress") as usize
     + cfg!(feature = "test-smp-unmap") as usize;
 const _: () = match SELECTED_CASES {
     _ if cfg!(feature = "lint-all-cases") => (),
@@ -598,6 +601,16 @@ fn read_step(case: &str) -> u8 {
         }
         crate::scheduler::kernel_yield();
     }
+}
+
+/// Selects the real-clock program checks in a wait case's second boot.
+#[cfg(any(
+    feature = "test-futex",
+    feature = "test-timers",
+    feature = "test-udev-set"
+))]
+fn four_cpu_wait_boot() -> bool {
+    cpu_state::CpuIndex::new(3).is_some_and(arch::testing::cpu_is_up)
 }
 
 /// Runs the selected case, then exits QEMU with success. Fatal cases end in
@@ -801,6 +814,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     smp_holds::run();
     #[cfg(feature = "test-smp-ipc")]
     smp_ipc::run();
+    #[cfg(feature = "test-smp-stress")]
+    smp_stress::run();
     #[cfg(feature = "test-smp-unmap")]
     smp_unmap::run();
 

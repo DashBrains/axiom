@@ -301,10 +301,16 @@ pub(super) fn shared(c: &mut Checks) {
     let mut handled = [0; 2];
     for _ in 0..MESSAGES {
         say(&mut other, &links[0]);
-        some_turns();
+        assert!(
+            turns_until(|| waiters.iter().any(|waiter| waiter.thread.is_done())),
+            "a wake is lost"
+        );
         let done = waiters.each_ref().map(|waiter| waiter.thread.is_done());
         assert_ne!(done, [true; 2], "one message, and two threads got it");
-        let who = done.iter().position(|&done| done).expect("a wake is lost");
+        let who = done
+            .iter()
+            .position(|&done| done)
+            .expect("a waiter finished");
         assert!(waiters[1 - who].rests(), "the other one waits again");
         let events = waiters[who].finish(&p).expect("an event");
         assert_eq!(found(&events), [(1, HAS_MESSAGE)]);

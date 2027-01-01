@@ -158,7 +158,7 @@ pub(crate) mod stop {
 
     use super::{AxiomError, Handle, Proxy, Vec};
     use crate::ipc::{self, calls};
-    use crate::objects::{self, ProcessState};
+    use crate::objects::{ObjectArena, ProcessState};
     use crate::process::{
         self, UserReturn,
         services::{self, Service},
@@ -197,42 +197,41 @@ pub(crate) mod stop {
         reply
     }
 
-    /// Marks the service before the caller can park and give it a turn.
-    pub(crate) fn after_call_commit(caller: ObjectId, thread: ObjectId) {
+    /// Marks the service before it can take the request, in the commit's object hold.
+    pub(crate) fn after_call_commit(arena: &mut ObjectArena, caller: ObjectId, thread: ObjectId) {
         let Some(pending) = PENDING.lock().take_if(|pending| pending.caller == caller) else {
             return;
         };
 
-        objects::with_objects(|arena, _| {
-            let call = calls::get(arena, thread);
-            let peer = ipc::endpoint(arena, call.peer).expect("live service endpoint");
-            let queue = peer.native_queue().expect("native service queue");
-            let request = queue.front().expect("committed service request");
-            assert!(
-                request
-                    .payload
-                    .as_slice()
-                    .starts_with(&call.id.to_le_bytes()),
-                "the service has not read the call's request"
-            );
-            let service = arena
-                .get(pending.service)
-                .expect("service object")
-                .as_process()
-                .expect("service process");
-            assert!(
-                service.handles.iter().any(|(access, id)| {
-                    id == call.peer && access.rights.contains(Rights::READ)
-                }),
-                "the service holds the queued request's reader"
-            );
+        let call = calls::get(arena, thread);
+        let peer = ipc::endpoint(arena, call.peer).expect("live service endpoint");
+        let queue = peer.native_queue().expect("native service queue");
+        let request = queue.front().expect("committed service request");
+        assert!(
+            request
+                .payload
+                .as_slice()
+                .starts_with(&call.id.to_le_bytes()),
+            "the service has not read the call's request"
+        );
+        let service = arena
+            .get(pending.service)
+            .expect("service object")
+            .as_process()
+            .expect("service process");
+        assert!(
+            service
+                .handles
+                .iter()
+                .any(|(access, id)| id == call.peer && access.rights.contains(Rights::READ)),
+            "the service holds the queued request's reader"
+        );
 
-            process::end(
-                arena,
-                pending.service,
-                ProcessState::Finished(UserReturn::Exited(0)),
-            );
-        });
+        process::end(
+            arena,
+            pending.service,
+            ProcessState::Finished(UserReturn::Exited(0)),
+        );
     }
 }
 

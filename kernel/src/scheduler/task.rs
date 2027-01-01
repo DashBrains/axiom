@@ -142,7 +142,9 @@ pub(crate) fn take_wake() -> bool {
 
 /// Waits for a reason to run another round: a wake, or a turn of the user threads and
 /// the reaper, which ends when the kernel thread's turn comes round again. Otherwise the
-/// CPU sleeps until an interrupt.
+/// CPU sleeps until an interrupt. Even continuous wakes give other work a turn.
 pub(crate) fn idle() {
-    scheduler::kernel_wait(take_wake);
+    if scheduler::kernel_wait(take_wake) {
+        super::idle::run_ready();
+    }
 }

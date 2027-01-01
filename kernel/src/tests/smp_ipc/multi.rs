@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use abi::channel::{CallRequest, FOREVER};
 use abi::conditions::Conditions;
-use abi::{AxiomError, Handle, syscall};
+use abi::{AxiomError, Handle, Rights, syscall};
 use cpu_state::CpuIndex;
 
 use super::{Point, is_parked};
@@ -18,7 +18,7 @@ use crate::tests::hooks::{registrations, resources, warm_up};
 use crate::tests::msg::{INFO, connect, pair, wait_args};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};
 use crate::tests::smp_fixture::{Placement, cpu, mask_timer, spin_until};
-use crate::{arch, ipc, process};
+use crate::{arch, console, ipc, objects, process};
 
 const ARMED: usize = 1;
 const SAVED: usize = 2;
@@ -251,6 +251,53 @@ fn wake_three(checks: &mut Checks) {
     checks.pass("one message nudges three idle CPUs before any leaves its idle steps");
 }
 
+fn pass_on_one_wake(checks: &mut Checks) {
+    let console = objects::boot_handles().expect("boot handles").console;
+    let ((mut reader, grants), place) = Proxy::on_cpu(CpuIndex::BOOT, &[(console, Rights::READ)]);
+    let [input] = grants.as_slice() else {
+        panic!("one console handle");
+    };
+    let [(mut first, first_place), (mut second, second_place)] =
+        [cpu(1), cpu(2)].map(|cpu| reader.sibling_on_cpu(cpu));
+    spin_until(|| {
+        scheduler::claimed_on(first.slot) == Some(cpu(1))
+            && scheduler::claimed_on(second.slot) == Some(cpu(2))
+            && scheduler::idle_mask().contains(cpu(3))
+    });
+
+    testing::with_timer_stopped(|| {
+        let start = clock::ticks();
+        HALTING.store(0, Ordering::Relaxed);
+        SENT.store(0, Ordering::Relaxed);
+        HOLD_IDLE.store(true, Ordering::Release);
+        first.post(syscall::READ, [raw(*input), DATA, 1, 0, 0]);
+        second.post(syscall::READ, [raw(*input), DATA + 1, 1, 0, 0]);
+        spin_until(|| {
+            HALTING.load(Ordering::Acquire) & 0b110 == 0b110
+                && (1..=3).all(|index| scheduler::idle_mask().contains(cpu(index)))
+        });
+
+        // Both readers are past their final look. Deliver one interrupt after
+        // publishing both bytes, and keep the first CPU in its idle steps.
+        console::inject_input(b"ab");
+        testing::serial_interrupt();
+        spin_until(|| SENT.load(Ordering::Acquire) != 0);
+        assert_eq!(SENT.load(Ordering::Acquire), 1 << 1);
+        HOLD_IDLE.store(false, Ordering::Release);
+
+        spin_until(|| first.is_done() && second.is_done());
+        assert_eq!(first.finish(), Ok(1));
+        assert_eq!(second.finish(), Ok(1));
+        let mut bytes = [0; 2];
+        reader.read(DATA, &mut bytes);
+        bytes.sort_unstable();
+        assert_eq!(&bytes, b"ab");
+        assert_eq!(clock::ticks(), start);
+    });
+    drop((reader, first_place, second_place, place));
+    checks.pass("one interrupt wakes both idle secondary readers without a tick");
+}
+
 pub(super) fn run() {
     warm_up();
     let baseline = (resources(), registrations(), ipc::payload_bytes());
@@ -293,6 +340,7 @@ pub(super) fn run() {
         successor.1,
     ));
     wake_three(&mut checks);
+    pass_on_one_wake(&mut checks);
     checks
         .check("closing peers releases messages, registrations, and stacks")
         .equals(

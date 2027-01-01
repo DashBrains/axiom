@@ -49,6 +49,7 @@ pub(super) fn run() {
     let mut c = Checks::new("timers");
     warm_up();
     let baseline = resources();
+    let programs_only = super::four_cpu_wait_boot();
 
     for (name, group) in [
         (
@@ -70,7 +71,10 @@ pub(super) fn run() {
         ("nor does a process that ends", ends::exits),
         ("nor do refused calls", refusals::calls),
         ("nor do pairs of failures", refusals::pairs),
-    ] {
+    ]
+    .into_iter()
+    .filter(|_| !programs_only)
+    {
         clock::with_ticks_paused(|| group(&mut c));
         c.check(name)
             .equals((resources(), registrations()), (baseline.clone(), 0));

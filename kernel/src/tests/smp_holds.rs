@@ -1,5 +1,5 @@
-//! `test-smp-holds`: what another CPU can do between two holds of one call (ADR 0062). One
-//! CPU runs, and a hook does it at a chosen point.
+//! `test-smp-holds`: what another CPU can do between two holds of one call (ADR 0062).
+//! Test hooks set the order of the actions.
 //!
 //! - **Marks and ends:** a thread is marked, or its process ends, directly before a hold
 //!   that adds something. The hold adds nothing, and the call undoes what it has done.
@@ -34,19 +34,21 @@ use crate::scheduler::{self, Block, ThreadEnd, ThreadState};
 use crate::synchronization::{Lock, LockName};
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{
-    PATIENCE_TICKS, arm, exit_beside, has_stopped, registrations, resources, settles, turns_until,
+    PATIENCE_TICKS, exit_beside, has_stopped, registrations, resources, settles, turns_until,
     waits_in, warm_up,
 };
 use crate::tests::proxy::{DATA, PATH_B, Proxy, Sibling, raw, start_of};
 use crate::tests::{Counts, counts};
 
-/// Where a hook is. No lock may be held there, except at [`Point::Bytes`].
+/// Where a hook is. [`Point::Bytes`] and [`Point::Reply`] hold `OBJECTS`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Point {
     /// Before a hold of a call that has no rounds, or of the creation of a process.
     Hold,
     /// The references of a queue or of a reply are detached, and none is released.
     Release,
+    /// A reply is committed and the caller has not seen it.
+    Reply,
     /// The bytes of a console `write` go out next. It is where they are printed, so the
     /// checker sees a print in a hold.
     Print,
@@ -482,9 +484,10 @@ fn returned_reply(c: &mut Checks, (p, fillers): (&mut Proxy, &Fillers)) {
         "the call waits for its reply"
     );
 
-    stop_before_release(slot);
-    // The rounds of the send that answers: one for the records, and one for the rest.
-    arm(2, move || scheduler::mark(slot, ThreadEnd::Exited(0)));
+    plan((Point::Reply, p.slot(), 0), move || {
+        stop_before_release(slot);
+        scheduler::mark(slot, ThreadEnd::Exited(0));
+    });
     let id = calls::FIRST_ID.to_le_bytes();
     let answered = send(p, far, &id, &[moving(target, ALL)]);
     until_stopped();

@@ -10,10 +10,11 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use user_runtime::WordScope::{self, Private, Shared};
 use user_runtime::abi::conditions::Conditions;
 use user_runtime::abi::memory::{MapRequest, Permissions};
-use user_runtime::abi::{AxiomError, Rights, user};
+use user_runtime::abi::{AxiomError, Handle, Rights, user};
 use user_runtime::memory::{self, Afterward};
 use user_runtime::{Deadline, WordWait, atomic_wait, atomic_wake, object_wait, thread};
 
+use crate::gate;
 use crate::jobs::{Outcome, expect, step, wait_until};
 use crate::own_space;
 
@@ -29,7 +30,7 @@ fn wait_for_change(word: &AtomicU32, old: u32, scope: WordScope) -> Result<u32, 
 }
 
 /// Two threads take turns. A lost wake would leave both waiting.
-pub(crate) fn turns() -> Outcome {
+pub(crate) fn turns(channel: Handle) -> Outcome {
     const TURNS: u32 = 200;
     static TURN: AtomicU32 = AtomicU32::new(0);
 
@@ -50,6 +51,7 @@ pub(crate) fn turns() -> Outcome {
 
     TURN.store(0, Ordering::SeqCst);
     let other = step("spawn", thread::spawn(|| take(1)))?;
+    gate(channel)?;
     let own = step("the even turns", take(0))?;
     let odd = step("the odd turns", step("join", other.join())?)?;
     expect("the turns", TURN.load(Ordering::SeqCst), TURNS)?;

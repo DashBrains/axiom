@@ -232,6 +232,7 @@ impl LocalApic {
     }
 
     #[cfg(any(
+        feature = "test-smp",
         feature = "test-smp-files",
         feature = "test-smp-ipc",
         feature = "test-smp-unmap",

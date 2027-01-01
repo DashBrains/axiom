@@ -129,26 +129,19 @@ struct Steady {
 }
 
 impl Steady {
-    /// Calculates only.
-    fn calculating() -> Self {
-        Self::start(0)
-    }
-
-    /// Makes a call in each round.
-    fn calling() -> Self {
-        Self::start(1)
-    }
-
-    fn start(call: u64) -> Self {
-        let mut context = UserContext::new().expect("context");
+    fn new() -> Self {
+        let context = UserContext::new().expect("context");
         context
             .map(PAGE, Pages::new(1).expect("a page"))
             .expect("map the page");
-        context
-            .start(Program::Steady, [PAGE, call, 0, 0])
-            .expect("start");
         let root = context.root().expect("root");
         Self { context, root }
+    }
+
+    fn start(&mut self, call: u64) {
+        self.context
+            .start(Program::Steady, [PAGE, call, 0, 0])
+            .expect("start");
     }
 
     fn address(&self, virt: u64) -> UserAddress {
@@ -186,7 +179,10 @@ fn run_until(what: &str, mut done: impl FnMut() -> bool) {
 /// One program only calculates, and one makes a call in each round. Every kind of
 /// interrupt comes while they run.
 fn steady_programs(c: &mut Checks) {
-    let programs = [Steady::calculating(), Steady::calling()];
+    let mut programs = [Steady::new(), Steady::new()];
+    for (call, program) in (0..).zip(&mut programs) {
+        program.start(call);
+    }
     let [serial, error, message] = exceptions::device_vectors();
     let kinds = [exceptions::TIMER, serial, error, message, syscall::VECTOR];
     let before = kinds.map(|vector| exceptions::entries(vector)[1]);
@@ -252,13 +248,11 @@ fn interrupted_call(c: &mut Checks) {
 /// for its first instruction, and returns how it ended, whether the event has happened,
 /// and how often it was in ring 3 later.
 fn run_with(vector: u8, event: Event) -> (UserReturn, bool, u32) {
-    // A tick rarely finds a program that calls all the time.
-    let program = if vector == exceptions::TIMER {
-        Steady::calculating()
-    } else {
-        Steady::calling()
-    };
+    let mut program = Steady::new();
     exceptions::arm(program.context.slot().expect("slot"), vector, event);
+
+    // A tick rarely finds a program that calls all the time.
+    program.start(u64::from(vector != exceptions::TIMER));
     let mut end = None;
     run_until("the end of a program", || {
         end = program.context.try_wait().expect("try_wait");

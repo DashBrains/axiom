@@ -2,9 +2,8 @@
 //! other.
 //!
 //! - **Changes:** a thread loads from, stores to, and runs code in a range while
-//!   another one maps, protects, or unmaps it. The change is held between two of
-//!   its groups for one part of the checks, and repeats without a pause for the
-//!   other.
+//!   another one maps, protects, or unmaps it. Some changes pause between
+//!   groups or after the removal pass. Others repeat without a pause.
 //! - **Outputs:** a call whose output lies in a changing range waits for the
 //!   change before it waits for its event.
 //! - **One range:** two changes of the same range, and a map beside an unmap.
@@ -30,8 +29,8 @@ use crate::process::{self, UserReturn};
 use crate::scheduler::{self, Block, ThreadState, clock};
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{
-    has_stopped, hold_changes, is_waiting, registrations, release_changes, resources, settles,
-    turn, turns_until, waits_in,
+    MappingPause, has_stopped, hold_changes, hold_mapping_at, is_waiting, mapping_is_held,
+    registrations, release_changes, resources, settles, turn, turns_until, waits_in,
 };
 use crate::tests::mem_client::{ALL, ANY, Client, FREE, PAGE, read_write};
 use crate::tests::msg::{self, pair, send};
@@ -258,8 +257,8 @@ fn request(object: Handle, permissions: Permissions) -> MapRequest {
     }
 }
 
-/// The access comes after the first group of the change, and the change is held
-/// there.
+/// The access comes while the change is marked. When a permission is revoked,
+/// the removal pass must finish so every CPU has discarded the old translation.
 fn beside_change(c: &mut Checks, (name, (before, after), access, wanted): Case) {
     let mut changed = Changed::new();
     let Changed { client, object, .. } = &mut changed;
@@ -276,9 +275,20 @@ fn beside_change(c: &mut Checks, (name, (before, after), access, wanted): Case) 
     let runner = client.proxy.create_thread().expect("thread_create");
     let space = client.hooks();
 
-    hold_changes();
+    let only_gives = matches!((before, after), (Some(old), Some(new)) if new.contains(old));
+    let point = if wanted == During::Faults && before.is_some() {
+        MappingPause::BeforeFinish
+    } else if only_gives {
+        MappingPause::GivingAccess
+    } else {
+        MappingPause::BetweenGroups
+    };
+    hold_mapping_at(Some((client.proxy.slot(), point)));
     client.proxy.post(number, args);
-    assert!(turns_until(|| space.is_changing(FREE)), "it has begun");
+    assert!(
+        turns_until(mapping_is_held),
+        "{name}: the change reached its pause"
+    );
     let slot = changed.post(access, runner);
     let runs = matches!(access.0, Access::Run);
     let seen = |changed: &Changed| {
@@ -301,7 +311,7 @@ fn beside_change(c: &mut Checks, (name, (before, after), access, wanted): Case) 
     let is_held = space.is_changing(FREE) && !changed.client.proxy.is_done();
     let registered = registrations();
     let found = (decided, first, seen(&changed) == first, is_held, registered);
-    release_changes();
+    hold_mapping_at(None);
 
     c.check(name).equals(
         found,
