@@ -92,7 +92,7 @@ from ring 3 is in thread context, because no kernel code was interrupted.
 | **Handoff: wake** | The waker changes the state and takes the waiting threads off the object in one hold, sets their wake flags under the scheduler lock, and nudges idle CPUs. |
 | **Handoff: exit** | A hold sets the marks. Each thread stops at its return to user mode with no lock. The reaper takes it only when no CPU claims it. |
 | **Handoff: taking access away** | A hold marks the range, and further ones clear entries. The wait for the CPUs has no lock. Later holds free the frames and remove the mark. |
-| Switch after choosing a thread, idle loop, return to user mode | The switch and idle path carry no lock. A pending port renewal reads the scheduler snapshot before the final mark check on return to user mode. See [Direct ports](#direct-ports). |
+| Switch after choosing a thread, idle loop, return to user mode | The switch and idle path carry no lock. A pending port renewal reads the claimed slot's range copy before the final mark check on return to user mode. See [Direct ports](#direct-ports). |
 
 ### How it is built
 
@@ -255,7 +255,7 @@ A CPU takes a lock only if it comes later in this list than every lock it holds.
 | 4 | `NET` | |
 | 5 | `MEMORY` | |
 | 6 | The kernel heap | |
-| 7 | Scheduler, kernel stack slots, reaper lists, the fault-port ticket counter, locks of test kernels | One at a time |
+| 7 | Scheduler, kernel stack slots, reaper lists, locks of test kernels | One at a time |
 | 8 | Input consumer, console, screen | One at a time |
 | 8.5 | Console diagnostic ring | The producer releases it before output. The panic reader takes no lock. |
 | 9 | The COM1 receiver or one MSI-X source | Always with interrupts off. A returning handler can take only a rank-9 source lock. |
@@ -692,38 +692,45 @@ the same promise. It also needs the caches to agree before copied code runs (`sy
 
 ### Direct ports
 
-The process holds its port grants under `OBJECTS`. The same hold updates a
-copy of its ranges under the scheduler lock. Tests use real driver threads on
-different CPUs and inspect the bitmap separately on an idle secondary.
+The process owns its grants under `OBJECTS`. Each user thread slot has
+a copy of the ranges and an atomic hint. Under the scheduler lock a grant
+change updates every slot whose full process identity matches the driver.
+Thread start holds `OBJECTS` as well. It copies the process's current
+ranges and sets the hint before publishing the slot as runnable. The
+reaper clears both after the slot has stopped and no CPU claims it.
 
 - **An answer closes all ports** on its CPU without a lock. It moves the TSS bitmap
   offset past the limit and marks the bitmap for renewal. The asking CPU does
   the same. A switch between processes closes any enabled bitmap before user code can run.
-  It checks port activity and the new process's grant hint after publishing its
-  root, with no hold of `OBJECTS`. This removes the exceptions in A6 and I3.
+  After publishing its root, the switch checks port activity and the incoming
+  slot's atomic hint against the full process identity. Its CPU claim prevents
+  the slot from being reaped or reused while it reads the hint.
   With no grants or enabled bitmaps, an answer has no bitmap work to record.
   A later grant publishes port activity before asking the peers.
 - **The return to user mode renews the bitmap.** With interrupts masked, the CPU
-  checks the renewal flag and reads the new list under the scheduler lock.
-  After taking that snapshot, it clears every old range recorded in its CPU block,
-  writes the new ranges, and clears the flag. With an empty list it leaves the
-  offset past the limit. A request answered while waiting for the scheduler lock
-  is covered by the snapshot taken after the wait.
+  checks the renewal flag and reads the running slot's range copy under the
+  scheduler lock. The running thread keeps its claim through this read, and
+  the lookup checks its full process identity. The CPU clears every old range
+  recorded in its CPU block, writes the new ranges, and clears the flag. With
+  an empty list it leaves the offset past the limit. A request answered while
+  waiting for the scheduler lock is covered by the copy read after the wait.
 - **`device_ports`** publishes its new range and waits for confirmation outside
   the locks. The next return to user mode installs the grant.
 - **`device_stop` and the last `close`** wait for the CPUs that can still use the
-  revoked ranges. Stopping removes only the device's ranges from the scheduler
-  copy and closes the current bitmap in the same object hold. After a driver
+  revoked ranges. Stopping removes only the device's ranges from the driver's
+  slots and closes the current bitmap in the same object hold. After a driver
   ends or a message drops the last reference, the kernel thread confirms
   withdrawal before reset. The remaining grants come back at the next return to
   user mode.
 
 A request scans `loading` and `has` after the change. The return reads the
 range copy after publishing the root, so a CPU missed by that scan reads the
-updated ranges. Reboot moves the boot CPU's bitmap offset past the limit after
+updated ranges. Tests exercise real driver threads on different CPUs and
+replay an earlier process generation's hint on a secondary after reusing
+the arena place and scheduler slot. Reboot moves the boot CPU's bitmap offset past the limit after
 halting its peers and before quieting devices.
 
-A paired release benchmark ran 40 samples per workload on QEMU 11.1.2.
+The original bitmap handoff ran 40 paired release samples per workload on QEMU 11.1.2.
 For switches with no port grants, the median change was -0.02%. With a
 port-holding driver parked, it was +0.01%. A separate run with two ready
 ring-3 proxies and no grants measured -0.28%. In each run, the middle

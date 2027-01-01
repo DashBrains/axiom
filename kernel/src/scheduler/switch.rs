@@ -19,7 +19,9 @@ use cpu_state::{CpuIndex, Next, Old, Turn};
 use super::SWITCH_INS;
 use super::cpu::{self, IDLE};
 use super::idle::{wake_cpus, work_for_kernel_thread};
-use super::{Block, CONTEXTS, KERNEL_THREAD, SAVE_AREAS, SCHEDULER, Scheduler, ThreadState};
+use super::{
+    Block, CONTEXTS, KERNEL_THREAD, SAVE_AREAS, SCHEDULER, Scheduler, ThreadState, has_ports,
+};
 use crate::arch::{self, user};
 use crate::objects::ports;
 use crate::process::usermode;
@@ -193,7 +195,7 @@ pub(super) fn perform(switch: Switch) {
         if arch::ports_enabled(cpu) {
             arch::invalidate_ports(cpu);
         }
-        if ports::has_ports(process) {
+        if has_ports(to, process) {
             arch::mark_ports_dirty(cpu);
         }
     }

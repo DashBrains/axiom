@@ -372,6 +372,7 @@ fn peer_transitions(c: &mut Checks, first: Place, second: Place) {
     let first_device = drive(&mut p, list, first);
     let second_device = drive(&mut p, list, second);
     let process = crate::process::object_id(p.process()).expect("driver");
+    let slot = p.slot();
     let space = p.space();
     let ranges = [base(first), base(second)];
 
@@ -382,12 +383,12 @@ fn peer_transitions(c: &mut Checks, first: Place, second: Place) {
     open(&mut p, first_device, u64::from(BAR)).expect("open a port");
     peer.expect_reply();
     c.check("the secondary can load the grant when the call returns")
-        .equals(peer.query(ranges, Some(process)), 1);
+        .equals(peer.query(ranges, Some((slot, process))), 1);
 
     peer.watch(space);
     open(&mut p, second_device, u64::from(BAR)).expect("open the second port");
     peer.expect_reply();
-    assert_eq!(peer.query(ranges, Some(process)), 3);
+    assert_eq!(peer.query(ranges, Some((slot, process))), 3);
 
     peer.load_paused(space);
     let held = Hooked::on(&HOLD);
@@ -398,7 +399,7 @@ fn peer_transitions(c: &mut Checks, first: Place, second: Place) {
     c.check("the loading peer has no enabled bitmap before its return")
         .equals(peer.finish_load(), 0);
     c.check("its return opens only the device that the driver still owns")
-        .equals(peer.query(ranges, Some(process)), 2);
+        .equals(peer.query(ranges, Some((slot, process))), 2);
 
     assert!(first.settles_as(DeviceState::Free));
     let held = Hooked::on(&HOLD);
@@ -415,6 +416,23 @@ fn peer_transitions(c: &mut Checks, first: Place, second: Place) {
     drop(peer);
     drop(p);
     assert!(second.settles_as(DeviceState::Free));
+    let (replacement, _) = root.program();
+    let next = crate::process::object_id(replacement.process()).expect("replacement");
+    assert_eq!(
+        next.index(),
+        process.index(),
+        "the process place was reused"
+    );
+    assert_ne!(next.generation(), process.generation());
+    assert_eq!(replacement.slot(), slot, "the scheduler slot was reused");
+
+    let peer = super::peer::Peer::new();
+    peer.load(replacement.space());
+    c.check("a reused scheduler slot rejects its previous process hint on CPU 1")
+        .equals(
+            peer.query_with_stale_hint(ranges, (slot, next, process)),
+            (false, 0),
+        );
 }
 
 fn last_close(c: &mut Checks, root: &Root, second: Place) {

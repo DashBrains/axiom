@@ -23,7 +23,7 @@
 //!   does not look at it. A thread stops only in [`stop_if_marked`], on its way
 //!   to user mode, when its kernel stack is unwound (S4, S5).
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use abi::AxiomError;
 use cpu_state::Claims;
@@ -31,7 +31,6 @@ use object_arena::ObjectId;
 
 use crate::arch::user::{self, UserEntry};
 use crate::arch::{InterruptSource, PortRanges, SaveArea, SourceSet};
-use crate::objects::OBJECT_CAPACITY;
 use crate::process::usermode;
 use crate::synchronization::{self, Lock, LockName};
 use crate::{arch, console};
@@ -222,7 +221,7 @@ impl Slot {
 struct Scheduler {
     slots: [Slot; THREADS],
     claims: Claims<THREADS>,
-    ports: [PortRanges; OBJECT_CAPACITY],
+    ports: [PortRanges; USER_THREADS],
     #[cfg(feature = "smp-user-hooks")]
     placement: [Option<cpu_state::CpuIndex>; USER_THREADS],
 }
@@ -248,46 +247,74 @@ static SCHEDULER: Lock<Scheduler> = Lock::new(
     Scheduler {
         slots: [FREE; THREADS],
         claims: Claims::new(KERNEL_THREAD),
-        ports: [[None; 8]; OBJECT_CAPACITY],
+        ports: [[None; 8]; USER_THREADS],
         #[cfg(feature = "smp-user-hooks")]
         placement: [None; USER_THREADS],
     },
 );
 
-/// Publishes the ranges of a process in the same OBJECTS hold that changed them.
-pub(crate) fn set_ports(process: ObjectId, ranges: PortRanges) {
+/// A slot's owning process when it has an open range, or zero. Start,
+/// publication, and reap write this under the scheduler lock. The incoming
+/// claim keeps a slot from being reused while the switch reads its hint.
+static PORT_HINTS: [AtomicU32; USER_THREADS] = [const { AtomicU32::new(0) }; USER_THREADS];
+
+fn port_owner(process: u32, ranges: PortRanges) -> u32 {
+    if ranges.iter().any(Option::is_some) {
+        process
+    } else {
+        0
+    }
+}
+
+fn has_ports(slot: usize, process: u32) -> bool {
+    process != 0
+        && PORT_HINTS
+            .get(slot)
+            .is_some_and(|entry| entry.load(Ordering::Acquire) == process)
+}
+
+/// Copies the grant list while its process still holds OBJECTS.
+pub(crate) fn set_ports(driver: ObjectId, ranges: PortRanges) {
+    let process = driver.to_raw();
+    let owner = port_owner(process, ranges);
     let mut scheduler = SCHEDULER.lock();
-    let Some(copy) = scheduler.ports.get_mut(usize::from(process.index())) else {
-        panic!("a driver has an object slot");
-    };
-    *copy = ranges;
+    let Scheduler { slots, ports, .. } = &mut *scheduler;
+    for ((slot, copy), hint) in slots.iter().zip(ports).zip(&PORT_HINTS) {
+        if slot.process == process {
+            *copy = ranges;
+            hint.store(owner, Ordering::Release);
+        }
+    }
 }
 
 /// Refreshes the active process's bitmap after its root was published.
 #[inline]
 pub(crate) fn restore_ports_for_return() {
     if arch::port_refresh_pending() {
-        let cpu = arch::cpu_index();
-        restore_ports(cpu, running_process());
+        let (cpu, running) = cpu::here();
+        restore_ports(cpu, (running.current(), running.process_raw()));
     }
 }
 
-/// Refreshes this CPU if a switch or confirmation closed its bitmap.
-pub(crate) fn restore_ports(cpu: cpu_state::CpuIndex, process: Option<ObjectId>) {
+/// The running thread keeps its claim while interrupts are masked. The lock
+/// orders the read against publication, and the full identity checks who
+/// owns the slot. The idle and kernel slots have no ranges.
+pub(crate) fn restore_ports(cpu: cpu_state::CpuIndex, (slot, process): (usize, u32)) {
     if !arch::ports_need_refresh(cpu) {
         return;
     }
 
-    let ranges = process.map_or([None; 8], |process| {
+    let ranges = if process == 0 {
+        [None; 8]
+    } else {
         #[cfg(feature = "test-tickets-stop")]
         crate::tests::tickets_stop::before_ports_lock();
         let scheduler = SCHEDULER.lock();
-        scheduler
-            .ports
-            .get(usize::from(process.index()))
-            .copied()
-            .unwrap_or([None; 8])
-    });
+        match (scheduler.slots.get(slot), scheduler.ports.get(slot)) {
+            (Some(entry), Some(ranges)) if entry.process == process => *ranges,
+            _ => [None; 8],
+        }
+    };
     arch::restore_ports(cpu, ranges);
 }
 
@@ -295,6 +322,19 @@ pub(crate) fn restore_ports(cpu: cpu_state::CpuIndex, process: Option<ObjectId>)
 pub(crate) fn with_ports_lock(f: impl FnOnce()) {
     let _hold = SCHEDULER.lock();
     f();
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn test_port_hint(slot: usize, driver: ObjectId) -> bool {
+    has_ports(slot, driver.to_raw())
+}
+
+#[cfg(feature = "test-udev-negative")]
+pub(crate) fn replace_port_hint_for_test(slot: usize, owner: u32) -> u32 {
+    PORT_HINTS
+        .get(slot)
+        .unwrap_or_else(|| panic!("the port fixture needs a user slot"))
+        .swap(owner, Ordering::AcqRel)
 }
 
 /// Saved kernel stack pointer of each thread that is not running.
@@ -343,6 +383,7 @@ pub(crate) struct NewThread<'a> {
     /// Where a native thread enters user mode, or `None` for a foreign thread
     /// whose first turn delivers a start report.
     pub entry: Option<&'a UserEntry>,
+    pub ports: PortRanges,
 }
 
 /// Makes the thread runnable in its slot.
@@ -354,16 +395,18 @@ pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
         root,
         limits,
         entry,
+        ports,
     } = thread;
-    if slot >= USER_THREADS {
-        return Err(AxiomError::InvalidArgument);
-    }
+    let hint = PORT_HINTS.get(slot).ok_or(AxiomError::InvalidArgument)?;
 
     let mut scheduler = SCHEDULER.lock();
-    let target = scheduler
-        .slots
-        .get_mut(slot)
-        .ok_or(AxiomError::InvalidArgument)?;
+    let Scheduler {
+        slots,
+        ports: copies,
+        ..
+    } = &mut *scheduler;
+    let target = slots.get_mut(slot).ok_or(AxiomError::InvalidArgument)?;
+    let copy = copies.get_mut(slot).ok_or(AxiomError::InvalidArgument)?;
     if target.state != ThreadState::Free {
         return Err(AxiomError::Busy);
     }
@@ -397,6 +440,8 @@ pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
     if let Some(flag) = FOREIGN.get(slot) {
         flag.store(is_foreign, Ordering::Release);
     }
+    *copy = ports;
+    hint.store(port_owner(process.to_raw(), ports), Ordering::Release);
     *target = Slot {
         state: ThreadState::Runnable,
         process: process.to_raw(),
@@ -486,6 +531,12 @@ pub(crate) fn take_stopped() -> Option<StoppedThread> {
     let Slot {
         thread, process, ..
     } = core::mem::replace(scheduler.slots.get_mut(slot)?, FREE);
+    if let Some(copy) = scheduler.ports.get_mut(slot) {
+        *copy = [None; 8];
+    }
+    if let Some(hint) = PORT_HINTS.get(slot) {
+        hint.store(0, Ordering::Release);
+    }
     Some(StoppedThread {
         slot,
         thread: ObjectId::from_raw(thread),

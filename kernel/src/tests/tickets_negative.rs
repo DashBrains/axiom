@@ -96,6 +96,10 @@ pub(super) fn run() {
             sibling_copies,
         ),
         ("copies wake when their ticket is lost", copy_loses_ticket),
+        (
+            "an old ticket is refused after its thread place is reused",
+            ticket_after_place_reuse,
+        ),
         ("a native ticket cannot copy memory", copy_native_refusal),
     ] {
         test();
@@ -1045,6 +1049,67 @@ fn permission_checks() {
     assert_eq!(
         perm.wait(spawned),
         Ok(abi::process::ExitStatus::Exited(100))
+    );
+}
+
+fn ticket_after_place_reuse() {
+    let mut server = Proxy::named_current(Name::new("foreign-service").expect("service name"));
+    let port = make_port(&mut server);
+    let child = create(
+        &mut server,
+        ProcessRequest {
+            fault_port: raw(port),
+            version: Version::new(0, 0),
+            ..REQUEST
+        },
+    )
+    .expect("foreign process");
+    let anchor = thread_create(&mut server, child.process, 0).expect("anchor thread");
+    thread_start_foreign(&mut server, anchor).expect("start anchor");
+    let (anchor_report, _) = receive_ready(&mut server, port);
+
+    let old = thread_create(&mut server, child.process, 0).expect("original thread");
+    let place = behind(&server, old);
+    thread_start_foreign(&mut server, old).expect("start original");
+    let (old_report, _) = receive_ready(&mut server, port);
+    assert_eq!(
+        answer(&mut server, (port, old_report.ticket), (END_THREAD, None)),
+        Ok(0)
+    );
+    assert_eq!(
+        server.call(syscall::THREAD_WAIT, [raw(old), u64::MAX, PATH_A, 0, 0]),
+        Ok(0)
+    );
+    server.close(old).expect("free original object place");
+
+    let next = thread_create(&mut server, child.process, 0).expect("new thread");
+    let successor = behind(&server, next);
+    assert_eq!(
+        successor.index(),
+        place.index(),
+        "the thread place was reused"
+    );
+    assert_ne!(successor.generation(), place.generation());
+    thread_start_foreign(&mut server, next).expect("start replacement");
+    let (report, _) = receive_ready(&mut server, port);
+    assert_ne!(report.ticket, old_report.ticket);
+    let bad = foreign_registers(ABOVE_FOREIGN_END, 0);
+    assert_eq!(
+        answer(&mut server, (port, old_report.ticket), (RESUME, Some(bad))),
+        Err(AxiomError::NotFound),
+        "the old ticket loses before the bad register check"
+    );
+    assert_eq!(
+        answer(&mut server, (port, report.ticket), (END_THREAD, None)),
+        Ok(0)
+    );
+    assert_eq!(
+        answer(
+            &mut server,
+            (port, anchor_report.ticket),
+            (END_THREAD, None)
+        ),
+        Ok(0)
     );
 }
 

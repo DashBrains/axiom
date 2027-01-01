@@ -867,8 +867,10 @@ still map the stack and start the guest.
 ABI 1.22 lets a handler bind a fault port to a native thread or process it
 controls. A fault stops the thread and the first open binding gets the report.
 The receiver can repair the cause and resume the thread, or pass the report
-outward. Each delivery gets its own ticket. Closing the receiver or ending
-its process invalidates those tickets. The reaper moves pending and delivered
+outward. Each delivery gets an opaque ticket from a sequence that reaches
+2^54 - 1 before exhausting. The port looks it up using links reserved in the
+thread's fault record. Closing the receiver or ending its process invalidates
+those tickets. The reaper moves pending and delivered
 reports onward, one process per hold. An unhandled fault ends the faulting
 process. Native programs have no Unix signals. ABI 1.24 adds foreign processes
 on x86-64 with wide address spaces, empty handle tables, start reports,

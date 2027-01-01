@@ -48,7 +48,7 @@ The decisions stay. These points were wrong or open, and the text below has the 
 | Term | Meaning |
 | --- | --- |
 | Fault port | A kernel object that hands out reports of stopped threads. Its kind has the number 22. |
-| Ticket | The number of one delivery of a report. It is a nonzero `u64` that is never used again until the system restarts. The low 10 bits are the thread's slot in the object table, so the kernel finds the thread without a search, and the bits above count the deliveries. The count has 2^54 - 1 values. After the last one, every delivery fails with `OutOfMemory`. A program must not read anything from the bits. They do show a service the slot of its own stopped thread and how many reports the system delivered between two of its own, which is looked at again when jobs separate environments. |
+| Ticket | One delivery's opaque nonzero `u64`. The sequence runs from 1 through 2^54 - 1 and starts over only at reboot. After the last ticket, a receive with a report waiting returns `OutOfMemory` and leaves the report in line. |
 | Serving process | The process that holds the receiver of a foreign process's port, such as the Linux service |
 | Request | The mark on a thread that `fault_stop` asked for a report |
 
@@ -167,6 +167,23 @@ The hold that takes the memory of an ended process away puts the process back on
 only if the count is 0. Otherwise the last foreign process puts it there when it settles. So a process
 that waits to settle is on the list exactly if its count is 0. No circle can form, because a foreign
 process has no handle and serves nobody.
+
+### Finding a delivered report
+
+Each fault port has a tree of its delivered reports. Its root and every child
+link name a thread by its full object identity. Each thread reserves two
+child links with its fault record. The tree uses successive bits of the
+ticket, starting at the low end, to choose a branch. Consecutive tickets use
+both branches, and any lookup visits at most 55 records in the tree. An arena
+scan would cost one visit per thread. A table that allocates when a report
+arrives would make delivery depend on free memory.
+
+With `OBJECTS` held, delivery marks the report and links it into the tree.
+Resume, pass, unbind, and end unlink the old ticket before the record can
+leave the port or be freed. A closed receiver or ended receiver process makes
+lookups fail immediately. The reaper removes the remaining links as it moves
+or ends those threads. Port and handle checks keep their existing order.
+The ticket number carries no object place.
 
 ## Reports
 
@@ -665,7 +682,7 @@ record. From then on it is returned also while no audit service runs, when the q
 | Limit | Value | Reason |
 | --- | --- | --- |
 | Ports, foreign processes | None of their own. They count in the 1,024 objects and 256 handles of ADR 0061, and in the 32 processes and 16 threads for each of ADR 0063. | A port is as small as an empty channel end, and all its lists run through threads and processes. |
-| Reports, valid tickets, requests | One for each of the 32 threads | Each thread reserves a separate 248-byte heap record on x86-64, at most 7,936 bytes of payload. It goes back with the kernel stack slot. |
+| Reports, valid tickets, requests | One for each of the 32 threads | Each thread reserves a separate heap record of at most 264 bytes on x86-64, including its ticket links. It goes back with the kernel stack slot. |
 | Page tables in one address space | 515 | The root and every private descendant count. A map or a protect that needs more returns `OutOfMemory` before it marks a range or installs a table. Unmap leaves tables charged until teardown. |
 
 **A program with the permission can use up** all processes, threads, and objects, as ADR 0063 says

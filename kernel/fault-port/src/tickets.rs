@@ -1,18 +1,19 @@
-//! The count of tickets.
+//! The ticket sequence and the index of delivered reports.
 
 use core::num::NonZeroU64;
 
-use crate::operations::is_open;
-use crate::records::{PortId, Records, Report, ThreadId, port, port_mut, stand_mut};
+use crate::operations::open_port;
+use crate::records::{
+    PortId, Records, Report, Stand, ThreadId, ThreadRecord, port_mut, stand_mut, thread, thread_mut,
+};
+
+const TICKET_BITS: u32 = 54;
+const LAST_TICKET: u64 = (1 << TICKET_BITS) - 1;
 
 /// Gives out tickets. The system has one, because a ticket is never used again
 /// until it restarts.
-///
-/// A ticket is a count with the place of the thread below it. So the thread of a
-/// ticket is found without a search, and tickets rise.
 #[derive(Debug)]
 pub struct Tickets {
-    /// The count of the next ticket, from 1.
     next: u64,
 }
 
@@ -35,7 +36,6 @@ impl Tickets {
         Self { next: 1 }
     }
 
-    /// The tests say where the count is, and compute its end themselves.
     #[cfg(test)]
     pub(crate) const fn starting_at(next: u64) -> Self {
         Self { next }
@@ -45,39 +45,39 @@ impl Tickets {
     ///
     /// # Panics
     ///
-    /// If a number has no record, or the place of a thread needs more bits than
-    /// [`Records::PLACE_BITS`].
+    /// If a number has no record.
     pub fn receive<R: Records>(&mut self, records: &mut R, port_id: PortId) -> Delivery {
-        if !is_open(records, port_id) {
-            return Delivery::Empty;
-        }
-        let Some(thread) = port(records, port_id).first_waiting else {
+        let Some(port) = open_port(records, port_id) else {
             return Delivery::Empty;
         };
-        let Some(ticket) = self.take::<R>(thread) else {
+        let Some(id) = port.first_waiting else {
+            return Delivery::Empty;
+        };
+        let Some(ticket) = self.take() else {
             return Delivery::NoTicket;
         };
 
-        let stand = stand_mut(records, thread);
+        let stand = stand_mut(records, id);
         stand.report = Report::Delivered(ticket);
         let next = stand.at_port.next;
-        port_mut(records, port_id).first_waiting = next;
+        let port = port_mut(records, port_id);
+        port.first_waiting = next;
+        if let Some(root) = port.ticket_root {
+            let (edge, present) = search(records, Some(root), ticket.get());
+            debug_assert!(present.is_none());
+            edge.replace(records, (port_id, Some(id)));
+        } else {
+            port.ticket_root = Some(id);
+        }
 
-        Delivery::Deliver { thread, ticket }
+        Delivery::Deliver { thread: id, ticket }
     }
 
-    fn take<R: Records>(&mut self, thread: ThreadId) -> Option<NonZeroU64> {
-        if self.next > last_count::<R>() {
+    fn take(&mut self) -> Option<NonZeroU64> {
+        if self.next > LAST_TICKET {
             return None;
         }
-        let place = R::place(thread);
-        assert!(
-            place >> place_bits::<R>() == 0,
-            "the place of {thread:?} does not fit into a ticket (ADR 0050)"
-        );
-
-        let ticket = NonZeroU64::new(self.next << place_bits::<R>() | u64::from(place))?;
-        // At most one above the last count, which is below 2^63.
+        let ticket = NonZeroU64::new(self.next)?;
         self.next += 1;
 
         Some(ticket)
@@ -90,21 +90,157 @@ impl Default for Tickets {
     }
 }
 
-/// The highest count that leaves room for the place of a thread.
-const fn last_count<R: Records>() -> u64 {
-    u64::MAX >> place_bits::<R>()
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct Children {
+    zero: Option<ThreadId>,
+    one: Option<ThreadId>,
 }
 
-/// [`Records::PLACE_BITS`], checked when the kernel is compiled.
-const fn place_bits<R: Records>() -> u32 {
-    const { assert!(R::PLACE_BITS > 0 && R::PLACE_BITS < 32) }
+impl Children {
+    pub(crate) const EMPTY: Self = Self {
+        zero: None,
+        one: None,
+    };
 
-    R::PLACE_BITS
+    fn get(self, bit: Bit) -> Option<ThreadId> {
+        match bit {
+            Bit::Zero => self.zero,
+            Bit::One => self.one,
+        }
+    }
+
+    fn replace(&mut self, bit: Bit, id: Option<ThreadId>) {
+        match bit {
+            Bit::Zero => self.zero = id,
+            Bit::One => self.one = id,
+        }
+    }
+
+    const fn is_empty(self) -> bool {
+        self.zero.is_none() && self.one.is_none()
+    }
+
+    fn first(self) -> Option<(ThreadId, Bit)> {
+        self.zero
+            .map(|id| (id, Bit::Zero))
+            .or_else(|| self.one.map(|id| (id, Bit::One)))
+    }
 }
 
-/// The place in a ticket, which can be any number from a program.
-pub(crate) fn place_of<R: Records>(ticket: u64) -> u32 {
-    let [a, b, c, d, ..] = ticket.to_le_bytes();
+#[derive(Clone, Copy)]
+enum Bit {
+    Zero,
+    One,
+}
 
-    u32::from_le_bytes([a, b, c, d]) & ((1 << place_bits::<R>()) - 1)
+enum Edge {
+    Root,
+    Child(ThreadId, Bit),
+}
+
+impl Edge {
+    fn replace<R: Records>(self, records: &mut R, (port, id): (PortId, Option<ThreadId>)) {
+        match self {
+            Self::Root => port_mut(records, port).ticket_root = id,
+            Self::Child(parent, bit) => {
+                thread_mut(records, parent).ticket_children.replace(bit, id)
+            }
+        }
+    }
+}
+
+/// At depth n each node's ticket shares its first n low bits with that path.
+/// Consecutive numbers divide across both branches. Even sparse live tickets
+/// take at most 55 node visits, regardless of the number or places of threads.
+#[inline]
+fn search<R: Records>(
+    records: &R,
+    root: Option<ThreadId>,
+    ticket: u64,
+) -> (Edge, Option<(ThreadId, &ThreadRecord)>) {
+    let mut path = ticket;
+    let mut edge = Edge::Root;
+    let mut next = root;
+
+    while let Some(id) = next {
+        let node = thread(records, id);
+        if node.ticket().is_some_and(|live| live.get() == ticket) {
+            return (edge, Some((id, node)));
+        }
+
+        let bit = if path & 1 == 0 { Bit::Zero } else { Bit::One };
+        edge = Edge::Child(id, bit);
+        next = node.ticket_children.get(bit);
+        path >>= 1;
+    }
+
+    (edge, None)
+}
+
+#[inline]
+pub(crate) fn find<R: Records>(
+    records: &R,
+    root: Option<ThreadId>,
+    ticket: u64,
+) -> Option<(ThreadId, &ThreadRecord)> {
+    search(records, root, ticket).1
+}
+
+/// Advances the receive cursor and removes a live ticket before the thread
+/// leaves the port. A lone delivery needs only the port record's one write.
+#[inline]
+pub(crate) fn leave<R: Records>(
+    records: &mut R,
+    id: ThreadId,
+    (stand, children): (Stand, Children),
+) {
+    let port = port_mut(records, stand.port);
+    let Report::Delivered(ticket) = stand.report else {
+        if port.first_waiting == Some(id) {
+            port.first_waiting = stand.at_port.next;
+        }
+        return;
+    };
+
+    if port.ticket_root == Some(id) && children.is_empty() {
+        port.ticket_root = None;
+        return;
+    }
+
+    let root = port.ticket_root;
+    unlink(records, (stand.port, id), (root, ticket));
+}
+
+fn unlink<R: Records>(
+    records: &mut R,
+    (port_id, id): (PortId, ThreadId),
+    (root, ticket): (Option<ThreadId>, NonZeroU64),
+) {
+    let (edge, found) = search(records, root, ticket.get());
+    let Some((found_id, node)) = found else {
+        panic!("a delivered ticket must be indexed");
+    };
+    assert_eq!(
+        found_id, id,
+        "the ticket must name the thread leaving the port"
+    );
+
+    // A descendant leaf shares the removed node's prefix. Detach that leaf
+    // first and then give it the rest of the subtree.
+    let mut leaf = id;
+    let mut leaf_edge = None;
+    let mut child = node.ticket_children.first();
+    while let Some((next, bit)) = child {
+        leaf_edge = Some(Edge::Child(leaf, bit));
+        leaf = next;
+        child = thread(records, leaf).ticket_children.first();
+    }
+    if let Some(leaf_edge) = leaf_edge {
+        leaf_edge.replace(records, (port_id, None));
+        let children = core::mem::take(&mut thread_mut(records, id).ticket_children);
+        thread_mut(records, leaf).ticket_children = children;
+        edge.replace(records, (port_id, Some(leaf)));
+    } else {
+        edge.replace(records, (port_id, None));
+    }
 }

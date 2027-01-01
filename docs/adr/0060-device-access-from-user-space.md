@@ -374,11 +374,13 @@ includes them. The CPU caches the limit when it loads the task register. When a 
 open, the kernel puts the bitmap offset past that limit. At 256 aligned ports a change writes 32
 bitmap bytes. A process has at most 8 ranges.
 
-The process holds up to eight grants. The scheduler keeps a copy of their
-ranges, updated in the same object hold as the grant list. After `device_ports`
-publishes a grant, it confirms with the CPUs that have or are loading the driver's
-root. A CPU closes its bitmap when it answers or switches away from the process.
-Its return to user mode replaces the old ranges with the current scheduler copy.
+The process holds up to eight grants. The scheduler keeps a range copy
+in each started thread's slot. In the same object hold, a grant change
+updates the copies and hints of the slots whose full process identity
+matches the driver. After `device_ports` publishes a grant, it confirms
+with the CPUs that have or are loading the driver's root. A CPU closes
+its bitmap when it answers or switches away from the process. Its return
+to user mode installs the ranges in its claimed slot.
 
 The first step of teardown removes this device's ranges and closes the
 running CPU's bitmap in the same object hold. `device_stop` and an explicit
