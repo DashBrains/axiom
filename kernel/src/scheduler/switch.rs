@@ -20,8 +20,8 @@ use super::SWITCH_INS;
 use super::cpu::{self, IDLE};
 use super::idle::{Wake, work_for_kernel_thread};
 use super::{
-    Block, CONTEXTS, KERNEL_THREAD, SAVE_AREAS, SCHEDULER, Scheduler, ThreadSet, ThreadState,
-    has_ports,
+    Block, CONTEXTS, KERNEL_THREAD, SAVE_AREAS, SCHEDULER, STOPPED, Scheduler, ThreadSet,
+    ThreadState, has_ports,
 };
 use crate::arch::{self, user};
 use crate::objects::ports;
@@ -256,7 +256,10 @@ pub(super) fn finish() {
         #[cfg(feature = "test-delegate-smp")]
         crate::tests::delegate_smp::claim_released(left);
         match scheduler.slots.get(left) {
-            Some(slot) if matches!(slot.state, ThreadState::Stopped(_)) => Left::HasStopped,
+            Some(slot) if matches!(slot.state, ThreadState::Stopped(_)) => {
+                STOPPED.fetch_or(1 << left, Ordering::Release);
+                Left::HasStopped
+            }
             Some(slot) if left != KERNEL_THREAD && slot.can_run() => {
                 Left::CanRun(Wake::for_threads(&scheduler, ThreadSet::only(left)))
             }

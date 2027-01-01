@@ -18,6 +18,7 @@ use abi::{AxiomError, Rights};
 use alloc::boxed::Box;
 use object_arena::ObjectId;
 
+use super::reaper::Hint;
 use super::wait::{self, CallError, Event, NEVER, Pause};
 use super::{
     Object, ObjectArena, ProcessState, Released, Thread, ThreadLife, conditions, release_object,
@@ -721,11 +722,14 @@ pub(super) fn withdraw_receiver(arena: &mut ObjectArena, id: ObjectId, rights: R
     scheduler::work_for_kernel_thread();
 }
 
+static PENDING: Hint = Hint::new();
+
 fn enqueue(arena: &mut ObjectArena, id: ObjectId) {
     let last = {
         let mut work = WORK.lock();
         if work.first.is_none() {
             work.first = Some(id);
+            PENDING.set();
         }
         work.last.replace(id)
     };
@@ -737,7 +741,7 @@ fn enqueue(arena: &mut ObjectArena, id: ObjectId) {
 }
 
 pub(super) fn has_work() -> bool {
-    WORK.lock().first.is_some()
+    PENDING.pending()
 }
 
 /// Gives the first closed port a turn for up to one process.
@@ -755,6 +759,7 @@ pub(super) fn step(arena: &mut ObjectArena) -> Option<(Released, Option<FaultDia
         work.first = next;
         if next.is_none() {
             work.last = None;
+            PENDING.clear();
         }
     }
 
