@@ -6,9 +6,9 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from protocol import (
-    AXIOM_FIRST, GUESTS, LINUX_FIRST, SHAPES, SMOKE_CASES, VERSION, Case, Clock, Pair, ProtocolError,
+    AXIOM_FIRST, GUESTS, LINUX_FIRST, SHAPES, VERSION, Case, Clock, Pair, ProtocolError,
     Result, Series,
-    gate_decision, p99_budget_met, parse, summarize, topology_decision,
+    cases_for, gate_decision, p99_budget_met, parse, summarize, topology_decision,
 )
 from run import SUITE_VERSION, replay
 from runner import boot, qemu_args, serial_name, smoke_summary
@@ -327,13 +327,23 @@ class HarnessTest(unittest.TestCase):
                     boot(args, work, work / "boot.serial", "linux", 1)
 
 
+    def test_smoke_rejects_nudges_and_missing_tail_exchange(self):
+        serial = transcript("axiom", 4)
+        for old, new in ((b"secondary-nudges 0 0", b"secondary-nudges 0 1"),
+                         (b"untimed-exchanges 0 1", b"untimed-exchanges 0 0")):
+            with self.subTest(counter=old), self.assertRaises(ProtocolError):
+                smoke_summary(serial.replace(old, new), "axiom", 4)
+
+
 def transcript(guest, cpus):
     rows = [f"{VERSION} boot {guest} {cpus}"]
-    for case in SMOKE_CASES:
+    for case in cases_for(guest, cpus):
         series, = case.series
         rows.extend((f"case {case.name}", f"case-end {case.name}",
                      f"series {series.name} {series.cpu} {series.count}"))
         rows.extend(f"sample {index} {index + 1}" for index in range(series.count))
+        rows.extend(f"count {name} {cpu} {int(name == 'untimed-exchanges')}"
+                    for name, cpu in case.counters)
     data = "".join(f"AXIOM_PERF {row}\n" for row in (*rows, "end")).encode()
     if guest == "linux":
         online = "0" if cpus == 1 else "0-3"

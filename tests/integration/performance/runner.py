@@ -12,7 +12,7 @@ import sys
 from time import monotonic
 
 from protocol import (
-    GUESTS, MAX_SERIAL, PREFIX, SMOKE_CASES, VERSION, ProtocolError, check_guest, parse,
+    GUESTS, MAX_SERIAL, PREFIX, VERSION, ProtocolError, cases_for, check_guest, parse,
     summarize,
 )
 
@@ -186,7 +186,7 @@ def boot(args, work, log, guest, cpus, boot_seconds=BOOT_SECONDS):
     ) as child:
         serial = Serial(child, output)
         serial.frame(f"{VERSION} boot {guest} {cpus}", monotonic() + boot_seconds)
-        for case in SMOKE_CASES:
+        for case in cases_for(guest, cpus):
             serial.frame(f"case {case.name}", monotonic() + CASE_SECONDS)
             serial.frame(f"case-end {case.name}", monotonic() + CASE_SECONDS)
         return smoke_summary(serial.finish(monotonic() + CASE_SECONDS), guest, cpus)
@@ -197,7 +197,7 @@ def serial_name(guest, cpus):
 
 
 def smoke_summary(serial, guest, cpus):
-    result = parse(serial, guest, cpus, SMOKE_CASES)
+    result = parse(serial, guest, cpus, cases_for(guest, cpus))
     tail = result.tail.replace(b"\r\n", b"\n")
     lines = serial.replace(b"\r\n", b"\n").split(b"\n")
     if guest == "axiom":
@@ -214,6 +214,11 @@ def smoke_summary(serial, guest, cpus):
             raise ProtocolError("Linux CPU bring-up did not match the requested topology")
         if not re.fullmatch(rb"\[ +[0-9]+\.[0-9]+\] reboot: Power down\n", tail):
             raise ProtocolError("unexpected Linux shutdown transcript")
+    counters = result.cases["message-round-trip"].counters
+    if counters[("untimed-exchanges", 0)] != 1:
+        raise ProtocolError("expected one untimed exchange")
+    if counters.get(("secondary-nudges", 0), 0) != 0:
+        raise ProtocolError("Axiom nudged a secondary CPU for the placed pair")
     return {f"{name}/{cpu}": summarize(ticks)
             for case in result.cases.values() for (name, cpu), ticks in case.ticks.items()}
 

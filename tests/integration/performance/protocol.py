@@ -53,8 +53,15 @@ class Boot:
     tail: bytes
 
 
-SMOKE_CASES = tuple(Case(name, (Series(name, 0, 4096),))
-                    for name in ("empty-call", "message-round-trip"))
+def cases_for(guest, cpus):
+    check_guest(guest, cpus)
+    counters = (("untimed-exchanges", 0),)
+    if guest == "axiom" and cpus == 4:
+        counters += (("secondary-nudges", 0),)
+    return (
+        Case("empty-call", (Series("empty-call", 0, 4096),)),
+        Case("message-round-trip", (Series("message-round-trip", 0, 4096),), counters),
+    )
 
 
 def check_guest(guest, cpus):

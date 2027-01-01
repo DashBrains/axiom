@@ -239,7 +239,7 @@ mod netclient;
 #[cfg(feature = "test-netd")]
 mod netd;
 #[cfg(feature = "test-performance")]
-mod performance;
+pub(crate) mod performance;
 #[cfg(feature = "test-process")]
 mod process;
 #[cfg(any(

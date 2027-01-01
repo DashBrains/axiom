@@ -38,7 +38,7 @@ except (Exception, SystemExit) as error:
     sys.exit(failure(error))
 
 
-SUITE_VERSION = 2
+SUITE_VERSION = 3
 
 
 def qemu_version(executable):

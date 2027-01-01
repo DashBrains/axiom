@@ -6,7 +6,10 @@
 ## Decision
 
 Measure release Axiom and Linux guests on the same Ryzen laptop booted into
-Linux with KVM. Use the results to decide whether IPC, memory and scheduling
+Linux with KVM. Both probe binaries use the pinned Rust compiler, optimization
+level 3, enabled integer overflow checks, and the `x86_64-axiom-user` target's
+x86-64 baseline with SSE and SSE2. Kernel builds use each guest's own settings.
+Use the results to decide whether IPC, memory and scheduling
 can support the next services. This work measures the current mechanisms.
 Repeat the suite after jobs and revocation at the ABI 2 candidate. At that
 point, compare the empty call and message round trip via `int 0x80` and
@@ -189,7 +192,12 @@ Each probe checks 512 warm-up operations and buffers 4,096 samples per case
 before sending the series. Linux drains pending serial output before starting
 each warm-up. Both check the return values, full echo and peer
 closure. Axiom checks the endpoint handles and kernel object counts. Linux
-checks the socket descriptors and reaps the echo process. The TCG run checks
+checks the socket descriptors and reaps the echo process. The client sends one
+untimed exchange after the last measured reply so the server can wait again
+before closing. The server checks its CPU tag before and after the exchanges.
+Axiom's test placement directs wakes to the assigned CPU when it is idle. The
+four-CPU smoke boot checks that the pair sent zero nudges to the secondary CPUs.
+The TCG run checks
 workloads and serialization without evaluating timing budgets.
 
 Each serial frame starts on a fresh line with `AXIOM_PERF`. Version 1

@@ -14,12 +14,13 @@ use core::fmt;
 use core::hint::black_box;
 
 use probe::{
-    BYTES, Clock, EMPTY, EXCHANGES, MESSAGE, MESSAGE_BYTES, Probe, SAMPLES, Serial, payload,
+    BYTES, CaseResult, Clock, Counter, EMPTY, EXCHANGES, MESSAGE, MESSAGE_BYTES, SAMPLES, Samples,
+    Serial, Series, TAIL, WARM_UP, pair_cpu, payload, record, stamped,
 };
 use user_runtime::abi::channel::{CallRequest, FOREVER, HandleInfo, MessageInfo};
 use user_runtime::abi::conditions::Conditions;
 use user_runtime::abi::{AxiomError, syscall};
-use user_runtime::{Start, Static, write_all};
+use user_runtime::{Start, write_all};
 
 user_runtime::main!(run);
 
@@ -30,9 +31,12 @@ fn run(start: &Start) -> u64 {
         return 1;
     };
     let end = u64::from(handle.to_raw());
-    let clock = Clock::on_cpu_zero();
-    match start.arg_bytes() {
-        b"server" => serve(end),
+    let [cpus, b' ', role @ ..] = start.arg_bytes() else {
+        return 1;
+    };
+    let clock = Clock::on_cpu(pair_cpu(cpus.saturating_sub(b'0')));
+    match role {
+        b"server" => serve(end, &clock),
         b"client" => {
             let Some(console) = start.console() else {
                 return 1;
@@ -59,21 +63,27 @@ fn run(start: &Start) -> u64 {
     0
 }
 
-fn client(output: &mut impl fmt::Write, clock: &Clock, end: u64) -> fmt::Result {
-    static TICKS: Static<[u64; SAMPLES]> = Static::new([0; SAMPLES]);
+fn client(
+    output: &mut Serial<impl FnMut(&[u8]) -> fmt::Result>,
+    clock: &Clock,
+    end: u64,
+) -> fmt::Result {
+    static TICKS: Samples<SAMPLES> = Samples::new();
     let samples = TICKS.take().ok_or(fmt::Error)?;
-    // The native console polls the UART when writing each byte.
-    let mut probe = Probe {
-        output,
-        samples,
-        drain: || {},
-    };
-    probe.measure(EMPTY, |_| {
-        let before = clock.stamp();
-        let result = native(0, [0; 6]);
-        let after = clock.stamp();
+    output.case_start(EMPTY)?;
+    record(WARM_UP, samples, |_| {
+        let (ticks, result) = timed_native::<0, 0>(clock, 0, 0);
         assert_eq!(result, failure(AxiomError::InvalidArgument), "empty call");
-        before.elapsed(after)
+        ticks
+    });
+    output.case_end(CaseResult {
+        name: EMPTY,
+        series: &[Series {
+            name: EMPTY,
+            cpu: clock.cpu,
+            ticks: samples,
+        }],
+        counts: &[],
     })?;
 
     let mut request = [0u8; BYTES];
@@ -96,15 +106,32 @@ fn client(output: &mut impl fmt::Write, clock: &Clock, end: u64) -> fmt::Result 
         0,
         0,
     ];
-    probe.measure(MESSAGE, |sequence| {
+    let [_, call, ..] = args;
+    output.case_start(MESSAGE)?;
+    record(WARM_UP, samples, |sequence| {
         request = payload(sequence);
-        let before = clock.stamp();
-        let result = native(syscall::CHANNEL_CALL, args);
-        let after = clock.stamp();
-        assert_eq!(result, OK, "channel call");
-        assert_message(&info);
-        assert_eq!(reply, request, "echo");
-        before.elapsed(after)
+        let (ticks, result) = timed_native::<{ syscall::CHANNEL_CALL }, -1>(clock, end, call);
+        check_echo(result, &info, (&reply, &request));
+        ticks
+    });
+    request = payload(EXCHANGES - 1);
+    check_echo(
+        native(syscall::CHANNEL_CALL, args),
+        &info,
+        (&reply, &request),
+    );
+    output.case_end(CaseResult {
+        name: MESSAGE,
+        series: &[Series {
+            name: MESSAGE,
+            cpu: clock.cpu,
+            ticks: samples,
+        }],
+        counts: &[Counter {
+            name: TAIL,
+            cpu: clock.cpu,
+            value: 1,
+        }],
     })?;
     assert_eq!(
         wait(end, Conditions::CLOSED),
@@ -118,7 +145,7 @@ fn client(output: &mut impl fmt::Write, clock: &Clock, end: u64) -> fmt::Result 
     Ok(())
 }
 
-fn serve(end: u64) {
+fn serve(end: u64, clock: &Clock) {
     let mut message = [0u8; BYTES];
     let mut info = MessageInfo::default();
     let address = message.as_mut_ptr().expose_provenance() as u64;
@@ -145,6 +172,39 @@ fn serve(end: u64) {
             OK
         );
     }
+    clock.check_cpu();
+}
+
+fn check_echo(
+    result: (u64, u64),
+    info: &MessageInfo,
+    (reply, request): (&[u8; BYTES], &[u8; BYTES]),
+) {
+    assert_eq!(result, OK, "channel call");
+    assert_message(info);
+    assert_eq!(reply, request, "echo");
+}
+
+fn timed_native<const NUMBER: u64, const DEADLINE: i64>(
+    clock: &Clock,
+    end: u64,
+    request: u64,
+) -> (u64, (u64, u64)) {
+    let (status, value): (u64, u64);
+    // SAFETY: Clock checked RDTSCP. The caller supplies the live CallRequest
+    // for CHANNEL_CALL or zero arguments for the empty call. The ABI preserves
+    // the other registers across int 0x80.
+    let (before, after) = unsafe {
+        stamped!(clock, [
+            "mov rax, {number}", "mov rdx, {deadline}", "int 0x80",
+            "mov {status}, rax", "mov {value}, rdx",
+        ],
+            number = const NUMBER, deadline = const DEADLINE,
+            status = lateout(reg) status, value = lateout(reg) value,
+            in("rdi") end, in("rsi") request, in("r10") 0_u64, in("r8") 0_u64, in("r9") 0_u64,
+        )
+    };
+    (before.elapsed(after, clock.cpu), (status, value))
 }
 
 fn assert_message(info: &MessageInfo) {

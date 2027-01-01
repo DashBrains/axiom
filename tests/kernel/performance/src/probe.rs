@@ -1,16 +1,27 @@
-//! Workload inputs, stamps and sample output shared by the two guests.
+//! Workload inputs, sample recording and wire frames used by both guests.
 
-use core::arch::{asm, x86_64::__cpuid};
+#[path = "probe/clock.rs"]
+mod clock;
+pub(super) use clock::{Clock, Stamp, stamped};
+
+use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
 use core::hint::black_box;
+use core::sync::atomic::{AtomicBool, Ordering};
 
-const WARM_UP: usize = 512;
+pub(super) const WARM_UP: usize = 512;
 pub(super) const SAMPLES: usize = 4096;
-pub(super) const EXCHANGES: usize = WARM_UP + SAMPLES;
+pub(super) const EXCHANGES: usize = WARM_UP + SAMPLES + 1;
 pub(super) const MESSAGE_BYTES: u32 = 32;
 pub(super) const BYTES: usize = MESSAGE_BYTES as usize;
 pub(super) const EMPTY: &str = "empty-call";
 pub(super) const MESSAGE: &str = "message-round-trip";
+pub(super) const TAIL: &str = "untimed-exchanges";
+
+pub(super) fn pair_cpu(cpus: u8) -> u32 {
+    assert!(matches!(cpus, 1 | 4), "unsupported CPU topology: {cpus}");
+    0
+}
 
 pub(super) fn payload(sequence: usize) -> [u8; BYTES] {
     let sequence = sequence as u64;
@@ -23,101 +34,91 @@ pub(super) fn payload(sequence: usize) -> [u8; BYTES] {
     core::array::from_fn(|index| words[index / 8].to_le_bytes()[index % 8])
 }
 
-pub(super) struct Clock {
-    serializing_lfence: bool,
+pub(super) struct Samples<const N: usize> {
+    taken: AtomicBool,
+    ticks: UnsafeCell<[u64; N]>,
 }
 
-pub(super) struct Stamp {
-    ticks: u64,
-    aux: u32,
-}
+// SAFETY: only the first successful `take` borrows the static array.
+unsafe impl<const N: usize> Sync for Samples<N> {}
 
-impl Clock {
-    pub(super) fn on_cpu_zero() -> Self {
-        let extended = __cpuid(0x8000_0000).eax;
-        assert!(extended >= 0x8000_0001);
-        assert_ne!(__cpuid(0x8000_0001).edx & (1 << 27), 0, "RDTSCP required");
-        // AMD advertises LFenceAlwaysSerializing in extended leaf 0x21.
-        let vendor = __cpuid(0);
-        let amd = (vendor.ebx, vendor.edx, vendor.ecx) == (0x6874_7541, 0x6974_6e65, 0x444d_4163);
-        let serializing_lfence =
-            !amd || (extended >= 0x8000_0021 && __cpuid(0x8000_0021).eax & (1 << 2) != 0);
-        let clock = Self { serializing_lfence };
-        assert_eq!(clock.stamp().aux, 0, "expected CPU 0");
-        clock
+impl<const N: usize> Samples<N> {
+    pub(super) const fn new() -> Self {
+        Self {
+            taken: AtomicBool::new(false),
+            ticks: UnsafeCell::new([0; N]),
+        }
     }
 
-    #[inline]
-    pub(super) fn stamp(&self) -> Stamp {
-        let (low, high, aux): (u32, u32, u32);
-        if self.serializing_lfence {
-            // SAFETY: construction checks RDTSCP support. Omitting `nomem`
-            // also makes this a compiler barrier for the syscall buffers.
-            unsafe {
-                asm!("mfence", "rdtscp", "lfence", out("eax") low, out("edx") high,
-                    out("ecx") aux, options(nostack, preserves_flags));
-            }
-        } else {
-            // SAFETY: the same RDTSCP check applies. MFENCE is the trailing
-            // barrier on CPUs that do not advertise a serializing LFENCE.
-            unsafe {
-                asm!("mfence", "rdtscp", "mfence", out("eax") low, out("edx") high,
-                    out("ecx") aux, options(nostack, preserves_flags));
-            }
+    #[expect(
+        clippy::mut_from_ref,
+        reason = "the atomic flag grants only one static borrow"
+    )]
+    pub(super) fn take(&'static self) -> Option<&'static mut [u64; N]> {
+        if self.taken.swap(true, Ordering::Relaxed) {
+            return None;
         }
-        Stamp {
-            ticks: (u64::from(high) << 32) | u64::from(low),
-            aux,
-        }
+        // SAFETY: this is the only successful take of these ticks.
+        Some(unsafe { &mut *self.ticks.get() })
     }
 }
 
-impl Stamp {
-    pub(super) fn elapsed(self, end: Self) -> u64 {
-        assert_eq!((self.aux, end.aux), (0, 0), "sample moved off CPU 0");
-        assert!(end.ticks >= self.ticks, "TSC went backwards");
-        end.ticks - self.ticks
+pub(super) fn record(warm_up: usize, samples: &mut [u64], mut operation: impl FnMut(usize) -> u64) {
+    samples.fill(0);
+    black_box(&mut *samples);
+    for sequence in 0..warm_up {
+        operation(sequence);
+    }
+    for (index, sample) in samples.iter_mut().enumerate() {
+        *sample = operation(warm_up + index);
     }
 }
 
-pub(super) struct Probe<'a, W> {
-    pub(super) output: &'a mut W,
-    pub(super) samples: &'a mut [u64; SAMPLES],
-    pub(super) drain: fn(),
+pub(super) struct Series<'a> {
+    pub(super) name: &'a str,
+    pub(super) cpu: u32,
+    pub(super) ticks: &'a [u64],
 }
 
-impl<W: Write> Probe<'_, W> {
-    pub(super) fn measure(
-        &mut self,
-        name: &str,
-        mut operation: impl FnMut(usize) -> u64,
-    ) -> fmt::Result {
-        let Self {
-            output,
-            samples,
-            drain,
-        } = self;
-        samples.fill(0);
-        black_box(&mut **samples);
-        writeln!(output, "AXIOM_PERF case {name}")?;
-        drain();
-        for sequence in 0..WARM_UP {
-            operation(sequence);
-        }
-        for (index, sample) in samples.iter_mut().enumerate() {
-            *sample = operation(WARM_UP + index);
-        }
-        writeln!(output, "AXIOM_PERF case-end {name}")?;
-        writeln!(output, "AXIOM_PERF series {name} 0 {SAMPLES}")?;
-        for (index, ticks) in samples.iter().enumerate() {
-            writeln!(output, "AXIOM_PERF sample {index} {ticks}")?;
-        }
-        Ok(())
-    }
+pub(super) struct Counter<'a> {
+    pub(super) name: &'a str,
+    pub(super) cpu: u32,
+    pub(super) value: u64,
+}
+
+pub(super) struct CaseResult<'a> {
+    pub(super) name: &'a str,
+    pub(super) series: &'a [Series<'a>],
+    pub(super) counts: &'a [Counter<'a>],
 }
 
 /// Formats each serial frame into a single write, outside the timed intervals.
 pub(super) struct Serial<F>(pub(super) F);
+
+impl<F: FnMut(&[u8]) -> fmt::Result> Serial<F> {
+    pub(super) fn case_start(&mut self, name: &str) -> fmt::Result {
+        writeln!(self, "AXIOM_PERF case {name}")
+    }
+
+    pub(super) fn case_end(&mut self, result: CaseResult<'_>) -> fmt::Result {
+        let CaseResult {
+            name,
+            series,
+            counts,
+        } = result;
+        writeln!(self, "AXIOM_PERF case-end {name}")?;
+        for Series { name, cpu, ticks } in series {
+            writeln!(self, "AXIOM_PERF series {name} {cpu} {}", ticks.len())?;
+            for (index, ticks) in ticks.iter().enumerate() {
+                writeln!(self, "AXIOM_PERF sample {index} {ticks}")?;
+            }
+        }
+        for Counter { name, cpu, value } in counts {
+            writeln!(self, "AXIOM_PERF count {name} {cpu} {value}")?;
+        }
+        Ok(())
+    }
+}
 
 impl<F: FnMut(&[u8]) -> fmt::Result> Write for Serial<F> {
     fn write_str(&mut self, line: &str) -> fmt::Result {

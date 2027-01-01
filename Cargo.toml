@@ -61,6 +61,7 @@ members = [
     "system/utilities/wcd",
     "system/utilities/write",
     "tests/compatibility/linux/recipe",
+    "tests/compatibility/linux/performance",
     "tests/kernel/delegate-spawn",
     "tests/kernel/devicetest",
     "tests/kernel/disk-client",

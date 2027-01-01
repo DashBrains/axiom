@@ -15,12 +15,16 @@ use core::arch::{asm, naked_asm};
 use core::fmt::{self, Write};
 use core::hint::black_box;
 use core::panic::PanicInfo;
-use probe::{BYTES, Clock, EMPTY, EXCHANGES, MESSAGE, Probe, SAMPLES, Serial, payload};
+use probe::{
+    BYTES, CaseResult, Clock, Counter, EMPTY, EXCHANGES, MESSAGE, SAMPLES, Samples, Serial, Series,
+    TAIL, WARM_UP, pair_cpu, payload, record, stamped,
+};
 
 const AF_UNIX: usize = 1;
 const SOCK_SEQPACKET: usize = 5;
 const MSG_TRUNC: usize = 0x20;
 const MSG_NOSIGNAL: usize = 0x4000;
+const PACKET_LEN: isize = BYTES.cast_signed();
 const ENOSYS: isize = -38;
 const EPIPE: isize = -32;
 const EBADF: isize = -9;
@@ -64,23 +68,26 @@ extern "C" fn main(stack: *const usize) -> ! {
         ),
         0
     );
-    let clock = Clock::on_cpu_zero();
+    let clock = Clock::on_cpu(pair_cpu(cpus - b'0'));
     let mut output = Serial(write);
     assert!(writeln!(output, "AXIOM_PERF 1 boot linux {}", char::from(cpus)).is_ok());
-    let mut samples = black_box([0; SAMPLES]);
-    let mut probe = Probe {
-        output: &mut output,
-        samples: &mut samples,
-        drain,
+    static TICKS: Samples<SAMPLES> = Samples::new();
+    let Some(samples) = TICKS.take() else {
+        panic!("sample storage already in use");
     };
+    assert!(output.case_start(EMPTY).is_ok());
+    drain();
+    record(WARM_UP, samples, |_| timed_empty(&clock));
     assert!(
-        probe
-            .measure(EMPTY, |_| {
-                let before = clock.stamp();
-                let result = linux(usize::MAX, [0; 6]);
-                let after = clock.stamp();
-                assert_eq!(result, ENOSYS, "empty call");
-                before.elapsed(after)
+        output
+            .case_end(CaseResult {
+                name: EMPTY,
+                series: &[Series {
+                    name: EMPTY,
+                    cpu: clock.cpu,
+                    ticks: samples
+                }],
+                counts: &[]
             })
             .is_ok()
     );
@@ -93,12 +100,15 @@ extern "C" fn main(stack: *const usize) -> ! {
         ),
         0
     );
-    let [client, server] = sockets.map(|fd| usize::try_from(fd).expect("socket fd"));
+    let [client, server] = sockets.map(|fd| match usize::try_from(fd) {
+        Ok(fd) => fd,
+        Err(_) => panic!("invalid socket fd: {fd}"),
+    });
     let child = linux(FORK, [0; 6]);
     if child == 0 {
         close(client);
-        Clock::on_cpu_zero();
-        serve(server);
+        clock.check_cpu();
+        serve(server, &clock);
         close(server);
         exit(0);
     }
@@ -106,23 +116,35 @@ extern "C" fn main(stack: *const usize) -> ! {
     close(server);
 
     let mut reply = black_box([0u8; BYTES]);
+    assert!(output.case_start(MESSAGE).is_ok());
+    drain();
+    record(WARM_UP, samples, |sequence| {
+        let request = payload(sequence);
+        let (ticks, result) = timed_exchange(&clock, client, (&request, &mut reply));
+        check_echo(result, (&reply, &request));
+        ticks
+    });
+    let request = payload(EXCHANGES - 1);
+    let sent = linux(SENDTO, [client, ptr(&request), BYTES, MSG_NOSIGNAL, 0, 0]);
+    let received = linux(
+        RECVFROM,
+        [client, mut_ptr(&mut reply), BYTES, MSG_TRUNC, 0, 0],
+    );
+    check_echo((sent, received), (&reply, &request));
     assert!(
-        probe
-            .measure(MESSAGE, |sequence| {
-                let request = payload(sequence);
-                let send = [client, ptr(&request), BYTES, MSG_NOSIGNAL, 0, 0];
-                let receive = [client, mut_ptr(&mut reply), BYTES, MSG_TRUNC, 0, 0];
-                let before = clock.stamp();
-                let sent = linux(SENDTO, send);
-                let received = linux(RECVFROM, receive);
-                let after = clock.stamp();
-                assert_eq!(
-                    (sent, received),
-                    (BYTES as isize, BYTES as isize),
-                    "message calls"
-                );
-                assert_eq!(reply, request, "echo");
-                before.elapsed(after)
+        output
+            .case_end(CaseResult {
+                name: MESSAGE,
+                series: &[Series {
+                    name: MESSAGE,
+                    cpu: clock.cpu,
+                    ticks: samples
+                }],
+                counts: &[Counter {
+                    name: TAIL,
+                    cpu: clock.cpu,
+                    value: 1
+                }]
             })
             .is_ok()
     );
@@ -152,17 +174,64 @@ extern "C" fn main(stack: *const usize) -> ! {
     exit(0)
 }
 
-fn serve(end: usize) {
+fn serve(end: usize, clock: &Clock) {
     let mut message = [0u8; BYTES];
     for _ in 0..EXCHANGES {
         let received = linux(
             RECVFROM,
             [end, mut_ptr(&mut message), BYTES, MSG_TRUNC, 0, 0],
         );
-        assert_eq!(received, BYTES as isize, "server receive");
+        assert_eq!(received, PACKET_LEN, "server receive");
         let sent = linux(SENDTO, [end, ptr(&message), BYTES, MSG_NOSIGNAL, 0, 0]);
-        assert_eq!(sent, BYTES as isize, "server send");
+        assert_eq!(sent, PACKET_LEN, "server send");
     }
+    clock.check_cpu();
+}
+
+fn check_echo(result: (isize, isize), (reply, request): (&[u8; BYTES], &[u8; BYTES])) {
+    assert_eq!(result, (PACKET_LEN, PACKET_LEN), "message calls");
+    assert_eq!(reply, request, "echo");
+}
+
+fn timed_empty(clock: &Clock) -> u64 {
+    let result: isize;
+    // SAFETY: Clock checked RDTSCP. An unassigned Linux syscall takes no
+    // arguments. The assembly declares every clobbered register.
+    let (before, after) = unsafe {
+        stamped!(clock, ["mov rax, -1", "mov edx, 0", "syscall", "mov {result}, rax"],
+            result = lateout(reg) result, out("r11") _,
+            in("rdi") 0_usize, in("rsi") 0_usize, in("r10") 0_usize,
+            in("r8") 0_usize, in("r9") 0_usize,
+        )
+    };
+    assert_eq!(result, ENOSYS, "empty call");
+    before.elapsed(after, clock.cpu)
+}
+
+fn timed_exchange(
+    clock: &Clock,
+    client: usize,
+    (request, reply): (&[u8; BYTES], &mut [u8; BYTES]),
+) -> (u64, (isize, isize)) {
+    let (sent, received): (isize, isize);
+    // SAFETY: Clock checked RDTSCP. These syscalls use the two live buffers
+    // for the declared length and pass null addresses for the connected socket.
+    // Each buffer register is reused for its result after the buffer is used.
+    let (before, after) = unsafe {
+        stamped!(clock, [
+            "mov eax, {sendto}", "mov rsi, {send}", "mov edx, {bytes}", "mov r10d, {no_signal}",
+            "syscall", "mov {send}, rax",
+            "mov eax, {recvfrom}", "mov rsi, {receive}", "mov r10d, {trunc}",
+            "syscall", "mov {receive}, rax",
+        ],
+            sendto = const SENDTO, recvfrom = const RECVFROM, bytes = const BYTES,
+            no_signal = const MSG_NOSIGNAL, trunc = const MSG_TRUNC,
+            send = inout(reg) ptr(request) => sent, receive = inout(reg) mut_ptr(reply) => received,
+            in("rdi") client, out("rsi") _, out("r10") _, out("r11") _,
+            in("r8") 0_usize, in("r9") 0_usize,
+        )
+    };
+    (before.elapsed(after, clock.cpu), (sent, received))
 }
 
 fn close(fd: usize) {
@@ -215,8 +284,14 @@ fn linux(number: usize, [first, second, third, fourth, fifth, sixth]: [usize; 6]
 }
 
 #[panic_handler]
-fn panic(_: &PanicInfo<'_>) -> ! {
-    if write(b"performance probe failed\n").is_err() {
+fn panic(info: &PanicInfo<'_>) -> ! {
+    struct Output;
+    impl Write for Output {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            write(text.as_bytes())
+        }
+    }
+    if writeln!(Output, "performance probe failed: {}", info.message()).is_err() {
         exit(2);
     }
     exit(1)

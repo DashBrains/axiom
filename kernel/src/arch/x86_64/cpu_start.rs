@@ -661,6 +661,8 @@ pub(crate) fn nudge(cpu: CpuIndex) {
         && cpu != gdt::cpu_index()
         && let Some(local) = super::interrupts::mapped_local()
     {
+        #[cfg(feature = "test-performance")]
+        crate::tests::performance::note_nudge(cpu);
         interrupts::without_interrupts(|| {
             local.send(
                 target.id.load(Ordering::Relaxed),
