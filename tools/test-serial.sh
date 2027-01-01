@@ -2674,6 +2674,9 @@ check_case() {
             expect_lines '^test timer: [0-9]+ ticks \([0-9]+ ms at 100 Hz\), tasks polled [1-9][0-9]* and [1-9][0-9]* times in [0-9]+ rounds, ' 1
             ;;
     esac
+    if [[ "$arch" == x86_64 && "$session_drive" != screen ]] && ((status == status_success || status == 0)); then
+        expect_lines '^Axiom: stack: deepest [0-9]+ of [0-9]+ bytes$' 1
+    fi
 }
 
 # Sets `image_args` to the arguments that build the loaded session's image.

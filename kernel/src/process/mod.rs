@@ -54,6 +54,8 @@ use start::Start;
 
 pub(crate) mod loader;
 pub(crate) mod services;
+#[cfg(feature = "qemu-test")]
+pub(crate) mod stack_room;
 mod start;
 pub(crate) mod usermode;
 
@@ -1636,6 +1638,8 @@ pub(crate) fn start_thread(
     if is_foreign {
         crate::tests::linux_probe::before_foreign_start(slot);
     }
+    #[cfg(feature = "qemu-test")]
+    stack_room::arm_user_stack(stack_slot);
     let started = scheduler::start(NewThread {
         place,
         stack_top: usermode::kernel_stack_top(stack_slot),
@@ -1646,6 +1650,8 @@ pub(crate) fn start_thread(
         ports,
     });
     if let Err(error) = started {
+        #[cfg(feature = "qemu-test")]
+        stack_room::disarm_user_stack(stack_slot);
         drop_reference(arena, process);
         return Err(error);
     }

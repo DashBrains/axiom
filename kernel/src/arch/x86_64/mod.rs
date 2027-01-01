@@ -140,6 +140,8 @@ pub(crate) fn reboot() -> ! {
     crate::devices::registry::quiet_assigned_for_reboot();
     #[cfg(any(feature = "test-udev-restart", feature = "test-cpu-start"))]
     crate::tests::before_reset();
+    #[cfg(feature = "qemu-test")]
+    crate::process::stack_room::finish_direct();
     pulse_reset_line();
     triple_fault()
 }

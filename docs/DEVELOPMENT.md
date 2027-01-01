@@ -146,6 +146,21 @@ accelerator (`tcg` or `kvm`). x86-64 runs append `cpus`, and TCG runs also
 append `cpu_thread=multi`. Failures append the first
 reason with newlines replaced by spaces. Every case fails if the kernel log says that
 the release of a reference failed, because then something dropped it twice.
+
+### Kernel stack room
+
+Test kernels (`qemu-test`) check unused room on every kernel stack: user-thread
+kernel stacks, secondary-CPU idle stacks and the boot (kernel-thread) stack.
+Normal kernels compile none of this code. Each stack is filled with a non-zero
+pattern before its thread first runs and is never refilled while it runs. The
+reaper scans a reclaimed user stack upwards from its guard page, stopping at
+the first modified word, and the test runner scans the boot stack and any
+still-live stacks when the case ends. Unused slots are skipped. If any scanned
+stack left fewer than 512 bytes untouched (interrupts included), the kernel
+panics. Each normally ending x86-64 case prints one line,
+`Axiom: stack: deepest N of M bytes`, and `tools/test-serial.sh` fails if that
+line is missing.
+
 The network cases use UDP ports
 47201 for QEMU and 47202 for `netpeer`. Set `AXIOM_NET_PORT` to move the pair
 to that port and the next one for parallel runs. `tools/qemu-env.sh` reads it
