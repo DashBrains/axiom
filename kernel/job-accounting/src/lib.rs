@@ -81,7 +81,7 @@ pub trait JobStore {
 const MAX_LEVELS: usize = 8;
 
 /// One owner's requested charge within a batch.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Request<I> {
     payer: I,
     usage: Usage,
@@ -95,10 +95,12 @@ impl<I> Request<I> {
 
 /// The requests of one operation, in owner order. Settle them in the issuing store.
 #[must_use = "commit or cancel the reservation"]
+#[derive(Debug)]
 pub struct Reserved<I, const N: usize>([Request<I>; N]);
 
 /// An individual owner's charge, independent of the job count and batch size.
 #[must_use = "return the charge when its backing can be used again"]
+#[derive(Debug)]
 pub struct Committed<I>(Request<I>);
 
 /// Reserves every request in one transaction. Scratch space depends only on
@@ -174,7 +176,33 @@ impl<I: Copy + Eq, const N: usize> Reserved<I, N> {
     }
 }
 
+impl<I: Copy + Eq> Reserved<I, 1> {
+    /// Cancels the part of a reservation whose backing has been released.
+    pub fn cancel_part(&mut self, usage: Usage, store: &mut impl JobStore<Id = I>) {
+        let [request] = &mut self.0;
+        Reserved([request.split(usage)]).cancel(store);
+    }
+}
+
 impl<I: Copy + Eq> Committed<I> {
+    /// Combines charges for the same owner without another ledger update.
+    ///
+    /// # Panics
+    ///
+    /// If the charges name different payers or their sum overflows.
+    pub fn merge(&mut self, other: Self) {
+        assert!(self.0.payer == other.0.payer, "charge owners must match");
+        self.0.usage = self
+            .0
+            .usage
+            .checked_add(other.0.usage)
+            .unwrap_or_else(|| panic!("committed charges fit in the ledger"));
+    }
+
+    /// Returns only the backing that has become reusable.
+    pub fn give_back_part(&mut self, usage: Usage, store: &mut impl JobStore<Id = I>) {
+        Self(self.0.split(usage)).give_back(store);
+    }
     /// Returns this owner's charge after its backing is reusable.
     ///
     /// # Panics
@@ -200,6 +228,14 @@ impl<I: Copy + Eq> Request<I> {
         let totals = store.totals(self.payer)?;
         *totals = totals.with_reservation(self.usage)?;
         Some(Reserved([self]))
+    }
+
+    fn split(&mut self, usage: Usage) -> Self {
+        self.usage = self
+            .usage
+            .checked_sub(usage)
+            .unwrap_or_else(|| panic!("the refund must fit in its charge"));
+        Self::new(self.payer, usage)
     }
 
     fn update<S: JobStore<Id = I>>(

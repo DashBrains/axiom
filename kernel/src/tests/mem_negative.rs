@@ -27,6 +27,7 @@ use mapping_table::Span;
 use object_arena::ObjectId;
 
 use crate::memory::{self, frame};
+use crate::objects::jobs::{PrivateBacking, assert_recount};
 use crate::objects::{self, Object, address_space};
 use crate::process;
 use crate::process::usermode::CODE_BASE;
@@ -44,6 +45,7 @@ const KERNEL: u64 = crate::arch::testing::KERNEL_TEST_ADDRESS;
 pub(super) fn run() {
     let boot = objects::boot_handles().expect("boot handles");
     let baseline = counts();
+    let ledger = assert_recount(PrivateBacking::default());
     let mut c = Checks::new("mem-negative");
     let (mut p, handles) = Client::new(&[
         (boot.root, Rights::READ | Rights::WRITE | Rights::DUPLICATE),
@@ -55,6 +57,7 @@ pub(super) fn run() {
     };
 
     creation(&mut c, &mut p);
+    assert_recount(PrivateBacking::default());
     handles_refused(&mut c, &mut p, console);
     requests(&mut c, &mut p, console);
     order(&mut c, &mut p, console);
@@ -75,6 +78,7 @@ pub(super) fn run() {
     c.check("a program that ends gives everything back")
         .equals(&counts(), &baseline);
     old_program(&mut c);
+    assert_eq!(assert_recount(PrivateBacking::default()), ledger);
     c.check("every count is back at its baseline")
         .equals(&counts(), &baseline);
     c.finish();
@@ -1228,11 +1232,8 @@ fn wide_table_limit(c: &mut Checks, p: &mut Client, target: WideTarget) {
     let WideTarget { root, object, .. } = target;
     let request = read_write(object, PAGE);
     let prepare = |address, length| {
-        let range = crate::arch::paging::UserRange {
-            root,
-            span: Span::new(address, length).expect("test span"),
-        };
-        memory::prepare_user_range(range, || Ok::<_, memory::MemoryError>(()))
+        let span = Span::new(address, length).expect("test span");
+        address_space::prepare_test_tables(target.space, span)
             .expect("prepare quota fixture tables");
     };
     for top in 0..128 {

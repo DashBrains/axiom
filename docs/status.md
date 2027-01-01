@@ -1,5 +1,53 @@
 # Axiom status
 
+## M45 step 3. Memory accounting
+
+Complete. The x86-64 root job observes memory-object frames and their
+lists, private program pages and loader file buffers, and address-space
+tables and range capacity. Handles, mappings, and DMA pins share the memory object's
+backing. Grants of access and device-register mappings do not add data
+frames. Existing capacity checks govern admission.
+[ADR 0067](adr/0067-root-job-accounting.md) describes the ownership.
+
+- `kernel/src/memory/`, `kernel/src/objects/`, and the paging code reserve
+  before acquiring backing and return charges in the existing release groups.
+  The page-table registry preflight supplies the count of missing tables.
+- `kernel/mapping-table/` reports the growth of allocated range storage.
+  `kernel/job-accounting/` combines charges for one owner and returns
+  portions of a charge as backing becomes reusable.
+- `kernel/src/process/` counts the heap buffer for program files until the
+  loader releases it. Program segments, stacks, and start data use the same
+  frame owner as other memory objects.
+- The recount walks page tables, checks frame ownership against allocator
+  totals and object records, and accounts for named kernel frame uses.
+  The kernel fixtures exercise draft cancellation, shared backing, protection
+  of inaccessible memory, an ended changer, and pins that outlive handles.
+  The change adds no dependency.
+
+Verification
+
+- `/bin/bash tools/ci.sh checks` passed on macOS with the pinned Rust
+  toolchain. The gate included layout, formatting, ShellCheck, dependency
+  policy, case-specific and combined Clippy, host tests, release image checks,
+  and notices.
+- With `AXIOM_NET_PORT=50401 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`,
+  `/bin/bash tools/test-serial.sh jobs-root mem-objects mem-negative shm delegate-spawn delegate-end delegate-smp limits stop smp-unmap udev-stop linux-startup`
+  covered all 12 cases in debug and release on QEMU 11.1.2. The first
+  `stop` runs caught a recount taken with an unpublished draft still alive.
+  `/bin/bash tools/test-serial.sh stop` and the same command with `--release`
+  passed after limiting the recount to the checkpoint after the draft was
+  freed. Each profile had 20 successful boots. The additional debug run
+  `/bin/bash tools/test-serial.sh memory tickets-negative` passed both cases.
+- Five isolated QEMU changes exited 35 when they omitted the frame list,
+  page-table growth, range growth, or ELF source buffer, or charged a
+  page table again on reuse.
+
+The first release map added 10 dispatch instructions at both one page
+and 512 pages. With the page tables already present, the map medians fell
+by 170 instructions at both sizes. Protect fell by 163 and 674 instructions,
+and unmap fell by 150 and 661. These paired one-CPU QEMU TCG runs used
+`-icount shift=0,sleep=off` and cover emulated dispatch.
+
 ## M45 step 1. Root job accounting
 
 Complete. The root ledger observes live and reserved arena slots, boxed

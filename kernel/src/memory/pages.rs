@@ -3,6 +3,9 @@
 
 use alloc::vec::Vec;
 
+use crate::objects::jobs::{Charge, Reservation};
+use crate::objects::{ObjectArena, with_objects};
+
 use super::frame::{FRAME_BYTES, FRAME_SIZE};
 use super::{Frame, MEMORY, MemoryError, to_usize};
 
@@ -18,6 +21,13 @@ const RELEASE_GROUP: usize = 4096;
 pub(crate) struct Pages {
     frames: Vec<Frame>,
     count: u64,
+    charge: Option<PageCharge>,
+}
+
+#[derive(Debug)]
+enum PageCharge {
+    Draft(Reservation),
+    Live(Charge),
 }
 
 impl Pages {
@@ -36,9 +46,12 @@ impl Pages {
             }
         }
 
+        let bytes = to_usize(count) * (FRAME_BYTES + size_of::<Frame>());
+        let reservation = with_objects(|arena, _| arena.reserve_charge(bytes));
         let mut pages = Self {
             frames: Vec::new(),
             count,
+            charge: Some(PageCharge::Draft(reservation)),
         };
         pages
             .frames
@@ -77,6 +90,27 @@ impl Pages {
             self.frames.push(frame);
         }
         Ok(self.missing() == 0)
+    }
+
+    /// The object takes ownership of all the supplied frames and their list.
+    pub(crate) fn commit(&mut self, arena: &mut ObjectArena) {
+        assert_eq!(
+            self.missing(),
+            0,
+            "publishing pages requires all their frames"
+        );
+        let Some(PageCharge::Draft(reservation)) = self.charge.take() else {
+            panic!("pages are published once");
+        };
+        self.charge = Some(PageCharge::Live(arena.commit_charge(reservation)));
+    }
+
+    #[cfg(feature = "job-recount")]
+    pub(crate) fn backing(&self) -> (u64, usize) {
+        (
+            self.frames.len() as u64,
+            self.frames.capacity() * size_of::<Frame>(),
+        )
     }
 
     /// Copies `bytes` to `offset`, in pages that no page table shows yet
@@ -139,31 +173,29 @@ impl Pages {
 
     /// Gives the next [`RELEASE_GROUP`] frames back, and with the last ones the promise,
     /// of which `missing` frames were never taken. Returns whether all are gone.
-    fn release_group(&mut self, missing: u64) -> bool {
+    fn release_group(&mut self, missing: u64) -> (bool, usize) {
         let mut memory = MEMORY.lock();
-        let Some(memory) = memory.as_mut() else {
-            return true;
-        };
+        let memory = memory
+            .as_mut()
+            .unwrap_or_else(|| panic!("pages require a frame allocator"));
 
         let kept = self.frames.len().saturating_sub(RELEASE_GROUP);
+        let before = memory.frames.frames_in_use();
         for frame in self.frames.drain(kept..) {
-            // The allocator refuses only a frame that it did not hand out,
-            // and then keeps it out of use (F6).
+            // A refused frame stays charged and out of use (F6).
             #[expect(
                 clippy::let_underscore_must_use,
-                reason = "a drop cannot act on a refused frame, which stays in use"
+                reason = "the allocator keeps refused frames in use"
             )]
             let _ = memory.frames.free(frame);
         }
-        if kept > 0 {
-            return false;
+        let freed = to_usize(before - memory.frames.frames_in_use());
+        if kept == 0 {
+            // Return the frame list before withdrawing its promise (G2).
+            self.frames = Vec::new();
+            memory.frames.end_promise(self.count, missing);
         }
-
-        // The list goes first, so the lists of all objects stay as small as
-        // the number of their frames says (G2).
-        self.frames = Vec::new();
-        memory.frames.end_promise(self.count, missing);
-        true
+        (kept == 0, freed)
     }
 }
 
@@ -173,7 +205,36 @@ impl Drop for Pages {
         crate::tests::hooks::pages_dropped();
 
         let missing = self.missing();
-        while !self.release_group(missing) {
+        let Some(mut charge) = self.charge.take() else {
+            panic!("pages lost their charge");
+        };
+        let mut refused = 0;
+        loop {
+            let group = self.frames.len().min(RELEASE_GROUP);
+            let (done, freed) = self.release_group(missing);
+            refused += group - freed;
+            if done && refused == 0 {
+                match charge {
+                    PageCharge::Draft(reservation) => reservation.cancel(),
+                    PageCharge::Live(charge) => with_objects(|arena, _| arena.give_back(charge)),
+                }
+                break;
+            }
+
+            let mut bytes = freed * FRAME_BYTES;
+            if done {
+                bytes +=
+                    to_usize(self.count) * size_of::<Frame>() + to_usize(missing) * FRAME_BYTES;
+            }
+            match &mut charge {
+                PageCharge::Draft(reservation) => reservation.cancel_part(bytes),
+                PageCharge::Live(charge) => {
+                    with_objects(|arena, _| arena.refund_part(charge, bytes))
+                }
+            }
+            if done {
+                break;
+            }
             #[cfg(feature = "test-smp-unmap")]
             crate::tests::smp_unmap::hold_is_over();
         }

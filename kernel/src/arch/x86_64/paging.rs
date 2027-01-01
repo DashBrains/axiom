@@ -341,6 +341,8 @@ pub(crate) struct KernelPageTable {
     /// Physical address of the kernel's own level-4 table (the boot CR3).
     kernel_root: u64,
     kernel_half_frozen: bool,
+    #[cfg(feature = "job-recount")]
+    kernel_tables: u64,
 }
 
 impl KernelPageTable {
@@ -408,6 +410,8 @@ impl KernelPageTable {
             memory,
             kernel_root: roots::active(),
             kernel_half_frozen: false,
+            #[cfg(feature = "job-recount")]
+            kernel_tables: 0,
         })
     }
 
@@ -545,6 +549,10 @@ impl KernelPageTable {
             let mut above = self.table(table).slot(virt, shift).load();
             if above.is_unused() {
                 above = self.new_table(PARENT, frames)?;
+                #[cfg(feature = "job-recount")]
+                {
+                    self.kernel_tables += 1;
+                }
                 fill_checked(self.table(table).slot(virt, shift), above);
             }
 
@@ -641,6 +649,35 @@ impl KernelPageTable {
         // The frame now belongs to the address space (its token goes out of
         // scope here); `destroy_address_space` reclaims it.
         Ok(root)
+    }
+
+    /// Counts the installed private tables without the registry's cached count.
+    #[cfg(feature = "job-recount")]
+    pub(crate) fn walk_user_tables(&self, root: u64) -> u64 {
+        self.walk_tables(root, 4)
+    }
+
+    #[cfg(feature = "job-recount")]
+    fn walk_tables(&self, phys: u64, level: u8) -> u64 {
+        if level == 1 {
+            return 1;
+        }
+
+        let slots = if level == 4 { KERNEL_HALF } else { ENTRIES };
+        1 + self
+            .table(phys)
+            .slots()
+            .iter()
+            .take(slots)
+            .filter_map(|slot| slot.load().next_table())
+            .map(|child| self.walk_tables(child, level - 1))
+            .sum::<u64>()
+    }
+
+    /// Tables allocated for kernel mappings since the bootloader handed over.
+    #[cfg(feature = "job-recount")]
+    pub(crate) const fn kernel_tables(&self) -> u64 {
+        self.kernel_tables
     }
 
     /// Counts the private tables a change needs. Stops as soon as the change

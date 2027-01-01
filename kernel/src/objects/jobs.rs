@@ -24,6 +24,7 @@ impl JobStore for Root {
 pub(crate) type Charge = Committed<()>;
 
 #[must_use = "prepare or cancel the charge"]
+#[derive(Debug)]
 pub(crate) struct Reservation(Reserved<(), 1>);
 
 impl Root {
@@ -72,6 +73,10 @@ impl Reservation {
         }
     }
 
+    pub(crate) fn cancel_part(&mut self, bytes: usize) {
+        with_objects(|arena, _| self.0.cancel_part(Usage::memory(bytes), &mut arena.job));
+    }
+
     pub(crate) fn cancel(self) {
         with_objects(|arena, _| arena.job.cancel(self));
     }
@@ -102,6 +107,10 @@ impl<T> Staged<T> {
 }
 
 impl<T: Copy> Staged<T> {
+    pub(crate) fn cancel_part(&mut self, bytes: usize) {
+        self.reserved.cancel_part(bytes);
+    }
+
     /// Cancels after the caller frees the backing named by this copyable value.
     pub(crate) fn cancel_in(self, arena: &mut ObjectArena) {
         arena.job.cancel(self.reserved);
@@ -180,31 +189,34 @@ impl ObjectArena {
         Ok(staged.commit(self))
     }
 
+    pub(crate) fn commit_charge(&mut self, reservation: Reservation) -> Charge {
+        self.job.commit(reservation)
+    }
+
+    pub(crate) fn refund_part(&mut self, charge: &mut Charge, bytes: usize) {
+        charge.give_back_part(Usage::memory(bytes), &mut self.job);
+    }
+
     pub(crate) fn give_back(&mut self, charge: Charge) {
         self.job.give_back(charge);
     }
 }
 
 /// Backing deliberately held outside the arena at a test checkpoint.
-#[cfg(any(
-    feature = "test-jobs-root",
-    feature = "test-limits",
-    feature = "test-stop"
-))]
+#[cfg(feature = "job-recount")]
 #[derive(Default)]
-pub(crate) struct PrivateBacking {
+pub(crate) struct PrivateBacking<'a> {
     pub(crate) processes: usize,
     pub(crate) staged_roots: usize,
     pub(crate) detached_roots: usize,
+    pub(crate) detached_ranges: usize,
+    pub(crate) source_bytes: usize,
+    pub(crate) draft: Option<&'a crate::memory::Pages>,
 }
 
 /// Rebuilds the totals while the fixture holds its resources at a known state.
-#[cfg(any(
-    feature = "test-jobs-root",
-    feature = "test-limits",
-    feature = "test-stop"
-))]
-pub(crate) fn assert_recount(private: PrivateBacking) -> Totals {
+#[cfg(feature = "job-recount")]
+pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
     use core::mem::size_of_val;
 
     use super::{Object, Process, ThreadLife, fault_port};
@@ -213,8 +225,8 @@ pub(crate) fn assert_recount(private: PrivateBacking) -> Totals {
     with_objects(|arena, _| {
         let mut committed = Usage::memory(0);
         let mut resident_roots = 0;
+        let mut page_frames = 0;
         let mut stacks = 0;
-        let mut started = 0;
         for (_, object) in arena.iter() {
             let backing = match object {
                 Object::Process(process) => size_of_val(process.as_ref()),
@@ -226,9 +238,6 @@ pub(crate) fn assert_recount(private: PrivateBacking) -> Totals {
                         holds_stack,
                         "fault backing differs from thread life"
                     );
-                    if record.state == ThreadLife::Live {
-                        started += 1;
-                    }
                     let stack_backing = if holds_stack {
                         stacks += 1;
                         usermode::KERNEL_STACK_BYTES
@@ -242,12 +251,16 @@ pub(crate) fn assert_recount(private: PrivateBacking) -> Totals {
                 Object::WaitSet(set) => size_of_val(set.as_ref()),
                 Object::AddressSpace(space) => {
                     resident_roots += usize::from(space.resident_root().is_some());
-                    0
+                    space.mappings().backing_bytes()
                 }
+                Object::Memory(memory) => memory.pages().map_or(0, |pages| {
+                    let (frames, list) = pages.backing();
+                    page_frames += frames;
+                    list + memory::to_usize(frames) * memory::frame::FRAME_BYTES
+                }),
                 Object::Console
                 | Object::KernelTask
                 | Object::Heap
-                | Object::Memory(_)
                 | Object::File(_)
                 | Object::Directory(_)
                 | Object::Channel(_)
@@ -263,32 +276,48 @@ pub(crate) fn assert_recount(private: PrivateBacking) -> Totals {
                 .unwrap_or_else(|| panic!("live resource sizes fit"));
         }
 
-        let registered = memory::stats()
-            .unwrap_or_else(|_| panic!("memory is initialized before the job recount"))
-            .address_spaces;
+        let (draft_frames, draft_bytes) = private.draft.map_or((0, 0), |pages| {
+            let (frames, list) = pages.backing();
+            (frames, memory::to_usize(pages.size()) + list)
+        });
+        let (registered, tables) = memory::recount_frames(page_frames, draft_frames);
         assert_eq!(
             registered,
             resident_roots + private.staged_roots + private.detached_roots,
             "root registry differs from the arena and private roots"
         );
-        assert_eq!(
-            scheduler::user_slots_in_use(),
-            started,
-            "scheduler slots differ from live threads"
-        );
+        #[cfg(any(
+            feature = "test-jobs-root",
+            feature = "test-limits",
+            feature = "test-stop"
+        ))]
+        {
+            let started = arena.iter().filter(|(_, object)| {
+                matches!(object, Object::Thread(thread) if thread.as_ref().iter().any(|record| record.state == ThreadLife::Live))
+            }).count();
+            assert_eq!(
+                scheduler::user_slots_in_use(),
+                started,
+                "scheduler slots differ from live threads"
+            );
+        }
         assert_eq!(
             usermode::kernel_stacks_in_use(),
             stacks,
             "recount missed a claimed stack"
         );
 
-        let root_bytes = (registered - private.staged_roots) * memory::SPACE_RECORD_BYTES;
+        let root_bytes = (registered - private.staged_roots) * memory::SPACE_RECORD_BYTES
+            + (memory::to_usize(tables) - private.staged_roots) * memory::frame::FRAME_BYTES;
         let committed = committed
-            .checked_add(Usage::memory(root_bytes))
+            .checked_add(Usage::memory(
+                root_bytes + private.detached_ranges + private.source_bytes,
+            ))
             .unwrap_or_else(|| panic!("address space sizes fit"));
         let reserved = Usage::memory(
             private.processes * size_of::<Process>()
-                + private.staged_roots * memory::SPACE_RECORD_BYTES
+                + private.staged_roots * super::address_space::ROOT_BYTES
+                + draft_bytes
                 + arena.objects.reserved_slots() * ObjectArena::SLOT_BYTES,
         );
         let expected = Totals {

@@ -38,6 +38,7 @@ use crate::devices::reset::hooks::{
     Event, HELD_STARTS, HIDE_CONFIRMATION, HOLD, HOLD_START, SMALL_GROUPS, STARTS, STEPS,
     take_events,
 };
+use crate::objects::jobs::{PrivateBacking, assert_recount};
 use crate::objects::{self, reaper};
 use crate::process::{self, ProgramImage, UserReturn, loader};
 use crate::scheduler::clock;
@@ -867,12 +868,16 @@ fn pinned(c: &mut Checks, disks: Disks) {
         let entry = [raw(device), 0, 0, 0, 0];
         let interrupt = p.call(syscall::INTERRUPT_CREATE, entry);
         interrupt.expect("interrupt_create");
+        let before = assert_recount(PrivateBacking::default());
         let mut frames = Vec::new();
         for _ in 0..PINS {
             let memory = create(&mut p, 1);
             frames.extend(pin(&mut p, device, (memory, 0, 1)).expect("device_pin"));
             p.close(memory).expect("close");
         }
+        let pinned = assert_recount(PrivateBacking::default());
+        let per_pin = crate::memory::frame::FRAME_BYTES + size_of::<crate::memory::Frame>();
+        assert!(pinned.committed.memory - before.committed.memory >= PINS * per_pin);
         take_events();
 
         let begun = starts();

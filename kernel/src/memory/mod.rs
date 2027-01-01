@@ -483,19 +483,31 @@ pub(crate) fn create_address_space(limits: mapping_table::Span) -> Result<u64, M
     feature = "test-smp-unmap"
 ))]
 pub(crate) fn destroy_address_space(root: u64) -> Result<Reclaimed, MemoryError> {
-    reclaim_address_space(forget_address_space(root)?)
+    reclaim_address_space(forget_address_space(root)?, |_| {})
 }
 
 /// Frees the tables of a root that was removed from the live registry.
-pub(crate) fn reclaim_address_space(mut teardown: Teardown) -> Result<Reclaimed, MemoryError> {
+pub(crate) fn reclaim_address_space(
+    mut teardown: Teardown,
+    mut release: impl FnMut(u64),
+) -> Result<Reclaimed, MemoryError> {
     #[cfg(feature = "test-smp-unmap")]
     crate::tests::smp_unmap::hold_is_over();
 
-    while !free_page_tables(&mut teardown)? {
+    loop {
+        let before = teardown.reclaimed().tables;
+        let done = free_page_tables(&mut teardown)?;
+        let freed = teardown.reclaimed().tables - before;
+        if freed != 0 {
+            release(freed);
+        }
+        if done {
+            return Ok(teardown.reclaimed());
+        }
+
         #[cfg(feature = "test-smp-unmap")]
         crate::tests::smp_unmap::hold_is_over();
     }
-    Ok(teardown.reclaimed())
 }
 
 /// Takes `root` out of the live address spaces, so nothing finds a page through it any
@@ -530,6 +542,47 @@ fn free_page_tables(teardown: &mut Teardown) -> Result<bool, MemoryError> {
     let unmapped = teardown.reclaimed().pages - before;
     memory.user_pages = memory.user_pages.saturating_sub(unmapped);
     Ok(is_done)
+}
+
+/// Reconciles allocator ownership with each registered tree and named kernel use.
+#[cfg(feature = "job-recount")]
+pub(crate) fn recount_frames(page_frames: u64, draft_frames: u64) -> (usize, u64) {
+    use crate::process::usermode::{KERNEL_STACK_BYTES, KERNEL_STACK_SLOTS};
+    use cpu_state::MAX_CPUS;
+
+    let memory = MEMORY.lock();
+    let memory = memory
+        .as_ref()
+        .unwrap_or_else(|| panic!("recount requires initialized memory"));
+    let mut roots = 0;
+    let mut tables = 0;
+    for space in memory.spaces.iter().flatten() {
+        let walked = memory.page_table.walk_user_tables(space.root);
+        assert_eq!(
+            walked, space.tables,
+            "the root registry differs from its page tables"
+        );
+        roots += 1;
+        tables += walked;
+    }
+
+    let allocated_to_pages = memory.frames.object_frames() - memory.frames.promised_frames();
+    assert_eq!(
+        page_frames + draft_frames,
+        allocated_to_pages,
+        "page objects differ from supplied frames"
+    );
+    let heap = heap::HEAP_SIZE / FRAME_BYTES;
+    let stacks = (KERNEL_STACK_SLOTS + MAX_CPUS - 1) * KERNEL_STACK_BYTES / FRAME_BYTES;
+    let startup = memory.cpu_start.as_ref().map_or(0, |frames| frames.len());
+    let kernel =
+        (heap + stacks + startup) as u64 + memory.page_table.kernel_tables() + memory.dma_pages;
+    assert_eq!(
+        memory.frames.frames_in_use(),
+        tables + allocated_to_pages + kernel,
+        "the frame recount must account for every allocation",
+    );
+    (roots, tables)
 }
 
 /// Private page tables charged to `root`, including the root.
@@ -615,10 +668,10 @@ fn with_user_range<R>(
 
 /// Checks the table and frame budget before `mark` can change the range
 /// table. If `mark` succeeds, installs every table under the same memory lock.
-pub(crate) fn prepare_user_range<E: From<MemoryError>>(
+pub(crate) fn prepare_user_range<R, E: From<MemoryError>>(
     range: UserRange,
-    mark: impl FnOnce() -> Result<(), E>,
-) -> Result<(), E> {
+    mark: impl FnOnce(u64) -> Result<R, E>,
+) -> Result<R, E> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
     let space = memory
@@ -633,7 +686,7 @@ pub(crate) fn prepare_user_range<E: From<MemoryError>>(
         .page_table
         .needed_user_tables(range, spare)
         .map_err(MemoryError::from)?;
-    mark()?;
+    let prepared = mark(needed)?;
 
     let added = memory
         .page_table
@@ -643,7 +696,7 @@ pub(crate) fn prepare_user_range<E: From<MemoryError>>(
         "the prepared page tables must match the budget (G4)"
     );
     space.tables += added;
-    Ok(())
+    Ok(prepared)
 }
 
 /// Maps pages that [`prepare_user_range`] prepared. A memory object owns the
