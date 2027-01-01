@@ -325,7 +325,7 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
                 }
                 Object::WaitSet(set) => {
                     let [record] = set.as_ref();
-                    size_of_val(set.as_ref()) + record.entries.backing_bytes()
+                    record.backing_bytes()
                 }
                 Object::AddressSpace(space) => {
                     resident_roots += usize::from(space.resident_root().is_some());

@@ -11,8 +11,8 @@ it when `release_pin` removes the pin after a confirmed reset and fence.
 Admission limits, fixed caps, error order, and public interfaces are
 unchanged. No new dependencies were added.
 
-- `kernel/wait-set/` exposes `Set::backing_bytes`. `kernel/src/objects/wait_set.rs`
-  stages and commits `size_of::<WaitSet>() + Set::allocation_bytes(capacity)`
+- `kernel/wait-set/` exposes the sizes of its two arrays. `kernel/src/objects/wait_set.rs`
+  stages and commits the record and each array, as the heap rounds it,
   before handle installation, keeps the charge across every step of a
   closed set, and validates the closed queue during recounts.
 - `kernel/job-accounting/` adds `Usage::pinned`. `kernel/src/objects/device.rs`,
@@ -41,6 +41,8 @@ With `AXIOM_NET_PORT=50471 CARGO_INCREMENTAL=0` and default debug info:
   missing serial-log warning and passed its screen checks.
 - `/bin/bash tools/test-serial.sh --release waitset udev-blk udev-reset udev-set udev-stop udev-negative jobs-root limits smp-holds stop`
   passed 10 cases across 12 boots.
+- After the charge of small timer arrays was corrected, `jobs-root` and
+  `waitset` passed again in debug.
 - Deliberate mutations for a lost pin charge (`udev-stop`), a doubled
   wait-set charge (`jobs-root`), and an early wait-set refund before
   heap drop (`jobs-root`) all failed their guest checks.

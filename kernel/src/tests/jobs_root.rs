@@ -36,8 +36,7 @@ pub(crate) fn before_wait_set_free(
 ) {
     if WATCH_WAIT_SET.load(Ordering::Relaxed) {
         let [record] = set.as_ref();
-        let detached_wait_set_bytes =
-            size_of::<crate::objects::wait_set::WaitSet>() + record.entries.backing_bytes();
+        let detached_wait_set_bytes = record.backing_bytes();
         assert_recount(PrivateBacking {
             detached_wait_set_bytes,
             ..PrivateBacking::default()
@@ -523,6 +522,44 @@ fn quota_waitset_prepaid(checks: &mut Checks, baseline: Totals) {
     })
     .expect("channel object id");
 
+    // The first set may grow the handle table. The second one allocates only itself.
+    for is_measured in [false, true] {
+        let usage = || {
+            let heap = memory::stats().expect("memory stats").heap_used;
+            let charged = assert_recount(PrivateBacking::default()).committed.memory;
+            (heap, charged)
+        };
+        let (heap, charged) = usage();
+        let set = with_objects(|arena, _| {
+            process::with_handles_taken(arena, owner, |arena, handles| {
+                wait_set::create(arena, handles, (owner, 1))
+            })
+        })
+        .expect("create a wait set with one entry");
+        let (heap_now, charged_now) = usage();
+        if is_measured {
+            assert_eq!(
+                charged_now - charged,
+                heap_now - heap,
+                "a wait set with one entry charges what the heap gives it"
+            );
+        }
+
+        let released = with_objects(|arena, _| {
+            process::with_handles_taken(arena, owner, |arena, handles| {
+                close_handle(arena, handles, set, Some(owner))
+            })
+        })
+        .expect("close the small set");
+        let Some(crate::objects::Ending::WaitSet(id)) = released.finish() else {
+            panic!("the last handle of a wait set closes it");
+        };
+        wait_set::finish_closed(id).expect("finish closing the small set");
+        if is_measured {
+            assert_eq!(usage(), (heap, charged), "the small set returns its memory");
+        }
+    }
+
     let before = assert_recount(PrivateBacking::default());
     let heap_before = memory::stats().expect("memory stats").heap_used;
     let set_handle = with_objects(|arena, _| {
@@ -539,8 +576,8 @@ fn quota_waitset_prepaid(checks: &mut Checks, baseline: Totals) {
     })
     .expect("wait-set object id");
 
-    let expected_bytes =
-        size_of::<wait_set::WaitSet>() + ::wait_set::Set::allocation_bytes(CAPACITY);
+    let heap_created = memory::stats().expect("memory stats").heap_used;
+    let expected_bytes = heap_created - heap_before;
     let created = assert_recount(PrivateBacking::default());
     assert_eq!(
         created.committed.memory - before.committed.memory,

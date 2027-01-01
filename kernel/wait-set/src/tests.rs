@@ -624,11 +624,11 @@ fn run(mut state: u64) {
 }
 
 #[test]
-fn backing_bytes_matches_prepaid_capacity_through_close() {
+fn backing_sizes_match_prepaid_capacity_through_close() {
     for capacity in [1, 16, MAX_CAPACITY] {
         let mut world = World::with_set(capacity);
-        let expected = Set::allocation_bytes(capacity);
-        assert_eq!(world.set(SET).backing_bytes(), expected);
+        let expected = Set::allocation_sizes(capacity);
+        assert_eq!(world.set(SET).backing_sizes(), expected);
 
         let watch = Watch {
             handle: Handle::from_raw(1),
@@ -639,7 +639,7 @@ fn backing_bytes_matches_prepaid_capacity_through_close() {
             is_polled: false,
         };
         let entry = world.add(SET, watch).unwrap();
-        assert_eq!(world.set(SET).backing_bytes(), expected);
+        assert_eq!(world.set(SET).backing_sizes(), expected);
 
         if capacity > 1 {
             let timer = add_timer(
@@ -652,16 +652,16 @@ fn backing_bytes_matches_prepaid_capacity_through_close() {
                 },
             )
             .unwrap();
-            assert_eq!(world.set(SET).backing_bytes(), expected);
+            assert_eq!(world.set(SET).backing_sizes(), expected);
             assert!(remove(&mut world, (SET, timer)));
         }
 
         world.set(SET).close();
-        assert_eq!(world.set(SET).backing_bytes(), expected);
+        assert_eq!(world.set(SET).backing_sizes(), expected);
         while !take_apart(&mut world, SET, 1) {
-            assert_eq!(world.set(SET).backing_bytes(), expected);
+            assert_eq!(world.set(SET).backing_sizes(), expected);
         }
-        assert_eq!(world.set(SET).backing_bytes(), expected);
+        assert_eq!(world.set(SET).backing_sizes(), expected);
         assert_eq!(world.set(SET).source(entry), None);
     }
 }

@@ -65,6 +65,25 @@ pub(crate) struct WaitSet {
     next: Option<ObjectId>,
 }
 
+#[cfg(feature = "job-recount")]
+impl WaitSet {
+    /// Heap bytes of the record and its arrays.
+    pub(crate) fn backing_bytes(&self) -> usize {
+        size_of_val(self) + entry_backing(self.entries.backing_sizes())
+    }
+}
+
+/// Heap bytes of the slot and the timer array. The heap rounds each of them.
+fn entry_backing(arrays: [usize; 2]) -> usize {
+    arrays
+        .into_iter()
+        .map(|bytes| {
+            crate::memory::heap::byte_allocation_size(bytes)
+                .unwrap_or_else(|| panic!("the arrays of a wait set have a bounded size"))
+        })
+        .sum()
+}
+
 /// The sets and the watched objects in the arena.
 pub(crate) struct Sets<'a>(pub &'a mut ObjectArena);
 
@@ -123,13 +142,13 @@ pub(crate) fn create(
     }
 
     handles.check_room(1)?;
-    let entry_bytes = Set::allocation_bytes(capacity);
+    let entry_bytes = entry_backing(Set::allocation_sizes(capacity));
     let total_bytes = size_of::<WaitSet>() + entry_bytes;
     let set = arena.ensure_slots(1, |arena| {
         let staged = arena.stage(total_bytes, || {
             let entries = crate::memory::heap::provision(entry_bytes, || Set::new(owner, capacity))
                 .map_err(|_| AxiomError::OutOfMemory)?;
-            debug_assert_eq!(entries.backing_bytes(), entry_bytes);
+            debug_assert_eq!(entry_backing(entries.backing_sizes()), entry_bytes);
             allocate_one(WaitSet {
                 entries,
                 sources: SourceSet::EMPTY,
