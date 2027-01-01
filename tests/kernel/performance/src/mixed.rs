@@ -62,9 +62,8 @@ pub(super) fn run(start: &Start, end: u64, (pairs, cpu, role): (usize, u32, u8))
     let handles = words::fixture(7, 0, 0);
 
     let mut samples = [0; BLOCKS];
-    let mut output = Serial(|bytes: &[u8]| {
-        write_all(start.console().expect("benchmark console"), bytes).map_err(|_| fmt::Error)
-    });
+    let mut output =
+        Serial(|bytes: &[u8]| case_output(start.console().expect("benchmark console"), bytes));
     if cpu == 0 {
         output
             .case_start(mixed::name(pairs))

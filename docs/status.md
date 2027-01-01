@@ -1,5 +1,18 @@
 # Axiom status
 
+## M44 step 7a. KVM performance gate
+
+Complete. The performance guest probes and kernel fixture serve serial clock
+commands and collect per-CPU stamp costs. The host runner checks interference,
+evaluates paired budgets and replays saved evidence. The KVM workflow adds
+manual functional smoke. The guide and gate decision record the setup and rules.
+
+`python3 -B -m unittest discover -s tests/integration/performance` passed 44.
+`cargo clippy --release -p kernel --features test-performance -- -D warnings`
+and `/bin/bash tools/ci.sh checks` passed. With port 50331, Bash 3.2 smoke and
+replay passed on QEMU 11.1.2 TCG. Gate refusal on macOS returned 3. Hosted KVM
+smoke and laptop qualification are unstarted. The change adds no dependency.
+
 ## M44 step 6. Mixed load and CI
 
 Complete. Separate client and server processes share a CPU within each pair.

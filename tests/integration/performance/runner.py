@@ -9,10 +9,10 @@ import select
 import shutil
 import subprocess
 import sys
-from time import monotonic
+from time import monotonic, sleep
 
 from protocol import (
-    GUESTS, MAX_SERIAL, PREFIX, VERSION, ProtocolError, cases_for, check_guest, parse,
+    MAX_SERIAL, PREFIX, VERSION, Case, ProtocolError, Series, cases_for, check_guest, parse,
     summarize,
 )
 
@@ -28,6 +28,10 @@ BOOT_SECONDS = 120
 CASE_SECONDS = 60
 
 
+class QemuExit(ProtocolError):
+    pass
+
+
 def command_output(args, *, seconds=10):
     with process_group(args, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
         stdout, stderr = child.communicate(timeout=seconds)
@@ -39,14 +43,16 @@ def command_output(args, *, seconds=10):
     return stdout.decode().strip()
 
 
-def qemu_settings():
+def qemu_settings(accelerator="tcg"):
     settings = command_output(("/bin/bash", "-c", r'''
         set -euo pipefail
         repo_root=$PWD
         source tools/qemu-env.sh
+        AXIOM_ACCEL=$1
+        AXIOM_CPUS=1
         resolve_qemu_env x86_64
         printf '%s\0' "$qemu" "$ovmf_code" "$ovmf_vars"
-    '''))
+    ''', "performance", accelerator))
     qemu, code, variables, _ = settings.split("\0")
     executable = shutil.which(qemu)
     if executable is None:
@@ -66,11 +72,10 @@ def host_info():
     model = platform.machine()
     microcode = None
     if sys.platform == "linux":
-        for line in Path("/proc/cpuinfo").read_text().splitlines():
-            name, _, value = line.partition(":")
-            if name.strip() == "model name":
-                model = value.strip()
-                break
+        first_cpu = Path("/proc/cpuinfo").read_text().split("\n\n", 1)[0]
+        fields = {name.strip(): value.strip() for name, _, value in
+                  (line.partition(":") for line in first_cpu.splitlines())}
+        model, microcode = fields.get("model name", model), fields.get("microcode")
         microcode_path = Path("/sys/devices/system/cpu/cpu0/microcode/version")
         if microcode_path.is_file():
             microcode = microcode_path.read_text().strip()
@@ -156,17 +161,18 @@ class Serial:
         self.data.extend(block)
         return block
 
-    def frame(self, row, deadline):
+    def frame(self, row, deadline, *, fields=False):
         # Include the line ending so a longer case name cannot match a prefix.
         marker = b"\n" + PREFIX + b" " + row.encode("ascii")
-        pattern = re.compile(re.escape(marker) + rb"\r?\n")
+        payload = rb" ([^\r\n]+)" if fields else b""
+        pattern = re.compile(re.escape(marker) + payload + rb"\r?\n")
         offset = self.cursor
         while True:
             match = pattern.search(self.data, offset)
             if match is not None:
                 self.cursor = match.end() - 1
-                return
-            offset = max(self.cursor, len(self.data) - len(marker) - 1)
+                return match[1] if fields else None
+            offset = max(self.cursor, len(self.data) - len(marker) - 96)
             if not self.read(deadline):
                 self.check_exit(deadline)
                 raise ProtocolError(f"QEMU exited before {marker!r}")
@@ -174,7 +180,7 @@ class Serial:
     def check_exit(self, deadline):
         status = self.child.wait(timeout=max(0, deadline - monotonic()))
         if status:
-            raise ProtocolError(f"QEMU exited {status}")
+            raise QemuExit(f"QEMU exited {status}")
 
     def finish(self, deadline):
         while self.read(deadline):
@@ -182,26 +188,71 @@ class Serial:
         self.check_exit(deadline)
         return self.data
 
+    def send(self, command):
+        self.child.stdin.write(command + b"\n")
+        self.child.stdin.flush()
 
-def boot(args, work, log, guest, cpus, boot_seconds=BOOT_SECONDS):
+
+def bracket(serial, phase, clock):
+    bounds = []
+    for index in range(2):
+        sent = clock()
+        serial.send(str(index).encode("ascii"))
+        serial.frame(f"stamp {phase} {index}", monotonic() + CASE_SECONDS, fields=True)
+        bounds.append([sent, clock()])
+        if index == 0:
+            sleep(1)
+    return bounds
+
+
+def clock_cases(guest, cpus):
+    cost = Case("stamp-cost", tuple(Series("stamp-cost", cpu, 4096) for cpu in range(cpus)))
+    return (cost, *cases_for(guest, cpus))
+
+
+def boot(args, work, log, guest, cpus, boot_seconds=BOOT_SECONDS, *, clock=None, setup=None, sample=None, evidence=None):
     check_guest(guest, cpus)
     with log.open("wb") as output, process_group(
-        args, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        args, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     ) as child:
         serial = Serial(child, output)
-        serial.frame(f"{VERSION} boot {guest} {cpus}", monotonic() + boot_seconds)
+        try:
+            serial.frame(f"{VERSION} boot {guest} {cpus}", monotonic() + boot_seconds)
+        except QemuExit as error:
+            if clock and re.search(rb"(?m)^qemu[^:\n]*: (?!warning)", serial.data):
+                from host import Unavailable
+                raise Unavailable("QEMU could not launch KVM. Inspect the saved serial log.") from error
+            raise
+        if setup:
+            setup(child.pid)
+        serial.send(b"c" if clock else b"s")
+        if clock:
+            flags = serial.frame("clock", monotonic() + CASE_SECONDS, fields=True)
+            if re.fullmatch(rb"[01] 0 [01]", flags):
+                from host import Unavailable
+                raise Unavailable(f"{guest} guest does not expose RDTSCP.")
+            evidence["before"] = bracket(serial, "before", clock)
         for case in cases_for(guest, cpus):
             serial.frame(f"case {case.name}", monotonic() + CASE_SECONDS)
+            before = sample() if sample else None
+            serial.send(b"g")
             serial.frame(f"case-end {case.name}", monotonic() + CASE_SECONDS)
-        return smoke_summary(serial.finish(monotonic() + CASE_SECONDS), guest, cpus)
+            if sample:
+                evidence.setdefault("cases", {})[case.name] = [before, sample()]
+        if clock:
+            serial.frame("ready after", monotonic() + CASE_SECONDS)
+            evidence["after"] = bracket(serial, "after", clock)
+        data = serial.finish(monotonic() + CASE_SECONDS)
+        return data if clock else smoke_summary(data, guest, cpus)
 
 
 def serial_name(guest, cpus):
     return f"{guest}-{cpus}.serial"
 
 
-def smoke_summary(serial, guest, cpus):
-    result = parse(serial, guest, cpus, cases_for(guest, cpus))
+def smoke_summary(serial, guest, cpus, *, result=None, convert=lambda ticks: ticks):
+    if result is None:
+        result = parse(serial, guest, cpus, cases_for(guest, cpus))
     tail = result.tail.replace(b"\r\n", b"\n")
     lines = serial.replace(b"\r\n", b"\n").split(b"\n")
     if guest == "axiom":
@@ -240,7 +291,7 @@ def smoke_summary(serial, guest, cpus):
             raise ProtocolError(f"switch: missing turns on CPU {cpu}")
         if switch["request-zero-wakes", cpu] > 15 * rounds or switch["reply-zero-wakes", cpu] > rounds:
             raise ProtocolError(f"switch: inconsistent wake counts on CPU {cpu}")
-    summaries = {f"{name}/{cpu}": summarize(ticks)
+    summaries = {f"{name}/{cpu}": summarize(map(convert, ticks))
                  for case in result.cases.values() for (name, cpu), ticks in case.ticks.items()}
     if cpus == 4:
         size = result.cases["shared-memory"].counters["bytes-per-sample", 1]
@@ -270,7 +321,7 @@ def smoke_summary(serial, guest, cpus):
     key = (f"futex-wake-{cpus}", 0)
     groups = ([], [])
     for ticks, ran in zip(wake.ticks[key], wake.waiter_ran[key], strict=True):
-        groups[ran].append(ticks)
+        groups[ran].append(convert(ticks))
     if len(groups[1]) != wake.counters["waiter-ran", 0]:
         raise ProtocolError("futex-wake: waiter-ran count differs from sample tags")
     wake_summary = summaries[f"{key[0]}/0"]
@@ -280,28 +331,22 @@ def smoke_summary(serial, guest, cpus):
     return summaries
 
 
-def capture_pair(*, qemu, variables, image, busybox, probe, work, run, cpus, boots):
-    summaries = {}
-    for guest in GUESTS:
-        # Both guests see the same disk controller and firmware. Linux's disk is empty.
-        disk = work / "boot.img"
-        if guest == "axiom":
-            shutil.copyfile(image, disk)
-        else:
-            with disk.open("wb") as output:
-                output.truncate(image.stat().st_size)
-            initramfs(work / "initramfs.cpio", busybox, probe, cpus)
-        shutil.copyfile(variables, work / "vars.fd")
-        (work / "vars.fd").chmod(0o600)
-        args = qemu_args(qemu, guest, cpus, "smoke")
-        entry = {"guest": guest, "cpus": cpus, "affinity": None, "controls": None,
-                 "qemu": ["qemu-system-x86_64", *args[1:]], "serial": serial_name(guest, cpus),
-                 "images": {"disk": digest(disk), "firmware_code": digest(work / "code.fd"),
-                            "firmware_vars": digest(work / "vars.fd")}}
-        if guest == "linux":
-            entry["images"].update(kernel=digest(work / KERNEL), initramfs=digest(work / "initramfs.cpio"))
-        if cpus == 1:
-            entry["images"]["data_disk"] = digest(work / "performance-data.img")
-        boots.append(entry)
-        entry["summary"] = summaries[guest] = boot(args, work, run / entry["serial"], guest, cpus)
-    return summaries
+def capture_guest(*, qemu, variables, image, busybox, probe, work, run, cpus, guest, entry, mode, **options):
+    # Both guests see the same disk controller and firmware. Linux's disk is empty.
+    disk = work / "boot.img"
+    if guest == "axiom":
+        shutil.copyfile(image, disk)
+    else:
+        with disk.open("wb") as output:
+            output.truncate(image.stat().st_size)
+        initramfs(work / "initramfs.cpio", busybox, probe, cpus)
+    shutil.copyfile(variables, work / "vars.fd")
+    (work / "vars.fd").chmod(0o600)
+    args = qemu_args(qemu, guest, cpus, mode)
+    entry.update(qemu=args, images={"disk": digest(disk), "firmware_code": digest(work / "code.fd"),
+                                   "firmware_vars": digest(work / "vars.fd")})
+    if guest == "linux":
+        entry["images"].update(kernel=digest(work / KERNEL), initramfs=digest(work / "initramfs.cpio"))
+    if cpus == 1:
+        entry["images"]["data_disk"] = digest(work / "performance-data.img")
+    return boot(args, work, run / entry["serial"], guest, cpus, **options)

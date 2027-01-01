@@ -125,6 +125,57 @@ pub(super) struct CaseResult<'a> {
 pub(super) struct Serial<F>(pub(super) F);
 
 impl<F: FnMut(&[u8]) -> fmt::Result> Serial<F> {
+    pub(super) fn calibrate(&mut self, phase: &str, mut read: impl FnMut() -> u8) -> fmt::Result {
+        if phase == "before" {
+            let (invariant, rdtscp, lfence) = Clock::features();
+            writeln!(
+                self,
+                "AXIOM_PERF clock {} {} {}",
+                u8::from(invariant),
+                u8::from(rdtscp),
+                u8::from(lfence)
+            )?;
+        } else {
+            writeln!(self, "AXIOM_PERF ready after")?;
+        }
+        let clock = Clock::on_cpu(0);
+        for index in 0..2 {
+            assert_eq!((read(), read()), (b'0' + index, b'\n'), "stamp command");
+            let stamp = if clock.serializing_lfence {
+                clock.stamp::<true>()
+            } else {
+                clock.stamp::<false>()
+            };
+            assert_eq!(stamp.aux, 0, "calibration CPU");
+            writeln!(
+                self,
+                "AXIOM_PERF stamp {phase} {index} {} {}",
+                stamp.ticks, stamp.aux
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn stamp_cost(&mut self, cpu: u32, samples: &mut [u64; SAMPLES]) -> fmt::Result {
+        fn measure<const LFENCE: bool>(clock: &Clock, samples: &mut [u64; SAMPLES]) {
+            record(32, samples, |_| {
+                let first = clock.stamp::<LFENCE>();
+                first.elapsed(clock.stamp::<LFENCE>(), clock.cpu)
+            });
+        }
+        let clock = Clock::on_cpu(cpu);
+        if clock.serializing_lfence {
+            measure::<true>(&clock, samples);
+        } else {
+            measure::<false>(&clock, samples);
+        }
+        writeln!(self, "AXIOM_PERF series stamp-cost {cpu} {SAMPLES}")?;
+        for (index, ticks) in samples.iter().enumerate() {
+            writeln!(self, "AXIOM_PERF sample {index} {ticks}")?;
+        }
+        Ok(())
+    }
+
     pub(super) fn case_start(&mut self, name: &str) -> fmt::Result {
         writeln!(self, "AXIOM_PERF case {name}")
     }

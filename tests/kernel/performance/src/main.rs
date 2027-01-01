@@ -24,13 +24,17 @@ use probe::{
 use user_runtime::abi::channel::{CallRequest, FOREVER, HandleInfo, MessageInfo};
 use user_runtime::abi::conditions::Conditions;
 use user_runtime::abi::{AxiomError, syscall};
-use user_runtime::{Start, write_all};
+use user_runtime::{Start, read, write_all};
 
 user_runtime::main!(run);
 
 const OK: (u64, u64) = (syscall::STATUS_OK, 0);
+static TICKS: Samples<SAMPLES> = Samples::new();
 
 fn run(start: &Start) -> u64 {
+    if let [b't', phase] = start.arg_bytes() {
+        return run_clock(start, *phase);
+    }
     let Some(handle) = start.handle(1) else {
         return 1;
     };
@@ -55,7 +59,7 @@ fn run(start: &Start) -> u64 {
                 return 1;
             };
             if client(
-                &mut Serial(|bytes: &[u8]| write_all(console, bytes).map_err(|_| fmt::Error)),
+                &mut Serial(|bytes: &[u8]| case_output(console, bytes)),
                 &clock,
                 (end, u32::from(cpus)),
             )
@@ -69,6 +73,49 @@ fn run(start: &Start) -> u64 {
     assert_eq!(native(syscall::CLOSE, [end, 0, 0, 0, 0, 0]), OK);
     check_closed(end);
     0
+}
+
+fn run_clock(start: &Start, phase: u8) -> u64 {
+    let Some(console) = start.console() else {
+        return 1;
+    };
+    let mut output = Serial(|bytes: &[u8]| write_all(console, bytes).map_err(|_| fmt::Error));
+    let read = || {
+        let mut byte = 0;
+        assert_eq!(read(console, core::slice::from_mut(&mut byte)), Ok(1));
+        byte
+    };
+    if phase == b'b' {
+        let command = (read(), read());
+        if command == (b's', b'\n') {
+            return 0;
+        }
+        assert_eq!(command, (b'c', b'\n'), "clock mode");
+        assert!(output.calibrate("before", read).is_ok());
+        return 42;
+    }
+    if phase == b'a' {
+        assert!(output.calibrate("after", read).is_ok());
+        return 0;
+    }
+    assert!(matches!(phase, b'0'..=b'3'));
+    let Some(samples) = TICKS.take() else {
+        return 1;
+    };
+    assert!(output.stamp_cost(u32::from(phase - b'0'), samples).is_ok());
+    0
+}
+
+fn case_output(console: user_runtime::abi::Handle, bytes: &[u8]) -> fmt::Result {
+    write_all(console, bytes).map_err(|_| fmt::Error)?;
+    if bytes.starts_with(b"AXIOM_PERF case ") {
+        for expected in b"g\n" {
+            let mut byte = 0;
+            assert_eq!(read(console, core::slice::from_mut(&mut byte)), Ok(1));
+            assert_eq!(byte, *expected, "case start command");
+        }
+    }
+    Ok(())
 }
 
 fn check_closed(handle: u64) {
@@ -85,7 +132,6 @@ fn client(
     clock: &Clock,
     (end, cpus): (u64, u32),
 ) -> fmt::Result {
-    static TICKS: Samples<SAMPLES> = Samples::new();
     let samples = TICKS.take().ok_or(fmt::Error)?;
     output.case_start(EMPTY)?;
     record(WARM_UP, samples, |_| {

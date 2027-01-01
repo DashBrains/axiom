@@ -138,7 +138,7 @@ def integers(fields, limits):
     return values
 
 
-def parse(serial, guest, cpus, expected, *, clock=False):
+def parse(serial, guest, cpus, expected, *, clock=False, ready=False):
     """Read the exact ordered cases and clock records expected for one boot."""
     check_guest(guest, cpus)
     check_cases(expected, cpus)
@@ -177,8 +177,9 @@ def parse(serial, guest, cpus, expected, *, clock=False):
         before = stamps("before")
     cases = {}
     for case in expected:
-        expect(f"case {case.name}")
-        expect(f"case-end {case.name}")
+        if not (ready and case.name == "stamp-cost"):
+            expect(f"case {case.name}")
+            expect(f"case-end {case.name}")
         ticks, waiter_ran = {}, {}
         for series in case.series:
             expect(f"series {series.name} {series.cpu} {series.count}")
@@ -192,6 +193,8 @@ def parse(serial, guest, cpus, expected, *, clock=False):
         counters = {(name, cpu): expect(f"count {name} {cpu}", 2**64)[0]
                     for name, cpu in case.counters}
         cases[case.name] = CaseData(ticks, counters, waiter_ran)
+    if ready:
+        expect("ready after")
     calibration = Clock(*map(bool, flags), before, stamps("after")) if clock else None
     end = expect("end")
     if next(frames, None) is not None:

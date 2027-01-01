@@ -71,6 +71,7 @@ runpy.run_path(sys.argv.pop(1), run_name="__main__")
             for path in (
                 LAUNCHER, "tools/qemu-env.sh", "tools/programs.sh",
                 ENTRY, str(Path(ENTRY).with_name("protocol.py")), str(Path(ENTRY).with_name("runner.py")),
+                *(str(Path(ENTRY).with_name(name)) for name in ("budgets.py", "gate.py", "host.py")),
                 "tests/compatibility/linux/alpine.py", "tests/compatibility/linux/fixture.py",
                 "tests/compatibility/linux/processes.py",
             ):
