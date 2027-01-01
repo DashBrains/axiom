@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from enum import Enum, IntEnum
 import re
 
-VERSION = 1
+VERSION = 2
 PREFIX = b"AXIOM_PERF"
 MAX_SERIAL = 8 * 1024 * 1024
 P99_MIN_SAMPLES = 4096
@@ -22,6 +22,7 @@ class Series:
     name: str
     cpu: int
     count: int
+    tagged: bool = False
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,7 @@ class Clock:
 class CaseData:
     ticks: dict[tuple[str, int], list[int]]
     counters: dict[tuple[str, int], int]
+    waiter_ran: dict[tuple[str, int], list[int]]
 
 
 @dataclass(frozen=True)
@@ -57,17 +59,18 @@ def cases_for(guest, cpus):
     check_guest(guest, cpus)
     counters = (("untimed-exchanges", 0),)
     if guest == "axiom" and cpus == 4:
-        counters += (("secondary-nudges", 0),)
+        counters += (("inactive-nudges", 0),)
     inactive = (("inactive-nudges", 0),) if guest == "axiom" else ()
     switch_counters = tuple((name, cpu) for cpu in range(cpus) for name in (
         "initiator-switches", "responder-switches", "request-zero-wakes", "reply-zero-wakes",
     )) + inactive
-    wake_counters = (("attempts", 0), ("zero-wakes", 0), ("waiter-acks", 0)) + inactive
+    wake_counters = (("attempts", 0), ("zero-wakes", 0), ("waiter-acks", 0),
+                     ("waiter-ran", 0)) + inactive
     return (
-        Case("empty-call", (Series("empty-call", 0, 4096),)),
-        Case("message-round-trip", (Series("message-round-trip", 0, 4096),), counters),
-        Case("switch", tuple(Series("switch", cpu, 4096) for cpu in range(cpus)), switch_counters),
-        Case("futex-wake", (Series("futex-wake", 0, 4096),), wake_counters),
+        Case("empty-call", (Series(f"empty-call-{cpus}", 0, 4096),)),
+        Case("message-round-trip", (Series(f"message-round-trip-{cpus}", 0, 4096),), counters),
+        Case("switch", tuple(Series(f"switch-{cpus}", cpu, 4096) for cpu in range(cpus)), switch_counters),
+        Case("futex-wake", (Series(f"futex-wake-{cpus}", 0, 4096, tagged=True),), wake_counters),
     )
 
 
@@ -82,6 +85,7 @@ def check_cases(expected, cpus):
 
     if not expected or len(set(case.name for case in expected)) != len(expected):
         raise ValueError("expected distinct, nonempty cases")
+    seen_series = set()
     for case in expected:
         if not name_ok(case.name) or not case.series:
             raise ValueError("invalid case name or empty case")
@@ -92,6 +96,9 @@ def check_cases(expected, cpus):
             for name, cpu in keys:
                 if not name_ok(name) or type(cpu) is not int or not 0 <= cpu < cpus:
                     raise ValueError(f"{case.name}: invalid name or CPU")
+        if seen_series.intersection(series):
+            raise ValueError(f"{case.name}: duplicate series across cases")
+        seen_series.update(series)
         if any(type(item.count) is not int or item.count <= 0 for item in case.series):
             raise ValueError(f"{case.name}: invalid sample count")
 
@@ -149,14 +156,19 @@ def parse(serial, guest, cpus, expected, *, clock=False):
     for case in expected:
         expect(f"case {case.name}")
         expect(f"case-end {case.name}")
-        ticks = {}
+        ticks, waiter_ran = {}, {}
         for series in case.series:
             expect(f"series {series.name} {series.cpu} {series.count}")
-            ticks[(series.name, series.cpu)] = [expect(f"sample {seq}", 2**64)[0]
-                                               for seq in range(series.count)]
+            key = (series.name, series.cpu)
+            if series.tagged:
+                samples = [expect(f"sample {seq}", 2**64, 2) for seq in range(series.count)]
+                ticks[key] = [value for value, _ in samples]
+                waiter_ran[key] = [tag for _, tag in samples]
+            else:
+                ticks[key] = [expect(f"sample {seq}", 2**64)[0] for seq in range(series.count)]
         counters = {(name, cpu): expect(f"count {name} {cpu}", 2**64)[0]
                     for name, cpu in case.counters}
-        cases[case.name] = CaseData(ticks, counters)
+        cases[case.name] = CaseData(ticks, counters, waiter_ran)
     calibration = Clock(*map(bool, flags), before, stamps("after")) if clock else None
     end = expect("end")
     if next(frames, None) is not None:

@@ -78,9 +78,19 @@ pub(super) fn record(warm_up: usize, samples: &mut [u64], mut operation: impl Fn
 
 #[derive(Clone, Copy)]
 pub(super) struct Series<'a> {
-    pub(super) name: &'a str,
     pub(super) cpu: u32,
     pub(super) ticks: &'a [u64],
+    pub(super) waiter_ran: Option<&'a [bool]>,
+}
+
+impl<'a> Series<'a> {
+    pub(super) const fn new(cpu: u32, ticks: &'a [u64]) -> Self {
+        Self {
+            cpu,
+            ticks,
+            waiter_ran: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -104,17 +114,33 @@ impl<F: FnMut(&[u8]) -> fmt::Result> Serial<F> {
         writeln!(self, "AXIOM_PERF case {name}")
     }
 
-    pub(super) fn case_end(&mut self, result: CaseResult<'_>) -> fmt::Result {
+    pub(super) fn case_end(&mut self, cpus: u32, result: CaseResult<'_>) -> fmt::Result {
         let CaseResult {
             name,
             series,
             counts,
         } = result;
         writeln!(self, "AXIOM_PERF case-end {name}")?;
-        for Series { name, cpu, ticks } in series {
-            writeln!(self, "AXIOM_PERF series {name} {cpu} {}", ticks.len())?;
-            for (index, ticks) in ticks.iter().enumerate() {
-                writeln!(self, "AXIOM_PERF sample {index} {ticks}")?;
+        for Series {
+            cpu,
+            ticks,
+            waiter_ran,
+        } in series
+        {
+            writeln!(
+                self,
+                "AXIOM_PERF series {name}-{cpus} {cpu} {}",
+                ticks.len()
+            )?;
+            if let Some(flags) = waiter_ran {
+                assert_eq!(flags.len(), ticks.len(), "wake sample classifications");
+                for (index, (ticks, ran)) in ticks.iter().zip(*flags).enumerate() {
+                    writeln!(self, "AXIOM_PERF sample {index} {ticks} {}", u8::from(*ran))?;
+                }
+            } else {
+                for (index, ticks) in ticks.iter().enumerate() {
+                    writeln!(self, "AXIOM_PERF sample {index} {ticks}")?;
+                }
             }
         }
         for Counter { name, cpu, value } in counts {

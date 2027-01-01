@@ -63,9 +63,10 @@ extern "C" fn main(stack: *const usize) -> ! {
 
     // The echo server inherits CPU 0 across fork.
     pin(0);
+    let online = u32::from(cpus - b'0');
     let clock = Clock::on_cpu(pair_cpu(cpus - b'0'));
     let mut output = Serial(write);
-    assert!(writeln!(output, "AXIOM_PERF 1 boot linux {}", char::from(cpus)).is_ok());
+    assert!(writeln!(output, "AXIOM_PERF 2 boot linux {}", char::from(cpus)).is_ok());
     static TICKS: Samples<SAMPLES> = Samples::new();
     let Some(samples) = TICKS.take() else {
         panic!("sample storage already in use");
@@ -75,15 +76,14 @@ extern "C" fn main(stack: *const usize) -> ! {
     record(WARM_UP, samples, |_| timed_empty(&clock));
     assert!(
         output
-            .case_end(CaseResult {
-                name: EMPTY,
-                series: &[Series {
+            .case_end(
+                online,
+                CaseResult {
                     name: EMPTY,
-                    cpu: clock.cpu,
-                    ticks: samples
-                }],
-                counts: &[]
-            })
+                    series: &[Series::new(clock.cpu, samples)],
+                    counts: &[]
+                }
+            )
             .is_ok()
     );
 
@@ -128,19 +128,18 @@ extern "C" fn main(stack: *const usize) -> ! {
     check_echo((sent, received), (&reply, &request));
     assert!(
         output
-            .case_end(CaseResult {
-                name: MESSAGE,
-                series: &[Series {
+            .case_end(
+                online,
+                CaseResult {
                     name: MESSAGE,
-                    cpu: clock.cpu,
-                    ticks: samples
-                }],
-                counts: &[Counter {
-                    name: TAIL,
-                    cpu: clock.cpu,
-                    value: 1
-                }]
-            })
+                    series: &[Series::new(clock.cpu, samples)],
+                    counts: &[Counter {
+                        name: TAIL,
+                        cpu: clock.cpu,
+                        value: 1
+                    }]
+                }
+            )
             .is_ok()
     );
     let mut status = -1i32;
@@ -165,9 +164,7 @@ extern "C" fn main(stack: *const usize) -> ! {
         0
     );
     close(client);
-    assert!(
-        probe::words::run::<words::Linux>(&mut output, u32::from(cpus - b'0'), samples).is_ok()
-    );
+    assert!(probe::words::run::<words::Linux>(&mut output, online, samples).is_ok());
     assert!(writeln!(output, "AXIOM_PERF end").is_ok());
     exit(0)
 }

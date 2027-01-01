@@ -74,7 +74,7 @@ impl Words for Native {
         fixture(0, 0, 0)
     }
 
-    fn timed_wake(clock: &Clock, word: &AtomicU32) -> (u64, u32) {
+    fn timed_wake(clock: &Clock, word: &AtomicU32) -> ((u64, u64), u32) {
         let (status, value): (u64, u64);
         // SAFETY: the clock checked RDTSCP and the private futex word is live and aligned.
         let (before, after) = unsafe {
@@ -88,7 +88,11 @@ impl Words for Native {
                 in("r8") 0_u64, in("r9") 0_u64,
             )
         };
-        (before.elapsed(after, clock.cpu), wake_count(status, value))
+        let end = after.ticks;
+        (
+            (before.elapsed(after, clock.cpu), end),
+            wake_count(status, value),
+        )
     }
 }
 

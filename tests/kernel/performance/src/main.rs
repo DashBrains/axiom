@@ -78,15 +78,14 @@ fn client(
         assert_eq!(result, failure(AxiomError::InvalidArgument), "empty call");
         ticks
     });
-    output.case_end(CaseResult {
-        name: EMPTY,
-        series: &[Series {
+    output.case_end(
+        cpus,
+        CaseResult {
             name: EMPTY,
-            cpu: clock.cpu,
-            ticks: samples,
-        }],
-        counts: &[],
-    })?;
+            series: &[Series::new(clock.cpu, samples)],
+            counts: &[],
+        },
+    )?;
 
     let mut request = [0u8; BYTES];
     let mut reply = [0u8; BYTES];
@@ -129,20 +128,19 @@ fn client(
             value: 1,
         },
         Counter {
-            name: "secondary-nudges",
+            name: "inactive-nudges",
             cpu: 0,
             value: words::nudges(),
         },
     ];
-    output.case_end(CaseResult {
-        name: MESSAGE,
-        series: &[Series {
+    output.case_end(
+        cpus,
+        CaseResult {
             name: MESSAGE,
-            cpu: clock.cpu,
-            ticks: samples,
-        }],
-        counts: &counts[..if cpus == 4 { 2 } else { 1 }],
-    })?;
+            series: &[Series::new(clock.cpu, samples)],
+            counts: &counts[..if cpus == 4 { 2 } else { 1 }],
+        },
+    )?;
     assert_eq!(
         wait(end, Conditions::CLOSED),
         (0, Conditions::CLOSED.bits().into())

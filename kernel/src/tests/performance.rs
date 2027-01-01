@@ -102,7 +102,7 @@ pub(super) fn run() {
         )
     });
 
-    crate::console::println!("\nAXIOM_PERF 1 boot axiom {cpus}");
+    crate::console::println!("\nAXIOM_PERF 2 boot axiom {cpus}");
     process::start(server).expect("start echo server");
     process::start(client).expect("start performance client");
     for (process, role) in [(client, "client"), (server, "server")] {

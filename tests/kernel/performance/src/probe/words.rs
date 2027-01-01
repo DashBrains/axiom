@@ -36,19 +36,29 @@ pub(crate) trait Words {
     fn wake(word: &AtomicU32) -> u32;
     fn yield_cpu();
     fn switches() -> u64;
-    fn timed_wake(clock: &Clock, word: &AtomicU32) -> (u64, u32);
+    fn timed_wake(clock: &Clock, word: &AtomicU32) -> ((u64, u64), u32);
 }
 
-fn until<P: Words>(mut ready: impl FnMut() -> bool) {
-    while !ready() {
+fn wait_generation<P: Words>(word: &AtomicU32, expected: u32, what: &str) {
+    loop {
+        let seen = word.load(Acquire);
+        if seen >= expected {
+            assert_eq!(seen, expected, "{what}");
+            return;
+        }
         P::yield_cpu();
     }
 }
 
-struct SwitchPair {
+#[repr(align(128))]
+struct SwitchWords {
     request: AtomicU32,
     turn: AtomicU32,
     completed: AtomicU32,
+}
+
+struct SwitchPair {
+    words: SwitchWords,
     responder_started: AtomicBool,
     taken: AtomicBool,
     ready: AtomicBool,
@@ -74,9 +84,11 @@ impl SwitchPair {
     )]
     const fn new() -> Self {
         Self {
-            request: AtomicU32::new(0),
-            turn: AtomicU32::new(0),
-            completed: AtomicU32::new(0),
+            words: SwitchWords {
+                request: AtomicU32::new(0),
+                turn: AtomicU32::new(0),
+                completed: AtomicU32::new(0),
+            },
             responder_started: AtomicBool::new(false),
             taken: AtomicBool::new(false),
             ready: AtomicBool::new(false),
@@ -99,20 +111,15 @@ impl SwitchPair {
         let result = unsafe { &mut *self.result.get() };
         result.samples.fill(0);
         black_box(&mut result.samples);
-        until::<P>(|| self.responder_started.load(Acquire));
+        while !self.responder_started.load(Acquire) {
+            P::yield_cpu();
+        }
         let before = P::switches();
-        for generation in (1..).take(WARM_UP) {
-            self.exchange::<P>((clock, generation), result);
+        if clock.serializing_lfence {
+            self.rounds::<P, true>(clock, result);
+        } else {
+            self.rounds::<P, false>(clock, result);
         }
-        barrier(&WARMED);
-
-        for (index, generation) in (1..LAST).skip(WARM_UP).enumerate() {
-            let elapsed = self.exchange::<P>((clock, generation), result);
-            *result.samples.get_mut(index).expect("switch sample index") = elapsed;
-        }
-        barrier(&MEASURED);
-
-        self.exchange::<P>((clock, LAST), result);
         result.initiator_switches = P::switches() - before;
         clock.check_cpu();
         assert!(
@@ -122,13 +129,22 @@ impl SwitchPair {
         self.ready.store(true, Release);
     }
 
-    fn exchange<P: Words>(&self, round: (&Clock, u32), result: &mut SwitchResult) -> u64 {
-        let (clock, _) = round;
-        if clock.serializing_lfence {
-            self.turnaround::<P, true>(round, result)
-        } else {
-            self.turnaround::<P, false>(round, result)
+    fn rounds<P: Words, const LFENCE: bool>(&self, clock: &Clock, result: &mut SwitchResult) {
+        for generation in (1..).take(WARM_UP) {
+            self.turnaround::<P, LFENCE>((clock, generation), result);
         }
+        barrier(&WARMED);
+        for (index, generation) in (1..LAST).skip(WARM_UP).enumerate() {
+            let elapsed = self.turnaround::<P, LFENCE>((clock, generation), result);
+            *result.samples.get_mut(index).expect("switch sample index") = elapsed;
+        }
+        barrier(&MEASURED);
+        self.turnaround::<P, LFENCE>((clock, LAST), result);
+    }
+
+    #[inline(never)]
+    fn wake_request<P: Words>(&self) -> u64 {
+        wake_one::<P, _>(|| ((), P::wake(&self.words.request))).1
     }
 
     fn turnaround<P: Words, const LFENCE: bool>(
@@ -138,16 +154,21 @@ impl SwitchPair {
     ) -> u64 {
         let request = generation * 2 - 1;
         let before = clock.stamp::<LFENCE>();
-        self.turn.store(request, Release);
-        let zeros = wake_one::<P>(|| (0, P::wake(&self.request))).1;
-        let waited = P::wait(&self.turn, request);
-        let reply = self.turn.load(Acquire);
+        self.words.turn.store(request, Release);
+        let zeros = self.wake_request::<P>();
+        let waited = P::wait(&self.words.turn, request);
+        let reply = self.words.turn.load(Acquire);
         let after = clock.stamp::<LFENCE>();
 
         let elapsed = before.elapsed(after, clock.cpu);
         assert_eq!(reply, request + 1, "switch reply generation");
-        until::<P>(|| self.completed.load(Acquire) > request);
-        let completed = self.completed.load(Acquire);
+        let completed = loop {
+            let seen = self.words.completed.load(Acquire);
+            if seen > request {
+                break seen;
+            }
+            P::yield_cpu();
+        };
         assert_eq!(completed / 2, generation, "switch completion generation");
         let woken = completed % 2;
         assert!(
@@ -164,21 +185,21 @@ impl SwitchPair {
         self.responder_started.store(true, Release);
         for generation in 1..=LAST {
             assert_eq!(
-                P::wait(&self.request, 0),
+                P::wait(&self.words.request, 0),
                 Wait::Woken,
                 "switch request wait"
             );
             let request = generation * 2 - 1;
             assert_eq!(
-                self.turn.load(Acquire),
+                self.words.turn.load(Acquire),
                 request,
                 "switch request generation"
             );
-            clock.check_cpu();
-            self.turn.store(request + 1, Release);
-            let woken = P::wake(&self.turn);
+            clock.check_running_cpu();
+            self.words.turn.store(request + 1, Release);
+            let woken = P::wake(&self.words.turn);
             assert!(woken <= 1, "switch reply woke {woken}");
-            self.completed.store(request + 1 + woken, Release);
+            self.words.completed.store(request + 1 + woken, Release);
         }
         let count = P::switches() - before;
         clock.check_cpu();
@@ -210,11 +231,7 @@ fn switch_end(
     cpus: u32,
     nudges: Option<u64>,
 ) -> fmt::Result {
-    let mut series = [Series {
-        name: SWITCH,
-        cpu: 0,
-        ticks: &[],
-    }; 4];
+    let mut series = [Series::new(0, &[]); PAIRS.len()];
     let mut counts = [Counter {
         name: "inactive-nudges",
         cpu: 0,
@@ -228,11 +245,7 @@ fn switch_end(
             responder >= u64::from(LAST),
             "missing switch responder result"
         );
-        series[cpu as usize] = Series {
-            name: SWITCH,
-            cpu,
-            ticks: &result.samples,
-        };
+        series[cpu as usize] = Series::new(cpu, &result.samples);
         for (name, value) in [
             ("initiator-switches", result.initiator_switches),
             ("responder-switches", responder),
@@ -247,77 +260,80 @@ fn switch_end(
         counts[used].value = value;
         used += 1;
     }
-    output.case_end(CaseResult {
-        name: SWITCH,
-        series: &series[..cpus as usize],
-        counts: &counts[..used],
-    })
+    output.case_end(
+        cpus,
+        CaseResult {
+            name: SWITCH,
+            series: &series[..cpus as usize],
+            counts: &counts[..used],
+        },
+    )
 }
 
+#[repr(align(128))]
 struct WakePair {
     word: AtomicU32,
     announced: AtomicU32,
     ack: AtomicU32,
+    returned_at: AtomicU64,
 }
 
 static WAKER: WakePair = WakePair {
     word: AtomicU32::new(0),
     announced: AtomicU32::new(0),
     ack: AtomicU32::new(0),
+    returned_at: AtomicU64::new(0),
 };
 
 impl WakePair {
     fn wait<P: Words>(&self, clock: &Clock) {
-        for generation in 1..=LAST {
-            self.announced.store(generation, Release);
+        for round in 1..=LAST {
+            self.announced.store(round, Release);
             assert_eq!(
                 P::wait(&self.word, 0),
                 Wait::Woken,
                 "futex wake waiter result"
             );
-            clock.check_cpu();
-            self.ack.store(generation, Release);
+            self.returned_at.store(clock.waiter_turn(), Relaxed);
+            self.ack.store(round, Release);
         }
         clock.check_cpu();
     }
 
-    fn measure<P: Words>(&self, clock: &Clock, samples: &mut [u64]) -> u64 {
+    fn measure<P: Words>(&self, clock: &Clock, (samples, flags): (&mut [u64], &mut [bool])) -> u64 {
+        flags.fill(false);
+        black_box(&mut *flags);
         let mut zeros = 0;
         super::record(WARM_UP, samples, |index| {
-            let generation = u32::try_from(index + 1).expect("wake generation");
-            let (ticks, retries) =
-                self.exchange::<P>(generation, || P::timed_wake(clock, &self.word));
+            let round = u32::try_from(index + 1).expect("wake generation");
+            let ((ticks, end), retries) =
+                self.exchange::<P, _>(round, || P::timed_wake(clock, &self.word));
+            if let Some(sample) = index.checked_sub(WARM_UP) {
+                let returned = self.returned_at.load(Relaxed);
+                flags[sample] = returned < end;
+            }
             zeros += retries;
             ticks
         });
-        zeros += self.exchange::<P>(LAST, || (0, P::wake(&self.word))).1;
+        zeros += self.exchange::<P, _>(LAST, || ((), P::wake(&self.word))).1;
         clock.check_cpu();
         zeros
     }
 
-    fn exchange<P: Words>(
-        &self,
-        generation: u32,
-        attempt: impl FnMut() -> (u64, u32),
-    ) -> (u64, u64) {
-        until::<P>(|| self.announced.load(Acquire) == generation);
+    fn exchange<P: Words, T>(&self, round: u32, attempt: impl FnMut() -> (T, u32)) -> (T, u64) {
+        wait_generation::<P>(&self.announced, round, "futex wake announcement");
         P::yield_cpu();
-        let result = wake_one::<P>(attempt);
-        until::<P>(|| self.ack.load(Acquire) >= generation);
-        assert_eq!(
-            self.ack.load(Acquire),
-            generation,
-            "futex wake acknowledgement"
-        );
+        let result = wake_one::<P, _>(attempt);
+        wait_generation::<P>(&self.ack, round, "futex wake acknowledgement");
         result
     }
 }
 
-fn wake_one<P: Words>(mut attempt: impl FnMut() -> (u64, u32)) -> (u64, u64) {
+fn wake_one<P: Words, T>(mut attempt: impl FnMut() -> (T, u32)) -> (T, u64) {
     for zeros in 0..ATTEMPTS {
-        let (ticks, woken) = attempt();
+        let (sample, woken) = attempt();
         match woken {
-            1 => return (ticks, u64::from(zeros)),
+            1 => return (sample, u64::from(zeros)),
             0 => P::yield_cpu(),
             _ => panic!("private wake returned {woken}"),
         }
@@ -327,46 +343,35 @@ fn wake_one<P: Words>(mut attempt: impl FnMut() -> (u64, u32)) -> (u64, u64) {
 
 fn wake_end(
     output: &mut Serial<impl FnMut(&[u8]) -> fmt::Result>,
-    (samples, zeros): (&[u64], u64),
-    nudges: Option<u64>,
+    (cpus, samples, flags): (u32, &[u64], &[bool]),
+    (zeros, nudges): (u64, Option<u64>),
 ) -> fmt::Result {
     let acks = u64::from(WAKER.ack.load(Acquire));
-    let attempts = acks + zeros;
-    assert!(
-        zeros * 100 <= attempts,
-        "futex wake retry rate: {zeros}/{attempts}"
-    );
+    let ran = flags.iter().filter(|&&ran| ran).count() as u64;
     let counts = [
-        Counter {
-            name: "attempts",
-            cpu: 0,
-            value: attempts,
-        },
-        Counter {
-            name: "zero-wakes",
-            cpu: 0,
-            value: zeros,
-        },
-        Counter {
-            name: "waiter-acks",
-            cpu: 0,
-            value: acks,
-        },
-        Counter {
-            name: "inactive-nudges",
-            cpu: 0,
-            value: nudges.unwrap_or(0),
-        },
-    ];
-    output.case_end(CaseResult {
-        name: WAKE,
-        series: &[Series {
+        ("attempts", acks + zeros),
+        ("zero-wakes", zeros),
+        ("waiter-acks", acks),
+        ("waiter-ran", ran),
+        ("inactive-nudges", nudges.unwrap_or(0)),
+    ]
+    .map(|(name, value)| Counter {
+        name,
+        cpu: 0,
+        value,
+    });
+    output.case_end(
+        cpus,
+        CaseResult {
             name: WAKE,
-            cpu: 0,
-            ticks: samples,
-        }],
-        counts: &counts[..if nudges.is_some() { 4 } else { 3 }],
-    })
+            series: &[Series {
+                cpu: 0,
+                ticks: samples,
+                waiter_ran: Some(flags),
+            }],
+            counts: &counts[..if nudges.is_some() { 5 } else { 4 }],
+        },
+    )
 }
 
 #[repr(align(16))]
@@ -421,9 +426,10 @@ pub(crate) fn run<P: Words>(
     output.case_start(WAKE)?;
     P::drain();
     let waiter = P::start(0, WAITER);
-    let zeros = WAKER.measure::<P>(&clock, samples);
+    let mut flags = [false; SAMPLES];
+    let zeros = WAKER.measure::<P>(&clock, (samples, &mut flags));
     P::join(waiter);
-    wake_end(output, (samples, zeros), P::nudges())
+    wake_end(output, (cpus, samples, &flags), (zeros, P::nudges()))
 }
 
 pub(crate) fn worker_cpu(role: usize) -> u32 {

@@ -3,7 +3,7 @@
 use core::arch::{asm, x86_64::__cpuid};
 
 pub(crate) struct Stamp {
-    ticks: u64,
+    pub(crate) ticks: u64,
     aux: u32,
 }
 
@@ -29,6 +29,7 @@ impl Stamp {
 pub(crate) struct Clock {
     pub(crate) serializing_lfence: bool,
     pub(crate) cpu: u32,
+    rdpid: bool,
 }
 
 impl Clock {
@@ -44,6 +45,7 @@ impl Clock {
         let clock = Self {
             serializing_lfence,
             cpu,
+            rdpid: vendor.eax >= 7 && core::arch::x86_64::__cpuid_count(7, 0).ecx & (1 << 22) != 0,
         };
         clock.check_cpu();
         clock
@@ -67,13 +69,31 @@ impl Clock {
     }
 
     pub(crate) fn check_cpu(&self) {
-        let aux: u32;
-        // SAFETY: construction checks RDTSCP support. A full fence also
-        // makes this suitable on CPUs without a serializing LFENCE.
-        unsafe {
-            asm!("mfence", "rdtscp", "mfence", out("eax") _, out("edx") _, out("ecx") aux, options(nostack));
+        if self.rdpid {
+            self.check_running_cpu();
+        } else {
+            self.waiter_turn();
         }
+    }
+
+    pub(crate) fn check_running_cpu(&self) {
+        if self.rdpid {
+            let aux: u64;
+            // SAFETY: construction checks RDPID support before this instruction.
+            unsafe { asm!("rdpid {aux}", aux = out(reg) aux, options(nostack, preserves_flags)) };
+            assert_eq!(aux, u64::from(self.cpu), "expected CPU {}", self.cpu);
+        }
+    }
+
+    pub(crate) fn waiter_turn(&self) -> u64 {
+        let (low, high, aux): (u32, u32, u32);
+        // SAFETY: construction checks RDTSCP. The timestamp marks the waiter's
+        // return to user mode, after its wait and before it publishes completion.
+        unsafe {
+            asm!("rdtscp", out("eax") low, out("edx") high, out("ecx") aux, options(nostack))
+        };
         assert_eq!(aux, self.cpu, "expected CPU {}", self.cpu);
+        Stamp::from_registers(low, high, aux).ticks
     }
 }
 

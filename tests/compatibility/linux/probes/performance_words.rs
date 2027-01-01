@@ -68,7 +68,7 @@ impl Words for Linux {
         u64::try_from(voluntary + involuntary).expect("thread switch count")
     }
 
-    fn timed_wake(clock: &Clock, word: &AtomicU32) -> (u64, u32) {
+    fn timed_wake(clock: &Clock, word: &AtomicU32) -> ((u64, u64), u32) {
         let result: isize;
         // SAFETY: the clock checked RDTSCP and the private futex word is live and aligned.
         let (before, after) = unsafe {
@@ -78,7 +78,8 @@ impl Words for Linux {
                 in("r8") 0_usize, in("r9") 0_usize,
             )
         };
-        (before.elapsed(after, clock.cpu), wake_count(result))
+        let end = after.ticks;
+        ((before.elapsed(after, clock.cpu), end), wake_count(result))
     }
 }
 

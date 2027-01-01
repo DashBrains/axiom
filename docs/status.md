@@ -2,46 +2,54 @@
 
 ## M44 step 3. Switch and wake
 
-Complete. Axiom and Linux run a private-word switch round trip with
-one pair per vCPU. The four-CPU boot records a separate series for
-CPUs 0 to 3. Both guests run the private futex wake on CPU 0. Each
-series has 512 warm-up operations, 4,096 samples and an untimed final
-exchange that keeps the last sample in the responder's normal loop.
+Complete. Both guests run a private-word switch pair on each vCPU
+and a standalone futex wake on CPU 0. Each series has 512 warm-up
+operations, 4,096 samples and one untimed final exchange. The switch
+probe checks both turns, CPU placement and per-thread switch counts.
+Axiom reads switch-ins. Linux reads voluntary and involuntary
+switches out.
 
-- The shared probe checks request and reply generations, CPU tags,
-  wake counts and waiter acknowledgements. Each switch role also
-  reports at least 4,609 context switches. Axiom uses switch-ins and
-  Linux counts voluntary and involuntary switches out. Both count
-  request wake retries and allow a changed return word if B runs
-  before A can park.
-- The kernel test fixture pins threads before starting them, checks for
-  nudges outside the participating CPUs and checks the object and
-  handle baselines at shutdown. The fixture adds no calls to the
-  release kernel. The native and Linux probe adapters own their raw
-  calls and worker setup.
-- The serial parser checks CPU-indexed series and rejects missing
-  switches, inconsistent wake counts, more than 1% zero-result futex
-  wakes and nudges to inactive Axiom CPUs. Suite version 4 retains
-  serial format version 1. No dependency was added.
+- The switch pairs isolate their hot words on 128-byte boundaries.
+  The responder uses RDPID for its in-sample CPU check when available.
+  The test kernel dispatches the placement and counter fixture from
+  the unassigned provisional-call path.
+- Each wake sample records whether the waiter reached its user marker
+  before the end stamp. The smoke runner reports counts and medians
+  for both groups and keeps the combined median. A zero-wake rate
+  above 1% marks the pair invalid after both guests finish. The smoke
+  runner also checks wake accounting and nudges to inactive Axiom CPUs.
+  Suite version 5 uses serial format 2 and includes the boot CPU count
+  in each series name.
+
+Changed files
+
+- `tests/kernel/performance/src/{main.rs,words.rs,probe.rs,probe/clock.rs,probe/words.rs}`
+  share the workloads, sampling, CPU checks and frame output.
+- `tests/compatibility/linux/probes/{performance.rs,performance_words.rs}`
+  supply the Linux thread and futex calls.
+- `kernel/src/{process/mod.rs,syscall/mod.rs,tests/performance.rs}`
+  supply the test placement, switch counters and nudge checks.
+- `tests/integration/performance/{protocol.py,runner.py,run.py,test_performance.py}`
+  validate and summarize the paired runs and replay.
+- `docs/{ARCHITECTURE.md,DESIGN.md,adr/0065-performance-gate.md,status.md}`
+  describe the workload and evidence. No dependency was added.
 
 Verification
 
 - With `AXIOM_NET_PORT=50331`, `/bin/bash tools/bench-performance.sh --smoke`
   passed all four QEMU 11.1.2 TCG boots. `/bin/bash tools/bench-performance.sh
-  --replay target/performance/20270101T021740Z-6dcd1e00` reproduced the summaries.
-- `cargo clippy -p kernel --all-targets --features FEATURE -- -D warnings`
-  passed in debug and with `--release` for `test-performance`, `test-smp`,
-  `test-smp-ipc` and `test-futex`. `/bin/bash tools/ci.sh checks` passed,
-  including workspace host tests.
+  --replay target/performance/20270101T025039Z-5cad147b` reproduced the summaries.
 - `python3.11 -B -m unittest discover -s tests/integration/performance`
-  and the same command with Python 3.15 passed 29 tests each.
+  and the same command on Python 3.15 passed 32 tests each.
   `python3 -B -m unittest discover -s tests/compatibility/linux` passed
-  21 tests. `git diff --check` passed.
-- Deliberate probe mistakes were rejected for wrong CPU tags,
-  generations, switch counters, wake results, acknowledgements and a
-  nudge to an inactive CPU. An omitted wake exhausted all 16 attempts.
-  A forced zero wake recorded one retry and still required a successful
-  wake and acknowledgement.
+  21 tests. `/bin/bash tools/ci.sh checks` passed, including the full
+  workspace host tests and all kernel case Clippy checks. Release
+  Clippy also passed for `test-performance`, `test-smp`, `test-smp-ipc`
+  and `test-futex`.
+- Deliberate bad waiter counts, a wrong CPU-count suffix and an
+  overshot waiter announcement were rejected. With 47 injected
+  zero wakes in 4,656 attempts, all four guests finished and both
+  smoke and replay returned 3.
 
 The TCG runs verify the workload and stream. KVM clock and host
 qualification remain unverified. Shared memory and maps are unstarted.

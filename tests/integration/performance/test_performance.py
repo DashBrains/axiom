@@ -10,8 +10,8 @@ from protocol import (
     Result, Series,
     cases_for, gate_decision, p99_budget_met, parse, summarize, topology_decision,
 )
-from run import SUITE_VERSION, replay
-from runner import boot, qemu_args, serial_name, smoke_summary
+from run import SUITE_VERSION, invalid_pairs, replay
+from runner import Serial, boot, qemu_args, serial_name, smoke_summary
 
 PASS, MISS, INVALID, ERROR = Pair.PASS, Pair.MISS, Pair.INVALID, Pair.WORKLOAD_ERROR
 DEMO = (Case("demo", (Series("demo", 0, 4),)),)
@@ -35,7 +35,7 @@ class StreamTest(unittest.TestCase):
 
     def test_multiple_cases_and_cpu_series(self):
         series = (Series("switch", 0, 2), Series("switch", 1, 1), Series("map-512", 0, 1))
-        serial = b"""AXIOM_PERF 1 boot axiom 4
+        serial = b"""AXIOM_PERF 2 boot axiom 4
 AXIOM_PERF case switch-map
 AXIOM_PERF case-end switch-map
 AXIOM_PERF series switch 0 2
@@ -52,7 +52,7 @@ AXIOM_PERF end
 
     def test_wrong_fields(self):
         for old, wrong in (
-            (b"1 boot", b"2 boot"), (b"axiom 4", b"linux 4"),
+            (b"2 boot", b"1 boot"), (b"axiom 4", b"linux 4"),
             (b"axiom 4", b"axiom 1"), (b"series demo", b"series unknown"),
             (b"demo 0 4", b"demo 1 4"), (b"demo 0 4", b"demo 0 3"),
             (b"sample 1", b"sample 0"), (b"sample 1", b"sample 2"),
@@ -80,6 +80,7 @@ AXIOM_PERF end
     def test_bad_case_specifications_and_bare_cr(self):
         for cases in ((), (Case("empty", ()),), DEMO * 2,
                       (Case("duplicate-series", (Series("dup", 0, 1),) * 2),),
+                      (*DEMO, Case("another", DEMO[0].series)),
                       (Case("duplicate-counter", (Series("s", 0, 1),), (("dup", 0),) * 2),),
                       (Case("zero-count", (Series("s", 0, 0),)),)):
             with self.subTest(cases=cases), self.assertRaises(ValueError):
@@ -267,7 +268,7 @@ class HarnessTest(unittest.TestCase):
                     path.write_text(json.dumps({**manifest, key: invalid}))
                     replay(run)
             manifest["pairs"] = json.loads(json.dumps(manifest["pairs"]))
-            manifest["pairs"]["1"]["linux"]["empty-call/0"]["count"] = 4096.0
+            manifest["pairs"]["1"]["linux"]["empty-call-1/0"]["count"] = 4096.0
             path.write_text(json.dumps(manifest))
             with self.assertRaisesRegex(ProtocolError, "paired summary differs"):
                 replay(run)
@@ -329,7 +330,7 @@ class HarnessTest(unittest.TestCase):
 
     def test_smoke_rejects_nudges_and_missing_tail_exchange(self):
         serial = transcript("axiom", 4)
-        for old, new in ((b"secondary-nudges 0 0", b"secondary-nudges 0 1"),
+        for old, new in ((b"inactive-nudges 0 0", b"inactive-nudges 0 1"),
                          (b"untimed-exchanges 0 1", b"untimed-exchanges 0 0")):
             with self.subTest(counter=old), self.assertRaises(ProtocolError):
                 smoke_summary(serial.replace(old, new), "axiom", 4)
@@ -340,7 +341,10 @@ class HarnessTest(unittest.TestCase):
         for old, new, error in (
             (b"initiator-switches 3 4609", b"initiator-switches 3 4608", "missing turns on CPU 3"),
             (b"responder-switches 2 4609", b"responder-switches 2 4608", "missing turns on CPU 2"),
-            (b"switch 3 4096", b"switch 2 4096", "expected series switch 3"),
+            (b"switch-4 3 4096", b"switch-4 2 4096", "expected series switch-4 3"),
+            (b"switch-4 3 4096", b"switch-1 3 4096", "expected series switch-4 3"),
+            (b"waiter-ran 0 2048", b"waiter-ran 0 2047", "waiter-ran count differs"),
+            (b"sample 4095 4096 1", b"sample 4095 4096 2", "expected a canonical unsigned integer"),
             (b"request-zero-wakes 0 0", b"request-zero-wakes 0 69136", "inconsistent wake counts"),
             (b"reply-zero-wakes 0 0", b"reply-zero-wakes 0 4610", "inconsistent wake counts"),
             (b"inactive-nudges 0 0", b"inactive-nudges 0 1", "nudged an inactive CPU"),
@@ -350,27 +354,45 @@ class HarnessTest(unittest.TestCase):
             with self.subTest(counter=old), self.assertRaisesRegex(ProtocolError, error):
                 smoke_summary(serial.replace(old, new), "axiom", 4)
 
-        for zeros, fails in ((1, False), (46, False), (47, True)):
+    def test_smoke_reports_waiter_populations_and_invalid_retry_rate(self):
+        wake = smoke_summary(transcript("axiom", 4), "axiom", 4)["futex-wake-4/0"]
+        self.assertEqual((wake["count"], wake["p50"]), (4096, 2048))
+        self.assertEqual(wake["waiter-ran"], {"count": 2048, "p50": 2048})
+        self.assertEqual(wake["waiter-did-not-run"], {"count": 2048, "p50": 2047})
+        for zeros, invalid in ((1, False), (46, False), (47, True)):
             with self.subTest(zeros=zeros):
-                # Only mutate the stand-alone wake case, whose counters have no leg prefix.
-                retry = serial.replace(b"count zero-wakes 0 0", f"count zero-wakes 0 {zeros}".encode())
-                retry = retry.replace(b"attempts 0 4609", f"attempts 0 {4609 + zeros}".encode())
-                if fails:
-                    with self.assertRaisesRegex(ProtocolError, "more than 1% zero wakes"):
-                        smoke_summary(retry, "axiom", 4)
-                else:
-                    smoke_summary(retry, "axiom", 4)
+                retry = transcript("axiom", 4, zeros=zeros)
+                wake = smoke_summary(retry, "axiom", 4)["futex-wake-4/0"]
+                self.assertEqual(wake["invalid"], invalid)
+
+    def test_replay_preserves_invalid_pair_and_both_guest_summaries(self):
+        with TemporaryDirectory() as directory:
+            run = Path(directory)
+            manifest = saved_run(run, zeros=47)
+            self.assertEqual(manifest["status"], Result.UNQUALIFIED)
+            self.assertEqual(invalid_pairs(replay(run)), [1])
+            self.assertEqual(set(manifest["pairs"]["1"]), set(GUESTS))
+
+    def test_stream_marker_requires_a_complete_line(self):
+        serial = Serial(None, None)
+        serial.data.extend(b"\nAXIOM_PERF case switch-extra\r\nAXIOM_PERF case switch\r\n")
+        serial.frame("case switch", 0)
+        self.assertEqual(serial.cursor, len(serial.data) - 1)
 
 
-def transcript(guest, cpus):
+def transcript(guest, cpus, *, zeros=0):
     rows = [f"{VERSION} boot {guest} {cpus}"]
     for case in cases_for(guest, cpus):
         rows.extend((f"case {case.name}", f"case-end {case.name}"))
         for series in case.series:
             rows.append(f"series {series.name} {series.cpu} {series.count}")
-            rows.extend(f"sample {index} {index + 1}" for index in range(series.count))
+            if series.tagged:
+                rows.extend(f"sample {index} {index + 1} {index % 2}" for index in range(series.count))
+            else:
+                rows.extend(f"sample {index} {index + 1}" for index in range(series.count))
         values = {"untimed-exchanges": 1, "initiator-switches": 4609,
-                  "responder-switches": 4609, "attempts": 4609, "waiter-acks": 4609}
+                  "responder-switches": 4609, "attempts": 4609 + zeros, "waiter-acks": 4609,
+                  "zero-wakes": zeros, "waiter-ran": 2048}
         rows.extend(f"count {name} {cpu} {values.get(name, 0)}" for name, cpu in case.counters)
     data = "".join(f"AXIOM_PERF {row}\n" for row in (*rows, "end")).encode()
     if guest == "linux":
@@ -381,18 +403,20 @@ def transcript(guest, cpus):
     return prefix + data + b"rebooting\n"
 
 
-def saved_run(run):
+def saved_run(run, *, zeros=0):
     manifest = {"protocol_version": VERSION, "suite_version": SUITE_VERSION,
                 "mode": "smoke", "status": 0, "boots": [], "pairs": {}}
     for cpus in SHAPES:
         summaries = manifest["pairs"][str(cpus)] = {}
         for guest in GUESTS:
             name = serial_name(guest, cpus)
-            data = transcript(guest, cpus)
+            data = transcript(guest, cpus, zeros=zeros if (guest, cpus) == ("linux", 1) else 0)
             (run / name).write_bytes(data)
             summaries[guest] = smoke_summary(data, guest, cpus)
             manifest["boots"].append({"guest": guest, "cpus": cpus, "serial": name,
                                       "summary": summaries[guest]})
+    if invalid_pairs(manifest["pairs"]):
+        manifest["status"] = int(Result.UNQUALIFIED)
     (run / "manifest.json").write_text(json.dumps(manifest))
     return manifest
 
