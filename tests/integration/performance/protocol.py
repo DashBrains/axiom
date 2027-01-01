@@ -53,20 +53,13 @@ class Boot:
     tail: bytes
 
 
-DEMO = (Case("demo", (Series("demo", 0, 4),)),)
+SMOKE_CASES = tuple(Case(name, (Series(name, 0, 4096),))
+                    for name in ("empty-call", "message-round-trip"))
 
 
 def check_guest(guest, cpus):
     if guest not in GUESTS or type(cpus) is not int or cpus not in SHAPES:
         raise ValueError("unknown guest or CPU topology")
-
-
-def demonstration(guest, cpus):
-    check_guest(guest, cpus)
-    rows = [f"{VERSION} boot {guest} {cpus}", "case demo", "case-end demo", "series demo 0 4"]
-    rows.extend(f"sample {index} {value}" for index, value in enumerate((7, 11, 9, 8)))
-    rows.append("end")
-    return b"".join(PREFIX + b" " + row.encode("ascii") + b"\n" for row in rows)
 
 
 def check_cases(expected, cpus):

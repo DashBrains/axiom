@@ -1,5 +1,50 @@
 # Axiom status
 
+## M44 step 2. Empty call and message round trip
+
+Complete. Paired smoke boots run release probes on both guests with one
+and four CPUs. Axiom measures raw native call zero and a 32-byte
+`channel_call`. Linux measures syscall minus one and a 32-byte
+`AF_UNIX SOCK_SEQPACKET` send and receive. Both pin the client and server
+to CPU 0, check the CPU tag at both stamps, run 512 warm-ups and record
+4,096 samples per case. Both check call results, all echo bytes, peer
+closure and handle or descriptor cleanup. Each probe prints its samples
+after the case ends.
+
+- `tests/kernel/performance/` and `tests/compatibility/linux/probes/performance.rs`
+  contain the probes and share the workloads' timestamps, payloads and
+  sample formatter. The build scripts put both probes in their test images.
+- `kernel/src/tests/performance.rs` uses the existing placement fixture and
+  verifies both exits and the resource baseline. The architecture sets
+  TSC AUX in the performance test build.
+- `tests/integration/performance/` runs the probes with case deadlines and
+  checks and replays their streams. Suite version 2 records these two cases.
+  The runner uses serial format version 1. The probes use the existing
+  workspace dependencies and native ABI.
+
+Verification
+
+- `/bin/bash tools/ci.sh checks` and `cargo clippy --workspace --all-targets
+  --features kernel/test-performance -- -D warnings` passed. The release
+  archive contained 21 programs. The performance program and stream
+  markers were absent from the release archive and kernel, respectively.
+- With `AXIOM_NET_PORT=50331`, `/bin/bash tools/bench-performance.sh --smoke`
+  passed all four QEMU 11.1.2 TCG boots. `/bin/bash tools/bench-performance.sh
+  --replay target/performance/20270101T004439Z-7666f656` reproduced all four summaries.
+- `python3 -B -m unittest discover -s tests/integration/performance` and
+  `python3 -B -m unittest discover -s tests/compatibility/linux` passed 27
+  and 21 tests on both Python 3.10 and 3.15. The program checker passed for
+  both probe ELFs with `/bin/bash tools/check-programs.sh
+  target/x86_64-axiom-user/release/user-performance
+  target/linux-probes/performance-build`. `git diff --check` passed.
+- Eleven deliberate changes to call results, echo data, peer lifetime,
+  handle cleanup, CPU tags or sample count returned workload status 4.
+  The program checker refused a deliberate `xgetbv` instruction with code 1.
+
+The TCG runs verified workload and stream behavior. KVM clock and host
+qualification remain unverified. The switch and wake workloads remain
+unstarted.
+
 ## M44 step 1. Performance smoke harness
 
 Complete. `tools/bench-performance.sh` boots release Axiom and pinned Alpine

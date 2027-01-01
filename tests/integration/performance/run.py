@@ -38,7 +38,7 @@ except (Exception, SystemExit) as error:
     sys.exit(failure(error))
 
 
-SUITE_VERSION = 1
+SUITE_VERSION = 2
 
 
 def qemu_version(executable):
@@ -85,8 +85,12 @@ def smoke():
         )
         with scratch_tree(run) as work:
             stage = "Axiom image build"
-            image = ROOT / command_output(("/bin/bash", "tools/build-image.sh", "--release"),
-                                          seconds=900).splitlines()[-1]
+            image = ROOT / command_output(("/bin/bash", "tools/build-image.sh", "--release",
+                                           "--test-case", "performance"), seconds=900).splitlines()[-1]
+            stage = "Linux probe build"
+            command_output(("/bin/bash", "tests/compatibility/linux/build-probe.sh", "build",
+                            "performance"), seconds=60)
+            probe = (ROOT / "target/linux-probes/performance-build").read_bytes()
             stage = "Alpine provisioning"
             extract_boot(work, KERNEL)
             busybox = fetch().read_bytes()
@@ -94,7 +98,7 @@ def smoke():
             for cpus in SHAPES:
                 stage = f"{cpus}-CPU pair"
                 manifest["pairs"][str(cpus)] = capture_pair(
-                    qemu=qemu, variables=variables, image=image, busybox=busybox,
+                    qemu=qemu, variables=variables, image=image, busybox=busybox, probe=probe,
                     work=work, run=run, cpus=cpus, boots=manifest["boots"],
                 )
         manifest["status"] = int(Result.PASS)

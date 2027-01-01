@@ -1412,6 +1412,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "user-performance"
+version = "0.8.0"
+dependencies = [
+ "user-runtime",
+]
+
+[[package]]
 name = "user-ping"
 version = "0.8.0"
 dependencies = [

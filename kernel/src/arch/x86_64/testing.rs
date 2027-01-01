@@ -10,6 +10,27 @@ pub(crate) mod tickets_stop;
 #[cfg(feature = "test-fpu-preempt")]
 pub(crate) mod vector;
 
+#[cfg(feature = "test-performance")]
+pub(super) fn tag_performance_cpu(cpu: cpu_state::CpuIndex) {
+    use core::arch::x86_64::__cpuid;
+    use x86_64::registers::model_specific::Msr;
+
+    const IA32_TSC_AUX: u32 = 0xc000_0103;
+    if __cpuid(0x8000_0000).eax >= 0x8000_0001 && __cpuid(0x8000_0001).edx & (1 << 27) != 0 {
+        // SAFETY: RDTSCP support includes IA32_TSC_AUX. This writes the current
+        // CPU's index before the test image schedules any user program here.
+        unsafe { Msr::new(IA32_TSC_AUX).write(cpu.get() as u64) };
+    }
+}
+
+#[cfg(feature = "test-performance")]
+pub(crate) fn performance_cpus() -> usize {
+    1 + cpu_state::CpuIndex::all()
+        .skip(1)
+        .filter(|&cpu| super::cpu_start::test_cpu_is_up(cpu))
+        .count()
+}
+
 #[cfg(any(
     feature = "test-smp",
     feature = "test-smp-ipc",

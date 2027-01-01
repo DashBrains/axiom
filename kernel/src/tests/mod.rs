@@ -234,6 +234,8 @@ mod net;
 mod netclient;
 #[cfg(feature = "test-netd")]
 mod netd;
+#[cfg(feature = "test-performance")]
+mod performance;
 #[cfg(feature = "test-process")]
 mod process;
 #[cfg(any(
@@ -549,6 +551,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-limits") as usize
     + cfg!(feature = "test-fault-wait") as usize
     + cfg!(feature = "test-msg-call") as usize
+    + cfg!(feature = "test-performance") as usize
     + cfg!(feature = "test-threads") as usize
     + cfg!(feature = "test-threads-negative") as usize
     + cfg!(feature = "test-thread-program") as usize
@@ -739,6 +742,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     fault_wait::run();
     #[cfg(feature = "test-msg-call")]
     msg_call::run();
+    #[cfg(feature = "test-performance")]
+    performance::run();
     #[cfg(feature = "test-threads")]
     threads::run();
     #[cfg(feature = "test-threads-negative")]

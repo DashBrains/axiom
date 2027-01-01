@@ -69,6 +69,7 @@ members = [
     "tests/kernel/linux-launcher",
     "tests/kernel/linux-server",
     "tests/kernel/memtest",
+    "tests/kernel/performance",
     "tests/kernel/threadtest",
     "tools/boot-image",
     "tools/debugger",

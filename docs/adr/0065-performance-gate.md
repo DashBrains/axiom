@@ -180,9 +180,17 @@ settings with the results.
 
 The smoke runner uses the same machine, firmware, memory and storage
 controller for both guests. Linux boots a minimal initramfs with the pinned
-BusyBox fixture. Axiom emits the demonstration through its user shell. Both
-check the number of CPUs they brought online. The four demonstration values
-are fixed inputs for checking the stream and statistics.
+BusyBox fixture and the freestanding performance probe. Axiom boots a test
+image and runs the native ring-3 probe. The smoke command attaches the QEMU
+test exit device to both guests so a native test panic terminates the boot.
+Both check the number of online CPUs and pin both processes to CPU 0 for
+the empty call and message round trip.
+Each probe checks 512 warm-up operations and buffers 4,096 samples per case
+before sending the series. Linux drains pending serial output before starting
+each warm-up. Both check the return values, full echo and peer
+closure. Axiom checks the endpoint handles and kernel object counts. Linux
+checks the socket descriptors and reaps the echo process. The TCG run checks
+workloads and serialization without evaluating timing budgets.
 
 Each serial frame starts on a fresh line with `AXIOM_PERF`. Version 1
 opens with `AXIOM_PERF 1 boot GUEST CPUS`. A case emits `AXIOM_PERF case
@@ -205,9 +213,10 @@ ordinary series on each CPU.
 
 `AXIOM_PERF end` closes the boot. The parser checks the expected cases,
 series, counters and clock records in order. The smoke runner and replay
-require the expected CPU count and a clean shutdown transcript. Axiom's
-shell exits with zero and the recovery shell acknowledges reboot. Linux
-reports power down. The live runner also requires QEMU to exit with zero.
+require the expected CPU count and a clean shutdown transcript. Axiom emits
+the end frame after checking both process exits and releasing the process
+handles, then reboots. Linux reports power down after the probe completes.
+The live runner also requires QEMU to exit with zero.
 
 Run `tools/bench-performance.sh --smoke` with Python 3.10 or newer, QEMU,
 OVMF and `bsdtar`. Use `tools/bench-performance.sh --replay RUN` to recompute

@@ -637,6 +637,7 @@ pub(super) fn boot_apic_id() -> u8 {
 }
 
 #[cfg(any(
+    feature = "test-performance",
     feature = "test-serial-input",
     feature = "test-tickets-stop",
     feature = "test-linux-stop"

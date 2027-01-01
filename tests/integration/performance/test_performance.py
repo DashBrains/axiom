@@ -6,14 +6,21 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from protocol import (
-    AXIOM_FIRST, DEMO, GUESTS, LINUX_FIRST, SHAPES, VERSION, Case, Clock, Pair, ProtocolError,
+    AXIOM_FIRST, GUESTS, LINUX_FIRST, SHAPES, SMOKE_CASES, VERSION, Case, Clock, Pair, ProtocolError,
     Result, Series,
-    demonstration, gate_decision, p99_budget_met, parse, summarize, topology_decision,
+    gate_decision, p99_budget_met, parse, summarize, topology_decision,
 )
 from run import SUITE_VERSION, replay
 from runner import boot, qemu_args, serial_name, smoke_summary
 
 PASS, MISS, INVALID, ERROR = Pair.PASS, Pair.MISS, Pair.INVALID, Pair.WORKLOAD_ERROR
+DEMO = (Case("demo", (Series("demo", 0, 4),)),)
+
+
+def demonstration(guest, cpus):
+    rows = [f"{VERSION} boot {guest} {cpus}", "case demo", "case-end demo", "series demo 0 4"]
+    rows.extend(f"sample {index} {value}" for index, value in enumerate((7, 11, 9, 8)))
+    return "".join(f"AXIOM_PERF {row}\n" for row in (*rows, "end")).encode()
 
 
 class StreamTest(unittest.TestCase):
@@ -246,7 +253,7 @@ class HarnessTest(unittest.TestCase):
             manifest = saved_run(run)
             self.assertEqual(replay(run), manifest["pairs"])
             path = run / serial_name("linux", 4)
-            path.write_bytes(path.read_bytes().replace(b"sample 0 7", b"sample 0 1"))
+            path.write_bytes(path.read_bytes().replace(b"sample 2048 2049", b"sample 2048 1"))
             with self.assertRaisesRegex(ProtocolError, "summary differs"):
                 replay(run)
 
@@ -260,7 +267,7 @@ class HarnessTest(unittest.TestCase):
                     path.write_text(json.dumps({**manifest, key: invalid}))
                     replay(run)
             manifest["pairs"] = json.loads(json.dumps(manifest["pairs"]))
-            manifest["pairs"]["1"]["linux"]["demo/0"]["count"] = 4.0
+            manifest["pairs"]["1"]["linux"]["empty-call/0"]["count"] = 4096.0
             path.write_text(json.dumps(manifest))
             with self.assertRaisesRegex(ProtocolError, "paired summary differs"):
                 replay(run)
@@ -279,8 +286,9 @@ class HarnessTest(unittest.TestCase):
                 path = run / serial_name(guest, 4)
                 good = path.read_bytes()
                 for serial in (good + b"unexpected\n", good + b"BUG: after shutdown\n",
-                               good.replace(b"CPUs", b"wrong CPU marker")):
-                    with self.subTest(guest=guest, serial=serial), self.assertRaises(ProtocolError):
+                               good.replace(b"CPUs", b"wrong CPU marker"),
+                               good.replace(b"AXIOM_PERF sample 4095 4096\n", b"")):
+                    with self.subTest(guest=guest), self.assertRaises(ProtocolError):
                         path.write_bytes(serial)
                         replay(run)
                 path.write_bytes(good)
@@ -309,21 +317,30 @@ class HarnessTest(unittest.TestCase):
             work = Path(directory)
             good = transcript("linux", 1)
             for serial in (demonstration("linux", 1), good + b"unexpected\n", good + b"Oops:\n",
+                           good.replace(b"AXIOM_PERF sample 4095 4096\n", b""),
                            good.replace(b"reboot: Power down", b"reboot: Restarting system")):
-                with self.subTest(serial=serial), self.assertRaises(ProtocolError):
-                    args = [sys.executable, "-c",
-                            f"import sys; sys.stdout.buffer.write({serial!r})"]
+                source = work / "input.serial"
+                source.write_bytes(serial)
+                with self.assertRaises(ProtocolError):
+                    args = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(open(sys.argv[1], 'rb').read())",
+                            str(source)]
                     boot(args, work, work / "boot.serial", "linux", 1)
 
 
 def transcript(guest, cpus):
-    data = demonstration(guest, cpus)
+    rows = [f"{VERSION} boot {guest} {cpus}"]
+    for case in SMOKE_CASES:
+        series, = case.series
+        rows.extend((f"case {case.name}", f"case-end {case.name}",
+                     f"series {series.name} {series.cpu} {series.count}"))
+        rows.extend(f"sample {index} {index + 1}" for index in range(series.count))
+    data = "".join(f"AXIOM_PERF {row}\n" for row in (*rows, "end")).encode()
     if guest == "linux":
         online = "0" if cpus == 1 else "0-3"
         prefix = f"Linux: CPUs online: {online}\n".encode()
         return prefix + data + b"[    1.250000] reboot: Power down\n"
     prefix = f"Axiom: CPUs: {cpus} entries, {cpus} up, 0 skipped\n".encode()
-    return prefix + data + b"axiom$ exit\n\nusermode: exited with 0\naxiom> reboot\nrebooting\n"
+    return prefix + data + b"rebooting\n"
 
 
 def saved_run(run):
