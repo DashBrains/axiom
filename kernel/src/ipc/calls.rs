@@ -155,7 +155,7 @@ impl Call {
     }
 
     pub(crate) fn peer_open(&self, arena: &ObjectArena) -> bool {
-        endpoint(arena, self.peer).is_some_and(|end| end.has_reader() && end.has_writer())
+        endpoint(arena, self.peer).is_some_and(super::Endpoint::is_open)
     }
 
     pub(crate) fn references(&self) -> impl Iterator<Item = HandleRef> {

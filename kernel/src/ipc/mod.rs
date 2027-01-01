@@ -405,6 +405,55 @@ impl Endpoint {
         Ok(change(&mut end.control.lock().end_mut(end.side).queue))
     }
 
+    pub(crate) fn front_dimensions(&self) -> Result<(usize, usize, u64), AxiomError> {
+        let Messages::Native(end) = &self.messages else {
+            return Err(AxiomError::Unsupported);
+        };
+        let pair = end.control.lock();
+        if let Some(message) = pair.end(end.side).queue.front() {
+            return Ok((
+                message.payload.as_slice().len(),
+                message.handles().len(),
+                message.sender_label,
+            ));
+        }
+        if pair.end(end.side.other()).writers != 0 {
+            Err(AxiomError::Busy)
+        } else {
+            Err(AxiomError::PeerClosed)
+        }
+    }
+
+    pub(crate) fn check_send_peer(&self) -> Result<(), AxiomError> {
+        let Messages::Native(end) = &self.messages else {
+            return Err(AxiomError::Unsupported);
+        };
+        let pair = end.control.lock();
+        let side = pair.end(end.side);
+        if !side.reader {
+            return Err(AxiomError::PeerClosed);
+        }
+        if side.queue.len() == QUEUE_MESSAGES {
+            return Err(AxiomError::Busy);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_call_peer(&self) -> Result<(), AxiomError> {
+        let Messages::Native(end) = &self.messages else {
+            return Err(AxiomError::Unsupported);
+        };
+        let pair = end.control.lock();
+        let side = pair.end(end.side);
+        if !side.reader || side.writers == 0 {
+            return Err(AxiomError::PeerClosed);
+        }
+        if side.queue.len() == QUEUE_MESSAGES {
+            return Err(AxiomError::Busy);
+        }
+        Ok(())
+    }
+
     pub(crate) fn pop_message(&self) -> Option<NativeMessage> {
         let Messages::Native(end) = &self.messages else {
             return None;
@@ -452,6 +501,7 @@ impl Endpoint {
         }
     }
 
+    #[cfg(feature = "test-limits")]
     pub(crate) fn has_writer(&self) -> bool {
         match &self.messages {
             Messages::Legacy(_) => true,
@@ -459,13 +509,13 @@ impl Endpoint {
         }
     }
 
-    pub(crate) fn has_room(&self) -> bool {
+    pub(crate) fn is_open(&self) -> bool {
         match &self.messages {
-            Messages::Legacy(record) => !record.queue.is_full(),
+            Messages::Legacy(_) => true,
             Messages::Native(end) => {
                 let pair = end.control.lock();
                 let side = pair.end(end.side);
-                !side.reader || side.queue.len() < QUEUE_MESSAGES
+                side.reader && side.writers != 0
             }
         }
     }
@@ -597,6 +647,7 @@ pub(crate) fn endpoint_mut(arena: &mut ObjectArena, id: ObjectId) -> Option<&mut
 }
 
 /// Whether the peer can still send a message.
+#[cfg(feature = "test-jobs-root")]
 pub(crate) fn peer_has_writer(arena: &ObjectArena, end: &Endpoint) -> bool {
     match &end.messages {
         Messages::Legacy(_) => endpoint(arena, end.peer()).is_some(),
@@ -624,6 +675,18 @@ pub(crate) fn readable(arena: &ObjectArena, endpoint: &Endpoint) -> bool {
     }
 }
 
+pub(crate) fn writable(arena: &ObjectArena, endpoint: &Endpoint) -> bool {
+    match &endpoint.messages {
+        Messages::Legacy(_) => self::endpoint(arena, endpoint.peer)
+            .is_none_or(|peer| peer.queue().is_ok_and(|queue| !queue.is_full())),
+        Messages::Native(end) => {
+            let pair = end.control.lock();
+            let peer = pair.end(end.side.other());
+            !peer.reader || peer.queue.len() < QUEUE_MESSAGES
+        }
+    }
+}
+
 /// Copying an endpoint can never make a second reader.
 pub(crate) fn check_channel_copy(
     arena: &ObjectArena,
@@ -643,13 +706,7 @@ pub(crate) fn add_copy(arena: &mut ObjectArena, id: ObjectId, rights: Rights) {
         && let Some(endpoint) = endpoint_mut(arena, id)
         && let Messages::Native(end) = &mut endpoint.messages
     {
-        let mut pair = end.control.lock();
-        #[cfg(debug_assertions)]
-        assert!(
-            end.control.is_held_here(),
-            "channel counts require their pair"
-        );
-        pair.end_mut(end.side).writers += 1;
+        end.control.lock().end_mut(end.side).writers += 1;
     }
 }
 
@@ -696,11 +753,6 @@ pub(crate) fn withdraw_counts(
 
     {
         let mut pair = end.control.lock();
-        #[cfg(debug_assertions)]
-        assert!(
-            end.control.is_held_here(),
-            "channel counts require their pair"
-        );
         let side = pair.end_mut(end.side);
         side.writers -= writers;
         if readers != 0 {
@@ -873,17 +925,16 @@ pub(crate) fn finalize(
         match endpoint.messages {
             Messages::Legacy(queue) => Some(DetachedQueue::legacy(queue, completion)),
             Messages::Native(end) => {
-                let home =
-                    self::endpoint(arena, endpoint.peer).map(|peer| (peer.peer, endpoint.peer));
-                let queue = {
-                    let mut pair = end.control.lock();
-                    let queue = &mut pair.end_mut(end.side).queue;
-                    (queue.len() != 0)
-                        .then(|| queue.take(completion, home))
-                        .flatten()
-                };
+                // Every native end has at most one reader handle, and losing
+                // READ detaches unread messages in `take_unread` before the
+                // last reference can retire the endpoint.
+                assert_eq!(
+                    end.control.lock().end(end.side).queue.len(),
+                    0,
+                    "a retiring native end already detached its unread queue"
+                );
                 Pair::release(end.control, arena);
-                queue
+                None
             }
         }
     })

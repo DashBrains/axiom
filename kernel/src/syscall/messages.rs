@@ -206,13 +206,18 @@ fn send_round(
     let mut transfers = Transfers::empty();
     resolve_transfers(round, route, (requests, &mut transfers))?;
     let carried = transfers.carried(requests.len());
-    let peer = peer_reader(round.arena, route.peer)?;
+    let peer = ipc::endpoint(round.arena, route.peer).ok_or(AxiomError::PeerClosed)?;
 
     // Once IDs are enabled, the prefix decides whether queue room matters.
     // Copy it just once, including for ordinary messages in that state.
-    let prefix = if peer.calls().is_some() && payload.len() >= 2 {
+    let may_reply = peer.calls().is_some() && payload.len() >= 2;
+    let prefix = if may_reply {
+        if !peer.has_reader() {
+            return Err(AxiomError::PeerClosed.into());
+        }
         Some(round.memory.read_prefix(round.arena, &outgoing.payload)?)
     } else {
+        peer.check_send_peer()?;
         None
     };
     let reply_id = prefix
@@ -241,9 +246,8 @@ fn send_round(
         }
     });
 
-    match reply {
-        None => check_room(peer)?,
-        Some(ReplyRoute::Deliver { .. } | ReplyRoute::Discard { .. }) => {}
+    if may_reply && reply.is_none() {
+        check_room(peer)?;
     }
     if !matches!(reply, Some(ReplyRoute::Discard { .. })) {
         check_cycles(round.arena, peer, carried)?;
@@ -546,16 +550,7 @@ pub(super) fn resolve_transfer_sources(
     Ok(())
 }
 
-pub(super) fn peer_reader(
-    arena: &ObjectArena,
-    peer: ObjectId,
-) -> Result<&ipc::Endpoint, AxiomError> {
-    ipc::endpoint(arena, peer)
-        .filter(|end| end.has_reader())
-        .ok_or(AxiomError::PeerClosed)
-}
-
-pub(super) fn check_room(end: &ipc::Endpoint) -> Result<(), AxiomError> {
+fn check_room(end: &ipc::Endpoint) -> Result<(), AxiomError> {
     if end.with_queue(ipc::NativeQueue::len)? == QUEUE_MESSAGES {
         return Err(AxiomError::Busy);
     }
@@ -667,23 +662,7 @@ pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, CallError
         let handles = round.memory.check(round.arena, &handles)?;
         let info = round.memory.check(round.arena, &info)?;
         let end = round.arena.get(id).map_err(arena_error)?.as_channel()?;
-        let dimensions = end.with_queue(|queue| {
-            queue.front().map(|message| {
-                (
-                    message.payload.as_slice().len(),
-                    message.handles().len(),
-                    message.sender_label,
-                )
-            })
-        })?;
-        let Some((length, needed, sender_label)) = dimensions else {
-            let error = if ipc::peer_has_writer(round.arena, end) {
-                AxiomError::Busy
-            } else {
-                AxiomError::PeerClosed
-            };
-            return Err(error.into());
-        };
+        let (length, needed, sender_label) = end.front_dimensions()?;
         if length > bytes.len() || needed > count as usize {
             return Err(AxiomError::BufferTooSmall.into());
         }

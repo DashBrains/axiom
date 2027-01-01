@@ -90,21 +90,19 @@ impl Pair {
     }
 
     pub(super) fn release(control: Control, arena: &mut ObjectArena) {
-        if Arc::strong_count(&control) != 1 {
+        let Some(lock) = Arc::into_inner(control) else {
             return;
-        }
-        let (charge, first, second) = {
-            let mut pair = control.lock();
-            let Some(charge) = pair.charge.take() else {
-                panic!("the pair lost its charge");
-            };
-            let first = core::mem::replace(&mut pair.first.queue, NativeQueue::empty());
-            let second = core::mem::replace(&mut pair.second.queue, NativeQueue::empty());
-            (charge, first, second)
         };
-        drop(control);
-        first.discard(arena);
-        second.discard(arena);
+        let Self {
+            first,
+            second,
+            charge,
+        } = lock.into_inner();
+        let Some(charge) = charge else {
+            panic!("the pair lost its charge");
+        };
+        first.queue.discard(arena);
+        second.queue.discard(arena);
         arena.give_back(charge);
     }
 

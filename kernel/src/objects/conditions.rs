@@ -12,7 +12,7 @@ use object_arena::ObjectId;
 use super::wait::{self, Event};
 use super::{Object, ObjectArena, ThreadLife, arena_error, device, fault_port, wait_set};
 use crate::devices;
-use crate::ipc::{self, Endpoint, Interest};
+use crate::ipc::{self, Interest};
 use crate::process;
 
 /// One condition of an object, as it is in this hold.
@@ -72,56 +72,59 @@ pub(crate) fn holding(watches: &[Option<Watch>]) -> Option<(Conditions, u64)> {
         .reduce(|(all, value), (condition, other)| (all.union(condition), value.max(other)))
 }
 
+/// Where a thread waits for `condition` on `object`, without taking any inner lock.
+fn place(object: &Object, id: ObjectId, condition: Conditions) -> Option<(ObjectId, Event)> {
+    match (object, condition) {
+        (Object::Channel(_), Conditions::READABLE) => Some((id, Event::Channel(Interest::Message))),
+        // The queue for what this end sends is at the other end.
+        (Object::Channel(end), Conditions::WRITABLE) => {
+            Some((end.peer(), Event::Channel(Interest::Room)))
+        }
+        // An old channel has no single reader that could be lost.
+        (Object::Channel(end), Conditions::CLOSED) if end.is_native() => {
+            Some((end.peer(), Event::Channel(Interest::ReaderLoss)))
+        }
+        (Object::Process(_), Conditions::SETTLED) => Some((id, Event::Process)),
+        (Object::Thread(_), Conditions::SETTLED) => Some((id, Event::Thread)),
+        (Object::FaultPort(_), Conditions::READABLE) => Some((id, Event::FaultReadable)),
+        (Object::FaultPort(_), Conditions::CLOSED) => Some((id, Event::FaultClosed)),
+        (Object::Device(_), Conditions::SETTLED) => Some((id, Event::Device)),
+        (Object::Interrupt(_), Conditions::READABLE) => Some((id, Event::Interrupt)),
+        _ => None,
+    }
+}
+
 /// Looks at one condition of the object `id`.
 ///
 /// # Errors
 ///
 /// `Unsupported` if the object does not have it.
 fn look(arena: &ObjectArena, id: ObjectId, condition: Conditions) -> Result<Watch, AxiomError> {
+    let object = arena.get(id).map_err(arena_error)?;
     let mut value = 0;
-    let (holds, place) = match (arena.get(id).map_err(arena_error)?, condition) {
-        (Object::Channel(end), Conditions::READABLE) => (
-            ipc::readable(arena, end),
-            Some((id, Event::Channel(Interest::Message))),
-        ),
-        // The queue for what this end sends is at the other end.
-        (Object::Channel(end), Conditions::WRITABLE) => (
-            ipc::endpoint(arena, end.peer()).is_none_or(Endpoint::has_room),
-            Some((end.peer(), Event::Channel(Interest::Room))),
-        ),
+    let holds = match (object, condition) {
+        (Object::Channel(end), Conditions::READABLE) => ipc::readable(arena, end),
+        (Object::Channel(end), Conditions::WRITABLE) => ipc::writable(arena, end),
         // An old channel has no single reader that could be lost.
-        (Object::Channel(end), Conditions::CLOSED) if end.is_native() => (
-            !ipc::peer_has_reader(arena, end),
-            Some((end.peer(), Event::Channel(Interest::ReaderLoss))),
-        ),
-        (Object::Process(_), Conditions::SETTLED) => {
-            (process::is_settled(arena, id), Some((id, Event::Process)))
+        (Object::Channel(end), Conditions::CLOSED) if end.is_native() => {
+            !ipc::peer_has_reader(arena, end)
         }
+        (Object::Process(_), Conditions::SETTLED) => process::is_settled(arena, id),
         (Object::Thread(thread), Conditions::SETTLED) => {
             let [thread] = thread.as_ref();
-            (
-                matches!(thread.state, ThreadLife::Stopped(_)),
-                Some((id, Event::Thread)),
-            )
+            matches!(thread.state, ThreadLife::Stopped(_))
         }
-        (Object::FaultPort(_), Conditions::READABLE) => (
-            fault_port::is_readable(arena, id),
-            Some((id, Event::FaultReadable)),
-        ),
-        (Object::FaultPort(port), Conditions::CLOSED) => {
-            (port.is_drained(), Some((id, Event::FaultClosed)))
-        }
-        (Object::Device(_), Conditions::SETTLED) => {
-            (device::is_settled(arena, id)?, Some((id, Event::Device)))
-        }
+        (Object::FaultPort(_), Conditions::READABLE) => fault_port::is_readable(arena, id),
+        (Object::FaultPort(port), Conditions::CLOSED) => port.is_drained(),
+        (Object::Device(_), Conditions::SETTLED) => device::is_settled(arena, id)?,
         // Only a wait set asks for this and for the next one.
         (Object::Interrupt(interrupt), Conditions::READABLE) => {
             let news = interrupt.news();
             value = news.unwrap_or(0);
-            (news.is_some(), Some((id, Event::Interrupt)))
+            news.is_some()
         }
         // `NET` comes after `OBJECTS`.
-        (Object::NetDevice(_), Conditions::READABLE) => (devices::net::ready(), None),
+        (Object::NetDevice(_), Conditions::READABLE) => devices::net::ready(),
         _ => return Err(AxiomError::Unsupported),
     };
 
@@ -129,7 +132,7 @@ fn look(arena: &ObjectArena, id: ObjectId, condition: Conditions) -> Result<Watc
         condition,
         holds,
         value,
-        place,
+        place: place(object, id, condition),
     })
 }
 
@@ -142,11 +145,10 @@ fn look(arena: &ObjectArena, id: ObjectId, condition: Conditions) -> Result<Watc
 pub(crate) fn changed(arena: &mut ObjectArena, id: ObjectId, conditions: Conditions) {
     for condition in conditions.iter() {
         // An object without the condition has nobody who waits for it.
-        if let Ok(Watch {
-            place: Some(place), ..
-        }) = look(arena, id, condition)
+        if let Ok(object) = arena.get(id)
+            && let Some(waiter_place) = place(object, id, condition)
         {
-            wait::wake(arena, place);
+            wait::wake(arena, waiter_place);
         }
     }
     wait_set::signal(arena, id, conditions);

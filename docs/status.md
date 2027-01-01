@@ -49,8 +49,35 @@ with `--release` in 52 boots. `/bin/bash tools/ci.sh checks` passed.
 Both deliberate faults reached the expected ledger and lock checks.
 
 The matched one-vCPU QEMU TCG trace with counters off measured 20,232 to
-20,833 guest instructions (2.97%) per 32-byte echo. Both builds held
-`OBJECTS` 13 times per echo. The move of stable space backing is unstarted.
+20,833 guest instructions (2.97%) per 32-byte echo on the first pass.
+Both builds held `OBJECTS` 13 times per echo.
+
+Follow-up fixes cut redundant pair acquisitions per round: `receive` checks
+the front message or peer writers in one lock, `Call::peer_open` and call
+and send peer checks use one lock, `conditions::changed` resolves waiter
+places without locking the pair, and `WRITABLE` reads the peer side from
+the endpoint's own pair control. `Pair::release` uses `Arc::into_inner`
+and `Lock::into_inner` so one caller settles the charge atomically.
+`ipc::finalize` asserts the retiring native queue is empty instead of
+running an unreachable detach path. Redundant runtime pair-lock assertions
+were removed and `is_held_here` narrowed back to hook builds. Host tests
+in `object-arena` now cover `Arena::release_with`, and `jobs-root` adds
+recounted coverage for both sides' payloads, unread retirement on the last
+surviving end, bare-reference retirement, full queues, and sustained
+post-close syscalls. All four targeted mutations failed their tests and
+were reverted.
+
+Against `7ab2e4ce`, the matched one-vCPU QEMU TCG trace with counters off
+dropped from 20,833 to 20,542 guest instructions (-1.40%; +1.53% over
+pre-step-4 base `4020fdb6`) per 32-byte echo, with 13 `OBJECTS` holds,
+8,531 instructions for private futex switch, and 220 for empty syscall.
+`cargo fmt --all --check`, `git diff --check`, `tools/check-layout.sh`,
+`cargo test -p object-arena` (19 passed), kernel Clippy across default,
+`lint-all-cases`, and all 99 individual test features, and
+`AXIOM_NET_PORT=50481 CARGO_INCREMENTAL=0 /bin/bash tools/test-serial.sh`
+(debug with default debug info and `--release`, 10 boots each) passed
+`jobs-root msg msg-negative msg-call services waitset limits delegate-end
+smp-ipc`. The move of stable space backing is unstarted.
 
 ## M44 object locks, step 2c. Process membership and call cleanup
 
