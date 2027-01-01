@@ -22,6 +22,7 @@ abi = { path = "../protocols/kernel-abi" }
 elf-check = { path = "../system/process/elf-check" }
 initramfs = { path = "../system/process/initramfs" }
 handle-table = { path = "handle-table" }
+job-accounting = { path = "job-accounting" }
 object-arena = { path = "object-arena" }
 message-queue = { path = "message-queue" }
 mapping-table = { path = "mapping-table" }
@@ -126,6 +127,7 @@ test-msg = ["user-page-hooks"]
 test-msg-negative = ["user-page-hooks"]
 test-stop = ["thread-hooks", "proxy-siblings"]
 test-last-close = ["thread-hooks", "proxy-siblings"]
+test-jobs-root = ["qemu-test"]
 test-limits = ["thread-hooks", "proxy-siblings"]
 test-fault-wait = ["thread-hooks"]
 test-msg-call = ["proxy-siblings"]

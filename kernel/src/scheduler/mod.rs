@@ -302,6 +302,10 @@ static CONTEXTS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
 /// The registers that only programs use, of each user thread that is not
 /// running, and the thread pointer of each (I7). The kernel thread has none.
 static SAVE_AREAS: [SaveArea; USER_THREADS] = [const { SaveArea::new() }; USER_THREADS];
+/// Scheduler slot and saved kernel and user context reserved with a user stack.
+pub(crate) const THREAD_SLOT_BYTES: usize =
+    size_of::<Slot>() + size_of::<AtomicU64>() + size_of::<SaveArea>();
+
 /// A copy of the mark of each user thread, for its look on the way to user mode. It
 /// takes no lock. Whoever sets the mark sets [`IS_MARKED`] in the same hold.
 static MARKS: [AtomicU8; USER_THREADS] = [const { AtomicU8::new(0) }; USER_THREADS];
@@ -473,7 +477,6 @@ pub(crate) fn place_test_thread(slot: usize, cpu: Option<cpu_state::CpuIndex>) {
 
 /// A thread that has left its slot.
 pub(crate) struct StoppedThread {
-    pub slot: usize,
     pub thread: ObjectId,
     pub process: ObjectId,
     pub end: ThreadEnd,
@@ -487,7 +490,6 @@ pub(crate) fn take_stopped() -> Option<StoppedThread> {
         thread, process, ..
     } = core::mem::replace(scheduler.slots.get_mut(slot)?, FREE);
     Some(StoppedThread {
-        slot,
         thread: ObjectId::from_raw(thread),
         process: ObjectId::from_raw(process),
         end,

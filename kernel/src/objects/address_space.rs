@@ -32,6 +32,7 @@ use cpu_state::RootOn;
 use mapping_table::{Afterward, Mapping, MappingTable, Placement, Refusal, Region, Span, Usage};
 use object_arena::ObjectId;
 
+use super::jobs::{Charged, Staged};
 use super::word;
 use super::{
     Object, ObjectArena, arena_error, drop_reference, insert_memory, release, release_mapped,
@@ -64,7 +65,7 @@ pub(crate) const NATIVE_LIMITS: Span =
 
 /// The root of the page tables, and the ranges in use.
 pub(crate) struct AddressSpace {
-    root: Option<u64>,
+    root: Option<Charged<u64>>,
     mappings: MappingTable<ObjectId>,
     ended: bool,
     /// Threads that wait for a page, or for the end of a change.
@@ -77,11 +78,14 @@ pub(crate) struct AddressSpace {
 impl AddressSpace {
     /// May still be loaded after the address space has ended.
     pub(super) const fn resident_root(&self) -> Option<u64> {
-        self.root
+        match &self.root {
+            Some(root) => Some(root.value),
+            None => None,
+        }
     }
 
     pub(crate) const fn root(&self) -> u64 {
-        match self.root {
+        match self.resident_root() {
             Some(root) => root,
             None => panic!("an address space without its page tables was given out"),
         }
@@ -158,17 +162,19 @@ impl AddressSpace {
         }
     }
 
-    /// Frees the page tables, and then gives back the mapped objects. Holds no
-    /// lock (O3). An empty object has already given them back.
+    /// Frees the page tables, and then gives back the mapped objects. The caller
+    /// holds no lock (O3). An empty object has already given them back.
     pub(super) fn destroy(self) {
-        let Some(root) = self.root else {
+        let Some(Charged {
+            value: root,
+            charge,
+        }) = self.root
+        else {
             return;
         };
-        if let Err(error) = memory::destroy_address_space(root) {
-            // The page tables may still show the objects, so they stay.
-            console::log(format_args!(
-                "objects: address space teardown failed: {error:?}\n"
-            ));
+        #[cfg(feature = "test-jobs-root")]
+        crate::tests::jobs_root::before_root_free(root);
+        if !reclaim_root(root, |arena| arena.give_back(charge)) {
             return;
         }
 
@@ -176,6 +182,24 @@ impl AddressSpace {
             release_mapped(object);
         }
     }
+}
+
+fn reclaim_root(root: u64, released: impl FnOnce(&mut ObjectArena)) -> bool {
+    // The metadata becomes reusable when the registry slot is empty.
+    // Reclaiming the page tables can continue outside OBJECTS.
+    let detached = with_objects(|arena, _| {
+        let teardown = memory::forget_address_space(root)?;
+        released(arena);
+        Ok(teardown)
+    });
+    if let Err(error) = detached.and_then(memory::reclaim_address_space) {
+        // The page tables may still show the objects, so they stay.
+        console::log(format_args!(
+            "objects: address space teardown failed: {error:?}\n"
+        ));
+        return false;
+    }
+    true
 }
 
 /// Why a change or a query was refused. Nothing changed.
@@ -240,7 +264,10 @@ pub(crate) struct NewMapping {
 }
 
 /// An empty space whose page tables are owned here until it enters the arena.
-pub(crate) struct Unpublished(Option<AddressSpace>);
+pub(crate) struct Unpublished {
+    root: Option<Staged<u64>>,
+    limits: Span,
+}
 
 impl Unpublished {
     pub(crate) fn new() -> Result<Self, AxiomError> {
@@ -248,22 +275,31 @@ impl Unpublished {
     }
 
     pub(crate) fn with_limits(limits: Span) -> Result<Self, AxiomError> {
-        let root = memory::create_address_space(limits)?;
-        Ok(Self(Some(AddressSpace {
+        let root = with_objects(|arena, _| {
+            arena.stage(memory::SPACE_RECORD_BYTES, || {
+                memory::create_address_space(limits)
+            })
+        })?;
+        Ok(Self {
             root: Some(root),
-            mappings: MappingTable::new(limits),
-            ended: false,
-            waiters: ThreadSet::EMPTY,
-            word_waiters: ThreadSet::EMPTY,
-        })))
+            limits,
+        })
     }
 
     /// The caller checked space in the arena in this hold.
     pub(crate) fn publish(&mut self, arena: &mut ObjectArena) -> ObjectId {
-        let space = self
-            .0
+        let root = self
+            .root
             .take()
-            .unwrap_or_else(|| panic!("the address space is published once"));
+            .unwrap_or_else(|| panic!("the address space is published once"))
+            .commit(arena);
+        let space = AddressSpace {
+            root: Some(root),
+            mappings: MappingTable::new(self.limits),
+            ended: false,
+            waiters: ThreadSet::EMPTY,
+            word_waiters: ThreadSet::EMPTY,
+        };
         arena
             .insert(Object::AddressSpace(space))
             .unwrap_or_else(|_| panic!("the checked address-space object slot is free"))
@@ -272,8 +308,8 @@ impl Unpublished {
 
 impl Drop for Unpublished {
     fn drop(&mut self) {
-        if let Some(space) = self.0.take() {
-            space.destroy();
+        if let Some(root) = self.root.take() {
+            reclaim_root(root.value, |arena| root.cancel_in(arena));
         }
     }
 }

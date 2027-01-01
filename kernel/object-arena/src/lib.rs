@@ -162,6 +162,9 @@ impl<T> Arena<T> {
         Ok(Self { slots })
     }
 
+    /// Bytes occupied by one slot in the backing allocation.
+    pub const SLOT_BYTES: usize = size_of::<Slot<T>>();
+
     /// Whether [`Arena::insert`] would find a slot: one that is neither live
     /// nor retired.
     pub fn has_free_slot(&self) -> bool {
@@ -363,6 +366,14 @@ impl<T> Arena<T> {
                 } => Some((ObjectId::new(index, *generation), value)),
                 Slot::Free { .. } | Slot::Reserved { .. } | Slot::Retired => None,
             })
+    }
+
+    /// Reservations in progress, distinct from live and free slots.
+    pub fn reserved_slots(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| matches!(slot, Slot::Reserved { .. }))
+            .count()
     }
 
     /// Number of live objects.

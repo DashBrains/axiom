@@ -23,6 +23,7 @@ mod block;
     feature = "test-http",
     feature = "test-https",
     feature = "test-ipc",
+    feature = "test-jobs-root",
     feature = "test-mem-negative",
     feature = "test-mem-objects",
     feature = "test-mem-program",
@@ -155,6 +156,8 @@ mod ipc;
     feature = "test-waitset"
 ))]
 mod job_program;
+#[cfg(feature = "test-jobs-root")]
+pub(crate) mod jobs_root;
 #[cfg(feature = "test-last-close")]
 mod last_close;
 #[cfg(feature = "test-limits")]
@@ -546,6 +549,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-linux-io") as usize
     + cfg!(feature = "test-linux-stop") as usize
     + cfg!(feature = "test-linux-batch") as usize
+    + cfg!(feature = "test-jobs-root") as usize
     + cfg!(feature = "test-limits") as usize
     + cfg!(feature = "test-fault-wait") as usize
     + cfg!(feature = "test-msg-call") as usize
@@ -733,6 +737,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     delegate_negative::run();
     #[cfg(feature = "test-delegate-spawn")]
     delegate_spawn::run();
+    #[cfg(feature = "test-jobs-root")]
+    jobs_root::run();
     #[cfg(feature = "test-limits")]
     limits::run();
     #[cfg(feature = "test-fault-wait")]

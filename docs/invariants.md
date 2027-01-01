@@ -220,7 +220,7 @@ cited below.
   | Rank | Lock |
   | --- | --- |
   | 1 | `RUNNING` of the boot services, because `services::reap` polls the service under it |
-  | 2 | `OBJECTS`, the kernel lock: the object arena and the kernel handle table |
+  | 2 | `OBJECTS`, the kernel lock: the object arena, the kernel handle table, and the root job ledger |
   | 3 | `PCI`: the device registry and configuration space |
   | 4 | `NET`: the network driver |
   | 5 | `MEMORY` |
@@ -243,8 +243,9 @@ cited below.
     its record and takes `MEMORY` for its page tables (G4). Wakes and marks are set under
     `OBJECTS`. Scheduler waits and the choice of the next thread take no object lock (X3, S6).
     The object hold can update the scheduler's copy of a driver's port ranges.
-    The switch takes no object lock. Object destruction that needs `MEMORY` runs
-    after `OBJECTS` is released (O3). The list of references to release is a local
+    The switch takes no object lock. Address-space teardown can take `MEMORY`
+    under `OBJECTS` to remove the root registration and return its charge.
+    Page-table and mapping reclamation run outside `OBJECTS` (O3). The list of references to release is a local
     value and has no lock (X2).
   - Nothing is taken under the locks of rank 7, although the console has a higher rank: a
     program on another CPU would wait for the serial port with them. The global allocator
@@ -993,14 +994,15 @@ and `handles` QEMU cases check these rules.
 - **O2 — The last reference destroys; ids then go stale.** `Arena::release`
   returns the object when its count reaches zero and bumps the slot's
   generation, so every outstanding `ObjectId` fails with `Stale`. A slot whose
-  generation would wrap is retired. The arena has 1,024 slots in one allocation of
-  96 KiB, made at boot. A full arena returns `OutOfMemory`, and the refused call
+  generation would wrap is retired. The arena has 1,024 slots in one allocation
+  made at boot. A full arena returns `OutOfMemory`, and the refused call
   leaves nothing (`limits`, `mem-negative`).
 - **O3 — Destruction happens outside the lock.** Destroyed objects leave the
   arena under `OBJECTS`, and are finalized after it is released:
-  - the reaper detaches an ended address space's memory and releases it outside
-    the hold. The page tables go before the objects of the mappings. The last
-    reference to the empty address space has no memory left to free.
+  - the reaper detaches an ended address space's memory from the arena object.
+    A separate hold removes the root registration and returns its charge.
+    The page tables go before the objects of the mappings. The last reference
+    to the empty address space has no memory left to free.
   - a memory object frees its frames;
   - an open-file description or directory takes the disk turn and unpins its node (V3);
   - a destroyed legacy endpoint releases the handles in its queue.
@@ -1183,6 +1185,29 @@ and `handles` QEMU cases check these rules.
     the same hold.
   - Checked by the `threads`, `threads-negative`, `delegate-negative`, `tickets`, and
     `tickets-negative` cases.
+
+## Root job accounting
+
+[ADR 0067](adr/0067-root-job-accounting.md) describes the current scope.
+
+- **J1. The root ledger observes ownership.** Every live arena slot and each
+  boxed process, thread, and wait-set record contributes its layout size
+  once. The ledger also counts registered address-space metadata and the
+  kernel stack, scheduler slot, saved context, and fault record of each
+  thread while it owns them. Backing for handles, page tables, mapped pages,
+  queues, wait-set entries and pins is outside this ledger.
+- **J2. The charge follows the resource.** A prepared process, root
+  registration, or stack still waiting for publication stays reserved under
+  `OBJECTS`. A slot returns its charge when the arena removes its object.
+  A detached box returns its charge after deallocation. A root registration
+  returns its charge when its registry entry is cleared. A thread that has
+  stopped can return its stack and saved state after the scheduler finds it
+  unclaimed. A handle that retains a terminal object retains the charge for
+  its slot and boxed record.
+- **J3. Counting leaves admission unchanged.** The existing capacity and
+  error checks still decide each call. The `jobs-root`, `limits`, and `stop`
+  tests compare the ledger against live records and arena reservations at
+  controlled points.
 
 ## Memory objects and address spaces
 
