@@ -1,5 +1,43 @@
 # Axiom status
 
+## M44 step 1. Performance smoke harness
+
+Complete. `tools/bench-performance.sh` boots release Axiom and pinned Alpine
+Linux under TCG with one and four CPUs. Both guests emit four fixed values
+in a versioned serial stream. The runner saves serial logs, image and firmware
+hashes, QEMU settings and paired summaries under `target/performance/`.
+
+- `tests/integration/performance/` owns the parser, nearest-rank statistics,
+  paired gate decisions, smoke runner and replay. `tools/ci.sh checks` runs
+  the host tests.
+- `tests/compatibility/linux/alpine.py` shares the pinned ISO and boot file
+  extraction with the Linux reference runner. The smoke runner uses the
+  existing fixture cache, BusyBox fixture and process-group helper. Its
+  Python code uses the standard library.
+- The stream has frames for workload boundaries, scalar counters and clock
+  calibration replies, so all nine workloads fit.
+- The launcher uses the Python runner's process identity so interrupts and
+  timeouts reap QEMU. Startup and runtime errors exit 4. Live smoke and
+  replay check the CPU count, reject panic and oops diagnostics, and require
+  the expected shutdown output after the terminal frame.
+
+Verification
+
+- `python3.10 -B -m unittest discover -s tests/integration/performance` and
+  the same command with Python 3.15 passed 27 tests each. Both interpreters
+  passed the 21 tests in `tests/compatibility/linux`. Six deliberate errors
+  failed their targeted tests in isolated copies.
+- `AXIOM_NET_PORT=50301 /bin/bash tools/bench-performance.sh --smoke` passed
+  all four boots on QEMU 11.1.2. `--replay` of that run
+  reproduced all four summaries. `--gate` exited 3 on macOS with one sentence. The same command with Python 3.9
+  exited 4 with the version requirement.
+- `reference.py run probe target/linux-probes/write-exit-build` booted
+  Alpine under QEMU. `reference.py compare probe` matched the checked-in
+  frames.
+- `/bin/bash tools/ci.sh checks` passed.
+
+The workload probes, timing budgets and KVM qualification remain unstarted.
+
 ## M41 step 6. Four-CPU delegated teardown and remote mapping tests
 
 Complete. Added the `delegate-smp` four-CPU QEMU case completing the delegated

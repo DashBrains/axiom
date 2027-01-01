@@ -11,23 +11,14 @@ import tarfile
 from threading import Thread
 import time
 
-from fixture import (
-    HERE, FixtureUnavailable, checked, get, open_fixture, private_cache, read_bounded,
-    retry_download, scratch_directory, store_private,
-)
+from alpine import INITRAMFS, KERNEL, ISO_NAME, extract_boot
+from fixture import HERE, FixtureUnavailable, scratch_directory
 from frames import MAX_STREAM, FrameError, parse
 from processes import defer_stop, process_group, scratch_tree
 
-ISO_NAME = "alpine-virt-3.23.8-x86_64.iso"
-ISO_URL = "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/" + ISO_NAME
-ISO_PIN = {
-    "size": 71303168,
-    "digest": "sha256:5e0879304cfbc433bcafd007f5ef88f6c717020bf739a7636b5d5598fd1b4671",
-}
 REPOSITORY = "https://dl-cdn.alpinelinux.org/alpine/v3.23/main"
 GUEST_ROOT = "/tmp/axiom-reference"
 GUEST_SOURCE = GUEST_ROOT + "/tests/compatibility/linux"
-ISO_ATTEMPT_SECONDS = 120
 VM_SECONDS = 55
 DONE = rb"\r?\nAXIOM_LINUX_VM_END ([0-9]{1,3})\r?\n"
 
@@ -42,26 +33,11 @@ def check_tools():
             raise LegUnavailable(f"macOS QEMU leg needs {tool}")
 
 
-def provision_iso():
-    path = private_cache() / ISO_NAME
-    try:
-        with open_fixture(path, os.getuid()) as iso:
-            return checked(read_bounded(iso, ISO_PIN["size"]), ISO_PIN, "Alpine ISO")
-    except FileNotFoundError:
-        try:
-            iso = retry_download(lambda: get(ISO_URL, ISO_PIN["size"]), ISO_ATTEMPT_SECONDS, (1, 2))
-        except FixtureUnavailable as error:
-            raise LegUnavailable(f"Alpine ISO unavailable: {error}") from error
-        checked(iso, ISO_PIN, "Alpine ISO")
-        store_private(path, iso)
-        return iso
-
-
 def bundle(suite, binary):
     output = io.BytesIO()
     with tarfile.open(fileobj=output, mode="w") as archive:
         for name in ("reference.py", "fixture.py", "frames.py", "recipe.py", "qemu_leg.py",
-                     "processes.py", "fault.py", "busybox.lock.json", f"{suite}.recipe"):
+                     "processes.py", "alpine.py", "fault.py", "busybox.lock.json", f"{suite}.recipe"):
             archive.add(HERE / name, f"tests/compatibility/linux/{name}", recursive=False)
         program = tarfile.TarInfo("binary")
         program.size = len(binary)
@@ -135,17 +111,17 @@ def guest_command(suite, port):
 def run_qemu(suite, recipe, binary):
     check_tools()
     with scratch_tree(scratch_directory()) as scratch, serve(bundle(suite, binary)) as http:
-        iso = scratch / ISO_NAME
-        iso.write_bytes(provision_iso())
-        boot_files = ("boot/vmlinuz-virt", "boot/initramfs-virt")
-        subprocess.run(("bsdtar", "-xf", iso, *boot_files), cwd=scratch, check=True, timeout=5)
+        try:
+            extract_boot(scratch, KERNEL, INITRAMFS, keep_iso=True)
+        except FixtureUnavailable as error:
+            raise LegUnavailable(str(error)) from error
         deadline = time.monotonic() + VM_SECONDS
         server = Thread(target=http.serve_forever, daemon=True)
         args = (
             "qemu-system-x86_64", "-machine", "q35,accel=tcg", "-cpu", "max", "-m", "512",
             "-smp", "2", "-display", "none", "-monitor", "none", "-serial", "stdio", "-no-reboot",
-            "-nic", "user,model=virtio-net-pci", "-cdrom", iso,
-            "-kernel", boot_files[0], "-initrd", boot_files[1],
+            "-nic", "user,model=virtio-net-pci", "-cdrom", ISO_NAME,
+            "-kernel", KERNEL, "-initrd", INITRAMFS,
             "-append", "modules=loop,squashfs,sd-mod,usb-storage quiet console=ttyS0,115200",
         )
         try:
