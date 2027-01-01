@@ -271,7 +271,17 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
     use crate::{memory, process::usermode, scheduler};
 
     with_objects(|arena, kernel| {
-        let mut committed = Usage::memory(kernel.backing_bytes());
+        let occupied = arena.objects.live() + arena.objects.reserved_slots();
+        let vacant = (arena.objects.capacity() - occupied) * ObjectArena::SLOT_BYTES;
+        assert_eq!(
+            arena
+                .vacant_backing
+                .as_ref()
+                .map_or(Usage::memory(0), Charge::usage),
+            Usage::memory(vacant),
+            "the kernel bucket differs from installed, unowned slots",
+        );
+        let mut committed = Usage::memory(kernel.backing_bytes() + vacant);
         let mut resident_roots = 0;
         let mut page_frames = 0;
         let mut stacks = 0;

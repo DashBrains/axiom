@@ -116,7 +116,7 @@ readonly x86_session_table=(
     'delegate-negative|self|batch|-|fat|-|delegated process refusals, resource limits, and creation through the runtime'
     'jobs-root|self|batch|-|fat|-|root job charges, reservation and backing release'
     'delegate-smp|self|batch|-|-|-|four-CPU delegated teardown and remote unmap/protect confirmation'
-    'limits|self|batch|-|fat|-|programs grow past 1,000 handles and use all 1,024 objects, and the heap has no room for a process'
+    'limits|self|batch|-|fat|-|programs grow past 1,000 handles and use all 2,048 objects, and the heap has no room for a process'
     'fault-wait|self|batch|-|fat|-|a program that touches an unfinished change waits, or faults at once'
     'threads|self|batch|-|fat|-|several threads in one program start, end, wait, and work beside each other'
     'threads-negative|self|batch|-|fat|-|the thread calls refuse bad arguments, wrong states, and exhausted limits in order'
@@ -2188,7 +2188,7 @@ check_case() {
                 delegate-negative) stop_checks=160 ;;
                 delegate-spawn) stop_checks=16 ;;
                 delegate-smp) stop_checks=7 ;;
-                limits) stop_checks=43 ;;
+                limits) stop_checks=47 ;;
                 fault-wait) stop_checks=31 ;;
                 threads) stop_checks=159 ;;
                 threads-negative) stop_checks=61 ;;

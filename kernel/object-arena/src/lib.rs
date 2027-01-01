@@ -1,7 +1,7 @@
 //! A bounded, reference-counted object arena.
 //!
-//! - The slots lie on the heap. [`Arena::with_slots`] makes all of them, in
-//!   place, and nothing later allocates or moves them.
+//! - The caller provisions slabs on the heap before inserting objects.
+//!   Installed slabs and their slots stay in place for the life of the arena.
 //! - An [`ObjectId`] is a copyable token: a 16-bit slot index and a 16-bit
 //!   generation. Generations start at 1, so the raw value 0 is never valid.
 //! - Every id held anywhere (a handle-table entry, a process's reference to
@@ -126,58 +126,117 @@ impl<T> Slot<T> {
     }
 }
 
-/// Live objects in a fixed number of slots.
-pub struct Arena<T> {
-    /// As many as [`Arena::with_slots`] made. None is added or removed.
-    slots: Vec<Slot<T>>,
+/// Storage for one slab, ready to install without allocating.
+pub struct Slab<T, const SLOTS: usize>(Vec<Slot<T>>);
+
+impl<T, const SLOTS: usize> Slab<T, SLOTS> {
+    /// Bytes requested from the allocator for this slab.
+    pub const BYTES: usize = SLOTS * size_of::<Slot<T>>();
+
+    /// Acquires backing for one slab.
+    ///
+    /// # Errors
+    ///
+    /// The heap has no room for the slab.
+    pub fn allocate() -> Result<Self, TryReserveError> {
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(SLOTS)?;
+        Ok(Self(slots))
+    }
 }
 
-impl<T> Default for Arena<T> {
+const WORD_BITS: usize = u64::BITS as usize;
+const WORDS: usize = 4;
+
+/// Live objects in stable slabs. Two bitmap levels locate the lowest free slot.
+pub struct Arena<T, const SLABS: usize, const SLOTS: usize = 256> {
+    slabs: [Vec<Slot<T>>; SLABS],
+    installed: usize,
+    available_slabs: [u64; WORDS],
+    available_slots: [[u64; WORDS]; SLABS],
+    free_count: usize,
+}
+
+impl<T, const SLABS: usize, const SLOTS: usize> Default for Arena<T, SLABS, SLOTS> {
     fn default() -> Self {
         Self::empty()
     }
 }
 
-impl<T> Arena<T> {
-    /// An arena without slots, which is full. It needs no memory.
+impl<T, const SLABS: usize, const SLOTS: usize> Arena<T, SLABS, SLOTS> {
+    /// An arena without slots. It needs no heap allocation.
     pub const fn empty() -> Self {
-        Self { slots: Vec::new() }
+        const {
+            assert!(SLABS > 0 && SLABS <= WORDS * WORD_BITS);
+            assert!(SLOTS > 0 && SLOTS <= WORDS * WORD_BITS);
+        };
+
+        Self {
+            slabs: [const { Vec::new() }; SLABS],
+            installed: 0,
+            available_slabs: [0; WORDS],
+            available_slots: [[0; WORDS]; SLABS],
+            free_count: 0,
+        }
     }
 
-    /// An arena with `N` free slots.
+    /// Adds a slab without moving installed slots.
     ///
-    /// # Errors
+    /// # Panics
     ///
-    /// Without room for them on the heap.
-    pub fn with_slots<const N: usize>() -> Result<Self, TryReserveError> {
-        const {
-            assert!(N > 0 && N <= 1 << 16, "arena capacity must be 1..=65536");
-        }
-
-        let mut slots = Vec::new();
-        slots.try_reserve_exact(N)?;
-        slots.resize_with(N, || Slot::Free {
+    /// If the arena is at its slab limit.
+    pub fn install(&mut self, Slab(mut slots): Slab<T, SLOTS>) {
+        let slab = self
+            .slabs
+            .get_mut(self.installed)
+            .unwrap_or_else(|| panic!("the arena directory has no room"));
+        slots.resize_with(SLOTS, || Slot::Free {
             generation: FIRST_GENERATION,
         });
-        Ok(Self { slots })
+        *slab = slots;
+        let free = self
+            .available_slots
+            .get_mut(self.installed)
+            .unwrap_or_else(|| panic!("the installed slab has a bitmap"));
+        for index in 0..SLOTS {
+            set_bit(free, index);
+        }
+        set_bit(&mut self.available_slabs, self.installed);
+        self.free_count += SLOTS;
+        self.installed += 1;
     }
 
     /// Bytes occupied by one slot in the backing allocation.
     pub const SLOT_BYTES: usize = size_of::<Slot<T>>();
 
-    /// Whether [`Arena::insert`] would find a slot: one that is neither live
-    /// nor retired.
-    pub fn has_free_slot(&self) -> bool {
+    /// The number of installed slots, including retired slots.
+    pub const fn capacity(&self) -> usize {
+        self.installed * SLOTS
+    }
+
+    /// The number of installed slots available for reservations.
+    pub const fn free_slots(&self) -> usize {
+        self.free_count
+    }
+
+    fn slot(&self, index: u16) -> Option<&Slot<T>> {
+        let index = usize::from(index);
+        self.slabs.get(index / SLOTS)?.get(index % SLOTS)
+    }
+
+    fn slot_mut(&mut self, index: u16) -> Option<&mut Slot<T>> {
+        let index = usize::from(index);
+        self.slabs.get_mut(index / SLOTS)?.get_mut(index % SLOTS)
+    }
+
+    /// Whether an insertion would find a free slot.
+    pub const fn has_free_slot(&self) -> bool {
         self.has_free_slots(1)
     }
 
-    /// Whether [`Arena::insert`] would find a slot `count` times in a row.
-    pub fn has_free_slots(&self, count: usize) -> bool {
-        let free = self
-            .slots
-            .iter()
-            .filter(|slot| matches!(slot, Slot::Free { .. }));
-        free.take(count).count() == count
+    /// Whether `count` insertions would find free slots.
+    pub const fn has_free_slots(&self, count: usize) -> bool {
+        self.free_count >= count
     }
 
     /// Stores `value` with one reference, which the caller now owns.
@@ -186,13 +245,8 @@ impl<T> Arena<T> {
     ///
     /// [`ArenaError::Full`] if every slot is live or retired.
     pub fn insert(&mut self, value: T) -> Result<ObjectId, ArenaError> {
-        let (id, slot) = self.free_slot()?;
-        *slot = Slot::Live {
-            generation: id.generation(),
-            references: 1,
-            value,
-        };
-        Ok(id)
+        let reservation = self.reserve()?;
+        Ok(self.fill_reserved(reservation, value))
     }
 
     /// Sets aside a slot without making an object visible.
@@ -200,12 +254,33 @@ impl<T> Arena<T> {
     /// # Errors
     ///
     /// [`ArenaError::Full`] if no slot is available.
+    ///
+    /// # Panics
+    ///
+    /// If the installed slabs and the free-slot bitmaps disagree.
     pub fn reserve(&mut self) -> Result<Reservation, ArenaError> {
-        let (id, slot) = self.free_slot()?;
-        *slot = Slot::Reserved {
-            generation: id.generation(),
+        let slab = first_bit(&self.available_slabs).ok_or(ArenaError::Full)?;
+        let free = self
+            .available_slots
+            .get_mut(slab)
+            .unwrap_or_else(|| panic!("the free slab has a bitmap"));
+        let offset = first_bit(free).unwrap_or_else(|| panic!("the free slab has a free slot"));
+        clear_bit(free, offset);
+        if first_bit(free).is_none() {
+            clear_bit(&mut self.available_slabs, slab);
+        }
+        self.free_count -= 1;
+
+        let index = u16::try_from(slab * SLOTS + offset)
+            .unwrap_or_else(|_| panic!("the slot index fits the identity"));
+        let slot = self
+            .slot_mut(index)
+            .unwrap_or_else(|| panic!("the bitmap names an installed slot"));
+        let Slot::Free { generation } = *slot else {
+            panic!("the bitmap names a free slot");
         };
-        Ok(Reservation(id))
+        *slot = Slot::Reserved { generation };
+        Ok(Reservation(ObjectId::new(index, generation)))
     }
 
     /// Makes the object live with one reference.
@@ -229,12 +304,27 @@ impl<T> Arena<T> {
     ///
     /// If the token does not name a reservation in this arena.
     pub fn cancel_reserved(&mut self, reservation: Reservation) {
-        let generation = reservation.0.generation();
-        *self.reserved_slot(reservation) = Slot::Free { generation };
+        let id = reservation.0;
+        *self.reserved_slot(reservation) = Slot::Free {
+            generation: id.generation(),
+        };
+        self.mark_free(id.index());
+    }
+
+    fn mark_free(&mut self, index: u16) {
+        let index = usize::from(index);
+        let slab = index / SLOTS;
+        let free = self
+            .available_slots
+            .get_mut(slab)
+            .unwrap_or_else(|| panic!("the installed slab has a bitmap"));
+        set_bit(free, index % SLOTS);
+        set_bit(&mut self.available_slabs, slab);
+        self.free_count += 1;
     }
 
     fn reserved_slot(&mut self, Reservation(id): Reservation) -> &mut Slot<T> {
-        let Some(slot) = self.slots.get_mut(usize::from(id.index())) else {
+        let Some(slot) = self.slot_mut(id.index()) else {
             panic!("the token must name a slot in this arena");
         };
         assert!(
@@ -244,25 +334,13 @@ impl<T> Arena<T> {
         slot
     }
 
-    fn free_slot(&mut self) -> Result<(ObjectId, &mut Slot<T>), ArenaError> {
-        // `with_slots` keeps the slots within the 16 index bits, so the zip never
-        // cuts them short.
-        for (index, slot) in (0..=u16::MAX).zip(self.slots.iter_mut()) {
-            if let Slot::Free { generation } = *slot {
-                return Ok((ObjectId::new(index, generation), slot));
-            }
-        }
-
-        Err(ArenaError::Full)
-    }
-
     /// The object `id` names.
     ///
     /// # Errors
     ///
     /// [`ArenaError::Stale`] if `id` names no live object.
     pub fn get(&self, id: ObjectId) -> Result<&T, ArenaError> {
-        match self.slots.get(usize::from(id.index())) {
+        match self.slot(id.index()) {
             Some(Slot::Live {
                 generation, value, ..
             }) if *generation == id.generation() => Ok(value),
@@ -276,7 +354,7 @@ impl<T> Arena<T> {
     ///
     /// [`ArenaError::Stale`] if `id` names no live object.
     pub fn get_mut(&mut self, id: ObjectId) -> Result<&mut T, ArenaError> {
-        match self.slots.get_mut(usize::from(id.index())) {
+        match self.slot_mut(id.index()) {
             Some(Slot::Live {
                 generation, value, ..
             }) if *generation == id.generation() => Ok(value),
@@ -306,10 +384,7 @@ impl<T> Arena<T> {
     ///
     /// [`ArenaError::Stale`] if `id` names no live object.
     pub fn release(&mut self, id: ObjectId) -> Result<Option<T>, ArenaError> {
-        let slot = self
-            .slots
-            .get_mut(usize::from(id.index()))
-            .ok_or(ArenaError::Stale)?;
+        let slot = self.slot_mut(id.index()).ok_or(ArenaError::Stale)?;
         let Slot::Live {
             generation,
             references,
@@ -327,7 +402,12 @@ impl<T> Arena<T> {
             return Ok(None);
         }
 
-        let released = core::mem::replace(slot, Slot::after_release(id.generation()));
+        let vacant = Slot::after_release(id.generation());
+        let free = matches!(vacant, Slot::Free { .. });
+        let released = core::mem::replace(slot, vacant);
+        if free {
+            self.mark_free(id.index());
+        }
         Ok(released.into_value())
     }
 
@@ -337,7 +417,7 @@ impl<T> Arena<T> {
     ///
     /// [`ArenaError::Stale`] if `id` names no live object.
     pub fn references(&self, id: ObjectId) -> Result<u32, ArenaError> {
-        match self.slots.get(usize::from(id.index())) {
+        match self.slot(id.index()) {
             Some(Slot::Live {
                 generation,
                 references,
@@ -350,7 +430,7 @@ impl<T> Arena<T> {
     /// Live objects, with their ids.
     pub fn iter(&self) -> impl Iterator<Item = (ObjectId, &T)> {
         (0..=u16::MAX)
-            .zip(self.slots.iter())
+            .zip(self.slabs.iter().flatten())
             .filter_map(|(index, slot)| match slot {
                 Slot::Live {
                     generation, value, ..
@@ -361,8 +441,9 @@ impl<T> Arena<T> {
 
     /// Reservations in progress, distinct from live and free slots.
     pub fn reserved_slots(&self) -> usize {
-        self.slots
+        self.slabs
             .iter()
+            .flatten()
             .filter(|slot| matches!(slot, Slot::Reserved { .. }))
             .count()
     }
@@ -373,7 +454,7 @@ impl<T> Arena<T> {
     }
 
     fn references_mut(&mut self, id: ObjectId) -> Result<&mut u32, ArenaError> {
-        match self.slots.get_mut(usize::from(id.index())) {
+        match self.slot_mut(id.index()) {
             Some(Slot::Live {
                 generation,
                 references,
@@ -384,17 +465,39 @@ impl<T> Arena<T> {
     }
 }
 
+fn first_bit(bitmap: &[u64; WORDS]) -> Option<usize> {
+    bitmap.iter().enumerate().find_map(|(index, word)| {
+        (*word != 0).then(|| index * WORD_BITS + word.trailing_zeros() as usize)
+    })
+}
+
+fn set_bit(bitmap: &mut [u64; WORDS], index: usize) {
+    *bitmap_word(bitmap, index) |= 1 << (index % WORD_BITS);
+}
+
+fn clear_bit(bitmap: &mut [u64; WORDS], index: usize) {
+    *bitmap_word(bitmap, index) &= !(1 << (index % WORD_BITS));
+}
+
+fn bitmap_word(bitmap: &mut [u64; WORDS], index: usize) -> &mut u64 {
+    bitmap
+        .get_mut(index / WORD_BITS)
+        .unwrap_or_else(|| panic!("the bitmap covers every slab and slot"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn arena<const N: usize>() -> Arena<u32> {
-        Arena::with_slots::<N>().unwrap()
+    fn arena<const N: usize>() -> Arena<u32, 1, N> {
+        let mut arena = Arena::empty();
+        arena.install(Slab::allocate().unwrap());
+        arena
     }
 
     #[test]
     fn an_arena_without_slots_is_full() {
-        let mut arena = Arena::empty();
+        let mut arena = Arena::<_, 1>::empty();
 
         assert!(!arena.has_free_slot());
         assert_eq!(arena.insert(7), Err(ArenaError::Full));
@@ -542,7 +645,7 @@ mod tests {
         let mut arena = arena::<1>();
         let id = arena.insert(1).unwrap();
 
-        if let Some(Slot::Live { references, .. }) = arena.slots.get_mut(0) {
+        if let Some(Slot::Live { references, .. }) = arena.slot_mut(0) {
             *references = u32::MAX;
         }
 
@@ -572,6 +675,62 @@ mod tests {
 
         let live: Vec<_> = arena.iter().map(|(id, value)| (id, *value)).collect();
         assert_eq!(live, [(a, 10), (c, 30)]);
+    }
+
+    #[test]
+    fn installed_slabs_never_move() {
+        let mut arena = Arena::<u32, 8>::empty();
+        arena.install(Slab::allocate().unwrap());
+        let first = arena.insert(17).unwrap();
+        let address = core::ptr::from_ref(arena.get(first).unwrap());
+        for _ in 1..8 {
+            arena.install(Slab::allocate().unwrap());
+            assert_eq!(core::ptr::from_ref(arena.get(first).unwrap()), address);
+        }
+    }
+
+    #[test]
+    fn reservations_and_reuse_match_the_slot_model_across_slabs() {
+        let mut arena = Arena::<u32, 8, 67>::empty();
+        let mut model: Vec<(u16, bool)> = Vec::new();
+        let mut rng = 39u32;
+        for step in 0..6000 {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let free = model.iter().position(|&(_, live)| !live);
+            let live = model.iter().rposition(|&(_, live)| live);
+            match (rng >> 16 & 7, free, live) {
+                (0, _, _) if model.len() < 8 * 67 => {
+                    arena.install(Slab::allocate().unwrap());
+                    model.extend([(1u16, false); 67]);
+                }
+                (1, _, Some(index)) => {
+                    let (generation, occupied) = &mut model[index];
+                    let id = ObjectId::new(index.try_into().unwrap(), *generation);
+                    assert!(arena.release(id).unwrap().is_some());
+                    assert_eq!(arena.get(id), Err(ArenaError::Stale));
+                    *generation += 1;
+                    *occupied = false;
+                }
+                (operation, Some(index), _) => {
+                    let (generation, occupied) = &mut model[index];
+                    let slot = arena.reserve().unwrap();
+                    let id = ObjectId::new(index.try_into().unwrap(), *generation);
+                    assert_eq!(slot.0, id);
+                    if operation == 2 {
+                        arena.cancel_reserved(slot);
+                    } else {
+                        assert_eq!(arena.fill_reserved(slot, step), id);
+                        assert_eq!(arena.get(id), Ok(&step));
+                        *occupied = true;
+                    }
+                }
+                (_, None, _) => assert!(matches!(arena.reserve(), Err(ArenaError::Full))),
+            }
+            assert_eq!(
+                arena.free_slots(),
+                model.iter().filter(|&&(_, live)| !live).count()
+            );
+        }
     }
 
     #[test]

@@ -34,8 +34,8 @@ use object_arena::ObjectId;
 use wait_set::Watchers;
 
 use crate::objects::{
-    self, HandleRef, OBJECT_CAPACITY, Object, ObjectArena, RELEASE_REFERENCES, arena_error,
-    conditions::changed, drop_reference, undo_insert,
+    self, HandleRef, OBJECT_LIMIT, Object, ObjectArena, RELEASE_REFERENCES, conditions::changed,
+    drop_reference, undo_insert,
 };
 use crate::scheduler::{self, ThreadSet};
 
@@ -71,14 +71,18 @@ pub(crate) const QUEUE_REFERENCES: usize = QUEUE_MESSAGES * MESSAGE_HANDLES;
 /// release of one of them has a list, which starts with that queue.
 const RELEASED_REFERENCES: usize = MESSAGE_HANDLES * QUEUE_REFERENCES + RELEASE_REFERENCES;
 
-// `Endpoint::queued_in` counts in 16 bits. At most, every handle in the queue of every
-// other object, in the reply of every thread, and in what every thread and the kernel
-// thread give back names one endpoint.
+// An end holds endpoints in its queue and in pending replies. Its own references
+// can also sit in every queue, pending reply, and detached release list.
+const HOLD_BITS: u32 = 9;
+const ONE_QUEUED: u32 = 1 << HOLD_BITS;
+const HOLD_MASK: u32 = ONE_QUEUED - 1;
+const _: () =
+    assert!(QUEUE_REFERENCES + scheduler::USER_THREADS * MESSAGE_HANDLES <= HOLD_MASK as usize);
 const _: () = assert!(
-    OBJECT_CAPACITY * QUEUE_REFERENCES
+    OBJECT_LIMIT * QUEUE_REFERENCES
         + scheduler::USER_THREADS * MESSAGE_HANDLES
         + (scheduler::USER_THREADS + 1) * RELEASED_REFERENCES
-        <= u16::MAX as usize
+        <= (u32::MAX >> HOLD_BITS) as usize
 );
 
 #[derive(Clone, Copy)]
@@ -250,11 +254,9 @@ pub(crate) struct Endpoint {
     call_waiters: ThreadSet,
     /// The entries of wait sets that name this end.
     watchers: Watchers,
-    /// Endpoint grants in queued messages and replies awaiting delivery here.
-    holds: u16,
-    /// Grants of this endpoint in queued messages and replies awaiting delivery, and in
-    /// those that nobody received and that still hold their reference.
-    queued_in: u16,
+    /// In the low bits, endpoint grants this end holds. Above them, grants of
+    /// this end that are held by queues, replies, or detached releases.
+    queue_counts: u32,
 }
 
 impl Endpoint {
@@ -267,8 +269,7 @@ impl Endpoint {
             reader_loss_waiters: ThreadSet::EMPTY,
             call_waiters: ThreadSet::EMPTY,
             watchers: Watchers::EMPTY,
-            holds: 0,
-            queued_in: 0,
+            queue_counts: 0,
         }
     }
 
@@ -392,32 +393,39 @@ impl Endpoint {
         }
     }
 
-    pub(crate) const fn holds(&self) -> u16 {
-        self.holds
+    pub(crate) const fn holds(&self) -> u32 {
+        self.queue_counts & HOLD_MASK
     }
 
-    pub(crate) const fn queued_in(&self) -> u16 {
-        self.queued_in
+    pub(crate) const fn queued_in(&self) -> u32 {
+        self.queue_counts >> HOLD_BITS
     }
 
     /// Records `count` endpoints added to this end's queue.
     pub(crate) fn add_holds(&mut self, count: u16) {
-        self.holds = self.holds.saturating_add(count);
+        let count = u32::from(count);
+        assert!(
+            self.holds() + count <= HOLD_MASK,
+            "endpoint grants fit their counter"
+        );
+        self.queue_counts += count;
     }
 
     /// Records `count` endpoints taken from this end's queue.
     pub(crate) fn remove_holds(&mut self, count: u16) {
-        self.holds = self.holds.saturating_sub(count);
+        self.queue_counts -= self.holds().min(u32::from(count));
     }
 
     /// Records this endpoint entering a queue.
     pub(crate) fn enter_queue(&mut self) {
-        self.queued_in = self.queued_in.saturating_add(1);
+        self.queue_counts += ONE_QUEUED;
     }
 
     /// Records this endpoint leaving a queue.
     pub(crate) fn leave_queue(&mut self) {
-        self.queued_in = self.queued_in.saturating_sub(1);
+        if self.queued_in() != 0 {
+            self.queue_counts -= ONE_QUEUED;
+        }
     }
 
     /// How many registrations there are here.
@@ -604,40 +612,6 @@ fn take_unread(arena: &mut ObjectArena, id: ObjectId) -> Option<NativeQueue> {
     Some(queue)
 }
 
-/// Creates a connected pair in `arena`, one reference each. Fails with
-/// nothing created.
-fn create_pair(
-    arena: &mut ObjectArena,
-    limits: Option<Limits>,
-    [left, right]: [Rights; 2],
-) -> Result<(ObjectId, ObjectId), AxiomError> {
-    // The queues own heap memory, so they are made only if both ends fit.
-    if !arena.has_free_slots(2) {
-        return Err(AxiomError::OutOfMemory);
-    }
-    let (first_queue, second_queue) = (Messages::new(limits, left)?, Messages::new(limits, right)?);
-
-    let first = arena
-        .insert(Object::Channel(Endpoint::new(
-            ObjectId::from_raw(0),
-            first_queue,
-        )))
-        .map_err(arena_error)?;
-    let second = match arena.insert(Object::Channel(Endpoint::new(first, second_queue))) {
-        Ok(id) => id,
-        Err(error) => {
-            // Empty and never shared: dropping it here frees only memory.
-            drop_reference(arena, first);
-            return Err(arena_error(error));
-        }
-    };
-
-    if let Some(endpoint) = endpoint_mut(arena, first) {
-        endpoint.peer = second;
-    }
-    Ok((first, second))
-}
-
 /// Creates a connected pair and inserts both endpoints into `handles` with
 /// the full endpoint rights. Fails with nothing created or inserted.
 pub(crate) fn open_pair(
@@ -656,8 +630,25 @@ fn open_with_rights(
     if !arena.has_free_slots(2) {
         return Err(AxiomError::OutOfMemory);
     }
-    handles.ensure(arena, 2)?;
-    let (first, second) = create_pair(arena, limits, rights)?;
+    handles.check_room(2)?;
+    let (first_queue, second_queue) = arena.ensure_slots(2, |arena| {
+        let [left, right] = rights;
+        let queues = (Messages::new(limits, left)?, Messages::new(limits, right)?);
+        handles.ensure(arena, 2)?;
+        Ok(queues)
+    })?;
+    let [first_slot, second_slot] = arena.reserve_pair();
+    let first = arena.fill_reserved(
+        first_slot,
+        Object::Channel(Endpoint::new(ObjectId::from_raw(0), first_queue)),
+    );
+    let second = arena.fill_reserved(
+        second_slot,
+        Object::Channel(Endpoint::new(first, second_queue)),
+    );
+    if let Some(endpoint) = endpoint_mut(arena, first) {
+        endpoint.peer = second;
+    }
     let [left, right] = rights.map(|rights| Access::new(ObjectKind::Channel, rights));
 
     // Neither endpoint was ever shared: dropping them here frees only their

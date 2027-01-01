@@ -64,6 +64,7 @@ const SETTLED: Conditions = Conditions::SETTLED;
 pub(super) fn run() {
     let mut c = Checks::new("waitset");
     warm_up();
+    drop(crate::tests::hooks::LaterSlab::fill());
     let baseline = resources();
 
     for (name, group) in [

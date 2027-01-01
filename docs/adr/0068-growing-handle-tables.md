@@ -46,7 +46,7 @@ the admission in one hold avoids a retry after another CPU changes the
 destination or consumes its free slots. The heap lock comes later in
 [ADR 0062](0062-several-cpus.md#lock-order). The heap remains fixed and
 allocation does not park the caller. Crossing the first
-slab also allocates 1,024 withdrawal records and reads at most 256 existing
+slab also allocates room for as many withdrawal records as the table can hold handles and reads at most 256 existing
 slots to seed them. Later growth allocates one slab and can expand the
 directory to at most four entries under the temporary cap.
 
@@ -59,10 +59,13 @@ publishing its process. Exhaustion keeps the existing `OutOfMemory`.
 Archived programs retain the same handle encoding and validation rules.
 
 A terminating process still withdraws all channel rights in one hold.
-Above one slab the table totals its rights by arena place, whose live
-reference keeps that place occupied. The reaper visits at most 1,024 places
-and applies a writer count once per endpoint, even if the table contains
-hundreds of copies of that writer. Fault receivers are marked when the
+Above one slab the table keeps a sorted array of distinct tracked object
+identities, with one record per object and up to 1,024 records per table.
+A duplicate updates counts found by binary search. Inserting a new identity
+or removing its final tracked handle can shift up to 1,023 records. The
+reaper visits only occupied records and applies a writer count once per
+endpoint, even if the table contains hundreds of copies of that writer.
+Fault receivers are marked when the
 reaper takes ownership. After device withdrawal, the reaper withdraws
 channel rights and closes wait sets before notifications begin. Queue
 release still follows reader ownership and the disk-turn check precedes

@@ -519,7 +519,8 @@ fn close_fault_ports(arena: &mut ObjectArena, id: ObjectId) {
 }
 
 /// Withdraws the channel rights and closes wait sets in one hold. Above one
-/// slab, this walks arena places and applies each endpoint's counts together.
+/// slab, this walks the table's distinct tracked objects and applies each
+/// endpoint's counts together.
 fn withdraw(arena: &mut ObjectArena, id: ObjectId) {
     for index in 0..process(arena, id).handles.withdrawal_limit() {
         let Some(entry) = process(arena, id).handles.withdrawal_at(index) else {

@@ -99,7 +99,8 @@ pub(super) fn create(
         if !arena.has_free_slot() {
             return Err(AxiomError::OutOfMemory);
         }
-        handles.ensure(arena, 1)?;
+        handles.check_room(1)?;
+        arena.ensure_slots(1, |arena| handles.ensure(arena, 1))?;
         let object = objects::insert_memory(arena, &mut pages)?;
         Ok(handles
             .insert(object_with(rights), object)
@@ -141,7 +142,8 @@ pub(super) fn info(caller: ObjectId, object: u64, pointer: u64) -> Result<u64, C
 pub(super) fn own_space(caller: ObjectId) -> Result<u64, AxiomError> {
     with_own_handles(caller, |arena, handles| {
         let space = process::address_space_id(arena, caller)?;
-        handles.ensure(arena, 1)?;
+        handles.check_room(1)?;
+        arena.ensure_slots(1, |arena| handles.ensure(arena, 1))?;
         let handle = handles.insert(space_with(SPACE_RIGHTS), space)?;
         if let Err(error) = arena.retain(space) {
             undo_insert(handles, handle);

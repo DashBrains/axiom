@@ -350,7 +350,7 @@ manage, the environment's manager uses `job_kill`. Programs outside are never a 
 
 | Today | With jobs |
 | --- | --- |
-| 1,024 objects, 32 address spaces, 256 ranges in an address space, and later the 32 processes of ADR 0063 | No number. Memory is the limit. |
+| 2,048 object slots in growing slabs, 32 address spaces, 256 ranges in an address space, and the 32 unsettled processes of ADR 0063 | Memory limits admission. Object identities keep their 16-bit place and generation. [ADR 0067](0067-root-job-accounting.md) defines the slab charges. |
 | 256 handles for each process and 64 for the kernel | Both tables grow in slabs, with a temporary cap of 1,024 slots. The final admission step of quota enforcement takes the cap to the 65,536 slots that a handle value can name before the break. Installed slots stay until teardown, so no old value becomes valid again. [ADR 0068](0068-growing-handle-tables.md) defines the backing. |
 | 32 user threads, 16 in a process | Each thread brings its own kernel stack. |
 | 4 MiB kernel heap, list of 1,024 free frames | The heap grows and shrinks in pages. The list is sized at boot. |

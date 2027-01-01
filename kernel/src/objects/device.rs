@@ -125,7 +125,8 @@ fn make(
     if !arena.has_free_slot() {
         return Err(AxiomError::OutOfMemory);
     }
-    handles.ensure(arena, 1)?;
+    handles.check_room(1)?;
+    arena.ensure_slots(1, |arena| handles.ensure(arena, 1))?;
     let id = arena.insert(Object::Device(device)).map_err(arena_error)?;
     let handle = handles
         .insert(Access::new(ObjectKind::Device, RIGHTS), id)
@@ -400,7 +401,8 @@ pub(crate) fn map_registers(
     if !arena.has_free_slot() {
         return Err(AxiomError::OutOfMemory);
     }
-    handles.ensure(arena, 1)?;
+    handles.check_room(1)?;
+    arena.ensure_slots(1, |arena| handles.ensure(arena, 1))?;
     let object = arena.insert(Object::Memory(memory)).map_err(arena_error)?;
     handles
         .insert(Access::new(ObjectKind::MemoryRegion, rights), object)
@@ -543,7 +545,8 @@ fn insert_interrupt(
     if !arena.has_free_slot() {
         return Err(AxiomError::OutOfMemory);
     }
-    handles.ensure(arena, 1)?;
+    handles.check_room(1)?;
+    arena.ensure_slots(1, |arena| handles.ensure(arena, 1))?;
     let object = arena
         .insert(Object::Interrupt(interrupt))
         .map_err(arena_error)?;

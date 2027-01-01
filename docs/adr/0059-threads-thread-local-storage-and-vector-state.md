@@ -326,7 +326,7 @@ At most 32 threads exist in the system and 16 in one process. Created and live t
 those that the reaper has not reached, but not the kernel thread. The stacks of 16 KiB are mapped at
 boot (P6), which takes 512 KiB for all 32. `ThreadSet`, a `u64`, replaces the smaller sets of slots.
 
-A stopped thread takes no slot, but while a handle names it, it takes one of the 1,024 objects and
+A stopped thread takes no slot, but while a handle names it, it takes one of the 2,048 object slots and
 one of the 256 handles. So a program that keeps a handle to each thread reaches the 256 handles
 first.
 

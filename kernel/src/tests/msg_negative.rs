@@ -923,6 +923,7 @@ fn exhaustion(c: &mut Checks) {
 
     let objects = objects::with_objects(|arena, _| {
         let mut ids = Vec::new();
+        arena.refuse_growth(true);
         while let Ok(id) = arena.insert(Object::Heap) {
             ids.push(id);
         }
@@ -937,6 +938,9 @@ fn exhaustion(c: &mut Checks) {
         objects::release(&[id]);
     }
 
+    objects::with_objects(|arena, _| {
+        arena.refuse_growth(false);
+    });
     let mut allocations = Vec::with_capacity(512);
     p.write(DATA, &[0x53; 32]);
     let attach = moving(grants[0], READ);

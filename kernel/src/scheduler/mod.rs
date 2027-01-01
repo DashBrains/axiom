@@ -765,6 +765,7 @@ pub(crate) fn members(threads: ThreadSet) -> [Option<Member>; USER_THREADS] {
 /// deadline. All other threads look again.
 #[cfg(any(
     feature = "test-futex",
+    feature = "test-limits",
     feature = "test-exceptions",
     feature = "test-delegate-negative",
     feature = "test-user-copy",

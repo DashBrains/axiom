@@ -1372,7 +1372,7 @@ fn delivery(c: &mut Checks) {
 
 /// In how many places the endpoint behind `handle` is queued, and how many
 /// endpoints its own queue and reply hold.
-fn graph(p: &Proxy, handle: Handle) -> (u16, u16) {
+fn graph(p: &Proxy, handle: Handle) -> (u32, u32) {
     let process = process_id(p);
     objects::with_objects(|arena, _| {
         let process = arena.get(process).expect("process");

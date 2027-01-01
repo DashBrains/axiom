@@ -206,7 +206,7 @@ fn entries(end: ObjectId) -> (usize, Option<ObjectId>) {
 
 /// The references to an endpoint, the endpoints that it holds, the places it
 /// is queued in, and the threads that are registered there.
-fn left_at(end: ObjectId) -> (u32, u16, u16, u32) {
+fn left_at(end: ObjectId) -> (u32, u32, u32, u32) {
     with_objects(|arena, _| {
         let references = arena.references(end).expect("a live endpoint");
         let end = ipc::endpoint(arena, end).expect("an endpoint");

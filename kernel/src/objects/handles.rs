@@ -9,7 +9,7 @@ use handle_table::{Access, HandleTable, SLAB_SLOTS};
 use object_arena::ObjectId;
 
 use super::{
-    OBJECT_CAPACITY, ObjectArena,
+    ObjectArena,
     jobs::{Charge, Reservation, Staged},
     with_objects,
 };
@@ -25,14 +25,6 @@ pub(super) struct Withdrawal {
 }
 
 impl Withdrawal {
-    const EMPTY: Self = Self {
-        object: ObjectId::from_raw(0),
-        kind: ObjectKind::Console,
-        readers: 0,
-        writers: 0,
-        references: 0,
-    };
-
     fn new(access: Access, object: ObjectId) -> Self {
         Self {
             object,
@@ -56,7 +48,7 @@ struct Backing {
     table: HandleTable<ObjectId>,
     charge: Option<Funding>,
     // A table with many copies of one writer still withdraws the writer count in
-    // one operation. Indexed by arena place, which a live handle keeps occupied.
+    // one operation. Sorted by full object identity, with one entry per object.
     withdrawals: Vec<Withdrawal>,
 }
 
@@ -191,7 +183,7 @@ impl ProcessHandles {
         let (bytes, reclaimed) = backing.table.growth_bytes()?;
         let index = backing.table.capacity() == SLAB_SLOTS;
         let size = if index {
-            OBJECT_CAPACITY * size_of::<Withdrawal>()
+            TABLE_LIMIT * size_of::<Withdrawal>()
         } else {
             0
         };
@@ -199,9 +191,8 @@ impl ProcessHandles {
             let mut withdrawals = Vec::new();
             if index {
                 withdrawals
-                    .try_reserve_exact(OBJECT_CAPACITY)
+                    .try_reserve_exact(TABLE_LIMIT)
                     .map_err(|_| AxiomError::OutOfMemory)?;
-                withdrawals.resize(OBJECT_CAPACITY, Withdrawal::EMPTY);
                 for (access, object) in backing.table.iter() {
                     if tracked(access) {
                         add(&mut withdrawals, access, object);
@@ -231,7 +222,7 @@ impl ProcessHandles {
     ) -> Result<Handle, AxiomError> {
         let backing = self.backing_mut().ok_or(AxiomError::OutOfMemory)?;
         let handle = backing.table.insert(access, object)?;
-        if !backing.withdrawals.is_empty() && tracked(access) {
+        if backing.withdrawals.capacity() != 0 && tracked(access) {
             add(&mut backing.withdrawals, access, object);
         }
         Ok(handle)
@@ -242,7 +233,7 @@ impl ProcessHandles {
             .backing_mut()
             .unwrap_or_else(|| panic!("a reserved handle has an installed slab"));
         let handle = backing.table.fill_reserved(handle, entry);
-        if !backing.withdrawals.is_empty() && tracked(entry.0) {
+        if backing.withdrawals.capacity() != 0 && tracked(entry.0) {
             add(&mut backing.withdrawals, entry.0, entry.1);
         }
         handle
@@ -250,14 +241,22 @@ impl ProcessHandles {
 
     pub(crate) fn close(&mut self, handle: Handle) -> Result<ObjectId, AxiomError> {
         let backing = self.backing_mut().ok_or(AxiomError::InvalidHandle)?;
-        if !backing.withdrawals.is_empty() {
+        if backing.withdrawals.capacity() != 0 {
             let (kind, rights, object) = backing.table.resolve(handle)?;
             let access = Access::new(kind, rights);
             if tracked(access) {
-                let entry = at(&mut backing.withdrawals, object);
+                let index = locate(&backing.withdrawals, object)
+                    .unwrap_or_else(|_| panic!("a tracked handle has a withdrawal record"));
+                let entry = backing
+                    .withdrawals
+                    .get_mut(index)
+                    .unwrap_or_else(|| panic!("the withdrawal index names a record"));
                 entry.readers -= u32::from(rights.contains(Rights::READ));
                 entry.writers -= u32::from(rights.contains(Rights::WRITE));
                 entry.references -= 1;
+                if entry.references == 0 {
+                    backing.withdrawals.remove(index);
+                }
             }
         }
         backing.table.close(handle)
@@ -292,7 +291,7 @@ impl ProcessHandles {
 
     pub(super) fn withdrawal_limit(&self) -> usize {
         self.backing().map_or(0, |backing| {
-            if backing.withdrawals.is_empty() {
+            if backing.withdrawals.capacity() == 0 {
                 backing.table.capacity()
             } else {
                 backing.withdrawals.len()
@@ -302,15 +301,11 @@ impl ProcessHandles {
 
     pub(super) fn withdrawal_at(&self, index: usize) -> Option<Withdrawal> {
         let backing = self.backing()?;
-        if backing.withdrawals.is_empty() {
+        if backing.withdrawals.capacity() == 0 {
             let (_, access, object) = backing.table.live_at(index)?;
             return tracked(access).then(|| Withdrawal::new(access, object));
         }
-        backing
-            .withdrawals
-            .get(index)
-            .copied()
-            .filter(|entry| entry.references != 0)
+        backing.withdrawals.get(index).copied()
     }
 
     pub(super) fn can_read_console(&self) -> bool {
@@ -414,20 +409,27 @@ fn tracked(access: Access) -> bool {
     }
 }
 
-fn at(entries: &mut [Withdrawal], object: ObjectId) -> &mut Withdrawal {
-    entries
-        .get_mut(usize::from(object.index()))
-        .unwrap_or_else(|| panic!("live handle outside the object arena"))
+fn locate(entries: &[Withdrawal], object: ObjectId) -> Result<usize, usize> {
+    entries.binary_search_by_key(&object.to_raw(), |entry| entry.object.to_raw())
 }
 
-fn add(entries: &mut [Withdrawal], access: Access, object: ObjectId) {
-    let entry = at(entries, object);
+fn add(entries: &mut Vec<Withdrawal>, access: Access, object: ObjectId) {
     let added = Withdrawal::new(access, object);
-    if entry.references == 0 {
-        *entry = added;
-    } else {
-        entry.references += added.references;
-        entry.readers += added.readers;
-        entry.writers += added.writers;
+    match locate(entries, object) {
+        Ok(index) => {
+            let entry = entries
+                .get_mut(index)
+                .unwrap_or_else(|| panic!("the withdrawal index names a record"));
+            entry.references += added.references;
+            entry.readers += added.readers;
+            entry.writers += added.writers;
+        }
+        Err(index) => {
+            assert!(
+                entries.len() < entries.capacity(),
+                "one record per tracked handle at most"
+            );
+            entries.insert(index, added);
+        }
     }
 }

@@ -510,6 +510,7 @@ fn refuse_mutating_opens(c: &mut Checks, p: &mut Proxy, exhaustion: &SlotExhaust
 /// Takes every free object slot with placeholders, which hold no resources.
 fn fill_arena() -> Vec<ObjectId> {
     objects::with_objects(|arena, _| {
+        arena.refuse_growth(true);
         let mut placeholders = Vec::new();
         while let Ok(id) = arena.insert(Object::Heap) {
             placeholders.push(id);
@@ -520,6 +521,7 @@ fn fill_arena() -> Vec<ObjectId> {
 
 fn release_placeholders(placeholders: &[ObjectId]) {
     objects::with_objects(|arena, _| {
+        arena.refuse_growth(false);
         for &id in placeholders {
             arena.release(id).expect("release a placeholder");
         }

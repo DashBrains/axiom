@@ -1,4 +1,4 @@
-//! `test-limits`: programs grow a table past 1,000 handles and all 1,024 objects
+//! `test-limits`: programs grow a table past 1,000 handles and all 2,048 objects
 //! of the kernel, and the heap has no room for another handle table.
 //!
 //! - **Handles:** a program fills four slabs, a refused growth leaves the table intact, the slots are used again in another order, and it ends with every
@@ -24,9 +24,10 @@ use super::msg::{
     ALL, COPY, READ, WRITE, connect, copying, create_pair, current, handle, holds, moving, poll,
     receive, send, wait_args,
 };
+use crate::arch::paging::PageChange;
 use crate::console::println;
 use crate::memory::heap::HEAP_SIZE;
-use crate::objects::{self, OBJECT_CAPACITY, Thread, fault_port::Saved, reaper};
+use crate::objects::{self, OBJECT_LIMIT, Thread, fault_port::Saved, reaper};
 use crate::process::usermode::UserContext;
 use crate::process::{self, UserReturn};
 use crate::scheduler::{self, ThreadState};
@@ -34,7 +35,7 @@ use crate::tests::checks::Checks;
 use crate::tests::hooks::{
     Fillers, has_stopped, resources_and_job as resources, turns_until, warm_up,
 };
-use crate::tests::proxy::{Proxy, raw};
+use crate::tests::proxy::{DATA, Proxy, raw};
 
 const FULL: AxiomError = AxiomError::OutOfMemory;
 const PAGE: u64 = abi::user::PAGE_SIZE;
@@ -53,7 +54,13 @@ pub(super) fn run() {
     objects(&mut c);
     c.check("nor does a kernel without a free object")
         .equals(resources(), baseline.clone());
+    objects::with_objects(|arena, _| {
+        arena.refuse_growth(true);
+    });
     queues(&mut c);
+    objects::with_objects(|arena, _| {
+        arena.refuse_growth(false);
+    });
     c.check("nor do a thousand full queues")
         .equals(resources(), baseline.clone());
     no_table(&mut c);
@@ -62,8 +69,115 @@ pub(super) fn run() {
     no_record(&mut c);
     c.check("nor does a refused record")
         .equals(resources(), baseline);
+    arena_growth(&mut c);
     c.finish();
 }
+
+fn arena_growth(c: &mut Checks) {
+    let (mut p, _) = current(&[]);
+    let pid = process::object_id(p.process()).expect("proxy process");
+    let one_free = Fillers::leaving(1);
+    objects::with_objects(|arena, _| {
+        arena.refuse_growth(false);
+    });
+    let before = resources();
+    let refused = objects::with_objects(|arena, _| arena.ensure_slots(2, |_| Err::<(), _>(FULL)));
+    assert_eq!((refused, resources()), (Err(FULL), before.clone()));
+    let marker = [0x5a; abi::channel::ChannelPair::SIZE];
+    p.write(DATA, &marker);
+    let space = p.space();
+    space.change(DATA, PageChange::Leave);
+    p.post(syscall::CHANNEL_CREATE, [1, 0, DATA, 0, 0]);
+    assert!(turns_until(|| matches!(
+        scheduler::state(p.slot()),
+        ThreadState::Blocked(scheduler::Block::Page)
+    )));
+    space.refuse();
+    assert_eq!(p.finish(), Err(AxiomError::PageUnavailable));
+    space.change(DATA, PageChange::Arrive);
+    assert_eq!(resources(), before);
+
+    objects::with_objects(|arena, _| {
+        arena.refuse_growth(true);
+    });
+    let refused = p.call(syscall::CHANNEL_CREATE, [1, 0, DATA, 0, 0]);
+    let mut output = [0; abi::channel::ChannelPair::SIZE];
+    p.read(DATA, &mut output);
+    c.check("arena_reservation_rollback")
+        .equals((refused, output, resources()), (Err(FULL), marker, before));
+
+    objects::with_objects(|arena, _| {
+        arena.refuse_growth(false);
+    });
+    let (first, second) = create_pair(&mut p, 1, 0).expect("grow to fit two endpoints");
+    let (ids, capacity) = objects::with_objects(|arena, _| {
+        let handles = &process::process_ref(arena, pid)
+            .expect("proxy process")
+            .handles;
+        let ids = [first, second].map(|handle| handles.resolve(handle).expect("live handle").2);
+        (ids, arena.capacity())
+    });
+    c.check("arena_cross_1024")
+        .equals((ids.map(|id| id.index()), capacity), ([1023, 1024], 1280));
+    resources();
+    p.close(first).expect("close the first end");
+    p.close(second).expect("close the second end");
+    drop(one_free);
+
+    let ids: Vec<_> = objects::with_objects(|arena, _| {
+        let mut ids = Vec::new();
+        while let Ok(id) = arena.insert(objects::Object::Heap) {
+            ids.push(id);
+        }
+        ids
+    });
+    let full = resources();
+    c.check("the arena limit refuses one more object").equals(
+        (
+            live_objects(),
+            p.call(syscall::FAULT_PORT_CREATE, [0; 5]),
+            resources(),
+        ),
+        (OBJECT_LIMIT, Err(FULL), full),
+    );
+    let (&last, rest) = ids.split_last().expect("filler at the limit");
+    objects::release(&[last]);
+    let new = p
+        .call(syscall::FAULT_PORT_CREATE, [0; 5])
+        .expect("reuse the last place");
+    let replacement = objects::with_objects(|arena, _| {
+        process::process_ref(arena, pid)
+            .expect("proxy process")
+            .handles
+            .resolve(handle(new))
+            .expect("replacement handle")
+            .2
+    });
+    c.check("the same place has another generation").equals(
+        (
+            replacement.index(),
+            replacement.generation(),
+            live_objects(),
+        ),
+        (last.index(), last.generation() + 1, OBJECT_LIMIT),
+    );
+    objects::with_objects(|arena, _| {
+        process::with_handles_taken(arena, pid, |arena, handles| {
+            handles.ensure(arena, SLAB_SLOTS)
+        })
+        .expect("build a withdrawal index with the later object");
+    });
+    let copy = p
+        .duplicate(handle(new), WRITE)
+        .expect("copy the late port writer");
+    p.close(handle(new)).expect("close the replacement");
+    p.close(copy).expect("close the last copy");
+    objects::release(rest);
+    resources();
+}
+
+// Keep the queue and heap pressure fixtures at their original scale.
+const PRESSURE_OBJECTS: usize = 1024;
 
 fn live_objects() -> usize {
     objects::stats().live_objects
@@ -314,7 +428,7 @@ fn objects(c: &mut Checks) {
     let fillers = Fillers::new();
     let full = resources();
     c.check("the kernel has 1,024 objects")
-        .equals((live_objects(), OBJECT_CAPACITY), (1024, 1024));
+        .equals(live_objects(), PRESSURE_OBJECTS);
     c.check("each call that makes one is refused then").equals(
         [
             p.call(syscall::MEMORY_CREATE, [PAGE, read, 0, 0, 0]),
@@ -385,7 +499,7 @@ fn hold_channels(
 ) -> Vec<Holder> {
     let boot = objects::boot_handles().expect("boot handles");
     let mut programs = Vec::new();
-    while live_objects() + 8 < OBJECT_CAPACITY {
+    while live_objects() + 8 < PRESSURE_OBJECTS {
         let (mut p, consoles) = current(&[(boot.console, READ | COPY); MESSAGE_HANDLES]);
         process::refuse_handle_growth(p.process(), true);
         let mut ends = Vec::with_capacity(SLAB_SLOTS);

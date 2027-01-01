@@ -134,7 +134,7 @@ A CPU that waits for the kernel lock also waits for whatever its holder waits fo
 | `device_pin`: the checks, one reference, and the copy of the addresses to the program | 512 pages, so 4 KiB of addresses | 17,000 | 377,000 |
 
 [ADR 0068](0068-growing-handle-tables.md) replaces the fixed handle-table
-bound with one backing growth per admission hold, arena-indexed rights
+bound with one backing growth per admission hold, table-local rights
 withdrawal, and handle cursor scans of up to 256 slots each.
 
 The rows on wait sets and on the end of a process are from

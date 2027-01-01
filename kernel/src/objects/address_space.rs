@@ -311,8 +311,12 @@ impl Unpublished {
         })
     }
 
-    /// The caller checked space in the arena in this hold.
-    pub(crate) fn publish(&mut self, arena: &mut ObjectArena) -> ObjectId {
+    /// The caller reserved the address space's arena slot.
+    pub(crate) fn publish(
+        &mut self,
+        arena: &mut ObjectArena,
+        slot: super::ObjectReservation,
+    ) -> ObjectId {
         let root = self
             .root
             .take()
@@ -325,9 +329,7 @@ impl Unpublished {
             waiters: ThreadSet::EMPTY,
             word_waiters: ThreadSet::EMPTY,
         };
-        arena
-            .insert(Object::AddressSpace(space))
-            .unwrap_or_else(|_| panic!("the checked address-space object slot is free"))
+        arena.fill_reserved(slot, Object::AddressSpace(space))
     }
 }
 
@@ -357,10 +359,8 @@ pub(crate) fn create_wide() -> Result<ObjectId, AxiomError> {
 
 fn publish(mut space: Unpublished) -> Result<ObjectId, AxiomError> {
     with_objects(|arena, _| {
-        if !arena.has_free_slot() {
-            return Err(AxiomError::OutOfMemory);
-        }
-        Ok(space.publish(arena))
+        let slot = arena.reserve().map_err(arena_error)?;
+        Ok(space.publish(arena, slot))
     })
 }
 

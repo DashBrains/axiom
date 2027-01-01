@@ -1,5 +1,49 @@
 # Axiom status
 
+## M45 step 5a. Growing object arena
+
+Complete. The arena installs 256-slot slabs and admits up
+to 2,048 slots. Boot installs 1,024 slots. Two bitmap levels find the
+lowest free slot. A live record stays in place, and an exhausted
+generation retires its slot. The kernel prepays slab backing. Each
+reserved or occupied slot counts against its owner once.
+
+- `kernel/object-arena/src/lib.rs` owns the slab directory, free bitmaps,
+  generational identities, and reservation lifecycle.
+- `kernel/src/objects/` owns the charge, live counts and table-local
+  withdrawal index. IPC, process, memory, filesystem, fault-port, wait-set
+  and device creation use the arena admission checks.
+- `kernel/src/tests/` and `tools/test-serial.sh` check full and refused
+  growth and reuse across slab boundaries. ADR 0067 records the arena and
+  accounting design. The change adds no dependency.
+
+Verification
+
+- `cargo test -p object-arena` passed 17 tests. Independent mutations
+  that moved a slab or accepted a stale generation failed the host tests.
+  Two release guests rejected a missing slab charge and an output write
+  before a refused channel creation.
+- `/bin/bash tools/ci.sh checks` passed on macOS with the pinned toolchain.
+- With `AXIOM_NET_PORT=50441` and default CPU and timeout settings,
+  `/bin/bash tools/test-serial.sh --release limits jobs-root handles msg msg-call delegate-spawn delegate-end tickets waitset udev-negative smp-holds last-close stop mem-objects`
+  passed 14 cases and 15 boots. `/bin/bash tools/test-serial.sh` passed
+  all 105 debug cases and 169 boots, including reuse of a later thread
+  slot in `tickets-negative`. The screen-only framebuffer boot printed
+  the runner's missing serial-log warning and passed its screen checks.
+- A paired one-vCPU TCG release run with `-icount shift=0,sleep=off`
+  measured warm creation at 1,023 occupied places falling from 21,602
+  to 310 virtual TSC ticks. The first slab growth took 5,058 ticks.
+  The median 32-byte message round trip rose from 22,811 to 24,527.
+  An isolated arena lookup rose from 20 to 30 ticks. A paired one-codegen-unit
+  run measured round trips at 20,395 and 21,638 ticks. The instrumented
+  workload made about 127 arena lookups per trip, with identical allocation
+  and deallocation counts and costs. The extra slab lookup explains most of
+  the increase.
+
+The heap can refuse growth before the cap. The last-close dependency
+walk still follows a chain of processes. Bounded detached release work
+is unstarted.
+
 ## M45 step 2. Growing handle tables
 
 Complete. Process and kernel handle tables acquire slabs of 256 slots,

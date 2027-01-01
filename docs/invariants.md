@@ -996,9 +996,12 @@ and `handles` QEMU cases check these rules.
 - **O2 — The last reference destroys; ids then go stale.** `Arena::release`
   returns the object when its count reaches zero and bumps the slot's
   generation, so every outstanding `ObjectId` fails with `Stale`. A slot whose
-  generation would wrap is retired. The arena has 1,024 slots in one allocation
-  made at boot. A full arena returns `OutOfMemory`, and the refused call
-  leaves nothing (`limits`, `mem-negative`).
+  generation would wrap is retired. The arena adds stable slabs of 256 slots
+  up to 2,048 slots. Boot installs four slabs. A bitmap of slabs and one of
+  slots select the lowest free place. Callers check room before waiting
+  for user memory, and prepare all places for a batch in the ready hold
+  before publication. The cap and allocation failure return `OutOfMemory`
+  (`limits`, `mem-negative`).
 - **O3 — Destruction happens outside the lock.** Destroyed objects leave the
   arena under `OBJECTS`, and are finalized after it is released:
   - the reaper detaches an ended address space's memory from the arena object.
@@ -1099,7 +1102,7 @@ and `handles` QEMU cases check these rules.
     fault ports and queues them for reaping. Then the devices that the process
     drives are stopped, one in each step (D11). Then one hold withdraws the rights of all new channel ends,
     closes the wait sets of the process, and wakes nobody. The initial passes
-    visit at most 256 slots or 1,024 arena-indexed records. The later scans
+    visit at most 256 slots or 1,024 records for distinct objects in the table. The later scans
     visit at most 256 slots each. Then the sets give up their
     entries, at most 64 in each step. Then each step tells those who watch one end and
     closes its handle. If the handle had `READ`, the same step empties the queue, and no
@@ -1149,7 +1152,8 @@ and `handles` QEMU cases check these rules.
     because the kernel makes none that would close a circle. A closer that ends
     during its wait leaves the link, and the reaper goes on. A process with a handle
     has no link of its own. Settled processes can stay in the chain, so the
-    walk visits at most the arena capacity of 1,024 objects.
+    walk follows that chain and visits at most the installed arena limit of
+    2,048 objects.
   - After these steps, each turn gives every device that is due one short step of its
     withdrawal (D12) or its reset (D10). After a confirmed reset its pins go in the same turn, one
     reference in each hold, until the tick count has changed (D14). A reset waiting for a
@@ -1198,7 +1202,8 @@ and `handles` QEMU cases check these rules.
 
 - **J1. The root ledger observes ownership.** Every live arena slot and each
   boxed process, thread, and wait-set record contributes its layout size
-  once. The ledger also counts registered address-space metadata and the
+  once. The kernel pays for free and retired arena slots. The ledger also
+  counts registered address-space metadata and the
   kernel stack, scheduler slot, saved context, and fault record of each
   thread while it owns them. Each memory object contributes its supplied
   frames and frame-list capacity once, including private program backing.
@@ -1211,8 +1216,9 @@ and `handles` QEMU cases check these rules.
   registrations with their initial table frames, kernel stacks, and
   memory objects with their frame promises stay reserved under `OBJECTS`
   until publication. A loader reserves its file buffer before reading and
-  commits it when the read succeeds. A slot returns its charge when the
-  arena removes its object. A detached box returns its charge after
+  commits it when the read succeeds. The kernel reserves slab backing
+  before allocation. An occupied or reserved slot moves its charge to
+  its owner, then returns it to the kernel on release or cancellation. A detached box returns its charge after
   deallocation. A root registration returns its charge when its registry
   entry is cleared. A thread that has
   stopped can return its stack and saved state after the scheduler finds it

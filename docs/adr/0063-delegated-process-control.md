@@ -404,7 +404,8 @@ close of a changed file.
   no write after step 3, but one that it has begun can still land. Its frames stay taken until its
   reset has ended, and settled does not wait for that (ADR 0060).
 - **One hold** releases at most one reference. The atomic withdrawal of step 4 can visit
-  up to 1,024 arena-indexed records. Each later scan visits up to 256 slots.
+  up to 1,024 records for distinct objects in the table. Each later scan
+  visits up to 256 slots.
   These bounds also apply to a process that never had a live thread.
   Freeing one address space is one step outside the hold (O7 and ADR 0068).
 - **A message that carries the handle stays.** Its receiver can read the exit.
@@ -425,7 +426,7 @@ close of a changed file.
 - With pages far apart in 31 targets it can take 31 times 515 page tables. This is more than the
   1,024 frames that no object can take.
 - Settled processes stay as long as a handle to them, also one in a queue. Together they can fill
-  the 1,024 objects.
+  the arena's 2,048 slots.
 - With the flag, this can last until the machine restarts.
 
 Jobs replace these numbers with charges. The process, its address space, page tables, handle table,
