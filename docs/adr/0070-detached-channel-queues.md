@@ -27,6 +27,10 @@ The queue planner continues to enforce X5. The largest pending chain has
 also commit up to eight independent queue detachments in transfer order.
 The existing process and wait-set completion rules still apply.
 
+The kernel builds a record in place in its heap memory. Passing the message
+slots by value through the allocation closures took about 7 KiB of the
+16 KiB kernel stack in a debug build.
+
 ## Reaper readiness
 
 Each objects work list sets an atomic hint when it becomes nonempty and
