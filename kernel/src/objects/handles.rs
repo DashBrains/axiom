@@ -4,6 +4,7 @@ use alloc::alloc::{AllocError, Allocator, AllocatorClone, Global, Layout};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::ops::Deref;
 use core::ptr::NonNull;
 use core::sync::atomic::AtomicUsize;
@@ -13,12 +14,12 @@ use handle_table::{Access, HandleTable, SLAB_SLOTS};
 use object_arena::ObjectId;
 
 use super::{
-    ObjectArena, PROCESS_THREADS,
+    ObjectArena, PROCESS_THREADS, arena_error,
     jobs::{Charge, Reservation, Staged},
     with_objects,
 };
 use crate::console::InputClaim;
-use crate::ipc::calls::allocate_one;
+use crate::ipc::{BoundEnd, NativeBinding, calls::allocate_one};
 use crate::memory::heap;
 use crate::scheduler::ThreadSet;
 use crate::synchronization::{Lock, LockName};
@@ -241,8 +242,38 @@ impl Backing {
     }
 }
 
+#[cold]
+fn binding_in(arena: &ObjectArena, object: ObjectId) -> Result<NativeBinding, AxiomError> {
+    arena
+        .get(object)
+        .map_err(arena_error)?
+        .as_channel()?
+        .native_binding()
+}
+
+const BINDINGS: usize = 4;
+
+#[derive(Clone, Copy)]
+struct CachedBinding {
+    handle: Handle,
+    object: ObjectId,
+    binding: NativeBinding,
+}
+
+#[cfg(feature = "test-msg-call")]
+static CACHE_HITS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "test-msg-call")]
+static CACHE_MISSES: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(feature = "test-msg-call")]
+pub(crate) fn cache_counts() -> (usize, usize) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (CACHE_HITS.load(Relaxed), CACHE_MISSES.load(Relaxed))
+}
+
 #[derive(Default)]
 pub(crate) struct ProcessHandles {
+    bindings: [Cell<Option<CachedBinding>>; BINDINGS],
     backing: Option<Box<[Backing; 1]>>,
     #[cfg(feature = "qemu-test")]
     refuse_growth: bool,
@@ -251,6 +282,7 @@ pub(crate) struct ProcessHandles {
 impl ProcessHandles {
     pub(crate) const fn empty() -> Self {
         Self {
+            bindings: [const { Cell::new(None) }; BINDINGS],
             backing: None,
             #[cfg(feature = "qemu-test")]
             refuse_growth: false,
@@ -265,9 +297,49 @@ impl ProcessHandles {
         let backing = Backing::staged(staged);
         Ok(Self {
             backing: Some(backing),
-            #[cfg(feature = "qemu-test")]
-            refuse_growth: false,
+            ..Self::empty()
         })
+    }
+
+    /// Resolves authority before consulting this table's non-owning native cache.
+    #[inline]
+    pub(crate) fn native(
+        &self,
+        arena: &ObjectArena,
+        (handle, access): (Handle, Access),
+    ) -> Result<(ObjectId, BoundEnd<'_>), AxiomError> {
+        let object = self.get(handle, access)?;
+        let index = usize::from(handle.index()) % BINDINGS;
+        let slot = self
+            .bindings
+            .get(index)
+            .unwrap_or_else(|| panic!("cache index"));
+        let binding = if let Some(entry) = slot.get()
+            && entry.handle == handle
+            && entry.object == object
+        {
+            #[cfg(debug_assertions)]
+            assert!(
+                entry.binding == binding_in(arena, object)?,
+                "stale channel binding"
+            );
+            #[cfg(feature = "test-msg-call")]
+            CACHE_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            entry.binding
+        } else {
+            #[cfg(feature = "test-msg-call")]
+            CACHE_MISSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let binding = binding_in(arena, object)?;
+            slot.set(Some(CachedBinding {
+                handle,
+                object,
+                binding,
+            }));
+            binding
+        };
+        // SAFETY: the live slot keeps the endpoint alive. Close advances the
+        // generation or retires the slot. This borrow excludes table edits.
+        Ok((object, unsafe { binding.borrow() }))
     }
 
     pub(crate) fn publish(&mut self, arena: &mut ObjectArena) {

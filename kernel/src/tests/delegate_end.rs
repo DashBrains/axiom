@@ -758,6 +758,8 @@ fn installed_waiters(c: &mut Checks) {
     let mut sibling = p.sibling();
     let child = delegated::create(&mut p, REQUEST).expect("created process");
     let (end, _) = pair(&mut p, 1, 0);
+    let receive = crate::tests::msg::receive;
+    assert_eq!(receive(&mut p, end, 0, 0), Err(AxiomError::Busy));
     let set = p
         .call(syscall::WAIT_SET_CREATE, [1, 0, 0, 0, 0])
         .expect("wait set");
@@ -782,6 +784,7 @@ fn installed_waiters(c: &mut Checks) {
 
     let args = delegated::install_args(&mut p, child.process, &[moving(end, READ)]);
     let installed = p.call(syscall::PROCESS_INSTALL, args);
+    assert_eq!(receive(&mut p, end, 0, 0), Err(AxiomError::InvalidHandle));
     assert!(
         turns_until(|| sibling.is_done()),
         "the move wakes the sibling"

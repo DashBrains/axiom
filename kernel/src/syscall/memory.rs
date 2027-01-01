@@ -34,7 +34,7 @@ const fn object_with(rights: Rights) -> Access {
 }
 
 /// Ends the round for a refused change or query.
-pub(super) fn refused(refused: Refused, memory: &UserMemory, space: ObjectId) -> Stop {
+pub(super) fn refused(refused: Refused, memory: &UserMemory<'_>, space: ObjectId) -> Stop {
     match refused {
         Refused::Changing => memory.wait_for_change(space),
         Refused::Failed(error) => error.into(),

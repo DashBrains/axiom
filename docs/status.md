@@ -1,5 +1,26 @@
 # Axiom status
 
+## M44 object locks, step 6a. Claim anchors and native bindings
+
+Complete. Running claims now carry borrowed Process and Space controls.
+Native send, receive and call resolve the handle and its rights before reading
+the prepaid four-entry Pair cache. A closed slot advances its generation or
+retires, so stale entries can stay in the cache. Hits also carry immutable
+channel limits. Every IPC round still enters through `OBJECTS`.
+
+With `AXIOM_NET_PORT=50331 CARGO_INCREMENTAL=0`, `/bin/bash tools/test-serial.sh`
+passed `msg msg-negative msg-call ipc smp smp-ipc smp-holds stop threads
+delegate-end tickets-stop waitset limits jobs-root linux-applets services
+delegate-spawn exceptions mem-objects` in 29 debug boots with debug info.
+The same command with `--release` passed the first 16 cases in 17 boots.
+`/bin/bash tools/ci.sh checks` passed. Deliberately ignoring a cached handle's
+generation and retaining a reaped slot's anchors triggered their expected
+checks.
+
+A one-vCPU QEMU TCG release trace with cache counters off counted 20,799
+instructions per 32-byte echo, down from 20,820 on the matched base. Both
+images took `OBJECTS` 13 times. The native waiter cut is unstarted.
+
 ## M44 object locks, step 5. Pair calls and rights withdrawal
 
 Complete. Native pairs guard call routes, phases and revocation, and

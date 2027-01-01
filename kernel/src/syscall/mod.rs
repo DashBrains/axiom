@@ -292,7 +292,17 @@ fn with_own_handles<R>(
     process: ObjectId,
     f: impl FnOnce(&mut ObjectArena, &mut ProcessHandles) -> Result<R, AxiomError>,
 ) -> Result<R, AxiomError> {
-    with_handle_objects(|arena| crate::process::with_admitted_handles(arena, process, f))
+    with_handle_objects(|arena| {
+        scheduler::with_running(process, |running| {
+            if let Some(running) = running {
+                let mut state = running.process.lock();
+                state.admit()?;
+                f(arena, &mut state.handles)
+            } else {
+                crate::process::with_admitted_handles(arena, process, f)
+            }
+        })
+    })
 }
 
 /// Keeps OBJECTS through an effect that may take the caller's process lock again.

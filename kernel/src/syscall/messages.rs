@@ -65,17 +65,6 @@ pub(super) fn create(
     })
 }
 
-/// Checks the argument handle before any buffers or transfer records.
-pub(super) fn native_end(
-    arena: &ObjectArena,
-    handles: &ProcessHandles,
-    (handle, access): (Handle, Access),
-) -> Result<(ObjectId, Limits), AxiomError> {
-    let id = handles.get(handle, access)?;
-    let end = arena.get(id).map_err(arena_error)?.as_channel()?;
-    Ok((id, end.limits().ok_or(AxiomError::Unsupported)?))
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct Request {
     raw: u64,
@@ -125,8 +114,10 @@ pub(super) fn send(
     count: u64,
 ) -> Result<u64, CallError> {
     let handle = user_handle(raw)?;
-    let (_, limits) = with_own_handles(caller, |arena, handles| {
-        native_end(arena, handles, (handle, SEND))
+    let limits = with_own_handles(caller, |arena, handles| {
+        handles
+            .native(arena, (handle, SEND))
+            .map(|(_, end)| end.limits)
     })?;
     if count > u64::from(limits.handles) {
         return Err(AxiomError::InvalidArgument.into());
@@ -144,7 +135,7 @@ pub(super) fn send(
         .get_mut(..count)
         .ok_or(AxiomError::InvalidArgument)?;
     read_requests(caller, (records, requests, NEVER), |arena, handles| {
-        native_end(arena, handles, (handle, SEND)).map(|_| ())
+        handles.native(arena, (handle, SEND)).map(|_| ())
     })?;
 
     let mut effects = SendEffects::new();
@@ -199,9 +190,12 @@ fn send_round(
     caller: ObjectId,
     (outgoing, effects): (&SendInput<'_>, &mut SendEffects),
 ) -> Result<(), super::user_memory::Stop> {
-    let (id, _) = native_end(round.arena, round.handles, (outgoing.handle, SEND))?;
+    let (id, end) = round.handles.native(round.arena, (outgoing.handle, SEND))?;
     let payload = round.memory.check(round.arena, &outgoing.payload)?;
-    let route = Route::new(round.arena, id)?;
+    let route = Route {
+        sender: id,
+        peer: end.peer,
+    };
     let requests = outgoing.requests;
     let mut transfers = Transfers::empty();
     resolve_transfers(round, route, (requests, &mut transfers))?;
@@ -210,7 +204,7 @@ fn send_round(
 
     // Once IDs are enabled, the prefix decides whether queue room matters.
     // Copy it just once, including for ordinary messages in that state.
-    let may_reply = peer.send_may_reply(payload.len())?;
+    let may_reply = end.send_may_reply(payload.len())?;
     let prefix = may_reply
         .then(|| round.memory.read_prefix(round.arena, &outgoing.payload))
         .transpose()?;
@@ -424,13 +418,6 @@ pub(super) struct Route {
     pub peer: ObjectId,
 }
 
-impl Route {
-    pub(super) fn new(arena: &ObjectArena, sender: ObjectId) -> Result<Self, AxiomError> {
-        let peer = arena.get(sender).map_err(arena_error)?.as_channel()?.peer();
-        Ok(Self { sender, peer })
-    }
-}
-
 pub(super) struct Transfers {
     pub entries: [Transfer; MESSAGE_HANDLES],
     sources: [Source; MESSAGE_HANDLES],
@@ -633,8 +620,10 @@ pub(super) fn move_or_copy(
 pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, CallError> {
     let [raw, bytes, length, handles, count, info] = args;
     let handle = user_handle(raw)?;
-    let (_, limits) = with_own_handles(caller, |arena, handles| {
-        native_end(arena, handles, (handle, RECEIVE))
+    let limits = with_own_handles(caller, |arena, handles| {
+        handles
+            .native(arena, (handle, RECEIVE))
+            .map(|(_, end)| end.limits)
     })?;
     let length = u32::try_from(length)
         .map_err(|_| AxiomError::InvalidArgument)?
@@ -657,11 +646,10 @@ pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, CallError
     }
 
     complete(caller, |round| {
-        let (id, _) = native_end(round.arena, round.handles, (handle, RECEIVE))?;
+        let (_, end) = round.handles.native(round.arena, (handle, RECEIVE))?;
         let bytes = round.memory.check(round.arena, &bytes)?;
         let handles = round.memory.check(round.arena, &handles)?;
         let info = round.memory.check(round.arena, &info)?;
-        let end = round.arena.get(id).map_err(arena_error)?.as_channel()?;
         let (length, needed, sender_label) = end.front_dimensions()?;
         if length > bytes.len() || needed > count as usize {
             return Err(AxiomError::BufferTooSmall.into());
@@ -672,12 +660,6 @@ pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, CallError
             round.handles.check_room(needed)?;
         }
         let present = round.memory.ready()?;
-        let end = if needs_growth {
-            round.handles.ensure(round.arena, needed)?;
-            round.arena.get(id).map_err(arena_error)?.as_channel()?
-        } else {
-            end
-        };
 
         let header = MessageInfo {
             byte_count: u32::try_from(length).map_err(|_| AxiomError::InvalidArgument)?,
@@ -691,10 +673,20 @@ pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, CallError
             .get_mut(..needed * ReceivedHandle::SIZE)
             .ok_or(AxiomError::InvalidArgument)?;
 
-        let Some(message) = end.pop_message() else {
+        let sender = end.peer;
+        let message = if needs_growth {
+            round.handles.ensure(round.arena, needed)?;
+            round
+                .handles
+                .native(round.arena, (handle, RECEIVE))?
+                .1
+                .pop_message()
+        } else {
+            end.pop_message()
+        };
+        let Some(message) = message else {
             panic!("validated message disappeared");
         };
-        let sender = end.peer();
         let payload = message.payload.as_slice();
         let transfers = message.handles();
         let Ok(received) = insert_received::<MESSAGE_HANDLES>(round.handles, transfers) else {

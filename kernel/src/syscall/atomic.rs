@@ -62,7 +62,7 @@ impl Word {
     fn key(
         self,
         arena: &ObjectArena,
-        (memory, access): (&UserMemory, Permissions),
+        (memory, access): (&UserMemory<'_>, Permissions),
     ) -> Result<Key, Stop> {
         let address = self.address;
         if matches!(self.scope, Scope::Private) {
