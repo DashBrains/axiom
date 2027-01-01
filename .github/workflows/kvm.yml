@@ -1,0 +1,141 @@
+name: KVM
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/kvm.yml
+      - tools/qemu-env.sh
+  workflow_dispatch:
+    inputs:
+      repeats:
+        description: Number of repeats per case (1 to 200)
+        required: false
+        default: '100'
+        type: string
+      cases:
+        description: Optional space-separated x86-64 cases (default is the five SMP cases)
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kvm-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    name: Validate KVM plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+      first_label: ${{ steps.plan.outputs.first_label }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Validate inputs and build parallel matrix
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REPEATS: ${{ inputs.repeats }}
+          INPUT_CASES: ${{ inputs.cases }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          event = os.environ["EVENT_NAME"]
+          default_cases = ["smp", "smp-ipc", "smp-unmap", "smp-files", "smp-lock"]
+          split_cases = {"smp-unmap", "smp-lock"}
+
+          if event == "pull_request":
+              repeats = 2
+              selected = list(default_cases)
+          else:
+              raw_repeats = os.environ.get("INPUT_REPEATS", "").strip() or "100"
+              if not re.fullmatch(r"[1-9][0-9]*", raw_repeats):
+                  sys.exit(f"error: repeats must be a positive integer (got {raw_repeats!r})")
+              repeats = int(raw_repeats)
+              if repeats > 200:
+                  sys.exit(f"error: repeats must be at most 200 (got {repeats})")
+
+              raw_cases = os.environ.get("INPUT_CASES", "").strip()
+              if not raw_cases:
+                  selected = list(default_cases)
+              else:
+                  valid = set(
+                      subprocess.check_output(
+                          ["tools/test-serial.sh", "--list-cases"], text=True
+                      ).splitlines()
+                  )
+                  selected = []
+                  seen = set()
+                  for token in raw_cases.split():
+                      if not re.fullmatch(r"[a-z0-9-]+", token) or token not in valid:
+                          sys.exit(f"error: unknown x86-64 case {token!r}")
+                      if token in seen:
+                          sys.exit(f"error: duplicate case {token!r}")
+                      seen.add(token)
+                      selected.append(token)
+
+          jobs = []
+          for case in selected:
+              if case in split_cases and repeats > 50:
+                  first = (repeats + 1) // 2
+                  second = repeats - first
+                  jobs.append({"label": f"{case}-1of2", "case": case, "repeats": first})
+                  jobs.append({"label": f"{case}-2of2", "case": case, "repeats": second})
+              else:
+                  jobs.append({"label": case, "case": case, "repeats": repeats})
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"jobs={json.dumps(jobs)}\n")
+              out.write(f"first_label={jobs[0]['label']}\n")
+          PY
+
+  kvm:
+    name: KVM (${{ matrix.job.label }})
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Enable KVM access
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install QEMU and UEFI firmware
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: kvm
+          save-if: ${{ matrix.job.label == needs.plan.outputs.first_label }}
+      - name: Run ${{ matrix.job.case }} (${{ matrix.job.repeats }} repeats under KVM)
+        env:
+          KVM_CASE: ${{ matrix.job.case }}
+          KVM_REPEATS: ${{ matrix.job.repeats }}
+        run: tools/ci.sh kvm "$KVM_REPEATS" "$KVM_CASE"
+      - name: Upload serial logs
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: kvm-serial-logs-${{ matrix.job.label }}
+          path: target/test-serial-*.log
+          if-no-files-found: ignore

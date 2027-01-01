@@ -224,6 +224,11 @@ pub(crate) fn hold_is_over() {
 /// Called by the handler of a page fault, with no lock held.
 pub(crate) fn before_first_hold(_address: u64) {
     FAULTS.fetch_add(1, Ordering::Relaxed);
+    before_containment();
+}
+
+/// Called with no lock held when a fault ends the program without a comparison.
+pub(crate) fn before_containment() {
     let action = BEFORE_HOLD.lock().take();
     if let Some(action) = action {
         action();
@@ -505,13 +510,17 @@ fn entries_differ(c: &mut Checks) {
 fn foreign_entries(c: &mut Checks) {
     let victim = Victim::with_page(Program::Load, R);
     let address = victim.space.address(FREE);
-    memory::with_page_tables(|tables, _| tables.reserve_bit(address))
+    let entry = memory::with_page_tables(|tables, _| tables.reserve_bit(address))
         .flatten()
         .expect("a mapped page");
-    let faults = FAULTS.load(Ordering::Relaxed);
-    let works = victim.works();
+    // The page tables go back only through entries that the kernel knows.
+    let restore = move || {
+        memory::with_page_tables(|tables, _| tables.restore_level_2(address, entry))
+            .flatten()
+            .expect("the same entry");
+    };
     c.check("a reserved bit ends the program, and nobody compares the fault")
-        .equals((works, FAULTS.load(Ordering::Relaxed) - faults), (false, 0));
+        .equals(change_in_fault(&victim, restore), (false, 0, 0));
 
     /// Present, by a write, by the program, and by a fetch.
     const KNOWN: [u64; 4] = [1 << 0, 1 << 1, 1 << 2, 1 << 4];

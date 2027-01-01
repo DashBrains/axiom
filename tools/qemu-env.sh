@@ -9,6 +9,8 @@
 #              Defaults are qemu-system-<architecture> and the installed
 #              firmware with its matching variable store.
 #   AXIOM_CPUS   x86-64 virtual CPUs (default: 1).
+#   AXIOM_ACCEL  x86-64 QEMU accelerator: tcg (default) or kvm (x86-64 Linux
+#                host with a usable /dev/kvm). ARM64 uses tcg only.
 #   AXIOM_NET_PORT
 #              UDP port of QEMU's end of the test network; netpeer uses the
 #              next one (default: 47201). Use a different value for each of
@@ -101,24 +103,76 @@ resolve_net_ports() {
     net_peer_port=$((port + 1))
 }
 
-# Selects the x86-64 topology, with one emulation thread per virtual CPU.
+# Verifies that the host can run x86-64 KVM guests through /dev/kvm.
+validate_kvm_host() {
+    local os arch
+    os="$(uname -s)"
+    arch="$(uname -m)"
+    if [[ "$os" != Linux || "$arch" != x86_64 ]]; then
+        echo "error: AXIOM_ACCEL=kvm requires an x86_64 Linux host with /dev/kvm (host is $os $arch)" >&2
+        exit 1
+    fi
+    if [[ ! -c /dev/kvm ]]; then
+        echo "error: AXIOM_ACCEL=kvm requires /dev/kvm, which is not available on this host" >&2
+        exit 1
+    fi
+    if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+        echo "error: AXIOM_ACCEL=kvm cannot access /dev/kvm (read/write permission required)" >&2
+        exit 1
+    fi
+    if ! ( : <> /dev/kvm ) 2>/dev/null; then
+        echo "error: AXIOM_ACCEL=kvm could not open /dev/kvm for read/write" >&2
+        exit 1
+    fi
+}
+
+# Sets `qemu_accel` from AXIOM_ACCEL (default: tcg) and validates it for $1.
+resolve_accel() {
+    local arch="$1"
+    qemu_accel="${AXIOM_ACCEL:-tcg}"
+    case "$qemu_accel" in
+        tcg) ;;
+        kvm)
+            if [[ "$arch" != x86_64 ]]; then
+                echo "error: AXIOM_ACCEL=kvm is only supported for x86_64, not $arch" >&2
+                exit 2
+            fi
+            validate_kvm_host
+            ;;
+        *)
+            echo "error: AXIOM_ACCEL must be 'tcg' or 'kvm' (got '$qemu_accel')" >&2
+            exit 2
+            ;;
+    esac
+}
+
+# Selects the x86-64 topology and accelerator arguments. TCG uses one
+# emulation thread per virtual CPU; KVM runs one host thread per virtual CPU
+# natively and rejects the TCG-only `thread=multi` option.
 resolve_cpu_topology() {
     qemu_cpus="$1"
     if ! [[ "$qemu_cpus" =~ ^[1-9][0-9]{0,2}$ ]] || ((qemu_cpus > 255)); then
         echo "error: AXIOM_CPUS must be a CPU count from 1 to 255" >&2
         exit 2
     fi
-    # shellcheck disable=SC2034 # read by the scripts that source this file
-    qemu_topology_args=(-smp "$qemu_cpus" -accel "tcg,thread=multi")
+    if [[ "${qemu_accel:-tcg}" == kvm ]]; then
+        # shellcheck disable=SC2034 # read by the scripts that source this file
+        qemu_topology_args=(-smp "$qemu_cpus" -accel kvm)
+    else
+        # shellcheck disable=SC2034 # read by the scripts that source this file
+        qemu_topology_args=(-smp "$qemu_cpus" -accel "tcg,thread=multi")
+    fi
 }
 
-# Sets `qemu`, `ovmf_code`, `ovmf_vars`, `qemu_machine_args`,
+# Sets `qemu`, `qemu_accel`, `ovmf_code`, `ovmf_vars`, `qemu_machine_args`,
 # `qemu_cpu_args`, `net_guest_port`, and `net_peer_port`, or exits with an
 # error. The CPU is QEMU's default model with RDRAND added: the kernel's
-# entropy source, which TCG emulates from the host's random numbers.
+# entropy source, which TCG emulates from the host's random numbers and KVM
+# passes through from the host CPU.
 resolve_qemu_env() {
     local arch="$1" find_code=find_ovmf cpu
     local qemu_override=QEMU code_override=OVMF_CODE vars_override=OVMF_VARS
+    resolve_accel "$arch"
     if [[ "$arch" == aarch64 ]]; then
         find_code=find_aavmf
         qemu_override=QEMU_AARCH64

@@ -1076,7 +1076,7 @@ Every case passes with one CPU after each step, and each step is right without t
 | 5a | Published device state and reset deadlines, MADT processors, the five startup frames, bring-up and comparison, nudge, and the halt for panic and reboot. Idle CPUs have their own slot value and run no thread. The harness sets the CPU thread mode. Built. | `kernel/acpi-tables/`, `arch/x86_64/`, `memory/`, `devices/`, `console/shell.rs`, `tools/qemu-env.sh` |
 | 5b | Confirmation, the answer in the relax function, the end of a change. A hook loads a test root on another CPU. Built for x86-64 page access, register mappings, and direct ports. | `arch/x86_64/paging.rs`, `arch/x86_64/paging/roots.rs`, `arch/x86_64/gdt.rs`, `arch/x86_64/entry.rs`, `memory/`, `scheduler/`, `objects/address_space.rs`, `objects/device.rs`, `objects/ports.rs`, `devices/registry.rs`, `syscall/device.rs`, `syscall/handles.rs`, `synchronization/`, `kernel/cpu-state/` |
 | 6 | The kernel thread now advances work while waiting for the console, disk, or a peer. FAT32 growth gives up the disk between parts, and device withdrawal polls for replies. The [serial receiver conditions](#serial-receiver-before-secondary-scheduling) are implemented. User scheduling runs on all started x86-64 CPUs. The serial suite uses four x86-64 CPUs by default and balances its three CI shards by measured case durations. | `scheduler/`, `console/`, `filesystem/`, `objects/`, `tests/`, `tools/`, `.github/` |
-| 7 | The run under KVM, and what it finds | `docs/`, `tools/` |
+| 7 | The runner switch (`AXIOM_ACCEL=kvm`), `tools/ci.sh kvm`, and the on-demand KVM workflow are built. The 100-repeat KVM run on x86-64 Linux has not run yet. | `docs/`, `tools/`, `.github/` |
 
 The confirmation and direct-port return path are built. Step 5a needs only 1
 and 2, so it can come before 3 and 4. A step with new cases also changes `kernel/Cargo.toml` and
@@ -1247,10 +1247,11 @@ They run in about 2 seconds together, and a test expects that each wrong variant
 check the rules, and only the order of x86-64. The code of the crate has tests of its own. The rest needs
 a reader.
 
-**The harness.** `tools/qemu-env.sh` passes `-smp` and `-accel tcg,thread=multi` explicitly for x86-64.
+**The harness.** `tools/qemu-env.sh` passes `-smp` and `-accel tcg,thread=multi` explicitly for x86-64 by default, or `-accel kvm` when `AXIOM_ACCEL=kvm` is set on an x86-64 Linux host with a usable `/dev/kvm`.
 `AXIOM_CPUS` selects the number, four by default. CPU startup and fixtures that
-depend on a particular topology set their own. The harness reports the CPU count
-and TCG mode. `AXIOM_CPUS=1 tools/test-serial.sh boot sched threads` covers a
+depend on a particular topology set their own. Every `RESULT` line reports the
+accelerator (`accel=tcg` or `accel=kvm`), and x86-64 runs report the CPU count
+(plus `cpu_thread=multi` under TCG). `AXIOM_CPUS=1 tools/test-serial.sh boot sched threads` covers a
 single CPU. The debug and release CI jobs run it in their last shards.
 
 Both CI profiles keep three shards, with a budget of 15 minutes for each shard.
@@ -1270,8 +1271,8 @@ The local QEMU 11.1.2 runs passed both profiles. The wall times include
 
 The hosted job times still need measurement with this default.
 
-**KVM.** One run of the five cases, 100 times each, on an x86-64 Linux host. The entry in
-`docs/status.md` names the CPU, the kernel, the QEMU version, and the command. QEMU's emulation shows a
+**KVM.** One run of the five cases (`smp`, `smp-ipc`, `smp-unmap`, `smp-files`, `smp-lock`), 100 times each, on an x86-64 Linux host. `tools/ci.sh kvm [REPEATS [CASE...]]` and the on-demand `.github/workflows/kvm.yml` workflow are prepared for this run, which has not been executed yet. The entry in
+`docs/status.md` names the CPU, the kernel, the QEMU version, and the command once the run completes. QEMU's emulation shows a
 missing request, but it does not show store reordering or real timing.
 
 ### Not checked
