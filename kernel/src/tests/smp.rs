@@ -2,7 +2,10 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
-use abi::{syscall, user};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use abi::version::{self, Version};
+use abi::{AxiomError, syscall, user};
 use cpu_state::CpuIndex;
 
 use super::checks::Checks;
@@ -58,9 +61,7 @@ impl Held {
         page.write(MXCSR, &mxcsr.to_le_bytes()).expect("MXCSR");
         context.map(PAGE, page).expect("map controls");
         let placement = cpu.map(|cpu| Placement::new(slot, cpu));
-        context
-            .set_version(abi::version::CURRENT)
-            .expect("current ABI");
+        context.set_version(version::CURRENT).expect("current ABI");
         context
             .start(Program::SmpHold, [PAGE, sleep, cookie, 0])
             .expect("start");
@@ -307,6 +308,70 @@ fn executor_wakes(checks: &mut Checks) {
     checks.pass("repeated executor wakes allow boot CPU user threads and reaping");
 }
 
+static CALLERS_HELD: AtomicBool = AtomicBool::new(false);
+static CALLERS_ENTERED: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn caller_entered() -> bool {
+    if !CALLERS_HELD.load(Ordering::Acquire) {
+        return false;
+    }
+    let cpu = crate::arch::cpu_index().get();
+    CALLERS_ENTERED.fetch_or(1 << cpu, Ordering::Release);
+    spin_until(|| !CALLERS_HELD.load(Ordering::Acquire));
+    cpu == 3
+}
+
+fn identity_probe(version: Version, cpu: CpuIndex) -> (Placement, UserContext, usize) {
+    let mut context = UserContext::new().expect("a caller");
+    context.set_version(version).expect("caller ABI");
+    let slot = context.slot().expect("caller slot");
+    let placement = Placement::new(slot, cpu);
+    context
+        .start(Program::Probe, [syscall::ADDRESS_SPACE_SELF, 0, 0, 0])
+        .expect("start caller");
+    (placement, context, slot)
+}
+
+fn caller_identity(checks: &mut Checks) {
+    CALLERS_HELD.store(true, Ordering::Release);
+    let (old_cpu, old, old_slot) = identity_probe(version::LEGACY, cpu(1));
+    let (_new_cpu, new, _) = identity_probe(version::CURRENT, cpu(2));
+    let (_ending_cpu, ending, _) = identity_probe(version::CURRENT, cpu(3));
+    spin_until(|| CALLERS_ENTERED.load(Ordering::Acquire) == 0b1110);
+
+    let id = process::object_id(ending.handle()).expect("entering process ID");
+    objects::with_objects(|arena, _| process::end(arena, id, ProcessState::Killed));
+    CALLERS_HELD.store(false, Ordering::Release);
+    assert_eq!(ending.wait(), Ok(UserReturn::Ended));
+    checks.pass("an entering syscall observes the process end before taking effect");
+
+    assert_eq!(
+        old.wait(),
+        Ok(UserReturn::Exited(u64::from(
+            AxiomError::InvalidArgument.code()
+        )))
+    );
+    assert_eq!(new.wait(), Ok(UserReturn::Exited(syscall::STATUS_OK)));
+    checks.pass("concurrent old and current callers get their own ABI answers");
+
+    drop(old_cpu);
+    drop(old);
+    let (reused_cpu, reused, slot) = identity_probe(version::CURRENT, cpu(1));
+    assert_eq!(slot, old_slot, "the legacy caller's slot is reused");
+    assert_eq!(reused.wait(), Ok(UserReturn::Exited(syscall::STATUS_OK)));
+    drop(reused_cpu);
+    drop(reused);
+    let (_old_cpu, old, slot) = identity_probe(version::LEGACY, cpu(2));
+    assert_eq!(slot, old_slot, "the current caller's slot is reused");
+    assert_eq!(
+        old.wait(),
+        Ok(UserReturn::Exited(u64::from(
+            AxiomError::InvalidArgument.code()
+        )))
+    );
+    checks.pass("a reused slot publishes the next caller's ABI on either CPU");
+}
+
 pub(super) fn run() {
     warm_up();
     let baseline = resources();
@@ -317,6 +382,7 @@ pub(super) fn run() {
     executor_wakes(&mut checks);
     clock::with_ticks_paused(|| migrate(&mut checks));
     remote_end(&mut checks);
+    caller_identity(&mut checks);
     checks
         .check("process resources return")
         .equals(resources(), baseline);

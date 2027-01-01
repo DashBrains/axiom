@@ -39,13 +39,14 @@ pub(crate) mod clock;
 pub(crate) mod cpu;
 #[cfg(feature = "test-cpu-start")]
 pub(crate) use cpu::is_secondary_idle;
+mod identity;
+pub(crate) use identity::{CallerIdentity, running as running_caller};
 mod idle;
 mod switch;
 pub(crate) mod task;
 mod thread_set;
 
 use self::switch::Leave;
-pub(crate) use cpu::running_process;
 #[cfg(any(
     feature = "test-smp",
     feature = "test-smp-ipc",
@@ -179,12 +180,6 @@ enum PageWait {
 #[derive(Clone, Copy)]
 struct Slot {
     state: ThreadState,
-    /// Raw `ObjectId` of the owning process (0 for the kernel thread).
-    process: u32,
-    /// Raw `ObjectId` of the thread (0 for the kernel thread).
-    thread: u32,
-    /// Address-space root to activate for this thread.
-    root: u64,
     /// Something changed for the thread since [`clear_wake`].
     is_woken: bool,
     page_wait: PageWait,
@@ -194,9 +189,6 @@ struct Slot {
 
 const FREE: Slot = Slot {
     state: ThreadState::Free,
-    process: 0,
-    thread: 0,
-    root: 0,
     is_woken: false,
     page_wait: PageWait::None,
     mark: None,
@@ -225,6 +217,7 @@ impl Slot {
 struct Scheduler {
     slots: [Slot; THREADS],
     claims: Claims<THREADS>,
+    kernel_root: u64,
     ports: [PortRanges; USER_THREADS],
     #[cfg(feature = "smp-user-hooks")]
     placement: [Option<cpu_state::CpuIndex>; USER_THREADS],
@@ -235,6 +228,7 @@ static SCHEDULER: Lock<Scheduler> = Lock::new(
     Scheduler {
         slots: [FREE; THREADS],
         claims: Claims::new(KERNEL_THREAD),
+        kernel_root: 0,
         ports: [[None; 8]; USER_THREADS],
         #[cfg(feature = "smp-user-hooks")]
         placement: [None; USER_THREADS],
@@ -266,9 +260,9 @@ pub(crate) fn set_ports(driver: ObjectId, ranges: PortRanges) {
     let process = driver.to_raw();
     let owner = port_owner(process, ranges);
     let mut scheduler = SCHEDULER.lock();
-    let Scheduler { slots, ports, .. } = &mut *scheduler;
-    for ((slot, copy), hint) in slots.iter().zip(ports).zip(&PORT_HINTS) {
-        if slot.process == process {
+    for (slot, (copy, hint)) in scheduler.ports.iter_mut().zip(&PORT_HINTS).enumerate() {
+        // SAFETY: the scheduler lock keeps this slot from being changed.
+        if unsafe { identity::at(slot) }.is_some_and(|caller| caller.process == driver) {
             *copy = ranges;
             hint.store(owner, Ordering::Release);
         }
@@ -280,7 +274,10 @@ pub(crate) fn set_ports(driver: ObjectId, ranges: PortRanges) {
 pub(crate) fn restore_ports_for_return() {
     if arch::port_refresh_pending() {
         let (cpu, running) = cpu::here();
-        restore_ports(cpu, (running.current(), running.process_raw()));
+        let slot = running.current();
+        // SAFETY: this CPU keeps its claim until it leaves its current stack.
+        let process = unsafe { identity::at(slot) }.map_or(0, |caller| caller.process.to_raw());
+        restore_ports(cpu, (slot, process));
     }
 }
 
@@ -298,8 +295,10 @@ pub(crate) fn restore_ports(cpu: cpu_state::CpuIndex, (slot, process): (usize, u
         #[cfg(feature = "test-tickets-stop")]
         crate::tests::tickets_stop::before_ports_lock();
         let scheduler = SCHEDULER.lock();
-        match (scheduler.slots.get(slot), scheduler.ports.get(slot)) {
-            (Some(entry), Some(ranges)) if entry.process == process => *ranges,
+        // SAFETY: the scheduler lock keeps this slot from being changed.
+        let caller = unsafe { identity::at(slot) };
+        match (caller, scheduler.ports.get(slot)) {
+            (Some(entry), Some(ranges)) if entry.process.to_raw() == process => *ranges,
             _ => [None; 8],
         }
     };
@@ -331,8 +330,10 @@ static CONTEXTS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
 /// running, and the thread pointer of each (I7). The kernel thread has none.
 static SAVE_AREAS: [SaveArea; USER_THREADS] = [const { SaveArea::new() }; USER_THREADS];
 /// Scheduler slot and saved kernel and user context reserved with a user stack.
-pub(crate) const THREAD_SLOT_BYTES: usize =
-    size_of::<Slot>() + size_of::<AtomicU64>() + size_of::<SaveArea>();
+pub(crate) const THREAD_SLOT_BYTES: usize = size_of::<Slot>()
+    + size_of::<Option<CallerIdentity>>()
+    + size_of::<AtomicU64>()
+    + size_of::<SaveArea>();
 
 /// A copy of the mark of each user thread, for its look on the way to user mode. It
 /// takes no lock. Whoever sets the mark sets [`IS_MARKED`] in the same hold.
@@ -353,10 +354,10 @@ static SWITCH_INS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS]
 /// Registers the running boot context as the kernel thread.
 pub(crate) fn init(kernel_root: u64) {
     let mut scheduler = SCHEDULER.lock();
+    scheduler.kernel_root = kernel_root;
     if let Some(slot) = scheduler.slots.get_mut(KERNEL_THREAD) {
         *slot = Slot {
             state: ThreadState::Running,
-            root: kernel_root,
             ..FREE
         };
     }
@@ -366,10 +367,7 @@ pub(crate) fn init(kernel_root: u64) {
 pub(crate) struct NewThread<'a> {
     /// The thread's kernel stack slot, which is also its scheduler slot.
     pub slot: usize,
-    pub process: ObjectId,
-    pub thread: ObjectId,
-    /// Root of the process's address space.
-    pub root: u64,
+    pub identity: CallerIdentity,
     /// User address limits of the target process.
     pub limits: mapping_table::Span,
     /// Where a native thread enters user mode, or `None` for a foreign thread
@@ -382,9 +380,7 @@ pub(crate) struct NewThread<'a> {
 pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
     let NewThread {
         slot,
-        process,
-        thread,
-        root,
+        identity,
         limits,
         entry,
         ports,
@@ -433,12 +429,14 @@ pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
         flag.store(is_foreign, Ordering::Release);
     }
     *copy = ports;
-    hint.store(port_owner(process.to_raw(), ports), Ordering::Release);
+    hint.store(
+        port_owner(identity.process.to_raw(), ports),
+        Ordering::Release,
+    );
+    // SAFETY: the scheduler lock is held, and the free slot is unclaimed.
+    unsafe { identity::publish(slot, Some(identity)) };
     *target = Slot {
         state: ThreadState::Runnable,
-        process: process.to_raw(),
-        thread: thread.to_raw(),
-        root,
         ..FREE
     };
     let wake = idle::Wake::for_threads(&scheduler, ThreadSet::only(slot));
@@ -561,9 +559,17 @@ pub(crate) fn take_stopped() -> Option<StoppedThread> {
     let ThreadState::Stopped(end) = entry.state else {
         panic!("a reapable slot has not stopped");
     };
-    let Slot {
+    *entry = FREE;
+    // SAFETY: the scheduler lock is held, and a slot with a bit in STOPPED has
+    // no claim.
+    let Some(CallerIdentity {
         thread, process, ..
-    } = core::mem::replace(entry, FREE);
+    }) = (unsafe { identity::at(slot) })
+    else {
+        panic!("a stopped slot has no identity");
+    };
+    // SAFETY: as above.
+    unsafe { identity::publish(slot, None) };
     STOPPED.fetch_and(!(1 << slot), Ordering::Release);
     if let Some(copy) = scheduler.ports.get_mut(slot) {
         *copy = [None; 8];
@@ -572,8 +578,8 @@ pub(crate) fn take_stopped() -> Option<StoppedThread> {
         hint.store(0, Ordering::Release);
     }
     Some(StoppedThread {
-        thread: ObjectId::from_raw(thread),
-        process: ObjectId::from_raw(process),
+        thread,
+        process,
         end,
     })
 }
@@ -639,7 +645,7 @@ pub(crate) fn current_kernel_stack() -> u64 {
 
 /// The object of the running user thread.
 pub(crate) fn current_thread() -> ObjectId {
-    ObjectId::from_raw(with_current(|slot| slot.thread).unwrap_or(0))
+    running_caller().map_or(ObjectId::from_raw(0), |caller| caller.thread)
 }
 
 /// `thread_set_pointer`: sets the thread pointer of the running thread. The next
@@ -745,8 +751,10 @@ pub(crate) fn members(threads: ThreadSet) -> [Option<Member>; USER_THREADS] {
             .slots
             .get(index)
             .filter(|_| threads.contains(index))?;
+        // SAFETY: the scheduler lock keeps this slot from being changed.
+        let caller = unsafe { identity::at(index) }?;
         Some(Member {
-            thread: ObjectId::from_raw(slot.thread),
+            thread: caller.thread,
             is_marked: slot.mark.is_some(),
         })
     })

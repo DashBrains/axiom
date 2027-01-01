@@ -56,7 +56,7 @@ struct Watch {
 static WATCH: Lock<Option<Watch>> = Lock::new(LockName::Test, None);
 
 pub(crate) fn after_call(number: u64, args: [u64; 6]) {
-    let Some(caller) = scheduler::running_process() else {
+    let Some(caller) = scheduler::running_caller().map(|caller| caller.process) else {
         return;
     };
     let (stop, observe, mapped_bytes, refuse_target_growth) = {
@@ -232,7 +232,7 @@ fn check_space_closed(caller: ObjectId, args: [u64; 6]) {
 /// The fixture's source image is in a large object for this row. A validated
 /// program segment is smaller than a group, so its ordinary maps cannot pause here.
 pub(crate) fn between_map_groups() {
-    let Some(caller) = scheduler::running_process() else {
+    let Some(caller) = scheduler::running_caller().map(|caller| caller.process) else {
         return;
     };
     let stop = {

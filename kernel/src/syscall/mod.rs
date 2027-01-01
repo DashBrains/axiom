@@ -16,7 +16,7 @@ use crate::arch::user::THREAD_SET_POINTER;
 use crate::devices::{self, entropy};
 use crate::objects::wait::{self, CallError, Pause};
 use crate::objects::{self, ObjectArena, ProcessHandles};
-use crate::scheduler::{self, Block, clock::ticks};
+use crate::scheduler::{self, Block, CallerIdentity, clock::ticks};
 use user_memory::{MAX_COPY, UserBuffer, Write, complete};
 
 mod atomic;
@@ -85,9 +85,25 @@ pub(crate) fn handle(number: u64, args: [u64; 6]) -> (u64, u64) {
 
 fn dispatch(number: u64, args: [u64; 6]) -> Result<u64, CallError> {
     let [arg0, arg1, arg2, arg3, arg4, _] = args;
-    let process = scheduler::running_process().ok_or(AxiomError::Busy)?;
+    let caller = scheduler::running_caller().ok_or(AxiomError::Busy)?;
+    #[cfg(feature = "test-smp")]
+    let ended_during_entry =
+        number == syscall::ADDRESS_SPACE_SELF && crate::tests::smp::caller_entered();
+    let process = caller.process;
     if number >= syscall::PROVISIONAL {
-        return provisional(process, number, args);
+        let result = if caller.version.has_provisional_calls() {
+            provisional(process, number, args)
+        } else {
+            Err(AxiomError::InvalidArgument.into())
+        };
+        #[cfg(feature = "test-smp")]
+        if ended_during_entry {
+            assert!(matches!(
+                result,
+                Err(CallError::Failed(AxiomError::NotFound))
+            ));
+        }
+        return result;
     }
 
     match number {
@@ -139,11 +155,6 @@ fn dispatch(number: u64, args: [u64; 6]) -> Result<u64, CallError> {
 /// The calls that only a program built for this ABI version reaches (ADR 0044).
 /// For every other program they do not exist.
 fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, CallError> {
-    let version = objects::with_objects(|arena, _| crate::process::version(arena, process))?;
-    if !version.has_provisional_calls() {
-        return Err(AxiomError::InvalidArgument.into());
-    }
-
     let [arg0, arg1, arg2, arg3, arg4, _] = args;
     match number {
         syscall::MEMORY_CREATE => memory::create(process, arg0, arg1, arg2),
@@ -221,12 +232,8 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, Ca
 /// # Errors
 ///
 /// `InvalidArgument` for a right that is unknown to the program.
-fn check_rights(
-    arena: &ObjectArena,
-    caller: ObjectId,
-    rights: Rights,
-) -> Result<abi::version::Version, AxiomError> {
-    let version = crate::process::version(arena, caller)?;
+fn check_rights(rights: Rights) -> Result<abi::version::Version, AxiomError> {
+    let version = scheduler::running_caller().ok_or(AxiomError::Busy)?.version;
     if version.has_provisional_calls() || Rights::VERSION_1.contains(rights) {
         Ok(version)
     } else {
@@ -235,12 +242,33 @@ fn check_rights(
 }
 
 /// [`check_rights`] for the rights in an array of grants.
-fn check_granted_rights(
-    caller: ObjectId,
-    rights: impl Iterator<Item = Rights>,
-) -> Result<(), AxiomError> {
-    let named = rights.fold(Rights::NONE, Rights::union);
-    objects::with_objects(|arena, _| check_rights(arena, caller, named).map(|_| ()))
+fn check_granted_rights(rights: impl Iterator<Item = Rights>) -> Result<(), AxiomError> {
+    check_rights(rights.fold(Rights::NONE, Rights::union)).map(|_| ())
+}
+
+/// The live links for this round under OBJECTS. Only test fixtures can act
+/// for a process other than the one whose thread is running.
+#[inline]
+fn caller_identity(_arena: &ObjectArena, caller: ObjectId) -> Result<CallerIdentity, AxiomError> {
+    if let Some(identity) =
+        scheduler::running_caller().filter(|identity| identity.process == caller)
+    {
+        return Ok(identity);
+    }
+
+    #[cfg(any(
+        feature = "test-futex",
+        feature = "test-msg-call",
+        feature = "test-stop"
+    ))]
+    return crate::process::caller_identity(_arena, (caller, ObjectId::from_raw(0)));
+
+    #[cfg(not(any(
+        feature = "test-futex",
+        feature = "test-msg-call",
+        feature = "test-stop"
+    )))]
+    Err(AxiomError::Busy)
 }
 
 /// A handle from a register value; one wider than 32 bits names no handle.

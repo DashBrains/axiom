@@ -23,7 +23,7 @@ use crate::memory::Pages;
 use crate::objects::address_space::{self, NewMapping, Refused, Target};
 use crate::objects::wait::{CallError, NEVER};
 use crate::objects::{self, Object, arena_error, undo_insert};
-use crate::{process, scheduler};
+use crate::scheduler;
 
 const fn space_with(rights: Rights) -> Access {
     Access::new(ObjectKind::AddressSpace, rights)
@@ -141,7 +141,7 @@ pub(super) fn info(caller: ObjectId, object: u64, pointer: u64) -> Result<u64, C
 /// neither copied nor sent.
 pub(super) fn own_space(caller: ObjectId) -> Result<u64, AxiomError> {
     with_own_handles(caller, |arena, handles| {
-        let space = process::address_space_id(arena, caller)?;
+        let space = super::caller_identity(arena, caller)?.space;
         handles.ensure(arena, 1)?;
         let handle = handles.insert(space_with(SPACE_RIGHTS), space)?;
         if let Err(error) = arena.retain(space) {

@@ -248,7 +248,7 @@ fn send_round(
         check_cycles(round.arena, peer, carried)?;
     }
     let present = round.memory.ready()?;
-    let label = sender_label(round.arena, caller)?;
+    let label = round.identity.label;
     let mut ordinary = if reply.is_none() {
         Some(Payload::allocate(payload.len())?)
     } else {
@@ -359,11 +359,6 @@ fn drop_entry(arena: &mut ObjectArena, end: ObjectId, id: u16) {
         panic!("classified reply lost its call table");
     };
     entries.remove(id);
-}
-
-/// The label of the sending process.
-pub(super) fn sender_label(arena: &ObjectArena, caller: ObjectId) -> Result<u64, AxiomError> {
-    Ok(arena.get(caller).map_err(arena_error)?.as_process()?.label)
 }
 
 /// Lets the other threads of `caller` look again after a commit that took
