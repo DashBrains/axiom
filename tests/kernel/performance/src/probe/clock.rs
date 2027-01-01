@@ -4,7 +4,7 @@ use core::arch::{asm, x86_64::__cpuid};
 
 pub(crate) struct Stamp {
     pub(crate) ticks: u64,
-    aux: u32,
+    pub(crate) aux: u32,
 }
 
 impl Stamp {
@@ -33,19 +33,26 @@ pub(crate) struct Clock {
 }
 
 impl Clock {
-    pub(crate) fn on_cpu(cpu: u32) -> Self {
+    pub(crate) fn features() -> (bool, bool, bool, bool) {
         let extended = __cpuid(0x8000_0000).eax;
-        assert!(extended >= 0x8000_0001);
-        assert_ne!(__cpuid(0x8000_0001).edx & (1 << 27), 0, "RDTSCP required");
+        let rdtscp = extended >= 0x8000_0001 && __cpuid(0x8000_0001).edx & (1 << 27) != 0;
+        let invariant = extended >= 0x8000_0007 && __cpuid(0x8000_0007).edx & (1 << 8) != 0;
         // AMD advertises LFenceAlwaysSerializing in extended leaf 0x21.
         let vendor = __cpuid(0);
         let amd = (vendor.ebx, vendor.edx, vendor.ecx) == (0x6874_7541, 0x6974_6e65, 0x444d_4163);
         let serializing_lfence =
             !amd || (extended >= 0x8000_0021 && __cpuid(0x8000_0021).eax & (1 << 2) != 0);
+        let rdpid = vendor.eax >= 7 && core::arch::x86_64::__cpuid_count(7, 0).ecx & (1 << 22) != 0;
+        (invariant, rdtscp, serializing_lfence, rdpid)
+    }
+
+    pub(crate) fn on_cpu(cpu: u32) -> Self {
+        let (_, rdtscp, serializing_lfence, rdpid) = Self::features();
+        assert!(rdtscp, "RDTSCP required");
         let clock = Self {
             serializing_lfence,
             cpu,
-            rdpid: vendor.eax >= 7 && core::arch::x86_64::__cpuid_count(7, 0).ecx & (1 << 22) != 0,
+            rdpid,
         };
         clock.check_cpu();
         clock

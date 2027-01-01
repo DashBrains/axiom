@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Boot matched Axiom and Linux guests or replay a saved smoke run.
+# Boot matched Axiom and Linux guests or replay saved performance evidence.
 set -u
 
 script=${BASH_SOURCE[0]}

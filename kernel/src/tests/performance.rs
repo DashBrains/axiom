@@ -123,7 +123,12 @@ pub(super) fn run() {
     let baseline = resources();
     let (left, right) = channel_pair();
     let spawn = |end, role| {
-        let grants = [(boot.console, Rights::WRITE), (end, ENDPOINT_RIGHTS)];
+        let console = if role == b"1 client" || role == b"4 client" {
+            Rights::READ | Rights::WRITE
+        } else {
+            Rights::WRITE
+        };
+        let grants = [(boot.console, console), (end, ENDPOINT_RIGHTS)];
         process::spawn_named_moving(
             ProgramImage::Elf(program),
             Name::new("performance").expect("probe name"),
@@ -148,6 +153,24 @@ pub(super) fn run() {
     });
 
     crate::console::println!("\nAXIOM_PERF 2 boot axiom {cpus}");
+    let clock_probe = (program, boot.console);
+    let exit = run_clock(clock_probe, b'b', CpuIndex::BOOT);
+    let clock_mode = exit == UserReturn::Exited(42);
+    assert!(
+        clock_mode || exit == UserReturn::Exited(0),
+        "clock setup: {exit:?}"
+    );
+    if clock_mode {
+        ACTIVE_CPUS.store((1 << cpus) - 1, Ordering::Release);
+        for cpu in 0..cpus {
+            let phase = b'0' + u8::try_from(cpu).expect("stamp cost CPU");
+            assert_eq!(
+                run_clock(clock_probe, phase, super::smp_fixture::cpu(cpu)),
+                UserReturn::Exited(0)
+            );
+        }
+        ACTIVE_CPUS.store(1, Ordering::Release);
+    }
     process::start(server).expect("start echo server");
     process::start(client).expect("start performance client");
     // The host ends the boot after 120 seconds.
@@ -170,6 +193,7 @@ pub(super) fn run() {
     );
     if cpus == 1 {
         crate::console::println!("AXIOM_PERF case forwarded-getuid");
+        await_case_start();
         super::linux_probe::run_performance();
         let answers = UID_ANSWERS.load(Ordering::Relaxed);
         assert_eq!(answers, 4_609, "service getuid answers");
@@ -187,8 +211,49 @@ pub(super) fn run() {
             );
         }
     }
+    if clock_mode {
+        assert_eq!(
+            run_clock(clock_probe, b'a', CpuIndex::BOOT),
+            UserReturn::Exited(0)
+        );
+        assert_eq!(resources(), baseline, "clock probe resource settlement");
+    }
     crate::console::println!("AXIOM_PERF end\nrebooting");
     arch::reboot();
+}
+
+fn await_case_start() {
+    let deadline = scheduler::clock::ticks() + 10_000;
+    for expected in b"g\n" {
+        loop {
+            if let Some(byte) = crate::console::try_read_byte() {
+                assert_eq!(byte, *expected, "case start command");
+                break;
+            }
+            assert!(scheduler::clock::ticks() < deadline, "case start timeout");
+            scheduler::kernel_wait(|| {
+                crate::console::input_available() || scheduler::clock::ticks() >= deadline
+            });
+        }
+    }
+}
+
+fn run_clock((program, console): (&[u8], Handle), phase: u8, cpu: CpuIndex) -> UserReturn {
+    let process = process::spawn_named(
+        ProgramImage::Elf(program),
+        Name::new("performance-clock").expect("clock probe name"),
+        (&[(console, Rights::READ | Rights::WRITE)], &[b't', phase]),
+    )
+    .expect("start clock probe");
+    let placement = Placement::new(
+        process::thread_slot(process).expect("clock probe thread"),
+        cpu,
+    );
+    process::start(process).expect("start clock probe");
+    let result = wait(process, 20);
+    drop(placement);
+    objects::close_kernel_handle(process).expect("close clock probe");
+    result
 }
 
 fn channel_pair() -> (Handle, Handle) {
@@ -222,8 +287,13 @@ fn run_mixed(program: &[u8], console: Handle, pairs: usize) {
         }
         let (client, server) = channel_pair();
         let spawn = |end, role| {
+            let console_rights = if cpu == 0 && role == b'c' {
+                Rights::READ | Rights::WRITE
+            } else {
+                Rights::WRITE
+            };
             let grants = [
-                (console, Rights::WRITE),
+                (console, console_rights),
                 (end, ENDPOINT_RIGHTS),
                 (control, Rights::READ | Rights::WRITE),
             ];

@@ -1929,6 +1929,8 @@ message round trip, same-CPU thread handovers, private-word wakes,
 shared memory, maps and unmaps, recoverable write faults, raw Linux
 `getuid`, and concurrent RPCs mixed with handle and mapping operations.
 Axiom runs `getuid` through its Linux service.
+The KVM runner checks host scheduling, clock stability and paired stop
+budgets. The laptop measurements are still pending.
 
 The same rule applies to the kernel ABI. Nothing is frozen that has not run
 first.

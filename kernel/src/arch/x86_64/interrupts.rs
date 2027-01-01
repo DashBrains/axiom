@@ -432,7 +432,11 @@ fn count_tick() {
 pub(super) extern "sysv64" fn serial(_frame: &mut Frame) {
     let _handler = synchronization::enter_handler();
     uart::receive_interrupt();
+    // The performance harness receives serial commands only on the boot CPU.
+    #[cfg(not(feature = "test-performance"))]
     wake_for_device();
+    #[cfg(feature = "test-performance")]
+    task::wake();
     local().acknowledge();
 
     #[cfg(feature = "test-smp-lock")]

@@ -42,7 +42,7 @@ fn lowest_free(fd: usize) -> usize {
     free
 }
 
-pub(super) fn run(output: &mut Serial<impl FnMut(&[u8]) -> fmt::Result>, pairs: usize) {
+pub(super) fn run(output: &mut Serial<'_, impl FnMut(&[u8]) -> fmt::Result>, pairs: usize) {
     let flags = MAP_FLAGS | 0x20 | 0x8000; // MAP_ANONYMOUS | MAP_POPULATE
     assert_eq!(
         linux(MMAP, [CONTROL, PAGE, READ_WRITE, flags, usize::MAX, 0]),

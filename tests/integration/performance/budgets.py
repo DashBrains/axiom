@@ -1,21 +1,47 @@
 """Evaluate the stop budgets from paired, clock-converted summaries."""
 
+from fractions import Fraction
+from math import isfinite
+
 from protocol import GUESTS, P99_MIN_SAMPLES, Pair, cases_for
+
+MIN_OVERLAP = 244
+
+
+def positive_duration(value):
+    return (type(value) in (int, Fraction) or (type(value) is float and isfinite(value))) and value > 0
 
 
 def evaluate_pair(summaries, cpus, *, host_valid):
     """Take percentiles in nanoseconds. Host qualification supplies host_valid."""
+    if type(host_valid) is not bool or not isinstance(summaries, dict):
+        return Pair.WORKLOAD_ERROR
+    invalid = not host_valid
     for guest in GUESTS:
-        data = summaries.get(guest, {})
+        data = summaries.get(guest)
+        if not isinstance(data, dict):
+            return Pair.WORKLOAD_ERROR
         for case in cases_for(guest, cpus):
             for series in case.series:
-                row = data.get(f"{series.name}/{series.cpu}", {})
-                if row.get("count") != series.count or not 0 < row.get("p50", 0) <= row.get("p99", 0):
+                row = data.get(f"{series.name}/{series.cpu}")
+                if not isinstance(row, dict) or type(row.get("count")) is not int or row["count"] != series.count:
                     return Pair.WORKLOAD_ERROR
+                median, tail = row.get("p50"), row.get("p99")
+                if not positive_duration(median) or not positive_duration(tail) or median > tail:
+                    return Pair.WORKLOAD_ERROR
+        wake = data[f"futex-wake-{cpus}/0"].get("invalid")
+        if type(wake) is not bool:
+            return Pair.WORKLOAD_ERROR
+        invalid |= cpus == 1 and wake
+        if cpus == 4:
+            overlap = data["lock-contention-4p-4/0"].get("overlap_blocks")
+            if type(overlap) is not int or not 1 <= overlap <= 256:
+                return Pair.WORKLOAD_ERROR
+            invalid |= overlap < MIN_OVERLAP
 
-    axiom, linux = (summaries[guest] for guest in ("axiom", "linux"))
-    if not host_valid or any(data[f"futex-wake-{cpus}/0"]["invalid"] for data in (axiom, linux)):
+    if invalid:
         return Pair.INVALID
+    axiom, linux = (summaries[guest] for guest in ("axiom", "linux"))
 
     def capped(key, median, tail):
         row = axiom[key]
