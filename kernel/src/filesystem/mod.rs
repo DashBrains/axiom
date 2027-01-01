@@ -99,7 +99,8 @@ pub(crate) fn init() -> Result<(), AxiomError> {
         if fs.is_some() {
             return Err(AxiomError::Busy);
         }
-        *fs = Some(Mounted::new(RamFs::new(LIMITS)?, DISK_OPEN));
+        let ram = RamFs::with_provision(LIMITS, crate::memory::heap::provision_room)?;
+        *fs = Some(Mounted::new(ram, DISK_OPEN));
         Ok(())
     })
 }

@@ -18,7 +18,7 @@ use linked_list_allocator::{Heap, hole::HoleList};
 
 use super::frame::{FRAME_BYTES, FRAME_RESERVE, FRAME_SIZE, Frame, FrameAllocator};
 use super::{MemoryError, to_usize};
-use crate::arch::paging::{KERNEL_MANAGED_START, KernelPage, KernelPageTable};
+use crate::arch::paging::{KERNEL_MANAGED_START, KernelPage, KernelPageTable, LEAF_TABLE_BYTES};
 use crate::synchronization::{Lock, LockName};
 use abi::AxiomError;
 
@@ -29,8 +29,11 @@ pub(crate) const HEAP_START: u64 = KERNEL_MANAGED_START;
 /// Initial backing, including the RAM filesystem's 2 MiB allowance.
 pub(crate) const BOOT_HEAP_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const EXTENT_PAGES: usize = 64;
-pub(super) const EXTENT_BYTES: usize = EXTENT_PAGES * FRAME_BYTES;
+pub(crate) const EXTENT_BYTES: usize = EXTENT_PAGES * FRAME_BYTES;
 const MAX_HEAP_BYTES: usize = 32 * 1024 * 1024;
+
+/// A fallible allocation with a priced footprint and no effects on refusal.
+pub(crate) type Provision<'a> = dyn FnMut(usize, &mut dyn FnMut() -> bool) -> bool + 'a;
 
 /// The root's physical heap backing. Logical object charges price allocations
 /// inside this range; they do not add another physical frame charge.
@@ -74,13 +77,13 @@ pub(super) fn init(
 ) -> Result<Backing, MemoryError> {
     let limit = (to_usize(frames.usable_frames() / 8) / EXTENT_PAGES * EXTENT_BYTES)
         .clamp(BOOT_HEAP_BYTES, MAX_HEAP_BYTES);
-    for offset in (BOOT_HEAP_BYTES..limit).step_by(EXTENT_BYTES) {
+    for offset in (BOOT_HEAP_BYTES..limit).step_by(LEAF_TABLE_BYTES) {
         page_table.prepare_kernel_data(HEAP_START + offset as u64, frames)?;
     }
     page_table.prepare_kernel_data(super::dma::DMA_BASE, frames)?;
 
     for page in 0..BOOT_HEAP_BYTES as u64 / FRAME_SIZE {
-        let frame = frames.allocate_kernel().ok_or(MemoryError::OutOfFrames)?;
+        let frame = frames.allocate().ok_or(MemoryError::OutOfFrames)?;
         let virt = HEAP_START + page * FRAME_SIZE;
         page_table.map_data_page(KernelPage { virt, frame }, frames)?;
     }
@@ -168,22 +171,83 @@ impl Backing {
 /// Acquires backing at the requesting allocation site. The closure may be
 /// retried and must leave its input unchanged on allocation failure.
 #[inline]
-pub(crate) fn provision<T, E>(mut allocate: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+pub(crate) fn provision<T, E>(
+    bytes: usize,
+    mut allocate: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
     match allocate() {
         Ok(value) => Ok(value),
-        Err(error) => provision_slow(allocate, error),
+        Err(error) => provision_slow(bytes, allocate, error),
     }
 }
 
 #[cold]
-fn provision_slow<T, E>(mut allocate: impl FnMut() -> Result<T, E>, mut error: E) -> Result<T, E> {
-    while super::grow_heap().is_ok() {
+fn provision_slow<T, E>(
+    bytes: usize,
+    mut allocate: impl FnMut() -> Result<T, E>,
+    error: E,
+) -> Result<T, E> {
+    let mut retry = Retry::new(bytes);
+    // Growth may have finished just before the first capacity snapshot.
+    if let Ok(value) = allocate() {
+        return Ok(value);
+    }
+    let mut error = error;
+    while super::retry_heap(&mut retry) {
         match allocate() {
             Ok(value) => return Ok(value),
             Err(next) => error = next,
         }
     }
     Err(error)
+}
+
+pub(crate) fn provision_room(bytes: usize, allocate: &mut dyn FnMut() -> bool) -> bool {
+    provision(bytes, || allocate().then_some(()).ok_or(())).is_ok()
+}
+
+/// At most the request's own extents, plus one retry per possible peer.
+pub(super) struct Retry {
+    bytes: usize,
+    observed: usize,
+    remaining: usize,
+}
+
+impl Retry {
+    pub(super) fn new(bytes: usize) -> Self {
+        let bytes = byte_allocation_size(bytes).unwrap_or(usize::MAX);
+        let observed = usage().0;
+        let remaining = bytes.div_ceil(EXTENT_BYTES) + cpu_state::MAX_CPUS - 1;
+        Self {
+            bytes,
+            observed,
+            remaining,
+        }
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        backing: &mut Backing,
+        page_table: &mut KernelPageTable,
+        frames: &mut FrameAllocator,
+    ) -> bool {
+        let Some(remaining) = self.remaining.checked_sub(1) else {
+            return false;
+        };
+        if self.bytes > backing.limit.saturating_sub(usage().1) {
+            return false;
+        }
+        self.remaining = remaining;
+        if self.observed != backing.bytes {
+            self.observed = backing.bytes;
+            return true;
+        }
+        if backing.grow(page_table, frames).is_err() {
+            return false;
+        }
+        self.observed = backing.bytes;
+        true
+    }
 }
 
 /// Heap capacity and bytes in use.
@@ -223,7 +287,7 @@ pub(crate) fn allocate_bytes(capacity: usize) -> Result<Vec<u8>, AxiomError> {
 #[inline]
 fn allocate_layout(layout: Layout) -> Result<NonNull<u8>, AxiomError> {
     assert_ne!(layout.size(), 0, "the allocation layout must be nonempty");
-    provision(|| {
+    provision(layout.size(), || {
         // SAFETY: the layout has nonzero size.
         NonNull::new(unsafe { alloc(layout) }).ok_or(AxiomError::OutOfMemory)
     })

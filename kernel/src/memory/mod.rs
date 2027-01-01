@@ -367,9 +367,17 @@ pub(crate) fn stats() -> Result<MemoryStats, MemoryError> {
     })
 }
 
-pub(crate) fn grow_heap() -> Result<(), MemoryError> {
+fn retry_heap(retry: &mut heap::Retry) -> bool {
     #[cfg(feature = "test-limits")]
     crate::tests::limits::at_heap_growth();
+    let mut memory = MEMORY.lock();
+    memory.as_mut().is_some_and(|memory| {
+        retry.advance(&mut memory.heap, &mut memory.page_table, &mut memory.frames)
+    })
+}
+
+#[cfg(feature = "test-smp-unmap")]
+pub(crate) fn grow_heap() -> Result<(), MemoryError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
     memory.heap.grow(&mut memory.page_table, &mut memory.frames)
@@ -771,7 +779,7 @@ fn with_user_range<R>(
 /// table. If `mark` succeeds, installs every table under the same memory lock.
 pub(crate) fn prepare_user_range<E: From<MemoryError>>(
     range: UserRange,
-    mark: impl FnOnce(u64, &mut dyn FnMut() -> bool) -> Result<(), E>,
+    mark: impl FnOnce(u64, &mut heap::Provision<'_>) -> Result<(), E>,
 ) -> Result<(), E> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
@@ -789,13 +797,17 @@ pub(crate) fn prepare_user_range<E: From<MemoryError>>(
         .map_err(MemoryError::from)?;
     // A range record can need heap space in this hold. Provisioning keeps
     // FRAME_RESERVE intact, which covers all possible pending table frames.
-    let mut grew = false;
-    mark(needed, &mut || {
-        !core::mem::replace(&mut grew, true)
-            && memory
-                .heap
-                .grow(&mut memory.page_table, &mut memory.frames)
-                .is_ok()
+    mark(needed, &mut |bytes, allocate| {
+        if allocate() {
+            return true;
+        }
+        let mut retry = heap::Retry::new(bytes);
+        while retry.advance(&mut memory.heap, &mut memory.page_table, &mut memory.frames) {
+            if allocate() {
+                return true;
+            }
+        }
+        false
     })?;
 
     let added = memory

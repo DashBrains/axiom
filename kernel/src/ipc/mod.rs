@@ -210,14 +210,18 @@ enum Messages {
 impl Messages {
     fn new(limits: Option<Limits>, rights: Rights) -> Result<Self, AxiomError> {
         let Some(limits) = limits else {
-            return crate::memory::heap::provision(|| MessageQueue::new(QUEUE_MESSAGES))
-                .map(Self::Legacy)
-                .map_err(|_| AxiomError::OutOfMemory);
+            return crate::memory::heap::provision(QUEUE_MESSAGES * size_of::<Message>(), || {
+                MessageQueue::new(QUEUE_MESSAGES)
+            })
+            .map(Self::Legacy)
+            .map_err(|_| AxiomError::OutOfMemory);
         };
 
         let mut queue = VecDeque::new();
-        crate::memory::heap::provision(|| queue.try_reserve_exact(QUEUE_MESSAGES))
-            .map_err(|_| AxiomError::OutOfMemory)?;
+        crate::memory::heap::provision(QUEUE_MESSAGES * size_of::<NativeMessage>(), || {
+            queue.try_reserve_exact(QUEUE_MESSAGES)
+        })
+        .map_err(|_| AxiomError::OutOfMemory)?;
         Ok(Self::Native(NativeEnd {
             limits,
             reader: rights.contains(Rights::READ),

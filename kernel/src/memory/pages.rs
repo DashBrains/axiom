@@ -72,8 +72,10 @@ impl Pages {
             count,
             charge: reservation.map(PageCharge::Draft),
         };
-        super::heap::provision(|| pages.frames.try_reserve_exact(to_usize(count)))
-            .map_err(|_| MemoryError::OutOfHeap)?;
+        super::heap::provision(to_usize(count) * size_of::<Frame>(), || {
+            pages.frames.try_reserve_exact(to_usize(count))
+        })
+        .map_err(|_| MemoryError::OutOfHeap)?;
         Ok(pages)
     }
 
