@@ -271,6 +271,7 @@ pub(crate) fn spawn_with_args(
 
 /// `spawn`, with argument bytes and a kernel-chosen name (test kernels).
 #[cfg(any(
+    feature = "test-performance",
     feature = "test-tickets",
     feature = "test-tickets-negative",
     feature = "test-tickets-stop"

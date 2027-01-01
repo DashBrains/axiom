@@ -36,6 +36,7 @@ const PACKET_LEN: isize = BYTES.cast_signed();
 const ENOSYS: isize = -38;
 const EPIPE: isize = -32;
 const EBADF: isize = -9;
+const READ: usize = 0;
 const WRITE: usize = 1;
 const CLOSE: usize = 3;
 const IOCTL: usize = 16;
@@ -72,7 +73,8 @@ extern "C" fn main(stack: *const usize) -> ! {
     let Some(samples) = TICKS.take() else {
         panic!("sample storage already in use");
     };
-    let mut output = Serial(write);
+    let mut reader = read_byte;
+    let mut output = Serial(write, &mut reader);
     if cpus == b'u' {
         assert!(forwarded_uid(&mut output, &Clock::on_cpu(0), samples).is_ok());
         exit(37);
@@ -80,8 +82,18 @@ extern "C" fn main(stack: *const usize) -> ! {
     // The echo server inherits CPU 0 across fork.
     pin(0);
     let online = u32::from(cpus - b'0');
-    let clock = Clock::on_cpu(pair_cpu(cpus - b'0'));
     assert!(writeln!(output, "AXIOM_PERF 2 boot linux {}", char::from(cpus)).is_ok());
+    let mode = output.command();
+    assert!(matches!(mode, (b'c' | b's', b'\n')), "clock mode");
+    if mode.0 == b'c' {
+        assert!(output.calibrate("before").is_ok());
+        for cpu in 0..online {
+            pin(cpu as usize);
+            assert!(output.stamp_cost(cpu, samples).is_ok());
+        }
+        pin(0);
+    }
+    let clock = Clock::on_cpu(pair_cpu(cpus - b'0'));
     assert!(output.case_start(EMPTY).is_ok());
     drain();
     record(WARM_UP, samples, |_| timed_empty(&clock));
@@ -168,13 +180,16 @@ extern "C" fn main(stack: *const usize) -> ! {
             mixed::run(&mut output, pairs);
         }
     }
+    if mode.0 == b'c' {
+        assert!(output.calibrate("after").is_ok());
+    }
     assert!(writeln!(output, "AXIOM_PERF end").is_ok());
     exit(0)
 }
 
 #[inline(never)]
 fn forwarded_uid(
-    output: &mut Serial<impl FnMut(&[u8]) -> fmt::Result>,
+    output: &mut Serial<'_, impl FnMut(&[u8]) -> fmt::Result>,
     clock: &Clock,
     samples: &mut [u64],
 ) -> fmt::Result {
@@ -324,6 +339,16 @@ fn close(fd: usize) {
 fn drain() {
     // TCSBRK with a nonzero argument waits for pending tty output.
     assert_eq!(linux(IOCTL, [1, TCSBRK, 1, 0, 0, 0]), 0, "serial drain");
+}
+
+fn read_byte() -> u8 {
+    let mut byte = 0u8;
+    assert_eq!(
+        linux(READ, [0, mut_ptr(&mut byte), 1, 0, 0, 0]),
+        1,
+        "serial input"
+    );
+    byte
 }
 
 fn ptr<T>(value: &T) -> usize {

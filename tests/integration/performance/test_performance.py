@@ -11,7 +11,7 @@ from protocol import (
     Result, Series,
     cases_for, gate_decision, p99_budget_met, parse, summarize, topology_decision,
 )
-from run import SUITE_VERSION, invalid_pairs, replay
+from run import SUITE_VERSION, invalid_pairs, replay, save_manifest
 from runner import Serial, boot, command_output, qemu_args, serial_name, smoke_summary
 
 PASS, MISS, INVALID, ERROR = Pair.PASS, Pair.MISS, Pair.INVALID, Pair.WORKLOAD_ERROR
@@ -193,6 +193,7 @@ class BudgetTest(unittest.TestCase):
         return {guest: {
             f"{series.name}/{series.cpu}": {
                 "count": series.count, "p50": 1_000, "p99": 1_000, "invalid": False,
+                "overlap_blocks": 256,
             }
             for case in cases_for(guest, cpus) for series in case.series
         } for guest in GUESTS}
@@ -248,9 +249,41 @@ class BudgetTest(unittest.TestCase):
         self.assertEqual(evaluate_pair(data, 4, host_valid=True), PASS)
         self.assertEqual(evaluate_pair(data, 4, host_valid=False), INVALID)
         data["linux"]["futex-wake-4/0"]["invalid"] = True
-        self.assertEqual(evaluate_pair(data, 4, host_valid=True), INVALID)
+        self.assertEqual(evaluate_pair(data, 4, host_valid=True), PASS)
         del data["axiom"]["lock-contention-4p-4/0"]
         self.assertEqual(evaluate_pair(data, 4, host_valid=True), ERROR)
+
+
+    def test_budget_input_validation_and_published_values(self):
+        for cpus in SHAPES:
+            data = self.summary(cpus)
+            data["axiom"][f"empty-call-{cpus}/0"].update(p50=100_000, p99=100_000)
+            if cpus == 4:
+                data["axiom"]["shared-memory-4/1"]["p99"] = 10**9
+            self.assertEqual(evaluate_pair(data, cpus, host_valid=True), PASS)
+            wake = data["axiom"][f"futex-wake-{cpus}/0"]
+            wake["invalid"] = True
+            self.assertEqual(evaluate_pair(data, cpus, host_valid=True), INVALID if cpus == 1 else PASS)
+            for value in (1, None, "false"):
+                wake["invalid"] = value
+                self.assertEqual(evaluate_pair(data, cpus, host_valid=True), ERROR)
+            del wake["invalid"]
+            self.assertEqual(evaluate_pair(data, cpus, host_valid=True), ERROR)
+        for field, value in (("count", 4095), ("count", 4096.0), ("p50", 0),
+                             ("p50", 1001), ("p50", True), ("p99", float("inf"))):
+            with self.subTest(field=field, value=value):
+                data = self.summary(1)
+                data["linux"]["empty-call-1/0"][field] = value
+                self.assertEqual(evaluate_pair(data, 1, host_valid=True), ERROR)
+        del data["linux"]["empty-call-1/0"]
+        self.assertEqual(evaluate_pair(data, 1, host_valid=True), ERROR)
+
+    def test_four_pair_overlap_boundary_in_both_guests(self):
+        for guest in GUESTS:
+            for overlap, outcome in ((244, PASS), (243, INVALID), (0, ERROR), (257, ERROR)):
+                data = self.summary(4)
+                data[guest]["lock-contention-4p-4/0"]["overlap_blocks"] = overlap
+                self.assertEqual(evaluate_pair(data, 4, host_valid=True), outcome)
 
 
 class DecisionTest(unittest.TestCase):
@@ -326,6 +359,7 @@ class HarnessTest(unittest.TestCase):
             self.assertEqual(replay(run), manifest["pairs"])
             path = run / serial_name("linux", 4)
             path.write_bytes(path.read_bytes().replace(b"sample 2048 2049", b"sample 2048 1"))
+            save_manifest(run, manifest)
             with self.assertRaisesRegex(ProtocolError, "summary differs"):
                 replay(run)
 
@@ -340,7 +374,7 @@ class HarnessTest(unittest.TestCase):
                     replay(run)
             manifest["pairs"] = json.loads(json.dumps(manifest["pairs"]))
             manifest["pairs"]["1"]["linux"]["empty-call-1/0"]["count"] = 4096.0
-            path.write_text(json.dumps(manifest))
+            save_manifest(run, manifest)
             with self.assertRaisesRegex(ProtocolError, "paired summary differs"):
                 replay(run)
             path.write_text('{"status":0,' + json.dumps(manifest)[1:])
@@ -551,7 +585,7 @@ def saved_run(run, *, zeros=0):
                                       "summary": summaries[guest]})
     if invalid_pairs(manifest["pairs"]):
         manifest["status"] = int(Result.UNQUALIFIED)
-    (run / "manifest.json").write_text(json.dumps(manifest))
+    save_manifest(run, manifest)
     return manifest
 
 

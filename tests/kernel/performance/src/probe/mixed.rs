@@ -171,7 +171,7 @@ impl Control {
 
     pub(crate) fn report(
         &self,
-        output: &mut super::Serial<impl FnMut(&[u8]) -> core::fmt::Result>,
+        output: &mut super::Serial<'_, impl FnMut(&[u8]) -> core::fmt::Result>,
         Report {
             pairs,
             samples,

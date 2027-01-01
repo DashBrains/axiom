@@ -32,7 +32,7 @@ struct Pager {
 }
 
 pub(super) fn run(
-    output: &mut Serial<impl FnMut(&[u8]) -> fmt::Result>,
+    output: &mut Serial<'_, impl FnMut(&[u8]) -> fmt::Result>,
     clock: &Clock,
     samples: &mut [u64],
 ) -> fmt::Result {

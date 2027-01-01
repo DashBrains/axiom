@@ -33,6 +33,9 @@ class CommandTest(unittest.TestCase):
         bad = subprocess.run((sys.executable, "-B", ENTRY), cwd=ROOT,
                              capture_output=True, text=True, timeout=3)
         self.assert_harness_failure(bad, "one of the arguments")
+        bad = subprocess.run((sys.executable, "-B", ENTRY, "--gate", "--kvm"), cwd=ROOT,
+                             capture_output=True, text=True, timeout=3)
+        self.assert_harness_failure(bad, "--kvm requires --smoke")
         env = {**os.environ, "PYTHONHOME": "/missing-python-home"}
         bad = subprocess.run(("/bin/bash", LAUNCHER, "--invalid"), cwd=ROOT, env=env,
                              capture_output=True, text=True, timeout=3)
@@ -71,6 +74,7 @@ runpy.run_path(sys.argv.pop(1), run_name="__main__")
             for path in (
                 LAUNCHER, "tools/qemu-env.sh", "tools/programs.sh",
                 ENTRY, str(Path(ENTRY).with_name("protocol.py")), str(Path(ENTRY).with_name("runner.py")),
+                *(str(Path(ENTRY).with_name(name)) for name in ("budgets.py", "gate.py", "host.py")),
                 "tests/compatibility/linux/alpine.py", "tests/compatibility/linux/fixture.py",
                 "tests/compatibility/linux/processes.py",
             ):
@@ -118,6 +122,10 @@ time.sleep(30)
                         tool.send_signal(signum)
                         tool.communicate(timeout=3)
                         self.assertEqual(tool.returncode, 128 + signum)
+                        saved = max((scratch / "target/performance").iterdir(), key=lambda path: path.stat().st_mtime)
+                        replay = subprocess.run(("/bin/bash", LAUNCHER, "--replay", str(saved)), cwd=scratch,
+                                                env=env, capture_output=True, timeout=3)
+                        self.assertEqual(replay.returncode, 128 + signum, replay.stderr)
                         with self.assertRaises(ProcessLookupError):
                             os.kill(child, 0)
                         ready.unlink()

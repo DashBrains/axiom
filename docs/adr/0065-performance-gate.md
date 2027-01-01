@@ -24,7 +24,8 @@ Guest timestamps resolve individual operations and tails. Measuring batches
 from the host would simplify guest clock use but charge for device exits,
 host scheduling and wakeups at each boundary. Batch averages would also hide
 individual stalls. Keep host-side measurement for following up a doubtful
-result. The runner offers `--smoke` under TCG and `--gate` under KVM.
+result. The runner offers `--smoke` under TCG, `--smoke --kvm` for functional
+KVM boots, and `--gate` for qualification under KVM.
 
 ## Guests and clock
 
@@ -44,7 +45,10 @@ transparent huge pages in Linux. Keep Linux's default mitigations.
 Plug in the laptop and keep its power profile fixed. Pin the vCPU threads to
 distinct physical cores on the same package and keep the same CPU 0 in both
 profiles. Identify them by QEMU 8.2.2's `CPU N/KVM` thread names and refuse
-missing or duplicate IDs. Pin guest roles with the Axiom test placement
+missing or duplicate IDs. Prefer four cores sharing an L3 cache. Start QEMU
+and run its helper threads and the runner on CPUs outside the selected cores
+and their SMT siblings. If no spare CPU is available, share the last selected
+CPU with housekeeping and record that placement. Pin guest roles with the Axiom test placement
 fixture and Linux `sched_setaffinity`. In each boot, read host vCPU
 `schedstat` before and after each case. Require the host's scheduler
 statistics to be enabled. If needed, enable `kernel.sched_schedstats=1` when
@@ -66,10 +70,13 @@ sequence in both guests. Take both stamps on one vCPU and verify the CPU
 tag via AUX, with test-only AUX setup on Axiom. Before and after the work,
 bracket a vCPU 0 TSC interval of at least one second with two serial
 commands timed by host `CLOCK_MONOTONIC_RAW`. For each stamp, the host send
-and reply times bound its time. Convert with the midpoint of the resulting
+and reply times bound its time. The launcher waits at least four seconds on
+the raw clock and dates the first byte of each matched reply. Convert with the midpoint of the resulting
 rate bounds. Require a frequency bracket width at most 0.25% of the midpoint
 and agreement within 0.5% before and after each boot and between the paired
-boots. On every active vCPU measure 4,096 adjacent stamp pairs. Require p50
+boot rates. Compare each pair of rates relative to their mean. Use the mean
+of the initial and final rate midpoints as the boot rate and evaluate the
+budgets with exact durations. On every active vCPU measure 4,096 adjacent stamp pairs. Require p50
 at most 200 ns and p99 at most 500 ns. Publish the stamp cost without
 subtracting it. TSC measures elapsed time, including descheduling. KVM can
 offset, scale or intercept reads. The checks bound clock uncertainty and
@@ -142,8 +149,8 @@ marker counts as not run. The untagged samples are the cost of a wake
 alone. The host reports a count and median for each tag,
 and uses the combined median for the budget. Attempt and acknowledgement
 counts include warm-up and the untimed final generation. Both guests
-finish and report their data when the zero-wake rate exceeds 1%. The
-host then marks the pair invalid.
+finish and report their data when the zero-wake rate exceeds 1%. The host
+then marks a one-vCPU pair invalid. The four-vCPU wake series is diagnostic.
 
 Both cases end with one untimed exchange, and all switch pairs finish
 sampling before any pair tears down. Setup, output and sample stores
@@ -252,8 +259,10 @@ Linux fork can share immutable executable pages. Axiom loads private
 copies. Clients alone map the shared control page. CPU 0 stamps around
 release of each block and collection of every completion. A block shows
 overlap when every client receives its first reply before any client starts
-its last RPC. The host requires overlap in a measured four-pair block and
-checks 17,408 RPCs and 1,088 memory cycles per client, including warm-up.
+its last RPC. Smoke requires overlap in at least one measured four-pair
+block. A gate pair requires 244 of 256 overlapping blocks per guest. Zero
+overlaps fails the workload. The host also checks 17,408 RPCs and 1,088
+memory cycles per client, including warm-up.
 
 Each memory cycle duplicates and closes the duplicate before it maps
 and unmaps the retained page at a fixed address. Linux uses `dup` and a
@@ -390,7 +399,12 @@ serializing LFENCE. The vCPU 0 calibration replies have the form
 `AXIOM_PERF stamp PHASE INDEX TSC AUX`. `PHASE` is `before` or `after`
 the cases, `INDEX` is `0` or `1`, and `AUX` is an unsigned 32-bit tag.
 Host send and receive times bound these guest replies. Stamp costs use an
-ordinary series on each CPU.
+ordinary `stamp-cost` series on each CPU between the initial stamps and first
+case. A guest reads a line with `s` to start ordinary smoke or `c` to start
+the clock protocol. Calibration commands are `0` and `1`, each on its own
+line. `AXIOM_PERF ready after` announces the second calibration. Each case
+waits for `g` before starting. The host reads scheduler counters before
+sending it and again when it receives the case-end marker.
 
 `AXIOM_PERF end` closes the boot. The parser checks the expected cases,
 series, counters and clock records in order. The smoke runner and replay
@@ -404,11 +418,12 @@ it. CPU tag checks use the existing RDTSCP fallback.
 
 Run `tools/bench-performance.sh --smoke` with Python 3.10 or newer, QEMU,
 OVMF and `bsdtar`. Use `tools/bench-performance.sh --replay RUN` to recompute
-the summaries from the four saved serial logs. Exit codes are `0` for a
+the summaries and decision from the saved serial logs and host evidence.
+Exit codes are `0` for a
 pass, `1` for a budget miss, `3` for an invalid smoke pair or an
 unqualified or unavailable gate, and `4` for a harness or workload failure. The smoke manifest leaves affinity
-and host controls empty. The gate returns `3` until KVM qualification
-and paired execution are present.
+and host controls empty. An interrupted run saves partial evidence and exits
+`130` for SIGINT or `143` for SIGTERM.
 
 GitHub announced KVM-backed Android testing on standard x64 hosted Linux
 runners. Expect `/dev/kvm` on those runners and check access in a job that

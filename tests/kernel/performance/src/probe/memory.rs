@@ -150,7 +150,7 @@ fn read_words() -> u64 {
 }
 
 pub(crate) fn run<P: Words, M: Memory>(
-    output: &mut Serial<impl FnMut(&[u8]) -> fmt::Result>,
+    output: &mut Serial<'_, impl FnMut(&[u8]) -> fmt::Result>,
     cpus: u32,
 ) -> fmt::Result {
     let clock = Clock::on_cpu(0);
@@ -162,7 +162,7 @@ pub(crate) fn run<P: Words, M: Memory>(
 }
 
 fn shared<P: Words, M: Memory>(
-    output: &mut Serial<impl FnMut(&[u8]) -> fmt::Result>,
+    output: &mut Serial<'_, impl FnMut(&[u8]) -> fmt::Result>,
     clock: &Clock,
 ) -> fmt::Result {
     let memory = M::create(BYTES);
@@ -213,7 +213,7 @@ fn shared<P: Words, M: Memory>(
 }
 
 fn maps<P: Words, M: Memory>(
-    output: &mut Serial<impl FnMut(&[u8]) -> fmt::Result>,
+    output: &mut Serial<'_, impl FnMut(&[u8]) -> fmt::Result>,
     clock: &Clock,
 ) -> fmt::Result {
     type MapTicks = [[u64; SAMPLES]; 4];

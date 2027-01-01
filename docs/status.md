@@ -51,6 +51,24 @@ The heap can refuse growth before the cap. The last-close dependency
 walk follows a chain of processes. Bounded detached release work
 is unstarted.
 
+## M44 step 7a. KVM performance gate
+
+Complete. The performance guest probes share the case acknowledgement and
+clock routines. The host runner uses four-second raw-clock brackets, exact
+budget arithmetic, L3-aware CPU selection and active-vCPU interference checks.
+It records power, placement and checksums for replay. The KVM workflow rejects
+conflicting smoke inputs. The guide and gate decision record the setup and rules.
+
+`python3 -B -m unittest discover -s tests/integration/performance` passed 56.
+`cargo clippy --release -p kernel -p user-performance --features kernel/test-performance -- -D warnings`
+and `/bin/bash tools/ci.sh checks` passed. With port 50371, Bash 3.2 smoke and
+replay passed on QEMU 11.1.2 TCG. Gate refusal on macOS returned 3. Both earlier
+hosted KVM smoke folders replayed. The revised smoke passed under KVM on a
+GitHub machine (nested Xeon 6975P-C) with clock brackets 0.02% to 0.06% wide.
+That run has no verdict. In it four pairs made 0.68 times the calls of one
+pair, so the contention budget is expected to fail until the kernel's objects
+lock changes. The laptop gate has not run. The change adds no dependency.
+
 ## M44 step 6. Mixed load and CI
 
 Complete. Separate client and server processes share a CPU within each pair.

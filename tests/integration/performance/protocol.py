@@ -30,6 +30,7 @@ class Case:
     name: str
     series: tuple[Series, ...]
     counters: tuple[tuple[str, int], ...] = ()
+    active_cpus: tuple[int, ...] = (0,)
 
 
 @dataclass(frozen=True)
@@ -67,7 +68,7 @@ def cases_for(guest, cpus):
     wake_counters = (("attempts", 0), ("zero-wakes", 0), ("waiter-acks", 0),
                      ("waiter-ran", 0)) + inactive
     memory = (
-        Case("shared-memory", (Series("shared-memory-4", 1, 512),), (("bytes-per-sample", 1),))
+        Case("shared-memory", (Series("shared-memory-4", 1, 512),), (("bytes-per-sample", 1),), (1, 2))
         if cpus == 4 else
         Case("map-unmap", tuple(Series(f"{op}-{pages}-1", 0, 4096)
                                 for pages in (1, 512) for op in ("map", "unmap")))
@@ -83,13 +84,14 @@ def cases_for(guest, cpus):
         Case(f"lock-contention-{pairs}p", (Series(f"lock-contention-{pairs}p-4", 0, 256),),
              (("overlap-blocks", 0),) + tuple(
                  (counter, cpu) for cpu in range(pairs) for counter in ("rpcs", "memory-cycles")
-             ) + inactive)
+             ) + inactive, tuple(range(pairs)))
         for pairs in (1, 4)
     ) if cpus == 4 else ()
     return (
         Case("empty-call", (Series(f"empty-call-{cpus}", 0, 4096),)),
         Case("message-round-trip", (Series(f"message-round-trip-{cpus}", 0, 4096),), counters),
-        Case("switch", tuple(Series(f"switch-{cpus}", cpu, 4096) for cpu in range(cpus)), switch_counters),
+        Case("switch", tuple(Series(f"switch-{cpus}", cpu, 4096) for cpu in range(cpus)),
+             switch_counters, tuple(range(cpus))),
         Case("futex-wake", (Series(f"futex-wake-{cpus}", 0, 4096, tagged=True),), wake_counters),
         memory,
         *faults,
@@ -138,7 +140,7 @@ def integers(fields, limits):
     return values
 
 
-def parse(serial, guest, cpus, expected, *, clock=False):
+def parse(serial, guest, cpus, expected, *, clock=False, ready=False):
     """Read the exact ordered cases and clock records expected for one boot."""
     check_guest(guest, cpus)
     check_cases(expected, cpus)
@@ -180,8 +182,9 @@ def parse(serial, guest, cpus, expected, *, clock=False):
     cases = {}
     for case in expected:
         context = f"{case.name}: "
-        expect(f"case {case.name}")
-        expect(f"case-end {case.name}")
+        if not (ready and case.name == "stamp-cost"):
+            expect(f"case {case.name}")
+            expect(f"case-end {case.name}")
         ticks, waiter_ran = {}, {}
         for series in case.series:
             expect(f"series {series.name} {series.cpu} {series.count}")
@@ -196,6 +199,8 @@ def parse(serial, guest, cpus, expected, *, clock=False):
                     for name, cpu in case.counters}
         cases[case.name] = CaseData(ticks, counters, waiter_ran)
     context = ""
+    if ready:
+        expect("ready after")
     calibration = Clock(*map(bool, flags), before, stamps("after")) if clock else None
     end = expect("end")
     if next(frames, None) is not None:

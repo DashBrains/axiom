@@ -15,7 +15,7 @@ const PRIVATE_ANONYMOUS_FIXED: usize = 0x100022;
 const DONTNEED: usize = 4;
 
 pub(super) fn run(
-    output: &mut Serial<impl FnMut(&[u8]) -> fmt::Result>,
+    output: &mut Serial<'_, impl FnMut(&[u8]) -> fmt::Result>,
     clock: &Clock,
     samples: &mut [u64],
 ) -> fmt::Result {

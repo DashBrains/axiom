@@ -26,7 +26,7 @@ pub(crate) unsafe fn store(clock: &Clock, value: u64) -> u64 {
 }
 
 pub(crate) fn finish(
-    output: &mut Serial<impl FnMut(&[u8]) -> fmt::Result>,
+    output: &mut Serial<'_, impl FnMut(&[u8]) -> fmt::Result>,
     samples: &[u64],
     faults: u64,
 ) -> fmt::Result {
