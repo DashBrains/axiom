@@ -1613,6 +1613,12 @@ pub(crate) fn start_thread(
     check_thread_target(arena, (caller, process))?;
     let identity = caller_identity(arena, (process, id))?;
     let owner = process_ref(arena, process)?;
+    let Object::AddressSpace(space) = arena.get(identity.space).map_err(arena_error)? else {
+        return Err(AxiomError::WrongKind);
+    };
+    // SAFETY: the thread takes a process reference before publication. The
+    // process owns the space until the last thread and claim are reaped.
+    let anchors = unsafe { scheduler::Anchors::new(&owner.control, space.anchor()) };
     let ports = objects::ports::ranges(owner.ports);
     let control = (caller != process || own.is_none()).then(|| Arc::clone(&owner.control));
     let mut target = control.as_ref().map(|control| control.lock());
@@ -1632,6 +1638,7 @@ pub(crate) fn start_thread(
         place,
         stack_top: usermode::kernel_stack_top(stack_slot),
         identity,
+        anchors,
         limits,
         entry,
         ports,

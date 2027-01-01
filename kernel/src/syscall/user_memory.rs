@@ -30,10 +30,8 @@ use crate::objects::address_space::{Control, SpaceState};
 use crate::objects::wait::{self, CallError, Event, NEVER, Pause, Wait};
 use crate::objects::{Object, ObjectArena, ProcessHandles, ProcessLocal, arena_error};
 use crate::process;
-use crate::scheduler::{Block, CallerIdentity, clock};
-use crate::synchronization::LockGuard;
-
-use super::caller_identity;
+use crate::scheduler::{self, Block, CallerIdentity, clock};
+use crate::synchronization::{Lock, LockGuard};
 
 /// The longest buffer [`UserBuffer::new`] accepts, as a kernel buffer size.
 #[expect(
@@ -174,13 +172,14 @@ pub(super) struct Round<'a> {
     pub(super) local: &'a mut ProcessLocal,
     /// Where the round registers before it returns [`Stop::Event`].
     pub(super) wait: &'a mut Wait,
-    pub(super) memory: UserMemory,
-    pub(super) identity: CallerIdentity,
+    pub(super) memory: UserMemory<'a>,
+    pub(super) identity: &'a CallerIdentity,
 }
 
 /// One address space during a round.
-pub(super) struct UserMemory {
+pub(super) struct UserMemory<'a> {
     space: ObjectId,
+    anchor: Option<&'a Lock<SpaceState>>,
     control: OnceCell<Control>,
     /// The tick count at which the call stops waiting for a page.
     deadline: u64,
@@ -198,10 +197,15 @@ enum Presence {
     Deferred,
 }
 
-impl UserMemory {
-    fn new(space: ObjectId, (deadline, outcome): (u64, Option<AxiomError>)) -> Self {
+impl<'a> UserMemory<'a> {
+    fn new(
+        space: ObjectId,
+        anchor: Option<&'a Lock<SpaceState>>,
+        (deadline, outcome): (u64, Option<AxiomError>),
+    ) -> Self {
         Self {
             space,
+            anchor,
             control: OnceCell::new(),
             deadline,
             outcome,
@@ -217,7 +221,7 @@ impl UserMemory {
         process: ObjectId,
     ) -> Result<Self, AxiomError> {
         let space = process::address_space_id(arena, process)?;
-        let remote = Self::new(space, (self.deadline, self.outcome));
+        let remote = Self::new(space, None, (self.deadline, self.outcome));
         remote.state_in(arena)?.check_live()?;
         Ok(remote)
     }
@@ -406,6 +410,9 @@ impl UserMemory {
         &self,
         arena: &ObjectArena,
     ) -> Result<LockGuard<'_, SpaceState>, AxiomError> {
+        if let Some(anchor) = self.anchor {
+            return Ok(anchor.lock());
+        }
         if let Some(control) = self.control.get() {
             return Ok(control.lock());
         }
@@ -414,6 +421,9 @@ impl UserMemory {
     }
 
     fn state(&self) -> LockGuard<'_, SpaceState> {
+        if let Some(anchor) = self.anchor {
+            return anchor.lock();
+        }
         let control = self
             .control
             .get()
@@ -438,10 +448,7 @@ impl UserMemory {
         arena: &ObjectArena,
         buffer: &UserBuffer<Read>,
     ) -> Result<u32, Stop> {
-        let space = arena
-            .get(self.space)
-            .map_err(arena_error)?
-            .as_address_space()?;
+        let space = self.state_in(arena)?;
         self.check_pages(&space, (buffer, Presence::Required))?;
         self.ready_past_deadline()?;
         Ok(space
@@ -461,17 +468,17 @@ fn control(arena: &ObjectArena, id: ObjectId) -> Result<Control, AxiomError> {
 /// Proof that the pages of the round's buffers are present. It cannot leave
 /// its round.
 pub(super) struct PagesPresent<'a> {
-    _round: &'a UserMemory,
+    _round: &'a UserMemory<'a>,
 }
 
 /// Holds a round's space before the caller takes a second owner.
 pub(super) struct CopySpace<'a> {
-    memory: &'a UserMemory,
+    memory: &'a UserMemory<'a>,
     state: LockGuard<'a, SpaceState>,
 }
 
 impl CopySpace<'_> {
-    fn for_memory(&self, memory: &UserMemory) -> &SpaceState {
+    fn for_memory(&self, memory: &UserMemory<'_>) -> &SpaceState {
         assert!(
             core::ptr::eq(self.memory, memory),
             "copy uses the wrong round's space"
@@ -482,7 +489,7 @@ impl CopySpace<'_> {
 
 /// A buffer that passed the checks of this round.
 pub(super) struct CheckedBuffer<'a, D: Direction> {
-    memory: &'a UserMemory,
+    memory: &'a UserMemory<'a>,
     pointer: u64,
     length: usize,
     direction: PhantomData<D>,
@@ -678,6 +685,22 @@ pub(super) fn attempt<R>(
     )
 }
 
+#[cfg(any(
+    feature = "test-futex",
+    feature = "test-msg-call",
+    feature = "test-stop"
+))]
+#[cold]
+#[inline(never)]
+fn synthetic_controls(
+    arena: &ObjectArena,
+    caller: ObjectId,
+) -> Result<(CallerIdentity, crate::objects::HandleControl), AxiomError> {
+    let identity = process::caller_identity(arena, (caller, ObjectId::from_raw(0)))?;
+    let control = alloc::sync::Arc::clone(&process::process_ref(arena, caller)?.control);
+    Ok((identity, control))
+}
+
 /// One round of the call of `caller`, on its own handle table and address
 /// space.
 fn run<R>(
@@ -689,23 +712,48 @@ fn run<R>(
         &mut impl FnMut(&mut Round<'_>) -> Result<R, Stop>,
     ),
 ) -> Result<R, Pause> {
-    let identity = caller_identity(arena, caller)?;
-    let space = identity.space;
-    #[cfg(feature = "test-user-copy")]
-    let _hidden = crate::tests::user_copy::HiddenUserHalf::new(identity.root.root());
-
     let outcome = wait.page_outcome();
-    let stop = process::with_handle_state(arena, caller, |arena, state| {
+    let stop = {
+        let claim = scheduler::RunningClaim::current();
+        #[cfg(any(
+            feature = "test-futex",
+            feature = "test-msg-call",
+            feature = "test-stop"
+        ))]
+        let fallback;
+        let (identity, process, space) = if let Some(running) = claim.matching(caller) {
+            (running.identity, running.process, Some(running.space))
+        } else {
+            #[cfg(any(
+                feature = "test-futex",
+                feature = "test-msg-call",
+                feature = "test-stop"
+            ))]
+            {
+                fallback = synthetic_controls(arena, caller)?;
+                (&fallback.0, &*fallback.1, None)
+            }
+            #[cfg(not(any(
+                feature = "test-futex",
+                feature = "test-msg-call",
+                feature = "test-stop"
+            )))]
+            return Err(AxiomError::Busy.into());
+        };
+        #[cfg(feature = "test-user-copy")]
+        let _hidden = crate::tests::user_copy::HiddenUserHalf::new(identity.root.root());
+
+        let state = &mut *process.lock();
         state.admit()?;
-        Ok::<_, AxiomError>(round(&mut Round {
+        round(&mut Round {
             arena,
             handles: &mut state.handles,
             local: &mut state.local,
             wait,
-            memory: UserMemory::new(space, (deadline, outcome)),
+            memory: UserMemory::new(identity.space, space, (deadline, outcome)),
             identity,
-        }))
-    })?;
+        })
+    };
     match stop {
         Ok(result) => Ok(result),
         Err(Stop::Failed(error)) => Err(error.into()),

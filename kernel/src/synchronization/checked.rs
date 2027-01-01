@@ -136,12 +136,13 @@ impl Drop for Held<'_> {
     }
 }
 
-/// Panics if this CPU holds a lock at `point`, where it may hold none.
+/// Panics if this CPU holds a lock or running claim borrow at `point`, where it may hold none.
 #[track_caller]
 pub(crate) fn assert_no_lock(point: &str) {
     if let Some(held) = this_cpu().held_from(0) {
         panic!("lock {held:?} held at {point} (S2)");
     }
+    cpu::this().assert_no_claim_borrow(point);
 }
 
 /// Every interrupt handler that returns has one of these from its start until

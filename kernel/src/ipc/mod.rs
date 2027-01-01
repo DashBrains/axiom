@@ -27,6 +27,7 @@ use abi::channel::{ENDPOINT_RIGHTS, MAX_BYTES, MAX_HANDLES, MESSAGE_HANDLES, QUE
 use abi::conditions::Conditions;
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use core::ptr::NonNull;
 use handle_table::Access;
 use message_queue::Queue;
 use object_arena::ObjectId;
@@ -43,7 +44,7 @@ pub(crate) mod calls;
 mod pair;
 mod queue;
 
-use pair::{Control, Pair, Side};
+use pair::{Control, Pair, Shared, Side};
 
 use queue::Record as QueueRecord;
 pub(crate) use queue::{DetachedQueue, NativeQueue};
@@ -95,7 +96,7 @@ const _: () = assert!(
         <= (u32::MAX >> HOLD_BITS) as usize
 );
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Limits {
     pub bytes: u32,
     pub handles: u32,
@@ -203,6 +204,41 @@ impl Transfer {
     pub(crate) const fn queued_reference(self) -> HandleRef {
         HandleRef::queued(self.id, self.rights)
     }
+}
+
+/// Cacheable address and immutable metadata. It owns no pair reference.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NativeBinding {
+    pair: NonNull<Shared>,
+    side: Side,
+    peer: ObjectId,
+    limits: Limits,
+}
+
+// SAFETY: moving a binding only moves an address. Borrowing it separately
+// requires proof that the endpoint is live and the pair lock protects access.
+unsafe impl Send for NativeBinding {}
+
+impl NativeBinding {
+    /// # Safety
+    ///
+    /// The endpoint that supplied this binding must stay live for the borrow.
+    pub(crate) unsafe fn borrow<'a>(self) -> BoundEnd<'a> {
+        BoundEnd {
+            // SAFETY: the live endpoint retains the stable pair control.
+            pair: unsafe { self.pair.as_ref() },
+            side: self.side,
+            peer: self.peer,
+            limits: self.limits,
+        }
+    }
+}
+
+pub(crate) struct BoundEnd<'a> {
+    pair: &'a Shared,
+    side: Side,
+    pub(crate) peer: ObjectId,
+    pub(crate) limits: Limits,
 }
 
 struct NativeEnd {
@@ -402,19 +438,37 @@ impl Endpoint {
         Ok(change(&mut end.control.lock().end_mut(end.side).queue))
     }
 
-    pub(crate) fn front_dimensions(&self) -> Result<(usize, usize, u64), AxiomError> {
+    pub(crate) fn native_binding(&self) -> Result<NativeBinding, AxiomError> {
         let Messages::Native(end) = &self.messages else {
             return Err(AxiomError::Unsupported);
         };
-        let pair = end.control.lock();
-        if let Some(message) = pair.end(end.side).queue.front() {
+        Ok(NativeBinding {
+            pair: NonNull::from(&*end.control),
+            side: end.side,
+            peer: self.peer,
+            limits: end.limits,
+        })
+    }
+
+    #[cfg(any(feature = "test-jobs-root", feature = "test-msg-negative"))]
+    pub(crate) fn pop_message(&self) -> Option<NativeMessage> {
+        let binding = self.native_binding().ok()?;
+        // SAFETY: this borrowed endpoint owns a strong reference to the pair.
+        unsafe { binding.borrow() }.pop_message()
+    }
+}
+
+impl BoundEnd<'_> {
+    pub(crate) fn front_dimensions(&self) -> Result<(usize, usize, u64), AxiomError> {
+        let pair = self.pair.lock();
+        if let Some(message) = pair.end(self.side).queue.front() {
             return Ok((
                 message.payload.as_slice().len(),
                 message.handles().len(),
                 message.sender_label,
             ));
         }
-        if pair.end(end.side.other()).writers != 0 {
+        if pair.end(self.side.other()).writers != 0 {
             Err(AxiomError::Busy)
         } else {
             Err(AxiomError::PeerClosed)
@@ -422,11 +476,8 @@ impl Endpoint {
     }
 
     pub(crate) fn send_may_reply(&self, bytes: usize) -> Result<bool, AxiomError> {
-        let Messages::Native(end) = &self.messages else {
-            return Err(AxiomError::Unsupported);
-        };
-        let pair = end.control.lock();
-        let side = pair.end(end.side);
+        let pair = self.pair.lock();
+        let side = pair.end(self.side.other());
         if !side.reader {
             return Err(AxiomError::PeerClosed);
         }
@@ -438,11 +489,8 @@ impl Endpoint {
     }
 
     pub(crate) fn call_table_full(&self) -> Result<Option<bool>, AxiomError> {
-        let Messages::Native(end) = &self.messages else {
-            return Err(AxiomError::Unsupported);
-        };
-        let pair = end.control.lock();
-        let side = pair.end(end.side);
+        let pair = self.pair.lock();
+        let side = pair.end(self.side.other());
         if !side.is_open() {
             return Err(AxiomError::PeerClosed);
         }
@@ -450,23 +498,22 @@ impl Endpoint {
             return Err(AxiomError::Busy);
         }
         Ok(pair
-            .end(end.side.other())
+            .end(self.side)
             .calls
             .as_deref()
             .map(|[ids]| ids.is_full()))
     }
 
     pub(crate) fn pop_message(&self) -> Option<NativeMessage> {
-        let Messages::Native(end) = &self.messages else {
-            return None;
-        };
-        let mut pair = end.control.lock();
-        let side = pair.end_mut(end.side);
+        let mut pair = self.pair.lock();
+        let side = pair.end_mut(self.side);
         let message = side.queue.pop_front()?;
         remove_holds(&mut side.carries, message.endpoints());
         Some(message)
     }
+}
 
+impl Endpoint {
     pub(crate) const fn limits(&self) -> Option<Limits> {
         match &self.messages {
             Messages::Native(end) => Some(end.limits),

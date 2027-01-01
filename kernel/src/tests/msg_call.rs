@@ -43,6 +43,7 @@ const PATIENCE: u64 = 2_000;
 pub(super) fn run() {
     let mut c = Checks::new("msg-call");
     let baseline = (resources(), ipc::payload_bytes());
+    cache_bindings();
     quota_three_payer_call_atomic(&mut c);
     validations(&mut c);
     request_precedence(&mut c);
@@ -100,6 +101,109 @@ fn fixture() -> (Proxy, Handle, Proxy, Handle) {
     let (mut b, _) = current(&[]);
     let (left, right) = connect(&mut a, &mut b);
     (a, left, b, right)
+}
+
+fn cache_bindings() {
+    let (mut a, _) = current(&[]);
+    let [first, peer] = pair_for_cache(&mut a);
+    let [transit, inbox] = pair_for_cache(&mut a);
+    assert_eq!(receive(&mut a, first, 0, 0), Err(BUSY));
+    send(&mut a, transit, b"", &[moving(first, ALL)]).expect("move cached endpoint");
+    let (_, received, _) = receive(&mut a, inbox, 0, 1).expect("receive moved endpoint");
+    let rebound = handle(received[0].handle);
+    assert_eq!(first.index(), rebound.index());
+    assert_ne!(first, rebound);
+
+    let (_, misses) = objects::cache_counts();
+    assert_eq!(receive(&mut a, first, 0, 0), Err(AxiomError::InvalidHandle));
+    assert_eq!(receive(&mut a, rebound, 0, 0), Err(BUSY));
+    assert_eq!(
+        objects::cache_counts().1 - misses,
+        1,
+        "new generation must miss"
+    );
+
+    a.close(rebound).expect("close cached endpoint");
+    a.close(peer).expect("retire the pair");
+    let [replacement, other] = pair_for_cache(&mut a);
+    assert_eq!(replacement.index(), rebound.index());
+    assert_eq!(send(&mut a, replacement, b"x", &[]), Ok(0));
+    assert_eq!(receive(&mut a, other, 1, 0).expect("new pair").0, b"x");
+
+    let mut one = a.sibling();
+    let mut two = a.sibling();
+    let before = objects::cache_counts();
+    for _ in 0..4 {
+        one.post(syscall::CHANNEL_SEND, [raw(replacement), 0, 0, 0, 0]);
+        two.post(syscall::CHANNEL_SEND, [raw(replacement), 0, 0, 0, 0]);
+        assert_eq!(send(&mut a, replacement, b"", &[]), Ok(0));
+        assert_eq!(one.finish(), Ok(0));
+        assert_eq!(two.finish(), Ok(0));
+        for _ in 0..3 {
+            receive(&mut a, other, 0, 0).expect("drain the workers' messages");
+        }
+    }
+    print_cache_rate("three workers", before);
+
+    let ends = [(); 5].map(|()| pair_for_cache(&mut a));
+    let before = objects::cache_counts();
+    for _ in 0..8 {
+        for &end in ends.as_flattened() {
+            assert_eq!(receive(&mut a, end, 0, 0), Err(BUSY));
+        }
+    }
+    print_cache_rate("five pairs", before);
+
+    let [attenuated, _] = pair_for_cache(&mut a);
+    send(&mut a, transit, b"", &[moving(attenuated, READ)]).expect("move read-only endpoint");
+    let (_, received, _) = receive(&mut a, inbox, 0, 1).expect("receive read-only endpoint");
+    let read_only = handle(received[0].handle);
+    assert_eq!(receive(&mut a, read_only, 0, 0), Err(BUSY));
+    assert_eq!(
+        send(&mut a, read_only, b"x", &[]),
+        Err(AxiomError::AccessDenied)
+    );
+    let call_args = args(&mut a, read_only, (shape(), FOREVER));
+    assert_eq!(
+        a.call(syscall::CHANNEL_CALL, call_args),
+        Err(AxiomError::AccessDenied)
+    );
+
+    let write_only = a
+        .duplicate(replacement, WRITE)
+        .expect("write-only duplicate");
+    assert_eq!(send(&mut a, write_only, b"y", &[]), Ok(0));
+    assert_eq!(
+        receive(&mut a, write_only, 0, 0),
+        Err(AxiomError::AccessDenied)
+    );
+    let call_args = args(&mut a, write_only, (shape(), FOREVER));
+    assert_eq!(
+        a.call(syscall::CHANNEL_CALL, call_args),
+        Err(AxiomError::AccessDenied)
+    );
+    assert_eq!(receive(&mut a, other, 1, 0).expect("drain write").0, b"y");
+
+    let slot = a.slot();
+    drop(a);
+    let (mut fresh, _) = current(&[]);
+    assert_eq!(fresh.slot(), slot);
+    let [new, _] = pair_for_cache(&mut fresh);
+    assert_eq!(receive(&mut fresh, new, 0, 0), Err(BUSY));
+}
+
+fn pair_for_cache(proxy: &mut Proxy) -> [Handle; 2] {
+    let (left, right) = pair(proxy, 32, 1);
+    [left, right]
+}
+
+fn print_cache_rate(name: &str, (hits, misses): (usize, usize)) {
+    let (now_hits, now_misses) = objects::cache_counts();
+    crate::console::println!(
+        "native binding cache {name} hits={} misses={}",
+        now_hits - hits,
+        now_misses - misses
+    );
 }
 
 fn quota_three_payer_call_atomic(c: &mut Checks) {

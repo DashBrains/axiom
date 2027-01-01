@@ -10,7 +10,7 @@ use object_arena::ObjectId;
 
 use super::messages::{
     Request, Route, SendEffects, Transfers, check_cycles, copied_ids, enqueue, move_or_copy,
-    native_end, read_requests, resolve_transfers, retain_copies, wake_moves,
+    read_requests, resolve_transfers, retain_copies, wake_moves,
 };
 use super::user_memory::{Read, Round, Stop, UserBuffer, Write, complete_before};
 use super::{user_handle, with_own_handles};
@@ -96,8 +96,10 @@ fn prepare(
     (pointer, deadline): (u64, u64),
     requests: &mut [Request; MESSAGE_HANDLES],
 ) -> Result<(UserBuffer<Read>, &[Request], Outputs), CallError> {
-    let (_, limits) = with_own_handles(caller, |arena, handles| {
-        native_end(arena, handles, (handle, ACCESS))
+    let limits = with_own_handles(caller, |arena, handles| {
+        handles
+            .native(arena, (handle, ACCESS))
+            .map(|(_, end)| end.limits)
     })?;
 
     let shape = read_shape(caller, handle, (pointer, deadline))?;
@@ -108,7 +110,7 @@ fn prepare(
     read_requests(
         caller,
         (request.records, requests, deadline),
-        |arena, handles| native_end(arena, handles, (handle, ACCESS)).map(|_| ()),
+        |arena, handles| handles.native(arena, (handle, ACCESS)).map(|_| ()),
     )?;
 
     Ok((request.bytes, requests, reply))
@@ -123,7 +125,7 @@ fn read_shape(
     let source = UserBuffer::<Read>::new(pointer, CallRequest::SIZE as u64)?;
     let mut raw = [0; CallRequest::SIZE];
     complete_before(caller, deadline, |round| {
-        native_end(round.arena, round.handles, (handle, ACCESS))?;
+        round.handles.native(round.arena, (handle, ACCESS))?;
         let source = round.memory.check(round.arena, &source)?;
         let present = round.memory.ready()?;
         source.read_to(&present, &mut raw)?;
@@ -206,7 +208,7 @@ fn request_round(
     (input, effects): (&Input<'_>, &mut SendEffects),
 ) -> Result<ObjectId, Stop> {
     let caller = input.caller;
-    let (end, _) = native_end(round.arena, round.handles, (input.handle, ACCESS))?;
+    let (end, binding) = round.handles.native(round.arena, (input.handle, ACCESS))?;
     let request = round.memory.check(round.arena, &input.request)?;
     let reply = input.reply;
     round.memory.validate_deferred(round.arena, &reply.bytes)?;
@@ -215,12 +217,15 @@ fn request_round(
         .validate_deferred(round.arena, &reply.records)?;
     round.memory.validate_deferred(round.arena, &reply.info)?;
 
-    let route = Route::new(round.arena, end)?;
+    let route = Route {
+        sender: end,
+        peer: binding.peer,
+    };
     let mut transfers = Transfers::empty();
     resolve_transfers(round, route, (input.requests, &mut transfers))?;
     let carried = transfers.carried(input.requests.len());
     let peer = ipc::endpoint(round.arena, route.peer).ok_or(AxiomError::PeerClosed)?;
-    let full = peer.call_table_full()?;
+    let full = binding.call_table_full()?;
     check_cycles(round.arena, peer, carried)?;
     let here = round.arena.get(end).map_err(arena_error)?.as_channel()?;
     if full == Some(true) {
