@@ -1,8 +1,7 @@
-//! A bounded handle table.
+//! A handle table with stable slab backing.
 //!
-//! - **Memory:** the slots lie on the heap. [`HandleTable::with_slots`] makes all
-//!   of them, in place, and nothing later allocates. So a table is moved without
-//!   its slots, however many it has.
+//! - **Memory:** each slab owns its slots. Growing the directory of slabs
+//!   never moves an installed slot. Inserting into installed backing allocates nothing.
 //! - **Lookup** checks, in order: the slot exists and is occupied, the
 //!   generation matches (both [`AxiomError::InvalidHandle`]), the object kind
 //!   matches ([`AxiomError::WrongKind`]), and the required rights are held
@@ -30,6 +29,37 @@ use abi::{AxiomError, Handle, ObjectKind, Rights};
 /// Largest capacity whose slot indices fit a handle's 16 index bits.
 pub const MAX_CAPACITY: usize = 1 << 16;
 const FIRST_GENERATION: u16 = 1;
+pub const SLAB_SLOTS: usize = 256;
+const MAX_SLABS: usize = MAX_CAPACITY / SLAB_SLOTS;
+const WORD_BITS: usize = u64::BITS as usize;
+type Bits = [u64; SLAB_SLOTS / WORD_BITS];
+
+enum Bit {
+    Set,
+    Clear,
+}
+
+fn set_bit(bits: &mut Bits, index: usize, value: Bit) {
+    let Some(word) = bits.get_mut(index / WORD_BITS) else {
+        panic!("handle bitmap index is outside the slab");
+    };
+    let bit = 1 << (index % WORD_BITS);
+    match value {
+        Bit::Set => *word |= bit,
+        Bit::Clear => *word &= !bit,
+    }
+}
+
+fn first_bit(bits: &Bits) -> Option<usize> {
+    bits.iter().enumerate().find_map(|(index, &word)| {
+        (word != 0).then(|| index * WORD_BITS + word.trailing_zeros() as usize)
+    })
+}
+
+struct Slab<T> {
+    slots: Vec<Slot<T>>,
+    free: Bits,
+}
 
 /// An object kind with a set of rights: what a new handle is created with,
 /// or what a lookup requires.
@@ -101,10 +131,10 @@ impl TableStats {
 /// Live handles to objects referenced by `T`, a kernel-internal reference that
 /// the table stores but never interprets.
 pub struct HandleTable<T> {
-    /// As many as [`HandleTable::with_slots`] made. None is added or removed.
-    slots: Vec<Slot<T>>,
-    /// Number of slots currently in [`Slot::Free`].
+    slabs: Vec<Slab<T>>,
+    free_slabs: Bits,
     free: usize,
+    releasing: bool,
 }
 
 impl<T: Copy> Default for HandleTable<T> {
@@ -114,35 +144,137 @@ impl<T: Copy> Default for HandleTable<T> {
 }
 
 impl<T: Copy> HandleTable<T> {
-    /// A table without slots, which refuses every handle. It needs no memory.
     pub const fn empty() -> Self {
         Self {
-            slots: Vec::new(),
+            slabs: Vec::new(),
+            free_slabs: [0; MAX_SLABS / WORD_BITS],
             free: 0,
+            releasing: false,
         }
     }
 
-    /// A table with `N` free slots.
+    /// The installed slots, including retired and reserved slots.
+    pub fn capacity(&self) -> usize {
+        self.slabs.last().map_or(0, |last| {
+            (self.slabs.len() - 1) * SLAB_SLOTS + last.slots.len()
+        })
+    }
+
+    /// Heap backing in bytes, including unused directory entries.
+    pub fn backing_bytes(&self) -> usize {
+        self.capacity() * size_of::<Slot<T>>() + self.directory_bytes()
+    }
+
+    fn directory_bytes(&self) -> usize {
+        self.slabs.capacity() * size_of::<Slab<T>>()
+    }
+
+    /// Bytes acquired by one growth. The second value is the old directory,
+    /// which becomes reusable if the directory has to grow.
     ///
     /// # Errors
     ///
-    /// [`AxiomError::OutOfMemory`] if the heap has no room for them.
-    pub fn with_slots<const N: usize>() -> Result<Self, AxiomError> {
-        const {
-            assert!(
-                N > 0 && N <= MAX_CAPACITY,
-                "handle table capacity must be 1..=65536"
-            );
+    /// `OutOfMemory` if another full slab would exceed the format limit.
+    pub fn growth_bytes(&self) -> Result<(usize, usize), AxiomError> {
+        if self.releasing
+            || self.capacity() == MAX_CAPACITY
+            || !self.capacity().is_multiple_of(SLAB_SLOTS)
+        {
+            return Err(AxiomError::OutOfMemory);
         }
+        let slab = SLAB_SLOTS * size_of::<Slot<T>>();
+        if self.slabs.len() < self.slabs.capacity() {
+            return Ok((slab, 0));
+        }
+        let new_directory = self.next_directory_capacity() * size_of::<Slab<T>>();
+        Ok((slab + new_directory, self.directory_bytes()))
+    }
 
+    fn next_directory_capacity(&self) -> usize {
+        (2 * self.slabs.capacity()).clamp(1, MAX_SLABS)
+    }
+
+    /// Appends one slab. Allocation failure leaves the installed backing intact.
+    ///
+    /// # Errors
+    ///
+    /// `OutOfMemory` if the table cannot add a slab or the heap refuses it.
+    pub fn grow(&mut self) -> Result<(), AxiomError> {
+        self.growth_bytes()?;
+        self.append_slab(SLAB_SLOTS)
+    }
+
+    fn append_slab(&mut self, count: usize) -> Result<(), AxiomError> {
         let mut slots = Vec::new();
         slots
-            .try_reserve_exact(N)
+            .try_reserve_exact(count)
             .map_err(|_| AxiomError::OutOfMemory)?;
-        slots.resize_with(N, || Slot::Free {
-            generation: FIRST_GENERATION,
+        slots.resize(
+            count,
+            Slot::Free {
+                generation: FIRST_GENERATION,
+            },
+        );
+
+        let index = self.slabs.len();
+        if index == self.slabs.capacity() {
+            self.slabs
+                .try_reserve_exact(self.next_directory_capacity() - index)
+                .map_err(|_| AxiomError::OutOfMemory)?;
+        }
+
+        let free = core::array::from_fn(|word| {
+            let used = count.saturating_sub(word * WORD_BITS).min(WORD_BITS);
+            if used == 0 {
+                0
+            } else {
+                u64::MAX >> (WORD_BITS - used)
+            }
         });
-        Ok(Self { slots, free: N })
+        self.slabs.push(Slab { slots, free });
+        set_bit(&mut self.free_slabs, index, Bit::Set);
+        self.free += count;
+        Ok(())
+    }
+
+    /// Drops the highest slab after every handle and reservation has left it.
+    /// Returns all bytes freed by this step, including the directory on the
+    /// last step. A table that returns backing cannot grow again.
+    ///
+    /// # Panics
+    ///
+    /// The last slab still has an occupied or reserved slot.
+    pub fn release_slab(&mut self) -> usize {
+        let Some(slab) = self.slabs.pop() else {
+            return 0;
+        };
+        assert!(
+            slab.slots
+                .iter()
+                .all(|slot| matches!(slot, Slot::Free { .. } | Slot::Retired)),
+            "released handle backing still has a live handle or reservation"
+        );
+        self.releasing = true;
+        self.free -= slab
+            .free
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum::<usize>();
+        set_bit(&mut self.free_slabs, self.slabs.len(), Bit::Clear);
+        let mut bytes = slab.slots.len() * size_of::<Slot<T>>();
+        drop(slab);
+        if self.slabs.is_empty() {
+            bytes += self.directory_bytes();
+            self.slabs = Vec::new();
+        }
+        bytes
+    }
+
+    fn slot(&self, index: usize) -> Option<&Slot<T>> {
+        self.slabs
+            .get(index / SLAB_SLOTS)?
+            .slots
+            .get(index % SLAB_SLOTS)
     }
 
     /// Counts the slots that can be filled by a new handle.
@@ -156,26 +288,20 @@ impl<T: Copy> HandleTable<T> {
     /// # Errors
     ///
     /// `OutOfMemory` if the table has fewer free slots than requested.
+    ///
+    /// # Panics
+    ///
+    /// The free count disagrees with the free-slot bitmap.
     pub fn reserve(&mut self, reservations: &mut [Option<Handle>]) -> Result<(), AxiomError> {
         if self.free_slots() < reservations.len() {
             return Err(AxiomError::OutOfMemory);
         }
 
-        let mut filled = 0;
-        for index in 0..self.slots.len() {
-            let Some(reserved) = reservations.get_mut(filled) else {
-                break;
-            };
-            let Some(Slot::Free { generation }) = self.slots.get(index).copied() else {
-                continue;
-            };
-            let Ok(slot_index) = u16::try_from(index) else {
-                break;
-            };
-
-            self.set_slot(index, Slot::Reserved { generation });
-            *reserved = Some(Handle::new(slot_index, generation));
-            filled += 1;
+        for reserved in reservations {
+            let handle = self
+                .put(|generation| Slot::Reserved { generation })
+                .unwrap_or_else(|_| panic!("enough installed free slots for the batch"));
+            *reserved = Some(handle);
         }
 
         Ok(())
@@ -219,7 +345,7 @@ impl<T: Copy> HandleTable<T> {
 
     fn reserved_index(&self, handle: Handle) -> usize {
         let index = usize::from(handle.index());
-        let Some(slot) = self.slots.get(index) else {
+        let Some(slot) = self.slot(index) else {
             panic!("reserved slot is outside this table");
         };
         assert!(
@@ -233,27 +359,33 @@ impl<T: Copy> HandleTable<T> {
     /// Replaces the slot at `index` with `next` and updates `self.free` for
     /// transitions into and out of [`Slot::Free`].
     fn set_slot(&mut self, index: usize, next: Slot<T>) {
-        let Some(slot) = self.slots.get_mut(index) else {
-            panic!("handle table slot index is outside this table");
+        let slab_index = index / SLAB_SLOTS;
+        let offset = index % SLAB_SLOTS;
+        let Some(slab) = self.slabs.get_mut(slab_index) else {
+            panic!("handle slab is outside this table");
         };
+        let Some(slot) = slab.slots.get_mut(offset) else {
+            panic!("handle slot is outside this table");
+        };
+
         let was_free = matches!(*slot, Slot::Free { .. });
         let is_free = matches!(next, Slot::Free { .. });
-
         *slot = next;
-        match (was_free, is_free) {
-            (true, false) => {
-                let Some(remaining) = self.free.checked_sub(1) else {
-                    panic!("free handle slot count underflowed");
-                };
-                self.free = remaining;
+        if was_free != is_free {
+            set_bit(
+                &mut slab.free,
+                offset,
+                if is_free { Bit::Set } else { Bit::Clear },
+            );
+            if is_free {
+                self.free += 1;
+                set_bit(&mut self.free_slabs, slab_index, Bit::Set);
+            } else {
+                self.free -= 1;
+                if first_bit(&slab.free).is_none() {
+                    set_bit(&mut self.free_slabs, slab_index, Bit::Clear);
+                }
             }
-            (false, true) => {
-                let Some(remaining) = self.free.checked_add(1) else {
-                    panic!("free handle slot count overflowed");
-                };
-                self.free = remaining;
-            }
-            (true, true) | (false, false) => {}
         }
     }
 
@@ -268,29 +400,38 @@ impl<T: Copy> HandleTable<T> {
     ///
     /// [`AxiomError::OutOfMemory`] if every slot is occupied or retired.
     pub fn insert(&mut self, access: Access, object: T) -> Result<Handle, AxiomError> {
-        // `with_slots` keeps the slots within the 16 index bits, so every slot
-        // index fits in `u16`.
-        for index in 0..self.slots.len() {
-            let Some(Slot::Free { generation }) = self.slots.get(index).copied() else {
-                continue;
-            };
-            let Ok(slot_index) = u16::try_from(index) else {
-                break;
-            };
+        self.put(|generation| {
+            Slot::Occupied(Entry {
+                access,
+                generation,
+                object,
+            })
+        })
+    }
 
-            self.set_slot(
-                index,
-                Slot::Occupied(Entry {
-                    access,
-                    generation,
-                    object,
-                }),
-            );
+    fn put(&mut self, entry: impl FnOnce(u16) -> Slot<T>) -> Result<Handle, AxiomError> {
+        let slab_index = first_bit(&self.free_slabs).ok_or(AxiomError::OutOfMemory)?;
+        let Some(slab) = self.slabs.get_mut(slab_index) else {
+            panic!("the directory bitmap names an absent slab");
+        };
+        let offset = first_bit(&slab.free)
+            .unwrap_or_else(|| panic!("the directory bitmap names a full slab"));
+        let Some(slot) = slab.slots.get_mut(offset) else {
+            panic!("the slab bitmap names a slot that is not free");
+        };
+        let Slot::Free { generation } = *slot else {
+            panic!("the checked slot is free");
+        };
+        let index = u16::try_from(slab_index * SLAB_SLOTS + offset)
+            .unwrap_or_else(|_| panic!("slot fits in a handle"));
 
-            return Ok(Handle::new(slot_index, generation));
+        *slot = entry(generation);
+        set_bit(&mut slab.free, offset, Bit::Clear);
+        self.free -= 1;
+        if first_bit(&slab.free).is_none() {
+            set_bit(&mut self.free_slabs, slab_index, Bit::Clear);
         }
-
-        Err(AxiomError::OutOfMemory)
+        Ok(Handle::new(index, generation))
     }
 
     /// Resolves `handle`, requiring `required.kind` and at least
@@ -335,7 +476,7 @@ impl<T: Copy> HandleTable<T> {
     /// that generation.
     pub fn close(&mut self, handle: Handle) -> Result<T, AxiomError> {
         let index = usize::from(handle.index());
-        let slot = self.slots.get(index).ok_or(AxiomError::InvalidHandle)?;
+        let slot = self.slot(index).ok_or(AxiomError::InvalidHandle)?;
         let Slot::Occupied(entry) = *slot else {
             return Err(AxiomError::InvalidHandle);
         };
@@ -350,16 +491,19 @@ impl<T: Copy> HandleTable<T> {
 
     /// The access and the object of every live handle.
     pub fn iter(&self) -> impl Iterator<Item = (Access, T)> {
-        self.slots.iter().filter_map(|slot| match slot {
-            Slot::Occupied(entry) => Some((entry.access, entry.object)),
-            Slot::Free { .. } | Slot::Reserved { .. } | Slot::Retired => None,
-        })
+        self.slabs
+            .iter()
+            .flat_map(|slab| &slab.slots)
+            .filter_map(|slot| match slot {
+                Slot::Occupied(entry) => Some((entry.access, entry.object)),
+                Slot::Free { .. } | Slot::Reserved { .. } | Slot::Retired => None,
+            })
     }
 
     /// Closes every live handle, passing each object to `each`.
     pub fn close_all(&mut self, mut each: impl FnMut(T)) {
-        for index in 0..self.slots.len() {
-            if let Some(Slot::Occupied(entry)) = self.slots.get(index).copied() {
+        for index in 0..self.capacity() {
+            if let Some(Slot::Occupied(entry)) = self.slot(index).copied() {
                 self.set_slot(index, Slot::after_close(entry.generation));
                 each(entry.object);
             }
@@ -370,18 +514,20 @@ impl<T: Copy> HandleTable<T> {
     /// object. A walk goes on behind the slot of the last one, so the table can
     /// change between two steps.
     pub fn next_from(&self, start: usize) -> Option<(Handle, Access, T)> {
-        (u16::try_from(start).ok()?..=u16::MAX)
-            .zip(self.slots.get(start..)?)
-            .find_map(|(index, slot)| {
-                let Slot::Occupied(entry) = slot else {
-                    return None;
-                };
-                Some((
-                    Handle::new(index, entry.generation),
-                    entry.access,
-                    entry.object,
-                ))
-            })
+        (start..self.capacity()).find_map(|index| self.live_at(index))
+    }
+
+    /// The live handle at one index, if occupied.
+    pub fn live_at(&self, index: usize) -> Option<(Handle, Access, T)> {
+        let Slot::Occupied(entry) = self.slot(index)? else {
+            return None;
+        };
+        let index = u16::try_from(index).ok()?;
+        Some((
+            Handle::new(index, entry.generation),
+            entry.access,
+            entry.object,
+        ))
     }
 
     /// Creates a second handle to the same object with `rights`, which must
@@ -423,13 +569,13 @@ impl<T: Copy> HandleTable<T> {
     /// Counts the table's slots.
     pub fn stats(&self) -> TableStats {
         let mut stats = TableStats {
-            capacity: self.slots.len(),
+            capacity: self.capacity(),
             in_use: 0,
             retired: 0,
             per_kind: ObjectKind::ALL.map(|kind| (kind, 0)),
         };
 
-        for slot in &self.slots {
+        for slot in self.slabs.iter().flat_map(|slab| &slab.slots) {
             match slot {
                 Slot::Occupied(entry) => {
                     stats.in_use += 1;
@@ -448,7 +594,7 @@ impl<T: Copy> HandleTable<T> {
     }
 
     fn live_entry(&self, handle: Handle) -> Result<&Entry<T>, AxiomError> {
-        match self.slots.get(usize::from(handle.index())) {
+        match self.slot(usize::from(handle.index())) {
             Some(Slot::Occupied(entry)) if entry.generation == handle.generation() => Ok(entry),
             _ => Err(AxiomError::InvalidHandle),
         }
@@ -458,6 +604,40 @@ impl<T: Copy> HandleTable<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handle_last_index_retirement() {
+        let mut table = table::<MAX_CAPACITY>();
+        let mut reserved = alloc::vec![None; MAX_CAPACITY - 1];
+        table.reserve(&mut reserved).unwrap();
+        assert_eq!(table.grow(), Err(AxiomError::OutOfMemory));
+        for _ in 1..u16::MAX {
+            let last = table.insert(console(RW), 1).unwrap();
+            table.close(last).unwrap();
+        }
+        let last = table.insert(console(RW), 1).unwrap();
+        assert_eq!(last.index(), u16::MAX);
+        assert_eq!(last.generation(), u16::MAX);
+        table.close(last).unwrap();
+        assert_eq!(table.resolve(last), Err(AxiomError::InvalidHandle));
+        assert_eq!(table.insert(console(RW), 1), Err(AxiomError::OutOfMemory));
+    }
+
+    #[test]
+    fn installed_slots_keep_their_addresses_through_growth() {
+        let mut table = table::<SLAB_SLOTS>();
+        let first = table.insert(console(RW), 9).unwrap();
+        let address = core::ptr::from_ref(table.live_entry(first).unwrap());
+        let mut reserved = alloc::vec![None; SLAB_SLOTS - 1];
+        table.reserve(&mut reserved).unwrap();
+        for _ in 0..8 {
+            table.grow().unwrap();
+            assert_eq!(
+                core::ptr::from_ref(table.live_entry(first).unwrap()),
+                address
+            );
+        }
+    }
 
     #[test]
     fn reservations_are_invisible_and_keep_their_generation() {
@@ -481,7 +661,13 @@ mod tests {
     type Table = HandleTable<u32>;
 
     fn table<const N: usize>() -> Table {
-        HandleTable::with_slots::<N>().unwrap()
+        {
+            let mut table = HandleTable::empty();
+            for start in (0..N).step_by(SLAB_SLOTS) {
+                table.append_slab((N - start).min(SLAB_SLOTS)).unwrap();
+            }
+            table
+        }
     }
 
     fn console(rights: Rights) -> Access {
@@ -974,8 +1160,9 @@ mod tests {
 
     fn scan_free<T>(table: &HandleTable<T>) -> usize {
         table
-            .slots
+            .slabs
             .iter()
+            .flat_map(|slab| &slab.slots)
             .filter(|slot| matches!(slot, Slot::Free { .. }))
             .count()
     }

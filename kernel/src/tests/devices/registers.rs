@@ -289,6 +289,7 @@ pub(super) fn refusals(c: &mut Checks, disks: Disks) {
     let fillers = Fillers::new();
     let no_object = requests.map(|request| device_memory(&mut p.proxy, device, request));
     drop(fillers);
+    process::refuse_handle_growth(p.proxy.process(), true);
     let copies: Vec<_> =
         core::iter::from_fn(|| p.proxy.duplicate(list, Rights::READ).ok()).collect();
     let no_handle = requests.map(|request| device_memory(&mut p.proxy, device, request));

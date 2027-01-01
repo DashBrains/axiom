@@ -242,6 +242,7 @@ fn transfers(c: &mut Checks, p: &mut Proxy, root: Handle) {
 
     // A full table: the message stays queued until there is room.
     p.send(a, b"full", &[(file, Rights::READ)]).expect("send");
+    crate::process::refuse_handle_growth(p.process(), true);
     let mut fillers = Vec::new();
     while let Ok(handle) = p.duplicate(root, Rights::READ) {
         fillers.push(handle);

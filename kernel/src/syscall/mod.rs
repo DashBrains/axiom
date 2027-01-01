@@ -215,10 +215,14 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, Ca
 /// # Errors
 ///
 /// `InvalidArgument` for a right that is unknown to the program.
-fn check_rights(arena: &ObjectArena, caller: ObjectId, rights: Rights) -> Result<(), AxiomError> {
+fn check_rights(
+    arena: &ObjectArena,
+    caller: ObjectId,
+    rights: Rights,
+) -> Result<abi::version::Version, AxiomError> {
     let version = crate::process::version(arena, caller)?;
     if version.has_provisional_calls() || Rights::VERSION_1.contains(rights) {
-        Ok(())
+        Ok(version)
     } else {
         Err(AxiomError::InvalidArgument)
     }
@@ -230,7 +234,7 @@ fn check_granted_rights(
     rights: impl Iterator<Item = Rights>,
 ) -> Result<(), AxiomError> {
     let named = rights.fold(Rights::NONE, Rights::union);
-    objects::with_objects(|arena, _| check_rights(arena, caller, named))
+    objects::with_objects(|arena, _| check_rights(arena, caller, named).map(|_| ()))
 }
 
 /// A handle from a register value; one wider than 32 bits names no handle.

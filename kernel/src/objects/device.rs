@@ -122,6 +122,7 @@ fn make(
         waiters: ThreadSet::default(),
         watchers: Watchers::EMPTY,
     };
+    handles.ensure(arena, 1)?;
     let id = arena.insert(Object::Device(device)).map_err(arena_error)?;
     let handle = handles
         .insert(Access::new(ObjectKind::Device, RIGHTS), id)
@@ -393,6 +394,7 @@ pub(crate) fn map_registers(
     };
 
     let memory = MemoryObject::new(Backing::Registers(registers));
+    handles.ensure(arena, 1)?;
     let object = arena.insert(Object::Memory(memory)).map_err(arena_error)?;
     handles
         .insert(Access::new(ObjectKind::MemoryRegion, rights), object)
@@ -532,6 +534,7 @@ fn insert_interrupt(
         waiters: ThreadSet::default(),
         watchers: Watchers::EMPTY,
     };
+    handles.ensure(arena, 1)?;
     let object = arena
         .insert(Object::Interrupt(interrupt))
         .map_err(arena_error)?;

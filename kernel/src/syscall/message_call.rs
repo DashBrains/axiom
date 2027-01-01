@@ -228,14 +228,13 @@ fn request_round(
     if here.calls().is_some_and(Entries::is_full) {
         return Err(AxiomError::TooManyCalls.into());
     }
-    if round.handles.free_slots() < reply.capacity {
-        return Err(AxiomError::OutOfMemory.into());
-    }
+    let needs_entries = here.calls().is_none();
+    round.handles.ensure(round.arena, reply.capacity)?;
     // `OutOfMemory` comes before `TimedOut`. A passed deadline ends the call below,
     // after the allocations.
     let present = round.memory.ready_past_deadline()?;
 
-    let new_entries = if here.calls().is_none() {
+    let new_entries = if needs_entries {
         Some(Entries::allocate()?)
     } else {
         None

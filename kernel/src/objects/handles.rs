@@ -1,0 +1,399 @@
+//! Charges follow the backing of a process or kernel handle table.
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::ops::Deref;
+
+use abi::{AxiomError, Handle, ObjectKind, Rights};
+use handle_table::{Access, HandleTable, SLAB_SLOTS};
+use object_arena::ObjectId;
+
+use super::{
+    OBJECT_CAPACITY, ObjectArena,
+    jobs::{Charge, Staged},
+    with_objects,
+};
+use crate::ipc::calls::allocate_one;
+
+#[derive(Clone, Copy)]
+pub(super) struct Withdrawal {
+    pub(super) object: ObjectId,
+    pub(super) kind: ObjectKind,
+    pub(super) readers: u32,
+    pub(super) writers: u32,
+    references: u32,
+}
+
+impl Withdrawal {
+    const EMPTY: Self = Self {
+        object: ObjectId::from_raw(0),
+        kind: ObjectKind::Console,
+        readers: 0,
+        writers: 0,
+        references: 0,
+    };
+
+    fn new(access: Access, object: ObjectId) -> Self {
+        Self {
+            object,
+            kind: access.kind,
+            readers: u32::from(access.rights.contains(Rights::READ)),
+            writers: u32::from(access.rights.contains(Rights::WRITE)),
+            references: 1,
+        }
+    }
+}
+
+static EMPTY: HandleTable<ObjectId> = HandleTable::empty();
+
+struct Backing {
+    table: HandleTable<ObjectId>,
+    charge: Option<Charge>,
+    // A table with many copies of one writer still withdraws the writer count in
+    // one operation. Indexed by arena place, which a live handle keeps occupied.
+    withdrawals: Vec<Withdrawal>,
+}
+
+impl Backing {
+    fn initial_bytes() -> Result<usize, AxiomError> {
+        let (slab_and_directory, _) = EMPTY.growth_bytes()?;
+        Ok(size_of::<Self>() + slab_and_directory)
+    }
+
+    fn allocate() -> Result<Box<[Self; 1]>, AxiomError> {
+        let mut table = HandleTable::empty();
+        table.grow()?;
+        allocate_one(Self {
+            table,
+            charge: None,
+            withdrawals: Vec::new(),
+        })
+    }
+
+    fn commit(staged: Staged<Box<[Self; 1]>>, arena: &mut ObjectArena) -> Box<[Self; 1]> {
+        let mut charged = staged.commit(arena);
+        let [backing] = charged.value.as_mut();
+        backing.charge = Some(charged.charge);
+        charged.value
+    }
+
+    fn free(mut backing: Box<[Self; 1]>, arena: &mut ObjectArena) {
+        let [record] = backing.as_mut();
+        let charge = record
+            .charge
+            .take()
+            .unwrap_or_else(|| panic!("installed handle backing has a charge"));
+        drop(backing);
+        arena.give_back(charge);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ProcessHandles {
+    backing: Option<Box<[Backing; 1]>>,
+    #[cfg(feature = "qemu-test")]
+    refuse_growth: bool,
+}
+
+impl ProcessHandles {
+    pub(crate) const fn empty() -> Self {
+        Self {
+            backing: None,
+            #[cfg(feature = "qemu-test")]
+            refuse_growth: false,
+        }
+    }
+
+    /// The first slab of a private native process, acquired outside OBJECTS.
+    pub(crate) fn initial() -> Result<Self, AxiomError> {
+        let bytes = Backing::initial_bytes()?;
+        let reserved = with_objects(|arena, _| arena.reserve_charge(bytes));
+        let staged = reserved.prepare(Backing::allocate)?;
+        let backing = with_objects(|arena, _| Backing::commit(staged, arena));
+        Ok(Self {
+            backing: Some(backing),
+            #[cfg(feature = "qemu-test")]
+            refuse_growth: false,
+        })
+    }
+
+    fn backing(&self) -> Option<&Backing> {
+        self.backing.as_deref().map(|[backing]| backing)
+    }
+
+    fn backing_mut(&mut self) -> Option<&mut Backing> {
+        self.backing.as_deref_mut().map(|[backing]| backing)
+    }
+
+    /// Guarantees room for a syscall's entire batch in the current hold.
+    /// A syscall batch is smaller than one slab, so acquiring room is atomic.
+    #[inline]
+    pub(crate) fn ensure(
+        &mut self,
+        arena: &mut ObjectArena,
+        count: usize,
+    ) -> Result<(), AxiomError> {
+        if self.free_slots() >= count {
+            return Ok(());
+        }
+        assert!(count <= SLAB_SLOTS, "a syscall batch fits in one slab");
+        self.grow(arena)
+    }
+
+    /// Checks the format limit without allocating when more validation follows.
+    pub(crate) fn check_room(&self, count: usize) -> Result<(), AxiomError> {
+        if self.free_slots() < count {
+            self.deref().growth_bytes()?;
+            #[cfg(feature = "qemu-test")]
+            if self.refuse_growth {
+                return Err(AxiomError::OutOfMemory);
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn grow(&mut self, arena: &mut ObjectArena) -> Result<(), AxiomError> {
+        self.check_room(self.free_slots() + 1)?;
+        let Some(backing) = self.backing_mut() else {
+            let staged = arena.stage(Backing::initial_bytes()?, Backing::allocate)?;
+            self.backing = Some(Backing::commit(staged, arena));
+            return Ok(());
+        };
+        let (bytes, reclaimed) = backing.table.growth_bytes()?;
+        let index = backing.table.capacity() == SLAB_SLOTS;
+        let size = if index {
+            OBJECT_CAPACITY * size_of::<Withdrawal>()
+        } else {
+            0
+        };
+        let staged = arena.stage(bytes + size, || {
+            let mut withdrawals = Vec::new();
+            if index {
+                withdrawals
+                    .try_reserve_exact(OBJECT_CAPACITY)
+                    .map_err(|_| AxiomError::OutOfMemory)?;
+                withdrawals.resize(OBJECT_CAPACITY, Withdrawal::EMPTY);
+                for (access, object) in backing.table.iter() {
+                    if tracked(access) {
+                        add(&mut withdrawals, access, object);
+                    }
+                }
+            }
+            backing.table.grow()?;
+            Ok::<_, AxiomError>(withdrawals)
+        })?;
+        let charged = staged.commit(arena);
+        if index {
+            backing.withdrawals = charged.value;
+        }
+        let charge = backing
+            .charge
+            .as_mut()
+            .unwrap_or_else(|| panic!("installed handle backing has a charge"));
+        charge.merge(charged.charge);
+        arena.refund_part(charge, reclaimed);
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn insert(
+        &mut self,
+        access: Access,
+        object: ObjectId,
+    ) -> Result<Handle, AxiomError> {
+        let backing = self.backing_mut().ok_or(AxiomError::OutOfMemory)?;
+        let handle = backing.table.insert(access, object)?;
+        if !backing.withdrawals.is_empty() && tracked(access) {
+            add(&mut backing.withdrawals, access, object);
+        }
+        Ok(handle)
+    }
+
+    pub(crate) fn fill_reserved(&mut self, handle: Handle, entry: (Access, ObjectId)) -> Handle {
+        let backing = self
+            .backing_mut()
+            .unwrap_or_else(|| panic!("a reserved handle has an installed slab"));
+        let handle = backing.table.fill_reserved(handle, entry);
+        if !backing.withdrawals.is_empty() && tracked(entry.0) {
+            add(&mut backing.withdrawals, entry.0, entry.1);
+        }
+        handle
+    }
+
+    pub(crate) fn close(&mut self, handle: Handle) -> Result<ObjectId, AxiomError> {
+        let backing = self.backing_mut().ok_or(AxiomError::InvalidHandle)?;
+        if !backing.withdrawals.is_empty() {
+            let (kind, rights, object) = backing.table.resolve(handle)?;
+            let access = Access::new(kind, rights);
+            if tracked(access) {
+                let entry = at(&mut backing.withdrawals, object);
+                entry.readers -= u32::from(rights.contains(Rights::READ));
+                entry.writers -= u32::from(rights.contains(Rights::WRITE));
+                entry.references -= 1;
+            }
+        }
+        backing.table.close(handle)
+    }
+
+    pub(crate) fn reserve_one(&mut self, arena: &mut ObjectArena) -> Result<Handle, AxiomError> {
+        self.ensure(arena, 1)?;
+        let mut slots = [None];
+        self.reserve(&mut slots)?;
+        let [Some(slot)] = slots else {
+            panic!("one reserved handle slot");
+        };
+        Ok(slot)
+    }
+
+    pub(crate) fn reserve(&mut self, slots: &mut [Option<Handle>]) -> Result<(), AxiomError> {
+        if slots.is_empty() {
+            return Ok(());
+        }
+        self.backing_mut()
+            .ok_or(AxiomError::OutOfMemory)?
+            .table
+            .reserve(slots)
+    }
+
+    pub(crate) fn cancel_reserved(&mut self, slot: Handle) {
+        self.backing_mut()
+            .unwrap_or_else(|| panic!("a reserved handle has an installed slab"))
+            .table
+            .cancel_reserved(slot);
+    }
+
+    pub(super) fn withdrawal_limit(&self) -> usize {
+        self.backing().map_or(0, |backing| {
+            if backing.withdrawals.is_empty() {
+                backing.table.capacity()
+            } else {
+                backing.withdrawals.len()
+            }
+        })
+    }
+
+    pub(super) fn withdrawal_at(&self, index: usize) -> Option<Withdrawal> {
+        let backing = self.backing()?;
+        if backing.withdrawals.is_empty() {
+            let (_, access, object) = backing.table.live_at(index)?;
+            return tracked(access).then(|| Withdrawal::new(access, object));
+        }
+        backing
+            .withdrawals
+            .get(index)
+            .copied()
+            .filter(|entry| entry.references != 0)
+    }
+
+    pub(super) fn can_read_console(&self) -> bool {
+        (0..self.withdrawal_limit()).any(|index| {
+            self.withdrawal_at(index)
+                .is_some_and(|entry| entry.kind == ObjectKind::Console && entry.readers != 0)
+        })
+    }
+
+    pub(super) fn release_slab(&mut self, arena: &mut ObjectArena) {
+        let Some(backing) = self.backing_mut() else {
+            return;
+        };
+        let bytes = backing.table.release_slab();
+        if backing.table.capacity() == 0 {
+            if let Some(released) = self.backing.take() {
+                Backing::free(released, arena);
+            }
+        } else if let Some(charge) = &mut backing.charge {
+            arena.refund_part(charge, bytes);
+        }
+    }
+
+    /// A draft that never published may still contain grants. The loader's undo
+    /// owns their references, separate from its draft table backing.
+    pub(crate) fn discard(self, arena: &mut ObjectArena) {
+        if let Some(backing) = self.backing {
+            Backing::free(backing, arena);
+        }
+    }
+
+    #[cfg(feature = "job-recount")]
+    pub(crate) fn backing_bytes(&self) -> usize {
+        self.backing().map_or(0, |backing| {
+            size_of::<Backing>()
+                + backing.table.backing_bytes()
+                + backing.withdrawals.capacity() * size_of::<Withdrawal>()
+        })
+    }
+
+    #[cfg(any(
+        feature = "test-delegate-negative",
+        feature = "test-delegate-spawn",
+        feature = "test-ipc",
+        feature = "test-last-close",
+        feature = "test-limits",
+        feature = "test-msg-call",
+        feature = "test-msg-negative",
+        feature = "test-netd",
+        feature = "test-services",
+        feature = "test-shm-negative",
+        feature = "test-smp-files",
+        feature = "test-spawn",
+        feature = "test-stop",
+        feature = "test-threads-negative",
+        feature = "test-udev-negative"
+    ))]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "test switch for one failure"
+    )]
+    pub(crate) fn refuse_growth(&mut self, refuse: bool) {
+        self.refuse_growth = refuse;
+    }
+}
+
+impl Deref for ProcessHandles {
+    type Target = HandleTable<ObjectId>;
+
+    fn deref(&self) -> &Self::Target {
+        self.backing().map_or(&EMPTY, |backing| &backing.table)
+    }
+}
+
+fn tracked(access: Access) -> bool {
+    match access.kind {
+        ObjectKind::Channel => {
+            access.rights.intersection(Rights::READ | Rights::WRITE) != Rights::NONE
+        }
+        ObjectKind::FaultPort | ObjectKind::Console => access.rights.contains(Rights::READ),
+        ObjectKind::WaitSet => true,
+        ObjectKind::Task
+        | ObjectKind::MemoryRegion
+        | ObjectKind::Process
+        | ObjectKind::Thread
+        | ObjectKind::AddressSpace
+        | ObjectKind::File
+        | ObjectKind::Directory
+        | ObjectKind::NetDevice
+        | ObjectKind::DevicesRoot
+        | ObjectKind::Device
+        | ObjectKind::Interrupt
+        | ObjectKind::MediatedPorts => false,
+    }
+}
+
+fn at(entries: &mut [Withdrawal], object: ObjectId) -> &mut Withdrawal {
+    entries
+        .get_mut(usize::from(object.index()))
+        .unwrap_or_else(|| panic!("live handle outside the object arena"))
+}
+
+fn add(entries: &mut [Withdrawal], access: Access, object: ObjectId) {
+    let entry = at(entries, object);
+    let added = Withdrawal::new(access, object);
+    if entry.references == 0 {
+        *entry = added;
+    } else {
+        entry.references += added.references;
+        entry.readers += added.readers;
+        entry.writers += added.writers;
+    }
+}

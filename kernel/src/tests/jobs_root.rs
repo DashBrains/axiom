@@ -94,11 +94,15 @@ pub(super) fn run() {
     let draft_bytes = size_of::<crate::objects::Process>() + address_space::ROOT_BYTES;
     let reserved = assert_recount(PrivateBacking {
         processes: 1,
+        handle_backing: draft.handle_backing(),
         staged_roots: 1,
         ..PrivateBacking::default()
     });
     assert_eq!(reserved.reserved.memory, draft_bytes);
-    assert_eq!(reserved.committed, baseline.committed);
+    assert_eq!(
+        reserved.committed.memory,
+        baseline.committed.memory + draft.handle_backing()
+    );
     drop(draft);
     checks
         .check("unpublished slots and process backing are visible as reservations")

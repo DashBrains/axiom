@@ -11,9 +11,10 @@ use abi::conditions::Conditions;
 use abi::process::ExitStatus;
 use abi::{AxiomError, Handle, Rights, syscall};
 use alloc::vec::Vec;
+use handle_table::SLAB_SLOTS;
 use object_arena::ObjectId;
 
-use crate::objects::{self, PROCESS_HANDLES, reaper, with_objects};
+use crate::objects::{self, reaper, with_objects};
 use crate::process::{self, UserReturn};
 use crate::scheduler::{self, ThreadState};
 use crate::tests::checks::Checks;
@@ -151,7 +152,7 @@ impl Watchers {
     /// The one with the other end of the end at `place`.
     fn at(&mut self, place: usize) -> &mut Proxy {
         let Self([first, second]) = self;
-        if place < PROCESS_HANDLES / 2 {
+        if place < SLAB_SLOTS / 2 {
             first
         } else {
             second
@@ -166,7 +167,7 @@ pub(super) fn full_of_ends(c: &mut Checks) {
     let mut parent = Proxy::new(&[]).0;
     let child = hold(&parent, &victim);
     let mut waiting: Vec<(usize, Sibling)> = Vec::new();
-    let links: Vec<Link> = (0..PROCESS_HANDLES)
+    let links: Vec<Link> = (0..SLAB_SLOTS)
         .map(|place| {
             let other = others.at(place);
             let link = link(victim.process(), other.process());
@@ -216,7 +217,7 @@ pub(super) fn full_of_ends(c: &mut Checks) {
         );
 
     let mut is_each_told_alone = true;
-    for place in 0..PROCESS_HANDLES {
+    for place in 0..SLAB_SLOTS {
         // One that starts to wait at an end that no step has told about yet.
         if place == 50 {
             let other = others.at(200);

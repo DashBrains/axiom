@@ -7,10 +7,11 @@ use abi::memory::{MapRequest, Permissions, RegionInfo};
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, version};
 use alloc::vec::Vec;
 use handle_table::Access;
+use handle_table::SLAB_SLOTS;
 
 use crate::arch::FaultClass;
 use crate::ipc;
-use crate::objects::{self, Object, PROCESS_HANDLES};
+use crate::objects::{self, Object};
 use crate::process::{self, UserReturn, usermode::UserContext};
 
 use super::checks::Checks;
@@ -287,7 +288,8 @@ fn queue_ownership(c: &mut Checks) {
     p.send(*write, b"", &[(object, READ)]).expect("enqueue");
     p.close(object).expect("the queue is now the only owner");
 
-    let duplicates: Vec<_> = (1..PROCESS_HANDLES)
+    process::refuse_handle_growth(q.process(), true);
+    let duplicates: Vec<_> = (1..SLAB_SLOTS)
         .map(|_| q.duplicate(*read, READ).expect("fill the handle table"))
         .collect();
     c.check("a full handle table leaves the queued memory object in place")
@@ -304,7 +306,7 @@ fn queue_ownership(c: &mut Checks) {
         filled
     });
     let received = q.receive(*read, 0, 1);
-    for batch in filled.chunks(PROCESS_HANDLES) {
+    for batch in filled.chunks(SLAB_SLOTS) {
         objects::release(batch);
     }
     let (_, handles) = received.expect("receive works with a full arena");

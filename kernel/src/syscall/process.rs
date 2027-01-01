@@ -27,7 +27,7 @@ use super::messages::{
 use super::user_memory::{Read, Record, Round, Stop, UserBuffer, Write, complete, copy_in};
 use super::{check_granted_rights, user_handle, with_own_handles};
 use crate::objects::wait::{self, CallError, Event, NEVER};
-use crate::objects::{ObjectArena, ProcessHandles, ProcessState, arena_error, undo_insert};
+use crate::objects::{ObjectArena, ProcessHandles, ProcessState, arena_error};
 use crate::process::loader::{self, LoadError};
 use crate::process::{
     self, EmptyProcess, GrantSource, NewProcess, ProgramImage, create, resolve_spawn_grant,
@@ -116,24 +116,56 @@ pub(super) fn spawn(
     let turn = description.file_turn()?;
     let image = loader::read_program(description.node())?;
     drop(turn);
-    let child = create(NewProcess {
-        image: ProgramImage::Elf(&image),
-        name: Name::EMPTY,
-        args,
-        source: GrantSource::Process(caller),
-        grants,
-    })
-    .map_err(load_error)?;
+    let mut slot = None;
+    let built = create(
+        NewProcess {
+            image: ProgramImage::Elf(&image),
+            name: Name::EMPTY,
+            args,
+            source: GrantSource::Process(caller),
+            grants,
+        },
+        |arena, _| {
+            process::with_handles_taken(arena, caller, |arena, handles| {
+                handles.get(file, program)?;
+                slot = Some(handles.reserve_one(arena)?);
+                Ok(())
+            })
+        },
+    );
     drop(image);
-    let handle = with_own_handles(caller, |arena, handles| {
+
+    let cancel = |slot| {
+        crate::objects::with_objects(|arena, _| {
+            process::with_handles_taken::<_, AxiomError>(arena, caller, |_, handles| {
+                handles.cancel_reserved(slot);
+                Ok(())
+            })
+            .unwrap_or_else(|_| panic!("a spawn reservation outlived its caller"));
+        });
+    };
+    let child = match built {
+        Ok(child) => child,
+        Err(error) => {
+            if let Some(slot) = slot {
+                cancel(slot);
+            }
+            return Err(load_error(error).into());
+        }
+    };
+    let slot = slot.unwrap_or_else(|| panic!("spawn reserved no result slot"));
+    let started = with_own_handles(caller, |arena, handles| {
         handles.get(file, program)?;
-        let handle = handles.insert(Access::new(ObjectKind::Process, PROCESS_RIGHTS), child)?;
-        start_locked(arena, child).inspect_err(|_| undo_insert(handles, handle))?;
-        Ok(handle)
+        start_locked(arena, child)?;
+        Ok(handles.fill_reserved(
+            slot,
+            (Access::new(ObjectKind::Process, PROCESS_RIGHTS), child),
+        ))
     });
-    match handle {
+    match started {
         Ok(handle) => Ok(u64::from(handle.to_raw())),
         Err(error) => {
+            cancel(slot);
             process::drop_unstarted(child, Some(caller));
             wait::until_gone(child)?;
             Err(error.into())
@@ -224,6 +256,7 @@ pub(super) fn create_empty(caller: ObjectId, request: u64, result: u64) -> Resul
         round.memory.settled()?;
         let foreign_port = check_context((round.arena, round.handles), caller, request)?;
         EmptyProcess::check_room(round.arena, round.handles)?;
+        round.handles.ensure(round.arena, 2)?;
         let present = round.memory.ready()?;
 
         let created = child.publish((round.arena, round.handles), foreign_port);
@@ -301,7 +334,9 @@ fn install_round(
         }
         // A created target cannot be the caller, whose table is in the round.
         if child.handles.free_slots() < requests.len() {
-            return Err(AxiomError::OutOfMemory.into());
+            process::with_handles_taken(round.arena, target, |arena, handles| {
+                handles.ensure(arena, requests.len())
+            })?;
         }
         let present = round.memory.ready()?;
         let carried = transfers.carried(requests.len());

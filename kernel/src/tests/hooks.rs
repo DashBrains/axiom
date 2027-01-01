@@ -798,7 +798,7 @@ impl Fillers {
 
     /// Leaves `free` places for objects.
     pub(super) fn leaving(free: usize) -> Self {
-        let mut handles = alloc::vec::Vec::with_capacity(objects::CAPACITY);
+        let mut handles = alloc::vec::Vec::with_capacity(handle_table::SLAB_SLOTS);
         let mut ids = alloc::vec::Vec::with_capacity(objects::OBJECT_CAPACITY);
         with_objects(|arena, kernel| {
             while arena.has_free_slots(free + 1) {

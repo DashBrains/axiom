@@ -121,6 +121,11 @@ impl<T> Staged<T> {
         free(self.value);
         self.reserved.cancel();
     }
+
+    pub(crate) fn discard_in(self, arena: &mut ObjectArena) {
+        drop(self.value);
+        arena.job.cancel(self.reserved);
+    }
 }
 
 impl<T: Copy> Staged<T> {
@@ -241,6 +246,7 @@ impl ObjectArena {
 #[derive(Default)]
 pub(crate) struct PrivateBacking<'a> {
     pub(crate) processes: usize,
+    pub(crate) handle_backing: usize,
     pub(crate) staged_roots: usize,
     pub(crate) detached_roots: usize,
     pub(crate) detached_ranges: usize,
@@ -256,14 +262,17 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
     use super::{Object, Process, ThreadLife, fault_port};
     use crate::{memory, process::usermode, scheduler};
 
-    with_objects(|arena, _| {
-        let mut committed = Usage::memory(0);
+    with_objects(|arena, kernel| {
+        let mut committed = Usage::memory(kernel.backing_bytes() + private.handle_backing);
         let mut resident_roots = 0;
         let mut page_frames = 0;
         let mut stacks = 0;
         for (_, object) in arena.iter() {
             let backing = match object {
-                Object::Process(process) => size_of_val(process.as_ref()),
+                Object::Process(process) => {
+                    let [record] = process.as_ref();
+                    size_of_val(process.as_ref()) + record.handles.backing_bytes()
+                }
                 Object::Thread(thread) => {
                     let [record] = thread.as_ref();
                     let holds_stack = !matches!(record.state, ThreadLife::Stopped(_));

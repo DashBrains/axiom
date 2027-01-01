@@ -377,6 +377,7 @@ fn validations(c: &mut Checks) {
             Err(INVALID),
         );
     }
+    process::refuse_handle_growth(a.process(), true);
     let mut fillers = Vec::new();
     while let Ok(copy) = a.duplicate(left, WRITE) {
         fillers.push(copy);

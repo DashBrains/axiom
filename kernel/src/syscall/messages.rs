@@ -10,7 +10,7 @@ use abi::{AxiomError, Handle, Rights};
 use handle_table::Access;
 use object_arena::ObjectId;
 
-use super::ipc::{endpoints, free_slots, insert_received};
+use super::ipc::{endpoints, insert_received};
 use super::user_memory::{Read, Round, UserBuffer, Write, complete, complete_before};
 use super::{user_handle, with_own_handles};
 use crate::ipc::{self, Limits, NativeMessage, NativeQueue, Payload, Transfer, calls};
@@ -45,9 +45,10 @@ pub(super) fn create(
 
     complete(caller, |round| {
         let pair = round.memory.check(round.arena, &pair)?;
-        if free_slots(round.handles) < 2 || !round.arena.has_free_slots(2) {
+        if !round.arena.has_free_slots(2) {
             return Err(AxiomError::OutOfMemory.into());
         }
+        round.handles.ensure(round.arena, 2)?;
         let present = round.memory.ready()?;
 
         let (first, second) = ipc::open_pair(round.arena, round.handles, Some(limits))?;
@@ -682,14 +683,25 @@ pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, CallError
             };
             return Err(error.into());
         };
-        let payload = message.payload.as_slice();
-        let transfers = message.handles();
-        if payload.len() > bytes.len() || transfers.len() > count as usize {
+        let needed = message.handles().len();
+        if message.payload.as_slice().len() > bytes.len() || needed > count as usize {
             return Err(AxiomError::BufferTooSmall.into());
         }
-        if transfers.len() > free_slots(round.handles) {
-            return Err(AxiomError::OutOfMemory.into());
-        }
+        let message = if needed > round.handles.free_slots() {
+            round.handles.ensure(round.arena, needed)?;
+            round
+                .arena
+                .get(id)
+                .map_err(arena_error)?
+                .as_channel()?
+                .native_queue()?
+                .front()
+                .unwrap_or_else(|| panic!("growth in this hold cannot remove a message"))
+        } else {
+            message
+        };
+        let payload = message.payload.as_slice();
+        let transfers = message.handles();
         let carried = ipc::count_endpoints(transfers);
         let present = round.memory.ready()?;
 

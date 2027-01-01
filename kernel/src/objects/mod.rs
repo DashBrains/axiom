@@ -18,7 +18,7 @@
 
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use alloc::boxed::Box;
-use handle_table::{Access, HandleTable, TableStats};
+use handle_table::{Access, TableStats};
 use object_arena::{Arena, ArenaError, ObjectId};
 use spin::Once;
 // The crate, and not the module below.
@@ -45,6 +45,7 @@ pub(crate) mod address_space;
 pub(crate) mod conditions;
 pub(crate) mod device;
 pub(crate) mod fault_port;
+mod handles;
 pub(crate) mod interrupt_entries;
 pub(crate) mod jobs;
 pub(crate) mod memory_object;
@@ -55,15 +56,10 @@ pub(crate) mod wait;
 pub(crate) mod wait_set;
 pub(crate) mod word;
 
-/// Handle slots in the kernel's own table.
-pub(crate) const CAPACITY: usize = 64;
 /// Live objects at once. Each program segment and stack is one, so a process
 /// needs up to 12: itself, its thread, its address space, 8 segments, and its
 /// stack.
 pub(crate) const OBJECT_CAPACITY: usize = 1024;
-/// Handle slots in each process's table. The slot of a handle is its low 16 bits
-/// (H1), so any number up to 65,536 would fit.
-pub(crate) const PROCESS_HANDLES: usize = 256;
 /// Threads that a process has at once: created, live, and stopped until the
 /// reaper has taken them.
 pub(crate) const PROCESS_THREADS: usize = 16;
@@ -155,9 +151,13 @@ impl ObjectArena {
     }
 
     /// Drops a record that has no remaining references or work to finalize.
-    fn drop_unshared(&mut self, object: Object) {
+    pub(crate) fn drop_unshared(&mut self, object: Object) {
         match object {
-            Object::Process(process) => process.free_in(self),
+            Object::Process(mut process) => {
+                let [record] = process.as_mut();
+                core::mem::take(&mut record.handles).discard(self);
+                process.free_in(self);
+            }
             Object::Thread(mut thread) => {
                 let [record] = thread.as_mut();
                 if let Some(fault) = record.fault.take() {
@@ -196,7 +196,7 @@ impl ObjectArena {
 }
 
 /// A process's handle table.
-pub(crate) type ProcessHandles = HandleTable<ObjectId>;
+pub(crate) use handles::ProcessHandles;
 
 /// An open-file description and the scheduler slot that has its turn.
 pub(crate) struct File {
@@ -628,10 +628,7 @@ pub(crate) struct Process {
 /// Gives up the `claim` of a process to the console input if none of its `handles` can
 /// read the console any more.
 pub(crate) fn update_input_claim(claim: &mut Option<InputClaim>, handles: &ProcessHandles) {
-    let can_read = |(access, _): (Access, _)| {
-        access.kind == ObjectKind::Console && access.rights.contains(Rights::READ)
-    };
-    if claim.is_some() && !handles.iter().any(can_read) {
+    if claim.is_some() && !handles.can_read_console() {
         *claim = None;
     }
 }
@@ -697,7 +694,7 @@ pub(crate) enum ThreadLife {
 /// kernel image holds neither.
 struct Objects {
     arena: ObjectArena,
-    kernel: HandleTable<ObjectId>,
+    kernel: ProcessHandles,
     turns: filesystem::turn::Waiters,
 }
 
@@ -710,7 +707,7 @@ static OBJECTS: Lock<Objects> = Lock::new(
             tickets: ::fault_port::Tickets::new(),
             ticket_copy: [0; abi::fault::MAX_MEMORY_COPY as usize],
         },
-        kernel: HandleTable::empty(),
+        kernel: ProcessHandles::empty(),
         turns: filesystem::turn::Waiters::new(),
     },
 );
@@ -810,7 +807,6 @@ fn init_with_root(root: vfs::NodeId) -> Result<(), AxiomError> {
     let mut objects = OBJECTS.lock();
     objects.arena.objects =
         Arena::with_slots::<OBJECT_CAPACITY>().map_err(|_| AxiomError::OutOfMemory)?;
-    objects.kernel = HandleTable::with_slots::<CAPACITY>()?;
 
     let console = register(
         &mut objects,
@@ -841,6 +837,7 @@ fn init_with_root(root: vfs::NodeId) -> Result<(), AxiomError> {
 /// that its new handle resolves to it with every granted right.
 fn register(objects: &mut Objects, object: Object, rights: Rights) -> Result<Handle, AxiomError> {
     let kind = object.kind();
+    objects.kernel.ensure(&mut objects.arena, 1)?;
     let id = objects.arena.insert(object).map_err(arena_error)?;
     let handle = objects.kernel.insert(Access::new(kind, rights), id)?;
     if objects.kernel.get(handle, Access::new(kind, rights))? != id {
@@ -907,9 +904,7 @@ pub(crate) fn stats() -> Stats {
 
 /// Runs `f` with the arena and the kernel table, under the `OBJECTS` lock.
 /// Returns ids whose references `f` gave up, for `release` after the lock.
-pub(crate) fn with_objects<R>(
-    f: impl FnOnce(&mut ObjectArena, &mut HandleTable<ObjectId>) -> R,
-) -> R {
+pub(crate) fn with_objects<R>(f: impl FnOnce(&mut ObjectArena, &mut ProcessHandles) -> R) -> R {
     let mut objects = OBJECTS.lock();
     let Objects { arena, kernel, .. } = &mut *objects;
     f(arena, kernel)
@@ -924,36 +919,15 @@ pub(crate) fn with_turns<R>(
     f(arena, turns)
 }
 
-/// A handle to delegate: `source` in `table` (the kernel's, or a parent
-/// process's), attenuated to `rights`.
-pub(crate) struct Delegation<'a> {
-    pub table: &'a HandleTable<ObjectId>,
-    pub source: Handle,
-    pub rights: Rights,
-}
-
-/// Delegates a handle into `destination` with the delegation's rights (a
-/// subset of the source's; the source must hold `DUPLICATE`), taking a new
-/// reference to the object (H4).
-pub(crate) fn delegate(
-    arena: &mut ObjectArena,
-    delegation: Delegation<'_>,
-    destination: &mut HandleTable<ObjectId>,
-) -> Result<Handle, AxiomError> {
-    let resolved = delegation
-        .table
-        .attenuate(delegation.source, delegation.rights)?;
-    delegate_resolved(arena, resolved, destination)
-}
-
 /// Inserts the result of a checked delegation and takes its reference.
 pub(crate) fn delegate_resolved(
     arena: &mut ObjectArena,
     resolved: (Access, ObjectId),
-    destination: &mut HandleTable<ObjectId>,
+    destination: &mut ProcessHandles,
 ) -> Result<Handle, AxiomError> {
     let (access, object) = resolved;
     check_copy(arena, object, access.rights)?;
+    destination.ensure(arena, 1)?;
     let handle = destination.insert(access, object)?;
     if let Err(error) = arena.retain(object) {
         undo_insert(destination, handle);
@@ -967,7 +941,7 @@ pub(crate) fn delegate_resolved(
 /// Closes a handle that `insert` returned a moment ago, to undo it when a
 /// later step fails. The handle cannot be stale, so a failure here breaks
 /// the table's invariants and is only reported.
-pub(crate) fn undo_insert(handles: &mut HandleTable<ObjectId>, handle: Handle) {
+pub(crate) fn undo_insert(handles: &mut ProcessHandles, handle: Handle) {
     if let Err(error) = handles.close(handle) {
         console::log(format_args!(
             "objects: undoing a handle insert failed: {error:?}\n"
@@ -1015,7 +989,7 @@ pub(crate) fn drop_reference(arena: &mut ObjectArena, id: ObjectId) {
 /// `InvalidHandle` if the handle is stale.
 pub(crate) fn take_handle(
     arena: &mut ObjectArena,
-    handles: &mut HandleTable<ObjectId>,
+    handles: &mut ProcessHandles,
     (handle, owner): (Handle, Option<ObjectId>),
 ) -> Result<HandleRef, AxiomError> {
     let (_, rights, id) = handles.resolve(handle)?;
@@ -1039,7 +1013,7 @@ pub(crate) fn take_handle(
 )]
 pub(crate) fn close_handle(
     arena: &mut ObjectArena,
-    handles: &mut HandleTable<ObjectId>,
+    handles: &mut ProcessHandles,
     handle: Handle,
     owner: Option<ObjectId>,
 ) -> Result<Released, AxiomError> {

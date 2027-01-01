@@ -1,5 +1,55 @@
 # Axiom status
 
+## M45 step 2. Growing handle tables
+
+Complete. Process and kernel handle tables acquire slabs of 256 slots,
+up to 65,536 addressable slots. Insertion chooses the lowest installed
+free index using two bitmaps. The root job pays for slots, the directory
+and the withdrawal index before allocation. Retired slots keep their
+backing until teardown. Batch admission secures space before effects.
+
+- `kernel/handle-table/src/lib.rs` owns stable slots, the free index,
+  reservations and retirement. `kernel/src/objects/handles.rs` owns the
+  backing charge and the per-object withdrawal counts. The reaper
+  preserves the single rights withdrawal hold, bounds each later scan
+  to 256 slots, and releases slabs before settlement.
+- Process creation, IPC, device, wait-set and syscall admission use that
+  owner. A spawn prepares the first slab before other heap allocations,
+  and reserves the result slot before taking the grant references or
+  publishing the child. The ABI keeps its existing widths and errors.
+  [ADR 0068](adr/0068-growing-handle-tables.md) records the design. The
+  change adds no dependency.
+
+Verification
+
+- `cargo test -p handle-table` passed 31 tests. They include address
+  stability, the installed free-count model and retirement at index 65,535.
+- `/bin/bash tools/ci.sh checks` passed on macOS with the pinned toolchain.
+- With `AXIOM_NET_PORT=50431 AXIOM_CPUS=1 AXIOM_TEST_TIMEOUT=120
+  CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`,
+  `/bin/bash tools/test-serial.sh limits jobs-root handles msg msg-negative msg-call delegate-spawn delegate-negative delegate-end fat-write waitset last-close stop smp-holds smp-ipc abi-version spawn ipc smp-files`
+  passed 19 cases and 22 boots in each profile. The matrix includes the
+  three archived 1.0 programs. The SMP IPC and file cases include
+  four-CPU boots.
+- With `AXIOM_CPUS=4 AXIOM_TEST_TIMEOUT=180`, the same debug command
+  with `limits smp-holds` passed two four-CPU boots.
+- Three scratch mutations failed as expected. Moving a slab failed the
+  address-stability test with host exit 101. Losing a backing charge
+  failed the root recount in `limits`. Moving a source before growth
+  failed `delegate-negative`. Both guest failures exited 35.
+- Paired release boots on QEMU 11.1.2 used one vCPU, single-threaded TCG and
+  `-icount shift=0,sleep=off`. The median warm duplicate rose from 418 to
+  492 virtual TSC ticks with three slots occupied and fell from 784 to 500
+  with 64 occupied. A close at three slots rose from 5,377 to 5,593, and
+  a receive with one handle rose from 3,387 to 3,664. The first growth
+  used 21,617 ticks. Teardown of 1,000 handles used 964,182 ticks across
+  1,014 process holds, with 33,215 in the longest measured hold.
+
+The bitmap and extra directory lookup add work for the shortest warm
+table. The heap remains fixed and can refuse growth below the format
+limit. The atomic withdrawal index uses the current 1,024-place arena.
+The measurements cover emulation. Arena growth is unstarted.
+
 ## M45 step 3. Memory accounting
 
 Complete. The x86-64 root job observes memory-object frames and their

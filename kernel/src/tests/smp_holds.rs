@@ -265,7 +265,7 @@ fn created_after_the_end(c: &mut Checks) {
     plan((Point::Hold, thread.slot, 0), move || {
         exit_beside(id, 0);
         let refused = with_objects(|arena, _| {
-            process::create_thread(arena, (id, id), abi::process::Name::EMPTY)
+            process::create_thread((arena, None), (id, id), abi::process::Name::EMPTY)
         })
         .err();
         *FOUND.lock() = refused;

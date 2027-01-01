@@ -881,6 +881,7 @@ fn exhaustion(c: &mut Checks) {
     let (left, right) = pair(&mut p, 8192, 1);
     send(&mut p, left, b"x", &[copying(grants[0], READ)]).expect("queue a handle");
 
+    process::refuse_handle_growth(p.process(), true);
     let mut fillers = Vec::new();
     while let Ok(copy) = p.duplicate(grants[0], READ) {
         fillers.push(copy);

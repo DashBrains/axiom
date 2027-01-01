@@ -78,11 +78,10 @@ pub(super) fn create(
     }
     // Checked again below. Refusing now saves the work.
     with_own_handles(caller, |arena, handles| {
-        if arena.has_free_slot() && handles.has_free_slot() {
-            Ok(())
-        } else {
-            Err(AxiomError::OutOfMemory)
+        if !arena.has_free_slot() {
+            return Err(AxiomError::OutOfMemory);
         }
+        handles.check_room(1)
     })?;
 
     let mut pages = Pages::promise(size / user::PAGE_SIZE).map_err(AxiomError::from)?;
@@ -94,14 +93,17 @@ pub(super) fn create(
     }
 
     let mut pages = Some(pages);
-    let (object, handle) = with_own_handles(caller, |arena, handles| {
+    let handle = with_own_handles(caller, |arena, handles| {
+        if !arena.has_free_slot() {
+            return Err(AxiomError::OutOfMemory);
+        }
+        handles.ensure(arena, 1)?;
         let object = objects::insert_memory(arena, &mut pages)?;
-        Ok((object, handles.insert(object_with(rights), object)))
+        Ok(handles
+            .insert(object_with(rights), object)
+            .unwrap_or_else(|_| panic!("the checked memory handle slot is free")))
     })?;
-    if handle.is_err() {
-        objects::release(&[object]);
-    }
-    Ok(u64::from(handle?.to_raw()))
+    Ok(u64::from(handle.to_raw()))
 }
 
 /// `memory_info(object, pointer)`.
@@ -137,6 +139,7 @@ pub(super) fn info(caller: ObjectId, object: u64, pointer: u64) -> Result<u64, C
 pub(super) fn own_space(caller: ObjectId) -> Result<u64, AxiomError> {
     with_own_handles(caller, |arena, handles| {
         let space = process::address_space_id(arena, caller)?;
+        handles.ensure(arena, 1)?;
         let handle = handles.insert(space_with(SPACE_RIGHTS), space)?;
         if let Err(error) = arena.retain(space) {
             undo_insert(handles, handle);

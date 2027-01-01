@@ -279,9 +279,7 @@ pub(super) fn receive(
         if message.bytes().len() > bytes_out.len() || message.handles().len() > count {
             return Err(AxiomError::InvalidArgument.into());
         }
-        if message.handles().len() > free_slots(handles) {
-            return Err(AxiomError::OutOfMemory.into());
-        }
+        handles.ensure(arena, message.handles().len())?;
         let present = memory.ready()?;
 
         let received = insert_received::<MAX_HANDLES>(handles, message.handles())?;
@@ -328,11 +326,6 @@ fn take_front(arena: &mut ObjectArena, id: ObjectId, message: &Message) -> Resul
         }
     }
     Ok(())
-}
-
-/// How many more handles fit in `handles`.
-pub(super) fn free_slots(handles: &ProcessHandles) -> usize {
-    handles.free_slots()
 }
 
 /// Writes the raw values of `handles` to the caller's handle buffer.

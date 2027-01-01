@@ -414,7 +414,7 @@ close of a changed file.
 | --- | --- | --- |
 | Processes that are not settled | 32 | Today the 32 threads imply it. A created process has no thread. The bound of 128 watchers for one object in ADR 0061 relies on it, and so does the table of roots (P7). |
 | Threads | 32, and 16 in a process | As today |
-| Handles, objects, ranges in one address space | 256, 1,024, and 256 | ADR 0061, and as today for ranges |
+| Handles, objects, ranges in one address space | 65,536, 1,024, and 256 | ADR 0068 for handles, ADR 0061 for objects and ranges |
 | Page tables in one address space | 515 | The root and private descendants count against the target, whoever maps. They remain charged until teardown ([ADR 0050](0050-exceptions-and-foreign-execution.md#limits-until-jobs-exist)). |
 
 **One creator can use up everything**, and more easily than with `spawn`:

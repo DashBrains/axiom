@@ -598,7 +598,7 @@ fn admission(c: &mut Checks, p: &mut Proxy, session: Session) {
 
     let offender = connected(p, entry).expect("connect offender");
     let mut fillers = Vec::new();
-    for _ in super::service_ipc::handle_count(running)..objects::PROCESS_HANDLES {
+    for _ in super::service_ipc::handle_count(running)..handle_table::SLAB_SLOTS {
         fillers.push(
             crate::process::delegate_into(
                 running,
@@ -610,8 +610,9 @@ fn admission(c: &mut Checks, p: &mut Proxy, session: Session) {
     }
     assert_eq!(
         super::service_ipc::handle_count(running),
-        objects::PROCESS_HANDLES
+        handle_table::SLAB_SLOTS
     );
+    crate::process::refuse_handle_growth(running, true);
     let copies = [0; 3].map(|_| {
         p.duplicate(
             directory,
@@ -630,6 +631,7 @@ fn admission(c: &mut Checks, p: &mut Proxy, session: Session) {
             (reply(p, offender), status(p, ch).device_ok),
             (Err(AxiomError::PeerClosed), true),
         );
+    crate::process::refuse_handle_growth(running, false);
     for handle in fillers {
         crate::process::close_in(running, handle).expect("restore handle space");
     }
