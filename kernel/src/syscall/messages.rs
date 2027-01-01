@@ -45,10 +45,11 @@ pub(super) fn create(
 
     complete(caller, |round| {
         let pair = round.memory.check(round.arena, &pair)?;
+        round.memory.settled()?;
         if !round.arena.has_free_slots(2) {
             return Err(AxiomError::OutOfMemory.into());
         }
-        round.handles.ensure(round.arena, 2)?;
+        round.handles.check_room(2)?;
         let present = round.memory.ready()?;
 
         let (first, second) = ipc::open_pair(round.arena, round.handles, Some(limits))?;
@@ -687,7 +688,13 @@ pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, CallError
         if message.payload.as_slice().len() > bytes.len() || needed > count as usize {
             return Err(AxiomError::BufferTooSmall.into());
         }
-        let message = if needed > round.handles.free_slots() {
+        round.memory.settled()?;
+        let needs_growth = needed > round.handles.free_slots();
+        if needs_growth {
+            round.handles.check_room(needed)?;
+        }
+        let present = round.memory.ready()?;
+        let message = if needs_growth {
             round.handles.ensure(round.arena, needed)?;
             round
                 .arena
@@ -703,7 +710,6 @@ pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, CallError
         let payload = message.payload.as_slice();
         let transfers = message.handles();
         let carried = ipc::count_endpoints(transfers);
-        let present = round.memory.ready()?;
 
         let header = MessageInfo {
             byte_count: u32::try_from(payload.len()).map_err(|_| AxiomError::InvalidArgument)?,

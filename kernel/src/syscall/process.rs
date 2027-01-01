@@ -256,8 +256,8 @@ pub(super) fn create_empty(caller: ObjectId, request: u64, result: u64) -> Resul
         round.memory.settled()?;
         let foreign_port = check_context((round.arena, round.handles), caller, request)?;
         EmptyProcess::check_room(round.arena, round.handles)?;
-        round.handles.ensure(round.arena, 2)?;
         let present = round.memory.ready()?;
+        EmptyProcess::ensure_room(round.arena, round.handles)?;
 
         let created = child.publish((round.arena, round.handles), foreign_port);
         destination.write_validated(&present, &created.encode());
@@ -333,12 +333,16 @@ fn install_round(
             }
         }
         // A created target cannot be the caller, whose table is in the round.
-        if child.handles.free_slots() < requests.len() {
+        let needs_growth = child.handles.free_slots() < requests.len();
+        if needs_growth {
+            child.handles.check_room(requests.len())?;
+        }
+        let present = round.memory.ready()?;
+        if needs_growth {
             process::with_handles_taken(round.arena, target, |arena, handles| {
                 handles.ensure(arena, requests.len())
             })?;
         }
-        let present = round.memory.ready()?;
         let carried = transfers.carried(requests.len());
         retain_copies(round.arena, requests, carried)?;
 

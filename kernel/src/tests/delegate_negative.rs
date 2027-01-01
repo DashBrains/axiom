@@ -1147,6 +1147,14 @@ fn install_capacity(c: &mut Checks) {
         ("full target wins over absent output", FULL),
         |p| without_page(p, syscall::PROCESS_INSTALL, absent_output),
     );
+    objects::with_objects(|arena, _| {
+        process::process_mut(arena, target)
+            .expect("target")
+            .handles
+            .refuse_growth(false);
+    });
+
+    let page_refusal = without_page(&mut p, syscall::PROCESS_INSTALL, absent_output);
     let mut output = [0; MESSAGE_HANDLES * size_of::<u64>()];
     p.read(PATH_B, &mut output);
     let free = objects::with_objects(|arena, _| {
@@ -1160,21 +1168,15 @@ fn install_capacity(c: &mut Checks) {
     });
     c.check("handle_growth_batch_atomic").equals(
         (
+            page_refusal,
             output,
             free,
             sources
                 .into_iter()
                 .all(|handle| query(&mut p, handle).is_ok()),
         ),
-        (marker, 7, true),
+        (Err(ABSENT), marker, 7, true),
     );
-    objects::with_objects(|arena, _| {
-        process::process_mut(arena, target)
-            .expect("target")
-            .handles
-            .refuse_growth(false);
-    });
-
     let objects = sources.map(|source| behind(&p, source));
     let result = p.call(syscall::PROCESS_INSTALL, args);
     let mut output = [[0; size_of::<u64>()]; MESSAGE_HANDLES];

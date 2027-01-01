@@ -1810,7 +1810,7 @@ check_case() {
             expect_lines "^unknown command: frobnicate \\(try 'help'\\)$" 1
             expect_lines '^memory: [0-9]+ KiB usable in [0-9]+ regions, ' 1
             expect_lines '^uptime: [0-9]+ ticks \([0-9]+\.[0-9]{3} s\)$' 1
-            expect_lines '^objects: 6/64 handles in use \(console 1, task 1, memory 1, channel 1, process 1, thread 0, address space 0, file 0, directory 1, net device 0\); 14 objects live$' 1
+            expect_lines '^objects: 6/256 handles in use \(console 1, task 1, memory 1, channel 1, process 1, thread 0, address space 0, file 0, directory 1, net device 0\); 14 objects live$' 1
             expect_lines '^usage: usermode <program> \[arguments\]$' 1
             expect_lines '^usermode: no program named nosuch in /bin$' 1
             expect_lines '^pci [0-9a-f]{2}:[0-9a-f]{2}\.[0-7] [0-9a-f]{4}:[0-9a-f]{4} class [0-9a-f]{2}\.[0-9a-f]{2}$' 7
@@ -1884,7 +1884,7 @@ check_case() {
             # leaked: the same objects line, and the same frames in use.
             expect_lines '^(axiom> )?Axiom user shell$' 2
             expect_lines '^usermode: exited with 0$' 2
-            expect_lines '^objects: 6/64 handles in use \(console 1, task 1, memory 1, channel 1, process 1, thread 0, address space 0, file 0, directory 1, net device 0\); 14 objects live$' 2
+            expect_lines '^objects: 6/256 handles in use \(console 1, task 1, memory 1, channel 1, process 1, thread 0, address space 0, file 0, directory 1, net device 0\); 14 objects live$' 2
             local frames
             frames="$(clean_log | grep -a -E '^memory: ' | grep -a -o -E '[0-9]+/[0-9]+ frames in use' | sort -u | wc -l | tr -d ' ' || true)"
             if ((frames != 1)); then
@@ -2293,7 +2293,7 @@ check_case() {
             expect_next '^axiom\$ fetch http://far\.axiom\.test/small\.txt$' 'hello from netpeer'
             expect_lines '^tcp: 0 opened, 0 established, 0 refused, 0 reset, 0 timed out, 0 aborted, 0 retransmissions, 0 invalid$' 1
             # Nothing outlives the session but the two boot services.
-            expect_lines '^objects: 9/64 handles in use \(console 1, task 1, memory 1, channel 2, process 2, thread 0, address space 0, file 0, directory 1, net device 1\); 25 objects live$' 2
+            expect_lines '^objects: 9/256 handles in use \(console 1, task 1, memory 1, channel 2, process 2, thread 0, address space 0, file 0, directory 1, net device 1\); 25 objects live$' 2
             expect_lines 'KERNEL PANIC' 0
             expect_peer_lines 'arp request for 10.0.2.2 from 10.0.2.15: replied' 1
             expect_peer_lines 'arp request for 10.0.2.3 from 10.0.2.15: no answer' 3
@@ -2497,7 +2497,7 @@ check_case() {
             expect_next '^axiom\$ wc$' 'usage: wc <path>' 'sh: wc exited with 2'
             # Nothing outlives the session but the boot service (its
             # process and the kernel's connect endpoint).
-            expect_lines '^objects: 6/64 handles in use \(console 1, task 1, memory 1, channel 1, process 1, thread 0, address space 0, file 0, directory 1, net device 0\); 14 objects live$' 2
+            expect_lines '^objects: 6/256 handles in use \(console 1, task 1, memory 1, channel 1, process 1, thread 0, address space 0, file 0, directory 1, net device 0\); 14 objects live$' 2
             expect_lines 'KERNEL PANIC' 0
             ;;
         editor)

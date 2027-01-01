@@ -95,7 +95,11 @@ impl Reservation {
     }
 
     pub(crate) fn cancel(self) {
-        with_objects(|arena, _| arena.job.cancel(self));
+        with_objects(|arena, _| self.cancel_in(arena));
+    }
+
+    pub(crate) fn cancel_in(self, arena: &mut ObjectArena) {
+        arena.job.cancel(self);
     }
 }
 
@@ -110,6 +114,10 @@ pub(crate) struct Staged<T> {
 }
 
 impl<T> Staged<T> {
+    pub(crate) fn into_parts(self) -> (T, Reservation) {
+        (self.value, self.reserved)
+    }
+
     pub(crate) fn commit(self, arena: &mut ObjectArena) -> Charged<T> {
         Charged {
             value: self.value,
@@ -263,7 +271,7 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
     use crate::{memory, process::usermode, scheduler};
 
     with_objects(|arena, kernel| {
-        let mut committed = Usage::memory(kernel.backing_bytes() + private.handle_backing);
+        let mut committed = Usage::memory(kernel.backing_bytes());
         let mut resident_roots = 0;
         let mut page_frames = 0;
         let mut stacks = 0;
@@ -365,6 +373,7 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
             .unwrap_or_else(|| panic!("address space sizes fit"));
         let reserved = Usage::memory(
             private.processes * size_of::<Process>()
+                + private.handle_backing
                 + private.staged_roots * super::address_space::ROOT_BYTES
                 + draft_bytes
                 + arena.objects.reserved_slots() * ObjectArena::SLOT_BYTES,

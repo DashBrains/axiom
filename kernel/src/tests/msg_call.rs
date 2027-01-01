@@ -382,18 +382,18 @@ fn validations(c: &mut Checks) {
     while let Ok(copy) = a.duplicate(left, WRITE) {
         fillers.push(copy);
     }
+    a.close(fillers.pop().expect("a filler")).expect("close");
     a.write(
         RECORD,
         &CallRequest {
-            reply_count: 1,
+            reply_count: 2,
             ..shape()
         }
         .encode(),
     );
-    c.check("call reserves slots before queueing").equals(
-        a.call(syscall::CHANNEL_CALL, [raw(left), RECORD, FOREVER, 0, 0]),
-        Err(AxiomError::OutOfMemory),
-    );
+    let refused = a.call(syscall::CHANNEL_CALL, [raw(left), RECORD, FOREVER, 0, 0]);
+    c.check("call refuses a two-slot reply and leaves one slot free")
+        .equals((refused, free_slots(&a)), (Err(AxiomError::OutOfMemory), 1));
     for handle in fillers {
         a.close(handle).expect("restore slot");
     }
@@ -460,6 +460,7 @@ fn request_precedence(c: &mut Checks) {
         );
     receive(&mut b, inbox, 0, 1).expect("take destination out of the queue");
 
+    process::refuse_handle_growth(a.process(), true);
     while a.duplicate(left, WRITE).is_ok() {}
     let passed = args(&mut a, left, (record, 0));
     c.check("full call table takes precedence over no reply slots and a passed deadline")

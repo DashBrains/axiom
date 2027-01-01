@@ -878,34 +878,48 @@ fn stale_handle() -> Handle {
 fn exhaustion(c: &mut Checks) {
     let boot = objects::boot_handles().expect("boot handles");
     let (mut p, grants) = current(&[(boot.console, READ | COPY)]);
-    let (left, right) = pair(&mut p, 8192, 1);
-    send(&mut p, left, b"x", &[copying(grants[0], READ)]).expect("queue a handle");
+    let (left, right) = pair(&mut p, 8192, 2);
+    let offered = p.duplicate(grants[0], READ | COPY).expect("second source");
+    send(
+        &mut p,
+        left,
+        b"x",
+        &[copying(grants[0], READ), copying(offered, READ)],
+    )
+    .expect("queue two handles");
+    p.close(offered).expect("close source");
 
     process::refuse_handle_growth(p.process(), true);
     let mut fillers = Vec::new();
     while let Ok(copy) = p.duplicate(grants[0], READ) {
         fillers.push(copy);
     }
+    p.close(fillers.pop().expect("a filler")).expect("close");
     c.check("handle capacity failure follows buffer capacity")
         .equals(
-            receive(&mut p, right, 4, 0),
+            receive(&mut p, right, 4, 1),
             Err(AxiomError::BufferTooSmall),
         );
-    c.check("receive refuses a full handle table")
-        .equals(receive(&mut p, right, 4, 1), Err(OOM));
-    c.check("channel create refuses a full handle table")
+    let retry = receive(&mut p, right, 4, 2);
+    let free = p.duplicate(grants[0], READ);
+    c.check("receive refuses two handles and leaves one slot free")
+        .equals((retry, free.is_ok()), (Err(OOM), true));
+    p.close(free.expect("the free slot")).expect("close");
+    c.check("channel create refuses to use one slot for two handles")
         .equals(
             p.call(syscall::CHANNEL_CREATE, [1, 0, INFO, 0, 0]),
             Err(OOM),
         );
+    p.close(fillers.pop().expect("a filler")).expect("close");
+    let (bytes, received, _) = receive(&mut p, right, 4, 2).expect("receive");
+    c.check("failed receives leave the head message in place")
+        .equals((bytes, received.len()), (b"x".to_vec(), 2));
     for copy in fillers {
         p.close(copy).expect("restore slots");
     }
-    c.check("failed receives leave the head message in place")
-        .equals(
-            receive(&mut p, right, 4, 1).expect("receive").0,
-            b"x".to_vec(),
-        );
+    for record in received {
+        p.close(handle(record.handle)).expect("close");
+    }
 
     let objects = objects::with_objects(|arena, _| {
         let mut ids = Vec::new();

@@ -141,8 +141,9 @@ names what is built. A thread that has to stop adds nothing in a later hold of i
 gets no thread. [Invariants I4, I7, S4, and U9](invariants.md) have the present rules.
 
 The threads of a process share its address space and handle table. The
-table grows on the kernel heap in slabs of 256, up to 65,536 slots. The
-table's job owns the backing until teardown. All programs together have
+table grows on the kernel heap in slabs of 256, up to a temporary cap of
+1,024 slots per process and per kernel table. The table's job owns the
+backing until teardown. All programs together have
 1,024 objects. A program
 creates a thread, starts it with an entry address, a stack, a thread pointer, and two
 arguments, and waits for its end. The program supplies the stack, and its runtime does that

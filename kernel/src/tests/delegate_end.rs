@@ -1816,7 +1816,7 @@ fn wide_process(c: &mut Checks) {
     let parent_id = id(&parent);
     let created = with_objects(|arena, _| {
         process::with_handles_taken(arena, parent_id, |arena, handles| {
-            process::EmptyProcess::check_room(arena, handles)?;
+            process::EmptyProcess::ensure_room(arena, handles)?;
             Ok::<_, AxiomError>(process.publish((arena, handles), None))
         })
     })

@@ -229,10 +229,17 @@ fn request_round(
         return Err(AxiomError::TooManyCalls.into());
     }
     let needs_entries = here.calls().is_none();
-    round.handles.ensure(round.arena, reply.capacity)?;
+    round.memory.settled()?;
+    let needs_growth = reply.capacity > round.handles.free_slots();
+    if needs_growth {
+        round.handles.check_room(reply.capacity)?;
+    }
     // `OutOfMemory` comes before `TimedOut`. A passed deadline ends the call below,
     // after the allocations.
     let present = round.memory.ready_past_deadline()?;
+    if needs_growth {
+        round.handles.ensure(round.arena, reply.capacity)?;
+    }
 
     let new_entries = if needs_entries {
         Some(Entries::allocate()?)

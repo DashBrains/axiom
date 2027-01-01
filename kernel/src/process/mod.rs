@@ -315,6 +315,8 @@ pub(crate) fn spawn_named_moving(
 pub(crate) fn spawn_kernel(request: NewProcess<'_>) -> Result<Handle, LoadError> {
     let mut slot = None;
     let built = create(request, |arena, kernel| {
+        // The boot-service reader stays valid until its child publishes. Boot
+        // has a spare result slot, so the spawn can reserve a separate slot.
         slot = Some(kernel.reserve_one(arena)?);
         Ok(())
     });
@@ -413,6 +415,7 @@ fn publish(
     // The hold that checked the limit still owns OBJECTS.
     let [building] = process.value.as_mut();
     building.address_space = Some(space);
+    building.handles.publish(arena);
     let process = process.commit(arena);
     let id = arena
         .insert(Object::Process(process))
@@ -496,7 +499,15 @@ impl EmptyProcess {
         handles.check_room(2)
     }
 
-    /// Publishes both handles in the hold that checked room and the result buffer.
+    pub(crate) fn ensure_room(
+        arena: &mut ObjectArena,
+        handles: &mut ProcessHandles,
+    ) -> Result<(), AxiomError> {
+        Self::check_room(arena, handles)?;
+        handles.ensure(arena, 2)
+    }
+
+    /// Publishes both handles after `ensure_room` and result buffer validation in this hold.
     /// For a foreign process, binds it to the already-validated open `foreign_port`
     /// and counts it against its serving process.
     pub(crate) fn publish(
@@ -955,16 +966,19 @@ pub(crate) fn create_thread(
         .ok_or(AxiomError::OutOfMemory)?;
 
     let limits = address_space(arena, id)?.limits();
-    if let Some(handles) = handles {
-        handles.ensure(arena, 1)?;
+    if !arena.has_free_slot() {
+        return Err(AxiomError::OutOfMemory);
     }
     let stack = arena.stage(THREAD_STACK_BYTES, usermode::allocate_kernel_stack)?;
-    let inserted =
-        new_thread(arena, (id, limits, mode), (stack.value, name)).and_then(|mut thread| {
-            let [record] = thread.as_mut();
-            objects::fault_port::assign_owner(record);
-            arena.insert(Object::Thread(thread)).map_err(arena_error)
-        });
+    let inserted = (|| {
+        if let Some(handles) = handles {
+            handles.ensure(arena, 1)?;
+        }
+        let mut thread = new_thread(arena, (id, limits, mode), (stack.value, name))?;
+        let [record] = thread.as_mut();
+        objects::fault_port::assign_owner(record);
+        arena.insert(Object::Thread(thread)).map_err(arena_error)
+    })();
     let thread = match inserted {
         Ok(thread) => thread,
         Err(error) => {
@@ -1752,9 +1766,14 @@ pub(crate) fn thread_handle(process: Handle) -> Result<Handle, AxiomError> {
 #[cfg(any(
     feature = "test-delegate-negative",
     feature = "test-delegate-spawn",
+    feature = "test-fs-negative",
+    feature = "test-futex",
     feature = "test-ipc",
     feature = "test-last-close",
     feature = "test-limits",
+    feature = "test-linux-stop",
+    feature = "test-mem-negative",
+    feature = "test-mem-program",
     feature = "test-msg-call",
     feature = "test-msg-negative",
     feature = "test-netd",
@@ -1763,8 +1782,10 @@ pub(crate) fn thread_handle(process: Handle) -> Result<Handle, AxiomError> {
     feature = "test-smp-files",
     feature = "test-spawn",
     feature = "test-stop",
+    feature = "test-thread-program",
     feature = "test-threads-negative",
-    feature = "test-udev-negative"
+    feature = "test-udev-negative",
+    feature = "test-waitset"
 ))]
 #[expect(
     clippy::fn_params_excessive_bools,

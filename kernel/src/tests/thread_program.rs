@@ -37,6 +37,7 @@ pub(super) fn run() {
 fn jobs(c: &mut Checks) {
     let done = || Ok(String::from("ok"));
     let mut program = JobProgram::start(PROGRAM, b"");
+    program.refuse_handle_growth();
     let own_pages = counts().user_pages;
     let jobs = [
         ("a program without variables has a thread pointer", "block"),
@@ -67,6 +68,7 @@ fn jobs(c: &mut Checks) {
 fn without_join(c: &mut Checks) {
     let done = || Ok(String::from("ok"));
     let mut program = JobProgram::start(PROGRAM, b"");
+    program.refuse_handle_growth();
     for (name, job) in [
         (
             "a dropped handle leaves the thread running until it finishes",

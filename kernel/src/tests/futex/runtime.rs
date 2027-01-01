@@ -101,6 +101,9 @@ fn condition_deadline(c: &mut Checks, program: &mut JobProgram) {
 
 pub(super) fn detached(c: &mut Checks) {
     let mut program = JobProgram::start("threadtest", b"");
+    // Slot probes allocate one memory object per handle. Use one slab so that
+    // the probe reaches the handle limit even when a retained mapping owns an object.
+    program.refuse_handle_growth();
     let own_pages = counts().user_pages;
     let ok = || Ok(String::from("ok"));
 

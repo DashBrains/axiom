@@ -3,10 +3,13 @@
 ## M45 step 2. Growing handle tables
 
 Complete. Process and kernel handle tables acquire slabs of 256 slots,
-up to 65,536 addressable slots. Insertion chooses the lowest installed
-free index using two bitmaps. The root job pays for slots, the directory
-and the withdrawal index before allocation. Retired slots keep their
-backing until teardown. Batch admission secures space before effects.
+with a temporary cap of 1,024 slots per table. The encoding can name
+65,536 slots. Insertion chooses the lowest installed free index using
+two bitmaps. The root job pays for slots, the directory and the
+withdrawal index before allocation. Retired slots keep their backing
+until teardown. Batch admission secures space after user buffers are
+ready and before effects. Draft handle backing stays reserved until
+publication.
 
 - `kernel/handle-table/src/lib.rs` owns stable slots, the free index,
   reservations and retirement. `kernel/src/objects/handles.rs` owns the
@@ -31,8 +34,16 @@ Verification
   passed 19 cases and 22 boots in each profile. The matrix includes the
   three archived 1.0 programs. The SMP IPC and file cases include
   four-CPU boots.
-- With `AXIOM_CPUS=4 AXIOM_TEST_TIMEOUT=180`, the same debug command
-  with `limits smp-holds` passed two four-CPU boots.
+- With `AXIOM_NET_PORT=50431` and default CPU and timeout settings,
+  `/bin/bash tools/test-serial.sh` passed 105 debug cases and 169 boots.
+  `/bin/bash tools/test-serial.sh --release shell mem-program thread-program futex msg-call ping mem-negative limits waitset userland service jobs-root msg msg-negative delegate-spawn delegate-negative delegate-end ipc fs-negative linux-stop`
+  passed 20 cases and 21 boots. `AXIOM_CPUS=4 /bin/bash tools/test-serial.sh limits smp-holds smp-ipc`
+  passed three cases and four boots, including the fixed one-CPU SMP
+  IPC boot. `limits` exercised the actual 1,024-slot cap, its refusal
+  and slot reuse after close.
+- With `AXIOM_CPUS=1` and the default timeout, the debug runner measured
+  41, 16 and 24 wall seconds for `msg-call limits waitset`. The same
+  cases took 41, 18 and 26 seconds on `3d5fa8c` before the change.
 - Three scratch mutations failed as expected. Moving a slab failed the
   address-stability test with host exit 101. Losing a backing charge
   failed the root recount in `limits`. Moving a source before growth
@@ -40,14 +51,15 @@ Verification
 - Paired release boots on QEMU 11.1.2 used one vCPU, single-threaded TCG and
   `-icount shift=0,sleep=off`. The median warm duplicate rose from 418 to
   492 virtual TSC ticks with three slots occupied and fell from 784 to 500
-  with 64 occupied. A close at three slots rose from 5,377 to 5,593, and
-  a receive with one handle rose from 3,387 to 3,664. The first growth
-  used 21,617 ticks. Teardown of 1,000 handles used 964,182 ticks across
-  1,014 process holds, with 33,215 in the longest measured hold.
+  with 64 occupied. A close at either occupancy fell from 5,377 to
+  5,307, and a receive with one handle rose from 3,387 to 3,667. The
+  first growth used 21,606 ticks. Teardown of 1,000 handles used 970,294
+  ticks across 1,014 process holds, with 37,291 in the longest measured
+  hold.
 
 The bitmap and extra directory lookup add work for the shortest warm
-table. The heap remains fixed and can refuse growth below the format
-limit. The atomic withdrawal index uses the current 1,024-place arena.
+table. The fixed heap can refuse growth before a table reaches 1,024
+slots. The atomic withdrawal index uses the current 1,024-place arena.
 The measurements cover emulation. Arena growth is unstarted.
 
 ## M45 step 4. Live tickets and direct ports

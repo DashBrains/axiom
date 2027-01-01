@@ -747,6 +747,7 @@ fn ranges_run_out(c: &mut Checks, p: &mut Client) {
 }
 
 fn handles_run_out(c: &mut Checks, p: &mut Client) {
+    process::refuse_handle_growth(p.proxy.process(), true);
     let before = counts();
     let mut held = Vec::new();
     let error = loop {
@@ -768,6 +769,7 @@ fn handles_run_out(c: &mut Checks, p: &mut Client) {
     for object in held {
         p.proxy.close(object).expect("close");
     }
+    process::refuse_handle_growth(p.proxy.process(), false);
     c.check("the closed objects are gone")
         .equals(&counts(), &before);
 }

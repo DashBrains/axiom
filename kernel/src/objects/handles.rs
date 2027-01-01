@@ -10,7 +10,7 @@ use object_arena::ObjectId;
 
 use super::{
     OBJECT_CAPACITY, ObjectArena,
-    jobs::{Charge, Staged},
+    jobs::{Charge, Reservation, Staged},
     with_objects,
 };
 use crate::ipc::calls::allocate_one;
@@ -45,10 +45,16 @@ impl Withdrawal {
 }
 
 static EMPTY: HandleTable<ObjectId> = HandleTable::empty();
+const TABLE_LIMIT: usize = 1024;
+
+enum Funding {
+    Draft(Reservation),
+    Live(Charge),
+}
 
 struct Backing {
     table: HandleTable<ObjectId>,
-    charge: Option<Charge>,
+    charge: Option<Funding>,
     // A table with many copies of one writer still withdraws the writer count in
     // one operation. Indexed by arena place, which a live handle keeps occupied.
     withdrawals: Vec<Withdrawal>,
@@ -70,11 +76,18 @@ impl Backing {
         })
     }
 
-    fn commit(staged: Staged<Box<[Self; 1]>>, arena: &mut ObjectArena) -> Box<[Self; 1]> {
-        let mut charged = staged.commit(arena);
-        let [backing] = charged.value.as_mut();
-        backing.charge = Some(charged.charge);
-        charged.value
+    fn staged(staged: Staged<Box<[Self; 1]>>) -> Box<[Self; 1]> {
+        let (mut backing, reservation) = staged.into_parts();
+        let [record] = backing.as_mut();
+        record.charge = Some(Funding::Draft(reservation));
+        backing
+    }
+
+    fn publish(&mut self, arena: &mut ObjectArena) {
+        let Some(Funding::Draft(reservation)) = self.charge.take() else {
+            panic!("only a draft handle table can publish");
+        };
+        self.charge = Some(Funding::Live(arena.commit_charge(reservation)));
     }
 
     fn free(mut backing: Box<[Self; 1]>, arena: &mut ObjectArena) {
@@ -84,7 +97,10 @@ impl Backing {
             .take()
             .unwrap_or_else(|| panic!("installed handle backing has a charge"));
         drop(backing);
-        arena.give_back(charge);
+        match charge {
+            Funding::Draft(reservation) => reservation.cancel_in(arena),
+            Funding::Live(charge) => arena.give_back(charge),
+        }
     }
 }
 
@@ -109,12 +125,18 @@ impl ProcessHandles {
         let bytes = Backing::initial_bytes()?;
         let reserved = with_objects(|arena, _| arena.reserve_charge(bytes));
         let staged = reserved.prepare(Backing::allocate)?;
-        let backing = with_objects(|arena, _| Backing::commit(staged, arena));
+        let backing = Backing::staged(staged);
         Ok(Self {
             backing: Some(backing),
             #[cfg(feature = "qemu-test")]
             refuse_growth: false,
         })
+    }
+
+    pub(crate) fn publish(&mut self, arena: &mut ObjectArena) {
+        if let Some(backing) = self.backing_mut() {
+            backing.publish(arena);
+        }
     }
 
     fn backing(&self) -> Option<&Backing> {
@@ -140,10 +162,13 @@ impl ProcessHandles {
         self.grow(arena)
     }
 
-    /// Checks the format limit without allocating when more validation follows.
+    /// Checks the slot limit without allocating when more validation follows.
+    #[inline]
     pub(crate) fn check_room(&self, count: usize) -> Result<(), AxiomError> {
         if self.free_slots() < count {
-            self.deref().growth_bytes()?;
+            if self.capacity() == TABLE_LIMIT {
+                return Err(AxiomError::OutOfMemory);
+            }
             #[cfg(feature = "qemu-test")]
             if self.refuse_growth {
                 return Err(AxiomError::OutOfMemory);
@@ -157,7 +182,10 @@ impl ProcessHandles {
         self.check_room(self.free_slots() + 1)?;
         let Some(backing) = self.backing_mut() else {
             let staged = arena.stage(Backing::initial_bytes()?, Backing::allocate)?;
-            self.backing = Some(Backing::commit(staged, arena));
+            let mut backing = Backing::staged(staged);
+            let [record] = backing.as_mut();
+            record.publish(arena);
+            self.backing = Some(backing);
             return Ok(());
         };
         let (bytes, reclaimed) = backing.table.growth_bytes()?;
@@ -187,10 +215,9 @@ impl ProcessHandles {
         if index {
             backing.withdrawals = charged.value;
         }
-        let charge = backing
-            .charge
-            .as_mut()
-            .unwrap_or_else(|| panic!("installed handle backing has a charge"));
+        let Some(Funding::Live(charge)) = &mut backing.charge else {
+            panic!("only a live handle table can grow");
+        };
         charge.merge(charged.charge);
         arena.refund_part(charge, reclaimed);
         Ok(())
@@ -302,7 +329,7 @@ impl ProcessHandles {
             if let Some(released) = self.backing.take() {
                 Backing::free(released, arena);
             }
-        } else if let Some(charge) = &mut backing.charge {
+        } else if let Some(Funding::Live(charge)) = &mut backing.charge {
             arena.refund_part(charge, bytes);
         }
     }
@@ -327,9 +354,14 @@ impl ProcessHandles {
     #[cfg(any(
         feature = "test-delegate-negative",
         feature = "test-delegate-spawn",
+        feature = "test-fs-negative",
+        feature = "test-futex",
         feature = "test-ipc",
         feature = "test-last-close",
         feature = "test-limits",
+        feature = "test-linux-stop",
+        feature = "test-mem-negative",
+        feature = "test-mem-program",
         feature = "test-msg-call",
         feature = "test-msg-negative",
         feature = "test-netd",
@@ -338,8 +370,10 @@ impl ProcessHandles {
         feature = "test-smp-files",
         feature = "test-spawn",
         feature = "test-stop",
+        feature = "test-thread-program",
         feature = "test-threads-negative",
-        feature = "test-udev-negative"
+        feature = "test-udev-negative",
+        feature = "test-waitset"
     ))]
     #[expect(
         clippy::fn_params_excessive_bools,

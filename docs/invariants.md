@@ -664,11 +664,12 @@ cited below.
   table. Checked by the `handle-table` host tests and the `user-negative`,
   `process`, `handles`, `mem-negative`, `shm-negative`, `msg-negative`,
   `delegate-negative`, and the tenth boot of `exceptions`.
-- **H5. Stable, charged backing.** Each table can hold 65,536 slots in
-  slabs of 256. The free-slot index chooses the lowest installed free slot.
-  A syscall that needs more room pays for the backing before acquiring it
-  and makes room for its whole batch before any move, dequeue, publication
-  or output. A table at the index limit or a failed allocation returns
+- **H5. Stable, charged backing.** Each table can currently install up to
+  1,024 slots in slabs of 256. The free-slot index chooses the lowest installed
+  free slot. A syscall that needs more room pays for the backing before
+  acquiring it and waits for its user buffers to be ready. It makes room
+  for its whole batch before any move, dequeue, publication or output.
+  A table at its current slot limit or a failed allocation returns
   `OutOfMemory`. Installed slots keep their addresses and generations.
   Insertions into installed backing and closing handles allocate nothing.
   The reaper returns slabs before the process settles. See [ADR 0068](adr/0068-growing-handle-tables.md).

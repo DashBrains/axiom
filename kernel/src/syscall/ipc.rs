@@ -279,8 +279,16 @@ pub(super) fn receive(
         if message.bytes().len() > bytes_out.len() || message.handles().len() > count {
             return Err(AxiomError::InvalidArgument.into());
         }
-        handles.ensure(arena, message.handles().len())?;
+        memory.settled()?;
+        let needed = message.handles().len();
+        let needs_growth = needed > handles.free_slots();
+        if needs_growth {
+            handles.check_room(needed)?;
+        }
         let present = memory.ready()?;
+        if needs_growth {
+            handles.ensure(arena, needed)?;
+        }
 
         let received = insert_received::<MAX_HANDLES>(handles, message.handles())?;
         take_front(arena, id, &message)?;

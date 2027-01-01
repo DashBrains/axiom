@@ -837,6 +837,9 @@ fn init_with_root(root: vfs::NodeId) -> Result<(), AxiomError> {
 /// that its new handle resolves to it with every granted right.
 fn register(objects: &mut Objects, object: Object, rights: Rights) -> Result<Handle, AxiomError> {
     let kind = object.kind();
+    if !objects.arena.has_free_slot() {
+        return Err(AxiomError::OutOfMemory);
+    }
     objects.kernel.ensure(&mut objects.arena, 1)?;
     let id = objects.arena.insert(object).map_err(arena_error)?;
     let handle = objects.kernel.insert(Access::new(kind, rights), id)?;

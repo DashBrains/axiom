@@ -403,9 +403,10 @@ close of a changed file.
   of every thread to the kernel. The exception is a device that the process had started. It begins
   no write after step 3, but one that it has begun can still land. Its frames stay taken until its
   reset has ended, and settled does not wait for that (ADR 0060).
-- **One hold** does one reference, one process, or the 256 handles of step 4, also for a process
-  that never had a live thread. Freeing one address space is one step outside the hold, as today
-  (O7).
+- **One hold** releases at most one reference. The atomic withdrawal of step 4 can visit
+  up to 1,024 arena-indexed records. Each later scan visits up to 256 slots.
+  These bounds also apply to a process that never had a live thread.
+  Freeing one address space is one step outside the hold (O7 and ADR 0068).
 - **A message that carries the handle stays.** Its receiver can read the exit.
 
 ## Limits until jobs exist
@@ -414,7 +415,7 @@ close of a changed file.
 | --- | --- | --- |
 | Processes that are not settled | 32 | Today the 32 threads imply it. A created process has no thread. The bound of 128 watchers for one object in ADR 0061 relies on it, and so does the table of roots (P7). |
 | Threads | 32, and 16 in a process | As today |
-| Handles, objects, ranges in one address space | 65,536, 1,024, and 256 | ADR 0068 for handles, ADR 0061 for objects and ranges |
+| Handles, objects, ranges in one address space | 1,024, 1,024, and 256 | ADR 0068 for handles, ADR 0061 for objects and ranges |
 | Page tables in one address space | 515 | The root and private descendants count against the target, whoever maps. They remain charged until teardown ([ADR 0050](0050-exceptions-and-foreign-execution.md#limits-until-jobs-exist)). |
 
 **One creator can use up everything**, and more easily than with `spawn`:
