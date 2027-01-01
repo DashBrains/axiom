@@ -43,6 +43,11 @@ impl Shared {
             unsafe { self.value.release_kept() };
         }
     }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn is_held_here(&self) -> bool {
+        self.value.is_held_here()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

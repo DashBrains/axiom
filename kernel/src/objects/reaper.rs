@@ -575,11 +575,30 @@ fn withdraw(arena: &mut ObjectArena, id: ObjectId) {
     for entry in entries(ObjectKind::Channel) {
         ipc::withdraw_at_end(arena, entry.object, (entry.readers, entry.writers));
     }
+    #[cfg(debug_assertions)]
+    let mut checked_held = false;
     for entry in entries(ObjectKind::WaitSet) {
+        #[cfg(debug_assertions)]
+        if !checked_held {
+            for channel in entries(ObjectKind::Channel) {
+                ipc::assert_withdrawal_held(arena, channel.object);
+            }
+            checked_held = true;
+        }
         wait_set::close(arena, entry.object);
+    }
+    #[cfg(debug_assertions)]
+    if !checked_held {
+        for channel in entries(ObjectKind::Channel) {
+            ipc::assert_withdrawal_held(arena, channel.object);
+        }
     }
     for entry in entries(ObjectKind::Channel) {
         ipc::finish_withdrawal(arena, entry.object);
+    }
+    #[cfg(debug_assertions)]
+    for entry in entries(ObjectKind::Channel) {
+        ipc::assert_withdrawal_free(arena, entry.object);
     }
 }
 

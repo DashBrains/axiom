@@ -748,16 +748,22 @@ pub(crate) fn begin_map(
     new: NewMapping,
 ) -> Result<Change, Refused> {
     let mut plan = None;
-    begin_map_with_plan(arena, space, (new, &mut plan))?
-        .ok_or_else(|| panic!("single-hold begin_map requires a range within one preflight hold"))
+    let mut change = None;
+    let ready = begin_map_with_plan(arena, space, (new, &mut plan, &mut change))?;
+    assert!(
+        ready,
+        "single-hold begin_map requires a range within one preflight hold"
+    );
+    Ok(change.unwrap_or_else(|| panic!("ready begin_map must populate its change")))
 }
 
-/// Like [`begin_map`], returning `Ok(None)` when `*plan` needs more holds.
+/// Like [`begin_map`], returning `Ok(false)` when `*plan` needs more holds.
+/// Writes the prepared change into `out` when it returns `Ok(true)`.
 pub(crate) fn begin_map_with_plan(
     arena: &mut ObjectArena,
     space: ObjectId,
-    (new, plan): (NewMapping, &mut Option<TablePlan>),
-) -> Result<Option<Change>, Refused> {
+    (new, plan, out): (NewMapping, &mut Option<TablePlan>, &mut Option<Change>),
+) -> Result<bool, Refused> {
     let NewMapping {
         target,
         length,
@@ -803,7 +809,7 @@ pub(crate) fn begin_map_with_plan(
         Ok(PrepareOutcome::Ready(tables)) => tables,
         Ok(PrepareOutcome::Continue) => {
             drop_reference(arena, mapping.object);
-            return Ok(None);
+            return Ok(false);
         }
         Err(error) => {
             // The caller's handle still holds the object.
@@ -812,7 +818,7 @@ pub(crate) fn begin_map_with_plan(
         }
     };
 
-    Ok(Some(Change::new(
+    *out = Some(Change::new(
         arena,
         Change {
             space,
@@ -822,7 +828,8 @@ pub(crate) fn begin_map_with_plan(
             tables,
             kind: ChangeKind::Map { mapping, page },
         },
-    )))
+    ));
+    Ok(true)
 }
 
 /// Reserves `length` bytes at `target` and returns the range.
@@ -1556,11 +1563,18 @@ pub(crate) fn map_new_object(
     };
 
     let mut plan = None;
+    let mut change = None;
     let mapped = loop {
-        let begun = with_objects(|arena, _| begin_map_with_plan(arena, space, (new, &mut plan)));
+        let begun = with_objects(|arena, _| {
+            begin_map_with_plan(arena, space, (new, &mut plan, &mut change))
+        });
         match begun {
-            Ok(Some(change)) => break change.complete(|| ()),
-            Ok(None) => {
+            Ok(true) => {
+                let change =
+                    change.unwrap_or_else(|| panic!("ready begin_map must populate its change"));
+                break change.complete(|| ());
+            }
+            Ok(false) => {
                 if let Err(error) = finish_kernel_plan(&mut plan) {
                     break Err(error);
                 }

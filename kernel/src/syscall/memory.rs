@@ -294,13 +294,13 @@ impl Request {
     }
 }
 
-/// `address_space_map(space, request)`. Returns the address.
-pub(super) fn map(caller: ObjectId, space: u64, pointer: u64) -> Result<u64, CallError> {
-    let handle = user_handle(space)?;
-    let writer = space_with(Rights::WRITE);
-    let limits = limits(caller, handle, Rights::WRITE)?;
+#[inline(never)]
+fn read_map_request(
+    caller: ObjectId,
+    (handle, writer, limits): (Handle, Access, Span),
+    pointer: u64,
+) -> Result<(Request, Handle), CallError> {
     let source = UserBuffer::<Read>::new(pointer, MapRequest::SIZE as u64)?;
-
     let mut bytes = [0u8; MapRequest::SIZE];
     let record = Record {
         source,
@@ -313,10 +313,20 @@ pub(super) fn map(caller: ObjectId, space: u64, pointer: u64) -> Result<u64, Cal
     let record = MapRequest::decode(&bytes);
     let request = Request::new(&record, limits)?;
     let object = user_handle(record.object)?;
+    Ok((request, object))
+}
+
+/// `address_space_map(space, request)`. Returns the address.
+pub(super) fn map(caller: ObjectId, space: u64, pointer: u64) -> Result<u64, CallError> {
+    let handle = user_handle(space)?;
+    let writer = space_with(Rights::WRITE);
+    let limits = limits(caller, handle, Rights::WRITE)?;
+    let (request, object) = read_map_request(caller, (handle, writer, limits), pointer)?;
 
     let mut plan = None;
-    let change = loop {
-        let outcome = complete(caller, |round| {
+    let mut change = None;
+    loop {
+        let ready = complete(caller, |round| {
             let Round {
                 arena,
                 handles,
@@ -334,15 +344,16 @@ pub(super) fn map(caller: ObjectId, space: u64, pointer: u64) -> Result<u64, Cal
                     maximum: request.maximum,
                 },
             };
-            address_space::begin_map_with_plan(arena, space, (new, &mut plan))
+            address_space::begin_map_with_plan(arena, space, (new, &mut plan, &mut change))
                 .map_err(|error| refused(error, memory, space))
         })?;
-        match outcome {
-            Some(change) => break change,
-            None => finish_plan(&mut plan)?,
+        if ready {
+            break;
         }
-    };
+        finish_plan(&mut plan)?;
+    }
 
+    let change = change.unwrap_or_else(|| panic!("ready begin_map must populate its change"));
     let start = change.span().start();
     change.complete(between_groups)?;
     Ok(start)
