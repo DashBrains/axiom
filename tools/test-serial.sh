@@ -2174,14 +2174,19 @@ check_case() {
             ;;
         msg-call)
             expect_status "$status_success"
-            expect_lines '^msg-call: .* ok$' 155
-            expect_lines '^test msg-call: 155 checks passed$' 1
+            expect_lines '^msg-call: .* ok$' 157
+            expect_lines '^test msg-call: 157 checks passed$' 1
+            expect_lines '^msg-call: quota_three_payer_call_atomic ok$' 1
+            expect_lines '^msg-call: quota_late_reply_refunds ok$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         msg|msg-negative)
-            local message_checks=101
+            local message_checks=104
             if [[ "$session" == msg-negative ]]; then
                 message_checks=134
+            else
+                expect_lines '^msg: quota_empty_and_legacy_prepaid ok$' 1
+                expect_lines '^msg: quota_receive_leaves_front ok$' 1
             fi
             expect_status "$status_success"
             expect_lines "^$session: .* ok$" "$message_checks"
@@ -2190,8 +2195,8 @@ check_case() {
             ;;
         jobs-root)
             expect_status "$status_success"
-            expect_lines '^jobs-root: .* ok$' 8
-            expect_lines '^test jobs-root: 8 checks passed$' 1
+            expect_lines '^jobs-root: .* ok$' 9
+            expect_lines '^test jobs-root: 9 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         stop | last-close | delegate-end | delegate-negative | delegate-spawn | delegate-smp | limits | fault-wait | threads | threads-negative | thread-program | tls | futex | waitset | timers)

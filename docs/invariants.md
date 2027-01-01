@@ -1233,8 +1233,9 @@ and `handles` QEMU cases check these rules.
   registers and virtual reservations contribute no data frames. The ledger
   counts handle slabs, their directory and the withdrawal index. It counts
   each channel's fixed queue backing through detachment and deallocation.
-  Queued payloads and reply buffers use the allowance in X2. Wait-set entries
-  and pin backing are outside the root ledger.
+  The root IPC counter adds the rounded capacity of each native payload
+  and reply buffer and the layouts of lazy ID tables and call records.
+  Wait-set entries and pin backing are outside the root ledger.
 - **J2. The charge follows the resource.** Draft processes, root
   registrations with their initial table frames, kernel stacks, and
   memory objects with their frame promises stay reserved under `OBJECTS`
@@ -1974,8 +1975,11 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     because its queue went with its reader.
   - Queued payloads on new channels and reply buffers reserved by calls
     share a 1 MiB allowance. Send and call reserve the allocator's rounded
-    size before allocating. Empty buffers have no charge. Receipt, queue
-    discard, and the end of a call return the charge once.
+    size before allocating. Queue payloads belong to the channel's job.
+    A call table belongs to its endpoint's job and the reply belongs to
+    the calling thread's job. Empty native buffers and legacy messages
+    use their existing prepaid backing. Receipt, queue discard, and the
+    end of a call return each charge once, after the allocation is freed.
   - A committed call reserves slots in its calling process's table.
     Other operations cannot use them. Delivery fills the slots it needs.
     The thread returns the other slots when the call ends, also if the thread has
@@ -2004,8 +2008,9 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     (U7).
   - Creation allocates queue slots. A new send allocates the payload before
     changing any handles or queue. It copies straight into that allocation.
-  - A call allocates its request and reply buffers and reserves its reply
-    slots before it queues the request. Once queued, all failures return
+  - A call admits the request payload, call table and reply backing
+    together before it allocates them. It reserves its reply slots before
+    it queues the request. Once queued, all failures return
     `OutcomeUnknown`. Delivery uses the saved reply and output buffers
     and can wait for absent output pages until the original deadline.
 - **X5 — Endpoint transfer cannot form a cycle (M18, ADR 0021).** An
