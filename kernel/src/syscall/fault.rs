@@ -26,9 +26,10 @@ const REGISTERS_SIZE: u64 = Registers::SIZE as u64;
 
 pub(super) fn create(caller: ObjectId) -> Result<u64, AxiomError> {
     with_own_handles(caller, |arena, handles| {
-        if handles.free_slots() == 0 {
+        if !arena.has_free_slot() {
             return Err(AxiomError::OutOfMemory);
         }
+        handles.ensure(arena, 1)?;
 
         let id = arena
             .insert(Object::FaultPort(Port::new(caller)))

@@ -98,6 +98,7 @@ fn of_the_tables(c: &mut Checks) {
 
     let own = new_set(&mut p, 1);
     let copy = [raw(own), abi::wait_set::RIGHTS.bits().into(), 0, 0, 0];
+    crate::process::refuse_handle_growth(p.process(), true);
     let mut copies = Vec::new();
     while let Ok(copy) = p.call(syscall::DUPLICATE, copy) {
         copies.push(handle(copy));

@@ -38,7 +38,7 @@
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use abi::conditions::Conditions;
-use abi::{ObjectKind, Rights};
+use abi::{Handle, ObjectKind, Rights};
 use handle_table::Access;
 use object_arena::ObjectId;
 
@@ -70,6 +70,8 @@ pub(crate) enum Stage {
     Signals { next: usize },
     /// Closes one of the other handles.
     Handles { next: usize },
+    /// Returns one empty handle slab.
+    Backing,
     /// Releases the address space, which gives back its mappings and page tables.
     Memory,
     /// Settles the process.
@@ -383,6 +385,7 @@ fn tear_down(arena: &mut ObjectArena, disk: Disk) -> Option<(ObjectId, Released)
         Stage::Sets { next } => empty_set(arena, id, next),
         Stage::Signals { next } => release_channel(arena, id, next),
         Stage::Handles { next } => release_handle(arena, id, next),
+        Stage::Backing => release_backing(arena, id),
         Stage::Memory => {
             let object = process(arena, id).address_space.take().map(|space| {
                 let Ok(Object::AddressSpace(address_space)) = arena.get_mut(space) else {
@@ -433,15 +436,16 @@ fn step_may_close_file(arena: &mut ObjectArena, id: ObjectId, stage: Stage) -> b
     match stage {
         Stage::Sets { next } => {
             // The step after the last set can proceed directly to the first channel.
-            next_handle(arena, (id, next), is_wait_set).is_none()
+            matches!(next_handle(arena, (id, next), is_wait_set), Walk::End)
                 && process(arena, id).closing_sets == 0
-                && next_handle(arena, (id, 0), is_new_end)
-                    .is_some_and(|(_, rights, end)| may_release_queue(arena, end, rights))
+                && matches!(next_handle(arena, (id, 0), is_new_end),
+                    Walk::Found(_, access, end) if may_release_queue(arena, end, access.rights))
         }
-        Stage::Signals { next } => next_handle(arena, (id, next), is_new_end)
-            .is_some_and(|(_, rights, end)| may_release_queue(arena, end, rights)),
+        Stage::Signals { next } => matches!(next_handle(arena, (id, next), is_new_end),
+            Walk::Found(_, access, end) if may_release_queue(arena, end, access.rights)),
         Stage::Handles { next } => {
-            let Some((_, access, object)) = process(arena, id).handles.next_from(next) else {
+            let Walk::Found(_, access, object) = next_handle(arena, (id, next), |_, _, _| true)
+            else {
                 return false;
             };
             arena.references(object) == Ok(1)
@@ -451,6 +455,7 @@ fn step_may_close_file(arena: &mut ObjectArena, id: ObjectId, stage: Stage) -> b
         }
         Stage::Threads
         | Stage::Rights
+        | Stage::Backing
         | Stage::Memory
         | Stage::Settling
         | Stage::Settled
@@ -459,56 +464,72 @@ fn step_may_close_file(arena: &mut ObjectArena, id: ObjectId, stage: Stage) -> b
 }
 
 /// Whether an object is an end of a new channel.
-fn is_new_end(object: &Object) -> bool {
-    object.as_channel().is_ok_and(Endpoint::is_native)
+fn is_new_end(arena: &ObjectArena, access: Access, id: ObjectId) -> bool {
+    access.kind == ObjectKind::Channel && ipc::endpoint(arena, id).is_some_and(Endpoint::is_native)
 }
 
-const fn is_wait_set(object: &Object) -> bool {
-    matches!(object, Object::WaitSet(_))
+fn is_wait_set(arena: &ObjectArena, access: Access, id: ObjectId) -> bool {
+    access.kind == ObjectKind::WaitSet && matches!(arena.get(id), Ok(Object::WaitSet(_)))
 }
 
-/// The first handle to a wanted object in the table of the process `id`, from the
-/// slot `start` on: its slot, its rights, and the object.
+enum Walk {
+    Found(Handle, Access, ObjectId),
+    More(usize),
+    End,
+}
+
+/// Looks at no more than one slab's worth of handle slots per step, including
+/// holes, reserved slots, and retired slots.
 fn next_handle(
     arena: &mut ObjectArena,
     (id, start): (ObjectId, usize),
-    is_wanted: impl Fn(&Object) -> bool,
-) -> Option<(usize, Rights, ObjectId)> {
-    let mut start = start;
-    loop {
-        let (handle, access, object) = process(arena, id).handles.next_from(start)?;
-        let slot = usize::from(handle.index());
-        if arena.get(object).is_ok_and(&is_wanted) {
-            return Some((slot, access.rights, object));
+    is_wanted: impl Fn(&ObjectArena, Access, ObjectId) -> bool,
+) -> Walk {
+    let handles = &process::process_ref(arena, id)
+        .unwrap_or_else(|_| panic!("the reaper lost the process"))
+        .handles;
+    let capacity = handles.capacity();
+    let end = (start + handle_table::SLAB_SLOTS).min(capacity);
+    for index in start..end {
+        let entry = handles.live_at(index);
+        if let Some((handle, access, object)) = entry
+            && is_wanted(arena, access, object)
+        {
+            return Walk::Found(handle, access, object);
         }
-        start = slot + 1;
+    }
+
+    if end < capacity {
+        Walk::More(end)
+    } else {
+        Walk::End
     }
 }
 
 /// Marks the receivers before this process starts giving its devices and
 /// handles back. Closing does not move any reports in this hold.
 fn close_fault_ports(arena: &mut ObjectArena, id: ObjectId) {
-    let mut start = 0;
-    let is_port = |object: &Object| matches!(object, Object::FaultPort(_));
-    while let Some((slot, rights, port)) = next_handle(arena, (id, start), is_port) {
-        fault_port::withdraw_receiver(arena, port, rights);
-        start = slot + 1;
+    for index in 0..process(arena, id).handles.withdrawal_limit() {
+        if let Some(entry) = process(arena, id).handles.withdrawal_at(index)
+            && entry.kind == ObjectKind::FaultPort
+        {
+            fault_port::withdraw_receiver(arena, entry.object, Rights::READ);
+        }
     }
 }
 
-/// Withdraws the rights of every handle to a new channel end in the table of the
-/// process `id`, and closes its wait sets. It wakes nobody and walks no list, so the
-/// hold depends only on the table.
+/// Withdraws the channel rights and closes wait sets in one hold. Above one
+/// slab, this walks arena places and applies each endpoint's counts together.
 fn withdraw(arena: &mut ObjectArena, id: ObjectId) {
-    let mut start = 0;
-    let is_wanted = |object: &Object| is_new_end(object) || is_wait_set(object);
-    while let Some((slot, rights, object)) = next_handle(arena, (id, start), is_wanted) {
-        if ipc::endpoint(arena, object).is_some() {
-            ipc::withdraw_rights(arena, object, rights);
-        } else {
-            wait_set::close(arena, object);
+    for index in 0..process(arena, id).handles.withdrawal_limit() {
+        let Some(entry) = process(arena, id).handles.withdrawal_at(index) else {
+            continue;
+        };
+        if entry.kind == ObjectKind::Channel {
+            ipc::withdraw_counts(arena, entry.object, (entry.readers, entry.writers));
+        } else if entry.kind == ObjectKind::WaitSet {
+            wait_set::close(arena, entry.object);
         }
-        start = slot + 1;
     }
 }
 
@@ -516,17 +537,21 @@ fn withdraw(arena: &mut ObjectArena, id: ObjectId) {
 /// first one of the next stage, unless a set closed by an interrupted syscall is still
 /// on the wait-set queue.
 fn empty_set(arena: &mut ObjectArena, id: ObjectId, next: usize) -> (Released, Stage) {
-    if let Some((slot, _, set)) = next_handle(arena, (id, next), is_wait_set) {
-        let is_empty = wait_set::take_apart(arena, set);
-        let next = slot + usize::from(is_empty);
-        return (Released::NOTHING, Stage::Sets { next });
+    match next_handle(arena, (id, next), is_wait_set) {
+        Walk::Found(handle, _, set) => {
+            let is_empty = wait_set::take_apart(arena, set);
+            let next = usize::from(handle.index()) + usize::from(is_empty);
+            return (Released::NOTHING, Stage::Sets { next });
+        }
+        Walk::More(next) => return (Released::NOTHING, Stage::Sets { next }),
+        Walk::End => {}
     }
 
     if process(arena, id).closing_sets != 0 {
         return (
             Released::NOTHING,
             Stage::Sets {
-                next: super::PROCESS_HANDLES,
+                next: process(arena, id).handles.capacity(),
             },
         );
     }
@@ -537,43 +562,54 @@ fn empty_set(arena: &mut ObjectArena, id: ObjectId, next: usize) -> (Released, S
 /// process, and closes the handle, with the messages that nobody can receive any
 /// more. The rights are gone already, so nothing here may withdraw them again.
 fn release_channel(arena: &mut ObjectArena, id: ObjectId, next: usize) -> (Released, Stage) {
-    let Some((slot, rights, end)) = next_handle(arena, (id, next), is_new_end) else {
-        return (Released::NOTHING, Stage::Handles { next: 0 });
+    let (handle, access, end) = match next_handle(arena, (id, next), is_new_end) {
+        Walk::Found(handle, access, end) => (handle, access, end),
+        Walk::More(next) => return (Released::NOTHING, Stage::Signals { next }),
+        Walk::End => return (Released::NOTHING, Stage::Handles { next: 0 }),
     };
 
-    let queue = ipc::finish_loss(arena, end, rights);
-    close_from(arena, id, slot);
+    let queue = ipc::finish_loss(arena, end, access.rights);
+    close_entry(arena, id, (handle, end));
     let part = release_object(arena, end, queue);
-    (part, Stage::Signals { next: slot + 1 })
+    let next = usize::from(handle.index()) + 1;
+    (part, Stage::Signals { next })
 }
 
 /// Closes the next handle of the process `id`. The claim to the console input goes
 /// with the last handle that can read it.
 fn release_handle(arena: &mut ObjectArena, id: ObjectId, next: usize) -> (Released, Stage) {
-    let Some((slot, access, object)) = close_from(arena, id, next) else {
-        return (Released::NOTHING, Stage::Memory);
+    let (handle, access, object) = match next_handle(arena, (id, next), |_, _, _| true) {
+        Walk::Found(handle, access, object) => (handle, access, object),
+        Walk::More(next) => return (Released::NOTHING, Stage::Handles { next }),
+        Walk::End => return release_backing(arena, id),
     };
 
+    close_entry(arena, id, (handle, object));
     if access.kind == ObjectKind::Console {
         let process = process(arena, id);
         update_input_claim(&mut process.input_claim, &process.handles);
     }
     let reference = HandleRef::new(object, access.rights);
     let part = release_in(arena, reference, Some(id));
-    (part, Stage::Handles { next: slot + 1 })
+    let next = usize::from(handle.index()) + 1;
+    (part, Stage::Handles { next })
 }
 
-/// Closes the first handle of the process `id` from the slot `start` on.
-fn close_from(
-    arena: &mut ObjectArena,
-    id: ObjectId,
-    start: usize,
-) -> Option<(usize, Access, ObjectId)> {
-    let handles = &mut process(arena, id).handles;
-    let (handle, access, object) = handles.next_from(start)?;
-    let closed = handles.close(handle);
-    assert_eq!(closed, Ok(object), "a handle that the walk just found");
-    Some((usize::from(handle.index()), access, object))
+fn close_entry(arena: &mut ObjectArena, id: ObjectId, (handle, object): (Handle, ObjectId)) {
+    let result = process(arena, id).handles.close(handle);
+    assert_eq!(result, Ok(object), "a handle that the walk just found");
+}
+
+fn release_backing(arena: &mut ObjectArena, id: ObjectId) -> (Released, Stage) {
+    let mut handles = core::mem::take(&mut process(arena, id).handles);
+    handles.release_slab(arena);
+    let next = if handles.capacity() == 0 {
+        Stage::Memory
+    } else {
+        Stage::Backing
+    };
+    process(arena, id).handles = handles;
+    (Released::NOTHING, next)
 }
 
 /// Settles the process `id`, which has given everything back, and tells those who

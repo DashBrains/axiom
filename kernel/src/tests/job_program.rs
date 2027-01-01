@@ -49,6 +49,16 @@ impl JobProgram {
         }
     }
 
+    /// Keeps slot exhaustion in this program independent of the arena limit.
+    #[cfg(any(
+        feature = "test-futex",
+        feature = "test-mem-program",
+        feature = "test-thread-program"
+    ))]
+    pub(super) fn refuse_handle_growth(&self) {
+        process::refuse_handle_growth(self.program.handle(), true);
+    }
+
     /// Gives the program a job and returns its reply, or `PeerClosed` if it ended
     /// without one.
     pub(super) fn ask(&mut self, job: &str) -> Result<String, AxiomError> {

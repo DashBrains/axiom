@@ -21,6 +21,10 @@ or retires the slot. The box charge follows the value through deferred
 destruction. The fault record and the thread's use of a stack, scheduler
 slot, and saved context end after the scheduler drops the last CPU claim.
 
+[ADR 0068](0068-growing-handle-tables.md) adds handle slab, directory and
+withdrawal index backing to the ledger. The destination table keeps the
+charge until its backing goes back to the heap.
+
 The memory owner reserves bytes for its promised frames and frame list
 before promising frames in the allocator. It commits the reservation at
 object insertion.

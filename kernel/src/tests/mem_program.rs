@@ -40,6 +40,7 @@ pub(super) fn run() {
 fn jobs(c: &mut Checks) {
     let done = || Ok(String::from("ok"));
     let mut memtest = JobProgram::start("memtest", b"");
+    memtest.refuse_handle_growth();
     c.check("a failed first allocation keeps no handle")
         .equals(memtest.ask("slots"), done());
     memtest.end();

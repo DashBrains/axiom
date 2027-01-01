@@ -686,7 +686,7 @@ record. From then on it is returned also while no audit service runs, when the q
 
 | Limit | Value | Reason |
 | --- | --- | --- |
-| Ports, foreign processes | None of their own. They count in the 1,024 objects and 256 handles of ADR 0061, and in the 32 processes and 16 threads for each of ADR 0063. | A port is as small as an empty channel end, and all its lists run through threads and processes. |
+| Ports, foreign processes | None of their own. They count in the 1,024 objects of ADR 0061 and 1,024 handles of ADR 0068, and in the 32 processes and 16 threads for each of ADR 0063. | A port is as small as an empty channel end, and all its lists run through threads and processes. |
 | Reports, valid tickets, requests | One for each of the 32 threads | Each thread reserves a separate heap record of at most 264 bytes on x86-64, including its ticket links. It goes back with the kernel stack slot. |
 | Page tables in one address space | 515 | The root and every private descendant count. A map or a protect that needs more returns `OutOfMemory` before it marks a range or installs a table. Unmap leaves tables charged until teardown. |
 

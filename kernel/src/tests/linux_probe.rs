@@ -118,8 +118,10 @@ fn start_pair(server: &str, mode: &[u8], observer: Option<abi::Handle>) -> Pair 
         super::performance::arm_uid_answers(process::object_id(service).expect("service identity"));
     }
     #[cfg(feature = "test-linux-stop")]
-    if mode == b"stop-cost" {
-        crate::tests::linux_cost::arm(service_id(service));
+    match mode {
+        b"stop-cost" => crate::tests::linux_cost::arm(service_id(service)),
+        b"stop-setup-error" => process::refuse_handle_growth(service, true),
+        _ => {}
     }
     process::start(service).expect("start Linux service");
     process::start(launcher).expect("start Linux launcher");
@@ -203,9 +205,13 @@ pub(super) fn run_batch(step: u8) {
 #[cfg(feature = "test-performance")]
 pub(super) fn run_performance() {
     let pair = start_pair("linux-server", b"performance-uid", None);
-    for (handle, role) in [(pair.launcher, "launcher"), (pair.service, "service")] {
+    // The service ends its guest after 45 seconds and says so itself.
+    for (handle, role, seconds) in [
+        (pair.launcher, "launcher", 45),
+        (pair.service, "service", 50),
+    ] {
         assert_eq!(
-            super::performance::wait(handle),
+            super::performance::wait(handle, seconds),
             UserReturn::Exited(0),
             "performance Linux {role}"
         );

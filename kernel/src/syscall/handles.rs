@@ -1,6 +1,7 @@
 //! `close` and `duplicate` on the caller's own handle table.
 
 use abi::{AxiomError, Rights};
+use handle_table::Access;
 use object_arena::ObjectId;
 
 use super::{check_rights, user_handle, with_own_handles};
@@ -45,11 +46,16 @@ pub(super) fn duplicate(process: ObjectId, handle: u64, rights: u64) -> Result<u
         .and_then(Rights::from_bits)
         .ok_or(AxiomError::InvalidArgument)?;
     with_own_handles(process, |arena, handles| {
-        check_rights(arena, process, rights)?;
-        let (_, held, object) = handles.resolve(handle)?;
-        let rights = process::copied_rights(process::version(arena, process)?, held, rights);
+        let version = check_rights(arena, process, rights)?;
+        let (kind, held, object) = handles.resolve(handle)?;
+        let rights = process::copied_rights(version, held, rights);
         objects::check_copy(arena, object, rights)?;
-        let copy = handles.duplicate(handle, rights)?;
+        if !held.contains(Rights::DUPLICATE | rights) {
+            return Err(AxiomError::AccessDenied);
+        }
+        let access = Access::new(kind, rights);
+        handles.ensure(arena, 1)?;
+        let copy = handles.insert(access, object)?;
         if let Err(error) = arena.retain(object) {
             undo_insert(handles, copy);
             return Err(arena_error(error));

@@ -121,6 +121,7 @@ pub(crate) fn create(
         return Err(AxiomError::OutOfMemory);
     }
 
+    handles.ensure(arena, 1)?;
     let set = arena.allocate_record(|| {
         allocate_one(WaitSet {
             entries: Set::new(owner, capacity).map_err(|_| AxiomError::OutOfMemory)?,

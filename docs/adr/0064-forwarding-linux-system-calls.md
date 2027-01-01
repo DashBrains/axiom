@@ -483,7 +483,8 @@ delay and a native Linux comparison on the same performance host.
 
 The x86-64 limits are 32 user stack slots of 16 KiB each, at most 264 bytes
 per stop record, 16 threads per process, 32 unsettled processes,
-256 handles per process, 1,024 objects, 256 ranges and 515 private
+1,024 handles per process ([ADR 0068](0068-growing-handle-tables.md)),
+1,024 objects, 256 ranges and 515 private
 table frames per address space. Wait sets allow 1,024 entries per
 set, 2,048 per process, 8,192 total, four per object per process
 and 128 watchers on an object. One wait returns at most 64 events.

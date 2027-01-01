@@ -639,13 +639,14 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
     let mut offender = Client::new(boot, connect);
     let channel = offender.connected().expect("open offender");
     let mut fillers = Vec::new();
-    for _ in super::service_ipc::handle_count(running)..objects::PROCESS_HANDLES {
+    for _ in super::service_ipc::handle_count(running)..handle_table::SLAB_SLOTS {
         fillers.push(process::delegate_into(running, boot.root, Rights::READ).expect("fill table"));
     }
     assert_eq!(
         super::service_ipc::handle_count(running),
-        objects::PROCESS_HANDLES
+        handle_table::SLAB_SLOTS
     );
+    process::refuse_handle_growth(running, true);
     // Distinct source handles are required even for copies of one object.
     let transfers = [(); 3].map(|()| {
         let grant = offender
@@ -669,6 +670,7 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
             ),
             (Err(AxiomError::PeerClosed), Ok(todo)),
         );
+    process::refuse_handle_growth(running, false);
     for filler in fillers {
         process::close_in(running, filler).expect("restore table space");
     }

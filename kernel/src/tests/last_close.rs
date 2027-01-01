@@ -289,6 +289,7 @@ fn failed_starts(c: &mut Checks) {
     let file = p
         .open(handles[0], "bin/hello", u64::from(READ.bits()))
         .expect("open");
+    process::refuse_handle_growth(p.process(), true);
     while p.duplicate(handles[0], READ).is_ok() {}
     p.write(DATA, &[0; 8]);
     let before = resources();
@@ -303,8 +304,9 @@ fn failed_starts(c: &mut Checks) {
     drop(p);
 
     // The kernel makes a process as a user program does.
-    let mut fillers = Vec::with_capacity(objects::CAPACITY);
+    let mut fillers = Vec::new();
     with_objects(|arena, kernel| {
+        kernel.refuse_growth(true);
         let access = Access::new(ObjectKind::Task, Rights::NONE);
         while kernel.has_free_slot() {
             let id = arena.insert(Object::KernelTask).expect("a free object");
@@ -318,6 +320,7 @@ fn failed_starts(c: &mut Checks) {
             (made, resources(), reaper::has_work()),
             (Some(AxiomError::OutOfMemory), before, false),
         );
+    with_objects(|_, kernel| kernel.refuse_growth(false));
     for filler in fillers {
         process::close(filler).expect("close");
     }

@@ -167,12 +167,7 @@ fn creator(start: &Start, mode: &[u8]) -> Result<u64, AxiomError> {
             );
         }
         b"capacity" | b"over-capacity" => {
-            let count = if mode == b"capacity" {
-                TABLE_SLOTS
-            } else {
-                TABLE_SLOTS + 1
-            };
-            let result = capacity(builder, (&mut channel, &memory), count);
+            let result = capacity(builder, (&mut channel, &memory), TABLE_SLOTS + 1);
             if mode == b"over-capacity" {
                 return refused(
                     result,

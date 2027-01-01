@@ -1277,8 +1277,9 @@ These notes cover the implementation through 0.8.0. The
   objects by kind, kernel handles, ring-0 stack slots, and filesystem
   nodes, data, and pins. Compare after each cycle. To test an exhausted
   arena, `hooks::Fillers` takes every free place, or all but a given number, and
-  gives them back when it goes. One program cannot take all 1,024 objects, because it has
-  256 handles and 256 ranges. Update `Object`, `Object::kind`, finalization and its
+  gives them back when it goes. The arena has 1,024 places shared by all
+  programs. It can fill even when a program's handle table still has free slots.
+  Update `Object`, `Object::kind`, finalization and its
   bounded release list, `tests::counts` as appropriate, `ObjectKind::ALL`,
   the frozen-number test, and the shell's `objects` counters for a new kind.
 - Run actual binaries with `loader::start_program`. For console tests,
