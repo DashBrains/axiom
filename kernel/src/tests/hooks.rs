@@ -329,6 +329,7 @@ static SKIPPED: Lock<Option<ObjectId>> = Lock::new(LockName::Test, None);
 /// Makes the reaper skip the turns of the process `id`, or of none.
 #[cfg(any(
     feature = "test-delegate-end",
+    feature = "test-last-close",
     feature = "test-stop",
     feature = "test-linux-probe"
 ))]
