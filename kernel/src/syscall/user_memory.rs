@@ -247,11 +247,22 @@ impl<'a> UserMemory<'a> {
             self.check_pages(&state, (buffer, Presence::Required))?;
         }
 
-        Ok(CheckedBuffer {
+        Ok(self.checked(buffer))
+    }
+
+    fn checked<D: Direction>(&self, buffer: &UserBuffer<D>) -> CheckedBuffer<'_, D> {
+        CheckedBuffer {
             memory: self,
             pointer: buffer.pointer,
             length: buffer.len(),
             direction: PhantomData,
+        }
+    }
+
+    pub(super) fn lock_space(&self, arena: &ObjectArena) -> Result<LockedSpace<'_>, AxiomError> {
+        Ok(LockedSpace {
+            memory: self,
+            state: self.state_in(arena)?,
         })
     }
 
@@ -284,41 +295,6 @@ impl<'a> UserMemory<'a> {
             virt += user::PAGE_SIZE;
         }
 
-        Ok(())
-    }
-
-    /// Reads the routing prefix even when later pages of a message are absent. A
-    /// wait that ended without its page ends the call here only if the prefix is
-    /// still absent. The rest of the round has checks that come first.
-    pub(super) fn read_prefix(
-        &self,
-        arena: &ObjectArena,
-        buffer: &UserBuffer<Read>,
-    ) -> Result<[u8; 2], Stop> {
-        let prefix = UserBuffer::<Read>::new(buffer.pointer, 2)?;
-        let is_absent = self.page_absent.replace(false);
-        let is_changing = self.range_changing.replace(false);
-        let checked = self.check(arena, &prefix)?;
-        let present = self.pages_present().ok_or_else(|| self.wait());
-        self.page_absent.set(is_absent);
-        self.range_changing.set(is_changing);
-
-        let mut bytes = [0; 2];
-        checked.read_part(&present?, (0, &mut bytes));
-        Ok(bytes)
-    }
-
-    /// Validates a future output. Absent pages can wait until delivery.
-    /// An unfinished mapping change still needs to finish in this round.
-    pub(super) fn validate_deferred(
-        &self,
-        arena: &ObjectArena,
-        buffer: &UserBuffer<Write>,
-    ) -> Result<(), AxiomError> {
-        if !buffer.ignored {
-            let state = self.state_in(arena)?;
-            self.check_pages(&state, (buffer, Presence::Deferred))?;
-        }
         Ok(())
     }
 
@@ -431,18 +407,6 @@ impl<'a> UserMemory<'a> {
         control.lock()
     }
 
-    pub(super) fn copy_space(&self, present: &PagesPresent<'_>) -> CopySpace<'_> {
-        let _ = present;
-        debug_assert!(
-            core::ptr::eq(self, present._round),
-            "copy proof belongs to another round"
-        );
-        CopySpace {
-            memory: self,
-            state: self.state(),
-        }
-    }
-
     pub(super) fn load_word(
         &self,
         arena: &ObjectArena,
@@ -471,10 +435,65 @@ pub(super) struct PagesPresent<'a> {
     _round: &'a UserMemory<'a>,
 }
 
-/// Holds a round's space before the caller takes a second owner.
-pub(super) struct CopySpace<'a> {
+/// Owns the Space ticket from buffer checks through the last copy.
+pub(super) struct LockedSpace<'a> {
     memory: &'a UserMemory<'a>,
     state: LockGuard<'a, SpaceState>,
+}
+
+impl<'a> LockedSpace<'a> {
+    pub(super) fn check<D: Direction>(
+        &self,
+        buffer: &UserBuffer<D>,
+    ) -> Result<CheckedBuffer<'a, D>, AxiomError> {
+        if !buffer.ignored {
+            self.memory
+                .check_pages(&self.state, (buffer, Presence::Required))?;
+        }
+        Ok(self.memory.checked(buffer))
+    }
+
+    /// Validates a future output. A missing page can wait until delivery.
+    pub(super) fn validate_deferred(&self, buffer: &UserBuffer<Write>) -> Result<(), AxiomError> {
+        if !buffer.ignored {
+            self.memory
+                .check_pages(&self.state, (buffer, Presence::Deferred))?;
+        }
+        Ok(())
+    }
+
+    /// Reads the prefix even when later pages are missing. Restore their
+    /// outcome for the checks that follow route selection.
+    pub(super) fn read_prefix(&self, buffer: &UserBuffer<Read>) -> Result<[u8; 2], Stop> {
+        let prefix = UserBuffer::<Read>::new(buffer.pointer, 2)?;
+        let memory = self.memory;
+        let absent = memory.page_absent.replace(false);
+        let changing = memory.range_changing.replace(false);
+        let checked = self.check(&prefix)?;
+        let present = memory.pages_present().ok_or_else(|| memory.wait());
+        memory.page_absent.set(absent);
+        memory.range_changing.set(changing);
+
+        let mut bytes = [0; 2];
+        checked.read_part_in(&self.copy_space(&present?), (0, &mut bytes));
+        Ok(bytes)
+    }
+
+    pub(super) fn copy_space(&self, present: &PagesPresent<'_>) -> CopySpace<'_> {
+        debug_assert!(
+            core::ptr::eq(self.memory, present._round),
+            "copy proof belongs to another round"
+        );
+        CopySpace {
+            memory: self.memory,
+            state: &self.state,
+        }
+    }
+}
+
+pub(super) struct CopySpace<'a> {
+    memory: &'a UserMemory<'a>,
+    state: &'a SpaceState,
 }
 
 impl CopySpace<'_> {
@@ -483,7 +502,7 @@ impl CopySpace<'_> {
             core::ptr::eq(self.memory, memory),
             "copy uses the wrong round's space"
         );
-        &self.state
+        self.state
     }
 }
 

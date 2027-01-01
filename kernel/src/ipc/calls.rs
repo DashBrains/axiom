@@ -9,7 +9,7 @@ use core::ops::{Deref, DerefMut};
 use object_arena::ObjectId;
 
 use super::pair::{Control, Pair, Side};
-use super::{Endpoint, Messages, Transfer, count_endpoints, endpoint_mut};
+use super::{LockedEnd, PairOwner, Transfer, count_endpoints, endpoint_mut};
 use crate::objects::jobs::{IpcCharge, IpcRecord};
 use crate::objects::{HandleRef, HandleState, ObjectArena, ProcessLocal};
 use crate::process;
@@ -136,7 +136,6 @@ impl Reply {
 /// The thread owns this object after the request commits. Its endpoint
 /// reference keeps the cycle counts valid if its handle is closed or moved.
 pub(crate) struct Call {
-    pub handle: Handle,
     /// Set under the pair when the exact handle leaves the caller's table.
     pub revoked: bool,
     pub end: ObjectId,
@@ -175,26 +174,21 @@ pub(crate) struct Active(IpcRecord<Backing>);
 pub(crate) struct Backing {
     control: Control,
     side: Side,
+    handle: Handle,
     pub call: Call,
 }
 
 impl Backing {
     pub(crate) fn allocate(
-        endpoint: &Endpoint,
-        call: Call,
+        end: &PairOwner,
+        (handle, call): (Handle, Call),
         charge: IpcCharge,
     ) -> Result<IpcRecord<Self>, AxiomError> {
-        let Endpoint {
-            messages: Messages::Native(end),
-            ..
-        } = endpoint
-        else {
-            panic!("validated call endpoint disappeared");
-        };
         IpcRecord::allocate(
             Self {
                 control: Arc::clone(&end.control),
                 side: end.side,
+                handle,
                 call,
             },
             charge,
@@ -229,12 +223,30 @@ impl<Record: DerefMut<Target = Call>> DerefMut for Guard<'_, Record> {
 }
 
 impl Guard<'_, &mut Call> {
-    pub(crate) fn receive(&mut self, id: u16, phase: Phase) {
-        let Some([ids]) = self.pair.end_mut(self.side).calls.as_deref_mut() else {
-            panic!("classified reply lost its call table");
+    #[cfg(feature = "test-smp-ipc")]
+    pub(crate) fn ticket(&self) -> u64 {
+        self.pair.ticket
+    }
+
+    #[cfg(feature = "test-smp-ipc")]
+    pub(crate) fn check_commit(&self, ticket: u64) {
+        assert_eq!(
+            self.ticket(),
+            ticket,
+            "reply delivery released Pair before commit"
+        );
+    }
+
+    pub(crate) fn deliver(&mut self) -> Reply {
+        let Phase::Arrived(reply) = core::mem::replace(&mut self.record.phase, Phase::Delivered)
+        else {
+            panic!("delivered reply disappeared");
         };
-        ids.remove(id);
-        self.record.phase = phase;
+        super::remove_holds(
+            &mut self.pair.end_mut(self.side).carries,
+            count_endpoints(reply.handles()),
+        );
+        reply
     }
 }
 
@@ -266,24 +278,25 @@ impl Active {
 
 pub(crate) fn publish(
     arena: &mut ObjectArena,
-    thread: ObjectId,
+    (thread, pair): (ObjectId, &mut LockedEnd<'_>),
     (mut record, entries): (IpcRecord<Backing>, Option<IpcRecord<Entries>>),
 ) -> u16 {
-    let id = {
-        let [stored] = record.as_mut();
-        let mut pair = stored.control.lock();
-        let ids = &mut pair.end_mut(stored.side).calls;
-        if let Some(entries) = entries {
-            assert!(ids.is_none(), "endpoint already has call IDs");
-            *ids = Some(entries);
-        }
-        let Some(ids) = ids else {
-            panic!("validated call IDs disappeared");
-        };
-        let [ids] = ids.as_mut();
-        stored.call.id = ids.register(thread);
-        stored.call.id
+    let [stored] = record.as_mut();
+    debug_assert!(
+        core::ptr::eq(Arc::as_ptr(&stored.control), pair.control) && stored.side == pair.side
+    );
+    let ids = &mut pair.here_mut().calls;
+    if let Some(entries) = entries {
+        assert!(ids.is_none(), "endpoint already has call IDs");
+        *ids = Some(entries);
+    }
+    let Some(ids) = ids else {
+        panic!("validated call IDs disappeared");
     };
+    let [ids] = ids.as_mut();
+    let id = ids.register(thread);
+    stored.call.id = id;
+
     let Ok(thread) = process::thread_mut(arena, thread) else {
         panic!("committing call lost its thread");
     };
@@ -292,16 +305,59 @@ pub(crate) fn publish(
     id
 }
 
+pub(crate) fn reply_mut_in<'a>(
+    arena: &'a mut ObjectArena,
+    thread: ObjectId,
+    pair: &'a LockedEnd<'_>,
+) -> &'a mut Call {
+    let active = process::thread_mut(arena, thread)
+        .ok()
+        .and_then(|thread| thread.reply.as_mut())
+        .unwrap_or_else(|| panic!("reply route lost its call"));
+    let [stored] = active.0.as_mut();
+    assert_reply_pair(stored, pair);
+    &mut stored.call
+}
+
+fn assert_reply_pair(stored: &Backing, pair: &LockedEnd<'_>) {
+    debug_assert!(
+        core::ptr::eq(Arc::as_ptr(&stored.control), pair.control)
+            && stored.side == pair.side.other()
+    );
+}
+
+pub(crate) fn receive(
+    arena: &mut ObjectArena,
+    pair: &mut LockedEnd<'_>,
+    (id, recipient): (u16, Option<(ObjectId, Phase)>),
+) {
+    if let Some((thread, phase)) = recipient {
+        reply_mut_in(arena, thread, pair).phase = phase;
+    }
+    let Some([entries]) = pair.peer_mut().calls.as_deref_mut() else {
+        panic!("classified reply lost its call table");
+    };
+    entries.remove(id);
+}
+
 /// Revokes the binding of every call on the removed handle while OBJECTS
 /// still protects the caller's table and the calls of its threads.
-pub(crate) fn revoke(arena: &mut ObjectArena, local: &ProcessLocal, handle: Handle) {
+pub(crate) fn revoke(
+    arena: &mut ObjectArena,
+    pair: &LockedEnd<'_>,
+    (local, handle): (&ProcessLocal, Handle),
+) {
     for &thread in local.threads.iter().flatten() {
         if let Ok(thread) = process::thread_mut(arena, thread)
             && let Some(active) = &mut thread.reply
         {
-            let mut call = active.lock_mut();
-            if call.handle == handle {
-                call.revoked = true;
+            let [stored] = active.0.as_mut();
+            if stored.handle == handle {
+                debug_assert!(
+                    core::ptr::eq(Arc::as_ptr(&stored.control), pair.control)
+                        && stored.side == pair.side
+                );
+                stored.call.revoked = true;
             }
         }
     }
@@ -372,23 +428,28 @@ pub(crate) fn take(
 }
 
 /// The endpoints in a reply that is delivered are in the table of the caller now.
-pub(crate) fn leave_reply(arena: &mut ObjectArena, end: ObjectId, reply: &Reply) {
+pub(crate) fn leave_reply(arena: &mut ObjectArena, reply: &Reply) {
     for transfer in reply.handles() {
         if let Some(carried) = endpoint_mut(arena, transfer.id) {
             carried.leave_queue();
         }
     }
-    leave_end(arena, end, reply);
 }
 
-/// The endpoint `end` of the call does not hold the endpoints in the reply any more.
-fn leave_end(arena: &mut ObjectArena, end: ObjectId, reply: &Reply) {
-    let count = count_endpoints(reply.handles());
-    if count != 0
-        && let Some(end) = endpoint_mut(arena, end)
-    {
-        end.remove_holds(count);
-    }
+#[cfg(feature = "test-msg-call")]
+pub(crate) fn replace_test_handle(
+    arena: &mut ObjectArena,
+    (thread, handle): (ObjectId, Handle),
+    pair: &LockedEnd<'_>,
+) {
+    let active = process::thread_mut(arena, thread)
+        .ok()
+        .and_then(|thread| thread.reply.as_mut())
+        .unwrap_or_else(|| panic!("the fixture needs a committed call"));
+    let [record] = active.0.as_mut();
+    assert!(core::ptr::eq(Arc::as_ptr(&record.control), pair.control));
+    assert!(record.side == pair.side);
+    record.handle = handle;
 }
 
 pub(crate) fn wake(arena: &ObjectArena, thread: ObjectId) {

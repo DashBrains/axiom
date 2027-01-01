@@ -4,23 +4,26 @@ use abi::channel::{
     CallRequest, HandleTransfer, MESSAGE_BYTES, MESSAGE_HANDLES, MessageInfo, ReceivedHandle,
 };
 use abi::clock::tick_of_deadline;
+use abi::conditions::Conditions;
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use handle_table::Access;
 use object_arena::ObjectId;
 
 use super::messages::{
-    Request, Route, SendEffects, Transfers, check_cycles, copied_ids, enqueue, move_or_copy,
-    read_requests, resolve_transfers, retain_copies, wake_moves,
+    Request, Route, SendEffects, Transfers, check_cycles, copied_ids, move_or_copy, read_requests,
+    resolve_transfers, retain_copies, wake_moves,
 };
-use super::user_memory::{Read, Round, Stop, UserBuffer, Write, complete_before};
+use super::user_memory::{
+    CheckedBuffer, CopySpace, Read, Round, Stop, UserBuffer, Write, complete_before,
+};
 use super::{user_handle, with_own_handles};
 use crate::ipc::{
-    self, Endpoint, Interest, NativeMessage, Payload,
+    self, Interest, NativeMessage, PairOwner, Payload,
     calls::{self, Backing, Call, Entries, Phase},
 };
 use crate::objects::jobs::{IpcCharge, IpcPayer, IpcRecord, IpcUsage};
 use crate::objects::wait::{CallError, Event};
-use crate::objects::{self, arena_error, drop_reference};
+use crate::objects::{self, ObjectArena, arena_error, conditions::changed, drop_reference};
 use crate::process::with_handle_state;
 use crate::scheduler::Block;
 
@@ -33,30 +36,41 @@ pub(super) fn call(caller: ObjectId, args: [u64; 3]) -> Result<u64, CallError> {
     let [raw, pointer, deadline] = args;
     let deadline = tick_of_deadline(deadline);
     let handle = user_handle(raw)?;
-    let (thread, reply) = begin(caller, handle, (pointer, deadline))?;
-    finish_call(caller, thread, (deadline, &reply))
+    let mut reply = None;
+    let thread = begin(caller, handle, (pointer, deadline, &mut reply))?;
+    let Some(reply) = reply.as_ref() else {
+        panic!("a committed call has no output buffers");
+    };
+    finish_call(caller, thread, (deadline, reply))
 }
 
 #[inline(never)]
 fn begin(
     caller: ObjectId,
     handle: Handle,
-    call: (u64, u64),
-) -> Result<(ObjectId, Outputs), CallError> {
-    let mut effects = SendEffects::new();
-    let started = start(caller, handle, (call, &mut effects))?;
+    call: (u64, u64, &mut Option<Outputs>),
+) -> Result<ObjectId, CallError> {
+    let mut effects = SendEffects::EMPTY;
+    let thread = start(caller, handle, (call, &mut effects))?;
     effects.release();
-    Ok(started)
+    Ok(thread)
 }
 
 #[inline(never)]
 fn start(
     caller: ObjectId,
     handle: Handle,
-    ((pointer, deadline), effects): ((u64, u64), &mut SendEffects),
-) -> Result<(ObjectId, Outputs), CallError> {
+    ((pointer, deadline, reply), effects): ((u64, u64, &mut Option<Outputs>), &mut SendEffects),
+) -> Result<ObjectId, CallError> {
     let mut requests = [Request::EMPTY; MESSAGE_HANDLES];
-    let (request, requests, reply) = prepare((caller, handle), (pointer, deadline), &mut requests)?;
+    let (request, requests) = prepare(
+        (caller, handle),
+        (pointer, deadline),
+        (&mut requests, reply),
+    )?;
+    let Some(reply) = reply.as_ref() else {
+        panic!("a prepared call has no output buffers");
+    };
 
     let input = Input {
         handle,
@@ -64,12 +78,11 @@ fn start(
         deadline,
         request,
         requests,
-        reply: &reply,
+        reply,
     };
-    let thread = complete_before(caller, deadline, |round| {
+    complete_before(caller, deadline, |round| {
         request_round(round, (&input, effects))
-    })?;
-    Ok((thread, reply))
+    })
 }
 
 /// Everything after the request is queued. The call belongs to the thread until
@@ -91,11 +104,11 @@ fn finish_call(
 }
 
 #[inline(never)]
-fn prepare(
+fn prepare<'a>(
     (caller, handle): (ObjectId, Handle),
     (pointer, deadline): (u64, u64),
-    requests: &mut [Request; MESSAGE_HANDLES],
-) -> Result<(UserBuffer<Read>, &[Request], Outputs), CallError> {
+    (requests, output): (&'a mut [Request; MESSAGE_HANDLES], &mut Option<Outputs>),
+) -> Result<(UserBuffer<Read>, &'a [Request]), CallError> {
     let limits = with_own_handles(caller, |arena, handles| {
         handles
             .native(arena, (handle, ACCESS))
@@ -113,7 +126,8 @@ fn prepare(
         |arena, handles| handles.native(arena, (handle, ACCESS)).map(|_| ()),
     )?;
 
-    Ok((request.bytes, requests, reply))
+    *output = Some(reply);
+    Ok((request.bytes, requests))
 }
 
 #[inline(never)]
@@ -209,13 +223,12 @@ fn request_round(
 ) -> Result<ObjectId, Stop> {
     let caller = input.caller;
     let (end, binding) = round.handles.native(round.arena, (input.handle, ACCESS))?;
-    let request = round.memory.check(round.arena, &input.request)?;
+    let space = round.memory.lock_space(round.arena)?;
+    let request = space.check(&input.request)?;
     let reply = input.reply;
-    round.memory.validate_deferred(round.arena, &reply.bytes)?;
-    round
-        .memory
-        .validate_deferred(round.arena, &reply.records)?;
-    round.memory.validate_deferred(round.arena, &reply.info)?;
+    space.validate_deferred(&reply.bytes)?;
+    space.validate_deferred(&reply.records)?;
+    space.validate_deferred(&reply.info)?;
 
     let route = Route {
         sender: end,
@@ -224,10 +237,13 @@ fn request_round(
     let mut transfers = Transfers::empty();
     resolve_transfers(round, route, (input.requests, &mut transfers))?;
     let carried = transfers.carried(input.requests.len());
-    let peer = ipc::endpoint(round.arena, route.peer).ok_or(AxiomError::PeerClosed)?;
-    let full = binding.call_table_full()?;
-    check_cycles(round.arena, peer, carried)?;
-    let here = round.arena.get(end).map_err(arena_error)?.as_channel()?;
+    ipc::endpoint(round.arena, route.peer).ok_or(AxiomError::PeerClosed)?;
+    let owner = binding.pin(round.arena, end);
+    let mut pair = owner.lock();
+    #[cfg(feature = "test-smp-ipc")]
+    let ticket = pair.ticket();
+    let full = pair.call_table_full()?;
+    check_cycles(round.arena, pair.peer().queued_in(), carried)?;
     if full == Some(true) {
         return Err(AxiomError::TooManyCalls.into());
     }
@@ -239,42 +255,26 @@ fn request_round(
     }
     // `OutOfMemory` comes before `TimedOut`. A passed deadline ends the call below,
     // after the allocations.
-    let present = round.memory.ready_past_deadline()?;
+    let copy = space.copy_space(&round.memory.ready_past_deadline()?);
     let thread = round.identity.thread;
-    let channel = IpcPayer::of(round.arena, end);
-    let destination = IpcPayer::of(round.arena, route.peer);
-    let caller_job = IpcPayer::of(round.arena, thread);
-    let table = if needs_entries {
-        IpcUsage::record::<Entries>()
-    } else {
-        IpcUsage::default()
-    };
-    let mut reply_usage = Payload::usage(reply.bytes.len())?;
-    reply_usage.records = size_of::<Backing>();
-    let [entry_charge, request_charge, reply_charge] = IpcCharge::reserve([
-        (channel, table),
-        (destination, Payload::usage(request.len())?),
-        (caller_job, reply_usage),
-    ])?;
-
-    let new_entries = if needs_entries {
-        Some(Entries::allocate(entry_charge)?)
-    } else {
-        None
-    };
-    let label = round.identity.label;
-    let mut payload = Payload::allocate_reserved(request.len(), request_charge)?;
-    request.read_part(&present, (0, payload.as_mut_slice()));
-    let Some((prefix, _)) = payload.as_mut_slice().split_first_chunk_mut::<2>() else {
+    let RequestDraft {
+        entries,
+        mut payload,
+        record,
+    } = stage_request(
+        round.arena,
+        (&owner, route, thread, needs_entries),
+        (input, &request, &copy),
+    )?;
+    let Some(prefix) = payload.as_mut_slice().first_chunk_mut::<2>() else {
         panic!("validated call request lacks its ID");
     };
-    let owner = allocate_reply(here, input, (route, *prefix, reply_charge))?;
     if needs_growth {
         round.handles.ensure(round.arena, reply.capacity)?;
     }
 
-    let [record] = owner.as_ref();
-    let call = &record.call;
+    let [backing] = record.as_ref();
+    let call = &backing.call;
     round.arena.retain(end).map_err(arena_error)?;
     if let Err(error) = retain_copies(round.arena, input.requests, carried) {
         drop_reference(round.arena, end);
@@ -299,50 +299,98 @@ fn request_round(
         round.handles.reserve(slots).is_ok(),
         "validated reply slots did not fit"
     );
-    *prefix = calls::publish(round.arena, thread, (owner, new_entries)).to_le_bytes();
+    *prefix = calls::publish(round.arena, (thread, &mut pair), (record, entries)).to_le_bytes();
 
     move_or_copy(
         (round.arena, round.handles, (caller, round.local)),
         input.requests,
-        (&transfers, effects),
+        (&transfers, effects, true),
     );
-    enqueue(
-        round.arena,
-        route.peer,
-        NativeMessage {
-            payload,
-            transfers: transfers.entries,
-            count: input.requests.len(),
-            sender_label: label,
-        },
-    );
-    wake_moves(round, caller, input.requests);
+    pair.peer_mut().push(NativeMessage {
+        payload,
+        transfers: transfers.entries,
+        count: input.requests.len(),
+        sender_label: round.identity.label,
+    });
+    #[cfg(feature = "test-smp-ipc")]
+    pair.check_commit(ticket);
+    drop(pair);
+    drop(space);
+    wake_moves(round, caller, (input.requests, &transfers, effects));
+    changed(round.arena, route.peer, Conditions::READABLE);
     #[cfg(any(feature = "test-ipc", feature = "test-netd", feature = "test-services"))]
     crate::tests::after_call_commit(round.arena, caller, thread);
     Ok(thread)
 }
 
+struct RequestDraft {
+    entries: Option<IpcRecord<Entries>>,
+    payload: Payload,
+    record: IpcRecord<Backing>,
+}
+
+#[inline(never)]
+fn stage_request(
+    arena: &ObjectArena,
+    (owner, route, thread, needs_entries): (&PairOwner, Route, ObjectId, bool),
+    (input, request, copy): (&Input<'_>, &CheckedBuffer<'_, Read>, &CopySpace<'_>),
+) -> Result<RequestDraft, AxiomError> {
+    let table = if needs_entries {
+        IpcUsage::record::<Entries>()
+    } else {
+        IpcUsage::default()
+    };
+    let mut reply_usage = Payload::usage(input.reply.bytes.len())?;
+    reply_usage.records = size_of::<Backing>();
+    let [entry_charge, request_charge, reply_charge] = IpcCharge::reserve([
+        (IpcPayer::of(arena, route.sender), table),
+        (
+            IpcPayer::of(arena, route.peer),
+            Payload::usage(request.len())?,
+        ),
+        (IpcPayer::of(arena, thread), reply_usage),
+    ])?;
+    let entries = if needs_entries {
+        Some(Entries::allocate(entry_charge)?)
+    } else {
+        None
+    };
+    let mut payload = Payload::allocate_reserved(request.len(), request_charge)?;
+    request.read_part_in(copy, (0, payload.as_mut_slice()));
+    let Some(original) = payload.as_slice().first_chunk::<2>().copied() else {
+        panic!("validated call request lacks its ID");
+    };
+    let record = allocate_reply(owner, input, (route, original, reply_charge))?;
+    Ok(RequestDraft {
+        entries,
+        payload,
+        record,
+    })
+}
+
 #[inline(never)]
 fn allocate_reply(
-    endpoint: &Endpoint,
+    endpoint: &PairOwner,
     input: &Input<'_>,
     (route, original, charge): (Route, [u8; 2], IpcCharge),
 ) -> Result<IpcRecord<Backing>, AxiomError> {
     let payload = Payload::allocate_buffer(input.reply.bytes.len(), &charge)?;
     Backing::allocate(
         endpoint,
-        Call {
-            handle: input.handle,
-            revoked: false,
-            end: route.sender,
-            peer: route.peer,
-            deadline: input.deadline,
-            id: 0,
-            original,
-            payload,
-            capacity: input.reply.capacity,
-            phase: Phase::Waiting,
-        },
+        (
+            input.handle,
+            Call {
+                revoked: false,
+                end: route.sender,
+                peer: route.peer,
+                deadline: input.deadline,
+                id: 0,
+                original,
+                payload,
+                capacity: input.reply.capacity,
+                phase: Phase::Waiting,
+            },
+        ),
         charge,
     )
 }
@@ -376,14 +424,15 @@ fn reply_round(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Res
 
 #[inline(never)]
 fn deliver(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Result<(), Stop> {
-    let bytes = round.memory.check(round.arena, &output.bytes)?;
-    let records = round.memory.check(round.arena, &output.records)?;
-    let info = round.memory.check(round.arena, &output.info)?;
+    let space = round.memory.lock_space(round.arena)?;
+    let bytes = space.check(&output.bytes)?;
+    let records = space.check(&output.records)?;
+    let info = space.check(&output.info)?;
     // The reply arrived in time, so the deadline ends only a wait for a page.
-    let present = round.memory.ready_past_deadline()?;
-
-    let space = round.memory.copy_space(&present);
+    let copy = space.copy_space(&round.memory.ready_past_deadline()?);
     let mut call = calls::get_mut(round.arena, thread);
+    #[cfg(feature = "test-smp-ipc")]
+    let ticket = call.ticket();
     let Phase::Arrived(reply) = &call.phase else {
         panic!("delivery has no reply");
     };
@@ -423,17 +472,16 @@ fn deliver(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Result<
         }
         .encode();
     }
-    bytes.write_part_in(&space, (0, payload));
-    records.write_part_in(&space, (0, encoded));
-    info.write_part_in(&space, (0, &header));
+    bytes.write_part_in(&copy, (0, payload));
+    records.write_part_in(&copy, (0, encoded));
+    info.write_part_in(&copy, (0, &header));
 
-    let end = call.end;
-    let Phase::Arrived(reply) = core::mem::replace(&mut call.phase, Phase::Delivered) else {
-        panic!("delivered reply disappeared");
-    };
+    let reply = call.deliver();
+    #[cfg(feature = "test-smp-ipc")]
+    call.check_commit(ticket);
     drop(call);
     drop(space);
-    calls::leave_reply(round.arena, end, &reply);
+    calls::leave_reply(round.arena, &reply);
     Ok(())
 }
 

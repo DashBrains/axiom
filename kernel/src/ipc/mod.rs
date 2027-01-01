@@ -241,6 +241,90 @@ pub(crate) struct BoundEnd<'a> {
     pub(crate) limits: Limits,
 }
 
+/// Keeps the Pair backing alive while a global round edits its table or arena.
+pub(crate) struct PairOwner {
+    control: Control,
+    side: Side,
+}
+
+impl PairOwner {
+    pub(crate) fn lock(&self) -> LockedEnd<'_> {
+        LockedEnd {
+            control: &self.control,
+            side: self.side,
+            pair: self.control.lock(),
+        }
+    }
+}
+
+pub(crate) struct LockedEnd<'a> {
+    control: &'a Shared,
+    side: Side,
+    pair: crate::synchronization::LockGuard<'a, Pair>,
+}
+
+impl LockedEnd<'_> {
+    #[cfg(feature = "test-smp-ipc")]
+    pub(crate) fn ticket(&self) -> u64 {
+        self.pair.ticket
+    }
+
+    #[cfg(feature = "test-smp-ipc")]
+    pub(crate) fn check_commit(&self, ticket: u64) {
+        assert_eq!(
+            self.ticket(),
+            ticket,
+            "native IPC released Pair before commit"
+        );
+    }
+
+    pub(crate) fn here(&self) -> &pair::End {
+        self.pair.end(self.side)
+    }
+
+    pub(crate) fn here_mut(&mut self) -> &mut pair::End {
+        self.pair.end_mut(self.side)
+    }
+
+    pub(crate) fn peer(&self) -> &pair::End {
+        self.pair.end(self.side.other())
+    }
+
+    pub(crate) fn peer_mut(&mut self) -> &mut pair::End {
+        self.pair.end_mut(self.side.other())
+    }
+
+    pub(crate) fn lose_rights(
+        &mut self,
+        (id, peer): (ObjectId, ObjectId),
+        (rights, completion): (Rights, Option<ObjectId>),
+    ) -> Option<DetachedQueue> {
+        let end = self.here_mut();
+        let reader = rights.contains(Rights::READ);
+        let writer = rights.contains(Rights::WRITE);
+        end.withdraw(u32::from(reader), u32::from(writer));
+        #[cfg(feature = "test-delegate-smp")]
+        if reader || writer {
+            crate::tests::delegate_smp::endpoint_rights_lost(id);
+        }
+        reader
+            .then(|| detach_unread(end, (id, peer), completion))
+            .flatten()
+    }
+}
+
+impl BoundEnd<'_> {
+    pub(crate) fn pin(&self, arena: &ObjectArena, id: ObjectId) -> PairOwner {
+        let owner = endpoint(arena, id)
+            .and_then(|end| end.pair_owner().ok())
+            .unwrap_or_else(|| panic!("the validated native endpoint disappeared"));
+        debug_assert!(
+            core::ptr::eq(Arc::as_ptr(&owner.control), self.pair) && owner.side == self.side
+        );
+        owner
+    }
+}
+
 struct NativeEnd {
     limits: Limits,
     control: Control,
@@ -418,6 +502,12 @@ impl Endpoint {
         }
     }
 
+    #[cfg(any(
+        feature = "test-ipc",
+        feature = "test-netd",
+        feature = "test-services",
+        feature = "test-tcp"
+    ))]
     pub(crate) fn with_queue<R>(
         &self,
         read: impl FnOnce(&NativeQueue) -> R,
@@ -428,6 +518,7 @@ impl Endpoint {
         Ok(read(&end.control.lock().end(end.side).queue))
     }
 
+    #[cfg(feature = "test-jobs-root")]
     pub(crate) fn with_queue_mut<R>(
         &self,
         change: impl FnOnce(&mut NativeQueue) -> R,
@@ -436,6 +527,16 @@ impl Endpoint {
             return Err(AxiomError::Unsupported);
         };
         Ok(change(&mut end.control.lock().end_mut(end.side).queue))
+    }
+
+    pub(crate) fn pair_owner(&self) -> Result<PairOwner, AxiomError> {
+        let Messages::Native(end) = &self.messages else {
+            return Err(AxiomError::Unsupported);
+        };
+        Ok(PairOwner {
+            control: Arc::clone(&end.control),
+            side: end.side,
+        })
     }
 
     pub(crate) fn native_binding(&self) -> Result<NativeBinding, AxiomError> {
@@ -452,23 +553,21 @@ impl Endpoint {
 
     #[cfg(any(feature = "test-jobs-root", feature = "test-msg-negative"))]
     pub(crate) fn pop_message(&self) -> Option<NativeMessage> {
-        let binding = self.native_binding().ok()?;
-        // SAFETY: this borrowed endpoint owns a strong reference to the pair.
-        unsafe { binding.borrow() }.pop_message()
+        let owner = self.pair_owner().ok()?;
+        owner.lock().pop_message()
     }
 }
 
-impl BoundEnd<'_> {
+impl LockedEnd<'_> {
     pub(crate) fn front_dimensions(&self) -> Result<(usize, usize, u64), AxiomError> {
-        let pair = self.pair.lock();
-        if let Some(message) = pair.end(self.side).queue.front() {
+        if let Some(message) = self.here().queue.front() {
             return Ok((
                 message.payload.as_slice().len(),
                 message.handles().len(),
                 message.sender_label,
             ));
         }
-        if pair.end(self.side.other()).writers != 0 {
+        if self.peer().writers != 0 {
             Err(AxiomError::Busy)
         } else {
             Err(AxiomError::PeerClosed)
@@ -476,8 +575,7 @@ impl BoundEnd<'_> {
     }
 
     pub(crate) fn send_may_reply(&self, bytes: usize) -> Result<bool, AxiomError> {
-        let pair = self.pair.lock();
-        let side = pair.end(self.side.other());
+        let side = self.peer();
         if !side.reader {
             return Err(AxiomError::PeerClosed);
         }
@@ -489,24 +587,18 @@ impl BoundEnd<'_> {
     }
 
     pub(crate) fn call_table_full(&self) -> Result<Option<bool>, AxiomError> {
-        let pair = self.pair.lock();
-        let side = pair.end(self.side.other());
+        let side = self.peer();
         if !side.is_open() {
             return Err(AxiomError::PeerClosed);
         }
         if side.queue.len() == QUEUE_MESSAGES {
             return Err(AxiomError::Busy);
         }
-        Ok(pair
-            .end(self.side)
-            .calls
-            .as_deref()
-            .map(|[ids]| ids.is_full()))
+        Ok(self.here().calls.as_deref().map(|[ids]| ids.is_full()))
     }
 
-    pub(crate) fn pop_message(&self) -> Option<NativeMessage> {
-        let mut pair = self.pair.lock();
-        let side = pair.end_mut(self.side);
+    pub(crate) fn pop_message(&mut self) -> Option<NativeMessage> {
+        let side = self.here_mut();
         let message = side.queue.pop_front()?;
         remove_holds(&mut side.carries, message.endpoints());
         Some(message)
@@ -521,6 +613,7 @@ impl Endpoint {
         }
     }
 
+    #[cfg(any(feature = "test-msg-call", feature = "test-stop"))]
     pub(crate) fn with_calls<R>(&self, work: impl FnOnce(Option<&mut calls::Entries>) -> R) -> R {
         let Messages::Native(end) = &self.messages else {
             return work(None);
@@ -618,6 +711,7 @@ impl Endpoint {
     }
 
     /// Records this endpoint entering a queue.
+    #[cfg(feature = "test-jobs-root")]
     pub(crate) fn enter_queue(&mut self) {
         self.change_carries(|carries| *carries += ONE_QUEUED);
     }
@@ -733,63 +827,68 @@ pub(crate) fn check_channel_copy(
     Ok(())
 }
 
-/// Accounts for a new writer after its reference and table or queue slot exist.
-pub(crate) fn add_copy(arena: &mut ObjectArena, id: ObjectId, rights: Rights) {
-    if rights.contains(Rights::WRITE)
-        && let Some(endpoint) = endpoint_mut(arena, id)
-        && let Messages::Native(end) = &mut endpoint.messages
-    {
-        end.control.lock().end_mut(end.side).writers += 1;
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReferencePlace {
+    Table,
+    Queue,
 }
 
-/// Withdraws rights lost by closing or narrowing a handle. A lost reader
-/// detaches its queue, even with writers still alive. The former queue owns
-/// up to 32 references for release outside this hold.
-pub(crate) fn remove_rights(
+/// Accounts for a copied writer and its queue reference in the same hold.
+pub(crate) fn add_copy(
     arena: &mut ObjectArena,
     (id, rights): (ObjectId, Rights),
-    completion: Option<ObjectId>,
-) -> Option<DetachedQueue> {
-    withdraw_rights(arena, id, rights);
-    finish_loss(arena, (id, rights), completion)
-}
-
-/// Withdraws the `rights` of one handle to the new channel end `id`. Whoever looks
-/// from then on sees that. It wakes nobody, so [`finish_loss`] has to follow for the
-/// same handle.
-pub(crate) fn withdraw_rights(arena: &mut ObjectArena, id: ObjectId, rights: Rights) {
-    withdraw_counts(
-        arena,
-        id,
-        (
-            u32::from(rights.contains(Rights::READ)),
-            u32::from(rights.contains(Rights::WRITE)),
-        ),
-    );
-}
-
-pub(crate) fn withdraw_counts(
-    arena: &mut ObjectArena,
-    id: ObjectId,
-    (readers, writers): (u32, u32),
+    place: ReferencePlace,
 ) {
-    if readers == 0 && writers == 0 {
+    let queued = place == ReferencePlace::Queue;
+    if !queued && !rights.contains(Rights::WRITE) {
         return;
     }
     let Some(endpoint) = endpoint_mut(arena, id) else {
         return;
     };
-    let Messages::Native(end) = &mut endpoint.messages else {
-        return;
-    };
+    match &mut endpoint.messages {
+        Messages::Legacy(_) if queued => endpoint.queue_counts += ONE_QUEUED,
+        Messages::Legacy(_) => {}
+        Messages::Native(end) => {
+            let mut pair = end.control.lock();
+            let end = pair.end_mut(end.side);
+            end.writers += u32::from(rights.contains(Rights::WRITE));
+            if queued {
+                end.enter_queue();
+            }
+        }
+    }
+}
 
-    end.control
-        .lock()
-        .end_mut(end.side)
-        .withdraw(readers, writers);
-    #[cfg(feature = "test-delegate-smp")]
-    crate::tests::delegate_smp::endpoint_rights_lost(id);
+pub(crate) fn remove_rights(
+    arena: &mut ObjectArena,
+    (id, rights, place): (ObjectId, Rights, ReferencePlace),
+    completion: Option<ObjectId>,
+) -> Option<DetachedQueue> {
+    let queued = place == ReferencePlace::Queue;
+    if rights == Rights::NONE && !queued {
+        return None;
+    }
+    let last = arena.references(id) == Ok(1);
+    let endpoint = endpoint_mut(arena, id)?;
+    let Ok(owner) = endpoint.pair_owner() else {
+        if queued {
+            endpoint.leave_queue();
+        }
+        return None;
+    };
+    let peer = endpoint.peer;
+    let mut pair = owner.lock();
+    if queued {
+        pair.here_mut().leave_queue();
+    }
+    let queue = pair.lose_rights((id, peer), (rights, completion));
+    if last {
+        pair.here_mut().closed = true;
+    }
+    drop(pair);
+    tell_loss(arena, id, rights);
+    queue
 }
 
 pub(crate) fn withdraw_at_end(arena: &ObjectArena, id: ObjectId, counts: (u32, u32)) {
@@ -851,7 +950,7 @@ pub(crate) fn assert_withdrawal_free(arena: &ObjectArena, id: ObjectId) {
 /// A new channel end has at most one handle with `READ`. [`check_channel_copy`] refuses a
 /// second one, and a move takes the right along. So the queue belongs to whoever
 /// closes that handle. That the end has no reader does not say so: other handles to
-/// it can close between [`withdraw_rights`] and this call.
+/// it can close between withdrawal and this call.
 #[must_use = "the messages still have to be released"]
 pub(crate) fn finish_loss(
     arena: &mut ObjectArena,
@@ -868,7 +967,7 @@ pub(crate) fn finish_loss(
 
 /// Tells those who watch for a change that the loss of `rights` at the new channel
 /// end `id` can have made. Every condition is one of the other end.
-fn tell_loss(arena: &mut ObjectArena, id: ObjectId, rights: Rights) {
+pub(crate) fn tell_loss(arena: &mut ObjectArena, id: ObjectId, rights: Rights) {
     let Some(endpoint) = endpoint_mut(arena, id) else {
         return;
     };
@@ -912,14 +1011,21 @@ fn take_unread(
     };
     let mut pair = end.control.lock();
     let side = pair.end_mut(end.side);
+    detach_unread(side, (id, endpoint.peer), completion)
+}
+
+fn detach_unread(
+    side: &mut pair::End,
+    home: (ObjectId, ObjectId),
+    completion: Option<ObjectId>,
+) -> Option<DetachedQueue> {
     if side.queue.len() == 0 {
         return None;
     }
-
     // Replies that wait for their delivery still count as held here.
     let carried = side.queue.iter().map(NativeMessage::endpoints).sum();
     remove_holds(&mut side.carries, carried);
-    side.queue.take(completion, Some((id, endpoint.peer)))
+    side.queue.take(completion, Some(home))
 }
 
 /// Creates a connected pair and inserts both endpoints into `handles` with

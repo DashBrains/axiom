@@ -6,7 +6,7 @@ use object_arena::ObjectId;
 
 use super::{check_rights, user_handle, with_handle_effect, with_own_handles};
 use crate::objects::wait::{self, CallError};
-use crate::objects::{self, Ending, arena_error, undo_insert, wait_set};
+use crate::objects::{self, Ending, TakeHandle, arena_error, undo_insert, wait_set};
 use crate::{ipc, process};
 
 /// `close(handle)`: closes a handle in the caller's table and drops its
@@ -18,17 +18,19 @@ use crate::{ipc, process};
 /// If it was the last handle to a device, the call confirms port withdrawal.
 pub(crate) fn close(process: ObjectId, handle: u64) -> Result<(), CallError> {
     let handle = user_handle(handle)?;
+    #[cfg(feature = "test-smp-ipc")]
+    crate::tests::smp_ipc::peer_before_objects();
     let released = with_handle_effect(
         process,
         |arena, state| {
             objects::take_handle(
                 arena,
                 &mut state.handles,
-                (handle, Some((process, &state.local))),
+                (handle, Some((process, &state.local)), TakeHandle::Close),
             )
         },
         |arena, reference| {
-            let released = objects::release_in(arena, reference, Some(process));
+            let released = objects::release_taken(arena, reference, Some(process));
             process::with_handle_state(arena, process, |arena, state| {
                 process::handles_changed(arena, process, (&state.handles, &mut state.local));
                 Ok::<_, AxiomError>(())
@@ -74,7 +76,7 @@ pub(super) fn duplicate(process: ObjectId, handle: u64, rights: u64) -> Result<u
             undo_insert(handles, copy);
             return Err(arena_error(error));
         }
-        ipc::add_copy(arena, object, rights);
+        ipc::add_copy(arena, (object, rights), ipc::ReferencePlace::Table);
         Ok(u64::from(copy.to_raw()))
     })
 }

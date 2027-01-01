@@ -96,10 +96,12 @@ shared pair until both ends lose their last reference. Mark the peer side
 closed in that pair before retiring its directory slot. A local reader
 uses the protected control and the pair's peer state. Bare ID resolution
 and a possible final release use `OBJECTS` and the applicable owners.
-The global path now acquires the pair lock below any process guard. It
-protects both queues, their carry counts, the reader and writer counts,
-and the closed marks. Waiter and watcher publication still use `OBJECTS`. The release driver drains a detached ring without the
-pair guard and restores the empty backing if an end survives. Keeping one
+Global native send, receive, and call acquire Process, Space, and Pair
+in that order. The same Pair guard spans the last queue or call check,
+the copy and the commit. The global path drops Pair and Space before
+publishing wakes. Waiter and watcher publication still use `OBJECTS`.
+The release driver drains a detached ring outside Pair and restores the
+empty backing under Pair if an end survives. Keeping one
 end keeps both rings and the pair control charged to their original job.
 The pair owns a lazy ID table per end and protects the charged active
 call record. The thread keeps the allocation for cleanup and retains
@@ -262,8 +264,8 @@ competing effects and keep helpers outside the owners they coordinate.
 | 3 | Move stable space backing and the guarded alias walk. Copy helpers scope the space guard to each check or copy. Check copy faults, protect, unmap and remote confirmation. |
 | 5 | Put call state in the pair under the global path. Add the withdrawal in three walks and measure it at the cap, with both ends of a pair, repeated handles and sets between pairs. Check routing, ordered rights loss and settlement. |
 | 6a | Publish borrowed claimant controls and cache native bindings under the global path. Check handle and thread-slot reuse and measure the warmed echo. |
-| 6b | Move native waiters and watcher presence under Pair after the generational waiter lists land. Check add versus publication and wake versus park. |
 | 6c | Audit global channel effects and take the owning locks through validation and commit. Check cross-owner teardown and rights withdrawal. |
+| 6b | Move native waiters and watcher presence under Pair after the generational waiter lists land. Check add versus publication and wake versus park. |
 | 6d | Enable zero-transfer local send and receive. Check sibling close and independent pairs. |
 | 6e | Enable local call rounds. Check deadlines, revocation, carried-reply fallback and cleanup. |
 | 7 | Move wait-set ownership, then enable pair-only reports and publication. Check W2–W4, hybrid retry, absent pages, and the plain and set mixed workloads. |

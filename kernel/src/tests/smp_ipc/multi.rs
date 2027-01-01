@@ -15,7 +15,7 @@ use crate::process::UserReturn;
 use crate::scheduler::{self, ThreadState, clock};
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{registrations, resources, warm_up};
-use crate::tests::msg::{INFO, connect, pair, wait_args};
+use crate::tests::msg::{ALL, INFO, connect, moving, pair, wait_args};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};
 use crate::tests::smp_fixture::{Placement, cpu, mask_timer, spin_until};
 use crate::{arch, console, ipc, objects, process};
@@ -34,6 +34,25 @@ static BOOT_HALTING: AtomicBool = AtomicBool::new(false);
 static HOLD_IDLE: AtomicBool = AtomicBool::new(false);
 static HALTING: AtomicU64 = AtomicU64::new(0);
 static SENT: AtomicU64 = AtomicU64::new(0);
+static RACING_SENDER: AtomicUsize = AtomicUsize::new(usize::MAX);
+static RACING_PEER: AtomicUsize = AtomicUsize::new(usize::MAX);
+static AT_COMMIT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn peer_before_objects() {
+    let peer = RACING_PEER.load(Ordering::Acquire);
+    if peer != usize::MAX && scheduler::current_slot() == peer {
+        RACING_PEER.store(usize::MAX, Ordering::Release);
+    }
+}
+
+pub(crate) fn pair_commit() {
+    let sender = RACING_SENDER.load(Ordering::Acquire);
+    if sender != usize::MAX && scheduler::current_slot() == sender {
+        AT_COMMIT.store(true, Ordering::Release);
+        spin_until(|| RACING_PEER.load(Ordering::Acquire) == usize::MAX);
+        RACING_SENDER.store(usize::MAX, Ordering::Release);
+    }
+}
 
 pub(super) fn before_halt() {
     let index = arch::cpu_index();
@@ -302,6 +321,53 @@ fn pass_on_one_wake(checks: &mut Checks) {
     checks.pass("one interrupt wakes both idle secondary readers without a tick");
 }
 
+fn race_commit(actors: (&mut Proxy, &mut Proxy), send: [u64; 5], competing: (u64, [u64; 5])) {
+    let (sender, peer) = actors;
+    AT_COMMIT.store(false, Ordering::Release);
+    RACING_PEER.store(peer.slot(), Ordering::Release);
+    RACING_SENDER.store(sender.slot(), Ordering::Release);
+    sender.post(syscall::CHANNEL_SEND, send);
+    spin_until(|| AT_COMMIT.load(Ordering::Acquire));
+    peer.post(competing.0, competing.1);
+    assert_eq!(complete(sender), Ok(0));
+}
+
+fn native_pair_races(checks: &mut Checks) {
+    let ((mut sender, _), sender_place) = Proxy::on_cpu(cpu(1), &[]);
+    let ((mut peer, _), peer_place) = Proxy::on_cpu(cpu(2), &[]);
+    let (out, input) = connect(&mut sender, &mut peer);
+    sender.write(DATA, b"race");
+    race_commit(
+        (&mut sender, &mut peer),
+        [raw(out), DATA, 4, 0, 0],
+        (syscall::CLOSE, [raw(input), 0, 0, 0, 0]),
+    );
+    assert_eq!(complete(&mut peer), Ok(0));
+    checks
+        .check("the close racing a send drops its committed message")
+        .equals(
+            send(&mut sender, out, b"later"),
+            Err(AxiomError::PeerClosed),
+        );
+
+    let (out, _) = connect(&mut sender, &mut peer);
+    let (retained, moved) = pair(&mut sender, 8, 0);
+    sender.write(PATH_A, &moving(moved, ALL).encode());
+    race_commit(
+        (&mut sender, &mut peer),
+        [raw(out), DATA, 0, PATH_A, 1],
+        (syscall::EXIT, [42, 0, 0, 0, 0]),
+    );
+    assert_eq!(peer.end(), UserReturn::Exited(42));
+    checks
+        .check("withdrawal drops a channel that a racing transfer queued")
+        .equals(
+            send(&mut sender, retained, b"later"),
+            Err(AxiomError::PeerClosed),
+        );
+    drop((sender, peer, sender_place, peer_place));
+}
+
 pub(super) fn run() {
     warm_up();
     let baseline = (resources(), registrations(), ipc::payload_bytes());
@@ -364,6 +430,7 @@ pub(super) fn run() {
     ));
     wake_three(&mut checks);
     pass_on_one_wake(&mut checks);
+    native_pair_races(&mut checks);
     checks
         .check("closing peers releases messages, registrations, and stacks")
         .equals(
