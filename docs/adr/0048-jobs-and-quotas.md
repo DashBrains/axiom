@@ -354,7 +354,7 @@ manage, the environment's manager uses `job_kill`. Programs outside are never a 
 | 256 ranges per space, 32 unsettled processes | Memory limits admission. |
 | 1,024 handles per table | The handle format allows 65,536 slots. |
 | 32 user threads, 16 in a process | Each thread brings its own kernel stack. |
-| 4 MiB kernel heap, list of 1,024 free frames | The heap grows and shrinks in pages. The list is sized at boot. |
+| 4 MiB kernel heap, list of 1,024 free frames | The list is sized at boot. [ADR 0069](0069-kernel-heap-backing.md) implements capped heap growth and records the remaining reclamation work. |
 | Release lists of 18 and 72 entries | Replaced by the list that runs through the objects |
 | 4 grants, 256 argument bytes, and 120 pages of a program | Go with `spawn` at the break |
 | 4 messages, 8,192 bytes, 8 handles, 16 calls, 8 wait entries, 1,024 console bytes, 256 random bytes | Stay. They bound one call or one protocol. |

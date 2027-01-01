@@ -1069,6 +1069,13 @@ with interrupts enabled and releases the mark on the range afterward. User-space
 supply the content of file-backed memory, so a filesystem service can serve a
 mapped file.
 
+The x86-64 kernel heap acquires shared backing as an explicit step of
+allocation. The global allocator only serves capacity that its caller has
+already acquired. The kernel prepares release metadata and DMA capacity in
+advance so cleanup can run under memory pressure. The current heap keeps
+installed extents for reuse within its cap.
+[Kernel heap backing](adr/0069-kernel-heap-backing.md)
+
 Under memory pressure, the system drops clean file pages, writes other pages to
 a swap volume, and tells jobs that memory is short. Pagers and the services
 they depend on stay in memory, so paging cannot wait on itself. The pager

@@ -194,6 +194,7 @@ struct Memory {
     frames: FrameAllocator,
     cpu_start: Option<[Frame; 5]>,
     page_table: KernelPageTable,
+    heap: heap::Backing,
     /// Roots of live address spaces; only these (and the kernel's own
     /// table) may be activated.
     spaces: [Option<SpaceTables>; MAX_ADDRESS_SPACES],
@@ -254,7 +255,7 @@ pub(crate) fn init(data: &BootData) -> Result<(), MemoryError> {
         .as_ref()
         .map(|mapping| framebuffer_range(&page_table, mapping))
         .transpose()?;
-    heap::init(&mut page_table, &mut frames)?;
+    let heap = heap::init(&mut page_table, &mut frames)?;
     frames
         .track_free_frames()
         .map_err(|_| MemoryError::OutOfHeap)?;
@@ -266,6 +267,7 @@ pub(crate) fn init(data: &BootData) -> Result<(), MemoryError> {
         frames,
         cpu_start,
         page_table,
+        heap,
         spaces: [const { None }; MAX_ADDRESS_SPACES],
         user_pages: 0,
         mmio_pages: 0,
@@ -365,8 +367,106 @@ pub(crate) fn stats() -> Result<MemoryStats, MemoryError> {
     })
 }
 
+fn retry_heap(retry: &mut heap::Retry) -> bool {
+    #[cfg(feature = "test-limits")]
+    crate::tests::limits::at_heap_growth();
+    let mut memory = MEMORY.lock();
+    memory.as_mut().is_some_and(|memory| {
+        retry.advance(&mut memory.heap, &mut memory.page_table, &mut memory.frames)
+    })
+}
+
+#[cfg(feature = "test-smp-unmap")]
+pub(crate) fn grow_heap() -> Result<(), MemoryError> {
+    let mut memory = MEMORY.lock();
+    let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
+    memory.heap.grow(&mut memory.page_table, &mut memory.frames)
+}
+
+#[cfg(feature = "test-limits")]
+#[expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+pub(crate) fn test_heap_partial_growth_rollback() -> usize {
+    let mut memory = MEMORY.lock();
+    let memory = memory.as_mut().expect("memory is initialized");
+    let staged = heap::EXTENT_PAGES as u64 / 2;
+    let count = memory.frames.available() - frame::FRAME_RESERVE - staged;
+    assert!(memory.frames.promise(count));
+    let (capacity, used) = heap::usage();
+    let first = heap::HEAP_START + capacity as u64;
+    let before = memory.frames.frames_in_use();
+    let acquired = memory.frames.allocated_frames();
+
+    let result = memory.heap.grow(&mut memory.page_table, &mut memory.frames);
+    assert_eq!(result, Err(MemoryError::OutOfFrames));
+    assert_eq!(memory.frames.allocated_frames() - acquired, staged);
+    assert_eq!(memory.frames.frames_in_use(), before);
+    assert_eq!(heap::usage(), (capacity, used));
+    for page in 0..heap::EXTENT_PAGES as u64 {
+        assert_eq!(memory.page_table.translate(first + page * FRAME_SIZE), None);
+    }
+    assert_eq!(
+        memory.heap.recount(&memory.page_table) * FRAME_BYTES,
+        capacity
+    );
+    memory.frames.end_promise(count, count);
+    memory
+        .heap
+        .grow(&mut memory.page_table, &mut memory.frames)
+        .expect("a complete extent");
+    assert_eq!(
+        memory.heap.recount(&memory.page_table) * FRAME_BYTES,
+        capacity + heap::EXTENT_BYTES
+    );
+    memory.heap.limit()
+}
+
+/// Keeps the current backing fixed for allocation-failure fixtures.
+#[cfg(any(
+    feature = "test-limits",
+    feature = "test-mem-negative",
+    feature = "test-msg-negative"
+))]
+pub(crate) struct FixedHeap;
+
+#[cfg(any(
+    feature = "test-limits",
+    feature = "test-mem-negative",
+    feature = "test-msg-negative"
+))]
+impl FixedHeap {
+    pub(crate) fn new() -> Self {
+        assert!(!Self::toggle(), "heap must allow growth before the fixture");
+        Self
+    }
+
+    fn toggle() -> bool {
+        let mut memory = MEMORY.lock();
+        let memory = memory
+            .as_mut()
+            .unwrap_or_else(|| panic!("the test heap is initialized"));
+        let refused = memory.heap.refuse_growth;
+        memory.heap.refuse_growth = !refused;
+        refused
+    }
+}
+
+#[cfg(any(
+    feature = "test-limits",
+    feature = "test-mem-negative",
+    feature = "test-msg-negative"
+))]
+impl Drop for FixedHeap {
+    fn drop(&mut self) {
+        assert!(Self::toggle(), "heap must remain fixed through the fixture");
+    }
+}
+
 /// Hands out one unused physical frame.
-#[cfg(any(feature = "test-memory", feature = "test-smp-unmap"))]
+#[cfg(any(
+    feature = "test-memory",
+    feature = "test-smp-unmap",
+    feature = "test-limits"
+))]
 pub(crate) fn allocate_frame() -> Result<Frame, MemoryError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
@@ -386,7 +486,7 @@ pub(crate) fn take_every_frame() -> alloc::vec::Vec<Frame> {
     while let Some(frame) = MEMORY
         .lock()
         .as_mut()
-        .and_then(|memory| memory.frames.allocate())
+        .and_then(|memory| memory.frames.allocate_kernel())
     {
         taken.push(frame);
     }
@@ -398,7 +498,8 @@ pub(crate) fn take_every_frame() -> alloc::vec::Vec<Frame> {
     feature = "test-mem-negative",
     feature = "test-delegate-negative",
     feature = "test-spawn",
-    feature = "test-udev-negative"
+    feature = "test-udev-negative",
+    feature = "test-limits"
 ))]
 pub(crate) fn give_back(taken: alloc::vec::Vec<Frame>) {
     for frame in taken {
@@ -580,7 +681,7 @@ pub(crate) fn recount_frames(
         allocated_to_pages,
         "page objects differ from supplied frames"
     );
-    let heap = heap::HEAP_SIZE / FRAME_BYTES;
+    let heap = memory.heap.recount(&memory.page_table);
     let stacks = (KERNEL_STACK_SLOTS + MAX_CPUS - 1) * KERNEL_STACK_BYTES / FRAME_BYTES;
     let startup = memory.cpu_start.as_ref().map_or(0, |frames| frames.len());
     let kernel =
@@ -678,7 +779,7 @@ fn with_user_range<R>(
 /// table. If `mark` succeeds, installs every table under the same memory lock.
 pub(crate) fn prepare_user_range<E: From<MemoryError>>(
     range: UserRange,
-    mark: impl FnOnce(u64) -> Result<(), E>,
+    mark: impl FnOnce(u64, &mut heap::Provision<'_>) -> Result<(), E>,
 ) -> Result<(), E> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
@@ -689,12 +790,25 @@ pub(crate) fn prepare_user_range<E: From<MemoryError>>(
         .find(|space| space.root == range.root && space.limits.contains(range.span))
         .ok_or(MemoryError::Map(MapError::InvalidAddress))?;
 
-    let spare = (arch::paging::MAX_USER_TABLES - space.tables).min(memory.frames.available());
+    let spare = (arch::paging::MAX_USER_TABLES - space.tables).min(memory.frames.grantable());
     let needed = memory
         .page_table
         .needed_user_tables(range, spare)
         .map_err(MemoryError::from)?;
-    mark(needed)?;
+    // A range record can need heap space in this hold. Provisioning keeps
+    // FRAME_RESERVE intact, which covers all possible pending table frames.
+    mark(needed, &mut |bytes, allocate| {
+        if allocate() {
+            return true;
+        }
+        let mut retry = heap::Retry::new(bytes);
+        while retry.advance(&mut memory.heap, &mut memory.page_table, &mut memory.frames) {
+            if allocate() {
+                return true;
+            }
+        }
+        false
+    })?;
 
     let added = memory
         .page_table

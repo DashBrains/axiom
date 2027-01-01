@@ -22,14 +22,13 @@ const _: () = assert!(abi::user::PAGE_SIZE == FRAME_SIZE);
 const _: () = assert!(virtio_core::PAGE_SIZE == FRAME_BYTES);
 const _: () = assert!(elf_check::PAGE_SIZE == FRAME_SIZE);
 
-/// Frames that no memory object can take (ADR 0045), so page tables and
-/// drivers still find some when objects have taken the rest. One address space
-/// needs at most 515 frames for its page tables.
+/// Frames kept out of object promises and heap growth. One address space
+/// needs at most 515 page tables, in addition to the device reserve.
 pub(crate) const FRAME_RESERVE: u64 = 1024;
-/// Frames that all memory objects can hold together: 512 MiB. An object lists
-/// its frames in the kernel heap, at 8 bytes each, and this keeps the lists
-/// below 1 MiB of it.
-pub(crate) const MAX_OBJECT_FRAMES: u64 = 128 * 1024;
+/// The full DMA window and its three possible parent tables, rounded up.
+/// Other kernel work that must make progress has its backing from boot.
+pub(super) const EMERGENCY_FRAMES: u64 = super::dma::DMA_PAGES + 4;
+const _: () = assert!(FRAME_RESERVE >= EMERGENCY_FRAMES + 515);
 /// The allocator uses no memory from this physical address on: 8 GiB. It
 /// remembers freed frames in one bit each, so this keeps that map at 256 KiB
 /// of the kernel heap.
@@ -118,7 +117,7 @@ impl FrameAllocator {
             return None;
         }
 
-        Some(core::array::from_fn(|_| match self.allocate() {
+        Some(core::array::from_fn(|_| match self.allocate_kernel() {
             Some(frame) => frame,
             None => panic!("the available startup frames disappeared"),
         }))
@@ -164,6 +163,15 @@ impl FrameAllocator {
 
     /// A frame that is not promised. Its content is whatever it held before.
     pub(crate) fn allocate(&mut self) -> Option<Frame> {
+        if self.grantable() == 0 {
+            return None;
+        }
+
+        self.take()
+    }
+
+    /// Boot and device backing may use the emergency reserve.
+    pub(crate) fn allocate_kernel(&mut self) -> Option<Frame> {
         if self.available() == 0 {
             return None;
         }
@@ -171,11 +179,9 @@ impl FrameAllocator {
         self.take()
     }
 
-    /// Promises `count` frames to a memory object, all or none. Refuses to go
-    /// below [`FRAME_RESERVE`] or above [`MAX_OBJECT_FRAMES`].
+    /// Promises `count` frames to a memory object, all or none.
     pub(crate) fn promise(&mut self, count: u64) -> bool {
-        let spare = self.available().saturating_sub(FRAME_RESERVE);
-        if count > spare.min(MAX_OBJECT_FRAMES - self.object_frames) {
+        if count > self.available().saturating_sub(FRAME_RESERVE) {
             return false;
         }
 
@@ -214,6 +220,11 @@ impl FrameAllocator {
     /// Frames that are neither handed out nor promised.
     pub(crate) fn available(&self) -> u64 {
         (self.free_count + self.fresh).saturating_sub(self.promised)
+    }
+
+    /// Unpromised frames available to ordinary kernel work.
+    pub(crate) fn grantable(&self) -> u64 {
+        self.available().saturating_sub(EMERGENCY_FRAMES)
     }
 
     fn take(&mut self) -> Option<Frame> {
@@ -431,8 +442,13 @@ pub(crate) fn test_overlapping_regions() {
         last = start;
         frame
     };
-    for _ in 0..FRAME_RESERVE {
+    for _ in 0..FRAME_RESERVE - EMERGENCY_FRAMES {
         let frame = frames.allocate();
+        take(frame);
+    }
+    assert_eq!(frames.allocate(), None, "the emergency reserve stays");
+    for _ in 0..EMERGENCY_FRAMES {
+        let frame = frames.allocate_kernel();
         take(frame);
     }
     assert_eq!(frames.allocate(), None, "the rest is promised");
@@ -451,4 +467,10 @@ pub(crate) fn test_overlapping_regions() {
         let refused = frames.free(Frame { start });
         assert_eq!(refused, Err(FreeError::NotUsable), "{start:#x}");
     }
+
+    const OLD_LIMIT: u64 = 128 * 1024;
+    let large = RegionMap::synthetic(&[region(FRAME_SIZE, 1 << 30, Usable)]);
+    // SAFETY: this is a separate made-up map; no test accesses any of its frames.
+    let mut frames = unsafe { FrameAllocator::new(large) };
+    assert!(frames.promise(OLD_LIMIT + 1));
 }

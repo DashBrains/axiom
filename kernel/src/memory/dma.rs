@@ -28,7 +28,10 @@ pub(crate) fn allocate() -> Result<DmaPage, MemoryError> {
         return Err(MemoryError::WindowFull);
     }
 
-    let frame = memory.frames.allocate().ok_or(MemoryError::OutOfFrames)?;
+    let frame = memory
+        .frames
+        .allocate_kernel()
+        .ok_or(MemoryError::OutOfFrames)?;
     memory.page_table.fill_frame(&frame, |bytes| bytes.fill(0));
     let phys = frame.start_address();
     let virt = DMA_BASE + memory.dma_pages * FRAME_SIZE;
