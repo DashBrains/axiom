@@ -70,6 +70,29 @@ jobs:
           echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
       - run: tools/ci.sh linux-reference
 
+  performance-smoke:
+    name: Performance smoke (emulation)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install QEMU, UEFI firmware and bsdtar
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf libarchive-tools
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - run: time tools/bench-performance.sh --smoke
+      - name: Upload performance diagnostics
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: performance-smoke-diagnostics
+          path: |
+            target/performance/*/*.serial
+            target/performance/*/manifest.json
+          if-no-files-found: ignore
+
   miri:
     name: Miri (VirtIO drivers)
     runs-on: ubuntu-24.04
@@ -143,9 +166,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf qemu-system-arm qemu-efi-aarch64
-      - name: Install bsdtar for performance smoke
-        if: matrix.shard == 2
-        run: sudo apt-get install -y --no-install-recommends libarchive-tools
       - name: Install the pinned toolchain (rust-toolchain.toml)
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -156,10 +176,6 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
         run: tools/ci.sh qemu-release "$SHARD/3"
-      - name: Boot paired performance smoke under TCG
-        if: matrix.shard == 2
-        timeout-minutes: 15
-        run: time tools/bench-performance.sh --smoke
       - name: Upload serial logs
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

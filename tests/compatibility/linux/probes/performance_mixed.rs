@@ -56,6 +56,7 @@ pub(super) fn run(output: &mut Serial<impl FnMut(&[u8]) -> fmt::Result>, pairs: 
     for (cpu, child) in (1u32..).zip(children.iter_mut().take(pairs - 1)) {
         *child = linux(FORK, [0; 6]);
         if *child == 0 {
+            pin(cpu as usize);
             let mut samples = [0; BLOCKS];
             let (counts, _) = client(cpu, pairs, &mut samples);
             // SAFETY: the inherited control mapping remains live until settlement is published.
@@ -65,6 +66,7 @@ pub(super) fn run(output: &mut Serial<impl FnMut(&[u8]) -> fmt::Result>, pairs: 
             exit(0);
         }
         assert!(*child > 0, "fork mixed client");
+        pin_task(child.cast_unsigned(), cpu as usize);
     }
 
     let mut samples = [0; BLOCKS];
@@ -96,7 +98,6 @@ pub(super) fn run(output: &mut Serial<impl FnMut(&[u8]) -> fmt::Result>, pairs: 
 }
 
 fn client(cpu: u32, pairs: usize, samples: &mut [u64; BLOCKS]) -> (Counts, u64) {
-    pin(cpu as usize);
     let clock = Clock::on_cpu(cpu);
     let (client, server) = socket_pair();
     let child = linux(FORK, [0; 6]);
@@ -156,4 +157,18 @@ fn client(cpu: u32, pairs: usize, samples: &mut [u64; BLOCKS]) -> (Counts, u64) 
     close(client);
     reap(child);
     (counts, overlap)
+}
+
+pub(super) fn yield_cpu() {
+    <words::Linux as probe::words::Words>::yield_cpu();
+}
+
+pub(super) fn check_clients() {
+    let mut status = 0i32;
+    let child = linux(WAIT4, [usize::MAX, mut_ptr(&mut status), 1, 0, 0, 0]);
+    assert!(child >= 0, "wait4 during mixed workload returned {child}");
+    assert_eq!(
+        child, 0,
+        "mixed child exited during a wait: PID {child}, status {status:#x}"
+    );
 }

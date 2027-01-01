@@ -297,11 +297,15 @@ fn timed_exchange(
 }
 
 fn pin(cpu: usize) {
+    pin_task(0, cpu);
+}
+
+fn pin_task(pid: usize, cpu: usize) {
     let mask = 1_usize << cpu;
     assert_eq!(
         linux(
             SCHED_SETAFFINITY,
-            [0, size_of::<usize>(), ptr(&mask), 0, 0, 0]
+            [pid, size_of::<usize>(), ptr(&mask), 0, 0, 0]
         ),
         0,
         "affinity for CPU {cpu}",

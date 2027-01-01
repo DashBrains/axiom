@@ -253,34 +253,46 @@ fn run_mixed(program: &[u8], console: Handle, pairs: usize) {
     for (process, _) in jobs.iter().flatten().flatten() {
         process::start(*process).expect("start mixed process");
     }
-    // One process at a time, so that the kernel thread takes the kernel lock once for
-    // each of its turns, as in the other cases.
-    for (process, _) in jobs.iter().flatten().flatten() {
-        assert_eq!(
-            wait(*process, 45),
-            UserReturn::Exited(0),
-            "mixed process exit"
-        );
-    }
+    wait_by_tick(45, || {
+        objects::with_objects(|arena, kernel| {
+            let rights = Access::new(ObjectKind::Process, Rights::READ);
+            let mut settled = true;
+            for (process, _) in jobs.iter().flatten().flatten() {
+                let id = kernel.get(*process, rights).expect("mixed process handle");
+                match process::ended(arena, id).expect("mixed process status") {
+                    Some(result) => assert_eq!(result, UserReturn::Exited(0), "mixed process exit"),
+                    None => settled = false,
+                }
+            }
+            settled.then_some(())
+        })
+    });
     for (process, placement) in jobs.into_iter().flatten().flatten() {
         drop(placement);
         objects::close_kernel_handle(process).expect("close mixed process handle");
     }
 }
 
-/// Waits for the end of a process, for at most `seconds`. It counts ticks, because the
-/// kernel thread passes here between the samples and a tick is the cheapest clock.
+/// Waits for one process under the test's tick-based deadline.
 pub(super) fn wait(handle: Handle, seconds: u64) -> UserReturn {
-    let deadline = scheduler::clock::ticks() + seconds * (1_000_000_000 / abi::clock::TICK_NANOS);
+    wait_by_tick(seconds, || {
+        process::try_wait(handle).expect("wait for performance process")
+    })
+}
+
+fn wait_by_tick<T>(seconds: u64, mut poll: impl FnMut() -> Option<T>) -> T {
+    let ticks = scheduler::clock::ticks;
+    let mut seen = ticks();
+    let deadline = seen + seconds * (1_000_000_000 / abi::clock::TICK_NANOS);
     loop {
-        if let Some(result) = process::try_wait(handle).expect("wait for performance process") {
+        if !scheduler::kernel_wait(|| ticks() != seen) {
+            continue;
+        }
+        seen = ticks();
+        if let Some(result) = poll() {
             return result;
         }
-        assert!(
-            scheduler::clock::ticks() < deadline,
-            "performance process did not settle"
-        );
-        scheduler::kernel_wait(|| scheduler::clock::ticks() >= deadline);
+        assert!(seen < deadline, "performance processes did not settle");
     }
 }
 

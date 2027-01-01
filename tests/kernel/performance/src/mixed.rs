@@ -148,3 +148,9 @@ pub(super) fn run(start: &Start, end: u64, (pairs, cpu, role): (usize, u32, u8))
     assert_eq!(space.info().expect("address space info").mapped, mapped);
     space.into_owned().close().expect("close address space");
 }
+
+pub(super) fn yield_cpu() {
+    <words::Native as probe::words::Words>::yield_cpu();
+}
+
+pub(super) fn check_clients() {}
