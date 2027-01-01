@@ -36,6 +36,7 @@ use crate::tests::hooks::{
 };
 use crate::tests::mem_client::{ANY, FREE, PAGE};
 use crate::tests::proxy::Proxy;
+use crate::tests::smp_fixture::{Placement as CpuPlacement, cpu};
 
 const NONE: Permissions = Permissions::NONE;
 const R: Permissions = Permissions::READ;
@@ -340,6 +341,8 @@ fn during(victim: &Victim) -> Option<During> {
 /// without a turn in between. Returns what the program does during the last one.
 fn in_changes(victim: &Victim, first: Change, later: &[Permissions]) -> Option<During> {
     let slot = victim.slot;
+    // The victim gets no turn between completing the first change and publishing the next.
+    let _placement = CpuPlacement::new(slot, cpu(0));
     let has_started = Cell::new(false);
     let first = first.complete(|| {
         if !has_started.replace(true) {

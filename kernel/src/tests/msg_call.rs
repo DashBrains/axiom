@@ -492,8 +492,7 @@ fn late_request_page(c: &mut Checks) {
         let ThreadState::Blocked(Block::PageUntil(deadline)) = scheduler::state(a.slot()) else {
             panic!("the wait for the request has a deadline");
         };
-        clock::advance_to(deadline);
-        space.change(DATA, PageChange::Arrive);
+        space.arrive_at_deadline(DATA, deadline);
         complete(a)
     };
 
@@ -1100,13 +1099,16 @@ fn delivery_after_deadline(c: &mut Checks) {
 
     let mut deadline = 0;
     edit_call(&a, |call| deadline = call.deadline);
-    space.change(OUTPUT, PageChange::Arrive);
-    assert!(
-        clock::ticks() < deadline,
-        "page must arrive before the deadline"
-    );
-    // The kernel thread keeps the CPU, so the caller runs after the deadline.
-    clock::advance_to(deadline);
+    objects::with_objects(|_, _| {
+        crate::memory::change_user_page(space.address(OUTPUT), PageChange::Arrive)
+            .expect("the reply page arrives");
+        assert!(
+            clock::ticks() < deadline,
+            "page must arrive before the deadline"
+        );
+        clock::advance_to(deadline);
+    });
+    space.wake();
     c.check("a supplied reply page wins when the caller runs after its deadline")
         .equals(complete(&mut a), Ok(0));
 }

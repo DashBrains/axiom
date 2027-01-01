@@ -6,10 +6,62 @@
 use cpu_state::{CpuIndex, IdleMask, Left, Steps};
 
 use super::switch::{self, Leave, Switch};
+use super::{Scheduler, ThreadSet};
 use crate::objects::reaper;
 use crate::{arch, console, synchronization};
 
 static IDLE: IdleMask = IdleMask::new();
+
+/// The idle CPUs to wake for threads that just became ready. Take it in the hold that
+/// makes them ready, and send it after that hold.
+pub(super) struct Wake {
+    any: usize,
+    /// The CPUs on which a test placed some of the threads.
+    #[cfg(feature = "smp-user-hooks")]
+    placed: u64,
+}
+
+impl Wake {
+    #[cfg(not(feature = "smp-user-hooks"))]
+    pub(super) fn for_threads(_: &Scheduler, threads: ThreadSet) -> Self {
+        Self {
+            any: threads.len() as usize,
+        }
+    }
+
+    #[cfg(feature = "smp-user-hooks")]
+    pub(super) fn for_threads(scheduler: &Scheduler, threads: ThreadSet) -> Self {
+        let mut wake = Self {
+            any: threads.len() as usize,
+            placed: 0,
+        };
+        for slot in threads.slots() {
+            if let Some(Some(cpu)) = scheduler.placement.get(slot) {
+                wake.placed |= 1 << cpu.get();
+                wake.any -= 1;
+            }
+        }
+        wake
+    }
+
+    pub(super) fn send(self) {
+        #[cfg(feature = "smp-user-hooks")]
+        nudge_placed(self.placed);
+        wake_cpus(self.any);
+    }
+}
+
+/// Leaves the idle bits set. Only these CPUs may run the threads, so the wake must not
+/// go on to other CPUs.
+#[cfg(feature = "smp-user-hooks")]
+fn nudge_placed(mut cpus: u64) {
+    while let Some(cpu) = CpuIndex::new(cpus.trailing_zeros() as usize) {
+        if IDLE.needs_nudge(cpu) {
+            nudge(cpu);
+        }
+        cpus &= cpus - 1;
+    }
+}
 
 /// Wakes up to `count` idle CPUs. The caller has made that many threads ready.
 pub(super) fn wake_cpus(count: usize) {
@@ -201,7 +253,6 @@ fn do_work(found: Found) {
 
 /// One turn of the user threads and the reaper, without a halt. Returns `false` if they
 /// have nothing to do.
-#[cfg(any(feature = "test-futex", feature = "test-smp-ipc"))]
 pub(crate) fn run_ready() -> bool {
     arch::disable_interrupts();
     let Some(work) = other_work() else {
@@ -213,7 +264,11 @@ pub(crate) fn run_ready() -> bool {
 }
 
 /// The idle CPUs.
-#[cfg(any(feature = "test-smp-ipc", feature = "test-serial-input"))]
+#[cfg(any(
+    feature = "test-smp",
+    feature = "test-smp-ipc",
+    feature = "test-serial-input"
+))]
 pub(crate) fn idle_mask() -> &'static IdleMask {
     &IDLE
 }

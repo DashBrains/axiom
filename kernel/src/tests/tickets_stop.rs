@@ -578,9 +578,11 @@ fn mapping_wait() {
     fixture.answer(start, (RESUME, Some(registers())));
     assert!(waits_in(fixture.slot, |block| matches!(block, Block::Page)));
 
+    // A tick before the page fault adds a return, so the count can exceed 1.
+    let returned = RETURNS.load(Ordering::Acquire);
     assert_eq!(fixture.stop(), Ok(0));
     let stopped = fixture.stop_report(registers());
-    assert_eq!(RETURNS.load(Ordering::Acquire), 1);
+    assert_eq!(RETURNS.load(Ordering::Acquire), returned);
     pending.complete(|| ()).expect("finish the mapping");
     fixture.answer(stopped, (RESUME, None));
     assert!(turns_until(|| fixture.ran()));
@@ -746,11 +748,13 @@ fn page_wait_orders() {
         fixture.answer(start, (RESUME, Some(registers())));
         spin_until(|| AT_GATE.load(Ordering::Acquire));
         assert_eq!(scheduler::claimed_on(fixture.slot), Some(cpu(1)));
+        // As in `mapping_wait`, the count can exceed 1.
+        let returned = RETURNS.load(Ordering::Acquire);
         assert_eq!(fixture.stop(), Ok(0));
         disarm_gate();
 
         let stopped = fixture.stop_report(registers());
-        assert_eq!(RETURNS.load(Ordering::Acquire), 1);
+        assert_eq!(RETURNS.load(Ordering::Acquire), returned);
         pending.complete(|| ()).expect("finish the mapping");
         fixture.answer(stopped, (RESUME, None));
         assert!(turns_until(|| fixture.ran()));

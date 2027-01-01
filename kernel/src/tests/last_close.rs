@@ -169,8 +169,8 @@ fn drop_each_other(c: &mut Checks) {
     let to_first = hold(&second, &first);
 
     // The second one drops the first before the first can wait for it.
-    first.post(syscall::CLOSE, [raw(to_second), 0, 0, 0, 0]);
     arm(1, move || drop_handle(second_id, to_first));
+    first.post(syscall::CLOSE, [raw(to_second), 0, 0, 0, 0]);
     drop(first);
     drop(second);
     c.check("two processes that drop each other go away")
@@ -211,6 +211,10 @@ fn closers_that_end(c: &mut Checks) {
         let handle = hold(&closer, &dropped.proxy);
         drop(dropped);
 
+        if !is_waiting {
+            // Arm before another CPU can run the close to its first hook.
+            arm(1, move || exit_beside(closer_id, ENDED));
+        }
         closer.post(syscall::CLOSE, [raw(handle), 0, 0, 0, 0]);
         if is_waiting {
             let waits = || {
@@ -218,9 +222,6 @@ fn closers_that_end(c: &mut Checks) {
             };
             assert!(turns_until(waits), "the close waits");
             sibling.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
-        } else {
-            // The first hook runs after the drop, and before the wait.
-            arm(1, move || exit_beside(closer_id, ENDED));
         }
         let stopped = turns_until(|| has_stopped(slot));
         let when = if is_waiting { "during" } else { "before" };

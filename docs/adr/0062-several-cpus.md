@@ -1082,8 +1082,8 @@ Every case passes with one CPU after each step, and each step is right without t
 | 4 | Turns, the park that a mark does not end, reserved slots for `open`, a change and its sync in one turn, `reboot` with the turn | `filesystem/`, `syscall/fs.rs`, `devices/block.rs`, `objects/mod.rs`, `wait.rs`, `reaper.rs`, `scheduler/mod.rs`, `process/loader.rs`, `console/shell.rs`, `kernel/object-arena/` |
 | 5a | Published device state and reset deadlines, MADT processors, the five startup frames, bring-up and comparison, nudge, and the halt for panic and reboot. Idle CPUs have their own slot value and run no thread. The harness sets the CPU thread mode. Built. | `kernel/acpi-tables/`, `arch/x86_64/`, `memory/`, `devices/`, `console/shell.rs`, `tools/qemu-env.sh` |
 | 5b | Confirmation, the answer in the relax function, the end of a change. A hook loads a test root on another CPU. Built for x86-64 page access, register mappings, and direct ports. | `arch/x86_64/paging.rs`, `arch/x86_64/paging/roots.rs`, `arch/x86_64/gdt.rs`, `arch/x86_64/entry.rs`, `memory/`, `scheduler/`, `objects/address_space.rs`, `objects/device.rs`, `objects/ports.rs`, `devices/registry.rs`, `syscall/device.rs`, `syscall/handles.rs`, `synchronization/`, `kernel/cpu-state/` |
-| 6 | The kernel thread now advances work while waiting for the console, disk, or a peer. FAT32 growth gives up the disk between parts, and device withdrawal polls for replies. The [serial receiver conditions](#serial-receiver-before-secondary-scheduling) are implemented. User scheduling runs on all started x86-64 CPUs. The broader suite with four CPUs and a measured CI budget follow. | `scheduler/`, `console/`, `filesystem/`, `objects/`, `tests/`, `tools/`, `.github/` |
-| 7 | The run under KVM, and what it finds | `docs/`, `tools/` |
+| 6 | The kernel thread now advances work while waiting for the console, disk, or a peer. FAT32 growth gives up the disk between parts, and device withdrawal polls for replies. The [serial receiver conditions](#serial-receiver-before-secondary-scheduling) are implemented. User scheduling runs on all started x86-64 CPUs. The serial suite uses four x86-64 CPUs by default and balances its three CI shards by measured case durations. | `scheduler/`, `console/`, `filesystem/`, `objects/`, `tests/`, `tools/`, `.github/` |
+| 7 | The runner switch (`AXIOM_ACCEL=kvm`), `tools/ci.sh kvm`, and the on-demand KVM workflow are built. The 100-repeat KVM run on x86-64 Linux has not run yet. | `docs/`, `tools/`, `.github/` |
 
 The confirmation and direct-port return path are built. Step 5a needs only 1
 and 2, so it can come before 3 and 4. A step with new cases also changes `kernel/Cargo.toml` and
@@ -1206,7 +1206,28 @@ with four CPUs masks the participating timers. It exchanges numbered
 messages and calls, receives a send in the window between save and
 claim release, and waits on the boot CPU for a remote thread to stop.
 An additional send takes the three idle bits before any woken CPU
-leaves its idle steps.
+leaves its idle steps. A serial interrupt with two ready readers takes
+one idle bit. The first secondary passes the wake to the second and
+both readers return while their timers are masked.
+
+The executor gives the reaper and ready user threads a turn between
+rounds even when the wake flag is set on each round. The `smp` case
+sets that flag from an idle secondary with the boot CPU timer masked
+and checks both kinds of work. Another check lets six unplaced
+threads finish their waits through secondary timers while the boot
+CPU stays in the test.
+
+The `smp-stress` case starts four processes without placement on four
+CPUs with QEMU's `-cpu max`. A thread from each process records its CPU
+and meets the other three at a barrier in each seeded round. The case
+requires that several CPUs ran the threads. It also checks each memory
+object received from a neighbor, every shared-file append, and resource
+cleanup.
+
+The second boots of `futex`, `timers`, and `udev-set` run their real-clock
+programs on four CPUs. These programs cover shared waits on a memory word,
+lock contention, wait-set timers, and wait sets on a PCI device and its
+interrupt. Each first boot retains its one-CPU checks.
 
 The later `udev-negative` boot starts the driver and a sibling on
 separate CPUs. The sibling reads a grant from ring 3. It parks, and a
@@ -1233,13 +1254,32 @@ They run in about 2 seconds together, and a test expects that each wrong variant
 check the rules, and only the order of x86-64. The code of the crate has tests of its own. The rest needs
 a reader.
 
-**The harness.** `tools/qemu-env.sh` passes `-smp` and `-accel tcg,thread=multi` explicitly for x86-64.
-`AXIOM_CPUS` selects the number, one by default. Cases that exercise CPU startup set their own
-topology. The harness reports the CPU count and TCG mode. The broader four-CPU runs in both CI jobs
-follow user scheduling on secondary CPUs.
+**The harness.** `tools/qemu-env.sh` passes `-smp` and `-accel tcg,thread=multi` explicitly for x86-64 by default, or `-accel kvm` when `AXIOM_ACCEL=kvm` is set on an x86-64 Linux host with a usable `/dev/kvm`.
+`AXIOM_CPUS` selects the number, four by default. CPU startup and fixtures that
+depend on a particular topology set their own. Every `RESULT` line reports the
+accelerator (`accel=tcg` or `accel=kvm`), and x86-64 runs report the CPU count
+(plus `cpu_thread=multi` under TCG). `AXIOM_CPUS=1 tools/test-serial.sh boot sched threads` covers a
+single CPU. The debug and release CI jobs run it in their last shards.
 
-**KVM.** One run of the five cases, 100 times each, on an x86-64 Linux host. The entry in
-`docs/status.md` names the CPU, the kernel, the QEMU version, and the command. QEMU's emulation shows a
+Both CI profiles keep three shards, with a budget of 15 minutes for each shard.
+The runner assigns the longest estimated case to the shard with the lowest
+total. Each shard runs its cases in table order and keeps all boots of a case
+together. The Ubuntu 24.04 jobs use four host vCPUs and multithreaded TCG.
+The DHCP renewal and TCP retransmission checks retain their timing.
+
+The local QEMU 11.1.2 runs passed both profiles. The wall times include
+32 x86-64 cases and one ARM64 case in each shard.
+
+| Shard | Debug | Release |
+| --- | ---: | ---: |
+| 1 | 467 s | 437 s |
+| 2 | 472 s | 428 s |
+| 3 | 443 s | 406 s |
+
+The hosted job times still need measurement with this default.
+
+**KVM.** One run of the five cases (`smp`, `smp-ipc`, `smp-unmap`, `smp-files`, `smp-lock`), 100 times each, on an x86-64 Linux host. `tools/ci.sh kvm [REPEATS [CASE...]]` and the on-demand `.github/workflows/kvm.yml` workflow are prepared for this run, which has not been executed yet. The entry in
+`docs/status.md` names the CPU, the kernel, the QEMU version, and the command once the run completes. QEMU's emulation shows a
 missing request, but it does not show store reordering or real timing.
 
 ### Not checked
@@ -1247,8 +1287,8 @@ missing request, but it does not show store reordering or real timing.
 - Real hardware, KVM, and an AMD CPU. The secondary CPU start, nudge, and halt have been exercised in QEMU.
   The eight-CPU test loads user roots on idle stacks to exercise confirmation. A separate
   four-CPU boot moves an actual unmap call between groups and confirms the old CPU.
-- That the lock of the input keeps two consumers apart. Only the code shows it: on one CPU nothing runs between the
-  load and the store of the position in the ring.
+- Forced contention inside the input critical section. The serial wake
+  case checks that two secondary CPUs consume different bytes.
 - That the copies and the entries are atomic. A case shows that a copy does not come back to a word and that a
   change keeps the bits of a walker. A torn access, or an order that only ARM64 needs, would not show. The case
   splits a copy in two to write in the middle, so that the program writes inside the instruction is not shown.
@@ -1258,7 +1298,9 @@ missing request, but it does not show store reordering or real timing.
   hand, and so are its rules for start-up interrupts.
 - That real firmware leaves a free frame below 1 MiB, and that it sets the memory types of all CPUs alike.
   The tested QEMU firmware left a free frame below 1 MiB and supplied the processor entries for the requested CPUs.
-- QEMU 8.2 with several CPUs. CI uses that version.
+- The full suite with the new default on hosted QEMU 8.2.2. A local
+  QEMU 8.2.2 run covered `smp`, `smp-ipc`, `smp-stress`, `threads`, `futex`,
+  `waitset`, `timers`, and `udev-driver` at their selected topologies.
 - The cost of `str` and of a nudge on hardware, and whether QEMU keeps an old permission. The test checks when write access disappears and when executable access appears.
 
 ## Sources

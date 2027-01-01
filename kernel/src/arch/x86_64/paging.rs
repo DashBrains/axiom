@@ -42,7 +42,7 @@ use entries::{ENTRIES, Entry, PhysicalMemory, Slot, Table};
 pub(crate) use roots::switch_root;
 pub(crate) use roots::{Confirmation, answer as answer_confirmation, confirm, confirm_removal};
 #[cfg(feature = "test-smp-unmap")]
-pub(crate) use roots::{active as active_root, is_published};
+pub(crate) use roots::{active as active_root, can_use as is_published_on, is_published};
 #[cfg(feature = "test-smp-unmap")]
 pub(crate) use testing::UpperEntry;
 use user_bytes::UserBytes;

@@ -2,7 +2,7 @@
 # Run the checks that docs/DEVELOPMENT.md requires before declaring work
 # complete. CI runs this script; it runs the same way locally.
 #
-# Usage: tools/ci.sh [checks|ext4|miri|linux-reference|qemu [N/M]|qemu-release [N/M]|all]   (default: all)
+# Usage: tools/ci.sh [checks|ext4|miri|linux-reference|qemu [N/M]|qemu-release [N/M]|kvm [REPEATS [CASE...]]|all]   (default: all)
 #   checks  source layout, formatting, shell scripts (shellcheck), workspace
 #           metadata, dependency policy (cargo-deny), clippy (normal image,
 #           every kernel test feature, all of them at once, and the programs
@@ -17,12 +17,18 @@
 #   linux-reference  Ubuntu x86-64 fixture and owned probe chroots
 #   qemu [N/M]          every QEMU test case, or shard N of M (tools/test-serial.sh)
 #   qemu-release [N/M]  the same cases against release builds; not part of `all`
+#   kvm [REPEATS [CASE...]]
+#                       run the five SMP cases (or named x86-64 cases) under KVM
+#                       with four CPUs, repeating REPEATS times (default: 100)
+#                       and stopping at the first failure; not part of `all`
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
-# shellcheck source=tools/programs.sh
-source tools/programs.sh
+# shellcheck source=tools/qemu-env.sh
+source tools/qemu-env.sh
+
+readonly KVM_CASES=(smp smp-ipc smp-unmap smp-files smp-lock)
 
 step() {
     echo "==> $*" >&2
@@ -202,6 +208,11 @@ run_miri() {
     run_runtime_lock_miri
 }
 
+run_one_cpu() {
+    step "AXIOM_CPUS=1 tools/test-serial.sh${*:+ $*} boot sched threads"
+    AXIOM_CPUS=1 tools/test-serial.sh "$@" boot sched threads
+}
+
 run_qemu() {
     if (($# > 0)); then
         step "tools/test-serial.sh --shard $1"
@@ -209,12 +220,19 @@ run_qemu() {
 
         step "tools/test-serial.sh --arch aarch64 --shard $1"
         tools/test-serial.sh --arch aarch64 --shard "$1"
+
+        # The last shard also covers a machine with one CPU.
+        if [[ "${1%/*}" == "${1#*/}" ]]; then
+            run_one_cpu
+        fi
     else
         step "tools/test-serial.sh"
         tools/test-serial.sh
 
         step "tools/test-serial.sh --arch aarch64 boot breakpoint panic"
         tools/test-serial.sh --arch aarch64 boot breakpoint panic
+
+        run_one_cpu
     fi
 }
 
@@ -225,12 +243,18 @@ run_qemu_release() {
 
         step "tools/test-serial.sh --arch aarch64 --release --shard $1"
         tools/test-serial.sh --arch aarch64 --release --shard "$1"
+
+        if [[ "${1%/*}" == "${1#*/}" ]]; then
+            run_one_cpu --release
+        fi
     else
         step "tools/test-serial.sh --release"
         tools/test-serial.sh --release
 
         step "tools/test-serial.sh --arch aarch64 --release boot breakpoint panic"
         tools/test-serial.sh --arch aarch64 --release boot breakpoint panic
+
+        run_one_cpu --release
     fi
 }
 
@@ -293,8 +317,47 @@ run_linux_reference() {
     python3 -B "$runner" compare applets "$suite/applets.expected.frames" "$output/applets.frames"
 }
 
+print_kvm_host_info() {
+    local cpu_model="" kernel_info qemu_version
+    if [[ -r /proc/cpuinfo ]]; then
+        cpu_model="$(awk -F': ' '/^model name[[:space:]]*:/ { print $2; exit }' /proc/cpuinfo)"
+    fi
+    if [[ -z "$cpu_model" ]]; then
+        cpu_model="$(uname -m)"
+    fi
+    kernel_info="$(uname -srm)"
+    qemu_version="$("$qemu" --version | sed -n '1p')"
+
+    echo "host cpu: $cpu_model"
+    echo "host kernel: $kernel_info"
+    echo "qemu: $qemu_version"
+}
+
+run_kvm() {
+    local repeats="${1:-100}"
+    if ! [[ "$repeats" =~ ^[1-9][0-9]*$ ]]; then
+        echo "error: repeats must be a positive integer (got '$repeats')" >&2
+        exit 2
+    fi
+
+    local kvm_cases=()
+    if (($# >= 2)); then
+        shift
+        kvm_cases=("$@")
+    else
+        kvm_cases=("${KVM_CASES[@]}")
+    fi
+
+    AXIOM_ACCEL=kvm AXIOM_CPUS=4 resolve_qemu_env x86_64
+    print_kvm_host_info
+    echo "kvm run: repeats=$repeats cpus=4 cases=${kvm_cases[*]}"
+
+    step "AXIOM_ACCEL=kvm AXIOM_CPUS=4 tools/test-serial.sh --repeat $repeats ${kvm_cases[*]}"
+    AXIOM_ACCEL=kvm AXIOM_CPUS=4 tools/test-serial.sh --repeat "$repeats" "${kvm_cases[@]}"
+}
+
 usage() {
-    echo "usage: $0 [checks|ext4|miri|linux-reference|qemu [N/M]|qemu-release [N/M]|all]" >&2
+    echo "usage: $0 [checks|ext4|miri|linux-reference|qemu [N/M]|qemu-release [N/M]|kvm [REPEATS [CASE...]]|all]" >&2
     exit 2
 }
 
@@ -331,6 +394,10 @@ case "$target" in
         else
             run_qemu_release
         fi
+        ;;
+    kvm)
+        shift
+        run_kvm "$@"
         ;;
     all)
         (($# <= 1)) || usage

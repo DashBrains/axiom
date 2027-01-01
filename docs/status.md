@@ -60,6 +60,258 @@ Verification
 
 Verification covers macOS host checks and x86-64 QEMU. Arena growth is unstarted.
 
+## M39 several CPUs, step 7
+
+In progress. The SMP cases run under KVM on GitHub's hosted runners. The
+first two runs found one fault in the kernel, in the timer calibration, and
+one in a test. Both are fixed. The run with 100 repeats is not done.
+
+First hosted KVM run (PR 109, revision `4e5473f`)
+
+- `smp-unmap` passed twice on an AMD EPYC 7763 hosted runner.
+- On Intel Xeon 6973P-C and 6975P-C hosted runners, some boots panicked
+  with `interrupt setup failed: NoClockReference` while others passed.
+- Cause: `kernel/src/arch/x86_64/calibration/measure.rs` required
+  each sample point's two reference reads to stay within a fixed 20 µs
+  gap (72 PM timer counts or 24 PIT counts), which nested VM exits on
+  those hosts can exceed.
+
+Second hosted KVM run (revision `2a76c08`, with the new calibration)
+
+- `smp`, `smp-ipc`, `smp-lock` and `smp-files` passed twice each, on AMD
+  EPYC 9V45, Intel Xeon Platinum 8573C and Intel Xeon 6975P-C.
+- `smp-unmap` hung on the Xeon 6975P-C. The test made a page-table entry
+  invalid with address bit 51. A CPU with 52 address bits accepts that bit,
+  and KVM then retries the access without an end. The test now sets bit 13
+  in an entry for a 2 MiB page, which every x86-64 CPU refuses.
+
+Changed files
+
+- `tools/qemu-env.sh`: reads and validates `AXIOM_ACCEL` (`tcg` default
+  or `kvm`) in one place. Rejects unknown values, ARM64 with `kvm`, and
+  hosts without a readable and writable `/dev/kvm`. Passes `-accel kvm`
+  under KVM in place of `-accel tcg,thread=multi` while keeping `-machine q35`,
+  `-cpu qemu64,+rdrand` (or per-session CPU overrides), and `-rtc`.
+- `tools/test-serial.sh`: reports `accel=tcg` or `accel=kvm` on every
+  `RESULT` line (dropping `cpu_thread=multi` under KVM), adds `--repeat N`
+  (stopping at the first failure with its serial log) and `--list-cases`,
+  and builds each image once when cases repeat.
+- `tools/ci.sh`: adds `kvm [REPEATS [CASE...]]` (default 100 repeats of
+  the five SMP cases on four CPUs), printing the host CPU model, kernel
+  release, and QEMU version without machine or user names.
+- `tools/run-qemu.sh`: documents `AXIOM_ACCEL` in its header comment.
+- `.github/workflows/kvm.yml`: optional workflow triggered by
+  `workflow_dispatch` (validated `repeats` up to 200 and optional
+  space-separated x86-64 `cases`) and by pull requests touching the
+  workflow or `tools/qemu-env.sh` (two repeats). Configures `/dev/kvm`
+  with udev and splits the five cases across parallel jobs (splitting
+  `smp-unmap` and `smp-lock` into two halves above 50 repeats).
+- `kernel/src/arch/x86_64/calibration/measure.rs`,
+  `kernel/src/arch/x86_64/calibration.rs`, and
+  `kernel/src/arch/x86_64/interrupts.rs`: grows the calibration window
+  distance to `max(frequency / 50, 2000 * first_gap)` (capped at 0.5 s
+  for the PM timer and 45 ms for the PIT), accepts point gaps up to
+  `max(today's limit, elapsed / 1000)` to preserve 0.1% relative accuracy
+  without changing fast hosts, logs one allocation-free diagnostic line
+  explaining both sources before `NoClockReference`, and adds host tests
+  for 50 µs and 200 µs reads, above-cap gaps, slower last points, the
+  PIT cap, and failure reasons. No new dependencies were added.
+- `docs/DEVELOPMENT.md`, `docs/adr/0055-x86-64-interrupts-and-acpi.md`,
+  and `docs/adr/0062-several-cpus.md`: document the accelerator switch,
+  KVM target, workflow, QEMU 8.2 differences, and adaptive calibration
+  bounds and worst-case boot cost (up to about 6.7 s if both sources
+  exhaust all twelve capped windows).
+
+Checks (macOS ARM64 host, bash 3.2.57, QEMU 11.1.2, ShellCheck 0.11.0)
+
+- `rustc --edition 2024 --test -D warnings kernel/src/arch/x86_64/calibration/measure.rs -o target/apic-calibration-tests && target/apic-calibration-tests`
+  passed (21 tests).
+- `tools/ci.sh checks` passed formatting, layout, ShellCheck, performance
+  harness host tests (27 tests), metadata, `cargo deny check`, workspace
+  and per-feature Clippy, `lint-all-cases`, program and ARM64 Clippy,
+  host tests, release image build, `check-vector-use`, `check-programs`,
+  and `notices.sh`.
+- `AXIOM_NET_PORT=50391 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh apic apic-pit apic-no-reference clock cpu-start`
+  passed all 5 debug cases (`apic` 10 s, `apic-pit` 9 s, `apic-no-reference` 6 s
+  logging `Axiom: timer calibration failed: PM disabled, PIT disabled`,
+  `clock` 25 s, `cpu-start` 73 s).
+- `AXIOM_NET_PORT=50391 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh --release apic apic-pit apic-no-reference clock cpu-start`
+  passed all 5 release cases (`apic` 10 s, `apic-pit` 8 s,
+  `apic-no-reference` 8 s, `clock` 22 s, `cpu-start` 66 s).
+- `AXIOM_TEST_TIMEOUT=100 tools/test-serial.sh smp-unmap` passed its nine
+  boots in emulation after the change of its reserved bit.
+- Prior harness checks on the switch, dry-run QEMU arguments, workflow
+  YAML and planner validation, `boot`, `smp`, `--repeat 2 boot`, and
+  `--arch aarch64 boot` all passed.
+
+Known limitations
+
+- The run with 100 repeats under KVM is pending.
+- `actionlint` is not installed locally.
+
+## M44 step 2. Empty call and message round trip
+
+Complete. Both probes build with the pinned compiler at optimization
+level 3, with integer overflow checks and the SSE and SSE2 baseline of
+`x86_64-axiom-user`. Axiom measures native call zero and a 32-byte
+`channel_call`. Linux measures syscall minus one and a 32-byte
+`AF_UNIX SOCK_SEQPACKET` send and receive.
+
+Both guests put the client and server on CPU 0. The probe checks the
+client's CPU tag at every stamp and the server's tag before and after
+its loop. Each case warms up 512 times and records 4,096 samples in
+static memory. One untimed exchange lets the server wait again after
+the last sample. The probes check call results, all echo bytes, peer
+closure and cleanup. Linux prints the assertion message on panic.
+
+- The shared probe records into caller-supplied buffers and writes each
+  case's series and counters after measurement. The runner selects cases
+  and counters for each topology. Suite version 3 uses serial format
+  version 1. The Linux workspace package uses the existing target and
+  adds zero external dependencies.
+- The scheduler's test hook directs a readiness wake to the assigned CPU
+  when it is idle. The four-CPU smoke boot recorded zero secondary nudges.
+- Both stamps and the measured calls share an assembly block on each
+  guest. Disassembly showed register moves, fences and the expected
+  traps in those intervals.
+
+Verification
+
+- `/bin/bash tools/ci.sh checks`, `cargo clippy --workspace --all-targets
+  --features kernel/test-performance -- -D warnings` and `/bin/bash
+  tests/compatibility/linux/build-probe.sh lint performance` passed.
+- `/bin/bash tools/test-serial.sh smp smp-ipc delegate-smp tickets-stop-smp`
+  and the same command with `--release` passed all four cases each.
+- With `AXIOM_NET_PORT=50331`, `/bin/bash tools/bench-performance.sh --smoke`
+  passed all four QEMU 11.1.2 TCG boots. `/bin/bash tools/bench-performance.sh
+  --replay target/performance/20270101T012028Z-3a5b3f95` reproduced the summaries.
+- Python 3.10 and 3.15 passed 28 performance and 21 Linux harness tests
+  each. `/bin/bash tools/check-programs.sh
+  target/x86_64-axiom-user/release/user-performance
+  target/linux-probes/performance-build` and `git diff --check` passed.
+- A deliberate unplaced wake failed the four-CPU nudge check. An incorrect
+  Linux empty call printed the failing assertion. Smoke exited 4 for both.
+  The release archive excluded the probes and the release kernel had no
+  performance stream markers.
+
+The TCG runs verify workload and stream behavior. KVM clock and host
+qualification remain unverified. The switch and wake workloads remain
+unstarted.
+
+## M45 step 1. Root job accounting
+
+Complete. The root ledger observes live and reserved arena slots, boxed
+records, address-space registrations, and thread stacks, saved state and
+fault reports. Each charge follows its backing through publication and
+teardown. Existing capacity checks govern admission.
+[ADR 0067](adr/0067-root-job-accounting.md) records the implementation.
+
+- `kernel/job-accounting/` provides checked arithmetic over a caller-owned
+  job store. A batch combines charges at shared ancestors and commits one
+  fixed-size charge per owner. Returning a charge walks at most eight
+  levels. The root-only path needs no batch workspace.
+- `kernel/src/objects/` and `kernel/src/process/` attach charges to
+  existing lifetimes. The kernel reserves the draft process box and root
+  registration under `OBJECTS`, then acquires them outside that lock.
+  Free or retired arena slots have no live charge.
+- `kernel/src/tests/` recounts live records alongside the root registry,
+  scheduler slots and stack pool. Thread state determines fault storage.
+  `jobs-root` checks reserved-slot cancellation and the heap baseline.
+  No external dependency was added.
+
+Verification
+
+- `tools/ci.sh checks` passed on macOS with Bash 3.2 and the pinned Rust
+  toolchain. The gate included workspace host tests, Clippy across case
+  features and both architectures, release image checks, and notices.
+  `cargo test -p job-accounting` passed all four tests.
+  `tools/check-layout.sh`, `cargo fmt --all --check`, and
+  `git diff --check` passed.
+- With `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 AXIOM_NET_PORT=50321`,
+  `AXIOM_CPUS=1 /bin/bash tools/test-serial.sh jobs-root limits stop threads delegate-end delegate-spawn linux-stop`
+  passed in debug and with `--release` on QEMU 11.1.2.
+  `AXIOM_CPUS=4 /bin/bash tools/test-serial.sh jobs-root` passed in both
+  profiles. All 16 boots exited 33.
+- Five isolated `jobs-root` boots caught a missing refund, duplicate
+  charge, premature refund, leaked root registration, and fault box
+  retained after thread stop. Each deliberate fault exited 35.
+
+Paired one-CPU release runs under QEMU TCG used
+`-icount shift=0,sleep=off` and 25 measured samples per variant.
+Median syscall dispatch instructions rose from 2,095 to 2,455 (+360)
+for thread creation, 2,954 to 3,083 (+129) for a channel pair,
+and 10,425 to 10,598 (+173) for an empty native process.
+
+Handle-table accounting is unstarted.
+
+## M39 several CPUs, step 6d
+
+Complete. The x86-64 serial suite defaults to four CPUs. Fixtures that
+depend on an exact topology select it explicitly. The executor gives
+ready user threads and the reaper a turn even when every round wakes it.
+
+- `kernel/src/scheduler/` gives user and reaper work a turn after an
+  executor wake. The four-CPU cases cover a secondary waking the
+  executor each round, sleeps without fixed CPU placement, and one
+  serial interrupt waking two secondary readers with their timers
+  masked.
+- `kernel/src/tests/` checks the actual phase of a mapping change,
+  thread stop, service request, page arrival, or wait-set close before
+  observing its effects. The x86-64 test hooks use the CPU and thread
+  that own the action.
+- `kernel/src/tests/smp_stress.rs` runs four unplaced processes on QEMU's
+  `-cpu max`. A thread from each process records its CPU and meets the
+  other three at a barrier in each of 96 rounds. The case requires that
+  several CPUs ran the threads. It batches the ring transfers, checks
+  every appended file record, and compares resource counts. The kernel
+  prints seed `0x49b67d123df5ee91`.
+- `futex`, `timers`, and `udev-set` use a second boot with four CPUs and
+  the real clock for their user programs. The futex test waits for the
+  first worker to park before it starts the second worker's turns.
+  The scheduler's wait-set test query uses the same wake and deadline
+  checks as scheduling.
+- `tools/test-serial.sh` sets the default topology and balances the three
+  CI shards using the actual boot count and estimated case duration.
+  `tools/ci.sh` runs the one-CPU smoke cases in the last shard in both profiles.
+  The README, development guide, ADR 0062,
+  and invariants record the checks and the 15-minute shard budget. The
+  change uses the existing workspace dependencies.
+
+Checks
+
+- `tools/ci.sh checks` passed formatting, layout, ShellCheck, dependency
+  policy, per-case and combined Clippy, ARM64 Clippy, host tests,
+  release-image checks, and notices.
+- `tools/ci.sh qemu N/3` and `tools/ci.sh qemu-release N/3` passed all
+  three shards with `AXIOM_CPUS` unset. Each profile ran 96 x86-64 cases
+  and three ARM64 cases on QEMU 11.1.2. The longest measured local shard
+  took 7 minutes 52 seconds.
+- The `AXIOM_CPUS=1` timing runs covered the same cases in both profiles.
+  Local case totals, including fixed topologies and ARM64, were
+  1,214 seconds in debug and 1,066 seconds in release
+  with the one-CPU request, and 1,378 and 1,269 seconds
+  with the four-CPU default.
+- Fifteen debug cases passed 20 runs each with four requested CPUs.
+  Half the runs used eight host CPU load processes.
+- QEMU 8.2.2 passed `smp smp-ipc smp-stress threads futex waitset timers udev-driver`.
+  Deliberate faults in a scratch copy were detected by `smp-stress`,
+  `smp`, and `smp-ipc`.
+
+The follow-up also passed `tools/ci.sh checks` and
+`tools/test-serial.sh [--release] smp-stress timers futex udev-set waitset fpu-preempt`
+on QEMU 11.1.2. The same commands for `smp-stress timers futex udev-set`
+passed on QEMU 8.2.2. With four CPUs online, a scheduler that ran user threads
+only on CPU 0 failed the CPU observation. Starting the barrier workers
+one at a time and waiting for each to exit failed the watchdog.
+`AXIOM_CPUS=1 tools/test-serial.sh --release boot sched threads` passed in
+24.2 seconds on QEMU 11.1.2 and 24.1 seconds on QEMU 8.2.2.
+Each four-CPU boot of `smp-stress timers futex udev-set` passed ten
+consecutive repeats per QEMU version and build profile, for 160 boots.
+Every stress boot recorded all four CPUs.
+
+The hosted QEMU jobs still need a run of this change. The KVM follow-up
+has not started.
+
 ## M44 step 1. Performance smoke harness
 
 Complete. `tools/bench-performance.sh` boots release Axiom and pinned Alpine

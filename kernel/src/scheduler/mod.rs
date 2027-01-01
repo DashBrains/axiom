@@ -46,7 +46,11 @@ mod thread_set;
 
 use self::switch::Leave;
 pub(crate) use cpu::running_process;
-#[cfg(any(feature = "test-smp-ipc", feature = "test-serial-input"))]
+#[cfg(any(
+    feature = "test-smp",
+    feature = "test-smp-ipc",
+    feature = "test-serial-input"
+))]
 pub(crate) use idle::idle_mask;
 #[cfg(feature = "test-smp-ipc")]
 pub(crate) use idle::nudge_kernel_thread;
@@ -230,15 +234,17 @@ impl Scheduler {
     /// A thread that has stopped and that no CPU claims. A CPU with a claim can still
     /// stand on the stack of the thread.
     fn stopped(&self) -> Option<(usize, ThreadEnd)> {
-        let is_stopped = |(slot, entry): (usize, &Slot)| {
-            matches!(entry.state, ThreadState::Stopped(_)) && self.claims.holder(slot).is_none()
-        };
+        self.slots
+            .iter()
+            .enumerate()
+            .find_map(|(slot, entry)| self.unclaimed_stop(slot, entry).map(|end| (slot, end)))
+    }
 
-        let slot = self.slots.iter().enumerate().position(is_stopped)?;
-        let ThreadState::Stopped(end) = self.slots.get(slot)?.state else {
+    fn unclaimed_stop(&self, slot: usize, entry: &Slot) -> Option<ThreadEnd> {
+        let ThreadState::Stopped(end) = entry.state else {
             return None;
         };
-        Some((slot, end))
+        self.claims.holder(slot).is_none().then_some(end)
     }
 }
 
@@ -342,6 +348,10 @@ static CONTEXTS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
 /// The registers that only programs use, of each user thread that is not
 /// running, and the thread pointer of each (I7). The kernel thread has none.
 static SAVE_AREAS: [SaveArea; USER_THREADS] = [const { SaveArea::new() }; USER_THREADS];
+/// Scheduler slot and saved kernel and user context reserved with a user stack.
+pub(crate) const THREAD_SLOT_BYTES: usize =
+    size_of::<Slot>() + size_of::<AtomicU64>() + size_of::<SaveArea>();
+
 /// A copy of the mark of each user thread, for its look on the way to user mode. It
 /// takes no lock. Whoever sets the mark sets [`IS_MARKED`] in the same hold.
 static MARKS: [AtomicU8; USER_THREADS] = [const { AtomicU8::new(0) }; USER_THREADS];
@@ -449,8 +459,9 @@ pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
         root,
         ..FREE
     };
+    let wake = idle::Wake::for_threads(&scheduler, ThreadSet::only(slot));
     drop(scheduler);
-    idle::wake_cpus(1);
+    wake.send();
     Ok(())
 }
 
@@ -500,6 +511,34 @@ pub(crate) fn state(slot: usize) -> ThreadState {
         .map_or(ThreadState::Free, |slot| slot.state)
 }
 
+/// User slots that the scheduler still owns, including stopped threads awaiting reaping.
+#[cfg(any(
+    feature = "test-jobs-root",
+    feature = "test-limits",
+    feature = "test-stop"
+))]
+pub(crate) fn user_slots_in_use() -> usize {
+    SCHEDULER
+        .lock()
+        .slots
+        .iter()
+        .take(USER_THREADS)
+        .filter(|slot| slot.state != ThreadState::Free)
+        .count()
+}
+
+/// Whether a test waiter is parked on its set with no wake to take.
+#[cfg(any(
+    feature = "test-timers",
+    feature = "test-udev-set",
+    feature = "test-waitset"
+))]
+pub(crate) fn is_parked_on_set(slot: usize) -> bool {
+    SCHEDULER.lock().slots.get(slot).is_some_and(|entry| {
+        matches!(entry.state, ThreadState::Blocked(block @ Block::Set { .. }) if !entry.is_over(block))
+    })
+}
+
 /// The CPU that claims this slot, including during the switch off its stack.
 #[cfg(feature = "smp-user-hooks")]
 pub(crate) fn claimed_on(slot: usize) -> Option<cpu_state::CpuIndex> {
@@ -518,7 +557,6 @@ pub(crate) fn place_test_thread(slot: usize, cpu: Option<cpu_state::CpuIndex>) {
 
 /// A thread that has left its slot.
 pub(crate) struct StoppedThread {
-    pub slot: usize,
     pub thread: ObjectId,
     pub process: ObjectId,
     pub end: ThreadEnd,
@@ -538,7 +576,6 @@ pub(crate) fn take_stopped() -> Option<StoppedThread> {
         hint.store(0, Ordering::Release);
     }
     Some(StoppedThread {
-        slot,
         thread: ObjectId::from_raw(thread),
         process: ObjectId::from_raw(process),
         end,
@@ -548,6 +585,16 @@ pub(crate) fn take_stopped() -> Option<StoppedThread> {
 /// Whether [`take_stopped`] would find a thread.
 pub(crate) fn has_stopped_thread() -> bool {
     SCHEDULER.lock().stopped().is_some()
+}
+
+/// Whether the reaper can take this test thread.
+#[cfg(feature = "test-waitset")]
+pub(crate) fn is_reapable(slot: usize) -> bool {
+    let scheduler = SCHEDULER.lock();
+    scheduler
+        .slots
+        .get(slot)
+        .is_some_and(|entry| scheduler.unclaimed_stop(slot, entry).is_some())
 }
 
 /// Counts a timer tick against the running user thread. Lock-free; called by
@@ -684,9 +731,10 @@ pub(crate) fn wake(threads: ThreadSet) {
             slot.is_woken = true;
         }
     }
+    let wake = idle::Wake::for_threads(&scheduler, threads);
     drop(scheduler);
 
-    idle::wake_cpus(threads.len() as usize);
+    wake.send();
 }
 
 /// A thread of a [`ThreadSet`].
@@ -741,9 +789,10 @@ pub(crate) fn refuse_page(space: ObjectId, threads: ThreadSet) {
             slot.is_woken = true;
         }
     }
+    let wake = idle::Wake::for_threads(&scheduler, threads);
     drop(scheduler);
 
-    idle::wake_cpus(threads.len() as usize);
+    wake.send();
 }
 
 /// Whether the page the running thread waited for was refused.
@@ -754,7 +803,7 @@ pub(crate) fn is_page_refused() -> bool {
 /// Tells the live thread in `slot` to stop. The first reason stays. A thread
 /// that is parked goes on, so that it can unwind.
 pub(crate) fn mark(slot: usize, end: ThreadEnd) {
-    let holder = {
+    let (holder, wake) = {
         let mut scheduler = SCHEDULER.lock();
         let (Some(entry), Some(copy)) = (scheduler.slots.get_mut(slot), MARKS.get(slot)) else {
             return;
@@ -767,13 +816,14 @@ pub(crate) fn mark(slot: usize, end: ThreadEnd) {
         ) {
             return;
         }
-        scheduler.claims.holder(slot)
+        let wake = idle::Wake::for_threads(&scheduler, ThreadSet::only(slot));
+        (scheduler.claims.holder(slot), wake)
     };
 
     match holder {
         // It can be in user mode, where only an interrupt makes it look.
         Some(cpu) => idle::nudge(cpu),
-        None => idle::wake_cpus(1),
+        None => wake.send(),
     }
 }
 
@@ -801,10 +851,11 @@ pub(crate) fn request_report(slot: usize, target: ReportTarget) -> Option<cpu_st
         ThreadState::Blocked(Block::Page | Block::PageUntil(_))
     );
     let holder = scheduler.claims.holder(slot);
+    let wake = idle::Wake::for_threads(&scheduler, ThreadSet::only(slot));
     drop(scheduler);
 
     if blocked && holder.is_none() {
-        idle::wake_cpus(1);
+        wake.send();
     }
     holder
 }

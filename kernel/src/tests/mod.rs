@@ -23,6 +23,7 @@ mod block;
     feature = "test-http",
     feature = "test-https",
     feature = "test-ipc",
+    feature = "test-jobs-root",
     feature = "test-mem-negative",
     feature = "test-mem-objects",
     feature = "test-mem-program",
@@ -158,6 +159,8 @@ mod ipc;
     feature = "test-waitset"
 ))]
 mod job_program;
+#[cfg(feature = "test-jobs-root")]
+pub(crate) mod jobs_root;
 #[cfg(feature = "test-last-close")]
 mod last_close;
 #[cfg(feature = "test-limits")]
@@ -238,6 +241,8 @@ mod net;
 mod netclient;
 #[cfg(feature = "test-netd")]
 mod netd;
+#[cfg(feature = "test-performance")]
+pub(crate) mod performance;
 #[cfg(feature = "test-process")]
 mod process;
 #[cfg(any(
@@ -299,7 +304,7 @@ mod services;
 ))]
 mod set_client;
 #[cfg(any(feature = "test-shm", feature = "test-shm-negative"))]
-mod shm;
+pub(crate) mod shm;
 #[cfg(feature = "test-shm-negative")]
 mod shm_negative;
 #[cfg(feature = "test-smp")]
@@ -314,6 +319,8 @@ pub(crate) mod smp_holds;
 pub(crate) mod smp_ipc;
 #[cfg(feature = "test-smp-lock")]
 pub(crate) mod smp_lock;
+#[cfg(feature = "test-smp-stress")]
+mod smp_stress;
 #[cfg(feature = "test-smp-unmap")]
 pub(crate) mod smp_unmap;
 #[cfg(feature = "test-spawn")]
@@ -551,9 +558,11 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-linux-io") as usize
     + cfg!(feature = "test-linux-stop") as usize
     + cfg!(feature = "test-linux-batch") as usize
+    + cfg!(feature = "test-jobs-root") as usize
     + cfg!(feature = "test-limits") as usize
     + cfg!(feature = "test-fault-wait") as usize
     + cfg!(feature = "test-msg-call") as usize
+    + cfg!(feature = "test-performance") as usize
     + cfg!(feature = "test-threads") as usize
     + cfg!(feature = "test-threads-negative") as usize
     + cfg!(feature = "test-thread-program") as usize
@@ -572,6 +581,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-smp-files") as usize
     + cfg!(feature = "test-smp-holds") as usize
     + cfg!(feature = "test-smp-ipc") as usize
+    + cfg!(feature = "test-smp-stress") as usize
     + cfg!(feature = "test-smp-unmap") as usize;
 const _: () = match SELECTED_CASES {
     _ if cfg!(feature = "lint-all-cases") => (),
@@ -598,6 +608,16 @@ fn read_step(case: &str) -> u8 {
         }
         crate::scheduler::kernel_yield();
     }
+}
+
+/// Selects the real-clock program checks in a wait case's second boot.
+#[cfg(any(
+    feature = "test-futex",
+    feature = "test-timers",
+    feature = "test-udev-set"
+))]
+fn four_cpu_wait_boot() -> bool {
+    cpu_state::CpuIndex::new(3).is_some_and(arch::testing::cpu_is_up)
 }
 
 /// Runs the selected case, then exits QEMU with success. Fatal cases end in
@@ -738,6 +758,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     delegate_negative::run();
     #[cfg(feature = "test-delegate-spawn")]
     delegate_spawn::run();
+    #[cfg(feature = "test-jobs-root")]
+    jobs_root::run();
     #[cfg(feature = "test-delegate-smp")]
     delegate_smp::run();
     #[cfg(feature = "test-limits")]
@@ -746,6 +768,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     fault_wait::run();
     #[cfg(feature = "test-msg-call")]
     msg_call::run();
+    #[cfg(feature = "test-performance")]
+    performance::run();
     #[cfg(feature = "test-threads")]
     threads::run();
     #[cfg(feature = "test-threads-negative")]
@@ -801,6 +825,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     smp_holds::run();
     #[cfg(feature = "test-smp-ipc")]
     smp_ipc::run();
+    #[cfg(feature = "test-smp-stress")]
+    smp_stress::run();
     #[cfg(feature = "test-smp-unmap")]
     smp_unmap::run();
 

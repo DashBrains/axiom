@@ -1,6 +1,5 @@
 //! `test-smp-unmap` (interactive): what another CPU could meet while page tables and
-//! user memory change (ADR 0062). One CPU runs, and a hook does at a chosen point what
-//! another one would do.
+//! user memory change (ADR 0062). Hooks choose when another CPU's action takes effect.
 //!
 //! The harness boots the image once for each step and sends its number. The first step
 //! has all checks that end well:
@@ -125,8 +124,12 @@ pub(crate) enum RootStep {
     Published,
 }
 
-/// Called between the steps of a load of the root `to`, with interrupts off.
-pub(crate) fn at_root(step: RootStep, from: u64, to: u64) {
+/// Called between the steps of a root load, with interrupts off.
+pub(crate) fn at_root(
+    cpu_state::RootOn { cpu, root: to }: cpu_state::RootOn,
+    step: RootStep,
+    from: u64,
+) {
     if confirmation::active() {
         confirmation::at_root(step);
         return;
@@ -137,8 +140,8 @@ pub(crate) fn at_root(step: RootStep, from: u64, to: u64) {
         RootStep::Published => (to, false),
     };
     let is_right = paging::active_root() == uses
-        && paging::is_published(to)
-        && paging::is_published(from) == old_counts;
+        && paging::is_published_on(cpu, to)
+        && paging::is_published_on(cpu, from) == old_counts;
     if !is_right {
         WRONG_STEPS.fetch_add(1, Ordering::Relaxed);
     }
@@ -221,6 +224,11 @@ pub(crate) fn hold_is_over() {
 /// Called by the handler of a page fault, with no lock held.
 pub(crate) fn before_first_hold(_address: u64) {
     FAULTS.fetch_add(1, Ordering::Relaxed);
+    before_containment();
+}
+
+/// Called with no lock held when a fault ends the program without a comparison.
+pub(crate) fn before_containment() {
     let action = BEFORE_HOLD.lock().take();
     if let Some(action) = action {
         action();
@@ -502,13 +510,17 @@ fn entries_differ(c: &mut Checks) {
 fn foreign_entries(c: &mut Checks) {
     let victim = Victim::with_page(Program::Load, R);
     let address = victim.space.address(FREE);
-    memory::with_page_tables(|tables, _| tables.reserve_bit(address))
+    let entry = memory::with_page_tables(|tables, _| tables.reserve_bit(address))
         .flatten()
         .expect("a mapped page");
-    let faults = FAULTS.load(Ordering::Relaxed);
-    let works = victim.works();
+    // The page tables go back only through entries that the kernel knows.
+    let restore = move || {
+        memory::with_page_tables(|tables, _| tables.restore_level_2(address, entry))
+            .flatten()
+            .expect("the same entry");
+    };
     c.check("a reserved bit ends the program, and nobody compares the fault")
-        .equals((works, FAULTS.load(Ordering::Relaxed) - faults), (false, 0));
+        .equals(change_in_fault(&victim, restore), (false, 0, 0));
 
     /// Present, by a write, by the program, and by a fetch.
     const KNOWN: [u64; 4] = [1 << 0, 1 << 1, 1 << 2, 1 << 4];

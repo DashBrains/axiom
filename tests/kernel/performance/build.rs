@@ -1,0 +1,11 @@
+//! Link the probe with the same layout as the other test programs.
+
+fn main() {
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let script = "../threadtest/link.ld";
+    println!("cargo:rerun-if-changed={script}");
+    println!("cargo:rustc-link-arg-bins=-T{manifest}/{script}");
+    println!("cargo:rustc-link-arg-bins=--no-pie");
+    println!("cargo:rustc-link-arg-bins=--strip-all");
+    println!("cargo:rustc-link-arg-bins=-znorelro");
+}

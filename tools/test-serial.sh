@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Boot test-mode images headless and check their serial output.
 #
-# Usage: tools/test-serial.sh [--arch ARCH] [--release] [--shard N/M] [CASE...]
+# Usage: tools/test-serial.sh [--arch ARCH] [--release] [--shard N/M] [--repeat N] [CASE...]
+#        tools/test-serial.sh [--arch ARCH] --list-cases
 #
 # The cases (default: all, in table order) and the sessions that make each
 # one up are defined once, in `session_table` below: how a session is
@@ -26,18 +27,20 @@
 # (or `PASS: shard N/M (K of T case(s))` with `--shard`) or `FAILED: ...`.
 # Each case also prints one machine-readable line on stdout when it finishes:
 #
-#   RESULT case=NAME result=pass|fail boots=N status=S seconds=T [reason=TEXT]
+#   RESULT case=NAME result=pass|fail boots=N status=S seconds=T accel=A [cpus=C [cpu_thread=multi]] [reason=TEXT]
 #
 # `boots` is the number of boots that ran; `status` is QEMU's exit status
 # for the last of them (`none` if QEMU did not run, as when the build
-# fails); `seconds` is the case's wall time. `reason`, only on failure and
-# always last, is the first failure message, newlines replaced by spaces.
+# fails); `seconds` is the case's wall time; `accel` is the QEMU accelerator
+# (`tcg` or `kvm`). `reason`, only on failure and always last, is the first
+# failure message, newlines replaced by spaces.
 #
 # Environment:
 #   AXIOM_TEST_TIMEOUT  seconds before QEMU is killed, per case (default: 60)
 #   AXIOM_STEP_TIMEOUT  seconds to wait for each shell prompt or expected text
 #                       (default: 30)
-#   AXIOM_CPUS          x86-64 CPUs for cases without a fixed topology (default: 1)
+#   AXIOM_CPUS          x86-64 CPUs for cases without a fixed topology (default: 4)
+#   AXIOM_ACCEL         x86-64 accelerator: tcg (default) or kvm (x86-64 Linux)
 #   AXIOM_NET_PORT      UDP port of QEMU's end of the test network; netpeer
 #                       uses the next one (default: 47201). Use a different
 #                       value for each of several runs at once.
@@ -111,6 +114,7 @@ readonly x86_session_table=(
     'delegate-end|self|batch|-|fat|-|process teardown, ended address spaces, and changes and waits in another process'
     'delegate-spawn|self|batch|-|fat|-|a ring-3 loader, start records, and cleanup after interrupted creation'
     'delegate-negative|self|batch|-|fat|-|delegated process refusals, resource limits, and creation through the runtime'
+    'jobs-root|self|batch|-|fat|-|root job charges, reservation and backing release'
     'delegate-smp|self|batch|-|-|-|four-CPU delegated teardown and remote unmap/protect confirmation'
     'limits|self|batch|-|fat|-|programs use 256 handles each and all 1,024 objects, and the heap has no room for a process'
     'fault-wait|self|batch|-|fat|-|a program that touches an unfinished change waits, or faults at once'
@@ -119,8 +123,10 @@ readonly x86_session_table=(
     'thread-program|self|batch|-|fat|-|an ordinary program runs closures as threads, joins them, and fails to start them'
     'tls|self|batch|-|fat|-|programs have thread-local variables in each thread, with alignments up to a page'
     'futex|self|batch|-|fat|-|threads wait for a word in memory, alone and through a shared object, and no wake is lost'
+    'futex-2|self|batch|-|fat|-|four CPUs run the programs that use word waits and locks'
     'waitset|self|batch|peer|fat|-|one wait for many channels, processes, threads, and the network device, and their entries go with their handles'
     'timers|self|batch|-|fat|-|timers in wait sets are due on their grid, in turn with channels, and change while threads wait'
+    'timers-2|self|batch|-|fat|-|four CPUs run the wait-set timer program with a running clock'
     'elf|self|batch|-|fat|-|a ramdisk ELF is validated, mapped W^X, prints, and exits 42'
     'elf-malformed|self|batch|-|fat|-|corrupted ELF images are rejected before mapping'
     'abi-version|self|batch|-|fat|-|spawn accepts and refuses programs by their ABI version note'
@@ -143,6 +149,7 @@ readonly x86_session_table=(
     'udev-blk|self|batch|-|fat|-|the driver of a disk takes its interrupts and pins its memory, also if it is killed in a read'
     'udev-driver|self|batch|-|fat-rw|-|a program drives a disk for its client, through bad requests, kills, bad answers, and 50 rounds'
     'udev-set|self|batch|-|fat|-|one wait set for a device, its interrupts, a channel, and a timer, also across the end of a use'
+    'udev-set-2|self|batch|-|fat|-|four CPUs run the driver that waits for its device and interrupt'
     'udev-restart|self|restart|-|fat|-|a restart turns bus mastering off in every device that a program had'
     'udev-negative|self|serial_burst|-|fat|-|device refusals, direct port access and revocation, and serial input ownership'
     'udev-negative-2|self|batch|-|fat|-|a running sibling sees grants and withdrawal on another CPU'
@@ -234,6 +241,7 @@ readonly x86_session_table=(
     'smp-holds|self|batch|-|fat-rw|-|marks and ends directly before a hold, endpoints in a queue that is released, and the bytes of the console'
     'smp-ipc|self|batch|-|-|-|wakes, marks, and ends at each point of a switch and of the idle steps'
     'smp-ipc-2|self|batch|-|-|-|messages and calls wake peers with their timers masked'
+    'smp-stress|self|batch|-|fat|max|four processes meet at a barrier, share memory, and append to a file'
     'smp-unmap|self|step|-|-|-|boot 1: faults on old translations, entries and memory that change meanwhile, and the roots of a CPU'
     'smp-unmap-2|self|step|-|-|-|boot 2: an entry with more access than its record panics'
     'smp-unmap-3|self|step|-|-|-|boot 3: so does a page without a record'
@@ -252,6 +260,9 @@ build_args=()
 cases=()
 shard=""
 shard_set=0
+repeats=1
+repeats_set=0
+list_cases=0
 while (($#)); do
     case "$1" in
         --arch)
@@ -276,6 +287,20 @@ while (($#)); do
             shard_set=1
             shift
             ;;
+        --repeat)
+            if (($# < 2)); then
+                echo "error: --repeat needs a positive integer" >&2
+                exit 2
+            fi
+            if ((repeats_set)); then
+                echo "error: --repeat may be given only once" >&2
+                exit 2
+            fi
+            repeats="$2"
+            repeats_set=1
+            shift
+            ;;
+        --list-cases) list_cases=1 ;;
         *) cases+=("$1") ;;
     esac
     shift
@@ -345,6 +370,20 @@ for session_row in "${session_table[@]}"; do
 done
 readonly all_cases
 
+if ((list_cases)); then
+    if ((shard_set || repeats_set || ${#cases[@]} > 0)); then
+        echo "error: --list-cases cannot be combined with --shard, --repeat, or named cases" >&2
+        exit 2
+    fi
+    printf '%s\n' "${all_cases[@]}"
+    exit 0
+fi
+
+if ((repeats_set)) && ! [[ "$repeats" =~ ^[1-9][0-9]*$ ]]; then
+    echo "error: --repeat must be a positive integer (got '$repeats')" >&2
+    exit 2
+fi
+
 if ((shard_set)); then
     if ! [[ "$shard" =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]]; then
         echo "error: --shard must be N/M with positive integers (got '$shard')" >&2
@@ -368,10 +407,76 @@ for arg in ${cases[@]+"${cases[@]}"}; do
         exit 2
     fi
 done
-if ((shard_set)); then
-    for ((shard_i = shard_index - 1; shard_i < ${#all_cases[@]}; shard_i += shard_total)); do
-        cases+=("${all_cases[$shard_i]}")
+
+# One boot and image build usually takes about 12 seconds in CI, with
+# 6 seconds for each additional boot. These cases need different estimates.
+case_seconds() {
+    local name="$1"
+    local boots="$2"
+    case "$name" in
+        cpu-start) echo 96 ;;
+        smp-lock) echo 78 ;;
+        exceptions | linux-batch) echo 60 ;;
+        smp-unmap) echo 51 ;;
+        fat-write) echo 45 ;;
+        limits) echo 39 ;;
+        udev-negative) echo 35 ;;
+        udev-driver) echo 31 ;;
+        udev-stop) echo 30 ;;
+        clock | fpu-preempt | waitset) echo 26 ;;
+        dns | netd) echo 24 ;;
+        tcp) echo 23 ;;
+        udev-blk) echo 22 ;;
+        futex) echo 27 ;;
+        fs-negative) echo 21 ;;
+        linux-probe) echo 18 ;;
+        threads) echo 17 ;;
+        *) echo "$((12 + 6 * (boots - 1)))" ;;
+    esac
+}
+
+# Assign the longest cases first to the part with the lowest total, then
+# run each part in table order. Every boot of a case stays in the same part.
+select_ci_shard() {
+    local part index name weight sorted lightest
+    local -a weights totals assignment
+    for index in "${!all_cases[@]}"; do
+        name="${all_cases[index]}"
+        weights[index]="$(case_seconds "$name" "$(case_boots "$name")")"
     done
+    sorted="$(
+        for index in "${!weights[@]}"; do
+            printf '%s %s\n' "${weights[index]}" "$index"
+        done | LC_ALL=C sort -k1,1nr -k2,2n
+    )"
+
+    totals=(0 0 0)
+    while read -r weight index; do
+        lightest=0
+        for part in 1 2; do
+            if ((totals[part] < totals[lightest])); then
+                lightest="$part"
+            fi
+        done
+        totals[lightest]=$((totals[lightest] + weight))
+        assignment[index]="$lightest"
+    done <<<"$sorted"
+
+    for index in "${!all_cases[@]}"; do
+        if ((assignment[index] == shard_index - 1)); then
+            cases+=("${all_cases[index]}")
+        fi
+    done
+}
+
+if ((shard_set)); then
+    if ((shard_total == 3)); then
+        select_ci_shard
+    else
+        for ((shard_i = shard_index - 1; shard_i < ${#all_cases[@]}; shard_i += shard_total)); do
+            cases+=("${all_cases[$shard_i]}")
+        done
+    fi
 elif ((${#cases[@]} == 0)); then
     cases=("${all_cases[@]}")
 fi
@@ -694,18 +799,32 @@ run_qemu() {
         local cpus
         case "$session" in
             cpu-start | smp-ipc | smp-files) cpus=1 ;;
+            # These fixtures observe the state between actions before a waiter can run.
+            futex | timers | user-copy) cpus=1 ;;
+            # This fixture inspects parked waiters and batches two interrupt counts.
+            udev-set) cpus=1 ;;
+            # These fixtures count individual turns between groups of a memory change.
+            mem-negative | mem-objects | stop) cpus=1 ;;
+            # Two programs switch on one CPU and the test reads its saved vector state.
+            fpu-preempt | fpu-preempt-2) cpus=1 ;;
+            # The creator inspects initial child memory in its thread-start return hook.
+            delegate-spawn) cpus=1 ;;
+            # `tickets-stop-smp` runs the same kernel with four CPUs.
+            tickets-stop) cpus=1 ;;
+            # The debug breakpoint is set in the boot CPU's registers.
+            exceptions-9) cpus=1 ;;
             cpu-start-2 | cpu-start-5 | cpu-start-7 | cpu-start-8 | cpu-start-9 | cpu-start-1[0-3] | cpu-start-no-frame | udev-negative | serial-input) cpus=2 ;;
             cpu-start-6 | serial-input-2) cpus=3 ;;
             smp-lock-15) cpus=3 ;;
-            tickets-stop-smp | delegate-smp) cpus=4 ;;
+            tickets-stop-smp | delegate-smp | futex-2 | timers-2 | udev-set-2) cpus=4 ;;
             cpu-start-late-3) cpus=6 ;;
             cpu-start-3) cpus=8 ;;
             smp-unmap-8) cpus=8 ;;
             cpu-start-4) cpus=9 ;;
             cpu-start-late) cpus=4 ;;
-            smp | smp-ipc-2 | smp-files-2 | smp-unmap-9 | udev-negative-2) cpus=4 ;;
+            smp | smp-ipc-2 | smp-files-2 | smp-stress | smp-unmap-9 | udev-negative-2) cpus=4 ;;
             cpu-start-late-2) cpus=5 ;;
-            *) cpus="${AXIOM_CPUS:-1}" ;;
+            *) cpus="${AXIOM_CPUS:-4}" ;;
         esac
         resolve_cpu_topology "$cpus"
         topology_args=("${qemu_topology_args[@]}")
@@ -1538,8 +1657,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
             expect_lines '^Axiom: CPUs: 4 entries, 4 up, 0 skipped$' 1
-            expect_lines '^smp: .* ok$' 5
-            expect_lines '^test smp: 5 checks passed$' 1
+            expect_lines '^smp: .* ok$' 7
+            expect_lines '^test smp: 7 checks passed$' 1
             ;;
         smp-files | smp-files-2)
             local checks=30
@@ -1570,8 +1689,16 @@ check_case() {
         smp-ipc-2)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^smp-ipc: .* ok$' 6
-            expect_lines '^test smp-ipc: 6 checks passed$' 1
+            expect_lines '^smp-ipc: .* ok$' 7
+            expect_lines '^test smp-ipc: 7 checks passed$' 1
+            ;;
+        smp-stress)
+            expect_status "$status_success"
+            expect_lines 'KERNEL PANIC' 0
+            expect_lines '^Axiom: CPUs: 4 entries, 4 up, 0 skipped$' 1
+            expect_lines '^smp-stress: seed 0x[0-9a-f]{16}$' 1
+            expect_lines '^smp-stress: worker CPUs [2-4]$' 1
+            expect_lines '^test smp-stress: 4 checks passed$' 1
             ;;
         smp-unmap)
             expect_status "$status_success"
@@ -2046,6 +2173,12 @@ check_case() {
             expect_lines "^test $session: $message_checks checks passed$" 1
             expect_lines 'KERNEL PANIC' 0
             ;;
+        jobs-root)
+            expect_status "$status_success"
+            expect_lines '^jobs-root: .* ok$' 4
+            expect_lines '^test jobs-root: 4 checks passed$' 1
+            expect_lines 'KERNEL PANIC' 0
+            ;;
         stop | last-close | delegate-end | delegate-negative | delegate-spawn | delegate-smp | limits | fault-wait | threads | threads-negative | thread-program | tls | futex | waitset | timers)
             local stop_checks=0
             case "$session" in
@@ -2061,7 +2194,7 @@ check_case() {
                 threads-negative) stop_checks=61 ;;
                 thread-program) stop_checks=21 ;;
                 tls) stop_checks=17 ;;
-                futex) stop_checks=283 ;;
+                futex) stop_checks=284 ;;
                 waitset) stop_checks=209 ;;
                 timers) stop_checks=92 ;;
             esac
@@ -2076,6 +2209,22 @@ check_case() {
                 expect_peer_lines 'quit' 1
                 expect_clean_peer
             fi
+            ;;
+        futex-2 | timers-2 | udev-set-2)
+            local wait_case="${session%-2}" wait_checks
+            case "$session" in
+                futex-2) wait_checks=17 ;;
+                timers-2) wait_checks=6 ;;
+                udev-set-2)
+                    wait_checks=3
+                    expect_lines '^devicetest: ' 0
+                    ;;
+            esac
+            expect_status "$status_success"
+            expect_lines '^Axiom: CPUs: 4 entries, 4 up, 0 skipped$' 1
+            expect_lines "^$wait_case: .* ok$" "$wait_checks"
+            expect_lines "^test $wait_case: $wait_checks checks passed$" 1
+            expect_lines 'KERNEL PANIC' 0
             ;;
         net)
             expect_status "$status_success"
@@ -2508,22 +2657,47 @@ set_image_args() {
     esac
 }
 
+# The images built by this invocation, for cases and repeats that reuse them.
+built_image_keys=()
+built_image_paths=()
+lookup_built_image() {
+    local i
+    if ((${#built_image_keys[@]} == 0)); then
+        return 1
+    fi
+    for i in "${!built_image_keys[@]}"; do
+        if [[ "${built_image_keys[$i]}" == "$1" ]]; then
+            echo "${built_image_paths[$i]}"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # Builds, boots, and checks the session `$session` of `$case`.
 run_session() {
-    local image timeout_secs=$timeout_secs
+    local image image_key reuse_image=0 timeout_secs=$timeout_secs
     if [[ "$case" == linux-batch ]] && ((timeout_secs > 60)); then timeout_secs=60; fi
+    if [[ "$session" == smp-stress ]]; then timeout_secs="${AXIOM_TEST_TIMEOUT:-30}"; fi
     load_session "$session"
     set_image_args
     log="target/test-serial-${log_arch}$session.log"
     status=none
 
-    if [[ "$case" == cpu-start* && -n "$cpu_start_image" ]]; then
-        image="$cpu_start_image"
-    elif ! image="$(tools/build-image.sh ${build_args[@]+"${build_args[@]}"} ${image_args[@]+"${image_args[@]}"} | tail -n 1)"; then
-        fail_case "image build failed"
-        return 0
-    elif [[ "$case" == cpu-start* ]]; then
-        cpu_start_image="$image"
+    # Otherwise each boot starts from a fresh image.
+    case "$case" in
+        cpu-start* | futex | timers | udev-set) reuse_image=1 ;;
+    esac
+    if ((repeats > 1)); then reuse_image=1; fi
+
+    image_key="${image_args[*]+${image_args[*]}}"
+    if ((!reuse_image)) || ! image="$(lookup_built_image "$image_key")"; then
+        if ! image="$(tools/build-image.sh ${build_args[@]+"${build_args[@]}"} ${image_args[@]+"${image_args[@]}"} | tail -n 1)"; then
+            fail_case "image build failed"
+            return 0
+        fi
+        built_image_keys+=("$image_key")
+        built_image_paths+=("$image")
     fi
 
     if [[ "$session_drive" == screen ]] && ! cargo build -q -p framebuffer-dump; then
@@ -2566,9 +2740,12 @@ finish_case() {
         echo "PASS [$case]: QEMU exited with status $status"
     fi
 
-    line="RESULT case=$case result=$result boots=$boots_run status=$status seconds=$SECONDS"
+    line="RESULT case=$case result=$result boots=$boots_run status=$status seconds=$SECONDS accel=$qemu_accel"
     if [[ "$arch" == x86_64 ]]; then
-        line="$line cpus=${case_cpus:-$qemu_cpus} cpu_thread=multi"
+        line="$line cpus=${case_cpus:-$qemu_cpus}"
+        if [[ "$qemu_accel" == tcg ]]; then
+            line="$line cpu_thread=multi"
+        fi
     fi
     if ((case_failed)); then
         reason="${first_failure//$'\r'/}"
@@ -2579,7 +2756,7 @@ finish_case() {
 
 # Runs every boot of `$case`, stopping at the first failing one.
 run_case() {
-    local boots boot boots_run=0 cpu_start_image="" case_cpus=""
+    local boots boot boots_run=0 case_cpus=""
     SECONDS=0
     case_failed=0
     first_failure=""
@@ -2606,9 +2783,22 @@ run_case() {
 }
 
 failed_cases=()
-for case in ${cases[@]+"${cases[@]}"}; do
-    run_case
-done
+if ((repeats == 1)); then
+    for case in ${cases[@]+"${cases[@]}"}; do
+        run_case
+    done
+else
+    for case in ${cases[@]+"${cases[@]}"}; do
+        for ((repeat = 1; repeat <= repeats; repeat++)); do
+            echo "[$case] repeat $repeat/$repeats" >&2
+            run_case
+            if ((case_failed)); then
+                echo "FAILED: $case (repeat $repeat/$repeats)" >&2
+                exit 1
+            fi
+        done
+    done
+fi
 
 if ((${#failed_cases[@]})); then
     echo "FAILED: ${failed_cases[*]}" >&2
@@ -2616,6 +2806,8 @@ if ((${#failed_cases[@]})); then
 fi
 if ((shard_set)); then
     echo "PASS: shard $shard (${#cases[@]} of ${#all_cases[@]} case(s))"
+elif ((repeats > 1)); then
+    echo "PASS: all ${#cases[@]} case(s) ($repeats repeat(s) each)"
 else
     echo "PASS: all ${#cases[@]} case(s)"
 fi

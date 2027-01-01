@@ -51,6 +51,7 @@ use crate::process::UserReturn;
 #[cfg(feature = "test-udev-driver")]
 use crate::process::usermode::KERNEL_STACK_SLOTS;
 #[cfg(any(
+    feature = "test-msg-call",
     feature = "test-netd",
     feature = "test-services",
     feature = "thread-hooks"
@@ -67,6 +68,7 @@ pub(super) const PATIENCE_TICKS: u64 = 2_000;
 
 /// An action for [`after_round`] to run.
 struct Hook {
+    slot: Option<usize>,
     /// Rounds still to come, with the one that triggers the action.
     rounds: usize,
     action: Box<dyn FnOnce() + Send>,
@@ -116,7 +118,18 @@ pub(crate) fn after_look() {
 
 /// Runs `action` after the next `rounds` rounds of system calls.
 pub(super) fn arm(rounds: usize, action: impl FnOnce() + Send + 'static) {
+    arm_hook(None, rounds, action);
+}
+
+/// Runs `action` after `rounds` rounds of system calls on the chosen thread.
+#[cfg(feature = "test-waitset")]
+pub(super) fn arm_for(slot: usize, rounds: usize, action: impl FnOnce() + Send + 'static) {
+    arm_hook(Some(slot), rounds, action);
+}
+
+fn arm_hook(slot: Option<usize>, rounds: usize, action: impl FnOnce() + Send + 'static) {
     let hook = Hook {
+        slot,
         rounds,
         action: Box::new(action),
     };
@@ -135,6 +148,12 @@ pub(crate) fn after_round() {
     let due = {
         let mut hook = HOOK.lock();
         if let Some(hook) = hook.as_mut() {
+            if hook
+                .slot
+                .is_some_and(|slot| scheduler::current_slot() != slot)
+            {
+                return;
+            }
             hook.rounds -= 1;
         }
         hook.take_if(|hook| hook.rounds == 0)
@@ -234,10 +253,15 @@ pub(crate) fn between_groups() {
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-delegate-negative",
+    feature = "test-threads",
     feature = "test-tickets-negative"
 ))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MappingPause {
+    #[cfg(any(feature = "test-delegate-end", feature = "test-threads"))]
+    BetweenGroups,
+    #[cfg(any(feature = "test-delegate-end", feature = "test-threads"))]
+    GivingAccess,
     #[cfg(feature = "test-delegate-end")]
     AfterUnmapTake,
     BeforeFinish,
@@ -246,6 +270,7 @@ pub(crate) enum MappingPause {
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-delegate-negative",
+    feature = "test-threads",
     feature = "test-tickets-negative"
 ))]
 static MAPPING_PAUSE: Lock<Option<(usize, MappingPause)>> = Lock::new(LockName::Test, None);
@@ -253,6 +278,7 @@ static MAPPING_PAUSE: Lock<Option<(usize, MappingPause)>> = Lock::new(LockName::
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-delegate-negative",
+    feature = "test-threads",
     feature = "test-tickets-negative"
 ))]
 static AT_MAPPING_PAUSE: AtomicBool = AtomicBool::new(false);
@@ -261,6 +287,7 @@ static AT_MAPPING_PAUSE: AtomicBool = AtomicBool::new(false);
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-delegate-negative",
+    feature = "test-threads",
     feature = "test-tickets-negative"
 ))]
 pub(super) fn hold_mapping_at(point: Option<(usize, MappingPause)>) {
@@ -271,6 +298,7 @@ pub(super) fn hold_mapping_at(point: Option<(usize, MappingPause)>) {
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-delegate-negative",
+    feature = "test-threads",
     feature = "test-tickets-negative"
 ))]
 pub(super) fn mapping_is_held() -> bool {
@@ -280,6 +308,7 @@ pub(super) fn mapping_is_held() -> bool {
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-delegate-negative",
+    feature = "test-threads",
     feature = "test-tickets-negative"
 ))]
 pub(crate) fn pause_mapping(point: MappingPause) {
@@ -387,6 +416,17 @@ impl Space {
             #[cfg(feature = "test-smp-unmap")]
             PageChange::Widen | PageChange::Execute => {}
         }
+    }
+
+    /// Makes a page present at the deadline before any CPU can run the next wait round.
+    #[cfg(any(feature = "test-msg-call", feature = "test-threads"))]
+    pub(super) fn arrive_at_deadline(self, page: u64, deadline: u64) {
+        with_objects(|_, _| {
+            clock::advance_to(deadline);
+            memory::change_user_page(self.address(page), PageChange::Arrive)
+                .expect("the page arrives");
+        });
+        self.wake();
     }
 
     /// Wakes the threads that wait in the address space, as a page that arrives
@@ -688,6 +728,16 @@ pub(super) fn warm_up() {
 pub(super) fn resources() -> (super::Counts, usize) {
     let heap = memory::stats().expect("memory stats").heap_used;
     (super::counts(), heap)
+}
+
+#[cfg(any(feature = "test-limits", feature = "test-stop"))]
+pub(super) fn resources_and_job() -> (super::Counts, usize, job_accounting::Totals) {
+    let (counts, heap) = resources();
+    (
+        counts,
+        heap,
+        objects::jobs::assert_recount(objects::jobs::PrivateBacking::default()),
+    )
 }
 
 /// How many threads are registered in the address spaces.

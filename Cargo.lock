@@ -599,6 +599,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
+name = "job-accounting"
+version = "0.8.0"
+
+[[package]]
 name = "js-sys"
 version = "0.3.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -626,6 +630,7 @@ dependencies = [
  "fault-port",
  "handle-table",
  "initramfs",
+ "job-accounting",
  "linked_list_allocator",
  "mapping-table",
  "message-queue",
@@ -664,6 +669,10 @@ dependencies = [
  "elf-check",
  "linux-recipe",
 ]
+
+[[package]]
+name = "linux-performance"
+version = "0.8.0"
 
 [[package]]
 name = "linux-raw-sys"
@@ -1408,6 +1417,13 @@ version = "0.8.0"
 dependencies = [
  "net-protocol",
  "net-stack",
+ "user-runtime",
+]
+
+[[package]]
+name = "user-performance"
+version = "0.8.0"
+dependencies = [
  "user-runtime",
 ]
 

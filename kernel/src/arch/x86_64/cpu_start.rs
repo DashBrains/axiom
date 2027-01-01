@@ -589,6 +589,10 @@ pub(super) fn enable_test_scheduling() {
 
 fn idle_action(cpu: CpuIndex) -> Option<fn(CpuIndex)> {
     match cpu {
+        #[cfg(feature = "test-smp")]
+        cpu if crate::tests::smp_fixture::executor_wake_pending(cpu) => {
+            Some(crate::tests::smp_fixture::wake_executor)
+        }
         #[cfg(any(feature = "test-smp", feature = "test-smp-ipc"))]
         cpu if crate::tests::smp_fixture::timer_command_pending(cpu) => Some(|_| {
             super::interrupts::stop_timer();
@@ -637,10 +641,14 @@ pub(super) fn boot_apic_id() -> u8 {
 }
 
 #[cfg(any(
+    feature = "test-delegate-smp",
+    feature = "test-futex",
+    feature = "test-linux-stop",
+    feature = "test-performance",
     feature = "test-serial-input",
     feature = "test-tickets-stop",
-    feature = "test-delegate-smp",
-    feature = "test-linux-stop"
+    feature = "test-timers",
+    feature = "test-udev-set"
 ))]
 pub(super) fn test_cpu_is_up(cpu: CpuIndex) -> bool {
     row(cpu).state() == UP
@@ -653,6 +661,8 @@ pub(crate) fn nudge(cpu: CpuIndex) {
         && cpu != gdt::cpu_index()
         && let Some(local) = super::interrupts::mapped_local()
     {
+        #[cfg(feature = "test-performance")]
+        crate::tests::performance::note_nudge(cpu);
         interrupts::without_interrupts(|| {
             local.send(
                 target.id.load(Ordering::Relaxed),

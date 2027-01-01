@@ -16,10 +16,10 @@ use super::{
 use crate::memory;
 use crate::objects::{reaper, stats, with_objects};
 use crate::process;
-use crate::scheduler::Block;
+use crate::scheduler::{self, Block};
 use crate::tests::Counts;
 use crate::tests::hooks::{
-    arm, drop_handle, exit_beside, has_stopped, resources, turns_until, waits_in,
+    arm, arm_for, drop_handle, exit_beside, resources, turns_until, waits_in,
 };
 use crate::tests::msg::{WRITE, copying, current, holds, poll as poll_object, receive, send};
 use crate::tests::processes::{Link, hold, id, link};
@@ -109,11 +109,11 @@ impl Big {
     }
 }
 
-/// Notes how many entries are left after each round of system calls from now on.
-fn note_rounds(owner: ObjectId, ends: Vec<ObjectId>) {
-    arm(1, move || {
+/// Notes how many entries are left after each round of the closer's call.
+fn note_rounds(slot: usize, owner: ObjectId, ends: Vec<ObjectId>) {
+    arm_for(slot, 1, move || {
         note(entries(owner, &ends));
-        note_rounds(owner, ends);
+        note_rounds(slot, owner, ends);
     });
 }
 
@@ -141,7 +141,7 @@ pub(super) fn closing(c: &mut Checks) {
     c.check("a set stays open with one of two handles")
         .equals((big.left(), waiter.rests()), (ENTRIES, true));
 
-    note_rounds(big.owner, big.ends.clone());
+    note_rounds(big.p.slot(), big.owner, big.ends.clone());
     big.post_close();
     assert!(turns_until(|| big.p.is_done()), "close returns");
     let closed = big.p.finish();
@@ -172,7 +172,7 @@ pub(super) fn handle_beside(c: &mut Checks) {
     let mut big = Big::new();
     let (owner, end, near) = (big.owner, big.ends[0], raw(big.links[0].near));
     // The first round drops the handle to the set. The third one has taken two steps.
-    arm(3, move || {
+    arm_for(big.p.slot(), 3, move || {
         note(entries(owner, &[end]));
         crate::syscall::close_handle(owner, near).expect("close");
         note(usize::from(process::is_live(end)));
@@ -195,7 +195,7 @@ pub(super) fn two_closers(c: &mut Checks) {
     let [mut first, mut second] = [(); 2].map(|()| Big::small());
     let (owner, ends) = (second.owner, second.ends.clone());
     // The first round drops the handle, and the second one takes a step.
-    arm(2, move || {
+    arm_for(first.p.slot(), 2, move || {
         assert!(turns_until(|| entries(owner, &ends) == 0), "the other one");
     });
     first.post_close();
@@ -217,7 +217,7 @@ pub(super) fn left_sets(c: &mut Checks) {
     let later = [(); 2].map(|()| Big::small());
     let handles = later.each_ref().map(|big| (big.owner, big.set));
     let left = || later.each_ref().map(Big::left);
-    arm(1, move || {
+    arm_for(first.p.slot(), 1, move || {
         for (owner, set) in handles {
             drop_handle(owner, set);
         }
@@ -262,7 +262,10 @@ fn after_wait(end: impl FnOnce(&mut Checks, &mut Big), c: &mut Checks) -> (Count
 fn exit(big: &mut Big) {
     let slot = big.p.slot();
     big.p.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
-    assert!(turns_until(|| has_stopped(slot)), "its thread stops");
+    assert!(
+        turns_until(|| scheduler::is_reapable(slot)),
+        "the reaper can take its thread"
+    );
 }
 
 /// The entries that are left after each step of the reaper, until none is.
@@ -290,9 +293,12 @@ pub(super) fn ended_closer(c: &mut Checks) {
         |c, big| {
             let (owner, slot) = (big.owner, big.p.slot());
             // The first round drops the handle.
-            arm(1 + DONE, move || exit_beside(owner, ENDED));
+            arm_for(slot, 1 + DONE, move || exit_beside(owner, ENDED));
             big.post_close();
-            assert!(turns_until(|| has_stopped(slot)), "its thread stops");
+            assert!(
+                turns_until(|| scheduler::is_reapable(slot)),
+                "the reaper can take its thread"
+            );
 
             let mut progress = alloc::vec![big.left()];
             let mut waited_for_set = true;
@@ -380,7 +386,10 @@ pub(super) fn several_sets(c: &mut Checks) {
     }
 
     p.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
-    assert!(turns_until(|| has_stopped(slot)), "its thread stops");
+    assert!(
+        turns_until(|| scheduler::is_reapable(slot)),
+        "the reaper can take its thread"
+    );
     let left = [(); 5].map(|()| {
         reaper::run_one_step();
         ends.map(|end| entries(owner, &[end]))
@@ -427,7 +436,10 @@ pub(super) fn watched(c: &mut Checks) {
 
     let slot = victim.slot();
     victim.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
-    assert!(turns_until(|| has_stopped(slot)), "its thread stops");
+    assert!(
+        turns_until(|| scheduler::is_reapable(slot)),
+        "the reaper can take its thread"
+    );
     reaper::run_one_step();
     reaper::run_one_step();
     let silent = [

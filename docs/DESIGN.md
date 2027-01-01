@@ -885,7 +885,11 @@ when it is made. The receiver coordinates all callers before answering it.
 
 ### Jobs and quotas
 
-The kernel has no small fixed tables that one program can use up for everyone.
+The x86-64 kernel observes object and execution records in one internal
+root job. Existing capacity checks still govern admission.
+[Root job accounting](adr/0067-root-job-accounting.md)
+
+Under the quota design, one program cannot exhaust a small shared table for everyone.
 Every page, object, handle and queued byte is charged to a job. Jobs nest, and
 a child job cannot exceed its parent.
 
@@ -1916,8 +1920,8 @@ management must perform acceptably together. If the basic communication model
 creates substantial overhead, adding thousands of lines of higher-level
 services will not resolve the underlying architectural problem.
 The [performance gate plan](adr/0065-performance-gate.md) specifies paired
-measurements of Axiom and Linux. The TCG smoke boots verify the harness and
-stream with fixed input values.
+measurements of Axiom and Linux. The TCG smoke boots verify the empty call,
+message round trip and serial stream on both guests.
 
 The same rule applies to the kernel ABI. Nothing is frozen that has not run
 first.

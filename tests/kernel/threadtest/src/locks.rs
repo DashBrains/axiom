@@ -7,6 +7,7 @@ use core::time::Duration;
 use user_runtime::abi::Handle;
 use user_runtime::{Condvar, Deadline, Mutex, Once, WaitOutcome, thread, yield_now};
 
+use crate::gate;
 use crate::jobs::{Outcome, expect, step, wait_until};
 
 pub(crate) fn uncontended() -> Outcome {
@@ -18,17 +19,6 @@ pub(crate) fn uncontended() -> Outcome {
     drop(guard);
     *mutex.try_lock().ok_or("the mutex stays locked")? += 1;
     expect("the value under the mutex", mutex.into_inner(), 6)
-}
-
-/// Tells the kernel the workers are set up, and waits for its permission.
-fn gate(channel: Handle) -> Outcome {
-    step("ready", user_runtime::send(channel, b"ready", &[]))?;
-    let mut command = [0];
-    step(
-        "permission",
-        user_runtime::receive(channel, &mut command, &mut []),
-    )?;
-    expect("the command", command, *b"g")
 }
 
 pub(crate) fn mutex(channel: Handle) -> Outcome {

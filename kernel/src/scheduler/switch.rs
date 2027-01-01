@@ -18,9 +18,10 @@ use cpu_state::{CpuIndex, Next, Old, Turn};
 #[cfg(feature = "qemu-test")]
 use super::SWITCH_INS;
 use super::cpu::{self, IDLE};
-use super::idle::{wake_cpus, work_for_kernel_thread};
+use super::idle::{Wake, work_for_kernel_thread};
 use super::{
-    Block, CONTEXTS, KERNEL_THREAD, SAVE_AREAS, SCHEDULER, Scheduler, ThreadState, has_ports,
+    Block, CONTEXTS, KERNEL_THREAD, SAVE_AREAS, SCHEDULER, Scheduler, ThreadSet, ThreadState,
+    has_ports,
 };
 use crate::arch::{self, user};
 use crate::objects::ports;
@@ -83,6 +84,8 @@ pub(super) fn choose(leave: Leave) -> Option<Switch> {
                 return None;
             }
             slot.state = ThreadState::Blocked(block);
+            #[cfg(feature = "test-shm")]
+            crate::tests::shm::record_park(from);
             Old::Leaves
         }
         Leave::Stops => {
@@ -226,7 +229,7 @@ pub(super) fn perform(switch: Switch) {
 
 /// What the last step finds out about the old thread.
 enum Left {
-    CanRun,
+    CanRun(Wake),
     HasStopped,
     /// It waits, or it is the kernel thread, which gets its turn on this CPU.
     Nothing,
@@ -254,13 +257,15 @@ pub(super) fn finish() {
         crate::tests::delegate_smp::claim_released(left);
         match scheduler.slots.get(left) {
             Some(slot) if matches!(slot.state, ThreadState::Stopped(_)) => Left::HasStopped,
-            Some(slot) if left != KERNEL_THREAD && slot.can_run() => Left::CanRun,
+            Some(slot) if left != KERNEL_THREAD && slot.can_run() => {
+                Left::CanRun(Wake::for_threads(&scheduler, ThreadSet::only(left)))
+            }
             _ => Left::Nothing,
         }
     };
 
     match found {
-        Left::CanRun => wake_cpus(1),
+        Left::CanRun(wake) => wake.send(),
         Left::HasStopped => work_for_kernel_thread(),
         Left::Nothing => {}
     }
