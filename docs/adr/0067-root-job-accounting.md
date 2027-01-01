@@ -34,8 +34,10 @@ full layout in the root job under `OBJECTS`, initializes it in place on the
 heap outside `SCHEDULER`, publishes it under `SCHEDULER`, and commits the
 charge to a vacant scheduler bucket. Creating a thread moves one slot's
 charge from the vacant bucket to the thread; cancelling or forgetting the
-thread returns that charge to the vacant bucket. A failed or racing slab
-growth frees the unused slab outside `SCHEDULER` and cancels its
+thread returns that charge to the vacant bucket. A slab is only added when
+every installed slot is taken, so a creation that fails later keeps the
+installed slab in the same state as a creation followed by an end. A failed or
+racing slab growth frees the unused slab outside `SCHEDULER` and cancels its
 reservation. The recount checks installed slabs, allocated slots, vacant
 scheduler bytes, and live user slots.
 

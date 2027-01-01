@@ -89,6 +89,21 @@ guarded stacks are introduced. Part 2 (`WaitList`, `word::wake`,
 `filesystem/turn.rs`, `fault_port::request`, and raising the scheduler cap to
 1,024 with 40- and 270-thread four-CPU tests) is not started.
 
+Follow-up fixes tighten the tests and interfaces: `Claims::choose` is removed
+so host tests exercise `Claims::claim_next`; `report_published` and
+`is_place_marked` document and debug-assert `OBJECTS` ownership;
+`yielding_beside_polled_waiter` runs a peer looping in ring-3 `YIELD` and
+injects the console byte after handoff from the kernel thread so only the
+user-mode yield can promote the reader before the next kernel turn;
+`claim_generation_survives_migration` parks the replacement in an endless wait
+and checks that the old place leaves it parked with its wake flag clear while
+the current place resumes it; `scheduler_slab_growth_and_refusal` refuses
+`stage_slab` directly, confirms the refusal count, and checks reserved and
+committed totals. All three matching fault mutations failed as expected and
+were reverted. `cargo test -p cpu-state`, `cargo fmt --all --check`,
+`tools/check-layout.sh`, kernel Clippy with all test features, and
+`smp smp-ipc jobs-root` in debug (default debug info) and `--release` passed.
+
 ## M44 object locks, step 4. Native channel pair controls
 
 Complete. Both ends share one charged pair control under `OBJECTS`.

@@ -90,7 +90,7 @@ fn start(other: Other) -> State {
         cpu: cpu(0),
         old: Old::IsLeft,
     };
-    assert_eq!(claims.choose(turn, [THREAD]), Next::Thread(THREAD));
+    assert_eq!(claims.claim_next(turn, Some(THREAD)), Next::Thread(THREAD));
     State {
         claims,
         is_idle: false,
@@ -144,7 +144,10 @@ fn leave(kernel: Kernel, state: &State) -> Option<State> {
             if state.leaving == Leaving::IsBlocked && state.is_woken {
                 next.is_broken = true;
             }
-            assert_eq!(next.claims.choose(turn, [KERNEL]), Next::Thread(KERNEL));
+            assert_eq!(
+                next.claims.claim_next(turn, Some(KERNEL)),
+                Next::Thread(KERNEL)
+            );
             if kernel == Kernel::DropsClaimEarly {
                 drop_claim(&mut next);
             }
@@ -192,7 +195,7 @@ fn idle(state: &State) -> Option<State> {
             };
             let candidates =
                 (state.is_blocked && state.is_woken && !state.has_stopped).then_some(THREAD);
-            match next.claims.choose(turn, candidates) {
+            match next.claims.claim_next(turn, candidates) {
                 Next::Thread(_) => {
                     next.is_idle = false;
                     next.is_broken |= !state.is_saved;

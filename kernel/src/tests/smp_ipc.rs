@@ -366,14 +366,13 @@ fn switches(c: &mut Checks) {
     let [mut thread, mut marked, mut last, mut waiting] = [(); 4].map(|()| bench.proxy.sibling());
     marked_before_first_turn(c, &mut bench.proxy);
     bench.silence();
-    for idle in [&mut marked, &mut last] {
-        bench.park(idle);
-    }
+    bench.park(&mut last);
     let set = park_at_set(&mut waiting);
 
     testing::with_timer_stopped(|| {
-        byte_in_the_window(c, &bench, &mut thread);
         yielding_beside_polled_waiter(c, &bench, (&mut thread, &mut marked));
+        bench.park(&mut marked);
+        byte_in_the_window(c, &bench, &mut thread);
         yields(c, thread.slot);
         woken_before_the_hold(c, &bench, &mut thread);
         three_threads_at_once(c, [thread.slot, marked.slot, last.slot]);
@@ -473,22 +472,39 @@ fn byte_in_the_window(c: &mut Checks, bench: &Bench, thread: &mut Sibling) {
         .equals((window, thread.finish()), ((None, Some(slot), 1), Ok(1)));
 }
 
-/// A thread yielding in a tight loop on the same CPU never starves a polled waiter
-/// once its byte arrives, even with the timer stopped.
+/// A thread yielding in user mode in a loop on the same CPU never starves a
+/// polled waiter once its byte arrives, even with the timer stopped.
 fn yielding_beside_polled_waiter(
     c: &mut Checks,
     bench: &Bench,
     (reader, yielder): (&mut Sibling, &mut Sibling),
 ) {
+    // Complete a finite call so `yielder` is back in its user-mode yield loop.
+    assert_eq!(yielder.call(syscall::YIELD, [0; 5]), Ok(0));
     reader.post(syscall::READ, [raw(bench.console), DATA, 1, 0, 0]);
     until(|| scheduler::state(reader.slot) == ThreadState::Blocked(Block::Input));
-    // `yielder` is a Proxy with no posted request, so it loops calling `YIELD`.
-    wake(yielder.slot);
-    console::inject_input(b"y");
-    until(|| reader.is_done());
-    bench.park(yielder);
+
+    let before_reader = scheduler::switch_ins(reader.slot);
+    let before_yielder = scheduler::switch_ins(yielder.slot);
+    reset();
+    // Inject the byte once the kernel thread has handed off to `yielder`, so
+    // only `yielder`'s own user-mode yield can promote `reader` before the
+    // kernel thread takes another turn.
+    plan(Point::Saved, scheduler::is_kernel_thread, || {
+        console::inject_input(b"y");
+    });
+    turn();
+
     c.check("a yielding loop does not starve a polled waiter")
-        .equals(reader.finish(), Ok(1));
+        .equals(
+            (
+                scheduler::switch_ins(yielder.slot) > before_yielder,
+                scheduler::switch_ins(reader.slot) > before_reader,
+                reader.is_done(),
+                reader.is_done().then(|| reader.finish()),
+            ),
+            (true, true, true, Some(Ok(1))),
+        );
 }
 
 /// The wake itself takes one CPU for each thread, and does not leave the rest to those

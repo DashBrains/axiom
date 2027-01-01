@@ -10,6 +10,7 @@ use cpu_state::CpuIndex;
 
 use super::checks::Checks;
 use super::hooks::{resources, turns_until, warm_up};
+use super::proxy::Proxy;
 use super::smp_fixture::{Placement, cpu, mask_timer, spin_until, wake_executor_from_peer};
 use crate::arch::FaultClass;
 use crate::arch::paging::UserAddress;
@@ -396,25 +397,52 @@ fn claim_generation_survives_migration(checks: &mut Checks) {
     assert_eq!(first.context.wait(), Ok(UserReturn::Exited(0)));
     drop(first);
 
-    let reused = Held::start(Some(cpu(2)), 17, Run::Spin);
-    let place2 = reused.context.place().expect("reused place");
+    let (mut reused, _) = Proxy::new(&[]);
+    let place2 = process::thread_place(reused.process()).expect("reused place");
+    let slot2 = reused.slot();
     assert_eq!(place2.index(), place1.index(), "lowest free slot is reused");
     assert_eq!(
         place2.generation(),
         place1.generation() + 1,
         "reused slot advances its generation"
     );
-    spin_until(|| scheduler::claimed_on_place(place2) == Some(cpu(2)));
+    let (quiet, _peer) = reused.channel().expect("quiet channel");
+    spin_until(|| scheduler::claimed_on_place(place2).is_some());
     assert_eq!(scheduler::claimed_on_place(place1), None);
 
-    // Stale generation actions must not touch the new occupant.
+    // Park the replacement thread in an endless wait, then pin it to CPU 2.
+    reused.post(syscall::RECEIVE, Proxy::receive_args(quiet, 1, 0));
+    spin_until(|| {
+        matches!(
+            scheduler::state(slot2),
+            ThreadState::Blocked(Block::Message { deadline: u64::MAX })
+        ) && scheduler::claimed_on_place(place2).is_none()
+    });
+    let reused_placement = Placement::new(slot2, cpu(2));
+    let before = scheduler::switch_ins(slot2);
+
+    // Stale generation actions must leave the replacement parked with its wake flag clear.
     scheduler::wake_place(place1);
     scheduler::mark_place(place1, ThreadEnd::WithProcess);
-    assert!(!scheduler::is_place_marked(place2));
-    let before = reused.word(ROUNDS);
-    assert!(turns_until(|| reused.word(ROUNDS) > before));
-    assert_eq!(scheduler::claimed_on_place(place2), Some(cpu(2)));
-    reused.finish();
+    crate::arch::nudge(cpu(2));
+    for _ in 0..64 {
+        core::hint::spin_loop();
+    }
+    assert!(!scheduler::is_woken(place2));
+    assert!(!objects::with_objects(|_, _| scheduler::is_place_marked(
+        place2
+    )));
+    assert!(matches!(
+        scheduler::state(slot2),
+        ThreadState::Blocked(Block::Message { deadline: u64::MAX })
+    ));
+    assert_eq!(scheduler::switch_ins(slot2), before);
+
+    // Waking the current place resumes the replacement thread on CPU 2.
+    scheduler::wake_place(place2);
+    spin_until(|| scheduler::switch_ins(slot2) > before);
+    drop(reused_placement);
+    drop(reused);
     checks.pass("claim_generation_survives_migration");
 }
 

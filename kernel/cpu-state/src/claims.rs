@@ -193,25 +193,8 @@ impl Claims {
         None
     }
 
-    /// Chooses the first eligible unclaimed thread from `candidates` and claims it
-    /// for `turn.cpu`. The old thread keeps its claim in `leaving` until
-    /// [`release`](Self::release).
-    #[inline]
-    pub fn choose(
-        &mut self,
-        turn: Turn,
-        candidates: impl IntoIterator<Item = ThreadPlace>,
-    ) -> Next {
-        let cpu = turn.cpu;
-        let next = candidates.into_iter().find(|&place| {
-            place != ThreadPlace::NONE
-                && (place != self.boot_only || cpu == CpuIndex::BOOT)
-                && self.holder_at_index(place.index()).is_none()
-        });
-        self.apply_choice(turn, next)
-    }
-
-    /// Applies an already-checked unclaimed candidate (avoids re-scanning `holder_at_index`).
+    /// Claims `next` for `turn.cpu` if it is an eligible unclaimed thread. The old
+    /// thread keeps its claim in `leaving` until [`release`](Self::release).
     #[inline]
     pub fn claim_next(&mut self, turn: Turn, next: Option<ThreadPlace>) -> Next {
         let valid = next.filter(|&place| {
@@ -219,11 +202,6 @@ impl Claims {
                 && (place != self.boot_only || turn.cpu == CpuIndex::BOOT)
                 && self.holder_at_index(place.index()).is_none()
         });
-        self.apply_choice(turn, valid)
-    }
-
-    #[inline]
-    fn apply_choice(&mut self, turn: Turn, next: Option<ThreadPlace>) -> Next {
         let Turn { cpu, old } = turn;
         let bit = 1_u8 << cpu.get();
         let Some(slot) = self.by.get_mut(cpu.get()) else {
@@ -233,7 +211,7 @@ impl Claims {
             slot.leaving == ThreadPlace::NONE,
             "a CPU chose a next thread before releasing its leaving claim"
         );
-        if let Some(place) = next {
+        if let Some(place) = valid {
             if old != Old::IsLeft {
                 slot.leaving = slot.active;
             }

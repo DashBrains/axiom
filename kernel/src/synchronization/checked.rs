@@ -104,7 +104,6 @@ impl Place {
         Held(self)
     }
 
-    #[cfg(any(feature = "user-page-hooks", feature = "device-hooks"))]
     pub(super) fn is_held(&self) -> bool {
         self.holder.load(Ordering::Relaxed) == arch::cpu_index().get()
     }

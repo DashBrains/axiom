@@ -1004,11 +1004,8 @@ pub(crate) fn insert_memory(
     Ok(arena.fill_reserved(reserved, Object::Memory(memory)))
 }
 
-/// Whether this CPU holds the object lock (the hooks). Only a debug build knows.
-#[cfg(all(
-    debug_assertions,
-    any(feature = "user-page-hooks", feature = "device-hooks")
-))]
+/// Whether this CPU holds the object lock. Only a debug build knows.
+#[cfg(debug_assertions)]
 pub(crate) fn is_held_here() -> bool {
     OBJECTS.is_held_here()
 }

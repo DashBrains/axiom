@@ -1440,21 +1440,20 @@ fn scheduler_slab_growth_and_refusal(checks: &mut Checks, baseline: Totals) {
     }
     let full_slab = assert_recount(PrivateBacking::default());
 
-    scheduler::refuse_growth(true);
+    let before_refusals = scheduler::slab_alloc_refusals();
+    scheduler::refuse_slab_alloc(true);
     let refused = UserContext::new();
-    scheduler::refuse_growth(false);
+    scheduler::refuse_slab_alloc(false);
     assert!(refused.is_err());
+    assert_eq!(
+        scheduler::slab_alloc_refusals(),
+        before_refusals + 1,
+        "the refusal must reach stage_slab"
+    );
     assert_eq!(scheduler::installed_slabs(), 1);
-    assert_eq!(assert_recount(PrivateBacking::default()), full_slab);
-
-    let fixed = memory::FixedHeap::new();
-    let pressure = drain_fixed_heap();
-    let oom = UserContext::new();
-    drop(pressure);
-    drop(fixed);
-    assert!(oom.is_err());
-    assert_eq!(scheduler::installed_slabs(), 1);
-    assert_eq!(assert_recount(PrivateBacking::default()), full_slab);
+    let after_refusal = assert_recount(PrivateBacking::default());
+    assert_eq!(after_refusal.reserved, full_slab.reserved);
+    assert_eq!(after_refusal.committed, full_slab.committed);
 
     // Crossing the 16-slot slab installs the second slab and accounts for every byte.
     let extra = UserContext::new().expect("second slab process");

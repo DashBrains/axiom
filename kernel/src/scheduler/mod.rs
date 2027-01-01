@@ -380,8 +380,6 @@ struct Scheduler {
     earliest_deadline: u64,
     polled: SlotList,
     stopped: SlotList,
-    #[cfg(feature = "qemu-test")]
-    refuse_growth: bool,
 }
 
 static SCHEDULER: Lock<Scheduler> = Lock::new(
@@ -401,10 +399,14 @@ static SCHEDULER: Lock<Scheduler> = Lock::new(
         earliest_deadline: u64::MAX,
         polled: SlotList::EMPTY,
         stopped: SlotList::EMPTY,
-        #[cfg(feature = "qemu-test")]
-        refuse_growth: false,
     },
 );
+
+#[cfg(feature = "test-jobs-root")]
+static REFUSE_SLAB_ALLOC: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "test-jobs-root")]
+static SLAB_ALLOC_REFUSALS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 
 impl Scheduler {
     /// Mutable access to a known nonmoving user slot's scheduler-owned fields.
@@ -652,14 +654,7 @@ impl Scheduler {
     }
 
     fn slab_has_room(&self) -> bool {
-        if self.free_slabs != 0 {
-            return true;
-        }
-        #[cfg(feature = "qemu-test")]
-        if self.refuse_growth {
-            return false;
-        }
-        self.installed_slabs < MAX_SLABS
+        self.free_slabs != 0 || self.installed_slabs < MAX_SLABS
     }
 }
 
@@ -698,6 +693,11 @@ unsafe fn init_slot_in_place(slot: *mut ThreadSlot) {
 /// Allocates and initializes one scheduler slab in place on the heap, outside `SCHEDULER`.
 #[inline(never)]
 pub(crate) fn stage_slab() -> Result<Slab, AxiomError> {
+    #[cfg(feature = "test-jobs-root")]
+    if REFUSE_SLAB_ALLOC.load(Ordering::Relaxed) {
+        SLAB_ALLOC_REFUSALS.fetch_add(1, Ordering::Relaxed);
+        return Err(AxiomError::OutOfMemory);
+    }
     let mut raw: Box<MaybeUninit<ThreadSlab>> =
         heap::provision(Slab::BYTES, Box::try_new_uninit).map_err(|_| AxiomError::OutOfMemory)?;
     let base = raw.as_mut_ptr().cast::<ThreadSlot>();
@@ -1100,13 +1100,29 @@ pub(crate) fn user_slots_in_use() -> usize {
     active
 }
 
-#[cfg(feature = "qemu-test")]
+#[cfg(feature = "test-jobs-root")]
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "test switch for one failure"
 )]
-pub(crate) fn refuse_growth(refuse: bool) -> bool {
-    core::mem::replace(&mut SCHEDULER.lock().refuse_growth, refuse)
+pub(crate) fn refuse_slab_alloc(refuse: bool) -> bool {
+    REFUSE_SLAB_ALLOC.swap(refuse, Ordering::Relaxed)
+}
+
+#[cfg(feature = "test-jobs-root")]
+pub(crate) fn slab_alloc_refusals() -> usize {
+    SLAB_ALLOC_REFUSALS.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "test-smp")]
+pub(crate) fn is_woken(place: ThreadPlace) -> bool {
+    if !place.is_user() {
+        return false;
+    }
+    let scheduler = SCHEDULER.lock();
+    scheduler
+        .inner(place.index())
+        .is_some_and(|inner| inner.generation == place.generation() && inner.is_woken)
 }
 
 #[cfg(any(
@@ -1528,7 +1544,17 @@ pub(crate) fn request_report(place: ThreadPlace, target: ReportTarget) -> Option
     holder
 }
 
+/// Clears the pending stop-report bit for `place`.
+///
+/// The caller must hold `OBJECTS` across the live thread lookup that produced
+/// `place` and this call; that lock keeps the reaper and thread creation from
+/// recycling the slot into a new generation in between.
 pub(crate) fn report_published(place: ThreadPlace) {
+    #[cfg(debug_assertions)]
+    debug_assert!(
+        objects::is_held_here(),
+        "report_published requires holding OBJECTS"
+    );
     if place.is_user()
         && let Some(slot) = slot_ref(place.index())
     {
@@ -1550,8 +1576,18 @@ pub(crate) fn is_marked() -> bool {
         .is_some_and(|slot| slot.marks.load(Ordering::Acquire) & IS_MARKED != 0)
 }
 
+/// Whether `place` has been marked to stop.
+///
+/// The caller must hold `OBJECTS` across the live thread lookup that produced
+/// `place` and this call; that lock keeps the reaper and thread creation from
+/// recycling the slot into a new generation in between.
 #[inline]
 pub(crate) fn is_place_marked(place: ThreadPlace) -> bool {
+    #[cfg(debug_assertions)]
+    debug_assert!(
+        objects::is_held_here(),
+        "is_place_marked requires holding OBJECTS"
+    );
     place.is_user()
         && slot_ref(place.index())
             .is_some_and(|slot| slot.marks.load(Ordering::Acquire) & IS_MARKED != 0)

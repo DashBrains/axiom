@@ -36,7 +36,7 @@ fn claimed(set: u32) -> Claims {
             old: Old::IsLeft,
         };
         assert_eq!(
-            claims.choose(turn, [place(slot)]),
+            claims.claim_next(turn, Some(place(slot))),
             Next::Thread(place(slot))
         );
     }
@@ -62,17 +62,41 @@ fn a_claimed_thread_is_never_chosen() {
                         cpu: index,
                         old: Old::IsLeft,
                     };
-                    assert_eq!(table.choose(init, [own]), Next::Thread(own));
+                    assert_eq!(table.claim_next(init, Some(own)), Next::Thread(own));
                 }
                 let before = table.clone();
                 let candidates = ready_list(ready, 0);
                 let turn = Turn { cpu: index, old };
-                let next = table.choose(turn, candidates.iter().copied());
 
+                // Passing an already-claimed or boot-only candidate directly must be rejected.
+                for &candidate in &candidates {
+                    let eligible = before.holder_at_index(candidate.index()).is_none()
+                        && (candidate != KERNEL || index == CpuIndex::BOOT);
+                    let mut probe = before.clone();
+                    let outcome = probe.claim_next(turn, Some(candidate));
+                    if eligible {
+                        assert_eq!(outcome, Next::Thread(candidate));
+                        assert_eq!(probe.holder(candidate), Some(index));
+                        assert_eq!(probe.count(), before.count() + 1);
+                    } else {
+                        assert_eq!(
+                            outcome,
+                            if old == Old::GoesOn {
+                                Next::Same
+                            } else {
+                                Next::Idle
+                            }
+                        );
+                        assert_eq!(probe.count(), before.count());
+                    }
+                }
+
+                // Selecting the first eligible candidate matches the scheduler's dispatch path.
                 let expected = candidates.iter().copied().find(|&p| {
                     before.holder_at_index(p.index()).is_none()
                         && (p != KERNEL || index == CpuIndex::BOOT)
                 });
+                let next = table.claim_next(turn, expected);
                 match next {
                     Next::Thread(chosen) => {
                         assert_eq!(Some(chosen), expected);
@@ -99,12 +123,18 @@ fn the_next_thread_is_never_the_old_one() {
         cpu: CpuIndex::BOOT,
         old,
     };
-    assert_eq!(claims.choose(turn(Old::GoesOn), []), Next::Same);
-    assert_eq!(claims.choose(turn(Old::GoesOn), [KERNEL]), Next::Same);
-    assert_eq!(claims.choose(turn(Old::Leaves), [KERNEL]), Next::Idle);
+    assert_eq!(claims.claim_next(turn(Old::GoesOn), None), Next::Same);
+    assert_eq!(
+        claims.claim_next(turn(Old::GoesOn), Some(KERNEL)),
+        Next::Same
+    );
+    assert_eq!(
+        claims.claim_next(turn(Old::Leaves), Some(KERNEL)),
+        Next::Idle
+    );
     assert_eq!(claims.release(KERNEL, CpuIndex::BOOT), Ok(()));
     assert_eq!(
-        claims.choose(turn(Old::IsLeft), [place(0)]),
+        claims.claim_next(turn(Old::IsLeft), Some(place(0))),
         Next::Thread(place(0))
     );
 }
@@ -134,57 +164,57 @@ fn claim_generation_survives_migration_and_reuse() {
 
     // Run gen1 on CPU 1, migrate to CPU 2 while keeping generation 1.
     assert_eq!(
-        claims.choose(
+        claims.claim_next(
             Turn {
                 cpu: cpu(1),
                 old: Old::IsLeft
             },
-            [gen1]
+            Some(gen1)
         ),
         Next::Thread(gen1)
     );
     assert_eq!(claims.holder(gen1), Some(cpu(1)));
     assert_eq!(claims.holder(gen2), None);
     assert_eq!(
-        claims.choose(
+        claims.claim_next(
             Turn {
                 cpu: cpu(1),
                 old: Old::Leaves
             },
-            []
+            None
         ),
         Next::Idle
     );
     // Still claimed by CPU 1 in `leaving` until release.
     assert_eq!(
-        claims.choose(
+        claims.claim_next(
             Turn {
                 cpu: cpu(2),
                 old: Old::IsLeft
             },
-            [gen1]
+            Some(gen1)
         ),
         Next::Idle
     );
     assert_eq!(claims.release(gen1, cpu(1)), Ok(()));
     assert_eq!(
-        claims.choose(
+        claims.claim_next(
             Turn {
                 cpu: cpu(2),
                 old: Old::IsLeft
             },
-            [gen1]
+            Some(gen1)
         ),
         Next::Thread(gen1)
     );
     assert_eq!(claims.holder(gen1), Some(cpu(2)));
     assert_eq!(
-        claims.choose(
+        claims.claim_next(
             Turn {
                 cpu: cpu(2),
                 old: Old::Leaves
             },
-            []
+            None
         ),
         Next::Idle
     );
@@ -192,12 +222,12 @@ fn claim_generation_survives_migration_and_reuse() {
 
     // Reuse slot 3 at generation 2 on CPU 3.
     assert_eq!(
-        claims.choose(
+        claims.claim_next(
             Turn {
                 cpu: cpu(3),
                 old: Old::IsLeft
             },
-            [gen2]
+            Some(gen2)
         ),
         Next::Thread(gen2)
     );
@@ -208,12 +238,12 @@ fn claim_generation_survives_migration_and_reuse() {
     assert_eq!(claims.holder(gen2), Some(cpu(3)));
     // Another CPU cannot claim gen1 while gen2 occupies index 3.
     assert_eq!(
-        claims.choose(
+        claims.claim_next(
             Turn {
                 cpu: cpu(1),
                 old: Old::IsLeft
             },
-            [gen1]
+            Some(gen1)
         ),
         Next::Idle
     );
