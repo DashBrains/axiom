@@ -145,6 +145,7 @@ fi
 # can add programs of its own. The archive name drops the `user-` prefix.
 packages=("${AXIOM_PROGRAMS[@]}")
 programs=("${AXIOM_PROGRAMS[@]}")
+program_args=()
 case "$suffix" in
     -test-udev-stop | -test-udev-blk | -test-udev-set)
         packages+=(user-devicetest)
@@ -204,7 +205,6 @@ case "$suffix" in
         ;;
 esac
 readonly packages programs
-program_args=()
 pack_args=()
 archived=
 case "$suffix" in
