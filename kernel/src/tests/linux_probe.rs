@@ -645,6 +645,7 @@ mod probe {
         objects::with_objects(|arena, _| {
             process::process_ref(arena, id)
                 .expect("native process")
+                .lock_handles()
                 .handles
                 .stats()
                 .in_use

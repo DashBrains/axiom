@@ -279,27 +279,38 @@ fn user_handle(raw: u64) -> Result<Handle, AxiomError> {
 }
 
 /// Runs `f` on the calling process's handle table, under the `OBJECTS` lock. A thread
-/// that is marked gets nothing into the table any more, and takes nothing out.
+/// that is marked, or whose process has ended, gets nothing into the table any more,
+/// and takes nothing out.
 ///
 /// # Errors
 ///
-/// The error of `f`, and `NotFound` if the thread is marked. Its program never sees that
-/// one, because the thread stops before it returns. The call still undoes what it has
-/// done, as for every error.
+/// The error of `f`, and `NotFound` if the thread is marked or its process has ended. Its
+/// program never sees that one, because the thread stops before it returns. The call still
+/// undoes what it has done, as for every error.
 fn with_own_handles<R>(
     process: ObjectId,
     f: impl FnOnce(&mut ObjectArena, &mut ProcessHandles) -> Result<R, AxiomError>,
 ) -> Result<R, AxiomError> {
+    with_handle_objects(|arena| crate::process::with_admitted_handles(arena, process, f))
+}
+
+/// Keeps OBJECTS through an effect that may take the caller's process lock again.
+fn with_handle_effect<T, R>(
+    process: ObjectId,
+    resolve: impl FnOnce(&mut ObjectArena, &mut ProcessHandles) -> Result<T, AxiomError>,
+    effect: impl FnOnce(&mut ObjectArena, T) -> Result<R, AxiomError>,
+) -> Result<R, AxiomError> {
+    with_handle_objects(|arena| {
+        let resolved = crate::process::with_admitted_handles(arena, process, resolve)?;
+        effect(arena, resolved)
+    })
+}
+
+fn with_handle_objects<R>(f: impl FnOnce(&mut ObjectArena) -> R) -> R {
     #[cfg(feature = "test-smp-holds")]
     crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Hold);
 
-    objects::with_objects(|arena, _| {
-        if scheduler::is_marked() {
-            return Err(AxiomError::NotFound);
-        }
-
-        crate::process::with_handles_taken(arena, process, f)
-    })
+    objects::with_objects(|arena, _| f(arena))
 }
 
 /// `sleep(duration)`: blocks for at least that many timer ticks; 0 yields. A wake

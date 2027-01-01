@@ -54,7 +54,7 @@ pub(super) fn exit_info(p: &mut Proxy, child: Handle) -> Result<ExitInfo, AxiomE
 pub(super) fn behind(p: &Proxy, handle: Handle) -> ObjectId {
     let id = process::object_id(p.process()).expect("the creator");
     objects::with_objects(|arena, _| {
-        process::with_handles_taken(arena, id, |_, handles| handles.resolve(handle))
+        process::with_handles(arena, id, |_, handles| handles.resolve(handle))
             .expect("a live handle")
             .2
     })

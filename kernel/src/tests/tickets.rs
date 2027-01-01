@@ -519,7 +519,7 @@ fn server_teardown_records_reason_5_over_last_handle() {
         let port_id = behind(&server, port);
         let port_in_launcher = objects::with_objects(|arena, _| {
             arena.retain(port_id).expect("retain port");
-            process::with_handles_taken(arena, launcher_id, |_, handles| {
+            process::with_handles(arena, launcher_id, |_, handles| {
                 handles.insert(
                     handle_table::Access::new(ObjectKind::FaultPort, WRITE),
                     port_id,
@@ -804,10 +804,8 @@ fn port_close_with_held_reaper() {
         server.write(PATH_A, &answer_rec.encode());
         arm_before_fault_report(move || {
             let released = objects::with_objects(|arena, _| {
-                process::with_handles_taken(arena, server_id, |arena, handles| {
-                    objects::close_handle(arena, handles, port, Some(server_id))
-                })
-                .expect("close port in report hook")
+                objects::close_process_handle(arena, server_id, port)
+                    .expect("close port in report hook")
             });
             let _ = released.finish();
         });
@@ -954,7 +952,7 @@ fn server_ends_between_process_create_holds() {
         let launcher_id = process::object_id(launcher.process()).expect("launcher id");
         let port_in_launcher = objects::with_objects(|arena, _| {
             arena.retain(port_id).expect("retain port");
-            process::with_handles_taken(arena, launcher_id, |_, handles| {
+            process::with_handles(arena, launcher_id, |_, handles| {
                 handles.insert(
                     handle_table::Access::new(ObjectKind::FaultPort, WRITE),
                     port_id,
@@ -968,10 +966,7 @@ fn server_ends_between_process_create_holds() {
         arm(1, move || {
             if close_only {
                 let released = objects::with_objects(|arena, _| {
-                    process::with_handles_taken(arena, server_id, |arena, handles| {
-                        objects::close_handle(arena, handles, port, Some(server_id))
-                    })
-                    .expect("close port")
+                    objects::close_process_handle(arena, server_id, port).expect("close port")
                 });
                 let _ = released.finish();
             } else {
@@ -1005,7 +1000,7 @@ fn server_chains_outlive_and_legacy_wait() {
         let sup_id = process::object_id(supervisor.process()).expect("sup id");
         let server_in_sup = objects::with_objects(|arena, _| {
             arena.retain(server_id).expect("retain server");
-            process::with_handles_taken(arena, sup_id, |_, handles| {
+            process::with_handles(arena, sup_id, |_, handles| {
                 handles.insert(
                     handle_table::Access::new(ObjectKind::Process, READ | ADMIN),
                     server_id,
@@ -1036,7 +1031,7 @@ fn server_chains_outlive_and_legacy_wait() {
 
         let port_in_launcher = objects::with_objects(|arena, _| {
             arena.retain(port_id).expect("retain port");
-            process::with_handles_taken(arena, launcher_id, |_, handles| {
+            process::with_handles(arena, launcher_id, |_, handles| {
                 handles.insert(
                     handle_table::Access::new(ObjectKind::FaultPort, WRITE),
                     port_id,
@@ -1052,7 +1047,7 @@ fn server_chains_outlive_and_legacy_wait() {
         // Server holds a handle to launcher; drop kernel's proxy handle to launcher.
         objects::with_objects(|arena, _| {
             arena.retain(launcher_id).expect("retain launcher");
-            process::with_handles_taken(arena, server_id, |_, handles| {
+            process::with_handles(arena, server_id, |_, handles| {
                 handles.insert(
                     handle_table::Access::new(ObjectKind::Process, READ | ADMIN),
                     launcher_id,

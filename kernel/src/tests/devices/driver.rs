@@ -442,7 +442,7 @@ impl Manager {
     fn behind(&self, program: Handle) -> ObjectId {
         let manager = process::object_id(self.p.process()).expect("the manager");
         with_objects(|arena, _| {
-            process::with_handles_taken(arena, manager, |_, handles| {
+            process::with_handles(arena, manager, |_, handles| {
                 handles.get(program, Access::new(ObjectKind::Process, Rights::READ))
             })
         })
@@ -468,7 +468,7 @@ fn held(process: ObjectId) -> (usize, [usize; 3]) {
         ObjectKind::Channel,
     ];
     let stats = with_objects(|arena, _| {
-        process::with_handles_taken(arena, process, |_, handles| {
+        process::with_handles(arena, process, |_, handles| {
             Ok::<_, AxiomError>(handles.stats())
         })
     });

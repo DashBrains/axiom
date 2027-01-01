@@ -215,7 +215,11 @@ mod positive {
                 .expect("service exists")
                 .as_process()
                 .expect("process");
-            process.handles.stats().count(ObjectKind::AddressSpace)
+            process
+                .lock_handles()
+                .handles
+                .stats()
+                .count(ObjectKind::AddressSpace)
         });
         c.check("wcd keeps one address space handle between shared requests")
             .equals(local_spaces, 1);

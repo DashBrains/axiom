@@ -507,7 +507,11 @@ fn absent_pages(c: &mut Checks) {
                 .expect("proxy object")
                 .as_process()
                 .expect("a process");
-            let (_, _, id) = process.handles.resolve(right).expect("receiver");
+            let (_, _, id) = process
+                .lock_handles()
+                .handles
+                .resolve(right)
+                .expect("receiver");
             let end = crate::ipc::endpoint_mut(arena, id).expect("receiver endpoint");
             let removed = end
                 .native_queue_mut()

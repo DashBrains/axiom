@@ -515,7 +515,7 @@ fn map_zero_page(caller: &mut Proxy, child_space: Handle, address: u64) {
 fn child_thread_slot(child_id: ObjectId, thread: Handle) -> usize {
     with_objects(|arena, _| {
         let (_, _, object) =
-            process::with_handles_taken(arena, child_id, |_, handles| handles.resolve(thread))
+            process::with_handles(arena, child_id, |_, handles| handles.resolve(thread))
                 .expect("child thread handle");
         process::thread_ref(arena, object)
             .expect("thread object")

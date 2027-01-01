@@ -1,6 +1,7 @@
 //! Axiom kernel: the crate root. The architecture selects the entry.
 
 #![no_std]
+#![cfg_attr(target_arch = "x86_64", feature(allocator_ext))]
 #![expect(
     unsafe_code,
     reason = "page tables, port and MMIO access, context switches, and user memory"

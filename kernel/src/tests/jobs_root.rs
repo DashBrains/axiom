@@ -104,6 +104,7 @@ pub(super) fn run() {
 
     detached_queues(&mut checks, baseline);
     charge_outlives_backing(&mut checks);
+    process_control(&mut checks);
     detached_native_queues(&mut checks, baseline);
     let mut process = UserContext::new().expect("process with a thread");
     let thread = process::thread_handle(process.handle()).expect("thread handle");
@@ -150,7 +151,7 @@ pub(super) fn run() {
     })
     .expect("unpublished process");
     let draft_bytes =
-        size_of::<crate::objects::Process>() + address_space::ROOT_BYTES + draft.handle_backing();
+        crate::objects::PROCESS_BYTES + address_space::ROOT_BYTES + draft.handle_backing();
     let reserved = assert_recount(PrivateBacking {
         processes: 1,
         handle_backing: draft.handle_backing(),
@@ -488,7 +489,7 @@ fn shared_pages(checks: &mut Checks, baseline: Totals) {
 
     with_objects(|arena, kernel| {
         kernel.close(handle).expect("move the original handle");
-        process::with_handles_taken(arena, creator_id, |_, handles| {
+        process::with_handles(arena, creator_id, |_, handles| {
             handles.insert(Access::new(ObjectKind::MemoryRegion, rights), object)
         })
         .expect("install the original handle in the creator");
@@ -521,6 +522,23 @@ fn shared_pages(checks: &mut Checks, baseline: Totals) {
         .equals(assert_recount(PrivateBacking::default()), baseline);
 }
 
+/// A process pays for its control next to its record.
+fn process_control(checks: &mut Checks) {
+    use crate::objects::{HandleState, PROCESS_BYTES, Process};
+
+    let heap = || memory::stats().expect("memory stats").heap_used;
+    let before = heap();
+    let control = HandleState::allocate().expect("a process control");
+    let held = heap() - before;
+    drop(control);
+    checks
+        .check("a process is charged what the heap gives its control")
+        .equals(
+            (size_of::<Process>() + held, heap()),
+            (PROCESS_BYTES, before),
+        );
+}
+
 fn canceled_creation(checks: &mut Checks, baseline: Totals) {
     let mut draft = memory::Pages::promise(65).expect("promise two clearing groups");
     assert!(!draft.supply().expect("first clearing group"));
@@ -538,20 +556,20 @@ fn canceled_creation(checks: &mut Checks, baseline: Totals) {
 }
 
 fn quota_waitset_prepaid(checks: &mut Checks, baseline: Totals) {
-    use crate::objects::{close_handle, wait_set};
+    use crate::objects::{close_process_handle, wait_set};
     use abi::conditions::Conditions;
 
     const CAPACITY: u16 = 132;
     let process = UserContext::new().expect("wait-set owner");
     let owner = process::object_id(process.handle()).expect("owner id");
     let (near, far) = with_objects(|arena, _| {
-        process::with_handles_taken(arena, owner, |arena, handles| {
+        process::with_handles(arena, owner, |arena, handles| {
             ipc::open_pair(arena, handles, None)
         })
     })
     .expect("watched channel pair");
     let watched_id = with_objects(|arena, _| {
-        process::with_handles_taken(arena, owner, |_, handles| {
+        process::with_handles(arena, owner, |_, handles| {
             let (_, _, id) = handles.resolve(near)?;
             Ok::<_, abi::AxiomError>(id)
         })
@@ -567,7 +585,7 @@ fn quota_waitset_prepaid(checks: &mut Checks, baseline: Totals) {
         };
         let (heap, charged) = usage();
         let set = with_objects(|arena, _| {
-            process::with_handles_taken(arena, owner, |arena, handles| {
+            process::with_handles(arena, owner, |arena, handles| {
                 wait_set::create(arena, handles, (owner, 1))
             })
         })
@@ -581,12 +599,8 @@ fn quota_waitset_prepaid(checks: &mut Checks, baseline: Totals) {
             );
         }
 
-        let released = with_objects(|arena, _| {
-            process::with_handles_taken(arena, owner, |arena, handles| {
-                close_handle(arena, handles, set, Some(owner))
-            })
-        })
-        .expect("close the small set");
+        let released = with_objects(|arena, _| close_process_handle(arena, owner, set))
+            .expect("close the small set");
         let Some(crate::objects::Ending::WaitSet(id)) = released.finish() else {
             panic!("the last handle of a wait set closes it");
         };
@@ -599,13 +613,13 @@ fn quota_waitset_prepaid(checks: &mut Checks, baseline: Totals) {
     let before = assert_recount(PrivateBacking::default());
     let heap_before = memory::stats().expect("memory stats").heap_used;
     let set_handle = with_objects(|arena, _| {
-        process::with_handles_taken(arena, owner, |arena, handles| {
+        process::with_handles(arena, owner, |arena, handles| {
             wait_set::create(arena, handles, (owner, CAPACITY))
         })
     })
     .expect("create wait set");
     let set_id = with_objects(|arena, _| {
-        process::with_handles_taken(arena, owner, |_, handles| {
+        process::with_handles(arena, owner, |_, handles| {
             let (_, _, id) = handles.resolve(set_handle)?;
             Ok::<_, abi::AxiomError>(id)
         })
@@ -668,12 +682,8 @@ fn quota_waitset_prepaid(checks: &mut Checks, baseline: Totals) {
     );
 
     // Close the last handle: the set stays charged on CLOSED across all take-apart steps.
-    let released = with_objects(|arena, _| {
-        process::with_handles_taken(arena, owner, |arena, handles| {
-            close_handle(arena, handles, set_handle, Some(owner))
-        })
-    })
-    .expect("close wait set");
+    let released = with_objects(|arena, _| close_process_handle(arena, owner, set_handle))
+        .expect("close wait set");
     assert!(matches!(
         released.finish(),
         Some(crate::objects::Ending::WaitSet(id)) if id == set_id
@@ -705,13 +715,9 @@ fn quota_waitset_prepaid(checks: &mut Checks, baseline: Totals) {
     let heap_after = memory::stats().expect("memory stats").heap_used;
 
     let close_pair = |handle| {
-        with_objects(|arena, _| {
-            process::with_handles_taken(arena, owner, |arena, handles| {
-                close_handle(arena, handles, handle, Some(owner))
-            })
-        })
-        .expect("close channel end")
-        .finish();
+        with_objects(|arena, _| close_process_handle(arena, owner, handle))
+            .expect("close channel end")
+            .finish();
     };
     close_pair(near);
     close_pair(far);

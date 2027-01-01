@@ -231,7 +231,8 @@ cited below.
   | --- | --- |
   | 1 | `RUNNING` of the boot services, because `services::reap` polls the service under it |
   | 2 | `OBJECTS`, the kernel lock: the object arena, the kernel handle table, and the root job ledger |
-  | 2.1–2.4 | Process, space, pair and set, in that order. These ranks are reserved for the object owners. |
+  | 2.1 | Process. The locked table and admission mark have separate, charged backing. |
+  | 2.2–2.4 | Reserved for space, pair and set, in that order. |
   | 3 | `PCI`: the device registry and configuration space |
   | 4 | `NET`: the network driver |
   | 5 | `MEMORY` |
@@ -688,11 +689,13 @@ cited below.
   `OutOfMemory`. Installed slots keep their addresses and generations.
   Insertions into installed backing and closing handles allocate nothing.
   The reaper returns slabs before the process settles. See [ADR 0068](adr/0068-growing-handle-tables.md).
-- **H6 — Task context only.** The table has no lock of its own and is part of
-  `OBJECTS`, which is taken only in thread context: by system calls, by exceptions of
-  programs (U8), and by the kernel thread. Interrupt handlers, exceptions in the
-  kernel, and panic paths never take it. `objects` copies the
-  statistics out before printing.
+- **H6 — Task context only.** The kernel table belongs to `OBJECTS`. A process
+  table belongs to its process lock, acquired below `OBJECTS`. An end sets the
+  admission mark while holding both. A caller checks the process and scheduler
+  marks under the table guard. Close drops the guard before final release.
+  Live membership, input claims, handle-change wakes and call cleanup with
+  reply reservations use `OBJECTS`. Interrupt handlers, kernel exceptions and
+  panic paths take neither lock. `objects` copies statistics before printing.
 - **H7 — Liveness, but no revocation.** Objects are reference-counted (the
   O-series): closing a handle drops one reference, and the last one destroys
   the object. Closing or narrowing away the only reader of a new endpoint
@@ -1223,7 +1226,8 @@ and `handles` QEMU cases check these rules.
 
 - **J1. The root ledger observes ownership.** Every live arena slot and each
   boxed process, thread, and wait-set record contributes its layout size
-  once. The kernel pays for free and retired arena slots. The ledger also
+  once. A process also contributes the control with its lock, table header
+  and reference counts. The kernel pays for free and retired arena slots. The ledger also
   counts registered address-space metadata and the
   kernel stack, scheduler slot, saved context, and fault record of each
   thread while it owns them. Each memory object contributes its supplied

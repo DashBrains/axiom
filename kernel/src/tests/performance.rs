@@ -58,7 +58,7 @@ pub(crate) fn fixture(
 
     if operation == 7 {
         return objects::with_objects(|arena, _| {
-            process::with_handles_taken(arena, caller, |_, table| Ok(table.stats().in_use as u64))
+            process::with_handles(arena, caller, |_, table| Ok(table.stats().in_use as u64))
         });
     }
 

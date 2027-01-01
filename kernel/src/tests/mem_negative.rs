@@ -988,7 +988,7 @@ fn wide_space(c: &mut Checks, p: &mut Client) {
     let space = address_space::create_wide().expect("wide space");
     let caller = process::object_id(p.proxy.process()).expect("caller");
     p.space = objects::with_objects(|arena, _| {
-        process::with_handles_taken(arena, caller, |_, handles| {
+        process::with_handles(arena, caller, |_, handles| {
             handles.insert(
                 Access::new(abi::ObjectKind::AddressSpace, abi::memory::SPACE_RIGHTS),
                 space,
@@ -1354,7 +1354,7 @@ fn wide_resources(p: &Client, target: WideTarget) -> WideResources {
     } = target;
     let caller = process::object_id(p.proxy.process()).expect("caller");
     let (references, handles) = objects::with_objects(|arena, _| {
-        process::with_handles_taken(arena, caller, |arena, handles| {
+        process::with_handles(arena, caller, |arena, handles| {
             let object = handles.resolve(object).expect("memory handle").2;
             Ok::<_, AxiomError>((
                 (

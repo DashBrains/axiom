@@ -298,7 +298,9 @@ impl ObjectArena {
         match object {
             Object::Process(mut process) => {
                 let [record] = process.as_mut();
-                core::mem::take(&mut record.handles).discard(self);
+                let handles = core::mem::take(&mut record.lock_handles().handles);
+                handles.discard(self);
+                assert_eq!(alloc::sync::Arc::strong_count(&record.control), 1);
                 process.free_in(self);
             }
             Object::Thread(mut thread) => {
@@ -339,7 +341,7 @@ impl ObjectArena {
 }
 
 /// A process's handle table.
-pub(crate) use handles::ProcessHandles;
+pub(crate) use handles::{HandleControl, HandleState, ProcessHandles};
 
 /// An open-file description and the scheduler slot that has its turn.
 pub(crate) struct File {
@@ -722,7 +724,7 @@ impl Object {
 /// space and to its created and live threads. Each live thread holds a
 /// reference to it in turn, until the thread has stopped.
 pub(crate) struct Process {
-    pub handles: ProcessHandles,
+    pub control: HandleControl,
     /// `None` once the teardown has released it. No thread is left then.
     pub address_space: Option<ObjectId>,
     pub threads: [Option<ObjectId>; PROCESS_THREADS],
@@ -754,6 +756,14 @@ pub(crate) struct Process {
     pub teardown: reaper::Teardown,
     pub faults: ::fault_port::ProcessRecord,
     pub fault_binding: Option<::fault_port::PortId>,
+}
+
+pub(crate) const PROCESS_BYTES: usize = size_of::<Process>() + handles::CONTROL_BYTES;
+
+impl Process {
+    pub(crate) fn lock_handles(&self) -> crate::synchronization::LockGuard<'_, HandleState> {
+        self.control.lock()
+    }
 }
 
 /// Gives up the `claim` of a process to the console input if none of its `handles` can
@@ -1145,25 +1155,30 @@ pub(crate) fn take_handle(
     Ok(HandleRef::new(id, rights))
 }
 
-/// Closes a table entry, withdraws its rights, and drops its reference, all in
-/// one hold. `owner` is the process that has the table, or `None` for the kernel. The
-/// caller finishes the rest after the hold.
+/// Closes an entry in the kernel table and withdraws its rights in this hold.
 ///
 /// # Errors
 ///
 /// `InvalidHandle` if the handle is stale.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the arena, a handle in a table, and who closes it"
-)]
 pub(crate) fn close_handle(
     arena: &mut ObjectArena,
     handles: &mut ProcessHandles,
     handle: Handle,
-    owner: Option<ObjectId>,
 ) -> Result<Released, AxiomError> {
-    let reference = take_handle(arena, handles, (handle, owner))?;
-    Ok(release_in(arena, reference, owner))
+    let reference = take_handle(arena, handles, (handle, None))?;
+    Ok(release_in(arena, reference, None))
+}
+
+#[cfg(feature = "qemu-test")]
+pub(crate) fn close_process_handle(
+    arena: &mut ObjectArena,
+    owner: ObjectId,
+    handle: Handle,
+) -> Result<Released, AxiomError> {
+    let reference = process::with_handles(arena, owner, |arena, handles| {
+        take_handle(arena, handles, (handle, Some(owner)))
+    })?;
+    Ok(release_in(arena, reference, Some(owner)))
 }
 
 /// Closes a handle in the kernel's table. If it was the last handle to a
@@ -1174,7 +1189,7 @@ pub(crate) fn close_handle(
 ///
 /// `InvalidHandle` if the handle is stale.
 pub(crate) fn close_kernel_handle(handle: Handle) -> Result<(), AxiomError> {
-    let released = with_objects(|arena, handles| close_handle(arena, handles, handle, None))?;
+    let released = with_objects(|arena, handles| close_handle(arena, handles, handle))?;
     match released.finish() {
         Some(Ending::Process(process)) => reaper::drive_until_gone(process),
         Some(Ending::DevicePorts(ports)) => ports.complete(),

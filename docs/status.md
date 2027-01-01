@@ -1,5 +1,29 @@
 # Axiom status
 
+## M44 object locks, step 2b. Process tables and admission
+
+Complete. The process lock guards the stable handle table and admission
+mark under `OBJECTS`. The root charge includes the shared control and its
+reference counts. Close, end and fault unbind release the caller's
+guard before a possible re-entry. This change adds no dependency.
+
+With `AXIOM_NET_PORT=50331 CARGO_INCREMENTAL=0`, `/bin/bash tools/test-serial.sh`
+passed `msg msg-negative msg-call ipc smp smp-ipc smp-holds smp-lock stop
+threads delegate-end delegate-spawn tickets-stop waitset limits jobs-root
+linux-stop linux-applets exceptions delegate-negative` with default debug
+info. The same cases passed with `--release`. Each profile ran 48 boots.
+`/bin/bash tools/ci.sh checks` passed. Two deliberate faults failed at
+the expected lock-order and admission checks.
+
+In a matched one-vCPU QEMU TCG trace, the 32-byte echo rose from 19,979
+to 20,054 guest instructions (0.38%). Each build held `OBJECTS` 13 times.
+The move of live membership and call cleanup is unstarted.
+
+After the join with the accounting of messages, devices and wait sets, the
+reaper frees a table slab under one process guard, and a new check compares
+the charge of a process control with the heap. `jobs-root`, `delegate-end`
+and `stop` passed in debug with debug info.
+
 ## M45 step 7. Wait-set and device pin accounting
 
 Complete. Wait sets now charge their full prepaid entry and timer array

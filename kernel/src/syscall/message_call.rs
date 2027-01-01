@@ -22,7 +22,7 @@ use crate::ipc::{
 use crate::objects::jobs::{IpcCharge, IpcPayer, IpcRecord, IpcUsage};
 use crate::objects::wait::{CallError, Event};
 use crate::objects::{self, arena_error, drop_reference};
-use crate::process::with_handles_taken;
+use crate::process::with_handles;
 use crate::scheduler::Block;
 
 const ACCESS: Access = Access::new(ObjectKind::Channel, Rights::READ.union(Rights::WRITE));
@@ -446,7 +446,7 @@ fn deliver(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Result<
 #[inline(never)]
 fn finish(caller: ObjectId, thread: ObjectId) {
     let taken = objects::with_objects(|arena, _| {
-        with_handles_taken(arena, caller, |arena, handles| {
+        with_handles(arena, caller, |arena, handles| {
             Ok::<_, AxiomError>(calls::take(arena, thread, handles))
         })
     });

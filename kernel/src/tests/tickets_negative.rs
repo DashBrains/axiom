@@ -1136,6 +1136,7 @@ fn no_handles_and_refusal_order() {
     let table_capacity = objects::with_objects(|arena, _| {
         process::process_ref(arena, child_id)
             .expect("foreign process")
+            .lock_handles()
             .handles
             .stats()
             .capacity

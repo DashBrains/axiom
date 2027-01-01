@@ -800,6 +800,8 @@ A handle table describes which resources the process can access. The
 kernel grows each table in slabs paid for by the table's job. Until quota
 enforcement, each table can install 1,024 of the 65,536 slots that the
 current handle format can name.
+Each process has a stable control for its table and admission mark. The process
+lock guards the control below the object lock.
 
 A job groups processes that share limits and end together.
 

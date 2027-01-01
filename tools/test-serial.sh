@@ -1655,8 +1655,8 @@ check_case() {
         exceptions-10)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^fault-negative: .* ok$' 15
-            expect_lines '^test fault-negative: 15 checks passed$' 1
+            expect_lines '^fault-negative: .* ok$' 16
+            expect_lines '^test fault-negative: 16 checks passed$' 1
             ;;
         exceptions-2) expect_one_panic 'EXCEPTION: GENERAL PROTECTION, error 0xfff8, .*' ;;
         exceptions-3) expect_one_panic 'EXCEPTION: DEBUG, error 0x0, .*' ;;
@@ -2195,8 +2195,8 @@ check_case() {
             ;;
         jobs-root)
             expect_status "$status_success"
-            expect_lines '^jobs-root: .* ok$' 10
-            expect_lines '^test jobs-root: 10 checks passed$' 1
+            expect_lines '^jobs-root: .* ok$' 11
+            expect_lines '^test jobs-root: 11 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         stop | last-close | delegate-end | delegate-negative | delegate-spawn | delegate-smp | limits | fault-wait | threads | threads-negative | thread-program | tls | futex | waitset | timers)
@@ -2204,7 +2204,7 @@ check_case() {
             case "$session" in
                 stop) stop_checks=137 ;;
                 last-close) stop_checks=22 ;;
-                delegate-end) stop_checks=193 ;;
+                delegate-end) stop_checks=196 ;;
                 delegate-negative) stop_checks=160 ;;
                 delegate-spawn) stop_checks=16 ;;
                 delegate-smp) stop_checks=7 ;;

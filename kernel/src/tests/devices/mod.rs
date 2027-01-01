@@ -269,11 +269,14 @@ fn share(p: &Proxy, (device, rights): (Handle, Rights), other: &Proxy) -> Handle
     let [from, to] =
         [p, other].map(|proxy| process::object_id(proxy.process()).expect("its process"));
     let shared = with_objects(|arena, _| {
-        let found = process::with_handles_taken(arena, from, |_, handles| {
-            handles.attenuate(device, rights)
-        })?;
-        process::with_handles_taken(arena, to, |arena, handles| {
-            crate::objects::delegate_resolved(arena, found, handles)
+        process::with_handles(arena, from, |arena, source| {
+            let found = source.attenuate(device, rights)?;
+            if from == to {
+                return crate::objects::delegate_resolved(arena, found, source);
+            }
+            process::with_admitted_handles(arena, to, |arena, target| {
+                crate::objects::delegate_resolved(arena, found, target)
+            })
         })
     });
     shared.expect("a copy of the handle")

@@ -193,6 +193,10 @@ if ((${#kernel_sources[@]})); then
                     if (matches(i-6, "# [ cfg ( all ( target_arch = \"x86_64\" , feature = \"qemu-test\" ) ) ] mod tests ;"))
                         return 1
 
+                    # The process controls use the fallible Arc allocator API.
+                    if (matches(i-5, "# ! [ cfg_attr ( target_arch = \"x86_64\" , feature ( allocator_ext ) ) ]"))
+                        return 1
+
                     # Single-case x86-64 images leave common code unused.
                     if (matches(i-7, "# ! [ cfg_attr ( all ( target_arch = \"x86_64\" , feature = \"qemu-test\" , not ( feature = \"lint-all-cases\" ) ) , expect ( dead_code , reason = ) ) ]"))
                         return 1

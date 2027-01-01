@@ -9,9 +9,10 @@ use handle_table::Access;
 use object_arena::ObjectId;
 
 use super::user_memory::{
-    CheckedBuffer, Direction, PagesPresent, Read, Stop, UserBuffer, Write, complete,
+    CheckedBuffer, Direction, PagesPresent, Read, Round, Stop, UserBuffer, Write, complete,
+    complete_then,
 };
-use super::{user_handle, with_own_handles};
+use super::{user_handle, with_handle_effect, with_own_handles};
 use crate::objects::fault_port::{self as ports, Port, Target};
 use crate::objects::wait::{CallError, Event};
 use crate::objects::{self, Object, ProcessHandles, drop_reference};
@@ -62,7 +63,7 @@ fn target(handles: &ProcessHandles, caller: ObjectId, value: u64) -> Result<Targ
 }
 
 pub(super) fn bind(caller: ObjectId, target_value: u64, port: u64) -> Result<u64, AxiomError> {
-    let diagnostic = with_own_handles(caller, |arena, handles| {
+    let resolve = |_: &mut objects::ObjectArena, handles: &mut ProcessHandles| {
         let target = target(handles, caller, target_value)?;
         let port = if port == 0 {
             None
@@ -70,6 +71,9 @@ pub(super) fn bind(caller: ObjectId, target_value: u64, port: u64) -> Result<u64
             let access = Access::new(ObjectKind::FaultPort, Rights::WRITE);
             Some(ports::port_id(handles.get(user_handle(port)?, access)?))
         };
+        Ok((target, port))
+    };
+    let diagnostic = with_handle_effect(caller, resolve, |arena, (target, port)| {
         target.bind(arena, port)
     })?;
     if let Some(diagnostic) = diagnostic {
@@ -140,8 +144,7 @@ pub(super) fn answer(caller: ObjectId, receiver: u64, pointer: u64) -> Result<u6
     let mut answer_refused = None;
     let mut registers_refused = None;
     let mut registers = None;
-    let mut diagnostic = None;
-    complete(caller, |round| {
+    let resolve = |round: &mut Round<'_>| {
         let port = ports::port_id(round.handles.get(receiver, access)?);
         let refused = if core::mem::take(&mut awaited_registers) {
             &mut registers_refused
@@ -180,18 +183,19 @@ pub(super) fn answer(caller: ObjectId, receiver: u64, pointer: u64) -> Result<u6
                     ports::note_performance_answer(round.arena, thread, registers.as_ref());
                 }
                 ports::resume(round.arena, thread, registers.as_ref());
-                Ok(())
+                Ok(None)
             }
-            (Mode::Native, PASS) => {
-                diagnostic = ports::move_outward(round.arena, thread);
-                Ok(())
-            }
-            (Mode::Foreign, END_THREAD) => {
-                ports::end_thread(round.arena, thread);
-                Ok(())
-            }
+            (Mode::Native, PASS) | (Mode::Foreign, END_THREAD) => Ok(Some((mode, thread))),
             _ => Err(AxiomError::Unsupported.into()),
         }
+    };
+    let diagnostic = complete_then(caller, resolve, |arena, report| match report {
+        Some((Mode::Native, thread)) => ports::move_outward(arena, thread),
+        Some((Mode::Foreign, thread)) => {
+            ports::end_thread(arena, thread);
+            None
+        }
+        None => None,
     })?;
     if let Some(diagnostic) = diagnostic {
         diagnostic.write();
@@ -201,7 +205,7 @@ pub(super) fn answer(caller: ObjectId, receiver: u64, pointer: u64) -> Result<u6
 
 #[inline(never)]
 fn read_answer_registers(
-    round: &super::user_memory::Round<'_>,
+    round: &Round<'_>,
     (answer, refused): (FaultAnswer, Option<AxiomError>),
     registers: &mut Option<Registers>,
 ) -> Result<(), Stop> {
