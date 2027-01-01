@@ -18,11 +18,11 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use abi::conditions::Conditions;
 use abi::wait_set::{PROCESS_ENTRIES, RIGHTS};
 use abi::{AxiomError, Handle, ObjectKind};
-use alloc::boxed::Box;
 use handle_table::Access;
 use object_arena::ObjectId;
 use wait_set::{Set, Source, Store, Watch, Watchers};
 
+use super::jobs::Record;
 use super::wait::{self, CallError, Event};
 use super::{Object, ObjectArena, ProcessHandles, arena_error, drop_reference, interrupt_entries};
 use crate::arch::SourceSet;
@@ -121,11 +121,13 @@ pub(crate) fn create(
         return Err(AxiomError::OutOfMemory);
     }
 
-    let set = allocate_one(WaitSet {
-        entries: Set::new(owner, capacity).map_err(|_| AxiomError::OutOfMemory)?,
-        sources: SourceSet::EMPTY,
-        waiters: ThreadSet::EMPTY,
-        next: None,
+    let set = arena.allocate_record(|| {
+        allocate_one(WaitSet {
+            entries: Set::new(owner, capacity).map_err(|_| AxiomError::OutOfMemory)?,
+            sources: SourceSet::EMPTY,
+            waiters: ThreadSet::EMPTY,
+            next: None,
+        })
     })?;
     let id = arena.insert(Object::WaitSet(set)).map_err(arena_error)?;
     let handle = handles
@@ -246,7 +248,7 @@ pub(super) fn has_work() -> bool {
 }
 
 /// What a step has left over. Its memory is freed after the hold (O3).
-pub(super) type Remains = Option<Box<[WaitSet; 1]>>;
+pub(super) type Remains = Option<Record<WaitSet>>;
 
 /// Does one step for the first closed set. `None` if there is none.
 pub(super) fn step(arena: &mut ObjectArena) -> Option<Remains> {
@@ -289,7 +291,9 @@ pub(crate) fn finish_closed(id: ObjectId) -> Result<(), CallError> {
     };
 
     while let Some(remains) = wait::until(|arena, _| Ok(round(arena)))? {
-        drop(remains);
+        if let Some(set) = remains {
+            set.free();
+        }
     }
     Ok(())
 }

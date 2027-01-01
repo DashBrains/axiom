@@ -730,6 +730,16 @@ pub(super) fn resources() -> (super::Counts, usize) {
     (super::counts(), heap)
 }
 
+#[cfg(any(feature = "test-limits", feature = "test-stop"))]
+pub(super) fn resources_and_job() -> (super::Counts, usize, job_accounting::Totals) {
+    let (counts, heap) = resources();
+    (
+        counts,
+        heap,
+        objects::jobs::assert_recount(objects::jobs::PrivateBacking::default()),
+    )
+}
+
 /// How many threads are registered in the address spaces.
 #[cfg(feature = "test-user-copy")]
 pub(super) fn page_waits() -> usize {

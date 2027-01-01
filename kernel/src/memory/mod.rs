@@ -185,6 +185,8 @@ struct SpaceTables {
     tables: u64,
 }
 
+pub(crate) const SPACE_RECORD_BYTES: usize = size_of::<Option<SpaceTables>>();
+
 struct Memory {
     regions: RegionMap,
     physical_memory_offset: u64,
@@ -474,8 +476,18 @@ pub(crate) fn create_address_space(limits: mapping_table::Span) -> Result<u64, M
 /// # Panics
 ///
 /// If a CPU uses the address space (P7).
+#[cfg(any(
+    feature = "test-memory",
+    feature = "test-mem-negative",
+    feature = "test-smp-lock",
+    feature = "test-smp-unmap"
+))]
 pub(crate) fn destroy_address_space(root: u64) -> Result<Reclaimed, MemoryError> {
-    let mut teardown = forget_address_space(root)?;
+    reclaim_address_space(forget_address_space(root)?)
+}
+
+/// Frees the tables of a root that was removed from the live registry.
+pub(crate) fn reclaim_address_space(mut teardown: Teardown) -> Result<Reclaimed, MemoryError> {
     #[cfg(feature = "test-smp-unmap")]
     crate::tests::smp_unmap::hold_is_over();
 
@@ -488,7 +500,7 @@ pub(crate) fn destroy_address_space(root: u64) -> Result<Reclaimed, MemoryError>
 
 /// Takes `root` out of the live address spaces, so nothing finds a page through it any
 /// more. The caller frees its tables.
-fn forget_address_space(root: u64) -> Result<Teardown, MemoryError> {
+pub(crate) fn forget_address_space(root: u64) -> Result<Teardown, MemoryError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
     let slot = memory
@@ -521,7 +533,7 @@ fn free_page_tables(teardown: &mut Teardown) -> Result<bool, MemoryError> {
 }
 
 /// Private page tables charged to `root`, including the root.
-#[cfg(feature = "test-mem-negative")]
+#[cfg(any(feature = "test-mem-negative", feature = "test-jobs-root"))]
 pub(crate) fn user_table_count(root: u64) -> Option<u64> {
     MEMORY
         .lock()

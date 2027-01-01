@@ -18,7 +18,6 @@
 
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use alloc::boxed::Box;
-use core::ops::{Deref, DerefMut};
 use handle_table::{Access, HandleTable, TableStats};
 use object_arena::{Arena, ArenaError, ObjectId};
 use spin::Once;
@@ -37,6 +36,7 @@ use crate::synchronization::{Lock, LockName};
 use abi::version::Version;
 use address_space::AddressSpace;
 use device::{Device, Interrupt};
+use jobs::{Charge, Charged, Record, Root};
 use memory_object::{Backing, MemoryObject};
 use wait_set::WaitSet;
 use word::WordWait;
@@ -46,6 +46,7 @@ pub(crate) mod conditions;
 pub(crate) mod device;
 pub(crate) mod fault_port;
 pub(crate) mod interrupt_entries;
+pub(crate) mod jobs;
 pub(crate) mod memory_object;
 pub(crate) mod page_fault;
 pub(crate) mod ports;
@@ -68,23 +69,131 @@ pub(crate) const PROCESS_HANDLES: usize = 256;
 pub(crate) const PROCESS_THREADS: usize = 16;
 /// The arena that owns every kernel object.
 pub(crate) struct ObjectArena {
-    objects: Arena<Object>,
+    objects: Arena<Charged<Object>>,
+    job: Root,
     tickets: ::fault_port::Tickets,
     /// Stages one ticketed copy so physical aliases can overlap in any order.
     pub(crate) ticket_copy: [u8; abi::fault::MAX_MEMORY_COPY as usize],
 }
 
-impl Deref for ObjectArena {
-    type Target = Arena<Object>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.objects
-    }
+/// A reserved place and its charge, kept together across holds.
+#[must_use = "fill or cancel the reserved object slot"]
+pub(crate) struct ObjectReservation {
+    slot: object_arena::Reservation,
+    charge: jobs::Reservation,
 }
 
-impl DerefMut for ObjectArena {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.objects
+impl ObjectArena {
+    const SLOT_BYTES: usize = Arena::<Charged<Object>>::SLOT_BYTES;
+
+    pub(crate) fn has_free_slot(&self) -> bool {
+        self.objects.has_free_slot()
+    }
+
+    pub(crate) fn has_free_slots(&self, count: usize) -> bool {
+        self.objects.has_free_slots(count)
+    }
+
+    pub(crate) fn get(&self, id: ObjectId) -> Result<&Object, ArenaError> {
+        self.objects.get(id).map(|entry| &entry.value)
+    }
+
+    pub(crate) fn get_mut(&mut self, id: ObjectId) -> Result<&mut Object, ArenaError> {
+        self.objects.get_mut(id).map(|entry| &mut entry.value)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (ObjectId, &Object)> {
+        self.objects.iter().map(|(id, entry)| (id, &entry.value))
+    }
+
+    pub(super) fn id_at(&self, index: u16) -> Option<ObjectId> {
+        self.objects.id_at(index)
+    }
+
+    #[cfg(feature = "test-ipc")]
+    pub(crate) fn live(&self) -> usize {
+        self.objects.live()
+    }
+
+    pub(crate) fn retain(&mut self, id: ObjectId) -> Result<(), ArenaError> {
+        self.objects.retain(id)
+    }
+
+    pub(crate) fn references(&self, id: ObjectId) -> Result<u32, ArenaError> {
+        self.objects.references(id)
+    }
+
+    pub(crate) fn reserve(&mut self) -> Result<ObjectReservation, ArenaError> {
+        let slot = self.objects.reserve()?;
+        let charge = self.job.reserve(Self::SLOT_BYTES);
+        Ok(ObjectReservation { slot, charge })
+    }
+
+    pub(crate) fn fill_reserved(&mut self, reserved: ObjectReservation, value: Object) -> ObjectId {
+        let charge = self.job.commit(reserved.charge);
+        self.objects
+            .fill_reserved(reserved.slot, Charged { value, charge })
+    }
+
+    pub(crate) fn cancel_reserved(&mut self, reserved: ObjectReservation) {
+        self.objects.cancel_reserved(reserved.slot);
+        self.job.cancel(reserved.charge);
+    }
+
+    pub(crate) fn insert(&mut self, value: Object) -> Result<ObjectId, ArenaError> {
+        match self.reserve() {
+            Ok(reserved) => Ok(self.fill_reserved(reserved, value)),
+            Err(error) => {
+                self.drop_unshared(value);
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn release(&mut self, id: ObjectId) -> Result<Option<Object>, ArenaError> {
+        let Some(Charged { value, charge }) = self.objects.release(id)? else {
+            return Ok(None);
+        };
+        self.job.give_back(charge);
+        Ok(Some(value))
+    }
+
+    /// Drops a record that has no remaining references or work to finalize.
+    fn drop_unshared(&mut self, object: Object) {
+        match object {
+            Object::Process(process) => process.free_in(self),
+            Object::Thread(mut thread) => {
+                let [record] = thread.as_mut();
+                if let Some(fault) = record.fault.take() {
+                    fault.free_in(self);
+                }
+                assert!(
+                    record.stack_charge.is_none(),
+                    "the thread must return its stack first"
+                );
+                thread.free_in(self);
+            }
+            Object::WaitSet(set) => set.free_in(self),
+            Object::AddressSpace(space) => {
+                assert!(
+                    space.resident_root().is_none(),
+                    "dropping a live root in OBJECTS"
+                );
+            }
+            Object::Console
+            | Object::KernelTask
+            | Object::Heap
+            | Object::Memory(_)
+            | Object::File(_)
+            | Object::Directory(_)
+            | Object::Channel(_)
+            | Object::NetDevice(_)
+            | Object::DevicesRoot
+            | Object::MediatedPorts
+            | Object::Device(_)
+            | Object::Interrupt(_)
+            | Object::FaultPort(_) => drop(object),
+        }
     }
 }
 
@@ -152,9 +261,9 @@ pub(crate) enum Object {
     Heap,
     /// Beside the arena, because it is far larger than most records, and the others
     /// would need as much room, also on a stack when they move.
-    Process(Box<[Process; 1]>),
+    Process(Record<Process>),
     /// Beside the arena for the same reason.
-    Thread(Box<[Thread; 1]>),
+    Thread(Record<Thread>),
     AddressSpace(AddressSpace),
     /// A memory object (ADR 0045).
     Memory(MemoryObject),
@@ -168,7 +277,7 @@ pub(crate) enum Object {
     /// `devices::net`'s.
     NetDevice(Watchers),
     /// Beside the arena, like a process.
-    WaitSet(Box<[WaitSet; 1]>),
+    WaitSet(Record<WaitSet>),
     /// The list of all devices. It names no state of its own.
     #[cfg_attr(
         not(any(
@@ -550,7 +659,8 @@ pub(crate) struct Thread {
     pub last_receiver: Option<::fault_port::PortId>,
     pub fault_waiters: ThreadSet,
     /// Reserved while this thread has a kernel stack slot.
-    pub fault: Option<Box<[fault_port::Saved; 1]>>,
+    pub fault: Option<Record<fault_port::Saved>>,
+    pub stack_charge: Option<Charge>,
     /// Where the first thread of a process enters its program. `None` for every
     /// other one, which gets its entry from `thread_start`.
     pub first_entry: Option<UserEntry>,
@@ -598,6 +708,7 @@ static OBJECTS: Lock<Objects> = Lock::new(
     Objects {
         arena: ObjectArena {
             objects: Arena::empty(),
+            job: Root::new(),
             tickets: ::fault_port::Tickets::new(),
             ticket_copy: [0; abi::fault::MAX_MEMORY_COPY as usize],
         },
@@ -884,10 +995,14 @@ pub(crate) fn check_copy(
 /// without finalizing it, so the object must hold nothing to undo: an
 /// endpoint with an empty queue, or a file whose pin the caller releases.
 pub(crate) fn drop_reference(arena: &mut ObjectArena, id: ObjectId) {
-    if let Err(error) = arena.release(id) {
-        console::log(format_args!(
-            "objects: giving back a reference to {id:?} failed: {error:?}\n"
-        ));
+    match arena.release(id) {
+        Ok(Some(object)) => arena.drop_unshared(object),
+        Ok(None) => {}
+        Err(error) => {
+            console::log(format_args!(
+                "objects: giving back a reference to {id:?} failed: {error:?}\n"
+            ));
+        }
     }
 }
 
@@ -1200,8 +1315,16 @@ fn finalize(object: Object, release: impl FnMut(HandleRef)) {
         Object::Channel(endpoint) => ipc::finalize(endpoint, release),
         // A thread without references has stopped, so its slot is free. A device
         // without references has left the registry, or is stuck there.
-        Object::Thread(_)
-        | Object::Console
+        Object::Thread(mut thread) => {
+            let [record] = thread.as_mut();
+            assert!(record.stack_charge.is_none(), "the thread must return its stack first");
+            // An unpublished first thread can lose its reference during a failed spawn.
+            if let Some(fault) = record.fault.take() {
+                fault.free();
+            }
+            thread.free();
+        }
+        Object::Console
         | Object::KernelTask
         | Object::Heap
         | Object::NetDevice(_)

@@ -20,7 +20,7 @@
 use abi::fs::{self as abi_fs, DirEntry, MAX_NAME, MAX_PATH, Stat};
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use handle_table::Access;
-use object_arena::{ObjectId, Reservation};
+use object_arena::ObjectId;
 use vfs::{FileSystem, Location, NodeId, OpenFile, OpenOptions, Position, Rename, Seek, Whence};
 
 use super::user_memory::{MAX_COPY, Read, Round, Stop, UserBuffer, Write, attempt, complete};
@@ -367,7 +367,7 @@ pub(super) fn open(
 /// Slot tokens live from the last validation round to the disk result.
 #[must_use = "fill or cancel both open reservations"]
 struct OpenSlots {
-    object: Reservation,
+    object: objects::ObjectReservation,
     handle: Handle,
 }
 
