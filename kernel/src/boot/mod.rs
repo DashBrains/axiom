@@ -62,6 +62,8 @@ pub(crate) fn kernel_main(mut data: BootData) -> ! {
     console::init();
     arch::init();
     init_memory(&data);
+    #[cfg(feature = "qemu-test")]
+    crate::process::stack_room::init_boot_stack();
     init_filesystem();
     init_objects();
     init_usermode();

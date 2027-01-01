@@ -322,7 +322,8 @@ def smoke_summary(serial, guest, cpus, *, result=None, convert=lambda ticks: tic
             raise ProtocolError("Axiom CPU bring-up did not match the requested topology")
         if re.search(rb"objects: (release of|giving back a reference to) [^\n]* failed: ", serial):
             raise ProtocolError("Axiom reported a failed object release")
-        if tail != b"rebooting\n":
+        # Transcripts saved before the stack check lack its line.
+        if not re.fullmatch(rb"rebooting\n(Axiom: stack: deepest [0-9]+ of [0-9]+ bytes\n)?", tail):
             raise ProtocolError("unexpected Axiom shutdown transcript")
     else:
         online = b"0" if cpus == 1 else b"0-3"

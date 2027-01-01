@@ -80,11 +80,24 @@ pub(crate) fn init() -> Result<(), AxiomError> {
     Ok(())
 }
 
+/// Lowest mapped byte of the kernel stack in `slot`, directly above its guard page.
+#[cfg(feature = "qemu-test")]
+pub(super) fn kernel_stack_base(slot: usize) -> u64 {
+    KERNEL_STACK_BASE + slot as u64 * KERNEL_STACK_STRIDE + user::PAGE_SIZE
+}
+
 /// Top of the kernel stack in `slot`.
 pub(crate) fn kernel_stack_top(slot: usize) -> u64 {
     KERNEL_STACK_BASE
         + slot as u64 * KERNEL_STACK_STRIDE
         + (KERNEL_STACK_PAGES + 1) * user::PAGE_SIZE
+}
+
+/// Lowest mapped byte of a secondary CPU's permanent idle stack.
+#[cfg(feature = "qemu-test")]
+pub(super) fn idle_stack_base(cpu: CpuIndex) -> u64 {
+    assert_ne!(cpu, CpuIndex::BOOT);
+    kernel_stack_base(KERNEL_STACK_SLOTS + cpu.get() - 1)
 }
 
 /// The permanent idle stack of a secondary CPU, outside the user-thread pool.
@@ -103,6 +116,8 @@ pub(crate) fn allocate_kernel_stack() -> Result<usize, AxiomError> {
 
 /// Returns a kernel stack slot. No thread runs on the stack.
 pub(crate) fn free_kernel_stack(slot: usize) {
+    #[cfg(feature = "qemu-test")]
+    super::stack_room::scan_user_stack(slot);
     KERNEL_STACKS_USED.lock().remove(slot);
 }
 
