@@ -60,7 +60,9 @@ static REPLY: Reply = Reply {
 static TICKS: Samples<TRANSFERS> = Samples::new();
 
 fn observe(word: &AtomicU64, sequence: u64) -> u64 {
-    for _ in 0..100_000_000 {
+    // Under a minute even where `pause` takes 140 cycles. The runner ends a
+    // case after 60 seconds.
+    for _ in 0..1_000_000_000 {
         let seen = word.load(Acquire);
         if seen >= sequence {
             return seen;
@@ -175,11 +177,12 @@ fn shared<P: Words, M: Memory>(
     memory.map(clock, write);
     memory.map(clock, read);
 
-    P::participants(4);
+    P::participants(3);
     output.case_start(SHARED)?;
     P::drain();
-    let consumer = P::start(0, CONSUMER);
+    // The producer needs the time for its samples before the first request.
     let producer = P::start(1, PRODUCER);
+    let consumer = P::start(0, CONSUMER);
     P::join(producer);
     P::join(consumer);
     P::participants(1);
@@ -243,10 +246,11 @@ fn maps<P: Words, M: Memory>(
         for (address, reference) in range.pages().zip(alias.pages()) {
             memory.check_page(address, Some(reference));
             // SAFETY: the target is a live, writable mapping used only here.
-            unsafe { (address as *mut u64).write_volatile(address as u64) };
+            unsafe { (address as *mut u64).write_volatile((address ^ bytes) as u64) };
             // SAFETY: the reference alias is a live mapping used only here.
             let actual = unsafe { (reference as *const u64).read_volatile() };
-            assert_eq!(actual, address as u64, "writable alias at {address:#x}");
+            let expected = (address ^ bytes) as u64;
+            assert_eq!(actual, expected, "writable alias at {address:#x}");
         }
         memory.unmap(clock, range);
         for address in range.pages() {

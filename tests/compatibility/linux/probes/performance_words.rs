@@ -128,8 +128,11 @@ fn start(index: usize, role: usize) -> &'static AtomicU32 {
 }
 
 fn join(tid: &AtomicU32) {
-    let expected = tid.load(Acquire);
-    if expected != 0 {
+    loop {
+        let expected = tid.load(Acquire);
+        if expected == 0 {
+            return;
+        }
         // Linux clears child_tid at exit with a non-private futex wake.
         let timeout = [45_i64, 0];
         let result = linux(FUTEX, [ptr(tid), 0, expected as usize, ptr(&timeout), 0, 0]);
@@ -137,6 +140,5 @@ fn join(tid: &AtomicU32) {
             matches!(result, 0 | EAGAIN),
             "thread join returned {result}"
         );
-        assert_eq!(tid.load(Acquire), 0, "thread joined before exit");
     }
 }
