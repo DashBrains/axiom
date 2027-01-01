@@ -410,9 +410,7 @@ fn waited_objects(
 /// message can come.
 fn is_ready(arena: &ObjectArena, object: &Object) -> Result<bool, AxiomError> {
     match object {
-        Object::Channel(endpoint) => {
-            Ok(endpoint.has_message() || !ipc::peer_has_writer(arena, endpoint))
-        }
+        Object::Channel(endpoint) => Ok(ipc::readable(arena, endpoint)),
         // A polled device: `NET` comes after `OBJECTS`.
         Object::NetDevice(_) => Ok(devices::net::ready()),
         Object::Console

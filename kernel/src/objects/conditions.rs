@@ -81,7 +81,7 @@ fn look(arena: &ObjectArena, id: ObjectId, condition: Conditions) -> Result<Watc
     let mut value = 0;
     let (holds, place) = match (arena.get(id).map_err(arena_error)?, condition) {
         (Object::Channel(end), Conditions::READABLE) => (
-            end.has_message() || !ipc::peer_has_writer(arena, end),
+            ipc::readable(arena, end),
             Some((id, Event::Channel(Interest::Message))),
         ),
         // The queue for what this end sends is at the other end.

@@ -238,7 +238,9 @@ cited below.
   | 1 | `RUNNING` of the boot services, because `services::reap` polls the service under it |
   | 2 | `OBJECTS`, the kernel lock: the object arena, the kernel handle table, and the root job ledger |
   | 2.1 | Process. The locked table and admission mark have separate, charged backing. |
-  | 2.2–2.4 | Reserved for space, pair and set, in that order. |
+  | 2.2 | Reserved for the address space. |
+  | 2.3 | Native channel pair. Both ends use one lock. |
+  | 2.4 | Reserved for the wait set. |
   | 3 | `PCI`: the device registry and configuration space |
   | 4 | `NET`: the network driver |
   | 5 | `MEMORY` |
@@ -1248,6 +1250,8 @@ and `handles` QEMU cases check these rules.
   registers and virtual reservations contribute no data frames. The ledger
   counts handle slabs, their directory and the withdrawal index. It counts
   each channel's fixed queue backing through detachment and deallocation.
+  A native pair retains its control and both fixed rings until both ends
+  retire. Detached contents drain outside the pair guard.
   The root IPC counter adds the rounded capacity of each native payload
   and reply buffer and the layouts of lazy ID tables and call records.
   Each wait set contributes its record and full prepaid slot and timer
@@ -1971,8 +1975,9 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
 `shm`, and `shm-negative` QEMU cases check these rules.
 
 - **X1. Endpoint references in queues are acyclic.**
-  - An endpoint's link to its peer is a generation-checked id, not a
-    reference; a stale id means `PeerClosed`.
+  - An endpoint's peer ID is generation-checked. Both native ends own the
+    pair control, and each marks its side closed under that lock before
+    its slot retires. The shared control keeps the backing alive.
   - An endpoint enters a queue only under X5's rules. A process handle can
     complete a cycle through a table or a queue. Once a process ends, its
     teardown breaks those links whether or not its handles are still held.
@@ -1998,6 +2003,7 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     second one. The `smp-holds` case reaches this bound. The record carries the
     payer and any teardown completion. Process, address-space and device
     teardown remain with their respective owners (O7, D11, ADR 0070).
+    A native ring returns empty to the pair if an end survives the drain.
   - A `channel_call` that ends without delivery gives back nine references at
     most: its endpoint and the eight handles of a reply. A send that discards a
     reply gives back its eight handles. Each of these references is a release of

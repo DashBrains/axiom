@@ -103,10 +103,7 @@ impl<T> Lock<T> {
     }
 
     /// Whether this CPU holds this instance. Only a debug build knows.
-    #[cfg(all(
-        debug_assertions,
-        any(feature = "user-page-hooks", feature = "device-hooks")
-    ))]
+    #[cfg(debug_assertions)]
     pub(crate) fn is_held_here(&self) -> bool {
         self.place.is_held()
     }

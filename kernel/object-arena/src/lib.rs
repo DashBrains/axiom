@@ -404,11 +404,24 @@ impl<T, const SLABS: usize, const SLOTS: usize> Arena<T, SLABS, SLOTS> {
     ///
     /// [`ArenaError::Stale`] if `id` names no live object.
     pub fn release(&mut self, id: ObjectId) -> Result<Option<T>, ArenaError> {
+        self.release_with(id, |_| {})
+    }
+
+    /// Like [`Self::release`], with a callback before the last reference retires the slot.
+    ///
+    /// # Errors
+    ///
+    /// [`ArenaError::Stale`] if `id` names no live object.
+    pub fn release_with(
+        &mut self,
+        id: ObjectId,
+        before_retire: impl FnOnce(&T),
+    ) -> Result<Option<T>, ArenaError> {
         let slot = self.slot_mut(id.index()).ok_or(ArenaError::Stale)?;
         let Slot::Live {
             generation,
             references,
-            ..
+            value,
         } = slot
         else {
             return Err(ArenaError::Stale);
@@ -422,6 +435,7 @@ impl<T, const SLABS: usize, const SLOTS: usize> Arena<T, SLABS, SLOTS> {
             return Ok(None);
         }
 
+        before_retire(value);
         let vacant = Slot::after_release(id.generation());
         let free = matches!(vacant, Slot::Free { .. });
         let released = core::mem::replace(slot, vacant);

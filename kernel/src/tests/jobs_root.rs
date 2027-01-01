@@ -106,6 +106,7 @@ pub(super) fn run() {
     charge_outlives_backing(&mut checks);
     process_control(&mut checks);
     detached_native_queues(&mut checks, baseline);
+    pair_lifetime(&mut checks, baseline);
     let mut process = UserContext::new().expect("process with a thread");
     let thread = process::thread_handle(process.handle()).expect("thread handle");
     let created = assert_recount(PrivateBacking::default());
@@ -304,7 +305,7 @@ fn charge_outlives_backing(checks: &mut Checks) {
 }
 
 fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
-    let ((reader, writer, peers), (parent, older, nested), queue_bytes) =
+    let ((reader, writer, peers), (parent, older, nested), (pair_bytes, queue_bytes)) =
         with_objects(|arena, handles| {
             let limits = Some(Limits {
                 bytes: 64,
@@ -343,9 +344,10 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
             let child = ipc::endpoint_mut(arena, child_id).expect("child endpoint");
             child.enter_queue();
             child
-                .native_queue_mut()
-                .expect("child queue")
-                .push_back(message(nested_payload, Some(marker(nested))));
+                .with_queue_mut(|queue| {
+                    queue.push_back(message(nested_payload, Some(marker(nested))));
+                })
+                .expect("child queue");
             let child_transfer = Transfer {
                 id: child_id,
                 kind: ObjectKind::Channel,
@@ -353,14 +355,18 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
             };
             let parent_end = ipc::endpoint_mut(arena, parent).expect("parent endpoint");
             parent_end.add_holds(1);
-            let queue = parent_end.native_queue_mut().expect("parent queue");
-            for _ in 1..QUEUE_MESSAGES {
-                queue.push_back(message(Payload::EMPTY, None));
-                assert!(queue.pop_front().is_some());
-            }
-            queue.push_back(message(Payload::EMPTY, Some(marker(older))));
-            queue.push_back(message(Payload::EMPTY, Some(child_transfer)));
-            queue.push_back(message(payload, None));
+            let queue_bytes = parent_end
+                .with_queue_mut(|queue| {
+                    for _ in 1..QUEUE_MESSAGES {
+                        queue.push_back(message(Payload::EMPTY, None));
+                        assert!(queue.pop_front().is_some());
+                    }
+                    queue.push_back(message(Payload::EMPTY, Some(marker(older))));
+                    queue.push_back(message(Payload::EMPTY, Some(child_transfer)));
+                    queue.push_back(message(payload, None));
+                    queue.backing_bytes()
+                })
+                .expect("parent queue");
             let bytes = parent_end.backing_bytes();
             assert_eq!(
                 ipc::endpoint(arena, child_id)
@@ -371,7 +377,7 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
             (
                 (reader, writer, [parent_peer, child_peer]),
                 (parent, older, nested),
-                bytes,
+                (bytes, queue_bytes),
             )
         });
 
@@ -380,7 +386,7 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
         installed.committed,
         baseline
             .committed
-            .checked_add(Usage::memory(4 * queue_bytes + 2 * 32))
+            .checked_add(Usage::memory(2 * pair_bytes + 2 * 32))
             .expect("queue charges"),
     );
     assert_ne!(
@@ -401,15 +407,15 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
         detached.committed,
         baseline
             .committed
-            .checked_add(Usage::memory(2 * queue_bytes))
-            .expect("remaining peer queues"),
+            .checked_add(Usage::memory(2 * pair_bytes))
+            .expect("both pairs stay charged"),
     );
     with_objects(|arena, _| {
         let endpoint = ipc::endpoint(arena, parent).expect("the writer keeps the endpoint");
         assert_eq!(
             endpoint.backing_bytes(),
-            0,
-            "reader loss detached the parent backing"
+            pair_bytes,
+            "draining returned the prepaid ring"
         );
     });
     assert!(!process::is_live(older) && !process::is_live(nested));
@@ -426,6 +432,76 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
             ),
             (2 * queue_bytes, 0, baseline),
         );
+}
+
+fn pair_lifetime(checks: &mut Checks, baseline: Totals) {
+    for reverse in [false, true] {
+        for unread in [false, true] {
+            let (dead, live, live_id, carried, bytes) = with_objects(|arena, handles| {
+                let limits = Some(Limits {
+                    bytes: 1,
+                    handles: 1,
+                });
+                let (first, second) = ipc::open_pair(arena, handles, limits).expect("native pair");
+                let (dead, live) = if reverse {
+                    (second, first)
+                } else {
+                    (first, second)
+                };
+                let (_, _, dead_id) = handles.resolve(dead).expect("the first end to retire");
+                let (_, _, live_id) = handles.resolve(live).expect("the surviving end");
+                let carried = unread.then(|| arena.insert(Object::KernelTask).expect("a carry"));
+                let retired = ipc::endpoint(arena, dead_id).expect("owned endpoint");
+                let survivor = ipc::endpoint(arena, live_id).expect("owned peer");
+                if let Some(id) = carried {
+                    retired
+                        .with_queue_mut(|queue| {
+                            queue.push_back(message(
+                                Payload::EMPTY,
+                                Some(Transfer {
+                                    id,
+                                    kind: ObjectKind::Task,
+                                    rights: Rights::NONE,
+                                }),
+                            ));
+                        })
+                        .expect("native queue");
+                }
+                survivor
+                    .with_queue_mut(|queue| {
+                        for _ in 0..QUEUE_MESSAGES {
+                            queue.push_back(message(Payload::EMPTY, None));
+                        }
+                    })
+                    .expect("native queue");
+                (
+                    dead,
+                    live,
+                    live_id,
+                    carried,
+                    retired.backing_bytes() + survivor.backing_bytes(),
+                )
+            });
+            let paid = assert_recount(PrivateBacking::default());
+            close_kernel_handle(dead).expect("retire one end");
+            assert!(carried.is_none_or(|id| !process::is_live(id)));
+            assert_eq!(assert_recount(PrivateBacking::default()), paid);
+            with_objects(|arena, _| {
+                let end = ipc::endpoint(arena, live_id).expect("the other end survives");
+                assert!(!ipc::peer_has_reader(arena, end) && !ipc::peer_has_writer(arena, end));
+                assert_eq!(end.backing_bytes(), bytes);
+                for _ in 0..QUEUE_MESSAGES {
+                    assert!(end.pop_message().is_some());
+                }
+                assert!(end.pop_message().is_none());
+            });
+            close_kernel_handle(live).expect("retire the survivor");
+            assert_eq!(assert_recount(PrivateBacking::default()), baseline);
+        }
+    }
+    checks
+        .check("either surviving end keeps both rings charged")
+        .equals(assert_recount(PrivateBacking::default()), baseline);
 }
 
 fn shared_pages(checks: &mut Checks, baseline: Totals) {

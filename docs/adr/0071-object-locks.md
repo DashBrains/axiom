@@ -91,6 +91,12 @@ shared pair until both ends lose their last reference. Mark the peer side
 closed in that pair before retiring its directory slot. A local reader
 uses the protected control and the pair's peer state. Bare ID resolution
 and a possible final release use `OBJECTS` and the applicable owners.
+The global path now acquires the pair lock below any process guard. It
+protects both queues, their carry counts, the reader and writer counts,
+and the closed marks. Call routing and waiter and watcher publication
+still use `OBJECTS`. The release driver drains a detached ring without the
+pair guard and restores the empty backing if an end survives. Keeping one
+end keeps both rings and the pair control charged to their original job.
 
 Move locally used space, process and set backing out of any arena borrow
 that would alias a local access. Distinct field guards must permit global
@@ -226,8 +232,8 @@ competing effects and keep helpers outside the owners they coordinate.
 | 2a | Teach the lock checker about instances. Mark a call when its handle leaves the table, and let replies read the mark. Check both orders of reply and close. |
 | 2b | Move process admission and tables into stable, charged controls. Fix release and target-owner order. Check rights, growth and end. |
 | 2c | Move live membership, input claims, handle-change wakes, call cleanup links and reserved reply slots under the process lock. |
-| 3 | Move stable space backing and the guarded alias walk. The copy helpers lock the space for their own work, not for the whole round. Check copy faults, protect, unmap and remote confirmation. |
 | 4 | Install pair controls under the global path. Check each end's independent retirement, carries and sustained backing. |
+| 3 | Move stable space backing and the guarded alias walk. The copy helpers lock the space for their own work, not for the whole round. Check copy faults, protect, unmap and remote confirmation. |
 | 5 | Put call state in the pair under the global path. Add the withdrawal in three walks and measure it at the cap, with both ends of a pair, repeated handles and sets between pairs. Check routing, ordered rights loss and settlement. |
 | 6 | Enable zero-transfer local channels and calls. Check sibling close, deadlines, carried-reply fallback and independent pairs. |
 | 7 | Move wait-set ownership, then enable pair-only reports and publication. Check W2–W4, hybrid retry, absent pages, and the plain and set mixed workloads. |

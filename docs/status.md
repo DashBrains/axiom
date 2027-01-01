@@ -1,5 +1,26 @@
 # Axiom status
 
+## M44 object locks, step 4. Native channel pair controls
+
+Complete. Both ends share one charged pair control under `OBJECTS`.
+It owns their queues, reader and writer counts, carry counts, and closed
+marks. An end retires independently. Its surviving peer keeps the control
+and both fixed rings charged. Detached queues drain outside the pair guard.
+This change adds no dependency.
+
+With `AXIOM_NET_PORT=50331 CARGO_INCREMENTAL=0`, `/bin/bash tools/test-serial.sh`
+passed `msg msg-negative msg-call ipc smp smp-ipc smp-holds smp-lock stop
+threads delegate-end delegate-spawn tickets-stop waitset limits jobs-root
+linux-stop linux-applets exceptions delegate-negative services` with default
+debug info, including the fixture reruns on `4c8d90b9`. Debug also passed
+`thread-program`, for 53 boots across 22 cases. The 21 named cases passed
+with `--release` in 52 boots. `/bin/bash tools/ci.sh checks` passed.
+Both deliberate faults reached the expected ledger and lock checks.
+
+The matched one-vCPU QEMU TCG trace with counters off measured 20,232 to
+20,833 guest instructions (2.97%) per 32-byte echo. Both builds held
+`OBJECTS` 13 times per echo. The move of stable space backing is unstarted.
+
 ## M44 object locks, step 2c. Process membership and call cleanup
 
 Complete. The process control now owns member IDs, live slots eligible

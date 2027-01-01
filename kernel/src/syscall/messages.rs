@@ -359,10 +359,12 @@ pub(super) fn enqueue(arena: &mut ObjectArena, peer: ObjectId, message: NativeMe
     let Some(destination) = ipc::endpoint_mut(arena, peer) else {
         panic!("validated message destination disappeared");
     };
-    let Ok(queue) = destination.native_queue_mut() else {
+    if destination
+        .with_queue_mut(|queue| queue.push_back(message))
+        .is_err()
+    {
         panic!("validated message destination changed kind");
-    };
-    queue.push_back(message);
+    }
     changed(arena, peer, Conditions::READABLE);
 }
 
@@ -374,7 +376,9 @@ fn mark_carried(arena: &mut ObjectArena, destination: ObjectId, carried: &[Trans
             count += 1;
         }
     }
-    if let Some(end) = ipc::endpoint_mut(arena, destination) {
+    if count != 0
+        && let Some(end) = ipc::endpoint_mut(arena, destination)
+    {
         end.add_holds(count);
     }
 }
@@ -552,7 +556,7 @@ pub(super) fn peer_reader(
 }
 
 pub(super) fn check_room(end: &ipc::Endpoint) -> Result<(), AxiomError> {
-    if end.native_queue()?.len() == QUEUE_MESSAGES {
+    if end.with_queue(ipc::NativeQueue::len)? == QUEUE_MESSAGES {
         return Err(AxiomError::Busy);
     }
     Ok(())
@@ -663,7 +667,16 @@ pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, CallError
         let handles = round.memory.check(round.arena, &handles)?;
         let info = round.memory.check(round.arena, &info)?;
         let end = round.arena.get(id).map_err(arena_error)?.as_channel()?;
-        let Some(message) = end.native_queue()?.front() else {
+        let dimensions = end.with_queue(|queue| {
+            queue.front().map(|message| {
+                (
+                    message.payload.as_slice().len(),
+                    message.handles().len(),
+                    message.sender_label,
+                )
+            })
+        })?;
+        let Some((length, needed, sender_label)) = dimensions else {
             let error = if ipc::peer_has_writer(round.arena, end) {
                 AxiomError::Busy
             } else {
@@ -671,8 +684,7 @@ pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, CallError
             };
             return Err(error.into());
         };
-        let needed = message.handles().len();
-        if message.payload.as_slice().len() > bytes.len() || needed > count as usize {
+        if length > bytes.len() || needed > count as usize {
             return Err(AxiomError::BufferTooSmall.into());
         }
         round.memory.settled()?;
@@ -681,36 +693,31 @@ pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, CallError
             round.handles.check_room(needed)?;
         }
         let present = round.memory.ready()?;
-        let message = if needs_growth {
+        let end = if needs_growth {
             round.handles.ensure(round.arena, needed)?;
-            round
-                .arena
-                .get(id)
-                .map_err(arena_error)?
-                .as_channel()?
-                .native_queue()?
-                .front()
-                .unwrap_or_else(|| panic!("growth in this hold cannot remove a message"))
+            round.arena.get(id).map_err(arena_error)?.as_channel()?
         } else {
-            message
+            end
         };
-        let payload = message.payload.as_slice();
-        let transfers = message.handles();
-        let carried = ipc::count_endpoints(transfers);
 
         let header = MessageInfo {
-            byte_count: u32::try_from(payload.len()).map_err(|_| AxiomError::InvalidArgument)?,
-            handle_count: u32::try_from(transfers.len())
-                .map_err(|_| AxiomError::InvalidArgument)?,
-            sender_label: message.sender_label,
+            byte_count: u32::try_from(length).map_err(|_| AxiomError::InvalidArgument)?,
+            handle_count: u32::try_from(needed).map_err(|_| AxiomError::InvalidArgument)?,
+            sender_label,
             reserved: [0; 2],
         }
         .encode();
         let mut encoded = [0; MESSAGE_HANDLES * ReceivedHandle::SIZE];
         let encoded = encoded
-            .get_mut(..transfers.len() * ReceivedHandle::SIZE)
+            .get_mut(..needed * ReceivedHandle::SIZE)
             .ok_or(AxiomError::InvalidArgument)?;
 
+        let Some(message) = end.pop_message() else {
+            panic!("validated message disappeared");
+        };
+        let sender = end.peer();
+        let payload = message.payload.as_slice();
+        let transfers = message.handles();
         let Ok(received) = insert_received::<MESSAGE_HANDLES>(round.handles, transfers) else {
             panic!("validated receive handles did not fit");
         };
@@ -727,17 +734,6 @@ pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, CallError
         handles.write_validated(&present, encoded);
         info.write_validated(&present, &header);
 
-        let Some(end) = ipc::endpoint_mut(round.arena, id) else {
-            panic!("validated receive endpoint disappeared");
-        };
-        let Ok(queue) = end.native_queue_mut() else {
-            panic!("validated receive endpoint changed kind");
-        };
-        let Some(message) = queue.pop_front() else {
-            panic!("validated receive message disappeared");
-        };
-        end.remove_holds(carried);
-        let sender = end.peer();
         changed(round.arena, sender, Conditions::WRITABLE);
         for transfer in endpoints(message.handles()) {
             if let Some(end) = ipc::endpoint_mut(round.arena, transfer.id) {

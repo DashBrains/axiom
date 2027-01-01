@@ -513,11 +513,7 @@ fn absent_pages(c: &mut Checks) {
                 .resolve(right)
                 .expect("receiver");
             let end = crate::ipc::endpoint_mut(arena, id).expect("receiver endpoint");
-            let removed = end
-                .native_queue_mut()
-                .expect("new queue")
-                .pop_front()
-                .expect("queued message");
+            let removed = end.pop_message().expect("queued message");
             assert!(removed.handles().is_empty());
             end.wake(crate::ipc::Interest::Room);
         });
@@ -799,6 +795,9 @@ fn transfers_and_cycles(c: &mut Checks) {
     let boot = objects::boot_handles().expect("boot handles");
     let (mut p, grants) = current(&[(boot.console, READ | COPY)]);
     let (left, right) = pair(&mut p, 4, 2);
+    for end in [left, right] {
+        assert_eq!(send(&mut p, left, b"", &[moving(end, ALL)]), Err(INVALID));
+    }
     let (carry, recv) = pair(&mut p, 4, 2);
     let (inner_send, inner_recv) = pair(&mut p, 4, 2);
     let writer = p
