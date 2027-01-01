@@ -33,7 +33,7 @@ use crate::tests::checks::Checks;
 use crate::tests::counts;
 use crate::tests::hooks::{
     arm, drop_handle, drop_kernel_handle, exit_beside, has_stopped, hold_changes, registrations,
-    release_changes, resources, turns_until, warm_up,
+    release_changes, resources, skip_turns, turns_until, warm_up,
 };
 use crate::tests::processes::{all_go, hold, id, slow};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};
@@ -168,8 +168,13 @@ fn drop_each_other(c: &mut Checks) {
     let to_second = hold(&first, &second);
     let to_first = hold(&second, &first);
 
-    // The second one drops the first before the first can wait for it.
-    arm(1, move || drop_handle(second_id, to_first));
+    // The second one drops the first before the first can wait for it. The reaper, which
+    // can run on another CPU, leaves the handle to the hook.
+    skip_turns(Some(second_id));
+    arm(1, move || {
+        drop_handle(second_id, to_first);
+        skip_turns(None);
+    });
     first.post(syscall::CLOSE, [raw(to_second), 0, 0, 0, 0]);
     drop(first);
     drop(second);
