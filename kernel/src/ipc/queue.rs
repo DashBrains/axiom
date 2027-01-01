@@ -9,44 +9,16 @@ use super::{Message, MessageQueue, NativeMessage, Payload};
 use crate::memory::heap;
 use crate::objects::jobs::{Charge, Charged};
 use crate::objects::{self, HandleRef, ObjectArena};
-use crate::scheduler;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Owner {
-    Call(ObjectId),
-    KernelCall,
-    Reaper,
-}
-
-/// The driver and the process teardown whose last-close links it must preserve.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ReleaseContext {
-    owner: Owner,
-    completion: Option<ObjectId>,
-}
-
-impl ReleaseContext {
-    pub(crate) fn current(completion: Option<ObjectId>) -> Self {
-        let owner = if completion.is_some() {
-            Owner::Reaper
-        } else if scheduler::is_kernel_thread() {
-            Owner::KernelCall
-        } else {
-            Owner::Call(scheduler::current_thread())
-        };
-        Self { owner, completion }
-    }
-}
 
 struct Work {
-    context: ReleaseContext,
+    completion: Option<ObjectId>,
     next: Option<DetachedQueue>,
 }
 
 /// The charge and the work link occupy memory reserved at channel creation.
 pub(super) struct Record<Q> {
     pub(super) queue: Q,
-    charge: Charge,
+    charge: Option<Charge>,
     work: Option<Work>,
 }
 
@@ -68,7 +40,7 @@ impl<Q> Record<Q> {
             backing,
             Self {
                 queue,
-                charge,
+                charge: Some(charge),
                 work: None,
             },
         ))
@@ -78,19 +50,22 @@ impl<Q> Record<Q> {
         arena.give_back(self.deallocate());
     }
 
-    #[expect(
-        clippy::boxed_local,
-        reason = "the allocation must be freed before refund"
-    )]
-    fn deallocate(self: Box<Self>) -> Charge {
-        let Self {
-            queue,
-            charge,
-            work,
-        } = *self;
-        assert!(work.is_none(), "a freed queue still owns detached work");
-        drop(queue);
+    fn deallocate(mut self: Box<Self>) -> Charge {
+        let charge = self
+            .charge
+            .take()
+            .unwrap_or_else(|| panic!("queue backing already refunded"));
+        drop(self);
         charge
+    }
+}
+
+impl<Q> Drop for Record<Q> {
+    fn drop(&mut self) {
+        assert!(
+            self.work.is_none(),
+            "a queue was dropped with detached work"
+        );
     }
 }
 
@@ -157,10 +132,10 @@ impl NativeQueue {
             .flat_map(|record| record.queue.slots.iter().flatten())
     }
 
-    pub(super) fn take(&mut self, context: ReleaseContext) -> Option<DetachedQueue> {
+    pub(super) fn take(&mut self, completion: Option<ObjectId>) -> Option<DetachedQueue> {
         self.0
             .take()
-            .map(|record| DetachedQueue::new(Backing::Native(record), context))
+            .map(|record| DetachedQueue::new(Backing::Native(record), completion))
     }
 
     pub(super) fn discard(self, arena: &mut ObjectArena) {
@@ -212,6 +187,7 @@ impl NativeMessages {
 
 /// A queue that no longer belongs to the arena entry that created it.
 /// Both variants own their backing, payer token, and remaining references.
+#[must_use = "detached work must be drained and refunded"]
 pub(crate) struct DetachedQueue(Backing);
 
 enum Backing {
@@ -220,14 +196,14 @@ enum Backing {
 }
 
 impl DetachedQueue {
-    pub(super) fn legacy(record: Box<Record<MessageQueue>>, context: ReleaseContext) -> Self {
-        Self::new(Backing::Legacy(record), context)
+    pub(super) fn legacy(record: Box<Record<MessageQueue>>, completion: Option<ObjectId>) -> Self {
+        Self::new(Backing::Legacy(record), completion)
     }
 
-    fn new(backing: Backing, context: ReleaseContext) -> Self {
+    fn new(backing: Backing, completion: Option<ObjectId>) -> Self {
         let mut queue = Self(backing);
         *queue.work() = Some(Work {
-            context,
+            completion,
             next: None,
         });
         queue
@@ -243,7 +219,7 @@ impl DetachedQueue {
         let work = self
             .work()
             .as_mut()
-            .unwrap_or_else(|| panic!("the detached queue needs an owner"));
+            .unwrap_or_else(|| panic!("the queue has no detached work"));
         debug_assert!(work.next.is_none(), "linking a queue twice");
         work.next = next;
     }
@@ -255,13 +231,12 @@ impl DetachedQueue {
         }
     }
 
-    pub(crate) fn pop(&mut self, driver: ReleaseContext) -> Option<(HandleRef, Option<ObjectId>)> {
-        let context = self
+    pub(crate) fn pop(&mut self) -> Option<(HandleRef, Option<ObjectId>)> {
+        let completion = self
             .work()
             .as_ref()
-            .unwrap_or_else(|| panic!("the detached queue needs an owner"))
-            .context;
-        debug_assert_eq!(context, driver);
+            .unwrap_or_else(|| panic!("the queue has no detached work"))
+            .completion;
         let reference = match &mut self.0 {
             Backing::Native(record) => record.queue.pop_reference(),
             Backing::Legacy(record) => record
@@ -269,10 +244,15 @@ impl DetachedQueue {
                 .pop_back_handle()
                 .map(|entry| entry.queued_reference()),
         }?;
-        Some((reference, context.completion))
+        Some((reference, completion))
     }
 
     pub(crate) fn free(mut self) -> Option<Self> {
+        let empty = match &self.0 {
+            Backing::Native(record) => record.queue.len == 0,
+            Backing::Legacy(record) => record.queue.is_empty(),
+        };
+        assert!(empty, "a freed queue still contains messages");
         let next = self.work().take().and_then(|work| work.next);
         let charge = match self.0 {
             Backing::Native(record) => record.deallocate(),

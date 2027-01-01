@@ -399,6 +399,7 @@ fn mark_carried(arena: &mut ObjectArena, destination: ObjectId, carried: &[Trans
     }
 }
 
+#[must_use = "the send effects must release any detached queues and references"]
 pub(super) struct SendEffects {
     queues: [Option<DetachedQueue>; MESSAGE_HANDLES],
     discarded: [Option<HandleRef>; MESSAGE_HANDLES],

@@ -313,6 +313,10 @@ fn step(disk: Disk) -> bool {
 }
 
 fn closed_set() -> bool {
+    if !wait_set::has_work() {
+        return false;
+    }
+
     let Some(remains) = with_objects(|arena, _| wait_set::step(arena)) else {
         return false;
     };
@@ -323,6 +327,10 @@ fn closed_set() -> bool {
 }
 
 fn closed_port() -> bool {
+    if !fault_port::has_work() {
+        return false;
+    }
+
     let Some((released, diagnostic)) = with_objects(|arena, _| fault_port::step(arena)) else {
         return false;
     };
@@ -334,10 +342,14 @@ fn closed_port() -> bool {
 }
 
 fn stopped_thread() -> bool {
-    with_objects(|arena, _| reap_thread(arena))
+    scheduler::has_stopped_thread() && with_objects(|arena, _| reap_thread(arena))
 }
 
 fn ended_process(disk: Disk) -> bool {
+    if !PENDING.pending() {
+        return false;
+    }
+
     let Some((id, part)) = with_objects(|arena, _| tear_down(arena, disk)) else {
         return false;
     };

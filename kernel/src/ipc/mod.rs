@@ -43,7 +43,7 @@ pub(crate) mod calls;
 mod queue;
 
 use queue::Record as QueueRecord;
-pub(crate) use queue::{DetachedQueue, NativeQueue, ReleaseContext};
+pub(crate) use queue::{DetachedQueue, NativeQueue};
 
 /// A handle carried in a message: the object, and the kind and rights the
 /// receiver's handle will have.
@@ -159,6 +159,7 @@ impl Drop for Payload {
 }
 
 #[cfg(any(
+    feature = "test-jobs-root",
     feature = "test-msg",
     feature = "test-msg-negative",
     feature = "test-msg-call",
@@ -639,7 +640,7 @@ fn take_unread(
 
     // Replies that wait for their delivery still count as held here.
     let carried = end.queue.iter().map(NativeMessage::endpoints).sum();
-    let detached = end.queue.take(ReleaseContext::current(completion));
+    let detached = end.queue.take(completion);
     endpoint.remove_holds(carried);
     detached
 }
@@ -716,7 +717,10 @@ fn open_with_rights(
 }
 
 /// Wakes waiters on the removed endpoint and its peer, then returns its queue.
-pub(crate) fn finalize(mut endpoint: Endpoint, context: ReleaseContext) -> Option<DetachedQueue> {
+pub(crate) fn finalize(
+    mut endpoint: Endpoint,
+    completion: Option<ObjectId>,
+) -> Option<DetachedQueue> {
     objects::with_objects(|arena, _| {
         for interest in [
             Interest::Message,
@@ -731,8 +735,8 @@ pub(crate) fn finalize(mut endpoint: Endpoint, context: ReleaseContext) -> Optio
         changed(arena, endpoint.peer, all);
     });
     match endpoint.messages {
-        Messages::Legacy(queue) => Some(DetachedQueue::legacy(queue, context)),
-        Messages::Native(mut end) => end.queue.take(context),
+        Messages::Legacy(queue) => Some(DetachedQueue::legacy(queue, completion)),
+        Messages::Native(mut end) => end.queue.take(completion),
     }
 }
 

@@ -4,7 +4,7 @@
 
 Complete for the detached queue representation and idle reaper readiness.
 Queue backing retains its root charge after the arena releases the slot.
-The record carries the current driver and any process teardown dependency.
+The record carries any process teardown dependency.
 The release driver closes one carried reference per objects hold in
 depth-first order. Native payload buffers are returned before their
 carried references close. The change adds no dependency.
@@ -38,6 +38,19 @@ the full-queue fixture changed from 1,456 to 1,515 ticks. The
 The driver still drains detached chains synchronously. Handoff from a
 marked thread, independent progress while a release waits for disk,
 and a recount of every published in-flight record are unstarted.
+
+After heap growth integration, queue detachment uses no scheduler lookup.
+A detached record carries the teardown dependency and rejects a drop
+while work remains. Each reaper queue checks its own hint before taking
+its lock. The native queue test covers wraparound and an empty-handle
+payload. The idle test checks for lock attempts and the hint on a second
+closed set.
+
+- `/bin/bash tools/test-serial.sh limits jobs-root smp-holds smp-ipc last-close msg msg-call tickets-stop waitset delegate-end stop` passed 11 debug cases across 12 boots.
+- The same cases with `--release` passed 11 cases across 12 boots.
+- `/bin/bash tools/ci.sh checks` passed again.
+- The matched 32-byte probe on the joined base and this follow-up measured
+  20,275 and 20,336 median virtual ticks.
 
 ## M45 step 8. Kernel heap growth and reserve
 

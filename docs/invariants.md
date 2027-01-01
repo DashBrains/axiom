@@ -1022,8 +1022,9 @@ and `handles` QEMU cases check these rules.
   - a memory object frees its frames;
   - an open-file description or directory takes the disk turn and unpins its node (V3);
   - a destroyed legacy endpoint releases the handles in its queue.
-    Losing a new endpoint's reader detaches its queue for release,
-    even if other handles keep the endpoint alive (X2). A detached queue
+    Losing a new endpoint's reader detaches a nonempty queue for release,
+    even if other handles keep the endpoint alive (X2). An empty queue stays
+    until the endpoint's last reference goes. A detached queue
     keeps its own backing and charge past release or reuse of the arena
     slot. Each hold releases at most one carried reference (ADR 0070).
 
@@ -1952,7 +1953,7 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     at the newest message and last handle and drains a child queue before
     returning to the parent. So 31 of the first queue can wait beside 32 of a
     second one. The `smp-holds` case reaches this bound. The record carries the
-    driver, payer and teardown completion. Process, address-space and device
+    payer and any teardown completion. Process, address-space and device
     teardown remain with their respective owners (O7, D11, ADR 0070).
   - A `channel_call` that ends without delivery gives back nine references at
     most: its endpoint and the eight handles of a reply. A send that discards a

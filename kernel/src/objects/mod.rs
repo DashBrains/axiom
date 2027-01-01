@@ -28,7 +28,7 @@ use crate::arch::user::UserEntry;
 use crate::console::{self, InputClaim};
 use crate::filesystem;
 use crate::ipc::calls::Call;
-use crate::ipc::{self, DetachedQueue, Endpoint, ReleaseContext};
+use crate::ipc::{self, DetachedQueue, Endpoint};
 use crate::memory::Pages;
 use crate::process::{self, UserReturn};
 use crate::scheduler::{ThreadEnd, ThreadSet};
@@ -1350,7 +1350,7 @@ pub(crate) fn release_handle(reference: HandleRef) -> Option<Ending> {
 /// One reference is released in each hold. The queue records retain the rest.
 #[inline(never)]
 fn release_all((object, queue): (Option<Object>, Option<DetachedQueue>), ending: Option<ObjectId>) {
-    let mut pending = Releases::new(ReleaseContext::current(ending));
+    let mut pending = Releases::new(ending);
     pending.add(object, queue);
 
     #[cfg(feature = "test-smp-holds")]
@@ -1367,23 +1367,23 @@ fn release_all((object, queue): (Option<Object>, Option<DetachedQueue>), ending:
 
 struct Releases {
     current: Option<DetachedQueue>,
-    context: ReleaseContext,
+    completion: Option<ObjectId>,
     #[cfg(feature = "test-smp-holds")]
     waiting: usize,
 }
 
 impl Releases {
-    const fn new(context: ReleaseContext) -> Self {
+    const fn new(completion: Option<ObjectId>) -> Self {
         Self {
             current: None,
-            context,
+            completion,
             #[cfg(feature = "test-smp-holds")]
             waiting: 0,
         }
     }
 
     fn add(&mut self, object: Option<Object>, queue: Option<DetachedQueue>) {
-        let final_queue = object.and_then(|object| finalize(object, self.context));
+        let final_queue = object.and_then(|object| finalize(object, self.completion));
         assert!(
             final_queue.is_none() || queue.is_none(),
             "one endpoint cannot own two release queues"
@@ -1405,7 +1405,7 @@ impl Releases {
         while let Some(queue) = &mut self.current {
             #[cfg(feature = "test-jobs-root")]
             crate::tests::jobs_root::before_queue_release(queue);
-            if let Some(next) = queue.pop(self.context) {
+            if let Some(next) = queue.pop() {
                 #[cfg(feature = "test-smp-holds")]
                 {
                     self.waiting -= 1;
@@ -1439,7 +1439,7 @@ fn close_file(file: &vfs::OpenFile) {
 
 /// Destroys an object that just lost its last reference, outside the lock.
 /// Returns any queue backing that still holds references.
-fn finalize(object: Object, context: ReleaseContext) -> Option<DetachedQueue> {
+fn finalize(object: Object, completion: Option<ObjectId>) -> Option<DetachedQueue> {
     match object {
         Object::Process(_) => panic!("a process was destroyed outside the reaper"),
         Object::WaitSet(_) => panic!("a wait set was destroyed before its entries (W2)"),
@@ -1454,7 +1454,7 @@ fn finalize(object: Object, context: ReleaseContext) -> Option<DetachedQueue> {
         Object::Directory(node) => filesystem::close(node),
         // The handles in undelivered messages go with it; the peer learns
         // it is gone.
-        Object::Channel(endpoint) => return ipc::finalize(endpoint, context),
+        Object::Channel(endpoint) => return ipc::finalize(endpoint, completion),
         // A thread without references has stopped, so its slot is free. A device
         // without references has left the registry, or is stuck there.
         Object::Thread(mut thread) => {

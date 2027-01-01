@@ -12,13 +12,15 @@ slots in the record allocation. Returning an arena slot does not refund the
 queue. Its charge ends when the heap can reuse the queue backing.
 
 The close or reaper step that takes a queue drives its release. Each linked
-record names the driver and carries the teardown process, when present, for
-last-close dependencies. The driver gives back the native payload buffers
+record carries the teardown process, when present, for last-close dependencies.
+The synchronous driver keeps the chain locally. Detaching work needs no
+scheduler lookup. The queue must be empty when the driver frees it. The driver gives back the native payload buffers
 first. It then takes references from the newest message and from the last
 handle of that message. Each reference is released in its own objects hold.
 A queue detached by that release goes ahead of the remaining references.
 This preserves the order of the previous stack array without copying the
-references out of the queues.
+references out of the queues. When a native reader closes with an empty
+queue, the endpoint retains that backing until its last reference goes.
 
 The queue planner continues to enforce X5. The largest pending chain has
 31 references in the parent queue and 32 in the child queue. A send can
@@ -39,8 +41,8 @@ publication the producer uses the idle-mask fence before checking whether
 the boot CPU needs a nudge. The boot CPU sets its idle bit and fences before
 looking again. Either that look sees the work or the producer sees the idle
 bit and sends the nudge. Device deadlines use their existing publication.
-The reaper skips its object and scheduler holds when all reaper queues are
-empty. The boot CPU still checks for runnable threads in its scheduler turn.
+The reaper checks each queue's hint before taking the lock for that queue.
+An idle turn takes no object or scheduler lock. The boot CPU still checks for runnable threads in its scheduler turn.
 
 ## Alternatives and costs
 
@@ -58,9 +60,10 @@ scheduler's lowest-slot-first reaping order.
 ## Evidence and remaining work
 
 `smp-holds` exercises the largest pending chain. `jobs-root` recounts
-both queue records at a controlled point between releases. `smp-ipc`
-exercises a remote publication after the boot CPU's last idle look and two
-remote stopped slots before one is reaped.
+legacy and native chain records at controlled points between releases.
+The native fixture wraps the ring and releases a payload with no handles.
+`smp-ipc` checks idle turns, the hint after one of two closed sets is reaped,
+and remote publication of stopped slots.
 
 The driver still drains its chain synchronously. Publishing all in-flight
 records for an independent recount, handing a marked driver's remaining

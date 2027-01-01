@@ -788,7 +788,7 @@ a queue, so its endpoints were never counted.
 
 The count of the other side, how many endpoints a queue holds, falls when the queue is detached,
 because nothing can be added to that queue any more. The detached queue carries its own
-work link, payer and teardown completion. The driver takes references in depth-first order
+work link, payer and any teardown completion. The driver takes references in depth-first order
 from the original backing. See [ADR 0070](0070-detached-channel-queues.md).
 
 ## File calls
