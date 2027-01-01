@@ -1265,13 +1265,15 @@ accelerator (`accel=tcg` or `accel=kvm`), and x86-64 runs report the CPU count
 (plus `cpu_thread=multi` under TCG). `AXIOM_CPUS=1 tools/test-serial.sh boot sched threads` covers a
 single CPU. The debug and release CI jobs run it in their last shards.
 
-Both CI profiles keep three shards, with a budget of 15 minutes for each shard.
+The debug cases run in three shards on GitHub and the release cases in five, with a
+budget of 15 minutes for each shard. The release cases had three until the release
+profile got one codegen unit, which makes each of its kernel builds longer.
 The runner assigns the longest estimated case to the shard with the lowest
 total. Each shard runs its cases in table order and keeps all boots of a case
 together. The Ubuntu 24.04 jobs use four host vCPUs and multithreaded TCG.
 The DHCP renewal and TCP retransmission checks retain their timing.
 
-The local QEMU 11.1.2 runs passed both profiles. The wall times include
+The local QEMU 11.1.2 runs passed both profiles in three shards each. The wall times include
 32 x86-64 cases and one ARM64 case in each shard.
 
 | Shard | Debug | Release |

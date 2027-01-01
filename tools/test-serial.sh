@@ -437,7 +437,7 @@ case_seconds() {
 
 # Assign the longest cases first to the part with the lowest total, then
 # run each part in table order. Every boot of a case stays in the same part.
-select_ci_shard() {
+select_shard() {
     local part index name weight sorted lightest
     local -a weights totals assignment
     for index in "${!all_cases[@]}"; do
@@ -450,10 +450,12 @@ select_ci_shard() {
         done | LC_ALL=C sort -k1,1nr -k2,2n
     )"
 
-    totals=(0 0 0)
+    for ((part = 0; part < shard_total; part++)); do
+        totals[part]=0
+    done
     while read -r weight index; do
         lightest=0
-        for part in 1 2; do
+        for ((part = 1; part < shard_total; part++)); do
             if ((totals[part] < totals[lightest])); then
                 lightest="$part"
             fi
@@ -470,12 +472,10 @@ select_ci_shard() {
 }
 
 if ((shard_set)); then
-    if ((shard_total == 3)); then
-        select_ci_shard
-    else
-        for ((shard_i = shard_index - 1; shard_i < ${#all_cases[@]}; shard_i += shard_total)); do
-            cases+=("${all_cases[$shard_i]}")
-        done
+    select_shard
+    if ((${#cases[@]} == 0)); then
+        echo "PASS: shard $shard (0 of ${#all_cases[@]} case(s))"
+        exit 0
     fi
 elif ((${#cases[@]} == 0)); then
     cases=("${all_cases[@]}")
