@@ -12,10 +12,8 @@ pub(super) fn locks(c: &mut Checks) {
     let mut program = JobProgram::start("threadtest", b"");
     // These counters count calls only. The job channel orders the samples.
     let before = ATOMIC_CALLS.load(Ordering::Relaxed);
-    c.check("the uncontended mutex protects access").equals(
-        program.ask_without_interrupt("uncontended"),
-        Ok(String::from("ok")),
-    );
+    c.check("the uncontended mutex protects access")
+        .equals(program.ask_cpu_work("uncontended"), Ok(String::from("ok")));
     c.check("the uncontended mutex makes no atomic syscall")
         .equals(ATOMIC_CALLS.load(Ordering::Relaxed), before);
 
@@ -28,11 +26,10 @@ pub(super) fn locks(c: &mut Checks) {
         "four workers add under the mutex",
     );
     c.check("500 items pass through a condition variable")
-        .equals(
-            program.ask_without_interrupt("condition"),
-            Ok(String::from("ok")),
-        );
-    condition_deadline(c, &mut program);
+        .equals(program.ask_cpu_work("condition"), Ok(String::from("ok")));
+    if !crate::tests::four_cpu_wait_boot() {
+        condition_deadline(c, &mut program);
+    }
     gated(
         c,
         &mut program,
@@ -57,7 +54,7 @@ pub(super) fn locks(c: &mut Checks) {
     clippy::too_many_arguments,
     reason = "one test gate and its two check labels"
 )]
-fn gated(
+pub(super) fn gated(
     c: &mut Checks,
     program: &mut JobProgram,
     job: &str,
@@ -68,12 +65,12 @@ fn gated(
     // Earlier parks, such as a worker waiting for the heap lock during
     // spawn, do not count once those threads can run again.
     c.check(parked).equals(
-        program.ask_without_interrupt(job) == Ok(String::from("ready"))
+        program.ask_cpu_work(job) == Ok(String::from("ready"))
             && turns_until(|| program.word_waiters() == parks),
         true,
     );
     c.check(ended)
-        .equals(program.ask_without_interrupt("g"), Ok(String::from("ok")));
+        .equals(program.ask_cpu_work("g"), Ok(String::from("ok")));
 }
 
 fn condition_deadline(c: &mut Checks, program: &mut JobProgram) {
@@ -97,7 +94,7 @@ fn condition_deadline(c: &mut Checks, program: &mut JobProgram) {
     });
     c.check("the wait times out and reacquires the mutex")
         .equals(
-            program.reply_without_interrupt("condition deadline"),
+            program.reply_cpu_work("condition deadline"),
             Ok(String::from("ok")),
         );
 }
@@ -108,10 +105,10 @@ pub(super) fn detached(c: &mut Checks) {
     let ok = || Ok(String::from("ok"));
 
     c.check("eight detached threads warm the stack and heap mappings")
-        .equals(program.ask_without_interrupt("detached warm"), ok());
+        .equals(program.ask_cpu_work("detached warm"), ok());
     let baseline = counts_without_spare(own_pages);
     c.check("200 detached threads release their ranges and handles")
-        .equals(program.ask_without_interrupt("detached many"), ok());
+        .equals(program.ask_cpu_work("detached many"), ok());
     c.check("the live program returns to its warmed resource counts")
         .equals(counts_without_spare(own_pages), baseline);
 
@@ -143,8 +140,7 @@ pub(super) fn detached(c: &mut Checks) {
             "detach early",
         ),
     ] {
-        c.check(name)
-            .equals(program.ask_without_interrupt(job), ok());
+        c.check(name).equals(program.ask_cpu_work(job), ok());
     }
     c.check("the program with detached threads ends")
         .equals(program.end(), UserReturn::Exited(0));

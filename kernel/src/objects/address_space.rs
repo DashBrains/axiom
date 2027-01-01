@@ -601,6 +601,7 @@ impl Change {
         #[cfg(any(
             feature = "test-delegate-end",
             feature = "test-delegate-negative",
+            feature = "test-threads",
             feature = "test-tickets-negative"
         ))]
         crate::tests::hooks::pause_mapping(crate::tests::hooks::MappingPause::BeforeFinish);
@@ -646,6 +647,19 @@ impl Change {
                 removed_on |= 1 << cpu.get();
             }
             if self.next_part().is_some() {
+                #[cfg(any(feature = "test-delegate-end", feature = "test-threads"))]
+                {
+                    use crate::tests::hooks::{MappingPause, pause_mapping};
+
+                    let point = if matches!(self.kind, ChangeKind::Protect { .. })
+                        && self.pass == Pass::Give
+                    {
+                        MappingPause::GivingAccess
+                    } else {
+                        MappingPause::BetweenGroups
+                    };
+                    pause_mapping(point);
+                }
                 pause();
             }
         };

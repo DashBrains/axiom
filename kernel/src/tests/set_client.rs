@@ -9,7 +9,9 @@ use abi::wait_set::{SetEntry, SetEvent};
 use abi::{AxiomError, Handle, syscall};
 use alloc::vec::Vec;
 
-use crate::scheduler::{self, Block, ThreadState};
+#[cfg(feature = "test-timers")]
+use crate::scheduler::ThreadState;
+use crate::scheduler::{self, Block};
 use crate::tests::hooks::{turns_until, waits_in};
 use crate::tests::mem_client::PAGE;
 #[cfg(any(feature = "test-timers", feature = "test-waitset"))]
@@ -156,11 +158,17 @@ impl Waiter {
         deadline
     }
 
-    /// Whether it still waits, after every thread had its turns.
+    /// Whether it parks again after taking any wake and checking its set.
     pub(super) fn rests(&self) -> bool {
         some_turns();
-        let state = scheduler::state(self.thread.slot);
-        !self.thread.is_done() && matches!(state, ThreadState::Blocked(block) if is_set(block))
+        let mut parked = false;
+        turns_until(|| {
+            if self.thread.is_done() {
+                return true;
+            }
+            parked = scheduler::is_parked_on_set(self.thread.slot);
+            parked
+        }) && parked
     }
 
     /// What the wait returns. The reaper gets no turn.

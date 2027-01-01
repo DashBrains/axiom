@@ -201,7 +201,6 @@ fn do_work(found: Found) {
 
 /// One turn of the user threads and the reaper, without a halt. Returns `false` if they
 /// have nothing to do.
-#[cfg(any(feature = "test-futex", feature = "test-smp-ipc"))]
 pub(crate) fn run_ready() -> bool {
     arch::disable_interrupts();
     let Some(work) = other_work() else {
@@ -213,7 +212,11 @@ pub(crate) fn run_ready() -> bool {
 }
 
 /// The idle CPUs.
-#[cfg(any(feature = "test-smp-ipc", feature = "test-serial-input"))]
+#[cfg(any(
+    feature = "test-smp",
+    feature = "test-smp-ipc",
+    feature = "test-serial-input"
+))]
 pub(crate) fn idle_mask() -> &'static IdleMask {
     &IDLE
 }

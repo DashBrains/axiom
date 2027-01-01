@@ -35,8 +35,8 @@ use crate::scheduler::{self, Block, ThreadEnd, ThreadState, clock};
 use crate::tests::checks::Checks;
 use crate::tests::deadlines::{FAR, TimedCall, deadline_in};
 use crate::tests::hooks::{
-    has_stopped, hold_changes, registrations, release_changes, resources, settles, turns_until,
-    waits_in, warm_up,
+    MappingPause, has_stopped, hold_mapping_at, mapping_is_held, registrations, resources, settles,
+    turns_until, waits_in, warm_up,
 };
 use crate::tests::mem_client::{ALL, Client, FREE, PAGE, read_write};
 use crate::tests::msg::{self, pair};
@@ -445,10 +445,12 @@ fn slow_ends(c: &mut Checks) {
             ..read_write(object, size)
         });
         let first = p.proxy.slot();
-        hold_changes();
+        hold_mapping_at(Some((sibling.slot, MappingPause::BetweenGroups)));
         sibling.post(map, args);
-        let space = p.hooks();
-        assert!(turns_until(|| space.is_changing(FREE)), "a map has begun");
+        assert!(
+            turns_until(mapping_is_held),
+            "the map reached its first pause"
+        );
 
         p.proxy.post(number, [3, 0, 0, 0, 0]);
         let stops = settles(|| scheduler::state(first) == ThreadState::Free);
@@ -459,7 +461,7 @@ fn slow_ends(c: &mut Checks) {
             (stops, is_running(&p.proxy), has_stopped(sibling.slot)),
             (true, true, false),
         );
-        release_changes();
+        hold_mapping_at(None);
         if goes_on {
             c.check("the thread that is left finishes its call")
                 .equals(sibling.finish(), Ok(FREE));
@@ -607,8 +609,7 @@ fn waits_for_threads(c: &mut Checks) {
     let ThreadState::Blocked(Block::PageUntil(deadline)) = scheduler::state(slot) else {
         panic!("the wait has a deadline");
     };
-    clock::advance_to(deadline);
-    space.change(PAGE_3, PageChange::Arrive);
+    space.arrive_at_deadline(PAGE_3, deadline);
     c.check("nor does a deadline take the end of a stopped thread away")
         .equals((p.finish(), end_at(&p, PAGE_3)), (Ok(0), end));
 }
@@ -767,10 +768,12 @@ fn settled_processes(c: &mut Checks) {
         msg::wait_args(process, SETTLED, FOREVER),
     );
     assert!(waits_in(p.slot(), waits_for_process), "object_wait waits");
-    hold_changes();
+    hold_mapping_at(Some((slow.slot, MappingPause::BetweenGroups)));
     slow.post(map, args);
-    let space = target.hooks();
-    assert!(turns_until(|| space.is_changing(FREE)), "a map has begun");
+    assert!(
+        turns_until(mapping_is_held),
+        "the map reached its first pause"
+    );
     let first = target.proxy.slot();
     target.proxy.post(syscall::EXIT, [3, 0, 0, 0, 0]);
     let stops = settles(|| scheduler::state(first) == ThreadState::Free);
@@ -780,7 +783,7 @@ fn settled_processes(c: &mut Checks) {
             (stops, beside, p.is_done()),
             (true, Err(AxiomError::TimedOut), false),
         );
-    release_changes();
+    hold_mapping_at(None);
     assert!(settles(|| p.is_done()), "it wakes");
     c.check("and is after that")
         .equals(p.finish(), msg::holds(SETTLED));

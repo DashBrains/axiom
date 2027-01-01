@@ -81,6 +81,8 @@ pub(super) fn choose(leave: Leave) -> Option<Switch> {
                 return None;
             }
             slot.state = ThreadState::Blocked(block);
+            #[cfg(feature = "test-shm")]
+            crate::tests::shm::record_park(from);
             Old::Leaves
         }
         Leave::Stops => {

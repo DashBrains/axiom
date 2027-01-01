@@ -311,6 +311,8 @@ fn send_round(
                 label,
                 transfers: transfers.entries,
             });
+            #[cfg(feature = "test-smp-holds")]
+            crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Reply);
             calls::wake(round.arena, thread);
         }
         (Some(ReplyRoute::Discard { id, thread }), None) => {

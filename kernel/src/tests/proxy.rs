@@ -761,7 +761,7 @@ impl Proxy {
         self.call(syscall::SEND, args).map(|_| ())
     }
 
-    fn send_args(
+    pub(super) fn send_args(
         &mut self,
         endpoint: Handle,
         (bytes, grants): (&[u8], &[(Handle, Rights)]),

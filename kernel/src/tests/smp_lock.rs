@@ -218,6 +218,11 @@ static IS_ARMED: AtomicBool = AtomicBool::new(false);
 /// Called at the end of every interrupt handler that returns, after it has
 /// acknowledged the interrupt.
 pub(crate) fn in_handler(vector: u8) {
+    // The fixture arms the handler and takes the console lock on the boot CPU.
+    if arch::cpu_index() != CpuIndex::BOOT {
+        return;
+    }
+
     #[cfg(debug_assertions)]
     if let Some(seen) = SEEN.get(usize::from(vector)) {
         let state = if crate::synchronization::is_in_handler() {

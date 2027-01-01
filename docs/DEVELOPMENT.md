@@ -110,6 +110,8 @@ succeed:
   failure criteria and a host timeout.
 - `tools/ci.sh qemu-release [N/M]` runs the same cases against release
   builds, or shard `N` of `M`. `tools/ci.sh all` leaves it out.
+  Both profiles also run `boot sched threads` with one CPU in an
+  unsharded run or in the last shard.
 
 Also run `tools/ci.sh qemu-release` and repeat `tools/ci.sh all` in an
 Ubuntu 24.04 container with the CI packages `qemu-system-x86`, `ovmf`,
@@ -140,10 +142,12 @@ The network cases use UDP ports
 to that port and the next one for parallel runs. `tools/qemu-env.sh` reads it
 for both the test runner and `tools/run-qemu.sh --net`. Use separate checkouts
 for simultaneous runs. Images, logs, and FIFOs use fixed paths within each
-checkout. Pass `--shard N/M` to `tools/test-serial.sh` (with `1 <= N <= M`) to
-run every `M`-th case of the full list starting at the `N`-th in table order. It
-works with `--release` and `--arch`, cannot be combined with named cases, and
-prints how many of all cases ran on the last line.
+checkout. Pass `--shard N/M` to `tools/test-serial.sh` (with `1 <= N <= M`).
+The three CI shards assign the longest cases first to the shard with the
+lowest estimated time. Cases run in table order within each shard. Other
+shard counts select every `M`-th case starting at the `N`-th. Use this
+option with `--release` or `--arch`. The runner accepts either a shard or
+named cases and reports the number of cases in the shard.
 
 ### Linux reference commands
 
@@ -175,7 +179,7 @@ answers, an external end before address-space settlement, and ledger
 drift. The VM case exercises reserve, map, unmap-to-reservation,
 protection and ticket copies. A
 second source-built probe verifies that an `ARCH_SET_FS` result reaches
-the hardware FS base. The case runs on one CPU by default.
+the hardware FS base. The case uses the runner's requested CPU count.
 
 Run `tools/test-serial.sh linux-applets linux-startup linux-io` for the
 applet, startup and I/O comparisons. Each suite uses a private read-only
@@ -447,7 +451,9 @@ The hook must not take a lock or allocate, so make everything before it is armed
 read which sources its park watches. A message that is lost leaves the thread parked, and the case fails when its
 turns run out. A check that needs the disk itself waits until the disk has finished, and gives up after a time that
 fails the case. `devicetest` with one memory object takes `set` behind the number of the disk. It pins its page as in `udev-blk`, and then waits for a channel, a timer, its disk, and the
-interrupt in one set.
+interrupt in one set. The first boot uses one CPU for the ordered fixture.
+The second boot runs `devicetest` with four CPUs and checks device, vector,
+and resource cleanup again.
 
 `udev-restart` starts the kernel shell beside a program that drives a disk, and the runner
 types `reboot`. A hook in `arch::reboot` prints whether bus mastering is on directly before the
@@ -1060,13 +1066,17 @@ These notes cover the implementation through 0.8.0. The
   different MXCSR mask, then starts another CPU, and checks `Settings` comparisons including
   `IA32_STAR` and `IA32_FMASK`. A second boot panics while a CPU is still
   in the startup page. `cpu-start-no-frame` makes the allocator decline the low page.
-- The x86-64 harness uses one TCG thread per virtual CPU. `AXIOM_CPUS` overrides the
-  default of one for cases without a fixed topology. The interactive
-  `tools/run-qemu.sh` defaults to four x86-64 CPUs.
+- The x86-64 harness uses one TCG thread per virtual CPU and defaults to four virtual CPUs.
+  `AXIOM_CPUS` overrides the count for cases without a fixed topology. A short
+  one-CPU regression run is `AXIOM_CPUS=1 tools/test-serial.sh boot sched threads`.
+  The interactive `tools/run-qemu.sh` also defaults to four x86-64 CPUs.
 - `smp` boots four CPUs. It checks per-CPU ring-3 execution and the return of the
   startup frames. It checks 100 local ticks without a switch on a lone CPU and
   forces a thread to migrate between two secondary CPUs across 32 sleeps.
-  Ring 3 checks its vector state and thread pointer. The last test masks a
+  Ring 3 checks its vector state and thread pointer. Six threads without fixed
+  placement finish their sleeps while the boot CPU stays in the test. An idle
+  secondary wakes the executor every round while the test checks that a boot
+  CPU user thread runs and the reaper collects a stopped thread. The last test masks a
   secondary timer and uses a nudge to stop its spinning program.
 - The first `smp-ipc` boot has one CPU. `at` in `kernel/src/tests/smp_ipc.rs` is called at each point of a switch
   and of the idle steps, and a check plans what happens at one of them. A nudge of this CPU becomes a
@@ -1076,12 +1086,20 @@ These notes cover the implementation through 0.8.0. The
   The second boot runs messages and calls between secondary CPUs with the
   participating timers masked. It holds a receiver on its old stack while a
   message arrives and holds a stopped thread until the kernel thread goes idle.
-- `smp-holds` has one CPU too. `at` in `kernel/src/tests/smp_holds.rs` is called before a hold of a call
+  It also publishes two input bytes and delivers one interrupt. Both readers
+  run on secondary CPUs before a timer interrupt can arrive.
+- `smp-stress` runs four processes without fixed placement on four CPUs with
+  QEMU's `-cpu max`. In each seeded round, a thread from each process records its
+  CPU's task register and waits at a shared barrier until all four threads arrive.
+  The case checks that more than one CPU ran them. It also checks each memory
+  handle sent around the ring, every shared-file append, and the final resource
+  counts. Its default QEMU timeout is 30 seconds.
+- In `smp-holds`, `at` in `kernel/src/tests/smp_holds.rs` is called before a hold of a call
   that has no rounds, before a release, before a `write` prints, and before a reader takes a byte. A check
   plans one action for one thread at one of these points, after a number of times there. If a call gets one
   more hold before that point, the number in the check changes with it. Write a new hold on the caller's
   handle table with `with_own_handles`, which refuses a marked thread, and never use it to clean up.
-- The first seven `smp-unmap` boots have one CPU. Hooks do what another one
+- The first seven `smp-unmap` boots use the requested topology. Hooks do what another CPU
   would do: change a mapping between a fault and the first hold of its handler, set the accessed and the dirty
   bit between a load and a store of an entry, and write to a page after a chosen word of a copy. That write
   splits the copy in two. All other copies run as in a normal kernel. `watch_holds` notes the frames in use
@@ -1149,11 +1167,14 @@ These notes cover the implementation through 0.8.0. The
   `Waiter::rest` has the number of times the thread ran, which shows a wake for nothing.
   The runtime jobs count atomic syscall entries and look at the program's current
   word waiters in the scheduler. The kernel opens the mutex, Once, and condition
-  notification gates after the expected workers park. It freezes the test clock
+  notification gates after the expected workers park. It also waits for the
+  odd worker to park before starting the first turn. It freezes the test clock
   until the short condition deadline parks, then advances to that tick. The host
   fixture sends a notification from inside the mutex wake stub before unlock
   returns. The detached jobs use observation handles to check exact thread stops
-  and compare resource counts while the program is still live.
+  and compare resource counts while the program is still live. The second boot
+  runs the word-wait and lock jobs on four CPUs with the real clock, including a
+  shared wake through two mappings of one memory object.
 - `mem-program`, `thread-program`, `tls`, and a group of `futex`, of `waitset`, and of `timers` drive ordinary programs through
   `kernel/src/tests/job_program.rs`. The program does one job for each message and
   replies `ok` or what went wrong. `tests/kernel/threadtest` builds six programs, and
@@ -1167,7 +1188,8 @@ These notes cover the implementation through 0.8.0. The
   counts turns, because its limit in ticks never comes. `Waiter::parked_until` reads the tick until
   which a thread is parked, which shows a wrong deadline before it passes. A new wait can get a
   timer that a program has just added, so add several timers that are due before a thread waits. The
-  jobs of the program run while the clock does, and check nothing that depends on how fast.
+  jobs of the program run while the clock does. They also run in a second boot
+  with four CPUs.
 - `waitset`, `timers`, and `udev-set` share the calls in `kernel/src/tests/set_client.rs`.
 - `waitset` drives the calls through proxies in `kernel/src/tests/waitset/`. It counts the looks
   that a wait takes with a hook in `syscall/wait_set.rs`, so a scan of the whole set fails without

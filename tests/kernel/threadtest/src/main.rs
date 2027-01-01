@@ -68,7 +68,7 @@ fn run(start: &Start) -> u64 {
         b"left" => left(),
         b"itself" => itself(),
         b"running" => running(),
-        b"turns" => words::turns(),
+        b"turns" => words::turns(channel),
         b"everyone" => words::everyone(),
         b"scopes" => words::scopes(),
         b"conditions" => words::conditions(),
@@ -90,6 +90,17 @@ fn run(start: &Start) -> u64 {
         b"detach early" => detached::early(),
         _ => last_job(job, channel),
     })
+}
+
+/// Tells the kernel the workers are set up, and waits for its permission.
+fn gate(channel: Handle) -> Outcome {
+    step("ready", user_runtime::send(channel, b"ready", &[]))?;
+    let mut command = [0];
+    step(
+        "permission",
+        user_runtime::receive(channel, &mut command, &mut []),
+    )?;
+    expect("the command", command, *b"g")
 }
 
 /// Counts how often it is dropped, and owns heap memory.
