@@ -47,7 +47,6 @@ pub(crate) mod task;
 mod thread_set;
 
 use self::switch::Leave;
-pub(crate) use cpu::running_process;
 #[cfg(any(
     feature = "test-smp",
     feature = "test-smp-ipc",
@@ -350,7 +349,7 @@ static CONTEXTS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
 static SAVE_AREAS: [SaveArea; USER_THREADS] = [const { SaveArea::new() }; USER_THREADS];
 /// Scheduler slot and saved kernel and user context reserved with a user stack.
 pub(crate) const THREAD_SLOT_BYTES: usize = size_of::<Slot>()
-    + size_of::<CallerIdentity>()
+    + size_of::<Option<CallerIdentity>>()
     + size_of::<AtomicU64>()
     + size_of::<SaveArea>();
 

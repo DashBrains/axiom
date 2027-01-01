@@ -91,10 +91,11 @@ fn dispatch(number: u64, args: [u64; 6]) -> Result<u64, CallError> {
         number == syscall::ADDRESS_SPACE_SELF && crate::tests::smp::caller_entered();
     let process = caller.process;
     if number >= syscall::PROVISIONAL {
-        if !caller.version.has_provisional_calls() {
-            return Err(AxiomError::InvalidArgument.into());
-        }
-        let result = provisional(process, number, args);
+        let result = if caller.version.has_provisional_calls() {
+            provisional(process, number, args)
+        } else {
+            Err(AxiomError::InvalidArgument.into())
+        };
         #[cfg(feature = "test-smp")]
         if ended_during_entry {
             assert!(matches!(

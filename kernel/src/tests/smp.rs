@@ -356,10 +356,20 @@ fn caller_identity(checks: &mut Checks) {
 
     drop(old_cpu);
     drop(old);
-    let (_reused_cpu, reused, slot) = identity_probe(version::CURRENT, cpu(1));
+    let (reused_cpu, reused, slot) = identity_probe(version::CURRENT, cpu(1));
     assert_eq!(slot, old_slot, "the legacy caller's slot is reused");
     assert_eq!(reused.wait(), Ok(UserReturn::Exited(syscall::STATUS_OK)));
-    checks.pass("a reused slot publishes the next caller's ABI");
+    drop(reused_cpu);
+    drop(reused);
+    let (_old_cpu, old, slot) = identity_probe(version::LEGACY, cpu(2));
+    assert_eq!(slot, old_slot, "the current caller's slot is reused");
+    assert_eq!(
+        old.wait(),
+        Ok(UserReturn::Exited(u64::from(
+            AxiomError::InvalidArgument.code()
+        )))
+    );
+    checks.pass("a reused slot publishes the next caller's ABI on either CPU");
 }
 
 pub(super) fn run() {
