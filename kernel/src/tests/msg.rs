@@ -794,7 +794,7 @@ mod positive {
         }
 
         let ended = process::object_id(a.process()).expect("faulting process id");
-        crate::tests::hooks::arm(1, move || {
+        crate::tests::hooks::arm_for(b.slot(), 1, move || {
             objects::with_objects(|arena, _| {
                 let process = arena
                     .get(ended)
@@ -810,6 +810,12 @@ mod positive {
         a.write_after(user::WINDOW_END);
         a.post(syscall::TICKS, [0; 5]);
         page.change(DATA, crate::arch::paging::PageChange::Arrive);
+        // Wait without running the reaper so fault cleanup does not race the hook.
+        let deadline = clock::ticks() + 500;
+        while !b.is_done() {
+            assert!(clock::ticks() < deadline, "resumed receive did not finish");
+            scheduler::yield_now();
+        }
         c.check("resumed receive completes without running fault cleanup")
             .equals(b.finish(), Ok(0));
     }

@@ -261,6 +261,7 @@ fn closers_that_end(c: &mut Checks) {
 
 /// A third process closes the closer. Its `close` waits for both.
 fn chain(c: &mut Checks) {
+    hold_changes();
     let last = slow(4);
     let (mut middle, _) = Proxy::new(&[]);
     let (mut first, _) = Proxy::new(&[]);
@@ -275,6 +276,7 @@ fn chain(c: &mut Checks) {
         || scheduler::state(slot) == ThreadState::Blocked(Block::Process { deadline: FOREVER });
     assert!(turns_until(waits), "the close waits");
     drop(middle);
+    release_changes();
     let closed = close(&mut first, raw(to_middle));
     c.check("a close also waits for a process that the closed one had dropped")
         .equals((closed, ids.map(process::is_live)), (Ok(0), [false; 2]));

@@ -75,18 +75,20 @@ pub(crate) fn fixture([operation, first, second, ..]: [u64; 6]) -> Result<u64, A
             scheduler::place_test_thread(slot, cpu);
             Ok(0)
         }
-        3 if first == 1 || first == online => {
+        3 if (1..=online).contains(&first) => {
             ACTIVE_CPUS.store((1 << first) - 1, Ordering::Release);
             Ok(0)
         }
         4 => Ok(INACTIVE_NUDGES.load(Ordering::Relaxed)),
         5 => {
             let root = process::address_space_root(client)?;
-            let leaf = memory::user_leaf(UserAddress { root, virt: first });
+            let leaf = |virt| memory::user_leaf(UserAddress { root, virt });
+            let page = leaf(first);
             let matches = if second == 0 {
-                leaf.is_none()
+                page.is_none()
             } else {
-                leaf.is_some_and(|page| page.is_present && page.access.writable)
+                page.is_some_and(|page| page.is_present && page.access.writable)
+                    && leaf(second).is_some_and(|alias| alias.is_present)
                     && memory::user_frame(root, first) == memory::user_frame(root, second)
             };
             Ok(u64::from(matches))
