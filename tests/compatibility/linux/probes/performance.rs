@@ -8,6 +8,8 @@
     reason = "the probe defines its entry, stamps, and invokes Linux syscalls"
 )]
 
+#[path = "performance_fault.rs"]
+mod fault;
 #[path = "performance_memory.rs"]
 mod memory;
 #[path = "../../../kernel/performance/src/probe.rs"]
@@ -44,6 +46,7 @@ const FCNTL: usize = 72;
 const SCHED_SETAFFINITY: usize = 203;
 const F_GETFD: usize = 1;
 const TCSBRK: usize = 0x5409;
+const UID_CASE: &str = "forwarded-getuid";
 
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
@@ -59,20 +62,24 @@ extern "C" fn main(stack: *const usize) -> ! {
     let shape = unsafe { stack.wrapping_add(2).read() } as *const u8;
     // SAFETY: argv[1] is a non-null pointer to a NUL-terminated string.
     let cpus = unsafe { shape.read() };
-    assert!(matches!(cpus, b'1' | b'4'));
+    assert!(matches!(cpus, b'1' | b'4' | b'u'));
     // SAFETY: a nonzero first byte implies that the next byte exists.
     assert_eq!(unsafe { shape.wrapping_add(1).read() }, 0);
 
-    // The echo server inherits CPU 0 across fork.
-    pin(0);
-    let online = u32::from(cpus - b'0');
-    let clock = Clock::on_cpu(pair_cpu(cpus - b'0'));
-    let mut output = Serial(write);
-    assert!(writeln!(output, "AXIOM_PERF 2 boot linux {}", char::from(cpus)).is_ok());
     static TICKS: Samples<SAMPLES> = Samples::new();
     let Some(samples) = TICKS.take() else {
         panic!("sample storage already in use");
     };
+    let mut output = Serial(write);
+    if cpus == b'u' {
+        assert!(forwarded_uid(&mut output, &Clock::on_cpu(0), samples).is_ok());
+        exit(37);
+    }
+    // The echo server inherits CPU 0 across fork.
+    pin(0);
+    let online = u32::from(cpus - b'0');
+    let clock = Clock::on_cpu(pair_cpu(cpus - b'0'));
+    assert!(writeln!(output, "AXIOM_PERF 2 boot linux {}", char::from(cpus)).is_ok());
     assert!(output.case_start(EMPTY).is_ok());
     drain();
     record(WARM_UP, samples, |_| timed_empty(&clock));
@@ -168,8 +175,50 @@ extern "C" fn main(stack: *const usize) -> ! {
     close(client);
     assert!(probe::words::run::<words::Linux>(&mut output, online, samples).is_ok());
     assert!(probe::memory::run::<words::Linux, memory::Linux>(&mut output, online).is_ok());
+    if online == 1 {
+        assert!(fault::run(&mut output, &clock, samples).is_ok());
+        assert!(output.case_start(UID_CASE).is_ok());
+        drain();
+        assert!(forwarded_uid(&mut output, &clock, samples).is_ok());
+    }
     assert!(writeln!(output, "AXIOM_PERF end").is_ok());
     exit(0)
+}
+
+#[inline(never)]
+fn forwarded_uid(
+    output: &mut Serial<impl FnMut(&[u8]) -> fmt::Result>,
+    clock: &Clock,
+    samples: &mut [u64],
+) -> fmt::Result {
+    let mut verified = 0;
+    let mut sample = |sequence: usize| {
+        let uid: u64;
+        // SAFETY: Clock checked RDTSCP. Raw x86-64 getuid has no arguments.
+        // The ignored first register lets Axiom check each service answer.
+        let (before, after) = unsafe {
+            stamped!(clock, ["mov eax, 102", "syscall", "mov {uid}, rax"],
+                uid = lateout(reg) uid, in("rdi") sequence, out("r11") _,
+            )
+        };
+        assert_eq!(uid, 0, "getuid");
+        verified += 1;
+        before.elapsed(after, clock.cpu)
+    };
+    record(WARM_UP, samples, &mut sample);
+    sample(EXCHANGES - 1);
+    output.case_end(
+        1,
+        CaseResult {
+            name: UID_CASE,
+            series: &[Series::new(0, samples)],
+            counts: &[Counter {
+                name: "uid-returns",
+                cpu: 0,
+                value: verified,
+            }],
+        },
+    )
 }
 
 fn serve(end: usize, clock: &Clock) {

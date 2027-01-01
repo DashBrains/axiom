@@ -172,6 +172,7 @@ pub(crate) mod linux_cost;
     feature = "test-linux-applets",
     feature = "test-linux-startup",
     feature = "test-linux-io",
+    feature = "test-performance",
     feature = "linux-cost-hooks"
 ))]
 pub(crate) mod linux_probe;
@@ -390,6 +391,7 @@ use crate::console::println;
     feature = "test-clock",
     feature = "test-https",
     feature = "test-route",
+    feature = "test-performance",
     feature = "user-page-hooks"
 ))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -434,6 +436,7 @@ pub(crate) struct Counts {
     feature = "test-clock",
     feature = "test-https",
     feature = "test-route",
+    feature = "test-performance",
     feature = "user-page-hooks"
 ))]
 #[expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]

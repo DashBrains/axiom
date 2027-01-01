@@ -7,6 +7,7 @@
     reason = "the probe reads the TSC and invokes the native trap"
 )]
 
+mod fault;
 mod memory;
 mod probe;
 mod words;
@@ -156,7 +157,11 @@ fn client(
         "missing peer"
     );
     probe::words::run::<words::Native>(output, cpus, samples)?;
-    probe::memory::run::<words::Native, memory::Native>(output, cpus)
+    probe::memory::run::<words::Native, memory::Native>(output, cpus)?;
+    if cpus == 1 {
+        fault::run(output, clock, samples)?;
+    }
+    Ok(())
 }
 
 fn serve(end: u64, clock: &Clock) {

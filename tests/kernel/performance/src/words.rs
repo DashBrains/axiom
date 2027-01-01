@@ -19,7 +19,7 @@ impl Words for Native {
 
     fn start(index: usize, role: usize) -> OwnedHandle {
         start(
-            role,
+            (entry, role as u64),
             words::worker_cpu(role),
             STACKS.get(index).expect("thread stack"),
         )
@@ -128,14 +128,18 @@ extern "C" fn worker(role: usize) -> ! {
     thread_exit(0)
 }
 
-fn start(role: usize, cpu: u32, stack: &words::Stack) -> OwnedHandle {
+pub(super) fn start(
+    (entry, argument): (extern "C" fn() -> !, u64),
+    cpu: u32,
+    stack: &words::Stack,
+) -> OwnedHandle {
     let handle = thread_create().expect("create performance thread");
     fixture(1, raw(&handle), cpu.into());
     let entry = ThreadStart {
         entry: entry as *const () as u64,
         stack: stack.top() as u64,
         thread_pointer: 0,
-        args: [role as u64, 0],
+        args: [argument, 0],
         flags: 0,
         reserved: 0,
     };
@@ -145,7 +149,7 @@ fn start(role: usize, cpu: u32, stack: &words::Stack) -> OwnedHandle {
     handle
 }
 
-fn raw(handle: &OwnedHandle) -> u64 {
+pub(super) fn raw(handle: &OwnedHandle) -> u64 {
     u64::from(
         handle
             .as_handle()
@@ -154,7 +158,7 @@ fn raw(handle: &OwnedHandle) -> u64 {
     )
 }
 
-fn join(handle: OwnedHandle) {
+pub(super) fn join(handle: OwnedHandle) {
     assert_eq!(
         thread_wait(&handle, Deadline::after(Duration::from_secs(45))),
         Ok(ThreadExit::Exited(0)),

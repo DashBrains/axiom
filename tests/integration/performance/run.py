@@ -38,7 +38,7 @@ except (Exception, SystemExit) as error:
     sys.exit(failure(error))
 
 
-SUITE_VERSION = 6
+SUITE_VERSION = 7
 
 
 def qemu_version(executable):
@@ -96,7 +96,12 @@ def smoke():
             stage = "Linux probe build"
             command_output(("/bin/bash", "tests/compatibility/linux/build-probe.sh", "build",
                             "performance"), seconds=60)
-            probe = (ROOT / "target/linux-probes/performance-build").read_bytes()
+            probe_file = ROOT / "target/linux-probes/performance-build"
+            probe = probe_file.read_bytes()
+            stage = "Axiom performance data disk"
+            command_output(("cargo", "run", "-q", "-p", "mkfatdisk", "--",
+                            str(work / "performance-data.img"), f"performance={probe_file}"),
+                           seconds=120)
             stage = "Alpine provisioning"
             extract_boot(work, KERNEL)
             busybox = fetch().read_bytes()

@@ -177,6 +177,10 @@ pub(super) fn answer(caller: ObjectId, receiver: u64, pointer: u64) -> Result<u6
                         process::thread_limits(round.arena, ports::thread_object(thread))?.end();
                     check_answer(registers, end)?;
                 }
+                #[cfg(feature = "test-performance")]
+                if mode == Mode::Foreign && crate::tests::performance::is_uid_service(caller) {
+                    ports::note_performance_answer(round.arena, thread, registers.as_ref());
+                }
                 ports::resume(round.arena, thread, registers.as_ref());
                 Ok(())
             }

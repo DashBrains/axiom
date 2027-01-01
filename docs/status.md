@@ -44,6 +44,83 @@ The heap can refuse growth before the cap. The last-close dependency
 walk still follows a chain of processes. Bounded detached release work
 is unstarted.
 
+## One codegen unit for release builds
+
+Complete. `[profile.release]` in `Cargo.toml` now compiles each crate as one
+codegen unit, so that the compiler can inline over module borders.
+
+Instructions of one operation, measured on `1d3ff43` in emulation with one CPU
+and an instruction clock (median of 3 boots, 12,288 samples). They are not times.
+
+| Operation | 16 units | 1 unit |
+| --- | ---: | ---: |
+| Empty call | 207 | 191 |
+| Message round trip, 32 bytes | 22,991 | 20,256 |
+| Futex wake | 1,332 | 1,269 |
+| Thread switch and back | 10,479 | 9,187 |
+| Map 1 page / 512 pages | 5,466 / 61,165 | 4,592 / 54,670 |
+| Unmap 1 page / 512 pages | 4,820 / 57,447 | 4,337 / 51,343 |
+| Forwarded Linux write, 12 bytes | 21,403 | 19,082 |
+
+- One new release build of the kernel takes 13.1 s instead of 5.2 s with four
+  CPUs on the development host. Each release part on GitHub builds about 35
+  kernels, so there are now five release parts instead of three
+  (`.github/workflows/ci.yml`). The required check keeps its name.
+- `tools/test-serial.sh --shard` balances any number of parts by time, and a
+  part without a case passes. The three debug parts have the same cases as before.
+- Link-time optimization gave less: 0 to 2% for `thin`, 0 to 10% for `fat`, and
+  `fat` made the empty call slower.
+- Two builds gave the same kernel and boot archive, bit for bit.
+
+Verification with one unit on `1d3ff43`: `tools/ci.sh checks` and the release cases
+`boot sched msg msg-call threads smp smp-lock smp-ipc double-fault`. GitHub runs the
+whole release suite. The effect on real hardware is not measured.
+
+## M44 step 5. Page fault and forwarded getuid
+
+Complete. The one-vCPU probes check one recoverable write fault at the
+same address per round and verify the resumed store. Axiom maps a
+retained page through its native fault port. Linux allocates and clears
+an anonymous page in the fault handler and discards it outside the
+sample. Both run raw `getuid` from the same ELF. Axiom verifies each
+validated answer from the existing Linux service and checks memory,
+handles, objects and live tickets after settlement.
+
+- `tests/kernel/performance/src/{fault.rs,main.rs,probe.rs,probe/fault.rs,words.rs}`
+  run the native pager and share the faulting store and sample recorder.
+- `tests/compatibility/linux/probes/{performance.rs,performance_fault.rs,performance_words.rs}`
+  verify Linux faults and run the same UID code on both guests.
+- `kernel/fault-port/src/records.rs` and
+  `kernel/src/{arch/x86_64/user.rs,objects/fault_port.rs,process/mod.rs,syscall/fault.rs,tests/linux_probe.rs,tests/mod.rs,tests/performance.rs}`
+  verify service answers and settlement and admit the launcher in the test.
+- `tests/kernel/linux-launcher/src/main.rs`,
+  `tests/kernel/linux-server/src/{frames.rs,lib.rs,main.rs}` and
+  `tools/build-image.sh` use the existing launcher, worker and image tooling.
+- `tests/integration/performance/{protocol.py,run.py,runner.py,test_performance.py}`
+  attach the matched read-only disk and validate the suite version 7
+  series and counters. `docs/{ARCHITECTURE.md,DESIGN.md,adr/0065-performance-gate.md}`
+  describe both paths. The change adds no dependency.
+
+Verification
+
+- With port 50331, `/bin/bash tools/bench-performance.sh --smoke`
+  passed all four release boots under QEMU 11.1.2 TCG.
+  `/bin/bash tools/bench-performance.sh --replay target/performance/20270101T044521Z-371f85a1`
+  reproduced the summaries. Both one-vCPU guests verified 4,353
+  faults and 4,609 UID returns. Axiom verified 4,609 service answers.
+- An answer without a map, a kernel-handled UID and a lost ticket
+  each failed its one-vCPU mutation boot. The restored kernel and
+  initramfs matched the clean smoke image.
+- `/bin/bash tools/test-serial.sh linux-probe tickets exceptions`
+  passed all three debug cases. `cargo test -p fault-port` passed
+  63 tests. The Python performance and Linux fixture host suites passed
+  34 and 21 tests.
+- `cargo clippy --release -p kernel --features test-performance -- -D warnings`
+  and `/bin/bash tools/ci.sh checks` passed.
+
+The TCG runs verify the workload and cleanup. KVM timing and host
+qualification remain open. Mixed load is unstarted.
+
 ## M45 step 2. Growing handle tables
 
 Complete. Process and kernel handle tables acquire slabs of 256 slots,

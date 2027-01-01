@@ -99,6 +99,9 @@ def qemu_args(qemu, guest, cpus, mode):
     ]
     if mode == "smoke":
         args.extend(("-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"))
+    if cpus == 1:
+        args.extend(("-drive", "if=none,id=data,format=raw,file=performance-data.img,readonly=on",
+                     "-device", "virtio-blk-pci,drive=data,serial=axiom-data,disable-legacy=on"))
     if guest == "linux":
         args.extend(("-kernel", KERNEL, "-initrd", "initramfs.cpio", "-append",
                      "console=ttyS0,115200 quiet transparent_hugepage=never oops=panic panic=-1"))
@@ -222,6 +225,15 @@ def smoke_summary(serial, guest, cpus):
         if result.cases[case].counters.get(("inactive-nudges", 0), 0) != 0:
             raise ProtocolError(f"{case}: Axiom nudged an inactive CPU")
     rounds = 512 + 4096 + 1
+    if cpus == 1:
+        faults = result.cases["page-fault"].counters["verified-faults", 0]
+        if faults != 256 + 4096 + 1:
+            raise ProtocolError("page-fault: expected one verified fault per round")
+        uid = result.cases["forwarded-getuid"].counters
+        if uid["uid-returns", 0] != rounds:
+            raise ProtocolError("forwarded-getuid: missing checked returns")
+        if guest == "axiom" and uid["service-answers", 0] != rounds:
+            raise ProtocolError("forwarded-getuid: missing service answers")
     switch = result.cases["switch"].counters
     for cpu in range(cpus):
         if min(switch["initiator-switches", cpu], switch["responder-switches", cpu]) < rounds:
@@ -273,6 +285,8 @@ def capture_pair(*, qemu, variables, image, busybox, probe, work, run, cpus, boo
                             "firmware_vars": digest(work / "vars.fd")}}
         if guest == "linux":
             entry["images"].update(kernel=digest(work / KERNEL), initramfs=digest(work / "initramfs.cpio"))
+        if cpus == 1:
+            entry["images"]["data_disk"] = digest(work / "performance-data.img")
         boots.append(entry)
         entry["summary"] = summaries[guest] = boot(args, work, run / entry["serial"], guest, cpus)
     return summaries

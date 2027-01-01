@@ -18,8 +18,8 @@ use linux_core::guest_memory::{GuestCopyError, GuestMemory};
 use linux_core::lifecycle::{EndCause, ExitStatus, FaultSource, GuestOutcome, TransportFailure};
 use linux_core::memory::{GuestAddr, MemoryLedger, VmEffect, VmExecError, VmExecutor};
 use linux_probe_fixture::{
-    Capture, FAULT_PROBE_ENTRY, REPEATS, Terminal, check_image, ledger, read_program,
-    read_register_probe, read_stop_probe, recipe, tree,
+    Capture, FAULT_PROBE_ENTRY, REPEATS, Terminal, check_image, ledger, read_performance_probe,
+    read_program, read_register_probe, read_stop_probe, recipe, tree,
 };
 use linux_server::{GuestAccess, Handler, RunOptions, serve};
 use user_runtime::abi::channel::ENDPOINT_RIGHTS;
@@ -75,13 +75,19 @@ fn serve_probe(
 ) -> Result<(), AxiomError> {
     let image = match mode {
         b"fs-base" => read_register_probe(root)?,
+        b"performance-uid" => read_performance_probe(root)?,
         mode if mode.starts_with(b"stop-") => read_stop_probe(root)?,
         _ => read_program(root)?,
     };
     let files = tree(&recipe().map_err(|_| AxiomError::InvalidImage)?, &image)?;
     let state = GuestState::new(GuestConfig::new(files.initial_cwd()))
         .map_err(|_| AxiomError::OutOfMemory)?;
-    let output = Capture::new(CaptureSinks::new(16_384, 16_384));
+    let stdout_capacity = if mode == b"performance-uid" {
+        192 * 1024
+    } else {
+        16_384
+    };
+    let output = Capture::new(CaptureSinks::new(stdout_capacity, 16_384));
     let sync = sync.map(Arc::new);
     let fill = if mode == b"setup-error" {
         // Leave handles free, but deny the control wait set its entries.
@@ -102,7 +108,7 @@ fn serve_probe(
         Duration::from_secs(1)
     } else if mode == b"stop-held-deadline" {
         Duration::from_secs(3)
-    } else if mode == b"stop-batch" {
+    } else if matches!(mode, b"stop-batch" | b"performance-uid") {
         Duration::from_secs(45)
     } else {
         Duration::from_secs(10)
@@ -169,6 +175,9 @@ fn serve_probe(
         && let Ok(GuestOutcome::Exited(status)) = result
     {
         output.emit(console, ("write-exit", Terminal::Exit(status)))?;
+    }
+    if mode == b"performance-uid" {
+        output.emit_performance(console)?;
     }
     Ok(())
 }
