@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Boot test-mode images headless and check their serial output.
 #
-# Usage: tools/test-serial.sh [--arch ARCH] [--release] [--shard N/M] [CASE...]
+# Usage: tools/test-serial.sh [--arch ARCH] [--release] [--shard N/M] [--repeat N] [CASE...]
+#        tools/test-serial.sh [--arch ARCH] --list-cases
 #
 # The cases (default: all, in table order) and the sessions that make each
 # one up are defined once, in `session_table` below: how a session is
@@ -26,18 +27,20 @@
 # (or `PASS: shard N/M (K of T case(s))` with `--shard`) or `FAILED: ...`.
 # Each case also prints one machine-readable line on stdout when it finishes:
 #
-#   RESULT case=NAME result=pass|fail boots=N status=S seconds=T [reason=TEXT]
+#   RESULT case=NAME result=pass|fail boots=N status=S seconds=T accel=A [cpus=C [cpu_thread=multi]] [reason=TEXT]
 #
 # `boots` is the number of boots that ran; `status` is QEMU's exit status
 # for the last of them (`none` if QEMU did not run, as when the build
-# fails); `seconds` is the case's wall time. `reason`, only on failure and
-# always last, is the first failure message, newlines replaced by spaces.
+# fails); `seconds` is the case's wall time; `accel` is the QEMU accelerator
+# (`tcg` or `kvm`). `reason`, only on failure and always last, is the first
+# failure message, newlines replaced by spaces.
 #
 # Environment:
 #   AXIOM_TEST_TIMEOUT  seconds before QEMU is killed, per case (default: 60)
 #   AXIOM_STEP_TIMEOUT  seconds to wait for each shell prompt or expected text
 #                       (default: 30)
 #   AXIOM_CPUS          x86-64 CPUs for cases without a fixed topology (default: 4)
+#   AXIOM_ACCEL         x86-64 accelerator: tcg (default) or kvm (x86-64 Linux)
 #   AXIOM_NET_PORT      UDP port of QEMU's end of the test network; netpeer
 #                       uses the next one (default: 47201). Use a different
 #                       value for each of several runs at once.
@@ -256,6 +259,9 @@ build_args=()
 cases=()
 shard=""
 shard_set=0
+repeats=1
+repeats_set=0
+list_cases=0
 while (($#)); do
     case "$1" in
         --arch)
@@ -280,6 +286,20 @@ while (($#)); do
             shard_set=1
             shift
             ;;
+        --repeat)
+            if (($# < 2)); then
+                echo "error: --repeat needs a positive integer" >&2
+                exit 2
+            fi
+            if ((repeats_set)); then
+                echo "error: --repeat may be given only once" >&2
+                exit 2
+            fi
+            repeats="$2"
+            repeats_set=1
+            shift
+            ;;
+        --list-cases) list_cases=1 ;;
         *) cases+=("$1") ;;
     esac
     shift
@@ -348,6 +368,20 @@ for session_row in "${session_table[@]}"; do
     fi
 done
 readonly all_cases
+
+if ((list_cases)); then
+    if ((shard_set || repeats_set || ${#cases[@]} > 0)); then
+        echo "error: --list-cases cannot be combined with --shard, --repeat, or named cases" >&2
+        exit 2
+    fi
+    printf '%s\n' "${all_cases[@]}"
+    exit 0
+fi
+
+if ((repeats_set)) && ! [[ "$repeats" =~ ^[1-9][0-9]*$ ]]; then
+    echo "error: --repeat must be a positive integer (got '$repeats')" >&2
+    exit 2
+fi
 
 if ((shard_set)); then
     if ! [[ "$shard" =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]]; then
@@ -2616,9 +2650,26 @@ set_image_args() {
     esac
 }
 
+# The images built by this invocation, for cases and repeats that reuse them.
+built_image_keys=()
+built_image_paths=()
+lookup_built_image() {
+    local i
+    if ((${#built_image_keys[@]} == 0)); then
+        return 1
+    fi
+    for i in "${!built_image_keys[@]}"; do
+        if [[ "${built_image_keys[$i]}" == "$1" ]]; then
+            echo "${built_image_paths[$i]}"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # Builds, boots, and checks the session `$session` of `$case`.
 run_session() {
-    local image reuse_image=0 timeout_secs=$timeout_secs
+    local image image_key reuse_image=0 timeout_secs=$timeout_secs
     if [[ "$case" == linux-batch ]] && ((timeout_secs > 60)); then timeout_secs=60; fi
     if [[ "$session" == smp-stress ]]; then timeout_secs="${AXIOM_TEST_TIMEOUT:-30}"; fi
     load_session "$session"
@@ -2626,16 +2677,20 @@ run_session() {
     log="target/test-serial-${log_arch}$session.log"
     status=none
 
+    # Otherwise each boot starts from a fresh image.
     case "$case" in
         cpu-start* | futex | timers | udev-set) reuse_image=1 ;;
     esac
-    if ((reuse_image)) && [[ -n "$case_image" ]]; then
-        image="$case_image"
-    elif ! image="$(tools/build-image.sh ${build_args[@]+"${build_args[@]}"} ${image_args[@]+"${image_args[@]}"} | tail -n 1)"; then
-        fail_case "image build failed"
-        return 0
-    elif ((reuse_image)); then
-        case_image="$image"
+    if ((repeats > 1)); then reuse_image=1; fi
+
+    image_key="${image_args[*]+${image_args[*]}}"
+    if ((!reuse_image)) || ! image="$(lookup_built_image "$image_key")"; then
+        if ! image="$(tools/build-image.sh ${build_args[@]+"${build_args[@]}"} ${image_args[@]+"${image_args[@]}"} | tail -n 1)"; then
+            fail_case "image build failed"
+            return 0
+        fi
+        built_image_keys+=("$image_key")
+        built_image_paths+=("$image")
     fi
 
     if [[ "$session_drive" == screen ]] && ! cargo build -q -p framebuffer-dump; then
@@ -2678,9 +2733,12 @@ finish_case() {
         echo "PASS [$case]: QEMU exited with status $status"
     fi
 
-    line="RESULT case=$case result=$result boots=$boots_run status=$status seconds=$SECONDS"
+    line="RESULT case=$case result=$result boots=$boots_run status=$status seconds=$SECONDS accel=$qemu_accel"
     if [[ "$arch" == x86_64 ]]; then
-        line="$line cpus=${case_cpus:-$qemu_cpus} cpu_thread=multi"
+        line="$line cpus=${case_cpus:-$qemu_cpus}"
+        if [[ "$qemu_accel" == tcg ]]; then
+            line="$line cpu_thread=multi"
+        fi
     fi
     if ((case_failed)); then
         reason="${first_failure//$'\r'/}"
@@ -2691,7 +2749,7 @@ finish_case() {
 
 # Runs every boot of `$case`, stopping at the first failing one.
 run_case() {
-    local boots boot boots_run=0 case_image="" case_cpus=""
+    local boots boot boots_run=0 case_cpus=""
     SECONDS=0
     case_failed=0
     first_failure=""
@@ -2718,9 +2776,22 @@ run_case() {
 }
 
 failed_cases=()
-for case in ${cases[@]+"${cases[@]}"}; do
-    run_case
-done
+if ((repeats == 1)); then
+    for case in ${cases[@]+"${cases[@]}"}; do
+        run_case
+    done
+else
+    for case in ${cases[@]+"${cases[@]}"}; do
+        for ((repeat = 1; repeat <= repeats; repeat++)); do
+            echo "[$case] repeat $repeat/$repeats" >&2
+            run_case
+            if ((case_failed)); then
+                echo "FAILED: $case (repeat $repeat/$repeats)" >&2
+                exit 1
+            fi
+        done
+    done
+fi
 
 if ((${#failed_cases[@]})); then
     echo "FAILED: ${failed_cases[*]}" >&2
@@ -2728,6 +2799,8 @@ if ((${#failed_cases[@]})); then
 fi
 if ((shard_set)); then
     echo "PASS: shard $shard (${#cases[@]} of ${#all_cases[@]} case(s))"
+elif ((repeats > 1)); then
+    echo "PASS: all ${#cases[@]} case(s) ($repeats repeat(s) each)"
 else
     echo "PASS: all ${#cases[@]} case(s)"
 fi

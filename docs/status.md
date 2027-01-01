@@ -1,5 +1,73 @@
 # Axiom status
 
+## M39 several CPUs, step 7
+
+Prepared; the KVM run on x86-64 Linux has not been executed yet.
+
+Added an accelerator switch for the QEMU scripts, a `tools/ci.sh kvm`
+target, and an on-demand GitHub Actions workflow so the five SMP cases
+(`smp`, `smp-ipc`, `smp-unmap`, `smp-files`, `smp-lock`) can run 100
+repeats each under KVM on hosted x86-64 Ubuntu 24.04 runners. No new
+dependencies were added.
+
+Changed files
+
+- `tools/qemu-env.sh`: reads and validates `AXIOM_ACCEL` (`tcg` default
+  or `kvm`) in one place. Rejects unknown values, ARM64 with `kvm`, and
+  hosts without a readable and writable `/dev/kvm`. Passes `-accel kvm`
+  under KVM in place of `-accel tcg,thread=multi` while keeping `-machine q35`,
+  `-cpu qemu64,+rdrand` (or per-session CPU overrides), and `-rtc`.
+- `tools/test-serial.sh`: reports `accel=tcg` or `accel=kvm` on every
+  `RESULT` line (dropping `cpu_thread=multi` under KVM), adds `--repeat N`
+  (stopping at the first failure with its serial log) and `--list-cases`,
+  and builds each image once when cases repeat.
+- `tools/ci.sh`: adds `kvm [REPEATS [CASE...]]` (default 100 repeats of
+  the five SMP cases on four CPUs), printing the host CPU model, kernel
+  release, and QEMU version without machine or user names.
+- `tools/run-qemu.sh`: documents `AXIOM_ACCEL` in its header comment.
+- `.github/workflows/kvm.yml`: optional workflow triggered by
+  `workflow_dispatch` (validated `repeats` up to 200 and optional
+  space-separated x86-64 `cases`) and by pull requests touching the
+  workflow or `tools/qemu-env.sh` (two repeats). Configures `/dev/kvm`
+  with udev and splits the five cases across parallel jobs (splitting
+  `smp-unmap` and `smp-lock` into two halves above 50 repeats).
+- `docs/DEVELOPMENT.md` and `docs/adr/0062-several-cpus.md`: document
+  the accelerator switch, KVM target, workflow, and QEMU 8.2 differences.
+
+Checks (macOS ARM64 host, bash 3.2.57, QEMU 11.1.2, ShellCheck 0.11.0)
+
+- `/bin/bash tools/check-layout.sh` passed (`layout: ok`).
+- `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh tests/compatibility/linux/*.sh`
+  passed with no warnings.
+- `/bin/bash -n tools/qemu-env.sh tools/test-serial.sh tools/ci.sh tools/run-qemu.sh`
+  passed.
+- `python3 -B -m unittest discover -s tests/integration/performance`
+  passed (27 tests).
+- Switch and argument error checks under `/bin/bash` passed: invalid
+  `AXIOM_ACCEL`, `AXIOM_ACCEL=kvm` on ARM64, `AXIOM_ACCEL=kvm` on macOS
+  (for `test-serial.sh`, `run-qemu.sh`, and `ci.sh kvm`), invalid repeat
+  counts, and conflicting `--list-cases` options all exited with the
+  expected status and error text.
+- Dry-run argument comparison confirmed identical QEMU arguments between
+  `tcg` and `kvm` except `-accel tcg,thread=multi` versus `-accel kvm`.
+- Workflow YAML parse, pinned-action comparison with `.github/workflows/ci.yml`,
+  and validation of the embedded planner script passed for pull request,
+  default dispatch, custom dispatch, and seven invalid input cases.
+  `actionlint` is not installed locally.
+- `AXIOM_NET_PORT=50391 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh boot smp`
+  passed (`boot` in 40 s, `smp` in 8 s, both with `accel=tcg cpus=4 cpu_thread=multi`).
+- `AXIOM_NET_PORT=50391 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh --repeat 2 boot`
+  passed and reused the built image on repeat 2.
+- `AXIOM_NET_PORT=50391 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh --arch aarch64 boot`
+  passed (`accel=tcg`).
+
+Known limitations
+
+- KVM execution itself could not be verified on this macOS host and
+  awaits the GitHub Actions run on Ubuntu 24.04 x86-64.
+- `actionlint` is not installed locally; workflow syntax was checked
+  with Ruby's YAML parser and direct execution of the planner step.
+
 ## M39 several CPUs, step 6d
 
 Complete. The x86-64 serial suite defaults to four CPUs. Fixtures that

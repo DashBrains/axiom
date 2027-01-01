@@ -112,6 +112,13 @@ succeed:
   builds, or shard `N` of `M`. `tools/ci.sh all` leaves it out.
   Both profiles also run `boot sched threads` with one CPU in an
   unsharded run or in the last shard.
+- `tools/ci.sh kvm [REPEATS [CASE...]]` runs the five SMP cases (`smp`,
+  `smp-ipc`, `smp-unmap`, `smp-files`, `smp-lock`), or the named x86-64
+  cases, under KVM with four CPUs on an x86-64 Linux host with a usable
+  `/dev/kvm`. `REPEATS` defaults to 100. It prints the host CPU model,
+  kernel release, and QEMU version at the start, builds each image once
+  when cases repeat, and stops at the first failure with its serial
+  log. `tools/ci.sh all` leaves it out.
 
 Also run `tools/ci.sh qemu-release` and repeat `tools/ci.sh all` in an
 Ubuntu 24.04 container with the CI packages `qemu-system-x86`, `ovmf`,
@@ -130,11 +137,13 @@ took about 12 minutes for the full set. See the
 The serial runner writes a line to stdout as each case finishes:
 
 ```text
-RESULT case=NAME result=pass|fail boots=N status=S seconds=T [reason=TEXT]
+RESULT case=NAME result=pass|fail boots=N status=S seconds=T accel=A [cpus=C [cpu_thread=multi]] [reason=TEXT]
 ```
 
 `boots` counts the boots that ran. `status` is the last QEMU exit status or
-`none` if QEMU never ran. `seconds` is wall time. Failures append the first
+`none` if QEMU never ran. `seconds` is wall time. `accel` is the QEMU
+accelerator (`tcg` or `kvm`). x86-64 runs append `cpus`, and TCG runs also
+append `cpu_thread=multi`. Failures append the first
 reason with newlines replaced by spaces. Every case fails if the kernel log says that
 the release of a reference failed, because then something dropped it twice.
 The network cases use UDP ports
@@ -148,6 +157,38 @@ lowest estimated time. Cases run in table order within each shard. Other
 shard counts select every `M`-th case starting at the `N`-th. Use this
 option with `--release` or `--arch`. The runner accepts either a shard or
 named cases and reports the number of cases in the shard.
+
+### KVM runs
+
+Set `AXIOM_ACCEL=kvm` to run x86-64 guests with KVM instead of the default
+`tcg` emulation. `tools/qemu-env.sh` reads and checks `AXIOM_ACCEL` in one
+place for `tools/test-serial.sh` and `tools/run-qemu.sh`. Selecting `kvm`
+for ARM64 or on a host without a readable and writable `/dev/kvm` exits
+with an error before launching QEMU.
+
+```sh
+AXIOM_ACCEL=kvm tools/test-serial.sh boot smp
+tools/ci.sh kvm 100
+tools/ci.sh kvm 10 smp-unmap
+```
+
+Under KVM, `tools/qemu-env.sh` passes `-accel kvm` in place of
+`-accel tcg,thread=multi` (`thread=multi` is TCG-only; KVM runs one host
+thread per vCPU and defaults to `kernel-irqchip=on` in QEMU 8.2). The
+machine (`-machine q35`), memory (`-m 256M`), CPU model (`-cpu qemu64,+rdrand`,
+or the per-session override), and RTC (`-rtc base=2024-02-29T12:00:00,clock=vm`)
+stay the same. With KVM, QEMU 8.2 automatically enables KVM CPUID leaves and
+`x2apic` while turning off `svm`, `acpi`, and `monitor` on `qemu64`;
+`+rdrand` requires host hardware support; `-cpu max` acts as `-cpu host`;
+and guest time and interrupts follow host hardware rather than emulation.
+
+`.github/workflows/kvm.yml` is an optional workflow for hosted x86-64
+Ubuntu 24.04 runners. It enables `/dev/kvm` via udev and splits the five
+SMP cases across parallel jobs (splitting `smp-unmap` and `smp-lock` into
+two halves above 50 repeats). Trigger it manually with `workflow_dispatch`
+(validated `repeats` from 1 to 200 and optional space-separated x86-64
+`cases`). Pull requests that modify the workflow or `tools/qemu-env.sh`
+run two repeats of the five cases automatically.
 
 ### Linux reference commands
 
