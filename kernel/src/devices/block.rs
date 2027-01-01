@@ -29,7 +29,13 @@ pub(crate) const VIRTIO_BLK_MODERN: u16 = 0x1042;
 pub(crate) const DATA_DISK_ID: &[u8] = b"axiom-data";
 /// How long one request may take: 10 s at 100 Hz. A flush can wait for the
 /// disk of a busy host, and a timeout costs the volume until the next mount.
-pub(crate) const TIMEOUT_TICKS: u64 = 1000;
+/// The device tests wait for a disk that cannot answer several times in one
+/// boot, so they keep 1 s.
+pub(crate) const TIMEOUT_TICKS: u64 = if cfg!(feature = "device-hooks") {
+    100
+} else {
+    1000
+};
 /// Polls before giving up even if ticks do not advance.
 const MAX_POLLS: u64 = 1 << 32;
 

@@ -11,6 +11,8 @@ line to the log.
 
 - `kernel/src/devices/block.rs` has the limit and the log line,
   `kernel/src/tests/block.rs` the name of the check.
+- The device tests keep 1 second. They wait for a disk that cannot answer up to
+  three times in one boot.
 - A dead disk now takes 10 seconds to be reported. On one CPU no other thread
   runs in that time, as before.
 - Checks: the cases `block` and `fat-write` run in the full debug and release
