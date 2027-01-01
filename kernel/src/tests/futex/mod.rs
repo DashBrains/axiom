@@ -548,6 +548,34 @@ fn all_threads(c: &mut Checks) {
         .equals(woken, [Ok(1), Ok(7), Ok(22)]);
     let is_woken = waiters.iter_mut().all(|waiter| waiter.result() == WOKEN);
     c.check("each one once").equals(is_woken, true);
+    drop((waiters, pair));
+
+    // Oldest-first across address spaces on a shared memory object.
+    let mut pair = Pair::new();
+    let mut s1 = Waiter::parked(&mut pair.second, SECOND, SHARED);
+    let mut f1 = Waiter::parked(&mut pair.first, FIRST, SHARED);
+    let mut s2 = Waiter::parked(&mut pair.second, SECOND, SHARED);
+    let woken = wake_now(&pair.first, (FIRST, 2, SHARED));
+    c.check("a shared wake across two spaces takes the oldest first")
+        .equals(
+            (woken, s1.result(), f1.result(), s2.finish()),
+            (Ok(2), WOKEN, WOKEN, TIMED_OUT),
+        );
+
+    // Ending one process wakes its own word waiters only, leaving the peer's parked.
+    let _own = Waiter::parked(&mut pair.first, FIRST, SHARED);
+    let mut other = Waiter::parked(&mut pair.second, SECOND, SHARED);
+    let before = other.rest();
+    exit_beside(process_of(&pair.first), 5);
+    let ended = pair.first.proxy.end();
+    some_turns();
+    let after_end = (ended, other.rest(), registrations());
+    let peer_wake = (wake_now(&pair.second, (SECOND, 1, SHARED)), other.result());
+    c.check("ending a process wakes its own word waiters only")
+        .equals(
+            (after_end, peer_wake),
+            ((UserReturn::Exited(5), before, 2), (Ok(1), WOKEN)),
+        );
 }
 
 /// Two programs wait for one word. The one that has waited longer has to stop.

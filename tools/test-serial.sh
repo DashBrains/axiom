@@ -2214,7 +2214,7 @@ check_case() {
                 threads-negative) stop_checks=61 ;;
                 thread-program) stop_checks=21 ;;
                 tls) stop_checks=17 ;;
-                futex) stop_checks=284 ;;
+                futex) stop_checks=286 ;;
                 waitset) stop_checks=209 ;;
                 timers) stop_checks=92 ;;
             esac

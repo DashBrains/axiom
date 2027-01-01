@@ -12,14 +12,14 @@ use object_arena::ObjectId;
 use crate::arch::paging::UserSource;
 use crate::devices::registry;
 use crate::memory::Pages;
-use crate::scheduler::ThreadSet;
+use crate::scheduler::WaitList;
 
 /// The state of a memory object.
 pub(crate) struct MemoryObject {
     backing: Backing,
     /// Threads of any process that wait for a word of the object. Those that
     /// wait for their own process alone are not here.
-    pub word_waiters: ThreadSet,
+    pub word_waiters: WaitList,
 }
 
 pub(super) enum Backing {
@@ -71,7 +71,7 @@ impl MemoryObject {
     pub(super) const fn new(backing: Backing) -> Self {
         Self {
             backing,
-            word_waiters: ThreadSet::EMPTY,
+            word_waiters: WaitList::EMPTY,
         }
     }
 

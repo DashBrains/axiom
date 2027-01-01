@@ -10,7 +10,6 @@ pub(crate) struct ThreadSet(u32);
 
 impl ThreadSet {
     pub(crate) const EMPTY: Self = Self(0);
-    pub(crate) const ALL: Self = Self(u32::MAX >> (u32::BITS as usize - USER_THREADS));
 
     /// The set of one thread. The kernel thread is in no set.
     pub(crate) const fn only(slot: usize) -> Self {
@@ -31,11 +30,6 @@ impl ThreadSet {
 
     pub(crate) const fn remove(&mut self, slot: usize) {
         self.0 &= !Self::only(slot).0;
-    }
-
-    /// The threads of this set that are not in `other`.
-    pub(crate) const fn without(self, other: Self) -> Self {
-        Self(self.0 & !other.0)
     }
 
     /// The lowest slot that is not in the set.

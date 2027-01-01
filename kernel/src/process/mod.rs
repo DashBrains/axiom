@@ -1253,12 +1253,16 @@ pub(crate) fn handles_changed(
     (handles, local): (&ProcessHandles, &mut ProcessLocal),
 ) {
     local.update_input_claim(handles);
-    let for_words =
-        match address_space_id(arena, id).and_then(|space| arena.get(space).map_err(arena_error)) {
-            Ok(Object::AddressSpace(space)) => space.lock().word_waiters(),
-            _ => ThreadSet::EMPTY,
-        };
-    scheduler::wake(local.live.without(for_words));
+    let mut to_wake = local.live;
+    if let Ok(Object::AddressSpace(space)) =
+        address_space_id(arena, id).and_then(|space| arena.get(space).map_err(arena_error))
+    {
+        space
+            .lock()
+            .word_waiters()
+            .for_each(|place, _| to_wake.remove(place.index()));
+    }
+    scheduler::wake(to_wake);
 }
 
 /// Immutable identity for the scheduler's runnable slot.

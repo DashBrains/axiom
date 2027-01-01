@@ -1,24 +1,20 @@
 //! Waits for a word in the memory of a program (ADR 0061, W1).
 //!
 //! There is no table of these waits, and nothing allocates. The record of a
-//! wait is in the object of its thread. Each address space has the set of the
-//! threads that wait for a word in it, and each memory object the set of those
-//! that wait for a word of the object. A set has at most one thread for each
-//! scheduler slot, so every walk here has a small bound.
+//! wait is in the object of its thread. Each address space has a FIFO `WaitList`
+//! of word waiters under its `Space` lock, and each memory object a FIFO
+//! `WaitList` of shared word waiters under `OBJECTS`.
 //!
-//! Everything here runs in one hold of `OBJECTS`. The hold that ends a wait
-//! takes the thread out of both sets and notes the end in its record. So a
-//! thread gets one wake at most, and none that was meant for another use of its
-//! address.
-
-use core::sync::atomic::{AtomicU64, Ordering};
+//! Everything here runs under `OBJECTS`, taking `Space` locks after `OBJECTS`
+//! (one space at a time) and `SCHEDULER` last for batched wakes. Ending a wait
+//! unlinks the thread from both lists and notes the end in its record, so a
+//! thread gets one wake at most and is never double-counted.
 
 use mapping_table::Span;
 use object_arena::ObjectId;
 
-use super::wait::{Event, with_waiters};
-use super::{ObjectArena, Thread};
-use crate::scheduler::{self, Member, ThreadSet};
+use super::{Object, ObjectArena, Thread};
+use crate::scheduler::{self, ThreadPlace, WaitList};
 
 /// What a wait and a wake have in common if they meet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,16 +23,6 @@ pub(crate) enum Key {
     Private { space: ObjectId, address: u64 },
     /// The word at `offset` in a memory object, for all its mappings.
     Object { object: ObjectId, offset: u64 },
-}
-
-impl Key {
-    /// The object whose set has every thread that waits under this key.
-    const fn owner(self) -> ObjectId {
-        match self {
-            Self::Private { space, .. } => space,
-            Self::Object { object, .. } => object,
-        }
-    }
 }
 
 /// How a wait has ended, before its thread has run.
@@ -56,128 +42,171 @@ pub(crate) struct WordWait {
     /// of a mapping finds it by these, whatever the key is.
     pub(crate) space: ObjectId,
     pub(crate) address: u64,
-    /// The lowest number has waited longest.
-    pub(crate) order: u64,
-    /// `None` while the thread is in the sets.
+    /// Link indices in the space's and (for shared waits) memory object's lists.
+    pub(crate) space_link: u8,
+    pub(crate) object_link: Option<u8>,
+    /// `None` while the thread is in the lists.
     pub(crate) end: Option<WordEnd>,
 }
 
-impl WordWait {
-    /// The objects in whose sets the thread is.
-    pub(super) fn owners(&self) -> [Option<ObjectId>; 2] {
-        let owner = self.key.owner();
-        [Some(self.space), (owner != self.space).then_some(owner)]
-    }
+struct WakeBatch {
+    places: [ThreadPlace; 16],
+    len: usize,
 }
 
-/// Numbers the waits by their start. Changed only in a hold of `OBJECTS`.
-static STARTS: AtomicU64 = AtomicU64::new(0);
+impl WakeBatch {
+    const EMPTY: Self = Self {
+        places: [ThreadPlace::NONE; 16],
+        len: 0,
+    };
 
-/// The number for a wait that starts now.
-pub(super) fn next_order() -> u64 {
-    STARTS.fetch_add(1, Ordering::Relaxed)
+    fn push(&mut self, place: ThreadPlace) {
+        if let Some(slot) = self.places.get_mut(self.len) {
+            *slot = place;
+            self.len += 1;
+        }
+        if self.len == self.places.len() {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some(slice) = self.places.get(..self.len).filter(|s| !s.is_empty()) {
+            scheduler::wake_places(slice);
+            self.len = 0;
+        }
+    }
 }
 
 /// Wakes at most `count` of the threads that wait under `key`, the longest wait
 /// first, and returns their number. A thread that has to stop is not chosen,
 /// because it would do nothing with the wake.
-#[inline]
+#[inline(never)]
 pub(crate) fn wake(
     arena: &mut ObjectArena,
     (key, count): (Key, u32),
-    private: Option<&mut ThreadSet>,
+    private: Option<&mut WaitList>,
 ) -> u32 {
     debug_assert!(
         private.is_none() || matches!(key, Key::Private { .. }),
         "private word waiters belong only to a private key"
     );
-    let candidates = match private.as_deref() {
-        Some(waiters) => *waiters,
-        None => {
-            let Some(waiters) = with_waiters(arena, (key.owner(), Event::Word), |set| *set) else {
+    if let Some(waiters) = private {
+        return wake_private(arena, (key, count), waiters);
+    }
+    match key {
+        Key::Private { space, .. } => {
+            let Ok(Object::AddressSpace(owner)) = arena.get(space) else {
                 return 0;
             };
-            waiters
+            let control = owner.control();
+            let mut state = control.lock();
+            wake_private(arena, (key, count), state.word_waiters_mut())
         }
-    };
-    let members = scheduler::members(candidates);
-
-    // One search for each thread. A sorted copy would take a large part of the
-    // kernel stack.
-    let mut chosen = ThreadSet::EMPTY;
-    while chosen.len() < count {
-        let Some(thread) = longest(arena, key, &members) else {
-            break;
-        };
-        if private.is_some() {
-            if let Some((slot, _)) = mark_end(arena, (thread, WordEnd::Chosen)) {
-                chosen.insert(slot);
-            }
-        } else {
-            end(arena, (thread, WordEnd::Chosen), &mut chosen);
-        }
+        Key::Object { object, .. } => wake_shared(arena, (object, key, count)),
     }
-    if let Some(waiters) = private {
-        *waiters = waiters.without(chosen);
-    }
-    scheduler::wake(chosen);
-    chosen.len()
 }
 
-/// The thread of `members` that has waited longest under `key`.
-fn longest(arena: &ObjectArena, key: Key, members: &[Option<Member>]) -> Option<ObjectId> {
-    let mut longest = None;
-    for member in members.iter().flatten().filter(|member| !member.is_marked) {
-        let Some(wait) = record(arena, member.thread) else {
-            continue;
-        };
-        let is_waiting = wait.key == key && wait.end.is_none();
-        if is_waiting && longest.is_none_or(|(order, _)| wait.order < order) {
-            longest = Some((wait.order, member.thread));
+fn wake_private(arena: &mut ObjectArena, (key, count): (Key, u32), waiters: &mut WaitList) -> u32 {
+    let mut batch = WakeBatch::EMPTY;
+    let mut woken = 0;
+    let mut cursor = waiters.head_link();
+    while woken < count
+        && let Some(id) = cursor
+    {
+        let (place, thread, next) = waiters.entry(id);
+        cursor = next;
+        if !scheduler::is_place_marked(place)
+            && record(arena, thread).is_some_and(|w| w.key == key && w.end.is_none())
+            && mark_end(arena, (thread, WordEnd::Chosen)).is_some()
+        {
+            let _ = waiters.unlink_id(id);
+            batch.push(place);
+            woken += 1;
         }
     }
+    batch.flush();
+    woken
+}
 
-    longest.map(|(_, thread)| thread)
+fn wake_shared(arena: &mut ObjectArena, (object, key, count): (ObjectId, Key, u32)) -> u32 {
+    let mut cursor = match arena.get(object) {
+        Ok(Object::Memory(memory)) => memory.word_waiters.head_link(),
+        _ => return 0,
+    };
+    let mut batch = WakeBatch::EMPTY;
+    let mut woken = 0;
+    while woken < count
+        && let Some(id) = cursor
+    {
+        let Ok(Object::Memory(memory)) = arena.get(object) else {
+            break;
+        };
+        let (place, thread, next) = memory.word_waiters.entry(id);
+        cursor = next;
+        if scheduler::is_place_marked(place)
+            || !record(arena, thread).is_some_and(|w| w.key == key && w.end.is_none())
+        {
+            continue;
+        }
+        let Some(wait) = mark_end(arena, (thread, WordEnd::Chosen)) else {
+            continue;
+        };
+        if let Ok(Object::Memory(memory)) = arena.get_mut(object) {
+            let _ = memory.word_waiters.unlink_id(id);
+        }
+        if let Ok(Object::AddressSpace(space)) = arena.get(wait.space) {
+            space
+                .lock()
+                .word_waiters_mut()
+                .remove(place, usize::from(wait.space_link));
+        }
+        batch.push(place);
+        woken += 1;
+    }
+    batch.flush();
+    woken
 }
 
 /// Ends the waits for the words of `span` in the address space `space`, whose
 /// mapping is gone or can not be read any more.
+#[inline(never)]
 pub(super) fn end_in(arena: &mut ObjectArena, space: ObjectId, span: Span) {
-    let Some(candidates) = with_waiters(arena, (space, Event::Word), |set| *set) else {
+    let Ok(Object::AddressSpace(owner)) = arena.get(space) else {
         return;
     };
-
-    let mut ended = ThreadSet::EMPTY;
-    for member in scheduler::members(candidates).into_iter().flatten() {
-        let is_inside = record(arena, member.thread)
-            .is_some_and(|wait| span.start() <= wait.address && wait.address < span.end());
-        if is_inside {
-            end(arena, (member.thread, WordEnd::Unmapped), &mut ended);
+    let control = owner.control();
+    let mut state = control.lock();
+    let mut batch = WakeBatch::EMPTY;
+    let mut cursor = state.word_waiters().head_link();
+    while let Some(id) = cursor {
+        let (place, thread, next) = state.word_waiters().entry(id);
+        cursor = next;
+        let inside = record(arena, thread)
+            .is_some_and(|w| span.start() <= w.address && w.address < span.end());
+        if !inside {
+            continue;
         }
+        let Some(wait) = mark_end(arena, (thread, WordEnd::Unmapped)) else {
+            continue;
+        };
+        let _ = state.word_waiters_mut().unlink_id(id);
+        if let (Key::Object { object, .. }, Some(link)) = (wait.key, wait.object_link)
+            && let Ok(Object::Memory(memory)) = arena.get_mut(object)
+        {
+            memory.word_waiters.remove(place, usize::from(link));
+        }
+        batch.push(place);
     }
-    scheduler::wake(ended);
+    drop(state);
+    batch.flush();
 }
 
-/// Takes `thread` out of the sets, notes `reason`, and adds its slot to `ended`.
-fn end(arena: &mut ObjectArena, wait: (ObjectId, WordEnd), ended: &mut ThreadSet) {
-    let Some((slot, owners)) = mark_end(arena, wait) else {
-        return;
-    };
-    for owner in owners.into_iter().flatten() {
-        // The object can be gone: an unmap gives it back before its last step.
-        with_waiters(arena, (owner, Event::Word), |waiters| waiters.remove(slot));
-    }
-    ended.insert(slot);
-}
-
-fn mark_end(
-    arena: &mut ObjectArena,
-    (thread, reason): (ObjectId, WordEnd),
-) -> Option<(usize, [Option<ObjectId>; 2])> {
+fn mark_end(arena: &mut ObjectArena, (thread, reason): (ObjectId, WordEnd)) -> Option<WordWait> {
     let thread = thread_mut(arena, thread)?;
     let wait = thread.word.as_mut()?;
     wait.end = Some(reason);
-    Some((thread.slot, wait.owners()))
+    Some(*wait)
 }
 
 fn record(arena: &ObjectArena, thread: ObjectId) -> Option<WordWait> {

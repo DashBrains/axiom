@@ -1570,27 +1570,33 @@ pub(crate) fn wake_places(places: &[ThreadPlace]) {
     let _ = woken;
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Member {
-    pub(crate) thread: ObjectId,
-    pub(crate) is_marked: bool,
-}
-
-pub(crate) fn members(threads: ThreadSet) -> [Option<Member>; USER_THREADS] {
+/// Finds the first live, unmarked user thread matching `predicate` without
+/// copying slots onto the stack.
+pub(crate) fn find_unmarked_thread(
+    mut predicate: impl FnMut(ObjectId, ThreadPlace) -> bool,
+) -> Option<(ObjectId, ThreadPlace)> {
     let scheduler = SCHEDULER.lock();
-    core::array::from_fn(|index| {
-        if !threads.contains(index) {
-            return None;
+    let limit = scheduler.installed_slabs * SLAB_THREADS;
+    for index in 0..limit {
+        let Some(inner) = scheduler.inner(index) else {
+            continue;
+        };
+        if inner.state == ThreadState::Free || inner.mark.is_some() {
+            continue;
         }
-        let inner = scheduler.inner(index)?;
-        let slot = slot_ref(index)?;
+        let Some(slot) = slot_ref(index) else {
+            continue;
+        };
         // SAFETY: `SCHEDULER` keeps this slot from changing.
-        let caller = unsafe { slot.caller.get() }?;
-        Some(Member {
-            thread: caller.thread,
-            is_marked: inner.mark.is_some(),
-        })
-    })
+        let Some(caller) = (unsafe { slot.caller.get() }) else {
+            continue;
+        };
+        let place = inner.place(index);
+        if predicate(caller.thread, place) {
+            return Some((caller.thread, place));
+        }
+    }
+    None
 }
 
 #[cfg(any(

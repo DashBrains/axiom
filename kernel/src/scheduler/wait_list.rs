@@ -9,6 +9,7 @@ use core::cell::UnsafeCell;
 
 use abi::channel::MAX_WAIT;
 use cpu_state::ThreadPlace;
+use object_arena::ObjectId;
 
 const LINK_SHIFT: u32 = 3;
 const LINK_MASK: usize = (1 << LINK_SHIFT) - 1;
@@ -23,6 +24,7 @@ pub(crate) struct WaitLink {
     next: u16,
     linked: bool,
     place: ThreadPlace,
+    thread: ObjectId,
 }
 
 impl WaitLink {
@@ -31,6 +33,7 @@ impl WaitLink {
         next: NONE_LINK,
         linked: false,
         place: ThreadPlace::NONE,
+        thread: ObjectId::from_raw(0),
     };
 
     pub(super) const fn is_linked(self) -> bool {
@@ -62,7 +65,7 @@ impl WaitList {
     }
 
     /// Appends `place`'s `link` node to the tail under the owner's lock.
-    pub(crate) fn push_back(&mut self, place: ThreadPlace, link: usize) {
+    pub(crate) fn push_back(&mut self, (place, link, thread): (ThreadPlace, usize, ObjectId)) {
         debug_assert!(place.is_user() && link < MAX_WAIT);
         let id = encode(place.index(), link);
         let cell = super::wait_link_cell(place.index(), link);
@@ -75,6 +78,7 @@ impl WaitList {
                 next: NONE_LINK,
                 linked: true,
                 place,
+                thread,
             };
         }
         if self.tail == NONE_LINK {
@@ -87,20 +91,37 @@ impl WaitList {
         self.len += 1;
     }
 
-    /// Removes `place`'s `link` node if a wake or teardown has not already unlinked it.
-    pub(crate) fn remove(&mut self, place: ThreadPlace, link: usize) {
-        if !place.is_user() {
-            return;
+    pub(crate) const fn head_link(&self) -> Option<u16> {
+        if self.head == NONE_LINK {
+            None
+        } else {
+            Some(self.head)
         }
-        debug_assert!(link < MAX_WAIT);
-        let id = encode(place.index(), link);
-        let cell = super::wait_link_cell(place.index(), link);
-        // SAFETY: caller holds this list's owning lock; `link` is never reused before withdraw.
+    }
+
+    pub(crate) fn entry(&self, id: u16) -> (ThreadPlace, ObjectId, Option<u16>) {
+        // SAFETY: caller holds this list's owning lock and `id` came from walking it.
+        let node = unsafe { *link_cell(id).get() };
+        debug_assert!(node.linked, "unlinked node in WaitList");
+        let next = (node.next != NONE_LINK).then_some(node.next);
+        (node.place, node.thread, next)
+    }
+
+    pub(crate) fn for_each(&self, mut visit: impl FnMut(ThreadPlace, ObjectId)) {
+        let mut cursor = self.head_link();
+        while let Some(id) = cursor {
+            let (place, thread, next) = self.entry(id);
+            visit(place, thread);
+            cursor = next;
+        }
+    }
+
+    /// Unlinks `id`, which must currently be linked in this list under its owning lock.
+    pub(crate) fn unlink_id(&mut self, id: u16) -> ThreadPlace {
+        let cell = link_cell(id);
+        // SAFETY: caller holds this list's owning lock and `id` is linked in this list.
         let node = unsafe { *cell.get() };
-        if !node.linked {
-            return;
-        }
-        debug_assert!(node.place == place && self.len > 0);
+        debug_assert!(node.linked && self.len > 0);
         if node.prev == NONE_LINK {
             debug_assert_eq!(self.head, id, "wait link belongs to another WaitList");
             self.head = node.next;
@@ -118,30 +139,33 @@ impl WaitList {
         self.len -= 1;
         // SAFETY: `cell` is unlinked under the list's owning lock.
         unsafe { *cell.get() = WaitLink::EMPTY };
+        node.place
+    }
+
+    /// Removes `place`'s `link` node if a wake or teardown has not already unlinked it.
+    pub(crate) fn remove(&mut self, place: ThreadPlace, link: usize) {
+        if !place.is_user() {
+            return;
+        }
+        debug_assert!(link < MAX_WAIT);
+        let id = encode(place.index(), link);
+        // SAFETY: caller holds this list's owning lock; `link` is never reused before withdraw.
+        let node = unsafe { *super::wait_link_cell(place.index(), link).get() };
+        if !node.linked {
+            return;
+        }
+        debug_assert_eq!(node.place, place);
+        let _ = self.unlink_id(id);
     }
 
     /// Pops and unlinks up to `out.len()` waiters from the head.
     pub(crate) fn pop_batch(&mut self, out: &mut [ThreadPlace]) -> usize {
         let mut count = 0;
         for dst in out.iter_mut() {
-            if self.head == NONE_LINK {
+            let Some(id) = self.head_link() else {
                 break;
-            }
-            let cell = link_cell(self.head);
-            // SAFETY: `self.head` belongs to this `WaitList` under the owner's lock.
-            let node = unsafe { *cell.get() };
-            debug_assert!(node.linked, "unlinked node in WaitList");
-            self.head = node.next;
-            if self.head == NONE_LINK {
-                self.tail = NONE_LINK;
-            } else {
-                // SAFETY: new head belongs to this `WaitList` under the same lock.
-                unsafe { (*link_cell(self.head).get()).prev = NONE_LINK };
-            }
-            self.len -= 1;
-            // SAFETY: `cell` is unlinked under the owner's lock before any wake.
-            unsafe { *cell.get() = WaitLink::EMPTY };
-            *dst = node.place;
+            };
+            *dst = self.unlink_id(id);
             count += 1;
         }
         count
