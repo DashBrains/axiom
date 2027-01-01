@@ -9,8 +9,7 @@ use abi::start::{self, HandleEntry, StartError};
 use abi::version::{self, Version};
 use abi::{AxiomError, Handle};
 
-use crate::arch::paging::UserAddress;
-use crate::memory;
+use crate::memory::{self, SpaceAddress};
 
 /// Largest record that `spawn` writes, including both item headers and one string.
 const RECORD_BYTES: usize = start::HEADER_SIZE
@@ -51,7 +50,7 @@ impl Start<'_> {
     /// `InvalidArgument` if the start does not fit the bounds of `spawn` or the stack.
     pub(super) fn write(
         &self,
-        at: UserAddress,
+        at: SpaceAddress,
         handles: &[Handle],
     ) -> Result<[u64; 6], AxiomError> {
         if self.has_record() {
@@ -60,7 +59,7 @@ impl Start<'_> {
             return Ok([0, at.virt, 0, 0, 0, 0]);
         }
 
-        memory::write_user(at, self.args).ok_or(AxiomError::InvalidArgument)?;
+        memory::write_user_in(at, self.args).ok_or(AxiomError::InvalidArgument)?;
         let mut registers = [0, 0, 0, 0, at.virt, self.args.len() as u64];
         for (register, handle) in registers.iter_mut().zip(handles) {
             *register = u64::from(handle.to_raw());
@@ -72,7 +71,7 @@ impl Start<'_> {
 /// Writes the start record with each handle as the grant of its place. A function of its
 /// own, so that the block is on the kernel stack only here.
 #[inline(never)]
-fn write_record(at: UserAddress, handles: &[Handle], args: &[u8]) -> Result<(), AxiomError> {
+fn write_record(at: SpaceAddress, handles: &[Handle], args: &[u8]) -> Result<(), AxiomError> {
     let mut entries = [HandleEntry::grant(Handle::from_raw(0), 0); MAX_GRANTS];
     let entries = entries
         .get_mut(..handles.len())
@@ -87,7 +86,7 @@ fn write_record(at: UserAddress, handles: &[Handle], args: &[u8]) -> Result<(), 
     })
     .map_err(refused)?;
     let record = block.get(..length).ok_or(AxiomError::InvalidArgument)?;
-    memory::write_user(at, record).ok_or(AxiomError::InvalidArgument)
+    memory::write_user_in(at, record).ok_or(AxiomError::InvalidArgument)
 }
 
 /// Runs `f` with the arguments of a record: all bytes of `spawn` are one argument, and

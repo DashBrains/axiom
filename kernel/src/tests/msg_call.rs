@@ -350,11 +350,7 @@ fn process_id(p: &Proxy) -> ObjectId {
 }
 
 fn edit_call(p: &Proxy, edit: impl FnOnce(&mut calls::Call)) {
-    edit_call_of(process_id(p), edit);
-}
-
-/// Changes the call of the only thread of `process`.
-fn edit_call_of(process: ObjectId, edit: impl FnOnce(&mut calls::Call)) {
+    let process = process_id(p);
     objects::with_objects(|arena, _| {
         let thread = only_thread(arena, process);
         edit(calls::get_mut(arena, thread));
@@ -1162,7 +1158,14 @@ fn deadlines(c: &mut Checks) {
         if offset < 0 {
             let process = process_id(&a);
             super::hooks::arm(1, move || {
-                edit_call_of(process, |call| call.deadline = clock::ticks());
+                objects::with_objects(|arena, _| {
+                    let thread = only_thread(arena, process);
+                    let thread = process::thread_mut(arena, thread).expect("a proxy thread");
+                    // The caller may have finished on another CPU.
+                    if let Some([call]) = thread.call.as_deref_mut() {
+                        call.deadline = clock::ticks();
+                    }
+                });
             });
         }
         send(&mut b, right, &wire, &[]).expect("send at selected tick");

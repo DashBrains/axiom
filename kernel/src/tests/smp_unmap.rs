@@ -280,7 +280,86 @@ fn checks() {
         c.check(name)
             .equals((resources(), registrations()), (baseline.clone(), 0));
     }
+    root_growth_while_reading(&mut c);
     c.finish();
+}
+
+/// Another CPU reads its own space through system calls while this CPU grows the
+/// root registry across both growth steps (32 -> 64 -> 128).
+fn root_growth_while_reading(c: &mut Checks) {
+    arch::testing::enable_test_scheduling();
+    let ((mut reader, _), _placement) = Proxy::on_cpu(crate::tests::smp_fixture::cpu(1), &[]);
+    let space_handle = abi::Handle::from_raw(
+        u32::try_from(
+            reader
+                .call(syscall::ADDRESS_SPACE_SELF, [0; 5])
+                .expect("reader space"),
+        )
+        .expect("handle fits"),
+    );
+    let reader_space = process::address_space_object(reader.process()).expect("reader space id");
+    let before = with_objects(|arena, _| {
+        arena
+            .get(reader_space)
+            .expect("reader space")
+            .as_address_space()
+            .expect("address space")
+            .registered_root()
+    });
+    assert_eq!(memory::root_registry_capacity(), 32);
+
+    let mut spaces = Vec::new();
+    let target = memory::MAX_ADDRESS_SPACES - memory::stats().expect("stats").address_spaces;
+    let mut reads = 0_usize;
+    for index in 0..target {
+        let live = memory::stats().expect("stats").address_spaces;
+        if live == 32 || live == 64 {
+            reader.post(
+                syscall::ADDRESS_SPACE_INFO,
+                [raw(space_handle), DATA, 0, 0, 0],
+            );
+        }
+        spaces.push(address_space::create().expect("grow root registry"));
+        if live == 32 || live == 64 {
+            reader.finish().expect("reader syscall during root growth");
+            reads += 1;
+        }
+        if index % 16 == 0 {
+            reader
+                .call(
+                    syscall::ADDRESS_SPACE_INFO,
+                    [raw(space_handle), DATA, 0, 0, 0],
+                )
+                .expect("reader syscall after growth step");
+            reads += 1;
+        }
+    }
+
+    let after = with_objects(|arena, _| {
+        arena
+            .get(reader_space)
+            .expect("reader space")
+            .as_address_space()
+            .expect("address space")
+            .registered_root()
+    });
+    let capacity = memory::root_registry_capacity();
+    for id in spaces {
+        objects::release(&[id]);
+    }
+    reader
+        .call(
+            syscall::ADDRESS_SPACE_INFO,
+            [raw(space_handle), DATA, 0, 0, 0],
+        )
+        .expect("reader syscall after cleanup");
+    reader.close(space_handle).expect("close space handle");
+    drop(reader);
+    c.check("another CPU reads its space across root-registry growth")
+        .equals(
+            (after, capacity, reads >= 2),
+            (before, memory::MAX_ADDRESS_SPACES, true),
+        );
 }
 
 /// A program that has not started, and an object of one page that holds the test

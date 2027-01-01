@@ -703,7 +703,7 @@ fn ranges_run_out(c: &mut Checks, p: &mut Client) {
     c.check("an address space has a last range")
         .equals(error, AxiomError::OutOfMemory);
     // The program, its data, the stack, its guard, and the three pages.
-    c.check("which is number 256")
+    c.check("which is the range limit")
         .equals(reserved + 5, MAX_RANGES);
 
     let object = p.create(PAGE, RW).expect("create");
@@ -828,9 +828,9 @@ fn objects_run_out(c: &mut Checks, p: &mut Client) {
         .equals(&counts(), &before);
 }
 
-/// Objects that one program maps in [`objects_run_out`]. Its stack and its code
-/// need ranges too.
-const MAPPED: usize = MAX_RANGES - 16;
+/// Objects that one program maps in [`objects_run_out`]. Keeping each program
+/// below the boot object count exercises exhaustion across several address spaces.
+const MAPPED: usize = 240;
 
 fn bytes_of(pages: usize) -> u64 {
     pages as u64 * PAGE

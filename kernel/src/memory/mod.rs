@@ -10,6 +10,8 @@ pub(crate) mod heap;
 pub(crate) mod mmio;
 mod pages;
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::ops::Range;
 
 #[cfg(feature = "user-page-hooks")]
@@ -173,10 +175,65 @@ impl core::fmt::Display for MemoryStats {
     }
 }
 
-/// Most address spaces alive at once, a limit of its own until jobs remove it.
-/// It can be reached with most kernel objects still free. An ended process gives
-/// its address space back before it is settled, so it does not count here after that.
-pub(crate) const MAX_ADDRESS_SPACES: usize = 32;
+/// Initial slots in the root registry at boot.
+const INITIAL_ADDRESS_SPACES: usize = 32;
+/// Temporary cap on live registered address-space roots until job quotas replace it.
+pub(crate) const MAX_ADDRESS_SPACES: usize = 128;
+const ROOT_BITMAP_WORDS: usize = MAX_ADDRESS_SPACES.div_ceil(u64::BITS as usize);
+
+const PLACE_MASK: u64 = FRAME_SIZE - 1;
+
+/// Stable identity of a registered address-space root inside [`MEMORY`].
+///
+/// The physical root frame is page-aligned, so the low 12 bits carry its stable
+/// slot index in the root registry without growing [`AddressSpace`] or
+/// `CallerIdentity`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RegisteredRoot(u64);
+
+impl RegisteredRoot {
+    fn new(root: u64, place: usize) -> Self {
+        const { assert!(MAX_ADDRESS_SPACES as u64 <= FRAME_SIZE) };
+        assert_eq!(root & PLACE_MASK, 0, "root frame must be page-aligned");
+        assert!(place < MAX_ADDRESS_SPACES, "root place must fit cap");
+        Self(root | place as u64)
+    }
+
+    pub(crate) const fn root(self) -> u64 {
+        self.0 & !PLACE_MASK
+    }
+
+    #[cfg(feature = "qemu-test")]
+    pub(crate) const fn place(self) -> usize {
+        self.index()
+    }
+
+    const fn index(self) -> usize {
+        to_usize(self.0 & PLACE_MASK)
+    }
+}
+
+/// A virtual address in one registered address space.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SpaceAddress {
+    pub(crate) root: RegisteredRoot,
+    pub(crate) virt: u64,
+}
+
+/// A page range in one registered address space.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SpaceRange {
+    pub(crate) root: RegisteredRoot,
+    pub(crate) span: mapping_table::Span,
+}
+
+/// Result of staging and publishing a larger root registry.
+pub(crate) enum RootGrowth {
+    /// Replaced an older table whose `old_bytes` are already back in the heap.
+    Published { old_bytes: usize },
+    /// Another CPU published a table at least as large; the staged table is freed.
+    Raced,
+}
 
 struct SpaceTables {
     root: u64,
@@ -186,6 +243,157 @@ struct SpaceTables {
 }
 
 pub(crate) const SPACE_RECORD_BYTES: usize = size_of::<Option<SpaceTables>>();
+type SpaceEntries = Box<[Option<SpaceTables>]>;
+
+/// Growable root registry whose installed entries keep their slot indices.
+struct SpaceRegistry {
+    entries: SpaceEntries,
+    /// Bit `i` is set iff slot `i` (`i < entries.len()`) is free.
+    free: [u64; ROOT_BITMAP_WORDS],
+    live: usize,
+    #[cfg(feature = "qemu-test")]
+    refuse_growth: bool,
+}
+
+fn allocate_spaces(capacity: usize) -> Result<SpaceEntries, MemoryError> {
+    let mut entries = Vec::new();
+    heap::provision(capacity * SPACE_RECORD_BYTES, || {
+        entries.try_reserve_exact(capacity)
+    })
+    .map_err(|_| MemoryError::OutOfHeap)?;
+    entries.resize_with(capacity, || None);
+    debug_assert_eq!(entries.capacity(), capacity);
+    Ok(entries.into_boxed_slice())
+}
+
+impl SpaceRegistry {
+    fn new() -> Result<Self, MemoryError> {
+        let entries = allocate_spaces(INITIAL_ADDRESS_SPACES)?;
+        let mut registry = Self {
+            entries,
+            free: [0; ROOT_BITMAP_WORDS],
+            live: 0,
+            #[cfg(feature = "qemu-test")]
+            refuse_growth: false,
+        };
+        for index in 0..INITIAL_ADDRESS_SPACES {
+            registry.mark_free(index);
+        }
+        Ok(registry)
+    }
+
+    const fn backing_bytes(&self) -> usize {
+        self.entries.len() * SPACE_RECORD_BYTES
+    }
+
+    #[cfg(feature = "qemu-test")]
+    const fn capacity(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn bit_slot(&mut self, index: usize) -> (&mut u64, u64) {
+        let word = self
+            .free
+            .get_mut(index / u64::BITS as usize)
+            .unwrap_or_else(|| panic!("root registry index fits bitmap"));
+        (word, 1 << (index % u64::BITS as usize))
+    }
+
+    fn mark_free(&mut self, index: usize) {
+        let (word, bit) = self.bit_slot(index);
+        *word |= bit;
+    }
+
+    fn mark_used(&mut self, index: usize) {
+        let (word, bit) = self.bit_slot(index);
+        *word &= !bit;
+    }
+
+    fn next_free(&self) -> Option<usize> {
+        for (word_index, &word) in self.free.iter().enumerate() {
+            if word != 0 {
+                return Some(word_index * u64::BITS as usize + word.trailing_zeros() as usize);
+            }
+        }
+        None
+    }
+
+    fn next_capacity(&self) -> Option<usize> {
+        #[cfg(feature = "qemu-test")]
+        if self.refuse_growth {
+            return None;
+        }
+        if self.entries.len() >= MAX_ADDRESS_SPACES {
+            return None;
+        }
+        Some((self.entries.len() * 2).min(MAX_ADDRESS_SPACES))
+    }
+
+    fn insert(&mut self, place: usize, space: SpaceTables) -> RegisteredRoot {
+        let root = space.root;
+        let slot = self
+            .entries
+            .get_mut(place)
+            .unwrap_or_else(|| panic!("free root registry place must be in bounds"));
+        assert!(slot.is_none(), "free root registry place must be empty");
+        *slot = Some(space);
+        self.mark_used(place);
+        self.live += 1;
+        RegisteredRoot::new(root, place)
+    }
+
+    fn get(&self, registered: RegisteredRoot) -> Option<&SpaceTables> {
+        self.entries
+            .get(registered.index())?
+            .as_ref()
+            .filter(|space| space.root == registered.root())
+    }
+
+    fn get_mut(&mut self, registered: RegisteredRoot) -> Option<&mut SpaceTables> {
+        self.entries
+            .get_mut(registered.index())?
+            .as_mut()
+            .filter(|space| space.root == registered.root())
+    }
+
+    fn take(&mut self, registered: RegisteredRoot) -> Option<SpaceTables> {
+        let place = registered.index();
+        let slot = self.entries.get_mut(place)?;
+        if !slot
+            .as_ref()
+            .is_some_and(|space| space.root == registered.root())
+        {
+            return None;
+        }
+        let space = slot.take()?;
+        self.mark_free(place);
+        self.live -= 1;
+        Some(space)
+    }
+
+    fn publish(&mut self, mut next: SpaceEntries) -> Result<SpaceEntries, SpaceEntries> {
+        let old_len = self.entries.len();
+        let new_len = next.len();
+        if new_len <= old_len {
+            return Err(next);
+        }
+        for (slot, existing) in next.iter_mut().zip(self.entries.iter_mut()) {
+            *slot = existing.take();
+        }
+        for index in old_len..new_len {
+            self.mark_free(index);
+        }
+        Ok(core::mem::replace(&mut self.entries, next))
+    }
+
+    #[cfg(feature = "qemu-test")]
+    fn find_by_root(&self, root: u64) -> Option<RegisteredRoot> {
+        self.entries.iter().enumerate().find_map(|(index, slot)| {
+            let space = slot.as_ref()?;
+            (space.root == root).then(|| RegisteredRoot::new(root, index))
+        })
+    }
+}
 
 struct Memory {
     regions: RegionMap,
@@ -197,27 +405,29 @@ struct Memory {
     heap: heap::Backing,
     /// Roots of live address spaces; only these (and the kernel's own
     /// table) may be activated.
-    spaces: [Option<SpaceTables>; MAX_ADDRESS_SPACES],
+    spaces: SpaceRegistry,
     user_pages: u64,
     mmio_pages: u64,
     dma_pages: u64,
 }
 
 impl Memory {
+    fn allows_space_range(&self, range: SpaceRange) -> bool {
+        self.spaces
+            .get(range.root)
+            .is_some_and(|space| space.limits.contains(range.span))
+    }
+
+    #[cfg(feature = "qemu-test")]
     fn space(&self, root: u64) -> Option<&SpaceTables> {
         self.spaces
-            .iter()
-            .flatten()
-            .find(|space| space.root == root)
+            .find_by_root(root)
+            .and_then(|registered| self.spaces.get(registered))
     }
 
+    #[cfg(feature = "qemu-test")]
     fn is_space(&self, root: u64) -> bool {
-        self.space(root).is_some()
-    }
-
-    fn allows_user_range(&self, range: UserRange) -> bool {
-        self.space(range.root)
-            .is_some_and(|space| space.limits.contains(range.span))
+        self.spaces.find_by_root(root).is_some()
     }
 }
 
@@ -259,6 +469,7 @@ pub(crate) fn init(data: &BootData) -> Result<(), MemoryError> {
     frames
         .track_free_frames()
         .map_err(|_| MemoryError::OutOfHeap)?;
+    let spaces = SpaceRegistry::new()?;
 
     *memory = Some(Memory {
         regions,
@@ -268,7 +479,7 @@ pub(crate) fn init(data: &BootData) -> Result<(), MemoryError> {
         cpu_start,
         page_table,
         heap,
-        spaces: [const { None }; MAX_ADDRESS_SPACES],
+        spaces,
         user_pages: 0,
         mmio_pages: 0,
         dma_pages: 0,
@@ -359,7 +570,7 @@ pub(crate) fn stats() -> Result<MemoryStats, MemoryError> {
         promised_frames: memory.frames.promised_frames(),
         object_frames: memory.frames.object_frames(),
         user_pages: memory.user_pages,
-        address_spaces: memory.spaces.iter().flatten().count(),
+        address_spaces: memory.spaces.live,
         heap_size,
         heap_used,
         mmio_pages: memory.mmio_pages,
@@ -422,6 +633,7 @@ pub(crate) fn test_heap_partial_growth_rollback() -> usize {
 
 /// Keeps the current backing fixed for allocation-failure fixtures.
 #[cfg(any(
+    feature = "test-jobs-root",
     feature = "test-limits",
     feature = "test-mem-negative",
     feature = "test-msg-negative"
@@ -429,6 +641,7 @@ pub(crate) fn test_heap_partial_growth_rollback() -> usize {
 pub(crate) struct FixedHeap;
 
 #[cfg(any(
+    feature = "test-jobs-root",
     feature = "test-limits",
     feature = "test-mem-negative",
     feature = "test-msg-negative"
@@ -451,6 +664,7 @@ impl FixedHeap {
 }
 
 #[cfg(any(
+    feature = "test-jobs-root",
     feature = "test-limits",
     feature = "test-mem-negative",
     feature = "test-msg-negative"
@@ -481,8 +695,8 @@ pub(crate) fn allocate_frame() -> Result<Frame, MemoryError> {
     feature = "test-spawn",
     feature = "test-udev-negative"
 ))]
-pub(crate) fn take_every_frame() -> alloc::vec::Vec<Frame> {
-    let mut taken = alloc::vec::Vec::new();
+pub(crate) fn take_every_frame() -> Vec<Frame> {
+    let mut taken = Vec::new();
     while let Some(frame) = MEMORY
         .lock()
         .as_mut()
@@ -501,7 +715,7 @@ pub(crate) fn take_every_frame() -> alloc::vec::Vec<Frame> {
     feature = "test-udev-negative",
     feature = "test-limits"
 ))]
-pub(crate) fn give_back(taken: alloc::vec::Vec<Frame>) {
+pub(crate) fn give_back(taken: Vec<Frame>) {
     for frame in taken {
         let mut memory = MEMORY.lock();
         let freed = memory.as_mut().map(|memory| memory.frames.free(frame));
@@ -549,26 +763,111 @@ pub(crate) fn map_kernel_stack(base: u64, pages: u64) -> Result<u64, MemoryError
     Ok(base + (pages + 1) * FRAME_SIZE)
 }
 
-/// Creates an address space and returns its root.
-pub(crate) fn create_address_space(limits: mapping_table::Span) -> Result<u64, MemoryError> {
+/// Current heap backing of the root registry in bytes.
+pub(crate) fn root_registry_bytes() -> usize {
+    MEMORY
+        .lock()
+        .as_ref()
+        .map_or(0, |memory| memory.spaces.backing_bytes())
+}
+
+/// Current slot capacity of the root registry (test kernels).
+#[cfg(feature = "qemu-test")]
+pub(crate) fn root_registry_capacity() -> usize {
+    MEMORY
+        .lock()
+        .as_ref()
+        .map_or(0, |memory| memory.spaces.capacity())
+}
+
+/// Prevents the root registry from growing past its current capacity (test kernels).
+#[cfg(feature = "qemu-test")]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "test switch for one failure"
+)]
+pub(crate) fn refuse_root_growth(refuse: bool) -> bool {
     let mut memory = MEMORY.lock();
-    let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
+    let memory = memory
+        .as_mut()
+        .unwrap_or_else(|| panic!("the test memory subsystem is initialized"));
+    core::mem::replace(&mut memory.spaces.refuse_growth, refuse)
+}
+
+/// Creates an address space and returns its registered root, asking `grow`
+/// to account for any root-registry expansion allocated outside [`MEMORY`].
+pub(crate) fn create_address_space_with(
+    limits: mapping_table::Span,
+    mut grow: impl FnMut(
+        usize,
+        &mut dyn FnMut() -> Result<RootGrowth, MemoryError>,
+    ) -> Result<(), MemoryError>,
+) -> Result<RegisteredRoot, MemoryError> {
     if !arch::paging::USER_LIMITS.contains(limits) {
         return Err(MapError::InvalidAddress.into());
     }
-    let slot = memory
-        .spaces
-        .iter_mut()
-        .find(|slot| slot.is_none())
-        .ok_or(MemoryError::OutOfFrames)?;
-    let root = memory.page_table.create_address_space(&mut memory.frames)?;
 
-    *slot = Some(SpaceTables {
-        root,
-        limits,
-        tables: 1,
-    });
-    Ok(root)
+    loop {
+        let next_capacity = {
+            let mut memory = MEMORY.lock();
+            let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
+            if let Some(place) = memory.spaces.next_free() {
+                let root = memory.page_table.create_address_space(&mut memory.frames)?;
+                return Ok(memory.spaces.insert(
+                    place,
+                    SpaceTables {
+                        root,
+                        limits,
+                        tables: 1,
+                    },
+                ));
+            }
+            if memory.frames.grantable() == 0 {
+                return Err(MemoryError::OutOfFrames);
+            }
+            memory
+                .spaces
+                .next_capacity()
+                .ok_or(MemoryError::OutOfFrames)?
+        };
+
+        let bytes = next_capacity * SPACE_RECORD_BYTES;
+        grow(bytes, &mut || {
+            let staged = allocate_spaces(next_capacity)?;
+            let outcome = {
+                let mut memory = MEMORY.lock();
+                let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
+                memory.spaces.publish(staged)
+            };
+            match outcome {
+                Ok(old) => {
+                    let old_bytes = old.len() * SPACE_RECORD_BYTES;
+                    drop(old);
+                    Ok(RootGrowth::Published { old_bytes })
+                }
+                Err(unused) => {
+                    drop(unused);
+                    Ok(RootGrowth::Raced)
+                }
+            }
+        })?;
+    }
+}
+
+/// Creates an address space and returns its physical root (test kernels).
+#[cfg(feature = "qemu-test")]
+pub(crate) fn create_address_space(limits: mapping_table::Span) -> Result<u64, MemoryError> {
+    create_address_space_with(limits, |_, publish| publish().map(|_| ())).map(RegisteredRoot::root)
+}
+
+#[cfg(feature = "qemu-test")]
+fn resolve_root(root: u64) -> Result<RegisteredRoot, MemoryError> {
+    let memory = MEMORY.lock();
+    let memory = memory.as_ref().ok_or(MemoryError::NotInitialized)?;
+    memory
+        .spaces
+        .find_by_root(root)
+        .ok_or(MemoryError::Map(MapError::InvalidAddress))
 }
 
 /// Destroys an address space that no CPU uses and frees its page tables, in several
@@ -584,7 +883,7 @@ pub(crate) fn create_address_space(limits: mapping_table::Span) -> Result<u64, M
     feature = "test-smp-unmap"
 ))]
 pub(crate) fn destroy_address_space(root: u64) -> Result<Reclaimed, MemoryError> {
-    reclaim_address_space(forget_address_space(root)?, |_| {})
+    reclaim_address_space(forget_address_space(resolve_root(root)?)?, |_| {})
 }
 
 /// Frees the tables of a root that was removed from the live registry.
@@ -613,20 +912,19 @@ pub(crate) fn reclaim_address_space(
 
 /// Takes `root` out of the live address spaces, so nothing finds a page through it any
 /// more. The caller frees its tables.
-pub(crate) fn forget_address_space(root: u64) -> Result<Teardown, MemoryError> {
+pub(crate) fn forget_address_space(root: RegisteredRoot) -> Result<Teardown, MemoryError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
-    let slot = memory
-        .spaces
-        .iter_mut()
-        .find(|slot| slot.as_ref().is_some_and(|space| space.root == root))
-        .ok_or(MemoryError::Map(MapError::InvalidAddress))?;
+    if memory.spaces.get(root).is_none() {
+        return Err(MemoryError::Map(MapError::InvalidAddress));
+    }
 
-    memory.page_table.check_unused(root)?;
-    let space = slot
-        .take()
+    memory.page_table.check_unused(root.root())?;
+    let space = memory
+        .spaces
+        .take(root)
         .unwrap_or_else(|| panic!("the root remains live until it is detached (P7)"));
-    Ok(Teardown::new(root, space.tables))
+    Ok(Teardown::new(root.root(), space.tables))
 }
 
 /// Frees the next page tables of `teardown`. Returns whether they are all gone.
@@ -660,7 +958,22 @@ pub(crate) fn recount_frames(
         .unwrap_or_else(|| panic!("recount requires initialized memory"));
     let mut roots = 0;
     let mut tables = 0;
-    for space in memory.spaces.iter().flatten() {
+    for (index, slot) in memory.spaces.entries.iter().enumerate() {
+        let word = memory
+            .spaces
+            .free
+            .get(index / u64::BITS as usize)
+            .copied()
+            .unwrap_or_else(|| panic!("root registry index fits bitmap"));
+        let bit = (word >> (index % u64::BITS as usize)) & 1 != 0;
+        assert_eq!(
+            bit,
+            slot.is_none(),
+            "root registry free bitmap differs from its slots"
+        );
+        let Some(space) = slot else {
+            continue;
+        };
         let walked = memory.page_table.walk_user_tables(space.root);
         assert_eq!(
             walked, space.tables,
@@ -669,6 +982,10 @@ pub(crate) fn recount_frames(
         roots += 1;
         tables += walked;
     }
+    assert_eq!(
+        roots, memory.spaces.live,
+        "root registry live count differs from its slots"
+    );
 
     let promised = memory.frames.promised_frames();
     assert_eq!(
@@ -763,37 +1080,44 @@ pub(crate) fn kernel_mappings_match(root: u64) -> bool {
 }
 
 /// Changes page-table entries only in the live root's own range.
-fn with_user_range<R>(
-    range: UserRange,
-    f: impl FnOnce(&mut Memory) -> Result<R, MapError>,
+fn with_space_range<R>(
+    range: SpaceRange,
+    f: impl FnOnce(&mut Memory, UserRange) -> Result<R, MapError>,
 ) -> Result<R, MemoryError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
-    if !memory.allows_user_range(range) {
+    if !memory.allows_space_range(range) {
         return Err(MemoryError::Map(MapError::InvalidAddress));
     }
-    Ok(f(memory)?)
+    let user_range = UserRange {
+        root: range.root.root(),
+        span: range.span,
+    };
+    Ok(f(memory, user_range)?)
 }
 
 /// Checks the table and frame budget before `mark` can change the range
 /// table. If `mark` succeeds, installs every table under the same memory lock.
-pub(crate) fn prepare_user_range<E: From<MemoryError>>(
-    range: UserRange,
+pub(crate) fn prepare_space_range<E: From<MemoryError>>(
+    range: SpaceRange,
     mark: impl FnOnce(u64, &mut heap::Provision<'_>) -> Result<(), E>,
 ) -> Result<(), E> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
     let space = memory
         .spaces
-        .iter_mut()
-        .flatten()
-        .find(|space| space.root == range.root && space.limits.contains(range.span))
+        .get_mut(range.root)
+        .filter(|space| space.limits.contains(range.span))
         .ok_or(MemoryError::Map(MapError::InvalidAddress))?;
+    let user_range = UserRange {
+        root: range.root.root(),
+        span: range.span,
+    };
 
     let spare = (arch::paging::MAX_USER_TABLES - space.tables).min(memory.frames.grantable());
     let needed = memory
         .page_table
-        .needed_user_tables(range, spare)
+        .needed_user_tables(user_range, spare)
         .map_err(MemoryError::from)?;
     // A range record can need heap space in this hold. Provisioning keeps
     // FRAME_RESERVE intact, which covers all possible pending table frames.
@@ -812,7 +1136,7 @@ pub(crate) fn prepare_user_range<E: From<MemoryError>>(
 
     let added = memory
         .page_table
-        .install_user_tables(range, &mut memory.frames);
+        .install_user_tables(user_range, &mut memory.frames);
     assert_eq!(
         added, needed,
         "the prepared page tables must match the budget (G4)"
@@ -821,34 +1145,76 @@ pub(crate) fn prepare_user_range<E: From<MemoryError>>(
     Ok(())
 }
 
-/// Maps pages that [`prepare_user_range`] prepared. A memory object owns the
+#[cfg(any(feature = "test-memory", feature = "test-smp-unmap"))]
+pub(crate) fn prepare_user_range<E: From<MemoryError>>(
+    range: UserRange,
+    mark: impl FnOnce(u64, &mut heap::Provision<'_>) -> Result<(), E>,
+) -> Result<(), E> {
+    prepare_space_range(
+        SpaceRange {
+            root: resolve_root(range.root)?,
+            span: range.span,
+        },
+        mark,
+    )
+}
+
+/// Maps pages that [`prepare_space_range`] prepared. A memory object owns the
 /// frames, and it outlives the mapping (F2). Registers of a device count as user
 /// pages too.
-pub(crate) fn map_user_range(mapping: UserMapping<'_>) -> Result<(), MemoryError> {
-    with_user_range(mapping.range, |memory| {
+pub(crate) fn map_space_range(
+    range: SpaceRange,
+    source: UserSource<'_>,
+    kind: UserPage,
+) -> Result<(), MemoryError> {
+    with_space_range(range, |memory, user_range| {
+        let mapping = UserMapping {
+            range: user_range,
+            source,
+            kind,
+        };
         synchronize(&mapping);
         memory.page_table.map_user_range(mapping)?;
-        memory.user_pages += mapping.range.span.length() / FRAME_SIZE;
+        memory.user_pages += user_range.span.length() / FRAME_SIZE;
         Ok(())
     })
 }
 
+#[cfg(any(feature = "test-memory", feature = "test-smp-unmap"))]
+pub(crate) fn map_user_range(mapping: UserMapping<'_>) -> Result<(), MemoryError> {
+    map_space_range(
+        SpaceRange {
+            root: resolve_root(mapping.range.root)?,
+            span: mapping.range.span,
+        },
+        mapping.source,
+        mapping.kind,
+    )
+}
+
 /// Takes the access away that pages of `kind` do not have. Returns whether
 /// an entry changed. The caller confirms the pass before releasing its mark.
-pub(crate) fn take_user_access(range: UserRange, kind: UserPage) -> Result<bool, MemoryError> {
-    with_user_range(range, |memory| {
-        memory.page_table.take_user_access(range, kind)
+pub(crate) fn take_space_access(range: SpaceRange, kind: UserPage) -> Result<bool, MemoryError> {
+    with_space_range(range, |memory, user_range| {
+        memory.page_table.take_user_access(user_range, kind)
     })
 }
 
-/// Gives mapped pages the access of `mapping.kind`, which allows all that they
-/// allow now. They show `mapping.source` before and after.
-pub(crate) fn give_user_access(mapping: UserMapping<'_>) -> Result<(), MemoryError> {
-    with_user_range(mapping.range, |memory| {
+/// Gives mapped pages the access of `kind`, which allows all that they
+/// allow now. They show `source` before and after.
+pub(crate) fn give_space_access(
+    range: SpaceRange,
+    source: UserSource<'_>,
+    kind: UserPage,
+) -> Result<(), MemoryError> {
+    with_space_range(range, |memory, user_range| {
+        let mapping = UserMapping {
+            range: user_range,
+            source,
+            kind,
+        };
         synchronize(&mapping);
-        memory
-            .page_table
-            .give_user_access(mapping.range, mapping.kind)
+        memory.page_table.give_user_access(user_range, kind)
     })
 }
 
@@ -861,16 +1227,38 @@ fn synchronize(mapping: &UserMapping<'_>) {
 
 /// Unmaps every page in `range`. Returns whether an entry changed. The
 /// caller confirms the pass before releasing its mappings or its mark.
-pub(crate) fn unmap_user_range(range: UserRange) -> Result<bool, MemoryError> {
-    with_user_range(range, |memory| {
-        let unmapped = memory.page_table.unmap_user_range(range)?;
+pub(crate) fn unmap_space_range(range: SpaceRange) -> Result<bool, MemoryError> {
+    with_space_range(range, |memory, user_range| {
+        let unmapped = memory.page_table.unmap_user_range(user_range)?;
         memory.user_pages = memory.user_pages.saturating_sub(unmapped);
         Ok(unmapped != 0)
     })
 }
 
-/// The page mapped at `address`, present or absent. The root is a live address
-/// space or the kernel's own table.
+#[cfg(feature = "test-smp-unmap")]
+pub(crate) fn unmap_user_range(range: UserRange) -> Result<bool, MemoryError> {
+    unmap_space_range(SpaceRange {
+        root: resolve_root(range.root)?,
+        span: range.span,
+    })
+}
+
+/// The page mapped at `address`, present or absent, looked up by stable place.
+pub(crate) fn user_leaf_in(address: SpaceAddress) -> Option<UserLeaf> {
+    let user_address = UserAddress {
+        root: address.root.root(),
+        virt: address.virt,
+    };
+    #[cfg(feature = "test-delegate-end")]
+    crate::tests::delegate_end::observe_user_leaf(user_address);
+    let memory = MEMORY.lock();
+    let memory = memory.as_ref()?;
+    memory.spaces.get(address.root)?;
+    memory.page_table.user_leaf(user_address)
+}
+
+/// The page mapped at `address`, present or absent (test kernels).
+#[cfg(feature = "qemu-test")]
 pub(crate) fn user_leaf(address: UserAddress) -> Option<UserLeaf> {
     #[cfg(feature = "test-delegate-end")]
     crate::tests::delegate_end::observe_user_leaf(address);
@@ -889,51 +1277,93 @@ pub(crate) fn user_access(root: u64, virt: u64) -> Option<UserAccess> {
     user_leaf(UserAddress { root, virt }).map(|leaf| leaf.access)
 }
 
-/// Copies the user memory at `from`, in a live address space, into
-/// `destination`, through the physical alias (U7). `None` if a page of the
-/// range is unmapped or absent, or shows registers.
-pub(crate) fn read_user(mut from: UserAddress, mut destination: &mut [u8]) -> Option<()> {
-    let memory = MEMORY.lock();
-    let memory = memory.as_ref()?;
-    memory.is_space(from.root).then_some(())?;
-
+fn read_user_pages(
+    page_table: &KernelPageTable,
+    mut from: UserAddress,
+    mut destination: &mut [u8],
+) -> Option<()> {
     while !destination.is_empty() {
         let count = left_in_page(from.virt).min(destination.len());
         let (now, rest) = core::mem::take(&mut destination).split_at_mut_checked(count)?;
-        memory.page_table.read_user_page(from, now)?;
+        page_table.read_user_page(from, now)?;
         from.virt = from.virt.checked_add(u64::try_from(count).ok()?)?;
         destination = rest;
     }
     Some(())
 }
 
-/// Loads the word at `from`, in a live address space, in one atomic access through
-/// the physical alias (U7). `None` if its page is unmapped or absent or shows
-/// registers, or if the address is no multiple of 4.
-pub(crate) fn load_user_word(from: UserAddress) -> Option<u32> {
+/// Copies the user memory at `from`, in a registered address space, into
+/// `destination`, through the physical alias (U7).
+pub(crate) fn read_user_in(from: SpaceAddress, destination: &mut [u8]) -> Option<()> {
     let memory = MEMORY.lock();
     let memory = memory.as_ref()?;
-    memory.is_space(from.root).then_some(())?;
-
-    memory.page_table.load_user_word(from)
+    memory.spaces.get(from.root)?;
+    read_user_pages(
+        &memory.page_table,
+        UserAddress {
+            root: from.root.root(),
+            virt: from.virt,
+        },
+        destination,
+    )
 }
 
-/// Copies `source` to the user memory at `to`, in a live address space,
-/// through the physical alias, and marks each page as modified (U7). `None` if
-/// a page of the range is unmapped, absent, or read-only, or shows registers.
-pub(crate) fn write_user(mut to: UserAddress, mut source: &[u8]) -> Option<()> {
+/// Copies the user memory at `from`, in a live address space (test kernels).
+#[cfg(feature = "qemu-test")]
+pub(crate) fn read_user(from: UserAddress, destination: &mut [u8]) -> Option<()> {
+    read_user_in(
+        SpaceAddress {
+            root: resolve_root(from.root).ok()?,
+            virt: from.virt,
+        },
+        destination,
+    )
+}
+
+/// Loads the word at `from`, in a registered address space, in one atomic access
+/// through the physical alias (U7).
+pub(crate) fn load_user_word_in(from: SpaceAddress) -> Option<u32> {
+    let memory = MEMORY.lock();
+    let memory = memory.as_ref()?;
+    memory.spaces.get(from.root)?;
+    memory.page_table.load_user_word(UserAddress {
+        root: from.root.root(),
+        virt: from.virt,
+    })
+}
+
+/// Copies `source` to the user memory at `to`, in a registered address space,
+/// through the physical alias, and marks each page as modified (U7).
+pub(crate) fn write_user_in(mut to: SpaceAddress, mut source: &[u8]) -> Option<()> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut()?;
-    memory.is_space(to.root).then_some(())?;
-
+    memory.spaces.get(to.root)?;
     while !source.is_empty() {
         let count = left_in_page(to.virt).min(source.len());
         let (now, rest) = source.split_at_checked(count)?;
-        memory.page_table.write_user_page(to, now)?;
+        memory.page_table.write_user_page(
+            UserAddress {
+                root: to.root.root(),
+                virt: to.virt,
+            },
+            now,
+        )?;
         to.virt = to.virt.checked_add(u64::try_from(count).ok()?)?;
         source = rest;
     }
     Some(())
+}
+
+/// Copies `source` to the user memory at `to`, in a live address space (test kernels).
+#[cfg(feature = "qemu-test")]
+pub(crate) fn write_user(to: UserAddress, source: &[u8]) -> Option<()> {
+    write_user_in(
+        SpaceAddress {
+            root: resolve_root(to.root).ok()?,
+            virt: to.virt,
+        },
+        source,
+    )
 }
 
 /// Bytes from `virt` to the end of its page.

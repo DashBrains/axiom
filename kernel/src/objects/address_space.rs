@@ -40,14 +40,14 @@ use super::{
     Object, ObjectArena, arena_error, drop_reference, insert_memory, release, release_mapped,
     with_objects,
 };
-use crate::arch::paging::{Reclaimed, UserMapping, UserPage, UserRange, UserSource};
+use crate::arch::paging::{Reclaimed, UserPage, UserRange, UserSource};
 use crate::console;
 use crate::memory::frame::FRAME_BYTES;
-use crate::memory::{self, MemoryError, Pages, to_usize};
+use crate::memory::{self, MemoryError, Pages, RegisteredRoot, RootGrowth, SpaceRange, to_usize};
 use crate::scheduler::{self, ThreadSet};
 
-/// Registration and the initial page table, before the space has any mappings.
-pub(crate) const ROOT_BYTES: usize = memory::SPACE_RECORD_BYTES + FRAME_BYTES;
+/// The initial page table of a root, before the space has any mappings.
+pub(crate) const ROOT_BYTES: usize = FRAME_BYTES;
 
 /// Page-table entries that a change writes in one hold of the lock.
 pub(crate) const CHANGE_GROUP: u64 = 512;
@@ -71,7 +71,7 @@ pub(crate) const NATIVE_LIMITS: Span =
 
 /// The root of the page tables, and the ranges in use.
 pub(crate) struct AddressSpace {
-    root: Option<Charged<u64>>,
+    root: Option<Charged<RegisteredRoot>>,
     mappings: MappingTable<ObjectId>,
     ended: bool,
     /// Threads that wait for a page, or for the end of a change.
@@ -85,16 +85,21 @@ impl AddressSpace {
     /// May still be loaded after the address space has ended.
     pub(super) const fn resident_root(&self) -> Option<u64> {
         match &self.root {
-            Some(root) => Some(root.value),
+            Some(root) => Some(root.value.root()),
             None => None,
         }
     }
 
-    pub(crate) const fn root(&self) -> u64 {
-        match self.resident_root() {
-            Some(root) => root,
+    pub(crate) const fn registered_root(&self) -> RegisteredRoot {
+        match &self.root {
+            Some(root) => root.value,
             None => panic!("an address space without its page tables was given out"),
         }
+    }
+
+    #[cfg(feature = "qemu-test")]
+    pub(crate) const fn root(&self) -> u64 {
+        self.registered_root().root()
     }
 
     pub(crate) const fn mappings(&self) -> &MappingTable<ObjectId> {
@@ -179,7 +184,7 @@ impl AddressSpace {
             return;
         };
         #[cfg(feature = "test-jobs-root")]
-        crate::tests::jobs_root::before_root_free(root, &self.mappings);
+        crate::tests::jobs_root::before_root_free(root.root(), &self.mappings);
 
         let reclaimed =
             match reclaim_root(root, |arena, bytes| arena.refund_part(&mut charge, bytes)) {
@@ -203,14 +208,10 @@ impl AddressSpace {
 }
 
 fn reclaim_root(
-    root: u64,
+    root: RegisteredRoot,
     mut refund: impl FnMut(&mut ObjectArena, usize),
 ) -> Result<Reclaimed, MemoryError> {
-    let detached = with_objects(|arena, _| {
-        let teardown = memory::forget_address_space(root)?;
-        refund(arena, memory::SPACE_RECORD_BYTES);
-        Ok::<_, MemoryError>(teardown)
-    })?;
+    let detached = memory::forget_address_space(root)?;
     memory::reclaim_address_space(detached, |freed| {
         with_objects(|arena, _| refund(arena, to_usize(freed) * FRAME_BYTES));
     })
@@ -286,7 +287,7 @@ pub(crate) struct NewMapping {
 
 /// An empty space whose page tables are owned here until it enters the arena.
 pub(crate) struct Unpublished {
-    root: Option<Staged<u64>>,
+    root: Option<Staged<RegisteredRoot>>,
     limits: Span,
 }
 
@@ -304,7 +305,25 @@ impl Unpublished {
         limits: Span,
         reservation: Reservation,
     ) -> Result<Self, AxiomError> {
-        let root = reservation.prepare(|| memory::create_address_space(limits))?;
+        let root = reservation.prepare(|| {
+            memory::create_address_space_with(limits, |bytes, publish| {
+                let growth = with_objects(|arena, _| arena.reserve_charge(bytes));
+                match publish() {
+                    Ok(RootGrowth::Published { old_bytes }) => {
+                        with_objects(|arena, _| arena.record_root_growth(growth, old_bytes));
+                        Ok(())
+                    }
+                    Ok(RootGrowth::Raced) => {
+                        growth.cancel();
+                        Ok(())
+                    }
+                    Err(error) => {
+                        growth.cancel();
+                        Err(error)
+                    }
+                }
+            })
+        })?;
         Ok(Self {
             root: Some(root),
             limits,
@@ -389,10 +408,14 @@ fn grow_ranges<'a>(
     growth: Growth<'a, ObjectId>,
     provision: &mut memory::heap::Provision<'_>,
 ) -> Result<Grown<'a>, Refusal> {
-    let reservation = job.reserve(growth.bytes());
+    let replaced = growth.replaced_bytes();
+    let reservation = job.reserve(growth.allocation_bytes());
     match growth.allocate_with(provision) {
         Ok(grown) => {
             charge.merge(job.commit(reservation));
+            if replaced != 0 {
+                charge.give_back_part(job_accounting::Usage::memory(replaced), job);
+            }
             Ok(grown)
         }
         Err(error) => {
@@ -425,12 +448,12 @@ impl AddressSpace {
             )?);
         }
 
-        let range = UserRange {
+        let range = SpaceRange {
             root: root.value,
             span,
         };
         let mut reservation = None;
-        let result = memory::prepare_user_range(range, |needed, provision| {
+        let result = memory::prepare_space_range(range, |needed, provision| {
             if needed != 0 {
                 reservation = Some(job.reserve(to_usize(needed) * FRAME_BYTES));
             }
@@ -665,7 +688,7 @@ fn check_registers_in(arena: &ObjectArena, space: ObjectId, span: Span) -> Resul
 fn retain_split(arena: &mut ObjectArena, split: [Option<ObjectId>; 2]) {
     for object in split.into_iter().flatten() {
         // The original mapping keeps the object live under OBJECTS. There are
-        // at most 32 live spaces with 256 ranges each. Handle tables are
+        // at most 128 live spaces with 1,024 ranges each. Handle tables are
         // bounded too, and ipc bounds queued and detached grants by u16::MAX.
         // These and the references held by active calls fit in a u32.
         assert!(
@@ -881,8 +904,8 @@ impl Change {
             };
             #[cfg(feature = "test-mem-negative")]
             crate::tests::mem_negative::record_change_hold(part.length());
-            let range = UserRange {
-                root: space.root(),
+            let range = SpaceRange {
+                root: space.registered_root(),
                 span: part,
             };
             let changed = match self.kind {
@@ -895,19 +918,14 @@ impl Change {
                         (mapping.object, mapping.offset + self.done),
                         part.length(),
                     )?;
-                    memory::map_user_range(UserMapping {
-                        range,
-                        source,
-                        kind: page,
-                    })
-                    .map(|()| false)
+                    memory::map_space_range(range, source, page).map(|()| false)
                 }
                 ChangeKind::Map { page: None, .. } => Ok(false),
                 ChangeKind::Protect { permissions, .. } => {
                     let mut revoked = false;
                     for (span, mapping) in space.mappings().changing_mappings(part) {
                         let part = ProtectPart {
-                            range: UserRange { span, ..range },
+                            range: SpaceRange { span, ..range },
                             pass: self.pass,
                             permissions,
                         };
@@ -916,12 +934,12 @@ impl Change {
                     }
                     Ok(revoked)
                 }
-                ChangeKind::Unmap(_) => memory::unmap_user_range(range),
+                ChangeKind::Unmap(_) => memory::unmap_space_range(range),
             };
             let revoked = changed.unwrap_or_else(|error| entries_differ(error));
             let removed = revoked.then(|| RootOn {
                 cpu: crate::arch::cpu_index(),
-                root: range.root,
+                root: range.root.root(),
             });
             Ok((part.end(), removed))
         })
@@ -963,7 +981,7 @@ impl Change {
 
 /// Pages of one mapping in one pass of a protect.
 struct ProtectPart {
-    range: UserRange,
+    range: SpaceRange,
     pass: Pass,
     /// What the change gives in the end.
     permissions: Permissions,
@@ -987,8 +1005,8 @@ fn protect_part(
     if pass == Pass::Take {
         return Ok(match (UserPage::new(old), kept) {
             (None, _) => Ok(false),
-            (Some(_), None) => memory::unmap_user_range(range),
-            (Some(_), Some(kind)) => memory::take_user_access(range, kind),
+            (Some(_), None) => memory::unmap_space_range(range),
+            (Some(_), Some(kind)) => memory::take_space_access(range, kind),
         });
     }
 
@@ -997,16 +1015,12 @@ fn protect_part(
     };
     #[cfg(feature = "test-delegate-smp")]
     if permissions.contains(Permissions::EXECUTE) {
-        crate::tests::delegate_smp::execute_granted(range.root, range.span.start());
+        crate::tests::delegate_smp::execute_granted(range.root.root(), range.span.start());
     }
-    let new = UserMapping {
-        range,
-        source: shown(arena, (mapping.object, mapping.offset), range.span.length())?,
-        kind,
-    };
+    let source = shown(arena, (mapping.object, mapping.offset), range.span.length())?;
     let changed = match kept {
-        None => memory::map_user_range(new),
-        Some(_) => memory::give_user_access(new),
+        None => memory::map_space_range(range, source, kind),
+        Some(_) => memory::give_space_access(range, source, kind),
     };
     Ok(changed.map(|()| false))
 }
@@ -1109,13 +1123,13 @@ pub(super) fn withdraw(
         },
     };
 
-    let root = space_mut(arena, space)?.root();
+    let root = space_mut(arena, space)?.registered_root();
     let length = next_group(span.length() - done);
     if let Some(part) = Span::new(span.start() + done, length) {
-        let changed = memory::unmap_user_range(UserRange { root, span: part })
+        let changed = memory::unmap_space_range(SpaceRange { root, span: part })
             .unwrap_or_else(|error| entries_differ(error));
         if changed {
-            removed_from = Some(root);
+            removed_from = Some(root.root());
         }
     }
     let done = done + length;
