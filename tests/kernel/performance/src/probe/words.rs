@@ -5,6 +5,7 @@ use core::fmt;
 use core::hint::{black_box, spin_loop};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 
+use super::memory::{self, CONSUMER, PRODUCER};
 use super::{CaseResult, Clock, Counter, EXCHANGES, SAMPLES, Serial, Series, WARM_UP};
 
 const SWITCH: &str = "switch";
@@ -365,6 +366,7 @@ fn wake_end(
         CaseResult {
             name: WAKE,
             series: &[Series {
+                name: None,
                 cpu: 0,
                 ticks: samples,
                 waiter_ran: Some(flags),
@@ -394,6 +396,10 @@ pub(crate) fn worker<P: Words>(role: usize) {
         return;
     }
     let clock = Clock::on_cpu(worker_cpu(role));
+    if matches!(role, PRODUCER | CONSUMER) {
+        memory::worker(&clock, role);
+        return;
+    }
     let pair = PAIRS.get(clock.cpu as usize).expect("worker CPU");
     if role.is_multiple_of(2) {
         pair.initiate::<P>(&clock);
@@ -433,9 +439,10 @@ pub(crate) fn run<P: Words>(
 }
 
 pub(crate) fn worker_cpu(role: usize) -> u32 {
-    if role == WAITER {
-        0
-    } else {
-        u32::try_from(role / 2).expect("worker CPU")
+    match role {
+        WAITER => 0,
+        PRODUCER => 1,
+        CONSUMER => 2,
+        _ => u32::try_from(role / 2).expect("worker CPU"),
     }
 }

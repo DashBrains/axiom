@@ -2,6 +2,7 @@
 
 use core::arch::naked_asm;
 use core::sync::atomic::AtomicU32;
+use core::time::Duration;
 
 use user_runtime::abi::arch::x86_64::ThreadStart;
 use user_runtime::abi::atomic::{CHANGED, PRIVATE, WOKEN};
@@ -105,7 +106,7 @@ fn wake_count(status: u64, value: u64) -> u32 {
     u32::try_from(value).expect("private wake count")
 }
 
-fn fixture(operation: u64, first: u64, second: u64) -> u64 {
+pub(super) fn fixture(operation: u64, first: u64, second: u64) -> u64 {
     let (status, value) = native(u64::MAX, [operation, first, second, 0, 0, 0]);
     assert_eq!(status, OK.0, "performance fixture operation {operation}");
     value
@@ -155,7 +156,7 @@ fn raw(handle: &OwnedHandle) -> u64 {
 
 fn join(handle: OwnedHandle) {
     assert_eq!(
-        thread_wait(&handle, Deadline::NEVER),
+        thread_wait(&handle, Deadline::after(Duration::from_secs(45))),
         Ok(ThreadExit::Exited(0)),
         "performance thread exit",
     );

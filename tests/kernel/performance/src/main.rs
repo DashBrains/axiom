@@ -7,6 +7,7 @@
     reason = "the probe reads the TSC and invokes the native trap"
 )]
 
+mod memory;
 mod probe;
 mod words;
 
@@ -56,13 +57,17 @@ fn run(start: &Start) -> u64 {
         _ => return 1,
     }
     assert_eq!(native(syscall::CLOSE, [end, 0, 0, 0, 0, 0]), OK);
+    check_closed(end);
+    0
+}
+
+fn check_closed(handle: u64) {
     let mut info = HandleInfo::default();
     let address = core::ptr::from_mut(&mut info).expose_provenance() as u64;
     assert_eq!(
-        native(syscall::HANDLE_INFO, [end, address, 0, 0, 0, 0]),
+        native(syscall::HANDLE_INFO, [handle, address, 0, 0, 0, 0]),
         failure(AxiomError::InvalidHandle),
     );
-    0
 }
 
 fn client(
@@ -150,7 +155,8 @@ fn client(
         failure(AxiomError::PeerClosed),
         "missing peer"
     );
-    probe::words::run::<words::Native>(output, cpus, samples)
+    probe::words::run::<words::Native>(output, cpus, samples)?;
+    probe::memory::run::<words::Native, memory::Native>(output, cpus)
 }
 
 fn serve(end: u64, clock: &Clock) {

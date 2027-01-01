@@ -147,6 +147,38 @@ sit outside the stamps. Each pair's word state occupies its own
 fixture pins threads before start, clears placement after join and
 checks nudges against the CPUs in the current case.
 
+The four-vCPU shared-memory case uses two pinned threads in one process.
+CPU 1 stores four 64-bit words per loop iteration into one alias, then
+publishes the generation with a release store. CPU 2 observes it with an
+acquire load, adds every word through the other alias, checks its CPU tag,
+and publishes the sum before releasing the acknowledgement. CPU 1 ends
+the sample as soon as it observes the acknowledgement, then checks the
+sum and its two stamp tags. The words are the generation plus the word index.
+The checksum covers all 4 MiB and changes each time. Both guests use the
+same loops and bounded polling on two separate cache lines. Code, aliases,
+and sample storage are warm before sampling. One untimed transfer follows
+the last sample so neither thread tears down during it. Axiom uses 4 KiB
+user mappings. Linux uses ordinary memfds and also disables transparent
+huge pages for the process. Both guests therefore incur 4 KiB translation
+costs for this case.
+
+Map and unmap run on CPU 0 in the one-vCPU boot. Each size maps offset zero
+of the same retained 512-page backing at a 2 MiB-aligned address with free
+neighbors. A writable alias keeps the backing resident on both guests.
+An untimed map and unmap at each size checks every page's presence,
+frame identity against its alias, writability, and absence after removal.
+The timed rounds issue one map and one unmap with separate stamp pairs and
+touch no data at the target address. Axiom's first checked cycle installs
+one level-1 table for both sizes. The root and upper tables already exist, and
+unmap retains the level-1 table until address-space teardown. No Axiom
+page-table pages are made or freed in the timed rounds. Linux stamps
+`mmap` and, on success, `madvise(MADV_POPULATE_WRITE)` together so that
+the map result includes resident page-table entries on both guests.
+The Linux unmap interval contains only `munmap`. It can return the empty
+target page table, so the next populate can allocate a table. The Linux
+calls can allocate or free mapping metadata. Backing data frames are
+already resident and retained on both guests.
+
 The contention mix exercises service calls and occasional handle and mapping
 work. A loop of only duplicate and close would spend most of its time on
 the lock, so a scaling miss there would establish little about service
@@ -261,6 +293,8 @@ Each series starts with `AXIOM_PERF series NAME CPU COUNT`, followed by
 start at zero in each series. Futex wake appends a `0` or `1` tag to
 each sample frame to mark whether the waiter ran. `AXIOM_PERF count NAME
 CPU VALUE` reports a scalar counter. Names can recur on different CPUs.
+The shared-memory counter reports 4,194,304 bytes per sample. The
+map-unmap case reports four series named for the operation and page count.
 Ticks and counters are unsigned 64-bit values.
 
 A boot with clock checks reports `AXIOM_PERF clock INVARIANT RDTSCP LFENCE`

@@ -8,7 +8,9 @@ use abi::{AxiomError, Handle, Rights};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use super::smp_fixture::Placement;
+use crate::arch::paging::UserAddress;
 use crate::ipc::{self, Limits};
+use crate::memory;
 use crate::process::{self, ProgramImage, UserReturn, loader};
 use crate::{arch, objects, scheduler};
 use cpu_state::CpuIndex;
@@ -58,6 +60,17 @@ pub(crate) fn fixture([operation, first, second, ..]: [u64; 6]) -> Result<u64, A
             Ok(0)
         }
         4 => Ok(INACTIVE_NUDGES.load(Ordering::Relaxed)),
+        5 => {
+            let root = process::address_space_root(client)?;
+            let leaf = memory::user_leaf(UserAddress { root, virt: first });
+            let matches = if second == 0 {
+                leaf.is_none()
+            } else {
+                leaf.is_some_and(|page| page.is_present && page.access.writable)
+                    && memory::user_frame(root, first) == memory::user_frame(root, second)
+            };
+            Ok(u64::from(matches))
+        }
         _ => Err(AxiomError::InvalidArgument),
     }
 }
@@ -124,13 +137,23 @@ pub(super) fn run() {
     assert_eq!(
         resources(),
         baseline,
-        "performance objects and kernel handles"
+        "performance memory, objects and kernel handles"
     );
     crate::console::println!("AXIOM_PERF end\nrebooting");
     arch::reboot();
 }
 
-fn resources() -> (usize, usize) {
+fn resources() -> (usize, usize, u64, u64, u64, u64, usize, usize) {
     let stats = objects::stats();
-    (stats.live_objects, stats.handles.in_use)
+    let memory = memory::stats().expect("performance memory counters");
+    (
+        stats.live_objects,
+        stats.handles.in_use,
+        memory.frames_in_use,
+        memory.promised_frames,
+        memory.object_frames,
+        memory.user_pages,
+        memory.address_spaces,
+        memory.heap_used,
+    )
 }
