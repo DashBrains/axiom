@@ -2,24 +2,35 @@
 
 ## M44 object locks, step 6a. Claim anchors and native bindings
 
-Complete. Running claims now carry borrowed Process and Space controls.
-Native send, receive and call resolve the handle and its rights before reading
-the prepaid four-entry Pair cache. A closed slot advances its generation or
-retires, so stale entries can stay in the cache. Hits also carry immutable
-channel limits. Every IPC round still enters through `OBJECTS`.
+Complete. Running claims now carry borrowed Process and Space controls through
+a CPU-local `!Send` `RunningClaim` guard whose debug borrow count is checked on
+every park, switch, slot change and return to user mode. The test-only
+synthetic lookup lives in a cold out-of-line helper, and `HandleState::allocate`
+initializes the new process control in a separate helper after allocation so
+default-debug `channel_call` and `SPAWN` chains keep at least 1,024 bytes free
+on the 16 KiB kernel stack (1,152 B in `mem-objects`, 1,024 B in `msg-call` and
+`stop`, and 1,120 B in `SPAWN`). Native send, receive and call resolve the
+handle and its rights before reading the prepaid four-entry Pair cache. A
+closed slot advances its generation or retires, so stale entries can stay in
+the cache. Hits also carry immutable channel limits. `cache_bindings` warms
+both read-only and write-only handles and checks that missing rights return
+`AccessDenied`. Every IPC round still enters through `OBJECTS`. No dependency
+is added.
 
-With `AXIOM_NET_PORT=50331 CARGO_INCREMENTAL=0`, `/bin/bash tools/test-serial.sh`
-passed `msg msg-negative msg-call ipc smp smp-ipc smp-holds stop threads
-delegate-end tickets-stop waitset limits jobs-root linux-applets services
-delegate-spawn exceptions mem-objects` in 29 debug boots with debug info.
-The same command with `--release` passed the first 16 cases in 17 boots.
-`/bin/bash tools/ci.sh checks` passed. Deliberately ignoring a cached handle's
-generation and retaining a reaped slot's anchors triggered their expected
-checks.
+With `AXIOM_NET_PORT=50501 CARGO_INCREMENTAL=0`, `/bin/bash tools/test-serial.sh`
+passed `mem-objects msg-call stop mem-negative threads msg msg-negative limits
+smp-ipc spawn` in 11 debug boots with default debug info, and `--release`
+passed `msg-call stop smp-ipc` in 4 boots. Kernel Clippy (all test features
+with `lint-all-cases`, default, focused test features and `--release`),
+`cargo fmt --all --check` and `/bin/bash tools/check-layout.sh` passed.
+Deliberately ignoring a cached handle's generation, retaining a reaped slot's
+anchors, and skipping the rights check on a cache hit each failed `msg-call`
+at its expected check.
 
-A one-vCPU QEMU TCG release trace with cache counters off counted 20,799
-instructions per 32-byte echo, down from 20,820 on the matched base. Both
-images took `OBJECTS` 13 times. The native waiter cut is unstarted.
+A one-vCPU QEMU TCG release trace with cache counters off counted 20,046
+instructions per 32-byte echo across all 16 samples with 13 `OBJECTS` holds
+(after merging the signal-gated polled dispatch work; 20,799 prior on the
+pre-merge branch). The native waiter cut is unstarted.
 
 ## M45 step 10a, part 2a. Signal-gated polled dispatch and process-scoped port updates
 

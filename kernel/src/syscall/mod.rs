@@ -293,15 +293,15 @@ fn with_own_handles<R>(
     f: impl FnOnce(&mut ObjectArena, &mut ProcessHandles) -> Result<R, AxiomError>,
 ) -> Result<R, AxiomError> {
     with_handle_objects(|arena| {
-        scheduler::with_running(process, |running| {
-            if let Some(running) = running {
-                let mut state = running.process.lock();
-                state.admit()?;
-                f(arena, &mut state.handles)
-            } else {
-                crate::process::with_admitted_handles(arena, process, f)
-            }
-        })
+        let claim = scheduler::RunningClaim::current();
+        if let Some(running) = claim.matching(process) {
+            let mut state = running.process.lock();
+            state.admit()?;
+            f(arena, &mut state.handles)
+        } else {
+            drop(claim);
+            crate::process::with_admitted_handles(arena, process, f)
+        }
     })
 }
 

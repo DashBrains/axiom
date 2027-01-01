@@ -30,7 +30,7 @@ pub(crate) mod cpu;
 #[cfg(feature = "test-cpu-start")]
 pub(crate) use cpu::is_secondary_idle;
 mod identity;
-pub(crate) use identity::{Anchors, CallerIdentity, running as running_caller, with_running};
+pub(crate) use identity::{Anchors, CallerIdentity, RunningClaim, running as running_caller};
 mod idle;
 mod switch;
 pub(crate) mod task;
