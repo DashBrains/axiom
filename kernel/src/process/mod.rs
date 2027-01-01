@@ -1359,6 +1359,7 @@ fn start_thread_with(
     }
     check_thread_target(arena, (caller, process))?;
     let root = address_space(arena, process)?.root();
+    let ports = objects::ports::ranges(process_ref(arena, process)?.ports);
 
     arena.retain(process).map_err(arena_error)?;
     #[cfg(feature = "test-linux-stop")]
@@ -1372,6 +1373,7 @@ fn start_thread_with(
         root,
         limits,
         entry,
+        ports,
     });
     if let Err(error) = started {
         drop_reference(arena, process);
