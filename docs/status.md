@@ -2,19 +2,28 @@
 
 ## M39 several CPUs, step 7
 
-In progress; the first hosted KVM run completed on GitHub and surfaced a
-timer calibration failure on slower nested Intel hosts, which is now fixed
-and ready for re-verification under KVM.
+In progress. The SMP cases run under KVM on GitHub's hosted runners. The
+first two runs found one fault in the kernel, in the timer calibration, and
+one in a test. Both are fixed. The run with 100 repeats is not done.
 
 First hosted KVM run (PR 109, revision `4e5473f`)
 
 - `smp-unmap` passed twice on an AMD EPYC 7763 hosted runner.
 - On Intel Xeon 6973P-C and 6975P-C hosted runners, some boots panicked
   with `interrupt setup failed: NoClockReference` while others passed.
-- Likely cause: `kernel/src/arch/x86_64/calibration/measure.rs` required
+- Cause: `kernel/src/arch/x86_64/calibration/measure.rs` required
   each sample point's two reference reads to stay within a fixed 20 µs
   gap (72 PM timer counts or 24 PIT counts), which nested VM exits on
   those hosts can exceed.
+
+Second hosted KVM run (revision `2a76c08`, with the new calibration)
+
+- `smp`, `smp-ipc`, `smp-lock` and `smp-files` passed twice each, on AMD
+  EPYC 9V45, Intel Xeon Platinum 8573C and Intel Xeon 6975P-C.
+- `smp-unmap` hung on the Xeon 6975P-C. The test made a page-table entry
+  invalid with address bit 51. A CPU with 52 address bits accepts that bit,
+  and KVM then retries the access without an end. The test now sets bit 13
+  in an entry for a 2 MiB page, which every x86-64 CPU refuses.
 
 Changed files
 
@@ -69,14 +78,15 @@ Checks (macOS ARM64 host, bash 3.2.57, QEMU 11.1.2, ShellCheck 0.11.0)
 - `AXIOM_NET_PORT=50391 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh --release apic apic-pit apic-no-reference clock cpu-start`
   passed all 5 release cases (`apic` 10 s, `apic-pit` 8 s,
   `apic-no-reference` 8 s, `clock` 22 s, `cpu-start` 66 s).
+- `AXIOM_TEST_TIMEOUT=100 tools/test-serial.sh smp-unmap` passed its nine
+  boots in emulation after the change of its reserved bit.
 - Prior harness checks on the switch, dry-run QEMU arguments, workflow
   YAML and planner validation, `boot`, `smp`, `--repeat 2 boot`, and
   `--arch aarch64 boot` all passed.
 
 Known limitations
 
-- The adaptive calibration fix and the full 100-repeat KVM run still
-  await re-execution on GitHub's hosted Ubuntu 24.04 x86-64 runners.
+- The run with 100 repeats under KVM is pending.
 - `actionlint` is not installed locally.
 
 ## M45 step 1. Root job accounting
