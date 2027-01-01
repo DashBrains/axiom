@@ -1,6 +1,6 @@
 //! Port and register withdrawal tests on a real secondary idle stack.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use cpu_state::CpuIndex;
 use mapping_table::Span;
@@ -9,6 +9,7 @@ use object_arena::ObjectId;
 use crate::arch;
 use crate::devices::reset::hooks::{left_at_start, watched_entries};
 use crate::objects::{Object, with_objects};
+use crate::scheduler;
 use crate::tests::hooks::Space;
 
 const LOAD: u8 = 1;
@@ -19,6 +20,9 @@ static COMMAND: AtomicU8 = AtomicU8::new(0);
 static DONE: AtomicBool = AtomicBool::new(true);
 static ROOT: AtomicU64 = AtomicU64::new(0);
 static DRIVER: AtomicU32 = AtomicU32::new(0);
+static SLOT: AtomicUsize = AtomicUsize::new(0);
+static FORCE_RENEW: AtomicBool = AtomicBool::new(false);
+static HINT: AtomicBool = AtomicBool::new(false);
 static QUERIED_PORTS: AtomicU32 = AtomicU32::new(0);
 static OPEN_PORTS: AtomicU8 = AtomicU8::new(0);
 static BEFORE_RETURN: AtomicU8 = AtomicU8::new(0);
@@ -100,13 +104,28 @@ impl Peer {
         self.expect_reply();
     }
 
-    pub(super) fn query(&self, ports: [u16; 2], driver: Option<ObjectId>) -> u8 {
+    pub(super) fn query(&self, ports: [u16; 2], driver: Option<(usize, ObjectId)>) -> u8 {
         let [a, b] = ports;
         QUERIED_PORTS.store(u32::from(a) | (u32::from(b) << 16), Ordering::Relaxed);
-        DRIVER.store(driver.map_or(0, ObjectId::to_raw), Ordering::Relaxed);
+        if let Some((slot, driver)) = driver {
+            SLOT.store(slot, Ordering::Relaxed);
+            DRIVER.store(driver.to_raw(), Ordering::Relaxed);
+        }
         send(if driver.is_some() { RETURN } else { PORTS });
         join();
         OPEN_PORTS.load(Ordering::Relaxed)
+    }
+    pub(super) fn query_with_stale_hint(
+        &self,
+        ports: [u16; 2],
+        (slot, driver, stale): (usize, ObjectId, ObjectId),
+    ) -> (bool, u8) {
+        let before = scheduler::replace_port_hint_for_test(slot, stale.to_raw());
+        assert_eq!(before, 0, "the reused slot must start with a clear hint");
+        FORCE_RENEW.store(true, Ordering::Relaxed);
+        let open = self.query(ports, Some((slot, driver)));
+        scheduler::replace_port_hint_for_test(slot, before);
+        (HINT.load(Ordering::Relaxed), open)
     }
 }
 
@@ -160,7 +179,14 @@ pub(crate) fn run_work(cpu: CpuIndex) {
         PORTS => OPEN_PORTS.store(read_ports(), Ordering::Relaxed),
         RETURN => {
             let driver = ObjectId::from_raw(DRIVER.load(Ordering::Relaxed));
-            arch::without_interrupts(|| crate::scheduler::restore_ports(cpu, Some(driver)));
+            let slot = SLOT.load(Ordering::Relaxed);
+            arch::without_interrupts(|| {
+                HINT.store(scheduler::test_port_hint(slot, driver), Ordering::Relaxed);
+                if FORCE_RENEW.swap(false, Ordering::Relaxed) {
+                    arch::mark_ports_dirty(cpu);
+                }
+                scheduler::restore_ports(cpu, (slot, driver.to_raw()));
+            });
             OPEN_PORTS.store(read_ports(), Ordering::Relaxed);
         }
         _ => panic!("unknown peer command"),

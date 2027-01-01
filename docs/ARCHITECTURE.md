@@ -108,11 +108,13 @@ the object lock before moving bytes.
 ABI 1.26 adds `fault_stop`. A receiver requests a report by thread label.
 On success the foreign thread has made a new report or makes one before
 its next user instruction. The kernel waits for confirmation only from the
-CPU that claimed the thread. After restoring its I/O ports, each CPU checks
-for a pending request before it returns to user mode.
+CPU that claimed the thread. Each CPU restores its I/O ports from the
+running thread's scheduler slot and checks the full process identity. It
+then checks for a pending request before returning to user mode.
 If the port closes or the serving process ends, each foreign child ends with
 reason 5 and settles before its server settles. The library `kernel/fault-port/`
-owns the report order and the ticket transitions. [Exceptions and foreign execution](adr/0050-exceptions-and-foreign-execution.md)
+owns the report order and the per-port ticket tree. Each thread reserves its
+links when it is created. [Exceptions and foreign execution](adr/0050-exceptions-and-foreign-execution.md)
 
 Kernel locks are ticket locks, which CPUs get in the order in which they asked. Each lock
 has a rank, and a CPU takes them only in rising order. A debug build checks the

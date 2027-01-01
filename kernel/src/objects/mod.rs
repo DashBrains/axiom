@@ -106,10 +106,6 @@ impl ObjectArena {
         self.objects.iter().map(|(id, entry)| (id, &entry.value))
     }
 
-    pub(super) fn id_at(&self, index: u16) -> Option<ObjectId> {
-        self.objects.id_at(index)
-    }
-
     #[cfg(feature = "test-ipc")]
     pub(crate) fn live(&self) -> usize {
         self.objects.live()

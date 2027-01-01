@@ -3,6 +3,7 @@
 use core::num::{NonZeroU32, NonZeroU64};
 
 use crate::lists::{Ends, Links};
+use crate::tickets::Children;
 
 macro_rules! number {
     ($(#[$doc:meta])* $name:ident) => {
@@ -38,10 +39,6 @@ number! {
 
 /// Finds the records by their numbers.
 pub trait Records {
-    /// How many bits a place of a thread has, from 1 to 31. A ticket has the place in
-    /// these bits and the count above them.
-    const PLACE_BITS: u32;
-
     fn thread(&self, thread: ThreadId) -> Option<&ThreadRecord>;
     fn thread_mut(&mut self, thread: ThreadId) -> Option<&mut ThreadRecord>;
     fn process(&self, process: ProcessId) -> Option<&ProcessRecord>;
@@ -53,13 +50,6 @@ pub trait Records {
     /// gone. This is so from the hold that ends it, and the mark of
     /// [`PortRecord::close`] comes later. The answer must not need a search.
     fn receiver_has_ended(&self, port: PortId) -> bool;
-
-    /// The place of a thread, such as its slot. No two threads that have records
-    /// share one, and it never changes.
-    fn place(thread: ThreadId) -> u32;
-
-    /// The thread that is at a place now. The place can come from a program.
-    fn thread_at(&self, place: u32) -> Option<ThreadId>;
 }
 
 /// Whether a process runs a program of its own or one that a service serves.
@@ -134,6 +124,7 @@ pub(crate) enum ThreadState {
 pub struct ThreadRecord {
     pub(crate) process: ProcessId,
     pub(crate) state: ThreadState,
+    pub(crate) ticket_children: Children,
 }
 
 impl ThreadRecord {
@@ -142,11 +133,25 @@ impl ThreadRecord {
         Self {
             process,
             state: ThreadState::Created,
+            ticket_children: Children::EMPTY,
         }
     }
 
     pub const fn process(&self) -> ProcessId {
         self.process
+    }
+
+    pub(crate) const fn ticket(&self) -> Option<NonZeroU64> {
+        match self.state {
+            ThreadState::Standing(Stand {
+                report: Report::Delivered(ticket),
+                ..
+            }) => Some(ticket),
+            ThreadState::Standing(_)
+            | ThreadState::Created
+            | ThreadState::Running { .. }
+            | ThreadState::Ended => None,
+        }
     }
 
     /// The port at which the thread stands, and the level of its binding.
@@ -208,6 +213,7 @@ pub struct PortRecord {
     pub(crate) closed: bool,
     pub(crate) threads: Ends<ThreadId>,
     pub(crate) first_waiting: Option<ThreadId>,
+    pub(crate) ticket_root: Option<ThreadId>,
     pub(crate) foreign: Ends<ProcessId>,
 }
 
@@ -218,6 +224,7 @@ impl PortRecord {
             closed: false,
             threads: Ends::EMPTY,
             first_waiting: None,
+            ticket_root: None,
             foreign: Ends::EMPTY,
         }
     }

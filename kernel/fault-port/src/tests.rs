@@ -2,20 +2,19 @@
 //! that ADR 0050 describes. It keeps nothing about ports, lines, or tickets that
 //! the library should know.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::vec::Vec;
 
 use crate::lists::{AtPort, Ends, ForeignAt, List, OfProcess};
-use crate::records::ThreadState;
+use crate::records::{Report, Stand, ThreadState};
 use crate::*;
 
 mod orders;
 mod random;
 mod table;
 
-/// Bits of a place in the numbers and tickets of the tests, as in the kernel, which
-/// has 1,024 objects.
+/// The model uses reusable object places to exercise generation changes.
 const PLACE_BITS: u32 = 10;
 
 #[derive(Default)]
@@ -31,14 +30,76 @@ struct World {
 }
 
 impl World {
+    fn occupies(&self, place: u32) -> bool {
+        let mask = (1 << PLACE_BITS) - 1;
+        self.threads
+            .keys()
+            .any(|thread| thread.get().get() & mask == place)
+    }
+
+    fn assert_ticket_trees(&self) {
+        let mut delivered = BTreeMap::<PortId, BTreeSet<ThreadId>>::new();
+        for (&thread, record) in &self.threads {
+            if let ThreadState::Standing(Stand {
+                port,
+                report: Report::Delivered(_),
+                ..
+            }) = record.state
+            {
+                delivered.entry(port).or_default().insert(thread);
+            } else {
+                assert_eq!(
+                    record.ticket_children.branches(),
+                    [None, None],
+                    "{thread:?} has links without a delivered ticket"
+                );
+            }
+        }
+
+        for (&port, record) in &self.ports {
+            let expected = delivered.remove(&port).unwrap_or_default();
+            let mut visited = BTreeSet::new();
+            let mut pending = Vec::new();
+            if let Some(root) = record.ticket_root {
+                pending.push((root, 0, 0_u64));
+            }
+            while let Some((thread, depth, prefix)) = pending.pop() {
+                assert!(depth <= 54, "{thread:?} is below depth 54 at {port:?}");
+                assert!(
+                    visited.insert(thread),
+                    "{thread:?} appears twice at {port:?}"
+                );
+                let record = &self.threads[&thread];
+                let ThreadState::Standing(Stand {
+                    port: actual_port,
+                    report: Report::Delivered(ticket),
+                    ..
+                }) = record.state
+                else {
+                    panic!("{thread:?} has no delivered report at {port:?}");
+                };
+                assert_eq!(actual_port, port, "{thread:?} is indexed at the wrong port");
+                assert_eq!(ticket.get() & ((1 << depth) - 1), prefix, "ticket {ticket}");
+                for (bit, child) in [0_u64, 1]
+                    .into_iter()
+                    .zip(record.ticket_children.branches())
+                {
+                    if let Some(child) = child {
+                        pending.push((child, depth + 1, prefix | (bit << depth)));
+                    }
+                }
+            }
+            assert_eq!(visited, expected, "delivered tickets at {port:?}");
+        }
+        assert!(delivered.is_empty(), "delivered reports at absent ports");
+    }
+
     fn count(&self) {
         self.lookups.set(self.lookups.get() + 1);
     }
 }
 
 impl Records for World {
-    const PLACE_BITS: u32 = PLACE_BITS;
-
     fn thread(&self, thread: ThreadId) -> Option<&ThreadRecord> {
         self.count();
         self.threads.get(&thread)
@@ -75,18 +136,6 @@ impl Records for World {
             let process = self.processes.get(process);
             process.is_none_or(|process| process.mode().is_none())
         })
-    }
-
-    fn place(thread: ThreadId) -> u32 {
-        thread.get().get() & ((1 << PLACE_BITS) - 1)
-    }
-
-    fn thread_at(&self, place: u32) -> Option<ThreadId> {
-        self.count();
-        self.threads
-            .keys()
-            .copied()
-            .find(|&thread| Self::place(thread) == place)
     }
 }
 

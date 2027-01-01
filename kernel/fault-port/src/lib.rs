@@ -22,9 +22,11 @@
 //!
 //! | Operation | Cost |
 //! | --- | --- |
-//! | [`is_open`], [`is_readable`], [`start`], [`resume`], [`end_thread`], [`request`], [`look`], [`Tickets::receive`], [`reaper_step`] without an end, [`create_foreign`], [`PortRecord::close`] | A constant number |
-//! | [`stop`], [`move_outward`] | The levels of the thread, and if no port is left, its process as in the next row |
-//! | [`next_standing`], [`end_process`], [`reaper_step`] with an end | The threads of one process that stand at a port |
+//! | [`is_open`], [`is_readable`], [`start`], [`request`], [`reaper_step`] without an end, [`create_foreign`], [`PortRecord::close`] | A constant number |
+//! | [`look`], [`Tickets::receive`], [`resume`], [`end_thread`] | At most one path through the port's live-ticket tree (55 nodes), plus a constant number of other record reads |
+//! | [`stop`], [`move_outward`] | The levels of the thread. Moving a delivered report also walks up to 55 ticket-tree nodes. With no port left, the process ends as below. |
+//! | [`next_standing`] | The threads of one process that stand at a port |
+//! | [`end_process`], [`reaper_step`] with an end | The threads of one process that stand at a port, plus up to 55 ticket-tree node visits per delivered report removed |
 //!
 //! No `unsafe`, and no operation allocates.
 //!
