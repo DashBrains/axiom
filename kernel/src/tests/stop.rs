@@ -475,7 +475,10 @@ fn ended_in_create(c: &mut Checks) {
         syscall::MEMORY_CREATE,
         [SIZE, u64::from(RW.bits()), 0, 0, 0],
     );
-    let has_pages = turns_until(|| resources() != before);
+    // The clearing thread still owns the draft. Recount after it gives the draft back.
+    let has_pages = turns_until(|| {
+        memory::stats().expect("memory stats").frames_in_use > before.0.frames_in_use
+    });
 
     exit_beside(id, ENDED);
     turn();

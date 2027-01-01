@@ -435,7 +435,7 @@ impl EmptyProcess {
         let (record, root) = objects::with_objects(|arena, _| {
             (
                 arena.reserve_charge(size_of::<Process>()),
-                arena.reserve_charge(crate::memory::SPACE_RECORD_BYTES),
+                arena.reserve_charge(address_space::ROOT_BYTES),
             )
         });
         let process =

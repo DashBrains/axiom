@@ -54,11 +54,96 @@ Verification
 The TCG runs verify the workload and stream. KVM clock and host
 qualification remain unverified. Shared memory and maps are unstarted.
 
+## M45 step 3. Memory accounting
+
+Complete. The x86-64 root job observes memory-object frames and their
+lists, private program pages and loader file buffers, and address-space
+tables and range capacity. Handles, mappings, and DMA pins share the memory object's
+backing. Grants of access and device-register mappings do not add data
+frames. Existing capacity checks govern admission.
+[ADR 0067](adr/0067-root-job-accounting.md) describes the ownership.
+
+- `kernel/src/memory/`, `kernel/src/objects/`, and the paging code reserve
+  before acquiring backing and return charges in the existing release groups.
+  The page-table registry preflight supplies the count of missing tables.
+- `kernel/mapping-table/` reports the growth of allocated range storage.
+  `kernel/job-accounting/` combines charges for one owner and returns
+  portions of a charge as backing becomes reusable.
+- `kernel/src/process/` counts the heap buffer for program files until the
+  loader releases it. Program segments, stacks, and start data use the same
+  frame owner as other memory objects.
+- The recount walks page tables, checks frame ownership against allocator
+  totals and object records, and accounts for named kernel frame uses.
+  The kernel fixtures exercise draft cancellation, shared backing, protection
+  of inaccessible memory, an ended changer, and pins that outlive handles.
+  The change adds no dependency.
+
+Verification
+
+- `/bin/bash tools/ci.sh checks` passed on macOS with the pinned Rust
+  toolchain. The gate included layout, formatting, ShellCheck, dependency
+  policy, case-specific and combined Clippy, host tests, release image checks,
+  and notices.
+- With `AXIOM_NET_PORT=50401 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`,
+  `/bin/bash tools/test-serial.sh jobs-root mem-objects mem-negative shm delegate-spawn delegate-end delegate-smp limits stop smp-unmap udev-stop linux-startup`
+  covered all 12 cases in debug and release on QEMU 11.1.2. The first
+  `stop` runs caught a recount taken with an unpublished draft still alive.
+  `/bin/bash tools/test-serial.sh stop` and the same command with `--release`
+  passed after limiting the recount to the checkpoint after the draft was
+  freed. Each profile had 20 successful boots. The additional debug run
+  `/bin/bash tools/test-serial.sh memory tickets-negative` passed both cases.
+- Five isolated QEMU changes exited 35 when they omitted the frame list,
+  page-table growth, range growth, or ELF source buffer, or charged a
+  page table again on reuse.
+
+The review round added debug checks for outstanding reservation and charge
+tokens, made table reservation precede range edits, and included frame
+promises in the recount. Draft roots and published roots now return
+registration and table charges in the same groups.
+
+- The same 12 debug and release cases passed again, with 20 boots per
+  profile. `/bin/bash tools/test-serial.sh fault-wait` passed its debug boot.
+  `/bin/bash tools/ci.sh checks` passed on the reviewed code.
+- `cargo test -p job-accounting -p mapping-table` passed 37 host tests.
+  `cargo test --release -p job-accounting` passed six tests and confirmed
+  both release token types have no destructor.
+- Three scratch mutations exited 35 when they dropped a committed charge,
+  left a reservation after refused range growth, or leaked a frame promise.
+
+The initial one-CPU TCG comparison measured 10 extra dispatch instructions
+for the first map at both one page and 512 pages. The warmed runs measured
+150 to 674 fewer instructions. The accounting change provides no known
+cause for those decreases. Compiler code layout or inlining is the likely
+explanation.
+
+The ledger observes a single root payer. The existing capacity checks govern
+admission. The recount runs at quiescent or explicitly staged checkpoints.
+The instruction results cover emulated dispatch in QEMU TCG with
+`-icount shift=0,sleep=off`. Hosted CI has not run this revision.
+
 ## M39 several CPUs, step 7
 
-In progress. The SMP cases run under KVM on GitHub's hosted runners. The
-first two runs found one fault in the kernel, in the timer calibration, and
-one in a test. Both are fixed. The run with 100 repeats is not done.
+Complete, and with it the milestone. The five SMP cases passed 100 times each
+under KVM on GitHub's hosted runners. The first two runs had found one fault in
+the kernel, in the timer calibration, and one in a test. Both are fixed.
+
+Run with 100 repeats (revision `e3f895e`,
+<https://github.com/DashBrains/axiom/actions/runs/53075191655>)
+
+- Command in each job: `tools/ci.sh kvm REPEATS CASE`, started with
+  `gh workflow run kvm.yml -f repeats=100`. QEMU 8.2.2
+  (`1:8.2.2+ds-0ubuntu1.20`) on Ubuntu 24.04, `-accel kvm`, `qemu64,+rdrand`.
+
+| Case | Repeats | Boots | Host CPU | Host kernel |
+| --- | --- | --- | --- | --- |
+| `smp` | 100 | 100 | Intel Xeon 6973P-C | 7.0.0-1020-azure |
+| `smp-ipc` | 100 | 200 | AMD EPYC 7763 | 7.0.0-1020-azure |
+| `smp-files` | 100 | 200 | AMD EPYC 7763 | 7.0.0-1020-azure |
+| `smp-lock` | 100 | 1,500 | Intel Xeon 6975P-C | 7.0.0-1018-aws |
+| `smp-unmap` | 50 | 450 | Intel Xeon 6975P-C | 7.0.0-1018-aws |
+| `smp-unmap` | 50 | 450 | AMD EPYC 7763 | 7.0.0-1020-azure |
+
+- All 2,900 boots passed. No run was repeated.
 
 First hosted KVM run (PR 109, revision `4e5473f`)
 
@@ -140,7 +225,13 @@ Checks (macOS ARM64 host, bash 3.2.57, QEMU 11.1.2, ShellCheck 0.11.0)
 
 Known limitations
 
-- The run with 100 repeats under KVM is pending.
+- KVM runs the guest's CPUs on real ones, but its devices, firmware and
+  interrupt controllers are QEMU's and KVM's. Axiom has not run on a machine
+  without a hypervisor.
+- The other cases have not run under KVM.
+- The run used the hosts that GitHub assigned. `smp-ipc` and `smp-files` had
+  100 repeats only on AMD, `smp` and `smp-lock` only on Intel. Each of them
+  passed twice on the other vendor in the earlier runs.
 - `actionlint` is not installed locally.
 
 ## M44 step 2. Empty call and message round trip
