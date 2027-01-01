@@ -1,5 +1,50 @@
 # Axiom status
 
+## M44 step 5. Page fault and forwarded getuid
+
+Complete. The one-vCPU probes check one recoverable write fault at the
+same address per round and verify the resumed store. Axiom maps a
+retained page through its native fault port. Linux allocates and clears
+an anonymous page in the fault handler and discards it outside the
+sample. Both run raw `getuid` from the same ELF. Axiom verifies each
+validated answer from the existing Linux service and checks memory,
+handles, objects and live tickets after settlement.
+
+- `tests/kernel/performance/src/{fault.rs,main.rs,probe.rs,probe/fault.rs,words.rs}`
+  run the native pager and share the faulting store and sample recorder.
+- `tests/compatibility/linux/probes/{performance.rs,performance_fault.rs,performance_words.rs}`
+  verify Linux faults and run the same UID code on both guests.
+- `kernel/fault-port/src/records.rs` and
+  `kernel/src/{arch/x86_64/user.rs,objects/fault_port.rs,process/mod.rs,syscall/fault.rs,tests/linux_probe.rs,tests/mod.rs,tests/performance.rs}`
+  verify service answers and settlement and admit the launcher in the test.
+- `tests/kernel/linux-launcher/src/main.rs`,
+  `tests/kernel/linux-server/src/{frames.rs,lib.rs,main.rs}` and
+  `tools/build-image.sh` use the existing launcher, worker and image tooling.
+- `tests/integration/performance/{protocol.py,run.py,runner.py,test_performance.py}`
+  attach the matched read-only disk and validate the suite version 7
+  series and counters. `docs/{ARCHITECTURE.md,DESIGN.md,adr/0065-performance-gate.md}`
+  describe both paths. The change adds no dependency.
+
+Verification
+
+- With port 50331, `/bin/bash tools/bench-performance.sh --smoke`
+  passed all four release boots under QEMU 11.1.2 TCG.
+  `/bin/bash tools/bench-performance.sh --replay target/performance/20270101T044521Z-371f85a1`
+  reproduced the summaries. Both one-vCPU guests verified 4,353
+  faults and 4,609 UID returns. Axiom verified 4,609 service answers.
+- An answer without a map, a kernel-handled UID and a lost ticket
+  each failed its one-vCPU mutation boot. The restored kernel and
+  initramfs matched the clean smoke image.
+- `/bin/bash tools/test-serial.sh linux-probe tickets exceptions`
+  passed all three debug cases. `cargo test -p fault-port` passed
+  62 tests. The Python performance and Linux fixture host suites passed
+  34 and 21 tests.
+- `cargo clippy --release -p kernel --features test-performance -- -D warnings`
+  and `/bin/bash tools/ci.sh checks` passed.
+
+The TCG runs verify the workload and cleanup. KVM timing and host
+qualification remain open. Mixed load is unstarted.
+
 ## M44 step 4. Shared memory and maps
 
 Complete. The four-vCPU probes share a 4 MiB buffer between CPUs 1 and 2.

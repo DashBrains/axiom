@@ -229,6 +229,11 @@ impl PortRecord {
         }
     }
 
+    /// Whether the live-ticket index contains a delivery.
+    pub const fn has_delivered(&self) -> bool {
+        self.ticket_root.is_some()
+    }
+
     /// Marks the port as closed for good. From now on every ticket and every binding of it
     /// is void. The threads and processes stay on its lists until
     /// [`reaper_step`](crate::reaper_step) takes them. Closing it again changes

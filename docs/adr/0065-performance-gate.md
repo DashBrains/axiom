@@ -93,7 +93,7 @@ kernel paths active.
 | Map and unmap | Time each call separately at 1 and 512 pages. Axiom maps a retained object writable at a fixed free address and unmaps it to free. Linux maps a retained, prepopulated memfd with `MAP_SHARED\|MAP_FIXED_NOREPLACE`, then calls `MADV_POPULATE_WRITE` before the map end stamp, and separately times `munmap`. Linux's extra prefault syscall and possible PTE-table release and reallocation favor Axiom. Use aligned ranges with free neighbors. | 256 / 4,096 per size and operation | **Stop:** p50/p99 ≤8/30 µs for either one-page operation, ≤80/250 µs for the 512-page map, ≤60/200 µs for the 512-page unmap. |
 | Recoverable page fault | Time an initial store to an absent reserved 4 KiB page through the end of the resumed store. A same-process handler checks the write fault, maps an already zeroed retained page in the reservation and answers the fault. Verify one fault and the stored value. Reset outside the interval. Linux times the first write to a fresh private anonymous page. In-kernel resolution favors Linux. Allocating and zeroing in the interval favors Axiom. | 256 / 4,096 | **Stop:** p50 ≤15 µs, p99 ≤60 µs. |
 | Futex wake | The waiter announces a fresh generation immediately before its private wait on an unchanged word. The waker yields, then stamps around `atomic_wake(address, 1, PRIVATE)`. After a zero return it yields and retries, up to 16 attempts per generation. Fail the workload if none wakes a waiter. Count zero returns separately and invalidate the pair if they exceed 1% of attempts. A return of one supplies the sample. Require one waiter acknowledgement before reuse. Linux uses the same protocol and `FUTEX_WAKE_PRIVATE`. Both time the waker's return. The kernels can reschedule at different points. | 512 / 4,096 successful wakes | **Stop:** p50 ≤2 µs, p99 ≤8 µs. |
-| Forwarded Linux syscall | Time a raw x86-64 `getuid` from the foreign trap to user return through the normal Axiom Linux service. Check the UID each time. Linux uses the same raw call and UID. Linux resolves it in kernel. Axiom's fixed UID and lack of copies make this a light service call. | 512 / 4,096 | **Stop:** p50 ≤15 µs, p99 ≤60 µs. |
+| Forwarded Linux syscall | Time a raw x86-64 `getuid` from the foreign trap to user return through the normal Axiom Linux service. Check the UID each time. Linux uses the same raw call and UID. Linux resolves it in kernel. Axiom's worker returns a fixed UID in the register image without a guest-memory payload. | 512 / 4,096 | **Stop:** p50 ≤15 µs, p99 ≤60 µs. |
 | Four-CPU lock contention | In the four-vCPU VM use one or four independent client/server pairs, each pair on its own vCPU. Each client does 64 of the 32-byte RPCs. After every 16 RPCs it duplicates and closes a retained one-page MemoryRegion handle with read, write and duplicate rights, then maps and unmaps that object. Pin and start the pairs together. The CPU 0 client stamps before release of the start flag and after all pairs acknowledge completion. Linux uses the same mix with distinct processes, sockets and retained memfds. Independent Linux descriptor tables avoid the shared object lock. | 16 / 256 blocks per pair count | **Stop:** median aggregate ≥25,000 RPC/s for one pair and ≥100,000 RPC/s for four. Four must also deliver ≥1.25× the one-pair rate. Publish the Linux ratios and p99 block time. |
 | Empty native call | Stamp around native `int 0x80` with unassigned legacy number 0 and verify `InvalidArgument`. This takes the existing entry and empty dispatch path. Linux uses raw x86-64 syscall number −1 and verifies `ENOSYS`. Linux can use a different return path. | 512 / 4,096 | **Publish:** p50/p99 target 1/4 µs and ratio to Linux. |
 
@@ -183,6 +183,56 @@ The Linux unmap interval contains only `munmap`. It can return the empty
 target page table, so the next populate can allocate a table. The Linux
 calls can allocate or free mapping metadata. Backing data frames are
 already resident and retained on both guests.
+
+The page-fault probe uses CPU 0 in the one-vCPU boot. Both guests run
+the same 64-bit store at the same virtual address, then check the value
+and restore the absent page outside the interval. Both keep their
+address-space range across rounds. Axiom reserves it and zeroes the
+retained backing through an alias. The store enters the page-fault handler,
+queues a report, wakes the pager and parks. The pager returns from its
+wait, receives the 72-byte report and checks its thread, address and
+absent-write cause. It maps the retained page in the reservation and
+answers with a 32-byte record that leaves the registers unchanged.
+It can wait again before the original thread resumes the store.
+The two user threads share a root. The boot CPU can run the kernel
+thread in between.
+Warm-up installs the private page tables. The samples install one PTE
+each. Linux keeps a private anonymous VMA and resets it with
+`MADV_DONTNEED`. The first store allocates and clears a data page in
+the kernel and installs its PTE before returning to the store, with no
+pager turn. The warm-up populates the page-table path. Resetting a
+single base page keeps that path in the Linux reference. Linux measures
+one minor fault and zero major faults per round using thread counters
+bracketing the store. The transition from nonresident to resident at
+the sole memory operand establishes the address and write access.
+[Linux anonymous fault](https://github.com/torvalds/linux/blob/v6.18/mm/memory.c#L4818),
+[page-table reclaim threshold](https://github.com/torvalds/linux/blob/v6.18/mm/pt_reclaim.c#L7).
+
+For `getuid`, the two guests run the same performance ELF on one
+vCPU and expect UID 0. The first argument register carries the round
+number, which both Linux implementations ignore. On Axiom the normal
+launcher starts a foreign guest with its test allowlist permission.
+The service worker runs its ordinary decoder and handler. It returns
+from its wait set, receives the report with the saved registers and answers by
+copying back the registers with UID 0. The test kernel checks the
+answering process, syscall, round and UID after validating the live
+ticket. Answering removes the ticket and wakes the guest. The worker
+records the result and can park in its next wait before the original
+thread is scheduled and restores its frame. The two address spaces
+differ, and CPU 0 can give the kernel thread a turn. These are the
+register and report copies of the forwarding transport. No guest
+memory payload is copied. Linux returns UID 0 from the kernel without a
+user service turn. A read-only data disk supplies the ELF to Axiom's
+launcher. The matched Linux boot attaches the same disk and leaves it
+unused. The foreign process sends its samples to the service only
+after the measured calls.
+
+The pager and forwarding worker each serve one unreported final
+round. The host accepts a complete series only with the verified
+fault or UID-return count across warm-up, samples and that round.
+Axiom also reports the service's accepted answer count. Native
+memory, objects, handles and the live-ticket index must settle
+before the boot ends.
 
 The contention mix exercises service calls and occasional handle and mapping
 work. A loop of only duplicate and close would spend most of its time on
@@ -275,9 +325,9 @@ image and runs the native ring-3 probe. The smoke command attaches the QEMU
 test exit device to both guests so a native test panic terminates the boot.
 Both check the number of online CPUs and pin both processes to CPU 0 for
 the empty call and message round trip.
-Each probe checks 512 warm-up operations and buffers 4,096 samples per case
-before sending the series. Linux drains pending serial output before starting
-each warm-up. Both check the return values, full echo and peer
+Each probe follows the per-case warm-up and sample counts in the workload
+table. Linux drains pending serial output before the warm-up. The
+message probes check the return values, full echo and peer
 closure. Axiom checks the endpoint handles and kernel object counts. Linux
 checks the socket descriptors and reaps the echo process. The client sends one
 untimed exchange after the last measured reply so the server can wait again
@@ -313,8 +363,8 @@ ordinary series on each CPU.
 `AXIOM_PERF end` closes the boot. The parser checks the expected cases,
 series, counters and clock records in order. The smoke runner and replay
 require the expected CPU count and a clean shutdown transcript. Axiom emits
-the end frame after checking both process exits and releasing the process
-handles, then reboots. Linux reports power down after the probe completes.
+the end frame after checking the process exits and releasing their handles,
+then reboots. Linux reports power down after the probe completes.
 The live runner also requires QEMU to exit with zero.
 
 Run `tools/bench-performance.sh --smoke` with Python 3.10 or newer, QEMU,

@@ -1923,7 +1923,8 @@ services will not resolve the underlying architectural problem.
 The [performance gate plan](adr/0065-performance-gate.md) specifies paired
 measurements of Axiom and Linux. The TCG smoke boots verify the empty call,
 message round trip, same-CPU thread handovers, private-word wakes,
-shared memory, maps and unmaps, and the serial stream on both guests.
+shared memory, maps and unmaps, recoverable write faults, and raw Linux
+`getuid`. Axiom runs `getuid` through its Linux service.
 
 The same rule applies to the kernel ABI. Nothing is frozen that has not run
 first.

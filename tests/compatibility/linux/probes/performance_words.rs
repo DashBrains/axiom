@@ -56,15 +56,8 @@ impl Words for Linux {
     }
 
     fn switches() -> u64 {
-        // x86-64 Linux rusage has two timevals followed by fourteen longs.
         // The last two fields count voluntary and involuntary switches out.
-        let mut usage = [0i64; 18];
-        assert_eq!(
-            linux(GETRUSAGE, [1, mut_ptr(&mut usage), 0, 0, 0, 0]),
-            0,
-            "getrusage"
-        );
-        let [.., voluntary, involuntary] = usage;
+        let [.., voluntary, involuntary] = thread_usage();
         u64::try_from(voluntary + involuntary).expect("thread switch count")
     }
 
@@ -81,6 +74,17 @@ impl Words for Linux {
         let end = after.ticks;
         ((before.elapsed(after, clock.cpu), end), wake_count(result))
     }
+}
+
+pub(super) fn thread_usage() -> [i64; 18] {
+    // x86-64 Linux rusage has two timevals followed by fourteen longs.
+    let mut usage = [0; 18];
+    assert_eq!(
+        linux(GETRUSAGE, [1, mut_ptr(&mut usage), 0, 0, 0, 0]),
+        0,
+        "getrusage"
+    );
+    usage
 }
 
 fn wake_count(value: isize) -> u32 {

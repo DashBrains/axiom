@@ -19,6 +19,26 @@ pub(crate) const FIXTURE_CALL: u64 = u64::MAX;
 static CLIENT: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_CPUS: AtomicU64 = AtomicU64::new(1);
 static INACTIVE_NUDGES: AtomicU64 = AtomicU64::new(0);
+static UID_SERVICE: AtomicU32 = AtomicU32::new(0);
+static UID_ANSWERS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn arm_uid_answers(service: object_arena::ObjectId) {
+    UID_SERVICE.store(service.to_raw(), Ordering::Release);
+}
+
+pub(crate) fn is_uid_service(caller: object_arena::ObjectId) -> bool {
+    UID_SERVICE.load(Ordering::Acquire) == caller.to_raw()
+}
+
+pub(crate) fn uid_answer(sequence: u64, uid: u64) {
+    assert_eq!(uid, 0, "service answered getuid with a different UID");
+    let count = UID_ANSWERS.load(Ordering::Relaxed);
+    assert_eq!(
+        count, sequence,
+        "missing, extra or out-of-order getuid answer"
+    );
+    UID_ANSWERS.store(count + 1, Ordering::Relaxed);
+}
 
 pub(crate) fn note_nudge(cpu: CpuIndex) {
     if ACTIVE_CPUS.load(Ordering::Acquire) & (1 << cpu.get()) == 0 {
@@ -70,6 +90,15 @@ pub(crate) fn fixture([operation, first, second, ..]: [u64; 6]) -> Result<u64, A
                     && memory::user_frame(root, first) == memory::user_frame(root, second)
             };
             Ok(u64::from(matches))
+        }
+        6 => {
+            let thread =
+                Handle::from_raw(u32::try_from(first).map_err(|_| AxiomError::InvalidHandle)?);
+            let slot = process::slot_behind(client, thread)?;
+            Ok(u64::from(matches!(
+                scheduler::state(slot),
+                scheduler::ThreadState::Blocked(scheduler::Block::FaultPort { .. })
+            )))
         }
         _ => Err(AxiomError::InvalidArgument),
     }
@@ -139,21 +168,42 @@ pub(super) fn run() {
         baseline,
         "performance memory, objects and kernel handles"
     );
+    if cpus == 1 {
+        crate::console::println!("AXIOM_PERF case forwarded-getuid");
+        super::linux_probe::run_performance();
+        let answers = UID_ANSWERS.load(Ordering::Relaxed);
+        assert_eq!(answers, 4_609, "service getuid answers");
+        assert_eq!(resources(), baseline, "Linux service resource settlement");
+        crate::console::println!("AXIOM_PERF count service-answers 0 {answers}");
+    }
     crate::console::println!("AXIOM_PERF end\nrebooting");
     arch::reboot();
 }
 
-fn resources() -> (usize, usize, u64, u64, u64, u64, usize, usize) {
-    let stats = objects::stats();
+pub(super) fn wait(handle: Handle) -> UserReturn {
+    let deadline = scheduler::clock::nanos() + 45_000_000_000;
+    loop {
+        if let Some(result) = process::try_wait(handle).expect("wait for performance process") {
+            return result;
+        }
+        assert!(
+            scheduler::clock::nanos() < deadline,
+            "performance process did not settle"
+        );
+        scheduler::kernel_wait(|| scheduler::clock::nanos() >= deadline);
+    }
+}
+
+fn resources() -> (super::Counts, usize) {
+    objects::with_objects(|arena, _| {
+        assert!(
+            !arena.iter().any(|(_, object)| matches!(
+                object,
+                objects::Object::FaultPort(port) if port.has_delivered()
+            )),
+            "unsettled fault tickets"
+        );
+    });
     let memory = memory::stats().expect("performance memory counters");
-    (
-        stats.live_objects,
-        stats.handles.in_use,
-        memory.frames_in_use,
-        memory.promised_frames,
-        memory.object_frames,
-        memory.user_pages,
-        memory.address_spaces,
-        memory.heap_used,
-    )
+    (super::counts(), memory.heap_used)
 }

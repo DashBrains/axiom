@@ -115,6 +115,7 @@ const ALLOWED_FOREIGN_PROGRAMS: &[&str] = &[
         feature = "test-linux-applets",
         feature = "test-linux-startup",
         feature = "test-linux-io",
+        feature = "test-performance",
         feature = "linux-cost-hooks"
     ))]
     "linux-launcher",

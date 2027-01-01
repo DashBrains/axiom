@@ -650,8 +650,11 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
 - `tests/kernel/` owns the programs that only test cases pack. `disk-driver/` and
   `disk-client/` speak the private protocol in `disk-protocol/`, which has host tests.
   `performance/` owns the native ring-3 probe. It shares timestamping,
-  payloads, sample recording, and the private-word and memory workloads
-  with the freestanding Linux probe.
+  payloads, sample recording, private-word and memory workloads, and the
+  faulting store with the freestanding Linux probe. The native probe
+  handles its store through a same-process fault port. The existing Linux
+  launcher and service run the same freestanding ELF for forwarded
+  `getuid` on Axiom.
 - `tests/compatibility/linux/` owns the Linux reference runner, fixture recipes,
   BusyBox pins, frame comparator, and original probes. The recipes and
   frames provide the Linux reference for the Axiom applet and probe cases.

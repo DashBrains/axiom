@@ -65,6 +65,11 @@ impl Port {
     pub(super) const fn is_drained(&self) -> bool {
         matches!(self.phase, Phase::Drained)
     }
+
+    #[cfg(feature = "test-performance")]
+    pub(crate) fn has_delivered(&self) -> bool {
+        self.record.has_delivered()
+    }
 }
 
 /// What caused a thread to stop at a fault port. Shares storage with `UserFault`
@@ -503,6 +508,26 @@ fn move_threads(arena: &mut ObjectArena, id: ProcessId, at: At) -> Option<FaultD
         }
     }
     None
+}
+
+#[cfg(feature = "test-performance")]
+pub(crate) fn note_performance_answer(
+    arena: &ObjectArena,
+    id: ThreadId,
+    registers: Option<&Registers>,
+) {
+    let report = saved(arena, id);
+    if matches!(
+        report.event,
+        StopEvent::Syscall {
+            detail: abi::fault::SYSCALL_INSTRUCTION,
+            ..
+        }
+    ) && let Some((sequence, uid)) =
+        crate::arch::user::performance_getuid(&report.registers, registers)
+    {
+        crate::tests::performance::uid_answer(sequence, uid);
+    }
 }
 
 pub(crate) fn resume(arena: &mut ObjectArena, id: ThreadId, registers: Option<&Registers>) {
