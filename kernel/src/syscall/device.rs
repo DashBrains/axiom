@@ -12,7 +12,7 @@ use super::user_memory::{
     CheckedBuffer, PagesPresent, Read, Record, Stop, UserBuffer, Write, complete, complete_before,
     copy_in,
 };
-use super::{user_handle, with_own_handles};
+use super::{user_handle, with_handle_effect, with_own_handles};
 use crate::console::println;
 use crate::devices::{self, registry};
 use crate::memory::frame::Frame;
@@ -102,10 +102,15 @@ pub(super) fn start(caller: ObjectId, device: u64) -> Result<u64, AxiomError> {
 /// `device_stop(device)`. Any process with the right can stop it.
 pub(super) fn stop(caller: ObjectId, device: u64) -> Result<u64, AxiomError> {
     let handle = user_handle(device)?;
-    let ports = with_own_handles(caller, |arena, handles| {
-        let id = handles.get(handle, Access::new(ObjectKind::Device, Rights::ADMIN))?;
-        device::stop(arena, id)
-    })?;
+    let ports = with_handle_effect(
+        caller,
+        |_, state| {
+            state
+                .handles
+                .get(handle, Access::new(ObjectKind::Device, Rights::ADMIN))
+        },
+        device::stop,
+    )?;
     if let Some(ports) = ports {
         ports.complete();
     }
@@ -154,11 +159,17 @@ pub(super) fn memory(
 /// `device_ports(device, bar)`.
 pub(super) fn ports(caller: ObjectId, device: u64, bar: u64) -> Result<u64, AxiomError> {
     let handle = user_handle(device)?;
-    let (first, root) = with_own_handles(caller, |arena, handles| {
-        let id = handles.get(handle, Access::new(ObjectKind::Device, Rights::WRITE))?;
-        let [bar] = narrow([bar])?;
-        device::open_ports(arena, (id, caller), bar)
-    })?;
+    let (first, root) = with_handle_effect(
+        caller,
+        |_, state| {
+            let id = state
+                .handles
+                .get(handle, Access::new(ObjectKind::Device, Rights::WRITE))?;
+            let [bar] = narrow([bar])?;
+            Ok((id, bar))
+        },
+        |arena, (id, bar)| device::open_ports(arena, (id, caller), bar),
+    )?;
     crate::arch::paging::confirm(root);
     Ok(u64::from(first))
 }

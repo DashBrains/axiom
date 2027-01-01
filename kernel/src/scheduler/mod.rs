@@ -160,13 +160,10 @@ impl Block {
             | Self::Thread { deadline: d }
             | Self::FaultPort { deadline: d }
             | Self::Device { deadline: d }
+            | Self::Interrupt { deadline: d, .. }
             | Self::Set { deadline: d, .. }
             | Self::Word { deadline: d } => d,
-            Self::Input
-            | Self::Page
-            | Self::Interrupt { .. }
-            | Self::Turn
-            | Self::CleanupTurn { .. } => u64::MAX,
+            Self::Input | Self::Page | Self::Turn | Self::CleanupTurn { .. } => u64::MAX,
         };
         if deadline == u64::MAX {
             None
@@ -379,6 +376,8 @@ struct Scheduler {
     timed: SlotList,
     earliest_deadline: u64,
     polled: SlotList,
+    polled_seen_epoch: u64,
+    polled_earliest_deadline: u64,
     stopped: SlotList,
 }
 
@@ -398,9 +397,38 @@ static SCHEDULER: Lock<Scheduler> = Lock::new(
         timed: SlotList::EMPTY,
         earliest_deadline: u64::MAX,
         polled: SlotList::EMPTY,
+        polled_seen_epoch: 0,
+        polled_earliest_deadline: u64::MAX,
         stopped: SlotList::EMPTY,
     },
 );
+
+/// Monotonic counter raised by every polled signal producer (console input and
+/// interrupt sources).
+///
+/// Ordering protocol:
+/// 1. Every producer first stores its own state with Release (console ring
+///    `HEAD`, source `DELIVERIES`, and `SIGNALS` bit) and then raises this
+///    counter with Release via [`signal_polled_source`].
+/// 2. Under `SCHEDULER`, [`Scheduler::promote_ready_waiters`] loads this
+///    counter with Acquire before walking `polled`, and stores that pre-walk
+///    value into `polled_seen_epoch` only under `SCHEDULER` after the walk.
+///    Any signal raised during or after the walk raises the counter above the
+///    saved value so the next switch walks `polled` again.
+/// 3. Parking checks `is_over(block)` directly under `SCHEDULER` (bypassing
+///    `polled_seen_epoch`), and `switch::finish` checks `can_run()` directly
+///    after dropping a thread's leaving claim. A ready waiter that was still
+///    claimed by another CPU during a walk is therefore picked up by `finish`.
+static POLLED_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "test-smp-ipc")]
+static POLLED_WALKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Records that a polled signal producer published new state.
+#[inline]
+pub(crate) fn signal_polled_source() {
+    POLLED_EPOCH.fetch_add(1, Ordering::Release);
+}
 
 #[cfg(feature = "test-jobs-root")]
 static REFUSE_SLAB_ALLOC: AtomicBool = AtomicBool::new(false);
@@ -484,6 +512,8 @@ impl Scheduler {
         *self.queue_link_mut(node) = QueueLink::EMPTY;
         if link.kind == QueueKind::Timed && self.timed.is_empty() {
             self.earliest_deadline = u64::MAX;
+        } else if link.kind == QueueKind::Polled && self.polled.is_empty() {
+            self.polled_earliest_deadline = u64::MAX;
         }
     }
 
@@ -522,6 +552,11 @@ impl Scheduler {
         let node = u16::try_from(index).unwrap_or_else(|_| panic!("user slot fits u16"));
         if block.is_polled() {
             self.push_back(QueueKind::Polled, node);
+            if let Some(deadline) = block.deadline()
+                && deadline < self.polled_earliest_deadline
+            {
+                self.polled_earliest_deadline = deadline;
+            }
         } else if let Some(deadline) = block.deadline() {
             self.push_back(QueueKind::Timed, node);
             if deadline < self.earliest_deadline {
@@ -530,18 +565,44 @@ impl Scheduler {
         }
     }
 
+    /// A waiter whose deadline has passed stays in its queue only while a CPU still
+    /// leaves it. `switch::finish` promotes that one, so its deadline asks for no walk.
     pub(super) fn promote_ready_waiters(&mut self) {
         if !self.polled.is_empty() {
-            let mut cursor = self.polled.head;
-            while cursor != NONE_NODE {
-                let next = self.queue_link(cursor).next;
-                let index = usize::from(cursor);
-                let ready = self.inner(index).is_some_and(SlotInner::can_run)
-                    && self.claims.holder_at_index(index).is_none();
-                if ready {
-                    self.push_back(QueueKind::Runnable, cursor);
+            let epoch = POLLED_EPOCH.load(Ordering::Acquire);
+            let now = clock::ticks();
+            if epoch != self.polled_seen_epoch || now >= self.polled_earliest_deadline {
+                #[cfg(feature = "test-smp-ipc")]
+                POLLED_WALKS.fetch_add(1, Ordering::Relaxed);
+                let mut next_earliest = u64::MAX;
+                let mut cursor = self.polled.head;
+                while cursor != NONE_NODE {
+                    let next = self.queue_link(cursor).next;
+                    let index = usize::from(cursor);
+                    let (ready, deadline) = match self.inner(index) {
+                        Some(inner) => (
+                            inner.can_run() && self.claims.holder_at_index(index).is_none(),
+                            match inner.state {
+                                ThreadState::Blocked(b) => b.deadline().unwrap_or(u64::MAX),
+                                ThreadState::Free
+                                | ThreadState::Runnable
+                                | ThreadState::Running
+                                | ThreadState::Stopped(_) => u64::MAX,
+                            },
+                        ),
+                        None => (false, u64::MAX),
+                    };
+                    if ready {
+                        self.push_back(QueueKind::Runnable, cursor);
+                    } else if deadline > now && deadline < next_earliest {
+                        next_earliest = deadline;
+                    }
+                    cursor = next;
                 }
-                cursor = next;
+                #[cfg(feature = "test-smp-ipc")]
+                crate::tests::smp_ipc::on_polled_walk();
+                self.polled_seen_epoch = epoch;
+                self.polled_earliest_deadline = next_earliest;
             }
         }
 
@@ -568,7 +629,7 @@ impl Scheduler {
                     };
                     if ready {
                         self.push_back(QueueKind::Runnable, cursor);
-                    } else if deadline < next_earliest {
+                    } else if deadline > now && deadline < next_earliest {
                         next_earliest = deadline;
                     }
                     cursor = next;
@@ -579,21 +640,38 @@ impl Scheduler {
     }
 
     #[inline]
-    fn first_runnable(&self, _cpu: CpuIndex) -> Option<ThreadPlace> {
+    fn first_runnable(&mut self, _cpu: CpuIndex) -> Option<ThreadPlace> {
         let mut cursor = self.runnable.head;
         while cursor != NONE_NODE {
             let index = usize::from(cursor);
             let Some(inner) = self.inner(index) else {
                 break;
             };
-            cursor = inner.queue.next;
+            let next = inner.queue.next;
+            let can_run = inner.can_run();
+            let state = inner.state;
+            let place = inner.place(index);
             #[cfg(feature = "smp-user-hooks")]
-            if inner.placement.is_some_and(|target| target != _cpu) {
+            let wrong_cpu = inner.placement.is_some_and(|target| target != _cpu);
+            if !can_run {
+                // Another consumer cleared the polled condition before this waiter ran.
+                // Return it to its blocked queue with its deadline intact.
+                self.unlink(cursor);
+                if let ThreadState::Blocked(block) = state {
+                    self.enqueue_blocked(index, block);
+                }
+                cursor = next;
                 continue;
             }
-            if inner.can_run() && self.claims.holder_at_index(index).is_none() {
-                return Some(inner.place(index));
+            #[cfg(feature = "smp-user-hooks")]
+            if wrong_cpu {
+                cursor = next;
+                continue;
             }
+            if self.claims.holder_at_index(index).is_none() {
+                return Some(place);
+            }
+            cursor = next;
         }
         None
     }
@@ -812,13 +890,18 @@ fn has_ports_slot(slot: &ThreadSlot, process: u32) -> bool {
     process != 0 && slot.port_hint.load(Ordering::Acquire) == process
 }
 
-/// Copies the grant list while its process still holds OBJECTS.
-pub(crate) fn set_ports(driver: ObjectId, ranges: PortRanges) {
+/// Copies the grant list to the driver process's live slots while the caller
+/// holds `OBJECTS`.
+pub(crate) fn set_ports(driver: ObjectId, live: ThreadSet, ranges: PortRanges) {
+    #[cfg(debug_assertions)]
+    debug_assert!(
+        objects::is_held_here(),
+        "set_ports requires holding OBJECTS"
+    );
     let process = driver.to_raw();
     let owner = port_owner(process, ranges);
     let mut scheduler = SCHEDULER.lock();
-    let limit = scheduler.installed_slabs * SLAB_THREADS;
-    for index in 0..limit {
+    for index in live.slots() {
         let Some(slot) = slot_ref(index) else {
             continue;
         };
@@ -1036,6 +1119,34 @@ pub(crate) fn next_on(cpu: CpuIndex) -> Option<usize> {
 #[cfg(feature = "test-smp-ipc")]
 pub(crate) fn claimed_threads() -> usize {
     SCHEDULER.lock().claims.count()
+}
+
+#[cfg(feature = "test-smp-ipc")]
+pub(crate) fn polled_walks() -> usize {
+    POLLED_WALKS.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "test-smp-ipc")]
+pub(crate) fn polled_epoch() -> u64 {
+    POLLED_EPOCH.load(Ordering::Acquire)
+}
+
+#[cfg(feature = "test-smp-ipc")]
+pub(crate) fn runnable_empty() -> bool {
+    SCHEDULER.lock().runnable.is_empty()
+}
+
+#[cfg(feature = "test-smp-ipc")]
+pub(crate) fn is_on_polled(slot: usize) -> bool {
+    SCHEDULER
+        .lock()
+        .inner(slot)
+        .is_some_and(|inner| inner.queue.kind == QueueKind::Polled)
+}
+
+#[cfg(feature = "test-smp-ipc")]
+pub(crate) fn promote_for_test() {
+    SCHEDULER.lock().promote_ready_waiters();
 }
 
 #[cfg(feature = "qemu-test")]

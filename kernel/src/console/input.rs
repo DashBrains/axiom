@@ -57,6 +57,7 @@ pub(crate) fn publish_input_byte(byte: u8) -> bool {
         cell.store(byte, Ordering::Relaxed);
     }
     HEAD.store(next, Ordering::Release);
+    crate::scheduler::signal_polled_source();
     true
 }
 
