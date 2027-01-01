@@ -758,11 +758,12 @@ pub(super) fn warm_up() {
     p.wait(child).expect("wait");
 }
 
-/// Everything a process can hold, and the heap.
+/// Everything a process can hold, and the heap without the registry of address
+/// spaces, which keeps the size it grew to.
 #[cfg(any(feature = "thread-hooks", feature = "test-spawn"))]
 pub(super) fn resources() -> (super::Counts, usize) {
     let heap = memory::stats().expect("memory stats").heap_used;
-    (super::counts(), heap)
+    (super::counts(), heap - memory::root_registry_bytes())
 }
 
 #[cfg(any(feature = "test-limits", feature = "test-stop"))]

@@ -113,6 +113,11 @@ before it ends. Without it the table grew without its charge. A host test
 covers this. After the join with the locks and the other accounting work,
 `jobs-root`, `mem-program` and `delegate-spawn` passed in debug with debug info.
 
+`thread-program`, `limits` and `delegate-negative` assumed the old limits.
+The first now asks for 1,100 ranges, the second counts the record of a
+process's control, and the third leaves the kept root registry out of its
+heap comparison.
+
 ## M44 object locks, step 2b. Process tables and admission
 
 Complete. The process lock guards the stable handle table and admission
