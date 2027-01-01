@@ -91,6 +91,7 @@ pub(crate) mod delegate_spawn;
     feature = "test-delegate-negative",
     feature = "test-delegate-smp",
     feature = "test-exceptions",
+    feature = "test-smp-ipc",
     feature = "test-tickets",
     feature = "test-tickets-stop",
     feature = "test-tickets-negative"

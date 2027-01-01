@@ -35,6 +35,7 @@ mod idle;
 mod switch;
 pub(crate) mod task;
 mod thread_set;
+mod wait_list;
 
 use self::identity::Published;
 use self::switch::Leave;
@@ -52,6 +53,7 @@ pub(crate) use idle::secondary_wait;
 pub(crate) use idle::{kernel_wait, wake_one_cpu, work_for_kernel_thread};
 pub(crate) use idle::{kernel_wait_for_disk, work_while_waiting};
 pub(crate) use thread_set::ThreadSet;
+pub(crate) use wait_list::{WaitLink, WaitList};
 
 pub(crate) const SLAB_THREADS: usize = 16;
 pub(crate) const USER_THREADS: usize = usermode::KERNEL_STACK_SLOTS;
@@ -285,11 +287,14 @@ struct ThreadSlot {
     foreign: AtomicBool,
     port_hint: AtomicU32,
     caller: Published,
+    wait_links: [UnsafeCell<WaitLink>; abi::channel::MAX_WAIT],
     inner: UnsafeCell<SlotInner>,
 }
 
-// SAFETY: `inner` is accessed exclusively while holding `SCHEDULER`; `caller` is
-// synchronized by `Published`; all other fields are atomic or `SaveArea` (atomic words).
+// SAFETY: `inner` is accessed exclusively while holding `SCHEDULER`; `wait_links`
+// cells are accessed exclusively under the owning lock of the `WaitList` each link
+// is registered in (and checked after the thread is stopped and unclaimed); `caller`
+// is synchronized by `Published`; all other fields are atomic or `SaveArea`.
 unsafe impl Sync for ThreadSlot {}
 
 type ThreadSlab = [ThreadSlot; SLAB_THREADS];
@@ -765,7 +770,27 @@ unsafe fn init_slot_in_place(slot: *mut ThreadSlot) {
     init_field!(foreign, AtomicBool::new(false));
     init_field!(port_hint, AtomicU32::new(0));
     init_field!(caller, Published::new());
+    init_field!(
+        wait_links,
+        [const { UnsafeCell::new(WaitLink::EMPTY) }; abi::channel::MAX_WAIT]
+    );
     init_field!(inner, UnsafeCell::new(SlotInner::free(1)));
+}
+
+pub(super) fn wait_link_cell(slot: usize, link: usize) -> &'static UnsafeCell<WaitLink> {
+    slot_ref(slot)
+        .and_then(|entry| entry.wait_links.get(link))
+        .unwrap_or_else(|| panic!("wait link ({slot}, {link}) is out of range"))
+}
+
+fn assert_links_unlinked(slot: &ThreadSlot) {
+    for link in &slot.wait_links {
+        // SAFETY: `slot` is stopped and unclaimed (or unstarted), and a thread
+        // withdraws every registration under its owner's lock before stopping,
+        // so no `WaitList` holds or walks any link of this slot.
+        let linked = unsafe { (*link.get()).is_linked() };
+        assert!(!linked, "a thread ended with a WaitLink still linked (S6)");
+    }
 }
 
 /// Allocates and initializes one scheduler slab in place on the heap, outside `SCHEDULER`.
@@ -861,6 +886,9 @@ pub(crate) fn release_created(place: ThreadPlace) {
         ThreadState::Free,
         "only an unstarted slot uses release_created"
     );
+    if let Some(slot) = slot_ref(index) {
+        assert_links_unlinked(slot);
+    }
     #[cfg(feature = "smp-user-hooks")]
     let placement = inner.placement;
     *inner = SlotInner::free(next_gen);
@@ -1286,6 +1314,7 @@ pub(crate) fn take_stopped() -> Option<StoppedThread> {
         "a reapable slot still has a CPU claim"
     );
     let slot = slot_ref(index)?;
+    assert_links_unlinked(slot);
     let end = {
         let entry = scheduler.inner_mut(index)?;
         let ThreadState::Stopped(end) = entry.state else {
@@ -1480,26 +1509,63 @@ pub(crate) fn wake(threads: ThreadSet) {
     wake.send();
 }
 
+fn wake_places_with(places: &[ThreadPlace], mut before_wake: impl FnMut(&mut SlotInner)) -> usize {
+    if places.is_empty() {
+        return 0;
+    }
+    let mut scheduler = SCHEDULER.lock();
+    let mut woken = 0usize;
+    let mut any = 0usize;
+    #[cfg(feature = "smp-user-hooks")]
+    let mut placed = 0u64;
+    for &place in places {
+        if !place.is_user() {
+            continue;
+        }
+        if let Some(entry) = scheduler.inner_for_place_mut(place) {
+            before_wake(entry);
+        }
+        if scheduler.wake_index(place.index(), Some(place.generation())) {
+            woken += 1;
+            #[cfg(feature = "smp-user-hooks")]
+            if let Some(cpu) = scheduler
+                .inner(place.index())
+                .and_then(|inner| inner.placement)
+            {
+                placed |= 1 << cpu.get();
+                continue;
+            }
+            any += 1;
+        }
+    }
+    let wake = idle::Wake::from_counts(
+        any,
+        #[cfg(feature = "smp-user-hooks")]
+        placed,
+    );
+    drop(scheduler);
+    wake.send();
+    woken
+}
+
 /// Wakes one thread if its slot still holds `place`'s exact generation.
 #[cfg_attr(
     not(feature = "qemu-test"),
-    expect(
-        dead_code,
-        reason = "used by Part 1 generation tests and Part 2 WaitList"
-    )
+    expect(dead_code, reason = "used by generation tests")
 )]
 pub(crate) fn wake_place(place: ThreadPlace) {
-    if !place.is_user() {
-        return;
-    }
-    let mut scheduler = SCHEDULER.lock();
-    if !scheduler.wake_index(place.index(), Some(place.generation())) {
-        return;
-    }
-    let wake = idle::Wake::for_threads(&scheduler, ThreadSet::only(place.index()));
-    drop(scheduler);
+    wake_places(&[place]);
+}
 
-    wake.send();
+/// Wakes every thread in `places` whose slot still matches its exact generation.
+pub(crate) fn wake_places(places: &[ThreadPlace]) {
+    let woken = wake_places_with(places, |_| {});
+    #[cfg(feature = "linux-cost-hooks")]
+    if woken != 0 {
+        crate::tests::linux_cost::wakes_count(woken);
+    }
+    #[cfg(not(feature = "linux-cost-hooks"))]
+    let _ = woken;
 }
 
 #[derive(Clone, Copy)]
@@ -1540,25 +1606,15 @@ pub(crate) fn members(threads: ThreadSet) -> [Option<Member>; USER_THREADS] {
     feature = "test-tickets-negative",
     feature = "test-waitset"
 ))]
-pub(crate) fn refuse_page(space: ObjectId, threads: ThreadSet) {
-    if threads.is_empty() {
-        return;
-    }
-    let mut scheduler = SCHEDULER.lock();
+pub(crate) fn refuse_page_places(space: ObjectId, places: &[ThreadPlace]) {
     let now = clock::ticks();
-    for index in threads.slots() {
-        if let Some(entry) = scheduler.inner_mut(index)
-            && matches!(entry.page_wait, PageWait::Until { space: waiting_for, deadline }
-                if waiting_for == space && now < deadline)
+    let _ = wake_places_with(places, |entry| {
+        if matches!(entry.page_wait, PageWait::Until { space: waiting_for, deadline }
+            if waiting_for == space && now < deadline)
         {
             entry.page_wait = PageWait::Refused;
         }
-        scheduler.wake_index(index, None);
-    }
-    let wake = idle::Wake::for_threads(&scheduler, threads);
-    drop(scheduler);
-
-    wake.send();
+    });
 }
 
 pub(crate) fn is_page_refused() -> bool {

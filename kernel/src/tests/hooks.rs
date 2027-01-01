@@ -530,7 +530,9 @@ impl Space {
         with_objects(|arena, _| {
             let space = arena.get_mut(self.id).expect("a live address space");
             let mut space = space.as_address_space().expect("an address space");
-            scheduler::refuse_page(self.id, core::mem::take(space.waiters()));
+            space
+                .waiters()
+                .drain_batches(|batch| scheduler::refuse_page_places(self.id, batch));
         });
     }
 

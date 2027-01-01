@@ -704,15 +704,15 @@ fn leave(arena: &mut ObjectArena, id: ObjectId) {
 /// last one, this frees the object, settles its link, and wakes the `close` that
 /// waits for it.
 fn release_settled(arena: &mut ObjectArena, id: ObjectId) {
-    let gone = match arena.release(id) {
+    let mut gone = match arena.release(id) {
         Ok(Some(Object::Process(gone))) => gone,
         Ok(None) => return,
         Ok(Some(_)) | Err(_) => panic!("a settled process is not in its place (O7)"),
     };
-    let [record] = gone.as_ref();
+    let [record] = gone.as_mut();
     assert_eq!(alloc::sync::Arc::strong_count(&record.control), 1);
     assert_unwatched(&record.watchers);
-    scheduler::wake(record.waiters);
+    record.waiters.wake_all();
 
     if let Some(dropper) = record.teardown.dropped_by {
         let waiting = &mut process(arena, dropper).teardown;

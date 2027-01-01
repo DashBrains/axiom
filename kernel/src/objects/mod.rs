@@ -30,7 +30,7 @@ use crate::ipc::calls::Call;
 use crate::ipc::{self, DetachedQueue, Endpoint};
 use crate::memory::Pages;
 use crate::process::{self, UserReturn};
-use crate::scheduler::{self, ThreadEnd, ThreadPlace, ThreadSet};
+use crate::scheduler::{self, ThreadEnd, ThreadPlace, WaitList};
 use crate::synchronization::{Lock, LockName};
 use abi::version::Version;
 use address_space::AddressSpace;
@@ -806,7 +806,7 @@ pub(crate) struct Process {
     /// Granted by the kernel only to named boot programs; never inherited.
     pub can_create_foreign: bool,
     /// Threads that wait until it is settled, or until it is gone.
-    pub waiters: ThreadSet,
+    pub waiters: WaitList,
     pub watchers: Watchers,
     /// Entries that its wait sets have room for.
     pub set_entries: u16,
@@ -845,7 +845,7 @@ pub(crate) struct Thread {
     pub process: ObjectId,
     pub fault_binding: Option<::fault_port::PortId>,
     pub last_receiver: Option<::fault_port::PortId>,
-    pub fault_waiters: ThreadSet,
+    pub fault_waiters: WaitList,
     /// Reserved while this thread has a kernel stack slot.
     pub fault: Option<Record<fault_port::Saved>>,
     pub stack_charge: Option<Charge>,
@@ -867,7 +867,7 @@ pub(crate) struct Thread {
     pub name: abi::process::Name,
     pub limits: mapping_table::Span,
     /// Threads that wait for its end.
-    pub waiters: ThreadSet,
+    pub waiters: WaitList,
     pub watchers: Watchers,
     /// Reply routing and payload under OBJECTS. The endpoint names this thread.
     /// The caller's process control owns its cleanup registration.
@@ -1179,7 +1179,10 @@ pub(crate) fn check_copy(
 /// endpoint with an empty queue, or a file whose pin the caller releases.
 pub(crate) fn drop_reference(arena: &mut ObjectArena, id: ObjectId) {
     match arena.release(id) {
-        Ok(Some(object)) => arena.drop_unshared(object),
+        Ok(Some(mut object)) => {
+            drain_wait_lists(&mut object);
+            arena.drop_unshared(object);
+        }
         Ok(None) => {}
         Err(error) => {
             console::log(format_args!(
@@ -1388,13 +1391,53 @@ fn release_object(arena: &mut ObjectArena, id: ObjectId, queue: Option<DetachedQ
         ));
         None
     });
-    if let Some(watchers) = object.as_mut().and_then(Object::watchers) {
-        assert_unwatched(watchers);
+    if let Some(object) = object.as_mut() {
+        drain_wait_lists(object);
+        if let Some(watchers) = object.watchers() {
+            assert_unwatched(watchers);
+        }
     }
     Released {
         object,
         queue,
         ..Released::NOTHING
+    }
+}
+
+/// Drains every `WaitList` owned by `object` under its lock before `object`
+/// leaves the arena and its storage is freed.
+fn drain_wait_lists(object: &mut Object) {
+    match object {
+        Object::AddressSpace(space) => space.lock().waiters().wake_all(),
+        Object::Process(process) => {
+            let [process] = process.as_mut();
+            process.waiters.wake_all();
+        }
+        Object::Thread(thread) => {
+            let [thread] = thread.as_mut();
+            thread.waiters.wake_all();
+            thread.fault_waiters.wake_all();
+        }
+        Object::FaultPort(port) => {
+            port.readable.wake_all();
+            port.closed.wake_all();
+        }
+        Object::Device(device) => device.waiters.wake_all(),
+        Object::Interrupt(interrupt) => interrupt.waiters.wake_all(),
+        Object::WaitSet(set) => {
+            let [set] = set.as_mut();
+            set.waiters.wake_all();
+        }
+        Object::Console
+        | Object::KernelTask
+        | Object::Heap
+        | Object::Memory(_)
+        | Object::File(_)
+        | Object::Directory(_)
+        | Object::Channel(_)
+        | Object::NetDevice(_)
+        | Object::DevicesRoot
+        | Object::MediatedPorts => {}
     }
 }
 

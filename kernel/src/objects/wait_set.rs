@@ -28,7 +28,7 @@ use super::wait::{self, CallError, Event};
 use super::{Object, ObjectArena, ProcessHandles, arena_error, drop_reference, interrupt_entries};
 use crate::arch::SourceSet;
 use crate::ipc::calls::allocate_one;
-use crate::scheduler::{self, ThreadSet};
+use crate::scheduler::{self, WaitList};
 use crate::synchronization::{Lock, LockName};
 
 /// The most entries that all sets together have room for: 528 KiB of the heap.
@@ -60,7 +60,7 @@ pub(crate) struct WaitSet {
     /// The sources of its interrupts ([`interrupt_entries`]).
     pub sources: SourceSet,
     /// Threads that wait for an event.
-    pub waiters: ThreadSet,
+    pub waiters: WaitList,
     /// The next closed set.
     next: Option<ObjectId>,
 }
@@ -152,7 +152,7 @@ pub(crate) fn create(
             allocate_one(WaitSet {
                 entries,
                 sources: SourceSet::EMPTY,
-                waiters: ThreadSet::EMPTY,
+                waiters: WaitList::EMPTY,
                 next: None,
             })
         })?;
@@ -308,7 +308,11 @@ pub(crate) fn step(arena: &mut ObjectArena) -> Option<Remains> {
         process.closing_sets -= 1;
     }
     match arena.release(id) {
-        Ok(Some(Object::WaitSet(set))) => Some(Some(set)),
+        Ok(Some(Object::WaitSet(mut set))) => {
+            let [record] = set.as_mut();
+            record.waiters.wake_all();
+            Some(Some(set))
+        }
         _ => panic!("a closed wait set has another reference (W2)"),
     }
 }
