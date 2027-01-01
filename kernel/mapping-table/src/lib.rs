@@ -35,8 +35,9 @@ use core::fmt;
 use abi::memory::Permissions;
 use abi::user::PAGE_SIZE;
 
-/// The most ranges in one table, reserved and mapped together.
-pub const MAX_RANGES: usize = 256;
+/// Temporary cap on ranges in one address space until job quotas replace it.
+/// Bounds the longest linear scan and shift inside one kernel lock hold.
+pub const MAX_RANGES: usize = 1024;
 
 /// A non-empty range of whole pages. It does not wrap around.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -236,8 +237,19 @@ pub struct Growth<'a, T> {
 pub struct Grown<'a>(core::marker::PhantomData<&'a mut &'a ()>);
 
 impl<'a, T> Growth<'a, T> {
+    /// Net increase in backing bytes once growth commits.
     pub fn bytes(&self) -> usize {
         (self.capacity - self.entries.capacity()) * size_of::<Entry<T>>()
+    }
+
+    /// Bytes of the replacement backing allocated before the previous backing is freed.
+    pub fn allocation_bytes(&self) -> usize {
+        self.capacity * size_of::<Entry<T>>()
+    }
+
+    /// Bytes of the previous backing that return to the heap once growth commits.
+    pub fn replaced_bytes(&self) -> usize {
+        self.entries.capacity() * size_of::<Entry<T>>()
     }
 
     /// # Errors
@@ -749,7 +761,8 @@ impl<T: Copy> MappingTable<T> {
 
         grow(Growth {
             entries: &mut self.entries,
-            capacity: needed.max(capacity * 2).max(4),
+            // A change can hold two records above the cap before it ends.
+            capacity: needed.max((capacity * 2).clamp(4, MAX_RANGES)),
         })
         .map(|_| ())
     }
@@ -813,11 +826,14 @@ impl<T: Copy> MappingTable<T> {
 /// The entries among `touched` that the start and the end of `span` lie
 /// inside. Taking `span` out of them leaves one more part for each.
 fn cut_ends<T>(touched: &[Entry<T>], span: Span) -> [Option<&Entry<T>>; 2] {
-    [span.start, span.end].map(|address| {
+    [
         touched
-            .iter()
-            .find(|entry| entry.span.start < address && address < entry.span.end)
-    })
+            .first()
+            .filter(|entry| entry.span.start < span.start && span.start < entry.span.end),
+        touched
+            .last()
+            .filter(|entry| entry.span.start < span.end && span.end < entry.span.end),
+    ]
 }
 
 /// Whether `entries`, which are sorted, leave no page of `span` free.

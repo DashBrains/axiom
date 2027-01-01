@@ -35,7 +35,6 @@ use mapping_table::Span;
 use object_arena::ObjectId;
 use wait_set::Watchers;
 
-use crate::arch::paging::UserAddress;
 use crate::arch::user::{UserEntry, UserFault};
 use crate::ipc;
 use crate::ipc::calls::allocate_one;
@@ -651,8 +650,8 @@ pub(crate) fn create(
             .map_err(arena_error)?
             .as_address_space()?;
         let limits = address_space.limits();
-        let stack = UserAddress {
-            root: address_space.root(),
+        let stack = crate::memory::SpaceAddress {
+            root: address_space.registered_root(),
             virt: stack_pointer,
         };
         let registers = start.write(stack, granted)?;
@@ -1143,7 +1142,7 @@ pub(crate) fn caller_identity(
         .get(space)
         .map_err(arena_error)?
         .as_address_space()?
-        .root();
+        .registered_root();
     Ok(scheduler::CallerIdentity {
         process,
         thread,

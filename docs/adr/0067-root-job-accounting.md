@@ -107,20 +107,34 @@ keep the same object alive. Device registers contribute no data frames.
 An address range with no access may still own range records or reference
 committed memory. It requires no new page tables.
 
-Each address space reserves its root frame and registry entry before
+The root registry starts with 32 heap-allocated slots and grows by doubling
+up to a temporary cap of 128 slots. Growth reserves the full replacement
+table in the root job, allocates it outside `MEMORY`, copies existing entries
+to their original indices under `MEMORY` so every registered root keeps its
+stable place and active CPU claims, publishes the new table in one step, drops
+the replaced table outside `MEMORY`, and commits the new charge while
+refunding the replaced one only after the heap has it back. A racing growth
+drops its unused table and cancels its reservation. A failed growth leaves no
+charge or table change behind. System calls, page faults, context switches,
+and mapping changes resolve roots directly by stable place without scanning
+the registry. Each address space reserves its root page-table frame before
 allocation. The existing table preflight supplies the exact number of
 additional frames to reserve before changing the range table. A refused
-change cancels any table reservation. The same preparation
-charges range-record capacity before it grows, including split records.
+change cancels any table reservation. The same preparation charges
+range-record backing before it grows, in doubling steps up to a temporary cap
+of 1,024 ranges per space, reserving the replacement allocation before growth
+and returning the replaced backing charge after the heap can reuse it. Whole-range
+and whole-window unmaps allocate no heap memory even at a full table.
 The capacity and table charges stay with the target across every hold of
 a wide change. The 515-table cap and the existing change groups still
 bound this work.
 
-The reaper returns the registration charge when it removes the registry
-entry. It returns the table and object frame charges in the existing release
+The reaper returns the table and object frame charges in the existing release
 groups, after freeing each group. The accounting update takes a short
 object hold after the memory hold ends. The range-record capacity and
 frame-list charges end when their allocations are returned to the heap.
+The root registry retains its installed table backing up to the cap and keeps
+that exact charge in the root ledger, checked by the recount.
 A frame the allocator refuses remains charged. A token explicitly abandons
 unreclaimable backing. Debug builds panic when an outstanding token goes
 out of scope without being settled or abandoned.

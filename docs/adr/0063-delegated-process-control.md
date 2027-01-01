@@ -417,11 +417,12 @@ close of a changed file.
 
 | Limit | Value | Reason |
 | --- | --- | --- |
-| Processes that are not settled | 32 | Today the 32 threads imply it. A created process has no thread. The bound of 128 watchers for one object in ADR 0061 relies on it, and so does the table of roots (P7). |
+| Processes that are not settled | 32 | Today the 32 threads imply it. A created process has no thread. The bound of 128 watchers for one object in ADR 0061 relies on it. |
+| Live registered roots | 128 | Starts at 32 slots and grows by doubling up to a temporary cap of 128 until jobs replace it (P7, ADR 0067). |
 | Threads | 32, and 16 in a process | As today |
 | Handles per table | 1,024 | ADR 0068 |
 | Shared object slots | 2,048 | ADR 0067 |
-| Ranges per address space | 256 | ADR 0061 |
+| Ranges per address space | 1,024 | Temporary cap until jobs replace it; bounds linear scans and shifts in one kernel lock hold (G3, ADR 0067). |
 | Page tables in one address space | 515 | The root and private descendants count against the target, whoever maps. They remain charged until teardown ([ADR 0050](0050-exceptions-and-foreign-execution.md#limits-until-jobs-exist)). |
 
 **One creator can use up everything**, and more easily than with `spawn`:

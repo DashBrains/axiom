@@ -68,6 +68,7 @@ pub(crate) const PROCESS_THREADS: usize = 16;
 pub(crate) struct ObjectArena {
     objects: Arena<Charged<Object>, ARENA_SLABS, SLAB_SLOTS>,
     vacant_backing: Option<Charge>,
+    root_backing: Option<Charge>,
     live_by_kind: [usize; ObjectKind::ALL.len()],
     #[cfg(feature = "qemu-test")]
     refuse_growth: bool,
@@ -164,6 +165,16 @@ impl ObjectArena {
         } else {
             self.vacant_backing = Some(charge);
         }
+    }
+
+    pub(crate) fn record_root_growth(&mut self, reserved: jobs::Reservation, old_bytes: usize) {
+        let charge = self.commit_charge(reserved);
+        let backing = self
+            .root_backing
+            .as_mut()
+            .unwrap_or_else(|| panic!("the root registry has boot backing"));
+        backing.merge(charge);
+        backing.give_back_part(job_accounting::Usage::memory(old_bytes), &mut self.job);
     }
 
     fn count_kind(&mut self, kind: ObjectKind) -> &mut usize {
@@ -832,6 +843,7 @@ static OBJECTS: Lock<Objects> = Lock::new(
         arena: ObjectArena {
             objects: Arena::empty(),
             vacant_backing: None,
+            root_backing: None,
             live_by_kind: [0; ObjectKind::ALL.len()],
             #[cfg(feature = "qemu-test")]
             refuse_growth: false,
@@ -947,6 +959,9 @@ fn init_with_root(root: vfs::NodeId) -> Result<(), AxiomError> {
         let slab = objects.arena.stage_slab()?;
         objects.arena.install_slab(slab);
     }
+    let root_bytes = crate::memory::root_registry_bytes();
+    let root_reserved = objects.arena.reserve_charge(root_bytes);
+    objects.arena.root_backing = Some(objects.arena.commit_charge(root_reserved));
 
     let console = register(
         &mut objects,

@@ -153,6 +153,12 @@ cited below.
     that names it, because S5 rules it out. The kernel's own root is refused with an error.
     Checked by the `smp-unmap` case between each two steps of a load. The test of the
     crate covers the step between the last two stores.
+  - The root registry starts with 32 heap-allocated slots and grows by doubling
+    up to a temporary cap of 128 slots. Larger storage is allocated outside
+    `MEMORY` and published in one step under `MEMORY`, copying each live root
+    to its original slot index so it keeps its stable place and CPU claims.
+    System calls, switches, page faults, and mapping operations look up a
+    registered root directly by its stable place without scanning the registry.
   - The root leaves the list of live address spaces in the hold that looks. Later holds free
     at most 32 page tables each. Each hold examines at most 2,048 parent
     slots, including empty ones. The root goes last. The `smp-unmap` case
@@ -1232,8 +1238,8 @@ and `handles` QEMU cases check these rules.
   boxed process, thread, and wait-set record contributes its layout size
   once. A process also contributes the control with its lock, table header,
   membership and reference counts, and its array of reply reservations.
-  The kernel pays for free and retired arena slots. The ledger also
-  counts registered address-space metadata and the
+  The kernel pays for free and retired arena slots and for the installed
+  heap backing of the root registry. The ledger also counts the
   kernel stack, scheduler slot, saved context, and fault record of each
   thread while it owns them. Each memory object contributes its supplied
   frames and frame-list capacity once, including private program backing.
@@ -1248,15 +1254,17 @@ and `handles` QEMU cases check these rules.
   backing. Each device pin contributes its pinned bytes to the pinned
   counter. Its table sits in the boot-allocated registry and adds no heap
   charge.
-- **J2. The charge follows the resource.** Draft processes, root
-  registrations with their initial table frames, kernel stacks, and
+- **J2. The charge follows the resource.** Draft processes, staged roots
+  with their initial table frames, kernel stacks, and
   memory objects with their frame promises stay reserved under `OBJECTS`
   until publication. A loader reserves its file buffer before reading and
   commits it when the read succeeds. The kernel reserves slab backing
-  before allocation. An occupied or reserved slot moves its charge to
+  and root-registry growth before allocation. When the root registry grows,
+  the replaced table's charge returns only after its memory is back in the
+  heap; a racing or failed growth cancels its reservation after freeing any
+  unused allocation. An occupied or reserved slot moves its charge to
   its owner, then returns it to the kernel on release or cancellation. A detached box returns its charge after
-  deallocation. A root registration returns its charge when its registry
-  entry is cleared. A thread that has
+  deallocation. A thread that has
   stopped can return its stack and saved state after the scheduler finds it
   unclaimed. A handle that retains a terminal object retains the charge for
   its slot and boxed record. Handle backing belongs to the table's job
@@ -1280,7 +1288,8 @@ and `handles` QEMU cases check these rules.
   retain the creation job's memory object. They never duplicate its payload
   charge. Each pin charges its pinned bytes separately to the pinned counter,
   including when the same pages are pinned more than once. A mapping change reserves the cost of each new table frame and
-  additional range record before acquiring that backing. The target
+  the full replacement range-record allocation before acquiring that backing,
+  refunding any replaced range buffer only after the heap can reuse it. The target
   keeps them across every hold and after unmap until the allocator can reuse
   them. Reclamation returns the charge only after the corresponding group
   of frames or heap allocation is free.
@@ -1309,7 +1318,8 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   goes gives back 4,096 frames in each hold of `MEMORY`. Its list goes before its frames
   stop to count.
 - **G3 — Each address is free, reserved, or in one mapping.** `MappingTable`
-  holds the ranges of one address space, 256 at most, in order and without
+  holds the ranges of one address space, 1,024 at most (a temporary cap until
+  job quotas replace it), in order and without
   overlap. Every range lies inside the limits of the address space, which the
   operation that adds it checks. It never merges two ranges. The kernel chooses
   the lowest free range that is long enough, and never one that is reserved or

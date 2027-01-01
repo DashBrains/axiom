@@ -22,8 +22,9 @@ use crate::tests::counts;
 use crate::tests::hooks::Fillers;
 use crate::tests::job_program::{JobProgram, PANICKED, counts_without_spare};
 
-/// Objects that a program can take before it has no range left.
-const OBJECTS_LEFT: usize = mapping_table::MAX_RANGES / 2;
+/// Objects left free for `memtest` to map before hitting `OutOfMemory`.
+/// Must fit both `memtest`'s preallocated vector (256) and one arena slab (256).
+const OBJECTS_LEFT: usize = 128;
 
 pub(super) fn run() {
     let baseline = counts();
