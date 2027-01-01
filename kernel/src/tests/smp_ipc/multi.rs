@@ -6,14 +6,23 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use abi::channel::{CallRequest, FOREVER};
 use abi::conditions::Conditions;
-use abi::{AxiomError, Handle, Rights, syscall};
+use abi::fault::{END_THREAD, FaultAnswer, FaultReport};
+use abi::memory::Permissions;
+use abi::process::{Name, ProcessRequest};
+use abi::user::PAGE_SIZE;
+use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, version};
+use alloc::vec::Vec;
 use cpu_state::CpuIndex;
+use mapping_table::Span;
 
 use super::{Point, is_parked};
 use crate::arch::testing;
+use crate::arch::user::Registers;
+use crate::memory::Pages;
 use crate::process::UserReturn;
-use crate::scheduler::{self, ThreadState, clock};
+use crate::scheduler::{self, Block, ThreadState, clock};
 use crate::tests::checks::Checks;
+use crate::tests::delegated::{behind, create, thread_create};
 use crate::tests::hooks::{registrations, resources, warm_up};
 use crate::tests::msg::{INFO, connect, pair, wait_args};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};
@@ -302,6 +311,217 @@ fn pass_on_one_wake(checks: &mut Checks) {
     checks.pass("one interrupt wakes both idle secondary readers without a tick");
 }
 
+fn thirty_waiters_on_four_cpus(checks: &mut Checks) {
+    let ((mut target, _), target_place) = Proxy::on_cpu(cpu(1), &[]);
+    let (mut a, _) = Proxy::for_version(version::CURRENT, &[]);
+    let (mut b, _) = Proxy::for_version(version::CURRENT, &[]);
+    let target_id = process::object_id(target.process()).expect("target id");
+    let grant = |proxy: &Proxy| {
+        let owner = process::object_id(proxy.process()).expect("waiter process id");
+        objects::with_objects(|arena, _| {
+            arena.retain(target_id).expect("retain target");
+            process::with_handles(arena, owner, |arena, handles| {
+                handles.ensure(arena, 1)?;
+                handles.insert(
+                    handle_table::Access::new(ObjectKind::Process, Rights::READ),
+                    target_id,
+                )
+            })
+            .expect("insert target handle")
+        })
+    };
+    let handle_a = grant(&a);
+    let handle_b = grant(&b);
+    let mut sa: Vec<_> = (0..14).map(|_| a.sibling()).collect();
+    let mut sb: Vec<_> = (0..14).map(|_| b.sibling()).collect();
+    let mut placements = Vec::with_capacity(30);
+    for (i, slot) in [a.slot(), b.slot()]
+        .into_iter()
+        .chain(sa.iter().map(|s| s.slot))
+        .chain(sb.iter().map(|s| s.slot))
+        .enumerate()
+    {
+        placements.push(Placement::new(slot, cpu(i % 4)));
+    }
+    let args_a = wait_args(handle_a, Conditions::SETTLED, FOREVER);
+    let args_b = wait_args(handle_b, Conditions::SETTLED, FOREVER);
+    a.post(syscall::OBJECT_WAIT, args_a);
+    b.post(syscall::OBJECT_WAIT, args_b);
+    for s in &mut sa {
+        s.post(syscall::OBJECT_WAIT, args_a);
+    }
+    for s in &mut sb {
+        s.post(syscall::OBJECT_WAIT, args_b);
+    }
+    while registrations() < 30 {
+        scheduler::run_ready();
+    }
+    target.post(syscall::EXIT, [0, 0, 0, 0, 0]);
+    assert_eq!(target.end(), UserReturn::Exited(0));
+    while !(a.is_done()
+        && b.is_done()
+        && sa.iter().all(|s| s.is_done())
+        && sb.iter().all(|s| s.is_done()))
+    {
+        scheduler::run_ready();
+    }
+    let expected = Ok(Conditions::SETTLED.bits().into());
+    assert_eq!(a.finish(), expected);
+    assert_eq!(b.finish(), expected);
+    for s in &mut sa {
+        assert_eq!(s.finish(), expected);
+    }
+    for s in &mut sb {
+        assert_eq!(s.finish(), expected);
+    }
+    drop((sa, sb, a, b, target, placements, target_place));
+    assert_eq!(registrations(), 0);
+    checks.pass("30 waiters on one WaitList from four CPUs all wake cleanly");
+}
+
+fn foreign_ticket(server: &mut Proxy, port: Handle, child: Handle) -> u64 {
+    let thread = thread_create(server, child, 0).expect("foreign thread");
+    assert_eq!(
+        server.call(syscall::THREAD_START, [raw(thread), 0, 0, 0, 0]),
+        Ok(0)
+    );
+    assert_eq!(
+        server.call(
+            syscall::OBJECT_WAIT,
+            wait_args(port, Conditions::READABLE, FOREVER)
+        ),
+        Ok(Conditions::READABLE.bits().into())
+    );
+    let report_buf = PATH_B;
+    let reg_buf = PATH_B + 256;
+    assert_eq!(
+        server.call(
+            syscall::FAULT_RECEIVE,
+            [raw(port), report_buf, reg_buf, Registers::SIZE as u64, 0]
+        ),
+        Ok(0)
+    );
+    let mut bytes = [0u8; FaultReport::SIZE];
+    server.read(report_buf, &mut bytes);
+    FaultReport::decode(&bytes).ticket
+}
+
+fn multi_object_wake_and_stop(checks: &mut Checks) {
+    let mut server = Proxy::named_current(Name::new("foreign-service").expect("service name"));
+    let server_place = Placement::new(server.slot(), CpuIndex::BOOT);
+    let port = Handle::from_raw(
+        u32::try_from(
+            server
+                .call(syscall::FAULT_PORT_CREATE, [0; 5])
+                .expect("port"),
+        )
+        .expect("port handle"),
+    );
+    let child = create(
+        &mut server,
+        ProcessRequest {
+            job: 0,
+            fault_port: raw(port),
+            version: version::Version::new(0, 0),
+            flags: 0,
+            name: Name::new("wait-child").expect("name"),
+        },
+    )
+    .expect("foreign child");
+    let remote = behind(&server, child.address_space);
+    objects::address_space::map_new_object(
+        remote,
+        DATA,
+        Permissions::READ_WRITE,
+        Pages::new(2).expect("remote pages"),
+    )
+    .expect("map remote");
+    let ticket1 = foreign_ticket(&mut server, port, child.process);
+    let ticket2 = foreign_ticket(&mut server, port, child.process);
+    let change = objects::with_objects(|arena, _| {
+        objects::address_space::begin_protect(
+            arena,
+            remote,
+            (Span::new(DATA, PAGE_SIZE).expect("span"), Permissions::READ),
+        )
+    })
+    .ok()
+    .expect("begin protect");
+
+    // Two CPUs wake different lists of the same multi-object wait at once.
+    let (mut waiter, place_w) = server.sibling_on_cpu(cpu(3));
+    let (mut waker_a, place_a) = server.sibling_on_cpu(cpu(1));
+    let (mut waker_b, place_b) = server.sibling_on_cpu(cpu(2));
+    let answer = FaultAnswer {
+        ticket: ticket1,
+        action: END_THREAD,
+        ..FaultAnswer::default()
+    };
+    server.write(PATH_A, &answer.encode());
+    let base = registrations();
+    waiter.post(
+        syscall::FAULT_MEMORY_READ,
+        [raw(port), ticket1, DATA, DATA, 8],
+    );
+    spin_until(|| {
+        scheduler::state(waiter.slot) == ThreadState::Blocked(Block::Page)
+            && registrations() == base + 3
+    });
+    waker_a.post(
+        syscall::ADDRESS_SPACE_PROTECT,
+        [
+            raw(child.address_space),
+            DATA + PAGE_SIZE,
+            PAGE_SIZE,
+            u64::from(Permissions::READ_WRITE.bits()),
+            0,
+        ],
+    );
+    waker_b.post(syscall::FAULT_ANSWER, [raw(port), PATH_A, 0, 0, 0]);
+    spin_until(|| waker_a.is_done() && waker_b.is_done() && waiter.is_done());
+    assert_eq!(waker_a.finish(), Ok(0));
+    assert_eq!(waker_b.finish(), Ok(0));
+    assert_eq!(waiter.finish(), Err(AxiomError::NotFound));
+    while registrations() != base - 1 {
+        scheduler::run_ready();
+    }
+    checks.pass("two CPUs waking different lists of a multi-object wait wake it cleanly");
+
+    // A thread that stops while linked in three lists withdraws every link.
+    let base2 = registrations();
+    waiter.post(
+        syscall::FAULT_MEMORY_READ,
+        [raw(port), ticket2, DATA, DATA, 8],
+    );
+    spin_until(|| {
+        scheduler::state(waiter.slot) == ThreadState::Blocked(Block::Page)
+            && registrations() == base2 + 3
+    });
+    server.post(syscall::EXIT, [0, 0, 0, 0, 0]);
+    while scheduler::state(waiter.slot) != ThreadState::Free {
+        scheduler::run_ready();
+    }
+    assert!(matches!(
+        change.complete(|| ()),
+        Ok(()) | Err(AxiomError::NotFound)
+    ));
+    assert_eq!(server.end(), UserReturn::Exited(0));
+    drop((
+        waiter,
+        waker_a,
+        waker_b,
+        server,
+        place_w,
+        place_a,
+        place_b,
+        server_place,
+    ));
+    while registrations() != 0 {
+        scheduler::run_ready();
+    }
+    checks.pass("a thread that stops while linked in several lists withdraws every link");
+}
+
 pub(super) fn run() {
     warm_up();
     let baseline = (resources(), registrations(), ipc::payload_bytes());
@@ -364,6 +584,8 @@ pub(super) fn run() {
     ));
     wake_three(&mut checks);
     pass_on_one_wake(&mut checks);
+    thirty_waiters_on_four_cpus(&mut checks);
+    multi_object_wake_and_stop(&mut checks);
     checks
         .check("closing peers releases messages, registrations, and stacks")
         .equals(

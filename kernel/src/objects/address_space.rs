@@ -48,7 +48,7 @@ use crate::memory::{
     self, MemoryError, Pages, PlanAdvance, PrepareTables, RegisteredRoot, RootGrowth, SpaceRange,
     TablePlan, to_usize,
 };
-use crate::scheduler::{self, ThreadSet};
+use crate::scheduler::{ThreadSet, WaitList};
 use crate::synchronization::{Lock, LockGuard, LockName};
 
 mod control;
@@ -138,7 +138,7 @@ pub(crate) struct SpaceState {
     mappings: MappingTable<ObjectId>,
     ended: bool,
     /// Threads that wait for a page, or for the end of a change.
-    waiters: ThreadSet,
+    waiters: WaitList,
     /// Threads that wait for a word, whoever can wake them. They are apart from
     /// the others, so a change elsewhere does not wake them.
     word_waiters: ThreadSet,
@@ -196,7 +196,7 @@ impl SpaceState {
         Ok(())
     }
 
-    pub(crate) const fn waiters(&mut self) -> &mut ThreadSet {
+    pub(crate) const fn waiters(&mut self) -> &mut WaitList {
         &mut self.waiters
     }
 
@@ -217,7 +217,7 @@ impl SpaceState {
     /// Wakes every thread that waits for a page or a change in this address
     /// space: a page arrived, or a mapping changed.
     pub(crate) fn wake(&mut self) {
-        scheduler::wake(core::mem::take(&mut self.waiters));
+        self.waiters.wake_all();
     }
 
     /// Marks the address space and wakes its waiters. The caller marks every
@@ -232,13 +232,14 @@ impl SpaceState {
     /// detached page tables and mappings outside this hold.
     pub(super) fn detach(&mut self) -> Self {
         assert!(self.ended, "the reaper took a live address space");
+        self.waiters.wake_all();
         let limits = self.limits();
         Self {
             alias: self.alias,
             root: self.root.take(),
             mappings: core::mem::replace(&mut self.mappings, MappingTable::new(limits)),
             ended: true,
-            waiters: ThreadSet::EMPTY,
+            waiters: WaitList::EMPTY,
             word_waiters: ThreadSet::EMPTY,
         }
     }
@@ -389,7 +390,7 @@ impl Unpublished {
                         root: None,
                         mappings: MappingTable::new(limits),
                         ended: false,
-                        waiters: ThreadSet::EMPTY,
+                        waiters: WaitList::EMPTY,
                         word_waiters: ThreadSet::EMPTY,
                     },
                 ),

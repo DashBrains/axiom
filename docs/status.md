@@ -24,6 +24,48 @@ and ARM64), `cargo fmt --all --check`, `shellcheck tools/*.sh` and
 user syscall leaving 272 bytes free and for scanning an unused slot, and
 confirmed `tools/test-serial.sh` fails if the summary line is missing.
 
+## M45 step 10a, part 2b-1a. Intrusive waiter lists for non-channel, non-word owners
+
+Complete. Address-space page waits, processes, threads, fault ports, devices,
+interrupts, and wait sets now hold waiters in an intrusive FIFO `WaitList`
+backed by `MAX_WAIT` prepaid per-slot `WaitLink` nodes in `ThreadSlot`. Each
+`WaitLink` is guarded strictly by its list's owning lock (never `SCHEDULER`),
+with no `OBJECTS` assumption in `WaitList`. Each `Wait` assigns distinct link
+indices `0..MAX_WAIT` and withdraws under every owner's lock before reusing a
+link or stopping; destroyed objects drain their lists under their own lock
+before storage is freed, `WaitList::drop` asserts emptiness, and `take_stopped`
+and `release_created` assert no link remains linked. `drain_batches` /
+`wake_all` are `#[inline(never)]` with a 16-place (128-byte) stack batch and
+match exact `ThreadPlace` generations via `wake_places` / `refuse_page_places`.
+Channel and word waiters remain on `ThreadSet`. No new dependency is added.
+
+- `kernel/src/scheduler/{wait_list,mod,idle}.rs`, `kernel/src/objects/wait.rs`,
+  `kernel/src/objects/{address_space,mod,reaper,fault_port,device,wait_set}.rs`,
+  `kernel/src/process/mod.rs`, and `kernel/src/tests/{hooks,linux_cost}.rs` add
+  `WaitList` and migrate the 9 owners with teardown drains.
+- `kernel/src/tests/smp_ipc/multi.rs` and `tools/test-serial.sh` add 4-CPU
+  checks for 30 waiters on one `WaitList`, concurrent 2-CPU multi-object wake,
+  and stopping while linked in three lists (`smp-ipc-2` 8 to 11 checks).
+- `docs/invariants.md` (S7) and `docs/adr/0062-several-cpus.md` record the
+  intrusive waiter lists.
+
+Verification (`AXIOM_NET_PORT=50471 CARGO_INCREMENTAL=0`, debug without
+`CARGO_PROFILE_DEV_DEBUG`): `tools/ci.sh checks` passed; debug (default debug
+info) passed all 28 cases (`smp smp-ipc smp-holds threads futex waitset timers
+stop serial-input udev-reset udev-set udev-stop udev-negative udev-restart
+udev-driver fault-wait tickets tickets-stop jobs-root linux-applets smp-files
+services mem-objects msg msg-call limits delegate-spawn exceptions`), and
+`--release` passed all 23 required cases; after the `Wait::withdraw` fast path,
+kernel Clippy and core debug/release cases (`smp smp-ipc futex waitset stop
+tickets tickets-stop udev-stop`, plus deep-stack debug `msg msg-call limits
+delegate-spawn exceptions`) re-passed. Matched 1-vCPU `-icount` release medians
+(4,096 samples vs part 2a base): `empty-call-1` 181 (181),
+`message-round-trip-1` 19,605 (20,570, -4.7%), `switch-1` 7,776 (8,189, -5.0%),
+`futex-wake-1` 1,207 (1,207). Deliberate faults (both reverted): skipping
+withdrawal when marked panicked `smp-ipc` at `kernel/src/scheduler/mod.rs:792`
+(status 35); dropping generation checks in `wake_places_with` panicked `smp` at
+`kernel/src/tests/smp.rs:431` (status 35).
+
 ## M44 object locks, step 6a. Claim anchors and native bindings
 
 Complete. Running claims now carry borrowed Process and Space controls through
