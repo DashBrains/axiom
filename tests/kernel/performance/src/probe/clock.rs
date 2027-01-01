@@ -49,6 +49,23 @@ impl Clock {
         clock
     }
 
+    #[inline]
+    pub(crate) fn stamp<const LFENCE: bool>(&self) -> Stamp {
+        let (low, high, aux): (u32, u32, u32);
+        if LFENCE {
+            // SAFETY: construction checks RDTSCP support.
+            unsafe {
+                asm!("mfence", "rdtscp", "lfence", out("eax") low, out("edx") high, out("ecx") aux, options(nostack))
+            };
+        } else {
+            // SAFETY: construction checks RDTSCP support.
+            unsafe {
+                asm!("mfence", "rdtscp", "mfence", out("eax") low, out("edx") high, out("ecx") aux, options(nostack))
+            };
+        }
+        Stamp::from_registers(low, high, aux)
+    }
+
     pub(crate) fn check_cpu(&self) {
         let aux: u32;
         // SAFETY: construction checks RDTSCP support. A full fence also

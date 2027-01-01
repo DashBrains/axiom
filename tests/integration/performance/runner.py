@@ -219,6 +219,22 @@ def smoke_summary(serial, guest, cpus):
         raise ProtocolError("expected one untimed exchange")
     if counters.get(("secondary-nudges", 0), 0) != 0:
         raise ProtocolError("Axiom nudged a secondary CPU for the placed pair")
+    for case in ("switch", "futex-wake"):
+        if result.cases[case].counters.get(("inactive-nudges", 0), 0) != 0:
+            raise ProtocolError(f"{case}: Axiom nudged an inactive CPU")
+    rounds = 512 + 4096 + 1
+    switch = result.cases["switch"].counters
+    for cpu in range(cpus):
+        if min(switch["initiator-switches", cpu], switch["responder-switches", cpu]) < rounds:
+            raise ProtocolError(f"switch: missing turns on CPU {cpu}")
+        if switch["request-zero-wakes", cpu] > 15 * rounds or switch["reply-zero-wakes", cpu] > rounds:
+            raise ProtocolError(f"switch: inconsistent wake counts on CPU {cpu}")
+    wake = result.cases["futex-wake"].counters
+    attempts, zeros, acks = (wake[name, 0] for name in ("attempts", "zero-wakes", "waiter-acks"))
+    if acks != rounds or attempts != acks + zeros:
+        raise ProtocolError("futex-wake: inconsistent wake and acknowledgement counts")
+    if 100 * zeros > attempts:
+        raise ProtocolError("futex-wake: more than 1% zero wakes")
     return {f"{name}/{cpu}": summarize(ticks)
             for case in result.cases.values() for (name, cpu), ticks in case.ticks.items()}
 

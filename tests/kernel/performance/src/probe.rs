@@ -3,6 +3,8 @@
 #[path = "probe/clock.rs"]
 mod clock;
 pub(super) use clock::{Clock, Stamp, stamped};
+#[path = "probe/words.rs"]
+pub(crate) mod words;
 
 use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
@@ -74,12 +76,14 @@ pub(super) fn record(warm_up: usize, samples: &mut [u64], mut operation: impl Fn
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Series<'a> {
     pub(super) name: &'a str,
     pub(super) cpu: u32,
     pub(super) ticks: &'a [u64],
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Counter<'a> {
     pub(super) name: &'a str,
     pub(super) cpu: u32,

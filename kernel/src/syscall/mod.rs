@@ -87,6 +87,11 @@ fn dispatch(number: u64, args: [u64; 6]) -> Result<u64, CallError> {
     let [arg0, arg1, arg2, arg3, arg4, _] = args;
     let process = scheduler::running_process().ok_or(AxiomError::Busy)?;
     if number >= syscall::PROVISIONAL {
+        // Inside this branch, so that no measured call pays for the comparison.
+        #[cfg(feature = "test-performance")]
+        if number == crate::tests::performance::FIXTURE_CALL {
+            return Ok(crate::tests::performance::fixture(args)?);
+        }
         return provisional(process, number, args);
     }
 

@@ -1,4 +1,4 @@
-//! Native empty call and message round trip in two ring-3 processes.
+//! Native ring-3 performance probe.
 
 #![no_std]
 #![no_main]
@@ -8,6 +8,7 @@
 )]
 
 mod probe;
+mod words;
 
 use core::arch::asm;
 use core::fmt;
@@ -34,7 +35,8 @@ fn run(start: &Start) -> u64 {
     let [cpus, b' ', role @ ..] = start.arg_bytes() else {
         return 1;
     };
-    let clock = Clock::on_cpu(pair_cpu(cpus.saturating_sub(b'0')));
+    let cpus = cpus.saturating_sub(b'0');
+    let clock = Clock::on_cpu(pair_cpu(cpus));
     match role {
         b"server" => serve(end, &clock),
         b"client" => {
@@ -44,7 +46,7 @@ fn run(start: &Start) -> u64 {
             if client(
                 &mut Serial(|bytes: &[u8]| write_all(console, bytes).map_err(|_| fmt::Error)),
                 &clock,
-                end,
+                (end, u32::from(cpus)),
             )
             .is_err()
             {
@@ -66,7 +68,7 @@ fn run(start: &Start) -> u64 {
 fn client(
     output: &mut Serial<impl FnMut(&[u8]) -> fmt::Result>,
     clock: &Clock,
-    end: u64,
+    (end, cpus): (u64, u32),
 ) -> fmt::Result {
     static TICKS: Samples<SAMPLES> = Samples::new();
     let samples = TICKS.take().ok_or(fmt::Error)?;
@@ -120,6 +122,18 @@ fn client(
         &info,
         (&reply, &request),
     );
+    let counts = [
+        Counter {
+            name: TAIL,
+            cpu: clock.cpu,
+            value: 1,
+        },
+        Counter {
+            name: "secondary-nudges",
+            cpu: 0,
+            value: words::nudges(),
+        },
+    ];
     output.case_end(CaseResult {
         name: MESSAGE,
         series: &[Series {
@@ -127,11 +141,7 @@ fn client(
             cpu: clock.cpu,
             ticks: samples,
         }],
-        counts: &[Counter {
-            name: TAIL,
-            cpu: clock.cpu,
-            value: 1,
-        }],
+        counts: &counts[..if cpus == 4 { 2 } else { 1 }],
     })?;
     assert_eq!(
         wait(end, Conditions::CLOSED),
@@ -142,7 +152,7 @@ fn client(
         failure(AxiomError::PeerClosed),
         "missing peer"
     );
-    Ok(())
+    probe::words::run::<words::Native>(output, cpus, samples)
 }
 
 fn serve(end: u64, clock: &Clock) {

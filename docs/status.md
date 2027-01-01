@@ -1,5 +1,51 @@
 # Axiom status
 
+## M44 step 3. Switch and wake
+
+Complete. Axiom and Linux run a private-word switch round trip with
+one pair per vCPU. The four-CPU boot records a separate series for
+CPUs 0 to 3. Both guests run the private futex wake on CPU 0. Each
+series has 512 warm-up operations, 4,096 samples and an untimed final
+exchange that keeps the last sample in the responder's normal loop.
+
+- The shared probe checks request and reply generations, CPU tags,
+  wake counts and waiter acknowledgements. Each switch role also
+  reports at least 4,609 context switches. Axiom uses switch-ins and
+  Linux counts voluntary and involuntary switches out. Both count
+  request wake retries and allow a changed return word if B runs
+  before A can park.
+- The kernel test fixture pins threads before starting them, checks for
+  nudges outside the participating CPUs and checks the object and
+  handle baselines at shutdown. The fixture adds no calls to the
+  release kernel. The native and Linux probe adapters own their raw
+  calls and worker setup.
+- The serial parser checks CPU-indexed series and rejects missing
+  switches, inconsistent wake counts, more than 1% zero-result futex
+  wakes and nudges to inactive Axiom CPUs. Suite version 4 retains
+  serial format version 1. No dependency was added.
+
+Verification
+
+- With `AXIOM_NET_PORT=50331`, `/bin/bash tools/bench-performance.sh --smoke`
+  passed all four QEMU 11.1.2 TCG boots. `/bin/bash tools/bench-performance.sh
+  --replay target/performance/20270101T021740Z-6dcd1e00` reproduced the summaries.
+- `cargo clippy -p kernel --all-targets --features FEATURE -- -D warnings`
+  passed in debug and with `--release` for `test-performance`, `test-smp`,
+  `test-smp-ipc` and `test-futex`. `/bin/bash tools/ci.sh checks` passed,
+  including workspace host tests.
+- `python3.11 -B -m unittest discover -s tests/integration/performance`
+  and the same command with Python 3.15 passed 29 tests each.
+  `python3 -B -m unittest discover -s tests/compatibility/linux` passed
+  21 tests. `git diff --check` passed.
+- Deliberate probe mistakes were rejected for wrong CPU tags,
+  generations, switch counters, wake results, acknowledgements and a
+  nudge to an inactive CPU. An omitted wake exhausted all 16 attempts.
+  A forced zero wake recorded one retry and still required a successful
+  wake and acknowledgement.
+
+The TCG runs verify the workload and stream. KVM clock and host
+qualification remain unverified. Shared memory and maps are unstarted.
+
 ## M44 step 2. Empty call and message round trip
 
 Complete. Both probes build with the pinned compiler at optimization

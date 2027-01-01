@@ -97,6 +97,48 @@ kernel paths active.
 | Four-CPU lock contention | In the four-vCPU VM use one or four independent client/server pairs, each pair on its own vCPU. Each client does 64 of the 32-byte RPCs. After every 16 RPCs it duplicates and closes a retained one-page MemoryRegion handle with read, write and duplicate rights, then maps and unmaps that object. Pin and start the pairs together. The CPU 0 client stamps before release of the start flag and after all pairs acknowledge completion. Linux uses the same mix with distinct processes, sockets and retained memfds. Independent Linux descriptor tables avoid the shared object lock. | 16 / 256 blocks per pair count | **Stop:** median aggregate ≥25,000 RPC/s for one pair and ≥100,000 RPC/s for four. Four must also deliver ≥1.25× the one-pair rate. Publish the Linux ratios and p99 block time. |
 | Empty native call | Stamp around native `int 0x80` with unassigned legacy number 0 and verify `InvalidArgument`. This takes the existing entry and empty dispatch path. Linux uses raw x86-64 syscall number −1 and verifies `ENOSYS`. Linux can use a different return path. | 512 / 4,096 | **Publish:** p50/p99 target 1/4 µs and ratio to Linux. |
 
+The switch probe starts all pairs' samples together after warm-up. Each
+pair has two threads on one CPU. A publishes an odd generation on its
+return word and wakes B, which waits on a separate unchanged word. A
+waits for its own word to change. B verifies the generation and CPU tag,
+publishes the next even value, wakes A and waits again. A takes the end
+stamp after its wait returns and it reads the reply. B's CPU and
+generation checks are part of the handover on both guests.
+
+Keep each guest's normal scheduling policy. If B has yet to park, A
+yields and retries the request wake inside the interval, with at most
+16 attempts. If B runs before A's wait registers, the reply wake may
+return zero and A's wait must report a changed word. A checks B's
+completion after the end stamp so a late reply wake cannot reach the
+next generation. A requires the matching generation and wake results
+on both legs. The same-CPU ordering proves A gave B a turn and then
+resumed for each sample. Both guests also report each thread's switch
+count over the warm-up, sample and final exchange phase. Axiom reads
+its test switch-in counters. Linux reads the sum of voluntary and
+involuntary switches out for each thread with `getrusage(RUSAGE_THREAD)`.
+A thread reads its own counter at both ends while running. Each counter
+must advance at least once per exchange.
+
+The futex wake smoke probe runs on CPU 0 in both topologies. The one-CPU
+case is the workload in the budget table. The total attempt, zero wake
+and acknowledgement counts include warm-up and the untimed final
+generation. Acknowledgements follow a successful wait on the unchanged
+word. A zero wake never supplies a sample. The two probes place the same
+stamp sequence around each guest's wake call and count every
+unsuccessful attempt. Linux can schedule the waiter before
+returning from the wake.
+
+Both cases run one untimed final exchange so the responder takes the
+same loop path after the last sample as after the preceding samples.
+In the four-pair switch case, all initiators finish sampling before any
+pair runs its final exchange and exits. Sample stores, output,
+switch-counter reads, and thread setup and teardown are outside the
+intervals. CPU 0 has its own series in the four-pair case. The Axiom
+smoke fixture sets placement before starting each thread, checks nudges
+against the CPUs participating in the current case, and clears the
+placement after joining. These fixture calls exist only in the test
+kernel and stay outside the samples.
+
 The contention mix exercises service calls and occasional handle and mapping
 work. A loop of only duplicate and close would spend most of its time on
 the lock, so a scaling miss there would establish little about service
@@ -196,8 +238,9 @@ checks the socket descriptors and reaps the echo process. The client sends one
 untimed exchange after the last measured reply so the server can wait again
 before closing. The server checks its CPU tag before and after the exchanges.
 Axiom's test placement directs wakes to the assigned CPU when it is idle. The
-four-CPU smoke boot checks that the pair sent zero nudges to the secondary CPUs.
-The TCG run checks
+four-CPU smoke boot checks that the message pair sent zero nudges to the
+secondary CPUs. It also checks that the switch and futex wake cases sent
+zero nudges to CPUs outside their placement. The TCG run checks
 workloads and serialization without evaluating timing budgets.
 
 Each serial frame starts on a fresh line with `AXIOM_PERF`. Version 1

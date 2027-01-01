@@ -58,9 +58,16 @@ def cases_for(guest, cpus):
     counters = (("untimed-exchanges", 0),)
     if guest == "axiom" and cpus == 4:
         counters += (("secondary-nudges", 0),)
+    inactive = (("inactive-nudges", 0),) if guest == "axiom" else ()
+    switch_counters = tuple((name, cpu) for cpu in range(cpus) for name in (
+        "initiator-switches", "responder-switches", "request-zero-wakes", "reply-zero-wakes",
+    )) + inactive
+    wake_counters = (("attempts", 0), ("zero-wakes", 0), ("waiter-acks", 0)) + inactive
     return (
         Case("empty-call", (Series("empty-call", 0, 4096),)),
         Case("message-round-trip", (Series("message-round-trip", 0, 4096),), counters),
+        Case("switch", tuple(Series("switch", cpu, 4096) for cpu in range(cpus)), switch_counters),
+        Case("futex-wake", (Series("futex-wake", 0, 4096),), wake_counters),
     )
 
 

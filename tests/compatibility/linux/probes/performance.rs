@@ -10,6 +10,8 @@
 
 #[path = "../../../kernel/performance/src/probe.rs"]
 mod probe;
+#[path = "performance_words.rs"]
+mod words;
 
 use core::arch::{asm, naked_asm};
 use core::fmt::{self, Write};
@@ -59,15 +61,8 @@ extern "C" fn main(stack: *const usize) -> ! {
     // SAFETY: a nonzero first byte implies that the next byte exists.
     assert_eq!(unsafe { shape.wrapping_add(1).read() }, 0);
 
-    // PID 0 applies the mask to this thread. Its fork inherits the affinity.
-    let cpu_mask = 1_usize;
-    assert_eq!(
-        linux(
-            SCHED_SETAFFINITY,
-            [0, size_of::<usize>(), ptr(&cpu_mask), 0, 0, 0]
-        ),
-        0
-    );
+    // The echo server inherits CPU 0 across fork.
+    pin(0);
     let clock = Clock::on_cpu(pair_cpu(cpus - b'0'));
     let mut output = Serial(write);
     assert!(writeln!(output, "AXIOM_PERF 1 boot linux {}", char::from(cpus)).is_ok());
@@ -170,6 +165,9 @@ extern "C" fn main(stack: *const usize) -> ! {
         0
     );
     close(client);
+    assert!(
+        probe::words::run::<words::Linux>(&mut output, u32::from(cpus - b'0'), samples).is_ok()
+    );
     assert!(writeln!(output, "AXIOM_PERF end").is_ok());
     exit(0)
 }
@@ -232,6 +230,18 @@ fn timed_exchange(
         )
     };
     (before.elapsed(after, clock.cpu), (sent, received))
+}
+
+fn pin(cpu: usize) {
+    let mask = 1_usize << cpu;
+    assert_eq!(
+        linux(
+            SCHED_SETAFFINITY,
+            [0, size_of::<usize>(), ptr(&mask), 0, 0, 0]
+        ),
+        0,
+        "affinity for CPU {cpu}",
+    );
 }
 
 fn close(fd: usize) {

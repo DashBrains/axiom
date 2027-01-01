@@ -335,15 +335,43 @@ class HarnessTest(unittest.TestCase):
                 smoke_summary(serial.replace(old, new), "axiom", 4)
 
 
+    def test_smoke_verifies_switch_and_wake_counters(self):
+        serial = transcript("axiom", 4)
+        for old, new, error in (
+            (b"initiator-switches 3 4609", b"initiator-switches 3 4608", "missing turns on CPU 3"),
+            (b"responder-switches 2 4609", b"responder-switches 2 4608", "missing turns on CPU 2"),
+            (b"switch 3 4096", b"switch 2 4096", "expected series switch 3"),
+            (b"request-zero-wakes 0 0", b"request-zero-wakes 0 69136", "inconsistent wake counts"),
+            (b"reply-zero-wakes 0 0", b"reply-zero-wakes 0 4610", "inconsistent wake counts"),
+            (b"inactive-nudges 0 0", b"inactive-nudges 0 1", "nudged an inactive CPU"),
+            (b"waiter-acks 0 4609", b"waiter-acks 0 4608", "inconsistent wake and acknowledgement"),
+            (b"attempts 0 4609", b"attempts 0 4610", "inconsistent wake and acknowledgement"),
+        ):
+            with self.subTest(counter=old), self.assertRaisesRegex(ProtocolError, error):
+                smoke_summary(serial.replace(old, new), "axiom", 4)
+
+        for zeros, fails in ((1, False), (46, False), (47, True)):
+            with self.subTest(zeros=zeros):
+                # Only mutate the stand-alone wake case, whose counters have no leg prefix.
+                retry = serial.replace(b"count zero-wakes 0 0", f"count zero-wakes 0 {zeros}".encode())
+                retry = retry.replace(b"attempts 0 4609", f"attempts 0 {4609 + zeros}".encode())
+                if fails:
+                    with self.assertRaisesRegex(ProtocolError, "more than 1% zero wakes"):
+                        smoke_summary(retry, "axiom", 4)
+                else:
+                    smoke_summary(retry, "axiom", 4)
+
+
 def transcript(guest, cpus):
     rows = [f"{VERSION} boot {guest} {cpus}"]
     for case in cases_for(guest, cpus):
-        series, = case.series
-        rows.extend((f"case {case.name}", f"case-end {case.name}",
-                     f"series {series.name} {series.cpu} {series.count}"))
-        rows.extend(f"sample {index} {index + 1}" for index in range(series.count))
-        rows.extend(f"count {name} {cpu} {int(name == 'untimed-exchanges')}"
-                    for name, cpu in case.counters)
+        rows.extend((f"case {case.name}", f"case-end {case.name}"))
+        for series in case.series:
+            rows.append(f"series {series.name} {series.cpu} {series.count}")
+            rows.extend(f"sample {index} {index + 1}" for index in range(series.count))
+        values = {"untimed-exchanges": 1, "initiator-switches": 4609,
+                  "responder-switches": 4609, "attempts": 4609, "waiter-acks": 4609}
+        rows.extend(f"count {name} {cpu} {values.get(name, 0)}" for name, cpu in case.counters)
     data = "".join(f"AXIOM_PERF {row}\n" for row in (*rows, "end")).encode()
     if guest == "linux":
         online = "0" if cpus == 1 else "0-3"
