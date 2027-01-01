@@ -761,7 +761,8 @@ impl<T: Copy> MappingTable<T> {
 
         grow(Growth {
             entries: &mut self.entries,
-            capacity: needed.max(capacity * 2).clamp(4, MAX_RANGES),
+            // A change can hold two records above the cap before it ends.
+            capacity: needed.max((capacity * 2).clamp(4, MAX_RANGES)),
         })
         .map(|_| ())
     }

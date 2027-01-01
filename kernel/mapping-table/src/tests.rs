@@ -873,6 +873,40 @@ fn whole_window_unmap_at_full_table_needs_no_memory() {
 }
 
 #[test]
+fn a_full_table_asks_for_the_room_of_a_replacement() {
+    let most = u64::try_from(MAX_RANGES).expect("a small number");
+    let limits = Span::new(BASE, (2 * most + 16) * PAGE_SIZE).expect("a valid span");
+    let mut table = MappingTable::new(limits);
+    for at in [span(0, 3), span(3, 1), span(4, 3)] {
+        table.reserve(at).expect("adjacent reservations");
+    }
+    for index in 3..most {
+        table.reserve(span(2 + 2 * index, 1)).expect("fill table");
+    }
+    assert_eq!(table.ranges(), MAX_RANGES);
+
+    // The mapping cuts two reservations and takes the place of the middle. The
+    // table ends with as many ranges, but holds two more in between.
+    let mut granted = 0;
+    let region = Region {
+        span: span(1, 5),
+        usage: Usage::Mapped(show(1, 0)),
+    };
+    table
+        .begin_map_with((region, Placement::InReserved), |growth| {
+            granted = growth.allocation_bytes();
+            growth.allocate()
+        })
+        .expect("map over three reservations");
+    assert_eq!(table.ranges(), MAX_RANGES);
+    assert_eq!(
+        table.backing_bytes(),
+        granted,
+        "the table grew without its owner"
+    );
+}
+
+#[test]
 fn failed_growth_across_old_limit_leaves_table_unchanged() {
     let limits = Span::new(BASE, 2048 * PAGE_SIZE).expect("a valid span");
     let mut table = MappingTable::<u32>::new(limits);
