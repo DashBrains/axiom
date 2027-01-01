@@ -188,6 +188,34 @@ impl<H: Copy + Default, const BYTES: usize, const HANDLES: usize> Queue<H, BYTES
         Some(message)
     }
 
+    /// Bytes allocated for the fixed message slots.
+    pub fn backing_bytes(&self) -> usize {
+        self.slots.capacity() * size_of::<Message<H, BYTES, HANDLES>>()
+    }
+
+    /// How many handles are still owned by the queue.
+    pub fn queued_handles(&self) -> usize {
+        (0..self.len)
+            .filter_map(|offset| self.slots.get((self.head + offset) % self.slots.len()))
+            .map(|slot| slot.handle_count)
+            .sum()
+    }
+
+    /// Takes one handle in reverse enqueue order during teardown.
+    /// Skips messages without handles without copying their payloads.
+    pub fn pop_back_handle(&mut self) -> Option<H> {
+        while self.len != 0 {
+            let index = (self.head + self.len - 1) % self.slots.len();
+            let slot = self.slots.get_mut(index)?;
+            if let Some(index) = slot.handle_count.checked_sub(1) {
+                slot.handle_count = index;
+                return slot.handles.get(index).copied();
+            }
+            self.len -= 1;
+        }
+        None
+    }
+
     /// Empties the queue, handing every queued handle to `release`.
     pub fn drain(&mut self, mut release: impl FnMut(H)) {
         while let Some(message) = self.pop() {
@@ -232,6 +260,22 @@ mod tests {
         );
         assert_eq!(queue.pop().unwrap().bytes(), b"four");
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn teardown_takes_handles_in_reverse_across_the_end_of_the_ring() {
+        let mut queue = Small::new(3).unwrap();
+        queue.push(b"old", &[1]).unwrap();
+        queue.push(b"", &[2, 3]).unwrap();
+        queue.push(b"none", &[]).unwrap();
+        assert_eq!(queue.pop().unwrap().handles(), &[1]);
+        queue.push(b"wrapped", &[4, 5]).unwrap();
+
+        let before = queue.backing_bytes();
+        let handles: Vec<_> = core::iter::from_fn(|| queue.pop_back_handle()).collect();
+        assert_eq!(handles, [5, 4, 3, 2]);
+        assert!(queue.is_empty());
+        assert_eq!(queue.backing_bytes(), before);
     }
 
     #[test]

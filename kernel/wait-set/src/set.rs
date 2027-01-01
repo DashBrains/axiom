@@ -155,6 +155,11 @@ pub struct Set {
 }
 
 impl Set {
+    /// Bytes requested for the slot and timer arrays during construction.
+    pub fn allocation_bytes(capacity: u16) -> usize {
+        usize::from(capacity.min(MAX_CAPACITY)) * (size_of::<Slot>() + size_of::<Place>())
+    }
+
     /// A set of the process `owner` with the memory for `capacity` entries, which is
     /// at most [`MAX_CAPACITY`].
     ///

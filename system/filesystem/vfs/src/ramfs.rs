@@ -121,6 +121,43 @@ pub struct RamFs {
     slots: Vec<Slot>,
     root: NodeId,
     usage: Usage,
+    provision: Provision,
+}
+
+/// Runs a fallible allocation for a buffer of the given size. A refusal must
+/// leave the buffer unchanged, so the provisioner can retry the allocation.
+type Provision = fn(usize, &mut dyn FnMut() -> bool) -> bool;
+
+fn reserve<T>(
+    provision: Provision,
+    buffer: &mut Vec<T>,
+    capacity: usize,
+) -> Result<(), AxiomError> {
+    if capacity <= buffer.capacity() {
+        return Ok(());
+    }
+    let bytes = capacity
+        .checked_mul(size_of::<T>())
+        .ok_or(AxiomError::OutOfMemory)?;
+    let additional = capacity - buffer.len();
+    provision(bytes, &mut || buffer.try_reserve_exact(additional).is_ok())
+        .then_some(())
+        .ok_or(AxiomError::OutOfMemory)
+}
+
+fn reserve_growing<T>(
+    provision: Provision,
+    buffer: &mut Vec<T>,
+    needed: usize,
+) -> Result<(), AxiomError> {
+    if needed <= buffer.capacity() {
+        return Ok(());
+    }
+    reserve(
+        provision,
+        buffer,
+        needed.max(buffer.capacity().saturating_mul(2)).max(4),
+    )
 }
 
 fn id(index: usize, generation: u16) -> NodeId {
@@ -168,13 +205,20 @@ impl RamFs {
     /// `InvalidArgument` if `limits.nodes` is 0 or more than `u16::MAX`, and
     /// `OutOfMemory` if the node table cannot be reserved.
     pub fn new(limits: Limits) -> Result<Self, AxiomError> {
+        Self::with_provision(limits, |_, allocate| allocate())
+    }
+
+    /// Creates an empty filesystem with an allocation policy supplied by its owner.
+    ///
+    /// # Errors
+    ///
+    /// The same failures as [`Self::new`].
+    pub fn with_provision(limits: Limits, provision: Provision) -> Result<Self, AxiomError> {
         if limits.nodes == 0 || limits.nodes > usize::from(u16::MAX) {
             return Err(AxiomError::InvalidArgument);
         }
         let mut slots = Vec::new();
-        slots
-            .try_reserve_exact(limits.nodes)
-            .map_err(|_| AxiomError::OutOfMemory)?;
+        reserve(provision, &mut slots, limits.nodes)?;
         let root = id(0, 1);
         slots.push(Slot {
             generation: 1,
@@ -188,6 +232,7 @@ impl RamFs {
             }),
         });
         Ok(Self {
+            provision,
             limits,
             slots,
             root,
@@ -333,6 +378,7 @@ impl RamFs {
     /// Checks space in `dir` for one more entry named `name`.
     fn prepare_insert(&mut self, dir: NodeId, name: &str) -> Result<usize, AxiomError> {
         let limit = self.limits.entries_per_directory;
+        let provision = self.provision;
         let entries = self.entries_mut(dir)?;
         let position = match search(entries, name) {
             Ok(_) => return Err(AxiomError::AlreadyExists),
@@ -341,9 +387,8 @@ impl RamFs {
         if entries.len() >= limit {
             return Err(AxiomError::NoSpace);
         }
-        entries
-            .try_reserve(1)
-            .map_err(|_| AxiomError::OutOfMemory)?;
+        let capacity = entries.len() + 1;
+        reserve_growing(provision, entries, capacity)?;
         Ok(position)
     }
 
@@ -629,6 +674,7 @@ impl FileSystem for RamFs {
         let Position { node, offset } = at;
         let limits = self.limits;
         let used = self.usage.data_bytes;
+        let provision = self.provision;
         let Body::File { size, blocks } = &mut self.node_mut(node)?.body else {
             return Err(AxiomError::IsDirectory);
         };
@@ -651,21 +697,15 @@ impl FileSystem for RamFs {
 
         // Allocate everything before changing anything.
         let mut fresh: Vec<Vec<u8>> = Vec::new();
-        fresh
-            .try_reserve_exact(missing)
-            .map_err(|_| AxiomError::OutOfMemory)?;
+        reserve(provision, &mut fresh, missing)?;
         for _ in 0..missing {
             let mut block = Vec::new();
-            block
-                .try_reserve_exact(BLOCK_SIZE)
-                .map_err(|_| AxiomError::OutOfMemory)?;
+            reserve(provision, &mut block, BLOCK_SIZE)?;
             block.resize(BLOCK_SIZE, 0);
             fresh.push(block);
         }
-        if let Some(grow) = (last + 1).checked_sub(blocks.len()) {
-            blocks
-                .try_reserve(grow)
-                .map_err(|_| AxiomError::OutOfMemory)?;
+        if last + 1 > blocks.len() {
+            reserve_growing(provision, blocks, last + 1)?;
             blocks.resize_with(last + 1, || None);
         }
 
@@ -772,13 +812,13 @@ impl FileSystem for RamFs {
             Err(_) => {
                 if from_dir != to_dir {
                     let limit = self.limits.entries_per_directory;
+                    let provision = self.provision;
                     let to_entries = self.entries_mut(to_dir)?;
                     if to_entries.len() >= limit {
                         return Err(AxiomError::NoSpace);
                     }
-                    to_entries
-                        .try_reserve(1)
-                        .map_err(|_| AxiomError::OutOfMemory)?;
+                    let capacity = to_entries.len() + 1;
+                    reserve_growing(provision, to_entries, capacity)?;
                 }
                 None
             }

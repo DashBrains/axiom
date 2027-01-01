@@ -35,7 +35,7 @@ installed directory entry points to all 256 slots. A two-level free
 bitmap selects the lowest available place. A slab remains installed to
 preserve generations and retirement. Its directory and bitmaps are part of the static arena.
 
-The fixed 4 MiB heap also serves handle tables, boxed objects, queues and
+The heap also serves handle tables, boxed objects, queues and
 other subsystems. Each x86-64 arena slot uses 120 bytes, for 245,760
 bytes across eight slabs. A 1,024-slot handle table uses 33,112 bytes
 including its directory, bookkeeping and 20,480-byte withdrawal index.
@@ -66,6 +66,11 @@ registrations. The last-close dependency walk follows process links.
 [ADR 0068](0068-growing-handle-tables.md) adds handle slab, directory and
 withdrawal index backing to the ledger. The destination table keeps the
 charge until its backing goes back to the heap.
+
+[ADR 0070](0070-detached-channel-queues.md) charges the channel's fixed
+queue backing, including its release record. Detaching it leaves the
+same root charge with the allocation. The controlled queue fixture
+recounts the actual backing before and between reference releases.
 
 The memory owner reserves bytes for its promised frames and frame list
 before promising frames in the allocator. It commits the reservation at
@@ -110,6 +115,8 @@ allocator and walks registered page trees to check their cached table counts. Th
 physical sum closes with five named kernel uses: heap pages, kernel and
 secondary idle stack pages, kernel page tables allocated since boot,
 startup frames still reserved for secondary CPUs, and kernel DMA pages.
+[ADR 0069](0069-kernel-heap-backing.md) defines the root's heap backing
+charge and how the recount checks it against the mappings.
 Firmware and bootloader pages outside the allocator's usable runs are
 outside this sum. The tests also count occupied scheduler and stack slots.
 Thread state determines whether a fault record should exist. The root test

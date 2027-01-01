@@ -117,7 +117,7 @@ A CPU that waits for the kernel lock also waits for whatever its holder waits fo
 | A ticketed memory copy | 8 KiB, unaligned across three pages on each side | 5,941 for a read, 5,940 for a write | 82,048 for a read, 82,052 for a write, without debug info |
 | The load of one segment of a program, under `MEMORY` | Up to 120 pages, 480 KiB, in one copy | 67,000 | 153,000 |
 | Memory for an object, under `MEMORY` | 64 frames to clear, 256 KiB | 42,000 | 90,000 |
-| Release of a large object, under `MEMORY` | 4,096 of up to 131,072 frames | 529,000. All in one hold took 18.5 million. | 3.2 million |
+| Release of a large object, under `MEMORY` | 4,096 of 131,072 test frames | 529,000. All in one hold took 18.5 million. | 3.2 million |
 | Release of a dense native address space, under `MEMORY` | 32 of up to 515 tables, with 512 entries each | 137,000 on the original walk. All in one hold took 2.6 million. | 1.7 million |
 | Release of a sparse wide address space, under `MEMORY` | 32 private tables and at most 2,048 parent slot visits per hold | 171,960 in the 515-table fixture | 1,963,132 without debug info, 2,394,677 with debug info |
 | A round of `wait_set_wait` | 128 looks, and 64 events with 2 KiB to copy. Before that, one entry for each interrupt that has its bit set | 125,000 with timers that are due, and 56,000 with channels. 260,000 with 190 interrupts, [calculated](#a-round-with-interrupts) | 3.1 million, and 0.9 million. Not measured with interrupts |
@@ -514,8 +514,11 @@ interrupts on. Only the reaper can settle a process or drop its last reference, 
 itself, so nothing is missed. The kernel thread reads the disk-turn owner from an atomic without
 taking the kernel lock.
 
-The other locks of a look are those of the scheduler, the reaper's list, and the closed wait sets,
-which are held for a few steps. Reset deadline and device state reads use the registry's publication.
+The scheduler takes its lock for the thread choice. The reaper's readiness check reads the
+objects-list hints and stopped-slot bitmap without a lock. The list owners publish and clear
+their own hints, and the scheduler publishes an unclaimed stopped slot before the nudge.
+See [ADR 0070](0070-detached-channel-queues.md#reaper-readiness).
+Reset deadline and device state reads use the registry's publication.
 `device_start` still reads every entry of the message table in one `PCI` hold. A device appears
 or leaves Running under `OBJECTS`, which also serializes a wait or register mapping with that change.
 
@@ -783,8 +786,10 @@ serves the queues of a closed endpoint of either kind, unread messages, and a re
 The reference carries a flag that says whether a queue has held it. A reply that a send discards has never been in
 a queue, so its endpoints were never counted.
 
-The count of the other side, how many endpoints a queue holds, falls when the queue is detached. That is right,
-because nothing can be added to that queue any more.
+The count of the other side, how many endpoints a queue holds, falls when the queue is detached,
+because nothing can be added to that queue any more. The detached queue carries its own
+work link, payer and any teardown completion. The driver takes references in depth-first order
+from the original backing. See [ADR 0070](0070-detached-channel-queues.md).
 
 ## File calls
 

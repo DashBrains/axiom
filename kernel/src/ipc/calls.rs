@@ -2,7 +2,7 @@
 
 use abi::channel::{FOREVER, MESSAGE_HANDLES};
 use abi::{AxiomError, Handle, ObjectKind, Rights};
-use alloc::{boxed::Box, vec::Vec};
+use alloc::boxed::Box;
 use handle_table::Access;
 use object_arena::ObjectId;
 
@@ -12,15 +12,7 @@ use crate::scheduler::{self, ThreadSet, clock};
 
 /// Allocates one value and keeps a thin pointer to it.
 pub(crate) fn allocate_one<T>(value: T) -> Result<Box<[T; 1]>, AxiomError> {
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(1)
-        .map_err(|_| AxiomError::OutOfMemory)?;
-    values.push(value);
-    let Ok(single) = Box::<[T; 1]>::try_from(values.into_boxed_slice()) else {
-        panic!("single-value allocation changed length");
-    };
-    Ok(single)
+    Ok(Box::write(crate::memory::heap::allocate_uninit()?, [value]))
 }
 
 pub(crate) const MAX_CALLS: usize = 16;

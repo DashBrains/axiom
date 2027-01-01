@@ -223,24 +223,6 @@ struct Scheduler {
     placement: [Option<cpu_state::CpuIndex>; USER_THREADS],
 }
 
-impl Scheduler {
-    /// A thread that has stopped and that no CPU claims. A CPU with a claim can still
-    /// stand on the stack of the thread.
-    fn stopped(&self) -> Option<(usize, ThreadEnd)> {
-        self.slots
-            .iter()
-            .enumerate()
-            .find_map(|(slot, entry)| self.unclaimed_stop(slot, entry).map(|end| (slot, end)))
-    }
-
-    fn unclaimed_stop(&self, slot: usize, entry: &Slot) -> Option<ThreadEnd> {
-        let ThreadState::Stopped(end) = entry.state else {
-            return None;
-        };
-        self.claims.holder(slot).is_none().then_some(end)
-    }
-}
-
 static SCHEDULER: Lock<Scheduler> = Lock::new(
     LockName::Scheduler,
     Scheduler {
@@ -560,17 +542,35 @@ pub(crate) struct StoppedThread {
     pub end: ThreadEnd,
 }
 
+// The scheduler lock serializes a stopped slot's last claim release, bit
+// publication, and removal. A slot is reusable only after its bit is cleared.
+static STOPPED: AtomicU32 = AtomicU32::new(0);
+const _: () = assert!(USER_THREADS <= u32::BITS as usize);
+
 /// Takes a stopped thread out of the scheduler and frees its slot.
 pub(crate) fn take_stopped() -> Option<StoppedThread> {
     let mut scheduler = SCHEDULER.lock();
-    let (slot, end) = scheduler.stopped()?;
-    // SAFETY: stopped() found an unclaimed slot under the scheduler lock.
-    let CallerIdentity {
+    let ready = STOPPED.load(Ordering::Relaxed);
+    if ready == 0 {
+        return None;
+    }
+    let slot = ready.trailing_zeros() as usize;
+    let entry = scheduler.slots.get_mut(slot)?;
+    let ThreadState::Stopped(end) = entry.state else {
+        panic!("a reapable slot has not stopped");
+    };
+    *entry = FREE;
+    // SAFETY: the scheduler lock is held, and a slot with a bit in STOPPED has
+    // no claim.
+    let Some(CallerIdentity {
         thread, process, ..
-    } = unsafe { identity::at(slot) }?;
-    // SAFETY: the slot remains unclaimed under the same lock.
+    }) = (unsafe { identity::at(slot) })
+    else {
+        panic!("a stopped slot has no identity");
+    };
+    // SAFETY: as above.
     unsafe { identity::publish(slot, None) };
-    *scheduler.slots.get_mut(slot)? = FREE;
+    STOPPED.fetch_and(!(1 << slot), Ordering::Release);
     if let Some(copy) = scheduler.ports.get_mut(slot) {
         *copy = [None; 8];
     }
@@ -586,17 +586,13 @@ pub(crate) fn take_stopped() -> Option<StoppedThread> {
 
 /// Whether [`take_stopped`] would find a thread.
 pub(crate) fn has_stopped_thread() -> bool {
-    SCHEDULER.lock().stopped().is_some()
+    STOPPED.load(Ordering::Acquire) != 0
 }
 
 /// Whether the reaper can take this test thread.
 #[cfg(feature = "thread-hooks")]
 pub(crate) fn is_reapable(slot: usize) -> bool {
-    let scheduler = SCHEDULER.lock();
-    scheduler
-        .slots
-        .get(slot)
-        .is_some_and(|entry| scheduler.unclaimed_stop(slot, entry).is_some())
+    slot < USER_THREADS && STOPPED.load(Ordering::Acquire) & (1 << slot) != 0
 }
 
 /// Counts a timer tick against the running user thread. Lock-free; called by

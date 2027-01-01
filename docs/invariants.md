@@ -56,7 +56,9 @@ cited below.
   never reused, and counted. The free map holds one bit for each frame below
   the end of usable memory, so it has room for every free. It takes 256 KiB at
   most. The map and the list of usable ranges that a free is checked against lie
-  in the kernel heap and are made once in `memory::init`.
+  in the kernel heap and are made once in `memory::init`. Their storage
+  stays reserved for this work. A heap extent whose preparation fails returns
+  its staged frames before any is mapped.
 ## Mapping lifetimes
 
 - **P1 — Physical memory is mapped at a fixed offset.** `BOOTLOADER_CONFIG`
@@ -102,10 +104,12 @@ cited below.
   the read-only executable startup page, whose writable physical alias cannot execute.
   The five frames are cleared and freed once every selected secondary has reported.
   A CPU whose startup was given up keeps these frames reserved until restart.
-- **P4 — The heap mapping is permanent.** `[HEAP_START, HEAP_START +
-  HEAP_SIZE)` (`0xffff_ff00_0000_0000`, the start of the kernel-managed
-  level-4 entry 510, 4 MiB) is mapped once in `memory::init` to 1,024 fresh
-  frames and never unmapped. Entry 510 also holds the ring-0 stack pool: 32
+- **P4 — Installed heap mappings are permanent.** The heap begins at
+  `0xffff_ff00_0000_0000` and starts with 4 MiB. Boot prepares the shared
+  parent tables out to the cap. `MEMORY` stages 64 frames before publishing
+  any leaf of a new 256 KiB extent. Every installed extent stays mapped and
+  frees make its blocks reusable. [ADR 0069](adr/0069-kernel-heap-backing.md)
+  gives the cap and reserve. Entry 510 also holds the ring-0 stack pool: 32
   stacks of 4 pages (512 KiB), each with an unmapped guard page. Seven more 4-page idle
   stacks follow, also with guards. `usermode::init` maps all the stacks before the kernel
   half freezes. User-thread slots can be reused, and idle stacks belong to their CPUs.
@@ -204,6 +208,10 @@ cited below.
   which panics with `memory allocation of N bytes failed`. The panic handler
   then halts, or exits QEMU with status 35 in test images. Checked by the
   `memory` (`try_reserve`) and `heap-oom` test cases.
+  The requesting allocation owner provides more heap capacity after a
+  fallible allocation refuses and before the operation takes effect. The
+  allocator never grows its own backing. Process exit, device reset and
+  memory release use backing they already own.
 - **A5 — No allocation in interrupt, exception, or panic paths.** Kernel
   panics format straight to serial (`console::force_write_fmt`) and draw to the
   reserved screen rows on x86-64 (C6), without locks. A returning x86-64 kernel
@@ -250,6 +258,9 @@ cited below.
   - Nothing is taken under the locks of rank 7, although the console has a higher rank: a
     program on another CPU would wait for the serial port with them. The global allocator
     takes only the heap lock. The checker does not know these two rules.
+    Heap provisioning starts under `MEMORY` and only takes the heap lock to
+    publish mapped backing. Range changes can provision directly through
+    their existing `MEMORY` hold and preserve their page-table budget.
   - The ticket-lock wait answers pending access confirmations without taking a lock, even
     with interrupts off.
   - The lock of an interrupt source is held with interrupts off, for a few steps that take no
@@ -1011,8 +1022,11 @@ and `handles` QEMU cases check these rules.
   - a memory object frees its frames;
   - an open-file description or directory takes the disk turn and unpins its node (V3);
   - a destroyed legacy endpoint releases the handles in its queue.
-    Losing a new endpoint's reader detaches its queue for release,
-    even if other handles keep the endpoint alive (X2).
+    Losing a new endpoint's reader detaches a nonempty queue for release,
+    even if other handles keep the endpoint alive (X2). An empty queue stays
+    until the endpoint's last reference goes. A detached queue
+    keeps its own backing and charge past release or reuse of the arena
+    slot. Each hold releases at most one carried reference (ADR 0070).
 
   A process is not destroyed this way. The reaper takes it apart in steps, and
   each step ends with at most one release outside the lock (O7). Its process
@@ -1119,8 +1133,11 @@ and `handles` QEMU cases check these rules.
     It is gone when no handle is left and every process that it dropped is gone.
   - The ended processes get one step each in turn. The place of each walk is in
     the process. A step that waits for the disk turn delays the next steps.
-  - Whoever gives it work on another CPU nudges the boot CPU, where it runs (I4). It takes
-    a stopped thread only when no CPU claims it (S4).
+  - Whoever gives it work on another CPU publishes it before checking whether
+    to nudge the boot CPU (I4). An idle reaper reads only the published hints and
+    device deadlines. Each queue clears its hint in the same hold that removes
+    its last entry. The scheduler publishes a stopped slot after its last CPU
+    claim goes away (S4, ADR 0070).
   - It releases at most one reference in each step. It allocates nothing and
     needs no free slot of any table. Its lists are the tables themselves and a link
     in each process, so it needs no array that grows with them.
@@ -1210,8 +1227,10 @@ and `handles` QEMU cases check these rules.
   Each address space contributes its private page tables and allocated
   range records. An ELF file read contributes its temporary buffer. Device
   registers and virtual reservations contribute no data frames. The ledger
-  counts handle slabs, their directory and the withdrawal index. Queue,
-  wait-set entry and pin backing is outside this ledger.
+  counts handle slabs, their directory and the withdrawal index. It counts
+  each channel's fixed queue backing through detachment and deallocation.
+  Queued payloads and reply buffers use the allowance in X2. Wait-set entries
+  and pin backing are outside the root ledger.
 - **J2. The charge follows the resource.** Draft processes, root
   registrations with their initial table frames, kernel stacks, and
   memory objects with their frame promises stay reserved under `OBJECTS`
@@ -1225,6 +1244,10 @@ and `handles` QEMU cases check these rules.
   unclaimed. A handle that retains a terminal object retains the charge for
   its slot and boxed record. Handle backing belongs to the table's job
   and its charge ends when each allocation is returned to the heap.
+  `Backing` under `MEMORY` counts installed heap extents once as physical
+  backing of the root, outside the object arena's logical job totals.
+  `recount_frames` walks their mappings and checks the allocator's extent.
+  The same lock serializes preparation, rollback and publication.
 - **J3. Counting leaves admission unchanged.** The existing capacity and
   error checks still decide each call. The `jobs-root`, `limits`, `stop`,
   `mem-objects`, `mem-negative`, `delegate-spawn`, and `udev-stop` tests
@@ -1254,10 +1277,11 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
 - **G2 — An object takes only frames that it was promised.** `memory_create`
   promises all of them in one step or fails with `OutOfMemory`. The kernel then
   takes and clears 64 at a time and gives up the CPU between two groups. No other
-  allocation can take a promised frame. Objects can never take the last 1,024
-  frames, so page tables and drivers still find some. One address space can
-  own up to 515 private page tables, including the root. All objects together hold at most 131,072 frames
-  (512 MiB), which keeps the lists of their frames below 1 MiB of kernel heap. An object that
+  allocation can take a promised frame. Object promises and heap growth leave
+  1,024 unpromised frames. Ordinary page-table allocation also leaves the
+  last 260 frames for kernel DMA work. One address space can own up to 515
+  private page tables, including the root. Both frames and list backing must
+  fit before any cleared page becomes visible. An object that
   goes gives back 4,096 frames in each hold of `MEMORY`. Its list goes before its frames
   stop to count.
 - **G3 — Each address is free, reserved, or in one mapping.** `MappingTable`
@@ -1931,15 +1955,14 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     it can close or move. The processes in the queue would then have no link to the
     process that ends, and its `close` would return too early. Checked by
     `delegate-end`.
-  - The list of a release holds 63 references. It starts with one. An endpoint
-    adds the handles of its queue, 32 at most. An endpoint in that queue can have
-    handles in its own, but no endpoint among them (X5). A reference leaves the
-    list before those it held join. So 31 of the first queue can wait beside 32 of
-    a second one. The `smp-holds` case reaches this bound. A process adds nothing to this list,
-    because its last reference goes to the reaper, and its teardown releases one handle in each step (O7).
-    An address space adds nothing either. Its process retains it until the reaper has
-    detached the root and mappings. The release of a device
-    adds nothing to the list and does no step of a reset (D11).
+  - Detached queues link through their own records. An endpoint adds at most
+    32 references. An endpoint in that queue can have handles in its own queue,
+    with no endpoints among them (X5). The driver releases references starting
+    at the newest message and last handle and drains a child queue before
+    returning to the parent. So 31 of the first queue can wait beside 32 of a
+    second one. The `smp-holds` case reaches this bound. The record carries the
+    payer and any teardown completion. Process, address-space and device
+    teardown remain with their respective owners (O7, D11, ADR 0070).
   - A `channel_call` that ends without delivery gives back nine references at
     most: its endpoint and the eight handles of a reply. A send that discards a
     reply gives back its eight handles. Each of these references is a release of

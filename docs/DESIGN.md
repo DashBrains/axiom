@@ -664,7 +664,9 @@ the channel carries only the length, handle, and reply.
 ABI 1.5 adds channels with one reader per end, move and copy transfers,
 and limits of up to 8,192 bytes and eight handles. A move requires
 `TRANSFER`. Only a move can pass on the receiving right. Losing that right
-discards queued messages destined for the end. The kernel records the
+discards queued messages destined for the end. Detached queues keep their
+payer and any teardown completion dependency while their references drain.
+The kernel records the
 sender's process label in each message and reports the kind and rights of
 the received handles.
 
@@ -1068,6 +1070,13 @@ has it loaded and another CPU changed entries. The kernel waits for replies
 with interrupts enabled and releases the mark on the range afterward. User-space pagers
 supply the content of file-backed memory, so a filesystem service can serve a
 mapped file.
+
+The x86-64 kernel heap acquires shared backing as an explicit step of
+allocation. The global allocator only serves capacity that its caller has
+already acquired. The kernel prepares release metadata and DMA capacity in
+advance so cleanup can run under memory pressure. The current heap keeps
+installed extents for reuse within its cap.
+[Kernel heap backing](adr/0069-kernel-heap-backing.md)
 
 Under memory pressure, the system drops clean file pages, writes other pages to
 a swap volume, and tells jobs that memory is short. Pagers and the services

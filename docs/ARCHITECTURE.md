@@ -44,6 +44,11 @@ The ledger follows backing through preparation and reclamation. Existing
 admission checks still govern allocation. [ADR 0067](adr/0067-root-job-accounting.md)
 describes the ownership and the frame recount.
 
+On x86-64, the heap starts at 4 MiB. Allocation owners can grow it in 256 KiB
+groups of mapped frames before publishing their work. They share one
+RAM-based cap. Frame promises, heap growth and ordinary page tables leave
+room for kernel work. [Kernel heap backing](adr/0069-kernel-heap-backing.md)
+
 ## Execution and authority
 
 Common kernel code calls the target-selected interface in
@@ -342,7 +347,11 @@ receive. A transfer can move the reader. Copies can grant a subset of the
 source rights without granting the receiving right.
 The kernel allocates payload memory on send and records the direct sender's
 process label. The new receive returns immediately if its queue is empty.
-Reader loss discards that end's queued messages. The other end can still
+Reader loss detaches that end's unread messages with their queue backing.
+The detached queue retains its charge while the closer releases its handles,
+including any child queue. An empty queue stays with the endpoint until
+its last reference goes.
+The other end can still
 receive while a writer remains. `handle_info` reports kind, rights, and, for a
 channel, limits and reader loss.
 

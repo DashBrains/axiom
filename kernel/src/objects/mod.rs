@@ -28,7 +28,7 @@ use crate::arch::user::UserEntry;
 use crate::console::{self, InputClaim};
 use crate::filesystem;
 use crate::ipc::calls::Call;
-use crate::ipc::{self, Endpoint, NativeMessage, NativeQueue, QUEUE_REFERENCES};
+use crate::ipc::{self, DetachedQueue, Endpoint};
 use crate::memory::Pages;
 use crate::process::{self, UserReturn};
 use crate::scheduler::{ThreadEnd, ThreadSet};
@@ -141,7 +141,8 @@ impl ObjectArena {
 
     fn stage_slab(&mut self) -> Result<jobs::Staged<ObjectSlab>, AxiomError> {
         let slab = self.stage(ObjectSlab::BYTES, || {
-            ObjectSlab::allocate().map_err(|_| AxiomError::OutOfMemory)
+            crate::memory::heap::provision(ObjectSlab::BYTES, ObjectSlab::allocate)
+                .map_err(|_| AxiomError::OutOfMemory)
         })?;
         #[cfg(feature = "test-limits")]
         {
@@ -322,12 +323,12 @@ impl ObjectArena {
             Object::Memory(memory) => {
                 assert!(memory.pages().is_none(), "dropping owned pages in OBJECTS");
             }
+            Object::Channel(endpoint) => endpoint.discard_unshared(self),
             Object::Console
             | Object::KernelTask
             | Object::Heap
             | Object::File(_)
             | Object::Directory(_)
-            | Object::Channel(_)
             | Object::NetDevice(_)
             | Object::DevicesRoot
             | Object::MediatedPorts
@@ -346,18 +347,6 @@ pub(crate) struct File {
     pub(crate) description: vfs::OpenFile,
     pub(crate) turn_owner: Option<usize>,
 }
-
-/// References that wait at once while one is released. It starts with one. An
-/// endpoint adds the handles of its queue, 32 at most. An endpoint among them
-/// can add its own queue, but no endpoint is in that one (X5), because this endpoint
-/// counts as queued until the hold that takes its queue. A reference leaves the list
-/// before those it held join, so 31 of the first queue wait beside 32 of a second one.
-///
-/// A `channel_call` that ends has nine references: its endpoint and up to eight
-/// handles of a reply. A send can discard a reply with eight, which no queue has held.
-/// Each of them goes on a list of its own, so they add nothing. The endpoint of the call
-/// adds no queue, because its queue went with its reader.
-pub(crate) const RELEASE_REFERENCES: usize = (QUEUE_REFERENCES - 1) + QUEUE_REFERENCES;
 
 /// An owning reference, including the rights to withdraw if it is a handle.
 #[derive(Clone, Copy)]
@@ -1206,7 +1195,7 @@ pub(crate) enum Ending {
 #[must_use = "the object and the queue still have to be destroyed"]
 pub(crate) struct Released {
     object: Option<Object>,
-    queue: Option<NativeQueue>,
+    queue: Option<DetachedQueue>,
     ending: Option<Ending>,
 }
 
@@ -1240,20 +1229,41 @@ impl Released {
 }
 
 /// Drops one reference and the rights it carried. `dropper` counts only for a
-/// process.
-///
-/// This is the only place where an endpoint in a message that nobody receives stops
-/// counting as queued. If it goes with this reference, its own queue leaves it in the
-/// same hold, so no endpoint can get into that queue before.
+/// process. A call drives the queue it detaches before returning.
 pub(crate) fn release_in(
+    arena: &mut ObjectArena,
+    reference: HandleRef,
+    dropper: Option<ObjectId>,
+) -> Released {
+    release_reference(arena, reference, ReleaseOrigin::Call(dropper))
+}
+
+/// One reference in a process teardown. Nested releases keep its completion.
+fn release_for(arena: &mut ObjectArena, reference: HandleRef, process: ObjectId) -> Released {
+    release_reference(arena, reference, ReleaseOrigin::Teardown(process))
+}
+
+enum ReleaseOrigin {
+    Call(Option<ObjectId>),
+    Teardown(ObjectId),
+}
+
+/// An endpoint counts as queued until this hold. If it goes with this reference,
+/// its own queue leaves in the same hold.
+fn release_reference(
     arena: &mut ObjectArena,
     HandleRef {
         id,
         rights,
         is_queued,
     }: HandleRef,
-    dropper: Option<ObjectId>,
+    origin: ReleaseOrigin,
 ) -> Released {
+    let (dropper, completion) = match origin {
+        ReleaseOrigin::Call(dropper) => (dropper, None),
+        ReleaseOrigin::Teardown(process) => (Some(process), Some(process)),
+    };
+
     if is_queued && let Some(endpoint) = ipc::endpoint_mut(arena, id) {
         endpoint.leave_queue();
     }
@@ -1283,11 +1293,11 @@ pub(crate) fn release_in(
     device::close_if_last_handle(arena, id);
     process::stop_if_last_handle(arena, id);
     fault_port::withdraw_receiver(arena, id, rights);
-    let queue = ipc::remove_rights(arena, id, rights);
+    let queue = ipc::remove_rights(arena, (id, rights), completion);
     release_object(arena, id, queue)
 }
 
-fn release_object(arena: &mut ObjectArena, id: ObjectId, queue: Option<NativeQueue>) -> Released {
+fn release_object(arena: &mut ObjectArena, id: ObjectId, queue: Option<DetachedQueue>) -> Released {
     let mut object = arena.release(id).unwrap_or_else(|error| {
         console::log(format_args!(
             "objects: release of {id:?} failed: {error:?}\n"
@@ -1318,10 +1328,8 @@ fn assert_unwatched(watchers: &Watchers) {
 
 /// Drops a queue detached from a surviving endpoint. Its references still own their
 /// rights, and the endpoints among them count as queued, until released here.
-pub(crate) fn release_queue(queue: NativeQueue) {
-    if !queue.is_empty() {
-        release_all((None, Some(queue)), None);
-    }
+pub(crate) fn release_queue(queue: DetachedQueue) {
+    release_all((None, Some(queue)), None);
 }
 
 /// Drops references that no handle held, such as the one a call took. None is
@@ -1338,68 +1346,75 @@ pub(crate) fn release_handle(reference: HandleRef) -> Option<Ending> {
     with_objects(|arena, _| release_in(arena, reference, None)).finish()
 }
 
-/// Destroys an object and a queue, and all that they kept alive. Destruction
-/// runs outside `OBJECTS` (O3). A file or directory release can wait for the disk turn.
-/// `ending` is the process
-/// whose teardown this is, if it is one.
+/// Destroys an object and the contents of its queues in depth-first order.
+/// One reference is released in each hold. The queue records retain the rest.
 #[inline(never)]
-fn release_all((object, queue): (Option<Object>, Option<NativeQueue>), ending: Option<ObjectId>) {
-    let mut pending = ReleaseList::new();
+fn release_all((object, queue): (Option<Object>, Option<DetachedQueue>), ending: Option<ObjectId>) {
+    let mut pending = Releases::new(ending);
     pending.add(object, queue);
 
     #[cfg(feature = "test-smp-holds")]
     crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Release);
 
-    while let Some(reference) = pending.pop() {
-        // A process that loses its last handle here adds nothing to the list. The
-        // reaper gets it.
-        let Released { object, queue, .. } =
-            with_objects(|arena, _| release_in(arena, reference, ending));
+    while let Some((reference, completion)) = pending.pop() {
+        let Released { object, queue, .. } = with_objects(|arena, _| match completion {
+            Some(process) => release_for(arena, reference, process),
+            None => release_in(arena, reference, None),
+        });
         pending.add(object, queue);
     }
 }
 
-/// The references that wait to be released.
-struct ReleaseList {
-    refs: [HandleRef; RELEASE_REFERENCES],
-    len: usize,
+struct Releases {
+    current: Option<DetachedQueue>,
+    completion: Option<ObjectId>,
+    #[cfg(feature = "test-smp-holds")]
+    waiting: usize,
 }
 
-impl ReleaseList {
-    const fn new() -> Self {
+impl Releases {
+    const fn new(completion: Option<ObjectId>) -> Self {
         Self {
-            refs: [HandleRef::bare(ObjectId::from_raw(0)); RELEASE_REFERENCES],
-            len: 0,
+            current: None,
+            completion,
+            #[cfg(feature = "test-smp-holds")]
+            waiting: 0,
         }
     }
 
-    /// Destroys `object`, and adds the references that it and `queue` held.
-    fn add(&mut self, object: Option<Object>, queue: Option<NativeQueue>) {
-        if let Some(object) = object {
-            finalize(object, |child| self.push(child));
-        }
-        if let Some(queue) = queue {
-            for transfer in queue.iter().flat_map(NativeMessage::handles) {
-                self.push(transfer.queued_reference());
-            }
-        }
-    }
-
-    fn push(&mut self, reference: HandleRef) {
-        let Some(slot) = self.refs.get_mut(self.len) else {
-            panic!("the release list is full (O4)");
+    fn add(&mut self, object: Option<Object>, queue: Option<DetachedQueue>) {
+        let final_queue = object.and_then(|object| finalize(object, self.completion));
+        assert!(
+            final_queue.is_none() || queue.is_none(),
+            "one endpoint cannot own two release queues"
+        );
+        let Some(mut queue) = final_queue.or(queue) else {
+            return;
         };
 
-        *slot = reference;
-        self.len += 1;
         #[cfg(feature = "test-smp-holds")]
-        crate::tests::smp_holds::release_waits(self.len);
+        {
+            self.waiting += queue.references();
+            crate::tests::smp_holds::release_waits(self.waiting);
+        }
+        queue.link(self.current.take());
+        self.current = Some(queue);
     }
 
-    fn pop(&mut self) -> Option<HandleRef> {
-        let top = self.len.checked_sub(1)?;
-        self.len = top;
-        self.refs.get(top).copied()
+    fn pop(&mut self) -> Option<(HandleRef, Option<ObjectId>)> {
+        while let Some(queue) = &mut self.current {
+            #[cfg(feature = "test-jobs-root")]
+            crate::tests::jobs_root::before_queue_release(queue);
+            if let Some(next) = queue.pop() {
+                #[cfg(feature = "test-smp-holds")]
+                {
+                    self.waiting -= 1;
+                }
+                return Some(next);
+            }
+            self.current = self.current.take().and_then(DetachedQueue::free);
+        }
+        None
     }
 }
 
@@ -1423,8 +1438,8 @@ fn close_file(file: &vfs::OpenFile) {
 }
 
 /// Destroys an object that just lost its last reference, outside the lock.
-/// Passes the references it held to `release`.
-fn finalize(object: Object, release: impl FnMut(HandleRef)) {
+/// Returns any queue backing that still holds references.
+fn finalize(object: Object, completion: Option<ObjectId>) -> Option<DetachedQueue> {
     match object {
         Object::Process(_) => panic!("a process was destroyed outside the reaper"),
         Object::WaitSet(_) => panic!("a wait set was destroyed before its entries (W2)"),
@@ -1439,7 +1454,7 @@ fn finalize(object: Object, release: impl FnMut(HandleRef)) {
         Object::Directory(node) => filesystem::close(node),
         // The handles in undelivered messages go with it; the peer learns
         // it is gone.
-        Object::Channel(endpoint) => ipc::finalize(endpoint, release),
+        Object::Channel(endpoint) => return ipc::finalize(endpoint, completion),
         // A thread without references has stopped, so its slot is free. A device
         // without references has left the registry, or is stuck there.
         Object::Thread(mut thread) => {
@@ -1462,4 +1477,5 @@ fn finalize(object: Object, release: impl FnMut(HandleRef)) {
         | Object::Interrupt(_)
         | Object::FaultPort(_) => {}
     }
+    None
 }

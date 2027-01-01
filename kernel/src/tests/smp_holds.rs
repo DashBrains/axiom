@@ -26,7 +26,7 @@ use crate::console;
 use crate::console::shell::ShellTask;
 use crate::filesystem;
 use crate::ipc::calls;
-use crate::objects::{self, RELEASE_REFERENCES, ThreadLife, with_objects};
+use crate::objects::{self, ThreadLife, with_objects};
 use crate::process::{self, UserReturn};
 use crate::scheduler::clock;
 use crate::scheduler::task::Executor;
@@ -434,7 +434,10 @@ fn unread_messages(c: &mut Checks, (p, fillers): (&mut Proxy, &Fillers)) {
     c.check("an endpoint in an unread message takes no endpoint until its reference is released")
         .equals((meanwhile, closed), ([BLOCKED; 2], Ok(0)));
     c.check("the release of a full queue stays at its bound")
-        .equals(MOST_WAITING.load(Ordering::Relaxed), RELEASE_REFERENCES);
+        .equals(
+            MOST_WAITING.load(Ordering::Relaxed),
+            crate::ipc::RELEASE_CHAIN_REFERENCES,
+        );
 
     let afterward = [
         send(p, into, b"", &[moving(full, ALL)]),

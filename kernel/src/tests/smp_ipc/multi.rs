@@ -332,8 +332,27 @@ pub(super) fn run() {
         receiver.post(syscall::EXIT, [42, 0, 0, 0, 0]);
         assert_eq!(receiver.end(), UserReturn::Exited(42));
         checks.pass("a remote exit wakes the halted kernel thread to reap it");
+        let (mut next, place) = successor;
+        let slots = [sender.slot(), next.slot()];
+        sender.post(syscall::EXIT, [23, 0, 0, 0, 0]);
+        next.post(syscall::EXIT, [24, 0, 0, 0, 0]);
+        spin_until(|| slots.into_iter().all(scheduler::is_reapable));
+        while slots.into_iter().all(scheduler::is_reapable) {
+            objects::reaper::run_one_step();
+        }
+        assert_eq!(
+            slots
+                .into_iter()
+                .filter(|slot| scheduler::is_reapable(*slot))
+                .count(),
+            1
+        );
+        assert!(objects::reaper::has_work());
+        assert_eq!(sender.end(), UserReturn::Exited(23));
+        assert_eq!(next.end(), UserReturn::Exited(24));
+        checks.pass("reaping one remote thread preserves the other stopped thread's work");
         assert_eq!(clock::ticks(), before);
-        successor
+        (next, place)
     });
     drop((
         receiver,

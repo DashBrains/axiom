@@ -14,8 +14,9 @@
 
 use abi::channel::{FOREVER, MESSAGE_HANDLES, QUEUE_MESSAGES};
 use abi::conditions::Conditions;
-use abi::fs::{CREATE, DIRECTORY};
-use abi::process::ExitStatus;
+use abi::fs::{CREATE, DIRECTORY, EXCLUSIVE};
+use abi::memory::{MapRequest, Permissions};
+use abi::process::{ExitStatus, Name, ProcessCreated, ProcessRequest};
 use abi::{AxiomError, Handle, syscall};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -27,7 +28,7 @@ use super::msg::{
 };
 use crate::arch::paging::PageChange;
 use crate::console::println;
-use crate::memory::heap::HEAP_SIZE;
+use crate::memory::{self, heap};
 use crate::objects::{
     self, BOOT_OBJECT_SLOTS, OBJECT_LIMIT, ObjectArena, Thread, fault_port::Saved, reaper,
 };
@@ -39,8 +40,10 @@ use crate::tests::hooks::{
     Fillers, LaterSlab, PATIENCE_TICKS, has_stopped, resources_and_job as resources, turns_until,
     warm_up,
 };
-use crate::tests::proxy::{DATA, Proxy, raw};
+use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};
 use crate::tests::smp_fixture::cpu;
+use heap::BOOT_HEAP_BYTES;
+use mapping_table::Span;
 use object_arena::ObjectId;
 
 const FULL: AxiomError = AxiomError::OutOfMemory;
@@ -77,7 +80,287 @@ pub(super) fn run() {
         .equals(resources(), baseline);
     arena_growth(&mut c);
     later_slab_withdrawal(&mut c);
+    heap_growth();
     c.finish();
+}
+
+static HEAP_RACE: AtomicUsize = AtomicUsize::new(0);
+const RACE_CPUS: usize = 0b1111;
+const RACE_ARMED: usize = 0b1_0000;
+
+pub(crate) fn at_heap_growth() {
+    let here = 1 << crate::arch::cpu_index().get();
+    if HEAP_RACE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    HEAP_RACE.fetch_or(here, Ordering::AcqRel);
+    let deadline = clock::ticks() + PATIENCE_TICKS;
+    while HEAP_RACE.load(Ordering::Acquire) & RACE_CPUS != RACE_CPUS {
+        assert!(clock::ticks() < deadline, "four CPUs reach heap growth");
+        core::hint::spin_loop();
+    }
+}
+
+fn heap_growth() {
+    let limit = memory::test_heap_partial_growth_rollback();
+    println!("limits: heap_partial_growth_rollback and heap_growth_keeps_emergency_reserve passed");
+    let before = memory::stats().expect("heap stats");
+    let too_large = limit - before.heap_used + 1;
+    assert_eq!(
+        heap::provision(too_large, || block(too_large).ok_or(FULL)),
+        Err(FULL)
+    );
+    assert_eq!(
+        memory::stats().expect("heap stats").heap_size,
+        before.heap_size
+    );
+    heap_race();
+    range_growth();
+    ramfs_growth();
+    saturated_exit(limit);
+}
+
+fn heap_race() {
+    if crate::arch::testing::apic_id(cpu(3)).is_none() {
+        return;
+    }
+    let mut callers = [0, 1, 2, 3].map(|index| {
+        let ((proxy, _), placement) = Proxy::on_cpu(cpu(index), &[]);
+        (proxy, placement)
+    });
+    let mut pressure = Vec::with_capacity(BOOT_HEAP_BYTES / REST + 64);
+    take_all(REST, &mut pressure);
+    let before = memory::stats().expect("heap stats").heap_size;
+    HEAP_RACE.store(RACE_ARMED, Ordering::Release);
+    for (caller, _) in &mut callers {
+        caller.post(
+            syscall::MEMORY_CREATE,
+            [2048 * PAGE, (READ | WRITE).bits().into(), 0, 0, 0],
+        );
+    }
+    assert!(turns_until(|| callers
+        .iter()
+        .all(|(caller, _)| caller.is_done())));
+    assert_eq!(HEAP_RACE.swap(0, Ordering::AcqRel), RACE_ARMED | RACE_CPUS);
+    drop(pressure);
+    assert_eq!(
+        memory::stats().expect("heap stats").heap_size,
+        before + heap::EXTENT_BYTES
+    );
+    resources();
+    for (index, (caller, placement)) in callers.iter_mut().enumerate() {
+        let object = handle(caller.finish().expect("memory object"));
+        placement.set(cpu((index + 1) % 4));
+        let space = own_space(caller);
+        let span = Span::new(MAP_AT, PAGE).expect("one page");
+        assert_eq!(map_pages(caller, (space, object), span), Ok(MAP_AT));
+        caller
+            .call(syscall::MEMORY_INFO, [raw(object), MAP_AT, 0, 0, 0])
+            .expect("write from a different CPU");
+        placement.set(cpu(index));
+        caller.read_around(MAP_AT, MAP_AT);
+        assert!(
+            caller
+                .call(syscall::MEMORY_INFO, [raw(object), DATA, 0, 0, 0])
+                .is_ok()
+        );
+        assert_eq!(caller.found(), 2048 * PAGE);
+        caller.close(space).expect("close observation handle");
+        caller.close(object).expect("release the pages");
+    }
+    println!("limits: four CPUs grew the heap together");
+}
+
+const MAP_AT: u64 = abi::user::WINDOW_START + 0x3000_0000;
+
+fn own_space(p: &mut Proxy) -> Handle {
+    handle(
+        p.call(syscall::ADDRESS_SPACE_SELF, [0; 5])
+            .expect("address space"),
+    )
+}
+
+fn map_pages(
+    p: &mut Proxy,
+    (space, object): (Handle, Handle),
+    span: Span,
+) -> Result<u64, AxiomError> {
+    let request = MapRequest {
+        object: raw(object),
+        length: span.length(),
+        address: span.start(),
+        permissions: Permissions::READ_WRITE.bits(),
+        maximum: Permissions::READ_WRITE.bits(),
+        ..MapRequest::default()
+    };
+    p.write(DATA, &request.encode());
+    p.call(syscall::ADDRESS_SPACE_MAP, [raw(space), DATA, 0, 0, 0])
+}
+
+fn range_growth() {
+    let (mut p, _) = current(&[]);
+    let request = ProcessRequest {
+        job: 0,
+        fault_port: 0,
+        version: abi::version::CURRENT,
+        flags: 0,
+        name: Name::EMPTY,
+    };
+    p.write(PATH_A, &request.encode());
+    p.call(syscall::PROCESS_CREATE, [PATH_A, PATH_B, 0, 0, 0])
+        .expect("empty address space");
+    let mut result = [0; ProcessCreated::SIZE];
+    p.read(PATH_B, &mut result);
+    let child = ProcessCreated::decode(&result).expect("process handles");
+    let object = handle(
+        p.call(
+            syscall::MEMORY_CREATE,
+            [PAGE, (READ | WRITE).bits().into(), 0, 0, 0],
+        )
+        .expect("memory object"),
+    );
+
+    let pressure = Crumbs::fill();
+    let before = memory::stats().expect("heap stats").heap_size;
+    let span = Span::new(MAP_AT, PAGE).expect("one page");
+    let fixed = memory::FixedHeap::new();
+    assert_eq!(
+        map_pages(&mut p, (child.address_space, object), span),
+        Err(FULL)
+    );
+    drop(fixed);
+    assert_eq!(
+        map_pages(&mut p, (child.address_space, object), span),
+        Ok(MAP_AT)
+    );
+    assert_eq!(
+        memory::stats().expect("heap stats").heap_size,
+        before + heap::EXTENT_BYTES
+    );
+    drop(pressure);
+    p.close(child.address_space)
+        .expect("close empty space handle");
+    p.close(child.process).expect("end the mapped process");
+    p.close(object).expect("close the memory object");
+    println!("limits: user range preparation grew the heap");
+}
+
+fn ramfs_growth() {
+    let root = objects::boot_handles().expect("boot handles").root;
+    let (mut p, grants) = current(&[(root, READ | WRITE)]);
+    let root = *grants.first().expect("root grant");
+    for dir in ["heap-open", "heap-mkdir", "heap-rename"] {
+        p.mkdir(root, dir).expect("fixture directory");
+    }
+    let writable = u64::from((READ | WRITE).bits()) | CREATE | EXCLUSIVE;
+    let check_growth = |operation: &mut dyn FnMut() -> Result<(), AxiomError>| {
+        let pressure = Crumbs::fill();
+        let before = memory::stats().expect("heap stats").heap_size;
+        let fixed = memory::FixedHeap::new();
+        assert_eq!(operation(), Err(FULL));
+        drop(fixed);
+        operation().expect("the operation succeeds once growth is enabled");
+        assert_eq!(
+            memory::stats().expect("heap stats").heap_size,
+            before + heap::EXTENT_BYTES
+        );
+        drop(pressure);
+    };
+    let mut file = None;
+    check_growth(&mut || {
+        p.open(root, "heap-open/file", writable)
+            .map(|opened| file = Some(opened))
+    });
+    let file = file.expect("created file");
+    check_growth(&mut || {
+        p.write(DATA, b"heap");
+        p.call(syscall::WRITE, [raw(file), DATA, 4, 0, 0])
+            .map(|written| assert_eq!(written, 4))
+    });
+    assert_eq!(p.stat(file).expect("file size").size, 4);
+    check_growth(&mut || p.mkdir(root, "heap-mkdir/child"));
+    check_growth(&mut || p.rename(root, "heap-open/file", "heap-rename/file"));
+    p.close(file).expect("close file");
+    p.unlink(root, "heap-rename/file").expect("remove file");
+    for dir in ["heap-mkdir/child", "heap-open", "heap-mkdir", "heap-rename"] {
+        p.rmdir(root, dir).expect("remove fixture directory");
+    }
+    println!("limits: RAMFS mutations grew the heap");
+}
+
+fn saturated_exit(limit: usize) {
+    let (mut p, _) = current(&[]);
+    let (mut next, _) = current(&[]);
+    let object = handle(
+        p.call(
+            syscall::MEMORY_CREATE,
+            [8192 * PAGE, (READ | WRITE | COPY).bits().into(), 0, 0, 0],
+        )
+        .expect("process holds a large memory object through exit"),
+    );
+    let space = own_space(&mut p);
+    let span = Span::new(MAP_AT, 8192 * PAGE).expect("large mapping");
+    assert_eq!(map_pages(&mut p, (space, object), span), Ok(MAP_AT));
+    let (writer, reader) = connect(&mut p, &mut next);
+    for _ in 0..SLAB_SLOTS {
+        p.duplicate(object, READ)
+            .expect("live handle in a later slab");
+    }
+    send(&mut p, writer, b"unread", &[]).expect("live queued message");
+    let next_space = own_space(&mut next);
+    let next_object = handle(
+        next.call(
+            syscall::MEMORY_CREATE,
+            [PAGE, (READ | WRITE).bits().into(), 0, 0, 0],
+        )
+        .expect("mapping source"),
+    );
+    let mut blocks = Vec::with_capacity(limit / TABLE);
+    let mut taken = Vec::with_capacity(super::to_usize(
+        memory::stats().expect("memory stats").usable_frames,
+    ));
+    while let Ok(block) = heap::provision(TABLE, || block(TABLE).ok_or(FULL)) {
+        blocks.push(block);
+    }
+    assert_eq!(memory::stats().expect("heap stats").heap_size, limit);
+    let crumbs = Crumbs::fill();
+    assert_eq!(next.create_thread(), Err(FULL));
+
+    while let Ok(frame) = memory::allocate_frame() {
+        assert!(taken.len() < taken.capacity(), "the frame list is prepaid");
+        taken.push(frame);
+    }
+    let exhausted = memory::stats().expect("memory stats");
+    assert_eq!(
+        exhausted.usable_frames - exhausted.frames_in_use - exhausted.promised_frames,
+        260
+    );
+    let span = Span::new(MAP_AT, PAGE).expect("fresh page table");
+    assert_eq!(
+        map_pages(&mut next, (next_space, next_object), span),
+        Err(FULL)
+    );
+    memory::dma::allocate().expect("DMA can take a reserved frame");
+    p.post(syscall::EXIT, [5, 0, 0, 0, 0]);
+    assert!(turns_until(|| has_stopped(p.slot())));
+    while reaper::has_work() {
+        reaper::run();
+    }
+    assert_eq!(p.end(), UserReturn::Exited(5));
+    let after_exit = memory::stats().expect("memory stats");
+    assert!(exhausted.frames_in_use + 1 - after_exit.frames_in_use >= 8192);
+    assert_eq!(
+        poll(&mut next, reader, Conditions::CLOSED),
+        holds(Conditions::CLOSED)
+    );
+    assert_eq!(after_exit.heap_size, limit);
+    memory::give_back(taken);
+    drop(blocks.pop().expect("a table-sized allocation"));
+    let made = next.create_thread().expect("allocation after release");
+    next.close(made).expect("release the object");
+    drop((blocks, crumbs));
+    resources();
+    println!("limits: heap cap, saturated process exit, and reuse passed");
 }
 
 // Disabled outside the two-CPU growth fixture. The first entrant waits
@@ -669,7 +952,7 @@ fn hold_channels(
 /// Prints the bytes of the heap that are in use, which `docs/status.md` states.
 fn report_heap(what: &str) -> usize {
     let used = resources().1;
-    println!("limits: heap with {what}: {used} of {HEAP_SIZE} bytes");
+    println!("limits: heap with {what}: {used} of {BOOT_HEAP_BYTES} bytes");
     used
 }
 
@@ -750,12 +1033,13 @@ struct Crowded {
     /// Takes the place of a program's image.
     image: Vec<u8>,
     _rest: Vec<Vec<u8>>,
+    _fixed: memory::FixedHeap,
 }
 
 impl Crowded {
     fn new(image: usize) -> Self {
-        let mut tables = Vec::with_capacity(HEAP_SIZE / TABLE);
-        let mut rest = Vec::with_capacity(HEAP_SIZE / REST);
+        let mut tables = Vec::with_capacity(BOOT_HEAP_BYTES / TABLE);
+        let mut rest = Vec::with_capacity(BOOT_HEAP_BYTES / REST);
         let image = block(image).expect("room for the image");
         take_all(TABLE, &mut tables);
         take_all(REST, &mut rest);
@@ -772,6 +1056,7 @@ impl Crowded {
             tables,
             image,
             _rest: rest,
+            _fixed: memory::FixedHeap::new(),
         }
     }
 }
@@ -817,6 +1102,46 @@ fn no_table(c: &mut Checks) {
 /// than two of them, and that of a process too.
 const CRUMB: usize = 64;
 
+type CrumbLink = Option<alloc::boxed::Box<[Crumb; 1]>>;
+
+struct Crumb {
+    next: CrumbLink,
+    _bytes: [u8; CRUMB - size_of::<CrumbLink>()],
+}
+
+// The links live in the allocations themselves. An auxiliary vector might
+// need to grow after the heap only has isolated 64-byte holes.
+struct Crumbs(CrumbLink);
+
+impl Crumbs {
+    fn fill() -> Self {
+        let mut crumbs = Self(None);
+        loop {
+            let mut allocation = Vec::new();
+            if allocation.try_reserve_exact(1).is_err() {
+                return crumbs;
+            }
+            allocation.push(Crumb {
+                next: crumbs.0.take(),
+                _bytes: [0; CRUMB - size_of::<CrumbLink>()],
+            });
+            let Ok(crumb) = allocation.into_boxed_slice().try_into() else {
+                panic!("one pressure allocation");
+            };
+            crumbs.0 = Some(crumb);
+        }
+    }
+}
+
+impl Drop for Crumbs {
+    fn drop(&mut self) {
+        while let Some(mut crumb) = self.0.take() {
+            let [crumb] = crumb.as_mut();
+            self.0 = crumb.next.take();
+        }
+    }
+}
+
 /// The heap has no room for the record of a thread or of a process.
 struct Full {
     tables: Vec<Vec<u8>>,
@@ -824,13 +1149,14 @@ struct Full {
     /// larger.
     crumbs: Vec<Vec<u8>>,
     _rest: Vec<Vec<u8>>,
+    _fixed: memory::FixedHeap,
 }
 
 impl Full {
     fn new() -> Self {
-        let mut tables = Vec::with_capacity(HEAP_SIZE / TABLE);
+        let mut tables = Vec::with_capacity(BOOT_HEAP_BYTES / TABLE);
         let mut crumbs = Vec::with_capacity(TABLE / CRUMB);
-        let mut rest = Vec::with_capacity(HEAP_SIZE / REST);
+        let mut rest = Vec::with_capacity(BOOT_HEAP_BYTES / REST);
         take_all(TABLE, &mut tables);
         for bytes in [REST, REST / 3, CRUMB] {
             take_all(bytes, &mut rest);
@@ -842,6 +1168,7 @@ impl Full {
             tables,
             crumbs,
             _rest: rest,
+            _fixed: memory::FixedHeap::new(),
         }
     }
 }

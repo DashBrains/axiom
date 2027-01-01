@@ -941,6 +941,7 @@ fn exhaustion(c: &mut Checks) {
     objects::with_objects(|arena, _| {
         arena.refuse_growth(false);
     });
+    let _fixed = crate::memory::FixedHeap::new();
     let mut allocations = Vec::with_capacity(512);
     p.write(DATA, &[0x53; 32]);
     let attach = moving(grants[0], READ);
