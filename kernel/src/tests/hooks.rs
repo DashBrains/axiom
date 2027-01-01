@@ -27,7 +27,7 @@ use mapping_table::{Afterward, Span};
 use object_arena::ObjectId;
 
 use crate::arch::paging::{PageChange, UserAddress};
-use crate::memory::{self, Pages};
+use crate::memory::Pages;
 #[cfg(feature = "thread-hooks")]
 use crate::objects::ProcessState;
 use crate::objects::address_space::{self, Change, Refused};
@@ -478,7 +478,8 @@ impl Space {
     /// Changes the page at `page`, and starts the next round of a call that
     /// waits, unless the change is one a waiting call can ignore.
     pub(super) fn change(self, page: u64, change: PageChange) {
-        memory::change_user_page(self.address(page), change).expect("a mapped page");
+        with_objects(|arena, _| address_space::change_user_page(arena, (self.id, page), change))
+            .expect("a mapped page");
         match change {
             PageChange::Arrive | PageChange::Protect => {
                 self.wake();
@@ -492,9 +493,9 @@ impl Space {
     /// Makes a page present at the deadline before any CPU can run the next wait round.
     #[cfg(any(feature = "test-msg-call", feature = "test-threads"))]
     pub(super) fn arrive_at_deadline(self, page: u64, deadline: u64) {
-        with_objects(|_, _| {
+        with_objects(|arena, _| {
             clock::advance_to(deadline);
-            memory::change_user_page(self.address(page), PageChange::Arrive)
+            address_space::change_user_page(arena, (self.id, page), PageChange::Arrive)
                 .expect("the page arrives");
         });
         self.wake();
@@ -505,10 +506,7 @@ impl Space {
     pub(super) fn wake(self) {
         with_objects(|arena, _| {
             let space = arena.get_mut(self.id).expect("a live address space");
-            space
-                .as_address_space_mut()
-                .expect("an address space")
-                .wake();
+            space.as_address_space().expect("an address space").wake();
         });
     }
 
@@ -531,7 +529,7 @@ impl Space {
     pub(super) fn refuse(self) {
         with_objects(|arena, _| {
             let space = arena.get_mut(self.id).expect("a live address space");
-            let space = space.as_address_space_mut().expect("an address space");
+            let mut space = space.as_address_space().expect("an address space");
             scheduler::refuse_page(self.id, core::mem::take(space.waiters()));
         });
     }
@@ -572,7 +570,7 @@ impl Space {
             let Ok(Object::AddressSpace(space)) = arena.get(self.id) else {
                 panic!("a held address space");
             };
-            space.mappings().change_at(address).is_some()
+            space.lock().mappings().change_at(address).is_some()
         })
     }
 
@@ -748,7 +746,7 @@ pub(super) fn registrations() -> u32 {
             .iter()
             .map(|(_, object)| match object {
                 Object::Channel(endpoint) => endpoint.waiting(),
-                Object::AddressSpace(space) => space.waiting(),
+                Object::AddressSpace(space) => space.lock().waiting(),
                 Object::Process(process) => {
                     let [process] = process.as_ref();
                     process.waiters.len()
@@ -795,8 +793,8 @@ pub(super) fn warm_up() {
 /// spaces, which keeps the size it grew to.
 #[cfg(any(feature = "thread-hooks", feature = "test-spawn"))]
 pub(super) fn resources() -> (super::Counts, usize) {
-    let heap = memory::stats().expect("memory stats").heap_used;
-    (super::counts(), heap - memory::root_registry_bytes())
+    let heap = crate::memory::stats().expect("memory stats").heap_used;
+    (super::counts(), heap - crate::memory::root_registry_bytes())
 }
 
 #[cfg(any(feature = "test-limits", feature = "test-stop"))]

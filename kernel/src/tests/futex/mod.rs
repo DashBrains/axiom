@@ -37,6 +37,7 @@ use handle_table::Access;
 use object_arena::ObjectId;
 
 use crate::memory::Pages;
+use crate::objects::jobs::{PrivateBacking, assert_recount};
 use crate::objects::wait::CallError;
 use crate::objects::{self, insert_memory, with_objects};
 use crate::process::{self, UserReturn};
@@ -442,6 +443,7 @@ fn keys(c: &mut Checks) {
     some_turns();
     c.check("so the thread has not run")
         .equals(shared.rest(), before);
+    let ledger = assert_recount(PrivateBacking::default());
     c.check("the second address in the same program does")
         .equals(
             (
@@ -450,6 +452,7 @@ fn keys(c: &mut Checks) {
             ),
             (alloc::vec![Ok(1)], WOKEN),
         );
+    assert_eq!(assert_recount(PrivateBacking::default()), ledger);
 
     // Both programs have the object at this address now.
     let mut private = Waiter::parked(&mut pair.first, ELSEWHERE + PLACE, PRIVATE);

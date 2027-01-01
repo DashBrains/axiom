@@ -406,6 +406,7 @@ pub(crate) struct PrivateBacking<'a> {
     pub(crate) handle_backing: usize,
     pub(crate) staged_roots: usize,
     pub(crate) detached_roots: usize,
+    pub(crate) pending_tables: u64,
     pub(crate) detached_ranges: usize,
     pub(crate) detached_queues: [Option<&'a crate::ipc::DetachedQueue>; 2],
     pub(crate) detached_payload: Option<&'a crate::ipc::Payload>,
@@ -479,8 +480,9 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
                     record.backing_bytes()
                 }
                 Object::AddressSpace(space) => {
-                    resident_roots += usize::from(space.resident_root().is_some());
-                    space.mappings().backing_bytes()
+                    let state = space.lock();
+                    resident_roots += usize::from(state.resident_root().is_some());
+                    space.backing_bytes() + state.mappings().backing_bytes()
                 }
                 Object::Memory(memory) => memory.pages().map_or(0, |pages| {
                     let (frames, list) = pages.backing();
@@ -519,8 +521,10 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
                     memory::to_usize(pages.size()) + list,
                 )
             });
-        let (registered, tables) =
-            memory::recount_frames(page_frames, (draft_frames, draft_promised));
+        let (registered, tables) = memory::recount_frames(
+            page_frames,
+            (draft_frames, draft_promised, private.pending_tables),
+        );
         assert_eq!(
             registered,
             resident_roots + private.staged_roots + private.detached_roots,
@@ -583,6 +587,7 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
                 + private.handle_backing
                 + private.staged_roots * super::address_space::ROOT_BYTES
                 + draft_bytes
+                + memory::to_usize(private.pending_tables) * memory::frame::FRAME_BYTES
                 + arena.objects.reserved_slots() * ObjectArena::SLOT_BYTES,
         );
         let expected = Totals {

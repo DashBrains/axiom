@@ -67,7 +67,7 @@ or detached destruction. Interrupt handlers keep their bounded atomic path.
 | Handle table, admission mark that the end sets under `OBJECTS`, live membership, input claim, handle-change waiters, call cleanup link and reserved reply slots | Process |
 | ABI, label, process, space, root, thread and slot | Published under the scheduler claim |
 | Runnable state, marks, claims, page and wake outcomes, saved context | Scheduler |
-| Mapping intervals and marks, private user page tables and page waiters | Space. The hardware still accesses entries atomically. |
+| Mapping intervals and marks, private user page tables and their charge, end mark, page waiters and per-space word waiters | Space. The hardware still accesses entries atomically. |
 | Root registry, shared tables, frame and backing allocation | `MEMORY` |
 | Both native ends, logical counts, queues, carries, waiters, watcher heads, call IDs and phases | Pair |
 | Arming, source membership and global-source count, watcher nodes, timers, ready order, close bit and waiters | Set. Also hold the source owner for linked watcher changes. |
@@ -98,8 +98,24 @@ still use `OBJECTS`. The release driver drains a detached ring without the
 pair guard and restores the empty backing if an end survives. Keeping one
 end keeps both rings and the pair control charged to their original job.
 
-Move locally used space, process and set backing out of any arena borrow
-that would alias a local access. Distinct field guards must permit global
+An address-space arena entry owns a charged control. Each user-memory
+helper may borrow or retain it during one round under `OBJECTS`. The
+space lock guards its live root, range table, end mark and page and
+word waiters. A physical-alias walk retains the root through this guard.
+A ticket validates both buffers under one object hold, then checks or
+copies through one space at a time. The start-record writer and the
+test page-change hook take the same owner.
+
+Each page-table group of a wide change takes the target's space lock
+and the existing `MEMORY` owner. It drops the guards before a pause or shootdown. A CPU
+waiting for the space lock with interrupts masked can acknowledge a
+pending confirmation through the ticket-lock relax function without
+taking another lock. End detaches the root and mappings for bounded
+reclamation. A retained arena entry still pays for the control after the
+root is detached. An unfinished change retains the entry across groups.
+
+Move locally used backing out of any arena borrow that would alias a
+local access. Distinct field guards must permit global
 directory activity without giving out overlapping mutable references.
 Keep the controls funded until synchronous destruction and dependent
 release finish. Keep the existing close and reaper paths. The live claim,
@@ -233,7 +249,7 @@ competing effects and keep helpers outside the owners they coordinate.
 | 2b | Move process admission and tables into stable, charged controls. Fix release and target-owner order. Check rights, growth and end. |
 | 2c | Move live membership, input claims, handle-change wakes, call cleanup links and reserved reply slots under the process lock. |
 | 4 | Install pair controls under the global path. Check each end's independent retirement, carries and sustained backing. |
-| 3 | Move stable space backing and the guarded alias walk. The copy helpers lock the space for their own work, not for the whole round. Check copy faults, protect, unmap and remote confirmation. |
+| 3 | Move stable space backing and the guarded alias walk. Copy helpers scope the space guard to each check or copy. Check copy faults, protect, unmap and remote confirmation. |
 | 5 | Put call state in the pair under the global path. Add the withdrawal in three walks and measure it at the cap, with both ends of a pair, repeated handles and sets between pairs. Check routing, ordered rights loss and settlement. |
 | 6 | Enable zero-transfer local channels and calls. Check sibling close, deadlines, carried-reply fallback and independent pairs. |
 | 7 | Move wait-set ownership, then enable pair-only reports and publication. Check W2–W4, hybrid retry, absent pages, and the plain and set mixed workloads. |

@@ -14,7 +14,7 @@ use super::memory::refused;
 use super::user_memory::{Read, Stop, UserBuffer, UserMemory, complete, complete_before};
 use crate::objects::wait::{CallError, NEVER};
 use crate::objects::word::{self, Key, WordEnd};
-use crate::objects::{ObjectArena, arena_error, with_objects};
+use crate::objects::{Object, ObjectArena, arena_error, with_objects};
 use crate::scheduler::{Block, clock};
 
 /// Who can meet at a word.
@@ -70,8 +70,10 @@ impl Word {
             return Ok(Key::Private { space, address });
         }
 
-        let region = memory
-            .mappings(arena)?
+        let state = memory.state_in(arena)?;
+        state.check_live()?;
+        let region = state
+            .mappings()
             .region(address)
             .map_err(|refusal| refused(refusal.into(), memory, memory.space()))?;
         match region.usage {
@@ -121,9 +123,7 @@ pub(super) fn wait(
             None => {}
         }
 
-        let source = round.memory.check(round.arena, &buffer)?;
-        let present = round.memory.ready_past_deadline()?;
-        if source.load_word(&present) != expected {
+        if round.memory.load_word(round.arena, &buffer)? != expected {
             return Ok(CHANGED);
         }
         if deadline != NEVER && clock::ticks() >= deadline {
@@ -162,18 +162,24 @@ pub(super) fn wake(
     if matches!(word.scope, Scope::Private) {
         let woken = with_objects(|arena, _| {
             let space = super::caller_identity(arena, caller)?.space;
-            arena
-                .get(space)
-                .map_err(arena_error)?
-                .as_address_space()?
-                .byte_range_end(address, WORD_BYTES)?;
-            Ok::<_, AxiomError>(word::wake(arena, Key::Private { space, address }, count))
+            let Object::AddressSpace(owner) = arena.get(space).map_err(arena_error)? else {
+                return Err(AxiomError::WrongKind);
+            };
+            let owner = owner.control();
+            let mut state = owner.lock();
+            state.check_live()?;
+            state.byte_range_end(address, WORD_BYTES)?;
+            Ok(word::wake(
+                arena,
+                (Key::Private { space, address }, count),
+                Some(state.word_waiters_mut()),
+            ))
         })?;
         return Ok(woken.into());
     }
 
     complete(caller, |round| {
         let key = word.key(round.arena, (&round.memory, Permissions::WRITE))?;
-        Ok(word::wake(round.arena, key, count).into())
+        Ok(word::wake(round.arena, (key, count), None).into())
     })
 }

@@ -290,7 +290,7 @@ pub(crate) fn asked(root: u64) {
             panic!("the driver lost its address space");
         };
         assert!(
-            space.mappings().is_changing(span),
+            space.lock().mappings().is_changing(span),
             "the withdrawal stays marked"
         );
     });

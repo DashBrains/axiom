@@ -23,11 +23,10 @@ use abi::memory::Permissions;
 use mapping_table::{Refusal, Region, Usage};
 use object_arena::ObjectId;
 
-use super::address_space::AddressSpace;
+use super::address_space::SpaceState;
 use super::arena_error;
 use super::wait::{self, CallError, Event, Pause};
 use crate::arch::paging::{self, UserPage};
-use crate::memory::{self, SpaceAddress};
 use crate::scheduler::Block;
 
 /// What a page fault of a program means.
@@ -77,7 +76,7 @@ pub(crate) fn decide(id: ObjectId, (address, access): (u64, Permissions)) -> Fau
             return Ok(Fault::Retry);
         }
         let Some(change) = change else {
-            return Ok(compare(space, (address, access)));
+            return Ok(compare(&space, (address, access)));
         };
         if !change.permissions.contains(access) {
             return Ok(Fault::Real(FaultCause::Protection));
@@ -87,6 +86,7 @@ pub(crate) fn decide(id: ObjectId, (address, access): (u64, Permissions)) -> Fau
             return Ok(Fault::Retry);
         }
         awaited = Some(change.id);
+        drop(space);
         wait.register(arena, (id, Event::Page));
         Err(Pause::Park(Block::Page))
     });
@@ -106,14 +106,11 @@ pub(crate) fn decide(id: ObjectId, (address, access): (u64, Permissions)) -> Fau
 /// Compares the record of the page at `address`, which no change covers, with its entry.
 /// If only the translation of this CPU was old, it is gone afterward. `space` is the
 /// address space of the running thread.
-fn compare(space: &AddressSpace, (address, access): (u64, Permissions)) -> Fault {
+fn compare(space: &SpaceState, (address, access): (u64, Permissions)) -> Fault {
     let permissions = recorded(space, address);
     let recorded = permissions.and_then(UserPage::new);
     let root = space.registered_root();
-    let entry = memory::user_leaf_in(SpaceAddress {
-        root,
-        virt: address,
-    });
+    let entry = space.user_walk().leaf(address);
     let root = root.root();
     let present = entry.as_ref().filter(|leaf| leaf.is_present);
 
@@ -155,7 +152,7 @@ fn compare(space: &AddressSpace, (address, access): (u64, Permissions)) -> Fault
 
 /// What the record of the page at `address`, which no change covers, allows. Nothing
 /// outside the user window, for a free or reserved page.
-fn recorded(space: &AddressSpace, address: u64) -> Option<Permissions> {
+fn recorded(space: &SpaceState, address: u64) -> Option<Permissions> {
     match space.mappings().region(address) {
         Ok(Region {
             usage: Usage::Mapped(mapping),
