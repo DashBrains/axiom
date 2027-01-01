@@ -104,6 +104,7 @@ pub(super) fn run() {
 
     detached_queues(&mut checks, baseline);
     charge_outlives_backing(&mut checks);
+    process_control(&mut checks);
     detached_native_queues(&mut checks, baseline);
     let mut process = UserContext::new().expect("process with a thread");
     let thread = process::thread_handle(process.handle()).expect("thread handle");
@@ -519,6 +520,23 @@ fn shared_pages(checks: &mut Checks, baseline: Totals) {
     checks
         .check("one backing outlives its creator and inaccessible ranges need no tables")
         .equals(assert_recount(PrivateBacking::default()), baseline);
+}
+
+/// A process pays for its control next to its record.
+fn process_control(checks: &mut Checks) {
+    use crate::objects::{HandleState, PROCESS_BYTES, Process};
+
+    let heap = || memory::stats().expect("memory stats").heap_used;
+    let before = heap();
+    let control = HandleState::allocate().expect("a process control");
+    let held = heap() - before;
+    drop(control);
+    checks
+        .check("a process is charged what the heap gives its control")
+        .equals(
+            (size_of::<Process>() + held, heap()),
+            (PROCESS_BYTES, before),
+        );
 }
 
 fn canceled_creation(checks: &mut Checks, baseline: Totals) {

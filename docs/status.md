@@ -19,6 +19,11 @@ In a matched one-vCPU QEMU TCG trace, the 32-byte echo rose from 19,979
 to 20,054 guest instructions (0.38%). Each build held `OBJECTS` 13 times.
 The move of live membership and call cleanup is unstarted.
 
+After the join with the accounting of messages, devices and wait sets, the
+reaper frees a table slab under one process guard, and a new check compares
+the charge of a process control with the heap. `jobs-root`, `delegate-end`
+and `stop` passed in debug with debug info.
+
 ## M45 step 7. Wait-set and device pin accounting
 
 Complete. Wait sets now charge their full prepaid entry and timer array

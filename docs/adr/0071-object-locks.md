@@ -117,10 +117,11 @@ two processes, two spaces and possible final releases stay global.
 A local round that needs a global owner drops its guards and retries
 before an effect. Keep one kernel copy of any descriptor used to route.
 A watched close or move removes entries under their source and set owners
-in the hold that removes the exact handle. Close restores the handle table
-and ends its borrow before dropping the caller's guard for a release that may take that owner again. So do the end of a
-process, the unbinding of a fault port, and the wake after handles have
-moved, when the target is the caller itself.
+in the hold that removes the exact handle. Close drops the caller's guard
+before a release that may take that owner again. So do the end of a
+process, the unbinding of a fault port and the answer to a fault, whose
+target can be the caller itself. The wake after handles have moved uses
+the guard that its caller still holds.
 
 Finish user reads before releasing the caller's space for a target
 process mutation in thread create, thread start and fault answer. Acquire

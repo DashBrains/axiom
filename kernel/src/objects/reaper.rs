@@ -648,14 +648,14 @@ fn close_entry(arena: &mut ObjectArena, id: ObjectId, (handle, object): (Handle,
 }
 
 fn release_backing(arena: &mut ObjectArena, id: ObjectId) -> (Released, Stage) {
-    let mut handles = core::mem::take(&mut process(arena, id).lock_handles().handles);
+    let control = alloc::sync::Arc::clone(&process(arena, id).control);
+    let handles = &mut control.lock().handles;
     handles.release_slab(arena);
     let next = if handles.capacity() == 0 {
         Stage::Memory
     } else {
         Stage::Backing
     };
-    process(arena, id).lock_handles().handles = handles;
     (Released::NOTHING, next)
 }
 

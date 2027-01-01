@@ -279,13 +279,14 @@ fn user_handle(raw: u64) -> Result<Handle, AxiomError> {
 }
 
 /// Runs `f` on the calling process's handle table, under the `OBJECTS` lock. A thread
-/// that is marked gets nothing into the table any more, and takes nothing out.
+/// that is marked, or whose process has ended, gets nothing into the table any more,
+/// and takes nothing out.
 ///
 /// # Errors
 ///
-/// The error of `f`, and `NotFound` if the thread is marked. Its program never sees that
-/// one, because the thread stops before it returns. The call still undoes what it has
-/// done, as for every error.
+/// The error of `f`, and `NotFound` if the thread is marked or its process has ended. Its
+/// program never sees that one, because the thread stops before it returns. The call still
+/// undoes what it has done, as for every error.
 fn with_own_handles<R>(
     process: ObjectId,
     f: impl FnOnce(&mut ObjectArena, &mut ProcessHandles) -> Result<R, AxiomError>,

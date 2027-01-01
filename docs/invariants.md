@@ -1226,7 +1226,8 @@ and `handles` QEMU cases check these rules.
 
 - **J1. The root ledger observes ownership.** Every live arena slot and each
   boxed process, thread, and wait-set record contributes its layout size
-  once. The kernel pays for free and retired arena slots. The ledger also
+  once. A process also contributes the control with its lock, table header
+  and reference counts. The kernel pays for free and retired arena slots. The ledger also
   counts registered address-space metadata and the
   kernel stack, scheduler slot, saved context, and fault record of each
   thread while it owns them. Each memory object contributes its supplied
