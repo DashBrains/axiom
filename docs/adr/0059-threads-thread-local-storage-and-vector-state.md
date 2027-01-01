@@ -156,7 +156,7 @@ page, or the reaper.
 | A round, or the copy in it | That round |
 | A map or an unmap that has marked its range | One pass to its end, with one turn for each group of 512 pages. The present range of 1 GiB has at most 512 groups. |
 | A protect that has marked its range | Two such passes |
-| A file call or `spawn` | A mark can end its wait for a turn. Cleanup and an in-progress change finish as described in [ADR 0062](0062-several-cpus.md#file-calls). Each disk request keeps its limit of 100 ticks. |
+| A file call or `spawn` | A mark can end its wait for a turn. Cleanup and an in-progress change finish as described in [ADR 0062](0062-several-cpus.md#file-calls). Each disk request keeps its own limit. |
 | Teardown of an ended process | One reference in each step of the reaper, after one hold that looks at each handle |
 
 **A protect takes two passes.** It first takes the lost access away in the whole range, and then

@@ -18,6 +18,7 @@ use virtio_blk::{DATA_PAGES, Pages, VirtioBlk, Wait, WaitError};
 
 use super::virtio::{Region, claim, dma_page};
 pub(crate) use super::virtio::{SetupError, VIRTIO_VENDOR};
+use crate::console;
 use crate::filesystem::turn::{DiskState, Target, Turn, owns_disk};
 use crate::memory::MemoryError;
 use crate::scheduler::{self, clock};
@@ -26,10 +27,17 @@ use crate::scheduler::{self, clock};
 pub(crate) const VIRTIO_BLK_MODERN: u16 = 0x1042;
 /// The ID that marks a disposable data disk (the write gate, D5).
 pub(crate) const DATA_DISK_ID: &[u8] = b"axiom-data";
-/// How long one request may take: 1 s at 100 Hz.
-pub(crate) const TIMEOUT_TICKS: u64 = 100;
+/// How long one request may take: 10 s at 100 Hz. A flush can wait for the
+/// disk of a busy host, and a timeout costs the volume until the next mount.
+/// The device tests wait for a disk that cannot answer several times in one
+/// boot, so they keep 1 s.
+pub(crate) const TIMEOUT_TICKS: u64 = if cfg!(feature = "device-hooks") {
+    100
+} else {
+    1000
+};
 /// Polls before giving up even if ticks do not advance.
-const MAX_POLLS: u64 = 1 << 28;
+const MAX_POLLS: u64 = 1 << 32;
 
 /// Polls, until `TIMEOUT_TICKS` or `MAX_POLLS` polls are over.
 struct Poll {
@@ -53,6 +61,9 @@ impl Wait for Poll {
     fn wait(&mut self) -> Result<(), WaitError> {
         self.polls += 1;
         if clock::ticks() >= self.end || self.polls >= MAX_POLLS {
+            console::log(format_args!(
+                "block: a request timed out, the device is reset\n"
+            ));
             return Err(WaitError::Expired);
         }
 

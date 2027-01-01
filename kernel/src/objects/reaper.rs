@@ -638,6 +638,7 @@ fn release_handle(arena: &mut ObjectArena, id: ObjectId, next: usize) -> (Releas
 }
 
 fn close_entry(arena: &mut ObjectArena, id: ObjectId, (handle, object): (Handle, ObjectId)) {
+    // Stopping the last thread already took back its call (S8).
     let result = process(arena, id).handles.close(handle);
     assert_eq!(result, Ok(object), "a handle that the walk just found");
 }

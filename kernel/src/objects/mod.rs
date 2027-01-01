@@ -17,7 +17,6 @@
 //!   thread was in user mode and so held no lock.
 
 use abi::{AxiomError, Handle, ObjectKind, Rights};
-use alloc::boxed::Box;
 use handle_table::{Access, TableStats};
 use object_arena::{Arena, ArenaError, ObjectId, Slab};
 use spin::Once;
@@ -806,7 +805,7 @@ pub(crate) struct Thread {
     /// The `channel_call` it is in, once the request is queued. The replying
     /// thread finds it through the entry at the endpoint. The thread itself takes
     /// it back on every way out of the call, so a stopped thread has none.
-    pub call: Option<Box<[Call; 1]>>,
+    pub call: Option<jobs::IpcRecord<Call>>,
     /// Its wait for a word, from the registration until the thread has seen how
     /// the wait ended. A stopped thread has none.
     pub word: Option<WordWait>,
@@ -1135,9 +1134,12 @@ pub(crate) fn take_handle(
     handles: &mut ProcessHandles,
     (handle, owner): (Handle, Option<ObjectId>),
 ) -> Result<HandleRef, AxiomError> {
-    let (_, rights, id) = handles.resolve(handle)?;
+    let (kind, rights, id) = handles.resolve(handle)?;
     handles.close(handle)?;
     if let Some(owner) = owner {
+        if kind == ObjectKind::Channel && rights.contains(Rights::READ) {
+            ipc::calls::revoke(arena, owner, handle);
+        }
         wait_set::forget(arena, owner, (handle, id));
     }
     Ok(HandleRef::new(id, rights))
@@ -1397,6 +1399,8 @@ impl Releases {
             self.waiting += queue.references();
             crate::tests::smp_holds::release_waits(self.waiting);
         }
+        #[cfg(feature = "test-jobs-root")]
+        crate::tests::jobs_root::before_queue_link(&queue, self.current.as_ref());
         queue.link(self.current.take());
         self.current = Some(queue);
     }

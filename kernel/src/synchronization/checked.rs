@@ -3,18 +3,16 @@
 //! It takes no lock and allocates nothing. The panic path takes no lock either,
 //! so it never comes here, and a report cannot start a second panic.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use super::order::LockName;
 use crate::arch;
 use crate::scheduler::cpu;
 
-/// What the checker knows about one CPU. Only that CPU uses it. A handler can set and
-/// clear the bit of the lock of an interrupt source in `held`, and has put back the old
-/// value when it returns. So no access needs an ordering.
+/// What the checker knows about one CPU. A handler can use the interrupt-source
+/// count and restores it before returning. Only this CPU reads these counts.
 pub(crate) struct CpuLocks {
-    /// The locks that the CPU holds: a [`bit`] for each.
-    held: AtomicU32,
+    held: [AtomicUsize; LockName::ALL.len()],
     /// How many interrupt handlers the CPU is in, one inside the other.
     handlers: AtomicU32,
 }
@@ -27,24 +25,24 @@ fn this_cpu() -> &'static CpuLocks {
 impl CpuLocks {
     pub(crate) const fn new() -> Self {
         Self {
-            held: AtomicU32::new(0),
+            held: [const { AtomicUsize::new(0) }; LockName::ALL.len()],
             handlers: AtomicU32::new(0),
         }
     }
 
     /// A lock that the CPU holds and that has at least this rank.
     fn held_from(&self, rank: u8) -> Option<LockName> {
-        let held = self.held.load(Ordering::Relaxed);
         LockName::ALL
             .iter()
             .copied()
-            .find(|&name| held & bit(name) != 0 && name.rank() >= rank)
+            .find(|&name| name.rank() >= rank && self.count(name).load(Ordering::Relaxed) != 0)
     }
-}
 
-/// The bit of a lock in [`CpuLocks::held`].
-const fn bit(name: LockName) -> u32 {
-    1 << name as u32
+    fn count(&self, name: LockName) -> &AtomicUsize {
+        self.held
+            .get(name as usize)
+            .unwrap_or_else(|| panic!("lock {name:?} has no entry in the checker"))
+    }
 }
 
 fn interrupt_source(name: LockName) -> bool {
@@ -54,17 +52,15 @@ fn interrupt_source(name: LockName) -> bool {
 /// The place of one lock in the order.
 pub(super) struct Place {
     name: LockName,
-    rank: u8,
-    /// Its bit in [`CpuLocks::held`].
-    bit: u32,
+    /// CPU index while held, or `usize::MAX` before acquisition and after release.
+    holder: AtomicUsize,
 }
 
 impl Place {
     pub(super) const fn of(name: LockName) -> Self {
         Self {
             name,
-            rank: name.rank(),
-            bit: bit(name),
+            holder: AtomicUsize::new(usize::MAX),
         }
     }
 
@@ -88,36 +84,52 @@ impl Place {
                 None => panic!("a handler asks for lock {name:?} (I3)"),
             }
         }
-        if let Some(held) = cpu.held_from(self.rank) {
+        let permits_peer =
+            name.is_object_owner() && cpu.count(LockName::Objects).load(Ordering::Relaxed) != 0;
+        let conflict = if self.holder.load(Ordering::Relaxed) == arch::cpu_index().get() {
+            Some(name)
+        } else {
+            cpu.held_from(name.rank() + u8::from(permits_peer))
+        };
+        if let Some(held) = conflict {
             panic!("lock {name:?} asked for while this CPU holds {held:?} (A6)");
         }
     }
 
     /// Notes that this CPU has the lock.
-    pub(super) fn hold(&self) -> Held {
-        this_cpu().held.fetch_or(self.bit, Ordering::Relaxed);
-        Held { name: self.name }
+    pub(super) fn hold(&self) -> Held<'_> {
+        self.holder
+            .store(arch::cpu_index().get(), Ordering::Relaxed);
+        this_cpu().count(self.name).fetch_add(1, Ordering::Relaxed);
+        Held(self)
     }
 
     #[cfg(any(feature = "user-page-hooks", feature = "device-hooks"))]
     pub(super) fn is_held(&self) -> bool {
-        this_cpu().held.load(Ordering::Relaxed) & self.bit != 0
+        self.holder.load(Ordering::Relaxed) == arch::cpu_index().get()
     }
 }
 
 /// Stands for a lock that this CPU holds.
-pub(super) struct Held {
-    name: LockName,
-}
+pub(super) struct Held<'a>(&'a Place);
 
-impl Drop for Held {
+impl Drop for Held<'_> {
     /// Interrupts that are on now were on when the lock was released.
     fn drop(&mut self) {
-        let name = self.name;
+        let name = self.0.name;
         if interrupt_source(name) && arch::interrupts_enabled() {
             panic!("lock {name:?} released with interrupts on (I3)");
         }
-        this_cpu().held.fetch_and(!bit(name), Ordering::Relaxed);
+        let cpu = this_cpu();
+        if matches!(name, LockName::Objects)
+            && let Some(owner) = LockName::ALL.iter().copied().find(|&owner| {
+                owner.is_object_owner() && cpu.count(owner).load(Ordering::Relaxed) > 1
+            })
+        {
+            panic!("lock Objects released while this CPU holds several {owner:?} locks (A6)");
+        }
+        cpu.count(name).fetch_sub(1, Ordering::Relaxed);
+        self.0.holder.store(usize::MAX, Ordering::Relaxed);
     }
 }
 

@@ -65,6 +65,135 @@ total) and device pin caps (32 pins, 4,096 pages per device) remain
 active until enforcement and cap removal. Next steps in the job quota
 sequence remain unstarted on this branch.
 
+## M44 object locks, step 2a. Lock instances and call revocation
+
+Complete. The debug checker identifies each held lock by its instance
+and counts owners by class. Under `OBJECTS`, it permits same-class
+owners, rejects recursion and rank inversions, and supports release out
+of order. No production lock uses the new classes yet.
+
+Native calls carry a revocation bit set when their exact handle is
+removed under `OBJECTS`. Reply admission uses that bit. The test uses
+both reply orders and reuses a moved reader's handle slot before reply.
+The change adds no dependency.
+
+With port 50331, the command
+`/bin/bash tools/test-serial.sh msg msg-negative msg-call ipc smp smp-ipc smp-holds smp-lock stop delegate-end tickets-stop waitset limits jobs-root linux-stop`
+passed all 15 cases and 34 boots with debug info enabled. The same
+cases passed with `--release`.
+`/bin/bash tools/test-serial.sh delegate-spawn linux-applets exceptions`
+passed 12 additional debug boots. `/bin/bash tools/ci.sh checks` exited 0.
+The matched one-vCPU echo dropped from 20,822 to 20,723 guest
+instructions, with 17 `OBJECTS` acquisitions in each build. Both
+deliberate faults failed their intended checks.
+
+A follow-up adds refused orders between the new classes, two locks of
+each class, an owner lock that outlives `OBJECTS`, and two threads with a
+call on one moved handle. The full debug and
+release suites of CI run them.
+
+- `kernel/src/synchronization/` has the checker and the lock classes.
+- `kernel/src/ipc/calls.rs`, `kernel/src/objects/` and `kernel/src/syscall/`
+  set and read the mark of a revoked call.
+- `kernel/src/tests/{smp_lock,msg_call}.rs` and `tools/test-serial.sh` have
+  the tests. `docs/invariants.md` has the rules (A6, X).
+
+The process table step is unstarted.
+
+## M45 step 6. Native IPC accounting
+
+Complete. The destination channel pays for a queued native payload.
+The caller's endpoint pays for its call ID table. The calling thread
+pays for the reply buffer and call record. The root job supplies all
+three charges today. One atomic update admits the call's IPC backing before
+publication. Each allocation returns its charge after it is freed.
+The existing 1 MiB payload limit remains in force.
+
+- `kernel/src/ipc/` and `kernel/src/syscall/{messages,message_call}.rs`
+  keep the charge with the queue payload, call table, or reply.
+  `kernel/src/objects/` accounts for native IPC and recounts its actual
+  backing at controlled checkpoints, including before detached payloads
+  are freed.
+- `kernel/Cargo.toml`, `kernel/src/tests/` and `tools/test-serial.sh`
+  exercise call refusal, receive refusal, late replies and prepaid
+  messages. ADR 0072 and the architecture, design and invariant docs
+  record the accounting arrangement. There are no new dependencies.
+
+On QEMU 11.1.2 with one TCG vCPU, `-icount shift=0,sleep=off` and
+4,096 timed 32-byte calls, the median rose from 20,336 to 20,402 virtual
+ticks, an increase of 0.32%. A prepaid inline prototype measured 20,156
+ticks and a 4 KiB queue credit prototype measured 20,418 ticks. The atomic
+implementation keeps the existing heap allocation and cap checks.
+
+With `AXIOM_NET_PORT=50461 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`:
+
+- `/bin/bash tools/ci.sh checks` passed.
+- `/bin/bash tools/test-serial.sh` passed 105 cases across 169
+  boots with default QEMU settings.
+- `/bin/bash tools/test-serial.sh --release msg msg-negative msg-call jobs-root smp-ipc smp-holds limits stop delegate-end waitset`
+  passed 10 cases across 11 boots.
+- The early-refund, double-charge and missed-refund mutations each
+  failed the independent IPC recount.
+
+With `CARGO_PROFILE_DEV_DEBUG` unset,
+`/bin/bash tools/test-serial.sh msg msg-negative msg-call jobs-root smp-ipc smp-holds limits stop delegate-end waitset delegate-spawn linux-applets exceptions`
+passed 13 cases across 23 boots. `git diff --check` passed.
+
+A finished call now frees its reply buffer before it releases other objects.
+With that change `jobs-root`, `msg-call` and `msg` passed again in debug with
+debug info.
+
+The recount uses controlled checkpoints for detached work. Job hierarchy
+and quota enforcement remain unstarted in native IPC. Device and wait-set
+accounting is unstarted in this worktree.
+
+## Fix: a slow disk flush no longer ends the volume
+
+Complete. The kernel's disk driver gave each request 1 second. After a
+timeout it resets the device and refuses all requests, so one slow flush on
+the host made the volume fail until the next boot. A release run of
+`fat-write` on GitHub failed this way with `Io` in a `rmdir`, which the log
+fits but does not prove. The limit is now 10 seconds, and a timeout writes a
+line to the log.
+
+- `kernel/src/devices/block.rs` has the limit and the log line,
+  `kernel/src/tests/block.rs` the name of the check.
+- The device tests keep 1 second. They wait for a disk that cannot answer up to
+  three times in one boot.
+- A dead disk now takes 10 seconds to be reported. On one CPU no other thread
+  runs in that time, as before.
+- Checks: the cases `block` and `fat-write` run in the full debug and release
+  QEMU suites of CI. They were not run on the development machine.
+
+## M44 object locks, step 1. Caller identity
+
+Complete. The scheduler publishes one caller record before a user slot
+can run. Its CPU claim prevents the reaper from clearing or reusing the
+slot until the thread has switched out. Syscall ABI admission, sender
+labels, and caller address-space identity use that record. Handle and
+object effects still use the existing objects lock. The change adds no
+dependency.
+
+With `AXIOM_NET_PORT=50331`, `/bin/bash tools/test-serial.sh` passed all
+105 debug cases and 169 boots. The release command
+`/bin/bash tools/test-serial.sh --release abi-version smp smp-ipc msg msg-call stop threads futex delegate-end exceptions linux-probe`
+passed all 11 cases and 22 boots. `/bin/bash tools/ci.sh checks` exited 0.
+The screen-only framebuffer boot reported its known missing serial log
+and passed. The four-CPU scheduler case checked ABI isolation, slot reuse,
+and process end during entry.
+
+Both deliberate publication faults failed their intended assertions.
+The first full debug run reused the deliberate stale-slot image for
+`smp`. The full pass above used an isolated scratch target and freshly
+rebuilt debug kernels.
+
+In a matched one-vCPU QEMU TCG trace, echo instructions fell from 21,210
+to 20,822 and `OBJECTS` holds from 21 to 17. Private futex switch
+instructions fell from 9,334 to 9,081 and holds from 14 to 10. The empty
+call fell from 222 to 214 instructions with zero holds in both builds.
+
+The process-lock step is unstarted.
+
 ## M45 step 5b. Detached channel queues and idle reaper readiness
 
 Complete for the detached queue representation and idle reaper readiness.

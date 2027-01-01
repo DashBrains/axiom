@@ -26,7 +26,7 @@ use crate::objects::{
     Object, ObjectArena, ProcessHandles, arena_error, conditions::changed, drop_reference,
     undo_insert,
 };
-use crate::process::{self, check_can_leave, copied_rights};
+use crate::process::{check_can_leave, copied_rights};
 use crate::scheduler::{Block, clock};
 
 /// Bytes a handle takes in user memory.
@@ -93,7 +93,7 @@ pub(super) fn send(
     for (record, grant) in records.iter().zip(grants.iter_mut()).take(count) {
         *grant = Some(Grant::decode(record).ok_or(AxiomError::InvalidArgument)?);
     }
-    check_granted_rights(caller, grants.iter().flatten().map(|grant| grant.rights))?;
+    check_granted_rights(grants.iter().flatten().map(|grant| grant.rights))?;
 
     let mut buffer = [0u8; MAX_BYTES];
     complete(caller, |round| {
@@ -101,12 +101,12 @@ pub(super) fn send(
             arena,
             handles,
             memory,
+            identity,
             ..
         } = round;
         let id = handles.get(endpoint, sender)?;
         let message = memory.check(arena, &message)?;
-        let transfers =
-            resolve_transfers(arena, handles, process::version(arena, caller)?, &grants)?;
+        let transfers = resolve_transfers(arena, handles, identity.version, &grants)?;
         let transfers = transfers.get(..count).ok_or(AxiomError::InvalidArgument)?;
         let peer = arena.get(id).map_err(arena_error)?.as_channel()?.peer();
         check_room(arena, peer, transfers)?;
@@ -267,6 +267,7 @@ pub(super) fn receive(
             handles,
             wait,
             memory,
+            ..
         } = round;
         let id = handles.get(endpoint, receiver)?;
         let bytes_out = memory.check(arena, &byte_buffer)?;

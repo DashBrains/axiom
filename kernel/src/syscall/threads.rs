@@ -135,7 +135,7 @@ pub(super) fn wait(
     complete_before(caller, deadline, |round| {
         let id = round.handles.get(handle, target)?;
         let destination = round.memory.check(round.arena, &destination)?;
-        if id == scheduler::current_thread() {
+        if id == round.identity.thread {
             return Err(AxiomError::InvalidArgument.into());
         }
 

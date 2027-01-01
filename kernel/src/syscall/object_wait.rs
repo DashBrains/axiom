@@ -14,7 +14,7 @@ use super::user_memory::{Round, Stop, complete};
 use crate::objects::conditions::{holding, needed, watches};
 use crate::objects::wait::{CallError, NEVER};
 use crate::objects::{Object, arena_error};
-use crate::scheduler::{self, Block, clock};
+use crate::scheduler::{Block, clock};
 
 /// `object_wait(handle, conditions, deadline)`: the watched conditions that
 /// hold, also if the deadline has passed. A wake says only that something
@@ -32,6 +32,7 @@ pub(super) fn wait(caller: ObjectId, args: [u64; 3]) -> Result<u64, CallError> {
             arena,
             handles,
             wait,
+            identity,
             ..
         } = round;
         let (_, held, id) = handles.resolve(handle)?;
@@ -41,7 +42,7 @@ pub(super) fn wait(caller: ObjectId, args: [u64; 3]) -> Result<u64, CallError> {
         if !held.contains(needed(conditions)) {
             return Err(AxiomError::AccessDenied.into());
         }
-        if id == scheduler::current_thread() {
+        if id == identity.thread {
             return Err(AxiomError::InvalidArgument.into());
         }
 

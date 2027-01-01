@@ -1,13 +1,15 @@
 //! Endpoint reply IDs and the resources owned by a calling thread.
 
 use abi::channel::{FOREVER, MESSAGE_HANDLES};
-use abi::{AxiomError, Handle, ObjectKind, Rights};
+use abi::{AxiomError, Handle, Rights};
 use alloc::boxed::Box;
-use handle_table::Access;
+use alloc::vec::Vec;
 use object_arena::ObjectId;
 
-use super::{Payload, Transfer, count_endpoints, endpoint, endpoint_mut};
-use crate::objects::{HandleRef, ObjectArena, ProcessHandles};
+use super::{Transfer, count_endpoints, endpoint, endpoint_mut};
+use crate::objects::jobs::{IpcCharge, IpcRecord};
+use crate::objects::{HandleRef, ObjectArena, PROCESS_THREADS, ProcessHandles};
+use crate::process;
 use crate::scheduler::{self, ThreadSet, clock};
 
 /// Allocates one value and keeps a thin pointer to it.
@@ -30,11 +32,14 @@ pub(crate) struct Entries {
 }
 
 impl Entries {
-    pub(crate) fn allocate() -> Result<Box<[Self; 1]>, AxiomError> {
-        allocate_one(Self {
-            next: FIRST_ID,
-            occupied: [None; MAX_CALLS],
-        })
+    pub(crate) fn allocate(charge: IpcCharge) -> Result<IpcRecord<Self>, AxiomError> {
+        IpcRecord::allocate(
+            Self {
+                next: FIRST_ID,
+                occupied: [None; MAX_CALLS],
+            },
+            charge,
+        )
     }
 
     pub(crate) fn is_full(&self) -> bool {
@@ -127,14 +132,15 @@ impl Reply {
 /// The thread owns this object after the request commits. Its endpoint
 /// reference keeps the cycle counts valid if its handle is closed or moved.
 pub(crate) struct Call {
-    pub caller: ObjectId,
     pub handle: Handle,
+    /// Set under OBJECTS when the exact handle leaves the caller's table.
+    pub revoked: bool,
     pub end: ObjectId,
     pub peer: ObjectId,
     pub deadline: u64,
     pub id: u16,
     pub original: [u8; 2],
-    pub payload: Payload,
+    pub payload: Vec<u8>,
     pub slots: [Option<Handle>; MESSAGE_HANDLES],
     pub capacity: usize,
     pub phase: Phase,
@@ -149,11 +155,6 @@ impl Call {
         self.deadline != FOREVER && now >= self.deadline
     }
 
-    pub(crate) fn handle_live(&self, handles: &ProcessHandles) -> bool {
-        let access = Access::new(ObjectKind::Channel, Rights::READ);
-        handles.get(self.handle, access) == Ok(self.end)
-    }
-
     pub(crate) fn peer_open(&self, arena: &ObjectArena) -> bool {
         endpoint(arena, self.peer).is_some_and(|end| end.has_reader() && end.has_writer())
     }
@@ -165,6 +166,20 @@ impl Call {
         };
         core::iter::once(HandleRef::new(self.end, Rights::NONE))
             .chain(handles.iter().map(|transfer| transfer.queued_reference()))
+    }
+}
+
+/// Revokes the binding of every call on the removed handle while OBJECTS
+/// still protects the caller's table and the calls of its threads.
+pub(crate) fn revoke(arena: &mut ObjectArena, owner: ObjectId, handle: Handle) {
+    for place in 0..PROCESS_THREADS {
+        if let Some(thread) = process::thread_at(arena, owner, place)
+            && let Ok(thread) = process::thread_mut(arena, thread)
+            && let Some([call]) = thread.call.as_deref_mut()
+            && call.handle == handle
+        {
+            call.revoked = true;
+        }
     }
 }
 
@@ -202,7 +217,7 @@ pub(crate) fn take(
     arena: &mut ObjectArena,
     thread_id: ObjectId,
     handles: &mut ProcessHandles,
-) -> Option<Box<[Call; 1]>> {
+) -> Option<IpcRecord<Call>> {
     let thread = arena.get_mut(thread_id).ok()?.as_thread_mut().ok()?;
     let mut owner = thread.call.take()?;
     let [call] = owner.as_mut();

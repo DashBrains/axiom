@@ -309,7 +309,7 @@ pub(crate) mod shm;
 #[cfg(feature = "test-shm-negative")]
 mod shm_negative;
 #[cfg(feature = "test-smp")]
-mod smp;
+pub(crate) mod smp;
 #[cfg(feature = "test-smp-files")]
 pub(crate) mod smp_files;
 #[cfg(feature = "smp-user-hooks")]

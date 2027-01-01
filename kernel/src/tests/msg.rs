@@ -215,6 +215,7 @@ mod positive {
 
     use crate::ipc;
     use crate::objects;
+    use crate::objects::jobs::{PrivateBacking, assert_recount};
     use crate::process;
     use crate::scheduler::{self, Block, ThreadState, clock};
     use crate::tests::checks::Checks;
@@ -226,6 +227,8 @@ mod positive {
         let mut c = Checks::new("msg");
         let baseline = resources();
         round_trip(&mut c);
+        quota_empty_and_legacy_prepaid(&mut c);
+        quota_receive_leaves_front(&mut c);
         c.check("round trip returns frames, objects and heap")
             .equals(resources(), baseline.clone());
         label_after_exit(&mut c);
@@ -279,6 +282,38 @@ mod positive {
         a.close(reference).expect("close process reference");
         assert_eq!(info.kind, ObjectKind::Process as u32);
         info.label
+    }
+
+    fn quota_empty_and_legacy_prepaid(c: &mut Checks) {
+        let (mut p, _) = current(&[]);
+        let (legacy, _) = p.channel().expect("legacy pair");
+        let (left, _) = pair(&mut p, 32, 0);
+        let before = assert_recount(PrivateBacking::default());
+        p.send(legacy, b"prepaid", &[]).expect("legacy queue");
+        send(&mut p, left, b"", &[]).expect("empty native message");
+        c.check("quota_empty_and_legacy_prepaid")
+            .equals(assert_recount(PrivateBacking::default()), before);
+    }
+
+    fn quota_receive_leaves_front(c: &mut Checks) {
+        let (mut p, _) = current(&[]);
+        let (left, right) = pair(&mut p, 32, 0);
+        let before = assert_recount(PrivateBacking::default());
+        send(&mut p, left, &[3; 32], &[]).expect("native message");
+        let queued = assert_recount(PrivateBacking::default());
+        c.check("quota_receive_leaves_front").equals(
+            (
+                receive(&mut p, right, 31, 0),
+                assert_recount(PrivateBacking::default()),
+            ),
+            (Err(AxiomError::BufferTooSmall), queued),
+        );
+        let (bytes, _, _) = receive(&mut p, right, 32, 0).expect("original front");
+        c.check("receiving the original front frees its payload")
+            .equals(
+                (bytes.as_slice(), assert_recount(PrivateBacking::default())),
+                (&[3; 32][..], before),
+            );
     }
 
     fn round_trip(c: &mut Checks) {

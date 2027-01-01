@@ -566,7 +566,7 @@ pub(in crate::arch::x86_64) fn before_look(frame: &Frame) {
     }
 
     if is_due(frame, &[Event::End]) {
-        let id = scheduler::cpu::running_process().expect("a program runs");
+        let id = scheduler::running_caller().expect("a program runs").process;
         process::exit(id, ENDED);
     }
 }

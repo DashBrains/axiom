@@ -83,18 +83,18 @@ pub(crate) fn returning() {
 pub(crate) fn native(number: u64) {
     #[cfg(feature = "test-linux-batch")]
     if BATCH.load(Ordering::Acquire)
-        && scheduler::running_process().is_some_and(|id| {
+        && scheduler::running_caller().is_some_and(|caller| {
             SERVICES
                 .iter()
-                .any(|service| service.load(Ordering::Relaxed) == id.to_raw())
+                .any(|service| service.load(Ordering::Relaxed) == caller.process.to_raw())
         })
     {
         batch_note(Kind::Native, number);
     }
 
     if RECORDING.load(Ordering::Relaxed)
-        && scheduler::running_process()
-            .is_some_and(|id| id.to_raw() == SERVICE.load(Ordering::Relaxed))
+        && scheduler::running_caller()
+            .is_some_and(|caller| caller.process.to_raw() == SERVICE.load(Ordering::Relaxed))
     {
         note(Kind::Native, scheduler::current_slot(), number);
     }

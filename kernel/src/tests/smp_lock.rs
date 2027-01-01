@@ -81,6 +81,12 @@ pub(super) fn run() {
         b'd' => confirm_with_lock(),
         b'e' => confirm_without_interrupts(),
         b'f' => ticket_order(),
+        step @ b'g'..=b'm' => {
+            #[cfg(debug_assertions)]
+            wrong_instance_order(step);
+            #[cfg(not(debug_assertions))]
+            let _ = step;
+        }
         other => panic!("no step {other}"),
     }
     println!("test smp-lock: went on");
@@ -147,6 +153,88 @@ fn allowed() {
     knows_own_locks();
     #[cfg(debug_assertions)]
     knows_handlers();
+    #[cfg(debug_assertions)]
+    object_owners();
+}
+
+#[cfg(debug_assertions)]
+static PROCESSES: [Lock<()>; 2] = [const { Lock::new(LockName::Process, ()) }; 2];
+#[cfg(debug_assertions)]
+static SPACES: [Lock<()>; 2] = [const { Lock::new(LockName::Space, ()) }; 2];
+#[cfg(debug_assertions)]
+static PAIRS: [Lock<()>; 1024] = [const { Lock::new(LockName::Pair, ()) }; 1024];
+#[cfg(debug_assertions)]
+static SETS: [Lock<()>; 2] = [const { Lock::new(LockName::Set, ()) }; 2];
+
+#[cfg(debug_assertions)]
+fn object_owners() {
+    let mut held = alloc::vec::Vec::with_capacity(PAIRS.len());
+    let last = PAIRS.last().expect("a pair instance");
+    objects::with_objects(|_, _| {
+        let _processes = PROCESSES.each_ref().map(Lock::lock);
+        let _spaces = SPACES.each_ref().map(Lock::lock);
+        for pair in PAIRS.iter().rev() {
+            held.push(pair.lock());
+        }
+        drop(held.swap_remove(0));
+        assert!(!last.is_held_here());
+        drop(last.lock());
+        drop(SETS.each_ref().map(Lock::lock));
+        held.clear();
+    });
+    drop(last.lock());
+    println!("smp-lock: 1024 distinct owners under OBJECTS, released out of order ok");
+
+    let [process, _] = &PROCESSES;
+    let [space, _] = &SPACES;
+    let [set, _] = &SETS;
+    let owners =
+        objects::with_objects(|_, _| (process.lock(), space.lock(), last.lock(), set.lock()));
+    assert!(last.is_held_here());
+    drop(owners);
+    println!("smp-lock: one owner of each class outlives OBJECTS ok");
+}
+
+#[cfg(debug_assertions)]
+fn wrong_instance_order(step: u8) {
+    let [first, second, ..] = &PAIRS;
+    let [process, _] = &PROCESSES;
+    let [space, _] = &SPACES;
+    let [set, _] = &SETS;
+    match step {
+        b'g' => {
+            let _first = first.lock();
+            drop(second.lock());
+        }
+        b'h' => objects::with_objects(|_, _| {
+            let _pair = first.lock();
+            // With a missing checker entry, try_lock returns None and the
+            // host can see the failed check without waiting for a timeout.
+            drop(first.try_lock());
+        }),
+        b'i' => objects::with_objects(|_, _| {
+            let _set = set.lock();
+            drop(first.lock());
+        }),
+        b'j' => {
+            let held = objects::with_objects(|_, _| (first.lock(), second.lock()));
+            drop(held);
+        }
+        b'k' => objects::with_objects(|_, _| {
+            let _space = space.lock();
+            drop(process.lock());
+        }),
+        b'l' => objects::with_objects(|_, _| {
+            let _pair = first.lock();
+            drop(space.lock());
+        }),
+        b'm' => objects::with_objects(|_, _| {
+            static OTHER: Lock<()> = Lock::new(LockName::Test, ());
+            let _late = LATE.lock();
+            drop(OTHER.lock());
+        }),
+        _ => unreachable!("the fixture selects an instance check"),
+    }
 }
 
 /// Frees an armed action. The heap comes before the lock of the hook.
