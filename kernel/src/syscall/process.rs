@@ -90,7 +90,7 @@ pub(super) fn spawn(
         *grant = (decoded.handle, decoded.rights);
     }
     let grants = grants.get(..count).ok_or(AxiomError::InvalidArgument)?;
-    check_granted_rights(caller, grants.iter().map(|&(_, rights)| rights))?;
+    check_granted_rights(grants.iter().map(|&(_, rights)| rights))?;
 
     let mut args = [0u8; MAX_ARGS];
     let description = Held::new(complete(caller, |round| {
@@ -100,7 +100,7 @@ pub(super) fn spawn(
         // call that would wait checks them first, so that it never waits for
         // a page with a grant that is closed or that it may not give.
         if round.memory.must_wait() {
-            let version = process::version(round.arena, caller)?;
+            let version = round.identity.version;
             for &grant in grants {
                 let (access, id) = resolve_spawn_grant(round.handles, version, grant)?;
                 crate::objects::check_copy(round.arena, id, access.rights)?;

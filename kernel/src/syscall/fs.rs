@@ -264,8 +264,8 @@ pub(super) fn open(
     } else {
         Rights::READ
     };
-    let version = with_own_handles(process, |arena, handles| {
-        let version = check_rights(arena, process, rights)?;
+    let version = with_own_handles(process, |_, handles| {
+        let version = check_rights(rights)?;
         handles.get(base_handle, directory(needed | rights))?;
         Ok(version)
     })?;

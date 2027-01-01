@@ -4,7 +4,7 @@
 //! not preempted, so a reference stays right until the thread gives up the CPU, and
 //! nobody may keep one across a switch.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use cpu_state::{CpuIndex, MAX_CPUS, PerCpu};
 use object_arena::ObjectId;
@@ -25,8 +25,6 @@ pub(super) const IDLE: usize = KERNEL_THREAD + 1;
 pub(crate) struct Cpu {
     /// The slot of the running thread, also for the handler of the timer.
     current: AtomicUsize,
-    /// The process of that thread (raw `ObjectId`, 0 for the kernel thread).
-    process: AtomicU32,
     /// The slot of the thread that the CPU has switched away from, until the last step
     /// of that switch.
     left: AtomicUsize,
@@ -73,7 +71,6 @@ impl Cpu {
     const fn new(current: usize) -> Self {
         Self {
             current: AtomicUsize::new(current),
-            process: AtomicU32::new(0),
             left: AtomicUsize::new(NOBODY),
             last_thread: AtomicUsize::new(KERNEL_THREAD),
             idle_context: AtomicU64::new(0),
@@ -86,17 +83,12 @@ impl Cpu {
         self.current.load(Ordering::Acquire)
     }
 
-    pub(super) fn process_raw(&self) -> u32 {
-        self.process.load(Ordering::Relaxed)
-    }
-
     pub(super) fn last_thread(&self) -> usize {
         self.last_thread.load(Ordering::Relaxed)
     }
 
-    pub(super) fn set_running(&self, slot: usize, process: u32) {
+    pub(super) fn set_running(&self, slot: usize) {
         self.current.store(slot, Ordering::Release);
-        self.process.store(process, Ordering::Release);
     }
 
     /// Notes that the CPU switches away from the thread in `slot`. Only this CPU touches
@@ -122,9 +114,7 @@ impl Cpu {
 }
 
 /// The process whose thread runs on this CPU. `None` on the kernel thread.
+#[inline]
 pub(crate) fn running_process() -> Option<ObjectId> {
-    match this().process.load(Ordering::Acquire) {
-        0 => None,
-        raw => Some(ObjectId::from_raw(raw)),
-    }
+    super::running_caller().map(|caller| caller.process)
 }

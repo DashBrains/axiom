@@ -1114,9 +1114,26 @@ pub(crate) fn claim_console_input(arena: &mut ObjectArena, id: ObjectId) -> Resu
     Ok(())
 }
 
-/// The ABI version the program of the process `id` was built for.
-pub(crate) fn version(arena: &ObjectArena, id: ObjectId) -> Result<Version, AxiomError> {
-    Ok(process_ref(arena, id)?.version)
+/// Immutable identity for the scheduler's runnable slot.
+pub(crate) fn caller_identity(
+    arena: &ObjectArena,
+    (process, thread): (ObjectId, ObjectId),
+) -> Result<scheduler::CallerIdentity, AxiomError> {
+    let owner = process_ref(arena, process)?;
+    let space = owner.address_space.ok_or(AxiomError::InvalidHandle)?;
+    let root = arena
+        .get(space)
+        .map_err(arena_error)?
+        .as_address_space()?
+        .root();
+    Ok(scheduler::CallerIdentity {
+        process,
+        thread,
+        space,
+        root,
+        label: owner.label,
+        version: owner.version,
+    })
 }
 
 /// Ends the process `id`: stores the first reason, stops its created threads,
@@ -1460,7 +1477,7 @@ fn start_thread_with(
         ThreadLife::Stopped(_) => return Err(AxiomError::NotFound),
     }
     check_thread_target(arena, (caller, process))?;
-    let root = address_space(arena, process)?.root();
+    let identity = caller_identity(arena, (process, id))?;
     let ports = objects::ports::ranges(process_ref(arena, process)?.ports);
 
     arena.retain(process).map_err(arena_error)?;
@@ -1470,9 +1487,7 @@ fn start_thread_with(
     }
     let started = scheduler::start(NewThread {
         slot,
-        process,
-        thread: id,
-        root,
+        identity,
         limits,
         entry,
         ports,
@@ -1756,7 +1771,11 @@ pub(crate) fn address_space_root(process: Handle) -> Result<u64, AxiomError> {
 #[cfg(feature = "qemu-test")]
 pub(crate) fn set_version(process: Handle, version: Version) -> Result<(), AxiomError> {
     with_process(process, Rights::ADMIN, |arena, _, id| {
-        process_mut(arena, id)?.version = version;
+        let process = process_mut(arena, id)?;
+        if process.state != ProcessState::Ready {
+            return Err(AxiomError::Busy);
+        }
+        process.version = version;
         Ok(())
     })
 }
@@ -1764,7 +1783,9 @@ pub(crate) fn set_version(process: Handle, version: Version) -> Result<(), Axiom
 /// The ABI version of the process's program.
 #[cfg(feature = "qemu-test")]
 pub(crate) fn program_version(process: Handle) -> Result<Version, AxiomError> {
-    with_process(process, Rights::READ, |arena, _, id| version(arena, id))
+    with_process(process, Rights::READ, |arena, _, id| {
+        Ok(process_ref(arena, id)?.version)
+    })
 }
 
 /// A new kernel handle to the process's thread (READ only; test kernels).

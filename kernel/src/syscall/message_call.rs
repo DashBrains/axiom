@@ -12,7 +12,7 @@ use object_arena::ObjectId;
 use super::messages::{
     Request, Route, SendEffects, Transfers, check_cycles, check_room, copied_ids, enqueue,
     move_or_copy, native_end, peer_reader, read_requests, resolve_transfers, retain_copies,
-    sender_label, wake_moves,
+    wake_moves,
 };
 use super::user_memory::{Read, Round, Stop, UserBuffer, Write, complete_before};
 use super::{user_handle, with_own_handles};
@@ -23,7 +23,7 @@ use crate::ipc::{
 use crate::objects::wait::{CallError, Event};
 use crate::objects::{self, arena_error, drop_reference};
 use crate::process::with_handles_taken;
-use crate::scheduler::{self, Block};
+use crate::scheduler::Block;
 
 const ACCESS: Access = Access::new(ObjectKind::Channel, Rights::READ.union(Rights::WRITE));
 
@@ -246,7 +246,7 @@ fn request_round(
     } else {
         None
     };
-    let label = sender_label(round.arena, caller)?;
+    let label = round.identity.label;
     let mut payload = Payload::allocate(request.len())?;
     request.read_part(&present, (0, payload.as_mut_slice()));
     let Some((prefix, _)) = payload.as_mut_slice().split_first_chunk_mut::<2>() else {
@@ -284,7 +284,7 @@ fn request_round(
     let Some(entries) = here.calls_mut() else {
         panic!("validated call table disappeared");
     };
-    let thread = scheduler::current_thread();
+    let thread = round.identity.thread;
     call.id = entries.register(thread);
     *prefix = call.id.to_le_bytes();
 
