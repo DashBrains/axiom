@@ -56,10 +56,13 @@ per unit of ownership.
 ## Reserve and retention
 
 The last 1,024 unpromised frames stay outside heap growth and object promises.
-Of these, ordinary page-table work can use 764. The last 260 cover the full
-256-page DMA window and up to three parents, rounded up by one frame. The
-kernel prepares the DMA parents at boot. One address space uses at most 515
-tables. The previous system-wide object-frame cap is removed.
+Of these, ordinary page-table work can use 764, covering a full native
+address space (515 tables) above the emergency reserve. The last 260 cover the
+full 256-page DMA window and up to three parents, rounded up by one frame. The
+kernel prepares the DMA parents at boot. Wide address spaces have no fixed
+515-table cap; grantable frames and the job ledger limit them, and promised
+table frames are excluded from `available()` before range-table heap growth
+runs. The previous system-wide object-frame cap is removed.
 
 The kernel prepays the frame-return bitmap at boot (at most 256 KiB) and the
 run records (16 bytes per record of allocated capacity). Those heap blocks

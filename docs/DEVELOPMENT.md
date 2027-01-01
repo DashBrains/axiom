@@ -359,8 +359,8 @@ port closure between the two holds of `process_create`, server chains,
 `OUTLIVE_HANDLES`, legacy `wait` reason 5, and a version 1.0 caller.
 `tickets-negative` checks permission inheritance and port refusals, empty
 handle tables and refusal order for `process_install`, `fault_bind`,
-`thread_start`, and `fault_answer`, wide foreign address limits and the
-515-table budget, and the trap matrix across `syscall`, `int 0x80`, `sysenter`,
+`thread_start`, and `fault_answer`, wide foreign address limits and a
+refusal without frames for page tables, and the trap matrix across `syscall`, `int 0x80`, `sysenter`,
 `int3`, `int1`, another `int`, and a far call in both foreign and native
 processes with `TF`, `NT`, `AC`, and `DF` set in ring 3, after `mov ss`, and
 from the last mapped bytes (including `syscall` forwarding with detail 0 for
@@ -405,9 +405,9 @@ guest instructions for `int 0x80` and 14,913 for `syscall`.
 ### Wide address-space checks
 
 Run `tools/test-serial.sh mem-negative delegate-end smp-unmap` to check
-bounds, the 515-table limit, and teardown. The wide fixture prepares tables
-in all 128 usable top-level entries and tries to exceed the budget through
-both map and protect. It checks mappings, frames, tables, objects, heap
+bounds, page-table builds and refusals, and teardown. The wide fixture prepares tables
+in all 128 usable top-level entries, and tries to map and protect with too
+few free frames for the tables. It checks mappings, frames, tables, objects, heap
 allocations, handles, and references on refusal. The delegated fixture
 starts a thread with high code, stack, and buffers. The root-in-use panic
 checks use native roots. Sparse teardown uses the same root check and
@@ -418,9 +418,9 @@ The figures below were measured with the original wide fixture in QEMU
 one or two pages at a time. Its unmap still examined up to 511 slots past
 the end of a mapping. The current fixture checks that each removal group
 stops at the end of contiguous pages with entries to change. A map or
-protect can still prepare up to 514 tables in one hold. See
-[ADR 0062](adr/0062-several-cpus.md#the-longest-holds) for those measurements.
-A preflight that would exceed the quota examines at most 515 parent entries.
+protect looks at no more than 1,024 parent entries and builds no more than 32
+tables in one hold. The figures of this table are older than that change. See
+[ADR 0062](adr/0062-several-cpus.md#the-longest-holds) for other holds.
 
 | Operation | Fixture's longest release hold, guest instructions | Release stack bytes | Debug stack bytes without debug info | Debug stack bytes with debug info |
 | --- | ---: | ---: | ---: | ---: |

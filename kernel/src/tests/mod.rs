@@ -398,6 +398,7 @@ use crate::console::println;
 pub(crate) struct Counts {
     frames_in_use: u64,
     promised_frames: u64,
+    table_promised_frames: u64,
     object_frames: u64,
     user_pages: u64,
     address_spaces: usize,
@@ -448,6 +449,7 @@ pub(crate) fn counts() -> Counts {
     Counts {
         frames_in_use: memory.frames_in_use,
         promised_frames: memory.promised_frames,
+        table_promised_frames: memory.table_promised_frames,
         object_frames: memory.object_frames,
         user_pages: memory.user_pages,
         address_spaces: memory.address_spaces,

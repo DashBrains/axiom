@@ -66,8 +66,8 @@ reference count. An address space records which object each of its ranges shows,
 and each mapping keeps its object alive. Its immutable limits bound user
 addresses, including syscall buffers and thread entry. Native processes use
 the 1 GiB window. On x86-64, foreign processes and wide test spaces use the
-range from `0x10000` to the last page below 2^46, exclusive. The root and private descendants
-count toward a 515-table limit per space. The loader validates static ELF segment
+range from `0x10000` to the last page below 2^46, exclusive. The root and private descendants are bounded by grantable frames and job charge,
+with exact preflight and bounded build and teardown holds. The loader validates static ELF segment
 ranges and permissions, maps each segment and the stack as objects of their own,
 and reserves a guard page below the stack. It rejects writable executable
 segments. A note in the program file
@@ -282,7 +282,7 @@ mutex, and callers check their predicate again after every return.
 
 | Property | Value |
 | --- | --- |
-| Memory | One reservation for each thread, which takes two of the 256 ranges: a guard page without memory, a stack of 64 KiB, the block of its thread-local variables, and 64 bytes at its thread pointer. One memory object backs all of it but the guard page. |
+| Memory | One reservation for each thread, which takes two of the 1,024 ranges: a guard page without memory, a stack of 64 KiB, the block of its thread-local variables, and 64 bytes at its thread pointer. One memory object backs all of it but the guard page. |
 | Return | After the thread stops, `join` takes its result and unmaps its range if its closure returned and the worker released its reference to the result. |
 | Without a join | A dropped handle detaches the thread. The thread keeps its handle slot until a later spawn, join, or handle drop finds it stopped. The last reference owner destroys its unused result in place. A stack stays mapped if cleanup never runs or the worker exits before releasing its result. |
 | Failure | A start fails with `OutOfMemory` without a free thread, handle slot, object, range, or address. The closure is dropped, and nothing of the thread stays. If only the heap has no memory for the closure or its value, the program ends as for every other allocation. |

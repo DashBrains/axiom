@@ -22,8 +22,8 @@ const _: () = assert!(abi::user::PAGE_SIZE == FRAME_SIZE);
 const _: () = assert!(virtio_core::PAGE_SIZE == FRAME_BYTES);
 const _: () = assert!(elf_check::PAGE_SIZE == FRAME_SIZE);
 
-/// Frames kept out of object promises and heap growth. One address space
-/// needs at most 515 page tables, in addition to the device reserve.
+/// Frames kept out of object promises and heap growth. Covers a full native
+/// address space (515 tables) in addition to the device reserve.
 pub(crate) const FRAME_RESERVE: u64 = 1024;
 /// The full DMA window and its three possible parent tables, rounded up.
 /// Other kernel work that must make progress has its backing from boot.
@@ -101,8 +101,10 @@ pub(crate) struct FrameAllocator {
     free_count: u64,
     /// No word of `free_map` before this one has a bit set.
     first_free: usize,
-    /// Frames promised and not yet taken.
+    /// Frames promised to memory objects and not yet taken.
     promised: u64,
+    /// Frames promised to page-table builds and not yet taken.
+    table_promised: u64,
     /// Frames that memory objects hold or were promised.
     object_frames: u64,
 }
@@ -141,6 +143,7 @@ impl FrameAllocator {
             free_count: 0,
             first_free: 0,
             promised: 0,
+            table_promised: 0,
             object_frames: 0,
         }
     }
@@ -207,9 +210,42 @@ impl FrameAllocator {
         self.object_frames = self.object_frames.saturating_sub(count);
     }
 
-    /// Frames promised and not yet taken.
+    /// Promises `count` frames for page tables, leaving the emergency reserve intact.
+    pub(crate) fn promise_tables(&mut self, count: u64) -> bool {
+        if count > self.grantable() {
+            return false;
+        }
+
+        self.table_promised += count;
+        true
+    }
+
+    /// Takes one of the frames promised for page tables.
+    pub(crate) fn take_table_promised(&mut self) -> Option<Frame> {
+        let promised = self.table_promised.checked_sub(1)?;
+        let frame = self.take()?;
+
+        self.table_promised = promised;
+        Some(frame)
+    }
+
+    /// Releases `count` unused promised page-table frames.
+    pub(crate) fn cancel_table_promise(&mut self, count: u64) {
+        assert!(
+            count <= self.table_promised,
+            "table promise cancellation exceeds promised frames"
+        );
+        self.table_promised -= count;
+    }
+
+    /// Frames promised to memory objects and not yet taken.
     pub(crate) fn promised_frames(&self) -> u64 {
         self.promised
+    }
+
+    /// Frames promised to page-table builds and not yet taken.
+    pub(crate) fn table_promised_frames(&self) -> u64 {
+        self.table_promised
     }
 
     /// Frames that memory objects hold or were promised.
@@ -219,7 +255,7 @@ impl FrameAllocator {
 
     /// Frames that are neither handed out nor promised.
     pub(crate) fn available(&self) -> u64 {
-        (self.free_count + self.fresh).saturating_sub(self.promised)
+        (self.free_count + self.fresh).saturating_sub(self.promised + self.table_promised)
     }
 
     /// Unpromised frames available to ordinary kernel work.
@@ -473,4 +509,16 @@ pub(crate) fn test_overlapping_regions() {
     // SAFETY: this is a separate made-up map; no test accesses any of its frames.
     let mut frames = unsafe { FrameAllocator::new(large) };
     assert!(frames.promise(OLD_LIMIT + 1));
+
+    let grantable = frames.grantable();
+    assert!(!frames.promise_tables(grantable + 1));
+    assert!(frames.promise_tables(4));
+    assert_eq!(frames.table_promised_frames(), 4);
+    assert_eq!(frames.grantable(), grantable - 4);
+    assert!(frames.take_table_promised().is_some());
+    assert_eq!(frames.table_promised_frames(), 3);
+    assert_eq!(frames.grantable(), grantable - 4);
+    frames.cancel_table_promise(3);
+    assert_eq!(frames.table_promised_frames(), 0);
+    assert_eq!(frames.grantable(), grantable - 1);
 }
