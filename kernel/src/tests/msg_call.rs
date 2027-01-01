@@ -1505,27 +1505,25 @@ fn caller_still_reads(c: &mut Checks) {
     objects::with_objects(|arena, _| {
         // Simulate the post-replacement state in one hold. There is no
         // public handle_replace yet. The table keeps the endpoint reference.
-        let p = arena
-            .get_mut(id)
-            .expect("caller")
-            .as_process_mut()
-            .expect("process");
-        let end = p
-            .lock_handles()
-            .handles
-            .close(left)
-            .expect("take the caller's handle");
-        let source = p
-            .lock_handles()
-            .handles
-            .insert(
+        let thread = only_thread(arena, id);
+        process::with_handle_state(arena, id, |arena, state| {
+            let (_, _, end) = state.handles.resolve(left)?;
+            let endpoint = ipc::endpoint(arena, end).expect("caller endpoint");
+            let peer = endpoint.peer();
+            let owner = endpoint.pair_owner().expect("native end");
+            let mut pair = owner.lock();
+            state.handles.close(left)?;
+            let source = state.handles.insert(
                 handle_table::Access::new(abi::ObjectKind::Channel, READ),
                 end,
-            )
-            .expect("keep caller's reader");
-        let thread = only_thread(arena, id);
-        assert!(ipc::remove_rights(arena, (end, WRITE), None).is_none());
-        calls::get_mut(arena, thread).handle = source;
+            )?;
+            assert!(pair.lose_rights((end, peer), (WRITE, None)).is_none());
+            calls::replace_test_handle(arena, (thread, source), &pair);
+            drop(pair);
+            ipc::tell_loss(arena, end, WRITE);
+            Ok::<_, AxiomError>(())
+        })
+        .expect("keep the caller's reader");
     });
     wake(&a);
     scheduler::kernel_yield();

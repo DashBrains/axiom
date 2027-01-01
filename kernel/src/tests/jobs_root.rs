@@ -328,7 +328,7 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
             arena
                 .retain(parent)
                 .expect("a writer reference keeps the parent alive");
-            ipc::add_copy(arena, parent, Rights::WRITE);
+            ipc::add_copy(arena, (parent, Rights::WRITE), ipc::ReferencePlace::Table);
             let writer = handles
                 .insert(Access::new(ObjectKind::Channel, Rights::WRITE), parent)
                 .expect("a writer beside the reader");

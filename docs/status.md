@@ -1,5 +1,28 @@
 # Axiom status
 
+## M44 object locks, step 6c. Global native IPC effects
+
+Complete. Global native send, receive, and call hold Process, Space, and
+Pair through their final checks, copy, and commit. Close and transfer
+use the endpoint's Pair when revoking calls, withdrawing rights, and
+detaching queue storage. The global path releases Pair and Space before
+waking peers. The waiter ownership change is unstarted.
+
+With `AXIOM_NET_PORT=50331 CARGO_INCREMENTAL=0`, `/bin/bash tools/test-serial.sh`
+passed `msg msg-negative msg-call ipc smp smp-ipc smp-holds stop threads
+delegate-end tickets-stop waitset limits jobs-root linux-applets services
+delegate-spawn exceptions mem-objects` in 29 boots with default debug
+info and 29 boots with `--release`. The four-CPU run passed both races
+against close and process withdrawal. Four deliberate guard releases
+triggered the matching test assertions. `/bin/bash tools/ci.sh checks`
+passed.
+
+The one-vCPU QEMU TCG release trace counted 20,122 instructions per
+32-byte echo, down from 20,805 on the joined base. The longest measured
+Pair hold was 28,996 instructions in the synthetic 64 KiB probe. The
+default-debug echo left 2,656 bytes of kernel stack. The handle-growth
+call chain estimate left 1,736 bytes, or 1,064 with the timer allowance.
+
 ## M44 kernel stack room check
 
 Complete. Test kernels (`qemu-test`) now fill user-thread kernel stacks,

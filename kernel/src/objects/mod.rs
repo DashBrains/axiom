@@ -1146,7 +1146,7 @@ pub(crate) fn delegate_resolved(
         return Err(arena_error(error));
     }
 
-    ipc::add_copy(arena, object, access.rights);
+    ipc::add_copy(arena, (object, access.rights), ipc::ReferencePlace::Table);
     Ok(handle)
 }
 
@@ -1194,6 +1194,12 @@ pub(crate) fn drop_reference(arena: &mut ObjectArena, id: ObjectId) {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum TakeHandle {
+    Close,
+    Transfer { rights: Rights, queued: bool },
+}
+
 /// Takes a handle out of the table of the process `owner`, or of the kernel if
 /// there is none, and with it the entries of wait sets that name it (W2). The
 /// caller gets the reference. Every handle that a call or a teardown takes out
@@ -1205,17 +1211,75 @@ pub(crate) fn drop_reference(arena: &mut ObjectArena, id: ObjectId) {
 pub(crate) fn take_handle(
     arena: &mut ObjectArena,
     handles: &mut ProcessHandles,
-    (handle, owner): (Handle, Option<(ObjectId, &ProcessLocal)>),
-) -> Result<HandleRef, AxiomError> {
+    (handle, owner, action): (Handle, Option<(ObjectId, &ProcessLocal)>, TakeHandle),
+) -> Result<(HandleRef, Option<DetachedQueue>, Rights), AxiomError> {
     let (kind, rights, id) = handles.resolve(handle)?;
+    let channel = ipc::endpoint(arena, id)
+        .and_then(|end| end.pair_owner().ok().map(|pair| (pair, end.peer())));
+    let mut pair = channel.as_ref().map(|(owner, peer)| (owner.lock(), *peer));
+    #[cfg(feature = "test-smp-ipc")]
+    let ticket = pair.as_ref().map(|(pair, _)| pair.ticket());
     handles.close(handle)?;
     if let Some((owner, local)) = owner {
-        if kind == ObjectKind::Channel && rights.contains(Rights::READ) {
-            ipc::calls::revoke(arena, local, handle);
+        if kind == ObjectKind::Channel
+            && rights.contains(Rights::READ)
+            && let Some((pair, _)) = &pair
+        {
+            ipc::calls::revoke(arena, pair, (local, handle));
         }
         wait_set::forget(arena, owner, (handle, id));
     }
-    Ok(HandleRef::new(id, rights))
+    let Some((mut pair, peer)) = pair.take() else {
+        return Ok((HandleRef::new(id, rights), None, Rights::NONE));
+    };
+    let lost = match action {
+        TakeHandle::Close => {
+            if arena.references(id) == Ok(1) {
+                pair.here_mut().closed = true;
+            }
+            rights
+        }
+        TakeHandle::Transfer {
+            rights: kept,
+            queued,
+        } => {
+            if queued {
+                pair.here_mut().enter_queue();
+            }
+            rights.difference(kept)
+        }
+    };
+    let queue = pair.lose_rights((id, peer), (lost, None));
+    let lost = if pair.here().writers == 0 {
+        lost
+    } else {
+        lost.difference(Rights::WRITE)
+    };
+    #[cfg(feature = "test-smp-ipc")]
+    if let Some(ticket) = ticket {
+        pair.check_commit(ticket);
+    }
+    drop(pair);
+    if matches!(action, TakeHandle::Close) {
+        ipc::tell_loss(arena, id, lost);
+    }
+    Ok((HandleRef::bare(id), queue, lost))
+}
+
+pub(crate) fn release_taken(
+    arena: &mut ObjectArena,
+    (reference, queue, _): (HandleRef, Option<DetachedQueue>, Rights),
+    dropper: Option<ObjectId>,
+) -> Released {
+    let mut released = release_in(arena, reference, dropper);
+    if queue.is_some() {
+        assert!(
+            released.queue.is_none(),
+            "the native close already detached its queue"
+        );
+        released.queue = queue;
+    }
+    released
 }
 
 /// Closes an entry in the kernel table and withdraws its rights in this hold.
@@ -1228,8 +1292,8 @@ pub(crate) fn close_handle(
     handles: &mut ProcessHandles,
     handle: Handle,
 ) -> Result<Released, AxiomError> {
-    let reference = take_handle(arena, handles, (handle, None))?;
-    Ok(release_in(arena, reference, None))
+    let reference = take_handle(arena, handles, (handle, None, TakeHandle::Close))?;
+    Ok(release_taken(arena, reference, None))
 }
 
 #[cfg(feature = "qemu-test")]
@@ -1242,10 +1306,10 @@ pub(crate) fn close_process_handle(
         take_handle(
             arena,
             &mut state.handles,
-            (handle, Some((owner, &state.local))),
+            (handle, Some((owner, &state.local)), TakeHandle::Close),
         )
     })?;
-    Ok(release_in(arena, reference, Some(owner)))
+    Ok(release_taken(arena, reference, Some(owner)))
 }
 
 /// Closes a handle in the kernel's table. If it was the last handle to a
@@ -1353,10 +1417,6 @@ fn release_reference(
         ReleaseOrigin::Teardown(process) => (Some(process), Some(process)),
     };
 
-    if is_queued && let Some(endpoint) = ipc::endpoint_mut(arena, id) {
-        endpoint.leave_queue();
-    }
-
     if arena
         .get(id)
         .is_ok_and(|object| object.as_process().is_ok())
@@ -1382,7 +1442,19 @@ fn release_reference(
     device::close_if_last_handle(arena, id);
     process::stop_if_last_handle(arena, id);
     fault_port::withdraw_receiver(arena, id, rights);
-    let queue = ipc::remove_rights(arena, (id, rights), completion);
+    let queue = ipc::remove_rights(
+        arena,
+        (
+            id,
+            rights,
+            if is_queued {
+                ipc::ReferencePlace::Queue
+            } else {
+                ipc::ReferencePlace::Table
+            },
+        ),
+        completion,
+    );
     release_object(arena, id, queue)
 }
 

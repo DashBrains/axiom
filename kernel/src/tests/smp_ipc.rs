@@ -29,6 +29,8 @@ use crate::{console, objects, process};
 
 mod multi;
 
+pub(crate) use multi::{pair_commit, peer_before_objects};
+
 static MULTI: AtomicBool = AtomicBool::new(false);
 static FORBID_LOCKS: AtomicBool = AtomicBool::new(false);
 static INJECT_ON_POLLED_WALK: AtomicBool = AtomicBool::new(false);

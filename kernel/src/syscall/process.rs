@@ -308,7 +308,7 @@ pub(super) fn install(
     check_distinct(requests)?;
 
     let output = UserBuffer::<Write>::new(output, (count * size_of::<u64>()) as u64)?;
-    let mut effects = SendEffects::new();
+    let mut effects = SendEffects::EMPTY;
     complete(caller, |round| {
         install_round(round, (caller, target, &output), (requests, &mut effects))
     })?;
@@ -323,34 +323,42 @@ fn install_round(
     (requests, effects): (&[Request], &mut SendEffects),
 ) -> Result<(), Stop> {
     let target = round.handles.get(target, INSTALL)?;
+    let mut transfers = Transfers::empty();
     {
-        let output = round.memory.check(round.arena, output)?;
+        // Look up the owner for lock ordering. Report target errors after the output and sources.
+        let control = round
+            .arena
+            .get(target)
+            .ok()
+            .and_then(|object| object.as_process().ok())
+            .filter(|_| target != caller)
+            .map(|process| alloc::sync::Arc::clone(&process.control));
+        let mut child = control.as_ref().map(|control| control.lock());
+        let space = round.memory.lock_space(round.arena)?;
+        let output = space.check(output)?;
         round.memory.settled()?;
-        let mut transfers = Transfers::empty();
         resolve_transfer_sources(round, None, (requests, &mut transfers))?;
 
-        let child = round.arena.get(target).map_err(arena_error)?.as_process()?;
-        if child.is_foreign {
+        let process = round.arena.get(target).map_err(arena_error)?.as_process()?;
+        if process.is_foreign {
             return Err(AxiomError::Unsupported.into());
         }
-        match child.state {
+        match process.state {
             ProcessState::Ready => {}
             ProcessState::Running => return Err(AxiomError::Busy.into()),
             ProcessState::Finished(_) | ProcessState::Killed => {
                 return Err(AxiomError::NotFound.into());
             }
         }
-        if target == caller {
+        let Some(child) = child.as_deref_mut() else {
             return Err(AxiomError::Busy.into());
-        }
-        let control = alloc::sync::Arc::clone(&child.control);
-        let mut child = control.lock();
+        };
         child.admit()?;
         let needs_growth = child.handles.free_slots() < requests.len();
         if needs_growth {
             child.handles.check_room(requests.len())?;
         }
-        let present = round.memory.ready()?;
+        let copy = space.copy_space(&round.memory.ready()?);
         if needs_growth {
             child.handles.ensure(round.arena, requests.len())?;
         }
@@ -360,7 +368,7 @@ fn install_round(
         move_or_copy(
             (round.arena, round.handles, (caller, round.local)),
             requests,
-            (&transfers, effects),
+            (&transfers, effects, false),
         );
         let Ok(installed) = insert_received::<MESSAGE_HANDLES>(&mut child.handles, carried) else {
             panic!("the install target lost its checked handle slots");
@@ -369,9 +377,9 @@ fn install_round(
         let Some(encoded) = encoded.as_flattened().get(..output.len()) else {
             panic!("the install output exceeds its validated count");
         };
-        output.write_validated(&present, encoded);
+        output.write_part_in(&copy, (0, encoded));
     }
-    wake_moves(round, caller, requests);
+    wake_moves(round, caller, (requests, &transfers, effects));
     Ok(())
 }
 
