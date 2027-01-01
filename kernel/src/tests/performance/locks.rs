@@ -11,11 +11,16 @@ use crate::synchronization::LockName;
 const TRACE_LIMIT: usize = 32;
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
-static SWITCH: Profile = Profile::new("switch");
-static MESSAGE: Profile = Profile::new("message-round-trip");
-static MIXED_ONE: Profile = Profile::new("mixed-1");
-static MIXED_FOUR: Profile = Profile::new("mixed-4");
-const PROFILES: [&Profile; 4] = [&MESSAGE, &SWITCH, &MIXED_ONE, &MIXED_FOUR];
+macro_rules! profiles {
+    ($($name:literal),+ $(,)?) => {
+        static PROFILES: [Profile; [$($name),+].len()] = [$(Profile {
+            name: $name,
+            cpus: PerCpu::new([const { Row::new() }; MAX_CPUS]),
+        }),+];
+    };
+}
+
+profiles!("message-round-trip", "switch", "mixed-1", "mixed-4");
 
 struct Profile {
     name: &'static str,
@@ -48,15 +53,6 @@ struct Trace {
     start: AtomicU64,
     acquire: AtomicU64,
     release: AtomicU64,
-}
-
-impl Profile {
-    const fn new(name: &'static str) -> Self {
-        Self {
-            name,
-            cpus: PerCpu::new([const { Row::new() }; MAX_CPUS]),
-        }
-    }
 }
 
 impl Row {
@@ -100,7 +96,7 @@ impl Stats {
 }
 
 fn active() -> Option<&'static Profile> {
-    PROFILES.get(ACTIVE.load(Relaxed).wrapping_sub(1)).copied()
+    PROFILES.get(ACTIVE.load(Relaxed).wrapping_sub(1))
 }
 
 pub(super) fn begin(id: usize) {
@@ -219,7 +215,7 @@ pub(crate) fn confirmation_answer(cpu: CpuIndex) {
 pub(super) fn report(cpus: usize) {
     assert!(active().is_none());
     println!("AXIOM_LOCKS 1 TSC ticks, release stamped after unlock");
-    for profile in PROFILES {
+    for profile in &PROFILES {
         for cpu in CpuIndex::all().take(cpus) {
             let row = profile.cpus.get(cpu);
             let name = profile.name;
