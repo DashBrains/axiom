@@ -381,7 +381,7 @@ case_seconds() {
     case "$name" in
         cpu-start) echo 96 ;;
         smp-lock) echo 78 ;;
-        exceptions) echo 60 ;;
+        exceptions | linux-batch) echo 60 ;;
         smp-unmap) echo 51 ;;
         fat-write) echo 45 ;;
         limits) echo 39 ;;

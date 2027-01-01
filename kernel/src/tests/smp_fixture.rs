@@ -45,6 +45,7 @@ pub(super) fn cpu(index: usize) -> CpuIndex {
 /// Waits on the boot thread while other CPUs run. The host bounds the test
 /// even when all guest clocks are stopped.
 #[cfg(any(
+    feature = "test-delegate-smp",
     feature = "test-smp",
     feature = "test-smp-files",
     feature = "test-smp-ipc",
