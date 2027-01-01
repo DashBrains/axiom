@@ -125,8 +125,9 @@ counts across warm-up, samples and the final exchange. Axiom reads
 switch-ins. Linux reads voluntary plus involuntary switches out with
 `getrusage(RUSAGE_THREAD)` while the calling thread runs. Each role
 needs at least one switch per exchange. The responder uses RDPID for
-its in-sample CPU check when available. Both guests verify each
-thread's CPU before and after the work and A checks both sample tags.
+its in-sample CPU check when available. Without RDPID, only the checks
+of each thread's CPU before and after the work cover the responder. Both
+guests make them, and A checks both sample tags.
 
 The futex wake smoke probe runs on CPU 0 in both topologies. The one-CPU
 workload has the budget in the table. Each successful sample keeps the
@@ -134,7 +135,11 @@ program-visible time through the waker's return. Linux can schedule
 the waiter before that return. On both guests the waiter records a
 TSC marker after its wait returns. The waker compares it with the end
 stamp after the acknowledgement and tags the sample when the marker
-precedes that stamp. The host reports a count and median for each tag,
+precedes that stamp. The marker is one RDTSCP. It falls inside the
+interval only in the tagged samples, so it adds its own time to them.
+A waiter that the kernel resumed but that was interrupted before its
+marker counts as not run. The untagged samples are the cost of a wake
+alone. The host reports a count and median for each tag,
 and uses the combined median for the budget. Attempt and acknowledgement
 counts include warm-up and the untimed final generation. Both guests
 finish and report their data when the zero-wake rate exceeds 1%. The

@@ -150,10 +150,11 @@ class WorkloadFormatTest(unittest.TestCase):
 
     def test_bad_clock_records_counters_and_boundaries(self):
         cases = (Case("wake", (Series("wake", 0, 1),), (("zero", 0),)),)
-        rows = ("1 boot linux 1", "clock 1 1 0", "stamp before 0 10 0", "stamp before 1 20 0",
+        rows = (f"{VERSION} boot linux 1", "clock 1 1 0", "stamp before 0 10 0", "stamp before 1 20 0",
                 "case wake", "case-end wake", "series wake 0 1", "sample 0 12", "count zero 0 0",
                 "stamp after 0 30 0", "stamp after 1 40 0", "end")
         valid = "".join(f"AXIOM_PERF {row}\n" for row in rows).encode()
+        parse(valid, "linux", 1, cases, clock=True)
         for old, wrong in (
             (b"clock 1 1 0", b"clock 1 2 0"),
             (b"stamp before 1 20 0", b"stamp before 0 20 0"),
@@ -164,8 +165,10 @@ class WorkloadFormatTest(unittest.TestCase):
             (b"count zero 0 0", b"count zero 0 -1"),
             (b"count zero 0 0", b"count zero 0 0\nAXIOM_PERF count zero 0 0"),
         ):
-            with self.subTest(wrong=wrong), self.assertRaises(ProtocolError):
-                parse(valid.replace(old, wrong), "linux", 1, cases, clock=True)
+            with self.subTest(wrong=wrong):
+                self.assertIn(old, valid)
+                with self.assertRaises(ProtocolError):
+                    parse(valid.replace(old, wrong), "linux", 1, cases, clock=True)
 
 
 class StatisticsTest(unittest.TestCase):
