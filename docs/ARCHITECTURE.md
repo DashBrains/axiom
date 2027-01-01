@@ -44,6 +44,11 @@ The ledger follows backing through preparation and reclamation. Existing
 admission checks still govern allocation. [ADR 0067](adr/0067-root-job-accounting.md)
 describes the ownership and the frame recount.
 
+On x86-64, the heap starts at 4 MiB. Allocation owners can grow it in 256 KiB
+groups of mapped frames before publishing their work. They share one
+RAM-based cap. Frame promises, heap growth and ordinary page tables leave
+room for kernel work. [Kernel heap backing](adr/0069-kernel-heap-backing.md)
+
 ## Execution and authority
 
 Common kernel code calls the target-selected interface in

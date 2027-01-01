@@ -66,7 +66,7 @@ impl Backing {
 
     fn allocate() -> Result<Box<[Self; 1]>, AxiomError> {
         let mut table = HandleTable::empty();
-        table.grow()?;
+        crate::memory::heap::provision(|| table.grow())?;
         allocate_one(Self {
             table,
             charge: None,
@@ -196,8 +196,7 @@ impl ProcessHandles {
         let staged = arena.stage(bytes + size, || {
             let mut withdrawals = Vec::new();
             if index {
-                withdrawals
-                    .try_reserve_exact(TABLE_LIMIT)
+                crate::memory::heap::provision(|| withdrawals.try_reserve_exact(TABLE_LIMIT))
                     .map_err(|_| AxiomError::OutOfMemory)?;
                 for (access, object) in backing.table.iter() {
                     if tracked(access) {
@@ -213,7 +212,7 @@ impl ProcessHandles {
                     true
                 });
             }
-            backing.table.grow()?;
+            crate::memory::heap::provision(|| backing.table.grow())?;
             Ok::<_, AxiomError>(withdrawals)
         })?;
         let charged = staged.commit(arena);

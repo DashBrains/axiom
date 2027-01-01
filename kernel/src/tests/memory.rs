@@ -18,7 +18,7 @@ use crate::arch::{RegionMap, testing};
 use crate::boot::MemoryRegionKind;
 use crate::console::println;
 use crate::memory::frame::{self, FRAME_SIZE, TRACKED_END};
-use crate::memory::heap::{HEAP_SIZE, HEAP_START};
+use crate::memory::heap::{BOOT_HEAP_BYTES, HEAP_START};
 use crate::memory::{self, FirmwareCopyError, MemoryError, Pages, mmio};
 
 use super::{low_byte, to_usize};
@@ -93,18 +93,18 @@ fn heap() {
     // Allocate and free far more than the heap holds, so memory is reused.
     const CHURN_BLOCK: usize = 32 * 1024;
     let mut churned = 0;
-    for round in 0..5 * HEAP_SIZE / CHURN_BLOCK {
+    for round in 0..5 * BOOT_HEAP_BYTES / CHURN_BLOCK {
         let fill = low_byte(round);
         let block = vec![fill; CHURN_BLOCK];
         assert!(block.iter().all(|&byte| byte == fill));
         churned += block.len();
     }
-    assert!(churned > 4 * HEAP_SIZE);
+    assert!(churned > 4 * BOOT_HEAP_BYTES);
     assert_eq!(heap_used(), baseline);
 
     // A fallible allocation larger than the heap reports an error.
     let mut too_big: Vec<u8> = Vec::new();
-    assert!(too_big.try_reserve(2 * HEAP_SIZE).is_err());
+    assert!(too_big.try_reserve(2 * BOOT_HEAP_BYTES).is_err());
 
     println!(
         "test memory: heap ok, {values_checked} values checked, 64 KiB vector spans {spanned_frames} frames, churned {} KiB",
@@ -147,7 +147,7 @@ fn refused_mappings() {
         })
     };
     let first = page(user::WINDOW_START);
-    memory::prepare_user_range(first, |_| Ok::<_, MemoryError>(())).expect("page tables");
+    memory::prepare_user_range(first, |_, _| Ok::<_, MemoryError>(())).expect("page tables");
     map(first).expect("first mapping");
 
     let mapped = frames_in_use();
@@ -159,7 +159,7 @@ fn refused_mappings() {
     );
     let outside = page(user::WINDOW_START - FRAME_SIZE);
     for refused in [
-        memory::prepare_user_range(outside, |_| Ok::<_, MemoryError>(())),
+        memory::prepare_user_range(outside, |_, _| Ok::<_, MemoryError>(())),
         map(outside),
     ] {
         assert_eq!(refused, Err(MemoryError::Map(MapError::InvalidAddress)));
@@ -278,7 +278,7 @@ fn frames() {
     // Frames already owned (the heap) and frames that are never allocatable
     // (kernel code, kernel data, the kernel stack, boot info).
     let mut seen = vec![0u64; to_usize((TRACKED_END / FRAME_SIZE).div_ceil(64))];
-    for page in 0..HEAP_SIZE as u64 / FRAME_SIZE {
+    for page in 0..BOOT_HEAP_BYTES as u64 / FRAME_SIZE {
         let phys = memory::translate(HEAP_START + page * FRAME_SIZE).expect("heap page mapped");
         assert!(
             mark(&mut seen, phys),

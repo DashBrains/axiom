@@ -539,6 +539,20 @@ impl KernelPageTable {
         (virt, entry): (u64, Entry),
         frames: &mut FrameAllocator,
     ) -> Result<(), MapError> {
+        let table = self.prepare_kernel_data(virt, frames)?;
+        self.table(table)
+            .slot(virt, PAGE_SHIFT)
+            .fill(entry)
+            .map_err(|_| MapError::AlreadyMapped)
+    }
+
+    /// Prepares the parent tables for a kernel page without mapping its leaf.
+    pub(crate) fn prepare_kernel_data(
+        &mut self,
+        virt: u64,
+        frames: &mut FrameAllocator,
+    ) -> Result<u64, MapError> {
+        self.check_kernel_page(virt)?;
         const PARENT: PageTableFlags = PageTableFlags::PRESENT.union(PageTableFlags::WRITABLE);
 
         let mut table = self.kernel_root;
@@ -565,10 +579,63 @@ impl KernelPageTable {
                 .ok_or(MapError::UnusableTable)?;
         }
 
-        self.table(table)
-            .slot(virt, PAGE_SHIFT)
-            .fill(entry)
-            .map_err(|_| MapError::AlreadyMapped)
+        Ok(table)
+    }
+
+    /// Installs a run of leaves whose parent tables and frames were acquired
+    /// in advance. The caller owns the entire virtual range exclusively.
+    pub(crate) fn install_kernel_data(
+        &mut self,
+        start: u64,
+        frames: impl IntoIterator<Item = Frame>,
+    ) {
+        let mut virt = start;
+        for frame in frames {
+            let leaf = self
+                .slot(EntryName {
+                    address: UserAddress {
+                        root: self.kernel_root,
+                        virt,
+                    },
+                    shift: PAGE_SHIFT,
+                })
+                .unwrap_or_else(|| panic!("prepared kernel page has no leaf table"));
+            let flags =
+                PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+            let physical = physical_frame(&frame)
+                .unwrap_or_else(|_| panic!("frame allocator returned an invalid address"));
+            fill_checked(leaf, Entry::new(physical, flags));
+            virt += PAGE_SIZE;
+        }
+    }
+
+    /// Counts present leaves in a prepared window aligned to a leaf table.
+    #[cfg(feature = "job-recount")]
+    pub(crate) fn count_kernel_pages(&self, start: u64, bytes: usize) -> usize {
+        const TABLE_BYTES: usize = ENTRIES * FRAME_BYTES;
+        assert!(start.is_multiple_of(TABLE_BYTES as u64));
+        (0..bytes)
+            .step_by(TABLE_BYTES)
+            .map(|offset| {
+                let virt = start + offset as u64;
+                let name = EntryName {
+                    address: UserAddress {
+                        root: self.kernel_root,
+                        virt,
+                    },
+                    shift: PAGE_SHIFT,
+                };
+                let table = self
+                    .table_of(name)
+                    .unwrap_or_else(|| panic!("prepared heap table is missing"));
+                table
+                    .slots()
+                    .iter()
+                    .take((bytes - offset) / FRAME_BYTES)
+                    .filter(|slot| slot.load().flags().contains(PageTableFlags::PRESENT))
+                    .count()
+            })
+            .sum()
     }
 
     /// An entry with `flags` for a new and empty table, which belongs to whoever puts

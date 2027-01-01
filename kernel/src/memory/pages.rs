@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use crate::objects::jobs::{Charge, Reservation, finish_charge};
 use crate::objects::{ObjectArena, with_objects};
 
-use super::frame::{FRAME_BYTES, FRAME_SIZE, MAX_OBJECT_FRAMES};
+use super::frame::{FRAME_BYTES, FRAME_SIZE, TRACKED_END};
 use super::{Frame, MEMORY, MemoryError, to_usize};
 
 /// Pages cleared in one hold of the memory lock.
@@ -38,7 +38,7 @@ impl Pages {
     /// [`MemoryError::OutOfFrames`] if that many cannot be promised, and
     /// [`MemoryError::OutOfHeap`] if there is no room for their list.
     pub(crate) fn promise(count: u64) -> Result<Self, MemoryError> {
-        if count > MAX_OBJECT_FRAMES {
+        if count > TRACKED_END / FRAME_SIZE {
             return Err(MemoryError::OutOfFrames);
         }
         let bytes = to_usize(count)
@@ -72,9 +72,7 @@ impl Pages {
             count,
             charge: reservation.map(PageCharge::Draft),
         };
-        pages
-            .frames
-            .try_reserve_exact(to_usize(count))
+        super::heap::provision(|| pages.frames.try_reserve_exact(to_usize(count)))
             .map_err(|_| MemoryError::OutOfHeap)?;
         Ok(pages)
     }

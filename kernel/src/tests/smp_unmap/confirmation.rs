@@ -30,6 +30,7 @@ const CONFIRM: u8 = 8;
 const HOLD_CONSOLE: u8 = 9;
 const REMOVE_GROUP: u8 = 10;
 const LONG_WRITE: u8 = 11;
+const GROW_HEAP: u8 = 12;
 static WRITE_MIDWAY: AtomicBool = AtomicBool::new(false);
 static TEST_SETTLEMENT: AtomicBool = AtomicBool::new(false);
 static SETTLED_DURING_WRITE: AtomicBool = AtomicBool::new(false);
@@ -92,6 +93,7 @@ const REAL_CLOCK: u64 = u64::MAX;
 static CLOCK: AtomicU64 = AtomicU64::new(REAL_CLOCK);
 static REPEAT_AT: AtomicU64 = AtomicU64::new(0);
 static CONSOLE_HELD: AtomicBool = AtomicBool::new(false);
+static GROW_WHILE_WAITING: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
@@ -166,6 +168,10 @@ pub(crate) fn asked(cpu: CpuIndex, root: u64) {
             );
         } else {
             assert!(memory::user_access(root, FREE).is_none());
+        }
+        if GROW_WHILE_WAITING.swap(false, Ordering::AcqRel) {
+            work(cpu_index(3), GROW_HEAP, 0);
+            assert_eq!(ANSWERED.load(Ordering::Acquire) & held, 0);
         }
         CLOCK.store(999, Ordering::Relaxed);
     }
@@ -316,6 +322,7 @@ pub(crate) fn run_work(cpu: CpuIndex) {
                 core::hint::spin_loop();
             }
         }),
+        GROW_HEAP => memory::grow_heap().expect("growth before the unmap is confirmed"),
         _ => panic!("no confirmation test command {command}"),
     }
     work.done.store(true, Ordering::Release);
@@ -559,15 +566,20 @@ pub(super) fn run() {
     work(second, LOAD, b.space.root);
     clear_observations();
     let before = frames();
+    let heap = memory::stats().expect("memory stats").heap_size;
     post(second, HOLD_CONSOLE, 0);
     wait_until(|| CONSOLE_HELD.load(Ordering::Acquire));
     arm_delay(a.space, first, Removal::Unmap);
+    GROW_WHILE_WAITING.store(true, Ordering::Release);
     a.space.unmap(FREE);
     CLOCK.store(REAL_CLOCK, Ordering::Relaxed);
     observed(bit(first), 1);
     assert_eq!(EXPECT_REPORTS.load(Ordering::Relaxed), 2);
     console::println!("smp-unmap: diagnostic ticks and busy console passed");
-    assert_eq!(frames() + 1, before);
+    let added = memory::stats().expect("memory stats").heap_size - heap;
+    assert_eq!(added, 256 * 1024);
+    assert_eq!(frames() + 1, before + added as u64 / PAGE);
+    console::println!("smp-unmap: heap grew while the revoked page awaited confirmation");
     work(first, UNMASK_TIMER, 0);
 
     console::println!("smp-unmap: confirming a sparse pass on a timer tick");

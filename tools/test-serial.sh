@@ -1720,6 +1720,7 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^Axiom: CPUs: 8 entries, 8 up, 0 skipped$' 1
             expect_lines '^smp-unmap: diagnostic ticks and busy console passed$' 1
+            expect_lines '^smp-unmap: heap grew while the revoked page awaited confirmation$' 1
             expect_lines '^smp-unmap: local translation after migration passed$' 1
             expect_lines '^smp-unmap: reaper finished beside the writer$' 1
             expect_lines '^smp-unmap: shell wrote after the process settled$' 1
@@ -2204,6 +2205,13 @@ check_case() {
             expect_lines 'KERNEL PANIC' 0
             if [[ "$session" == delegate-negative ]]; then
                 expect_lines '^Axiom: fault in process [0-9]+ "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", thread [0-9]+ "child-entry" at .*: MemoryAccess$' 1
+            fi
+            if [[ "$session" == limits ]]; then
+                expect_lines '^limits: heap_partial_growth_rollback and heap_growth_keeps_emergency_reserve passed$' 1
+                expect_lines '^limits: heap cap, saturated process exit, and reuse passed$' 1
+                if ((qemu_cpus >= 4)); then
+                    expect_lines '^limits: four CPUs grew the heap together$' 1
+                fi
             fi
             if [[ "$session" == stop || "$session" == waitset ]]; then
                 expect_peer_lines 'quit' 1

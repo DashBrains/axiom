@@ -385,12 +385,12 @@ fn space_and_job(
 }
 
 fn grow_ranges<'a>(
-    job: &mut Root,
-    charge: &mut Charge,
+    (job, charge): (&mut Root, &mut Charge),
     growth: Growth<'a, ObjectId>,
+    provision: &mut dyn FnMut() -> bool,
 ) -> Result<Grown<'a>, Refusal> {
     let reservation = job.reserve(growth.bytes());
-    match growth.allocate() {
+    match growth.allocate_with(provision) {
         Ok(grown) => {
             charge.merge(job.commit(reservation));
             Ok(grown)
@@ -406,13 +406,23 @@ impl AddressSpace {
     fn prepare(
         &mut self,
         (job, span, page): (&mut Root, Span, Option<UserPage>),
-        mark: impl FnOnce(&mut MappingTable<ObjectId>, &mut Root, &mut Charge) -> Result<(), Refusal>,
+        mark: impl FnOnce(
+            &mut MappingTable<ObjectId>,
+            &mut Root,
+            &mut Charge,
+            &mut dyn FnMut() -> bool,
+        ) -> Result<(), Refusal>,
     ) -> Result<(), Refused> {
         let Some(root) = &mut self.root else {
             panic!("a live address space must have page tables");
         };
         if page.is_none() {
-            return Ok(mark(&mut self.mappings, job, &mut root.charge)?);
+            return Ok(mark(
+                &mut self.mappings,
+                job,
+                &mut root.charge,
+                &mut grow_heap,
+            )?);
         }
 
         let range = UserRange {
@@ -420,11 +430,11 @@ impl AddressSpace {
             span,
         };
         let mut reservation = None;
-        let result = memory::prepare_user_range(range, |needed| {
+        let result = memory::prepare_user_range(range, |needed, provision| {
             if needed != 0 {
                 reservation = Some(job.reserve(to_usize(needed) * FRAME_BYTES));
             }
-            mark(&mut self.mappings, job, &mut root.charge).map_err(Refused::from)
+            mark(&mut self.mappings, job, &mut root.charge, provision).map_err(Refused::from)
         });
         if let Some(reserved) = reservation {
             if result.is_ok() {
@@ -448,14 +458,19 @@ impl AddressSpace {
     }
 }
 
+fn grow_heap() -> bool {
+    memory::grow_heap().is_ok()
+}
+
 #[cfg(any(feature = "test-mem-negative", feature = "test-tickets-negative"))]
 pub(crate) fn prepare_test_tables(space: ObjectId, span: Span) -> Result<(), AxiomError> {
     with_objects(|arena, _| {
         let (target, job) = space_and_job(arena, space)?;
         target
-            .prepare((job, span, UserPage::new(Permissions::READ)), |_, _, _| {
-                Ok(())
-            })
+            .prepare(
+                (job, span, UserPage::new(Permissions::READ)),
+                |_, _, _, _| Ok(()),
+            )
             .map_err(Refused::into_error)
     })
 }
@@ -515,9 +530,9 @@ pub(crate) fn begin_map(
         usage: Usage::Mapped(mapping),
     };
     let (target, job) = space_and_job(arena, space)?;
-    let prepared = target.prepare((job, span, page), |mappings, job, charge| {
+    let prepared = target.prepare((job, span, page), |mappings, job, charge, provision| {
         mappings.begin_map_with((region, placement), |growth| {
-            grow_ranges(job, charge, growth)
+            grow_ranges((job, charge), growth, provision)
         })
     });
     if let Err(error) = prepared {
@@ -552,7 +567,9 @@ pub(crate) fn reserve(
     let (space, job) = space_and_job(arena, space)?;
     let span = place(space, target, length)?;
     space.grow(job, |mappings, job, charge| {
-        mappings.reserve_with(span, |growth| grow_ranges(job, charge, growth))
+        mappings.reserve_with(span, |growth| {
+            grow_ranges((job, charge), growth, &mut grow_heap)
+        })
     })?;
     Ok(span)
 }
@@ -570,7 +587,9 @@ pub(crate) fn begin_unmap(
 ) -> Result<Change, Refused> {
     let (target, job) = space_and_job(arena, space)?;
     let split = target.grow(job, |mappings, job, charge| {
-        mappings.check_unmap_with(span, |growth| grow_ranges(job, charge, growth))
+        mappings.check_unmap_with(span, |growth| {
+            grow_ranges((job, charge), growth, &mut grow_heap)
+        })
     })?;
     retain_split(arena, split);
 
@@ -605,9 +624,9 @@ pub(crate) fn begin_protect(
     let split = target.mappings.validate_protect(span, permissions)?;
     target.prepare(
         (job, span, UserPage::new(permissions)),
-        |mappings, job, charge| {
+        |mappings, job, charge, provision| {
             mappings.begin_protect_with((span, permissions), |growth| {
-                grow_ranges(job, charge, growth)
+                grow_ranges((job, charge), growth, provision)
             })
         },
     )?;

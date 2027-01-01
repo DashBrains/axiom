@@ -853,7 +853,7 @@ fn run_selected_case(acpi_root: Option<u64>) {
     crate::console::shell::run();
     #[cfg(feature = "test-heap-oom")]
     {
-        let too_big = alloc::vec![0u8; crate::memory::heap::HEAP_SIZE * 2];
+        let too_big = alloc::vec![0u8; crate::memory::heap::BOOT_HEAP_BYTES * 2];
         core::hint::black_box(&too_big);
     }
 }
