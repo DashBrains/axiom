@@ -107,6 +107,7 @@ pub(super) fn run() {
     detached_queues(&mut checks, baseline);
     charge_outlives_backing(&mut checks);
     process_control(&mut checks);
+    space_control(&mut checks);
     detached_native_queues(&mut checks, baseline);
     pair_lifetime(&mut checks, baseline);
     pair_syscalls(&mut checks, baseline);
@@ -866,6 +867,24 @@ fn process_control(checks: &mut Checks) {
         );
 }
 
+/// An address space pays for its control next to its root frame.
+fn space_control(checks: &mut Checks) {
+    let heap = || memory::stats().expect("memory stats").heap_used;
+    let before = heap();
+    let draft = Unpublished::new().expect("an address-space control");
+    let held = heap() - before;
+    drop(draft);
+    checks
+        .check("an address space is charged what the heap gives its control")
+        .equals(
+            (held, heap()),
+            (
+                address_space::ROOT_BYTES - memory::frame::FRAME_BYTES,
+                before,
+            ),
+        );
+}
+
 fn canceled_creation(checks: &mut Checks, baseline: Totals) {
     let mut draft = memory::Pages::promise(65).expect("promise two clearing groups");
     assert!(!draft.supply().expect("first clearing group"));
@@ -1220,11 +1239,31 @@ fn failed_growth_leaves_nothing_behind(checks: &mut Checks, baseline: Totals) {
     memory::refuse_root_growth(true);
     assert_eq!(address_space::create(), Err(abi::AxiomError::OutOfMemory));
     memory::refuse_root_growth(false);
+
+    // Reserve one control-sized block before draining so the first call fails
+    // on the control and the second reaches root-registry growth.
     let fixed = memory::FixedHeap::new();
+    let mut control_room = alloc::vec::Vec::<u64>::new();
+    control_room
+        .try_reserve_exact(32)
+        .expect("room for one space control");
+    control_room.resize(32, 0);
     let pressure = drain_fixed_heap();
+    let control_err = address_space::create();
+    let control_capacity = memory::root_registry_capacity();
+    let after_control_err = assert_recount(PrivateBacking::default());
+
+    drop(control_room);
     let root_err = address_space::create();
     drop(pressure);
     drop(fixed);
+
+    checks
+        .check("a refused space control leaves no charge or table change behind")
+        .equals(
+            (control_err, control_capacity, after_control_err),
+            (Err(abi::AxiomError::OutOfMemory), 32, before_root),
+        );
     assert_eq!(root_err, Err(abi::AxiomError::OutOfMemory));
     assert_eq!(memory::root_registry_capacity(), 32);
     assert_eq!(assert_recount(PrivateBacking::default()), before_root);

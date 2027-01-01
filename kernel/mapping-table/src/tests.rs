@@ -1145,3 +1145,46 @@ fn wide_ranges_use_their_own_ends_and_choose_the_lowest_gap() {
         })
     );
 }
+
+#[test]
+fn begin_unmap_with_returns_split_objects_and_refused_growth_has_no_effect() {
+    let mut table = table();
+    map(&mut table, span(0, 3), 10).expect("first mapping");
+    map(&mut table, span(3, 3), 20).expect("second mapping");
+    leave_room(&mut table, 0);
+    let before = (table.ranges(), table.backing_bytes());
+
+    let err = table.begin_unmap_with(span(1, 4), |_| Err(Refusal::OutOfMemory));
+    assert_eq!(err, Err(Refusal::OutOfMemory));
+    assert_eq!((table.ranges(), table.backing_bytes()), before);
+    assert!(!table.is_changing(span(0, 6)));
+    assert_eq!(
+        (region(&table, 0).span, region(&table, 3).span),
+        (span(0, 3), span(3, 3))
+    );
+
+    let mut grew = false;
+    let split = table.begin_unmap_with(span(1, 4), |g| {
+        grew = true;
+        g.allocate()
+    });
+    assert_eq!((grew, split), (true, Ok([Some(10), Some(20)])));
+    assert!(
+        table.is_changing(span(1, 4))
+            && !table.is_changing(span(0, 1))
+            && !table.is_changing(span(5, 1))
+    );
+    let take =
+        |t: &mut MappingTable<u32>, s| [t.take_object(s), t.take_object(s), t.take_object(s)];
+    assert_eq!(take(&mut table, span(1, 4)), [Some(10), Some(20), None]);
+    table.finish_unmap(span(1, 4), Afterward::Free);
+    assert_eq!((table.ranges(), region(&table, 1).usage), (2, Usage::Free));
+
+    map(&mut table, span(10, 3), 30).expect("single mapping");
+    assert_eq!(
+        table.begin_unmap_with(span(11, 1), |g| g.allocate()),
+        Ok([Some(30), Some(30)])
+    );
+    assert_eq!(take(&mut table, span(11, 1)), [Some(30), None, None]);
+    table.finish_unmap(span(11, 1), Afterward::Free);
+}

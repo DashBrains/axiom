@@ -1717,8 +1717,8 @@ check_case() {
         smp-unmap)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^smp-unmap: .* ok$' 37
-            expect_lines '^test smp-unmap: 37 checks passed$' 1
+            expect_lines '^smp-unmap: .* ok$' 39
+            expect_lines '^test smp-unmap: 39 checks passed$' 1
             ;;
         smp-unmap-2) expect_one_panic 'the page tables at 0x[0-9a-f]+ allow UserAccess \{ writable: true, executable: false \} at 0x[0-9a-f]+, whose record is Some\(ReadOnly\) \(P3\)' ;;
         smp-unmap-3) expect_one_panic 'the page tables at 0x[0-9a-f]+ allow UserAccess \{ writable: true, executable: false \} at 0x[0-9a-f]+, whose record is None \(P3\)' ;;
@@ -2149,8 +2149,8 @@ check_case() {
             ;;
         mem-negative)
             expect_status "$status_success"
-            expect_lines '^mem-negative: .* ok$' 208
-            expect_lines '^test mem-negative: 208 checks passed$' 1
+            expect_lines '^mem-negative: .* ok$' 209
+            expect_lines '^test mem-negative: 209 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         mem-program)
@@ -2195,8 +2195,8 @@ check_case() {
             ;;
         jobs-root)
             expect_status "$status_success"
-            expect_lines '^jobs-root: .* ok$' 16
-            expect_lines '^test jobs-root: 16 checks passed$' 1
+            expect_lines '^jobs-root: .* ok$' 18
+            expect_lines '^test jobs-root: 18 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         stop | last-close | delegate-end | delegate-negative | delegate-spawn | delegate-smp | limits | fault-wait | threads | threads-negative | thread-program | tls | futex | waitset | timers)

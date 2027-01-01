@@ -49,7 +49,7 @@ use crate::synchronization::{Lock, LockName};
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{Space, registrations, resources, turns_until, warm_up};
 use crate::tests::mem_client::{ANY, FREE, PAGE};
-use crate::tests::proxy::{DATA, Proxy, raw};
+use crate::tests::proxy::{DATA, PATH_B, Proxy, raw};
 use crate::tests::read_step;
 
 const R: Permissions = Permissions::READ;
@@ -105,9 +105,34 @@ struct AfterHold {
 }
 
 static MAX_PARENT_SLOTS: AtomicUsize = AtomicUsize::new(0);
+static WATCH_COPY_ROOT: AtomicU64 = AtomicU64::new(0);
+static WATCH_COPY_CONTROL: Lock<Option<address_space::Control>> = Lock::new(LockName::Test, None);
+static COPY_READS: AtomicUsize = AtomicUsize::new(0);
+static UNLOCKED_COPIES: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn record_parent_slots(visited: usize) {
     MAX_PARENT_SLOTS.fetch_max(visited, Ordering::Relaxed);
+}
+
+/// Checks that user-memory reads of the watched page hold its space lock.
+pub(crate) fn observe_read_user_page(root: u64, virt: u64) {
+    if WATCH_COPY_ROOT.load(Ordering::Acquire) != root || (virt & !(PAGE - 1)) != FREE {
+        return;
+    }
+    let locked = WATCH_COPY_CONTROL.lock().as_ref().is_some_and(|control| {
+        #[cfg(debug_assertions)]
+        {
+            control.is_held_here()
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            control.try_lock().is_none()
+        }
+    });
+    if !locked {
+        UNLOCKED_COPIES.fetch_add(1, Ordering::Relaxed);
+    }
+    COPY_READS.fetch_add(1, Ordering::Release);
 }
 
 /// Loads of a root, and those of their steps at which something was wrong.
@@ -335,6 +360,160 @@ fn copy_during_range_changes(c: &mut Checks) {
         assert_eq!(assert_recount(PrivateBacking::default()), baseline);
         c.check(name)
             .equals(result, Err(AxiomError::InvalidArgument));
+    }
+
+    concurrent_copy_and_change(c, baseline);
+}
+
+/// Copies on CPU 1 while another process protects or unmaps the same page
+/// through a shared handle, without any mark set beforehand.
+fn concurrent_copy_and_change(c: &mut Checks, baseline: job_accounting::Totals) {
+    use abi::channel::{ChannelPair, MessageInfo, QUEUE_MESSAGES};
+
+    const BEFORE: usize = 3;
+    const AFTER: usize = 3;
+    const MAX_SENDS: usize = 64;
+    const INFO: u64 = PATH_B + 256;
+
+    let drain_one = |proxy: &mut Proxy, recv: abi::Handle| {
+        let rx = [raw(recv), DATA, 4, PATH_B, 0, INFO];
+        proxy.call_six(syscall::CHANNEL_RECEIVE, rx).expect("recv");
+        let (mut info, mut bytes) = ([0; MessageInfo::SIZE], [0; 4]);
+        proxy.read(INFO, &mut info);
+        proxy.read(DATA, &mut bytes);
+        let len = u32::from_le_bytes(*info.first_chunk::<4>().expect("length"));
+        assert_eq!((len, &bytes), (4, b"data"));
+    };
+
+    for (unmap, kind, name) in [
+        (
+            false,
+            "protect",
+            "copies on CPU 1 race with protect without a prior mark",
+        ),
+        (
+            true,
+            "unmap",
+            "copies on CPU 1 race with unmap without a prior mark",
+        ),
+    ] {
+        let ((mut sender, _), _placement) = Proxy::on_cpu(crate::tests::smp_fixture::cpu(1), &[]);
+        let (mut observer, _) = Proxy::for_version(abi::version::CURRENT, &[]);
+        sender
+            .call(syscall::CHANNEL_CREATE, [64, 0, INFO, 0, 0])
+            .expect("pair");
+        let mut pair = [0; ChannelPair::SIZE];
+        sender.read(INFO, &mut pair);
+        let ([first, second], []) = pair.as_chunks::<8>() else {
+            panic!("pair size");
+        };
+        let [send, recv] = [first, second]
+            .map(|b| abi::Handle::from_raw(u32::try_from(u64::from_le_bytes(*b)).expect("handle")));
+        let space = sender.space();
+        space.map(FREE, b"data");
+        let caller = process::object_id(observer.process()).expect("observer");
+        let (view, control) = with_objects(|arena, _| {
+            let view = process::with_handles(arena, caller, |arena, handles| {
+                let access = Access::new(ObjectKind::AddressSpace, abi::memory::SPACE_RIGHTS);
+                objects::delegate_resolved(arena, (access, space.id), handles)
+            })
+            .expect("shared handle");
+            let objects::Object::AddressSpace(space) = arena.get(space.id).expect("space") else {
+                panic!("sender space kind");
+            };
+            (view, space.control())
+        });
+
+        COPY_READS.store(0, Ordering::Relaxed);
+        UNLOCKED_COPIES.store(0, Ordering::Relaxed);
+        let old = WATCH_COPY_CONTROL.lock().replace(control);
+        drop(old);
+        WATCH_COPY_ROOT.store(space.root, Ordering::Release);
+
+        let send_args = [raw(send), FREE, 4, PATH_B, 0];
+        let (mut before_ok, mut after_err, mut queued) = (0_usize, 0_usize, 0_usize);
+        for _ in 0..BEFORE {
+            sender.call(syscall::CHANNEL_SEND, send_args).expect("copy");
+            before_ok += 1;
+            queued += 1;
+            if queued >= QUEUE_MESSAGES - 1 {
+                drain_one(&mut sender, recv);
+                queued -= 1;
+            }
+        }
+        let (change_no, change_args) = if unmap {
+            (syscall::ADDRESS_SPACE_UNMAP, [raw(view), FREE, PAGE, 0, 0])
+        } else {
+            let none = u64::from(Permissions::NONE.bits());
+            (
+                syscall::ADDRESS_SPACE_PROTECT,
+                [raw(view), FREE, PAGE, none, 0],
+            )
+        };
+        let (mut sends, mut in_flight) = (before_ok, true);
+        sender.post(syscall::CHANNEL_SEND, send_args);
+        observer.post(change_no, change_args);
+        loop {
+            if in_flight && sender.is_done() {
+                in_flight = false;
+                match sender.finish() {
+                    Ok(0) => {
+                        assert_eq!(after_err, 0, "copy succeeded after refusal");
+                        before_ok += 1;
+                        queued += 1;
+                        if queued >= QUEUE_MESSAGES - 1 {
+                            drain_one(&mut sender, recv);
+                            queued -= 1;
+                        }
+                    }
+                    Err(AxiomError::InvalidArgument) => after_err += 1,
+                    other => panic!("unexpected copy result: {other:?}"),
+                }
+            }
+            if !in_flight && after_err < AFTER && (observer.is_done() || sends < MAX_SENDS) {
+                sends += 1;
+                sender.post(syscall::CHANNEL_SEND, send_args);
+                in_flight = true;
+            }
+            if observer.is_done() && !in_flight && after_err >= AFTER {
+                break;
+            }
+            scheduler::kernel_yield();
+        }
+        observer.finish().expect("concurrent change");
+        let info_args = [raw(view), DATA, 0, 0, 0];
+        observer
+            .call(syscall::ADDRESS_SPACE_INFO, info_args)
+            .expect("query");
+        for _ in 0..queued {
+            drain_one(&mut sender, recv);
+        }
+        let rx = [raw(recv), DATA, 4, PATH_B, 0, INFO];
+        assert_eq!(
+            sender.call_six(syscall::CHANNEL_RECEIVE, rx),
+            Err(AxiomError::Busy)
+        );
+
+        WATCH_COPY_ROOT.store(0, Ordering::Release);
+        let watched = WATCH_COPY_CONTROL.lock().take();
+        drop(watched);
+        let reads = COPY_READS.load(Ordering::Acquire);
+        let unlocked = UNLOCKED_COPIES.load(Ordering::Relaxed);
+        crate::console::log(format_args!(
+            "smp-unmap: concurrent {kind} ran {before_ok} copies before and {after_err} refused after\n"
+        ));
+
+        assert_recount(PrivateBacking::default());
+        drop(observer);
+        drop(sender);
+        assert_eq!(assert_recount(PrivateBacking::default()), baseline);
+        let ok = (
+            before_ok >= BEFORE,
+            after_err == AFTER,
+            reads == before_ok,
+            unlocked,
+        );
+        c.check(name).equals(ok, (true, true, true, 0));
     }
 }
 
