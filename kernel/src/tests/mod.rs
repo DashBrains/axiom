@@ -164,7 +164,7 @@ pub(crate) mod jobs_root;
 #[cfg(feature = "test-last-close")]
 mod last_close;
 #[cfg(feature = "test-limits")]
-mod limits;
+pub(crate) mod limits;
 #[cfg(feature = "linux-cost-hooks")]
 pub(crate) mod linux_cost;
 #[cfg(any(

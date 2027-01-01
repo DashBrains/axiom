@@ -342,7 +342,7 @@ pub(super) fn open(
             }
             handles.check_room(1)?;
             arena.ensure_slots(1, |arena| handles.ensure(arena, 1))?;
-            let id = arena.insert(object).map_err(arena_error)?;
+            let id = arena.insert(object)?;
             handles
                 .insert(access, id)
                 .inspect_err(|_| drop_reference(arena, id))

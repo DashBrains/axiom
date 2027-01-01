@@ -18,6 +18,7 @@ use abi::fs::{CREATE, DIRECTORY};
 use abi::process::ExitStatus;
 use abi::{AxiomError, Handle, syscall};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use handle_table::SLAB_SLOTS;
 
 use super::msg::{
@@ -27,15 +28,20 @@ use super::msg::{
 use crate::arch::paging::PageChange;
 use crate::console::println;
 use crate::memory::heap::HEAP_SIZE;
-use crate::objects::{self, OBJECT_LIMIT, Thread, fault_port::Saved, reaper};
+use crate::objects::{
+    self, BOOT_OBJECT_SLOTS, OBJECT_LIMIT, ObjectArena, Thread, fault_port::Saved, reaper,
+};
 use crate::process::usermode::UserContext;
 use crate::process::{self, UserReturn};
-use crate::scheduler::{self, ThreadState};
+use crate::scheduler::{self, ThreadState, clock};
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{
-    Fillers, has_stopped, resources_and_job as resources, turns_until, warm_up,
+    Fillers, LaterSlab, PATIENCE_TICKS, has_stopped, resources_and_job as resources, turns_until,
+    warm_up,
 };
 use crate::tests::proxy::{DATA, Proxy, raw};
+use crate::tests::smp_fixture::cpu;
+use object_arena::ObjectId;
 
 const FULL: AxiomError = AxiomError::OutOfMemory;
 const PAGE: u64 = abi::user::PAGE_SIZE;
@@ -70,19 +76,90 @@ pub(super) fn run() {
     c.check("nor does a refused record")
         .equals(resources(), baseline);
     arena_growth(&mut c);
+    later_slab_withdrawal(&mut c);
     c.finish();
 }
 
-fn arena_growth(c: &mut Checks) {
-    let (mut p, _) = current(&[]);
+// Disabled outside the two-CPU growth fixture. The first entrant waits
+// without holding OBJECTS until the other CPU reaches the same syscall.
+static CHANNEL_RACE: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+pub(crate) fn race_channel_create() {
+    if CHANNEL_RACE
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |arrivals| {
+            (arrivals < 2).then(|| arrivals + 1)
+        })
+        .is_ok()
+    {
+        let deadline = clock::ticks() + PATIENCE_TICKS;
+        while CHANNEL_RACE.load(Ordering::Acquire) < 2 {
+            assert!(
+                clock::ticks() < deadline,
+                "both CPUs reach channel creation"
+            );
+            core::hint::spin_loop();
+        }
+    }
+}
+
+fn backing() -> (usize, usize) {
+    objects::with_objects(|arena, _| (arena.capacity(), arena.slab_stages))
+}
+
+fn behind(p: &Proxy, handle: Handle) -> ObjectId {
     let pid = process::object_id(p.process()).expect("proxy process");
+    objects::with_objects(|arena, _| {
+        process::process_ref(arena, pid)
+            .expect("process")
+            .handles
+            .resolve(handle)
+            .expect("live handle")
+            .2
+    })
+}
+
+fn arena_growth(c: &mut Checks) {
+    let concurrent = [cpu(1), cpu(2)]
+        .into_iter()
+        .all(|cpu| crate::arch::testing::apic_id(cpu).is_some());
+    let make = |cpu| {
+        if concurrent {
+            let ((p, _), placement) = Proxy::on_cpu(cpu, &[]);
+            (p, Some(placement))
+        } else {
+            (current(&[]).0, None)
+        }
+    };
+    let (mut p, _first_cpu) = make(cpu(1));
+    let (mut q, _second_cpu) = make(cpu(2));
     let one_free = Fillers::leaving(1);
     objects::with_objects(|arena, _| {
         arena.refuse_growth(false);
     });
+
+    let slab_hole = block(ObjectArena::SLAB_BYTES).expect("space for exactly one new slab");
+    let heap = Full::new();
+    assert!(block(CRUMB).is_none(), "no room for a channel queue");
+    drop(slab_hole);
+    let original_backing = backing();
     let before = resources();
-    let refused = objects::with_objects(|arena, _| arena.ensure_slots(2, |_| Err::<(), _>(FULL)));
-    assert_eq!((refused, resources()), (Err(FULL), before.clone()));
+    let marker = [0x5a; abi::channel::ChannelPair::SIZE];
+    p.write(DATA, &marker);
+    let refused = p.call(syscall::CHANNEL_CREATE, [1, 0, DATA, 0, 0]);
+    let mut output = [0; abi::channel::ChannelPair::SIZE];
+    p.read(DATA, &mut output);
+    c.check("arena_reservation_rollback").equals(
+        (refused, output, resources(), backing()),
+        (
+            Err(FULL),
+            marker,
+            before,
+            (original_backing.0, original_backing.1 + 1),
+        ),
+    );
+    drop(heap);
+
+    let before = resources();
     let marker = [0x5a; abi::channel::ChannelPair::SIZE];
     p.write(DATA, &marker);
     let space = p.space();
@@ -103,25 +180,44 @@ fn arena_growth(c: &mut Checks) {
     let refused = p.call(syscall::CHANNEL_CREATE, [1, 0, DATA, 0, 0]);
     let mut output = [0; abi::channel::ChannelPair::SIZE];
     p.read(DATA, &mut output);
-    c.check("arena_reservation_rollback")
-        .equals((refused, output, resources()), (Err(FULL), marker, before));
+    assert_eq!((refused, output, resources()), (Err(FULL), marker, before));
 
     objects::with_objects(|arena, _| {
         arena.refuse_growth(false);
     });
-    let (first, second) = create_pair(&mut p, 1, 0).expect("grow to fit two endpoints");
-    let (ids, capacity) = objects::with_objects(|arena, _| {
-        let handles = &process::process_ref(arena, pid)
-            .expect("proxy process")
-            .handles;
-        let ids = [first, second].map(|handle| handles.resolve(handle).expect("live handle").2);
-        (ids, arena.capacity())
-    });
-    c.check("arena_cross_1024")
-        .equals((ids.map(|id| id.index()), capacity), ([1023, 1024], 1280));
+    let stages = backing().1;
+    if concurrent {
+        CHANNEL_RACE.store(0, Ordering::Release);
+    }
+    let args = [1, 0, DATA, 0, 0];
+    p.post(syscall::CHANNEL_CREATE, args);
+    q.post(syscall::CHANNEL_CREATE, args);
+    assert!(turns_until(|| p.is_done() && q.is_done()));
+    assert_eq!((p.finish(), q.finish()), (Ok(0), Ok(0)));
+    if concurrent {
+        assert_eq!(CHANNEL_RACE.swap(usize::MAX, Ordering::AcqRel), 2);
+    }
+
+    let mut ids = [0; 4];
+    let (left, right) = ids.split_at_mut(2);
+    for (proxy, slots) in [(&mut p, left), (&mut q, right)] {
+        let mut bytes = [0; abi::channel::ChannelPair::SIZE];
+        proxy.read(DATA, &mut bytes);
+        let ([first, second], []) = bytes.as_chunks::<8>() else {
+            panic!("two handles in the pair");
+        };
+        let pair = [*first, *second].map(|word| handle(u64::from_le_bytes(word)));
+        for (handle, id) in pair.into_iter().zip(slots) {
+            *id = behind(proxy, handle).index();
+            proxy.close(handle).expect("close the end");
+        }
+    }
+    ids.sort_unstable();
+    c.check("arena_cross_1024").equals(
+        (ids, backing()),
+        ([1023, 1024, 1025, 1026], (1280, stages + 1)),
+    );
     resources();
-    p.close(first).expect("close the first end");
-    p.close(second).expect("close the second end");
     drop(one_free);
 
     let ids: Vec<_> = objects::with_objects(|arena, _| {
@@ -138,21 +234,20 @@ fn arena_growth(c: &mut Checks) {
             p.call(syscall::FAULT_PORT_CREATE, [0; 5]),
             resources(),
         ),
-        (OBJECT_LIMIT, Err(FULL), full),
+        (OBJECT_LIMIT, Err(FULL), full.clone()),
     );
+    let space = p
+        .call(syscall::ADDRESS_SPACE_SELF, [0; 5])
+        .expect("the address space already has an object slot");
+    p.close(handle(space))
+        .expect("close the address space handle");
+    assert_eq!(resources(), full);
     let (&last, rest) = ids.split_last().expect("filler at the limit");
     objects::release(&[last]);
     let new = p
         .call(syscall::FAULT_PORT_CREATE, [0; 5])
         .expect("reuse the last place");
-    let replacement = objects::with_objects(|arena, _| {
-        process::process_ref(arena, pid)
-            .expect("proxy process")
-            .handles
-            .resolve(handle(new))
-            .expect("replacement handle")
-            .2
-    });
+    let replacement = behind(&p, handle(new));
     c.check("the same place has another generation").equals(
         (
             replacement.index(),
@@ -161,19 +256,68 @@ fn arena_growth(c: &mut Checks) {
         ),
         (last.index(), last.generation() + 1, OBJECT_LIMIT),
     );
+    p.close(handle(new)).expect("close the replacement");
+    objects::release(rest);
+    resources();
+}
+
+fn later_slab_withdrawal(c: &mut Checks) {
+    let (mut owner, _) = current(&[]);
+    let (mut peer, _) = current(&[]);
+    let _lower = LaterSlab::fill();
+    let (end, other_end) = connect(&mut owner, &mut peer);
+    owner.duplicate(end, WRITE).expect("first writer copy");
+    let port = handle(
+        owner
+            .call(syscall::FAULT_PORT_CREATE, [0; 5])
+            .expect("port"),
+    );
+    let (end_id, port_id) = (behind(&owner, end), behind(&owner, port));
+    assert!(
+        [end_id, port_id]
+            .into_iter()
+            .all(|id| usize::from(id.index()) >= BOOT_OBJECT_SLOTS)
+    );
+
+    let pid = process::object_id(owner.process()).expect("proxy process");
     objects::with_objects(|arena, _| {
         process::with_handles_taken(arena, pid, |arena, handles| {
             handles.ensure(arena, SLAB_SLOTS)
         })
-        .expect("build a withdrawal index with the later object");
+        .expect("build the withdrawal index");
+        arena.retain(port_id).expect("observe the withdrawn port");
     });
-    let copy = p
-        .duplicate(handle(new), WRITE)
-        .expect("copy the late port writer");
-    p.close(handle(new)).expect("close the replacement");
-    p.close(copy).expect("close the last copy");
-    objects::release(rest);
-    resources();
+    owner.duplicate(end, WRITE).expect("second writer copy");
+
+    owner.post(syscall::EXIT, [0; 5]);
+    assert!(turns_until(|| has_stopped(owner.slot())));
+    let mut withdrawn = None;
+    for _ in 0..8 {
+        reaper::run_one_step();
+        withdrawn = objects::with_objects(|arena, _| {
+            let end = arena
+                .get(end_id)
+                .expect("endpoint still has handles")
+                .as_channel()
+                .expect("channel");
+            let objects::Object::FaultPort(port) = arena.get(port_id).expect("retained port")
+            else {
+                panic!("fault port");
+            };
+            (!end.has_writer()).then(|| (arena.references(end_id), port.receiver_withdrawn()))
+        });
+        if withdrawn.is_some() {
+            break;
+        }
+    }
+    c.check("later slab rights go together before individual handles")
+        .equals(withdrawn, Some((Ok(3), true)));
+    assert_eq!(owner.end(), UserReturn::Exited(0));
+    c.check("the peer sees the withdrawn channel").equals(
+        poll(&mut peer, other_end, Conditions::CLOSED),
+        holds(Conditions::CLOSED),
+    );
+    objects::release(&[port_id]);
 }
 
 // Keep the queue and heap pressure fixtures at their original scale.
@@ -449,8 +593,10 @@ fn objects(c: &mut Checks) {
             p.duplicate(root, READ).map(|copy| p.close(copy)),
             p.call(syscall::THREAD_SELF, [0; 5])
                 .map(|thread| p.close(handle(thread))),
+            p.call(syscall::ADDRESS_SPACE_SELF, [0; 5])
+                .map(|space| p.close(handle(space))),
         ],
-        [Ok(Ok(())); 2],
+        [Ok(Ok(())); 3],
     );
     c.check("no refusal has an effect")
         .equals(resources(), full);

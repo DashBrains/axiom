@@ -793,6 +793,7 @@ pub(super) fn page_waits() -> usize {
 
 /// Occupies the original arena places while a test uses identities in a later slab.
 #[cfg(any(
+    feature = "test-limits",
     feature = "test-tickets-negative",
     feature = "test-udev-negative",
     feature = "test-waitset"
@@ -800,6 +801,7 @@ pub(super) fn page_waits() -> usize {
 pub(super) struct LaterSlab(alloc::vec::Vec<ObjectId>);
 
 #[cfg(any(
+    feature = "test-limits",
     feature = "test-tickets-negative",
     feature = "test-udev-negative",
     feature = "test-waitset"
@@ -821,6 +823,7 @@ impl LaterSlab {
 }
 
 #[cfg(any(
+    feature = "test-limits",
     feature = "test-tickets-negative",
     feature = "test-udev-negative",
     feature = "test-waitset"

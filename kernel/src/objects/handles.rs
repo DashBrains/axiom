@@ -25,6 +25,12 @@ pub(super) struct Withdrawal {
 }
 
 impl Withdrawal {
+    fn add_counts(&mut self, added: Self) {
+        self.references += added.references;
+        self.readers += added.readers;
+        self.writers += added.writers;
+    }
+
     fn new(access: Access, object: ObjectId) -> Self {
         Self {
             object,
@@ -195,9 +201,17 @@ impl ProcessHandles {
                     .map_err(|_| AxiomError::OutOfMemory)?;
                 for (access, object) in backing.table.iter() {
                     if tracked(access) {
-                        add(&mut withdrawals, access, object);
+                        withdrawals.push(Withdrawal::new(access, object));
                     }
                 }
+                withdrawals.sort_unstable_by_key(|entry| entry.object.to_raw());
+                withdrawals.dedup_by(|later, first| {
+                    if later.object != first.object {
+                        return false;
+                    }
+                    first.add_counts(*later);
+                    true
+                });
             }
             backing.table.grow()?;
             Ok::<_, AxiomError>(withdrawals)
@@ -420,9 +434,7 @@ fn add(entries: &mut Vec<Withdrawal>, access: Access, object: ObjectId) {
             let entry = entries
                 .get_mut(index)
                 .unwrap_or_else(|| panic!("the withdrawal index names a record"));
-            entry.references += added.references;
-            entry.readers += added.readers;
-            entry.writers += added.writers;
+            entry.add_counts(added);
         }
         Err(index) => {
             assert!(

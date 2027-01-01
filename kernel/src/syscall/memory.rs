@@ -142,8 +142,7 @@ pub(super) fn info(caller: ObjectId, object: u64, pointer: u64) -> Result<u64, C
 pub(super) fn own_space(caller: ObjectId) -> Result<u64, AxiomError> {
     with_own_handles(caller, |arena, handles| {
         let space = process::address_space_id(arena, caller)?;
-        handles.check_room(1)?;
-        arena.ensure_slots(1, |arena| handles.ensure(arena, 1))?;
+        handles.ensure(arena, 1)?;
         let handle = handles.insert(space_with(SPACE_RIGHTS), space)?;
         if let Err(error) = arena.retain(space) {
             undo_insert(handles, handle);

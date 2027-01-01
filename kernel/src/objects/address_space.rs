@@ -359,7 +359,7 @@ pub(crate) fn create_wide() -> Result<ObjectId, AxiomError> {
 
 fn publish(mut space: Unpublished) -> Result<ObjectId, AxiomError> {
     with_objects(|arena, _| {
-        let slot = arena.reserve().map_err(arena_error)?;
+        let slot = arena.reserve()?;
         Ok(space.publish(arena, slot))
     })
 }

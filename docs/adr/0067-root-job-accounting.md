@@ -9,8 +9,9 @@ execution records while admission still uses the existing checks.
 
 A single root ledger lives in the x86-64 object arena under `OBJECTS`. Every
 process and object uses that payer. Charge tokens follow reservations, slots,
-live records, and detached backing. The ledger prices live uses of pools and boxes from their Rust layouts and the size of the mapped kernel
-stack. The arithmetic library includes checked deltas for batches with shared
+live records, and detached backing. The ledger prices live uses of pools
+and boxes from their Rust layouts and the mapped kernel stack size.
+The arithmetic library includes checked deltas for batches with shared
 ancestors. The caller owns the job store, and each committed charge carries one
 payer and amount. The kernel has one payer. It acquires backing for draft
 processes and roots after releasing the object lock.
@@ -29,9 +30,10 @@ end after the scheduler drops the last CPU claim.
 
 The arena starts with 1,024 slots and can install eight slabs of 256
 slots, up to 2,048. Lookups select a slab and offset using the existing
-16-bit place. A two-level free bitmap selects the lowest available
-place. A slab remains installed to preserve generations and retirement.
-Its directory and bitmaps are part of the static arena.
+16-bit place. Each slab is a fixed-size box filled while staged. An
+installed directory entry points to all 256 slots. A two-level free
+bitmap selects the lowest available place. A slab remains installed to
+preserve generations and retirement. Its directory and bitmaps are part of the static arena.
 
 The fixed 4 MiB heap also serves handle tables, boxed objects, queues and
 other subsystems. Each x86-64 arena slot uses 120 bytes, for 245,760

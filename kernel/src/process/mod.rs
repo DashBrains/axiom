@@ -315,12 +315,16 @@ pub(crate) fn spawn_named_moving(
 
 pub(crate) fn spawn_kernel(request: NewProcess<'_>) -> Result<Handle, LoadError> {
     let mut slot = None;
-    let built = create(request, |arena, kernel| {
-        // The boot-service reader stays valid until its child publishes. Boot
-        // has a spare result slot, so the spawn can reserve a separate slot.
-        slot = Some(kernel.reserve_one(arena)?);
-        Ok(())
-    });
+    let built = create(
+        request,
+        |_, kernel| kernel.check_room(1),
+        |arena, kernel| {
+            // The boot-service reader stays valid until its child publishes. Boot
+            // has a spare result slot, so the spawn can reserve a separate slot.
+            slot = Some(kernel.reserve_one(arena)?);
+            Ok(())
+        },
+    );
 
     objects::with_objects(|_, kernel| match (built, slot) {
         (Ok(id), Some(slot)) => Ok(kernel.fill_reserved(
@@ -564,6 +568,7 @@ impl Drop for EmptyProcess {
 /// before allocating anything (U11); every failure undoes what was built.
 pub(crate) fn create(
     request: NewProcess<'_>,
+    check_result: impl FnOnce(&ObjectArena, &ProcessHandles) -> Result<(), AxiomError>,
     reserve_result: impl FnOnce(&mut ObjectArena, &mut ProcessHandles) -> Result<(), AxiomError>,
 ) -> Result<ObjectId, LoadError> {
     let NewProcess {
@@ -648,6 +653,7 @@ pub(crate) fn create(
         if !registration.arena.has_free_slots(2) {
             return Err(AxiomError::OutOfMemory);
         }
+        check_result(registration.arena, registration.kernel)?;
         let mut thread = new_thread(
             registration.arena,
             (ObjectId::from_raw(0), limits, fault_port::Mode::Native),
@@ -969,17 +975,25 @@ pub(crate) fn create_thread(
     if !arena.has_free_slot() {
         return Err(AxiomError::OutOfMemory);
     }
+    if let Some(handles) = &handles {
+        handles.check_room(1)?;
+    }
+
     let stack = arena.stage(THREAD_STACK_BYTES, usermode::allocate_kernel_stack)?;
     let inserted = (|| {
         let mut thread = arena.ensure_slots(1, |arena| {
-            if let Some(handles) = handles {
-                handles.ensure(arena, 1)?;
+            let thread = new_thread(arena, (id, limits, mode), (stack.value, name))?;
+            if let Some(handles) = handles
+                && let Err(error) = handles.ensure(arena, 1)
+            {
+                arena.drop_unshared(Object::Thread(thread));
+                return Err(error);
             }
-            new_thread(arena, (id, limits, mode), (stack.value, name))
+            Ok(thread)
         })?;
         let [record] = thread.as_mut();
         objects::fault_port::assign_owner(record);
-        arena.insert(Object::Thread(thread)).map_err(arena_error)
+        arena.insert(Object::Thread(thread))
     })();
     let thread = match inserted {
         Ok(thread) => thread,

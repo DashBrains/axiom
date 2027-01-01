@@ -14,7 +14,7 @@ use super::user_memory::{
 use super::{user_handle, with_own_handles};
 use crate::objects::fault_port::{self as ports, Port, Target};
 use crate::objects::wait::{CallError, Event};
-use crate::objects::{self, Object, ProcessHandles, arena_error, drop_reference};
+use crate::objects::{self, Object, ProcessHandles, drop_reference};
 use crate::process;
 
 const PORT_RIGHTS: Rights = Rights::READ
@@ -32,9 +32,7 @@ pub(super) fn create(caller: ObjectId) -> Result<u64, AxiomError> {
         handles.check_room(1)?;
         arena.ensure_slots(1, |arena| handles.ensure(arena, 1))?;
 
-        let id = arena
-            .insert(Object::FaultPort(Port::new(caller)))
-            .map_err(arena_error)?;
+        let id = arena.insert(Object::FaultPort(Port::new(caller)))?;
         let access = Access::new(ObjectKind::FaultPort, PORT_RIGHTS);
         let handle = handles
             .insert(access, id)

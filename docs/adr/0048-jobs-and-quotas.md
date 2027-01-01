@@ -350,13 +350,20 @@ manage, the environment's manager uses `job_kill`. Programs outside are never a 
 
 | Today | With jobs |
 | --- | --- |
-| 2,048 object slots in growing slabs, 32 address spaces, 256 ranges in an address space, and the 32 unsettled processes of ADR 0063 | Memory limits admission. Object identities keep their 16-bit place and generation. [ADR 0067](0067-root-job-accounting.md) defines the slab charges. |
-| 256 handles for each process and 64 for the kernel | Both tables grow in slabs, with a temporary cap of 1,024 slots. The final admission step of quota enforcement takes the cap to the 65,536 slots that a handle value can name before the break. Installed slots stay until teardown, so no old value becomes valid again. [ADR 0068](0068-growing-handle-tables.md) defines the backing. |
+| 2,048 object slots, 32 address spaces | Memory limits admission. |
+| 256 ranges per space, 32 unsettled processes | Memory limits admission. |
+| 1,024 handles per table | The handle format allows 65,536 slots. |
 | 32 user threads, 16 in a process | Each thread brings its own kernel stack. |
 | 4 MiB kernel heap, list of 1,024 free frames | The heap grows and shrinks in pages. The list is sized at boot. |
 | Release lists of 18 and 72 entries | Replaced by the list that runs through the objects |
 | 4 grants, 256 argument bytes, and 120 pages of a program | Go with `spawn` at the break |
 | 4 messages, 8,192 bytes, 8 handles, 16 calls, 8 wait entries, 1,024 console bytes, 256 random bytes | Stay. They bound one call or one protocol. |
+
+[ADR 0067](0067-root-job-accounting.md) defines the live arena slab charges.
+Object identities keep their 16-bit place and generation.
+[ADR 0068](0068-growing-handle-tables.md) defines handle backing and the
+temporary cap. The final job quota admission step takes the cap to the
+handle format limit. Installed handle slots stay until teardown.
 
 ## Changes to earlier records
 

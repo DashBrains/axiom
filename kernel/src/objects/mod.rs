@@ -72,6 +72,8 @@ pub(crate) struct ObjectArena {
     live_by_kind: [usize; ObjectKind::ALL.len()],
     #[cfg(feature = "qemu-test")]
     refuse_growth: bool,
+    #[cfg(feature = "test-limits")]
+    pub(crate) slab_stages: usize,
     job: Root,
     tickets: ::fault_port::Tickets,
     /// Stages one ticketed copy so physical aliases can overlap in any order.
@@ -86,6 +88,9 @@ pub(crate) struct ObjectReservation {
 }
 
 impl ObjectArena {
+    #[cfg(feature = "test-limits")]
+    pub(crate) const SLAB_BYTES: usize = ObjectSlab::BYTES;
+
     const SLOT_BYTES: usize = Arena::<Charged<Object>, ARENA_SLABS, SLAB_SLOTS>::SLOT_BYTES;
 
     pub(crate) fn has_free_slot(&self) -> bool {
@@ -93,6 +98,7 @@ impl ObjectArena {
     }
 
     pub(crate) fn has_free_slots(&self, count: usize) -> bool {
+        assert!(count <= SLAB_SLOTS, "an admission batch fits in one slab");
         if self.objects.has_free_slots(count) {
             return true;
         }
@@ -103,36 +109,45 @@ impl ObjectArena {
         count <= self.objects.free_slots() + OBJECT_LIMIT - self.objects.capacity()
     }
 
-    /// Prepares at most one slab, then runs the other fallible admission work.
-    /// A refusal leaves the arena and its backing charge unchanged.
+    /// Prepares at most one slab before other fallible admission work.
+    /// The callback can use the ledger, but must leave arena slots alone.
     pub(crate) fn ensure_slots<T>(
         &mut self,
         count: usize,
         prepare: impl FnOnce(&mut Self) -> Result<T, AxiomError>,
     ) -> Result<T, AxiomError> {
-        if self.objects.has_free_slots(count) {
-            return prepare(self);
-        }
-        assert!(count <= SLAB_SLOTS, "an admission batch fits in one slab");
         if !self.has_free_slots(count) {
             return Err(AxiomError::OutOfMemory);
         }
-        let slab = self.stage_slab()?;
-        let prepared = match prepare(self) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                slab.discard_in(self);
-                return Err(error);
-            }
+        let slab = if self.objects.has_free_slots(count) {
+            None
+        } else {
+            Some(self.stage_slab()?)
         };
-        self.install_slab(slab);
-        Ok(prepared)
+        let slots = (self.objects.capacity(), self.objects.free_slots());
+        let result = prepare(self);
+        debug_assert_eq!(
+            (self.objects.capacity(), self.objects.free_slots()),
+            slots,
+            "admission preparation must leave arena slots alone"
+        );
+        match (slab, &result) {
+            (Some(slab), Ok(_)) => self.install_slab(slab),
+            (Some(slab), Err(_)) => slab.discard_in(self),
+            (None, _) => {}
+        }
+        result
     }
 
     fn stage_slab(&mut self) -> Result<jobs::Staged<ObjectSlab>, AxiomError> {
-        self.stage(ObjectSlab::BYTES, || {
+        let slab = self.stage(ObjectSlab::BYTES, || {
             ObjectSlab::allocate().map_err(|_| AxiomError::OutOfMemory)
-        })
+        })?;
+        #[cfg(feature = "test-limits")]
+        {
+            self.slab_stages += 1;
+        }
+        Ok(slab)
     }
 
     fn install_slab(&mut self, slab: jobs::Staged<ObjectSlab>) {
@@ -152,10 +167,9 @@ impl ObjectArena {
     }
 
     fn count_kind(&mut self, kind: ObjectKind) -> &mut usize {
-        ObjectKind::ALL
-            .into_iter()
-            .zip(&mut self.live_by_kind)
-            .find_map(|(known, count)| (kind == known).then_some(count))
+        let index = kind.index();
+        self.live_by_kind
+            .get_mut(index)
             .unwrap_or_else(|| panic!("every arena object has a known kind"))
     }
 
@@ -200,6 +214,7 @@ impl ObjectArena {
         feature = "job-recount",
         feature = "test-linux-probe",
         feature = "test-linux-stop",
+        feature = "test-performance",
         feature = "test-delegate-end",
         feature = "test-user-copy",
         feature = "thread-hooks"
@@ -216,9 +231,8 @@ impl ObjectArena {
         self.objects.references(id)
     }
 
-    pub(crate) fn reserve(&mut self) -> Result<ObjectReservation, ArenaError> {
-        self.ensure_slots(1, |_| Ok(()))
-            .map_err(|_| ArenaError::Full)?;
+    pub(crate) fn reserve(&mut self) -> Result<ObjectReservation, AxiomError> {
+        self.ensure_slots(1, |_| Ok(()))?;
         Ok(self.reserve_installed())
     }
 
@@ -260,7 +274,7 @@ impl ObjectArena {
         self.add_vacant_backing(charge);
     }
 
-    pub(crate) fn insert(&mut self, value: Object) -> Result<ObjectId, ArenaError> {
+    pub(crate) fn insert(&mut self, value: Object) -> Result<ObjectId, AxiomError> {
         match self.reserve() {
             Ok(reserved) => Ok(self.fill_reserved(reserved, value)),
             Err(error) => {
@@ -836,6 +850,8 @@ static OBJECTS: Lock<Objects> = Lock::new(
             live_by_kind: [0; ObjectKind::ALL.len()],
             #[cfg(feature = "qemu-test")]
             refuse_growth: false,
+            #[cfg(feature = "test-limits")]
+            slab_stages: 0,
             job: Root::new(),
             tickets: ::fault_port::Tickets::new(),
             ticket_copy: [0; abi::fault::MAX_MEMORY_COPY as usize],
@@ -907,7 +923,7 @@ pub(crate) fn insert_memory(
     if pages.is_none() {
         return Err(AxiomError::OutOfMemory);
     }
-    let reserved = arena.reserve().map_err(arena_error)?;
+    let reserved = arena.reserve()?;
     let mut pages = pages
         .take()
         .unwrap_or_else(|| panic!("the pages are staged"));
@@ -983,7 +999,7 @@ fn register(objects: &mut Objects, object: Object, rights: Rights) -> Result<Han
     objects
         .arena
         .ensure_slots(1, |arena| objects.kernel.ensure(arena, 1))?;
-    let id = objects.arena.insert(object).map_err(arena_error)?;
+    let id = objects.arena.insert(object)?;
     let handle = objects.kernel.insert(Access::new(kind, rights), id)?;
     if objects.kernel.get(handle, Access::new(kind, rights))? != id {
         return Err(AxiomError::InvalidHandle);

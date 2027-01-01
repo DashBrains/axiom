@@ -46,6 +46,11 @@ enum Phase {
 }
 
 impl Port {
+    #[cfg(feature = "test-limits")]
+    pub(crate) fn receiver_withdrawn(&self) -> bool {
+        !matches!(self.phase, Phase::Open)
+    }
+
     pub(crate) const fn new(receiver: ObjectId) -> Self {
         Self {
             record: PortRecord::new(),

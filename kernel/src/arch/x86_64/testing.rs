@@ -32,6 +32,7 @@ pub(crate) fn performance_cpus() -> usize {
 }
 
 #[cfg(any(
+    feature = "test-limits",
     feature = "test-smp",
     feature = "test-smp-ipc",
     feature = "test-smp-files",
