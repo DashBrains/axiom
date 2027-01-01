@@ -22,10 +22,16 @@ Today, [Axiom 0.8.0](status.md#080-today) is a prototype that boots in QEMU on x
 ADRs [0044](adr/0044-kernel-abi-version-and-entry-library.md), [0045](adr/0045-memory-objects-and-user-copy.md), and [0046](adr/0046-handles-and-messages.md) define the shape of the new kernel interface. ADRs [0048](adr/0048-jobs-and-quotas.md), [0049](adr/0049-revocation-domains.md), and [0050](adr/0050-exceptions-and-foreign-execution.md) add jobs with limits, revocation, and fault handling. ADRs [0051](adr/0051-system-manifest-and-settings.md), [0052](adr/0052-service-lifecycle.md), and [0053](adr/0053-event-log-and-audit.md) define the system manifest, service lifecycle, and audit. ADR [0063](adr/0063-delegated-process-control.md) defines how a program builds and ends another one. ADRs [0059](adr/0059-threads-thread-local-storage-and-vector-state.md), [0060](adr/0060-device-access-from-user-space.md), [0061](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md), and [0062](adr/0062-several-cpus.md) define threads, device access, waiting, and several CPUs. Release 0.8.0 has the version check, memory objects, the new channels, threads, waiting, and clocks. It also has the first steps of device access and of the work on several CPUs.
 ABI 1.21 supports creating and controlling stopped processes, mapping their address spaces,
 and installing handles before the first start. ABI 1.22 adds fault ports and register answers
-for native x86-64 processes. ABI 1.24 adds foreign x86-64 processes with wide address spaces,
-empty handle tables, start reports, `int 0x80` forwarding, action 3, and serving-process
-settlement. ABI 1.25 adds ticketed memory copies. The `syscall` entry, `fault_stop`, a loader library, jobs,
-revocation, the manifest, the service lifecycle, and audit remain planned.
+for native x86-64 processes. ABI 1.23 adds direct I/O ports and mediated serial input for test
+images. ABI 1.24 adds foreign x86-64 processes with wide address spaces,
+empty handle tables, start reports, `int 0x80` and `syscall` forwarding, action 3, and serving-process
+settlement. ABI 1.25 adds ticketed memory copies. ABI 1.26 adds `fault_stop`.
+A process-builder library (`system/process/process-builder`) loads static native and Linux
+images into delegated address spaces, and a user-space Linux service runs pinned BusyBox
+applets and owned probes on x86-64 QEMU ([ADR 0064](adr/0064-forwarding-linux-system-calls.md),
+[ADR 0066](adr/0066-linux-service-stop-controls.md), [gap report](reports/linux-canary.md)).
+The ring-3 process loader service, jobs, revocation, the manifest, the service lifecycle,
+and audit remain planned.
 
 Axiom also has its own ARM64 UEFI loader and a minimal ARM64 kernel, built
 from source and run in QEMU. The ARM64 canary exercises entry, serial output, and exceptions.
