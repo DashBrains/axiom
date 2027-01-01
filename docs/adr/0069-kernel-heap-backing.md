@@ -30,10 +30,28 @@ and extends the allocator while still holding `MEMORY`. The heap lock follows
 `MEMORY` in rank. A range operation that already holds `MEMORY` provides its
 own growth callback and preserves its prepared page-table allowance.
 
-Each installed extent is charged once as root-owned physical backing. The
-recount walks the page tables and compares the result with this charge and
-the allocator size. It serializes with staging and publication under `MEMORY`.
-Logical object prices still track ownership of blocks inside that backing.
+After a refusal, the requester uses the size of its allocation to bound
+the number of extent attempts. The bound includes one retry per possible
+peer CPU. Before growing, it checks that the cap can fit the request and
+the live heap bytes. A requester that sees another CPU extend the heap
+retries its allocation against that backing first. Range-table allocation
+uses the same bound while it holds `MEMORY`, including when another CPU
+allocates from a new extent before its retry. Each extent leaves the table
+frame budget intact.
+
+RAMFS invokes its allocation policy at each fallible buffer reservation.
+Writes reserve all new blocks and their index before changing file data or
+size. Creation and rename reserve directory space before editing entries.
+The kernel retries the allocation, then the filesystem applies its change
+once. Mounted FAT32 reserves its cache and pin array at mount. Its runtime
+file operations use that storage and fixed buffers. The heap allocations in
+the FAT32 consistency checker serve tests and host tools.
+
+`Backing` under `MEMORY` records each extent once as root-owned physical
+backing. `recount_frames` compares it with the page tables and allocator
+size. The object arena's job totals price logical allocations inside that
+backing. The physical count is excluded from those totals to keep one count
+per unit of ownership.
 
 ## Reserve and retention
 
@@ -56,6 +74,14 @@ can detach free spans, withholds them from reuse during a confirmation, and
 waits for each online CPU, up to eight. The existing confirmation targets one
 user root, and `Heap::extend` has no inverse. The cap bounds the physical cost
 of retaining empty space. The kernel keeps its shared paging entries add-only.
+
+Until job quotas are enforced, one process can account for nearly 16 MiB
+of live frame lists on an 8 GiB machine. It can fragment or fill the shared
+heap and leave other processes unable to allocate even after it releases
+large blocks. The resulting high-water mark stays mapped. Job quotas end
+the period of shared-cap admission without per-job enforcement and bound
+the memory each job can charge. Retained heap pages follow the same extent
+policy under quotas.
 
 See [A4–A6, F6, G2, J and P4](../invariants.md) for the allocation and mapping
 rules and [the status log](../status.md) for verification.

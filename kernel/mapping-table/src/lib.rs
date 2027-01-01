@@ -248,7 +248,7 @@ impl<'a, T> Growth<'a, T> {
     ///
     /// If the backing capacity differs from the reserved capacity.
     pub fn allocate(self) -> Result<Grown<'a>, Refusal> {
-        self.allocate_with(|| false)
+        self.allocate_with(|_, reserve| reserve())
     }
 
     /// Retries a refused allocation after its owner provides backing.
@@ -260,12 +260,15 @@ impl<'a, T> Growth<'a, T> {
     /// # Panics
     ///
     /// If the backing capacity differs from the reserved capacity.
-    pub fn allocate_with(self, mut provision: impl FnMut() -> bool) -> Result<Grown<'a>, Refusal> {
+    pub fn allocate_with(
+        self,
+        provision: impl FnOnce(usize, &mut dyn FnMut() -> bool) -> bool,
+    ) -> Result<Grown<'a>, Refusal> {
         let additional = self.capacity - self.entries.len();
-        while self.entries.try_reserve_exact(additional).is_err() {
-            if !provision() {
-                return Err(Refusal::OutOfMemory);
-            }
+        if !provision(self.capacity * size_of::<Entry<T>>(), &mut || {
+            self.entries.try_reserve_exact(additional).is_ok()
+        }) {
+            return Err(Refusal::OutOfMemory);
         }
         assert_eq!(
             self.entries.capacity(),

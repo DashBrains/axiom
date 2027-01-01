@@ -1245,9 +1245,10 @@ and `handles` QEMU cases check these rules.
   unclaimed. A handle that retains a terminal object retains the charge for
   its slot and boxed record. Handle backing belongs to the table's job
   and its charge ends when each allocation is returned to the heap.
-  Installed heap extents count once as physical backing of the root. The
-  recount walks their mappings under `MEMORY` and checks the allocator's
-  extent. The same lock serializes preparation, rollback and publication.
+  `Backing` under `MEMORY` counts installed heap extents once as physical
+  backing of the root, outside the object arena's logical job totals.
+  `recount_frames` walks their mappings and checks the allocator's extent.
+  The same lock serializes preparation, rollback and publication.
 - **J3. Counting leaves admission unchanged.** The existing capacity and
   error checks still decide each call. The `jobs-root`, `limits`, `stop`,
   `mem-objects`, `mem-negative`, `delegate-spawn`, and `udev-stop` tests

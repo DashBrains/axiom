@@ -387,7 +387,7 @@ fn space_and_job(
 fn grow_ranges<'a>(
     (job, charge): (&mut Root, &mut Charge),
     growth: Growth<'a, ObjectId>,
-    provision: &mut dyn FnMut() -> bool,
+    provision: &mut memory::heap::Provision<'_>,
 ) -> Result<Grown<'a>, Refusal> {
     let reservation = job.reserve(growth.bytes());
     match growth.allocate_with(provision) {
@@ -410,7 +410,7 @@ impl AddressSpace {
             &mut MappingTable<ObjectId>,
             &mut Root,
             &mut Charge,
-            &mut dyn FnMut() -> bool,
+            &mut memory::heap::Provision<'_>,
         ) -> Result<(), Refusal>,
     ) -> Result<(), Refused> {
         let Some(root) = &mut self.root else {
@@ -421,7 +421,7 @@ impl AddressSpace {
                 &mut self.mappings,
                 job,
                 &mut root.charge,
-                &mut grow_heap,
+                &mut memory::heap::provision_room,
             )?);
         }
 
@@ -456,10 +456,6 @@ impl AddressSpace {
         };
         edit(&mut self.mappings, job, &mut root.charge)
     }
-}
-
-fn grow_heap() -> bool {
-    memory::grow_heap().is_ok()
 }
 
 #[cfg(any(feature = "test-mem-negative", feature = "test-tickets-negative"))]
@@ -568,7 +564,7 @@ pub(crate) fn reserve(
     let span = place(space, target, length)?;
     space.grow(job, |mappings, job, charge| {
         mappings.reserve_with(span, |growth| {
-            grow_ranges((job, charge), growth, &mut grow_heap)
+            grow_ranges((job, charge), growth, &mut memory::heap::provision_room)
         })
     })?;
     Ok(span)
@@ -588,7 +584,7 @@ pub(crate) fn begin_unmap(
     let (target, job) = space_and_job(arena, space)?;
     let split = target.grow(job, |mappings, job, charge| {
         mappings.check_unmap_with(span, |growth| {
-            grow_ranges((job, charge), growth, &mut grow_heap)
+            grow_ranges((job, charge), growth, &mut memory::heap::provision_room)
         })
     })?;
     retain_split(arena, split);

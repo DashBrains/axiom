@@ -126,8 +126,10 @@ pub(crate) fn create(
     let set = arena.ensure_slots(1, |arena| {
         let set = arena.allocate_record(|| {
             allocate_one(WaitSet {
-                entries: crate::memory::heap::provision(|| Set::new(owner, capacity))
-                    .map_err(|_| AxiomError::OutOfMemory)?,
+                entries: crate::memory::heap::provision(Set::allocation_bytes(capacity), || {
+                    Set::new(owner, capacity)
+                })
+                .map_err(|_| AxiomError::OutOfMemory)?,
                 sources: SourceSet::EMPTY,
                 waiters: ThreadSet::EMPTY,
                 next: None,
