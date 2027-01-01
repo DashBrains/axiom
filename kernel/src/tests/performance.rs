@@ -191,6 +191,83 @@ pub(super) fn run() {
     arch::reboot();
 }
 
+fn channel_pair() -> (Handle, Handle) {
+    objects::with_objects(|arena, kernel| {
+        ipc::open_pair(
+            arena,
+            kernel,
+            Some(Limits {
+                bytes: 32,
+                handles: 0,
+            }),
+        )
+    })
+    .expect("performance channel pair")
+}
+
+fn run_mixed(program: &[u8], console: Handle, pairs: usize) {
+    ACTIVE_CPUS.store((1 << pairs) - 1, Ordering::Release);
+    let mut pages = Some(memory::Pages::new(1).expect("mixed control page"));
+    let control = objects::with_objects(|arena, kernel| {
+        let id = objects::insert_memory(arena, &mut pages).expect("mixed control object");
+        let rights = Rights::READ | Rights::WRITE | Rights::DUPLICATE;
+        kernel.insert(Access::new(ObjectKind::MemoryRegion, rights), id)
+    })
+    .expect("mixed control handle");
+
+    let pair_arg = b'0' + u8::try_from(pairs).expect("mixed pair count");
+    let jobs: [_; 4] = core::array::from_fn(|cpu| {
+        if cpu >= pairs {
+            return None;
+        }
+        let (client, server) = channel_pair();
+        let spawn = |end, role| {
+            let grants = [
+                (console, Rights::WRITE),
+                (end, ENDPOINT_RIGHTS),
+                (control, Rights::READ | Rights::WRITE),
+            ];
+            let cpu_arg = b'0' + u8::try_from(cpu).expect("mixed CPU");
+            let args = [b'm', pair_arg, cpu_arg, role];
+            let grants = grants
+                .get(..if role == b'c' { 3 } else { 2 })
+                .expect("mixed grants");
+            let process = process::spawn_named_moving(
+                ProgramImage::Elf(program),
+                Name::new("performance").expect("probe name"),
+                (end, grants, &args),
+            )
+            .expect("mixed process");
+            if cpu == 0 && role == b'c' {
+                CLIENT.store(process.to_raw(), Ordering::Release);
+            }
+            let placement = Placement::new(
+                process::thread_slot(process).expect("mixed thread"),
+                super::smp_fixture::cpu(cpu),
+            );
+            (process, placement)
+        };
+        Some([spawn(server, b's'), spawn(client, b'c')])
+    });
+    objects::close_kernel_handle(control).expect("close kernel control grant");
+    for (process, _) in jobs.iter().flatten().flatten() {
+        process::start(*process).expect("start mixed process");
+    }
+    // One process at a time, so that the kernel thread takes the kernel lock once for
+    // each of its turns, as in the other cases.
+    for (process, _) in jobs.iter().flatten().flatten() {
+        assert_eq!(
+            wait(*process, 45),
+            UserReturn::Exited(0),
+            "mixed process exit"
+        );
+    }
+    for (process, placement) in jobs.into_iter().flatten().flatten() {
+        drop(placement);
+        objects::close_kernel_handle(process).expect("close mixed process handle");
+    }
+}
+
 /// Waits for the end of a process, for at most `seconds`. It counts ticks, because the
 /// kernel thread passes here between the samples and a tick is the cheapest clock.
 pub(super) fn wait(handle: Handle, seconds: u64) -> UserReturn {
