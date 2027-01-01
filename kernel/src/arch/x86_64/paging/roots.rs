@@ -63,6 +63,8 @@ pub(crate) fn confirm_removal(root: u64, removed_on: u64) {
 /// Callers have already made this CPU's translations safe. The wait holds
 /// no lock and has interrupts on.
 pub(crate) fn confirm(root: u64) {
+    #[cfg(feature = "test-performance")]
+    let measured = crate::tests::performance::locks::confirmation_start();
     let mut pending = Confirmation::start(root);
     while !pending.poll(console::try_write_fmt) {
         if scheduler::is_kernel_thread() {
@@ -71,6 +73,8 @@ pub(crate) fn confirm(root: u64) {
             core::hint::spin_loop();
         }
     }
+    #[cfg(feature = "test-performance")]
+    crate::tests::performance::locks::confirmation_end(measured);
 }
 
 /// A confirmation that can be advanced between rounds of device work.
@@ -226,6 +230,8 @@ fn answer_on(cpu: CpuIndex) {
     ROOTS.answer(cpu, || {
         flush();
         super::super::without_interrupts(|| gdt::invalidate_ports(cpu));
+        #[cfg(feature = "test-performance")]
+        crate::tests::performance::locks::confirmation_answer(cpu);
         #[cfg(feature = "test-smp-unmap")]
         crate::tests::smp_unmap::confirmation::answered(cpu);
         #[cfg(feature = "test-udev-negative")]

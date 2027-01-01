@@ -31,6 +31,21 @@ pub(crate) fn performance_cpus() -> usize {
         .count()
 }
 
+/// Reads the clock after older instructions and before younger ones.
+#[cfg(feature = "test-performance")]
+pub(crate) fn performance_stamp() -> u64 {
+    let (low, high): (u32, u32);
+    // SAFETY: the probe checks RDTSCP support before enabling the counters.
+    unsafe {
+        core::arch::asm!(
+            "rdtscp", "mfence",
+            out("eax") low, out("edx") high, out("ecx") _,
+            options(nostack, preserves_flags),
+        );
+    }
+    (u64::from(high) << 32) | u64::from(low)
+}
+
 #[cfg(any(
     feature = "test-smp",
     feature = "test-smp-ipc",

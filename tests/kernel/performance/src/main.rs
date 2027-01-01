@@ -170,6 +170,7 @@ fn client(
     ];
     let [_, call, ..] = args;
     output.case_start(MESSAGE)?;
+    words::fixture(8, 1, 0);
     record(WARM_UP, samples, |sequence| {
         request = payload(sequence);
         let (ticks, result) = timed_native::<{ syscall::CHANNEL_CALL }, -1>(clock, end, call);
@@ -182,6 +183,7 @@ fn client(
         &info,
         (&reply, &request),
     );
+    words::fixture(9, 1, 0);
     let counts = [
         Counter {
             name: TAIL,

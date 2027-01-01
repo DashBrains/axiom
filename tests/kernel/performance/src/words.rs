@@ -35,6 +35,10 @@ impl Words for Native {
 
     fn drain() {}
 
+    fn profile_switch(starting: bool) {
+        fixture(if starting { 8 } else { 9 }, 2, 0);
+    }
+
     fn nudges() -> Option<u64> {
         Some(nudges())
     }

@@ -2,6 +2,8 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
+pub(crate) mod locks;
+
 use abi::channel::ENDPOINT_RIGHTS;
 use abi::process::Name;
 use abi::{AxiomError, Handle, ObjectKind, Rights};
@@ -43,6 +45,7 @@ pub(crate) fn uid_answer(sequence: u64, uid: u64) {
 }
 
 pub(crate) fn note_nudge(cpu: CpuIndex) {
+    locks::note_nudge();
     if ACTIVE_CPUS.load(Ordering::Acquire) & (1 << cpu.get()) == 0 {
         INACTIVE_NUDGES.fetch_add(1, Ordering::Relaxed);
     }
@@ -112,6 +115,18 @@ pub(crate) fn fixture(
                 scheduler::state(slot),
                 scheduler::ThreadState::Blocked(scheduler::Block::FaultPort { .. })
             )))
+        }
+        8 | 9 => {
+            let id = usize::try_from(first).map_err(|_| AxiomError::InvalidArgument)?;
+            if !(1..=4).contains(&id) {
+                return Err(AxiomError::InvalidArgument);
+            }
+            if operation == 8 {
+                locks::begin(id);
+            } else {
+                locks::end(id);
+            }
+            Ok(0)
         }
         _ => Err(AxiomError::InvalidArgument),
     }
@@ -218,6 +233,7 @@ pub(super) fn run() {
         );
         assert_eq!(resources(), baseline, "clock probe resource settlement");
     }
+    locks::report(cpus);
     crate::console::println!("AXIOM_PERF end\nrebooting");
     arch::reboot();
 }

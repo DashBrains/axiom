@@ -9,10 +9,19 @@ macro_rules! lock_order {
             $($(#[doc = $doc])+ $(#[cfg($condition)])? $name,)+
         }
 
-        #[cfg(debug_assertions)]
         impl LockName {
+            #[cfg(any(debug_assertions, feature = "test-performance"))]
             pub(super) const ALL: &[Self] = &[$($(#[cfg($condition)])? Self::$name,)+];
 
+            #[cfg(feature = "test-performance")]
+            pub(crate) const COUNT: usize = Self::ALL.len();
+
+            #[cfg(feature = "test-performance")]
+            pub(crate) const fn all() -> &'static [Self] {
+                Self::ALL
+            }
+
+            #[cfg(debug_assertions)]
             pub(super) const fn rank(self) -> u8 {
                 match self {
                     $($(#[cfg($condition)])? Self::$name => $rank,)+
