@@ -3,6 +3,7 @@
 use abi::AxiomError;
 use abi::channel::QUEUE_MESSAGES;
 use alloc::boxed::Box;
+use core::mem::MaybeUninit;
 use object_arena::ObjectId;
 
 use super::{Message, MessageQueue, NativeMessage, Payload};
@@ -26,24 +27,14 @@ impl<Q> Record<Q> {
     fn allocate(
         arena: &mut ObjectArena,
         external_bytes: usize,
-        make_queue: impl FnOnce() -> Result<Q, AxiomError>,
+        initialize: impl FnOnce(Box<MaybeUninit<Self>>) -> Result<Box<Self>, AxiomError>,
     ) -> Result<Box<Self>, AxiomError> {
         let stage = arena.stage(size_of::<Self>() + external_bytes, || {
-            let backing = heap::allocate_uninit()?;
-            Ok::<_, AxiomError>((backing, make_queue()?))
+            initialize(heap::allocate_uninit()?)
         })?;
-        let Charged {
-            value: (backing, queue),
-            charge,
-        } = stage.commit(arena);
-        Ok(Box::write(
-            backing,
-            Self {
-                queue,
-                charge: Some(charge),
-                work: None,
-            },
-        ))
+        let Charged { mut value, charge } = stage.commit(arena);
+        value.charge = Some(charge);
+        Ok(value)
     }
 
     pub(super) fn free_in(self: Box<Self>, arena: &mut ObjectArena) {
@@ -72,11 +63,18 @@ impl<Q> Drop for Record<Q> {
 impl Record<MessageQueue> {
     pub(super) fn legacy(arena: &mut ObjectArena) -> Result<Box<Self>, AxiomError> {
         let slots = QUEUE_MESSAGES * size_of::<Message>();
-        Self::allocate(arena, slots, || {
+        Self::allocate(arena, slots, |backing| {
             let queue = heap::provision(slots, || MessageQueue::new(QUEUE_MESSAGES))
                 .map_err(|_| AxiomError::OutOfMemory)?;
             assert_eq!(queue.backing_bytes(), slots, "legacy queue charge");
-            Ok(queue)
+            Ok(Box::write(
+                backing,
+                Self {
+                    queue,
+                    charge: None,
+                    work: None,
+                },
+            ))
         })
     }
 
@@ -90,7 +88,41 @@ pub(crate) struct NativeQueue(Option<Box<Record<NativeMessages>>>);
 
 impl NativeQueue {
     pub(super) fn allocate(arena: &mut ObjectArena) -> Result<Self, AxiomError> {
-        Record::allocate(arena, 0, || Ok(NativeMessages::new())).map(|record| Self(Some(record)))
+        Record::allocate(arena, 0, |backing| Ok(Self::initialize(backing)))
+            .map(|record| Self(Some(record)))
+    }
+
+    fn initialize(
+        mut backing: Box<MaybeUninit<Record<NativeMessages>>>,
+    ) -> Box<Record<NativeMessages>> {
+        let record = backing.as_mut_ptr();
+        // SAFETY: the box owns storage for the whole record, and a raw reference
+        // to a field reads nothing.
+        let charge = unsafe { &raw mut (*record).charge };
+        // SAFETY: as above.
+        let work = unsafe { &raw mut (*record).work };
+        // SAFETY: as above.
+        let head = unsafe { &raw mut (*record).queue.head };
+        // SAFETY: as above.
+        let len = unsafe { &raw mut (*record).queue.len };
+        // SAFETY: the field is aligned, in the box, and not initialized yet.
+        unsafe { charge.write(None) };
+        // SAFETY: as above.
+        unsafe { work.write(None) };
+        // SAFETY: as above.
+        unsafe { head.write(0) };
+        // SAFETY: as above.
+        unsafe { len.write(0) };
+
+        // SAFETY: the array is part of the allocation and this points at its first slot.
+        let slots = unsafe { (&raw mut (*record).queue.slots).cast::<Option<NativeMessage>>() };
+        for index in 0..QUEUE_MESSAGES {
+            // SAFETY: each offset is a distinct uninitialized slot of that array.
+            unsafe { slots.wrapping_add(index).write(None) };
+        }
+
+        // SAFETY: every field and array element has been initialized once.
+        unsafe { backing.assume_init() }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -158,14 +190,6 @@ struct NativeMessages {
 }
 
 impl NativeMessages {
-    fn new() -> Self {
-        Self {
-            slots: [const { None }; QUEUE_MESSAGES],
-            head: 0,
-            len: 0,
-        }
-    }
-
     fn pop_reference(&mut self) -> Option<HandleRef> {
         while self.len != 0 {
             let index = (self.head + self.len - 1) % QUEUE_MESSAGES;
