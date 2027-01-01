@@ -202,10 +202,13 @@ fn free_slots(id: ObjectId) -> usize {
 /// How many calls the endpoint knows, and the thread behind the first ID.
 fn entries(end: ObjectId) -> (usize, Option<ObjectId>) {
     with_objects(|arena, _| {
-        let calls = ipc::endpoint(arena, end).expect("an endpoint").calls();
-        calls.map_or((0, None), |calls| {
-            (calls.count(), calls.thread(calls::FIRST_ID))
-        })
+        ipc::endpoint(arena, end)
+            .expect("an endpoint")
+            .with_calls(|calls| {
+                calls.map_or((0, None), |calls| {
+                    (calls.count(), calls.thread(calls::FIRST_ID))
+                })
+            })
     })
 }
 

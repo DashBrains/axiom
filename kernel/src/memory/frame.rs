@@ -373,39 +373,48 @@ fn usable_frames(regions: RegionMap) -> u64 {
 /// a freed frame is checked against all come from here, so they agree also
 /// where regions overlap.
 fn next_run(regions: RegionMap, from: u64) -> Option<Range<u64>> {
-    let reserved = regions
-        .iter()
-        .filter(|region| region.kind != MemoryRegionKind::Usable);
     let mut from = from.max(FRAME_SIZE);
     loop {
-        let usable = regions
-            .iter()
-            .filter(|region| region.kind == MemoryRegionKind::Usable)
-            .filter_map(|region| {
-                let start = align_up(region.start.max(from))?;
-                let end = align_down(usable_end(region));
-                (start < end).then_some(start..end)
-            });
-        let run = usable.min_by_key(|run| run.start)?;
+        let mut best: Option<Range<u64>> = None;
+        for region in regions.iter() {
+            if region.kind != MemoryRegionKind::Usable {
+                continue;
+            }
+            let Some(start) = align_up(region.start.max(from)) else {
+                continue;
+            };
+            let end = align_down(usable_end(region));
+            if start < end && best.as_ref().is_none_or(|run| start < run.start) {
+                best = Some(start..end);
+            }
+        }
+        let run = best?;
 
         let first_end = run.start + FRAME_SIZE;
-        let blocked = reserved
-            .clone()
-            .filter(|region| region.start < first_end && run.start < region.end)
-            .map(|region| region.end)
-            .max();
+        let mut blocked: Option<u64> = None;
+        for region in regions.iter() {
+            if region.kind != MemoryRegionKind::Usable
+                && region.start < first_end
+                && run.start < region.end
+            {
+                blocked = Some(blocked.map_or(region.end, |end| end.max(region.end)));
+            }
+        }
         if let Some(end) = blocked {
             from = align_up(end)?;
             continue;
         }
 
         // What is reserved behind the first frame ends the run.
-        let end = reserved
-            .clone()
-            .filter(|region| region.start < run.end && run.start < region.end)
-            .map(|region| align_down(region.start))
-            .min()
-            .unwrap_or(run.end);
+        let mut end = run.end;
+        for region in regions.iter() {
+            if region.kind != MemoryRegionKind::Usable
+                && region.start < run.end
+                && run.start < region.end
+            {
+                end = end.min(align_down(region.start));
+            }
+        }
         return Some(run.start..end);
     }
 }

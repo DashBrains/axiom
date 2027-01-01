@@ -124,19 +124,26 @@ impl HandleState {
         for entry in &mut replies {
             entry.write(None);
         }
-        let state = Self {
-            handles: ProcessHandles::empty(),
-            ended: false,
-            local: ProcessLocal {
-                threads: [None; PROCESS_THREADS],
-                live: ThreadSet::EMPTY,
-                input_claim: None,
-                // SAFETY: every entry was initialized to None above.
-                replies: unsafe { replies.assume_init() },
+        let mut control =
+            Arc::try_new_uninit_in(ControlAllocator).map_err(|_| AxiomError::OutOfMemory)?;
+        let slot = Arc::get_mut(&mut control)
+            .unwrap_or_else(|| panic!("fresh process control has one owner"));
+        slot.write(Lock::new(
+            LockName::Process,
+            Self {
+                handles: ProcessHandles::empty(),
+                ended: false,
+                local: ProcessLocal {
+                    threads: [None; PROCESS_THREADS],
+                    live: ThreadSet::EMPTY,
+                    input_claim: None,
+                    // SAFETY: every entry was initialized to None above.
+                    replies: unsafe { replies.assume_init() },
+                },
             },
-        };
-        Arc::try_new_in(Lock::new(LockName::Process, state), ControlAllocator)
-            .map_err(|_| AxiomError::OutOfMemory)
+        ));
+        // SAFETY: the unique control allocation was initialized above.
+        Ok(unsafe { control.assume_init() })
     }
 
     pub(crate) fn admit(&self) -> Result<(), AxiomError> {

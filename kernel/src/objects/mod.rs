@@ -26,7 +26,7 @@ use ::wait_set::Watchers;
 use crate::arch::user::UserEntry;
 use crate::console;
 use crate::filesystem;
-use crate::ipc::calls::Call;
+use crate::ipc::calls::Active;
 use crate::ipc::{self, DetachedQueue, Endpoint};
 use crate::memory::Pages;
 use crate::process::{self, UserReturn};
@@ -869,9 +869,9 @@ pub(crate) struct Thread {
     /// Threads that wait for its end.
     pub waiters: WaitList,
     pub watchers: Watchers,
-    /// Reply routing and payload under OBJECTS. The endpoint names this thread.
+    /// Reply routing and payload under the pair. The endpoint names this thread.
     /// The caller's process control owns its cleanup registration.
-    pub reply: Option<jobs::IpcRecord<Call>>,
+    pub reply: Option<Active>,
     /// Its wait for a word, from the registration until the thread has seen how
     /// the wait ended. A stopped thread has none.
     pub word: Option<WordWait>,

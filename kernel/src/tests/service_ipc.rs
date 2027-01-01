@@ -204,15 +204,15 @@ pub(crate) mod stop {
             return;
         };
 
-        let call = calls::get(arena, thread);
-        let peer = ipc::endpoint(arena, call.peer).expect("live service endpoint");
+        let (peer_id, id) = {
+            let call = calls::get(arena, thread);
+            (call.peer, call.id)
+        };
+        let peer = ipc::endpoint(arena, peer_id).expect("live service endpoint");
         let queued = peer.with_queue(|queue| {
-            queue.front().is_some_and(|request| {
-                request
-                    .payload
-                    .as_slice()
-                    .starts_with(&call.id.to_le_bytes())
-            })
+            queue
+                .front()
+                .is_some_and(|request| request.payload.as_slice().starts_with(&id.to_le_bytes()))
         });
         assert_eq!(
             queued,
@@ -229,7 +229,7 @@ pub(crate) mod stop {
                 .lock_handles()
                 .handles
                 .iter()
-                .any(|(access, id)| id == call.peer && access.rights.contains(Rights::READ)),
+                .any(|(access, id)| id == peer_id && access.rights.contains(Rights::READ)),
             "the service holds the queued request's reader"
         );
 
