@@ -153,13 +153,13 @@ jobs:
           fi
 
   qemu-release-parts:
-    name: QEMU (release) part ${{ matrix.shard }} of 3
+    name: QEMU (release) part ${{ matrix.shard }} of 5
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install QEMU and UEFI firmware
@@ -172,10 +172,10 @@ jobs:
         with:
           shared-key: qemu-release
           save-if: ${{ matrix.shard == 1 }}
-      - name: Run QEMU tests in release (part ${{ matrix.shard }} of 3)
+      - name: Run QEMU tests in release (part ${{ matrix.shard }} of 5)
         env:
           SHARD: ${{ matrix.shard }}
-        run: tools/ci.sh qemu-release "$SHARD/3"
+        run: tools/ci.sh qemu-release "$SHARD/5"
       - name: Upload serial logs
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
