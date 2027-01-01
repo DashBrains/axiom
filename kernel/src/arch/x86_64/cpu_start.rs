@@ -264,6 +264,8 @@ pub(super) fn start(madt: &Madt, local: &LocalApic, (id, count): (u8, u32)) {
         }
         let row = row(cpu);
         row.id.store(destination, Ordering::Relaxed);
+        #[cfg(feature = "qemu-test")]
+        crate::process::stack_room::fill_idle_stack(cpu);
         row.stack_top.store(
             crate::process::usermode::idle_stack_top(cpu),
             Ordering::Relaxed,
@@ -278,6 +280,8 @@ pub(super) fn start(madt: &Madt, local: &LocalApic, (id, count): (u8, u32)) {
         let state = startup.start_one(row);
         match state {
             UP => {
+                #[cfg(feature = "qemu-test")]
+                crate::process::stack_room::mark_idle_stack_used(cpu);
                 up += 1;
                 crate::console::boot_log!("Axiom: CPU {} APIC {destination}: up", cpu.get());
             }

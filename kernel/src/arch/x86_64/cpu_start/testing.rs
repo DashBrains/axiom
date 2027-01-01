@@ -244,6 +244,7 @@ pub(super) fn after_stop_shot(shot: u32, waiting: u64) {
 #[cfg(feature = "test-cpu-start")]
 pub(super) fn before_unsent_halt() {
     if STOP_STEP.load(Ordering::Acquire) == NO_SEND {
+        crate::process::stack_room::finish_direct();
         super::super::testing::exit(super::super::testing::ExitCode::Success);
     }
 }

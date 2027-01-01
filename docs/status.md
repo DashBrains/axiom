@@ -1,5 +1,29 @@
 # Axiom status
 
+## M44 kernel stack room check
+
+Complete. Test kernels (`qemu-test`) now fill user-thread kernel stacks,
+secondary-CPU idle stacks and the boot stack with a non-zero pattern before
+first use, scan upwards from each guard page on slot reclaim and at case end,
+skip unused slots, panic if fewer than 512 bytes remained untouched, and print
+one `Axiom: stack: deepest N of M bytes` line per case. Normal kernels compile
+none of this code. `tools/test-serial.sh` checks that line on every normally
+ending x86-64 case. Added `kernel/src/process/stack_room.rs`, wired hooks in
+`boot`, `process`, `usermode`, `cpu_start`, `shell`, `arch/x86_64`, `memory`
+and `tests`, and documented the check in `docs/DEVELOPMENT.md`. No dependency
+is added.
+
+With `AXIOM_NET_PORT=50501 CARGO_INCREMENTAL=0`, `/bin/bash tools/test-serial.sh`
+passed `boot` (1 and 4 CPUs), `mem-objects mem-negative msg-call stop threads
+spawn limits fault-wait jobs-root linux-applets services fat-write netd smp-ipc
+userland` in default debug (deepest 15,376 of 16,384 bytes in `spawn`), and
+`--release` passed `mem-objects msg-call stop limits smp-ipc` (deepest 4,496 of
+16,384 bytes). Clippy (all x86-64 test features, normal, `qemu-test`, release
+and ARM64), `cargo fmt --all --check`, `shellcheck tools/*.sh` and
+`tools/check-layout.sh` passed. Deliberate faults confirmed panics for a deep
+user syscall leaving 272 bytes free and for scanning an unused slot, and
+confirmed `tools/test-serial.sh` fails if the summary line is missing.
+
 ## M44 object locks, step 6a. Claim anchors and native bindings
 
 Complete. Running claims now carry borrowed Process and Space controls through
