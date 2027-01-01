@@ -107,6 +107,10 @@ impl Place {
     pub(super) fn is_held(&self) -> bool {
         self.holder.load(Ordering::Relaxed) == arch::cpu_index().get()
     }
+
+    pub(super) fn release(&self) {
+        drop(Held(self));
+    }
 }
 
 /// Stands for a lock that this CPU holds.

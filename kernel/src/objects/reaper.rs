@@ -567,15 +567,38 @@ fn close_fault_ports(arena: &mut ObjectArena, id: ObjectId) {
 fn withdraw(arena: &mut ObjectArena, id: ObjectId) {
     let control = alloc::sync::Arc::clone(&process(arena, id).control);
     let handles = &control.lock().handles;
-    for index in 0..handles.withdrawal_limit() {
-        let Some(entry) = handles.withdrawal_at(index) else {
-            continue;
-        };
-        if entry.kind == ObjectKind::Channel {
-            ipc::withdraw_counts(arena, entry.object, (entry.readers, entry.writers));
-        } else if entry.kind == ObjectKind::WaitSet {
-            wait_set::close(arena, entry.object);
+    let entries = |kind| {
+        (0..handles.withdrawal_limit())
+            .filter_map(|index| handles.withdrawal_at(index))
+            .filter(move |entry| entry.kind == kind)
+    };
+    for entry in entries(ObjectKind::Channel) {
+        ipc::withdraw_at_end(arena, entry.object, (entry.readers, entry.writers));
+    }
+    #[cfg(debug_assertions)]
+    let mut checked_held = false;
+    for entry in entries(ObjectKind::WaitSet) {
+        #[cfg(debug_assertions)]
+        if !checked_held {
+            for channel in entries(ObjectKind::Channel) {
+                ipc::assert_withdrawal_held(arena, channel.object);
+            }
+            checked_held = true;
         }
+        wait_set::close(arena, entry.object);
+    }
+    #[cfg(debug_assertions)]
+    if !checked_held {
+        for channel in entries(ObjectKind::Channel) {
+            ipc::assert_withdrawal_held(arena, channel.object);
+        }
+    }
+    for entry in entries(ObjectKind::Channel) {
+        ipc::finish_withdrawal(arena, entry.object);
+    }
+    #[cfg(debug_assertions)]
+    for entry in entries(ObjectKind::Channel) {
+        ipc::assert_withdrawal_free(arena, entry.object);
     }
 }
 

@@ -5,15 +5,50 @@ use alloc::alloc::{AllocError, Allocator, AllocatorClone, Global};
 use alloc::sync::Arc;
 use core::alloc::Layout;
 use core::ptr::NonNull;
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use super::NativeQueue;
+use super::{NativeQueue, calls::Entries};
 use crate::memory::heap;
 use crate::objects::ObjectArena;
-use crate::objects::jobs::{Charge, Charged};
-use crate::synchronization::{Lock, LockName};
+use crate::objects::jobs::{Charge, Charged, IpcRecord};
+use crate::synchronization::{Lock, LockGuard, LockName};
 
-pub(super) type Control = Arc<Lock<Pair>, PairAllocator>;
+pub(super) type Control = Arc<Shared, PairAllocator>;
+
+pub(super) struct Shared {
+    value: Lock<Pair>,
+    // The frozen table and OBJECTS own this mark across the three walks.
+    withdrawing: AtomicBool,
+}
+
+impl Shared {
+    pub(super) fn lock(&self) -> LockGuard<'_, Pair> {
+        self.value.lock()
+    }
+
+    pub(super) fn withdraw(&self, side: Side, (readers, writers): (u32, u32)) {
+        let apply = |pair: &mut Pair| pair.end_mut(side).withdraw(readers, writers);
+        if self.withdrawing.swap(true, Ordering::Relaxed) {
+            // SAFETY: the first appearance in this walk kept this ticket.
+            unsafe { self.value.with_kept(apply) };
+        } else {
+            // SAFETY: the frozen table retains this pair. Walk three releases it.
+            unsafe { self.value.keep_locked(apply) };
+        }
+    }
+
+    pub(super) fn finish_withdrawal(&self) {
+        if self.withdrawing.swap(false, Ordering::Relaxed) {
+            // SAFETY: walk one kept this ticket and made no lasting borrow.
+            unsafe { self.value.release_kept() };
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn is_held_here(&self) -> bool {
+        self.value.is_held_here()
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Side {
@@ -36,6 +71,20 @@ pub(super) struct End {
     pub(super) closed: bool,
     pub(super) queue: NativeQueue,
     pub(super) carries: u32,
+    pub(super) calls: Option<IpcRecord<Entries>>,
+}
+
+impl End {
+    pub(super) const fn is_open(&self) -> bool {
+        self.reader && self.writers != 0
+    }
+
+    pub(super) fn withdraw(&mut self, readers: u32, writers: u32) {
+        self.writers -= writers;
+        if readers != 0 {
+            self.reader = false;
+        }
+    }
 }
 
 pub(super) struct Pair {
@@ -55,17 +104,21 @@ impl Pair {
             closed: false,
             queue: NativeQueue::empty(),
             carries: 0,
+            calls: None,
         });
         let stage = arena.stage(size_of::<Backing>(), || {
             Arc::try_new_in(
-                Lock::new(
-                    LockName::Pair,
-                    Self {
-                        first,
-                        second,
-                        charge: None,
-                    },
-                ),
+                Shared {
+                    value: Lock::new(
+                        LockName::Pair,
+                        Self {
+                            first,
+                            second,
+                            charge: None,
+                        },
+                    ),
+                    withdrawing: AtomicBool::new(false),
+                },
                 PairAllocator,
             )
             .map_err(|_| AxiomError::OutOfMemory)
@@ -90,14 +143,14 @@ impl Pair {
     }
 
     pub(super) fn release(control: Control, arena: &mut ObjectArena) {
-        let Some(lock) = Arc::into_inner(control) else {
+        let Some(shared) = Arc::into_inner(control) else {
             return;
         };
         let Self {
             first,
             second,
             charge,
-        } = lock.into_inner();
+        } = shared.value.into_inner();
         let Some(charge) = charge else {
             panic!("the pair lost its charge");
         };
@@ -116,7 +169,7 @@ impl Pair {
 #[repr(C)]
 struct Backing {
     counts: [AtomicUsize; 2],
-    value: Lock<Pair>,
+    value: Shared,
 }
 
 #[derive(Clone, Copy)]
