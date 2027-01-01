@@ -484,6 +484,7 @@ impl Space {
         feature = "test-delegate-negative",
         feature = "test-futex",
         feature = "test-exceptions",
+        feature = "test-limits",
         feature = "test-user-copy",
         feature = "test-msg-negative",
         feature = "test-msg-call",
@@ -790,6 +791,49 @@ pub(super) fn page_waits() -> usize {
     })
 }
 
+/// Occupies the original arena places while a test uses identities in a later slab.
+#[cfg(any(
+    feature = "test-limits",
+    feature = "test-tickets-negative",
+    feature = "test-udev-negative",
+    feature = "test-waitset"
+))]
+pub(super) struct LaterSlab(alloc::vec::Vec<ObjectId>);
+
+#[cfg(any(
+    feature = "test-limits",
+    feature = "test-tickets-negative",
+    feature = "test-udev-negative",
+    feature = "test-waitset"
+))]
+impl LaterSlab {
+    pub(super) fn fill() -> Self {
+        Self(with_objects(|arena, _| {
+            let mut ids = alloc::vec::Vec::new();
+            while let Ok(id) = arena.insert(Object::Heap) {
+                if usize::from(id.index()) >= objects::BOOT_OBJECT_SLOTS {
+                    objects::drop_reference(arena, id);
+                    return ids;
+                }
+                ids.push(id);
+            }
+            panic!("a later test slab fits");
+        }))
+    }
+}
+
+#[cfg(any(
+    feature = "test-limits",
+    feature = "test-tickets-negative",
+    feature = "test-udev-negative",
+    feature = "test-waitset"
+))]
+impl Drop for LaterSlab {
+    fn drop(&mut self) {
+        objects::release(&self.0);
+    }
+}
+
 /// Objects that take the free places in the arena, and every one in the kernel's
 /// table.
 #[cfg(any(
@@ -806,6 +850,7 @@ pub(super) fn page_waits() -> usize {
 pub(super) struct Fillers {
     handles: alloc::vec::Vec<abi::Handle>,
     ids: alloc::vec::Vec<ObjectId>,
+    refused_growth: bool,
 }
 
 #[cfg(any(
@@ -836,8 +881,9 @@ impl Fillers {
     /// Leaves `free` places for objects.
     pub(super) fn leaving(free: usize) -> Self {
         let mut handles = alloc::vec::Vec::with_capacity(handle_table::SLAB_SLOTS);
-        let mut ids = alloc::vec::Vec::with_capacity(objects::OBJECT_CAPACITY);
-        with_objects(|arena, kernel| {
+        let mut ids = alloc::vec::Vec::new();
+        let refused_growth = with_objects(|arena, kernel| {
+            let refused = arena.refuse_growth(true);
             while arena.has_free_slots(free + 1) {
                 let id = arena.insert(Object::KernelTask).expect("a free place");
                 match kernel.insert(
@@ -848,8 +894,13 @@ impl Fillers {
                     Err(_) => ids.push(id),
                 }
             }
+            refused
         });
-        Self { handles, ids }
+        Self {
+            handles,
+            ids,
+            refused_growth,
+        }
     }
 }
 
@@ -870,5 +921,8 @@ impl Drop for Fillers {
             process::close(handle).expect("close");
         }
         objects::release(&self.ids);
+        with_objects(|arena, _| {
+            arena.refuse_growth(self.refused_growth);
+        });
     }
 }

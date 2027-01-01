@@ -791,7 +791,7 @@ fn full_tables(c: &mut Checks) {
         ),
         (
             u32::try_from(KERNEL_STACK_SLOTS).expect("small"),
-            objects::OBJECT_CAPACITY,
+            objects::with_objects(|arena, _| arena.capacity()),
         ),
     );
 

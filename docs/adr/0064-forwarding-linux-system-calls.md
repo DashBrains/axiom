@@ -484,8 +484,9 @@ delay and a native Linux comparison on the same performance host.
 The x86-64 limits are 32 user stack slots of 16 KiB each, at most 264 bytes
 per stop record, 16 threads per process, 32 unsettled processes,
 1,024 handles per process ([ADR 0068](0068-growing-handle-tables.md)),
-1,024 objects, 256 ranges and 515 private
-table frames per address space. Wait sets allow 1,024 entries per
+2,048 object slots ([ADR 0067](0067-root-job-accounting.md)), 256 ranges
+and 515 private page table frames per address space. Wait sets allow
+1,024 entries per
 set, 2,048 per process, 8,192 total, four per object per process
 and 128 watchers on an object. One wait returns at most 64 events.
 The kernel has a 4 MiB heap, a 1,024-frame reserve and a 512 MiB

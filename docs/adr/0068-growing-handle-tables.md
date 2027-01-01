@@ -28,8 +28,8 @@ word checks at each level.
 The root ledger reserves the cost of a slab and any additional indexing
 before allocation. The first reservation includes a box for the table's
 bookkeeping. Object holds pass only the pointer to that box when they take
-the table out of the process record. The cost includes a new directory while the old one
-is still present. Allocation failure cancels the reservation. Successful
+the table out of the process record. The cost includes a new directory
+while the old one is still present. Allocation failure cancels the reservation. Successful
 growth returns the price of any replaced directory after its memory is
 reusable. Filling, cancelling and closing a slot leave these backing charges
 alone. A private native process acquires its initial slab outside
@@ -45,10 +45,11 @@ syscall batch fits within one slab. Keeping
 the admission in one hold avoids a retry after another CPU changes the
 destination or consumes its free slots. The heap lock comes later in
 [ADR 0062](0062-several-cpus.md#lock-order). The heap remains fixed and
-allocation does not park the caller. Crossing the first
-slab also allocates 1,024 withdrawal records and reads at most 256 existing
-slots to seed them. Later growth allocates one slab and can expand the
-directory to at most four entries under the temporary cap.
+allocation does not park the caller. Crossing the first slab also
+allocates the withdrawal index. The kernel collects records from at most
+256 slots, sorts them in place, and joins equal identities. Later growth
+allocates one slab and can expand the directory to at most four entries
+under the temporary cap.
 
 Receive, channel creation and install make room for all their handles before
 dequeue, publication, source moves or output. A call reserves reply slots
@@ -59,12 +60,15 @@ publishing its process. Exhaustion keeps the existing `OutOfMemory`.
 Archived programs retain the same handle encoding and validation rules.
 
 A terminating process still withdraws all channel rights in one hold.
-Above one slab the table totals its rights by arena place, whose live
-reference keeps that place occupied. The reaper visits at most 1,024 places
-and applies a writer count once per endpoint, even if the table contains
-hundreds of copies of that writer. Fault receivers are marked when the
-reaper takes ownership. After device withdrawal, the reaper withdraws
-channel rights and closes wait sets before notifications begin. Queue
+Above one slab the table keeps a sorted array of distinct tracked object
+identities, with one record per object and up to 1,024 records per table.
+A duplicate updates counts found by binary search. Inserting a new identity
+or removing its final tracked handle can shift up to 1,023 records. The
+reaper visits only occupied records and applies a writer count once per
+endpoint, even if the table contains hundreds of copies of that writer.
+The reaper marks fault receivers when it takes ownership. After device
+withdrawal, it withdraws channel rights and closes wait sets before
+notifications begin. Queue
 release still follows reader ownership and the disk-turn check precedes
 any release that could close a file.
 

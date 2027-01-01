@@ -121,16 +121,23 @@ pub(crate) fn create(
         return Err(AxiomError::OutOfMemory);
     }
 
-    handles.ensure(arena, 1)?;
-    let set = arena.allocate_record(|| {
-        allocate_one(WaitSet {
-            entries: Set::new(owner, capacity).map_err(|_| AxiomError::OutOfMemory)?,
-            sources: SourceSet::EMPTY,
-            waiters: ThreadSet::EMPTY,
-            next: None,
-        })
+    handles.check_room(1)?;
+    let set = arena.ensure_slots(1, |arena| {
+        let set = arena.allocate_record(|| {
+            allocate_one(WaitSet {
+                entries: Set::new(owner, capacity).map_err(|_| AxiomError::OutOfMemory)?,
+                sources: SourceSet::EMPTY,
+                waiters: ThreadSet::EMPTY,
+                next: None,
+            })
+        })?;
+        if let Err(error) = handles.ensure(arena, 1) {
+            set.free_in(arena);
+            return Err(error);
+        }
+        Ok(set)
     })?;
-    let id = arena.insert(Object::WaitSet(set)).map_err(arena_error)?;
+    let id = arena.insert(Object::WaitSet(set))?;
     let handle = handles
         .insert(Access::new(ObjectKind::WaitSet, RIGHTS), id)
         .inspect_err(|_| drop_reference(arena, id))?;

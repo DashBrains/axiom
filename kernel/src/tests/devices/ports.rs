@@ -368,10 +368,12 @@ fn peer_transitions(c: &mut Checks, first: Place, second: Place) {
     last_close(c, &root, second);
     assert!(second.settles_as(DeviceState::Free));
 
+    let _lower = crate::tests::hooks::LaterSlab::fill();
     let (mut p, list) = root.program();
     let first_device = drive(&mut p, list, first);
     let second_device = drive(&mut p, list, second);
     let process = crate::process::object_id(p.process()).expect("driver");
+    assert!(usize::from(process.index()) >= crate::objects::BOOT_OBJECT_SLOTS);
     let slot = p.slot();
     let space = p.space();
     let ranges = [base(first), base(second)];

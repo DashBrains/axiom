@@ -19,7 +19,7 @@
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use alloc::boxed::Box;
 use handle_table::{Access, TableStats};
-use object_arena::{Arena, ArenaError, ObjectId};
+use object_arena::{Arena, ArenaError, ObjectId, Slab};
 use spin::Once;
 // The crate, and not the module below.
 use ::wait_set::Watchers;
@@ -56,16 +56,24 @@ pub(crate) mod wait;
 pub(crate) mod wait_set;
 pub(crate) mod word;
 
-/// Live objects at once. Each program segment and stack is one, so a process
-/// needs up to 12: itself, its thread, its address space, 8 segments, and its
-/// stack.
-pub(crate) const OBJECT_CAPACITY: usize = 1024;
+const SLAB_SLOTS: usize = 256;
+const ARENA_SLABS: usize = 8;
+pub(crate) const BOOT_OBJECT_SLOTS: usize = 1024;
+pub(crate) const OBJECT_LIMIT: usize = ARENA_SLABS * SLAB_SLOTS;
+type ObjectSlab = Slab<Charged<Object>, SLAB_SLOTS>;
+
 /// Threads that a process has at once: created, live, and stopped until the
 /// reaper has taken them.
 pub(crate) const PROCESS_THREADS: usize = 16;
 /// The arena that owns every kernel object.
 pub(crate) struct ObjectArena {
-    objects: Arena<Charged<Object>>,
+    objects: Arena<Charged<Object>, ARENA_SLABS, SLAB_SLOTS>,
+    vacant_backing: Option<Charge>,
+    live_by_kind: [usize; ObjectKind::ALL.len()],
+    #[cfg(feature = "qemu-test")]
+    refuse_growth: bool,
+    #[cfg(feature = "test-limits")]
+    pub(crate) slab_stages: usize,
     job: Root,
     tickets: ::fault_port::Tickets,
     /// Stages one ticketed copy so physical aliases can overlap in any order.
@@ -80,14 +88,118 @@ pub(crate) struct ObjectReservation {
 }
 
 impl ObjectArena {
-    const SLOT_BYTES: usize = Arena::<Charged<Object>>::SLOT_BYTES;
+    #[cfg(feature = "test-limits")]
+    pub(crate) const SLAB_BYTES: usize = ObjectSlab::BYTES;
+
+    const SLOT_BYTES: usize = Arena::<Charged<Object>, ARENA_SLABS, SLAB_SLOTS>::SLOT_BYTES;
 
     pub(crate) fn has_free_slot(&self) -> bool {
-        self.objects.has_free_slot()
+        self.has_free_slots(1)
     }
 
     pub(crate) fn has_free_slots(&self, count: usize) -> bool {
-        self.objects.has_free_slots(count)
+        assert!(count <= SLAB_SLOTS, "an admission batch fits in one slab");
+        if self.objects.has_free_slots(count) {
+            return true;
+        }
+        #[cfg(feature = "qemu-test")]
+        if self.refuse_growth {
+            return false;
+        }
+        count <= self.objects.free_slots() + OBJECT_LIMIT - self.objects.capacity()
+    }
+
+    /// Prepares at most one slab before other fallible admission work.
+    /// The callback can use the ledger, but must leave arena slots alone.
+    pub(crate) fn ensure_slots<T>(
+        &mut self,
+        count: usize,
+        prepare: impl FnOnce(&mut Self) -> Result<T, AxiomError>,
+    ) -> Result<T, AxiomError> {
+        if !self.has_free_slots(count) {
+            return Err(AxiomError::OutOfMemory);
+        }
+        let slab = if self.objects.has_free_slots(count) {
+            None
+        } else {
+            Some(self.stage_slab()?)
+        };
+        let slots = (self.objects.capacity(), self.objects.free_slots());
+        let result = prepare(self);
+        debug_assert_eq!(
+            (self.objects.capacity(), self.objects.free_slots()),
+            slots,
+            "admission preparation must leave arena slots alone"
+        );
+        match (slab, &result) {
+            (Some(slab), Ok(_)) => self.install_slab(slab),
+            (Some(slab), Err(_)) => slab.discard_in(self),
+            (None, _) => {}
+        }
+        result
+    }
+
+    fn stage_slab(&mut self) -> Result<jobs::Staged<ObjectSlab>, AxiomError> {
+        let slab = self.stage(ObjectSlab::BYTES, || {
+            ObjectSlab::allocate().map_err(|_| AxiomError::OutOfMemory)
+        })?;
+        #[cfg(feature = "test-limits")]
+        {
+            self.slab_stages += 1;
+        }
+        Ok(slab)
+    }
+
+    fn install_slab(&mut self, slab: jobs::Staged<ObjectSlab>) {
+        let slab = slab.commit(self);
+        self.objects.install(slab.value);
+        self.add_vacant_backing(slab.charge);
+    }
+
+    // Both buckets use the root payer. Merging a committed charge keeps its
+    // bytes in the ledger.
+    fn add_vacant_backing(&mut self, charge: Charge) {
+        if let Some(vacant) = &mut self.vacant_backing {
+            vacant.merge(charge);
+        } else {
+            self.vacant_backing = Some(charge);
+        }
+    }
+
+    fn count_kind(&mut self, kind: ObjectKind) -> &mut usize {
+        let index = kind.index();
+        self.live_by_kind
+            .get_mut(index)
+            .unwrap_or_else(|| panic!("every arena object has a known kind"))
+    }
+
+    #[cfg(any(
+        feature = "test-delegate-negative",
+        feature = "test-limits",
+        feature = "test-smp-files",
+        feature = "test-mem-program",
+        feature = "test-spawn",
+        feature = "test-stop",
+        feature = "test-threads-negative",
+        feature = "test-udev-negative",
+        feature = "test-waitset",
+        feature = "test-fs-negative",
+        feature = "test-ipc",
+        feature = "test-mem-negative",
+        feature = "test-msg-negative",
+        feature = "test-shm-negative",
+    ))]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "test switch for one failure"
+    )]
+    pub(crate) fn refuse_growth(&mut self, refuse: bool) -> bool {
+        core::mem::replace(&mut self.refuse_growth, refuse)
+    }
+
+    #[cfg(any(feature = "test-limits", feature = "test-stop"))]
+    pub(crate) fn capacity(&self) -> usize {
+        self.objects.capacity()
     }
 
     pub(crate) fn get(&self, id: ObjectId) -> Result<&Object, ArenaError> {
@@ -98,13 +210,17 @@ impl ObjectArena {
         self.objects.get_mut(id).map(|entry| &mut entry.value)
     }
 
+    #[cfg(any(
+        feature = "job-recount",
+        feature = "test-linux-probe",
+        feature = "test-linux-stop",
+        feature = "test-performance",
+        feature = "test-delegate-end",
+        feature = "test-user-copy",
+        feature = "thread-hooks"
+    ))]
     pub(crate) fn iter(&self) -> impl Iterator<Item = (ObjectId, &Object)> {
         self.objects.iter().map(|(id, entry)| (id, &entry.value))
-    }
-
-    #[cfg(feature = "test-ipc")]
-    pub(crate) fn live(&self) -> usize {
-        self.objects.live()
     }
 
     pub(crate) fn retain(&mut self, id: ObjectId) -> Result<(), ArenaError> {
@@ -115,24 +231,50 @@ impl ObjectArena {
         self.objects.references(id)
     }
 
-    pub(crate) fn reserve(&mut self) -> Result<ObjectReservation, ArenaError> {
-        let slot = self.objects.reserve()?;
+    pub(crate) fn reserve(&mut self) -> Result<ObjectReservation, AxiomError> {
+        self.ensure_slots(1, |_| Ok(()))?;
+        Ok(self.reserve_installed())
+    }
+
+    pub(crate) fn reserve_pair(&mut self) -> [ObjectReservation; 2] {
+        assert!(
+            self.objects.has_free_slots(2),
+            "both object slots are ready"
+        );
+        [self.reserve_installed(), self.reserve_installed()]
+    }
+
+    fn reserve_installed(&mut self) -> ObjectReservation {
+        let slot = self
+            .objects
+            .reserve()
+            .unwrap_or_else(|_| panic!("the checked object slot is ready"));
+        let vacant = self
+            .vacant_backing
+            .as_mut()
+            .unwrap_or_else(|| panic!("every installed slot has backing"));
+        vacant.give_back_part(
+            job_accounting::Usage::memory(Self::SLOT_BYTES),
+            &mut self.job,
+        );
         let charge = self.job.reserve(Self::SLOT_BYTES);
-        Ok(ObjectReservation { slot, charge })
+        ObjectReservation { slot, charge }
     }
 
     pub(crate) fn fill_reserved(&mut self, reserved: ObjectReservation, value: Object) -> ObjectId {
         let charge = self.job.commit(reserved.charge);
+        *self.count_kind(value.kind()) += 1;
         self.objects
             .fill_reserved(reserved.slot, Charged { value, charge })
     }
 
     pub(crate) fn cancel_reserved(&mut self, reserved: ObjectReservation) {
         self.objects.cancel_reserved(reserved.slot);
-        self.job.cancel(reserved.charge);
+        let charge = self.job.commit(reserved.charge);
+        self.add_vacant_backing(charge);
     }
 
-    pub(crate) fn insert(&mut self, value: Object) -> Result<ObjectId, ArenaError> {
+    pub(crate) fn insert(&mut self, value: Object) -> Result<ObjectId, AxiomError> {
         match self.reserve() {
             Ok(reserved) => Ok(self.fill_reserved(reserved, value)),
             Err(error) => {
@@ -146,7 +288,8 @@ impl ObjectArena {
         let Some(Charged { value, charge }) = self.objects.release(id)? else {
             return Ok(None);
         };
-        self.job.give_back(charge);
+        self.add_vacant_backing(charge);
+        *self.count_kind(value.kind()) -= 1;
         Ok(Some(value))
     }
 
@@ -303,7 +446,7 @@ pub(crate) enum Object {
     FaultPort(fault_port::Port),
 }
 
-// The arena has room for `OBJECT_CAPACITY` of these.
+// The arena has room for `OBJECT_LIMIT` of these.
 const _: () = assert!(size_of::<Object>() <= 96);
 
 impl Object {
@@ -703,6 +846,12 @@ static OBJECTS: Lock<Objects> = Lock::new(
     Objects {
         arena: ObjectArena {
             objects: Arena::empty(),
+            vacant_backing: None,
+            live_by_kind: [0; ObjectKind::ALL.len()],
+            #[cfg(feature = "qemu-test")]
+            refuse_growth: false,
+            #[cfg(feature = "test-limits")]
+            slab_stages: 0,
             job: Root::new(),
             tickets: ::fault_port::Tickets::new(),
             ticket_copy: [0; abi::fault::MAX_MEMORY_COPY as usize],
@@ -771,12 +920,16 @@ pub(crate) fn insert_memory(
     arena: &mut ObjectArena,
     pages: &mut Option<Pages>,
 ) -> Result<ObjectId, AxiomError> {
+    if pages.is_none() {
+        return Err(AxiomError::OutOfMemory);
+    }
+    let reserved = arena.reserve()?;
     let mut pages = pages
-        .take_if(|_| arena.has_free_slot())
-        .ok_or(AxiomError::OutOfMemory)?;
+        .take()
+        .unwrap_or_else(|| panic!("the pages are staged"));
     pages.commit(arena);
     let memory = MemoryObject::new(Backing::Pages(pages));
-    arena.insert(Object::Memory(memory)).map_err(arena_error)
+    Ok(arena.fill_reserved(reserved, Object::Memory(memory)))
 }
 
 /// Whether this CPU holds the object lock (the hooks). Only a debug build knows.
@@ -805,8 +958,10 @@ pub(crate) fn init() -> Result<(), AxiomError> {
 
 fn init_with_root(root: vfs::NodeId) -> Result<(), AxiomError> {
     let mut objects = OBJECTS.lock();
-    objects.arena.objects =
-        Arena::with_slots::<OBJECT_CAPACITY>().map_err(|_| AxiomError::OutOfMemory)?;
+    for _ in 0..BOOT_OBJECT_SLOTS / SLAB_SLOTS {
+        let slab = objects.arena.stage_slab()?;
+        objects.arena.install_slab(slab);
+    }
 
     let console = register(
         &mut objects,
@@ -840,8 +995,11 @@ fn register(objects: &mut Objects, object: Object, rights: Rights) -> Result<Han
     if !objects.arena.has_free_slot() {
         return Err(AxiomError::OutOfMemory);
     }
-    objects.kernel.ensure(&mut objects.arena, 1)?;
-    let id = objects.arena.insert(object).map_err(arena_error)?;
+    objects.kernel.check_room(1)?;
+    objects
+        .arena
+        .ensure_slots(1, |arena| objects.kernel.ensure(arena, 1))?;
+    let id = objects.arena.insert(object)?;
     let handle = objects.kernel.insert(Access::new(kind, rights), id)?;
     if objects.kernel.get(handle, Access::new(kind, rights))? != id {
         return Err(AxiomError::InvalidHandle);
@@ -890,17 +1048,10 @@ pub(crate) fn references(handle: Handle) -> Result<u32, AxiomError> {
 /// Statistics (no indices, generations, or addresses).
 pub(crate) fn stats() -> Stats {
     let objects = OBJECTS.lock();
-    let mut live_objects = 0;
-    let mut live_by_kind = [0; ObjectKind::ALL.len()];
-    for (_, object) in objects.arena.iter() {
-        live_objects += 1;
-        for (count, kind) in live_by_kind.iter_mut().zip(ObjectKind::ALL) {
-            *count += usize::from(object.kind() == kind);
-        }
-    }
+    let live_by_kind = objects.arena.live_by_kind;
     Stats {
         handles: objects.kernel.stats(),
-        live_objects,
+        live_objects: live_by_kind.iter().sum(),
         live_by_kind,
     }
 }

@@ -42,6 +42,8 @@ pub(super) fn create(
         handles: u32::try_from(handles).map_err(|_| AxiomError::InvalidArgument)?,
     };
     let pair = UserBuffer::<Write>::new(pair, ChannelPair::SIZE as u64)?;
+    #[cfg(feature = "test-limits")]
+    crate::tests::limits::race_channel_create();
 
     complete(caller, |round| {
         let pair = round.memory.check(round.arena, &pair)?;

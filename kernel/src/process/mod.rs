@@ -316,12 +316,16 @@ pub(crate) fn spawn_named_moving(
 
 pub(crate) fn spawn_kernel(request: NewProcess<'_>) -> Result<Handle, LoadError> {
     let mut slot = None;
-    let built = create(request, |arena, kernel| {
-        // The boot-service reader stays valid until its child publishes. Boot
-        // has a spare result slot, so the spawn can reserve a separate slot.
-        slot = Some(kernel.reserve_one(arena)?);
-        Ok(())
-    });
+    let built = create(
+        request,
+        |_, kernel| kernel.check_room(1),
+        |arena, kernel| {
+            // The boot-service reader stays valid until its child publishes. Boot
+            // has a spare result slot, so the spawn can reserve a separate slot.
+            slot = Some(kernel.reserve_one(arena)?);
+            Ok(())
+        },
+    );
 
     objects::with_objects(|_, kernel| match (built, slot) {
         (Ok(id), Some(slot)) => Ok(kernel.fill_reserved(
@@ -412,18 +416,15 @@ fn make_process(
 fn publish(
     arena: &mut ObjectArena,
     mut process: Staged<Box<[Process; 1]>>,
-    space: ObjectId,
-) -> Result<ObjectId, AxiomError> {
-    // The hold that checked the limit still owns OBJECTS.
+    (slot, space): (objects::ObjectReservation, ObjectId),
+) -> ObjectId {
     let [building] = process.value.as_mut();
     building.address_space = Some(space);
     building.handles.publish(arena);
     let process = process.commit(arena);
-    let id = arena
-        .insert(Object::Process(process))
-        .map_err(arena_error)?;
+    let id = arena.fill_reserved(slot, Object::Process(process));
     UNSETTLED.fetch_add(1, Ordering::Relaxed);
-    Ok(id)
+    id
 }
 
 /// The private resources of a direct creation, owned here until publication.
@@ -506,7 +507,7 @@ impl EmptyProcess {
         handles: &mut ProcessHandles,
     ) -> Result<(), AxiomError> {
         Self::check_room(arena, handles)?;
-        handles.ensure(arena, 2)
+        arena.ensure_slots(2, |arena| handles.ensure(arena, 2))
     }
 
     /// Publishes both handles after `ensure_room` and result buffer validation in this hold.
@@ -517,13 +518,13 @@ impl EmptyProcess {
         (arena, handles): (&mut ObjectArena, &mut ProcessHandles),
         foreign_port: Option<ObjectId>,
     ) -> ProcessCreated {
-        let space = self.space.publish(arena);
+        let [space_slot, process_slot] = arena.reserve_pair();
+        let space = self.space.publish(arena, space_slot);
         let process = self
             .process
             .take()
             .unwrap_or_else(|| panic!("the private process is published once"));
-        let id = publish(arena, process, space)
-            .unwrap_or_else(|_| panic!("the checked process object slot is free"));
+        let id = publish(arena, process, (process_slot, space));
         if let Some(port) = foreign_port {
             let server = objects::fault_port::create_foreign(arena, id, port);
             process_mut(arena, id)
@@ -568,6 +569,7 @@ impl Drop for EmptyProcess {
 /// before allocating anything (U11); every failure undoes what was built.
 pub(crate) fn create(
     request: NewProcess<'_>,
+    check_result: impl FnOnce(&ObjectArena, &ProcessHandles) -> Result<(), AxiomError>,
     reserve_result: impl FnOnce(&mut ObjectArena, &mut ProcessHandles) -> Result<(), AxiomError>,
 ) -> Result<ObjectId, LoadError> {
     let NewProcess {
@@ -652,6 +654,7 @@ pub(crate) fn create(
         if !registration.arena.has_free_slots(2) {
             return Err(AxiomError::OutOfMemory);
         }
+        check_result(registration.arena, registration.kernel)?;
         let mut thread = new_thread(
             registration.arena,
             (ObjectId::from_raw(0), limits, fault_port::Mode::Native),
@@ -691,18 +694,27 @@ pub(crate) fn create(
             }
         };
 
-        let prepared = reserve_result(registration.arena, registration.kernel).and_then(|()| {
-            for reference in copies.into_iter().flatten() {
-                registration.retain_grant(reference)?;
-            }
-            Ok(())
-        });
+        let prepared = registration
+            .arena
+            .ensure_slots(2, |arena| reserve_result(arena, registration.kernel));
         if let Err(error) = prepared {
             process.discard_in(registration.arena);
             registration.arena.drop_unshared(Object::Thread(thread));
             return Err(error);
         }
-        let thread = registration.insert(Object::Thread(thread))?;
+        let [thread_slot, process_slot] = registration.arena.reserve_pair();
+        for reference in copies.into_iter().flatten() {
+            if let Err(error) = registration.retain_grant(reference) {
+                registration.arena.cancel_reserved(thread_slot);
+                registration.arena.cancel_reserved(process_slot);
+                process.discard_in(registration.arena);
+                registration.arena.drop_unshared(Object::Thread(thread));
+                return Err(error);
+            }
+        }
+        let thread = registration
+            .arena
+            .fill_reserved(thread_slot, Object::Thread(thread));
         let [building] = process.value.as_mut();
         building.handles = partial
             .handles
@@ -712,7 +724,7 @@ pub(crate) fn create(
             *first = Some(thread);
         }
 
-        let process = publish(registration.arena, process, space)?;
+        let process = publish(registration.arena, process, (process_slot, space));
         if let Some(reader) = registration.moved_reader {
             registration
                 .kernel
@@ -746,17 +758,16 @@ pub(crate) fn create(
     })
 }
 
-/// Ids whose references must be released if `create` fails midway: each
-/// grant, and the thread.
+/// Grant references that must be released if `create` fails midway.
 struct Undo {
-    refs: [Option<HandleRef>; MAX_GRANTS + 1],
+    refs: [Option<HandleRef>; MAX_GRANTS],
     count: usize,
 }
 
 impl Undo {
     fn new() -> Self {
         Self {
-            refs: [None; MAX_GRANTS + 1],
+            refs: [None; MAX_GRANTS],
             count: 0,
         }
     }
@@ -781,12 +792,6 @@ struct Registration<'a> {
 }
 
 impl Registration<'_> {
-    fn insert(&mut self, object: Object) -> Result<ObjectId, AxiomError> {
-        let id = self.arena.insert(object).map_err(arena_error)?;
-        self.undo.push(HandleRef::new(id, Rights::NONE));
-        Ok(id)
-    }
-
     fn check_grant(&mut self, grant: (Handle, Rights)) -> Result<(Access, ObjectId), AxiomError> {
         let (handle, rights) = grant;
         let resolved = match self.source {
@@ -971,15 +976,25 @@ pub(crate) fn create_thread(
     if !arena.has_free_slot() {
         return Err(AxiomError::OutOfMemory);
     }
+    if let Some(handles) = &handles {
+        handles.check_room(1)?;
+    }
+
     let stack = arena.stage(THREAD_STACK_BYTES, usermode::allocate_kernel_stack)?;
     let inserted = (|| {
-        if let Some(handles) = handles {
-            handles.ensure(arena, 1)?;
-        }
-        let mut thread = new_thread(arena, (id, limits, mode), (stack.value, name))?;
+        let mut thread = arena.ensure_slots(1, |arena| {
+            let thread = new_thread(arena, (id, limits, mode), (stack.value, name))?;
+            if let Some(handles) = handles
+                && let Err(error) = handles.ensure(arena, 1)
+            {
+                arena.drop_unshared(Object::Thread(thread));
+                return Err(error);
+            }
+            Ok(thread)
+        })?;
         let [record] = thread.as_mut();
         objects::fault_port::assign_owner(record);
-        arena.insert(Object::Thread(thread)).map_err(arena_error)
+        arena.insert(Object::Thread(thread))
     })();
     let thread = match inserted {
         Ok(thread) => thread,

@@ -300,6 +300,7 @@ fn queue_ownership(c: &mut Checks) {
 
     let filled: Vec<_> = objects::with_objects(|arena, _| {
         let mut filled = Vec::new();
+        arena.refuse_growth(true);
         while let Ok(id) = arena.insert(Object::Heap) {
             filled.push(id);
         }
@@ -309,6 +310,9 @@ fn queue_ownership(c: &mut Checks) {
     for batch in filled.chunks(SLAB_SLOTS) {
         objects::release(batch);
     }
+    objects::with_objects(|arena, _| {
+        arena.refuse_growth(false);
+    });
     let (_, handles) = received.expect("receive works with a full arena");
     let [memory] = handles.as_slice() else {
         panic!("one memory object")

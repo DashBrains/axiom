@@ -90,9 +90,10 @@ that a teardown discards makes them too:** each process whose last handle was in
 process that is torn down. A queue that a `close`, a failed send, or anything else discards outside
 a teardown makes no link. A process that still has handles has no link of its own, so the walk ends
 there and the links still form a tree. The walk that prevents a circle can include settled
-processes, so its limit is the arena's 1,024 object slots. `wait` and `object_wait` do not wait for dropped processes. Under [ADR
-0050](0050-exceptions-and-foreign-execution.md#when-a-port-closes), they wait for the foreign
-processes that were created on a serving process's ports, dropped or not.
+processes, so its limit is the arena's 2,048 object slots.
+`wait` and `object_wait` return at settlement without waiting for dropped
+processes. Under [ADR 0050](0050-exceptions-and-foreign-execution.md#when-a-port-closes),
+they wait for foreign processes created on the serving process's ports.
 
 ### How handles travel
 
@@ -404,7 +405,8 @@ close of a changed file.
   no write after step 3, but one that it has begun can still land. Its frames stay taken until its
   reset has ended, and settled does not wait for that (ADR 0060).
 - **One hold** releases at most one reference. The atomic withdrawal of step 4 can visit
-  up to 1,024 arena-indexed records. Each later scan visits up to 256 slots.
+  up to 1,024 records for distinct objects in the table. Each later scan
+  visits up to 256 slots.
   These bounds also apply to a process that never had a live thread.
   Freeing one address space is one step outside the hold (O7 and ADR 0068).
 - **A message that carries the handle stays.** Its receiver can read the exit.
@@ -415,7 +417,9 @@ close of a changed file.
 | --- | --- | --- |
 | Processes that are not settled | 32 | Today the 32 threads imply it. A created process has no thread. The bound of 128 watchers for one object in ADR 0061 relies on it, and so does the table of roots (P7). |
 | Threads | 32, and 16 in a process | As today |
-| Handles, objects, ranges in one address space | 1,024, 1,024, and 256 | ADR 0068 for handles, ADR 0061 for objects and ranges |
+| Handles per table | 1,024 | ADR 0068 |
+| Shared object slots | 2,048 | ADR 0067 |
+| Ranges per address space | 256 | ADR 0061 |
 | Page tables in one address space | 515 | The root and private descendants count against the target, whoever maps. They remain charged until teardown ([ADR 0050](0050-exceptions-and-foreign-execution.md#limits-until-jobs-exist)). |
 
 **One creator can use up everything**, and more easily than with `spawn`:
@@ -425,7 +429,7 @@ close of a changed file.
 - With pages far apart in 31 targets it can take 31 times 515 page tables. This is more than the
   1,024 frames that no object can take.
 - Settled processes stay as long as a handle to them, also one in a queue. Together they can fill
-  the 1,024 objects.
+  the arena's 2,048 slots.
 - With the flag, this can last until the machine restarts.
 
 Jobs replace these numbers with charges. The process, its address space, page tables, handle table,

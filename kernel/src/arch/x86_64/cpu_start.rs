@@ -617,6 +617,7 @@ fn idle_action(cpu: CpuIndex) -> Option<fn(CpuIndex)> {
 }
 
 #[cfg(any(
+    feature = "test-limits",
     feature = "test-smp",
     feature = "test-smp-ipc",
     feature = "test-smp-files",

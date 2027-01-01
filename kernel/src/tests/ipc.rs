@@ -289,7 +289,8 @@ fn exhaustion(c: &mut Checks, p: &mut Proxy) {
     // Fill the arena but one slot.
     let fillers: Vec<_> = objects::with_objects(|arena, _| {
         let mut ids = Vec::new();
-        while arena.live() < objects::OBJECT_CAPACITY - 1 {
+        arena.refuse_growth(true);
+        while arena.has_free_slots(2) {
             ids.push(arena.insert(Object::Heap).expect("filler"));
         }
         ids
@@ -298,6 +299,7 @@ fn exhaustion(c: &mut Checks, p: &mut Proxy) {
     let before = channels();
     let result = p.channel().map(|_| ());
     objects::with_objects(|arena, _| {
+        arena.refuse_growth(false);
         for id in fillers {
             arena.release(id).expect("release a filler");
         }

@@ -777,7 +777,10 @@ fn handles_run_out(c: &mut Checks, p: &mut Client) {
 /// Mappings keep objects alive without a handle, so programs can use every object
 /// of the kernel. One of them has too few ranges for that.
 fn objects_run_out(c: &mut Checks, p: &mut Client) {
-    let free = || objects::OBJECT_CAPACITY - objects::stats().live_objects;
+    objects::with_objects(|arena, _| {
+        arena.refuse_growth(true);
+    });
+    let free = || objects::BOOT_OBJECT_SLOTS - objects::stats().live_objects;
     let before = counts();
     let mut others = Vec::new();
     while free() > MAPPED {
@@ -792,7 +795,7 @@ fn objects_run_out(c: &mut Checks, p: &mut Client) {
 
     let full = counts();
     c.check("the kernel has a last object")
-        .equals(objects::stats().live_objects, objects::OBJECT_CAPACITY);
+        .equals(objects::stats().live_objects, objects::BOOT_OBJECT_SLOTS);
     c.check("another one is refused").equals(
         p.map_new(FREE + bytes_of(left), PAGE),
         Err(AxiomError::OutOfMemory),
@@ -818,6 +821,9 @@ fn objects_run_out(c: &mut Checks, p: &mut Client) {
 
     drop(others);
     p.unmap(FREE, bytes_of(left)).expect("unmap");
+    objects::with_objects(|arena, _| {
+        arena.refuse_growth(false);
+    });
     c.check("the ends and one unmap free all of them")
         .equals(&counts(), &before);
 }
@@ -849,6 +855,7 @@ fn object_slots_lost(c: &mut Checks, p: &mut Client) {
     p.give_turns(3);
     let mut others = Vec::new();
     objects::with_objects(|arena, _| {
+        arena.refuse_growth(true);
         while let Ok(id) = arena.insert(Object::Heap) {
             others.push(id);
         }
@@ -859,6 +866,9 @@ fn object_slots_lost(c: &mut Checks, p: &mut Client) {
     for id in others {
         objects::release(&[id]);
     }
+    objects::with_objects(|arena, _| {
+        arena.refuse_growth(false);
+    });
     c.check("gives its pages back").equals(&counts(), &before);
 }
 

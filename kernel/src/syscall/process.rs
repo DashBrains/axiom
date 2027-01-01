@@ -126,8 +126,12 @@ pub(super) fn spawn(
             grants,
         },
         |arena, _| {
+            let handles = &process::process_ref(arena, caller)?.handles;
+            handles.get(file, program)?;
+            handles.check_room(1)
+        },
+        |arena, _| {
             process::with_handles_taken(arena, caller, |arena, handles| {
-                handles.get(file, program)?;
                 slot = Some(handles.reserve_one(arena)?);
                 Ok(())
             })

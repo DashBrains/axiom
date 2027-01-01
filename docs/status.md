@@ -1,5 +1,56 @@
 # Axiom status
 
+## M45 step 5a. Growing object arena
+
+Complete. The arena uses fixed-size boxes for 256-slot slabs. Boot
+installs 1,024 slots and the arena admits up to 2,048. Two bitmap levels
+find the lowest free slot. A live record stays in place, and an exhausted
+generation retires its slot. The kernel prepays slab backing. Each
+reserved or occupied slot counts against its owner once.
+
+- `kernel/object-arena/src/lib.rs` owns the slab directory, free bitmaps,
+  generational identities and reservation lifecycle.
+- `kernel/src/objects/` owns the slot charge, live counts and table-local
+  withdrawal index. The index collects records, sorts them in place
+  and joins equal identities when a table grows beyond its first slab.
+- Wait-set and thread creation allocate their records before growing the
+  destination handle table. Spawn checks result handle room before staging
+  its published records. `address_space_self` requires only handle room.
+- `kernel/src/tests/` and `tools/test-serial.sh` exercise failed, full and
+  concurrent growth, later-slab reuse and rights withdrawal before the
+  reaper closes individual handles. ADR 0067 records the arena and
+  accounting design. The change adds no dependency.
+
+Verification
+
+- `cargo test -p object-arena` passed all 18 tests. In the initial
+  implementation, independent mutations that moved a slab or accepted a
+  stale generation failed the host tests. Two release guests rejected a
+  missing slab charge and an output write before a refused channel create.
+- With `AXIOM_NET_PORT=50441`, `AXIOM_CPUS=4 /bin/bash tools/test-serial.sh --repeat 20 limits`
+  passed all 20 debug boots, with 49 checks per boot.
+- With port 50441 and default CPU and timeout settings, `/bin/bash tools/test-serial.sh`
+  passed all 105 debug cases and 169 boots, including later-slot reuse
+  in `tickets-negative`. The screen-only framebuffer boot printed
+  the runner's missing serial-log warning and passed its screen checks.
+- With the same port and defaults,
+  `/bin/bash tools/test-serial.sh --release limits jobs-root handles msg msg-call delegate-spawn delegate-end tickets waitset udev-negative smp-holds last-close stop mem-objects`
+  passed 14 cases and 15 boots.
+- `/bin/bash tools/ci.sh checks` passed on macOS with the pinned toolchain.
+
+A matched single-codegen-unit release run on one TCG vCPU used
+`-icount shift=0,sleep=off`. The 32-byte round-trip median was 20,426
+virtual ticks on the flat arena, 21,669 on the first slab implementation,
+and 21,209 on the fixed-box implementation. The remaining gap is 3.83%.
+Direct lookup measured 20, 28 and 27 ticks. Growth fell from 5,101 to
+1,398 ticks. Last release measured 184 ticks on the flat arena and 279
+on both slab builds. It updates the two bitmap levels, returns the
+slot's charge to the vacant bucket and updates the live count.
+
+The heap can refuse growth before the cap. The last-close dependency
+walk follows a chain of processes. Bounded detached release work
+is unstarted.
+
 ## M44 step 7a. KVM performance gate
 
 Complete. The performance guest probes share the case acknowledgement and

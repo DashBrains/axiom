@@ -149,9 +149,12 @@ pub(super) fn leaving(c: &mut Checks) {
 
 /// The slot of a closed handle gets another object, and the slot of its entry too.
 pub(super) fn reused(c: &mut Checks) {
+    let _lower = crate::tests::hooks::LaterSlab::fill();
     let (mut p, _) = current(&[]);
     let (mut other, _) = current(&[]);
     let first = links(&p, &other, 1);
+    let original = first[0].end;
+    assert!(usize::from(original.index()) >= crate::objects::BOOT_OBJECT_SLOTS);
     let set = new_set(&mut p, 1);
     let old = entry(first[0].near, 1, READABLE);
     let number = add(&mut p, set, old);
@@ -159,6 +162,13 @@ pub(super) fn reused(c: &mut Checks) {
     close(&mut p, first[0].near);
 
     let second = links(&p, &other, 1);
+    let replacement = second[0].end;
+    assert_eq!(original.index(), replacement.index());
+    assert_ne!(original.generation(), replacement.generation());
+    assert_eq!(
+        quick(&mut p, syscall::CLOSE, [raw(first[0].near), 0, 0, 0, 0]),
+        Err(AxiomError::InvalidHandle)
+    );
     let new = entry(second[0].near, 2, READABLE);
     let next = add(&mut p, set, new);
     c.check("a new handle in the slot of an old one, and its entry, have other numbers")

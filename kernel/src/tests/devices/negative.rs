@@ -75,6 +75,7 @@ pub(in crate::tests) fn run() {
     }
     let mut c = Checks::new("udev-negative");
     warm_up();
+    drop(crate::tests::hooks::LaterSlab::fill());
     let disks = Disks::find();
     let baseline = resources();
 

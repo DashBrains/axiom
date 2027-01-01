@@ -51,6 +51,7 @@ const ABOVE_FOREIGN_END: u64 = (1 << 46) + PAGE;
 
 pub(super) fn run() {
     warm_up();
+    drop(crate::tests::hooks::LaterSlab::fill());
     let baseline = resources();
     let mut checks = Checks::new("tickets-negative");
 
@@ -1053,6 +1054,7 @@ fn permission_checks() {
 }
 
 fn ticket_after_place_reuse() {
+    let _lower = crate::tests::hooks::LaterSlab::fill();
     let mut server = Proxy::named_current(Name::new("foreign-service").expect("service name"));
     let port = make_port(&mut server);
     let child = create(
@@ -1070,6 +1072,7 @@ fn ticket_after_place_reuse() {
 
     let old = thread_create(&mut server, child.process, 0).expect("original thread");
     let place = behind(&server, old);
+    assert!(usize::from(place.index()) >= objects::BOOT_OBJECT_SLOTS);
     thread_start_foreign(&mut server, old).expect("start original");
     let (old_report, _) = receive_ready(&mut server, port);
     assert_eq!(

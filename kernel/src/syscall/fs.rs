@@ -340,8 +340,9 @@ pub(super) fn open(
             if !arena.has_free_slot() {
                 return Err(AxiomError::OutOfMemory);
             }
-            handles.ensure(arena, 1)?;
-            let id = arena.insert(object).map_err(arena_error)?;
+            handles.check_room(1)?;
+            arena.ensure_slots(1, |arena| handles.ensure(arena, 1))?;
+            let id = arena.insert(object)?;
             handles
                 .insert(access, id)
                 .inspect_err(|_| drop_reference(arena, id))
@@ -380,10 +381,11 @@ impl OpenSlots {
         if !arena.has_free_slot() {
             return Err(AxiomError::OutOfMemory);
         }
-        let handle = handles.reserve_one(arena)?;
-        let object = arena.reserve().map_err(arena_error).inspect_err(|_| {
-            handles.cancel_reserved(handle);
-        })?;
+        handles.check_room(1)?;
+        let handle = arena.ensure_slots(1, |arena| handles.reserve_one(arena))?;
+        let object = arena
+            .reserve()
+            .unwrap_or_else(|_| panic!("the open object slot is ready"));
 
         Ok(Self { object, handle })
     }

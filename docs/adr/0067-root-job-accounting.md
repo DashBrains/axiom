@@ -9,17 +9,59 @@ execution records while admission still uses the existing checks.
 
 A single root ledger lives in the x86-64 object arena under `OBJECTS`. Every
 process and object uses that payer. Charge tokens follow reservations, slots,
-live records, and detached backing. The ledger prices live uses of the fixed
-pools and boxes from their Rust layouts and the size of the mapped kernel
-stack. The arithmetic library includes checked deltas for batches with shared
+live records, and detached backing. The ledger prices live uses of pools
+and boxes from their Rust layouts and the mapped kernel stack size.
+The arithmetic library includes checked deltas for batches with shared
 ancestors. The caller owns the job store, and each committed charge carries one
 payer and amount. The kernel has one payer. It acquires backing for draft
 processes and roots after releasing the object lock.
 
-A release returns the slot charge when the arena removes the object and frees
-or retires the slot. The box charge follows the value through deferred
-destruction. The fault record and the thread's use of a stack, scheduler
-slot, and saved context end after the scheduler drops the last CPU claim.
+The kernel reserves the full layout of an arena slab in its own root job
+bucket before allocating it. Installing the slab commits that charge.
+Vacant and retired slots stay charged to the kernel. A reservation
+moves one slot's charge to the intended owner as reserved memory, and
+publication commits it. Cancellation or last release returns the charge
+to the kernel bucket. The root ledger currently supplies both payers.
+The total counts each slot once, including while a draft holds it.
+
+The box charge follows the value through deferred destruction. The fault
+record and the thread's use of a stack, scheduler slot, and saved context
+end after the scheduler drops the last CPU claim.
+
+The arena starts with 1,024 slots and can install eight slabs of 256
+slots, up to 2,048. Lookups select a slab and offset using the existing
+16-bit place. Each slab is a fixed-size box filled while staged. An
+installed directory entry points to all 256 slots. A two-level free
+bitmap selects the lowest available place. A slab remains installed to
+preserve generations and retirement. Its directory and bitmaps are part of the static arena.
+
+The fixed 4 MiB heap also serves handle tables, boxed objects, queues and
+other subsystems. Each x86-64 arena slot uses 120 bytes, for 245,760
+bytes across eight slabs. A 1,024-slot handle table uses 33,112 bytes
+including its directory, bookkeeping and 20,480-byte withdrawal index.
+Thirty-two full process tables and a kernel table use 1,092,696 bytes.
+Thirty-three initial tables for overlapping drafts would add 107,184
+bytes. A replacement handle directory can temporarily add 112 bytes.
+The fixed arena, live tables and draft tables thus use about 1.38 MiB
+together.
+
+For a conservative box estimate, 2,048 records of 440 bytes would add
+901,120 bytes. This prices every arena entry as a process record,
+which is larger than a thread or wait-set record. At most 32 live
+thread fault records add up to 8,448 bytes. Doubling the cap would add
+1,146,880 bytes to the arena and box estimate. Queue payloads, per-entry
+wait-set storage, other kernel data and fragmentation can still cause
+`OutOfMemory` before either the arena or the handle table reaches its
+slot limit.
+
+An admission check can account for room in a future slab without
+allocating it. Growth after user buffers are ready stages a slab and
+cancels its reservation if the rest of slot preparation fails. When a
+pair of objects is needed in one hold, both places are reserved before
+either is published. The heap follows `OBJECTS` in the lock order.
+The kernel keeps live-object counts by kind, so diagnostics do not
+walk the arena. Tests can walk the slots to check the ledger and
+registrations. The last-close dependency walk follows process links.
 
 [ADR 0068](0068-growing-handle-tables.md) adds handle slab, directory and
 withdrawal index backing to the ledger. The destination table keeps the

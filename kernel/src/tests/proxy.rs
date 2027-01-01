@@ -256,6 +256,7 @@ pub(super) struct Proxy {
 
 impl Proxy {
     #[cfg(any(
+        feature = "test-limits",
         feature = "test-delegate-smp",
         feature = "test-smp-ipc",
         feature = "test-smp-unmap",

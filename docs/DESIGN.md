@@ -891,6 +891,10 @@ when it is made. The receiver coordinates all callers before answering it.
 The x86-64 kernel observes object and execution records, committed memory
 objects, private page tables, range storage, and loader buffers in one
 internal root job. Existing capacity checks still govern admission.
+The object arena can add stable slabs of 256 slots up to a temporary cap of
+2,048 reserved, live, free, or retired slots. The kernel pays for slab
+backing before allocation and transfers the live slot charge to its owner.
+
 [Root job accounting](adr/0067-root-job-accounting.md)
 
 Under the quota design, one program cannot exhaust a small shared table for everyone.

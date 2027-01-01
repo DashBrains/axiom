@@ -47,7 +47,7 @@ pub(super) fn run() {
     let mut checks = Checks::new("jobs-root");
 
     let (left, right) = crate::ipc::kernel_pair().expect("channel pair");
-    assert!(assert_recount(PrivateBacking::default()).committed.memory > baseline.committed.memory);
+    assert_eq!(assert_recount(PrivateBacking::default()), baseline);
     close_kernel_handle(left).expect("close left end");
     close_kernel_handle(right).expect("close right end");
     let mut process = UserContext::new().expect("process with a thread");
@@ -71,7 +71,10 @@ pub(super) fn run() {
     let slot = with_objects(|arena, _| arena.reserve()).expect("object slot");
     let pending = assert_recount(PrivateBacking::default());
     assert!(pending.reserved.memory > 0);
-    assert_eq!(pending.committed, baseline.committed);
+    assert_eq!(
+        pending.committed.memory + pending.reserved.memory,
+        baseline.committed.memory,
+    );
     let object = with_objects(|arena, _| arena.fill_reserved(slot, Object::Heap));
     assert_eq!(
         assert_recount(PrivateBacking::default()).reserved,
@@ -108,9 +111,9 @@ pub(super) fn run() {
 
     let space = Unpublished::new().expect("unpublished address space");
     let id = with_objects(|arena, _| {
-        assert!(arena.has_free_slot());
+        let slot = arena.reserve().expect("address-space slot");
         let mut space = space;
-        space.publish(arena)
+        space.publish(arena, slot)
     });
     let root = with_objects(|arena, _| {
         arena

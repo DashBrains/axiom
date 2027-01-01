@@ -99,7 +99,8 @@ pub(super) fn create(
         if !arena.has_free_slot() {
             return Err(AxiomError::OutOfMemory);
         }
-        handles.ensure(arena, 1)?;
+        handles.check_room(1)?;
+        arena.ensure_slots(1, |arena| handles.ensure(arena, 1))?;
         let object = objects::insert_memory(arena, &mut pages)?;
         Ok(handles
             .insert(object_with(rights), object)
