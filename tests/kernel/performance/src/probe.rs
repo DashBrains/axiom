@@ -1,0 +1,153 @@
+//! Workload inputs, sample recording and wire frames used by both guests.
+
+#[path = "probe/clock.rs"]
+mod clock;
+pub(super) use clock::{Clock, Stamp, stamped};
+
+use core::cell::UnsafeCell;
+use core::fmt::{self, Write};
+use core::hint::black_box;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+pub(super) const WARM_UP: usize = 512;
+pub(super) const SAMPLES: usize = 4096;
+pub(super) const EXCHANGES: usize = WARM_UP + SAMPLES + 1;
+pub(super) const MESSAGE_BYTES: u32 = 32;
+pub(super) const BYTES: usize = MESSAGE_BYTES as usize;
+pub(super) const EMPTY: &str = "empty-call";
+pub(super) const MESSAGE: &str = "message-round-trip";
+pub(super) const TAIL: &str = "untimed-exchanges";
+
+pub(super) fn pair_cpu(cpus: u8) -> u32 {
+    assert!(matches!(cpus, 1 | 4), "unsupported CPU topology: {cpus}");
+    0
+}
+
+pub(super) fn payload(sequence: usize) -> [u8; BYTES] {
+    let sequence = sequence as u64;
+    let words = [
+        sequence,
+        !sequence,
+        sequence.rotate_left(23),
+        0x51a9_d47b_a503_2e68,
+    ];
+    core::array::from_fn(|index| words[index / 8].to_le_bytes()[index % 8])
+}
+
+pub(super) struct Samples<const N: usize> {
+    taken: AtomicBool,
+    ticks: UnsafeCell<[u64; N]>,
+}
+
+// SAFETY: only the first successful `take` borrows the static array.
+unsafe impl<const N: usize> Sync for Samples<N> {}
+
+impl<const N: usize> Samples<N> {
+    pub(super) const fn new() -> Self {
+        Self {
+            taken: AtomicBool::new(false),
+            ticks: UnsafeCell::new([0; N]),
+        }
+    }
+
+    #[expect(
+        clippy::mut_from_ref,
+        reason = "the atomic flag grants only one static borrow"
+    )]
+    pub(super) fn take(&'static self) -> Option<&'static mut [u64; N]> {
+        if self.taken.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        // SAFETY: this is the only successful take of these ticks.
+        Some(unsafe { &mut *self.ticks.get() })
+    }
+}
+
+pub(super) fn record(warm_up: usize, samples: &mut [u64], mut operation: impl FnMut(usize) -> u64) {
+    samples.fill(0);
+    black_box(&mut *samples);
+    for sequence in 0..warm_up {
+        operation(sequence);
+    }
+    for (index, sample) in samples.iter_mut().enumerate() {
+        *sample = operation(warm_up + index);
+    }
+}
+
+pub(super) struct Series<'a> {
+    pub(super) name: &'a str,
+    pub(super) cpu: u32,
+    pub(super) ticks: &'a [u64],
+}
+
+pub(super) struct Counter<'a> {
+    pub(super) name: &'a str,
+    pub(super) cpu: u32,
+    pub(super) value: u64,
+}
+
+pub(super) struct CaseResult<'a> {
+    pub(super) name: &'a str,
+    pub(super) series: &'a [Series<'a>],
+    pub(super) counts: &'a [Counter<'a>],
+}
+
+/// Formats each serial frame into a single write, outside the timed intervals.
+pub(super) struct Serial<F>(pub(super) F);
+
+impl<F: FnMut(&[u8]) -> fmt::Result> Serial<F> {
+    pub(super) fn case_start(&mut self, name: &str) -> fmt::Result {
+        writeln!(self, "AXIOM_PERF case {name}")
+    }
+
+    pub(super) fn case_end(&mut self, result: CaseResult<'_>) -> fmt::Result {
+        let CaseResult {
+            name,
+            series,
+            counts,
+        } = result;
+        writeln!(self, "AXIOM_PERF case-end {name}")?;
+        for Series { name, cpu, ticks } in series {
+            writeln!(self, "AXIOM_PERF series {name} {cpu} {}", ticks.len())?;
+            for (index, ticks) in ticks.iter().enumerate() {
+                writeln!(self, "AXIOM_PERF sample {index} {ticks}")?;
+            }
+        }
+        for Counter { name, cpu, value } in counts {
+            writeln!(self, "AXIOM_PERF count {name} {cpu} {value}")?;
+        }
+        Ok(())
+    }
+}
+
+impl<F: FnMut(&[u8]) -> fmt::Result> Write for Serial<F> {
+    fn write_str(&mut self, line: &str) -> fmt::Result {
+        (self.0)(line.as_bytes())
+    }
+
+    fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> fmt::Result {
+        let mut frame = Frame {
+            bytes: [0; 96],
+            used: 0,
+        };
+        frame.write_fmt(args)?;
+        (self.0)(frame.bytes.get(..frame.used).ok_or(fmt::Error)?)
+    }
+}
+
+struct Frame {
+    bytes: [u8; 96],
+    used: usize,
+}
+
+impl Write for Frame {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let end = self.used + text.len();
+        self.bytes
+            .get_mut(self.used..end)
+            .ok_or(fmt::Error)?
+            .copy_from_slice(text.as_bytes());
+        self.used = end;
+        Ok(())
+    }
+}
