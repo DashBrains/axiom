@@ -1697,8 +1697,8 @@ check_case() {
         smp-ipc)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^smp-ipc: .* ok$' 31
-            expect_lines '^test smp-ipc: 31 checks passed$' 1
+            expect_lines '^smp-ipc: .* ok$' 32
+            expect_lines '^test smp-ipc: 32 checks passed$' 1
             ;;
         smp-ipc-2)
             expect_status "$status_success"

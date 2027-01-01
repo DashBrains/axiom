@@ -1607,7 +1607,8 @@ rules.
   threads append to `runnable`, `choose` walks `polled` only when `POLLED_EPOCH`
   (raised with Release after every console input or interrupt source state store
   and loaded with Acquire before the walk) changed or a polled deadline expired,
-  and walks `timed` only when its earliest deadline expired. A ready waiter
+  and walks `timed` only when its earliest deadline expired. An expired deadline
+  of a waiter that a CPU still leaves asks for no further walk. A ready waiter
   still claimed during a walk is promoted by `switch::finish`; a promoted waiter
   whose condition another consumer cleared returns to its blocked queue with its
   deadline intact. The boot CPU returns to the kernel thread after at most one

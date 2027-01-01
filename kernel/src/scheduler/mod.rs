@@ -565,6 +565,8 @@ impl Scheduler {
         }
     }
 
+    /// A waiter whose deadline has passed stays in its queue only while a CPU still
+    /// leaves it. `switch::finish` promotes that one, so its deadline asks for no walk.
     pub(super) fn promote_ready_waiters(&mut self) {
         if !self.polled.is_empty() {
             let epoch = POLLED_EPOCH.load(Ordering::Acquire);
@@ -592,7 +594,7 @@ impl Scheduler {
                     };
                     if ready {
                         self.push_back(QueueKind::Runnable, cursor);
-                    } else if deadline < next_earliest {
+                    } else if deadline > now && deadline < next_earliest {
                         next_earliest = deadline;
                     }
                     cursor = next;
@@ -627,7 +629,7 @@ impl Scheduler {
                     };
                     if ready {
                         self.push_back(QueueKind::Runnable, cursor);
-                    } else if deadline < next_earliest {
+                    } else if deadline > now && deadline < next_earliest {
                         next_earliest = deadline;
                     }
                     cursor = next;
@@ -1138,6 +1140,11 @@ pub(crate) fn is_on_polled(slot: usize) -> bool {
         .lock()
         .inner(slot)
         .is_some_and(|inner| inner.queue.kind == QueueKind::Polled)
+}
+
+#[cfg(feature = "test-smp-ipc")]
+pub(crate) fn promote_for_test() {
+    SCHEDULER.lock().promote_ready_waiters();
 }
 
 #[cfg(feature = "qemu-test")]
