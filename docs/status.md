@@ -1,5 +1,21 @@
 # Axiom status
 
+## Fix: a slow disk flush no longer ends the volume
+
+Complete. The kernel's disk driver gave each request 1 second. After a
+timeout it resets the device and refuses all requests, so one slow flush on
+the host made the volume fail until the next boot. A release run of
+`fat-write` on GitHub failed this way with `Io` in a `rmdir`, which the log
+fits but does not prove. The limit is now 10 seconds, and a timeout writes a
+line to the log.
+
+- `kernel/src/devices/block.rs` has the limit and the log line,
+  `kernel/src/tests/block.rs` the name of the check.
+- A dead disk now takes 10 seconds to be reported. On one CPU no other thread
+  runs in that time, as before.
+- Checks: `tools/test-serial.sh block fat-write` and
+  `tools/test-serial.sh --release block fat-write`.
+
 ## M45 step 8. Kernel heap growth and reserve
 
 Complete. The x86-64 heap starts
