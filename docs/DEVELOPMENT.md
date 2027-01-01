@@ -62,10 +62,10 @@ milestone completes a release horizon.
 ## Regression checks
 
 Run `tools/ci.sh all` for each milestone. CI runs the same checks on
-Ubuntu 24.04 and adds release QEMU runs. Both QEMU profiles run as three
-parallel parts (`1/3`, `2/3`, `3/3`), and the `QEMU tests` and
-`QEMU tests (release)` jobs fail unless all three parts of their profile
-succeed:
+Ubuntu 24.04 and adds release QEMU runs. The debug cases run as three
+parallel parts (`1/3` to `3/3`) and the release cases as five (`1/5` to
+`5/5`), because a release build takes longer. The `QEMU tests` and
+`QEMU tests (release)` jobs fail unless all parts of their profile succeed:
 
 - `tools/ci.sh checks` runs the layout and rule 8 check, `cargo fmt --all --check`,
   `shellcheck` on `tools/*.sh` and the ext4 fixture scripts,
@@ -152,10 +152,9 @@ to that port and the next one for parallel runs. `tools/qemu-env.sh` reads it
 for both the test runner and `tools/run-qemu.sh --net`. Use separate checkouts
 for simultaneous runs. Images, logs, and FIFOs use fixed paths within each
 checkout. Pass `--shard N/M` to `tools/test-serial.sh` (with `1 <= N <= M`).
-The three CI shards assign the longest cases first to the shard with the
-lowest estimated time. Cases run in table order within each shard. Other
-shard counts select every `M`-th case starting at the `N`-th. Use this
-option with `--release` or `--arch`. The runner accepts either a shard or
+The runner assigns the longest cases first to the shard with the lowest
+estimated time. Cases run in table order within each shard. A shard without
+a case passes. Use this option with `--release` or `--arch`. The runner accepts either a shard or
 named cases and reports the number of cases in the shard.
 
 ### KVM runs

@@ -1,5 +1,37 @@
 # Axiom status
 
+## One codegen unit for release builds
+
+Complete. `[profile.release]` in `Cargo.toml` now compiles each crate as one
+codegen unit, so that the compiler can inline over module borders.
+
+Instructions of one operation, measured on `1d3ff43` in emulation with one CPU
+and an instruction clock (median of 3 boots, 12,288 samples). They are not times.
+
+| Operation | 16 units | 1 unit |
+| --- | ---: | ---: |
+| Empty call | 207 | 191 |
+| Message round trip, 32 bytes | 22,991 | 20,256 |
+| Futex wake | 1,332 | 1,269 |
+| Thread switch and back | 10,479 | 9,187 |
+| Map 1 page / 512 pages | 5,466 / 61,165 | 4,592 / 54,670 |
+| Unmap 1 page / 512 pages | 4,820 / 57,447 | 4,337 / 51,343 |
+| Forwarded Linux write, 12 bytes | 21,403 | 19,082 |
+
+- One new release build of the kernel takes 13.1 s instead of 5.2 s with four
+  CPUs on the development host. Each release part on GitHub builds about 35
+  kernels, so there are now five release parts instead of three
+  (`.github/workflows/ci.yml`). The required check keeps its name.
+- `tools/test-serial.sh --shard` balances any number of parts by time, and a
+  part without a case passes. The three debug parts have the same cases as before.
+- Link-time optimization gave less: 0 to 2% for `thin`, 0 to 10% for `fat`, and
+  `fat` made the empty call slower.
+- Two builds gave the same kernel and boot archive, bit for bit.
+
+Verification with one unit on `1d3ff43`: `tools/ci.sh checks` and the release cases
+`boot sched msg msg-call threads smp smp-lock smp-ipc double-fault`. GitHub runs the
+whole release suite. The effect on real hardware is not measured.
+
 ## M44 step 5. Page fault and forwarded getuid
 
 Complete. The one-vCPU probes check one recoverable write fault at the
