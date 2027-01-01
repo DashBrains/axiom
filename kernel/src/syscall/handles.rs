@@ -46,7 +46,7 @@ pub(super) fn duplicate(process: ObjectId, handle: u64, rights: u64) -> Result<u
         .and_then(Rights::from_bits)
         .ok_or(AxiomError::InvalidArgument)?;
     with_own_handles(process, |arena, handles| {
-        let version = check_rights(arena, process, rights)?;
+        let version = check_rights(rights)?;
         let (kind, held, object) = handles.resolve(handle)?;
         let rights = process::copied_rights(version, held, rights);
         objects::check_copy(arena, object, rights)?;

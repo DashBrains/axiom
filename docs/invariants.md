@@ -1425,6 +1425,13 @@ rules.
   in the host tests of `cpu-state`. The `exceptions` case sets a mark directly before the
   last look: after a system call, a tick, and each kind of device interrupt, and in a
   thread that has not run yet. `fault-wait` covers a page fault that waited.
+  - The scheduler writes the user slot's process, thread, address space, root,
+    label and ABI before the slot can run. The record is immutable until the
+    slot is unclaimed and reaped. A running CPU copies only its claimed slot's
+    identity without the scheduler lock. The live thread holds its process,
+    which holds its address space. The syscall still checks handles and
+    mutable object state under `OBJECTS`. The `smp` case checks simultaneous
+    callers of different ABI versions, slot reuse, and an end at syscall entry.
   - `fault_stop` publishes its request and reads the scheduler claim in one object hold.
     A claiming peer confirms with the caller outside both locks. A thread that changes CPUs
     still takes the final look on the CPU that returns it to user mode.

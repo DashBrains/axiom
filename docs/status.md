@@ -43,6 +43,53 @@ The recount uses controlled checkpoints for detached work. Job hierarchy
 and quota enforcement remain unstarted in native IPC. Device and wait-set
 accounting is unstarted in this worktree.
 
+## Fix: a slow disk flush no longer ends the volume
+
+Complete. The kernel's disk driver gave each request 1 second. After a
+timeout it resets the device and refuses all requests, so one slow flush on
+the host made the volume fail until the next boot. A release run of
+`fat-write` on GitHub failed this way with `Io` in a `rmdir`, which the log
+fits but does not prove. The limit is now 10 seconds, and a timeout writes a
+line to the log.
+
+- `kernel/src/devices/block.rs` has the limit and the log line,
+  `kernel/src/tests/block.rs` the name of the check.
+- The device tests keep 1 second. They wait for a disk that cannot answer up to
+  three times in one boot.
+- A dead disk now takes 10 seconds to be reported. On one CPU no other thread
+  runs in that time, as before.
+- Checks: the cases `block` and `fat-write` run in the full debug and release
+  QEMU suites of CI. They were not run on the development machine.
+
+## M44 object locks, step 1. Caller identity
+
+Complete. The scheduler publishes one caller record before a user slot
+can run. Its CPU claim prevents the reaper from clearing or reusing the
+slot until the thread has switched out. Syscall ABI admission, sender
+labels, and caller address-space identity use that record. Handle and
+object effects still use the existing objects lock. The change adds no
+dependency.
+
+With `AXIOM_NET_PORT=50331`, `/bin/bash tools/test-serial.sh` passed all
+105 debug cases and 169 boots. The release command
+`/bin/bash tools/test-serial.sh --release abi-version smp smp-ipc msg msg-call stop threads futex delegate-end exceptions linux-probe`
+passed all 11 cases and 22 boots. `/bin/bash tools/ci.sh checks` exited 0.
+The screen-only framebuffer boot reported its known missing serial log
+and passed. The four-CPU scheduler case checked ABI isolation, slot reuse,
+and process end during entry.
+
+Both deliberate publication faults failed their intended assertions.
+The first full debug run reused the deliberate stale-slot image for
+`smp`. The full pass above used an isolated scratch target and freshly
+rebuilt debug kernels.
+
+In a matched one-vCPU QEMU TCG trace, echo instructions fell from 21,210
+to 20,822 and `OBJECTS` holds from 21 to 17. Private futex switch
+instructions fell from 9,334 to 9,081 and holds from 14 to 10. The empty
+call fell from 222 to 214 instructions with zero holds in both builds.
+
+The process-lock step is unstarted.
+
 ## M45 step 5b. Detached channel queues and idle reaper readiness
 
 Complete for the detached queue representation and idle reaper readiness.
