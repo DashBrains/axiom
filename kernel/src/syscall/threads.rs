@@ -75,7 +75,8 @@ pub(super) fn create(caller: ObjectId, [target, flags, name]: [u64; 3]) -> Resul
             Name::EMPTY
         };
 
-        let thread = process::create_thread(round.arena, (caller, target), name)?;
+        let thread =
+            process::create_thread((round.arena, Some(round.handles)), (caller, target), name)?;
         let handle = delegate_resolved(round.arena, (thread_with(rights), thread), round.handles)
             .inspect_err(|_| process::stop_created(round.arena, target, thread))?;
         Ok(u64::from(handle.to_raw()))

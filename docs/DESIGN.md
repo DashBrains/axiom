@@ -791,7 +791,10 @@ runtime's mutex, condition variable, and one-time cell wait on private words.
 
 An address space is a memory-mapping environment.
 
-A handle table describes which resources the process can access.
+A handle table describes which resources the process can access. The
+kernel grows each table in slabs paid for by the table's job. Until quota
+enforcement, each table can install 1,024 of the 65,536 slots that the
+current handle format can name.
 
 A job groups processes that share limits and end together.
 

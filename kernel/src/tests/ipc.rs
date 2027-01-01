@@ -240,32 +240,40 @@ fn transfers(c: &mut Checks, p: &mut Proxy, root: Handle) {
     );
     p.close(copy).expect("close copy");
 
-    // A full table: the message stays queued until there is room.
-    p.send(a, b"full", &[(file, Rights::READ)]).expect("send");
+    // A two-handle message must stay queued if only one slot is available.
+    let offered = p
+        .duplicate(file, Rights::READ | Rights::DUPLICATE)
+        .expect("second source");
+    p.send(a, b"full", &[(file, Rights::READ), (offered, Rights::READ)])
+        .expect("send");
+    p.close(offered).expect("close source");
+    crate::process::refuse_handle_growth(p.process(), true);
     let mut fillers = Vec::new();
     while let Ok(handle) = p.duplicate(root, Rights::READ) {
         fillers.push(handle);
     }
 
-    c.check("a receiver with a full handle table is refused")
-        .equals(
-            p.receive(b, 64, MAX_HANDLES).map(|_| ()),
-            Err(AxiomError::OutOfMemory),
-        );
     p.close(fillers.pop().expect("a filler")).expect("close");
-    let (_, received) = p.receive(b, 64, MAX_HANDLES).expect("receive after");
-    c.check("and receives it once there is room")
-        .equals(received.len(), 1);
-    p.close(received[0]).expect("close");
+    let occupied = super::service_ipc::handle_count(p.process());
+    let refused = p.receive(b, 64, MAX_HANDLES);
+    c.check("two incoming handles are refused with one slot free")
+        .equals(
+            (refused, super::service_ipc::handle_count(p.process())),
+            (Err(AxiomError::OutOfMemory), occupied),
+        );
 
-    // One free slot: `channel` needs two.
-    let held = fillers.pop().expect("a filler");
     let before = channels();
     c.check("channel with one free handle slot fails")
         .equals(p.channel().map(|_| ()), Err(AxiomError::OutOfMemory));
     c.check("and creates nothing").equals(channels(), before);
 
-    p.close(held).expect("close");
+    p.close(fillers.pop().expect("a filler")).expect("close");
+    let (bytes, received) = p.receive(b, 64, MAX_HANDLES).expect("receive after");
+    c.check("and receives it once there is room")
+        .equals((bytes, received.len()), (b"full".to_vec(), 2));
+    for incoming in received {
+        p.close(incoming).expect("close");
+    }
     for filler in fillers {
         p.close(filler).expect("close");
     }

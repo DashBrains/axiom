@@ -593,8 +593,9 @@ single-use reply capabilities, see the
   where the receiver has to pass a handle on.
 - Two processes cannot share the work of one endpoint by both reading it.
   Threads of one process can, through one handle.
-- A process can hold 256 handles. A program needs eight free slots to receive a
-  message with eight handles. Quotas remove the fixed size later.
+- A program needs eight free slots to receive a message with eight handles.
+  [ADR 0068](0068-growing-handle-tables.md) defines how the table grows and
+  sets its temporary 1,024-slot cap.
 - Releasing one endpoint can release 32 queued handles, and ending a thread can
   release 8 from a reply. Both release lists of the kernel have to grow with this,
   the one of 18 for a single object and the one of 72 for a chain. Losing a reader

@@ -92,6 +92,7 @@ fn versions(c: &mut Checks) {
 
 /// Copies `source` until the handle table of the program is full.
 fn fill_handles(p: &mut Proxy, source: Handle) -> Vec<Handle> {
+    crate::process::refuse_handle_growth(p.process(), true);
     core::iter::from_fn(|| p.duplicate(source, READ).ok()).collect()
 }
 

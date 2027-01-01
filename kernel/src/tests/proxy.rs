@@ -453,6 +453,7 @@ impl Proxy {
 
     /// The kernel's handle to the proxy process.
     #[cfg(any(
+        feature = "test-fs-negative",
         feature = "test-ipc",
         feature = "test-netd",
         feature = "test-services",

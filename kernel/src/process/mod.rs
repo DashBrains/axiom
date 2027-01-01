@@ -29,7 +29,7 @@ use abi::process::{
 use abi::version::{self, Version};
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use elf_check::LoadPlan;
-use handle_table::{Access, HandleTable};
+use handle_table::Access;
 use mapping_table::Span;
 use object_arena::ObjectId;
 use wait_set::Watchers;
@@ -37,7 +37,6 @@ use wait_set::Watchers;
 use crate::arch::paging::UserAddress;
 use crate::arch::user::{UserEntry, UserFault};
 use crate::console::InputClaim;
-#[cfg(feature = "qemu-test")]
 use crate::ipc;
 use crate::ipc::calls::allocate_one;
 use crate::memory::heap;
@@ -46,9 +45,8 @@ use crate::objects::jobs::{Charged, Record, Staged};
 use crate::objects::page_fault::{self, Fault};
 use crate::objects::reaper::{self, Teardown};
 use crate::objects::{
-    self, Delegation, HandleRef, Object, ObjectArena, PROCESS_HANDLES, PROCESS_THREADS, Process,
-    ProcessHandles, ProcessState, Thread, ThreadLife, arena_error, conditions, drop_reference,
-    update_input_claim,
+    self, HandleRef, Object, ObjectArena, PROCESS_THREADS, Process, ProcessHandles, ProcessState,
+    Thread, ThreadLife, arena_error, conditions, drop_reference, update_input_claim,
 };
 use crate::scheduler::{self, NewThread, ThreadEnd, ThreadSet};
 use loader::LoadError;
@@ -221,6 +219,7 @@ pub(crate) struct NewProcess<'a> {
 /// What is created before the process object owns it; given back on drop
 /// unless disarmed. Dropped without the `OBJECTS` lock.
 struct Partial {
+    handles: Option<ProcessHandles>,
     space: Option<ObjectId>,
     kernel_stack: Option<Staged<usize>>,
 }
@@ -232,6 +231,9 @@ impl Drop for Partial {
         }
         if let Some(stack) = self.kernel_stack.take() {
             stack.cancel(usermode::free_kernel_stack);
+        }
+        if let Some(handles) = self.handles.take() {
+            objects::with_objects(|arena, _| handles.discard(arena));
         }
     }
 }
@@ -311,15 +313,26 @@ pub(crate) fn spawn_named_moving(
 }
 
 pub(crate) fn spawn_kernel(request: NewProcess<'_>) -> Result<Handle, LoadError> {
-    let id = create(request)?;
-
-    let inserted = objects::with_objects(|_, kernel| {
-        kernel.insert(Access::new(ObjectKind::Process, KERNEL_PROCESS_RIGHTS), id)
+    let mut slot = None;
+    let built = create(request, |arena, kernel| {
+        // The boot-service reader stays valid until its child publishes. Boot
+        // has a spare result slot, so the spawn can reserve a separate slot.
+        slot = Some(kernel.reserve_one(arena)?);
+        Ok(())
     });
-    inserted.map_err(|error| {
-        drop_unstarted(id, None);
-        reaper::drive_until_gone(id);
-        LoadError::Map(error)
+
+    objects::with_objects(|_, kernel| match (built, slot) {
+        (Ok(id), Some(slot)) => Ok(kernel.fill_reserved(
+            slot,
+            (Access::new(ObjectKind::Process, KERNEL_PROCESS_RIGHTS), id),
+        )),
+        (Err(error), slot) => {
+            if let Some(slot) = slot {
+                kernel.cancel_reserved(slot);
+            }
+            Err(error)
+        }
+        (Ok(_), None) => panic!("kernel spawn reserved no result slot"),
     })
 }
 
@@ -402,6 +415,7 @@ fn publish(
     // The hold that checked the limit still owns OBJECTS.
     let [building] = process.value.as_mut();
     building.address_space = Some(space);
+    building.handles.publish(arena);
     let process = process.commit(arena);
     let id = arena
         .insert(Object::Process(process))
@@ -427,25 +441,24 @@ impl EmptyProcess {
     }
 
     pub(crate) fn with_limits(request: ProcessRequest, limits: Span) -> Result<Self, AxiomError> {
-        let handles = if request.fault_port != 0 {
-            HandleTable::empty()
-        } else {
-            HandleTable::with_slots::<PROCESS_HANDLES>()?
-        };
         let (record, root) = objects::with_objects(|arena, _| {
             (
                 arena.reserve_charge(size_of::<Process>()),
                 arena.reserve_charge(address_space::ROOT_BYTES),
             )
         });
-        let process =
-            match record.prepare(|| make_process((request, ForeignPermission::Denied), handles)) {
-                Ok(process) => process,
-                Err(error) => {
-                    root.cancel();
-                    return Err(error);
-                }
-            };
+        let process = match record.prepare(|| {
+            make_process(
+                (request, ForeignPermission::Denied),
+                ProcessHandles::empty(),
+            )
+        }) {
+            Ok(process) => process,
+            Err(error) => {
+                root.cancel();
+                return Err(error);
+            }
+        };
         let space = match address_space::Unpublished::with_reserved_root(limits, root) {
             Ok(space) => space,
             Err(error) => {
@@ -453,9 +466,25 @@ impl EmptyProcess {
                 return Err(error);
             }
         };
-        Ok(Self {
+        let mut draft = Self {
             process: Some(process),
             space,
+        };
+        if request.fault_port == 0 {
+            let handles = ProcessHandles::initial()?;
+            if let Some(process) = &mut draft.process {
+                let [record] = process.value.as_mut();
+                record.handles = handles;
+            }
+        }
+        Ok(draft)
+    }
+
+    #[cfg(feature = "test-jobs-root")]
+    pub(crate) fn handle_backing(&self) -> usize {
+        self.process.as_ref().map_or(0, |process| {
+            let [record] = process.value.as_ref();
+            record.handles.backing_bytes()
         })
     }
 
@@ -464,13 +493,21 @@ impl EmptyProcess {
         handles: &ProcessHandles,
     ) -> Result<(), AxiomError> {
         check_place()?;
-        if !arena.has_free_slots(2) || handles.free_slots() < 2 {
+        if !arena.has_free_slots(2) {
             return Err(AxiomError::OutOfMemory);
         }
-        Ok(())
+        handles.check_room(2)
     }
 
-    /// Publishes both handles in the hold that checked room and the result buffer.
+    pub(crate) fn ensure_room(
+        arena: &mut ObjectArena,
+        handles: &mut ProcessHandles,
+    ) -> Result<(), AxiomError> {
+        Self::check_room(arena, handles)?;
+        handles.ensure(arena, 2)
+    }
+
+    /// Publishes both handles after `ensure_room` and result buffer validation in this hold.
     /// For a foreign process, binds it to the already-validated open `foreign_port`
     /// and counts it against its serving process.
     pub(crate) fn publish(
@@ -515,7 +552,10 @@ impl EmptyProcess {
 
 impl Drop for EmptyProcess {
     fn drop(&mut self) {
-        if let Some(process) = self.process.take() {
+        if let Some(mut process) = self.process.take() {
+            let [record] = process.value.as_mut();
+            let handles = core::mem::take(&mut record.handles);
+            objects::with_objects(|arena, _| handles.discard(arena));
             process.cancel(drop);
         }
     }
@@ -524,7 +564,10 @@ impl Drop for EmptyProcess {
 /// Builds a process and returns its id, holding one reference that the
 /// caller must store in a handle table or release. Validates the image
 /// before allocating anything (U11); every failure undoes what was built.
-pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
+pub(crate) fn create(
+    request: NewProcess<'_>,
+    reserve_result: impl FnOnce(&mut ObjectArena, &mut ProcessHandles) -> Result<(), AxiomError>,
+) -> Result<ObjectId, LoadError> {
     let NewProcess {
         image,
         name,
@@ -537,15 +580,16 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
     }
 
     let image = ValidatedImage::new(image)?;
-    let mut handles = HandleTable::with_slots::<PROCESS_HANDLES>().map_err(LoadError::Map)?;
 
+    let mut partial = Partial {
+        handles: Some(ProcessHandles::initial().map_err(LoadError::Map)?),
+        space: None,
+        kernel_stack: None,
+    };
     let stack = objects::with_objects(|arena, _| arena.reserve_charge(THREAD_STACK_BYTES))
         .prepare(usermode::allocate_kernel_stack)?;
     let slot = stack.value;
-    let mut partial = Partial {
-        space: None,
-        kernel_stack: Some(stack),
-    };
+    partial.kernel_stack = Some(stack);
     let space = address_space::create()?;
     partial.space = Some(space);
 
@@ -569,14 +613,24 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             kernel,
             source,
             undo: &mut undo,
+            moved_reader: None,
         };
 
         let mut granted = [Handle::from_raw(0); MAX_GRANTS];
         let granted = granted
             .get_mut(..grants.len())
             .ok_or(AxiomError::InvalidArgument)?;
-        for (&grant, handle) in grants.iter().zip(granted.iter_mut()) {
-            *handle = registration.delegate(grant, &mut handles)?;
+        let handles = partial
+            .handles
+            .as_mut()
+            .unwrap_or_else(|| panic!("a draft owns its handle table"));
+        let mut copies = [None; MAX_GRANTS];
+        for ((&grant, handle), copy) in grants.iter().zip(granted.iter_mut()).zip(&mut copies) {
+            let (access, object) = registration.check_grant(grant)?;
+            *handle = handles.insert(access, object)?;
+            if registration.moved_reader != Some(grant.0) {
+                *copy = Some((object, access.rights));
+            }
         }
         let address_space = registration
             .arena
@@ -590,9 +644,12 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
         };
         let registers = start.write(stack, granted)?;
         #[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
-        let started_with = StartedWith::new(&handles, granted)?;
+        let started_with = StartedWith::new(handles, granted)?;
 
         check_place()?;
+        if !registration.arena.has_free_slots(2) {
+            return Err(AxiomError::OutOfMemory);
+        }
         let mut thread = new_thread(
             registration.arena,
             (ObjectId::from_raw(0), limits, fault_port::Mode::Native),
@@ -605,7 +662,6 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             args: registers,
             thread_pointer: 0,
         });
-        let thread = registration.insert(Object::Thread(thread))?;
         let settings = ProcessRequest {
             job: 0,
             fault_port: 0,
@@ -622,15 +678,45 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
         } else {
             ForeignPermission::Denied
         };
-        let mut process = registration.arena.stage(size_of::<Process>(), || {
-            make_process((settings, permission), handles)
-        })?;
+        let staged = registration.arena.stage(size_of::<Process>(), || {
+            make_process((settings, permission), ProcessHandles::empty())
+        });
+        let mut process = match staged {
+            Ok(process) => process,
+            Err(error) => {
+                registration.arena.drop_unshared(Object::Thread(thread));
+                return Err(error);
+            }
+        };
+
+        let prepared = reserve_result(registration.arena, registration.kernel).and_then(|()| {
+            for reference in copies.into_iter().flatten() {
+                registration.retain_grant(reference)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = prepared {
+            process.discard_in(registration.arena);
+            registration.arena.drop_unshared(Object::Thread(thread));
+            return Err(error);
+        }
+        let thread = registration.insert(Object::Thread(thread))?;
         let [building] = process.value.as_mut();
+        building.handles = partial
+            .handles
+            .take()
+            .unwrap_or_else(|| panic!("the process takes ownership of its handle table"));
         if let Some(first) = building.threads.first_mut() {
             *first = Some(thread);
         }
 
         let process = publish(registration.arena, process, space)?;
+        if let Some(reader) = registration.moved_reader {
+            registration
+                .kernel
+                .close(reader)
+                .unwrap_or_else(|_| panic!("the staged reader cannot change in this hold"));
+        }
         // The process owns them now. Nothing after this can fail.
         partial.space = None;
         let stack = partial
@@ -686,9 +772,10 @@ impl Undo {
 /// lock. Each reference taken is recorded in `undo`.
 struct Registration<'a> {
     arena: &'a mut ObjectArena,
-    kernel: &'a mut HandleTable<ObjectId>,
+    kernel: &'a mut ProcessHandles,
     source: GrantSource,
     undo: &'a mut Undo,
+    moved_reader: Option<Handle>,
 }
 
 impl Registration<'_> {
@@ -698,52 +785,44 @@ impl Registration<'_> {
         Ok(id)
     }
 
-    /// Delegates `grant` from the source's table into `destination`.
-    fn delegate(
-        &mut self,
-        grant: (Handle, Rights),
-        destination: &mut ProcessHandles,
-    ) -> Result<Handle, AxiomError> {
+    fn check_grant(&mut self, grant: (Handle, Rights)) -> Result<(Access, ObjectId), AxiomError> {
         let (handle, rights) = grant;
-        let delegated = match self.source {
+        let resolved = match self.source {
             GrantSource::BootService { reader } if handle == reader => {
-                let access = Access::new(ObjectKind::Channel, rights);
+                if self.moved_reader.is_some() {
+                    return Err(AxiomError::InvalidHandle);
+                }
                 let (kind, held, id) = self.kernel.resolve(handle)?;
-                if kind != access.kind || held != rights {
+                if kind != ObjectKind::Channel || held != rights {
                     return Err(AxiomError::AccessDenied);
                 }
-
-                let target = destination.insert(access, id)?;
-                // The same reader reference now belongs to the new table.
-                self.kernel.close(handle)?;
-                target
+                self.moved_reader = Some(handle);
+                return Ok((Access::new(kind, rights), id));
             }
             GrantSource::Kernel | GrantSource::BootService { .. } => {
-                let delegation = Delegation {
-                    table: self.kernel,
-                    source: handle,
-                    rights,
-                };
-                objects::delegate(self.arena, delegation, destination)?
+                self.kernel.attenuate(handle, rights)?
             }
             GrantSource::Process(parent) => {
-                let version = version(self.arena, parent)?;
-                with_handles_taken(self.arena, parent, |arena, table| {
-                    let resolved = resolve_spawn_grant(table, version, grant)?;
-                    objects::delegate_resolved(arena, resolved, destination)
-                })?
+                let parent = process_ref(self.arena, parent)?;
+                resolve_spawn_grant(&parent.handles, parent.version, grant)?
             }
         };
-        let (_, rights, id) = destination.resolve(delegated)?;
-        self.undo.push(HandleRef::new(id, rights));
-        Ok(delegated)
+        objects::check_copy(self.arena, resolved.1, resolved.0.rights)?;
+        Ok(resolved)
+    }
+
+    fn retain_grant(&mut self, (object, rights): (ObjectId, Rights)) -> Result<(), AxiomError> {
+        self.arena.retain(object).map_err(arena_error)?;
+        ipc::add_copy(self.arena, object, rights);
+        self.undo.push(HandleRef::new(object, rights));
+        Ok(())
     }
 }
 
 /// Runs `f` with the arena and the handle table of the process `id`, which
 /// is taken out of the arena while `f` runs so `f` can borrow the arena for
 /// new references, and put back afterwards. Its slots stay on the heap, so only
-/// the table's 24 bytes move.
+/// the table header moves.
 ///
 /// It must not nest for one process. The inner call would see an empty table, and
 /// the outer one would put its own table over what the inner one stored.
@@ -870,7 +949,7 @@ fn allocate_thread(
 /// caller is already running. `OutOfMemory` if it has all the threads it can
 /// have, if no thread slot or object is free, or if the heap has no room for the thread.
 pub(crate) fn create_thread(
-    arena: &mut ObjectArena,
+    (arena, handles): (&mut ObjectArena, Option<&mut ProcessHandles>),
     (caller, id): (ObjectId, ObjectId),
     name: Name,
 ) -> Result<ObjectId, AxiomError> {
@@ -887,13 +966,19 @@ pub(crate) fn create_thread(
         .ok_or(AxiomError::OutOfMemory)?;
 
     let limits = address_space(arena, id)?.limits();
+    if !arena.has_free_slot() {
+        return Err(AxiomError::OutOfMemory);
+    }
     let stack = arena.stage(THREAD_STACK_BYTES, usermode::allocate_kernel_stack)?;
-    let inserted =
-        new_thread(arena, (id, limits, mode), (stack.value, name)).and_then(|mut thread| {
-            let [record] = thread.as_mut();
-            objects::fault_port::assign_owner(record);
-            arena.insert(Object::Thread(thread)).map_err(arena_error)
-        });
+    let inserted = (|| {
+        if let Some(handles) = handles {
+            handles.ensure(arena, 1)?;
+        }
+        let mut thread = new_thread(arena, (id, limits, mode), (stack.value, name))?;
+        let [record] = thread.as_mut();
+        objects::fault_port::assign_owner(record);
+        arena.insert(Object::Thread(thread)).map_err(arena_error)
+    })();
     let thread = match inserted {
         Ok(thread) => thread,
         Err(error) => {
@@ -1484,6 +1569,7 @@ pub(crate) fn slot_behind(process: Handle, thread: Handle) -> Result<usize, Axio
 pub(crate) fn handle_behind(process: Handle, thread: Handle) -> Result<Handle, AxiomError> {
     with_process(process, Rights::READ, |arena, kernel, id| {
         let (_, _, thread) = process_ref(arena, id)?.handles.resolve(thread)?;
+        kernel.ensure(arena, 1)?;
         arena.retain(thread).map_err(arena_error)?;
         kernel
             .insert(Access::new(ObjectKind::Thread, THREAD_RIGHTS), thread)
@@ -1535,7 +1621,7 @@ pub(crate) fn close_quietly(handle: Handle) {
 fn with_process<R>(
     process: Handle,
     rights: Rights,
-    f: impl FnOnce(&mut ObjectArena, &mut HandleTable<ObjectId>, ObjectId) -> Result<R, AxiomError>,
+    f: impl FnOnce(&mut ObjectArena, &mut ProcessHandles, ObjectId) -> Result<R, AxiomError>,
 ) -> Result<R, AxiomError> {
     objects::with_objects(|arena, kernel| {
         let id = kernel.get(process, Access::new(ObjectKind::Process, rights))?;
@@ -1571,13 +1657,9 @@ pub(crate) fn delegate_into(
     rights: Rights,
 ) -> Result<Handle, AxiomError> {
     with_process(process, Rights::ADMIN, |arena, kernel, id| {
+        let entry = kernel.attenuate(source, rights)?;
         with_handles_taken(arena, id, |arena, handles| {
-            let delegation = Delegation {
-                table: kernel,
-                source,
-                rights,
-            };
-            objects::delegate(arena, delegation, handles)
+            objects::delegate_resolved(arena, entry, handles)
         })
     })
 }
@@ -1673,11 +1755,48 @@ pub(crate) fn program_version(process: Handle) -> Result<Version, AxiomError> {
 pub(crate) fn thread_handle(process: Handle) -> Result<Handle, AxiomError> {
     with_process(process, Rights::READ, |arena, kernel, id| {
         let thread = first_thread(arena, id)?;
+        kernel.ensure(arena, 1)?;
         arena.retain(thread).map_err(arena_error)?;
         kernel
             .insert(Access::new(ObjectKind::Thread, THREAD_RIGHTS), thread)
             .inspect_err(|_| unretain(arena, thread))
     })
+}
+
+#[cfg(any(
+    feature = "test-delegate-negative",
+    feature = "test-delegate-spawn",
+    feature = "test-fs-negative",
+    feature = "test-futex",
+    feature = "test-ipc",
+    feature = "test-last-close",
+    feature = "test-limits",
+    feature = "test-linux-stop",
+    feature = "test-mem-negative",
+    feature = "test-mem-program",
+    feature = "test-msg-call",
+    feature = "test-msg-negative",
+    feature = "test-netd",
+    feature = "test-services",
+    feature = "test-shm-negative",
+    feature = "test-smp-files",
+    feature = "test-spawn",
+    feature = "test-stop",
+    feature = "test-thread-program",
+    feature = "test-threads-negative",
+    feature = "test-udev-negative",
+    feature = "test-waitset"
+))]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "test switch for one failure"
+)]
+pub(crate) fn refuse_handle_growth(process: Handle, refuse: bool) {
+    with_process(process, Rights::ADMIN, |arena, _, id| {
+        process_mut(arena, id)?.handles.refuse_growth(refuse);
+        Ok(())
+    })
+    .unwrap_or_else(|_| panic!("test process missing"));
 }
 
 /// The arena id behind a kernel handle (test kernels, for stale-id checks).

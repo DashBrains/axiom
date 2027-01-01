@@ -91,9 +91,11 @@ pub(super) fn run() {
         name: abi::process::Name::EMPTY,
     })
     .expect("unpublished process");
-    let draft_bytes = size_of::<crate::objects::Process>() + address_space::ROOT_BYTES;
+    let draft_bytes =
+        size_of::<crate::objects::Process>() + address_space::ROOT_BYTES + draft.handle_backing();
     let reserved = assert_recount(PrivateBacking {
         processes: 1,
+        handle_backing: draft.handle_backing(),
         staged_roots: 1,
         ..PrivateBacking::default()
     });

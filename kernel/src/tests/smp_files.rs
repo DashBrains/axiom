@@ -547,6 +547,7 @@ fn open_slots(c: &mut Checks) {
 
     let (mut full, full_root) = proxy();
     fill_handles(process_id(&full), 0);
+    process::refuse_handle_growth(full.process(), true);
     let before = resources();
     c.check("a full handle table refuses to create without effects")
         .equals(

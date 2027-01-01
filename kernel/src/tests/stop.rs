@@ -771,6 +771,7 @@ fn full_tables(c: &mut Checks) {
             Ok(console_references + u32::try_from(queued).expect("small")),
         ),
     );
+    process::refuse_handle_growth(p.process(), true);
     while p.duplicate(console, READ).is_ok() {}
     p.post(syscall::RECEIVE, Proxy::receive_args(idle, 64, 0));
 

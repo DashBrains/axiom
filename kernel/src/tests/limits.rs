@@ -1,8 +1,7 @@
-//! `test-limits`: programs use all 256 handles of a process and all 1,024 objects
+//! `test-limits`: programs grow a table past 1,000 handles and all 1,024 objects
 //! of the kernel, and the heap has no room for another handle table.
 //!
-//! - **Handles:** a program fills its table, one more handle of any kind is
-//!   refused, the slots are used again in another order, and it ends with every
+//! - **Handles:** a program fills four slabs, a refused growth leaves the table intact, the slots are used again in another order, and it ends with every
 //!   slot in use.
 //! - **Objects:** each call that makes an object is refused when there is no place
 //!   for it, and nothing stays behind.
@@ -19,6 +18,7 @@ use abi::fs::{CREATE, DIRECTORY};
 use abi::process::ExitStatus;
 use abi::{AxiomError, Handle, syscall};
 use alloc::vec::Vec;
+use handle_table::SLAB_SLOTS;
 
 use super::msg::{
     ALL, COPY, READ, WRITE, connect, copying, create_pair, current, handle, holds, moving, poll,
@@ -26,9 +26,9 @@ use super::msg::{
 };
 use crate::console::println;
 use crate::memory::heap::HEAP_SIZE;
-use crate::objects::{self, OBJECT_CAPACITY, PROCESS_HANDLES, Thread, fault_port::Saved, reaper};
-use crate::process::UserReturn;
+use crate::objects::{self, OBJECT_CAPACITY, Thread, fault_port::Saved, reaper};
 use crate::process::usermode::UserContext;
+use crate::process::{self, UserReturn};
 use crate::scheduler::{self, ThreadState};
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{
@@ -69,10 +69,10 @@ fn live_objects() -> usize {
     objects::stats().live_objects
 }
 
-/// Copies `source` until the table is full, and returns the copies.
-fn fill(p: &mut Proxy, source: Handle) -> Vec<Handle> {
-    let mut copies = Vec::with_capacity(PROCESS_HANDLES);
-    while let Ok(copy) = p.duplicate(source, READ | COPY) {
+/// Fills the fixture by delegating copies of the same kernel handle.
+fn fill(p: &Proxy, source: Handle) -> Vec<Handle> {
+    let mut copies = Vec::with_capacity(SLAB_SLOTS);
+    while let Ok(copy) = process::delegate_into(p.process(), source, READ | COPY) {
         copies.push(copy);
     }
     copies
@@ -93,15 +93,29 @@ fn handles(c: &mut Checks) {
         .open(root, "bin/hello", READ.bits().into())
         .expect("open a program");
 
-    let first = fill(&mut p, root);
+    let mut initial = (3..999)
+        .map(|index| {
+            if index % SLAB_SLOTS == 0 {
+                p.duplicate(root, READ | COPY)
+            } else {
+                process::delegate_into(p.process(), boot.root, READ | COPY)
+            }
+            .expect("grow the table")
+        })
+        .collect::<Vec<_>>();
+    initial.push(p.duplicate(root, READ | COPY).expect("slot 999"));
+    c.check("handles_grow_to_1000")
+        .equals(initial.last().copied().map(slot), Some(999));
+    let mut first = initial;
+    first.extend(fill(&p, boot.root));
     let mut slots: Vec<_> = first
         .iter()
         .chain([&root, &console, &program])
         .map(|&handle| slot(handle))
         .collect();
     slots.sort_unstable();
-    c.check("a program has 256 handles, one in each slot")
-        .equals(slots.into_iter().eq(0..256), true);
+    c.check("a program uses every installed slot")
+        .equals(slots.into_iter().eq(0..1024), true);
 
     let full = resources();
     c.check("one more is refused, whatever makes it").equals(
@@ -126,41 +140,36 @@ fn handles(c: &mut Checks) {
     c.check("no refusal has an effect")
         .equals(resources(), full.clone());
 
-    let second = reuse(c, &mut p, (root, &first, again));
+    let second = reuse(c, &p, (boot.root, &first, again));
     c.check("and holds as much as before")
         .equals(resources().0, full.0);
     grants_from_high_slots(c, &mut p, (program, console, &second));
-    ends_full(c, p, (root, second));
+    ends_full(c, p, (boot.root, second));
 }
 
 /// Closes every copy in another order than they were made in, and makes them again.
 /// `again` took the place of the last of them.
 fn reuse(
     c: &mut Checks,
-    p: &mut Proxy,
-    (root, first, again): (Handle, &[Handle], Handle),
+    p: &Proxy,
+    (source, first, again): (Handle, &[Handle], Handle),
 ) -> Vec<Handle> {
-    /// Has no common divisor with the number of copies, 253.
+    /// Has no common divisor with the number of copies, 1021.
     const STRIDE: usize = 100;
     let mut order: Vec<_> = first.iter().copied().take(first.len() - 1).collect();
     order.push(again);
     for index in 0..order.len() {
         let handle = order.get(index * STRIDE % order.len());
-        p.close(*handle.expect("a copy")).expect("close each once");
+        process::close_in(p.process(), *handle.expect("a copy")).expect("close each once");
     }
 
-    let second = fill(p, root);
+    let second = fill(p, source);
     let is_stale =
-        |p: &mut Proxy, handle: &Handle| p.close(*handle) == Err(AxiomError::InvalidHandle);
+        |handle: &Handle| process::close_in(p.process(), *handle) == Err(AxiomError::InvalidHandle);
     c.check("a table that was full fills again")
         .equals(second.len(), first.len());
-    c.check("and no old handle names a new entry").equals(
-        first
-            .iter()
-            .chain([&again])
-            .all(|handle| is_stale(p, handle)),
-        true,
-    );
+    c.check("and no old handle names a new entry")
+        .equals(first.iter().chain([&again]).all(is_stale), true);
     second
 }
 
@@ -169,7 +178,7 @@ fn grants_from_high_slots(
     p: &mut Proxy,
     (program, console, copies): (Handle, Handle, &[Handle]),
 ) {
-    let in_last_slot = copies.iter().find(|&&handle| slot(handle) == 255);
+    let in_last_slot = copies.iter().find(|&&handle| slot(handle) == 1023);
     let in_last_slot = *in_last_slot.expect("a copy in the last slot");
     let freed = copies.iter().find(|&&handle| slot(handle) == 200);
     p.close(*freed.expect("a copy")).expect("close");
@@ -183,20 +192,22 @@ fn grants_from_high_slots(
         .equals(p.wait(child), Ok(ExitStatus::Exited(42)));
 }
 
-/// Most handles of the program are ends of channels. Another program holds the other
+/// The program holds a full table, including over 200 channel ends. Another program holds the other
 /// ends, and sees each of them go when the first one exits. The kernel still has its
 /// handle to the process then.
-fn ends_full(c: &mut Checks, mut p: Proxy, (root, copies): (Handle, Vec<Handle>)) {
+fn ends_full(c: &mut Checks, mut p: Proxy, (source, copies): (Handle, Vec<Handle>)) {
     for handle in copies.into_iter().filter(|&handle| slot(handle) != 200) {
-        p.close(handle).expect("close");
+        process::close_in(p.process(), handle).expect("close");
     }
     let (mut other, _) = current(&[]);
     let (left, right) = connect(&mut p, &mut other);
+    let mut waiting = other.sibling();
 
-    let mut kept = Vec::with_capacity(PROCESS_HANDLES);
-    let mut moved = Vec::with_capacity(PROCESS_HANDLES);
+    let mut kept = Vec::with_capacity(SLAB_SLOTS);
+    let mut moved = Vec::with_capacity(SLAB_SLOTS);
     let mut batch = Vec::with_capacity(MESSAGE_HANDLES);
-    while let Ok((mine, far)) = create_pair(&mut p, 1, 0) {
+    for _ in 0..(26 * MESSAGE_HANDLES + 1) {
+        let (mine, far) = create_pair(&mut p, 1, 0).expect("channel pair");
         kept.push(mine);
         batch.push(moving(far, ALL));
         if batch.len() == MESSAGE_HANDLES {
@@ -207,7 +218,7 @@ fn ends_full(c: &mut Checks, mut p: Proxy, (root, copies): (Handle, Vec<Handle>)
         }
     }
     // The rest of the slots, with the ends that no message moved.
-    let filled = fill(&mut p, root);
+    let filled = fill(&p, source);
     let is_open = |other: &mut Proxy, end: &Handle| {
         poll(other, *end, Conditions::CLOSED) == Err(AxiomError::TimedOut)
     };
@@ -216,7 +227,7 @@ fn ends_full(c: &mut Checks, mut p: Proxy, (root, copies): (Handle, Vec<Handle>)
             (
                 moved.len() >= 200,
                 kept.len() - moved.len() == batch.len(),
-                filled.len() <= 1,
+                filled.last().copied().map(slot) == Some(1023),
                 moved.iter().all(|end| is_open(&mut other, end)),
             ),
             (true, true, true, true),
@@ -224,7 +235,6 @@ fn ends_full(c: &mut Checks, mut p: Proxy, (root, copies): (Handle, Vec<Handle>)
 
     // A second thread of the other program waits at the last of them.
     let last = *moved.last().expect("an end");
-    let mut waiting = other.sibling();
     waiting.post(
         syscall::OBJECT_WAIT,
         wait_args(last, Conditions::CLOSED, FOREVER),
@@ -377,7 +387,8 @@ fn hold_channels(
     let mut programs = Vec::new();
     while live_objects() + 8 < OBJECT_CAPACITY {
         let (mut p, consoles) = current(&[(boot.console, READ | COPY); MESSAGE_HANDLES]);
-        let mut ends = Vec::with_capacity(PROCESS_HANDLES);
+        process::refuse_handle_growth(p.process(), true);
+        let mut ends = Vec::with_capacity(SLAB_SLOTS);
         while let Ok((left, right)) = make(&mut p) {
             ends.extend([left, right]);
         }
@@ -425,7 +436,7 @@ fn queues(c: &mut Checks) {
     c.check("all their queues fill up with messages of eight handles")
         .equals((is_every_send_done, full > empty), (true, true));
 
-    // Two channels less leave four places for objects.
+    // Two channels less leave four more places for objects.
     let Holder { p, ends, .. } = programs.first_mut().expect("a program");
     let is_busy = ends
         .iter()
@@ -452,7 +463,7 @@ fn queues(c: &mut Checks) {
 /// of messages, 1 MiB.
 const MESSAGE_LENGTH: u32 = 256;
 
-/// Bytes of the handle table of a process.
+/// Bytes of one slab of process handle slots.
 const TABLE: usize = 3 * 1024;
 /// Bytes of a hole that is too small for it, but not for anything else.
 const HOLE: usize = 2 * 1024;

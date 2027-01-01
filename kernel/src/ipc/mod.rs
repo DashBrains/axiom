@@ -28,7 +28,7 @@ use abi::conditions::Conditions;
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
-use handle_table::{Access, HandleTable};
+use handle_table::Access;
 use message_queue::Queue;
 use object_arena::ObjectId;
 use wait_set::Watchers;
@@ -500,6 +500,21 @@ pub(crate) fn remove_rights(
 /// from then on sees that. It wakes nobody, so [`finish_loss`] has to follow for the
 /// same handle.
 pub(crate) fn withdraw_rights(arena: &mut ObjectArena, id: ObjectId, rights: Rights) {
+    withdraw_counts(
+        arena,
+        id,
+        (
+            u32::from(rights.contains(Rights::READ)),
+            u32::from(rights.contains(Rights::WRITE)),
+        ),
+    );
+}
+
+pub(crate) fn withdraw_counts(
+    arena: &mut ObjectArena,
+    id: ObjectId,
+    (readers, writers): (u32, u32),
+) {
     let Some(endpoint) = endpoint_mut(arena, id) else {
         return;
     };
@@ -507,14 +522,12 @@ pub(crate) fn withdraw_rights(arena: &mut ObjectArena, id: ObjectId, rights: Rig
         return;
     };
 
-    if rights.contains(Rights::WRITE) {
-        end.writers -= 1;
-    }
-    if rights.contains(Rights::READ) {
+    end.writers -= writers;
+    if readers != 0 {
         end.reader = false;
     }
     #[cfg(feature = "test-delegate-smp")]
-    if rights.contains(Rights::READ) || rights.contains(Rights::WRITE) {
+    if readers != 0 || writers != 0 {
         crate::tests::delegate_smp::endpoint_rights_lost(id);
     }
 }
@@ -629,7 +642,7 @@ fn create_pair(
 /// the full endpoint rights. Fails with nothing created or inserted.
 pub(crate) fn open_pair(
     arena: &mut ObjectArena,
-    handles: &mut HandleTable<ObjectId>,
+    handles: &mut objects::ProcessHandles,
     limits: Option<Limits>,
 ) -> Result<(Handle, Handle), AxiomError> {
     open_with_rights(arena, handles, (limits, [ENDPOINT_RIGHTS; 2]))
@@ -637,9 +650,13 @@ pub(crate) fn open_pair(
 
 fn open_with_rights(
     arena: &mut ObjectArena,
-    handles: &mut HandleTable<ObjectId>,
+    handles: &mut objects::ProcessHandles,
     (limits, rights): (Option<Limits>, [Rights; 2]),
 ) -> Result<(Handle, Handle), AxiomError> {
+    if !arena.has_free_slots(2) {
+        return Err(AxiomError::OutOfMemory);
+    }
+    handles.ensure(arena, 2)?;
     let (first, second) = create_pair(arena, limits, rights)?;
     let [left, right] = rights.map(|rights| Access::new(ObjectKind::Channel, rights));
 

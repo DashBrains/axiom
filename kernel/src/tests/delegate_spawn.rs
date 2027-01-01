@@ -48,6 +48,7 @@ struct Watch {
     calls: [u64; CALL_LIMIT],
     count: usize,
     mapped_bytes: u64,
+    refuse_target_growth: bool,
     returned: bool,
     stopped: bool,
 }
@@ -58,7 +59,7 @@ pub(crate) fn after_call(number: u64, args: [u64; 6]) {
     let Some(caller) = scheduler::running_process() else {
         return;
     };
-    let (stop, observe, mapped_bytes) = {
+    let (stop, observe, mapped_bytes, refuse_target_growth) = {
         let mut watch = WATCH.lock();
         let Some(watch) = watch.as_mut().filter(|watch| watch.creator == caller) else {
             return;
@@ -80,12 +81,27 @@ pub(crate) fn after_call(number: u64, args: [u64; 6]) {
         }
         let stop = matches!(watch.observe, Observe::EndAfter(index) if index + 1 == watch.count);
         watch.stopped |= stop;
-        (stop, watch.observe, watch.mapped_bytes)
+        (
+            stop,
+            watch.observe,
+            watch.mapped_bytes,
+            watch.refuse_target_growth,
+        )
     };
 
     if stop {
         end_creator(caller);
         return;
+    }
+    if number == syscall::PROCESS_INSTALL && refuse_target_growth {
+        let [target, ..] = args;
+        let target = Handle::from_raw(u32::try_from(target).expect("child handle"));
+        objects::with_objects(|arena, _| {
+            let parent = process::process_ref(arena, caller).expect("creator");
+            let (_, _, target) = parent.handles.resolve(target).expect("child");
+            let child = process::process_mut(arena, target).expect("child record");
+            child.handles.refuse_growth(true);
+        });
     }
     match (number, observe) {
         (syscall::ADDRESS_SPACE_MAP, Observe::Child(_)) => check_stack_first(caller, args),
@@ -281,10 +297,14 @@ pub(super) fn run() {
     assert_eq!(installs.count(), 2);
     c.pass("two install batches and a full size record reach the child in order");
 
-    let mut probe = Probe::new(image, b"capacity", Observe::Child(objects::PROCESS_HANDLES));
+    let mut probe = Probe::new(
+        image,
+        b"capacity",
+        Observe::Child(handle_table::SLAB_SLOTS + 1),
+    );
     probe.expect_reply();
     check_install_order(&probe.finish(UserReturn::Exited(42)));
-    c.pass("the kernel accepts a full child table");
+    c.pass("the kernel grows a child table across the first slab");
 
     for (mode, code, handles, commits) in [
         (b"drop".as_slice(), 43, 2, 0),
@@ -445,6 +465,9 @@ impl Probe {
         })
         .expect("create fixture");
         let creator = UserContext::from_process(creator);
+        if mode == b"thread-pressure" {
+            process::refuse_handle_growth(creator.handle(), true);
+        }
         objects::close_kernel_handle(data).expect("close setup handle");
         let caller = process::object_id(creator.handle()).expect("creator id");
         let mapped_bytes = objects::with_objects(|arena, _| {
@@ -459,6 +482,7 @@ impl Probe {
             calls: [0; CALL_LIMIT],
             count: 0,
             mapped_bytes,
+            refuse_target_growth: mode == b"over-capacity",
             returned: false,
             stopped: false,
         });
