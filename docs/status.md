@@ -21,6 +21,18 @@ passed 12 additional debug boots. `/bin/bash tools/ci.sh checks` exited 0.
 The matched one-vCPU echo dropped from 20,822 to 20,723 guest
 instructions, with 17 `OBJECTS` acquisitions in each build. Both
 deliberate faults failed their intended checks.
+
+A follow-up adds refused orders between the new classes, two locks of
+each class, an owner lock that outlives `OBJECTS`, and two threads with a
+call on one moved handle. The full debug and
+release suites of CI run them.
+
+- `kernel/src/synchronization/` has the checker and the lock classes.
+- `kernel/src/ipc/calls.rs`, `kernel/src/objects/` and `kernel/src/syscall/`
+  set and read the mark of a revoked call.
+- `kernel/src/tests/{smp_lock,msg_call}.rs` and `tools/test-serial.sh` have
+  the tests. `docs/invariants.md` has the rules (A6, X).
+
 The process table step is unstarted.
 
 ## Fix: a slow disk flush no longer ends the volume

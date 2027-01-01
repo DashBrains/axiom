@@ -242,12 +242,16 @@ fn park(p: &Proxy, blocked: Block) {
     }
 }
 
-fn complete(p: &mut Proxy) -> Result<u64, AxiomError> {
+fn until(what: &str, mut done: impl FnMut() -> bool) {
     let latest = clock::ticks() + PATIENCE;
-    while !p.is_done() {
-        assert!(clock::ticks() < latest, "call did not wake");
+    while !done() {
+        assert!(clock::ticks() < latest, "{what}");
         scheduler::kernel_yield();
     }
+}
+
+fn complete(p: &mut Proxy) -> Result<u64, AxiomError> {
+    until("the call wakes", || p.is_done());
     p.finish()
 }
 
@@ -1274,6 +1278,32 @@ fn arrival_after_loss(c: &mut Checks) {
     let sent = send_reply_before_caller(&mut b, right, &wire);
     c.check("keeping the reader in transit and reusing its old slot cannot admit a reply")
         .equals((sent, complete(&mut a)), (Ok(0), Err(UNKNOWN)));
+    drop((a, b));
+
+    let (mut a, left, mut b, right) = fixture();
+    let (transit, _inbox) = pair(&mut a, 1, 1);
+    let mut sibling = a.sibling();
+    post(&mut a, left, FOREVER);
+    park(&a, Block::Message { deadline: FOREVER });
+    let input = args(&mut a, left, (shape(), FOREVER));
+    sibling.post(syscall::CHANNEL_CALL, input);
+    until("the sibling waits for its reply", || {
+        matches!(
+            scheduler::state(sibling.slot),
+            ThreadState::Blocked(Block::Message { .. })
+        )
+    });
+    let wires = [request(&mut b, right), request(&mut b, right)];
+    move_from_waiter(&mut a, (left, transit));
+    let sent = wires.map(|wire| send_reply_before_caller(&mut b, right, &wire));
+    until("the move wakes both calls", || {
+        a.is_done() && sibling.is_done()
+    });
+    c.check("moving the handle revokes the calls of both threads on it")
+        .equals(
+            (sent, a.finish(), sibling.finish()),
+            ([Ok(0), Ok(0)], Err(UNKNOWN), Err(UNKNOWN)),
+        );
 }
 
 fn caller_still_reads(c: &mut Checks) {
