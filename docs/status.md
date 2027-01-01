@@ -86,6 +86,73 @@ Verification
 
 Verification covers macOS host checks and x86-64 QEMU. Arena growth is unstarted.
 
+## M45 step 3. Memory accounting
+
+Complete. The x86-64 root job observes memory-object frames and their
+lists, private program pages and loader file buffers, and address-space
+tables and range capacity. Handles, mappings, and DMA pins share the memory object's
+backing. Grants of access and device-register mappings do not add data
+frames. Existing capacity checks govern admission.
+[ADR 0067](adr/0067-root-job-accounting.md) describes the ownership.
+
+- `kernel/src/memory/`, `kernel/src/objects/`, and the paging code reserve
+  before acquiring backing and return charges in the existing release groups.
+  The page-table registry preflight supplies the count of missing tables.
+- `kernel/mapping-table/` reports the growth of allocated range storage.
+  `kernel/job-accounting/` combines charges for one owner and returns
+  portions of a charge as backing becomes reusable.
+- `kernel/src/process/` counts the heap buffer for program files until the
+  loader releases it. Program segments, stacks, and start data use the same
+  frame owner as other memory objects.
+- The recount walks page tables, checks frame ownership against allocator
+  totals and object records, and accounts for named kernel frame uses.
+  The kernel fixtures exercise draft cancellation, shared backing, protection
+  of inaccessible memory, an ended changer, and pins that outlive handles.
+  The change adds no dependency.
+
+Verification
+
+- `/bin/bash tools/ci.sh checks` passed on macOS with the pinned Rust
+  toolchain. The gate included layout, formatting, ShellCheck, dependency
+  policy, case-specific and combined Clippy, host tests, release image checks,
+  and notices.
+- With `AXIOM_NET_PORT=50401 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`,
+  `/bin/bash tools/test-serial.sh jobs-root mem-objects mem-negative shm delegate-spawn delegate-end delegate-smp limits stop smp-unmap udev-stop linux-startup`
+  covered all 12 cases in debug and release on QEMU 11.1.2. The first
+  `stop` runs caught a recount taken with an unpublished draft still alive.
+  `/bin/bash tools/test-serial.sh stop` and the same command with `--release`
+  passed after limiting the recount to the checkpoint after the draft was
+  freed. Each profile had 20 successful boots. The additional debug run
+  `/bin/bash tools/test-serial.sh memory tickets-negative` passed both cases.
+- Five isolated QEMU changes exited 35 when they omitted the frame list,
+  page-table growth, range growth, or ELF source buffer, or charged a
+  page table again on reuse.
+
+The review round added debug checks for outstanding reservation and charge
+tokens, made table reservation precede range edits, and included frame
+promises in the recount. Draft roots and published roots now return
+registration and table charges in the same groups.
+
+- The same 12 debug and release cases passed again, with 20 boots per
+  profile. `/bin/bash tools/test-serial.sh fault-wait` passed its debug boot.
+  `/bin/bash tools/ci.sh checks` passed on the reviewed code.
+- `cargo test -p job-accounting -p mapping-table` passed 37 host tests.
+  `cargo test --release -p job-accounting` passed six tests and confirmed
+  both release token types have no destructor.
+- Three scratch mutations exited 35 when they dropped a committed charge,
+  left a reservation after refused range growth, or leaked a frame promise.
+
+The initial one-CPU TCG comparison measured 10 extra dispatch instructions
+for the first map at both one page and 512 pages. The warmed runs measured
+150 to 674 fewer instructions. The accounting change provides no known
+cause for those decreases. Compiler code layout or inlining is the likely
+explanation.
+
+The ledger observes a single root payer. The existing capacity checks govern
+admission. The recount runs at quiescent or explicitly staged checkpoints.
+The instruction results cover emulated dispatch in QEMU TCG with
+`-icount shift=0,sleep=off`. Hosted CI has not run this revision.
+
 ## M39 several CPUs, step 7
 
 In progress. The SMP cases run under KVM on GitHub's hosted runners. The

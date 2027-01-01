@@ -885,8 +885,9 @@ when it is made. The receiver coordinates all callers before answering it.
 
 ### Jobs and quotas
 
-The x86-64 kernel observes object and execution records in one internal
-root job. Existing capacity checks still govern admission.
+The x86-64 kernel observes object and execution records, committed memory
+objects, private page tables, range storage, and loader buffers in one
+internal root job. Existing capacity checks still govern admission.
 [Root job accounting](adr/0067-root-job-accounting.md)
 
 Under the quota design, one program cannot exhaust a small shared table for everyone.

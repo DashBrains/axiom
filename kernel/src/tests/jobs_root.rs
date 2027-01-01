@@ -4,12 +4,17 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use abi::memory::Permissions;
+use abi::{ObjectKind, Rights, user};
+use handle_table::Access;
+use mapping_table::{Afterward, Mapping, Placement, Span};
+
 use job_accounting::{JobStore, Request, Totals, Usage, reserve};
 
 use super::checks::Checks;
 use crate::arch::testing::programs::Program;
 use crate::memory;
-use crate::objects::address_space::Unpublished;
+use crate::objects::address_space::{self, NewMapping, Target, Unpublished};
 use crate::objects::jobs::{PrivateBacking, assert_recount};
 use crate::objects::{Object, close_kernel_handle, drop_reference, with_objects};
 use crate::process::{self, usermode::UserContext};
@@ -17,7 +22,10 @@ use crate::process::{self, usermode::UserContext};
 static WATCH_ROOT: AtomicU64 = AtomicU64::new(0);
 
 /// Observe the actual detached root in the interval before memory teardown.
-pub(crate) fn before_root_free(root: u64) {
+pub(crate) fn before_root_free(
+    root: u64,
+    mappings: &mapping_table::MappingTable<object_arena::ObjectId>,
+) {
     if WATCH_ROOT.load(Ordering::Relaxed) == root {
         assert_eq!(
             memory::user_table_count(root),
@@ -26,6 +34,7 @@ pub(crate) fn before_root_free(root: u64) {
         );
         assert_recount(PrivateBacking {
             detached_roots: 1,
+            detached_ranges: mappings.backing_bytes(),
             ..PrivateBacking::default()
         });
         WATCH_ROOT.store(0, Ordering::Relaxed);
@@ -82,7 +91,7 @@ pub(super) fn run() {
         name: abi::process::Name::EMPTY,
     })
     .expect("unpublished process");
-    let draft_bytes = size_of::<crate::objects::Process>() + memory::SPACE_RECORD_BYTES;
+    let draft_bytes = size_of::<crate::objects::Process>() + address_space::ROOT_BYTES;
     let reserved = assert_recount(PrivateBacking {
         processes: 1,
         staged_roots: 1,
@@ -125,7 +134,123 @@ pub(super) fn run() {
             ),
             (baseline, heap),
         );
+    shared_pages(&mut checks, baseline);
+    canceled_creation(&mut checks, baseline);
     checks.finish();
+}
+
+fn shared_pages(checks: &mut Checks, baseline: Totals) {
+    const AT: u64 = user::WINDOW_START + 0x1000_0000;
+    let span = Span::new(AT, user::PAGE_SIZE).expect("page span");
+    let creator = UserContext::new().expect("creator");
+    let mut peer = UserContext::new().expect("peer");
+    let creator_id = process::object_id(creator.handle()).expect("creator id");
+    let creator_space = process::address_space_object(creator.handle()).expect("creator's space");
+    let peer_space = process::address_space_object(peer.handle()).expect("peer's space");
+    let peer_root = peer.root().expect("peer's root");
+    let mut pages = memory::Pages::new(1).expect("shared page");
+    pages.write(0, b"share").expect("initialize page");
+    let rights = Rights::READ | Rights::DUPLICATE;
+    let mut pages = Some(pages);
+    let (object, handle) = with_objects(|arena, handles| {
+        let object = crate::objects::insert_memory(arena, &mut pages).expect("object");
+        let handle = handles
+            .insert(Access::new(ObjectKind::MemoryRegion, rights), object)
+            .expect("initial handle");
+        (object, handle)
+    });
+    let charged = assert_recount(PrivateBacking::default());
+    peer.delegate(handle, Rights::READ)
+        .expect("share the handle");
+    assert_eq!(assert_recount(PrivateBacking::default()), charged);
+
+    let map = |space, permissions| {
+        let new = NewMapping {
+            target: Target::At(AT, Placement::InFree),
+            length: user::PAGE_SIZE,
+            mapping: Mapping {
+                object,
+                offset: 0,
+                permissions,
+                maximum: Permissions::READ,
+            },
+        };
+        with_objects(|arena, _| address_space::begin_map(arena, space, new))
+            .ok()
+            .expect("prepared map")
+            .complete(|| ())
+            .expect("map completed");
+    };
+    map(creator_space, Permissions::READ);
+    let before_tables = memory::user_table_count(peer_root).expect("peer's tables");
+    map(peer_space, Permissions::NONE);
+    assert_eq!(memory::user_table_count(peer_root), Some(before_tables));
+    let no_access = assert_recount(PrivateBacking::default());
+
+    with_objects(|arena, _| {
+        address_space::begin_protect(arena, peer_space, (span, Permissions::READ))
+    })
+    .ok()
+    .expect("prepared protect")
+    .complete(|| ())
+    .expect("protect completed");
+    let after_tables = memory::user_table_count(peer_root).expect("peer's tables");
+    assert!(after_tables > before_tables);
+    let protected = assert_recount(PrivateBacking::default());
+    assert_eq!(
+        protected.committed.memory - no_access.committed.memory,
+        memory::to_usize(after_tables - before_tables) * memory::frame::FRAME_BYTES,
+    );
+
+    with_objects(|arena, kernel| {
+        kernel.close(handle).expect("move the original handle");
+        process::with_handles_taken(arena, creator_id, |_, handles| {
+            handles.insert(Access::new(ObjectKind::MemoryRegion, rights), object)
+        })
+        .expect("install the original handle in the creator");
+    });
+    drop(creator);
+    let mut content = [0; 5];
+    memory::read_user(
+        crate::arch::paging::UserAddress {
+            root: peer_root,
+            virt: AT,
+        },
+        &mut content,
+    )
+    .expect("peer still sees the page");
+    assert_eq!(&content, b"share");
+    let shared = assert_recount(PrivateBacking::default());
+    with_objects(|arena, _| address_space::begin_unmap(arena, peer_space, (span, Afterward::Free)))
+        .ok()
+        .expect("prepared unmap")
+        .complete(|| ())
+        .expect("unmap completed");
+    let unmapped = assert_recount(PrivateBacking::default());
+    assert_eq!(
+        shared, unmapped,
+        "the peer handle and existing tables keep their charges"
+    );
+    drop(peer);
+    checks
+        .check("one backing outlives its creator and inaccessible ranges need no tables")
+        .equals(assert_recount(PrivateBacking::default()), baseline);
+}
+
+fn canceled_creation(checks: &mut Checks, baseline: Totals) {
+    let mut draft = memory::Pages::promise(65).expect("promise two clearing groups");
+    assert!(!draft.supply().expect("first clearing group"));
+    let partial = assert_recount(PrivateBacking {
+        draft: Some(&draft),
+        ..PrivateBacking::default()
+    });
+    assert_eq!(partial.committed, baseline.committed);
+    assert!(partial.reserved.memory > 0);
+
+    drop(draft);
+    checks
+        .check("canceling a partially supplied object returns its frames and reservation")
+        .equals(assert_recount(PrivateBacking::default()), baseline);
 }
 
 fn shared_ancestor(checks: &mut Checks) {

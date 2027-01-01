@@ -38,6 +38,12 @@ DMA buffers. QEMU's user networking provides Internet access in
 `tools/run-qemu.sh --internet`. Automated network cases use the controlled
 `netpeer` instead.
 
+The x86-64 root job ledger observes object and thread backing, memory-object
+frames, private address-space tables and range storage, and loader buffers.
+The ledger follows backing through preparation and reclamation. Existing
+admission checks still govern allocation. [ADR 0067](adr/0067-root-job-accounting.md)
+describes the ownership and the frame recount.
+
 ## Execution and authority
 
 Common kernel code calls the target-selected interface in

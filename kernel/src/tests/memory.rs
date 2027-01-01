@@ -147,7 +147,7 @@ fn refused_mappings() {
         })
     };
     let first = page(user::WINDOW_START);
-    memory::prepare_user_range(first, || Ok::<_, MemoryError>(())).expect("page tables");
+    memory::prepare_user_range(first, |_| Ok::<_, MemoryError>(())).expect("page tables");
     map(first).expect("first mapping");
 
     let mapped = frames_in_use();
@@ -159,7 +159,7 @@ fn refused_mappings() {
     );
     let outside = page(user::WINDOW_START - FRAME_SIZE);
     for refused in [
-        memory::prepare_user_range(outside, || Ok::<_, MemoryError>(())),
+        memory::prepare_user_range(outside, |_| Ok::<_, MemoryError>(())),
         map(outside),
     ] {
         assert_eq!(refused, Err(MemoryError::Map(MapError::InvalidAddress)));

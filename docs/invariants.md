@@ -1195,20 +1195,35 @@ and `handles` QEMU cases check these rules.
   boxed process, thread, and wait-set record contributes its layout size
   once. The ledger also counts registered address-space metadata and the
   kernel stack, scheduler slot, saved context, and fault record of each
-  thread while it owns them. Backing for handles, page tables, mapped pages,
-  queues, wait-set entries and pins is outside this ledger.
-- **J2. The charge follows the resource.** A prepared process, root
-  registration, or stack still waiting for publication stays reserved under
-  `OBJECTS`. A slot returns its charge when the arena removes its object.
-  A detached box returns its charge after deallocation. A root registration
-  returns its charge when its registry entry is cleared. A thread that has
+  thread while it owns them. Each memory object contributes its supplied
+  frames and frame-list capacity once, including private program backing.
+  Each address space contributes its private page tables and allocated
+  range records. An ELF file read contributes its temporary buffer. Device
+  registers and virtual reservations contribute no data frames. Backing for
+  handles, queues, wait-set entries and pin records is outside this ledger.
+- **J2. The charge follows the resource.** Draft processes, root
+  registrations with their initial table frames, kernel stacks, and
+  memory objects with their frame promises stay reserved under `OBJECTS`
+  until publication. A loader reserves its file buffer before reading and
+  commits it when the read succeeds. A slot returns its charge when the
+  arena removes its object. A detached box returns its charge after
+  deallocation. A root registration returns its charge when its registry
+  entry is cleared. A thread that has
   stopped can return its stack and saved state after the scheduler finds it
   unclaimed. A handle that retains a terminal object retains the charge for
   its slot and boxed record.
 - **J3. Counting leaves admission unchanged.** The existing capacity and
-  error checks still decide each call. The `jobs-root`, `limits`, and `stop`
-  tests compare the ledger against live records and arena reservations at
+  error checks still decide each call. The `jobs-root`, `limits`, `stop`,
+  `mem-objects`, `mem-negative`, `delegate-spawn`, and `udev-stop` tests
+  compare the ledger against live records and arena reservations at
   controlled points.
+- **J4. Memory charges stay with the backing.** Handles, mappings and pins
+  retain the creation job's memory object. They never duplicate its payload
+  charge. A mapping change reserves the cost of each new table frame and
+  additional range record before acquiring that backing. The target
+  keeps them across every hold and after unmap until the allocator can reuse
+  them. Reclamation returns the charge only after the corresponding group
+  of frames or heap allocation is free.
 
 ## Memory objects and address spaces
 

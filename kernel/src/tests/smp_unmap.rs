@@ -309,7 +309,8 @@ impl Victim {
 
         let mut pages = Pages::new(1).expect("a page");
         pages.write(0, programs::image()).expect("one page");
-        let object = with_objects(|arena, _| objects::insert_memory(arena, &mut Some(pages)))
+        let mut pages = Some(pages);
+        let object = with_objects(|arena, _| objects::insert_memory(arena, &mut pages))
             .expect("a memory object");
         Self {
             context,
@@ -652,7 +653,8 @@ fn changing_memory(c: &mut Checks) {
 
     let victim = Victim::new(Program::Load);
     let pages = Pages::new(2).expect("pages");
-    let object = with_objects(|arena, _| objects::insert_memory(arena, &mut Some(pages)))
+    let mut pages = Some(pages);
+    let object = with_objects(|arena, _| objects::insert_memory(arena, &mut pages))
         .expect("a memory object");
     map_pages(victim.space, object, (2 * PAGE, RW));
     let end = WINDOW / 2;
@@ -715,7 +717,7 @@ fn large_releases(c: &mut Checks) {
             .expect("the user window"),
     };
     let root = memory::create_address_space(address_space::NATIVE_LIMITS).expect("address space");
-    memory::prepare_user_range(whole_window(root), || Ok::<_, memory::MemoryError>(()))
+    memory::prepare_user_range(whole_window(root), |_| Ok::<_, memory::MemoryError>(()))
         .expect("page tables");
     c.check("every page table of an address space goes back")
         .equals(
@@ -729,7 +731,7 @@ fn large_releases(c: &mut Checks) {
 
     let pages = Pages::new(LAST_TABLES).expect("pages");
     let root = memory::create_address_space(address_space::NATIVE_LIMITS).expect("address space");
-    memory::prepare_user_range(whole_window(root), || Ok::<_, memory::MemoryError>(()))
+    memory::prepare_user_range(whole_window(root), |_| Ok::<_, memory::MemoryError>(()))
         .expect("page tables");
     let place = |table: u64| user::WINDOW_START + table * COVERS;
     for table in 0..LAST_TABLES {
@@ -810,10 +812,9 @@ fn sparse_release(c: &mut Checks) {
     let root = memory::create_address_space(paging::USER_LIMITS).expect("wide address space");
     for index in 1..=8 {
         let span = Span::new(index * TOP_COVERAGE, PAGE).expect("one page");
-        memory::prepare_user_range(
-            UserRange { root, span },
-            || Ok::<_, memory::MemoryError>(()),
-        )
+        memory::prepare_user_range(UserRange { root, span }, |_| {
+            Ok::<_, memory::MemoryError>(())
+        })
         .expect("sparse page tables");
     }
 
@@ -903,7 +904,7 @@ fn page_without_record() {
         span: Span::new(FREE, PAGE).expect("one page"),
     };
     let pages = Pages::new(1).expect("a page");
-    memory::prepare_user_range(range, || Ok::<_, memory::MemoryError>(())).expect("page tables");
+    memory::prepare_user_range(range, |_| Ok::<_, memory::MemoryError>(())).expect("page tables");
     memory::map_user_range(UserMapping {
         range,
         source: UserSource::Frames(pages.frames(0, PAGE).expect("its frame")),

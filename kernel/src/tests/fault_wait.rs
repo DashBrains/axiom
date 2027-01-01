@@ -470,7 +470,8 @@ fn mixed_permissions(c: &mut Checks) {
             .write(page * PAGE, &page.to_le_bytes())
             .expect("the start of a page");
     }
-    let object = with_objects(|arena, _| objects::insert_memory(arena, &mut Some(pages)))
+    let mut pages = Some(pages);
+    let object = with_objects(|arena, _| objects::insert_memory(arena, &mut pages))
         .expect("a memory object");
     show(space, (FREE, SIZE), (object, RW));
 
@@ -537,7 +538,8 @@ fn shown_twice(c: &mut Checks) {
         root: context.root().expect("address space"),
     };
     let pages = Pages::new(CHANGE_GROUP).expect("pages");
-    let object = with_objects(|arena, _| objects::insert_memory(arena, &mut Some(pages)))
+    let mut pages = Some(pages);
+    let object = with_objects(|arena, _| objects::insert_memory(arena, &mut pages))
         .expect("a memory object");
     show(space, (FREE, PART), (object, RW));
     show(space, (FREE + PART, PART), (object, RW));
