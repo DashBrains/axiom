@@ -82,6 +82,11 @@ Known limitations:
 
 Page-table preflight and bounded release remain unstarted.
 
+A later fix gives a change at a full range table the two records that it holds
+before it ends. Without it the table grew without its charge. A host test
+covers this. After the join with the locks and the other accounting work,
+`jobs-root`, `mem-program` and `delegate-spawn` passed in debug with debug info.
+
 ## M44 object locks, step 2b. Process tables and admission
 
 Complete. The process lock guards the stable handle table and admission

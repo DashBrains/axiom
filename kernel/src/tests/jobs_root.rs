@@ -197,10 +197,11 @@ pub(super) fn run() {
         );
     shared_pages(&mut checks, baseline);
     canceled_creation(&mut checks, baseline);
+    quota_waitset_prepaid(&mut checks, baseline);
     failed_growth_leaves_nothing_behind(&mut checks, baseline);
     unmap_whole_at_quota(&mut checks, baseline);
+    // Last, because the registry of roots keeps its larger size.
     root_and_range_cross_old_limit(&mut checks, baseline);
-    quota_waitset_prepaid(&mut checks, baseline);
     checks.finish();
 }
 
