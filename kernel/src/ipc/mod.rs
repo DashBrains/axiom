@@ -32,7 +32,7 @@ use message_queue::Queue;
 use object_arena::ObjectId;
 use wait_set::Watchers;
 
-use crate::objects::jobs::{Charged, IpcCharge, IpcPayer, IpcRecord, IpcUsage};
+use crate::objects::jobs::{Charged, IpcCharge, IpcPayer, IpcUsage};
 use crate::objects::{
     self, HandleRef, OBJECT_LIMIT, Object, ObjectArena, conditions::changed, drop_reference,
     undo_insert,
@@ -209,7 +209,6 @@ struct NativeEnd {
     limits: Limits,
     control: Control,
     side: Side,
-    calls: Option<IpcRecord<calls::Entries>>,
 }
 
 enum Messages {
@@ -252,7 +251,6 @@ impl Messages {
                     limits,
                     side,
                     control,
-                    calls: None,
                 })
             }),
         )
@@ -355,11 +353,10 @@ impl Endpoint {
         let Messages::Native(end) = &self.messages else {
             return IpcUsage::default();
         };
+        let guard = end.control.lock();
+        let end = guard.end(end.side);
         IpcUsage {
             payload: end
-                .control
-                .lock()
-                .end(end.side)
                 .queue
                 .iter()
                 .map(|message| message.payload.backing_bytes())
@@ -424,7 +421,7 @@ impl Endpoint {
         }
     }
 
-    pub(crate) fn check_send_peer(&self) -> Result<(), AxiomError> {
+    pub(crate) fn send_may_reply(&self, bytes: usize) -> Result<bool, AxiomError> {
         let Messages::Native(end) = &self.messages else {
             return Err(AxiomError::Unsupported);
         };
@@ -433,25 +430,30 @@ impl Endpoint {
         if !side.reader {
             return Err(AxiomError::PeerClosed);
         }
-        if side.queue.len() == QUEUE_MESSAGES {
+        let may_reply = side.calls.is_some() && bytes >= 2;
+        if !may_reply && side.queue.len() == QUEUE_MESSAGES {
             return Err(AxiomError::Busy);
         }
-        Ok(())
+        Ok(may_reply)
     }
 
-    pub(crate) fn check_call_peer(&self) -> Result<(), AxiomError> {
+    pub(crate) fn call_table_full(&self) -> Result<Option<bool>, AxiomError> {
         let Messages::Native(end) = &self.messages else {
             return Err(AxiomError::Unsupported);
         };
         let pair = end.control.lock();
         let side = pair.end(end.side);
-        if !side.reader || side.writers == 0 {
+        if !side.is_open() {
             return Err(AxiomError::PeerClosed);
         }
         if side.queue.len() == QUEUE_MESSAGES {
             return Err(AxiomError::Busy);
         }
-        Ok(())
+        Ok(pair
+            .end(end.side.other())
+            .calls
+            .as_deref()
+            .map(|[ids]| ids.is_full()))
     }
 
     pub(crate) fn pop_message(&self) -> Option<NativeMessage> {
@@ -472,28 +474,20 @@ impl Endpoint {
         }
     }
 
-    pub(crate) fn calls(&self) -> Option<&calls::Entries> {
-        match &self.messages {
-            Messages::Native(end) => end.calls.as_deref().map(|[entries]| entries),
-            Messages::Legacy(_) => None,
-        }
-    }
-
-    pub(crate) fn calls_mut(&mut self) -> Option<&mut calls::Entries> {
-        match &mut self.messages {
-            Messages::Native(end) => end.calls.as_deref_mut().map(|[entries]| entries),
-            Messages::Legacy(_) => None,
-        }
-    }
-
-    pub(crate) fn install_calls(&mut self, entries: IpcRecord<calls::Entries>) {
-        let Messages::Native(end) = &mut self.messages else {
-            panic!("call entries need a new endpoint");
+    pub(crate) fn with_calls<R>(&self, work: impl FnOnce(Option<&mut calls::Entries>) -> R) -> R {
+        let Messages::Native(end) = &self.messages else {
+            return work(None);
         };
-        assert!(end.calls.is_none(), "endpoint already has call entries");
-        end.calls = Some(entries);
+        let mut pair = end.control.lock();
+        work(
+            pair.end_mut(end.side)
+                .calls
+                .as_deref_mut()
+                .map(|[entries]| entries),
+        )
     }
 
+    #[cfg(any(feature = "test-delegate-end", feature = "test-limits"))]
     pub(crate) fn has_reader(&self) -> bool {
         match &self.messages {
             Messages::Legacy(_) => true,
@@ -506,17 +500,6 @@ impl Endpoint {
         match &self.messages {
             Messages::Legacy(_) => true,
             Messages::Native(end) => end.control.lock().end(end.side).writers != 0,
-        }
-    }
-
-    pub(crate) fn is_open(&self) -> bool {
-        match &self.messages {
-            Messages::Legacy(_) => true,
-            Messages::Native(end) => {
-                let pair = end.control.lock();
-                let side = pair.end(end.side);
-                side.reader && side.writers != 0
-            }
         }
     }
 
@@ -608,6 +591,9 @@ impl Endpoint {
             side.closed = true;
             side.reader = false;
             side.writers = 0;
+            let ids = side.calls.take();
+            drop(pair);
+            drop(ids);
         }
     }
 
@@ -751,17 +737,63 @@ pub(crate) fn withdraw_counts(
         return;
     };
 
+    end.control
+        .lock()
+        .end_mut(end.side)
+        .withdraw(readers, writers);
+    #[cfg(feature = "test-delegate-smp")]
+    crate::tests::delegate_smp::endpoint_rights_lost(id);
+}
+
+pub(crate) fn withdraw_at_end(arena: &ObjectArena, id: ObjectId, counts: (u32, u32)) {
+    if let Some(Endpoint {
+        messages: Messages::Native(end),
+        ..
+    }) = endpoint(arena, id)
     {
-        let mut pair = end.control.lock();
-        let side = pair.end_mut(end.side);
-        side.writers -= writers;
-        if readers != 0 {
-            side.reader = false;
+        end.control.withdraw(end.side, counts);
+        #[cfg(feature = "test-delegate-smp")]
+        if counts != (0, 0) {
+            crate::tests::delegate_smp::endpoint_rights_lost(id);
         }
     }
-    #[cfg(feature = "test-delegate-smp")]
-    if readers != 0 || writers != 0 {
-        crate::tests::delegate_smp::endpoint_rights_lost(id);
+}
+
+pub(crate) fn finish_withdrawal(arena: &ObjectArena, id: ObjectId) {
+    if let Some(Endpoint {
+        messages: Messages::Native(end),
+        ..
+    }) = endpoint(arena, id)
+    {
+        end.control.finish_withdrawal();
+    }
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn assert_withdrawal_held(arena: &ObjectArena, id: ObjectId) {
+    if let Some(Endpoint {
+        messages: Messages::Native(end),
+        ..
+    }) = endpoint(arena, id)
+    {
+        assert!(
+            end.control.is_held_here(),
+            "native pair was not held during withdrawal walk two"
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn assert_withdrawal_free(arena: &ObjectArena, id: ObjectId) {
+    if let Some(Endpoint {
+        messages: Messages::Native(end),
+        ..
+    }) = endpoint(arena, id)
+    {
+        assert!(
+            !end.control.is_held_here(),
+            "native pair stayed held after withdrawal walk three"
+        );
     }
 }
 

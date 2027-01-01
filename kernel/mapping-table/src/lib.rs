@@ -832,7 +832,18 @@ impl<T: Copy> MappingTable<T> {
         self.split_at(span.start);
         self.split_at(span.end);
         let (first, end) = self.touched_indexes(span);
-        self.entries.splice(first..end, entry);
+        match entry {
+            Some(entry) if first < end => {
+                if let Some(slot) = self.entries.get_mut(first) {
+                    *slot = entry;
+                }
+                self.entries.drain(first + 1..end);
+            }
+            Some(entry) => self.entries.insert(first, entry),
+            None => {
+                self.entries.drain(first..end);
+            }
+        }
     }
 }
 

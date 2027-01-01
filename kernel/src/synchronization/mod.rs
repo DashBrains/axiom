@@ -107,6 +107,46 @@ impl<T> Lock<T> {
         self.ticket.into_inner()
     }
 
+    /// Keeps a ticket and its checker registration for a later withdrawal walk.
+    ///
+    /// # Safety
+    ///
+    /// The caller keeps this lock alive and releases it on this CPU with
+    /// `release_kept` before leaving the object hold.
+    pub(crate) unsafe fn keep_locked(&self, work: impl FnOnce(&mut T)) {
+        let mut guard = self.lock();
+        work(&mut guard);
+        core::mem::forget(guard);
+    }
+
+    /// Mutates a value whose ticket this CPU kept.
+    ///
+    /// # Safety
+    ///
+    /// This CPU owns a kept ticket and nothing else borrows its value.
+    pub(crate) unsafe fn with_kept(&self, work: impl FnOnce(&mut T)) {
+        #[cfg(debug_assertions)]
+        assert!(self.place.is_held(), "withdrawal lost its lock (A6)");
+        // SAFETY: the kept ticket excludes other CPUs and the caller borrows once.
+        work(unsafe { &mut *self.ticket.as_mut_ptr() });
+    }
+
+    /// Releases a kept ticket.
+    ///
+    /// # Safety
+    ///
+    /// This CPU owns a kept ticket and no borrow of the value remains.
+    pub(crate) unsafe fn release_kept(&self) {
+        #[cfg(debug_assertions)]
+        assert!(
+            self.place.is_held(),
+            "withdrawal released an unheld lock (A6)"
+        );
+        self.place.release();
+        // SAFETY: the caller owns the ticket and has finished using its value.
+        unsafe { self.ticket.force_unlock() };
+    }
+
     /// Whether this CPU holds this instance. Only a debug build knows.
     #[cfg(debug_assertions)]
     pub(crate) fn is_held_here(&self) -> bool {
