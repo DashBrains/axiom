@@ -16,8 +16,8 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
+import alpine
 import fixture
-import qemu_leg
 import reference
 from frames import FrameError, compare, encode, parse
 from recipe import load_recipe
@@ -232,11 +232,11 @@ class FixtureTest(unittest.TestCase):
                     with fixture.open_fixture(path, os.getuid()):
                         self.fail("accepted an unsafe file")
 
-            (root / qemu_leg.ISO_NAME).symlink_to(regular)
+            (root / alpine.ISO_NAME).symlink_to(regular)
             (root / "busybox").symlink_to(regular)
-            with patch.object(qemu_leg, "private_cache", return_value=root):
+            with patch.object(alpine, "private_cache", return_value=root):
                 with self.assertRaises(fixture.BadFixture):
-                    qemu_leg.provision_iso()
+                    alpine.provision_iso()
             with patch.object(fixture, "private_cache", return_value=root):
                 with self.assertRaises(fixture.BadFixture):
                     fixture.fetch()
@@ -277,13 +277,13 @@ class FixtureTest(unittest.TestCase):
     def test_iso_uses_the_large_file_deadline_and_retries(self):
         data = b"iso"
         pin = {"size": len(data), "digest": "sha256:" + sha256(data).hexdigest()}
-        with TemporaryDirectory() as directory, patch.object(qemu_leg, "private_cache", return_value=Path(directory)), \
-             patch.object(qemu_leg, "ISO_PIN", pin), \
-             patch.object(qemu_leg, "get", side_effect=(fixture.FixtureUnavailable("offline"), data)) as get, \
+        with TemporaryDirectory() as directory, patch.object(alpine, "private_cache", return_value=Path(directory)), \
+             patch.object(alpine, "ISO_PIN", pin), \
+             patch.object(alpine, "get", side_effect=(fixture.FixtureUnavailable("offline"), data)) as get, \
              patch.object(fixture, "network_deadline", wraps=fixture.network_deadline) as deadline, \
              patch.object(fixture.time, "sleep"), patch.object(fixture.sys, "stderr", new_callable=StringIO):
-            self.assertEqual(qemu_leg.provision_iso(), data)
-            self.assertEqual(qemu_leg.provision_iso(), data)
+            self.assertEqual(alpine.provision_iso(), data)
+            self.assertEqual(alpine.provision_iso(), data)
             self.assertEqual(get.call_count, 2)
             self.assertEqual([call.args for call in deadline.call_args_list], [(120,), (120,)])
 

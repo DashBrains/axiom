@@ -81,6 +81,8 @@ succeed:
   of its boot archive for a comparison with other machines, checks that its kernel uses
   no vector register, runs `tools/check-programs.sh` on its programs, and
   generates third-party notices against `about.toml`.
+  It also runs the Python 3.10+ performance harness host tests. Use
+  `tools/bench-performance.sh --smoke` to run the four TCG boots locally.
 - `tools/ci.sh ext4` runs in the checks job with a five-minute limit. It
   compares generated ext4 images at 1, 2, and 4 KiB block sizes with
   `e2fsck`, `dumpe2fs`, and `debugfs`. It also checks that `e2fsck`
