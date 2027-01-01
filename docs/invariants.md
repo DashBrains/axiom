@@ -1624,16 +1624,16 @@ rules.
   stopped thread awaits reaping. Each secondary
   has an idle stack and a current place distinct from all threads and from the
   disk turn's no-owner value, saving its idle stack pointer in its CPU block.
-  `WaitList` holds the waiters of address-space pages, processes, threads,
-  fault ports, devices, interrupts, and wait sets through `MAX_WAIT` prepaid
-  per-slot `WaitLink` nodes guarded strictly by each list's owning lock (never
-  `SCHEDULER`); a thread withdraws every link under its owner's lock before
-  reusing it or stopping, destroyed objects drain their lists under their own
-  locks before freeing storage, and wakes drain in fixed 16-place batches and
-  compare exact `ThreadPlace` generations. `ThreadSet`, one
-  `u32`, still holds channel and word waiter sets until their migrations land.
-  So the end of a mapping looks at 32 records of waits at most, and a wake for
-  a word at 32 for each thread that it wakes.
+  `WaitList` holds the waiters of address-space pages and words, memory-object
+  words, processes, threads, fault ports, devices, interrupts, and wait sets
+  through `MAX_WAIT` prepaid per-slot `WaitLink` nodes guarded strictly by each
+  list's owning lock (never `SCHEDULER`); a thread withdraws every link under
+  its owner's lock before reusing it or stopping, destroyed objects drain their
+  lists under their own locks before freeing storage, and wakes drain in fixed
+  16-place batches and compare exact `ThreadPlace` generations. Word wakes and
+  mapping ends walk the FIFO `WaitList` once with no slot array on the stack.
+  `ThreadSet`, one `u32`, still holds channel waiter sets until their migration
+  lands.
   Up to 32 processes can be created, running, or ending. `process_create` and
   `spawn` charge the same count in the hold that publishes a process. Settlement
   returns the place even if a handle keeps the exit record. Freeing a root before

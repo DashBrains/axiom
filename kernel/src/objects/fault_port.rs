@@ -26,7 +26,7 @@ use super::{
 use crate::arch::user::UserFault;
 use crate::memory::heap;
 use crate::process::{self, FaultDiagnostic, UserReturn};
-use crate::scheduler::{self, Block, ThreadEnd, ThreadSet, WaitList};
+use crate::scheduler::{self, Block, ThreadEnd, WaitList};
 use crate::synchronization::{Lock, LockName};
 
 /// The receiver never travels. Its original process determines whether this
@@ -678,15 +678,11 @@ pub(crate) fn request(
         return Err(AxiomError::NotFound);
     }
 
-    let (id, place) = scheduler::members(ThreadSet::ALL)
-        .into_iter()
-        .flatten()
-        .filter(|member| !member.is_marked)
-        .find_map(|member| {
-            let thread = live_thread(arena, member.thread)?;
-            (thread.is_foreign && thread.label == label).then_some((member.thread, thread.place))
-        })
-        .ok_or(AxiomError::NotFound)?;
+    let (id, place) = scheduler::find_unmarked_thread(|thread_id, _| {
+        live_thread(arena, thread_id)
+            .is_some_and(|thread| thread.is_foreign && thread.label == label)
+    })
+    .ok_or(AxiomError::NotFound)?;
     let ::fault_port::Request::Asked { stands_at_port } =
         ::fault_port::request(arena, port_id(port), thread_id(id))
     else {

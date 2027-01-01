@@ -1410,7 +1410,12 @@ fn release_object(arena: &mut ObjectArena, id: ObjectId, queue: Option<DetachedQ
 /// leaves the arena and its storage is freed.
 fn drain_wait_lists(object: &mut Object) {
     match object {
-        Object::AddressSpace(space) => space.lock().waiters().wake_all(),
+        Object::AddressSpace(space) => {
+            let mut state = space.lock();
+            state.waiters().wake_all();
+            state.word_waiters_mut().wake_all();
+        }
+        Object::Memory(memory) => memory.word_waiters.wake_all(),
         Object::Process(process) => {
             let [process] = process.as_mut();
             process.waiters.wake_all();
@@ -1433,7 +1438,6 @@ fn drain_wait_lists(object: &mut Object) {
         Object::Console
         | Object::KernelTask
         | Object::Heap
-        | Object::Memory(_)
         | Object::File(_)
         | Object::Directory(_)
         | Object::Channel(_)
@@ -1551,7 +1555,14 @@ impl Releases {
 
 /// Drops a reference that a mapping held.
 pub(super) fn release_mapped(object: ObjectId) {
-    let released = with_objects(|arena, _| arena.release(object));
+    let released = with_objects(|arena, _| {
+        let mut released = arena.release(object);
+        if let Ok(Some(Object::Memory(memory))) = &mut released {
+            // Its waiters stay parked. The last step of the unmap ends their waits.
+            memory.word_waiters.drain_batches(|_| {});
+        }
+        released
+    });
     // A memory object holds no other object.
     if let Ok(Some(Object::Memory(memory))) = released {
         drop(memory);

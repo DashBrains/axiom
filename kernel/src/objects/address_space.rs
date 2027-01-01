@@ -48,7 +48,7 @@ use crate::memory::{
     self, MemoryError, Pages, PlanAdvance, PrepareTables, RegisteredRoot, RootGrowth, SpaceRange,
     TablePlan, to_usize,
 };
-use crate::scheduler::{ThreadSet, WaitList};
+use crate::scheduler::WaitList;
 use crate::synchronization::{Lock, LockGuard, LockName};
 
 mod control;
@@ -141,7 +141,7 @@ pub(crate) struct SpaceState {
     waiters: WaitList,
     /// Threads that wait for a word, whoever can wake them. They are apart from
     /// the others, so a change elsewhere does not wake them.
-    word_waiters: ThreadSet,
+    word_waiters: WaitList,
 }
 
 impl SpaceState {
@@ -200,11 +200,11 @@ impl SpaceState {
         &mut self.waiters
     }
 
-    pub(crate) const fn word_waiters(&self) -> ThreadSet {
-        self.word_waiters
+    pub(crate) const fn word_waiters(&self) -> &WaitList {
+        &self.word_waiters
     }
 
-    pub(crate) const fn word_waiters_mut(&mut self) -> &mut ThreadSet {
+    pub(crate) const fn word_waiters_mut(&mut self) -> &mut WaitList {
         &mut self.word_waiters
     }
 
@@ -226,6 +226,7 @@ impl SpaceState {
     pub(crate) fn end(&mut self) {
         self.ended = true;
         self.wake();
+        self.word_waiters.wake_all();
     }
 
     /// Leaves an empty object with the same limits. The reaper frees the
@@ -233,6 +234,7 @@ impl SpaceState {
     pub(super) fn detach(&mut self) -> Self {
         assert!(self.ended, "the reaper took a live address space");
         self.waiters.wake_all();
+        self.word_waiters.wake_all();
         let limits = self.limits();
         Self {
             alias: self.alias,
@@ -240,7 +242,7 @@ impl SpaceState {
             mappings: core::mem::replace(&mut self.mappings, MappingTable::new(limits)),
             ended: true,
             waiters: WaitList::EMPTY,
-            word_waiters: ThreadSet::EMPTY,
+            word_waiters: WaitList::EMPTY,
         }
     }
 
@@ -391,7 +393,7 @@ impl Unpublished {
                         mappings: MappingTable::new(limits),
                         ended: false,
                         waiters: WaitList::EMPTY,
-                        word_waiters: ThreadSet::EMPTY,
+                        word_waiters: WaitList::EMPTY,
                     },
                 ),
                 control::ControlAllocator,

@@ -1,5 +1,55 @@
 # Axiom status
 
+## M45 step 10a, part 2b-1b. Intrusive word waiter lists and removal of scheduler::members
+
+Complete. Address-space and memory-object word waiters now use the intrusive
+FIFO `WaitList` (`SpaceState::word_waiters` under `Space`,
+`MemoryObject::word_waiters` under `OBJECTS`), replacing `ThreadSet` and
+removing `scheduler::members` and its `[Option<Member>; USER_THREADS]` stack
+array. `word::wake` and `word::end_in` walk the FIFO list once in oldest-first
+order (across all address spaces for shared words), unlinking matched waiters
+under `OBJECTS -> Space` (one space at a time) and waking in 16-place batches
+under `SCHEDULER` inside `#[inline(never)]` frames. `process::handles_changed`
+skips word waiters by walking `SpaceState::word_waiters` directly, and
+`fault_port::request` scans live unmarked slots via
+`scheduler::find_unmarked_thread`. Destroyed address spaces and memory objects
+drain their word waiter lists under their own locks before freeing storage, and
+ending a process wakes only its own space's word waiters. Channel waiters remain
+on `ThreadSet`. No new dependency is added.
+
+- `kernel/src/scheduler/{wait_list,mod}.rs` store `thread: ObjectId` in
+  `WaitLink`, add cursor/unlink helpers (`head_link`, `entry`, `unlink_id`,
+  `for_each`), and replace `Member`/`members` with `find_unmarked_thread`.
+- `kernel/src/objects/{wait,word,address_space,memory_object,mod,fault_port}.rs`
+  and `kernel/src/process/mod.rs` migrate `Event::Word`, `word::wake`,
+  `word::end_in`, `handles_changed`, and `fault_port::request`, and drain word
+  lists on teardown (`SpaceState::{end,detach}`, `drain_wait_lists`,
+  `release_mapped`).
+- `kernel/src/tests/futex/mod.rs` and `tools/test-serial.sh` add checks for
+  oldest-first shared wakes across two address spaces and process end waking
+  only its own word waiters (`futex` 284 to 286 checks).
+- `docs/invariants.md` (S7) and `docs/adr/0062-several-cpus.md` record the
+  intrusive word waiter lists.
+
+Verification (`AXIOM_NET_PORT=50471 CARGO_INCREMENTAL=0`, debug without
+`CARGO_PROFILE_DEV_DEBUG`): `tools/ci.sh checks` passed (boot archive SHA-256
+`bc4e01c98cdbb4166f1733bc70ddee9eec40823d867bda660f909386816a7fad`); debug
+(default debug info) passed all 28 cases (`smp smp-ipc smp-holds threads futex
+waitset timers stop serial-input udev-reset udev-set udev-stop udev-negative
+udev-restart udev-driver fault-wait tickets tickets-stop jobs-root
+linux-applets smp-files services mem-objects msg msg-call limits delegate-spawn
+exceptions`), and `--release` passed all 23 required cases. Default-debug
+static stack peaks on `mem-objects`, `msg-call`, and `stop` keep >= 1,024 B
+free: `channel_call` 15,224 B / 15,352 B (1,160 B / 1,032 B free), `SPAWN`
+15,288 B (1,096 B free), and `address_space_map` 11,712 B / 11,840 B (4,672 B /
+4,544 B free). Matched 1-vCPU `-icount` release medians (4,096 samples vs part
+2b-1a / part 2a): `empty-call-1` 181 (181), `message-round-trip-1` 19,031
+(19,605 / 20,570, -2.9% / -7.5%), `switch-1` 7,091 (7,776 / 8,189, -8.8% /
+-13.4%), `futex-wake-1` 785 (1,207, -35.0%). One-hold release `-icount` wake of
+30 shared word waiters across two spaces measured 16,938 instructions (~565 per
+waiter, ~18k at 32 threads; at 1,024 threads in part 2c, shared word wakes will
+need round-splitting or lookup reduction to stay under 250,000 instructions).
+
 ## M45 step 10a, part 2b-1a. Intrusive waiter lists for non-channel, non-word owners
 
 Complete. Address-space page waits, processes, threads, fault ports, devices,
