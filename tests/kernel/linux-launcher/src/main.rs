@@ -17,8 +17,8 @@ use elf_check::LinuxImage;
 use linux_core::lifecycle::{ProcessLabel, ThreadLabel};
 use linux_core::start::{StackInput, StartPlan, plan_start};
 use linux_probe_fixture::{
-    FAULT_PROBE_ENTRY, Fixture, FixtureRecipe, REPEATS, STACK, check_image_at, read_program,
-    read_register_probe, read_stop_probe, recipe,
+    FAULT_PROBE_ENTRY, Fixture, FixtureRecipe, REPEATS, STACK, check_image_at,
+    read_performance_probe, read_program, read_register_probe, read_stop_probe, recipe,
 };
 use linux_server::{ACCEPTED, Handoff, PORT_OFFER, REJECTED, receive};
 use user_runtime::abi::conditions::Conditions;
@@ -58,6 +58,7 @@ fn launch(start: &Start) -> Result<(), AxiomError> {
     } else {
         let bytes = match mode {
             b"fs-base" => read_register_probe(&root)?,
+            b"performance-uid" => read_performance_probe(&root)?,
             mode if mode.starts_with(b"stop-") => read_stop_probe(&root)?,
             _ => read_program(&root)?,
         };
@@ -186,6 +187,9 @@ fn plan_stack<'image, 'file>(
     }
     if mode == b"stop-batch" {
         argv.extend([b"batch".as_slice(), b"getuid".as_slice()]);
+    }
+    if mode == b"performance-uid" {
+        argv.push(b"u");
     }
 
     let mut environment = Vec::new();

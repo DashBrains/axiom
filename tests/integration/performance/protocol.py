@@ -72,12 +72,20 @@ def cases_for(guest, cpus):
         Case("map-unmap", tuple(Series(f"{op}-{pages}-1", 0, 4096)
                                 for pages in (1, 512) for op in ("map", "unmap")))
     )
+    uid_counters = (("uid-returns", 0),)
+    if guest == "axiom":
+        uid_counters += (("service-answers", 0),)
+    faults = (
+        Case("page-fault", (Series("page-fault-1", 0, 4096),), (("verified-faults", 0),)),
+        Case("forwarded-getuid", (Series("forwarded-getuid-1", 0, 4096),), uid_counters),
+    ) if cpus == 1 else ()
     return (
         Case("empty-call", (Series(f"empty-call-{cpus}", 0, 4096),)),
         Case("message-round-trip", (Series(f"message-round-trip-{cpus}", 0, 4096),), counters),
         Case("switch", tuple(Series(f"switch-{cpus}", cpu, 4096) for cpu in range(cpus)), switch_counters),
         Case("futex-wake", (Series(f"futex-wake-{cpus}", 0, 4096, tagged=True),), wake_counters),
         memory,
+        *faults,
     )
 
 

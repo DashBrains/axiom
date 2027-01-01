@@ -377,6 +377,22 @@ class HarnessTest(unittest.TestCase):
             with self.subTest(frame=old), self.assertRaisesRegex(ProtocolError, error):
                 smoke_summary(transcript("linux", cpus).replace(old, new, 1), "linux", cpus)
 
+    def test_smoke_rejects_unverified_faults_and_unanswered_calls(self):
+        for guest, counter, value, error in (
+            ("linux", b"verified-faults", 4353, "one verified fault"),
+            ("axiom", b"verified-faults", 4353, "one verified fault"),
+            ("linux", b"uid-returns", 4609, "missing checked returns"),
+            ("axiom", b"service-answers", 4609, "missing service answers"),
+        ):
+            serial = transcript(guest, 1)
+            smoke_summary(serial, guest, 1)
+            for changed in (value - 1, value + 1):
+                with self.subTest(guest=guest, counter=counter, changed=changed):
+                    old = counter + f" 0 {value}\n".encode()
+                    new = counter + f" 0 {changed}\n".encode()
+                    with self.assertRaisesRegex(ProtocolError, error):
+                        smoke_summary(serial.replace(old, new, 1), guest, 1)
+
     def test_replay_preserves_invalid_pair_and_both_guest_summaries(self):
         with TemporaryDirectory() as directory:
             run = Path(directory)
@@ -404,7 +420,8 @@ def transcript(guest, cpus, *, zeros=0):
                 rows.extend(f"sample {index} {index + 1}" for index in range(series.count))
         values = {"untimed-exchanges": 1, "initiator-switches": 4609,
                   "responder-switches": 4609, "attempts": 4609 + zeros, "waiter-acks": 4609,
-                  "zero-wakes": zeros, "waiter-ran": 2048, "bytes-per-sample": 4 * 1024 * 1024}
+                  "zero-wakes": zeros, "waiter-ran": 2048, "bytes-per-sample": 4 * 1024 * 1024,
+                  "verified-faults": 4353, "uid-returns": 4609, "service-answers": 4609}
         rows.extend(f"count {name} {cpu} {values.get(name, 0)}" for name, cpu in case.counters)
     data = "".join(f"AXIOM_PERF {row}\n" for row in (*rows, "end")).encode()
     if guest == "linux":

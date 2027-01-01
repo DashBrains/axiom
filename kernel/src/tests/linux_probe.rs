@@ -10,8 +10,18 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::ipc::{self, Limits};
 use crate::objects;
 use crate::process::{self, ProgramImage, UserReturn, loader};
-use crate::tests::checks::Checks;
-use crate::tests::hooks::{registrations, resources, warm_up};
+#[cfg(any(
+    feature = "test-linux-probe",
+    feature = "test-linux-applets",
+    feature = "test-linux-startup",
+    feature = "test-linux-io",
+    feature = "test-linux-stop",
+    feature = "test-linux-batch"
+))]
+use crate::tests::{
+    checks::Checks,
+    hooks::{registrations, resources, warm_up},
+};
 
 const SYNC: Rights = Rights::READ.union(Rights::WRITE);
 
@@ -103,6 +113,10 @@ fn start_pair(server: &str, mode: &[u8], observer: Option<abi::Handle>) -> Pair 
     objects::close_kernel_handle(service_sync).expect("close service sync");
     objects::close_kernel_handle(launcher_sync).expect("close launcher sync");
 
+    #[cfg(feature = "test-performance")]
+    if mode == b"performance-uid" {
+        super::performance::arm_uid_answers(process::object_id(service).expect("service identity"));
+    }
     #[cfg(feature = "test-linux-stop")]
     match mode {
         b"stop-cost" => crate::tests::linux_cost::arm(service_id(service)),
@@ -188,6 +202,31 @@ pub(super) fn run_batch(step: u8) {
     checks.finish();
 }
 
+#[cfg(feature = "test-performance")]
+pub(super) fn run_performance() {
+    let pair = start_pair("linux-server", b"performance-uid", None);
+    // The service ends its guest after 45 seconds and says so itself.
+    for (handle, role, seconds) in [
+        (pair.launcher, "launcher", 45),
+        (pair.service, "service", 50),
+    ] {
+        assert_eq!(
+            super::performance::wait(handle, seconds),
+            UserReturn::Exited(0),
+            "performance Linux {role}"
+        );
+        process::close(handle).expect("close performance Linux process");
+    }
+}
+
+#[cfg(any(
+    feature = "test-linux-probe",
+    feature = "test-linux-applets",
+    feature = "test-linux-startup",
+    feature = "test-linux-io",
+    feature = "test-linux-stop",
+    feature = "test-linux-batch"
+))]
 fn join_pair(pair: Pair) -> (UserReturn, UserReturn) {
     let launcher = process::wait(pair.launcher).expect("launcher exit");
     let service = process::wait(pair.service).expect("service exit");

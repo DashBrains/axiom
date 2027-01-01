@@ -65,6 +65,15 @@ pub fn read_stop_probe(root: &OwnedHandle) -> Result<Vec<u8>, AxiomError> {
     read_from(root, "disk/stop", MAX_FILE)
 }
 
+/// Reads the same performance ELF that boots on the Linux reference guest.
+///
+/// # Errors
+///
+/// Returns a native read error or `InvalidImage` for a bad file size.
+pub fn read_performance_probe(root: &OwnedHandle) -> Result<Vec<u8>, AxiomError> {
+    read_from(root, "disk/performance", MAX_FILE)
+}
+
 fn read_from(root: &OwnedHandle, path: &str, limit: u64) -> Result<Vec<u8>, AxiomError> {
     let file = OwnedHandle::adopt(open(
         root.as_handle()?,

@@ -3,6 +3,8 @@
 #[path = "probe/clock.rs"]
 mod clock;
 pub(super) use clock::{Clock, Stamp, stamped};
+#[path = "probe/fault.rs"]
+pub(crate) mod fault;
 #[path = "probe/memory.rs"]
 pub(crate) mod memory;
 #[path = "probe/words.rs"]

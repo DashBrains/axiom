@@ -478,6 +478,14 @@ pub(super) extern "sysv64" fn syscall_instruction(frame: &mut Frame) {
     contain_fault(frame, FaultKind::InvalidOpcode, site);
 }
 
+#[cfg(feature = "test-performance")]
+pub(crate) fn performance_getuid(
+    call: &Registers,
+    answer: Option<&Registers>,
+) -> Option<(u64, u64)> {
+    (call.rax == 102).then(|| (call.rdi, answer.unwrap_or(call).rax))
+}
+
 /// A system call via `int 0x80`. It runs with interrupts on. The thread's mode
 /// is checked before any call number is read (ADR 0050).
 pub(super) extern "sysv64" fn system_call(frame: &mut Frame) {

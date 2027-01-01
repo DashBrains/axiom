@@ -18,6 +18,20 @@ impl Capture {
         Self(Arc::new(Mutex::new(sinks)))
     }
 
+    /// Relays performance frames after the foreign probe has exited.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for empty stdout, an unexpected stderr or a failed write.
+    pub fn emit_performance(&self, console: Handle) -> Result<(), AxiomError> {
+        let output = self.0.lock();
+        let frames = output.stdout.bytes();
+        if frames.is_empty() || !output.stderr.bytes().is_empty() {
+            return Err(AxiomError::InvalidArgument);
+        }
+        write_all(console, frames)
+    }
+
     /// Prints latency samples from the source-built batching probe.
     ///
     /// # Errors
