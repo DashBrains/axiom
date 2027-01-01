@@ -15,13 +15,21 @@ ready user threads and the reaper a turn even when every round wakes it.
   thread stop, service request, page arrival, or wait-set close before
   observing its effects. The x86-64 test hooks use the CPU and thread
   that own the action.
-- `kernel/src/tests/smp_stress.rs` runs four unplaced processes through
-  96 seeded rounds per process, with thread creation and exit, mappings, handle
-  transfers, and file appends. It checks every file record and compares
-  the resource counts before and after the run. The kernel prints seed
-  `0x49b67d123df5ee91`.
+- `kernel/src/tests/smp_stress.rs` runs four unplaced processes on QEMU's
+  `-cpu max`. A thread from each process records its CPU and meets the
+  other three at a barrier in each of 96 rounds. The case requires that
+  several CPUs ran the threads. It batches the ring transfers, checks
+  every appended file record, and compares resource counts. The kernel
+  prints seed `0x49b67d123df5ee91`.
+- `futex`, `timers`, and `udev-set` use a second boot with four CPUs and
+  the real clock for their user programs. The futex test waits for the
+  first worker to park before it starts the second worker's turns.
+  The scheduler's wait-set test query uses the same wake and deadline
+  checks as scheduling.
 - `tools/test-serial.sh` sets the default topology and balances the three
-  CI shards by case duration. The README, development guide, ADR 0062,
+  CI shards using the actual boot count and estimated case duration.
+  `tools/ci.sh` runs the one-CPU smoke cases in the last shard in both profiles.
+  The README, development guide, ADR 0062,
   and invariants record the checks and the 15-minute shard budget. The
   change uses the existing workspace dependencies.
 
@@ -44,6 +52,18 @@ Checks
 - QEMU 8.2.2 passed `smp smp-ipc smp-stress threads futex waitset timers udev-driver`.
   Deliberate faults in a scratch copy were detected by `smp-stress`,
   `smp`, and `smp-ipc`.
+
+The follow-up also passed `tools/ci.sh checks` and
+`tools/test-serial.sh [--release] smp-stress timers futex udev-set waitset fpu-preempt`
+on QEMU 11.1.2. The same commands for `smp-stress timers futex udev-set`
+passed on QEMU 8.2.2. With four CPUs online, a scheduler that ran user threads
+only on CPU 0 failed the CPU observation. Starting the barrier workers
+one at a time and waiting for each to exit failed the watchdog.
+`AXIOM_CPUS=1 tools/test-serial.sh --release boot sched threads` passed in
+24.2 seconds on QEMU 11.1.2 and 24.1 seconds on QEMU 8.2.2.
+Each four-CPU boot of `smp-stress timers futex udev-set` passed ten
+consecutive repeats per QEMU version and build profile, for 160 boots.
+Every stress boot recorded all four CPUs.
 
 The hosted QEMU jobs still need a run of this change. The KVM follow-up
 has not started.

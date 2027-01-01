@@ -1210,11 +1210,17 @@ and checks both kinds of work. Another check lets six unplaced
 threads finish their waits through secondary timers while the boot
 CPU stays in the test.
 
-The `smp-stress` case starts four processes without placement. Each
-creates and joins threads, changes its mappings, sends a memory
-object to its neighbor, and appends to a shared file. It checks the
-returned handles, the file contents, and the resource counts using
-a fixed seed.
+The `smp-stress` case starts four processes without placement on four
+CPUs with QEMU's `-cpu max`. A thread from each process records its CPU
+and meets the other three at a barrier in each seeded round. The case
+requires that several CPUs ran the threads. It also checks each memory
+object received from a neighbor, every shared-file append, and resource
+cleanup.
+
+The second boots of `futex`, `timers`, and `udev-set` run their real-clock
+programs on four CPUs. These programs cover shared waits on a memory word,
+lock contention, wait-set timers, and wait sets on a PCI device and its
+interrupt. Each first boot retains its one-CPU checks.
 
 The later `udev-negative` boot starts the driver and a sibling on
 separate CPUs. The sibling reads a grant from ring 3. It parks, and a
@@ -1245,7 +1251,7 @@ a reader.
 `AXIOM_CPUS` selects the number, four by default. CPU startup and fixtures that
 depend on a particular topology set their own. The harness reports the CPU count
 and TCG mode. `AXIOM_CPUS=1 tools/test-serial.sh boot sched threads` covers a
-single CPU. The debug CI job runs it in its last shard.
+single CPU. The debug and release CI jobs run it in their last shards.
 
 Both CI profiles keep three shards, with a budget of 15 minutes for each shard.
 The runner assigns the longest estimated case to the shard with the lowest

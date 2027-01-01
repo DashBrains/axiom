@@ -592,6 +592,16 @@ fn read_step(case: &str) -> u8 {
     }
 }
 
+/// Selects the real-clock program checks in a wait case's second boot.
+#[cfg(any(
+    feature = "test-futex",
+    feature = "test-timers",
+    feature = "test-udev-set"
+))]
+fn four_cpu_wait_boot() -> bool {
+    cpu_state::CpuIndex::new(3).is_some_and(arch::testing::cpu_is_up)
+}
+
 /// Runs the selected case, then exits QEMU with success. Fatal cases end in
 /// the panic path, which exits with failure.
 pub(crate) fn run(acpi_root: Option<u64>) -> ! {

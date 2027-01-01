@@ -69,16 +69,19 @@ impl JobProgram {
         self.reply_with(scheduler::kernel_yield)
     }
 
-    /// Gives a job that can finish without external interrupts. A lost wake
-    /// fails as soon as the scheduler cannot run anything to make progress.
+    /// Gives a job that can finish with only runnable threads.
     #[cfg(feature = "test-futex")]
-    pub(super) fn ask_without_interrupt(&mut self, job: &str) -> Result<String, AxiomError> {
+    pub(super) fn ask_cpu_work(&mut self, job: &str) -> Result<String, AxiomError> {
         self.give(job);
-        self.reply_without_interrupt(job)
+        self.reply_cpu_work(job)
     }
 
     #[cfg(feature = "test-futex")]
-    pub(super) fn reply_without_interrupt(&mut self, job: &str) -> Result<String, AxiomError> {
+    pub(super) fn reply_cpu_work(&mut self, job: &str) -> Result<String, AxiomError> {
+        // On one CPU the scheduler can say that nothing can make progress.
+        if super::four_cpu_wait_boot() {
+            return self.reply();
+        }
         self.reply_with(|| {
             assert!(
                 scheduler::run_ready(),

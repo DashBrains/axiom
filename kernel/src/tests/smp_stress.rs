@@ -7,14 +7,17 @@ use abi::channel::FOREVER;
 use abi::fs::{APPEND, CREATE, SEEK_SET};
 use abi::memory::{MapRequest, Permissions};
 use abi::thread::ThreadExit;
-use abi::{Handle, Rights, syscall};
+use abi::{Handle, ObjectKind, Rights, syscall};
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
+use handle_table::Access;
 
 use super::checks::Checks;
 use super::hooks::{registrations, resources, warm_up};
 use super::mem_client::{Client, FREE, PAGE, RW, handle, read_write};
-use super::proxy::{DATA, raw, start_of};
+use super::proxy::{DATA, Proxy, raw, start_of};
 use crate::arch::testing::programs::Program;
+use crate::memory::Pages;
 use crate::{console::println, ipc, objects};
 
 const SEED: u64 = 0x49b6_7d12_3df5_ee91;
@@ -23,6 +26,7 @@ const WORKERS: usize = 4;
 const NAME: &str = "smp-stress.tmp";
 const WORD: usize = size_of::<u64>();
 const REGION: Rights = RW.union(Rights::DUPLICATE).union(Rights::TRANSFER);
+const BARRIER: u64 = FREE + 4 * PAGE;
 
 struct Worker {
     client: Client,
@@ -34,15 +38,34 @@ struct Worker {
 
 fn start() -> [Worker; WORKERS] {
     let root = objects::boot_handles().expect("boot handles").root;
+    let mut pages = Some(Pages::new(1).expect("barrier page"));
+    let barrier = objects::with_objects(|arena, kernel| {
+        let id = objects::insert_memory(arena, &mut pages).expect("barrier object");
+        kernel
+            .insert(Access::new(ObjectKind::MemoryRegion, REGION), id)
+            .expect("barrier handle")
+    });
     let ends: [(Handle, Handle); WORKERS] =
         core::array::from_fn(|_| ipc::kernel_pair().expect("one ring link"));
     let workers = core::array::from_fn(|index| {
         let prior = (index + WORKERS - 1) % WORKERS;
-        let (mut client, grants) =
-            Client::new(&[(root, RW), (ends[index].0, RW), (ends[prior].1, RW)]);
-        let [directory, outgoing, incoming] = grants.as_slice() else {
-            panic!("three worker grants");
+        let (mut client, grants) = Client::new(&[
+            (root, RW),
+            (ends[index].0, RW),
+            (ends[prior].1, RW),
+            (barrier, RW),
+        ]);
+        let [directory, outgoing, incoming, control] = grants.as_slice() else {
+            panic!("four worker grants");
         };
+        assert_eq!(
+            client.map(MapRequest {
+                address: BARRIER,
+                ..read_write(*control, PAGE)
+            }),
+            Ok(BARRIER)
+        );
+        client.proxy.close(*control).expect("the map owns the page");
         let file = client
             .proxy
             .open(*directory, NAME, u64::from(RW.bits()) | CREATE | APPEND)
@@ -59,6 +82,7 @@ fn start() -> [Worker; WORKERS] {
         objects::close_kernel_handle(left).expect("delegate outgoing end");
         objects::close_kernel_handle(right).expect("delegate incoming end");
     }
+    objects::close_kernel_handle(barrier).expect("delegate the barrier page");
     workers
 }
 
@@ -69,7 +93,12 @@ fn next(state: &mut u64) -> u64 {
     *state
 }
 
-fn round(workers: &mut [Worker; WORKERS], values: [u64; WORKERS]) {
+fn round(workers: &mut [Worker; WORKERS], values: [u64; WORKERS], selectors: &mut BTreeSet<u64>) {
+    // The previous round joined every thread, so the kernel owns the page here.
+    workers[0]
+        .client
+        .proxy
+        .write(BARRIER, &[0; WORD * (WORKERS + 1)]);
     let sizes = values.map(|value| (1 + value % 4) * PAGE);
     for (worker, size) in workers.iter_mut().zip(sizes) {
         worker.client.proxy.post(
@@ -97,7 +126,8 @@ fn round(workers: &mut [Worker; WORKERS], values: [u64; WORKERS]) {
         .map(|worker| handle(worker.client.proxy.finish().expect("create thread")));
     for (index, worker) in workers.iter_mut().enumerate() {
         let proxy = &mut worker.client.proxy;
-        let entry = start_of(Program::Probe, [syscall::THREAD_EXIT, values[index]]);
+        let record = BARRIER + ((index + 1) * WORD) as u64;
+        let entry = start_of(Program::SmpBarrier, [record, values[index]]);
         let args = proxy.start_args(threads[index], &entry);
         proxy.post(syscall::THREAD_START, args);
     }
@@ -132,12 +162,13 @@ fn round(workers: &mut [Worker; WORKERS], values: [u64; WORKERS]) {
         worker
             .client
             .proxy
-            .close(regions[index])
-            .expect("close sender handle");
+            .post(syscall::CLOSE, [raw(regions[index]), 0, 0, 0, 0]);
     }
+    for worker in &mut *workers {
+        assert_eq!(worker.client.proxy.finish(), Ok(0));
+    }
+    check_received(workers, values, sizes);
     for (index, worker) in workers.iter_mut().enumerate() {
-        let prior = (index + WORKERS - 1) % WORKERS;
-        check_received(worker, values[prior], sizes[prior]);
         let proxy = &mut worker.client.proxy;
         proxy.post(
             syscall::THREAD_WAIT,
@@ -153,38 +184,73 @@ fn round(workers: &mut [Worker; WORKERS], values: [u64; WORKERS]) {
             ThreadExit::decode(&record),
             Some(ThreadExit::Exited(values[index]))
         );
-        proxy.close(threads[index]).expect("close thread handle");
+        proxy.post(syscall::CLOSE, [raw(threads[index]), 0, 0, 0, 0]);
+    }
+    for worker in &mut *workers {
+        assert_eq!(worker.client.proxy.finish(), Ok(0));
+    }
+
+    let mut record = [0; WORD * (WORKERS + 1)];
+    workers[0].client.proxy.read(BARRIER, &mut record);
+    let (words, _) = record.as_chunks::<WORD>();
+    assert_eq!(u64::from_le_bytes(words[0]), WORKERS as u64);
+    for selector in words.iter().skip(1).copied().map(u64::from_le_bytes) {
+        assert_ne!(selector, 0, "each worker publishes a TSS selector");
+        selectors.insert(selector);
     }
 }
 
-fn check_received(worker: &mut Worker, value: u64, length: u64) {
-    let client = &mut worker.client;
-    let (bytes, handles) = client
-        .proxy
-        .receive(worker.incoming, WORD, 1)
-        .expect("receive ring message");
-    assert_eq!(bytes, value.to_le_bytes());
-    let [region] = handles.as_slice() else {
-        panic!("one transferred region");
-    };
+fn check_received(
+    workers: &mut [Worker; WORKERS],
+    mut values: [u64; WORKERS],
+    mut sizes: [u64; WORKERS],
+) {
+    values.rotate_right(1);
+    sizes.rotate_right(1);
+    for worker in &mut *workers {
+        let args = Proxy::receive_args(worker.incoming, WORD, 1);
+        worker.client.proxy.post(syscall::RECEIVE, args);
+    }
+    let regions: [Handle; WORKERS] = core::array::from_fn(|index| {
+        let proxy = &mut workers[index].client.proxy;
+        let result = proxy.finish().expect("receive ring message");
+        let (bytes, handles) = proxy.received(result);
+        assert_eq!(bytes, values[index].to_le_bytes());
+        let [region] = handles.as_slice() else {
+            panic!("one transferred region");
+        };
+        *region
+    });
     let read = Permissions::READ.bits();
-    let address = client
-        .map(MapRequest {
-            object: raw(*region),
-            length,
+    for (index, worker) in workers.iter_mut().enumerate() {
+        let (number, args) = worker.client.map_args(MapRequest {
+            object: raw(regions[index]),
+            length: sizes[index],
             address: FREE,
             permissions: read,
             maximum: read,
             ..MapRequest::default()
-        })
-        .expect("map transferred region");
-    let mut bytes = [0; WORD];
-    client.proxy.read(address, &mut bytes);
-    assert_eq!(bytes, value.to_le_bytes());
-    client
-        .unmap(address, length)
-        .expect("unmap received region");
-    client.proxy.close(*region).expect("close received handle");
+        });
+        worker.client.proxy.post(number, args);
+    }
+    for (index, worker) in workers.iter_mut().enumerate() {
+        assert_eq!(worker.client.proxy.finish(), Ok(FREE));
+        let mut bytes = [0; WORD];
+        worker.client.proxy.read(FREE, &mut bytes);
+        assert_eq!(bytes, values[index].to_le_bytes());
+        let (number, args) = worker.client.unmap_args(FREE, sizes[index]);
+        worker.client.proxy.post(number, args);
+    }
+    for (index, worker) in workers.iter_mut().enumerate() {
+        assert_eq!(worker.client.proxy.finish(), Ok(0));
+        worker
+            .client
+            .proxy
+            .post(syscall::CLOSE, [raw(regions[index]), 0, 0, 0, 0]);
+    }
+    for worker in workers {
+        assert_eq!(worker.client.proxy.finish(), Ok(0));
+    }
 }
 
 fn check_file(workers: &mut [Worker; WORKERS], mut expected: Vec<u64>) {
@@ -222,11 +288,16 @@ pub(super) fn run() {
     let mut workers = start();
     let mut seed = SEED;
     let mut values = Vec::new();
+    let mut selectors = BTreeSet::new();
     for _ in 0..ROUNDS {
         let row = core::array::from_fn(|_| next(&mut seed));
-        round(&mut workers, row);
+        round(&mut workers, row, &mut selectors);
         values.extend(row);
     }
+    assert!(selectors.len() > 1, "workers ran on only one CPU");
+    println!("smp-stress: worker CPUs {}", selectors.len());
+    checks.pass("four workers meet at each barrier and run on several CPUs");
+    drop(selectors);
     checks.pass("four processes end threads and transfer mapped regions");
     check_file(&mut workers, values);
     checks.pass("concurrent appends preserve every record");

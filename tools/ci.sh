@@ -200,8 +200,8 @@ run_miri() {
 }
 
 run_one_cpu() {
-    step "AXIOM_CPUS=1 tools/test-serial.sh boot sched threads"
-    AXIOM_CPUS=1 tools/test-serial.sh boot sched threads
+    step "AXIOM_CPUS=1 tools/test-serial.sh${*:+ $*} boot sched threads"
+    AXIOM_CPUS=1 tools/test-serial.sh "$@" boot sched threads
 }
 
 run_qemu() {
@@ -234,12 +234,18 @@ run_qemu_release() {
 
         step "tools/test-serial.sh --arch aarch64 --release --shard $1"
         tools/test-serial.sh --arch aarch64 --release --shard "$1"
+
+        if [[ "${1%/*}" == "${1#*/}" ]]; then
+            run_one_cpu --release
+        fi
     else
         step "tools/test-serial.sh --release"
         tools/test-serial.sh --release
 
         step "tools/test-serial.sh --arch aarch64 --release boot breakpoint panic"
         tools/test-serial.sh --arch aarch64 --release boot breakpoint panic
+
+        run_one_cpu --release
     fi
 }
 

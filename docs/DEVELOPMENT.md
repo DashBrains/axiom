@@ -108,6 +108,8 @@ succeed:
   failure criteria and a host timeout.
 - `tools/ci.sh qemu-release [N/M]` runs the same cases against release
   builds, or shard `N` of `M`. `tools/ci.sh all` leaves it out.
+  Both profiles also run `boot sched threads` with one CPU in an
+  unsharded run or in the last shard.
 
 Also run `tools/ci.sh qemu-release` and repeat `tools/ci.sh all` in an
 Ubuntu 24.04 container with the CI packages `qemu-system-x86`, `ovmf`,
@@ -424,7 +426,9 @@ The hook must not take a lock or allocate, so make everything before it is armed
 read which sources its park watches. A message that is lost leaves the thread parked, and the case fails when its
 turns run out. A check that needs the disk itself waits until the disk has finished, and gives up after a time that
 fails the case. `devicetest` with one memory object takes `set` behind the number of the disk. It pins its page as in `udev-blk`, and then waits for a channel, a timer, its disk, and the
-interrupt in one set.
+interrupt in one set. The first boot uses one CPU for the ordered fixture.
+The second boot runs `devicetest` with four CPUs and checks device, vector,
+and resource cleanup again.
 
 `udev-restart` starts the kernel shell beside a program that drives a disk, and the runner
 types `reboot`. A hook in `arch::reboot` prints whether bus mastering is on directly before the
@@ -1059,10 +1063,12 @@ These notes cover the implementation through 0.8.0. The
   message arrives and holds a stopped thread until the kernel thread goes idle.
   It also publishes two input bytes and delivers one interrupt. Both readers
   run on secondary CPUs before a timer interrupt can arrive.
-- `smp-stress` runs four processes without fixed placement and prints its seed.
-  The processes start and join threads, send memory handles around a ring, and
-  append to one file. The case checks each received region, every file record,
-  and the final resource counts. Its default QEMU timeout is 30 seconds.
+- `smp-stress` runs four processes without fixed placement on four CPUs with
+  QEMU's `-cpu max`. In each seeded round, a thread from each process records its
+  CPU's task register and waits at a shared barrier until all four threads arrive.
+  The case checks that more than one CPU ran them. It also checks each memory
+  handle sent around the ring, every shared-file append, and the final resource
+  counts. Its default QEMU timeout is 30 seconds.
 - In `smp-holds`, `at` in `kernel/src/tests/smp_holds.rs` is called before a hold of a call
   that has no rounds, before a release, before a `write` prints, and before a reader takes a byte. A check
   plans one action for one thread at one of these points, after a number of times there. If a call gets one
@@ -1136,11 +1142,14 @@ These notes cover the implementation through 0.8.0. The
   `Waiter::rest` has the number of times the thread ran, which shows a wake for nothing.
   The runtime jobs count atomic syscall entries and look at the program's current
   word waiters in the scheduler. The kernel opens the mutex, Once, and condition
-  notification gates after the expected workers park. It freezes the test clock
+  notification gates after the expected workers park. It also waits for the
+  odd worker to park before starting the first turn. It freezes the test clock
   until the short condition deadline parks, then advances to that tick. The host
   fixture sends a notification from inside the mutex wake stub before unlock
   returns. The detached jobs use observation handles to check exact thread stops
-  and compare resource counts while the program is still live.
+  and compare resource counts while the program is still live. The second boot
+  runs the word-wait and lock jobs on four CPUs with the real clock, including a
+  shared wake through two mappings of one memory object.
 - `mem-program`, `thread-program`, `tls`, and a group of `futex`, of `waitset`, and of `timers` drive ordinary programs through
   `kernel/src/tests/job_program.rs`. The program does one job for each message and
   replies `ok` or what went wrong. `tests/kernel/threadtest` builds six programs, and
@@ -1154,7 +1163,8 @@ These notes cover the implementation through 0.8.0. The
   counts turns, because its limit in ticks never comes. `Waiter::parked_until` reads the tick until
   which a thread is parked, which shows a wrong deadline before it passes. A new wait can get a
   timer that a program has just added, so add several timers that are due before a thread waits. The
-  jobs of the program run while the clock does, and check nothing that depends on how fast.
+  jobs of the program run while the clock does. They also run in a second boot
+  with four CPUs.
 - `waitset`, `timers`, and `udev-set` share the calls in `kernel/src/tests/set_client.rs`.
 - `waitset` drives the calls through proxies in `kernel/src/tests/waitset/`. It counts the looks
   that a wait takes with a hook in `syscall/wait_set.rs`, so a scan of the whole set fails without

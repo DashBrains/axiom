@@ -288,7 +288,12 @@ pub(crate) fn serial_loopback(byte: u8) {
 #[cfg(feature = "test-serial-input")]
 pub(crate) use super::serial::testing as serial_test;
 
-#[cfg(feature = "test-tickets-stop")]
+#[cfg(any(
+    feature = "test-futex",
+    feature = "test-tickets-stop",
+    feature = "test-timers",
+    feature = "test-udev-set"
+))]
 pub(crate) fn cpu_is_up(cpu: cpu_state::CpuIndex) -> bool {
     super::cpu_start::test_cpu_is_up(cpu)
 }

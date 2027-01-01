@@ -86,6 +86,15 @@ pub(super) fn run() {
     warm_up();
     let baseline = resources();
 
+    if super::four_cpu_wait_boot() {
+        program(&mut c);
+        runtime::locks(&mut c);
+        c.check("the programs leave nothing")
+            .equals((resources(), registrations()), (baseline, 0));
+        c.finish();
+        return;
+    }
+
     for (name, group) in [
         (
             "wakes around a round leave nothing",
@@ -626,8 +635,15 @@ fn deadlines(c: &mut Checks) {
 /// An ordinary program and the calls of the runtime.
 fn program(c: &mut Checks) {
     let mut program = JobProgram::start("threadtest", b"");
+    runtime::gated(
+        c,
+        &mut program,
+        "turns",
+        1,
+        "the odd worker parks before the first turn",
+        "two threads of a program take turns at a word",
+    );
     for (name, job) in [
-        ("two threads of a program take turns at a word", "turns"),
         ("a wake reaches all of them", "everyone"),
         ("a word at two addresses, and its deadline", "scopes"),
         ("the conditions of a channel", "conditions"),

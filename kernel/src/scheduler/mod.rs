@@ -469,7 +469,7 @@ pub(crate) fn state(slot: usize) -> ThreadState {
 ))]
 pub(crate) fn is_parked_on_set(slot: usize) -> bool {
     SCHEDULER.lock().slots.get(slot).is_some_and(|entry| {
-        matches!(entry.state, ThreadState::Blocked(Block::Set { .. })) && !entry.is_woken
+        matches!(entry.state, ThreadState::Blocked(block @ Block::Set { .. }) if !entry.is_over(block))
     })
 }
 
