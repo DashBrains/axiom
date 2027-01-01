@@ -66,8 +66,8 @@ reference count. An address space records which object each of its ranges shows,
 and each mapping keeps its object alive. Its immutable limits bound user
 addresses, including syscall buffers and thread entry. Native processes use
 the 1 GiB window. On x86-64, foreign processes and wide test spaces use the
-range from `0x10000` to the last page below 2^46, exclusive. The root and private descendants
-count toward a 515-table limit per space. The loader validates static ELF segment
+range from `0x10000` to the last page below 2^46, exclusive. The root and private descendants are bounded by grantable frames and job charge,
+with exact preflight and bounded build and teardown holds. The loader validates static ELF segment
 ranges and permissions, maps each segment and the stack as objects of their own,
 and reserves a guard page below the stack. It rejects writable executable
 segments. A note in the program file

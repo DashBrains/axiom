@@ -688,7 +688,7 @@ record. From then on it is returned also while no audit service runs, when the q
 | --- | --- | --- |
 | Ports and foreign processes | Shared limits below | Port lists run through threads and processes. |
 | Reports, valid tickets, requests | One for each of the 32 threads | Each thread reserves a separate heap record of at most 264 bytes on x86-64, including its ticket links. It goes back with the kernel stack slot. |
-| Page tables in one address space | 515 | The root and every private descendant count. A map or a protect that needs more returns `OutOfMemory` before it marks a range or installs a table. Unmap leaves tables charged until teardown. |
+| Page tables in one address space | Grantable frames and job charge | The root and every private descendant count. Map and protect count exact missing tables and promise their frames and charge before marking a range, returning `OutOfMemory` with no effect if they do not fit. Large builds run in bounded groups. Unmap leaves tables charged until postorder teardown. |
 
 Ports and foreign processes count against the 2,048 object slots in ADR 0067,
 the 1,024 handles per table in ADR 0068, and the 32 processes and 16 threads

@@ -1478,46 +1478,36 @@ fn space_limits_and_register_bounds() {
         );
     }
 
-    // Independently check the documented 515-table limit: an operation taking
-    // table 515 succeeds, and one needing table 516 returns OutOfMemory cleanly.
-    const EXPECTED_MAX_TABLES: u64 = 515;
-    let fill_to_514 = |space_obj| {
-        // Root (1) + PD[0][0] (L3 + L2 + L1 = 3 -> 4) + PD[1][0] (L2 + L1 = 2 -> 6)
-        // + 508 more single L1 tables in PD[0][1..=508] = 514 tables.
-        // PD[0][509], PD[0][510], and PD[0][511] each need exactly one L1 table.
+    // Frames (not the old 515-table cap) limit private page tables: table 516
+    // succeeds when frames exist, and exceeding grantable frames returns
+    // OutOfMemory cleanly for both map and protect without leaking resources.
+    let fill_past_old_cap = |space_obj| {
         for addr in [1u64 << 39, (1u64 << 39) + (1u64 << 30)] {
             let span = mapping_table::Span::new(addr, PAGE).expect("span");
             address_space::prepare_test_tables(space_obj, span).expect("prepare base");
         }
-        let mut tables = 6u64;
-        let mut l1 = 1u64;
-        while tables < EXPECTED_MAX_TABLES - 1 {
-            let addr = (1u64 << 39) + (l1 << 21);
-            let span = mapping_table::Span::new(addr, PAGE).expect("span");
-            address_space::prepare_test_tables(space_obj, span).expect("prepare l1");
-            tables += 1;
-            l1 += 1;
-        }
-        assert_eq!(tables, EXPECTED_MAX_TABLES - 1);
+        let span = mapping_table::Span::new((1u64 << 39) + (1u64 << 21), 509 * (1u64 << 21))
+            .expect("span");
+        address_space::prepare_test_tables(space_obj, span).expect("prepare 515 tables");
     };
 
-    // Case 1: map takes table 515 and succeeds; next 1-table map and 1-table
-    // protect each need table 516 and fail with unchanged resources.
-    let slot_515 = (1u64 << 39) + (509u64 << 21);
-    let slot_516_map = (1u64 << 39) + (510u64 << 21);
-    let slot_516_protect = (1u64 << 39) + (511u64 << 21);
+    // Case 1: map takes table 516 (the last grantable frame) and succeeds; next
+    // 1-table map and 1-table protect return OutOfMemory with unchanged resources.
+    let slot_516 = (1u64 << 39) + (510u64 << 21);
+    let slot_517_map = (1u64 << 39) + (511u64 << 21);
+    let slot_517_protect = (1u64 << 39) + (1u64 << 30) + (1u64 << 21);
     assert_eq!(
         server.call(
             syscall::ADDRESS_SPACE_RESERVE,
-            [raw(space), slot_516_protect, 3 * PAGE, 0, 0],
+            [raw(space), slot_517_protect, 3 * PAGE, 0, 0],
         ),
-        Ok(slot_516_protect)
+        Ok(slot_517_protect)
     );
     let no_access_map = MapRequest {
         object: raw(mem),
         offset: 0,
         length: PAGE,
-        address: slot_516_protect + PAGE,
+        address: slot_517_protect + PAGE,
         permissions: Permissions::NONE.bits(),
         maximum: Permissions::READ_WRITE.bits(),
         flags: abi::memory::MAP_IN_RESERVED,
@@ -1526,30 +1516,31 @@ fn space_limits_and_register_bounds() {
     server.write(PATH_A, &no_access_map.encode());
     assert_eq!(
         server.call(syscall::ADDRESS_SPACE_MAP, [raw(space), PATH_A, 0, 0, 0]),
-        Ok(slot_516_protect + PAGE)
+        Ok(slot_517_protect + PAGE)
     );
-    fill_to_514(space_id);
+    fill_past_old_cap(space_id);
 
-    let map_515 = MapRequest {
+    let limit = crate::memory::LimitGrantableFrames::leaving(1);
+    let map_516 = MapRequest {
         object: raw(mem),
         offset: 0,
         length: PAGE,
-        address: slot_515,
+        address: slot_516,
         permissions: Permissions::READ_WRITE.bits(),
         maximum: Permissions::READ_WRITE.bits(),
         flags: 0,
         reserved: 0,
     };
-    server.write(PATH_A, &map_515.encode());
+    server.write(PATH_A, &map_516.encode());
     assert_eq!(
         server.call(syscall::ADDRESS_SPACE_MAP, [raw(space), PATH_A, 0, 0, 0]),
-        Ok(slot_515)
+        Ok(slot_516)
     );
 
     let before_over = resources();
     let over_map = MapRequest {
-        address: slot_516_map,
-        ..map_515
+        address: slot_517_map,
+        ..map_516
     };
     server.write(PATH_A, &over_map.encode());
     assert_eq!(
@@ -1561,7 +1552,7 @@ fn space_limits_and_register_bounds() {
             syscall::ADDRESS_SPACE_PROTECT,
             [
                 raw(space),
-                slot_516_protect + PAGE,
+                slot_517_protect + PAGE,
                 PAGE,
                 Permissions::READ.bits().into(),
                 0,
@@ -1572,40 +1563,42 @@ fn space_limits_and_register_bounds() {
     assert_eq!(
         resources(),
         before_over,
-        "refused 516th table allocations leaked nothing"
+        "refused table allocations leaked nothing"
     );
+    drop(limit);
     assert_eq!(end(&mut server, child.process), Ok(0));
     server.close(child.process).expect("close child");
     server.close(space).expect("close space");
 
-    // Case 2: protect of a reserved no-access mapping takes table 515 and
-    // succeeds; a subsequent 1-table map needs table 516 and returns OutOfMemory.
+    // Case 2: protect of a reserved no-access mapping takes table 516 (the last
+    // grantable frame) and succeeds; a subsequent 1-table map returns OutOfMemory.
     let child_p = create(&mut server, foreign_request(port)).expect("child_p");
     let space_p = child_p.address_space;
     let space_p_id = behind(&server, space_p);
     assert_eq!(
         server.call(
             syscall::ADDRESS_SPACE_RESERVE,
-            [raw(space_p), slot_515, 3 * PAGE, 0, 0],
+            [raw(space_p), slot_516, 3 * PAGE, 0, 0],
         ),
-        Ok(slot_515)
+        Ok(slot_516)
     );
-    let no_access_515 = MapRequest {
-        address: slot_515 + PAGE,
+    let no_access_516 = MapRequest {
+        address: slot_516 + PAGE,
         ..no_access_map
     };
-    server.write(PATH_A, &no_access_515.encode());
+    server.write(PATH_A, &no_access_516.encode());
     assert_eq!(
         server.call(syscall::ADDRESS_SPACE_MAP, [raw(space_p), PATH_A, 0, 0, 0]),
-        Ok(slot_515 + PAGE)
+        Ok(slot_516 + PAGE)
     );
-    fill_to_514(space_p_id);
+    fill_past_old_cap(space_p_id);
+    let limit = crate::memory::LimitGrantableFrames::leaving(1);
     assert_eq!(
         server.call(
             syscall::ADDRESS_SPACE_PROTECT,
             [
                 raw(space_p),
-                slot_515 + PAGE,
+                slot_516 + PAGE,
                 PAGE,
                 Permissions::READ.bits().into(),
                 0,
@@ -1622,8 +1615,9 @@ fn space_limits_and_register_bounds() {
     assert_eq!(
         resources(),
         before_over_p,
-        "refused 516th table after protect leaked nothing"
+        "refused table allocation after protect leaked nothing"
     );
+    drop(limit);
     assert_eq!(end(&mut server, child_p.process), Ok(0));
     server.close(child_p.process).expect("close child_p");
     server.close(space_p).expect("close space_p");

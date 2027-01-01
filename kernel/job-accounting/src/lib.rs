@@ -246,6 +246,17 @@ impl<I: Copy + Eq> Reserved<I, 1> {
         let [request] = &mut self.0;
         Reserved([request.split(usage)]).cancel(store);
     }
+
+    /// Moves part of a reservation into committed usage.
+    ///
+    /// # Panics
+    ///
+    /// If the amount exceeds the reservation or the store no longer contains it.
+    pub fn commit_part(&mut self, usage: Usage, store: &mut impl JobStore<Id = I>) -> Committed<I> {
+        let [request] = &mut self.0;
+        let [committed] = Reserved([request.split(usage)]).commit(store);
+        committed
+    }
 }
 
 impl<I: Copy + Eq> Committed<I> {

@@ -2149,8 +2149,8 @@ check_case() {
             ;;
         mem-negative)
             expect_status "$status_success"
-            expect_lines '^mem-negative: .* ok$' 203
-            expect_lines '^test mem-negative: 203 checks passed$' 1
+            expect_lines '^mem-negative: .* ok$' 208
+            expect_lines '^test mem-negative: 208 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         mem-program)

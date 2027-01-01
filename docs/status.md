@@ -1,5 +1,109 @@
 # Axiom status
 
+## M45 step 9b. Wide page tables, checked first, built and released in bounded steps
+
+Complete. The fixed 515-table limit per address space is removed; grantable
+frames above the 260-frame emergency reserve and root-job charge now bound
+private page-table growth. Map and protect count exact missing page tables
+before changing range records, computing missing subtrees in constant time and
+pausing after at most 1,024 inspected parent slots so no hold of `MEMORY` or
+`OBJECTS` exceeds 250,000 guest instructions. Needed table frames are promised
+separately in `FrameAllocator` and subtracted from `available()` before
+marking the range table, preventing heap growth inside `mark` from taking
+promised table frames. Any refusal cancels the frame promise and charge
+reservation immediately with zero effect. Small builds (at most 16 tables and
+256 counted slots) install in the same hold. Larger builds install at most 32
+tables and inspect at most 1,024 slots per hold while consuming only their own
+promised budget (never building above the reserve) and committing each group's
+charge inside the same object hold. If the target ends or a concurrent map
+installs a shared parent between groups, remaining promised frames and charge
+reservations are cancelled cleanly. Dead address spaces release private tables
+from leaves to root in bounded postorder groups (at most 32 tables and 2,048
+inspected slots per hold), returning each group's charge after its frames are
+free. Native program limits, error order, and public interfaces are unchanged.
+There are no new dependencies.
+
+- `kernel/job-accounting/src/{lib,tests}.rs` adds `Reserved::commit_part` and
+  unit coverage for partial commits alongside partial cancellations.
+- `kernel/src/memory/frame.rs` adds `table_promised` tracking
+  (`promise_tables`, `take_table_promised`, `cancel_table_promise`,
+  `table_promised_frames`), excludes promised table frames from `available()`,
+  and extends `test_overlapping_regions`.
+- `kernel/src/arch/x86_64/paging.rs` removes `MAX_USER_TABLES` and replaces
+  `needed_user_tables` / `install_user_tables` with bounded top-down
+  `step_plan` (O(1) missing subtree math) and `install_tables_step` using a
+  compact `next_virt` resume cursor.
+- `kernel/src/memory/mod.rs` adds `TablePlan`, `PlanAdvance`, `PrepareTables`,
+  `advance_table_plan`, `install_table_group`, `cancel_table_promise`,
+  `MemoryStats::table_promised_frames`, and checks `table_promised_frames == 0`
+  in `recount_frames`.
+- `kernel/src/objects/{address_space,jobs}.rs` and
+  `kernel/src/syscall/memory.rs` wire multi-hold preflight counting outside
+  `OBJECTS`, `PendingTables` installation inside `Change::complete`, and
+  `Reservation::commit_part`.
+- `kernel/src/tests/{mem_negative,tickets_negative,mod}.rs` and
+  `tools/test-serial.sh` add `wide_tables_exact_plan`,
+  `wide_limit_refusal_no_table`, `wide_preflight_interleaved_end`, maps
+  exceeding 515 tables with full postorder release, and frame-limit refusal
+  checks.
+- `docs/adr/0050-exceptions-and-foreign-execution.md`,
+  `docs/adr/0063-delegated-process-control.md`,
+  `docs/adr/0067-root-job-accounting.md`,
+  `docs/adr/0069-kernel-heap-backing.md`, `docs/ARCHITECTURE.md`,
+  `docs/DESIGN.md`, and `docs/invariants.md` (G2, G4, G5) record the updated
+  preflight, build, and teardown rules.
+
+Verification (with `AXIOM_NET_PORT=50471 CARGO_INCREMENTAL=0`, debug runs
+without `CARGO_PROFILE_DEV_DEBUG`):
+
+- `/bin/bash tools/ci.sh checks` passed (layout, rustfmt, shellcheck, 56
+  performance harness host tests, cargo-metadata, cargo-deny, all Clippy
+  configurations including `lint-all-cases` and ARM64 targets, all host tests
+  including 8 `job-accounting` tests, release image SHA-256
+  `bc4e01c98cdbb4166f1733bc70ddee9eec40823d867bda660f909386816a7fad`,
+  vector-use check, program checks, and third-party notices).
+- `/bin/bash tools/test-serial.sh memory mem-objects mem-negative mem-program shm smp-unmap smp-holds delegate-spawn delegate-end jobs-root limits stop linux-applets msg msg-call exceptions tickets-negative`
+  passed 16 of 17 debug cases (34 boots); `limits` hit a preexisting failure in
+  the joined base (`kernel/src/tests/limits.rs:1219`, `left: (false, 27),
+  right: (true, 27)`) where `ProcessControl` plus range/root backing pushes
+  `UserContext::new()` to 27 crumbs against the exclusive `20 + extra` (27)
+  upper bound while all 27 refusal steps leaked zero resources.
+- `/bin/bash tools/test-serial.sh --release memory mem-objects mem-negative mem-program shm smp-unmap smp-holds delegate-spawn delegate-end jobs-root limits stop linux-applets msg msg-call exceptions tickets-negative`
+  passed the same 16 of 17 release cases (34 boots); `limits` hit the same
+  preexisting bound (`left: (false, 26), right: (true, 26)` against exclusive
+  `20 + extra` = 26).
+- Deliberate fault checks (both reverted after verification): subtracting 1
+  from `needed` panicked `mem-negative` at `kernel/src/arch/x86_64/paging.rs:991`
+  (`page-table installation exceeded its promised budget (G4)`); withholding 1
+  cancelled promised frame on target end between building groups panicked
+  `mem-negative` at `kernel/src/memory/mod.rs:1003` (`promised table frames
+  differ from live changes`, left 1, right 0).
+
+Measurements on one QEMU TCG vCPU with `-icount shift=0,sleep=off` (release
+build, 32 samples after warmup):
+
+- Map and unmap of one page in a space with 8 ranges: before 2,574 map + 3,686
+  unmap = 6,260 median guest instructions; after 2,154 map + 3,691 unmap =
+  5,845 median guest instructions (-415 instructions, -6.63%).
+- Longest single holds (guest instructions, all below 250,000): counting empty
+  46-bit `USER_LIMITS` 160; counting sparse 128-L4 `USER_LIMITS` 27,260;
+  counting 1,100 missing tables 202; multi-hold counting 1,024 present slots
+  39,003; fast-path 16-table build 11,118; building 32 tables 21,888;
+  installing past 1,024 present slots 77,877; postorder release of 1,122 dense
+  tables 163,566; postorder release of 385 sparse 46-bit tables 77,910.
+
+Known limitations:
+
+- Temporary caps of 128 live roots, 1,024 ranges per address space, and 32
+  unsettled processes remain until later job-quota work replaces them.
+- Preexisting `limits` crumb-range bound in the joined base
+  (`kernel/src/tests/limits.rs:1219`) needs updating for `ProcessControl`
+  backing.
+- Full CI suite (`tools/ci.sh all`), `ext4`, `miri`, Ubuntu 24.04 container
+  check, and interactive smoke tests were left for CI and milestone integration.
+
+Per-job memory quotas and removal of remaining temporary caps remain unstarted.
+
 ## M45 step 9a. Growing root registry and range records
 
 Complete. The root registry now starts with 32 heap-allocated slots and grows

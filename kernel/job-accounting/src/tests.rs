@@ -137,7 +137,12 @@ fn partial_refunds_and_merges_keep_the_remaining_charge_at_each_ancestor() {
     reserved.cancel_part(Usage::memory(10), &mut tree);
     assert_eq!(tree.totals.map(|job| job.reserved), [Usage::memory(30); 2]);
 
-    let [mut charge] = reserved.commit(&mut tree);
+    let mut charge = reserved.commit_part(Usage::memory(12), &mut tree);
+    assert_eq!(tree.totals.map(|job| job.reserved), [Usage::memory(18); 2]);
+    assert_eq!(tree.totals.map(|job| job.committed), [Usage::memory(12); 2]);
+
+    let [rest] = reserved.commit(&mut tree);
+    charge.merge(rest);
     let [extra] = Request::new(1, Usage::memory(20))
         .reserve(&mut tree)
         .unwrap()

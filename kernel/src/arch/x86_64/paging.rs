@@ -229,9 +229,6 @@ pub(crate) const USER_LIMITS: Span = {
     }
 };
 
-/// Private page-table frames, including the root (G5).
-pub(crate) const MAX_USER_TABLES: u64 = 515;
-
 /// What destroying an address space gave back.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Reclaimed {
@@ -243,11 +240,39 @@ pub(crate) struct Reclaimed {
     pub refused: u64,
 }
 
-/// Page tables that one hold of the memory lock frees at most.
+/// Page tables that one hold of the memory lock builds or frees at most.
 const TABLES_IN_A_HOLD: usize = 32;
 
-/// Parent slots inspected in one hold, including empty slots in sparse trees.
+/// Parent slots inspected in one hold during teardown, including empty slots.
 const SLOTS_IN_A_HOLD: usize = 2048;
+
+/// Parent slots inspected in one hold when counting needed page tables.
+pub(crate) const PLAN_SLOTS_IN_A_HOLD: usize = 1024;
+
+/// Parent slots inspected in one hold when installing page tables.
+const INSTALL_SLOTS_IN_A_HOLD: usize = 1024;
+
+/// Maximum counted slots to also install in the same hold.
+pub(crate) const FAST_PLAN_SLOTS: usize = 256;
+
+/// Maximum needed tables to install in the same hold as counting.
+pub(crate) const FAST_TABLES_IN_A_HOLD: u64 = 16;
+
+/// Result of one bounded counting step.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PlanProgress {
+    /// Count finished after inspecting `visited` parent slots in this hold.
+    Done { visited: usize },
+    /// Hold slot budget reached; resume in a later hold.
+    Continue,
+}
+
+/// Result of one bounded installation step.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InstallProgress {
+    pub(crate) added: u64,
+    pub(crate) done: bool,
+}
 
 /// One level of the postorder walk. Only the walk owns these tables.
 #[derive(Debug, Default)]
@@ -652,6 +677,10 @@ impl KernelPageTable {
         frames: &mut FrameAllocator,
     ) -> Result<Entry, MapError> {
         let frame = frames.allocate().ok_or(MapError::OutOfFrames)?;
+        self.new_table_from(flags, frame)
+    }
+
+    fn new_table_from(&mut self, flags: PageTableFlags, frame: Frame) -> Result<Entry, MapError> {
         self.fill_frame(&frame, |bytes| bytes.fill(0));
         Ok(Entry::new(physical_frame(&frame)?, flags))
     }
@@ -753,61 +782,219 @@ impl KernelPageTable {
         self.kernel_tables
     }
 
-    /// Counts the private tables a change needs. Stops as soon as the change
-    /// exceeds its remaining table or frame budget. Every entry examined is
-    /// either a table already charged to this root or a table it would need.
-    pub(crate) fn needed_user_tables(&self, range: UserRange, spare: u64) -> Result<u64, MapError> {
+    /// Advances a bounded preflight count of missing private tables over `range`
+    /// starting at `*next_virt`. Missing subtrees are counted in constant time
+    /// without descending, and counting stops as soon as `*needed > max_needed`.
+    #[inline(never)]
+    pub(crate) fn step_plan(
+        &self,
+        range: UserRange,
+        (next_virt, needed, max_needed, slot_limit): (&mut u64, &mut u64, u64, usize),
+    ) -> Result<PlanProgress, MapError> {
         self.check_user_range(range)?;
-        let missing = parent_entries(range)
-            .filter(|&name| self.slot(name).is_none_or(|slot| slot.load().is_unused()))
-            .take(crate::memory::to_usize(spare + 1))
-            .count() as u64;
-        if missing > spare {
-            return Err(MapError::OutOfFrames);
+        let end = range.span.end();
+        let mut virt = *next_virt;
+        let mut visited = 0usize;
+        let mut l3_cache: Option<(u64, u64)> = None;
+        let mut l2_cache: Option<(u64, u64)> = None;
+
+        while virt < end {
+            if visited >= slot_limit {
+                *next_virt = virt;
+                return Ok(PlanProgress::Continue);
+            }
+
+            let l4_key = virt >> LEVEL_SHIFTS[0];
+            let l3_phys = match l3_cache {
+                Some((cached, phys)) if cached == l4_key => phys,
+                _ => {
+                    visited += 1;
+                    let entry = self.table_slot(range.root, l4_key).load();
+                    if entry.is_unused() {
+                        let slot_end = ((l4_key + 1) << LEVEL_SHIFTS[0]).min(end);
+                        *needed += missing_subtree(0, virt, slot_end);
+                        if *needed > max_needed {
+                            return Err(MapError::OutOfFrames);
+                        }
+                        virt = slot_end;
+                        l3_cache = None;
+                        l2_cache = None;
+                        continue;
+                    }
+                    let phys = entry.next_table().ok_or(MapError::LargerMapping)?;
+                    l3_cache = Some((l4_key, phys));
+                    l2_cache = None;
+                    phys
+                }
+            };
+
+            let l3_key = virt >> LEVEL_SHIFTS[1];
+            let l2_phys = match l2_cache {
+                Some((cached, phys)) if cached == l3_key => phys,
+                _ => {
+                    visited += 1;
+                    let entry = self.table_slot(l3_phys, l3_key & 0x1ff).load();
+                    if entry.is_unused() {
+                        let slot_end = ((l3_key + 1) << LEVEL_SHIFTS[1]).min(end);
+                        *needed += missing_subtree(1, virt, slot_end);
+                        if *needed > max_needed {
+                            return Err(MapError::OutOfFrames);
+                        }
+                        virt = slot_end;
+                        l2_cache = None;
+                        continue;
+                    }
+                    let phys = entry.next_table().ok_or(MapError::LargerMapping)?;
+                    l2_cache = Some((l3_key, phys));
+                    phys
+                }
+            };
+
+            let l2_key = virt >> LEVEL_SHIFTS[2];
+            visited += 1;
+            let entry = self.table_slot(l2_phys, l2_key & 0x1ff).load();
+            if entry.is_unused() {
+                *needed += 1;
+                if *needed > max_needed {
+                    return Err(MapError::OutOfFrames);
+                }
+            } else if entry.next_table().is_none() {
+                return Err(MapError::LargerMapping);
+            }
+            virt = ((l2_key + 1) << LEVEL_SHIFTS[2]).min(end);
         }
-        Ok(missing)
+
+        *next_virt = end;
+        Ok(PlanProgress::Done { visited })
     }
 
-    /// Installs the tables counted by `needed_user_tables` in the same hold.
-    /// The frame budget and hierarchy cannot change between the two calls.
-    pub(crate) fn install_user_tables(
+    /// Installs up to `TABLES_IN_A_HOLD` missing private page tables over
+    /// `range` starting at `*next_virt`, bounded by `INSTALL_SLOTS_IN_A_HOLD`
+    /// inspected slots. Every installed table consumes one frame from `budget`
+    /// and from `frames`'s promised table frames; never builds above `budget`.
+    #[inline(never)]
+    pub(crate) fn install_tables_step(
         &mut self,
         range: UserRange,
-        frames: &mut FrameAllocator,
-    ) -> u64 {
-        let mut added = 0;
-        for name in parent_entries(range) {
-            match self.add_table(name, frames) {
-                Ok(was_added) => added += u64::from(was_added),
-                Err(error) => {
-                    panic!("a checked page-table budget or hierarchy changed (G4): {error:?}")
-                }
+        (next_virt, frames, budget): (&mut u64, &mut FrameAllocator, &mut u64),
+    ) -> Result<InstallProgress, MapError> {
+        self.check_user_range(range)?;
+        let end = range.span.end();
+        let mut virt = *next_virt;
+        let mut added = 0usize;
+        let mut visited = 0usize;
+        let mut l3_cache: Option<(u64, u64)> = None;
+        let mut l2_cache: Option<(u64, u64)> = None;
+
+        while virt < end {
+            if visited >= INSTALL_SLOTS_IN_A_HOLD {
+                *next_virt = virt;
+                return Ok(InstallProgress {
+                    added: added as u64,
+                    done: false,
+                });
             }
+
+            let l4_key = virt >> LEVEL_SHIFTS[0];
+            let l3_phys = match l3_cache {
+                Some((cached, phys)) if cached == l4_key => phys,
+                _ => {
+                    visited += 1;
+                    let Some(phys) = self
+                        .ensure_parent_slot((range.root, l4_key), (&mut added, frames, budget))?
+                    else {
+                        *next_virt = virt;
+                        return Ok(InstallProgress {
+                            added: added as u64,
+                            done: false,
+                        });
+                    };
+                    l3_cache = Some((l4_key, phys));
+                    l2_cache = None;
+                    phys
+                }
+            };
+
+            let l3_key = virt >> LEVEL_SHIFTS[1];
+            let l2_phys = match l2_cache {
+                Some((cached, phys)) if cached == l3_key => phys,
+                _ => {
+                    visited += 1;
+                    let Some(phys) = self.ensure_parent_slot(
+                        (l3_phys, l3_key & 0x1ff),
+                        (&mut added, frames, budget),
+                    )?
+                    else {
+                        *next_virt = virt;
+                        return Ok(InstallProgress {
+                            added: added as u64,
+                            done: false,
+                        });
+                    };
+                    l2_cache = Some((l3_key, phys));
+                    phys
+                }
+            };
+
+            let l2_key = virt >> LEVEL_SHIFTS[2];
+            visited += 1;
+            if self
+                .ensure_parent_slot((l2_phys, l2_key & 0x1ff), (&mut added, frames, budget))?
+                .is_none()
+            {
+                *next_virt = virt;
+                return Ok(InstallProgress {
+                    added: added as u64,
+                    done: false,
+                });
+            }
+            virt = ((l2_key + 1) << LEVEL_SHIFTS[2]).min(end);
         }
-        added
+
+        *next_virt = end;
+        Ok(InstallProgress {
+            added: added as u64,
+            done: true,
+        })
     }
 
-    /// Makes the entry point at a table, a new and empty one if there is none.
-    fn add_table(
+    fn table_slot(&self, phys: u64, index: u64) -> &Slot {
+        let index = usize::try_from(index).unwrap_or(usize::MAX);
+        self.table(phys)
+            .slots()
+            .get(index)
+            .unwrap_or_else(|| panic!("page-table slot index must fit 512 entries"))
+    }
+
+    /// Returns `Ok(Some(child))` when the slot points to a child table (installing
+    /// one from `budget` if unused), or `Ok(None)` when the hold's table cap is full.
+    fn ensure_parent_slot(
         &mut self,
-        name: EntryName,
-        frames: &mut FrameAllocator,
-    ) -> Result<bool, MapError> {
+        (phys, index): (u64, u64),
+        (added, frames, budget): (&mut usize, &mut FrameAllocator, &mut u64),
+    ) -> Result<Option<u64>, MapError> {
         const PARENT: PageTableFlags = PageTableFlags::PRESENT
             .union(PageTableFlags::USER_ACCESSIBLE)
             .union(PageTableFlags::WRITABLE);
 
-        let slot = self.slot(name).ok_or(MapError::LargerMapping)?;
-        if !slot.load().is_unused() {
-            return Ok(false);
+        let entry = self.table_slot(phys, index).load();
+        if !entry.is_unused() {
+            return Ok(Some(entry.next_table().ok_or(MapError::LargerMapping)?));
+        }
+        if *added == TABLES_IN_A_HOLD {
+            return Ok(None);
         }
 
-        // The table then belongs to the address space, which gives it back when it goes.
-        let table = self.new_table(PARENT, frames)?;
-        if let Some(slot) = self.slot(name) {
-            fill_checked(slot, table);
-        }
-        Ok(true)
+        *budget = budget
+            .checked_sub(1)
+            .unwrap_or_else(|| panic!("page-table installation exceeded its promised budget (G4)"));
+        let frame = frames
+            .take_table_promised()
+            .unwrap_or_else(|| panic!("a promised table frame disappeared (G4)"));
+        let table = self.new_table_from(PARENT, frame)?;
+        fill_checked(self.table_slot(phys, index), table);
+        *added += 1;
+        Ok(Some(table.address()))
     }
 
     /// Maps pages whose tables exist (U1, U2). The frames stay with the memory
@@ -1279,12 +1466,22 @@ fn fill_checked(slot: &Slot, entry: Entry) {
     }
 }
 
-/// The parent entries that cover a span, from the root down.
-fn parent_entries(range: UserRange) -> impl Iterator<Item = EntryName> {
-    LEVEL_SHIFTS
-        .into_iter()
-        .take_while(|&shift| shift > PAGE_SHIFT)
-        .flat_map(move |shift| entries_in(range, shift))
+/// Number of aligned chunks of size `1 << shift` touched by `[start, end)`.
+const fn aligned_count(start: u64, end: u64, shift: u32) -> u64 {
+    ((end - 1) >> shift) - (start >> shift) + 1
+}
+
+/// Exact number of missing tables below an unused parent slot at `depth`.
+const fn missing_subtree(depth: usize, sub_start: u64, sub_end: u64) -> u64 {
+    match depth {
+        0 => {
+            1 + aligned_count(sub_start, sub_end, LEVEL_SHIFTS[1])
+                + aligned_count(sub_start, sub_end, LEVEL_SHIFTS[2])
+        }
+        1 => 1 + aligned_count(sub_start, sub_end, LEVEL_SHIFTS[2]),
+        2 => 1,
+        _ => panic!("the user page-table walk has three parent levels"),
+    }
 }
 
 /// Every entry with `shift` address bits below it that covers a page of
