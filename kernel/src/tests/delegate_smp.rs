@@ -389,7 +389,7 @@ fn is_changing(space: ObjectId, address: u64) -> bool {
         let Ok(Object::AddressSpace(space)) = arena.get(space) else {
             panic!("missing address space");
         };
-        space.mappings().change_at(address).is_some()
+        space.lock().mappings().change_at(address).is_some()
     })
 }
 

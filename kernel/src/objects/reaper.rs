@@ -428,13 +428,13 @@ fn tear_down(arena: &mut ObjectArena, disk: Disk) -> Option<(ObjectId, Released)
         Stage::Handles { next } => release_handle(arena, id, next),
         Stage::Backing => release_backing(arena, id),
         Stage::Memory => {
-            let object = process(arena, id).address_space.take().map(|space| {
-                let Ok(Object::AddressSpace(address_space)) = arena.get_mut(space) else {
+            let space = process(arena, id).address_space.take().map(|space| {
+                let Ok(Object::AddressSpace(address_space)) = arena.get(space) else {
                     panic!("the reaper lost the process's address space");
                 };
-                let memory = address_space.detach();
+                let memory = address_space.lock().detach();
                 drop_reference(arena, space);
-                Object::AddressSpace(memory)
+                memory
             });
             let ending = process(arena, id);
             ending.teardown.stage = Stage::Settling;
@@ -444,7 +444,7 @@ fn tear_down(arena: &mut ObjectArena, disk: Disk) -> Option<(ObjectId, Released)
             return Some((
                 id,
                 Released {
-                    object,
+                    space,
                     ..Released::NOTHING
                 },
             ));

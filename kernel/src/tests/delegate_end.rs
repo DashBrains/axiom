@@ -1221,7 +1221,7 @@ fn ended_space(c: &mut Checks) {
                 let Ok(Object::AddressSpace(space)) = arena.get(space.id) else {
                     panic!("the handle keeps the shell alive");
                 };
-                (space.limits().start(), space.mappings().ranges())
+                (space.limits().start(), space.lock().mappings().ranges())
             }),
             (user::WINDOW_START, 0),
         );
@@ -1571,19 +1571,20 @@ fn unmap_reference(c: &mut Checks) {
         .map_new(FREE + PAGE, PAGE)
         .expect("map a second object");
     let [taken, remaining] = with_objects(|arena, _| {
-        let mappings = arena
+        let state = arena
             .get(space.id)
             .expect("space")
             .as_address_space()
-            .expect("live space")
-            .mappings();
+            .expect("live space");
         let objects = [FREE, FREE + PAGE].map(|address| {
-            let Usage::Mapped(mapping) = mappings.region(address).expect("mapped page").usage
+            let Usage::Mapped(mapping) =
+                state.mappings().region(address).expect("mapped page").usage
             else {
                 panic!("the page is mapped");
             };
             mapping.object
         });
+        drop(state);
         let [first, _] = objects;
         // Keep a reference so the count exposes a double release by the unmap.
         arena.retain(first).expect("test reference");

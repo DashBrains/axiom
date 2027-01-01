@@ -1717,8 +1717,8 @@ check_case() {
         smp-unmap)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^smp-unmap: .* ok$' 35
-            expect_lines '^test smp-unmap: 35 checks passed$' 1
+            expect_lines '^smp-unmap: .* ok$' 37
+            expect_lines '^test smp-unmap: 37 checks passed$' 1
             ;;
         smp-unmap-2) expect_one_panic 'the page tables at 0x[0-9a-f]+ allow UserAccess \{ writable: true, executable: false \} at 0x[0-9a-f]+, whose record is Some\(ReadOnly\) \(P3\)' ;;
         smp-unmap-3) expect_one_panic 'the page tables at 0x[0-9a-f]+ allow UserAccess \{ writable: true, executable: false \} at 0x[0-9a-f]+, whose record is None \(P3\)' ;;

@@ -1154,11 +1154,60 @@ impl KernelPageTable {
         Some(self.table(table))
     }
 
+    pub(crate) fn user_alias(&self) -> UserAlias {
+        UserAlias(self.memory)
+    }
+
+    pub(crate) fn user_walk(&self, root: u64) -> UserWalk<'_> {
+        UserWalk {
+            memory: self.memory,
+            root,
+            lifetime: core::marker::PhantomData,
+        }
+    }
+}
+
+/// The fixed physical alias, which the kernel never changes.
+#[derive(Clone, Copy)]
+pub(crate) struct UserAlias(PhysicalMemory);
+
+impl UserAlias {
+    /// # Safety
+    ///
+    /// The caller keeps the root, its tables and the mapped frames alive, and
+    /// excludes mapping changes for the whole walk.
+    pub(crate) unsafe fn walk(&self, root: u64) -> UserWalk<'_> {
+        UserWalk {
+            memory: self.0,
+            root,
+            lifetime: core::marker::PhantomData,
+        }
+    }
+}
+
+/// The user half of a live root, through the kernel's physical alias.
+pub(crate) struct UserWalk<'a> {
+    memory: PhysicalMemory,
+    root: u64,
+    lifetime: core::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> UserWalk<'a> {
+    fn table(&self, address: u64) -> &'a Table {
+        // SAFETY: a live root or one of its present non-huge parents supplied
+        // the address. The owner of the walk keeps the table alive.
+        unsafe { self.memory.table(address) }
+    }
+
     /// The page mapped at `address`. `None` unless every table of the walk is
     /// present and user-accessible and the leaf is a user-accessible 4 KiB
     /// page, present or absent (U6).
-    pub(crate) fn user_leaf(&self, address: UserAddress) -> Option<UserLeaf> {
-        let UserAddress { root, virt } = address;
+    pub(crate) fn leaf(&self, virt: u64) -> Option<UserLeaf> {
+        #[cfg(feature = "test-delegate-end")]
+        crate::tests::delegate_end::observe_user_leaf(UserAddress {
+            root: self.root,
+            virt,
+        });
         if !(USER_LIMITS.start()..USER_LIMITS.end()).contains(&virt) {
             return None;
         }
@@ -1166,7 +1215,7 @@ impl KernelPageTable {
             writable: true,
             executable: true,
         };
-        let mut table = root;
+        let mut table = self.root;
 
         for shift in LEVEL_SHIFTS
             .into_iter()
@@ -1196,12 +1245,8 @@ impl KernelPageTable {
     /// Copies the user memory at `address` into `destination`, through the
     /// physical alias. Reads nothing and returns `None` if the bytes cross a
     /// page boundary, or if the page is unmapped or absent.
-    pub(crate) fn read_user_page(
-        &self,
-        address: UserAddress,
-        destination: &mut [u8],
-    ) -> Option<()> {
-        let leaf = self.user_leaf(address)?;
+    pub(crate) fn read_user_page(&self, virt: u64, destination: &mut [u8]) -> Option<()> {
+        let leaf = self.leaf(virt)?;
         self.present_bytes(&leaf, destination.len())?
             .copy_to(destination)
     }
@@ -1210,8 +1255,8 @@ impl KernelPageTable {
     /// access. So it sees a whole store of a program on another CPU, or none of
     /// it. `None` if the address is no multiple of 4, or if the page is unmapped
     /// or absent.
-    pub(crate) fn load_user_word(&self, address: UserAddress) -> Option<u32> {
-        let leaf = self.user_leaf(address)?;
+    pub(crate) fn load_user_word(&self, virt: u64) -> Option<u32> {
+        let leaf = self.leaf(virt)?;
         // The object lock orders this load after the store of a program that has
         // woken in an earlier hold.
         self.present_bytes(&leaf, size_of::<u32>())?.load_u32()
@@ -1221,8 +1266,8 @@ impl KernelPageTable {
     /// alias, and marks the page as modified, as a write by the program would.
     /// Writes nothing and returns `None` if the bytes cross a page boundary, or
     /// if the page is unmapped, absent, or read-only.
-    pub(crate) fn write_user_page(&mut self, address: UserAddress, source: &[u8]) -> Option<()> {
-        let leaf = self.user_leaf(address)?;
+    pub(crate) fn write_user_page(&self, virt: u64, source: &[u8]) -> Option<()> {
+        let leaf = self.leaf(virt)?;
         if !leaf.access.writable {
             return None;
         }
@@ -1235,7 +1280,7 @@ impl KernelPageTable {
     /// `length` bytes from the address that `leaf` was found for.
     /// `None` if the page is absent or shows registers, or if the bytes do not fit
     /// in it.
-    fn present_bytes(&self, leaf: &UserLeaf, length: usize) -> Option<UserBytes<'_>> {
+    fn present_bytes(&self, leaf: &UserLeaf, length: usize) -> Option<UserBytes<'a>> {
         if !leaf.is_present || leaf.has_registers {
             return None;
         }
@@ -1243,7 +1288,7 @@ impl KernelPageTable {
     }
 
     /// As [`Self::present_bytes`], for a page of ordinary memory, present or absent.
-    fn bytes(&self, leaf: &UserLeaf, length: usize) -> Option<UserBytes<'_>> {
+    fn bytes(&self, leaf: &UserLeaf, length: usize) -> Option<UserBytes<'a>> {
         let within = leaf.virt % PAGE_SIZE;
         let end = within.checked_add(u64::try_from(length).ok()?)?;
         if end > PAGE_SIZE {
@@ -1254,13 +1299,20 @@ impl KernelPageTable {
         // SAFETY: the bytes are in one frame of RAM that a user mapping shows, and the
         // physical alias maps all RAM. A mapped page is never filled through
         // `fill_frame` (U3), so the kernel reaches it only this way. The memory object
-        // keeps the frame at least until the mapping goes, which needs `&mut self`.
+        // keeps the frame alive for this walk, whose owner excludes mapping changes.
         Some(unsafe { UserBytes::new(start, length) })
     }
 
     /// The place that `leaf` was read from.
-    fn leaf_slot(&self, leaf: &UserLeaf) -> &Slot {
+    fn leaf_slot(&self, leaf: &UserLeaf) -> &'a Slot {
         self.table(leaf.table).slot(leaf.virt, PAGE_SHIFT)
+    }
+}
+
+impl KernelPageTable {
+    #[cfg(feature = "qemu-test")]
+    pub(crate) fn user_leaf(&self, address: UserAddress) -> Option<UserLeaf> {
+        self.user_walk(address.root).leaf(address.virt)
     }
 
     /// Applies `change` to the page mapped at `address`, in an active address
@@ -1272,16 +1324,18 @@ impl KernelPageTable {
         change: PageChange,
     ) -> Option<()> {
         let leaf = self.user_leaf(address)?;
-        self.leaf_slot(&leaf).change(|flags| match change {
-            PageChange::Leave => (flags - PageTableFlags::PRESENT) | ABSENT,
-            PageChange::Arrive => (flags - ABSENT) | PageTableFlags::PRESENT,
-            PageChange::Protect => flags - PageTableFlags::WRITABLE,
-            PageChange::Clean => flags - PageTableFlags::DIRTY,
-            #[cfg(feature = "test-smp-unmap")]
-            PageChange::Widen => flags | PageTableFlags::WRITABLE,
-            #[cfg(feature = "test-smp-unmap")]
-            PageChange::Execute => flags - PageTableFlags::NO_EXECUTE,
-        })?;
+        self.user_walk(address.root)
+            .leaf_slot(&leaf)
+            .change(|flags| match change {
+                PageChange::Leave => (flags - PageTableFlags::PRESENT) | ABSENT,
+                PageChange::Arrive => (flags - ABSENT) | PageTableFlags::PRESENT,
+                PageChange::Protect => flags - PageTableFlags::WRITABLE,
+                PageChange::Clean => flags - PageTableFlags::DIRTY,
+                #[cfg(feature = "test-smp-unmap")]
+                PageChange::Widen => flags | PageTableFlags::WRITABLE,
+                #[cfg(feature = "test-smp-unmap")]
+                PageChange::Execute => flags - PageTableFlags::NO_EXECUTE,
+            })?;
 
         forget_translations(UserRange {
             root: address.root,
@@ -1294,7 +1348,7 @@ impl KernelPageTable {
     #[cfg(any(feature = "test-smp-unmap", feature = "test-user-copy"))]
     pub(crate) fn user_page_modified(&self, address: UserAddress) -> Option<bool> {
         let leaf = self.user_leaf(address)?;
-        let flags = self.leaf_slot(&leaf).load().flags();
+        let flags = self.user_walk(address.root).leaf_slot(&leaf).load().flags();
         Some(flags.contains(PageTableFlags::DIRTY))
     }
 
@@ -1303,7 +1357,7 @@ impl KernelPageTable {
     #[cfg(feature = "device-hooks")]
     pub(crate) fn user_entry_bits(&self, address: UserAddress) -> Option<u64> {
         let leaf = self.user_leaf(address)?;
-        Some(self.leaf_slot(&leaf).load().bits())
+        Some(self.user_walk(address.root).leaf_slot(&leaf).load().bits())
     }
 
     /// Physical frame of the user page mapped at `virt` in `root`, present or
@@ -1337,7 +1391,7 @@ impl KernelPageTable {
         if leaf.has_registers {
             return None;
         }
-        self.bytes(&leaf, length)
+        self.user_walk(address.root).bytes(&leaf, length)
     }
 
     /// Whether `root`'s kernel half is identical to the kernel's (P6).

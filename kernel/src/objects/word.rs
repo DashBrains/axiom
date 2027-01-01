@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use mapping_table::Span;
 use object_arena::ObjectId;
 
-use super::wait::{Event, waiters};
+use super::wait::{Event, with_waiters};
 use super::{ObjectArena, Thread};
 use crate::scheduler::{self, Member, ThreadSet};
 
@@ -81,9 +81,20 @@ pub(super) fn next_order() -> u64 {
 /// Wakes at most `count` of the threads that wait under `key`, the longest wait
 /// first, and returns their number. A thread that has to stop is not chosen,
 /// because it would do nothing with the wake.
-pub(crate) fn wake(arena: &mut ObjectArena, key: Key, count: u32) -> u32 {
-    let Some(&mut candidates) = waiters(arena, key.owner(), Event::Word) else {
-        return 0;
+#[inline]
+pub(crate) fn wake(
+    arena: &mut ObjectArena,
+    (key, count): (Key, u32),
+    private: Option<&mut ThreadSet>,
+) -> u32 {
+    let candidates = match private.as_deref() {
+        Some(waiters) => *waiters,
+        None => {
+            let Some(waiters) = with_waiters(arena, (key.owner(), Event::Word), |set| *set) else {
+                return 0;
+            };
+            waiters
+        }
     };
     let members = scheduler::members(candidates);
 
@@ -94,7 +105,16 @@ pub(crate) fn wake(arena: &mut ObjectArena, key: Key, count: u32) -> u32 {
         let Some(thread) = longest(arena, key, &members) else {
             break;
         };
-        end(arena, (thread, WordEnd::Chosen), &mut chosen);
+        if private.is_some() {
+            if let Some((slot, _)) = mark_end(arena, (thread, WordEnd::Chosen)) {
+                chosen.insert(slot);
+            }
+        } else {
+            end(arena, (thread, WordEnd::Chosen), &mut chosen);
+        }
+    }
+    if let Some(waiters) = private {
+        *waiters = waiters.without(chosen);
     }
     scheduler::wake(chosen);
     chosen.len()
@@ -119,7 +139,7 @@ fn longest(arena: &ObjectArena, key: Key, members: &[Option<Member>]) -> Option<
 /// Ends the waits for the words of `span` in the address space `space`, whose
 /// mapping is gone or can not be read any more.
 pub(super) fn end_in(arena: &mut ObjectArena, space: ObjectId, span: Span) {
-    let Some(&mut candidates) = waiters(arena, space, Event::Word) else {
+    let Some(candidates) = with_waiters(arena, (space, Event::Word), |set| *set) else {
         return;
     };
 
@@ -135,25 +155,25 @@ pub(super) fn end_in(arena: &mut ObjectArena, space: ObjectId, span: Span) {
 }
 
 /// Takes `thread` out of the sets, notes `reason`, and adds its slot to `ended`.
-fn end(arena: &mut ObjectArena, (thread, reason): (ObjectId, WordEnd), ended: &mut ThreadSet) {
-    let Some(Thread {
-        slot,
-        word: Some(wait),
-        ..
-    }) = thread_mut(arena, thread)
-    else {
+fn end(arena: &mut ObjectArena, wait: (ObjectId, WordEnd), ended: &mut ThreadSet) {
+    let Some((slot, owners)) = mark_end(arena, wait) else {
         return;
     };
-    wait.end = Some(reason);
-    let (slot, owners) = (*slot, wait.owners());
-
     for owner in owners.into_iter().flatten() {
         // The object can be gone: an unmap gives it back before its last step.
-        if let Some(waiters) = waiters(arena, owner, Event::Word) {
-            waiters.remove(slot);
-        }
+        with_waiters(arena, (owner, Event::Word), |waiters| waiters.remove(slot));
     }
     ended.insert(slot);
+}
+
+fn mark_end(
+    arena: &mut ObjectArena,
+    (thread, reason): (ObjectId, WordEnd),
+) -> Option<(usize, [Option<ObjectId>; 2])> {
+    let thread = thread_mut(arena, thread)?;
+    let wait = thread.word.as_mut()?;
+    wait.end = Some(reason);
+    Some((thread.slot, wait.owners()))
 }
 
 fn record(arena: &ObjectArena, thread: ObjectId) -> Option<WordWait> {

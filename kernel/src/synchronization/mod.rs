@@ -71,6 +71,10 @@ impl<T> Lock<T> {
         }
     }
 
+    pub(crate) fn into_inner(self) -> T {
+        self.ticket.into_inner()
+    }
+
     /// Waits until this CPU has the lock. The caller follows A6 and releases
     /// the lock before it gives up the CPU. It is in no
     /// interrupt handler, except for the lock of an interrupt source, which it takes

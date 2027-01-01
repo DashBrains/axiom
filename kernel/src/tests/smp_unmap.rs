@@ -24,9 +24,10 @@ pub(crate) mod confirmation;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use abi::memory::Permissions;
-use abi::{AxiomError, syscall, user};
+use abi::{AxiomError, ObjectKind, Rights, syscall, user};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use handle_table::Access;
 use mapping_table::{Mapping, Placement, Span};
 use object_arena::ObjectId;
 
@@ -39,12 +40,14 @@ use crate::arch::testing::needed_access;
 use crate::arch::testing::programs::{self, Program};
 use crate::memory::{self, Pages};
 use crate::objects::address_space::{self, NewMapping, Target};
+use crate::objects::jobs::{PrivateBacking, assert_recount};
 use crate::objects::{self, with_objects};
 use crate::process::usermode::{CODE_BASE, UserContext};
 use crate::process::{self, UserReturn};
+use crate::scheduler::{self, Block, ThreadState};
 use crate::synchronization::{Lock, LockName};
 use crate::tests::checks::Checks;
-use crate::tests::hooks::{Space, registrations, resources, warm_up};
+use crate::tests::hooks::{Space, registrations, resources, turns_until, warm_up};
 use crate::tests::mem_client::{ANY, FREE, PAGE};
 use crate::tests::proxy::{DATA, Proxy, raw};
 use crate::tests::read_step;
@@ -280,8 +283,59 @@ fn checks() {
         c.check(name)
             .equals((resources(), registrations()), (baseline.clone(), 0));
     }
+    copy_during_range_changes(&mut c);
     root_growth_while_reading(&mut c);
     c.finish();
+}
+
+/// The owner copies on CPU 1 while a second process holds a handle to its
+/// space and the boot CPU finishes changing that same range.
+fn copy_during_range_changes(c: &mut Checks) {
+    arch::testing::enable_test_scheduling();
+    let baseline = assert_recount(PrivateBacking::default());
+
+    for (unmap, name) in [
+        (false, "a remote copy rechecks after protection changes"),
+        (true, "a remote copy rechecks after unmap"),
+    ] {
+        let ((mut sender, _), _placement) = Proxy::on_cpu(crate::tests::smp_fixture::cpu(1), &[]);
+        let (mut observer, _) = Proxy::for_version(abi::version::CURRENT, &[]);
+        let (send, _) = sender.channel().expect("a channel");
+        let space = sender.space();
+        space.map(FREE, b"data");
+        let caller = process::object_id(observer.process()).expect("observer process");
+        let view = with_objects(|arena, _| {
+            process::with_handles(arena, caller, |arena, handles| {
+                let access = Access::new(ObjectKind::AddressSpace, Rights::READ);
+                objects::delegate_resolved(arena, (access, space.id), handles)
+            })
+        })
+        .expect("the observer shares the owner's space handle");
+
+        let change = if unmap {
+            space.begin_unmap(FREE, PAGE)
+        } else {
+            space.begin_protect((FREE, PAGE), Permissions::NONE)
+        };
+        sender.post(syscall::SEND, [raw(send), FREE, 4, DATA, 0]);
+        assert!(turns_until(
+            || scheduler::state(sender.slot()) == ThreadState::Blocked(Block::Page)
+        ));
+        observer
+            .call(syscall::ADDRESS_SPACE_INFO, [raw(view), DATA, 0, 0, 0])
+            .expect("the other process can still query the shared space");
+        assert_recount(PrivateBacking::default());
+
+        change.complete(|| ()).expect("complete the change");
+        assert!(turns_until(|| sender.is_done()));
+        let result = sender.finish();
+        assert_recount(PrivateBacking::default());
+        drop(observer);
+        drop(sender);
+        assert_eq!(assert_recount(PrivateBacking::default()), baseline);
+        c.check(name)
+            .equals(result, Err(AxiomError::InvalidArgument));
+    }
 }
 
 /// Another CPU reads its own space through system calls while this CPU grows the

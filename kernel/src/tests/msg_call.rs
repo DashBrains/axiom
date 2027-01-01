@@ -16,7 +16,7 @@ use crate::arch::paging::PageChange;
 use crate::ipc::{self, calls};
 use crate::objects::jobs::{IpcPayer, PrivateBacking, assert_recount, ipc_usage};
 use crate::objects::wait::CallError;
-use crate::objects::{self, ObjectArena};
+use crate::objects::{self, ObjectArena, address_space};
 use crate::process;
 use crate::scheduler::{self, Block, ThreadSet, ThreadState, clock};
 
@@ -1194,8 +1194,8 @@ fn delivery_after_deadline(c: &mut Checks) {
 
     let mut deadline = 0;
     edit_call(&a, |call| deadline = call.deadline);
-    objects::with_objects(|_, _| {
-        crate::memory::change_user_page(space.address(OUTPUT), PageChange::Arrive)
+    objects::with_objects(|arena, _| {
+        address_space::change_user_page(arena, (space.id, OUTPUT), PageChange::Arrive)
             .expect("the reply page arrives");
         assert!(
             clock::ticks() < deadline,

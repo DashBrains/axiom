@@ -16,13 +16,13 @@ use core::ops::Range;
 
 #[cfg(feature = "user-page-hooks")]
 use crate::arch::paging::PageChange;
-#[cfg(feature = "qemu-test")]
-use crate::arch::paging::UserAccess;
 use crate::arch::paging::{
     FAST_PLAN_SLOTS, FAST_TABLES_IN_A_HOLD, KernelPage, KernelPageTable, MapError,
-    PLAN_SLOTS_IN_A_HOLD, PlanProgress, Reclaimed, Teardown, UserAddress, UserLeaf, UserMapping,
-    UserPage, UserRange, UserSource,
+    PLAN_SLOTS_IN_A_HOLD, PlanProgress, Reclaimed, Teardown, UserAlias, UserMapping, UserPage,
+    UserRange, UserSource, UserWalk,
 };
+#[cfg(feature = "qemu-test")]
+use crate::arch::paging::{UserAccess, UserAddress, UserLeaf};
 use crate::arch::{self, RegionMap};
 use crate::boot::{BootData, MemoryRegionKind};
 use crate::synchronization::{Lock, LockName};
@@ -955,7 +955,7 @@ fn free_page_tables(teardown: &mut Teardown) -> Result<bool, MemoryError> {
 #[cfg(feature = "job-recount")]
 pub(crate) fn recount_frames(
     page_frames: u64,
-    (draft_frames, draft_promised): (u64, u64),
+    (draft_frames, draft_promised, pending_tables): (u64, u64, u64),
 ) -> (usize, u64) {
     use crate::process::usermode::{KERNEL_STACK_BYTES, KERNEL_STACK_SLOTS};
     use cpu_state::MAX_CPUS;
@@ -1002,7 +1002,7 @@ pub(crate) fn recount_frames(
     );
     assert_eq!(
         memory.frames.table_promised_frames(),
-        0,
+        pending_tables,
         "promised table frames differ from live changes"
     );
     let allocated_to_pages = memory.frames.object_frames() - promised;
@@ -1497,25 +1497,18 @@ pub(crate) fn unmap_user_range(range: UserRange) -> Result<bool, MemoryError> {
     })
 }
 
-/// The page mapped at `address`, present or absent, looked up by stable place.
-pub(crate) fn user_leaf_in(address: SpaceAddress) -> Option<UserLeaf> {
-    let user_address = UserAddress {
-        root: address.root.root(),
-        virt: address.virt,
-    };
-    #[cfg(feature = "test-delegate-end")]
-    crate::tests::delegate_end::observe_user_leaf(user_address);
+pub(crate) fn user_alias() -> Result<UserAlias, MemoryError> {
     let memory = MEMORY.lock();
-    let memory = memory.as_ref()?;
-    memory.spaces.get(address.root)?;
-    memory.page_table.user_leaf(user_address)
+    Ok(memory
+        .as_ref()
+        .ok_or(MemoryError::NotInitialized)?
+        .page_table
+        .user_alias())
 }
 
 /// The page mapped at `address`, present or absent (test kernels).
 #[cfg(feature = "qemu-test")]
 pub(crate) fn user_leaf(address: UserAddress) -> Option<UserLeaf> {
-    #[cfg(feature = "test-delegate-end")]
-    crate::tests::delegate_end::observe_user_leaf(address);
     let memory = MEMORY.lock();
     let memory = memory.as_ref()?;
     if address.root != memory.page_table.kernel_root() && !memory.is_space(address.root) {
@@ -1531,33 +1524,29 @@ pub(crate) fn user_access(root: u64, virt: u64) -> Option<UserAccess> {
     user_leaf(UserAddress { root, virt }).map(|leaf| leaf.access)
 }
 
-fn read_user_pages(
-    page_table: &KernelPageTable,
-    mut from: UserAddress,
+pub(crate) fn read_user_walk(
+    walk: &UserWalk<'_>,
+    mut address: u64,
     mut destination: &mut [u8],
 ) -> Option<()> {
     while !destination.is_empty() {
-        let count = left_in_page(from.virt).min(destination.len());
+        let count = left_in_page(address).min(destination.len());
         let (now, rest) = core::mem::take(&mut destination).split_at_mut_checked(count)?;
-        page_table.read_user_page(from, now)?;
-        from.virt = from.virt.checked_add(u64::try_from(count).ok()?)?;
+        walk.read_user_page(address, now)?;
+        address = address.checked_add(u64::try_from(count).ok()?)?;
         destination = rest;
     }
     Some(())
 }
 
-/// Copies the user memory at `from`, in a registered address space, into
-/// `destination`, through the physical alias (U7).
+#[cfg(feature = "qemu-test")]
 pub(crate) fn read_user_in(from: SpaceAddress, destination: &mut [u8]) -> Option<()> {
     let memory = MEMORY.lock();
     let memory = memory.as_ref()?;
     memory.spaces.get(from.root)?;
-    read_user_pages(
-        &memory.page_table,
-        UserAddress {
-            root: from.root.root(),
-            virt: from.virt,
-        },
+    read_user_walk(
+        &memory.page_table.user_walk(from.root.root()),
+        from.virt,
         destination,
     )
 }
@@ -1574,38 +1563,30 @@ pub(crate) fn read_user(from: UserAddress, destination: &mut [u8]) -> Option<()>
     )
 }
 
-/// Loads the word at `from`, in a registered address space, in one atomic access
-/// through the physical alias (U7).
-pub(crate) fn load_user_word_in(from: SpaceAddress) -> Option<u32> {
-    let memory = MEMORY.lock();
-    let memory = memory.as_ref()?;
-    memory.spaces.get(from.root)?;
-    memory.page_table.load_user_word(UserAddress {
-        root: from.root.root(),
-        virt: from.virt,
-    })
-}
-
-/// Copies `source` to the user memory at `to`, in a registered address space,
-/// through the physical alias, and marks each page as modified (U7).
-pub(crate) fn write_user_in(mut to: SpaceAddress, mut source: &[u8]) -> Option<()> {
-    let mut memory = MEMORY.lock();
-    let memory = memory.as_mut()?;
-    memory.spaces.get(to.root)?;
+pub(crate) fn write_user_walk(
+    walk: &UserWalk<'_>,
+    mut address: u64,
+    mut source: &[u8],
+) -> Option<()> {
     while !source.is_empty() {
-        let count = left_in_page(to.virt).min(source.len());
+        let count = left_in_page(address).min(source.len());
         let (now, rest) = source.split_at_checked(count)?;
-        memory.page_table.write_user_page(
-            UserAddress {
-                root: to.root.root(),
-                virt: to.virt,
-            },
-            now,
-        )?;
-        to.virt = to.virt.checked_add(u64::try_from(count).ok()?)?;
+        walk.write_user_page(address, now)?;
+        address = address.checked_add(u64::try_from(count).ok()?)?;
         source = rest;
     }
     Some(())
+}
+
+pub(crate) fn write_user_in(to: SpaceAddress, source: &[u8]) -> Option<()> {
+    let memory = MEMORY.lock();
+    let memory = memory.as_ref()?;
+    memory.spaces.get(to.root)?;
+    write_user_walk(
+        &memory.page_table.user_walk(to.root.root()),
+        to.virt,
+        source,
+    )
 }
 
 /// Copies `source` to the user memory at `to`, in a live address space (test kernels).

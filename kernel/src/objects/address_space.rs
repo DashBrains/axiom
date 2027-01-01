@@ -28,6 +28,7 @@
 
 use abi::memory::Permissions;
 use abi::{AxiomError, user};
+use alloc::sync::Arc;
 use cpu_state::RootOn;
 use mapping_table::{
     Afterward, Grown, Growth, Mapping, MappingTable, Placement, Refusal, Region, Span, Usage,
@@ -40,7 +41,7 @@ use super::{
     Object, ObjectArena, arena_error, drop_reference, insert_memory, release, release_mapped,
     with_objects,
 };
-use crate::arch::paging::{Reclaimed, UserPage, UserRange, UserSource};
+use crate::arch::paging::{Reclaimed, UserAlias, UserPage, UserRange, UserSource, UserWalk};
 use crate::console;
 use crate::memory::frame::FRAME_BYTES;
 use crate::memory::{
@@ -48,9 +49,13 @@ use crate::memory::{
     TablePlan, to_usize,
 };
 use crate::scheduler::{self, ThreadSet};
+use crate::synchronization::{Lock, LockGuard, LockName};
 
-/// The initial page table of a root, before the space has any mappings.
-pub(crate) const ROOT_BYTES: usize = FRAME_BYTES;
+mod control;
+pub(crate) use control::Control;
+
+/// Control backing and the first page table, before the space has any mappings.
+pub(crate) const ROOT_BYTES: usize = FRAME_BYTES + control::BYTES;
 
 /// Page-table entries that a change writes in one hold of the lock.
 pub(crate) const CHANGE_GROUP: u64 = 512;
@@ -72,8 +77,59 @@ pub(crate) const NATIVE_LIMITS: Span =
         None => panic!("the user window is whole pages"),
     };
 
-/// The root of the page tables, and the ranges in use.
 pub(crate) struct AddressSpace {
+    control: Charged<Control>,
+    limits: Span,
+}
+
+impl AddressSpace {
+    pub(crate) fn lock(&self) -> LockGuard<'_, SpaceState> {
+        self.control.value.lock()
+    }
+
+    pub(crate) fn control(&self) -> Control {
+        Arc::clone(&self.control.value)
+    }
+
+    pub(crate) const fn limits(&self) -> Span {
+        self.limits
+    }
+
+    pub(super) fn resident_root(&self) -> Option<u64> {
+        self.lock().resident_root()
+    }
+
+    #[cfg(feature = "job-recount")]
+    pub(super) const fn backing_bytes(&self) -> usize {
+        control::BYTES
+    }
+
+    pub(super) fn destroy(self) {
+        let (state, charge) = self.into_state();
+        with_objects(|arena, _| arena.give_back(charge));
+        state.destroy();
+    }
+
+    pub(super) fn discard_unshared(self, arena: &mut ObjectArena) {
+        let (state, charge) = self.into_state();
+        assert!(
+            state.resident_root().is_none(),
+            "dropping a live root under OBJECTS"
+        );
+        arena.give_back(charge);
+    }
+
+    fn into_state(self) -> (SpaceState, Charge) {
+        let Some(state) = Arc::into_inner(self.control.value) else {
+            panic!("a released address space still has a local round");
+        };
+        (state.into_inner(), self.control.charge)
+    }
+}
+
+/// The root of the page tables, and the ranges in use.
+pub(crate) struct SpaceState {
+    alias: UserAlias,
     root: Option<Charged<RegisteredRoot>>,
     mappings: MappingTable<ObjectId>,
     ended: bool,
@@ -84,7 +140,7 @@ pub(crate) struct AddressSpace {
     word_waiters: ThreadSet,
 }
 
-impl AddressSpace {
+impl SpaceState {
     /// May still be loaded after the address space has ended.
     pub(super) const fn resident_root(&self) -> Option<u64> {
         match &self.root {
@@ -105,6 +161,12 @@ impl AddressSpace {
         self.registered_root().root()
     }
 
+    pub(crate) fn user_walk(&self) -> UserWalk<'_> {
+        // SAFETY: the borrowed state stays locked for the walk. No mapping or
+        // root disappears until the guard leaves. Table and user accesses stay atomic.
+        unsafe { self.alias.walk(self.registered_root().root()) }
+    }
+
     pub(crate) const fn mappings(&self) -> &MappingTable<ObjectId> {
         &self.mappings
     }
@@ -123,7 +185,7 @@ impl AddressSpace {
     }
 
     /// Checks whether this address space can be read or changed.
-    pub(super) fn check_live(&self) -> Result<(), AxiomError> {
+    pub(crate) fn check_live(&self) -> Result<(), AxiomError> {
         if self.ended {
             return Err(AxiomError::NotFound);
         }
@@ -138,7 +200,7 @@ impl AddressSpace {
         self.word_waiters
     }
 
-    pub(super) const fn word_waiters_mut(&mut self) -> &mut ThreadSet {
+    pub(crate) const fn word_waiters_mut(&mut self) -> &mut ThreadSet {
         &mut self.word_waiters
     }
 
@@ -168,6 +230,7 @@ impl AddressSpace {
         assert!(self.ended, "the reaper took a live address space");
         let limits = self.limits();
         Self {
+            alias: self.alias,
             root: self.root.take(),
             mappings: core::mem::replace(&mut self.mappings, MappingTable::new(limits)),
             ended: true,
@@ -291,6 +354,7 @@ pub(crate) struct NewMapping {
 /// An empty space whose page tables are owned here until it enters the arena.
 pub(crate) struct Unpublished {
     root: Option<Staged<RegisteredRoot>>,
+    control: Option<Control>,
     limits: Span,
 }
 
@@ -308,8 +372,27 @@ impl Unpublished {
         limits: Span,
         reservation: Reservation,
     ) -> Result<Self, AxiomError> {
+        let mut control = None;
         let root = reservation.prepare(|| {
-            memory::create_address_space_with(limits, |bytes, publish| {
+            if !crate::arch::paging::USER_LIMITS.contains(limits) {
+                return Err(AxiomError::InvalidArgument);
+            }
+            let backing = Arc::try_new_in(
+                Lock::new(
+                    LockName::Space,
+                    SpaceState {
+                        alias: memory::user_alias()?,
+                        root: None,
+                        mappings: MappingTable::new(limits),
+                        ended: false,
+                        waiters: ThreadSet::EMPTY,
+                        word_waiters: ThreadSet::EMPTY,
+                    },
+                ),
+                control::ControlAllocator,
+            )
+            .map_err(|_| AxiomError::OutOfMemory)?;
+            let root = memory::create_address_space_with(limits, |bytes, publish| {
                 let growth = with_objects(|arena, _| arena.reserve_charge(bytes));
                 match publish() {
                     Ok(RootGrowth::Published { old_bytes }) => {
@@ -325,10 +408,13 @@ impl Unpublished {
                         Err(error)
                     }
                 }
-            })
+            })?;
+            control = Some(backing);
+            Ok(root)
         })?;
         Ok(Self {
             root: Some(root),
+            control,
             limits,
         })
     }
@@ -339,17 +425,23 @@ impl Unpublished {
         arena: &mut ObjectArena,
         slot: super::ObjectReservation,
     ) -> ObjectId {
-        let root = self
+        let (root, mut reserved) = self
             .root
             .take()
             .unwrap_or_else(|| panic!("the address space is published once"))
-            .commit(arena);
+            .into_parts();
+        let value = self
+            .control
+            .take()
+            .unwrap_or_else(|| panic!("the draft owns its control"));
+        let charge = reserved.commit_part(control::BYTES, &mut arena.job);
+        value.lock().root = Some(Charged {
+            value: root,
+            charge: arena.commit_charge(reserved),
+        });
         let space = AddressSpace {
-            root: Some(root),
-            mappings: MappingTable::new(self.limits),
-            ended: false,
-            waiters: ThreadSet::EMPTY,
-            word_waiters: ThreadSet::EMPTY,
+            control: Charged { value, charge },
+            limits: self.limits,
         };
         arena.fill_reserved(slot, Object::AddressSpace(space))
     }
@@ -358,6 +450,8 @@ impl Unpublished {
 impl Drop for Unpublished {
     fn drop(&mut self) {
         if let Some(mut root) = self.root.take() {
+            drop(self.control.take());
+            with_objects(|arena, _| root.cancel_part_in(arena, control::BYTES));
             match reclaim_root(root.value, |arena, bytes| root.cancel_part_in(arena, bytes)) {
                 Ok(reclaimed) => root.finish(to_usize(reclaimed.refused) * FRAME_BYTES),
                 Err(error) => {
@@ -386,23 +480,36 @@ fn publish(mut space: Unpublished) -> Result<ObjectId, AxiomError> {
     })
 }
 
-fn space_mut(arena: &mut ObjectArena, id: ObjectId) -> Result<&mut AddressSpace, AxiomError> {
-    arena
-        .get_mut(id)
-        .map_err(arena_error)?
-        .as_address_space_mut()
+fn space_mut(arena: &ObjectArena, id: ObjectId) -> Result<LockGuard<'_, SpaceState>, AxiomError> {
+    arena.get(id).map_err(arena_error)?.as_address_space()
+}
+
+#[cfg(feature = "user-page-hooks")]
+pub(crate) fn change_user_page(
+    arena: &ObjectArena,
+    (id, virt): (ObjectId, u64),
+    change: crate::arch::paging::PageChange,
+) -> Option<()> {
+    let state = space_mut(arena, id).ok()?;
+    memory::change_user_page(
+        crate::arch::paging::UserAddress {
+            root: state.registered_root().root(),
+            virt,
+        },
+        change,
+    )
 }
 
 fn space_and_job(
     arena: &mut ObjectArena,
     id: ObjectId,
-) -> Result<(&mut AddressSpace, &mut Root), AxiomError> {
+) -> Result<(LockGuard<'_, SpaceState>, &mut Root), AxiomError> {
     let space = arena
         .objects
-        .get_mut(id)
+        .get(id)
         .map_err(arena_error)?
         .value
-        .as_address_space_mut()?;
+        .as_address_space()?;
     Ok((space, &mut arena.job))
 }
 
@@ -441,7 +548,7 @@ enum PrepareOutcome {
     Continue,
 }
 
-impl AddressSpace {
+impl SpaceState {
     fn prepare(
         &mut self,
         (job, span, page, plan): (&mut Root, Span, Option<UserPage>, &mut Option<TablePlan>),
@@ -525,11 +632,17 @@ fn install_pending_step(
     mut pending: PendingTables,
 ) -> Result<Option<PendingTables>, AxiomError> {
     with_objects(|arena, _| {
-        let (target, job) = match space_and_job(arena, space) {
-            Ok(pair) => pair,
+        let job = &mut arena.job;
+        let space = arena
+            .objects
+            .get(space)
+            .map_err(arena_error)
+            .and_then(|entry| entry.value.as_address_space());
+        let mut target = match space {
+            Ok(target) => target,
             Err(error) => {
                 memory::cancel_table_promise(pending.remaining);
-                pending.reservation.cancel_in(arena);
+                job.cancel(pending.reservation);
                 return Err(error);
             }
         };
@@ -549,10 +662,11 @@ fn install_pending_step(
                 .commit_part(to_usize(added) * FRAME_BYTES, job);
             root.charge.merge(committed);
         }
+        drop(target);
         if done {
             if pending.remaining != 0 {
                 memory::cancel_table_promise(pending.remaining);
-                pending.reservation.cancel_in(arena);
+                job.cancel(pending.reservation);
             } else {
                 pending.reservation.finish(0);
             }
@@ -583,7 +697,7 @@ pub(crate) fn prepare_test_tables(space: ObjectId, span: Span) -> Result<(), Axi
     let mut plan = None;
     let mut pending = loop {
         let prepared = with_objects(|arena, _| {
-            let (target, job) = space_and_job(arena, space)?;
+            let (mut target, job) = space_and_job(arena, space)?;
             target.prepare(
                 (job, span, UserPage::new(Permissions::READ), &mut plan),
                 |_, _, _, _| Ok(()),
@@ -602,7 +716,7 @@ pub(crate) fn prepare_test_tables(space: ObjectId, span: Span) -> Result<(), Axi
 }
 
 /// Finds `length` bytes for `target`, which need not be free yet.
-fn place(space: &AddressSpace, target: Target, length: u64) -> Result<Span, AxiomError> {
+fn place(space: &SpaceState, target: Target, length: u64) -> Result<Span, AxiomError> {
     match target {
         Target::Anywhere => space
             .mappings
@@ -657,9 +771,14 @@ pub(crate) fn begin_map_with_plan(
         Target::Anywhere => Placement::InFree,
         Target::At(_, placement) => placement,
     };
-    let place_in = space_mut(arena, space)?;
-    let span = place(place_in, target, length)?;
-    place_in.mappings.validate_map(span, placement)?;
+    let Object::AddressSpace(owner) = arena.get(space).map_err(arena_error)? else {
+        return Err(AxiomError::WrongKind.into());
+    };
+    let owner = owner.control();
+    let mut area = owner.lock();
+    area.check_live()?;
+    let span = place(&area, target, length)?;
+    area.mappings.validate_map(span, placement)?;
 
     arena.retain(mapping.object).map_err(arena_error)?;
     let page = UserPage::new(mapping.permissions);
@@ -667,15 +786,15 @@ pub(crate) fn begin_map_with_plan(
         span,
         usage: Usage::Mapped(mapping),
     };
-    let (target, job) = space_and_job(arena, space)?;
-    let prepared = target.prepare(
-        (job, span, page, plan),
+    let prepared = area.prepare(
+        (&mut arena.job, span, page, plan),
         |mappings, job, charge, provision| {
             mappings.begin_map_with((region, placement), |growth| {
                 grow_ranges((job, charge), growth, provision)
             })
         },
     );
+    drop(area);
     let tables = match prepared {
         Ok(PrepareOutcome::Ready(tables)) => tables,
         Ok(PrepareOutcome::Continue) => {
@@ -713,8 +832,8 @@ pub(crate) fn reserve(
     space: ObjectId,
     (target, length): (Target, u64),
 ) -> Result<Span, Refused> {
-    let (space, job) = space_and_job(arena, space)?;
-    let span = place(space, target, length)?;
+    let (mut space, job) = space_and_job(arena, space)?;
+    let span = place(&space, target, length)?;
     space.grow(job, |mappings, job, charge| {
         mappings.reserve_with(span, |growth| {
             grow_ranges((job, charge), growth, &mut memory::heap::provision_room)
@@ -734,15 +853,14 @@ pub(crate) fn begin_unmap(
     space: ObjectId,
     (span, afterward): (Span, Afterward),
 ) -> Result<Change, Refused> {
-    let (target, job) = space_and_job(arena, space)?;
+    let (mut target, job) = space_and_job(arena, space)?;
     let split = target.grow(job, |mappings, job, charge| {
-        mappings.check_unmap_with(span, |growth| {
+        mappings.begin_unmap_with(span, |growth| {
             grow_ranges((job, charge), growth, &mut memory::heap::provision_room)
         })
     })?;
+    drop(target);
     retain_split(arena, split);
-
-    space_mut(arena, space)?.mappings.begin_unmap(span)?;
     Ok(Change::new(
         arena,
         Change {
@@ -783,7 +901,7 @@ pub(crate) fn begin_protect_with_plan(
     (span, permissions, plan): (Span, Permissions, &mut Option<TablePlan>),
 ) -> Result<Option<Change>, Refused> {
     check_registers_in(arena, space, span)?;
-    let (target, job) = space_and_job(arena, space)?;
+    let (mut target, job) = space_and_job(arena, space)?;
     let split = target.mappings.validate_protect(span, permissions)?;
     let tables = match target.prepare(
         (job, span, UserPage::new(permissions), plan),
@@ -796,16 +914,22 @@ pub(crate) fn begin_protect_with_plan(
         PrepareOutcome::Ready(tables) => tables,
         PrepareOutcome::Continue => return Ok(None),
     };
+    drop(target);
     retain_split(arena, split);
 
-    let mappings = &space_mut(arena, space)?.mappings;
-    let old = || {
-        mappings
-            .changing_mappings(span)
-            .map(|(_, mapping)| mapping.permissions)
+    let (gives, takes) = {
+        let target = space_mut(arena, space)?;
+        let old = || {
+            target
+                .mappings
+                .changing_mappings(span)
+                .map(|(_, mapping)| mapping.permissions)
+        };
+        (
+            old().any(|old| !old.contains(permissions)),
+            old().any(|old| !permissions.contains(old)),
+        )
     };
-    let gives = old().any(|old| !old.contains(permissions));
-    let takes = old().any(|old| !permissions.contains(old));
     Ok(Some(Change::new(
         arena,
         Change {
@@ -962,7 +1086,7 @@ impl Change {
         ))]
         crate::tests::hooks::pause_mapping(crate::tests::hooks::MappingPause::BeforeFinish);
         with_objects(|arena, _| {
-            let space = space_mut(arena, self.space)?;
+            let mut space = space_mut(arena, self.space)?;
             match self.kind {
                 ChangeKind::Map { .. } => space.mappings.finish_map(self.span),
                 ChangeKind::Protect { permissions, .. } => {
@@ -971,8 +1095,10 @@ impl Change {
                 ChangeKind::Unmap(afterward) => space.mappings.finish_unmap(self.span, afterward),
             }
             space.wake();
+            let words = self.takes_reading() && !space.word_waiters().is_empty();
+            drop(space);
 
-            if self.takes_reading() {
+            if words {
                 word::end_in(arena, self.space, self.span);
             }
             Ok(())
@@ -985,7 +1111,9 @@ impl Change {
             self.tables = next;
             if self.tables.is_some() {
                 #[cfg(feature = "test-mem-negative")]
-                crate::tests::mem_negative::between_table_groups();
+                if let Some(tables) = &self.tables {
+                    crate::tests::mem_negative::between_table_groups(tables.remaining);
+                }
                 pause();
             }
         }
@@ -1075,7 +1203,7 @@ impl Change {
                 _ => None,
             };
             let part = if let Some(permissions) = taking {
-                let Some(group) = self.removal_group(space, permissions) else {
+                let Some(group) = self.removal_group(&space, permissions) else {
                     return Ok((self.span.end(), None));
                 };
                 group
@@ -1128,7 +1256,7 @@ impl Change {
     /// Finds the next contiguous group of pages that lose access. Pages
     /// with no old access, including reservations, have no entry. Pages
     /// whose access only grows are left for the give pass.
-    fn removal_group(&self, space: &AddressSpace, permissions: Permissions) -> Option<Span> {
+    fn removal_group(&self, space: &SpaceState, permissions: Permissions) -> Option<Span> {
         let remaining = Span::new(
             self.span.start() + self.done,
             self.span.length() - self.done,
@@ -1303,7 +1431,8 @@ pub(super) fn withdraw(
         },
     };
 
-    let root = space_mut(arena, space)?.registered_root();
+    let state = space_mut(arena, space)?;
+    let root = state.registered_root();
     let length = next_group(span.length() - done);
     if let Some(part) = Span::new(span.start() + done, length) {
         let changed = memory::unmap_space_range(SpaceRange { root, span: part })
@@ -1327,6 +1456,7 @@ pub(super) fn withdraw(
             range: UserRange { root, span },
         });
     }
+    drop(state);
     finish_withdrawal(arena, space, span)?;
     Ok(WithdrawalStep::Next(None))
 }
@@ -1338,7 +1468,7 @@ pub(super) fn finish_withdrawal(
     space: ObjectId,
     span: Span,
 ) -> Result<(), AxiomError> {
-    let place_in = match space_mut(arena, space) {
+    let mut place_in = match space_mut(arena, space) {
         Err(AxiomError::NotFound) => return Ok(()),
         other => other?,
     };
@@ -1346,6 +1476,7 @@ pub(super) fn finish_withdrawal(
     place_in.mappings.finish_unmap(span, Afterward::Reserved);
     // No thread waits for a word there, because a register is none (D12).
     place_in.wake();
+    drop(place_in);
     if let Some(object) = object {
         // An object with registers holds nothing, so there is no more to destroy.
         drop_reference(arena, object);

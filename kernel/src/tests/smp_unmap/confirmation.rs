@@ -689,7 +689,7 @@ pub(super) fn run() {
             arena
                 .get_mut(a.space.id)
                 .expect("target")
-                .as_address_space_mut()
+                .as_address_space()
                 .expect("a live address space")
                 .end();
         });

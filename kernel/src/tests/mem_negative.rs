@@ -1242,18 +1242,28 @@ pub(crate) fn between_plan_groups() {
     }
 }
 
-pub(crate) fn between_table_groups() {
+pub(crate) fn between_table_groups(remaining: u64) {
     TABLE_PAUSES.fetch_add(1, Relaxed);
     let raw = END_ON_TABLE.swap(0, AcqRel);
     if raw != 0 {
+        let private = || PrivateBacking {
+            pending_tables: remaining,
+            ..PrivateBacking::default()
+        };
+        let before = assert_recount(private());
         end_test_space(ObjectId::from_raw(raw));
+        assert_eq!(
+            assert_recount(private()),
+            before,
+            "a parked change keeps its backing"
+        );
     }
 }
 
 fn end_test_space(space: ObjectId) {
     objects::with_objects(|arena, _| {
         if let Ok(object) = arena.get_mut(space)
-            && let Ok(space) = object.as_address_space_mut()
+            && let Ok(mut space) = object.as_address_space()
         {
             space.end();
         }

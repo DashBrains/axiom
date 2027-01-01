@@ -568,10 +568,23 @@ impl<T: Copy> MappingTable<T> {
     ///
     /// As for [`check_unmap`](Self::check_unmap).
     pub fn begin_unmap(&mut self, span: Span) -> Result<(), Refusal> {
-        self.check_unmap(span)?;
+        self.begin_unmap_with(span, |growth| growth.allocate())
+            .map(drop)
+    }
 
+    /// Checks, provisions and marks an unmap, returning objects whose mappings split.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::check_unmap_with`].
+    pub fn begin_unmap_with(
+        &mut self,
+        span: Span,
+        grow: impl for<'a> FnOnce(Growth<'a, T>) -> Result<Grown<'a>, Refusal>,
+    ) -> Result<[Option<T>; 2], Refusal> {
+        let objects = self.check_unmap_with(span, grow)?;
         self.split_and_mark(span, Permissions::NONE);
-        Ok(())
+        Ok(objects)
     }
 
     /// Takes the object of one mapping in `span`, which is being unmapped and
