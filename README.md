@@ -161,7 +161,9 @@ handles at a time. `process_end` requests an end, and `process_exit_info`
 reads the reason after teardown. Run `tools/test-serial.sh delegate-end delegate-negative`
 to check the lifetime rules and create a child through the runtime. The
 `process-builder` library loads an ELF byte slice, installs grants, and starts
-the child. Run `tools/test-serial.sh delegate-spawn` to exercise it.
+the child. Run `tools/test-serial.sh delegate-spawn` to exercise it, and
+`tools/test-serial.sh delegate-smp` for four-CPU teardown and remote mapping
+confirmation.
 
 On x86-64, `device_ports` opens a checked I/O BAR for its running driver.
 A process with the serial input grant can hold the receiver through an interrupt
@@ -402,6 +404,7 @@ Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 | `delegate-end` | Process teardown, waits, the first exit reason, last close, and changes in other address spaces | 33 |
 | `delegate-negative` | Delegated process rights, validation order, process limit, fault names, and a runtime-built child | 33 |
 | `delegate-spawn` | A ring-3 loader starts an archive image with explicit grants, matches the register and record layout of `spawn`, and releases resources when the creator ends | 33 |
+| `delegate-smp` | Four CPUs: three threads of a delegated child write a shared counter across `exit`, a fault, and `process_end` while a hook keeps one thread from stopping (channel stays open until it stops, counter stays 0 through settlement); a ring-3 loader on another CPU unmaps and protects child pages while confirmation is held back (confirming the child root and keeping frames until answered, and returning `NotFound` when the child ends meanwhile). Counts return to baseline after each check | 33 |
 | `handles` | `duplicate` (subset, no escalation, needs `DUPLICATE`, unknown bits), `close` (then double close and write fail), and `yield` from ring 3; references back to baseline | 33 |
 | `sched` | A spinning program does not freeze the kernel (a kernel task keeps being polled, the ELF program runs beside it); two spinners are both charged ticks and both finish; a sleeper beside a spinner is switched in at most 3 times; `read` validation; programs that calculate with SSE and x87 finish; AVX, `xgetbv`, and `rdfsbase` → #UD contained; kills of runnable and blocked threads and every exit return counts to baseline | 33 |
 | `fpu-preempt` | Two boots, on the default CPU and on `-cpu max`, 10 checks each. Programs load a pattern into all x87 and XMM registers and both control registers, and compare it while the kernel switches each of them in 50 times: two programs side by side, and one beside the kernel thread, whose saved registers are checked as well; a program finds its registers unchanged after a `sleep` and after a `yield`, with another program run in between; a program in a used slot starts in the initial state; a pending x87 error ends only the program that caused it; segment selectors and bases do not reach the next program, also when one program is switched directly to another; AVX, `xgetbv`, and `rdfsbase` are contained; the control registers have their settings; counts at baseline | 33, then 33 |
