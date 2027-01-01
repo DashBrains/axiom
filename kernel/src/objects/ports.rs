@@ -1,15 +1,16 @@
-//! Port grants belong to a process and are changed under OBJECTS. A scheduler
-//! snapshot supplies the ranges for each CPU's return to user mode.
+//! Process port grants change under OBJECTS. The same hold publishes a copy to
+//! each of the process's scheduler slots.
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use abi::AxiomError;
 use object_arena::ObjectId;
 
 #[cfg(feature = "test-udev-negative")]
 use super::with_objects;
-use super::{OBJECT_CAPACITY, ObjectArena, arena_error};
+use super::{ObjectArena, arena_error};
 use crate::arch::{PortRange, PortRanges};
+use crate::devices::registry::MAX_FUNCTIONS;
 use crate::scheduler;
 
 pub(crate) type Ranges = [Option<Grant>; 8];
@@ -26,20 +27,13 @@ pub(crate) struct Grant {
 /// changes. Each CPU counts its enabled bitmap until it closes the offset.
 static ACTIVITY: AtomicUsize = AtomicUsize::new(0);
 const BITMAP: usize = 1 << 16;
-const _: () = assert!(OBJECT_CAPACITY * EMPTY.len() < BITMAP);
-/// The switch can skip renewal even while some other process has ports.
-/// The owner updates the hint under OBJECTS before a switch can see the list.
-static OWNERS: [AtomicBool; OBJECT_CAPACITY] = [const { AtomicBool::new(false) }; OBJECT_CAPACITY];
+// Each PCI function has at most one running assignment. Its driver cannot
+// hold more than one process's worth of ranges for that assignment.
+const _: () = assert!(MAX_FUNCTIONS * EMPTY.len() < BITMAP);
+const _: () = assert!(cpu_state::MAX_CPUS <= usize::MAX / BITMAP);
 
-fn owner_slot(process: ObjectId) -> &'static AtomicBool {
-    let Some(slot) = OWNERS.get(usize::from(process.index())) else {
-        panic!("a driver has an object slot");
-    };
-    slot
-}
-
-pub(crate) fn has_ports(raw: u32) -> bool {
-    raw != 0 && owner_slot(ObjectId::from_raw(raw)).load(Ordering::Acquire)
+pub(crate) fn ranges(grants: Ranges) -> PortRanges {
+    grants.map(|grant| grant.map(|grant| grant.range))
 }
 
 #[inline]
@@ -53,12 +47,6 @@ pub(crate) fn bitmap_opening() {
 
 pub(crate) fn bitmap_closed() {
     ACTIVITY.fetch_sub(BITMAP, Ordering::Release);
-}
-
-fn publish(driver: ObjectId, ranges: Ranges) {
-    let copy: PortRanges = ranges.map(|grant| grant.map(|grant| grant.range));
-    scheduler::set_ports(driver, copy);
-    owner_slot(driver).store(copy.iter().any(Option::is_some), Ordering::Release);
 }
 
 pub(super) fn open(
@@ -81,7 +69,7 @@ pub(super) fn open(
         .ok_or(AxiomError::OutOfMemory)?;
 
     *slot = Some(Grant { device, range });
-    publish(driver, *ranges);
+    scheduler::set_ports(driver, self::ranges(*ranges));
     ACTIVITY.fetch_add(1, Ordering::Release);
 
     Ok(())
@@ -89,10 +77,8 @@ pub(super) fn open(
 
 /// Removes a device's grants and publishes the remaining ranges. Returns
 /// whether the caller must confirm the change after releasing OBJECTS.
+/// The reaper stops running devices before releasing the driver process.
 pub(super) fn close(arena: &mut ObjectArena, (driver, device): (ObjectId, ObjectId)) -> bool {
-    if !has_ports(driver.to_raw()) {
-        return false;
-    }
     let Ok(process) = arena
         .get_mut(driver)
         .map_err(arena_error)
@@ -112,7 +98,7 @@ pub(super) fn close(arena: &mut ObjectArena, (driver, device): (ObjectId, Object
         return false;
     }
 
-    publish(driver, process.ports);
+    scheduler::set_ports(driver, ranges(process.ports));
     ACTIVITY.fetch_sub(closed, Ordering::Release);
     true
 }
@@ -140,7 +126,7 @@ pub(crate) fn fill_for_test(driver: ObjectId, device: ObjectId) {
             *slot = Some(Grant { device, range });
             added += 1;
         }
-        publish(driver, process.ports);
+        scheduler::set_ports(driver, ranges(process.ports));
         ACTIVITY.fetch_add(added, Ordering::Release);
     });
 }

@@ -2,10 +2,11 @@
 
 use crate::lists::{AtPort, ForeignAt, Links, OfProcess, append, remove};
 use crate::records::{
-    Foreign, Level, Mode, PortId, ProcessId, ProcessRecord, ProcessState, Records, Report, Stand,
-    ThreadId, ThreadState, port, port_mut, process, process_mut, stand, thread, thread_mut,
+    Foreign, Level, Mode, PortId, PortRecord, ProcessId, ProcessRecord, ProcessState, Records,
+    Report, Stand, ThreadId, ThreadState, port, port_mut, process, process_mut, stand, thread,
+    thread_mut,
 };
-use crate::tickets::place_of;
+use crate::tickets::{self, Children};
 
 /// The ports that a fault of one thread can reach.
 #[derive(Clone, Copy, Debug)]
@@ -104,7 +105,12 @@ pub enum Step {
 ///
 /// If the port has no record.
 pub fn is_open<R: Records>(records: &R, port_id: PortId) -> bool {
-    !port(records, port_id).closed && !records.receiver_has_ended(port_id)
+    open_port(records, port_id).is_some()
+}
+
+pub(crate) fn open_port<R: Records>(records: &R, port_id: PortId) -> Option<&PortRecord> {
+    let port = port(records, port_id);
+    (!port.closed && !records.receiver_has_ended(port_id)).then_some(port)
 }
 
 /// Whether a port is open and a report waits there.
@@ -183,8 +189,8 @@ pub fn stop<R: Records>(records: &mut R, id: ThreadId, way: Way<'_>) -> Stopped 
 /// If the thread does not stand at a port, its process is foreign, or a number has
 /// no record.
 pub fn move_outward<R: Records>(records: &mut R, id: ThreadId, way: Way<'_>) -> Stopped {
-    let from = stand(records, id);
-    let owner = thread(records, id).process;
+    let standing = standing(records, id);
+    let (owner, from, _) = standing;
     assert!(
         mode(records, owner) == Mode::Native,
         "{id:?} is foreign and has no way outward (ADR 0050)"
@@ -200,7 +206,7 @@ pub fn move_outward<R: Records>(records: &mut R, id: ThreadId, way: Way<'_>) -> 
 
     // It can be the port that the thread leaves, bound at two levels.
     let became_readable = !is_readable(records, found.port);
-    leave(records, id);
+    leave(records, id, standing);
     join(records, id, found);
 
     Stopped::Wait {
@@ -216,20 +222,16 @@ pub fn move_outward<R: Records>(records: &mut R, id: ThreadId, way: Way<'_>) -> 
 ///
 /// If a number of the kernel has no record.
 pub fn look<R: Records>(records: &R, port_id: PortId, ticket: u64) -> Look {
-    if !is_open(records, port_id) {
-        return Look::Void;
-    }
-    let Some(id) = records.thread_at(place_of::<R>(ticket)) else {
+    let Some(port) = open_port(records, port_id) else {
         return Look::Void;
     };
-    let record = thread(records, id);
+    let Some((id, record)) = tickets::find(records, port.ticket_root, ticket) else {
+        return Look::Void;
+    };
     let ThreadState::Standing(stand) = record.state else {
         return Look::Void;
     };
-    let Report::Delivered(valid) = stand.report else {
-        return Look::Void;
-    };
-    if valid.get() != ticket || stand.port != port_id {
+    if stand.port != port_id {
         return Look::Void;
     }
 
@@ -246,10 +248,13 @@ pub fn look<R: Records>(records: &R, port_id: PortId, ticket: u64) -> Look {
 ///
 /// If no report of the thread is delivered, or a number has no record.
 pub fn resume<R: Records>(records: &mut R, id: ThreadId) {
-    let requested = delivered(records, id).requested;
+    let standing = delivered(records, id);
+    let (_, stand, _) = standing;
 
-    leave(records, id);
-    thread_mut(records, id).state = ThreadState::Running { requested };
+    leave(records, id, standing);
+    thread_mut(records, id).state = ThreadState::Running {
+        requested: stand.requested,
+    };
 }
 
 /// Ends a foreign thread whose ticket was [`Look::Held`]. The kernel stops it.
@@ -262,14 +267,14 @@ pub fn resume<R: Records>(records: &mut R, id: ThreadId) {
 /// If no report of the thread is delivered, its process is native, or a number has
 /// no record.
 pub fn end_thread<R: Records>(records: &mut R, id: ThreadId) {
-    delivered(records, id);
-    let owner = thread(records, id).process;
+    let standing = delivered(records, id);
+    let (owner, _, _) = standing;
     assert!(
         mode(records, owner) == Mode::Foreign,
         "{id:?} is native and cannot be ended alone (ADR 0050)"
     );
 
-    leave(records, id);
+    leave(records, id, standing);
     thread_mut(records, id).state = ThreadState::Ended;
 }
 
@@ -398,9 +403,10 @@ pub fn create_foreign<R: Records>(records: &mut R, id: ProcessId, port_id: PortI
 ///
 /// If a number has no record.
 pub fn end_process<R: Records>(records: &mut R, id: ProcessId) {
-    while let Some(standing) = process(records, id).standing.first {
-        leave(records, standing);
-        thread_mut(records, standing).state = ThreadState::Ended;
+    while let Some(thread) = process(records, id).standing.first {
+        let standing = standing(records, thread);
+        leave(records, thread, standing);
+        thread_mut(records, thread).state = ThreadState::Ended;
     }
 
     if let ProcessState::Foreign(foreign) = process(records, id).state {
@@ -516,25 +522,32 @@ fn join<R: Records>(records: &mut R, id: ThreadId, found: Found) {
 
 /// Takes a thread off the lists of its port and its process. The caller gives it
 /// its next state.
-fn leave<R: Records>(records: &mut R, id: ThreadId) {
-    let stand = stand(records, id);
-    let owner = thread(records, id).process;
-
-    let at = port_mut(records, stand.port);
-    if at.first_waiting == Some(id) {
-        at.first_waiting = stand.at_port.next;
-    }
-
+fn leave<R: Records>(
+    records: &mut R,
+    id: ThreadId,
+    (owner, stand, children): (ProcessId, Stand, Children),
+) {
+    tickets::leave(records, id, (stand, children));
     remove(records, AtPort(stand.port), id);
     remove(records, OfProcess(owner), id);
 }
 
-fn delivered<R: Records>(records: &R, id: ThreadId) -> Stand {
-    let stand = stand(records, id);
+fn standing<R: Records>(records: &R, id: ThreadId) -> (ProcessId, Stand, Children) {
+    let record = thread(records, id);
+    let ThreadState::Standing(stand) = record.state else {
+        panic!("{id:?} does not stand at a port (ADR 0050)");
+    };
+
+    (record.process, stand, record.ticket_children)
+}
+
+fn delivered<R: Records>(records: &R, id: ThreadId) -> (ProcessId, Stand, Children) {
+    let standing = standing(records, id);
+    let (_, stand, _) = standing;
     assert!(
         stand.report != Report::Waiting,
         "{id:?} was answered before its report was delivered (ADR 0050)"
     );
 
-    stand
+    standing
 }

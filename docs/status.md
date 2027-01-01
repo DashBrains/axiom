@@ -1,5 +1,91 @@
 # Axiom status
 
+## M45 step 4. Live tickets and direct ports
+
+Complete. The fault-port library issues opaque 64-bit tickets from 1 through
+2^54 - 1. Each port indexes its delivered reports in a binary tree using
+two links reserved in each thread's fault record. The tree follows ticket
+bits from low to high and a lookup visits at most 55 nodes. A host test
+checks the live and withdrawn tickets in a 4,096-thread fixture after
+removing one third of its nodes. The arena still has 1,024 places.
+
+The scheduler holds one range copy and one atomic hint per user slot. Start
+copies the process's grants before the slot runs. A grant change updates
+every slot with the driver's full identity in the same object hold. Reaping
+clears both after the last CPU claim. The switch reads the incoming claimed
+slot's hint after publishing the root. Renewal reads the running claimed
+slot's ranges under the scheduler lock. Both check the full process identity,
+including its generation. Bitmap masking and CPU confirmation keep their
+existing order.
+
+Forwarding cost
+
+- Release QEMU 11.1.2 on Apple M2 Pro used one x86-64 vCPU, single-threaded
+  TCG and `-icount shift=0,sleep=off`. Fenced TSC probes measured from the
+  first to the hundredth `int 0x80` report in `tickets`, and from foreign
+  entry until report handling returned for the 12-byte write in
+  `linux-probe`. Three paired boots used the same firmware and fixtures.
+  The medians were 1,519,560 to 1,516,392 guest instructions for 99 round
+  trips (-0.21%) and 22,680 to 23,703 for the forwarded write (+4.51%, 75
+  samples per build). The measured boots exited 33. The probes were removed.
+- A paired build with the slot-based ports and original ticket code measured
+  1,514,412 and 23,674 under the same settings. In that default build the
+  port-only source variant accounts for 994 of the 1,023 additional write
+  instructions.
+- Replaying the 12-byte write at the original revisions reproduced
+  22,680 to 23,703 instructions (+4.51%). Setting
+  `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1` changed the comparison to 19,694
+  to 19,813 (+0.60%). With the updated main and the review fixes, the
+  default build measured 22,736 to 21,640 (-4.82%) and the one-unit build
+  measured 18,875 to 19,021 (+0.77%). Each replay used 25 writes per build.
+  Tracing the original builds showed three scheduler switches in each
+  measured write. With default units, the branch made 60 out-of-line lock
+  calls. In `clear_wake`, the baseline inlined the same lock acquisition.
+  With one unit, ticket lookup and withdrawal accounted for 114 of the
+  119 additional instructions. These are guest instruction counts under TCG.
+  With the review fixes and one unit, the trace attributed 100 additional
+  instructions to ticket search and 35 to the reaper, out of 146 total.
+
+Changed files
+
+- `kernel/fault-port/src/` owns the index, its lifecycle and host model.
+  `kernel/src/objects/fault_port.rs` uses full thread identities.
+- `kernel/src/objects/ports.rs`, `kernel/src/process/mod.rs`, and
+  `kernel/src/scheduler/{mod,switch}.rs` publish, initialize, read and clear
+  the range copies and hints. The port storage uses the existing scheduler
+  lock and the 32 user slots. There are no new dependencies.
+- The ticket, stop, and device tests and `tools/test-serial.sh` cover place
+  reuse, stale hints and CPU confirmation. ADRs 0050, 0060 and 0062 record
+  the decisions. ADRs 0050 and 0064 give the 264-byte limit for the saved
+  fault record. ADR 0050 records the inter-delivery counts exposed by the
+  global ticket sequence.
+- The review fixes restore the driver-lifetime assertion in
+  `kernel/src/objects/ports.rs` and check that the grant count fits below
+  the CPU bitmap count. The fault-port tests check each live-ticket tree
+  after every model step and exercise all unlink shapes and depth 54.
+
+Verification
+
+- `cargo test -p fault-port` passed 55 tests. Accepting an adjacent ticket
+  failed the reuse test. Reducing the final ticket by one failed exhaustion.
+  Matching a stale hint by arena place failed `udev-negative` on CPU 1 with
+  guest exit 35. Renewal still found an empty range copy in that mutation.
+  The three deliberate changes were reverted.
+- `AXIOM_NET_PORT=50381 /bin/bash tools/test-serial.sh tickets tickets-negative tickets-stop tickets-stop-smp linux-stop linux-probe exceptions udev-negative udev-stop smp limits`
+  passed all 11 cases in debug and with `--release`. Each profile ran
+  21 boots, and every case ended with guest exit 33.
+- `/bin/bash tools/ci.sh checks` passed. Builds used
+  `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`.
+- After the review fixes, `cargo test -p fault-port` passed all 62 tests.
+  `AXIOM_NET_PORT=50381 AXIOM_CPUS=1 /bin/bash tools/test-serial.sh tickets tickets-negative tickets-stop tickets-stop-smp udev-negative udev-stop linux-probe`
+  passed seven debug cases across eight boots.
+  `AXIOM_NET_PORT=50381 AXIOM_CPUS=1 /bin/bash tools/test-serial.sh --release linux-probe`
+  passed one release boot. Every boot exited 33. The harness kept its
+  two- and four-CPU device cases and four-CPU ticket stop case.
+  `/bin/bash tools/ci.sh checks` passed again.
+
+Verification covers macOS host checks and x86-64 QEMU. Arena growth is unstarted.
+
 ## M45 step 3. Memory accounting
 
 Complete. The x86-64 root job observes memory-object frames and their

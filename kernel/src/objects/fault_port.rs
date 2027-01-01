@@ -20,8 +20,7 @@ use object_arena::ObjectId;
 
 use super::wait::{self, CallError, Event, NEVER, Pause};
 use super::{
-    OBJECT_CAPACITY, Object, ObjectArena, ProcessState, Released, Thread, ThreadLife, conditions,
-    release_object,
+    Object, ObjectArena, ProcessState, Released, Thread, ThreadLife, conditions, release_object,
 };
 use crate::arch::user::UserFault;
 use crate::memory::heap;
@@ -69,7 +68,7 @@ impl Port {
 }
 
 /// What caused a thread to stop at a fault port. Shares storage with `UserFault`
-/// so [`Saved`] stays within its 256-byte budget.
+/// so [`Saved`] stays within its 264-byte budget.
 #[derive(Clone, Copy)]
 enum StopEvent {
     None,
@@ -88,7 +87,7 @@ pub(crate) struct Saved {
     satisfies_request: bool,
 }
 
-const _: () = assert!(size_of::<Saved>() <= 256);
+const _: () = assert!(size_of::<Saved>() <= 264);
 
 impl Saved {
     #[inline(never)]
@@ -204,8 +203,6 @@ fn saved_mut(arena: &mut ObjectArena, id: ThreadId) -> &mut Saved {
 }
 
 impl Records for ObjectArena {
-    const PLACE_BITS: u32 = 10;
-
     fn thread(&self, id: ThreadId) -> Option<&ThreadRecord> {
         let thread = process::thread_ref(self, thread_object(id)).ok()?;
         state(thread)?.record.as_ref()
@@ -235,20 +232,7 @@ impl Records for ObjectArena {
     fn receiver_has_ended(&self, id: PortId) -> bool {
         port(self, object(id.get())).is_none_or(|port| !process_is_live(self, port.receiver))
     }
-
-    fn place(id: ThreadId) -> u32 {
-        u32::from(thread_object(id).index())
-    }
-
-    fn thread_at(&self, index: u32) -> Option<ThreadId> {
-        let object = self.id_at(u16::try_from(index).ok()?)?;
-        let id = thread_id(object);
-        self.thread(id)?;
-        Some(id)
-    }
 }
-
-const _: () = assert!(1 << ObjectArena::PLACE_BITS == OBJECT_CAPACITY);
 
 fn process_is_live(arena: &ObjectArena, id: ObjectId) -> bool {
     process::process_ref(arena, id)
