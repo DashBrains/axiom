@@ -263,19 +263,29 @@ pub(super) fn thread_slot(service: crate::process::services::Service) -> usize {
 pub(super) fn await_asleep(service: crate::process::services::Service) {
     use crate::scheduler::{Block, ThreadState};
 
+    let slot = thread_slot(service);
+    let is_asleep = || {
+        matches!(
+            crate::scheduler::state(slot),
+            ThreadState::Blocked(Block::Set { .. })
+        )
+    };
     // A woken thread still counts as blocked until its next turn. A yield of the
     // kernel thread gives each thread that is ready one.
     crate::scheduler::kernel_yield();
-    let slot = thread_slot(service);
+
     let deadline = crate::scheduler::clock::ticks() + 500;
-    while !matches!(
-        crate::scheduler::state(slot),
-        ThreadState::Blocked(Block::Set { .. })
-    ) {
-        assert!(
-            crate::scheduler::clock::ticks() < deadline,
-            "the service never sleeps"
-        );
+    loop {
+        // A yield can return at each tick, when a service with a timer is at work on
+        // another CPU. So look through a whole tick.
+        let tick = crate::scheduler::clock::ticks();
+        while crate::scheduler::clock::ticks() == tick {
+            if is_asleep() {
+                return;
+            }
+            core::hint::spin_loop();
+        }
+        assert!(tick < deadline, "the service never sleeps");
         crate::scheduler::kernel_yield();
     }
 }

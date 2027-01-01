@@ -26,6 +26,7 @@ const CONTINUE: usize = 3;
 
 static SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
 static GATE: AtomicUsize = AtomicUsize::new(0);
+static PEER_SENT: AtomicBool = AtomicBool::new(false);
 static PEER_WOKEN: AtomicBool = AtomicBool::new(false);
 static PEER_HALTING: AtomicBool = AtomicBool::new(false);
 static END_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -58,7 +59,7 @@ pub(super) fn after_halt() {
     if index != CpuIndex::BOOT {
         if index.get() == 3
             && GATE.load(Ordering::Acquire) == SAVED
-            && !scheduler::idle_mask().contains(index)
+            && PEER_SENT.load(Ordering::Acquire)
         {
             PEER_WOKEN.store(true, Ordering::Release);
         }
@@ -67,6 +68,9 @@ pub(super) fn after_halt() {
 }
 
 pub(super) fn nudged(cpu: CpuIndex) {
+    if cpu.get() == 3 && GATE.load(Ordering::Acquire) == SAVED {
+        PEER_SENT.store(true, Ordering::Release);
+    }
     if HOLD_IDLE.load(Ordering::Acquire) {
         SENT.fetch_or(1 << cpu.get(), Ordering::Release);
     }
@@ -239,7 +243,7 @@ fn wake_three(checks: &mut Checks) {
             Ok(0)
         );
         assert_eq!(SENT.load(Ordering::Acquire), all);
-        assert!((1..=3).all(|index| !scheduler::idle_mask().contains(cpu(index))));
+        assert!((1..=3).all(|index| scheduler::idle_mask().contains(cpu(index))));
         HOLD_IDLE.store(false, Ordering::Release);
         for peer in [&mut a, &mut b, &mut c] {
             spin_until(|| peer.is_done());

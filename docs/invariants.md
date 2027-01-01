@@ -1434,6 +1434,10 @@ rules.
     the thread goes on without a switch if one is true. So an event between the check and
     the park is kept. The scheduler looks at them again in the last step of the switch, and
     whenever it chooses a thread.
+  - In tests with CPU placement, readiness for a placed thread nudges its assigned
+    CPU only when that CPU is idle. The wake leaves the idle bit set because the
+    work is for that CPU. The last step of a switch applies the same rule to a
+    thread made runnable while the old CPU still held its claim.
   - The cleanup park for the disk turn ends when this thread becomes its owner.
     Other wakes and marks leave it parked. The kernel thread can wait for the
     disk turn, running user threads and checking the owner without taking `OBJECTS`.

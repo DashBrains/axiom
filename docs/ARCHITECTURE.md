@@ -647,6 +647,8 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   `kernel/src/`.
 - `tests/kernel/` owns the programs that only test cases pack. `disk-driver/` and
   `disk-client/` speak the private protocol in `disk-protocol/`, which has host tests.
+  `performance/` owns the ring-3 performance probe and the stamp, payload and
+  sample code shared with the freestanding Linux performance probe.
 - `tests/compatibility/linux/` owns the Linux reference runner, fixture recipes,
   BusyBox pins, frame comparator, and original probes. The recipes and
   frames provide the Linux reference for the Axiom applet and probe cases.
