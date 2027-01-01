@@ -2113,8 +2113,8 @@ check_case() {
             ;;
         tickets-negative)
             expect_status "$status_success"
-            expect_lines '^tickets-negative: .* ok$' 12
-            expect_lines '^test tickets-negative: 12 checks passed$' 1
+            expect_lines '^tickets-negative: .* ok$' 13
+            expect_lines '^test tickets-negative: 13 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         user-copy)
@@ -2604,8 +2604,8 @@ check_case() {
             ;;
         udev-negative)
             expect_status "$status_success"
-            expect_lines '^udev-negative: .* ok$' 350
-            expect_lines '^test udev-negative: 350 checks passed$' 1
+            expect_lines '^udev-negative: .* ok$' 351
+            expect_lines '^test udev-negative: 351 checks passed$' 1
             # A refused call does not log an assignment.
             expect_lines '^devices: PCI .* is assigned and trusted$' 74
             ;;

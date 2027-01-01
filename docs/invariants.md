@@ -321,7 +321,7 @@ cited below.
   ring 3, and by kernel code otherwise. It does so after it has acknowledged the
   interrupt, when the handler is over and its CPU is in thread context. Port
   confirmation takes no lock. A pending bitmap renewal on return to ring 3
-  reads the scheduler copy before the last mark check. In a debug build every
+  reads the claimed slot's range copy before the last mark check. In a debug build every
   interrupt handler that returns, and that of a breakpoint of the kernel, tells the
   checker (A6) from its start until then. An invalid acquire panics with the
   lock's name and the name of any lock held on that CPU. Checked by the `smp-lock` case, which enters each of them but
@@ -1014,8 +1014,9 @@ and `handles` QEMU cases check these rules.
   record and its handle table of 3 KiB (empty for foreign processes) lie on the kernel heap. Whoever drops the last
   reference frees them under the lock (A6). That is the reaper after its last step, or
   the last handle if it closes later. The thread object owns a heap record as well.
-  A separate 248-byte fault record goes back with the kernel stack slot, even
-  when a handle keeps the thread object alive.
+  A separate fault record of at most 264 bytes includes the live-ticket links.
+  It goes back with the kernel stack slot, even when a handle keeps the thread
+  object alive.
 
   A file call holds its own reference to the object it works on and releases
   it outside the lock. If the handle was closed meanwhile, that release
@@ -1417,8 +1418,11 @@ rules.
     hold registers the thread at each object that can end the wait. Every way out
     removes the registrations.
   - A fault wait registers at the stopped thread in the same hold that joins
-    the port. A valid resume removes the ticket and wakes that thread. A pass
-    or unbind can move the report while the thread stays asleep.
+    the port. Delivery links the report into that port's ticket tree without
+    allocating. The tree uses full thread identities and takes at most 55 node
+    visits per lookup. Resume, pass, unbind, and end remove the ticket before
+    moving or freeing the record. A valid resume wakes the thread. A pass or
+    unbind can move the report while the thread stays asleep.
   - A stop request wakes a foreign thread waiting for its page fault's mapping change.
     The handler checks for the request in the hold that can register or renew the wait.
     It returns to make the requested report before retrying the faulting instruction.
@@ -2326,10 +2330,15 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
   - `device_ports` opens one safe I/O BAR for a running driver. It copies no
     authority into another process or handle. It requires enabled I/O decoding and
     rejects a range if a firmware block or another function can use any part of it.
-    Each process has at most eight ranges. The process and its scheduler copy
-    change in the same object hold. A CPU answers by closing its TSS bitmap and
-    marking it for renewal. The return to user mode closes all formerly loaded
-    ranges and installs the current copy, including the grants of other devices.
+    Each process has at most eight ranges. A grant change updates the range
+    copies and hints in all scheduler slots with the driver's full identity,
+    in the same object hold. Start initializes both before a slot can run.
+    The reaper clears both after the last claim is released. The switch
+    reads the incoming claimed slot's hint. The return to user mode reads the
+    running claimed slot's ranges under the scheduler lock. Both readers
+    check the full process identity. A CPU answers by closing its TSS bitmap
+    and marking it for renewal. The return to user mode replaces the old
+    ranges with the running slot's copy, including grants of other devices.
     `device_ports`, `device_stop`, and reset wait for the required confirmation
     outside the object and PCI holds.
 - **D13. An interrupt of a device belongs to its driver, and no message is lost between a check

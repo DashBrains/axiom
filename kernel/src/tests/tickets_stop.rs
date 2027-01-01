@@ -300,7 +300,15 @@ impl Child {
         (report, Registers::decode(&registers))
     }
 
-    fn answer(&mut self, report: FaultReport, (action, registers): (u32, Option<Registers>)) {
+    fn answer(&mut self, report: FaultReport, action: (u32, Option<Registers>)) {
+        assert_eq!(self.try_answer(report, action), Ok(0));
+    }
+
+    fn try_answer(
+        &mut self,
+        report: FaultReport,
+        (action, registers): (u32, Option<Registers>),
+    ) -> Result<u64, AxiomError> {
         let mut answer = FaultAnswer {
             ticket: report.ticket,
             action,
@@ -313,11 +321,8 @@ impl Child {
         }
 
         self.server.write(PATH_A, &answer.encode());
-        assert_eq!(
-            self.server
-                .call(syscall::FAULT_ANSWER, [raw(self.port), PATH_A, 0, 0, 0]),
-            Ok(0)
-        );
+        self.server
+            .call(syscall::FAULT_ANSWER, [raw(self.port), PATH_A, 0, 0, 0])
     }
 
     fn stop_args(&self) -> [u64; 5] {
@@ -557,6 +562,10 @@ fn standing() {
         fixture.answer(old, (RESUME, Some(registers())));
         let stopped = fixture.stop_report(registers());
         assert_ne!(stopped.ticket, old.ticket);
+        assert_eq!(
+            fixture.try_answer(old, (END_THREAD, None)),
+            Err(AxiomError::NotFound)
+        );
         assert_eq!(RETURNS.load(Ordering::Acquire), 0);
         fixture.end_at(stopped);
     }

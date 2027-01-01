@@ -14,8 +14,7 @@ mod orders;
 mod random;
 mod table;
 
-/// Bits of a place in the numbers and tickets of the tests, as in the kernel, which
-/// has 1,024 objects.
+/// The model uses reusable object places to exercise generation changes.
 const PLACE_BITS: u32 = 10;
 
 #[derive(Default)]
@@ -31,14 +30,19 @@ struct World {
 }
 
 impl World {
+    fn occupies(&self, place: u32) -> bool {
+        let mask = (1 << PLACE_BITS) - 1;
+        self.threads
+            .keys()
+            .any(|thread| thread.get().get() & mask == place)
+    }
+
     fn count(&self) {
         self.lookups.set(self.lookups.get() + 1);
     }
 }
 
 impl Records for World {
-    const PLACE_BITS: u32 = PLACE_BITS;
-
     fn thread(&self, thread: ThreadId) -> Option<&ThreadRecord> {
         self.count();
         self.threads.get(&thread)
@@ -75,18 +79,6 @@ impl Records for World {
             let process = self.processes.get(process);
             process.is_none_or(|process| process.mode().is_none())
         })
-    }
-
-    fn place(thread: ThreadId) -> u32 {
-        thread.get().get() & ((1 << PLACE_BITS) - 1)
-    }
-
-    fn thread_at(&self, place: u32) -> Option<ThreadId> {
-        self.count();
-        self.threads
-            .keys()
-            .copied()
-            .find(|&thread| Self::place(thread) == place)
     }
 }
 

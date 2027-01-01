@@ -67,6 +67,66 @@ admission. The recount runs at quiescent or explicitly staged checkpoints.
 The instruction results cover emulated dispatch in QEMU TCG with
 `-icount shift=0,sleep=off`. Hosted CI has not run this revision.
 
+## M45 step 4. Live tickets and direct ports
+
+Complete. The fault-port library issues opaque 64-bit tickets from 1 through
+2^54 - 1. Each port indexes its delivered reports in a binary tree using
+two links reserved in each thread's fault record. The tree follows ticket
+bits from low to high and a lookup visits at most 55 nodes. A host test
+checks the live and withdrawn tickets in a 4,096-thread fixture after
+removing one third of its nodes. The arena still has 1,024 places.
+
+The scheduler holds one range copy and one atomic hint per user slot. Start
+copies the process's grants before the slot runs. A grant change updates
+every slot with the driver's full identity in the same object hold. Reaping
+clears both after the last CPU claim. The switch reads the incoming claimed
+slot's hint after publishing the root. Renewal reads the running claimed
+slot's ranges under the scheduler lock. Both check the full process identity,
+including its generation. Bitmap masking and CPU confirmation keep their
+existing order.
+
+Forwarding cost
+
+- Release QEMU 11.1.2 on Apple M2 Pro used one x86-64 vCPU, single-threaded
+  TCG and `-icount shift=0,sleep=off`. Fenced TSC probes measured from the
+  first to the hundredth `int 0x80` report in `tickets`, and from foreign
+  entry until report handling returned for the 12-byte write in
+  `linux-probe`. Three paired boots used the same firmware and fixtures.
+  The medians were 1,519,560 to 1,516,392 guest instructions for 99 round
+  trips (-0.21%) and 22,680 to 23,703 for the forwarded write (+4.51%, 75
+  samples per build). The measured boots exited 33. The probes were removed.
+- A paired build with the slot-based ports and original ticket code measured
+  1,514,412 and 23,674 under the same settings. The port change accounts for
+  994 of the 1,023 additional instructions in the Linux write. The source of
+  those instructions within the port change remains unresolved.
+
+Changed files
+
+- `kernel/fault-port/src/` owns the index, its lifecycle and host model.
+  `kernel/src/objects/fault_port.rs` uses full thread identities.
+- `kernel/src/objects/ports.rs`, `kernel/src/process/mod.rs`, and
+  `kernel/src/scheduler/{mod,switch}.rs` publish, initialize, read and clear
+  the range copies and hints. The port storage uses the existing scheduler
+  lock and the 32 user slots. There are no new dependencies.
+- The ticket, stop, and device tests and `tools/test-serial.sh` cover place
+  reuse, stale hints and CPU confirmation. ADRs 0050, 0060 and 0062 record
+  the decisions.
+
+Verification
+
+- `cargo test -p fault-port` passed 55 tests. Accepting an adjacent ticket
+  failed the reuse test. Reducing the final ticket by one failed exhaustion.
+  Matching a stale hint by arena place failed `udev-negative` on CPU 1 with
+  guest exit 35. Renewal still found an empty range copy in that mutation.
+  The three deliberate changes were reverted.
+- `AXIOM_NET_PORT=50381 /bin/bash tools/test-serial.sh tickets tickets-negative tickets-stop tickets-stop-smp linux-stop linux-probe exceptions udev-negative udev-stop smp limits`
+  passed all 11 cases in debug and with `--release`. Each profile ran
+  21 boots, and every case ended with guest exit 33.
+- `/bin/bash tools/ci.sh checks` passed. Builds used
+  `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`.
+
+Verification covers macOS host checks and x86-64 QEMU. Arena growth is unstarted.
+
 ## M39 several CPUs, step 7
 
 In progress. The SMP cases run under KVM on GitHub's hosted runners. The

@@ -425,7 +425,6 @@ fn a_ticket_works_once_and_only_at_its_port() {
     assert_eq!(look(&kernel.world, other, ticket), Look::Void);
     for wrong in [
         0,
-        1,
         ticket - 1,
         ticket + 1,
         ticket + (1 << PLACE_BITS),
@@ -512,7 +511,8 @@ fn a_ticket_does_not_find_a_new_thread_in_the_same_place() {
 
     kernel.last_number = thread.get().get() + (1 << PLACE_BITS) - 1;
     let successor = kernel.running(process);
-    assert_eq!(World::place(successor), World::place(thread));
+    let mask = (1 << PLACE_BITS) - 1;
+    assert_eq!(successor.get().get() & mask, thread.get().get() & mask);
     kernel.stop(successor);
     let new = kernel.deliver(port, successor);
 
@@ -527,7 +527,8 @@ fn after_the_last_ticket_the_report_stays() {
         port,
         thread,
     } = served();
-    kernel.tickets = Tickets::starting_at((u64::MAX >> PLACE_BITS) - 1);
+    let last_promised = (1 << 54) - 1;
+    kernel.tickets = Tickets::starting_at(last_promised - 1);
     let process = kernel.world.threads[&thread].process();
     let (second, third) = (kernel.running(process), kernel.running(process));
     for thread in [thread, second, third] {
@@ -536,8 +537,7 @@ fn after_the_last_ticket_the_report_stays() {
 
     let first = kernel.deliver(port, thread);
     let last = kernel.deliver(port, second);
-    assert!(first < last);
-    assert_eq!(last >> PLACE_BITS, u64::MAX >> PLACE_BITS);
+    assert_eq!((first, last), (last_promised - 1, last_promised));
 
     for _ in 0..3 {
         assert_eq!(kernel.receive(port), Delivery::NoTicket);
@@ -656,22 +656,20 @@ fn every_bit_of_a_ticket_counts() {
 }
 
 #[test]
-fn the_highest_place_has_a_ticket_of_its_own() {
+fn threads_with_wide_ids_have_tickets_of_their_own() {
     let mut kernel = Kernel::new();
     let port = kernel.port();
     let process = kernel.foreign(port);
     let mut last = 0;
 
-    // 256 is the first place that does not fit into 8 bits.
-    for place in [255, 256, (1 << PLACE_BITS) - 1] {
+    for place in [255, 256, 1 << PLACE_BITS, u32::MAX] {
         kernel.last_number = place - 1;
         let thread = kernel.running(process);
         kernel.stop(thread);
         let ticket = kernel.deliver(port, thread);
 
-        assert_eq!(ticket & ((1 << PLACE_BITS) - 1), u64::from(place));
-        assert_eq!(ticket >> PLACE_BITS, last + 1);
-        last = ticket >> PLACE_BITS;
+        assert_eq!(ticket, last + 1);
+        last = ticket;
         let held = Look::Held {
             thread,
             mode: Mode::Foreign,
@@ -785,11 +783,18 @@ fn lookups_behind(ahead: usize) -> Vec<(&'static str, usize)> {
 }
 
 #[test]
-fn the_threads_of_other_processes_cost_nothing() {
+fn the_threads_of_other_processes_add_only_ticket_tree_steps() {
     let alone = lookups_behind(0);
+    let busy = lookups_behind(100);
 
-    assert_eq!(alone, lookups_behind(100));
-    assert!(alone.iter().all(|&(_, lookups)| lookups > 0));
+    for ((name, baseline), (same, count)) in alone.into_iter().zip(busy) {
+        assert_eq!(name, same);
+        assert!(baseline > 0);
+        match name {
+            "receive" | "look" | "resume" => assert!(count <= baseline + 8, "{name}"),
+            _ => assert_eq!(baseline, count, "{name}"),
+        }
+    }
 }
 
 #[test]
@@ -1137,57 +1142,51 @@ fn a_closed_port_takes_no_foreign_process() {
 }
 
 #[test]
-#[should_panic(expected = "(ADR 0050)")]
-fn a_place_that_does_not_fit_into_a_ticket_is_no_ticket() {
-    struct Narrow(World);
+fn lookup_uses_a_short_path_with_thousands_of_live_tickets() {
+    let mut kernel = Kernel::new();
+    let port = kernel.port();
+    let owner = kernel.foreign(port);
+    let threads: Vec<_> = (0..4096)
+        .map(|_| {
+            let thread = kernel.running(owner);
+            kernel.stop(thread);
+            (thread, kernel.deliver(port, thread))
+        })
+        .collect();
 
-    impl Records for Narrow {
-        const PLACE_BITS: u32 = 1;
-
-        fn thread(&self, thread: ThreadId) -> Option<&ThreadRecord> {
-            self.0.thread(thread)
-        }
-        fn thread_mut(&mut self, thread: ThreadId) -> Option<&mut ThreadRecord> {
-            self.0.thread_mut(thread)
-        }
-        fn process(&self, process: ProcessId) -> Option<&ProcessRecord> {
-            self.0.process(process)
-        }
-        fn process_mut(&mut self, process: ProcessId) -> Option<&mut ProcessRecord> {
-            self.0.process_mut(process)
-        }
-        fn port(&self, port: PortId) -> Option<&PortRecord> {
-            self.0.port(port)
-        }
-        fn port_mut(&mut self, port: PortId) -> Option<&mut PortRecord> {
-            self.0.port_mut(port)
-        }
-        fn receiver_has_ended(&self, port: PortId) -> bool {
-            self.0.receiver_has_ended(port)
-        }
-        fn place(thread: ThreadId) -> u32 {
-            World::place(thread)
-        }
-        fn thread_at(&self, place: u32) -> Option<ThreadId> {
-            self.0.thread_at(place)
-        }
+    // Remove the root and other internal nodes with both subtrees live.
+    for &(thread, ticket) in threads.iter().step_by(3) {
+        assert_eq!(
+            kernel.answer((port, ticket), Action::Resume),
+            Answered::Runs
+        );
+        kernel.world.threads.remove(&thread);
     }
 
-    let Served {
-        mut kernel,
-        port,
-        thread,
-    } = served();
-    kernel.stop(thread);
-
-    Tickets::new().receive(&mut Narrow(kernel.world), port);
+    for (index, &(thread, ticket)) in threads.iter().enumerate() {
+        kernel.world.lookups.set(0);
+        let found = look(&kernel.world, port, ticket);
+        let expected = if index.is_multiple_of(3) {
+            Look::Void
+        } else {
+            Look::Held {
+                thread,
+                mode: Mode::Foreign,
+            }
+        };
+        assert_eq!(found, expected);
+        assert!(
+            kernel.world.lookups.get() <= 18,
+            "too many record visits for {ticket}"
+        );
+    }
 }
 
 /// The kernel puts these into its own records, which are allocated with the
 /// thread, the process, and the port.
 #[test]
 fn the_records_stay_small() {
-    assert!(size_of::<ThreadRecord>() <= 40);
+    assert!(size_of::<ThreadRecord>() <= 48);
     assert!(size_of::<ProcessRecord>() <= 24);
-    assert!(size_of::<PortRecord>() <= 24);
+    assert!(size_of::<PortRecord>() <= 28);
 }
