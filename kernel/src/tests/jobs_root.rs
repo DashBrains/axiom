@@ -18,7 +18,9 @@ use crate::arch::testing::programs::Program;
 use crate::ipc::{self, DetachedQueue, Limits, NativeMessage, Payload, Transfer};
 use crate::memory;
 use crate::objects::address_space::{self, NewMapping, Target, Unpublished};
-use crate::objects::jobs::{PrivateBacking, assert_recount};
+use crate::objects::jobs::{
+    Charged, IpcCharge, IpcPayer, IpcUsage, PrivateBacking, assert_recount,
+};
 use crate::objects::{Object, close_kernel_handle, drop_reference, with_objects};
 use crate::process::{self, usermode::UserContext};
 
@@ -29,11 +31,20 @@ static WATCH_NATIVE_CHAIN: AtomicUsize = AtomicUsize::new(0);
 static OLDER_REFERENCE: AtomicU32 = AtomicU32::new(0);
 
 /// Counts the actual queue allocations at the fixture's release checkpoints.
+pub(crate) fn before_queue_link(queue: &DetachedQueue, pending: Option<&DetachedQueue>) {
+    if WATCH_QUEUES.load(Ordering::Relaxed) {
+        assert_recount(PrivateBacking {
+            detached_queues: [Some(queue), pending],
+            ..PrivateBacking::default()
+        });
+    }
+}
+
 pub(crate) fn before_queue_release(queue: &DetachedQueue) {
     if WATCH_QUEUES.load(Ordering::Relaxed) {
-        let detached_queue_bytes = queue.chain_backing_bytes();
+        let (detached_queue_bytes, _) = queue.chain_backing();
         assert_recount(PrivateBacking {
-            detached_queue_bytes,
+            detached_queues: [Some(queue), None],
             ..PrivateBacking::default()
         });
         MAX_QUEUE_BYTES.fetch_max(detached_queue_bytes, Ordering::Relaxed);
@@ -75,6 +86,7 @@ pub(super) fn run() {
     let mut checks = Checks::new("jobs-root");
 
     detached_queues(&mut checks, baseline);
+    charge_outlives_backing(&mut checks);
     detached_native_queues(&mut checks, baseline);
     let mut process = UserContext::new().expect("process with a thread");
     let thread = process::thread_handle(process.handle()).expect("thread handle");
@@ -233,18 +245,39 @@ fn detached_queues(checks: &mut Checks, baseline: Totals) {
         );
 }
 
-fn message(payload: usize, transfer: Option<Transfer>) -> NativeMessage {
+fn message(payload: Payload, transfer: Option<Transfer>) -> NativeMessage {
     let mut transfers = [Transfer::default(); MESSAGE_HANDLES];
     if let Some(transfer) = transfer {
         let [first, ..] = &mut transfers;
         *first = transfer;
     }
     NativeMessage {
-        payload: Payload::allocate(payload).expect("message payload"),
+        payload,
         transfers,
         count: usize::from(transfer.is_some()),
         sender_label: 0,
     }
+}
+
+/// The owner of a message buffer relies on this order.
+fn charge_outlives_backing(checks: &mut Checks) {
+    struct Backing<'a>(&'a AtomicUsize);
+
+    impl Drop for Backing<'_> {
+        fn drop(&mut self) {
+            self.0.store(ipc::payload_bytes(), Ordering::Relaxed);
+        }
+    }
+
+    let seen = AtomicUsize::new(0);
+    let [charge] = IpcCharge::reserve([(IpcPayer, IpcUsage::payload(64))]).expect("a charge");
+    drop(Charged {
+        value: Backing(&seen),
+        charge,
+    });
+    checks
+        .check("a message is charged until its memory is freed")
+        .equals((seen.into_inner(), ipc::payload_bytes()), (64, 0));
 }
 
 fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
@@ -260,6 +293,9 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
                 ipc::open_pair(arena, handles, limits).expect("child channel");
             let (_, _, parent) = handles.resolve(reader).expect("parent identity");
             let (_, rights, child_id) = handles.resolve(child).expect("child identity");
+            let payer = IpcPayer::of(arena, parent);
+            let [payload, nested_payload] =
+                [(); 2].map(|()| Payload::allocate(payer, 32).expect("message payload"));
             arena
                 .retain(parent)
                 .expect("a writer reference keeps the parent alive");
@@ -286,7 +322,7 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
             child
                 .native_queue_mut()
                 .expect("child queue")
-                .push_back(message(0, Some(marker(nested))));
+                .push_back(message(nested_payload, Some(marker(nested))));
             let child_transfer = Transfer {
                 id: child_id,
                 kind: ObjectKind::Channel,
@@ -296,12 +332,12 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
             parent_end.add_holds(1);
             let queue = parent_end.native_queue_mut().expect("parent queue");
             for _ in 1..QUEUE_MESSAGES {
-                queue.push_back(message(0, None));
+                queue.push_back(message(Payload::EMPTY, None));
                 assert!(queue.pop_front().is_some());
             }
-            queue.push_back(message(0, Some(marker(older))));
-            queue.push_back(message(0, Some(child_transfer)));
-            queue.push_back(message(32, None));
+            queue.push_back(message(Payload::EMPTY, Some(marker(older))));
+            queue.push_back(message(Payload::EMPTY, Some(child_transfer)));
+            queue.push_back(message(payload, None));
             let bytes = parent_end.backing_bytes();
             assert_eq!(
                 ipc::endpoint(arena, child_id)
@@ -321,7 +357,7 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
         installed.committed,
         baseline
             .committed
-            .checked_add(Usage::memory(4 * queue_bytes))
+            .checked_add(Usage::memory(4 * queue_bytes + 2 * 32))
             .expect("queue charges"),
     );
     assert_ne!(

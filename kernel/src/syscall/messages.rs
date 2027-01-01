@@ -14,6 +14,7 @@ use super::ipc::{endpoints, insert_received};
 use super::user_memory::{Read, Round, UserBuffer, Write, complete, complete_before};
 use super::{user_handle, with_own_handles};
 use crate::ipc::{self, DetachedQueue, Limits, NativeMessage, Payload, Transfer, calls};
+use crate::objects::jobs::IpcPayer;
 use crate::objects::wait::{CallError, NEVER};
 use crate::objects::{
     self, HandleRef, Object, ObjectArena, ProcessHandles, arena_error, conditions::changed,
@@ -250,7 +251,8 @@ fn send_round(
     let present = round.memory.ready()?;
     let label = round.identity.label;
     let mut ordinary = if reply.is_none() {
-        Some(Payload::allocate(payload.len())?)
+        let payer = IpcPayer::of(round.arena, route.peer);
+        Some(Payload::allocate(payer, payload.len())?)
     } else {
         None
     };

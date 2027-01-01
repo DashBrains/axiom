@@ -286,19 +286,29 @@ impl DetachedQueue {
         next
     }
 
-    #[cfg(feature = "test-jobs-root")]
-    pub(crate) fn chain_backing_bytes(&self) -> usize {
+    #[cfg(feature = "job-recount")]
+    pub(crate) fn chain_backing(&self) -> (usize, usize) {
         let mut next = Some(self);
-        let mut total = 0;
+        let mut fixed = 0;
+        let mut payload = 0;
         while let Some(queue) = next {
             let (bytes, work) = match &queue.0 {
-                Backing::Native(record) => (size_of_val(record.as_ref()), &record.work),
+                Backing::Native(record) => {
+                    payload += record
+                        .queue
+                        .slots
+                        .iter()
+                        .flatten()
+                        .map(|message| message.payload.backing_bytes())
+                        .sum::<usize>();
+                    (size_of_val(record.as_ref()), &record.work)
+                }
                 Backing::Legacy(record) => (record.backing_bytes(), &record.work),
             };
-            total += bytes;
+            fixed += bytes;
             next = work.as_ref().and_then(|work| work.next.as_ref());
         }
-        total
+        (fixed, payload)
     }
 
     #[cfg(feature = "test-smp-holds")]

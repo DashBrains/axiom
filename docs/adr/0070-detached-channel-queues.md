@@ -64,7 +64,8 @@ scheduler's lowest-slot-first reaping order.
 ## Evidence and remaining work
 
 `smp-holds` exercises the largest pending chain. `jobs-root` recounts
-legacy and native chain records at controlled points between releases.
+legacy and native chain records at controlled points before freeing
+native payloads and between reference releases.
 The native fixture wraps the ring and releases a payload with no handles.
 `smp-ipc` checks idle turns, the hint after one of two closed sets is reaped,
 and remote publication of stopped slots.
