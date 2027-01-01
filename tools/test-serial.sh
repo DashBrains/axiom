@@ -1671,8 +1671,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
             expect_lines '^Axiom: CPUs: 4 entries, 4 up, 0 skipped$' 1
-            expect_lines '^smp: .* ok$' 10
-            expect_lines '^test smp: 10 checks passed$' 1
+            expect_lines '^smp: .* ok$' 11
+            expect_lines '^test smp: 11 checks passed$' 1
             ;;
         smp-files | smp-files-2)
             local checks=30
@@ -1697,8 +1697,8 @@ check_case() {
         smp-ipc)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^smp-ipc: .* ok$' 27
-            expect_lines '^test smp-ipc: 27 checks passed$' 1
+            expect_lines '^smp-ipc: .* ok$' 28
+            expect_lines '^test smp-ipc: 28 checks passed$' 1
             ;;
         smp-ipc-2)
             expect_status "$status_success"
@@ -2195,8 +2195,8 @@ check_case() {
             ;;
         jobs-root)
             expect_status "$status_success"
-            expect_lines '^jobs-root: .* ok$' 18
-            expect_lines '^test jobs-root: 18 checks passed$' 1
+            expect_lines '^jobs-root: .* ok$' 19
+            expect_lines '^test jobs-root: 19 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         stop | last-close | delegate-end | delegate-negative | delegate-spawn | delegate-smp | limits | fault-wait | threads | threads-negative | thread-program | tls | futex | waitset | timers)

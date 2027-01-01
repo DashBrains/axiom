@@ -24,7 +24,7 @@ mod entry;
 mod idle;
 
 pub use access::{Confirmations, Request, RootOn};
-pub use claims::{Claims, Next, NotClaimed, Old, Turn};
+pub use claims::{Claims, Next, NotClaimed, Old, ThreadPlace, Turn};
 pub use cpus::{CpuIndex, MAX_CPUS, PerCpu};
 pub use entry::EntryConfirmation;
 pub use idle::{IdleMask, Left, Steps};

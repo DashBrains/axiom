@@ -48,7 +48,7 @@ use crate::objects::{
     ProcessHandles, ProcessLocal, ProcessState, Thread, ThreadLife, arena_error, conditions,
     drop_reference,
 };
-use crate::scheduler::{self, NewThread, ThreadEnd, ThreadSet};
+use crate::scheduler::{self, NewThread, ThreadEnd, ThreadPlace, ThreadSet};
 use loader::LoadError;
 use start::Start;
 
@@ -159,14 +159,19 @@ enum ValidatedImage<'a> {
 }
 
 impl<'a> ValidatedImage<'a> {
-    fn new(image: ProgramImage<'a>) -> Result<Self, LoadError> {
+    #[inline(never)]
+    fn validate_into(image: ProgramImage<'a>, out: &mut Option<Self>) -> Result<(), LoadError> {
         match image {
             ProgramImage::Elf(bytes) => {
                 let plan = loader::check(bytes)?;
-                Ok(Self::Elf { bytes, plan })
+                *out = Some(Self::Elf { bytes, plan });
+                Ok(())
             }
             #[cfg(feature = "qemu-test")]
-            ProgramImage::Embedded => Ok(Self::Embedded),
+            ProgramImage::Embedded => {
+                *out = Some(Self::Embedded);
+                Ok(())
+            }
         }
     }
 
@@ -223,12 +228,16 @@ struct Partial {
     handles: Option<ProcessHandles>,
     space: Option<ObjectId>,
     kernel_stack: Option<Staged<usize>>,
+    scheduler_slot: Option<(ThreadPlace, objects::jobs::Reservation)>,
 }
 
 impl Drop for Partial {
     fn drop(&mut self) {
         if let Some(space) = self.space.take() {
             objects::release(&[space]);
+        }
+        if let Some((place, reserved)) = self.scheduler_slot.take() {
+            objects::with_objects(|arena, _| arena.cancel_scheduler_slot(place, reserved));
         }
         if let Some(stack) = self.kernel_stack.take() {
             stack.cancel(usermode::free_kernel_stack);
@@ -558,45 +567,114 @@ impl Drop for EmptyProcess {
     }
 }
 
-/// Builds a process and returns its id, holding one reference that the
-/// caller must store in a handle table or release. Validates the image
-/// before allocating anything (U11); every failure undoes what was built.
-pub(crate) fn create(
-    request: NewProcess<'_>,
+impl Partial {
+    fn empty() -> Self {
+        Self {
+            handles: None,
+            space: None,
+            kernel_stack: None,
+            scheduler_slot: None,
+        }
+    }
+
+    #[inline(never)]
+    fn reserve_resources(&mut self) -> Result<(ObjectId, ThreadPlace, usize), LoadError> {
+        self.handles = Some(ProcessHandles::initial().map_err(LoadError::Map)?);
+        let stack =
+            objects::with_objects(|arena, _| arena.reserve_charge(usermode::KERNEL_STACK_BYTES))
+                .prepare(usermode::allocate_kernel_stack)?;
+        let stack_slot = stack.value;
+        self.kernel_stack = Some(stack);
+        let (place, slot_reserved) =
+            objects::with_objects(|arena, _| arena.reserve_scheduler_slot())?;
+        self.scheduler_slot = Some((place, slot_reserved));
+        let space = address_space::create()?;
+        self.space = Some(space);
+        Ok((space, place, stack_slot))
+    }
+
+    #[inline(never)]
+    fn commit_first_thread(
+        &mut self,
+        arena: &mut ObjectArena,
+        (thread, process): (ObjectId, ObjectId),
+    ) {
+        self.space = None;
+        let stack = self
+            .kernel_stack
+            .take()
+            .unwrap_or_else(|| panic!("the first thread has a reserved stack"))
+            .commit(arena);
+        let (_, slot_reserved) = self
+            .scheduler_slot
+            .take()
+            .unwrap_or_else(|| panic!("the first thread has a reserved scheduler slot"));
+        let slot_charge = arena.commit_charge(slot_reserved);
+        let thread = thread_mut(arena, thread)
+            .unwrap_or_else(|_| panic!("a new process lost its first thread"));
+        thread.process = process;
+        thread.stack_charge = Some(stack.charge);
+        thread.slot_charge = Some(slot_charge);
+        objects::fault_port::assign_owner(thread);
+    }
+}
+
+struct DraftPublish<'a> {
+    partial: &'a mut Partial,
+    space: ObjectId,
+    place: ThreadPlace,
+    stack_slot: usize,
+    start: Start<'a>,
+    entry: u64,
+    stack_pointer: u64,
+    name: Name,
+    source: GrantSource,
+    grants: &'a [(Handle, Rights)],
+}
+
+#[inline(never)]
+fn stage_process_record(
+    arena: &mut ObjectArena,
+    (version, source): (Version, GrantSource),
+    name: Name,
+) -> Result<Staged<Box<[Process; 1]>>, AxiomError> {
+    let settings = ProcessRequest {
+        job: 0,
+        fault_port: 0,
+        version,
+        flags: 0,
+        name,
+    };
+    let permission = if matches!(
+        source,
+        GrantSource::Kernel | GrantSource::BootService { .. }
+    ) && allows_foreign_processes(name.as_str())
+    {
+        ForeignPermission::Allowed
+    } else {
+        ForeignPermission::Denied
+    };
+    arena.stage(PROCESS_BYTES, || make_process((settings, permission)))
+}
+
+#[inline(never)]
+fn publish_created(
+    draft: DraftPublish<'_>,
     check_result: impl FnOnce(&ObjectArena, &ProcessHandles) -> Result<(), AxiomError>,
     reserve_result: impl FnOnce(&mut ObjectArena, &mut ProcessHandles) -> Result<(), AxiomError>,
 ) -> Result<ObjectId, LoadError> {
-    let NewProcess {
-        image,
+    let DraftPublish {
+        partial,
+        space,
+        place,
+        stack_slot,
+        start,
+        entry,
+        stack_pointer,
         name,
-        args,
         source,
         grants,
-    } = request;
-    if grants.len() > MAX_GRANTS || args.len() > MAX_ARGS {
-        return Err(LoadError::Map(AxiomError::InvalidArgument));
-    }
-
-    let image = ValidatedImage::new(image)?;
-
-    let mut partial = Partial {
-        handles: Some(ProcessHandles::initial().map_err(LoadError::Map)?),
-        space: None,
-        kernel_stack: None,
-    };
-    let stack = objects::with_objects(|arena, _| arena.reserve_charge(THREAD_STACK_BYTES))
-        .prepare(usermode::allocate_kernel_stack)?;
-    let slot = stack.value;
-    partial.kernel_stack = Some(stack);
-    let space = address_space::create()?;
-    partial.space = Some(space);
-
-    let start = Start {
-        version: image.version(),
-        args,
-    };
-    let entry = image.map(space)?;
-    let stack_pointer = usermode::map_stack(space, start.length(grants.len())?)?;
+    } = draft;
 
     let mut undo = Undo::new();
     #[cfg(feature = "test-smp-holds")]
@@ -667,7 +745,7 @@ pub(crate) fn create(
         let mut thread = new_thread(
             registration.arena,
             (ObjectId::from_raw(0), limits, fault_port::Mode::Native),
-            (slot, name),
+            ((place, stack_slot), name),
         )?;
         let [first] = thread.as_mut();
         first.first_entry = Some(UserEntry {
@@ -676,25 +754,7 @@ pub(crate) fn create(
             args: registers,
             thread_pointer: 0,
         });
-        let settings = ProcessRequest {
-            job: 0,
-            fault_port: 0,
-            version: start.version,
-            flags: 0,
-            name,
-        };
-        let permission = if matches!(
-            source,
-            GrantSource::Kernel | GrantSource::BootService { .. }
-        ) && allows_foreign_processes(name.as_str())
-        {
-            ForeignPermission::Allowed
-        } else {
-            ForeignPermission::Denied
-        };
-        let staged = registration
-            .arena
-            .stage(PROCESS_BYTES, || make_process((settings, permission)));
+        let staged = stage_process_record(registration.arena, (start.version, source), name);
         let mut process = match staged {
             Ok(process) => process,
             Err(error) => {
@@ -743,17 +803,7 @@ pub(crate) fn create(
                 .unwrap_or_else(|_| panic!("the staged reader cannot change in this hold"));
         }
         // The process owns them now. Nothing after this can fail.
-        partial.space = None;
-        let stack = partial
-            .kernel_stack
-            .take()
-            .unwrap_or_else(|| panic!("the first thread has a reserved stack"))
-            .commit(registration.arena);
-        let thread = thread_mut(registration.arena, thread)
-            .unwrap_or_else(|_| panic!("a new process lost its first thread"));
-        thread.process = process;
-        thread.stack_charge = Some(stack.charge);
-        objects::fault_port::assign_owner(thread);
+        partial.commit_first_thread(registration.arena, (thread, process));
         #[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
         {
             *LAST_CREATED.lock() = Some((process, started_with));
@@ -767,6 +817,55 @@ pub(crate) fn create(
         }
         LoadError::Map(error)
     })
+}
+
+/// Builds a process and returns its id, holding one reference that the
+/// caller must store in a handle table or release. Validates the image
+/// before allocating anything (U11); every failure undoes what was built.
+pub(crate) fn create(
+    request: NewProcess<'_>,
+    check_result: impl FnOnce(&ObjectArena, &ProcessHandles) -> Result<(), AxiomError>,
+    reserve_result: impl FnOnce(&mut ObjectArena, &mut ProcessHandles) -> Result<(), AxiomError>,
+) -> Result<ObjectId, LoadError> {
+    let NewProcess {
+        image,
+        name,
+        args,
+        source,
+        grants,
+    } = request;
+    if grants.len() > MAX_GRANTS || args.len() > MAX_ARGS {
+        return Err(LoadError::Map(AxiomError::InvalidArgument));
+    }
+
+    let mut image_slot = None;
+    ValidatedImage::validate_into(image, &mut image_slot)?;
+    let image = image_slot
+        .as_ref()
+        .unwrap_or_else(|| panic!("validated image is present"));
+    let mut partial = Partial::empty();
+    let (space, place, stack_slot) = partial.reserve_resources()?;
+    let version = image.version();
+    let entry = image.map(space)?;
+    let start = Start { version, args };
+    let stack_pointer = usermode::map_stack(space, start.length(grants.len())?)?;
+
+    publish_created(
+        DraftPublish {
+            partial: &mut partial,
+            space,
+            place,
+            stack_slot,
+            start,
+            entry,
+            stack_pointer,
+            name,
+            source,
+            grants,
+        },
+        check_result,
+        reserve_result,
+    )
 }
 
 /// Grant references that must be released if `create` fails midway.
@@ -909,27 +1008,31 @@ pub(crate) fn address_space_id(arena: &ObjectArena, id: ObjectId) -> Result<Obje
         .ok_or(AxiomError::InvalidHandle)
 }
 
-const THREAD_STACK_BYTES: usize = usermode::KERNEL_STACK_BYTES + scheduler::THREAD_SLOT_BYTES;
-
-fn free_thread_stack(arena: &mut ObjectArena, stack: Charged<usize>) {
+fn free_thread_stack(
+    arena: &mut ObjectArena,
+    stack: Charged<usize>,
+    slot_charge: objects::jobs::Charge,
+) {
     usermode::free_kernel_stack(stack.value);
     arena.give_back(stack.charge);
+    arena.return_scheduler_slot_charge(slot_charge);
 }
 
 fn new_thread(
     arena: &mut ObjectArena,
     (process, limits, mode): (ObjectId, Span, fault_port::Mode),
-    (slot, name): (usize, Name),
+    ((place, stack_slot), name): ((ThreadPlace, usize), Name),
 ) -> Result<Record<Thread>, AxiomError> {
     let fault = arena.allocate_record(objects::fault_port::Saved::allocate)?;
-    let mut thread =
-        match arena.allocate_record(|| allocate_thread((process, limits, mode), (slot, name))) {
-            Ok(thread) => thread,
-            Err(error) => {
-                fault.free_in(arena);
-                return Err(error);
-            }
-        };
+    let mut thread = match arena
+        .allocate_record(|| allocate_thread((process, limits, mode), ((place, stack_slot), name)))
+    {
+        Ok(thread) => thread,
+        Err(error) => {
+            fault.free_in(arena);
+            return Err(error);
+        }
+    };
     let [record] = thread.as_mut();
     record.fault = Some(fault);
     Ok(thread)
@@ -940,7 +1043,7 @@ fn new_thread(
 #[inline(never)]
 fn allocate_thread(
     (process, limits, mode): (ObjectId, Span, fault_port::Mode),
-    (slot, name): (usize, Name),
+    ((place, stack_slot), name): ((ThreadPlace, usize), Name),
 ) -> Result<Box<[Thread; 1]>, AxiomError> {
     let label = new_label()?;
     let allocation = heap::allocate_uninit()?;
@@ -953,8 +1056,11 @@ fn allocate_thread(
             fault_waiters: ThreadSet::EMPTY,
             fault: None,
             stack_charge: None,
+            slot_charge: None,
             first_entry: None,
-            slot,
+            slot: place.index(),
+            place,
+            stack_slot,
             state: ThreadLife::Created,
             is_foreign: mode == fault_port::Mode::Foreign,
             label,
@@ -1018,10 +1124,25 @@ pub(crate) fn create_thread(
         handles.check_room(1)?;
     }
 
-    let stack = arena.stage(THREAD_STACK_BYTES, usermode::allocate_kernel_stack)?;
+    let stack = arena.stage(
+        usermode::KERNEL_STACK_BYTES,
+        usermode::allocate_kernel_stack,
+    )?;
+    let (sched_place, slot_reserved) = match arena.reserve_scheduler_slot() {
+        Ok(reserved) => reserved,
+        Err(error) => {
+            usermode::free_kernel_stack(stack.value);
+            stack.cancel_in(arena);
+            return Err(error);
+        }
+    };
     let inserted = (|| {
         let mut thread = arena.ensure_slots(1, |arena| {
-            let thread = new_thread(arena, (id, limits, mode), (stack.value, name))?;
+            let thread = new_thread(
+                arena,
+                (id, limits, mode),
+                ((sched_place, stack.value), name),
+            )?;
             if let Some(handles) = handles
                 && let Err(error) = handles.ensure(arena, 1)
             {
@@ -1037,13 +1158,17 @@ pub(crate) fn create_thread(
     let thread = match inserted {
         Ok(thread) => thread,
         Err(error) => {
+            arena.cancel_scheduler_slot(sched_place, slot_reserved);
             usermode::free_kernel_stack(stack.value);
             stack.cancel_in(arena);
             return Err(error);
         }
     };
     let stack = stack.commit(arena);
-    thread_mut(arena, thread)?.stack_charge = Some(stack.charge);
+    let slot_charge = arena.commit_charge(slot_reserved);
+    let record = thread_mut(arena, thread)?;
+    record.stack_charge = Some(stack.charge);
+    record.slot_charge = Some(slot_charge);
 
     if let Some(entry) = local.threads.get_mut(place) {
         *entry = Some(thread);
@@ -1181,12 +1306,12 @@ pub(crate) fn end(arena: &mut ObjectArena, id: ObjectId, reason: ProcessState) {
         let Some(thread) = thread_at(arena, id, place) else {
             continue;
         };
-        let Ok(Thread { state, slot, .. }) = thread_ref(arena, thread) else {
+        let Ok(Thread { state, place, .. }) = thread_ref(arena, thread) else {
             continue;
         };
         match state {
             ThreadLife::Created => stop_created(arena, id, thread),
-            ThreadLife::Live => scheduler::mark(*slot, ThreadEnd::WithProcess),
+            ThreadLife::Live => scheduler::mark_place(*place, ThreadEnd::WithProcess),
             ThreadLife::Stopped(_) => {}
         }
     }
@@ -1218,19 +1343,29 @@ pub(crate) fn forget_thread(
             stopped.reply.is_none() && stopped.word.is_none(),
             "a thread stopped inside a call"
         );
+        let was_created = stopped.state == ThreadLife::Created;
         stopped.state = ThreadLife::Stopped(end);
-        let slot = stopped.slot;
+        let stack_slot = stopped.stack_slot;
+        let place = core::mem::replace(&mut stopped.place, ThreadPlace::NONE);
         let charge = stopped
             .stack_charge
             .take()
             .unwrap_or_else(|| panic!("a live or created thread owns its stack"));
+        let slot_charge = stopped
+            .slot_charge
+            .take()
+            .unwrap_or_else(|| panic!("a live or created thread owns its scheduler slot"));
         let fault = stopped.fault.take();
+        if was_created {
+            scheduler::release_created(place);
+        }
         free_thread_stack(
             arena,
             Charged {
-                value: slot,
+                value: stack_slot,
                 charge,
             },
+            slot_charge,
         );
         if let Some(fault) = fault {
             fault.free_in(arena);
@@ -1245,14 +1380,14 @@ pub(crate) fn forget_thread(
 /// `thread_exit`: ends the running thread with `code`, on its way back to user
 /// mode. The reaper ends the process if no other thread is live then.
 pub(crate) fn exit_thread(code: u64) {
-    scheduler::mark(scheduler::current_slot(), ThreadEnd::Exited(code));
+    scheduler::mark_place(scheduler::current_place(), ThreadEnd::Exited(code));
 }
 
 /// `exit`: ends the running process with `code`. Its threads, the caller too,
 /// stop on their way back to user mode.
 pub(crate) fn exit(id: ObjectId, code: u64) {
     objects::with_objects(|arena, _| {
-        scheduler::mark(scheduler::current_slot(), ThreadEnd::Exited(code));
+        scheduler::mark_place(scheduler::current_place(), ThreadEnd::Exited(code));
         end(arena, id, ProcessState::Finished(UserReturn::Exited(code)));
     });
 }
@@ -1303,7 +1438,7 @@ pub(crate) fn end_fault(
         thread: (thread.label, thread.name),
         fault,
     };
-    scheduler::mark(thread.slot, ThreadEnd::Faulted);
+    scheduler::mark_place(thread.place, ThreadEnd::Faulted);
     end(
         arena,
         owner,
@@ -1460,6 +1595,8 @@ pub(crate) fn start_thread(
     let &Thread {
         process,
         slot,
+        place,
+        stack_slot,
         state,
         limits,
         is_foreign,
@@ -1467,7 +1604,7 @@ pub(crate) fn start_thread(
     } = thread_ref(arena, id)?;
     match state {
         ThreadLife::Created => {}
-        ThreadLife::Live if is_foreign && scheduler::is_slot_marked(slot) => {
+        ThreadLife::Live if is_foreign && scheduler::is_place_marked(place) => {
             return Err(AxiomError::NotFound);
         }
         ThreadLife::Live => return Err(AxiomError::AlreadyExists),
@@ -1492,7 +1629,8 @@ pub(crate) fn start_thread(
         crate::tests::linux_probe::before_foreign_start(slot);
     }
     let started = scheduler::start(NewThread {
-        slot,
+        place,
+        stack_top: usermode::kernel_stack_top(stack_slot),
         identity,
         limits,
         entry,
@@ -1578,6 +1716,13 @@ pub(crate) fn wait(process: Handle) -> Result<UserReturn, AxiomError> {
 pub(crate) fn thread_slot(process: Handle) -> Result<usize, AxiomError> {
     with_process(process, Rights::READ, |arena, _, id| {
         Ok(thread_ref(arena, first_thread(arena, id)?)?.slot)
+    })
+}
+
+#[cfg(feature = "test-smp")]
+pub(crate) fn thread_place(process: Handle) -> Result<ThreadPlace, AxiomError> {
+    with_process(process, Rights::READ, |arena, _, id| {
+        Ok(thread_ref(arena, first_thread(arena, id)?)?.place)
     })
 }
 

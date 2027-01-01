@@ -427,11 +427,19 @@ looks at everything. If a nudge is lost, the target looks at its own next tick, 
 
 ## Scheduling
 
-**One table for all CPUs.** The 32 user slots and their scheduler lock serve every CPU. Each CPU goes round the table from
-the slot it ran last, as today, and takes the next thread that is ready and that no CPU claims. A ready
-thread is reached at the latest when any one CPU has gone round once, so no thread starves. With one CPU
-the order is the same as today. A thread changes its CPU only if there are more ready threads than CPUs,
-if it slept, or once to leave the boot CPU to the kernel thread.
+**Shared slabs and queues for all CPUs.** User slots live in nonmoving 16-slot heap slabs behind one
+scheduler lock, starting with one boot slab and growing up to the current 32-slot cap. Every slot
+carries a generational `ThreadPlace` (`u64`: 16-bit index and 48-bit generation starting at 1). Slots
+never retire; at 10,000 thread starts per second on one slot, exhaustion takes 892 years. Per-CPU
+claims in `cpu-state` hold active and leaving `ThreadPlace` values and require an exact generation
+match on lookup and release. Four intrusive queues (`runnable`, `timed`, `polled`, `stopped`) replace
+table scans: newly ready and yielding threads append to `runnable`, and `choose` promotes ready
+polled waiters and expired timed waiters before popping the head of `runnable`. Every thread ahead of
+a ready thread runs at most one tick before moving behind it, so no runnable thread starves. The
+kernel thread stays outside `runnable` and runs on the boot CPU whenever `runnable` is empty, a tick
+has elapsed since it left, a stopped thread awaits reaping, or the boot CPU has run as many user turns
+as there are live slots. A thread changes its CPU only if there are more ready threads than CPUs, if
+it slept, or once to leave the boot CPU to the kernel thread.
 
 | Topic | Rule |
 | --- | --- |
@@ -515,7 +523,7 @@ itself, so nothing is missed. The kernel thread reads the disk-turn owner from a
 taking the kernel lock.
 
 The scheduler takes its lock for the thread choice. The reaper's readiness check reads the
-objects-list hints and stopped-slot bitmap without a lock. The list owners publish and clear
+objects-list hints and stopped-thread hint without a lock. The list owners publish and clear
 their own hints, and the scheduler publishes an unclaimed stopped slot before the nudge.
 See [ADR 0070](0070-detached-channel-queues.md#reaper-readiness).
 Reset deadline and device state reads use the registry's publication.
