@@ -45,7 +45,7 @@ const PAGE: u64 = user::PAGE_SIZE;
 /// More handles than a program can have.
 const HANDLES: usize = 300;
 /// More ranges than an address space can have.
-const RANGES: usize = 300;
+const RANGES: usize = 1100;
 /// Bytes that a thread of this program has mapped: its stack, and one page for
 /// the 64 bytes at its thread pointer.
 const THREAD_BYTES: u64 = STACK_BYTES + PAGE;
@@ -389,8 +389,10 @@ fn ranges() -> Outcome {
     release(&space, second, PAGE)?;
     let again = thread::spawn(|| 5).and_then(JoinHandle::join);
 
-    for start in starts {
-        release(&space, start, PAGE)?;
+    // One call for each run of neighbors: a call walks the whole table.
+    for run in starts.chunk_by(|left, right| left + PAGE == *right) {
+        let start = *run.first().ok_or("an empty run")?;
+        release(&space, start, run.len() as u64 * PAGE)?;
     }
     drop(space);
     expect("a full table of ranges", is_full, true)?;
