@@ -32,7 +32,7 @@ use message_queue::Queue;
 use object_arena::ObjectId;
 use wait_set::Watchers;
 
-use crate::objects::jobs::{IpcCharge, IpcPayer, IpcRecord, IpcUsage};
+use crate::objects::jobs::{Charged, IpcCharge, IpcPayer, IpcRecord, IpcUsage};
 use crate::objects::{
     self, HandleRef, OBJECT_LIMIT, Object, ObjectArena, conditions::changed, drop_reference,
     undo_insert,
@@ -101,17 +101,14 @@ pub(crate) struct Limits {
 pub(crate) const PAYLOAD_LIMIT: usize = 1024 * 1024;
 
 /// Owns the allocation and its charge, including when a queue is detached.
-pub(crate) struct Payload {
-    bytes: Vec<u8>,
-    // Field order returns the buffer to the heap before refunding it.
-    _charge: IpcCharge,
-}
+/// The buffer goes back to the heap before its charge is returned.
+pub(crate) struct Payload(Charged<Vec<u8>, IpcCharge>);
 
 impl Payload {
-    pub(crate) const EMPTY: Self = Self {
-        bytes: Vec::new(),
-        _charge: IpcCharge::EMPTY,
-    };
+    pub(crate) const EMPTY: Self = Self(Charged {
+        value: Vec::new(),
+        charge: IpcCharge::EMPTY,
+    });
 
     pub(crate) fn usage(length: usize) -> Result<IpcUsage, AxiomError> {
         let capacity = if length == 0 {
@@ -128,11 +125,8 @@ impl Payload {
     }
 
     pub(crate) fn allocate_reserved(length: usize, charge: IpcCharge) -> Result<Self, AxiomError> {
-        let bytes = Self::allocate_buffer(length, &charge)?;
-        Ok(Self {
-            bytes,
-            _charge: charge,
-        })
+        let value = Self::allocate_buffer(length, &charge)?;
+        Ok(Self(Charged { value, charge }))
     }
 
     pub(crate) fn allocate_buffer(
@@ -151,16 +145,16 @@ impl Payload {
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {
-        &self.bytes
+        &self.0.value
     }
 
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
-        &mut self.bytes
+        &mut self.0.value
     }
 
     #[cfg(feature = "job-recount")]
     pub(crate) fn backing_bytes(&self) -> usize {
-        self.bytes.capacity()
+        self.0.value.capacity()
     }
 }
 

@@ -106,9 +106,14 @@ fn quota_three_payer_call_atomic(c: &mut Checks) {
     let (mut a, left, mut b, right) = fixture();
     let console = objects::boot_handles().expect("boot").console;
     let source = process::delegate_into(a.process(), console, READ | COPY).expect("grant console");
+    // The reply needs a larger handle table, which a refused call must not leave behind.
+    while free_slots(&a) != 0 {
+        a.duplicate(source, READ).expect("fill the handle table");
+    }
     let before = free_slots(&a);
     let request = CallRequest {
         request_count: 1,
+        reply_count: 1,
         ..shape()
     };
     a.write(DATA, b"xy");

@@ -18,7 +18,9 @@ use crate::arch::testing::programs::Program;
 use crate::ipc::{self, DetachedQueue, Limits, NativeMessage, Payload, Transfer};
 use crate::memory;
 use crate::objects::address_space::{self, NewMapping, Target, Unpublished};
-use crate::objects::jobs::{IpcPayer, PrivateBacking, assert_recount};
+use crate::objects::jobs::{
+    Charged, IpcCharge, IpcPayer, IpcUsage, PrivateBacking, assert_recount,
+};
 use crate::objects::{Object, close_kernel_handle, drop_reference, with_objects};
 use crate::process::{self, usermode::UserContext};
 
@@ -84,6 +86,7 @@ pub(super) fn run() {
     let mut checks = Checks::new("jobs-root");
 
     detached_queues(&mut checks, baseline);
+    charge_outlives_backing(&mut checks);
     detached_native_queues(&mut checks, baseline);
     let mut process = UserContext::new().expect("process with a thread");
     let thread = process::thread_handle(process.handle()).expect("thread handle");
@@ -256,6 +259,27 @@ fn message(payload: Payload, transfer: Option<Transfer>) -> NativeMessage {
     }
 }
 
+/// The owner of a message buffer relies on this order.
+fn charge_outlives_backing(checks: &mut Checks) {
+    struct Backing<'a>(&'a AtomicUsize);
+
+    impl Drop for Backing<'_> {
+        fn drop(&mut self) {
+            self.0.store(ipc::payload_bytes(), Ordering::Relaxed);
+        }
+    }
+
+    let seen = AtomicUsize::new(0);
+    let [charge] = IpcCharge::reserve([(IpcPayer, IpcUsage::payload(64))]).expect("a charge");
+    drop(Charged {
+        value: Backing(&seen),
+        charge,
+    });
+    checks
+        .check("a message is charged until its memory is freed")
+        .equals((seen.into_inner(), ipc::payload_bytes()), (64, 0));
+}
+
 fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
     let ((reader, writer, peers), (parent, older, nested), queue_bytes) =
         with_objects(|arena, handles| {
@@ -270,7 +294,8 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
             let (_, _, parent) = handles.resolve(reader).expect("parent identity");
             let (_, rights, child_id) = handles.resolve(child).expect("child identity");
             let payer = IpcPayer::of(arena, parent);
-            let payload = Payload::allocate(payer, 32).expect("message payload");
+            let [payload, nested_payload] =
+                [(); 2].map(|()| Payload::allocate(payer, 32).expect("message payload"));
             arena
                 .retain(parent)
                 .expect("a writer reference keeps the parent alive");
@@ -297,7 +322,7 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
             child
                 .native_queue_mut()
                 .expect("child queue")
-                .push_back(message(Payload::EMPTY, Some(marker(nested))));
+                .push_back(message(nested_payload, Some(marker(nested))));
             let child_transfer = Transfer {
                 id: child_id,
                 kind: ObjectKind::Channel,
@@ -332,7 +357,7 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
         installed.committed,
         baseline
             .committed
-            .checked_add(Usage::memory(4 * queue_bytes + 32))
+            .checked_add(Usage::memory(4 * queue_bytes + 2 * 32))
             .expect("queue charges"),
     );
     assert_ne!(

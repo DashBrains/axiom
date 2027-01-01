@@ -398,6 +398,8 @@ pub(crate) struct PrivateBacking<'a> {
 }
 
 /// Rebuilds the totals while the fixture holds its resources at a known state.
+/// No other CPU may send, finish a call or free a queue meanwhile, because the
+/// charges of messages are returned without `OBJECTS`.
 #[cfg(feature = "job-recount")]
 pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
     use core::mem::size_of_val;

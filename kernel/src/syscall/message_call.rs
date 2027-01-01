@@ -455,8 +455,17 @@ fn finish(caller: ObjectId, thread: ObjectId) {
     };
     #[cfg(feature = "test-smp-holds")]
     crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Release);
-    let [call] = owner.as_ref();
-    for reference in call.references() {
+    let mut references = [None; 1 + MESSAGE_HANDLES];
+    {
+        let [call] = owner.as_ref();
+        for (place, reference) in references.iter_mut().zip(call.references()) {
+            *place = Some(reference);
+        }
+    }
+    // A release can take long. The reply buffer and its charge do not wait for it.
+    drop(owner);
+
+    for reference in references.into_iter().flatten() {
         objects::release_handle(reference);
     }
 }

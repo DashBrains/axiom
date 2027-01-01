@@ -39,6 +39,10 @@ With `CARGO_PROFILE_DEV_DEBUG` unset,
 `/bin/bash tools/test-serial.sh msg msg-negative msg-call jobs-root smp-ipc smp-holds limits stop delegate-end waitset delegate-spawn linux-applets exceptions`
 passed 13 cases across 23 boots. `git diff --check` passed.
 
+A finished call now frees its reply buffer before it releases other objects.
+With that change `jobs-root`, `msg-call` and `msg` passed again in debug with
+debug info.
+
 The recount uses controlled checkpoints for detached work. Job hierarchy
 and quota enforcement remain unstarted in native IPC. Device and wait-set
 accounting is unstarted in this worktree.

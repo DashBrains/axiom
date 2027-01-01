@@ -2181,8 +2181,8 @@ check_case() {
             ;;
         jobs-root)
             expect_status "$status_success"
-            expect_lines '^jobs-root: .* ok$' 8
-            expect_lines '^test jobs-root: 8 checks passed$' 1
+            expect_lines '^jobs-root: .* ok$' 9
+            expect_lines '^test jobs-root: 9 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         stop | last-close | delegate-end | delegate-negative | delegate-spawn | delegate-smp | limits | fault-wait | threads | threads-negative | thread-program | tls | futex | waitset | timers)

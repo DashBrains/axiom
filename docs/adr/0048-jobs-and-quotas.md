@@ -97,7 +97,7 @@ exists.** Who holds the handles does not matter.
 | The state of a stopped thread, and the binding of a fault port | Part of the thread, and of the object that the port is bound to |
 | A pin | The job of the process that asked for it |
 
-One call can charge two jobs. `memory_create_in` charges the object to the named job and
+One call can charge several jobs. `memory_create_in` charges the object to the named job and
 the slot to the caller. The kernel makes both charges in one hold of the lock, or
 neither. A channel call admits its request payload, call table and reply
 backing together. [ADR 0072](0072-ipc-root-accounting.md) describes the
