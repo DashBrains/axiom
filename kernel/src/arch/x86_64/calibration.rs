@@ -5,8 +5,8 @@ mod measure;
 use x86_64::instructions::port::Port;
 
 pub(crate) use self::measure::TICK_HZ;
-pub(super) use self::measure::periodic_count;
 use self::measure::{Counters, Reference};
+pub(super) use self::measure::{Failure, periodic_count};
 use super::local_apic::LocalApic;
 
 const PIT_COMMAND: u16 = 0x43;
@@ -30,12 +30,12 @@ impl Device {
         }
     }
 
-    pub(super) fn calibrate(self, local: &LocalApic) -> Option<u32> {
+    pub(super) fn calibrate(self, local: &LocalApic) -> Result<u32, Failure> {
         let mut counters = HardwareCounters {
             device: self,
             local,
         };
-        measure::calibrate(&mut counters, self.reference())
+        measure::calibrate_with_reason(&mut counters, self.reference())
     }
 }
 

@@ -176,16 +176,20 @@ low and the high byte. Afterwards the gate goes off again.
 1. Start the APIC timer masked, one-shot, from `0xFFFF_FFFF`.
 2. Take a point: reference, APIC count, reference, eight times. Keep the closest pair. The point's reference is
    the first reading plus half the gap, all modulo the counter's width.
-3. Wait until the reference has moved by 20 ms, at most 2,000,000 reads. Take a second point.
+3. Wait until the reference has moved by `max(frequency / 50, 2000 * first_gap)`, capped at 0.5 s for the
+   power-management timer (`1,789,772` counts) and 45 ms for the PIT (`53,693` counts, leaving ~10 ms before
+   its 54.9 ms rollover), at most 2,000,000 reads. Take a second point.
 4. The rate is `apic_change * reference_hz / reference_change` in 64 bits, rounded to nearest.
 
 | Limit | Value |
 | --- | --- |
-| Widest gap of a point | 20 µs: 72 counts of the power-management timer, 24 of the PIT |
+| Window distance | `max(20 ms, 2000 * first_gap)`, capped at 0.5 s (power-management timer) or 45 ms (PIT). Fast machines stay at 20 ms. |
+| Widest gap of a point | `max(20 µs, elapsed / 1000)`: at least 72 counts of the power-management timer or 24 of the PIT, growing up to 1,789 counts (~500 µs) at the 0.5 s power-management cap and 53 counts (~44 µs) at the 45 ms PIT cap |
 | Invalid window | A wider gap, a change of 0, an APIC count of 0 or a change above half its range, a rate below 500 kHz, or the PIT's output pin high after the second point |
 | Windows for each source | 12, invalid ones included |
 | Success | The closest three valid rates so far differ by at most 0.1% of their median. The median is the rate. |
 | Wait timed out | This source is dropped at once |
+| Both sources fail | Logs one line naming each source's reason (absent, timed out, no agreement, or reads too slow with the smallest gap seen) before stopping with `NoClockReference` |
 
 The pin only rejects a window in which the PIT ran out. A source that fails in any way leads to the next. If
 both fail, boot stops. Deadlines, `sleep`, `time`, and the validity of certificates depend on the rate.
@@ -302,8 +306,12 @@ New calls into common code, all in step 1 or step 12 with interrupts off: `memor
 
 ## Consequences
 
-- Boot depends on correct ACPI tables. Calibration adds at least 60 ms. Twelve windows take about 250 ms,
-  and twice that if both sources need them.
+- Boot depends on correct ACPI tables. On fast hosts, calibration adds at least 60 ms (three 20 ms
+  windows), or about 250 ms for twelve windows. When slow port reads (such as nested VM exits) stretch
+  windows to their caps, three agreeing windows take up to 1.5 s on the power-management timer, and the
+  worst case across twelve capped windows on both sources (0.5 s power-management plus 45 to 55 ms PIT) is
+  about 6.7 s before failing or succeeding on the last PIT window. A completely stopped clock drops after
+  at most 2,000,000 reads on its first window.
 - Every started CPU sets up its local APIC and timer. Only the boot CPU advances the clock.
   The kernel programs the I/O APIC during boot and routes device interrupts to the boot CPU.
 - [ADR 0047](0047-kernel-architecture-interface.md) gives this work the bound on serial output. The

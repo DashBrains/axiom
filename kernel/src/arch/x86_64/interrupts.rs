@@ -710,27 +710,61 @@ fn deliver_pending() {
     unsafe { core::arch::asm!("sti", "nop", "cli") };
 }
 
+enum SourceFailure {
+    Absent,
+    Disabled,
+    Calibration(calibration::Failure),
+}
+
+impl core::fmt::Display for SourceFailure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Absent => f.write_str("absent"),
+            Self::Disabled => f.write_str("disabled"),
+            Self::Calibration(failure) => failure.fmt(f),
+        }
+    }
+}
+
 fn calibrate(local: &LocalApic, pm_port: Option<u16>) -> Result<u32, InterruptError> {
-    let pm_rate = if cfg!(any(
+    let pm = if cfg!(any(
         feature = "test-apic-pit",
         feature = "test-apic-no-reference"
     )) {
-        None
+        Err(SourceFailure::Disabled)
     } else {
-        pm_port.and_then(|port| Device::PowerManagement(port).calibrate(local))
+        match pm_port {
+            Some(port) => Device::PowerManagement(port)
+                .calibrate(local)
+                .map_err(SourceFailure::Calibration),
+            None => Err(SourceFailure::Absent),
+        }
     };
-    if let Some(rate) = pm_rate {
-        #[cfg(feature = "test-apic")]
-        check_reference_agreement(local, rate);
-        return Ok(rate);
-    }
+    let pm_failure = match pm {
+        Ok(rate) => {
+            #[cfg(feature = "test-apic")]
+            check_reference_agreement(local, rate);
+            return Ok(rate);
+        }
+        Err(failure) => failure,
+    };
 
-    let pit_rate = if cfg!(feature = "test-apic-no-reference") {
-        None
+    let pit = if cfg!(feature = "test-apic-no-reference") {
+        Err(SourceFailure::Disabled)
     } else {
-        Device::Pit.calibrate(local)
+        Device::Pit
+            .calibrate(local)
+            .map_err(SourceFailure::Calibration)
     };
-    pit_rate.ok_or(InterruptError::NoClockReference)
+    match pit {
+        Ok(rate) => Ok(rate),
+        Err(pit_failure) => {
+            crate::console::boot_log!(
+                "Axiom: timer calibration failed: PM {pm_failure}, PIT {pit_failure}"
+            );
+            Err(InterruptError::NoClockReference)
+        }
+    }
 }
 
 #[cfg(feature = "test-apic")]
@@ -784,7 +818,7 @@ fn check_takeover(local: &LocalApic) {
 
 #[cfg(feature = "test-apic")]
 fn check_reference_agreement(local: &LocalApic, pm_rate: u32) {
-    let Some(pit_rate) = Device::Pit.calibrate(local) else {
+    let Ok(pit_rate) = Device::Pit.calibrate(local) else {
         panic!("PIT calibration failed in the timer comparison");
     };
     assert!(u64::from(pm_rate.abs_diff(pit_rate)) * 200 <= u64::from(pm_rate));

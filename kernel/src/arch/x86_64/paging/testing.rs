@@ -11,8 +11,9 @@ use crate::memory::Frame;
 const UNUSED: u64 = super::KERNEL_MANAGED_START + (0x40 << 30);
 /// An address of the user half, whose level-4 entry the kernel's own table leaves unused.
 const UNUSED_TOP: u64 = 0x40 << 39;
-/// A physical address bit that no CPU with less than 52 of them can use.
-const RESERVED: u64 = 1 << 51;
+/// Makes a level-2 entry invalid on every CPU: an entry for a 2 MiB page must have a zero
+/// in bit 13. An address bit above the limit of the CPU would depend on the host.
+const RESERVED: u64 = PageTableFlags::HUGE_PAGE.bits() | 1 << 13;
 
 impl KernelPageTable {
     /// Maps `page` below a level-3 entry with `bits` in the kernel's own tables, and takes
@@ -57,14 +58,24 @@ impl KernelPageTable {
         found
     }
 
-    /// Sets a reserved bit in the entry of a mapped page. The CPU refuses every access.
-    pub(crate) fn reserve_bit(&mut self, address: UserAddress) -> Option<()> {
-        let leaf = self.user_leaf(address)?;
-        let slot = self.leaf_slot(&leaf);
-        slot.plant(slot.load().bits() | RESERVED);
-        super::forget_translation(address.virt);
+    /// Sets a reserved bit in the level-2 entry above a page that no CPU has used yet. The
+    /// CPU refuses every access, and keeps no translation of such an entry.
+    /// Returns the entry as it was, for [`Self::restore_level_2`].
+    pub(crate) fn reserve_bit(&mut self, address: UserAddress) -> Option<u64> {
+        let old = self.slot(level_2(address))?.load().bits();
+        self.restore_level_2(address, old | RESERVED)?;
+        Some(old)
+    }
+
+    pub(crate) fn restore_level_2(&mut self, address: UserAddress, bits: u64) -> Option<()> {
+        self.slot(level_2(address))?.plant(bits);
         Some(())
     }
+}
+
+const fn level_2(address: UserAddress) -> EntryName {
+    let [_, _, shift, _] = LEVEL_SHIFTS;
+    EntryName { address, shift }
 }
 
 /// Entries above level 1 that the kernel must not follow for a new page.
