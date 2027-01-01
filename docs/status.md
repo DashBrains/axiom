@@ -51,6 +51,41 @@ The heap can refuse growth before the cap. The last-close dependency
 walk follows a chain of processes. Bounded detached release work
 is unstarted.
 
+## M44 step 6. Mixed load and CI
+
+Complete. Separate client and server processes share a CPU within each pair.
+Each block checks 64 RPCs and four duplicate, close, map and unmap cycles.
+A shared client page coordinates start, overlap and completion. CPU 0 times
+through the slowest pair. Both guests verify resource release after the case.
+
+- `tests/kernel/performance/`, `tests/compatibility/linux/probes/performance*.rs`
+  and `kernel/src/{syscall/mod.rs,tests/performance.rs}` run the mixed load.
+- `tests/integration/performance/` checks suite version 8 counts and cases and
+  tests the stop budgets. `docs/{ARCHITECTURE.md,DESIGN.md,adr/0065-performance-gate.md}`
+  describe the comparison. No Rust or Python dependency was added.
+- `.github/workflows/ci.yml` runs the independent Performance smoke
+  (emulation) job with a 15-minute limit. Failures upload serial logs and
+  the manifest. The job installs `libarchive-tools` for `bsdtar`.
+
+With port 50351, `/bin/bash tools/bench-performance.sh --smoke` passed
+all four boots in 115.616 s on Ubuntu's QEMU 8.2.2 TCG and OVMF. Smoke
+disables RDPID to avoid a decoder fault in that emulator and verifies CPU
+tags with RDTSCP. Both guests verified overlap in all 256 four-pair
+blocks and counted 17,408 RPCs and 1,088 memory cycles per client.
+`/bin/bash tools/bench-performance.sh --replay target/performance/20270101T061906Z-30809edf`
+reproduced the four summaries.
+
+Axiom checks process exits on a changed tick. Linux checks for a dead
+child after a prolonged wait. An injected exit on CPU 3 failed Axiom
+0.940 s and Linux 0.668 s after the four-pair case marker. The rebuilt
+kernel, initramfs and Linux probe hashes matched the clean builds.
+`python3 -B -m unittest discover -s tests/integration/performance` passed 40.
+The same command with `-s tests/compatibility/linux` passed 21.
+`cargo clippy --release -p kernel --features test-performance -- -D warnings`
+and `/bin/bash tools/ci.sh checks` passed, including ShellCheck and workspace tests.
+
+Hosted timing for the independent job is pending. KVM qualification is unstarted.
+
 ## One codegen unit for release builds
 
 Complete. `[profile.release]` in `Cargo.toml` now compiles each crate as one

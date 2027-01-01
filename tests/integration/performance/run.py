@@ -20,6 +20,8 @@ from uuid import uuid4
 def failure(error, stage=""):
     detail = " ".join(str(error).split()) or type(error).__name__
     print(f"Performance harness failed{stage}. {detail}", file=sys.stderr)
+    for line in getattr(error, "diagnostics", ()):
+        print(f"  {line}", file=sys.stderr)
     return 4
 
 
@@ -38,7 +40,7 @@ except (Exception, SystemExit) as error:
     sys.exit(failure(error))
 
 
-SUITE_VERSION = 7
+SUITE_VERSION = 8
 
 
 def qemu_version(executable):
@@ -60,7 +62,7 @@ def unavailable_gate():
         return f"The performance gate requires QEMU {KVM_VERSION}."
     if version != KVM_VERSION:
         return f"The performance gate requires QEMU {KVM_VERSION}."
-    return "The performance gate requires the full workload suite and KVM qualification checks."
+    return "The performance gate requires the KVM qualification checks."
 
 
 def invalid_pairs(pairs):

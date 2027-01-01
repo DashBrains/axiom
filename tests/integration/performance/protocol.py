@@ -79,6 +79,13 @@ def cases_for(guest, cpus):
         Case("page-fault", (Series("page-fault-1", 0, 4096),), (("verified-faults", 0),)),
         Case("forwarded-getuid", (Series("forwarded-getuid-1", 0, 4096),), uid_counters),
     ) if cpus == 1 else ()
+    mixed = tuple(
+        Case(f"lock-contention-{pairs}p", (Series(f"lock-contention-{pairs}p-4", 0, 256),),
+             (("overlap-blocks", 0),) + tuple(
+                 (counter, cpu) for cpu in range(pairs) for counter in ("rpcs", "memory-cycles")
+             ) + inactive)
+        for pairs in (1, 4)
+    ) if cpus == 4 else ()
     return (
         Case("empty-call", (Series(f"empty-call-{cpus}", 0, 4096),)),
         Case("message-round-trip", (Series(f"message-round-trip-{cpus}", 0, 4096),), counters),
@@ -86,6 +93,7 @@ def cases_for(guest, cpus):
         Case("futex-wake", (Series(f"futex-wake-{cpus}", 0, 4096, tagged=True),), wake_counters),
         memory,
         *faults,
+        *mixed,
     )
 
 
@@ -145,6 +153,8 @@ def parse(serial, guest, cpus, expected, *, clock=False):
 
     frames = iter(re.finditer(rb"^AXIOM_PERF[^\n]*(?:\n|$)", serial, re.MULTILINE))
 
+    context = ""
+
     def expect(row, *limits):
         frame = next(frames, None)
         line = frame[0] if frame else b""
@@ -157,8 +167,8 @@ def parse(serial, guest, cpus, expected, *, clock=False):
             try:
                 return integers(line[len(prefix) + 1:-1].split(b" "), limits)
             except ProtocolError as error:
-                raise ProtocolError(f"{row}: {error}") from error
-        raise ProtocolError(f"expected {row}")
+                raise ProtocolError(f"{context}{row}: {error}") from error
+        raise ProtocolError(f"{context}expected {row}")
 
     def stamps(phase):
         return tuple(tuple(expect(f"stamp {phase} {index}", 2**64, 2**32)) for index in range(2))
@@ -169,6 +179,7 @@ def parse(serial, guest, cpus, expected, *, clock=False):
         before = stamps("before")
     cases = {}
     for case in expected:
+        context = f"{case.name}: "
         expect(f"case {case.name}")
         expect(f"case-end {case.name}")
         ticks, waiter_ran = {}, {}
@@ -184,6 +195,7 @@ def parse(serial, guest, cpus, expected, *, clock=False):
         counters = {(name, cpu): expect(f"count {name} {cpu}", 2**64)[0]
                     for name, cpu in case.counters}
         cases[case.name] = CaseData(ticks, counters, waiter_ran)
+    context = ""
     calibration = Clock(*map(bool, flags), before, stamps("after")) if clock else None
     end = expect("end")
     if next(frames, None) is not None:
