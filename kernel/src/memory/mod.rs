@@ -19,7 +19,8 @@ use crate::arch::paging::PageChange;
 #[cfg(feature = "qemu-test")]
 use crate::arch::paging::UserAccess;
 use crate::arch::paging::{
-    KernelPage, KernelPageTable, MapError, Reclaimed, Teardown, UserAddress, UserLeaf, UserMapping,
+    FAST_PLAN_SLOTS, FAST_TABLES_IN_A_HOLD, KernelPage, KernelPageTable, MapError,
+    PLAN_SLOTS_IN_A_HOLD, PlanProgress, Reclaimed, Teardown, UserAddress, UserLeaf, UserMapping,
     UserPage, UserRange, UserSource,
 };
 use crate::arch::{self, RegionMap};
@@ -136,6 +137,12 @@ pub(crate) struct MemoryStats {
         expect(dead_code, reason = "read by the test cases")
     )]
     pub promised_frames: u64,
+    /// Frames promised to page-table builds that have not taken them yet.
+    #[cfg_attr(
+        not(feature = "qemu-test"),
+        expect(dead_code, reason = "read by the test cases")
+    )]
+    pub table_promised_frames: u64,
     /// Frames that memory objects hold or were promised.
     #[cfg_attr(
         not(feature = "qemu-test"),
@@ -568,6 +575,7 @@ pub(crate) fn stats() -> Result<MemoryStats, MemoryError> {
         frames_in_use: memory.frames.frames_in_use(),
         free_listed: memory.frames.free_listed(),
         promised_frames: memory.frames.promised_frames(),
+        table_promised_frames: memory.frames.table_promised_frames(),
         object_frames: memory.frames.object_frames(),
         user_pages: memory.user_pages,
         address_spaces: memory.spaces.live,
@@ -992,6 +1000,11 @@ pub(crate) fn recount_frames(
         promised, draft_promised,
         "promised frames differ from drafts"
     );
+    assert_eq!(
+        memory.frames.table_promised_frames(),
+        0,
+        "promised table frames differ from live changes"
+    );
     let allocated_to_pages = memory.frames.object_frames() - promised;
     assert_eq!(
         page_frames + draft_frames,
@@ -1096,12 +1109,53 @@ fn with_space_range<R>(
     Ok(f(memory, user_range)?)
 }
 
-/// Checks the table and frame budget before `mark` can change the range
-/// table. If `mark` succeeds, installs every table under the same memory lock.
+/// Compact state for a multi-hold table preflight count over a span.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TablePlan {
+    root: RegisteredRoot,
+    span: mapping_table::Span,
+    start_tables: u64,
+    next_virt: u64,
+    needed: u64,
+}
+
+impl TablePlan {
+    const fn is_done(&self) -> bool {
+        self.next_virt == self.span.end()
+    }
+}
+
+/// Result of advancing a [`TablePlan`] by one bounded hold.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PlanAdvance {
+    Continue,
+    Done,
+    /// The address space ended or installed tables concurrently; restart.
+    Stale,
+}
+
+/// Outcome of [`prepare_space_range`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PrepareTables {
+    /// All needed tables were installed in this hold.
+    Installed,
+    /// `needed` table frames are promised and must be installed in bounded groups.
+    Deferred(u64),
+    /// Counting exceeded one hold's slot budget; `*plan` holds the cursor and
+    /// nothing was marked or promised.
+    Continue,
+}
+
+/// Checks the exact table count and frame budget before `mark` can change the
+/// range table. Promises the needed table frames before `mark` so heap growth
+/// inside `mark` cannot take them, and cancels the promise if `mark` fails.
+/// Installs small counts in the same hold, or returns [`PrepareTables::Deferred`]
+/// for bounded multi-hold installation.
 pub(crate) fn prepare_space_range<E: From<MemoryError>>(
     range: SpaceRange,
+    plan: &mut Option<TablePlan>,
     mark: impl FnOnce(u64, &mut heap::Provision<'_>) -> Result<(), E>,
-) -> Result<(), E> {
+) -> Result<PrepareTables, E> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
     let space = memory
@@ -1114,14 +1168,49 @@ pub(crate) fn prepare_space_range<E: From<MemoryError>>(
         span: range.span,
     };
 
-    let spare = (arch::paging::MAX_USER_TABLES - space.tables).min(memory.frames.grantable());
-    let needed = memory
-        .page_table
-        .needed_user_tables(user_range, spare)
-        .map_err(MemoryError::from)?;
-    // A range record can need heap space in this hold. Provisioning keeps
-    // FRAME_RESERVE intact, which covers all possible pending table frames.
-    mark(needed, &mut |bytes, allocate| {
+    let (needed, visited) = match plan.take() {
+        Some(done)
+            if done.is_done()
+                && done.root == range.root
+                && done.span == range.span
+                && done.start_tables == space.tables =>
+        {
+            (done.needed, usize::MAX)
+        }
+        _ => {
+            let mut next_virt = range.span.start();
+            let mut needed = 0;
+            let grantable = memory.frames.grantable();
+            match memory
+                .page_table
+                .step_plan(
+                    user_range,
+                    (&mut next_virt, &mut needed, grantable, PLAN_SLOTS_IN_A_HOLD),
+                )
+                .map_err(MemoryError::from)?
+            {
+                PlanProgress::Continue => {
+                    *plan = Some(TablePlan {
+                        root: range.root,
+                        span: range.span,
+                        start_tables: space.tables,
+                        next_virt,
+                        needed,
+                    });
+                    return Ok(PrepareTables::Continue);
+                }
+                PlanProgress::Done { visited } => (needed, visited),
+            }
+        }
+    };
+
+    if needed != 0 && !memory.frames.promise_tables(needed) {
+        return Err(MemoryError::Map(MapError::OutOfFrames).into());
+    }
+
+    // `table_promised` already excludes `needed` from `available()`, so heap
+    // growth inside `mark` cannot take frames reserved for this change.
+    let marked = mark(needed, &mut |bytes, allocate| {
         if allocate() {
             return true;
         }
@@ -1132,17 +1221,104 @@ pub(crate) fn prepare_space_range<E: From<MemoryError>>(
             }
         }
         false
-    })?;
+    });
+    if let Err(error) = marked {
+        if needed != 0 {
+            memory.frames.cancel_table_promise(needed);
+        }
+        return Err(error);
+    }
 
-    let added = memory
+    if needed == 0 {
+        return Ok(PrepareTables::Installed);
+    }
+
+    if visited <= FAST_PLAN_SLOTS && needed <= FAST_TABLES_IN_A_HOLD {
+        let mut next_virt = range.span.start();
+        let mut remaining = needed;
+        let progress = memory
+            .page_table
+            .install_tables_step(
+                user_range,
+                (&mut next_virt, &mut memory.frames, &mut remaining),
+            )
+            .unwrap_or_else(|error| {
+                panic!("a checked page-table hierarchy changed (G4): {error:?}")
+            });
+        assert!(
+            progress.done && remaining == 0 && progress.added == needed,
+            "the fast-path page tables must match the promised budget (G4)"
+        );
+        space.tables += progress.added;
+        return Ok(PrepareTables::Installed);
+    }
+
+    Ok(PrepareTables::Deferred(needed))
+}
+
+/// Advances a multi-hold table preflight count by one bounded `MEMORY` hold.
+pub(crate) fn advance_table_plan(plan: &mut TablePlan) -> Result<PlanAdvance, MemoryError> {
+    let memory = MEMORY.lock();
+    let memory = memory.as_ref().ok_or(MemoryError::NotInitialized)?;
+    let Some(space) = memory.spaces.get(plan.root) else {
+        return Ok(PlanAdvance::Stale);
+    };
+    if space.tables != plan.start_tables {
+        return Ok(PlanAdvance::Stale);
+    }
+
+    let user_range = UserRange {
+        root: plan.root.root(),
+        span: plan.span,
+    };
+    let grantable = memory.frames.grantable();
+    match memory.page_table.step_plan(
+        user_range,
+        (
+            &mut plan.next_virt,
+            &mut plan.needed,
+            grantable,
+            PLAN_SLOTS_IN_A_HOLD,
+        ),
+    )? {
+        PlanProgress::Continue => Ok(PlanAdvance::Continue),
+        PlanProgress::Done { .. } => Ok(PlanAdvance::Done),
+    }
+}
+
+/// Installs one bounded group of promised page tables for `range`.
+pub(crate) fn install_table_group(
+    range: SpaceRange,
+    next_virt: &mut u64,
+    remaining: &mut u64,
+) -> Result<(u64, bool), MemoryError> {
+    let mut memory = MEMORY.lock();
+    let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
+    let space = memory
+        .spaces
+        .get_mut(range.root)
+        .ok_or(MemoryError::Map(MapError::InvalidAddress))?;
+    let user_range = UserRange {
+        root: range.root.root(),
+        span: range.span,
+    };
+    let progress = memory
         .page_table
-        .install_user_tables(user_range, &mut memory.frames);
-    assert_eq!(
-        added, needed,
-        "the prepared page tables must match the budget (G4)"
-    );
-    space.tables += added;
-    Ok(())
+        .install_tables_step(user_range, (next_virt, &mut memory.frames, remaining))?;
+    space.tables += progress.added;
+    Ok((progress.added, progress.done))
+}
+
+/// Returns unused promised page-table frames to the frame allocator.
+pub(crate) fn cancel_table_promise(count: u64) {
+    if count == 0 {
+        return;
+    }
+    let mut memory = MEMORY.lock();
+    let memory = memory
+        .as_mut()
+        .unwrap_or_else(|| panic!("cancel_table_promise requires initialized memory"));
+    memory.frames.cancel_table_promise(count);
 }
 
 #[cfg(any(feature = "test-memory", feature = "test-smp-unmap"))]
@@ -1150,13 +1326,91 @@ pub(crate) fn prepare_user_range<E: From<MemoryError>>(
     range: UserRange,
     mark: impl FnOnce(u64, &mut heap::Provision<'_>) -> Result<(), E>,
 ) -> Result<(), E> {
-    prepare_space_range(
-        SpaceRange {
-            root: resolve_root(range.root)?,
-            span: range.span,
-        },
-        mark,
-    )
+    let space_range = SpaceRange {
+        root: resolve_root(range.root)?,
+        span: range.span,
+    };
+    let mut mark = Some(mark);
+    let mut plan = None;
+    loop {
+        let prepared = prepare_space_range(space_range, &mut plan, |needed, provision| {
+            let f = mark
+                .take()
+                .unwrap_or_else(|| panic!("prepare_user_range calls mark at most once"));
+            f(needed, provision)
+        })?;
+        match prepared {
+            PrepareTables::Installed => return Ok(()),
+            PrepareTables::Deferred(mut remaining) => {
+                let mut next_virt = range.span.start();
+                loop {
+                    let (_, done) =
+                        install_table_group(space_range, &mut next_virt, &mut remaining)?;
+                    if done {
+                        cancel_table_promise(remaining);
+                        return Ok(());
+                    }
+                }
+            }
+            PrepareTables::Continue => {
+                if let Some(current) = plan.as_mut() {
+                    loop {
+                        match advance_table_plan(current)? {
+                            PlanAdvance::Continue => {}
+                            PlanAdvance::Done => break,
+                            PlanAdvance::Stale => {
+                                plan = None;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Temporarily holds grantable frames so only `leave` remain available.
+#[cfg(any(feature = "test-mem-negative", feature = "test-tickets-negative"))]
+pub(crate) struct LimitGrantableFrames {
+    held: Vec<Frame>,
+}
+
+#[cfg(any(feature = "test-mem-negative", feature = "test-tickets-negative"))]
+#[expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+impl LimitGrantableFrames {
+    pub(crate) fn leaving(leave: u64) -> Self {
+        let count = {
+            let memory = MEMORY.lock();
+            memory
+                .as_ref()
+                .expect("initialized memory")
+                .frames
+                .grantable()
+                .saturating_sub(leave)
+        };
+        let mut held = Vec::new();
+        held.try_reserve_exact(to_usize(count))
+            .expect("frame list backing");
+        let mut memory = MEMORY.lock();
+        let frames = &mut memory.as_mut().expect("initialized memory").frames;
+        while frames.grantable() > leave {
+            held.push(frames.allocate().expect("grantable frame"));
+        }
+        Self { held }
+    }
+}
+
+#[cfg(any(feature = "test-mem-negative", feature = "test-tickets-negative"))]
+impl Drop for LimitGrantableFrames {
+    fn drop(&mut self) {
+        let mut memory = MEMORY.lock();
+        if let Some(memory) = memory.as_mut() {
+            for frame in self.held.drain(..) {
+                assert_eq!(memory.frames.free(frame), Ok(()), "test frame freed");
+            }
+        }
+    }
 }
 
 /// Maps pages that [`prepare_space_range`] prepared. A memory object owns the

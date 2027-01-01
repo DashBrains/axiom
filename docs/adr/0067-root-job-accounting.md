@@ -126,8 +126,14 @@ of 1,024 ranges per space, reserving the replacement allocation before growth
 and returning the replaced backing charge after the heap can reuse it. Whole-range
 and whole-window unmaps allocate no heap memory even at a full table.
 The capacity and table charges stay with the target across every hold of
-a wide change. The 515-table cap and the existing change groups still
-bound this work.
+a wide change. Exact preflight counts missing page tables in bounded holds
+without marking a range, promises their frames and charge before marking,
+and installs large counts in bounded groups of 32 tables while committing
+each group's charge inside the same object hold. If the target ends or a
+concurrent change installs a shared parent between groups, the remaining
+frame promise and charge reservation are cancelled cleanly. The 515-table
+per-space cap is removed; grantable frames and the root ledger bound table
+growth.
 
 The reaper returns the table and object frame charges in the existing release
 groups, after freeing each group. The accounting update takes a short

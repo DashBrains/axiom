@@ -21,7 +21,9 @@ use abi::memory::{
 };
 use abi::{AxiomError, Handle, Rights, process as layout, syscall, user};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{
+    AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Relaxed, Ordering::Release,
+};
 use handle_table::Access;
 use mapping_table::Span;
 use object_arena::ObjectId;
@@ -1144,7 +1146,10 @@ fn wide_space(c: &mut Checks, p: &mut Client) {
             (None, None, None, tables),
         );
 
-    wide_table_limit(c, p, target);
+    wide_tables_exact_plan(c, p, object);
+    wide_limit_refusal_no_table(c, p, target);
+    wide_above_old_cap_and_release(c, p, object);
+    wide_preflight_interleaved_end(c, p, object);
 
     p.proxy.close(object).expect("close memory object");
     p.proxy.close(p.space).expect("close wide space");
@@ -1219,10 +1224,40 @@ fn wide_heap_refusal(c: &mut Checks, p: &mut Client, target: WideTarget) {
 
 static CHANGE_HOLDS: AtomicU64 = AtomicU64::new(0);
 static CHANGE_BYTES: AtomicU64 = AtomicU64::new(0);
+static PLAN_PAUSES: AtomicU64 = AtomicU64::new(0);
+static TABLE_PAUSES: AtomicU64 = AtomicU64::new(0);
+static END_ON_PLAN: AtomicU32 = AtomicU32::new(0);
+static END_ON_TABLE: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn record_change_hold(bytes: u64) {
     CHANGE_HOLDS.fetch_add(1, Relaxed);
     CHANGE_BYTES.fetch_add(bytes, Relaxed);
+}
+
+pub(crate) fn between_plan_groups() {
+    PLAN_PAUSES.fetch_add(1, Relaxed);
+    let raw = END_ON_PLAN.swap(0, AcqRel);
+    if raw != 0 {
+        end_test_space(ObjectId::from_raw(raw));
+    }
+}
+
+pub(crate) fn between_table_groups() {
+    TABLE_PAUSES.fetch_add(1, Relaxed);
+    let raw = END_ON_TABLE.swap(0, AcqRel);
+    if raw != 0 {
+        end_test_space(ObjectId::from_raw(raw));
+    }
+}
+
+fn end_test_space(space: ObjectId) {
+    objects::with_objects(|arena, _| {
+        if let Ok(object) = arena.get_mut(space)
+            && let Ok(space) = object.as_address_space_mut()
+        {
+            space.end();
+        }
+    });
 }
 
 fn measure_change<R>(change: impl FnOnce() -> R) -> (R, u64, u64) {
@@ -1243,37 +1278,105 @@ struct WideTarget {
     object: Handle,
 }
 
-fn wide_table_limit(c: &mut Checks, p: &mut Client, target: WideTarget) {
+fn open_wide_space(p: &mut Client) -> (Handle, ObjectId, u64) {
+    let space = address_space::create_wide().expect("wide space");
+    let caller = process::object_id(p.proxy.process()).expect("caller");
+    let handle = objects::with_objects(|arena, _| {
+        process::with_handles(arena, caller, |_, handles| {
+            handles.insert(
+                Access::new(abi::ObjectKind::AddressSpace, abi::memory::SPACE_RIGHTS),
+                space,
+            )
+        })
+    })
+    .expect("test handle to wide space");
+    let root = objects::with_objects(|arena, _| {
+        arena
+            .get(space)
+            .expect("space")
+            .as_address_space()
+            .expect("live space")
+            .root()
+    });
+    (handle, space, root)
+}
+
+fn wide_tables_exact_plan(c: &mut Checks, p: &mut Client, object: Handle) {
+    let saved = p.space;
+    let baseline = counts();
+    let ledger = assert_recount(PrivateBacking::default());
+    let (handle, _space, root) = open_wide_space(p);
+    p.space = handle;
+
+    let one_page = read_write(object, PAGE);
+    let two_pages = read_write(object, 2 * PAGE);
+    // Empty space (1 root): 1 page needs L3 + L2 + L1 = 3.
+    p.map(MapRequest {
+        address: TOP_LEVEL_COVERAGE,
+        ..one_page
+    })
+    .expect("first page");
+    // Same L1: 0 new tables.
+    p.map(MapRequest {
+        address: TOP_LEVEL_COVERAGE + PAGE,
+        ..one_page
+    })
+    .expect("same L1");
+    let after_first = memory::user_table_count(root);
+
+    // 2 pages crossing a 2 MiB boundary in a fresh L3/L2: 1 L3 + 1 L2 + 2 L1 = 4.
+    let l2_cross = 2 * TOP_LEVEL_COVERAGE + LEAF_TABLE_COVERAGE - PAGE;
+    p.map(MapRequest {
+        address: l2_cross,
+        ..two_pages
+    })
+    .expect("cross 2 MiB");
+    let after_l2 = memory::user_table_count(root);
+
+    // 2 pages crossing a 1 GiB boundary in a fresh L3: 1 L3 + 2 L2 + 2 L1 = 5.
+    let l3_cross = 3 * TOP_LEVEL_COVERAGE + (1 << 30) - PAGE;
+    p.map(MapRequest {
+        address: l3_cross,
+        ..two_pages
+    })
+    .expect("cross 1 GiB");
+    let after_l3 = memory::user_table_count(root);
+
+    // 2 pages crossing a 512 GiB L4 boundary: 2 L3 + 2 L2 + 2 L1 = 6.
+    let l4_cross = 5 * TOP_LEVEL_COVERAGE - PAGE;
+    p.map(MapRequest {
+        address: l4_cross,
+        ..two_pages
+    })
+    .expect("cross 512 GiB");
+    let after_l4 = memory::user_table_count(root);
+
+    c.check("wide_tables_exact_plan installs the exact tables across L1, L2, L3, and L4")
+        .equals(
+            (after_first, after_l2, after_l3, after_l4),
+            (Some(4), Some(8), Some(13), Some(19)),
+        );
+
+    p.proxy.close(handle).expect("close exact-plan space");
+    p.space = saved;
+    assert_eq!(assert_recount(PrivateBacking::default()), ledger);
+    c.check("wide_tables_exact_plan releases every table and charge")
+        .equals(counts(), baseline);
+}
+
+fn wide_limit_refusal_no_table(c: &mut Checks, p: &mut Client, target: WideTarget) {
     let WideTarget { root, object, .. } = target;
     let request = read_write(object, PAGE);
+    let base = 127 * TOP_LEVEL_COVERAGE;
     let prepare = |address, length| {
         let span = Span::new(address, length).expect("test span");
-        address_space::prepare_test_tables(target.space, span)
-            .expect("prepare quota fixture tables");
+        address_space::prepare_test_tables(target.space, span).expect("prepare fixture tables");
     };
-    for top in 0..128 {
-        prepare((top * TOP_LEVEL_COVERAGE).max(WIDE_LOW), PAGE);
-    }
-    let base = 127 * TOP_LEVEL_COVERAGE;
-    let remaining = 514 - memory::user_table_count(root).expect("live root");
-    prepare(base + LEAF_TABLE_COVERAGE, remaining * LEAF_TABLE_COVERAGE);
-    c.check("the sparse mappings charge 514 private page tables")
-        .equals(memory::user_table_count(root), Some(514));
+    prepare(base, PAGE);
+    let address = base + 3 * LEAF_TABLE_COVERAGE - PAGE;
+    let without_access = address + PAGE;
 
-    let address = base + (remaining + 2) * LEAF_TABLE_COVERAGE - PAGE;
-    let before = wide_resources(p, target);
-    let result = p.map(MapRequest {
-        address,
-        length: 2 * PAGE,
-        ..request
-    });
-    c.check("a map needing two tables with one left installs neither")
-        .equals(
-            (result, wide_resources(p, target)),
-            (Err(AxiomError::OutOfMemory), before),
-        );
-    c.check("the refused map leaves the target free")
-        .equals(p.query(address).map(|r| r.state), Ok(STATE_FREE));
+    // Pre-create ranges that need heap before draining grantable frames.
     p.map(MapRequest {
         address,
         length: 2 * PAGE,
@@ -1281,31 +1384,22 @@ fn wide_table_limit(c: &mut Checks, p: &mut Client, target: WideTarget) {
         ..request
     })
     .expect("back both sides of the leaf-table boundary without access");
-    let original = p.query(address).expect("no-access region");
+    let original_pair = p.query(address).expect("no-access pair");
+
+    let limit = memory::LimitGrantableFrames::leaving(1);
     let before = wide_resources(p, target);
     let result = p.protect((address, 2 * PAGE), Permissions::READ);
-    c.check("a protect needing two tables with one left installs neither")
-        .equals(
-            (result, p.query(address), wide_resources(p, target)),
-            (Err(AxiomError::OutOfMemory), Ok(original), before),
-        );
+    c.check(
+        "wide_limit_refusal_no_table: protect needing two tables with one frame installs neither",
+    )
+    .equals(
+        (result, p.query(address), wide_resources(p, target)),
+        (Err(AxiomError::OutOfMemory), Ok(original_pair), before),
+    );
+    drop(limit);
+
     p.unmap(address, 2 * PAGE)
-        .expect("unmap the no-access region");
-    c.check("table 515 can still be used")
-        .equals(p.map(MapRequest { address, ..request }), Ok(address));
-
-    let without_access = address + PAGE;
-    let before = wide_resources(p, target);
-    let result = p.map(MapRequest {
-        address: without_access,
-        ..request
-    });
-    c.check("a map that needs table 516 changes nothing")
-        .equals(
-            (result, wide_resources(p, target)),
-            (Err(AxiomError::OutOfMemory), before),
-        );
-
+        .expect("unmap the no-access pair");
     p.reserve(without_access, 3 * PAGE)
         .expect("space to back without access");
     p.map(MapRequest {
@@ -1316,25 +1410,169 @@ fn wide_table_limit(c: &mut Checks, p: &mut Client, target: WideTarget) {
         ..request
     })
     .expect("a mapping without access needs no page table");
-    let original = p.query(without_access).expect("the no-access mapping");
+    let original_single = p.query(without_access).expect("the no-access mapping");
+
+    let tables_before = memory::user_table_count(root).expect("live root");
+    let limit = memory::LimitGrantableFrames::leaving(1);
+    let before = wide_resources(p, target);
+    let result = p.map(MapRequest {
+        address: base + 5 * LEAF_TABLE_COVERAGE - PAGE,
+        length: 2 * PAGE,
+        ..request
+    });
+    c.check("wide_limit_refusal_no_table: map needing two tables with one frame installs neither")
+        .equals(
+            (result, wide_resources(p, target)),
+            (Err(AxiomError::OutOfMemory), before),
+        );
+    c.check("the refused map leaves the target free").equals(
+        p.query(base + 5 * LEAF_TABLE_COVERAGE - PAGE)
+            .map(|r| r.state),
+        Ok(STATE_FREE),
+    );
+    c.check("the last grantable frame can still be used for one table")
+        .equals(p.map(MapRequest { address, ..request }), Ok(address));
+
+    let before = wide_resources(p, target);
+    let result = p.map(MapRequest {
+        address: base + 6 * LEAF_TABLE_COVERAGE,
+        ..request
+    });
+    c.check("a map when no grantable frame remains changes nothing")
+        .equals(
+            (result, wide_resources(p, target)),
+            (Err(AxiomError::OutOfMemory), before),
+        );
+
     let before = wide_resources(p, target);
     let result = p.protect((without_access + PAGE, PAGE), Permissions::READ);
-    c.check("a protect that needs table 516 changes no range or resource")
+    c.check("a protect when no grantable frame remains changes no range or resource")
         .equals(
             (
                 result,
                 p.query(without_access + PAGE),
                 wide_resources(p, target),
             ),
-            (Err(AxiomError::OutOfMemory), Ok(original), before),
+            (Err(AxiomError::OutOfMemory), Ok(original_single), before),
         );
 
     p.unmap(address, PAGE)
-        .expect("unmap the page that uses table 515");
-    c.check("the existing table can be used again at the limit")
+        .expect("unmap the page that uses the last table");
+    c.check("the existing table can be used again with zero grantable frames left")
         .equals(p.map(MapRequest { address, ..request }), Ok(address));
-    c.check("map and protect refusals leave exactly 515 private tables")
-        .equals(memory::user_table_count(root), Some(515));
+    c.check("map and protect refusals leave only the one installed table")
+        .equals(memory::user_table_count(root), Some(tables_before + 1));
+    drop(limit);
+}
+
+fn map_no_access_chunks(p: &mut Client, object: Handle, (start, count): (u64, u64)) -> u64 {
+    const CHUNK: u64 = 1 << 23;
+    for i in 0..count {
+        p.map(MapRequest {
+            address: start + i * CHUNK,
+            length: CHUNK,
+            permissions: 0,
+            ..read_write(object, CHUNK)
+        })
+        .expect("no-access wide chunk");
+    }
+    count * CHUNK
+}
+
+/// Builds a space with more than the old 515-table cap in one wide protect and
+/// sparse 46-bit mappings, then releases the space in postorder groups.
+fn wide_above_old_cap_and_release(c: &mut Checks, p: &mut Client, object: Handle) {
+    let saved = p.space;
+    let baseline = counts();
+    let ledger = assert_recount(PrivateBacking::default());
+    let (handle, _space, root) = open_wide_space(p);
+    p.space = handle;
+
+    // 130 adjacent 8 MiB chunks = 1,040 MiB = 523 new tables in one protect call.
+    let start = 10 * TOP_LEVEL_COVERAGE;
+    let length = map_no_access_chunks(p, object, (start, 130));
+    TABLE_PAUSES.store(0, Relaxed);
+    let protected = p.protect((start, length), Permissions::READ);
+    let pauses = TABLE_PAUSES.load(Relaxed);
+    let tables_after_protect = memory::user_table_count(root);
+
+    for top in 20..50u64 {
+        p.map(MapRequest {
+            address: top * TOP_LEVEL_COVERAGE,
+            ..read_write(object, PAGE)
+        })
+        .expect("sparse 46-bit page");
+    }
+    let tables_total = memory::user_table_count(root);
+    c.check("a single wide map and sparse 46-bit mappings exceed the old 515-table cap in groups")
+        .equals(
+            (
+                protected,
+                pauses >= 16,
+                tables_after_protect,
+                tables_total.is_some_and(|t| t > 600),
+            ),
+            (Ok(0), true, Some(524), true),
+        );
+
+    p.proxy.close(handle).expect("close >515-table wide space");
+    p.space = saved;
+    assert_eq!(assert_recount(PrivateBacking::default()), ledger);
+    c.check("releasing a space with over 600 tables returns every frame and charge")
+        .equals(counts(), baseline);
+}
+
+/// Ends a wide space between two counting groups and between two table-building
+/// groups, confirming no frame, promise, charge, or mapping is left behind.
+fn wide_preflight_interleaved_end(c: &mut Checks, p: &mut Client, object: Handle) {
+    let saved = p.space;
+    let baseline = counts();
+    let ledger = assert_recount(PrivateBacking::default());
+
+    // 1. Target ends between two preflight counting groups (> 1,024 present tables).
+    let (handle, space, root) = open_wide_space(p);
+    p.space = handle;
+    let start = 60 * TOP_LEVEL_COVERAGE;
+    let length = map_no_access_chunks(p, object, (start, 265));
+    let prepped = Span::new(start, length - (1 << 23)).expect("prepped span");
+    address_space::prepare_test_tables(space, prepped).expect("prepare >1024 tables");
+    let before_end_tables = memory::user_table_count(root);
+
+    PLAN_PAUSES.store(0, Relaxed);
+    END_ON_PLAN.store(space.to_raw(), Release);
+    let plan_result = p.protect((start, length), Permissions::READ);
+    let plan_pauses = PLAN_PAUSES.load(Relaxed);
+    p.proxy.close(handle).expect("close ended plan space");
+    p.space = saved;
+    assert_eq!(assert_recount(PrivateBacking::default()), ledger);
+    c.check("wide_preflight_interleaved_end: target end between counting groups leaves nothing")
+        .equals(
+            (
+                plan_result,
+                plan_pauses >= 1,
+                before_end_tables.is_some_and(|t| t > 1024),
+                counts() == baseline,
+            ),
+            (Err(AxiomError::NotFound), true, true, true),
+        );
+
+    // 2. Target ends between two table-building groups (> 32 needed tables).
+    let (handle, space, _root) = open_wide_space(p);
+    p.space = handle;
+    let start = 70 * TOP_LEVEL_COVERAGE;
+    let length = map_no_access_chunks(p, object, (start, 25));
+    TABLE_PAUSES.store(0, Relaxed);
+    END_ON_TABLE.store(space.to_raw(), Release);
+    let build_result = p.protect((start, length), Permissions::READ);
+    let build_pauses = TABLE_PAUSES.load(Relaxed);
+    p.proxy.close(handle).expect("close ended build space");
+    p.space = saved;
+    assert_eq!(assert_recount(PrivateBacking::default()), ledger);
+    c.check("wide_preflight_interleaved_end: target end between building groups leaves nothing")
+        .equals(
+            (build_result, build_pauses >= 1, counts() == baseline),
+            (Err(AxiomError::NotFound), true, true),
+        );
 }
 
 #[derive(Debug, PartialEq)]

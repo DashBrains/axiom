@@ -203,9 +203,9 @@ If several rows apply, the call returns the first.
 
 Every call that takes a pointer can also return the results under
 [user copy](#user-copy). Quotas add their own error when jobs exist. Until then
-the kernel limits an address space to 256 ranges and 515 private page-table
-frames, including the root. A map or protect that would need more page-table
-frames returns `OutOfMemory` before changing the range. Tables stay until
+the kernel limits an address space to 1,024 ranges. Free frames limit its
+private page tables. A map or protect that finds too few frames for its page
+tables returns `OutOfMemory` before changing the range. Tables stay until
 teardown, including when unmap removes the last page of a table. The kernel
 also keeps a reserve of frames that no object can take. These numbers are
 kernel limits and may change without changing the ABI.

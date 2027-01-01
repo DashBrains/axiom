@@ -1307,9 +1307,12 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   promises all of them in one step or fails with `OutOfMemory`. The kernel then
   takes and clears 64 at a time and gives up the CPU between two groups. No other
   allocation can take a promised frame. Object promises and heap growth leave
-  1,024 unpromised frames. Ordinary page-table allocation also leaves the
-  last 260 frames for kernel DMA work. One address space can own up to 515
-  private page tables, including the root. Both frames and list backing must
+  1,024 unpromised frames. Ordinary page-table allocation and table promises
+  also leave the last 260 frames for kernel DMA work. Table promises are
+  subtracted from available frames before range-table growth runs so heap
+  growth cannot take frames promised to page tables. A native address space
+  needs at most 515 private tables for its 1 GiB window; a wide address space
+  has no fixed per-space table cap beyond grantable frames and job charge. Both frames and list backing must
   fit before any cleared page becomes visible. An object that
   goes gives back 4,096 frames in each hold of `MEMORY`. Its list goes before its frames
   stop to count.
@@ -1331,11 +1334,20 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
     records, references, and page tables it needs, and marks the range. The mark
     has a number and the permissions after the change, which are none for an
     unmap.
-  - Map and protect count needed tables against the live root's charge and
-    available frames before taking range records. If a budget would be
-    exceeded, the count stops and the call returns `OutOfMemory`. The
-    same memory hold installs up to 514 new tables once the range is marked.
-    A split would first need a promise of the frames, as a memory object has.
+  - Map and protect count exact missing tables against available grantable
+    frames before taking range records, counting missing subtrees in constant
+    time and pausing after at most 1,024 inspected parent slots so no hold
+    exceeds its instruction bound. If the count exceeds grantable frames, the
+    call stops and returns `OutOfMemory` with no effect. Once counting finishes,
+    the kernel promises the exact table frames and reserves their charge before
+    marking the range; any failure during marking cancels both immediately.
+    Small builds (at most 16 tables and 256 counted slots) install in the same
+    hold. Larger builds install at most 32 tables and inspect at most 1,024
+    slots per hold, taking only from the change's promised budget and
+    committing each installed group's charge inside the same object hold.
+    No count above the reserve is ever built. If the target ends between
+    groups or a concurrent map installs a shared parent, the remaining promise
+    and charge reservation are cancelled cleanly.
   - It changes at most 512 page-table entries in each hold and discards affected
     translations on the local CPU. After the last changed group of a removal
     pass, it asks every peer that has or is loading the target root to discard
@@ -1365,10 +1377,13 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
     and then stops (U9).
   - Checked by the `stop`, `fault-wait`, `delegate-end`, and `smp-unmap` cases.
 - **G5. Page tables stay until the address space is torn down.** Unmap and
-  protect keep empty tables charged, at most 515 including the root. The
-  charge excludes the shared kernel tables. Teardown checks the count of
-  tables it detached against the charge. An empty address-space object can
-  outlive its page tables.
+  protect keep empty tables charged until teardown, bounded by grantable
+  frames and job charge (at most 515 for a native 1 GiB window). The
+  charge excludes the shared kernel tables. Teardown frees private tables
+  from the leaves to the root in bounded groups of at most 32 tables and
+  2,048 inspected parent slots, returning each group's charge after its
+  frames are free, and checks the count of tables it detached against the
+  charge. An empty address-space object can outlive its page tables.
 - **G6 — The cache mode belongs to the object.** An object of RAM has the normal mode,
   and one of registers is uncached (D12).
   `memory_create` refuses any flag, which covers the reserved modes too.

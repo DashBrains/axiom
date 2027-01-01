@@ -43,7 +43,10 @@ use super::{
 use crate::arch::paging::{Reclaimed, UserPage, UserRange, UserSource};
 use crate::console;
 use crate::memory::frame::FRAME_BYTES;
-use crate::memory::{self, MemoryError, Pages, RegisteredRoot, RootGrowth, SpaceRange, to_usize};
+use crate::memory::{
+    self, MemoryError, Pages, PlanAdvance, PrepareTables, RegisteredRoot, RootGrowth, SpaceRange,
+    TablePlan, to_usize,
+};
 use crate::scheduler::{self, ThreadSet};
 
 /// The initial page table of a root, before the space has any mappings.
@@ -425,27 +428,41 @@ fn grow_ranges<'a>(
     }
 }
 
+/// Deferred page-table installation carried by [`Change`] across bounded holds.
+#[derive(Debug)]
+struct PendingTables {
+    next_virt: u64,
+    remaining: u64,
+    reservation: Reservation,
+}
+
+enum PrepareOutcome {
+    Ready(Option<PendingTables>),
+    Continue,
+}
+
 impl AddressSpace {
     fn prepare(
         &mut self,
-        (job, span, page): (&mut Root, Span, Option<UserPage>),
+        (job, span, page, plan): (&mut Root, Span, Option<UserPage>, &mut Option<TablePlan>),
         mark: impl FnOnce(
             &mut MappingTable<ObjectId>,
             &mut Root,
             &mut Charge,
             &mut memory::heap::Provision<'_>,
         ) -> Result<(), Refusal>,
-    ) -> Result<(), Refused> {
+    ) -> Result<PrepareOutcome, Refused> {
         let Some(root) = &mut self.root else {
             panic!("a live address space must have page tables");
         };
         if page.is_none() {
-            return Ok(mark(
+            mark(
                 &mut self.mappings,
                 job,
                 &mut root.charge,
                 &mut memory::heap::provision_room,
-            )?);
+            )?;
+            return Ok(PrepareOutcome::Ready(None));
         }
 
         let range = SpaceRange {
@@ -453,20 +470,41 @@ impl AddressSpace {
             span,
         };
         let mut reservation = None;
-        let result = memory::prepare_space_range(range, |needed, provision| {
+        let result = memory::prepare_space_range(range, plan, |needed, provision| {
             if needed != 0 {
                 reservation = Some(job.reserve(to_usize(needed) * FRAME_BYTES));
             }
             mark(&mut self.mappings, job, &mut root.charge, provision).map_err(Refused::from)
         });
-        if let Some(reserved) = reservation {
-            if result.is_ok() {
-                root.charge.merge(job.commit(reserved));
-            } else {
-                job.cancel(reserved);
+        match result {
+            Ok(PrepareTables::Installed) => {
+                if let Some(reserved) = reservation {
+                    root.charge.merge(job.commit(reserved));
+                }
+                Ok(PrepareOutcome::Ready(None))
+            }
+            Ok(PrepareTables::Deferred(needed)) => {
+                let reservation = reservation
+                    .unwrap_or_else(|| panic!("deferred table build must reserve its charge"));
+                Ok(PrepareOutcome::Ready(Some(PendingTables {
+                    next_virt: span.start(),
+                    remaining: needed,
+                    reservation,
+                })))
+            }
+            Ok(PrepareTables::Continue) => {
+                if let Some(reserved) = reservation {
+                    job.cancel(reserved);
+                }
+                Ok(PrepareOutcome::Continue)
+            }
+            Err(error) => {
+                if let Some(reserved) = reservation {
+                    job.cancel(reserved);
+                }
+                Err(error)
             }
         }
-        result
     }
 
     fn grow<R>(
@@ -481,17 +519,86 @@ impl AddressSpace {
     }
 }
 
+/// Installs one bounded group of pending tables for `space`.
+fn install_pending_step(
+    (space, span): (ObjectId, Span),
+    mut pending: PendingTables,
+) -> Result<Option<PendingTables>, AxiomError> {
+    with_objects(|arena, _| {
+        let (target, job) = match space_and_job(arena, space) {
+            Ok(pair) => pair,
+            Err(error) => {
+                memory::cancel_table_promise(pending.remaining);
+                pending.reservation.cancel_in(arena);
+                return Err(error);
+            }
+        };
+        let Some(root) = &mut target.root else {
+            panic!("a live address space must have page tables");
+        };
+        let range = SpaceRange {
+            root: root.value,
+            span,
+        };
+        let (added, done) =
+            memory::install_table_group(range, &mut pending.next_virt, &mut pending.remaining)
+                .unwrap_or_else(|error| entries_differ(error));
+        if added != 0 {
+            let committed = pending
+                .reservation
+                .commit_part(to_usize(added) * FRAME_BYTES, job);
+            root.charge.merge(committed);
+        }
+        if done {
+            if pending.remaining != 0 {
+                memory::cancel_table_promise(pending.remaining);
+                pending.reservation.cancel_in(arena);
+            } else {
+                pending.reservation.finish(0);
+            }
+            return Ok(None);
+        }
+        Ok(Some(pending))
+    })
+}
+
+fn finish_kernel_plan(plan: &mut Option<TablePlan>) -> Result<(), AxiomError> {
+    let Some(current) = plan.as_mut() else {
+        return Ok(());
+    };
+    loop {
+        match memory::advance_table_plan(current).map_err(AxiomError::from)? {
+            PlanAdvance::Continue => {}
+            PlanAdvance::Done => return Ok(()),
+            PlanAdvance::Stale => {
+                *plan = None;
+                return Ok(());
+            }
+        }
+    }
+}
+
 #[cfg(any(feature = "test-mem-negative", feature = "test-tickets-negative"))]
 pub(crate) fn prepare_test_tables(space: ObjectId, span: Span) -> Result<(), AxiomError> {
-    with_objects(|arena, _| {
-        let (target, job) = space_and_job(arena, space)?;
-        target
-            .prepare(
-                (job, span, UserPage::new(Permissions::READ)),
+    let mut plan = None;
+    let mut pending = loop {
+        let prepared = with_objects(|arena, _| {
+            let (target, job) = space_and_job(arena, space)?;
+            target.prepare(
+                (job, span, UserPage::new(Permissions::READ), &mut plan),
                 |_, _, _, _| Ok(()),
             )
-            .map_err(Refused::into_error)
-    })
+        });
+        match prepared {
+            Ok(PrepareOutcome::Ready(pending)) => break pending,
+            Ok(PrepareOutcome::Continue) => finish_kernel_plan(&mut plan)?,
+            Err(refused) => return Err(refused.into_error()),
+        }
+    };
+    while let Some(current) = pending {
+        pending = install_pending_step((space, span), current)?;
+    }
+    Ok(())
 }
 
 /// Finds `length` bytes for `target`, which need not be free yet.
@@ -516,11 +623,23 @@ fn place(space: &AddressSpace, target: Target, length: u64) -> Result<Span, Axio
 /// the object or the address space, `AlreadyExists` if the range touches a mapping, or a reservation that the
 /// placement does not ask for, `NotFound` if a page is not reserved and has to
 /// be, and `OutOfMemory` for a missing frame, range, or record.
+#[cfg(feature = "qemu-test")]
 pub(crate) fn begin_map(
     arena: &mut ObjectArena,
     space: ObjectId,
     new: NewMapping,
 ) -> Result<Change, Refused> {
+    let mut plan = None;
+    begin_map_with_plan(arena, space, (new, &mut plan))?
+        .ok_or_else(|| panic!("single-hold begin_map requires a range within one preflight hold"))
+}
+
+/// Like [`begin_map`], returning `Ok(None)` when `*plan` needs more holds.
+pub(crate) fn begin_map_with_plan(
+    arena: &mut ObjectArena,
+    space: ObjectId,
+    (new, plan): (NewMapping, &mut Option<TablePlan>),
+) -> Result<Option<Change>, Refused> {
     let NewMapping {
         target,
         length,
@@ -549,27 +668,38 @@ pub(crate) fn begin_map(
         usage: Usage::Mapped(mapping),
     };
     let (target, job) = space_and_job(arena, space)?;
-    let prepared = target.prepare((job, span, page), |mappings, job, charge, provision| {
-        mappings.begin_map_with((region, placement), |growth| {
-            grow_ranges((job, charge), growth, provision)
-        })
-    });
-    if let Err(error) = prepared {
-        // The caller's handle still holds the object.
-        drop_reference(arena, mapping.object);
-        return Err(error);
-    }
+    let prepared = target.prepare(
+        (job, span, page, plan),
+        |mappings, job, charge, provision| {
+            mappings.begin_map_with((region, placement), |growth| {
+                grow_ranges((job, charge), growth, provision)
+            })
+        },
+    );
+    let tables = match prepared {
+        Ok(PrepareOutcome::Ready(tables)) => tables,
+        Ok(PrepareOutcome::Continue) => {
+            drop_reference(arena, mapping.object);
+            return Ok(None);
+        }
+        Err(error) => {
+            // The caller's handle still holds the object.
+            drop_reference(arena, mapping.object);
+            return Err(error);
+        }
+    };
 
-    Ok(Change::new(
+    Ok(Some(Change::new(
         arena,
         Change {
             space,
             span,
             done: 0,
             pass: Pass::Give,
+            tables,
             kind: ChangeKind::Map { mapping, page },
         },
-    ))
+    )))
 }
 
 /// Reserves `length` bytes at `target` and returns the range.
@@ -620,6 +750,7 @@ pub(crate) fn begin_unmap(
             span,
             done: 0,
             pass: Pass::Take,
+            tables: None,
             kind: ChangeKind::Unmap(afterward),
         },
     ))
@@ -633,22 +764,38 @@ pub(crate) fn begin_unmap(
 /// `NotFound` if a page of the range is not mapped, or shows registers of a device
 /// that is not running, `AccessDenied` for permissions above the maximum of a
 /// mapping, and `OutOfMemory` for a missing frame or range.
+#[cfg(feature = "qemu-test")]
 pub(crate) fn begin_protect(
     arena: &mut ObjectArena,
     space: ObjectId,
     (span, permissions): (Span, Permissions),
 ) -> Result<Change, Refused> {
+    let mut plan = None;
+    begin_protect_with_plan(arena, space, (span, permissions, &mut plan))?.ok_or_else(|| {
+        panic!("single-hold begin_protect requires a range within one preflight hold")
+    })
+}
+
+/// Like [`begin_protect`], returning `Ok(None)` when `*plan` needs more holds.
+pub(crate) fn begin_protect_with_plan(
+    arena: &mut ObjectArena,
+    space: ObjectId,
+    (span, permissions, plan): (Span, Permissions, &mut Option<TablePlan>),
+) -> Result<Option<Change>, Refused> {
     check_registers_in(arena, space, span)?;
     let (target, job) = space_and_job(arena, space)?;
     let split = target.mappings.validate_protect(span, permissions)?;
-    target.prepare(
-        (job, span, UserPage::new(permissions)),
+    let tables = match target.prepare(
+        (job, span, UserPage::new(permissions), plan),
         |mappings, job, charge, provision| {
             mappings.begin_protect_with((span, permissions), |growth| {
                 grow_ranges((job, charge), growth, provision)
             })
         },
-    )?;
+    )? {
+        PrepareOutcome::Ready(tables) => tables,
+        PrepareOutcome::Continue => return Ok(None),
+    };
     retain_split(arena, split);
 
     let mappings = &space_mut(arena, space)?.mappings;
@@ -659,16 +806,17 @@ pub(crate) fn begin_protect(
     };
     let gives = old().any(|old| !old.contains(permissions));
     let takes = old().any(|old| !permissions.contains(old));
-    Ok(Change::new(
+    Ok(Some(Change::new(
         arena,
         Change {
             space,
             span,
             done: 0,
             pass: if takes { Pass::Take } else { Pass::Give },
+            tables,
             kind: ChangeKind::Protect { permissions, gives },
         },
-    ))
+    )))
 }
 
 /// Checks that the devices whose registers `span` shows are running, also in a part
@@ -729,7 +877,6 @@ enum Pass {
 /// A prepared change of a marked range. It owns a reference to the address
 /// space until [`complete`](Self::complete) returns.
 #[must_use = "the range stays marked until the change is complete"]
-#[cfg_attr(feature = "test-smp-unmap", derive(Clone))]
 #[derive(Debug)]
 pub(crate) struct Change {
     space: ObjectId,
@@ -737,7 +884,26 @@ pub(crate) struct Change {
     /// The pass that goes on, and the bytes from the start that it is done with.
     pass: Pass,
     done: u64,
+    tables: Option<PendingTables>,
     kind: ChangeKind,
+}
+
+#[cfg(feature = "test-smp-unmap")]
+impl Clone for Change {
+    fn clone(&self) -> Self {
+        assert!(
+            self.tables.is_none(),
+            "remote_group runs only after pending page tables are installed"
+        );
+        Self {
+            space: self.space,
+            span: self.span,
+            pass: self.pass,
+            done: self.done,
+            tables: None,
+            kind: self.kind,
+        }
+    }
 }
 
 impl Change {
@@ -767,6 +933,7 @@ impl Change {
     }
 
     fn run(&mut self, pause: impl Fn()) -> Result<(), AxiomError> {
+        self.install_tables(&pause)?;
         self.change_pass(&pause)?;
         if self.pass == Pass::Take
             && let ChangeKind::Protect { gives: true, .. } = self.kind
@@ -810,6 +977,19 @@ impl Change {
             }
             Ok(())
         })
+    }
+
+    fn install_tables(&mut self, pause: &impl Fn()) -> Result<(), AxiomError> {
+        while let Some(pending) = self.tables.take() {
+            let next = install_pending_step((self.space, self.span), pending)?;
+            self.tables = next;
+            if self.tables.is_some() {
+                #[cfg(feature = "test-mem-negative")]
+                crate::tests::mem_negative::between_table_groups();
+                pause();
+            }
+        }
+        Ok(())
     }
 
     /// A removal pass can jump gaps. Keep its target root until the last
@@ -1240,10 +1420,18 @@ pub(crate) fn map_new_object(
         },
     };
 
-    let begun = with_objects(|arena, _| begin_map(arena, space, new));
-    let mapped = match begun {
-        Ok(change) => change.complete(|| ()),
-        Err(refused) => Err(refused.into_error()),
+    let mut plan = None;
+    let mapped = loop {
+        let begun = with_objects(|arena, _| begin_map_with_plan(arena, space, (new, &mut plan)));
+        match begun {
+            Ok(Some(change)) => break change.complete(|| ()),
+            Ok(None) => {
+                if let Err(error) = finish_kernel_plan(&mut plan) {
+                    break Err(error);
+                }
+            }
+            Err(refused) => break Err(refused.into_error()),
+        }
     };
     release(&[object]);
     mapped

@@ -19,7 +19,7 @@ use super::user_memory::{
     Read, Record, Round, Stop, UserBuffer, UserMemory, Write, complete, copy_in,
 };
 use super::{user_handle, with_own_handles};
-use crate::memory::Pages;
+use crate::memory::{self, Pages, PlanAdvance, TablePlan};
 use crate::objects::address_space::{self, NewMapping, Refused, Target};
 use crate::objects::wait::{CallError, NEVER};
 use crate::objects::{self, Object, arena_error, undo_insert};
@@ -48,6 +48,29 @@ fn between_groups() {
     scheduler::yield_now();
     #[cfg(feature = "thread-hooks")]
     crate::tests::hooks::between_groups();
+}
+
+/// Finishes a multi-hold table preflight outside `OBJECTS`.
+fn finish_plan(plan: &mut Option<TablePlan>) -> Result<(), CallError> {
+    let Some(running) = plan.as_mut() else {
+        return Ok(());
+    };
+    loop {
+        #[cfg(feature = "test-mem-negative")]
+        crate::tests::mem_negative::between_plan_groups();
+        between_groups();
+        if scheduler::is_marked() {
+            return Err(CallError::Ended);
+        }
+        match memory::advance_table_plan(running).map_err(AxiomError::from)? {
+            PlanAdvance::Continue => {}
+            PlanAdvance::Done => return Ok(()),
+            PlanAdvance::Stale => {
+                *plan = None;
+                return Ok(());
+            }
+        }
+    }
 }
 
 /// `memory_create(size, rights, flags)`: a new object of cleared pages, all of
@@ -288,26 +311,34 @@ pub(super) fn map(caller: ObjectId, space: u64, pointer: u64) -> Result<u64, Cal
     let request = Request::new(&record, limits)?;
     let object = user_handle(record.object)?;
 
-    let change = complete(caller, |round| {
-        let Round {
-            arena,
-            handles,
-            memory,
-            ..
-        } = round;
-        let space = handles.get(handle, writer)?;
-        let new = NewMapping {
-            target: request.target,
-            length: request.length,
-            mapping: Mapping {
-                object: handles.get(object, object_with(request.maximum.rights()))?,
-                offset: request.offset,
-                permissions: request.permissions,
-                maximum: request.maximum,
-            },
-        };
-        address_space::begin_map(arena, space, new).map_err(|error| refused(error, memory, space))
-    })?;
+    let mut plan = None;
+    let change = loop {
+        let outcome = complete(caller, |round| {
+            let Round {
+                arena,
+                handles,
+                memory,
+                ..
+            } = round;
+            let space = handles.get(handle, writer)?;
+            let new = NewMapping {
+                target: request.target,
+                length: request.length,
+                mapping: Mapping {
+                    object: handles.get(object, object_with(request.maximum.rights()))?,
+                    offset: request.offset,
+                    permissions: request.permissions,
+                    maximum: request.maximum,
+                },
+            };
+            address_space::begin_map_with_plan(arena, space, (new, &mut plan))
+                .map_err(|error| refused(error, memory, space))
+        })?;
+        match outcome {
+            Some(change) => break change,
+            None => finish_plan(&mut plan)?,
+        }
+    };
 
     let start = change.span().start();
     change.complete(between_groups)?;
@@ -395,11 +426,22 @@ pub(super) fn protect(
         .filter(|permissions| permissions.is_mappable())
         .ok_or(AxiomError::InvalidArgument)?;
 
-    let change = complete(caller, |round| {
-        let space = round.handles.get(handle, space_with(Rights::WRITE))?;
-        address_space::begin_protect(round.arena, space, (span, permissions))
+    let mut plan = None;
+    let change = loop {
+        let outcome = complete(caller, |round| {
+            let space = round.handles.get(handle, space_with(Rights::WRITE))?;
+            address_space::begin_protect_with_plan(
+                round.arena,
+                space,
+                (span, permissions, &mut plan),
+            )
             .map_err(|error| refused(error, &round.memory, space))
-    })?;
+        })?;
+        match outcome {
+            Some(change) => break change,
+            None => finish_plan(&mut plan)?,
+        }
+    };
 
     change.complete(between_groups)?;
     Ok(0)

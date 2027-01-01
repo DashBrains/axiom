@@ -211,6 +211,10 @@ impl Reservation {
         self.0.cancel_part(Usage::memory(bytes), &mut arena.job);
     }
 
+    pub(super) fn commit_part(&mut self, bytes: usize, job: &mut Root) -> Charge {
+        self.0.commit_part(Usage::memory(bytes), job)
+    }
+
     pub(crate) fn finish(self, refused_bytes: usize) {
         if refused_bytes == 0 {
             self.0.finish();
