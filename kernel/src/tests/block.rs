@@ -263,7 +263,7 @@ fn faults(c: &mut Checks) {
     );
 
     let waited = clock::ticks() - start;
-    c.check("the timeout took the 100-tick budget, not forever")
+    c.check("the timeout took its tick budget, not forever")
         .equals(
             (block::TIMEOUT_TICKS..block::TIMEOUT_TICKS + 20).contains(&waited),
             true,
