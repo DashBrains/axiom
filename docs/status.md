@@ -2,51 +2,47 @@
 
 ## M45 step 1. Root job accounting
 
-Complete. The root ledger observes live and
-reserved object slots, boxed records, root-registry entries, and thread
-stacks, saved state and fault reports. A charge follows its owner until
-the backing can be reused. Existing admission checks still govern calls.
+Complete. The root ledger observes live and reserved arena slots, boxed
+records, address-space registrations, and thread stacks, saved state and
+fault reports. Each charge follows its backing through publication and
+teardown. Existing capacity checks govern admission.
 [ADR 0067](adr/0067-root-job-accounting.md) records the implementation.
 
-- `kernel/job-accounting/` provides checked arithmetic and host tests. The
-  Cargo manifests, lockfile, and layout check register the library.
-- `kernel/object-arena/` exposes the slot layout and reserved-slot count.
-  `kernel/src/objects/`, `kernel/src/memory/mod.rs`, `kernel/src/process/`,
-  `kernel/src/scheduler/mod.rs`, and `kernel/src/syscall/fs.rs` attach charges
-  to existing allocation and reclamation.
-- `kernel/src/tests/` and `tools/test-serial.sh` add the `jobs-root` boot and
-  the independent recount at the `limits` and `stop` checkpoints.
+- `kernel/job-accounting/` provides checked arithmetic over a caller-owned
+  job store. A batch combines charges at shared ancestors and commits one
+  fixed-size charge per owner. Returning a charge walks at most eight
+  levels. The root-only path needs no batch workspace.
+- `kernel/src/objects/` and `kernel/src/process/` attach charges to
+  existing lifetimes. The kernel reserves the draft process box and root
+  registration under `OBJECTS`, then acquires them outside that lock.
+  Free or retired arena slots have no live charge.
+- `kernel/src/tests/` recounts live records alongside the root registry,
+  scheduler slots and stack pool. Thread state determines fault storage.
+  `jobs-root` checks reserved-slot cancellation and the heap baseline.
   No external dependency was added.
 
 Verification
 
 - `tools/ci.sh checks` passed on macOS with Bash 3.2 and the pinned Rust
-  toolchain. This includes the workspace host tests, all test feature lint
-  checks, the release image and its vector and program checks, and notices.
-- `cargo test -p job-accounting` passed 3 tests. `tools/check-layout.sh`,
-  `cargo fmt --all --check`, and `git diff --check` passed.
+  toolchain. The gate included workspace host tests, Clippy across case
+  features and both architectures, release image checks, and notices.
+  `cargo test -p job-accounting` passed all four tests.
+  `tools/check-layout.sh`, `cargo fmt --all --check`, and
+  `git diff --check` passed.
 - With `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 AXIOM_NET_PORT=50321`,
-  `/bin/bash tools/test-serial.sh jobs-root limits stop threads delegate-end linux-stop`
-  ran at `AXIOM_CPUS=1` and `4`, in debug and with `--release`, on QEMU
-  11.1.2. All 12 one-CPU boots passed. At four CPUs, `jobs-root`, `limits`, and
-  `linux-stop` passed in both profiles, and `threads` passed in debug.
-- Four-CPU `stop` and `delegate-end` failed in both profiles. Four-CPU release
-  `threads` also failed. The same cases failed in the matching profiles on
-  the base revision. The release assertions matched on both revisions.
-  Debug `stop` failed a map-turn checkpoint on both revisions, and
-  `delegate-end` failed at different teardown or wake checkpoints.
-  These fixtures assume one CPU, which is their default. Their four-CPU
-  form is separate work.
-- Three isolated `jobs-root` boots caught a forgotten thread-record refund,
-  a duplicate channel-slot debit, and a refund before a root registration
-  could be reused. Each deliberate fault exited 35.
-- `AXIOM_CPUS=1 /bin/bash tools/test-serial.sh waitset` passed in debug.
+  `AXIOM_CPUS=1 /bin/bash tools/test-serial.sh jobs-root limits stop threads delegate-end delegate-spawn linux-stop`
+  passed in debug and with `--release` on QEMU 11.1.2.
+  `AXIOM_CPUS=4 /bin/bash tools/test-serial.sh jobs-root` passed in both
+  profiles. All 16 boots exited 33.
+- Five isolated `jobs-root` boots caught a missing refund, duplicate
+  charge, premature refund, leaked root registration, and fault box
+  retained after thread stop. Each deliberate fault exited 35.
 
-Paired release runs on one QEMU 11.1.2 TCG CPU used
-`-icount shift=0,sleep=off`. Median dispatch costs over 25 samples per
-variant increased from 2,095 to 2,281 instructions for thread creation,
-2,954 to 2,983 for a channel pair, and 10,425 to 10,522 for an empty
-native process.
+Paired one-CPU release runs under QEMU TCG used
+`-icount shift=0,sleep=off` and 25 measured samples per variant.
+Median syscall dispatch instructions rose from 2,095 to 2,455 (+360)
+for thread creation, 2,954 to 3,083 (+129) for a channel pair,
+and 10,425 to 10,598 (+173) for an empty native process.
 
 Handle-table accounting is unstarted.
 

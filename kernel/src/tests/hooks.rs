@@ -693,7 +693,11 @@ pub(super) fn resources() -> (super::Counts, usize) {
 #[cfg(any(feature = "test-limits", feature = "test-stop"))]
 pub(super) fn resources_and_job() -> (super::Counts, usize, job_accounting::Totals) {
     let (counts, heap) = resources();
-    (counts, heap, objects::jobs::assert_recount((0, 0)))
+    (
+        counts,
+        heap,
+        objects::jobs::assert_recount(objects::jobs::PrivateBacking::default()),
+    )
 }
 
 /// How many threads are registered in the address spaces.

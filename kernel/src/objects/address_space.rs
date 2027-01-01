@@ -32,7 +32,7 @@ use cpu_state::RootOn;
 use mapping_table::{Afterward, Mapping, MappingTable, Placement, Refusal, Region, Span, Usage};
 use object_arena::ObjectId;
 
-use super::jobs::{Charged, Staged};
+use super::jobs::{Charged, Reservation, Staged};
 use super::word;
 use super::{
     Object, ObjectArena, arena_error, drop_reference, insert_memory, release, release_mapped,
@@ -274,12 +274,16 @@ impl Unpublished {
         Self::with_limits(NATIVE_LIMITS)
     }
 
-    pub(crate) fn with_limits(limits: Span) -> Result<Self, AxiomError> {
-        let root = with_objects(|arena, _| {
-            arena.stage(memory::SPACE_RECORD_BYTES, || {
-                memory::create_address_space(limits)
-            })
-        })?;
+    fn with_limits(limits: Span) -> Result<Self, AxiomError> {
+        let reservation = with_objects(|arena, _| arena.reserve_charge(memory::SPACE_RECORD_BYTES));
+        Self::with_reserved_root(limits, reservation)
+    }
+
+    pub(crate) fn with_reserved_root(
+        limits: Span,
+        reservation: Reservation,
+    ) -> Result<Self, AxiomError> {
+        let root = reservation.prepare(|| memory::create_address_space(limits))?;
         Ok(Self {
             root: Some(root),
             limits,

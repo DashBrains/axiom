@@ -459,6 +459,22 @@ pub(crate) fn state(slot: usize) -> ThreadState {
         .map_or(ThreadState::Free, |slot| slot.state)
 }
 
+/// User slots that the scheduler still owns, including stopped threads awaiting reaping.
+#[cfg(any(
+    feature = "test-jobs-root",
+    feature = "test-limits",
+    feature = "test-stop"
+))]
+pub(crate) fn user_slots_in_use() -> usize {
+    SCHEDULER
+        .lock()
+        .slots
+        .iter()
+        .take(USER_THREADS)
+        .filter(|slot| slot.state != ThreadState::Free)
+        .count()
+}
+
 /// The CPU that claims this slot, including during the switch off its stack.
 #[cfg(feature = "smp-user-hooks")]
 pub(crate) fn claimed_on(slot: usize) -> Option<cpu_state::CpuIndex> {

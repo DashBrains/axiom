@@ -366,33 +366,30 @@ enum ForeignPermission {
 }
 
 fn make_process(
-    arena: &mut ObjectArena,
     (request, permission): (ProcessRequest, ForeignPermission),
     handles: ProcessHandles,
-) -> Result<Staged<Box<[Process; 1]>>, AxiomError> {
-    arena.stage(size_of::<Process>(), || {
-        allocate_one(Process {
-            handles,
-            address_space: None,
-            threads: [None; PROCESS_THREADS],
-            state: ProcessState::Ready,
-            started: false,
-            version: request.version,
-            label: new_label()?,
-            name: request.name,
-            outlives_handles: request.flags & OUTLIVE_HANDLES != 0,
-            is_foreign: request.fault_port != 0,
-            can_create_foreign: matches!(permission, ForeignPermission::Allowed),
-            waiters: ThreadSet::EMPTY,
-            watchers: Watchers::EMPTY,
-            input_claim: None,
-            ports: objects::ports::EMPTY,
-            set_entries: 0,
-            closing_sets: 0,
-            teardown: Teardown::default(),
-            faults: fault_port::ProcessRecord::new(),
-            fault_binding: None,
-        })
+) -> Result<Box<[Process; 1]>, AxiomError> {
+    allocate_one(Process {
+        handles,
+        address_space: None,
+        threads: [None; PROCESS_THREADS],
+        state: ProcessState::Ready,
+        started: false,
+        version: request.version,
+        label: new_label()?,
+        name: request.name,
+        outlives_handles: request.flags & OUTLIVE_HANDLES != 0,
+        is_foreign: request.fault_port != 0,
+        can_create_foreign: matches!(permission, ForeignPermission::Allowed),
+        waiters: ThreadSet::EMPTY,
+        watchers: Watchers::EMPTY,
+        input_claim: None,
+        ports: objects::ports::EMPTY,
+        set_entries: 0,
+        closing_sets: 0,
+        teardown: Teardown::default(),
+        faults: fault_port::ProcessRecord::new(),
+        fault_binding: None,
     })
 }
 
@@ -434,10 +431,21 @@ impl EmptyProcess {
         } else {
             HandleTable::with_slots::<PROCESS_HANDLES>()?
         };
-        let process = objects::with_objects(|arena, _| {
-            make_process(arena, (request, ForeignPermission::Denied), handles)
-        })?;
-        let space = match address_space::Unpublished::with_limits(limits) {
+        let (record, root) = objects::with_objects(|arena, _| {
+            (
+                arena.reserve_charge(size_of::<Process>()),
+                arena.reserve_charge(crate::memory::SPACE_RECORD_BYTES),
+            )
+        });
+        let process =
+            match record.prepare(|| make_process((request, ForeignPermission::Denied), handles)) {
+                Ok(process) => process,
+                Err(error) => {
+                    root.cancel();
+                    return Err(error);
+                }
+            };
+        let space = match address_space::Unpublished::with_reserved_root(limits, root) {
             Ok(space) => space,
             Err(error) => {
                 process.cancel(drop);
@@ -530,7 +538,8 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
     let image = ValidatedImage::new(image)?;
     let mut handles = HandleTable::with_slots::<PROCESS_HANDLES>().map_err(LoadError::Map)?;
 
-    let stack = objects::with_objects(|arena, _| acquire_thread_stack(arena))?;
+    let stack = objects::with_objects(|arena, _| arena.reserve_charge(THREAD_STACK_BYTES))
+        .prepare(usermode::allocate_kernel_stack)?;
     let slot = stack.value;
     let mut partial = Partial {
         space: None,
@@ -612,7 +621,9 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
         } else {
             ForeignPermission::Denied
         };
-        let mut process = make_process(registration.arena, (settings, permission), handles)?;
+        let mut process = registration.arena.stage(size_of::<Process>(), || {
+            make_process((settings, permission), handles)
+        })?;
         let [building] = process.value.as_mut();
         if let Some(first) = building.threads.first_mut() {
             *first = Some(thread);
@@ -789,12 +800,7 @@ pub(crate) fn address_space_id(arena: &ObjectArena, id: ObjectId) -> Result<Obje
         .ok_or(AxiomError::InvalidHandle)
 }
 
-fn acquire_thread_stack(arena: &mut ObjectArena) -> Result<Staged<usize>, AxiomError> {
-    arena.stage(
-        usermode::KERNEL_STACK_BYTES + scheduler::THREAD_SLOT_BYTES,
-        usermode::allocate_kernel_stack,
-    )
-}
+const THREAD_STACK_BYTES: usize = usermode::KERNEL_STACK_BYTES + scheduler::THREAD_SLOT_BYTES;
 
 fn free_thread_stack(arena: &mut ObjectArena, stack: Charged<usize>) {
     usermode::free_kernel_stack(stack.value);
@@ -880,7 +886,7 @@ pub(crate) fn create_thread(
         .ok_or(AxiomError::OutOfMemory)?;
 
     let limits = address_space(arena, id)?.limits();
-    let stack = acquire_thread_stack(arena)?;
+    let stack = arena.stage(THREAD_STACK_BYTES, usermode::allocate_kernel_stack)?;
     let inserted =
         new_thread(arena, (id, limits, mode), (stack.value, name)).and_then(|mut thread| {
             let [record] = thread.as_mut();

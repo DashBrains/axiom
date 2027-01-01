@@ -1,125 +1,129 @@
 use super::*;
 
-#[test]
-fn reserves_both_payers_and_sums_their_shared_ancestors() {
-    let [root, branch, left, right] = [JobId::ROOT, JobId(1), JobId(2), JobId(3)];
-    let mut batch = Batch::new();
-    assert!(batch.add(
-        &[root, branch, left],
-        Usage {
-            memory: 37,
-            pinned: 5
-        }
-    ));
-    assert!(batch.add(
-        &[root, branch, right],
-        Usage {
-            memory: 13,
-            pinned: 7
-        }
-    ));
-    let mut ledger = Ledger::<4>::new();
+struct Tree<const N: usize> {
+    parents: [Option<usize>; N],
+    totals: [Totals; N],
+}
 
-    let reservation = ledger.reserve(batch).unwrap();
-    for job in [root, branch] {
-        assert_eq!(
-            ledger.totals(job).unwrap().reserved,
-            Usage {
-                memory: 50,
-                pinned: 12
-            }
-        );
+impl<const N: usize> Tree<N> {
+    const fn new(parents: [Option<usize>; N]) -> Self {
+        Self {
+            parents,
+            totals: [Totals::EMPTY; N],
+        }
     }
-    assert_eq!(ledger.totals(left).unwrap().reserved.memory, 37);
-    assert_eq!(ledger.totals(right).unwrap().reserved.memory, 13);
-    let charge = ledger.commit(reservation);
-    assert_eq!(ledger.totals(root).unwrap().committed.memory, 50);
-    assert_eq!(ledger.totals(root).unwrap().reserved, Usage::ZERO);
-    ledger.give_back(charge);
-    assert_eq!(ledger.0, [Totals::EMPTY; 4]);
+}
+
+impl<const N: usize> JobStore for Tree<N> {
+    type Id = usize;
+
+    fn parent(&self, job: usize) -> Option<Option<usize>> {
+        self.parents.get(job).copied()
+    }
+
+    fn totals(&mut self, job: usize) -> Option<&mut Totals> {
+        self.totals.get_mut(job)
+    }
 }
 
 #[test]
-fn invalid_paths_and_overflow_leave_the_batch_intact() {
-    let root = JobId::ROOT;
-    let jobs = core::array::from_fn::<_, 9, _>(JobId);
-    let valid = &jobs[..8];
-    let mut batch = Batch::<9>::new();
-    assert!(batch.add(valid, Usage::memory(usize::MAX)));
-    assert!(!batch.add(
-        &[root, JobId(9)],
-        Usage {
-            memory: 0,
-            pinned: 1
-        }
-    ));
-    assert!(!batch.add(
-        &[root, JobId(1), root],
-        Usage {
-            memory: 0,
-            pinned: 1
-        }
-    ));
-    assert!(!batch.add(
-        &jobs,
-        Usage {
-            memory: 0,
-            pinned: 1
-        }
-    ));
-    assert!(!batch.add(
-        &[JobId(1)],
-        Usage {
-            memory: 0,
-            pinned: 1
-        }
-    ));
-    assert!(!batch.add(valid, Usage::memory(1)));
+fn shared_ancestors_reserve_the_sum_then_owners_release_separately() {
+    let mut tree = Tree::new([None, Some(0), Some(1), Some(1)]);
+    let left = Usage {
+        memory: 37,
+        pinned: 5,
+    };
+    let right = Usage {
+        memory: 13,
+        pinned: 7,
+    };
+    let sum = Usage {
+        memory: 50,
+        pinned: 12,
+    };
+    let reserved = reserve(&mut tree, [Request::new(2, left), Request::new(3, right)]).unwrap();
+    assert_eq!(tree.totals.map(|job| job.reserved), [sum, sum, left, right]);
 
-    let mut ledger = Ledger::new();
-    let reservation = ledger.reserve(batch).unwrap();
-    for &job in valid {
-        assert_eq!(
-            ledger.totals(job).unwrap().reserved,
-            Usage::memory(usize::MAX)
-        );
-    }
-    assert_eq!(ledger.totals(JobId(8)), Some(Totals::EMPTY));
-    ledger.cancel(reservation);
-    assert_eq!(ledger.0, [Totals::EMPTY; 9]);
-}
-
-#[test]
-fn overflow_of_reserved_and_committed_is_atomic() {
-    let mut ledger = Ledger::new();
-    let reservation = ledger
-        .reserve(Batch::root(Usage {
-            memory: 1,
-            pinned: usize::MAX,
-        }))
-        .unwrap();
-    let charge = ledger.commit(reservation);
-    assert!(
-        ledger
-            .reserve(Batch::root(Usage {
-                memory: 3,
-                pinned: 1
-            }))
-            .is_none()
-    );
-
-    let reservation = ledger.reserve(Batch::root(Usage::memory(3))).unwrap();
+    let [left_charge, right_charge] = reserved.commit(&mut tree);
+    assert_eq!(tree.totals.map(|job| job.reserved), [Usage::ZERO; 4]);
     assert_eq!(
-        ledger.0,
-        [Totals {
-            reserved: Usage::memory(3),
-            committed: Usage {
-                memory: 1,
-                pinned: usize::MAX
-            },
-        }]
+        tree.totals.map(|job| job.committed),
+        [sum, sum, left, right]
     );
-    ledger.cancel(reservation);
-    ledger.give_back(charge);
-    assert_eq!(ledger.0, [Totals::EMPTY]);
+    left_charge.give_back(&mut tree);
+    assert_eq!(
+        tree.totals.map(|job| job.committed),
+        [right, right, Usage::ZERO, right]
+    );
+    right_charge.give_back(&mut tree);
+    assert_eq!(tree.totals, [Totals::EMPTY; 4]);
+}
+
+#[test]
+fn an_eight_level_charge_and_cancel_visit_the_whole_path() {
+    let mut tree = Tree::new([
+        None,
+        Some(0),
+        Some(1),
+        Some(2),
+        Some(3),
+        Some(4),
+        Some(5),
+        Some(6),
+    ]);
+    let bytes = Usage::memory(40);
+    let reserved = Request::new(7, bytes).reserve(&mut tree).unwrap();
+    assert_eq!(tree.totals.map(|job| job.reserved), [bytes; 8]);
+    reserved.cancel(&mut tree);
+    assert_eq!(tree.totals, [Totals::EMPTY; 8]);
+
+    let reserved = Request::new(7, bytes).reserve(&mut tree).unwrap();
+    let [charge] = reserved.commit(&mut tree);
+    assert_eq!(tree.totals.map(|job| job.committed), [bytes; 8]);
+    charge.give_back(&mut tree);
+    assert_eq!(tree.totals, [Totals::EMPTY; 8]);
+}
+
+#[test]
+fn missing_long_and_cyclic_paths_leave_usage_intact() {
+    let mut tree = Tree::new([
+        None,
+        Some(0),
+        Some(1),
+        Some(2),
+        Some(3),
+        Some(4),
+        Some(5),
+        Some(6),
+        Some(7),
+        Some(9),
+    ]);
+    for payer in [8, 9, 10] {
+        let requests = [
+            Request::new(0, Usage::memory(1)),
+            Request::new(payer, Usage::memory(1)),
+        ];
+        assert!(reserve(&mut tree, requests).is_none());
+        assert_eq!(tree.totals, [Totals::EMPTY; 10]);
+    }
+}
+
+#[test]
+fn overflow_at_a_shared_ancestor_leaves_every_job_unchanged() {
+    let mut tree = Tree::new([None, Some(0), Some(0)]);
+    let existing = Usage {
+        memory: 1,
+        pinned: usize::MAX - 1,
+    };
+    let reserved = Request::new(0, existing).reserve(&mut tree).unwrap();
+    let [old] = reserved.commit(&mut tree);
+    let baseline = tree.totals;
+    let added = Usage {
+        memory: 32,
+        pinned: 1,
+    };
+    assert!(reserve(&mut tree, [Request::new(1, added), Request::new(2, added)]).is_none());
+    assert_eq!(tree.totals, baseline);
+    old.give_back(&mut tree);
+    assert_eq!(tree.totals, [Totals::EMPTY; 3]);
 }
