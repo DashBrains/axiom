@@ -1413,35 +1413,19 @@ fn space_limits_and_register_bounds() {
     // table 515 succeeds, and one needing table 516 returns OutOfMemory cleanly.
     const EXPECTED_MAX_TABLES: u64 = 515;
     let fill_to_514 = |space_obj| {
-        let root = objects::with_objects(|arena, _| {
-            arena
-                .get(space_obj)
-                .expect("space")
-                .as_address_space()
-                .expect("live")
-                .root()
-        });
         // Root (1) + PD[0][0] (L3 + L2 + L1 = 3 -> 4) + PD[1][0] (L2 + L1 = 2 -> 6)
         // + 508 more single L1 tables in PD[0][1..=508] = 514 tables.
         // PD[0][509], PD[0][510], and PD[0][511] each need exactly one L1 table.
         for addr in [1u64 << 39, (1u64 << 39) + (1u64 << 30)] {
             let span = mapping_table::Span::new(addr, PAGE).expect("span");
-            crate::memory::prepare_user_range(
-                crate::arch::paging::UserRange { root, span },
-                || Ok::<(), AxiomError>(()),
-            )
-            .expect("prepare base");
+            address_space::prepare_test_tables(space_obj, span).expect("prepare base");
         }
         let mut tables = 6u64;
         let mut l1 = 1u64;
         while tables < EXPECTED_MAX_TABLES - 1 {
             let addr = (1u64 << 39) + (l1 << 21);
             let span = mapping_table::Span::new(addr, PAGE).expect("span");
-            crate::memory::prepare_user_range(
-                crate::arch::paging::UserRange { root, span },
-                || Ok::<(), AxiomError>(()),
-            )
-            .expect("prepare l1");
+            address_space::prepare_test_tables(space_obj, span).expect("prepare l1");
             tables += 1;
             l1 += 1;
         }

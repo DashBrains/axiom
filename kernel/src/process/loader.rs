@@ -174,9 +174,31 @@ pub(crate) fn install_boot_programs() {
     }
 }
 
+pub(crate) struct ProgramBytes {
+    bytes: Vec<u8>,
+    charge: Option<objects::jobs::Charge>,
+}
+
+impl core::ops::Deref for ProgramBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for ProgramBytes {
+    fn drop(&mut self) {
+        drop(core::mem::take(&mut self.bytes));
+        if let Some(charge) = self.charge.take() {
+            objects::with_objects(|arena, _| arena.give_back(charge));
+        }
+    }
+}
+
 /// Copies a program file into a heap buffer. Files larger than any valid
 /// program are refused before anything is allocated (`InvalidImage`).
-pub(crate) fn read_program(node: NodeId) -> Result<Vec<u8>, AxiomError> {
+pub(crate) fn read_program(node: NodeId) -> Result<ProgramBytes, AxiomError> {
     filesystem::with_fs(|fs| {
         let stat = fs.stat(node)?;
         if stat.kind != NodeKind::File {
@@ -187,21 +209,41 @@ pub(crate) fn read_program(node: NodeId) -> Result<Vec<u8>, AxiomError> {
         }
 
         let size = to_usize(stat.size);
-        let mut image = Vec::new();
-        image
-            .try_reserve_exact(size)
-            .map_err(|_| AxiomError::OutOfMemory)?;
-        image.resize(size, 0);
-        if fs.read(Position::new(node, 0), &mut image)? != size {
-            return Err(AxiomError::InvalidImage);
+        let read = || {
+            let mut image = Vec::new();
+            image
+                .try_reserve_exact(size)
+                .map_err(|_| AxiomError::OutOfMemory)?;
+            image.resize(size, 0);
+            if fs.read(Position::new(node, 0), &mut image)? != size {
+                return Err(AxiomError::InvalidImage);
+            }
+            Ok(image)
+        };
+        if size == 0 {
+            return Ok(ProgramBytes {
+                bytes: read()?,
+                charge: None,
+            });
         }
 
-        Ok(image)
+        let reservation = objects::with_objects(|arena, _| arena.reserve_charge(size));
+        let image = reservation.prepare(read)?;
+        Ok(objects::with_objects(|arena, _| {
+            let objects::jobs::Charged {
+                value: bytes,
+                charge,
+            } = image.commit(arena);
+            ProgramBytes {
+                bytes,
+                charge: Some(charge),
+            }
+        }))
     })
 }
 
 /// The image of `/bin/<name>`, read whole.
-pub(crate) fn program_image(name: &str) -> Result<Vec<u8>, LoadError> {
+pub(crate) fn program_image(name: &str) -> Result<ProgramBytes, LoadError> {
     if !vfs::path::is_valid_name(name) {
         return Err(LoadError::NotFound);
     }

@@ -29,19 +29,25 @@
 use abi::memory::Permissions;
 use abi::{AxiomError, user};
 use cpu_state::RootOn;
-use mapping_table::{Afterward, Mapping, MappingTable, Placement, Refusal, Region, Span, Usage};
+use mapping_table::{
+    Afterward, Grown, Growth, Mapping, MappingTable, Placement, Refusal, Region, Span, Usage,
+};
 use object_arena::ObjectId;
 
-use super::jobs::{Charged, Reservation, Staged};
+use super::jobs::{Charge, Charged, Reservation, Root, Staged, finish_charge};
 use super::word;
 use super::{
     Object, ObjectArena, arena_error, drop_reference, insert_memory, release, release_mapped,
     with_objects,
 };
-use crate::arch::paging::{UserMapping, UserPage, UserRange, UserSource};
+use crate::arch::paging::{Reclaimed, UserMapping, UserPage, UserRange, UserSource};
 use crate::console;
-use crate::memory::{self, MemoryError, Pages};
+use crate::memory::frame::FRAME_BYTES;
+use crate::memory::{self, MemoryError, Pages, to_usize};
 use crate::scheduler::{self, ThreadSet};
+
+/// Registration and the initial page table, before the space has any mappings.
+pub(crate) const ROOT_BYTES: usize = memory::SPACE_RECORD_BYTES + FRAME_BYTES;
 
 /// Page-table entries that a change writes in one hold of the lock.
 pub(crate) const CHANGE_GROUP: u64 = 512;
@@ -167,39 +173,54 @@ impl AddressSpace {
     pub(super) fn destroy(self) {
         let Some(Charged {
             value: root,
-            charge,
+            mut charge,
         }) = self.root
         else {
             return;
         };
         #[cfg(feature = "test-jobs-root")]
-        crate::tests::jobs_root::before_root_free(root);
-        if !reclaim_root(root, |arena| arena.give_back(charge)) {
-            return;
-        }
+        crate::tests::jobs_root::before_root_free(root, &self.mappings);
 
+        let reclaimed =
+            match reclaim_root(root, |arena, bytes| arena.refund_part(&mut charge, bytes)) {
+                Ok(reclaimed) => reclaimed,
+                Err(error) => {
+                    charge.abandon();
+                    log_teardown_error(error);
+                    return;
+                }
+            };
+
+        let bytes = self.mappings.backing_bytes();
         for object in self.mappings.into_objects() {
             release_mapped(object);
         }
+        if bytes != 0 {
+            with_objects(|arena, _| arena.refund_part(&mut charge, bytes));
+        }
+        finish_charge(charge, to_usize(reclaimed.refused) * FRAME_BYTES);
     }
 }
 
-fn reclaim_root(root: u64, released: impl FnOnce(&mut ObjectArena)) -> bool {
-    // The metadata becomes reusable when the registry slot is empty.
-    // Reclaiming the page tables can continue outside OBJECTS.
+fn reclaim_root(
+    root: u64,
+    mut refund: impl FnMut(&mut ObjectArena, usize),
+) -> Result<Reclaimed, MemoryError> {
     let detached = with_objects(|arena, _| {
         let teardown = memory::forget_address_space(root)?;
-        released(arena);
-        Ok(teardown)
-    });
-    if let Err(error) = detached.and_then(memory::reclaim_address_space) {
-        // The page tables may still show the objects, so they stay.
-        console::log(format_args!(
-            "objects: address space teardown failed: {error:?}\n"
-        ));
-        return false;
-    }
-    true
+        refund(arena, memory::SPACE_RECORD_BYTES);
+        Ok::<_, MemoryError>(teardown)
+    })?;
+    memory::reclaim_address_space(detached, |freed| {
+        with_objects(|arena, _| refund(arena, to_usize(freed) * FRAME_BYTES));
+    })
+}
+
+fn log_teardown_error(error: MemoryError) {
+    // The page tables may still show the objects, so they stay.
+    console::log(format_args!(
+        "objects: address space teardown failed: {error:?}\n"
+    ));
 }
 
 /// Why a change or a query was refused. Nothing changed.
@@ -275,7 +296,7 @@ impl Unpublished {
     }
 
     fn with_limits(limits: Span) -> Result<Self, AxiomError> {
-        let reservation = with_objects(|arena, _| arena.reserve_charge(memory::SPACE_RECORD_BYTES));
+        let reservation = with_objects(|arena, _| arena.reserve_charge(ROOT_BYTES));
         Self::with_reserved_root(limits, reservation)
     }
 
@@ -312,8 +333,14 @@ impl Unpublished {
 
 impl Drop for Unpublished {
     fn drop(&mut self) {
-        if let Some(root) = self.root.take() {
-            reclaim_root(root.value, |arena| root.cancel_in(arena));
+        if let Some(mut root) = self.root.take() {
+            match reclaim_root(root.value, |arena, bytes| root.cancel_part_in(arena, bytes)) {
+                Ok(reclaimed) => root.finish(to_usize(reclaimed.refused) * FRAME_BYTES),
+                Err(error) => {
+                    root.abandon();
+                    log_teardown_error(error);
+                }
+            }
         }
     }
 }
@@ -342,6 +369,95 @@ fn space_mut(arena: &mut ObjectArena, id: ObjectId) -> Result<&mut AddressSpace,
         .get_mut(id)
         .map_err(arena_error)?
         .as_address_space_mut()
+}
+
+fn space_and_job(
+    arena: &mut ObjectArena,
+    id: ObjectId,
+) -> Result<(&mut AddressSpace, &mut Root), AxiomError> {
+    let space = arena
+        .objects
+        .get_mut(id)
+        .map_err(arena_error)?
+        .value
+        .as_address_space_mut()?;
+    Ok((space, &mut arena.job))
+}
+
+fn grow_ranges<'a>(
+    job: &mut Root,
+    charge: &mut Charge,
+    growth: Growth<'a, ObjectId>,
+) -> Result<Grown<'a>, Refusal> {
+    let reservation = job.reserve(growth.bytes());
+    match growth.allocate() {
+        Ok(grown) => {
+            charge.merge(job.commit(reservation));
+            Ok(grown)
+        }
+        Err(error) => {
+            job.cancel(reservation);
+            Err(error)
+        }
+    }
+}
+
+impl AddressSpace {
+    fn prepare(
+        &mut self,
+        (job, span, page): (&mut Root, Span, Option<UserPage>),
+        mark: impl FnOnce(&mut MappingTable<ObjectId>, &mut Root, &mut Charge) -> Result<(), Refusal>,
+    ) -> Result<(), Refused> {
+        let Some(root) = &mut self.root else {
+            panic!("a live address space must have page tables");
+        };
+        if page.is_none() {
+            return Ok(mark(&mut self.mappings, job, &mut root.charge)?);
+        }
+
+        let range = UserRange {
+            root: root.value,
+            span,
+        };
+        let mut reservation = None;
+        let result = memory::prepare_user_range(range, |needed| {
+            if needed != 0 {
+                reservation = Some(job.reserve(to_usize(needed) * FRAME_BYTES));
+            }
+            mark(&mut self.mappings, job, &mut root.charge).map_err(Refused::from)
+        });
+        if let Some(reserved) = reservation {
+            if result.is_ok() {
+                root.charge.merge(job.commit(reserved));
+            } else {
+                job.cancel(reserved);
+            }
+        }
+        result
+    }
+
+    fn grow<R>(
+        &mut self,
+        job: &mut Root,
+        edit: impl FnOnce(&mut MappingTable<ObjectId>, &mut Root, &mut Charge) -> Result<R, Refusal>,
+    ) -> Result<R, Refusal> {
+        let Some(root) = &mut self.root else {
+            panic!("a live address space must have page tables");
+        };
+        edit(&mut self.mappings, job, &mut root.charge)
+    }
+}
+
+#[cfg(any(feature = "test-mem-negative", feature = "test-tickets-negative"))]
+pub(crate) fn prepare_test_tables(space: ObjectId, span: Span) -> Result<(), AxiomError> {
+    with_objects(|arena, _| {
+        let (target, job) = space_and_job(arena, space)?;
+        target
+            .prepare((job, span, UserPage::new(Permissions::READ)), |_, _, _| {
+                Ok(())
+            })
+            .map_err(Refused::into_error)
+    })
 }
 
 /// Finds `length` bytes for `target`, which need not be free yet.
@@ -391,7 +507,6 @@ pub(crate) fn begin_map(
     let place_in = space_mut(arena, space)?;
     let span = place(place_in, target, length)?;
     place_in.mappings.validate_map(span, placement)?;
-    let root = place_in.root();
 
     arena.retain(mapping.object).map_err(arena_error)?;
     let page = UserPage::new(mapping.permissions);
@@ -399,16 +514,12 @@ pub(crate) fn begin_map(
         span,
         usage: Usage::Mapped(mapping),
     };
-    let mut mark = || {
-        space_mut(arena, space)?
-            .mappings
-            .begin_map(region, placement)
-            .map_err(Refused::from)
-    };
-    let prepared = match page {
-        Some(_) => memory::prepare_user_range(UserRange { root, span }, mark),
-        None => mark(),
-    };
+    let (target, job) = space_and_job(arena, space)?;
+    let prepared = target.prepare((job, span, page), |mappings, job, charge| {
+        mappings.begin_map_with((region, placement), |growth| {
+            grow_ranges(job, charge, growth)
+        })
+    });
     if let Err(error) = prepared {
         // The caller's handle still holds the object.
         drop_reference(arena, mapping.object);
@@ -438,9 +549,11 @@ pub(crate) fn reserve(
     space: ObjectId,
     (target, length): (Target, u64),
 ) -> Result<Span, Refused> {
-    let space = space_mut(arena, space)?;
+    let (space, job) = space_and_job(arena, space)?;
     let span = place(space, target, length)?;
-    space.mappings.reserve(span)?;
+    space.grow(job, |mappings, job, charge| {
+        mappings.reserve_with(span, |growth| grow_ranges(job, charge, growth))
+    })?;
     Ok(span)
 }
 
@@ -455,7 +568,10 @@ pub(crate) fn begin_unmap(
     space: ObjectId,
     (span, afterward): (Span, Afterward),
 ) -> Result<Change, Refused> {
-    let split = space_mut(arena, space)?.mappings.check_unmap(span)?;
+    let (target, job) = space_and_job(arena, space)?;
+    let split = target.grow(job, |mappings, job, charge| {
+        mappings.check_unmap_with(span, |growth| grow_ranges(job, charge, growth))
+    })?;
     retain_split(arena, split);
 
     space_mut(arena, space)?.mappings.begin_unmap(span)?;
@@ -485,21 +601,16 @@ pub(crate) fn begin_protect(
     (span, permissions): (Span, Permissions),
 ) -> Result<Change, Refused> {
     check_registers_in(arena, space, span)?;
-    let place_in = space_mut(arena, space)?;
-    let split = place_in.mappings.validate_protect(span, permissions)?;
-    let root = place_in.root();
-    let mut mark = || {
-        place_in
-            .mappings
-            .begin_protect(span, permissions)
-            .map_err(Refused::from)
-    };
-    if UserPage::new(permissions).is_some() {
-        // A mapping that had no permissions may have no page tables yet.
-        memory::prepare_user_range(UserRange { root, span }, mark)?;
-    } else {
-        mark()?;
-    }
+    let (target, job) = space_and_job(arena, space)?;
+    let split = target.mappings.validate_protect(span, permissions)?;
+    target.prepare(
+        (job, span, UserPage::new(permissions)),
+        |mappings, job, charge| {
+            mappings.begin_protect_with((span, permissions), |growth| {
+                grow_ranges(job, charge, growth)
+            })
+        },
+    )?;
     retain_split(arena, split);
 
     let mappings = &space_mut(arena, space)?.mappings;

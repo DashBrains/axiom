@@ -23,6 +23,7 @@ use abi::{AxiomError, Handle, process as layout, syscall, user};
 use crate::arch::paging::{PageChange, UserAccess};
 use crate::memory;
 use crate::objects;
+use crate::objects::jobs::{PrivateBacking, assert_recount};
 use crate::process::usermode::CODE_BASE;
 use crate::process::{self, UserReturn};
 use crate::scheduler;
@@ -39,12 +40,14 @@ const MANY: u64 = 1100;
 
 pub(super) fn run() {
     let baseline = counts();
+    let ledger = assert_recount(PrivateBacking::default());
     let mut c = Checks::new("mem-objects");
     let (mut p, _) = Client::new(&[]);
 
     objects(&mut c, &mut p);
     program_ranges(&mut c, &mut p);
     sharing(&mut c, &mut p);
+    assert_recount(PrivateBacking::default());
     lifetime(&mut c, &mut p);
     cleared(&mut c, &mut p);
     splits(&mut c, &mut p);
@@ -65,6 +68,7 @@ pub(super) fn run() {
 
     stale_translations(&mut c);
     ended_in_a_call(&mut c);
+    assert_eq!(assert_recount(PrivateBacking::default()), ledger);
     c.check("every count is back at its baseline")
         .equals(&counts(), &baseline);
     c.finish();
