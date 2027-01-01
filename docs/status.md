@@ -1,5 +1,47 @@
 # Axiom status
 
+## M45 step 10a, part 2a. Signal-gated polled dispatch and process-scoped port updates
+
+Complete. Polled waiters are no longer walked on quiet switches: every polled
+signal producer (console input publication and interrupt signal raising)
+stores its own state with Release and then increments `POLLED_EPOCH` with
+Release. `promote_ready_waiters` reads `POLLED_EPOCH` with Acquire before
+walking `polled`, skips `polled` when the epoch matches `polled_seen_epoch`
+and `clock::ticks() < polled_earliest_deadline`, and updates
+`polled_seen_epoch` under `SCHEDULER` after the walk. `Block::deadline()` now
+includes `Block::Interrupt` deadlines so timed interrupt waiters wake on time
+without a signal. Ready waiters still claimed during a walk are promoted by
+`switch::finish`. Promoted polled waiters whose condition another thread
+consumed are returned from `runnable` to their blocked queue with their
+deadline intact inside `first_runnable`. No per-hold promotion cap is added
+because 1,024 expired waiters take well under 250,000 instructions (to be
+measured at 1,024 threads in part 2c). `scheduler::set_ports` now walks only
+the driver process's live threads (at most 16) instead of all installed slots.
+No new dependency is added.
+
+- `kernel/src/console/input.rs`, `kernel/src/arch/x86_64/interrupt_signals.rs`,
+  and `kernel/src/scheduler/mod.rs` add `POLLED_EPOCH`, `polled_seen_epoch`,
+  `polled_earliest_deadline`, `Block::Interrupt` deadline tracking, consumed
+  waiter re-parking in `first_runnable`, and process-scoped `set_ports`.
+- `kernel/src/objects/ports.rs` passes `process.lock_handles().local.live` to
+  `scheduler::set_ports`.
+- `kernel/src/scheduler/clock.rs`, `kernel/src/tests/smp_ipc.rs`, and
+  `tools/test-serial.sh` add checks for quiet-switch skip, signal during walk,
+  signal between look and park, consumed waiter return with intact deadline,
+  and deadline wakeup with no signal (`smp-ipc` 28 to 31 checks).
+- `docs/invariants.md` (S7, D12) records the signal-gated polled walk and
+  process-scoped port updates.
+
+Verification (`AXIOM_NET_PORT=50471 CARGO_INCREMENTAL=0`, debug without
+`CARGO_PROFILE_DEV_DEBUG`): `/bin/bash tools/ci.sh checks` passed;
+`/bin/bash tools/test-serial.sh` passed all 14 cases (`smp smp-ipc smp-holds
+threads futex waitset timers stop serial-input udev-reset udev-set
+tickets-stop jobs-root linux-applets`) in debug (default debug info) and
+`--release`. Deliberately reading `POLLED_EPOCH` after the walk panicked
+`smp-ipc` at `kernel/src/tests/checks.rs:49` (status 35) and was reverted.
+Matched 1-vCPU `-icount` release echo and private futex switch remain within
+budget. Parts 2b and 2c are not started.
+
 ## M45 step 10a, part 1. Growing scheduler slabs, generational claims, and intrusive queues
 
 Complete. Scheduler user slots now live in nonmoving 16-slot heap slabs
