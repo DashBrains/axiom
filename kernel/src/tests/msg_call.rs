@@ -1163,7 +1163,7 @@ fn deadlines(c: &mut Checks) {
                     let thread = only_thread(arena, process);
                     let thread = process::thread_mut(arena, thread).expect("a proxy thread");
                     // The caller may have finished on another CPU.
-                    if let Some([call]) = thread.call.as_deref_mut() {
+                    if let Some([call]) = thread.reply.as_deref_mut() {
                         call.deadline = clock::ticks();
                     }
                 });

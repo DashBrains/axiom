@@ -23,6 +23,9 @@ with counters off measured 20,260 to 20,384 guest instructions per 32-byte
 echo (0.61%). Both builds held `OBJECTS` 13 times per echo. The step 3
 move of stable address-space backing is unstarted.
 
+After the join with the growing registry of address spaces, `jobs-root`,
+`smp-ipc`, `limits` and `msg-call` passed in debug with debug info.
+
 ## M45 step 9a. Growing root registry and range records
 
 Complete. The root registry now starts with 32 heap-allocated slots and grows
