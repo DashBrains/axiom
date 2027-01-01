@@ -106,6 +106,15 @@ impl Store for Sets<'_> {
         }
     }
 
+    fn last_unlinked(&mut self, id: ObjectId) {
+        if let Some(end) = crate::ipc::endpoint(self.0, id)
+            && let Some(mut pair) = end.lock_native()
+        {
+            pair.here_mut().watched = false;
+            end.check_watched(&pair);
+        }
+    }
+
     fn wake(&mut self, id: ObjectId) {
         wait::wake(self.0, (id, Event::Set));
     }
@@ -179,8 +188,42 @@ pub(crate) fn create(
 /// Adds an entry for an object to the set `id` and returns its number. The second part of
 /// `armed` says whether one of its conditions holds now. `None` if the set is full.
 pub(crate) fn add(arena: &mut ObjectArena, id: ObjectId, armed: (Watch, bool)) -> Option<u64> {
-    let object = armed.0.object;
-    let number = wait_set::add(&mut Sets(arena), id, armed)?;
+    let (watch, mut holds) = armed;
+    let object = watch.object;
+    let set = &set_at(arena, id).entries;
+    if set.is_full() || set.is_closed() {
+        #[cfg(debug_assertions)]
+        if let Some(end) = crate::ipc::endpoint(arena, object)
+            && let Some(pair) = end.lock_native()
+        {
+            end.check_watched(&pair);
+        }
+        return None;
+    }
+
+    let owner = crate::ipc::endpoint(arena, object).and_then(|end| end.pair_owner().ok());
+    let mut pair = owner.as_ref().map(crate::ipc::PairOwner::lock);
+    if let Some(pair) = &mut pair {
+        if let Some(end) = crate::ipc::endpoint(arena, object) {
+            end.check_watched(pair);
+        }
+        pair.here_mut().watched = true;
+        #[cfg(feature = "test-smp-ipc")]
+        assert!(pair.here().watched, "snapshot before watcher flag");
+        holds = watch.conditions.is_some_and(|conditions| {
+            conditions
+                .iter()
+                .any(|condition| pair.condition_holds(condition) == Some(true))
+        });
+    }
+    let number = wait_set::add(&mut Sets(arena), id, (watch, holds))
+        .unwrap_or_else(|| panic!("the set lost its checked slot"));
+    if let Some(pair) = &pair
+        && let Some(end) = crate::ipc::endpoint(arena, object)
+    {
+        end.check_watched(pair);
+    }
+    drop(pair);
     interrupt_entries::watch(arena, object);
     Some(number)
 }
@@ -195,7 +238,7 @@ pub(crate) fn remove(arena: &mut ObjectArena, (id, number): (ObjectId, u64)) -> 
 
 /// Puts the entries that watch one of `conditions` of the object `id` on the ready
 /// lists of their sets. An object without a list has no entries.
-pub(super) fn signal(arena: &mut ObjectArena, id: ObjectId, conditions: Conditions) {
+pub(crate) fn signal(arena: &mut ObjectArena, id: ObjectId, conditions: Conditions) {
     if has_entries(arena, id) {
         wait_set::signal(&mut Sets(arena), id, conditions);
     }

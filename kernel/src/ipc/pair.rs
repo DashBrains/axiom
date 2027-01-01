@@ -7,10 +7,11 @@ use core::alloc::Layout;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use super::{NativeQueue, calls::Entries};
+use super::{EMPTY_WAITERS, Interest, NativeQueue, Waiters, calls::Entries, waiter_list};
 use crate::memory::heap;
 use crate::objects::ObjectArena;
 use crate::objects::jobs::{Charge, Charged, IpcRecord};
+use crate::scheduler::WaitList;
 use crate::synchronization::{Lock, LockGuard, LockName};
 
 pub(super) type Control = Arc<Shared, PairAllocator>;
@@ -79,9 +80,41 @@ pub(crate) struct End {
     pub(crate) queue: NativeQueue,
     pub(crate) carries: u32,
     pub(crate) calls: Option<IpcRecord<Entries>>,
+    waiters: Waiters,
+    pub(crate) watched: bool,
 }
 
 impl End {
+    pub(crate) fn waiters(&mut self, interest: Interest) -> &mut WaitList {
+        waiter_list(&mut self.waiters, interest)
+    }
+
+    pub(crate) fn wake(&mut self, interest: Interest) {
+        let waiters = self.waiters(interest);
+        if !waiters.is_empty() {
+            waiters.wake_all();
+        }
+    }
+
+    #[cfg(feature = "thread-hooks")]
+    pub(crate) fn waiting(&self) -> u32 {
+        self.waiters.iter().map(WaitList::len).sum()
+    }
+
+    pub(super) fn wake_loss(&mut self, (reader, last_writer): (bool, bool)) {
+        if reader || last_writer {
+            self.wake(Interest::CallPeer);
+        }
+        if reader {
+            self.wake(Interest::Room);
+            self.wake(Interest::ReaderLoss);
+        }
+    }
+
+    pub(super) fn wake_all(&mut self) {
+        self.waiters.iter_mut().for_each(WaitList::wake_all);
+    }
+
     pub(crate) const fn is_open(&self) -> bool {
         self.reader && self.writers != 0
     }
@@ -103,6 +136,7 @@ impl End {
     pub(crate) fn push(&mut self, message: super::NativeMessage) {
         self.add_holds(message.endpoints());
         self.queue.push_back(message);
+        self.wake(Interest::Message);
     }
 
     pub(crate) fn add_holds(&mut self, count: u16) {
@@ -142,6 +176,8 @@ impl Pair {
             queue: NativeQueue::empty(),
             carries: 0,
             calls: None,
+            waiters: EMPTY_WAITERS,
+            watched: false,
         });
         let stage = arena.stage(size_of::<Backing>(), || {
             Arc::try_new_in(

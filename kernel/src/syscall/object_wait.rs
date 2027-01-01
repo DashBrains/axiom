@@ -11,7 +11,8 @@ use object_arena::ObjectId;
 
 use super::user_handle;
 use super::user_memory::{Round, Stop, complete};
-use crate::objects::conditions::{holding, needed, watches};
+use crate::ipc::Interest;
+use crate::objects::conditions::{holding, needed, watches_in};
 use crate::objects::wait::{CallError, NEVER};
 use crate::objects::{Object, arena_error};
 use crate::scheduler::{Block, clock};
@@ -37,8 +38,11 @@ pub(super) fn wait(caller: ObjectId, args: [u64; 3]) -> Result<u64, CallError> {
         } = round;
         let (_, held, id) = handles.resolve(handle)?;
         let conditions = conditions.ok_or(AxiomError::InvalidArgument)?;
-        let block = block(arena.get(id).map_err(arena_error)?, deadline)?;
-        let watches = watches(arena, id, conditions)?;
+        let object = arena.get(id).map_err(arena_error)?;
+        let block = block(object, deadline)?;
+        let channel = object.as_channel().ok();
+        let mut pair = channel.and_then(crate::ipc::Endpoint::lock_native);
+        let watches = watches_in(arena, (id, conditions), pair.as_ref())?;
         if !held.contains(needed(conditions)) {
             return Err(AxiomError::AccessDenied.into());
         }
@@ -53,8 +57,27 @@ pub(super) fn wait(caller: ObjectId, args: [u64; 3]) -> Result<u64, CallError> {
             return Err(AxiomError::TimedOut.into());
         }
 
-        for place in watches.iter().flatten().filter_map(|watch| watch.place) {
-            wait.register(arena, place);
+        if let (Some(end), Some(pair)) = (channel, pair.as_mut()) {
+            if conditions.contains(Conditions::READABLE) {
+                let event = Interest::Message;
+                wait.register_channel((id, event), pair.here_mut().waiters(event));
+            }
+            // Reader loss makes the peer writable too, so one peer link covers both.
+            let event = if conditions.contains(Conditions::WRITABLE) {
+                Some(Interest::Room)
+            } else {
+                conditions
+                    .contains(Conditions::CLOSED)
+                    .then_some(Interest::ReaderLoss)
+            };
+            if let Some(event) = event {
+                wait.register_channel((end.peer(), event), pair.peer_mut().waiters(event));
+            }
+        } else {
+            drop(pair);
+            for place in watches.iter().flatten().filter_map(|watch| watch.place) {
+                wait.register(arena, place);
+            }
         }
         Err(Stop::Event(block))
     })

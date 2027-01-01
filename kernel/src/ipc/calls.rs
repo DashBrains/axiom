@@ -13,7 +13,7 @@ use super::{LockedEnd, PairOwner, Transfer, count_endpoints, endpoint_mut};
 use crate::objects::jobs::{IpcCharge, IpcRecord};
 use crate::objects::{HandleRef, HandleState, ObjectArena, ProcessLocal};
 use crate::process;
-use crate::scheduler::{self, ThreadSet, clock};
+use crate::scheduler::{self, WaitList, clock};
 use crate::synchronization::LockGuard;
 
 /// Allocates one value and keeps a thin pointer to it.
@@ -205,6 +205,12 @@ pub(crate) struct Guard<'a, Record> {
 impl<Record: Deref<Target = Call>> Guard<'_, Record> {
     pub(crate) fn peer_open(&self) -> bool {
         self.pair.end(self.side.other()).is_open()
+    }
+
+    pub(crate) fn peer_waiters(&mut self) -> &mut WaitList {
+        self.pair
+            .end_mut(self.side.other())
+            .waiters(super::Interest::CallPeer)
     }
 }
 
@@ -460,7 +466,7 @@ pub(crate) fn wake(arena: &ObjectArena, thread: ObjectId) {
     else {
         panic!("committed reply lost its thread");
     };
-    scheduler::wake(ThreadSet::only(thread.slot));
+    scheduler::wake_place(thread.place);
 }
 
 #[cfg(feature = "test-msg-call")]

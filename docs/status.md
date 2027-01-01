@@ -50,6 +50,36 @@ free: `channel_call` 15,224 B / 15,352 B (1,160 B / 1,032 B free), `SPAWN`
 waiter, ~18k at 32 threads; at 1,024 threads in part 2c, shared word wakes will
 need round-splitting or lookup reduction to stay under 250,000 instructions).
 
+## M44 object locks, step 6b. Channel waiters and watcher presence
+
+Complete. Native channel waiters now link and drain under Pair. Legacy
+channels use the same intrusive lists under `OBJECTS`, which every path
+still holds. `wait_any` links once per native end, and `object_wait` uses
+one link for the peer's writable and closed conditions. Final close drains
+before directory retirement. Immediate close and release decide last-writer
+loss and drain in their existing Pair hold. Transfers carry that decision
+into publication. Process-end wakes run in the notification step after
+the rights walk. Native wait-set add snapshots under Pair after setting
+presence, and the last unlink clears presence under Pair.
+
+The implementation replaces channel waiter storage in `ipc/` and updates
+its callers in `objects/` and `syscall/`. The object arena exposes the
+live endpoint to the before-retirement callback. The wait-set crate
+notifies the watcher owner after the last unlink. The SMP IPC and stop
+fixtures check registration, teardown and slot reuse. ADR 0071 and the
+invariants record the new owners. There are no new dependencies.
+
+With `AXIOM_NET_PORT=50331 CARGO_INCREMENTAL=0`, `/bin/bash tools/test-serial.sh`
+passed the 22 step 6b cases in 34 boots per profile, with default
+debug info and with `--release`. Four deliberate mistakes hit their test
+assertions. `/bin/bash tools/ci.sh checks` passed.
+
+The matched one-vCPU QEMU TCG release echo rose from 18,393 to 18,541
+instructions (0.80%). The default-debug echo left 2,912 bytes of stack.
+The handle-growth estimate left 1,432 bytes with the timer allowance.
+Step 6d, the local send and receive rounds, is unstarted. The scheduler
+wake-clear helper is deferred to step 6e.
+
 ## M44 object locks, step 6c. Global native IPC effects
 
 Complete. Global native send, receive, and call hold Process, Space, and

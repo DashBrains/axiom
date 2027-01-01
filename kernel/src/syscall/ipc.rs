@@ -483,19 +483,42 @@ pub(super) fn wait_any(
         let mut polls_device = false;
         for (index, &id) in ids.iter().enumerate() {
             let object = arena.get(id).map_err(arena_error)?;
+            if let Some(mut pair) = object
+                .as_channel()
+                .ok()
+                .and_then(ipc::Endpoint::lock_native)
+            {
+                if ids
+                    .get(..index)
+                    .is_some_and(|previous| previous.contains(&id))
+                {
+                    continue;
+                }
+                #[cfg(feature = "test-smp-ipc")]
+                let ticket = pair.ticket();
+                if pair.readable() {
+                    return Ok(index as u64);
+                }
+                let event = Interest::Message;
+                wait.register_channel((id, event), pair.here_mut().waiters(event));
+                #[cfg(feature = "test-smp-ipc")]
+                pair.check_commit(ticket);
+                continue;
+            }
             if is_ready(arena, object)? {
                 return Ok(index as u64);
             }
-            polls_device |= matches!(object, Object::NetDevice(_));
+            if matches!(object, Object::NetDevice(_)) {
+                polls_device = true;
+            } else {
+                wait.register(arena, (id, Event::Channel(Interest::Message)));
+            }
         }
         let now = clock::ticks();
         if deadline != FOREVER && now >= deadline {
             return Err(AxiomError::TimedOut.into());
         }
 
-        for &id in ids {
-            wait.register(arena, (id, Event::Channel(Interest::Message)));
-        }
         // The device has no interrupt to wake a waiter, so the thread looks
         // again after `POLL_TICKS`. That time never ends the call.
         let next_look = if polls_device {

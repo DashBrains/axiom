@@ -199,7 +199,12 @@ fn unlink<S: Store>(
                 previous.next = next;
             }
         }
-        None => store.watchers(object).first = next,
+        None => {
+            store.watchers(object).first = next;
+            if next.is_none() {
+                store.last_unlinked(object);
+            }
+        }
     }
     if let Some(next) = next.and_then(|next| watched(store, next)) {
         next.previous = previous;

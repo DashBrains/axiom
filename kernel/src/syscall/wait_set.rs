@@ -46,6 +46,8 @@ pub(super) fn create(caller: ObjectId, capacity: u64, flags: u64) -> Result<u64,
 /// `wait_set_add(set, pointer)`: the number of the new entry.
 pub(super) fn add(caller: ObjectId, set: u64, pointer: u64) -> Result<u64, CallError> {
     let set = user_handle(set)?;
+    #[cfg(feature = "test-smp-ipc")]
+    crate::tests::smp_ipc::peer_before_objects();
     let request = Request::read(caller, set, pointer)?;
 
     let entry = with_own_handles(caller, |arena, handles| {
@@ -53,7 +55,7 @@ pub(super) fn add(caller: ObjectId, set: u64, pointer: u64) -> Result<u64, CallE
         let entry = match request {
             Request::Timer(timer) => wait_set::add_timer(&mut Sets(arena), set, timer),
             Request::Object(request) => {
-                let armed = request.resolve(arena, handles)?;
+                let armed = request.resolve(arena, (handles, Arming::Add))?;
                 let object = armed.0.object;
                 interrupt_entries::check_free(arena, object)?;
                 if wait_set::count(&mut Sets(arena), caller, object) >= OBJECT_ENTRIES {
@@ -86,7 +88,7 @@ pub(super) fn change(
             (Source::Object(old), Request::Object(request))
                 if u64::from(old.handle.to_raw()) == request.handle =>
             {
-                let armed = request.resolve(arena, handles)?;
+                let armed = request.resolve(arena, (handles, Arming::Change))?;
                 wait_set::change(&mut Sets(arena), (set, entry), armed);
             }
             // An entry keeps its form and its object.
@@ -175,17 +177,38 @@ impl Request {
     }
 }
 
+enum Arming {
+    Add,
+    Change,
+}
+
 impl ObjectRequest {
     /// What the entry watches, and whether one of the conditions holds now.
     fn resolve(
         &self,
         arena: &ObjectArena,
-        handles: &ProcessHandles,
+        (handles, arming): (&ProcessHandles, Arming),
     ) -> Result<(Watch, bool), AxiomError> {
         let handle = user_handle(self.handle)?;
         let (_, held, object) = handles.resolve(handle)?;
-        let is_polled = is_polled(arena.get(object).map_err(arena_error)?)?;
-        let holding = holding_now(arena, object, self.conditions)?;
+        let source = arena.get(object).map_err(arena_error)?;
+        let is_polled = is_polled(source)?;
+        let holding = if matches!(arming, Arming::Add)
+            && source
+                .as_channel()
+                .is_ok_and(crate::ipc::Endpoint::is_native)
+        {
+            // A native add snapshots readiness under Pair after checking set room.
+            if self
+                .conditions
+                .is_some_and(|mask| mask.contains(Conditions::SETTLED))
+            {
+                return Err(AxiomError::Unsupported);
+            }
+            None
+        } else {
+            holding_now(arena, object, self.conditions)?
+        };
         if !held.contains(self.conditions.map_or(Rights::NONE, needed)) {
             return Err(AxiomError::AccessDenied);
         }

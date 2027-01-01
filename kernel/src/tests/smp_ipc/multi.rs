@@ -10,6 +10,7 @@ use abi::fault::{END_THREAD, FaultAnswer, FaultReport};
 use abi::memory::Permissions;
 use abi::process::{Name, ProcessRequest};
 use abi::user::PAGE_SIZE;
+use abi::wait_set::SetEntry;
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, version};
 use alloc::vec::Vec;
 use cpu_state::CpuIndex;
@@ -32,6 +33,8 @@ use crate::{arch, console, ipc, objects, process};
 const ARMED: usize = 1;
 const SAVED: usize = 2;
 const CONTINUE: usize = 3;
+const BEFORE_PARK: usize = 4;
+const IN_PARK: usize = 5;
 
 static SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
 static GATE: AtomicUsize = AtomicUsize::new(0);
@@ -105,6 +108,14 @@ pub(super) fn nudged(cpu: CpuIndex) {
 }
 
 pub(super) fn at(point: Point) {
+    if point == Point::Park
+        && GATE.load(Ordering::Acquire) == BEFORE_PARK
+        && SLOT.load(Ordering::Relaxed) == scheduler::current_slot()
+    {
+        GATE.store(IN_PARK, Ordering::Release);
+        spin_until(|| GATE.load(Ordering::Acquire) == CONTINUE);
+        GATE.store(0, Ordering::Release);
+    }
     if point != Point::Saved {
         return;
     }
@@ -375,6 +386,157 @@ fn native_pair_races(checks: &mut Checks) {
             Err(AxiomError::PeerClosed),
         );
     drop((sender, peer, sender_place, peer_place));
+}
+
+fn hold_before_park(proxy: &mut Proxy, call: (u64, [u64; 5])) {
+    SLOT.store(proxy.slot(), Ordering::Relaxed);
+    GATE.store(BEFORE_PARK, Ordering::Release);
+    proxy.post(call.0, call.1);
+    spin_until(|| GATE.load(Ordering::Acquire) == IN_PARK);
+}
+
+fn end_id(proxy: &Proxy, handle: Handle) -> object_arena::ObjectId {
+    let id = process::object_id(proxy.process()).expect("proxy id");
+    objects::with_objects(|arena, _| {
+        process::with_handles(arena, id, |_, handles| {
+            handles.resolve(handle).map(|end| end.2)
+        })
+        .expect("live proxy endpoint")
+    })
+}
+
+fn channel_wait_races(checks: &mut Checks) {
+    let ((mut sender, _), sender_place) = Proxy::on_cpu(cpu(1), &[]);
+    let ((mut peer, _), peer_place) = Proxy::on_cpu(cpu(2), &[]);
+    let (_, first) = connect(&mut sender, &mut peer);
+    let (out, later) = connect(&mut sender, &mut peer);
+    let mut records = [0; 12];
+    for (word, handle) in records
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip([first, later, first])
+    {
+        *word = handle.to_raw().to_le_bytes();
+    }
+    peer.write(PATH_A, &records);
+    let wait_any = [PATH_A, 3, FOREVER, 0, 0];
+    let base = registrations();
+    hold_before_park(&mut peer, (syscall::WAIT_ANY, wait_any));
+    assert_eq!(registrations(), base + 2);
+    assert_eq!(send(&mut sender, out, b"pending"), Ok(0));
+    GATE.store(CONTINUE, Ordering::Release);
+    assert_eq!(complete(&mut peer), Ok(1));
+    assert_eq!(peer.call(syscall::WAIT_ANY, wait_any), Ok(1));
+    checks
+        .check("wait_any links each end once and unlinks before finishing")
+        .equals(registrations(), base);
+    receive(&mut peer, later);
+
+    let (old, mate) = pair(&mut peer, 8, 0);
+    let retired = end_id(&peer, old);
+    let survivor = end_id(&peer, mate);
+    hold_before_park(
+        &mut peer,
+        (
+            syscall::OBJECT_WAIT,
+            wait_args(old, Conditions::READABLE, FOREVER),
+        ),
+    );
+    let process = process::object_id(peer.process()).expect("peer process");
+    let released = objects::with_objects(|arena, _| {
+        objects::close_process_handle(arena, process, old).expect("retire the waiting endpoint")
+    });
+    let (replacement, _) = pair(&mut sender, 8, 0);
+    let reused = end_id(&sender, replacement);
+    assert_eq!(retired.index(), reused.index());
+    assert_ne!(retired, reused);
+    released.finish();
+    objects::with_objects(|arena, _| {
+        let end = ipc::endpoint(arena, survivor).expect("surviving endpoint");
+        let pair = end.lock_native().expect("native pair");
+        assert_eq!(
+            pair.peer().waiting(),
+            0,
+            "retired endpoint still has a waiter after slot reuse"
+        );
+    });
+    GATE.store(CONTINUE, Ordering::Release);
+    checks
+        .check("close before park withdraws the old generation after slot reuse")
+        .equals(complete(&mut peer), Err(AxiomError::InvalidHandle));
+
+    let (mut stopper, stopper_place) = peer.sibling_on_cpu(cpu(3));
+    peer.post(syscall::WAIT_ANY, wait_any);
+    park(&peer, 2);
+    assert_eq!(registrations(), base + 2);
+    stopper.post(syscall::EXIT, [42, 0, 0, 0, 0]);
+    assert_eq!(peer.end(), UserReturn::Exited(42));
+    checks
+        .check("a stopped waiter leaves both native pairs")
+        .equals(registrations(), base);
+    drop((
+        stopper,
+        peer,
+        sender,
+        stopper_place,
+        sender_place,
+        peer_place,
+    ));
+}
+
+fn watcher_races(checks: &mut Checks) {
+    let ((mut sender, _), sender_place) = Proxy::on_cpu(cpu(1), &[]);
+    let ((mut peer, _), peer_place) = Proxy::on_cpu(cpu(2), &[]);
+    let (out, input) = connect(&mut sender, &mut peer);
+    let set = peer
+        .call(syscall::WAIT_SET_CREATE, [1, 0, 0, 0, 0])
+        .expect("create set");
+    let watch = SetEntry {
+        handle: raw(input),
+        conditions: Conditions::READABLE.bits(),
+        ..SetEntry::default()
+    };
+    peer.write(PATH_A, &watch.encode());
+    race_commit(
+        (&mut sender, &mut peer),
+        [raw(out), DATA, 0, 0, 0],
+        (syscall::WAIT_SET_ADD, [set, PATH_A, 0, 0, 0]),
+    );
+    complete(&mut peer).expect("add the competing entry");
+    checks
+        .check("a send before add is visible in the first snapshot")
+        .equals(
+            peer.call(syscall::WAIT_SET_WAIT, [set, PATH_B, 1, 0, 0]),
+            Ok(1),
+        );
+
+    let (unwatched, _) = pair(&mut peer, 8, 0);
+    peer.write(
+        PATH_A,
+        &SetEntry {
+            handle: raw(unwatched),
+            conditions: 0,
+            ..watch
+        }
+        .encode(),
+    );
+    checks
+        .check("a refused paused add leaves the source unwatched")
+        .equals(
+            peer.call(syscall::WAIT_SET_ADD, [set, PATH_A, 0, 0, 0]),
+            Err(AxiomError::OutOfMemory),
+        );
+
+    race_commit(
+        (&mut sender, &mut peer),
+        [raw(out), DATA, 0, 0, 0],
+        (syscall::CLOSE, [set, 0, 0, 0, 0]),
+    );
+    checks
+        .check("closing the set removes its watcher while a send competes")
+        .equals(complete(&mut peer), Ok(0));
+    drop((peer, sender, sender_place, peer_place));
 }
 
 fn thirty_waiters_on_four_cpus(checks: &mut Checks) {
@@ -651,6 +813,8 @@ pub(super) fn run() {
     wake_three(&mut checks);
     pass_on_one_wake(&mut checks);
     native_pair_races(&mut checks);
+    channel_wait_races(&mut checks);
+    watcher_races(&mut checks);
     thirty_waiters_on_four_cpus(&mut checks);
     multi_object_wake_and_stop(&mut checks);
     checks

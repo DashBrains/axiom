@@ -1685,12 +1685,14 @@ rules.
     and its entry and timer arrays are returned to the heap. The closed sets are taken apart in the order in
     which they were closed, and a `close` does not wait for a set that was closed later.
 - **W3. A change that can make a condition true reaches the entries in the same hold.**
-  - Such a change calls `objects::conditions::changed` with the object whose handle has the
-    condition. It wakes the threads that wait for the condition, and puts the entries that
-    watch it on the ready lists of their sets. One table there says for `object_wait` and
-    for sets which object has which condition, and when it holds.
+  - The change wakes threads waiting for the condition and signals the ready lists of
+    sets that watch it. Native channel publishers drain waiters under Pair and signal
+    wait sets later in the same object hold. The condition table serves both
+    `object_wait` and wait sets.
   - An add and a change look at the conditions in the hold in which they arm the entry. So
-    a condition that holds already is not missed.
+    a condition that holds already is not missed. A native add checks room first, then sets
+    watcher presence, snapshots readiness, and links under Pair. The last unlink clears
+    presence under Pair, including when closing a set with paused entries.
   - There are two exceptions. The end of a process tells the watchers of its new channel ends
     in the steps after the hold that withdraws the rights, and before the process is settled
     (O7). The end of an old channel does it when the object is destroyed. Whoever looks
@@ -2048,7 +2050,8 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     with the rights sent and never more (H4, R3, X5).
   - Global native send, receive, and call hold Process, Space, and Pair
     through the final checks, the copy, and queue or reply commit. They
-    drop Space and Pair before waking waiters. The global path still
+    wake native channel waiters under Pair and release Space and Pair
+    before publishing wait-set notifications. The global path still
     serializes changes to the graph of carried endpoints with `OBJECTS`.
 - **X2 — Queued handles are owned, bounded, and released.**
   - A queued message owns one arena reference per handle. Receive moves
@@ -2092,8 +2095,11 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     wakes senders. Loss of the reader wakes senders and waits for that
     loss. For old channels the last reference still determines both
     kinds of closure. An endpoint that is destroyed also wakes the threads that
-    registered at itself. The kernel sets the wakes under `OBJECTS`. The
-    scheduler only reads and clears them (A6). A change that can make a channel readable,
+    registered at itself. Native waiters check readiness and link under Pair.
+    Legacy lists stay under `OBJECTS`. Publishers unlink and wake by generational
+    place under the list owner. Retirement drains the lists before directory reuse,
+    and a returning or stopped thread withdraws under the owner before reusing a link.
+    A change that can make a channel readable,
     writable, or closed reaches the entries of wait sets in the same hold (W3).
   - A channel wait rechecks handles and readiness after every wake. Close
     and move wake a wait on an invalidated handle. Reply arrival, rejection
