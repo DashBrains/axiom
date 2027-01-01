@@ -3,9 +3,11 @@
 use abi::channel::{FOREVER, MESSAGE_HANDLES};
 use abi::{AxiomError, Handle, Rights};
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use object_arena::ObjectId;
 
-use super::{Payload, Transfer, count_endpoints, endpoint, endpoint_mut};
+use super::{Transfer, count_endpoints, endpoint, endpoint_mut};
+use crate::objects::jobs::{IpcCharge, IpcRecord};
 use crate::objects::{HandleRef, ObjectArena, PROCESS_THREADS, ProcessHandles};
 use crate::process;
 use crate::scheduler::{self, ThreadSet, clock};
@@ -30,11 +32,14 @@ pub(crate) struct Entries {
 }
 
 impl Entries {
-    pub(crate) fn allocate() -> Result<Box<[Self; 1]>, AxiomError> {
-        allocate_one(Self {
-            next: FIRST_ID,
-            occupied: [None; MAX_CALLS],
-        })
+    pub(crate) fn allocate(charge: IpcCharge) -> Result<IpcRecord<Self>, AxiomError> {
+        IpcRecord::allocate(
+            Self {
+                next: FIRST_ID,
+                occupied: [None; MAX_CALLS],
+            },
+            charge,
+        )
     }
 
     pub(crate) fn is_full(&self) -> bool {
@@ -135,7 +140,7 @@ pub(crate) struct Call {
     pub deadline: u64,
     pub id: u16,
     pub original: [u8; 2],
-    pub payload: Payload,
+    pub payload: Vec<u8>,
     pub slots: [Option<Handle>; MESSAGE_HANDLES],
     pub capacity: usize,
     pub phase: Phase,
@@ -212,7 +217,7 @@ pub(crate) fn take(
     arena: &mut ObjectArena,
     thread_id: ObjectId,
     handles: &mut ProcessHandles,
-) -> Option<Box<[Call; 1]>> {
+) -> Option<IpcRecord<Call>> {
     let thread = arena.get_mut(thread_id).ok()?.as_thread_mut().ok()?;
     let mut owner = thread.call.take()?;
     let [call] = owner.as_mut();

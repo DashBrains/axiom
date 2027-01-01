@@ -697,7 +697,10 @@ an event too, and keeps that memory.
 [Interrupts](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#interrupts)
 
 ABI 1.6 adds `channel_call` for request and reply protocols. The kernel
-reserves reply memory and handle slots before it queues the request.
+admits the request payload, call table and reply backing as one batch
+before it queues the request. The destination channel pays for the
+request payload. The caller endpoint's job pays for the ID table.
+The calling thread's job pays for the reserved reply and handle slots.
 It assigns a request ID and restores the caller's ID on delivery. The
 matching reply can arrive while the caller's ordinary queue is full.
 After the request enters the queue, a failure returns `OutcomeUnknown`.
@@ -893,7 +896,8 @@ when it is made. The receiver coordinates all callers before answering it.
 ### Jobs and quotas
 
 The x86-64 kernel observes object and execution records, committed memory
-objects, private page tables, range storage, and loader buffers in one
+objects, private page tables, range storage, loader buffers, queued
+payloads and call backing in one
 internal root job. Existing capacity checks still govern admission.
 The object arena can add stable slabs of 256 slots up to a temporary cap of
 2,048 reserved, live, free, or retired slots. The kernel pays for slab

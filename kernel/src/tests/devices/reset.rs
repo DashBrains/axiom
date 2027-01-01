@@ -43,6 +43,7 @@ use crate::devices::reset::hooks::{
     HIDE_CONFIRMATION, HOLD, KEEP_PENDING, SMALL_GROUPS, STARTS, STEPS,
 };
 use crate::filesystem::turn::{Target, Turn};
+use crate::objects::jobs::{PrivateBacking, assert_recount};
 use crate::objects::{self, reaper};
 use crate::process;
 use crate::scheduler::{self, clock};
@@ -710,8 +711,16 @@ fn pinned(c: &mut Checks, disks: Disks) {
     let is_kept = || (pinned_pages(place), NewOwner::of(&frames).taken()) == (3, 0);
 
     let hidden = Hooked::on(&HIDE_CONFIRMATION);
+    assert_eq!(
+        assert_recount(PrivateBacking::default()).committed.pinned,
+        crate::memory::to_usize(bytes)
+    );
     drop(p);
     let end = wait(&mut other, first, FOREVER);
+    assert_eq!(
+        assert_recount(PrivateBacking::default()).committed.pinned,
+        crate::memory::to_usize(bytes)
+    );
     c.check("a device that gets stuck keeps the memory of a driver that is gone")
         .equals(
             (end, look(&mut other, first), is_kept()),
@@ -724,6 +733,10 @@ fn pinned(c: &mut Checks, disks: Disks) {
 
     let held = Hooked::on(&HOLD);
     let second = assign(&mut other, list, place.number()).expect("a second try");
+    assert_eq!(
+        assert_recount(PrivateBacking::default()).committed.pinned,
+        crate::memory::to_usize(bytes)
+    );
     c.check("a second try takes the memory from the first object")
         .equals(
             [first, second].map(|device| look(&mut other, device)),
@@ -747,6 +760,10 @@ fn pinned(c: &mut Checks, disks: Disks) {
         ),
     );
     other.close(second).expect("close");
+    assert_eq!(
+        assert_recount(PrivateBacking::default()).committed.pinned,
+        crate::memory::to_usize(bytes)
+    );
     c.check("the memory stays without a handle to it or to the device")
         .equals((place.state(), is_kept()), (DeviceState::Stuck, true));
     drop(hidden);
@@ -755,6 +772,10 @@ fn pinned(c: &mut Checks, disks: Disks) {
     let one_by_one = Hooked::on(&SMALL_GROUPS);
     let third = drive(&mut other, list, place);
     drop(one_by_one);
+    assert_eq!(
+        assert_recount(PrivateBacking::default()).committed.pinned,
+        0
+    );
     c.check("the next assignment frees the memory with its reset")
         .equals(
             (look(&mut other, third), NewOwner::of(&frames).taken()),

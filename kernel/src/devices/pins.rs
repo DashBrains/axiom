@@ -7,6 +7,8 @@
 
 use object_arena::ObjectId;
 
+use crate::objects::jobs::Charge;
+
 /// Pins that one device has at once.
 pub(crate) const MAX_PINS: usize = 32;
 /// Pages in all pins of one device. A page in two of them counts twice.
@@ -14,11 +16,11 @@ pub(crate) const MAX_PINNED_PAGES: u64 = 4096;
 
 /// Some pages of one memory object. Which ones matters to the device alone, because the
 /// reference keeps the whole object.
-#[derive(Clone, Copy)]
 pub(crate) struct Pin {
     /// The memory object, with one reference to it.
     pub(crate) memory: ObjectId,
     pub(crate) pages: u64,
+    pub(crate) charge: Charge,
 }
 
 #[derive(Default)]
@@ -58,5 +60,10 @@ impl Pins {
 
     pub(super) fn pages(&self) -> u64 {
         self.0.iter().flatten().map(|pin| pin.pages).sum()
+    }
+
+    #[cfg(feature = "job-recount")]
+    pub(super) fn iter(&self) -> impl Iterator<Item = &Pin> {
+        self.0.iter().flatten()
     }
 }

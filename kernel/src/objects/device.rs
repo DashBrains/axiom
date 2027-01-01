@@ -467,12 +467,20 @@ pub(crate) fn pin(
     (memory, span): (ObjectId, Span),
 ) -> Result<&[Frame], AxiomError> {
     let address = arena.get(id).map_err(arena_error)?.as_device()?.address;
-    arena.retain(memory).map_err(arena_error)?;
+    let pages = span.length() / FRAME_SIZE;
+    let bytes = crate::memory::to_usize(span.length());
+    let reserved = arena.reserve_pinned(bytes);
+    if let Err(error) = arena.retain(memory).map_err(arena_error) {
+        reserved.cancel_in(arena);
+        return Err(error);
+    }
+    let charge = arena.commit_charge(reserved);
     registry::pin(
         (address, id),
         Pin {
             memory,
-            pages: span.length() / FRAME_SIZE,
+            pages,
+            charge,
         },
     );
 
@@ -908,7 +916,10 @@ fn release_pins(address: pci::Address) {
 /// the last one. Returns whether there was a pin.
 fn release_pin(address: pci::Address) -> bool {
     let released = with_objects(|arena, _| {
-        registry::take_pin(address).map(|pin| release_object(arena, pin.memory, None))
+        registry::take_pin(address).map(|pin| {
+            arena.give_back(pin.charge);
+            release_object(arena, pin.memory, None)
+        })
     });
     let Some(released) = released else {
         return false;
