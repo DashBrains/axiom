@@ -27,6 +27,24 @@ static WATCH_QUEUES: AtomicBool = AtomicBool::new(false);
 static MAX_QUEUE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static WATCH_NATIVE_CHAIN: AtomicUsize = AtomicUsize::new(0);
 static OLDER_REFERENCE: AtomicU32 = AtomicU32::new(0);
+static WATCH_WAIT_SET: AtomicBool = AtomicBool::new(false);
+static DETACHED_WAIT_SET_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Checks that a detached wait set stays charged until `set.free()` drops it.
+pub(crate) fn before_wait_set_free(
+    set: &crate::objects::jobs::Record<crate::objects::wait_set::WaitSet>,
+) {
+    if WATCH_WAIT_SET.load(Ordering::Relaxed) {
+        let [record] = set.as_ref();
+        let detached_wait_set_bytes =
+            size_of::<crate::objects::wait_set::WaitSet>() + record.entries.backing_bytes();
+        assert_recount(PrivateBacking {
+            detached_wait_set_bytes,
+            ..PrivateBacking::default()
+        });
+        DETACHED_WAIT_SET_BYTES.store(detached_wait_set_bytes, Ordering::Relaxed);
+    }
+}
 
 /// Counts the actual queue allocations at the fixture's release checkpoints.
 pub(crate) fn before_queue_release(queue: &DetachedQueue) {
@@ -167,6 +185,7 @@ pub(super) fn run() {
         );
     shared_pages(&mut checks, baseline);
     canceled_creation(&mut checks, baseline);
+    quota_waitset_prepaid(&mut checks, baseline);
     checks.finish();
 }
 
@@ -481,6 +500,161 @@ fn canceled_creation(checks: &mut Checks, baseline: Totals) {
     checks
         .check("canceling a partially supplied object returns its frames and reservation")
         .equals(assert_recount(PrivateBacking::default()), baseline);
+}
+
+fn quota_waitset_prepaid(checks: &mut Checks, baseline: Totals) {
+    use crate::objects::{close_handle, wait_set};
+    use abi::conditions::Conditions;
+
+    const CAPACITY: u16 = 132;
+    let process = UserContext::new().expect("wait-set owner");
+    let owner = process::object_id(process.handle()).expect("owner id");
+    let (near, far) = with_objects(|arena, _| {
+        process::with_handles_taken(arena, owner, |arena, handles| {
+            ipc::open_pair(arena, handles, None)
+        })
+    })
+    .expect("watched channel pair");
+    let watched_id = with_objects(|arena, _| {
+        process::with_handles_taken(arena, owner, |_, handles| {
+            let (_, _, id) = handles.resolve(near)?;
+            Ok::<_, abi::AxiomError>(id)
+        })
+    })
+    .expect("channel object id");
+
+    let before = assert_recount(PrivateBacking::default());
+    let heap_before = memory::stats().expect("memory stats").heap_used;
+    let set_handle = with_objects(|arena, _| {
+        process::with_handles_taken(arena, owner, |arena, handles| {
+            wait_set::create(arena, handles, (owner, CAPACITY))
+        })
+    })
+    .expect("create wait set");
+    let set_id = with_objects(|arena, _| {
+        process::with_handles_taken(arena, owner, |_, handles| {
+            let (_, _, id) = handles.resolve(set_handle)?;
+            Ok::<_, abi::AxiomError>(id)
+        })
+    })
+    .expect("wait-set object id");
+
+    let expected_bytes =
+        size_of::<wait_set::WaitSet>() + ::wait_set::Set::allocation_bytes(CAPACITY);
+    let created = assert_recount(PrivateBacking::default());
+    assert_eq!(
+        created.committed.memory - before.committed.memory,
+        expected_bytes,
+        "wait set charges its record and full prepaid entry and timer capacity"
+    );
+    assert_eq!(created.committed.pinned, before.committed.pinned);
+    assert_eq!(created.reserved, before.reserved);
+
+    // Fill all 132 slots (4 object watches + 128 timers) and edit one: zero extra charge.
+    with_objects(|arena, _| {
+        let watch = ::wait_set::Watch {
+            handle: near,
+            object: watched_id,
+            key: 1,
+            conditions: Some(Conditions::READABLE),
+            is_once: false,
+            is_polled: false,
+        };
+        for _ in 0..4 {
+            wait_set::add(arena, set_id, (watch, false)).expect("add watch");
+        }
+        let mut last_timer = 0;
+        for key in 0..128u64 {
+            last_timer = ::wait_set::add_timer(
+                &mut wait_set::Sets(arena),
+                set_id,
+                ::wait_set::Timer {
+                    key,
+                    due: u64::MAX,
+                    period: 0,
+                },
+            )
+            .expect("add timer");
+        }
+        assert!(wait_set::remove(arena, (set_id, last_timer)));
+        ::wait_set::add_timer(
+            &mut wait_set::Sets(arena),
+            set_id,
+            ::wait_set::Timer {
+                key: 999,
+                due: u64::MAX,
+                period: 0,
+            },
+        )
+        .expect("re-add timer");
+    });
+    assert_eq!(
+        assert_recount(PrivateBacking::default()),
+        created,
+        "adding and removing wait-set entries adds no charge"
+    );
+
+    // Close the last handle: the set stays charged on CLOSED across all take-apart steps.
+    let released = with_objects(|arena, _| {
+        process::with_handles_taken(arena, owner, |arena, handles| {
+            close_handle(arena, handles, set_handle, Some(owner))
+        })
+    })
+    .expect("close wait set");
+    assert!(matches!(
+        released.finish(),
+        Some(crate::objects::Ending::WaitSet(id)) if id == set_id
+    ));
+    assert_eq!(
+        assert_recount(PrivateBacking::default()),
+        created,
+        "closed wait set stays charged after its handle is gone"
+    );
+
+    for _ in 0..2 {
+        let stepped = with_objects(|arena, _| wait_set::step(arena));
+        assert!(
+            matches!(stepped, Some(None)),
+            "132 entries need three 64-entry steps"
+        );
+        assert_eq!(
+            assert_recount(PrivateBacking::default()),
+            created,
+            "partially emptied closed set keeps its full charge"
+        );
+    }
+
+    DETACHED_WAIT_SET_BYTES.store(0, Ordering::Relaxed);
+    WATCH_WAIT_SET.store(true, Ordering::Relaxed);
+    wait_set::finish_closed(set_id).expect("finish closing set");
+    WATCH_WAIT_SET.store(false, Ordering::Relaxed);
+    let after_free = assert_recount(PrivateBacking::default());
+    let heap_after = memory::stats().expect("memory stats").heap_used;
+
+    let close_pair = |handle| {
+        with_objects(|arena, _| {
+            process::with_handles_taken(arena, owner, |arena, handles| {
+                close_handle(arena, handles, handle, Some(owner))
+            })
+        })
+        .expect("close channel end")
+        .finish();
+    };
+    close_pair(near);
+    close_pair(far);
+    drop(process);
+
+    checks
+        .check("wait-set capacity is prepaid and refunded only after heap deallocation")
+        .equals(
+            (
+                DETACHED_WAIT_SET_BYTES.load(Ordering::Relaxed),
+                after_free,
+                heap_after,
+                assert_recount(PrivateBacking::default()),
+            ),
+            (expected_bytes, before, heap_before, baseline),
+        );
 }
 
 fn shared_ancestor(checks: &mut Checks) {

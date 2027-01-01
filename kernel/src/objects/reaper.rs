@@ -320,9 +320,7 @@ fn closed_set() -> bool {
     let Some(remains) = with_objects(|arena, _| wait_set::step(arena)) else {
         return false;
     };
-    if let Some(set) = remains {
-        set.free();
-    }
+    wait_set::free_remains(remains);
     true
 }
 

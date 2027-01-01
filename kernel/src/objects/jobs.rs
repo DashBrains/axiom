@@ -33,7 +33,15 @@ impl Root {
     }
 
     pub(super) fn reserve(&mut self, bytes: usize) -> Reservation {
-        let request = Request::new((), Usage::memory(bytes));
+        self.reserve_usage(Usage::memory(bytes))
+    }
+
+    pub(super) fn reserve_pinned(&mut self, bytes: usize) -> Reservation {
+        self.reserve_usage(Usage::pinned(bytes))
+    }
+
+    fn reserve_usage(&mut self, usage: Usage) -> Reservation {
+        let request = Request::new((), usage);
         Reservation(
             request
                 .reserve(self)
@@ -211,6 +219,10 @@ impl ObjectArena {
         self.job.reserve(bytes)
     }
 
+    pub(crate) fn reserve_pinned(&mut self, bytes: usize) -> Reservation {
+        self.job.reserve_pinned(bytes)
+    }
+
     /// Reserves before acquiring backing. The resulting charge stays with the
     /// allocation even when the caller holds it outside the arena.
     pub(crate) fn stage<T, E>(
@@ -259,6 +271,7 @@ pub(crate) struct PrivateBacking<'a> {
     pub(crate) detached_roots: usize,
     pub(crate) detached_ranges: usize,
     pub(crate) detached_queue_bytes: usize,
+    pub(crate) detached_wait_set_bytes: usize,
     pub(crate) source_bytes: usize,
     pub(crate) draft: Option<&'a crate::memory::Pages>,
 }
@@ -310,7 +323,10 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
                     };
                     size_of_val(thread.as_ref()) + stack_backing
                 }
-                Object::WaitSet(set) => size_of_val(set.as_ref()),
+                Object::WaitSet(set) => {
+                    let [record] = set.as_ref();
+                    size_of_val(set.as_ref()) + record.entries.backing_bytes()
+                }
                 Object::AddressSpace(space) => {
                     resident_roots += usize::from(space.resident_root().is_some());
                     space.mappings().backing_bytes()
@@ -375,15 +391,20 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
             "recount missed a claimed stack"
         );
 
+        super::wait_set::recount_closed(arena);
+        let pinned_bytes = crate::devices::registry::recount_devices(arena);
+
         let root_bytes = (registered - private.staged_roots) * memory::SPACE_RECORD_BYTES
             + (memory::to_usize(tables) - private.staged_roots) * memory::frame::FRAME_BYTES;
         let committed = committed
-            .checked_add(Usage::memory(
-                root_bytes
+            .checked_add(Usage {
+                memory: root_bytes
                     + private.detached_ranges
                     + private.detached_queue_bytes
+                    + private.detached_wait_set_bytes
                     + private.source_bytes,
-            ))
+                pinned: pinned_bytes,
+            })
             .unwrap_or_else(|| panic!("address space sizes fit"));
         let reserved = Usage::memory(
             private.processes * size_of::<Process>()

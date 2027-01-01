@@ -22,6 +22,13 @@ impl Usage {
         }
     }
 
+    pub const fn pinned(bytes: usize) -> Self {
+        Self {
+            memory: 0,
+            pinned: bytes,
+        }
+    }
+
     pub const fn checked_add(self, other: Self) -> Option<Self> {
         let (Some(memory), Some(pinned)) = (
             self.memory.checked_add(other.memory),

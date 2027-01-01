@@ -1229,8 +1229,10 @@ and `handles` QEMU cases check these rules.
   registers and virtual reservations contribute no data frames. The ledger
   counts handle slabs, their directory and the withdrawal index. It counts
   each channel's fixed queue backing through detachment and deallocation.
-  Queued payloads and reply buffers use the allowance in X2. Wait-set entries
-  and pin backing are outside the root ledger.
+  Queued payloads and reply buffers use the allowance in X2. Each wait set
+  contributes its record and full prepaid slot and timer backing. Each device
+  pin contributes its pinned bytes to the pinned counter; its table sits in
+  the boot-allocated registry and adds no heap charge.
 - **J2. The charge follows the resource.** Draft processes, root
   registrations with their initial table frames, kernel stacks, and
   memory objects with their frame promises stay reserved under `OBJECTS`
@@ -1244,18 +1246,25 @@ and `handles` QEMU cases check these rules.
   unclaimed. A handle that retains a terminal object retains the charge for
   its slot and boxed record. Handle backing belongs to the table's job
   and its charge ends when each allocation is returned to the heap.
+  A wait set reserves its record and full prepaid slot and timer capacity at
+  creation and keeps that charge while closed and draining in steps, until
+  deallocation returns the backing to the heap. A device pin reserves and
+  commits its pinned bytes at pin time, keeps that charge across stop, handle
+  close, driver exit, and failed resets, and returns it when the pin is
+  removed after a confirmed reset and its fence.
   `Backing` under `MEMORY` counts installed heap extents once as physical
   backing of the root, outside the object arena's logical job totals.
   `recount_frames` walks their mappings and checks the allocator's extent.
   The same lock serializes preparation, rollback and publication.
 - **J3. Counting leaves admission unchanged.** The existing capacity and
   error checks still decide each call. The `jobs-root`, `limits`, `stop`,
-  `mem-objects`, `mem-negative`, `delegate-spawn`, and `udev-stop` tests
-  compare the ledger against live records and arena reservations at
-  controlled points.
+  `mem-objects`, `mem-negative`, `delegate-spawn`, `waitset`, `udev-reset`,
+  and `udev-stop` tests compare the ledger against live records, closed wait
+  sets, device pins, and arena reservations at controlled points.
 - **J4. Memory charges stay with the backing.** Handles, mappings and pins
   retain the creation job's memory object. They never duplicate its payload
-  charge. A mapping change reserves the cost of each new table frame and
+  charge. Each pin charges its pinned bytes separately to the pinned counter,
+  including when the same pages are pinned more than once. A mapping change reserves the cost of each new table frame and
   additional range record before acquiring that backing. The target
   keeps them across every hold and after unmap until the allocator can reuse
   them. Reclamation returns the charge only after the corresponding group
@@ -1575,7 +1584,8 @@ rules.
     memory. A process has at most 4 entries for one object, and timers count only for the
     set. An entry number is never given out twice by one set.
   - A closed set reports nothing and takes no signal. Its room counts until its last entry
-    is out, and `close` returns after that. The closed sets are taken apart in the order in
+    is out, and `close` returns after that. Its prepaid root charge stays until the set
+    and its entry and timer arrays are returned to the heap. The closed sets are taken apart in the order in
     which they were closed, and a `close` does not wait for a set that was closed later.
 - **W3. A change that can make a condition true reaches the entries in the same hold.**
   - Such a change calls `objects::conditions::changed` with the object whose handle has the
@@ -2430,7 +2440,9 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     with or without a handle. Another `device_assign` leaves them there, and its reset releases them
     if it is confirmed. The older object then reads 0 pinned bytes.
   - A device has at most 32 pins, with 512 pages in each and 4,096 pages together. A page counts once
-    for each pin that has it. The places are in the entry, so a pin needs no heap memory.
+    for each pin that has it. The places are in the entry, so a pin needs no heap memory. Each pin
+    charges its pinned bytes to the root ledger until `registry::take_pin` removes it after the
+    confirmed reset and fence; a stuck pin stays charged.
   - A driver can still give its device an address that is not from `device_pin`. Without an IOMMU
     nothing stops that (D11).
   - Checked by the `udev-negative`, `udev-stop`, `udev-reset`, `udev-blk`, and `udev-driver` cases.

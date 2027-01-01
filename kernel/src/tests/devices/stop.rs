@@ -117,6 +117,10 @@ pub(in crate::tests) fn run() {
     settled(&mut c, disks, &baseline, "nor do many uses in a row");
     pinned(&mut c, disks);
     settled(&mut c, disks, &baseline, "nor do pins");
+    quota_pin_duplicate_charge(&mut c, disks);
+    settled(&mut c, disks, &baseline, "nor do duplicate pins");
+    quota_pin_stuck_keeps_object(&mut c, disks);
+    settled(&mut c, disks, &baseline, "nor does a stuck pin");
     program(&mut c, disks);
     settled(&mut c, disks, &baseline, "nor does the program");
     works(&mut c, disks.modern, &mut spare);
@@ -878,11 +882,20 @@ fn pinned(c: &mut Checks, disks: Disks) {
         let pinned = assert_recount(PrivateBacking::default());
         let per_pin = crate::memory::frame::FRAME_BYTES + size_of::<crate::memory::Frame>();
         assert!(pinned.committed.memory - before.committed.memory >= PINS * per_pin);
+        assert_eq!(
+            pinned.committed.pinned - before.committed.pinned,
+            PINS * crate::memory::frame::FRAME_BYTES
+        );
         take_events();
 
         let begun = starts();
         let survivor = end(p, device);
         let held = hold_after_start(begun);
+        let during = assert_recount(PrivateBacking::default());
+        assert_eq!(
+            during.committed.pinned,
+            PINS * crate::memory::frame::FRAME_BYTES
+        );
         c.check(&alloc::format!(
             "after {name} the memory stays in the reset"
         ))
@@ -897,6 +910,11 @@ fn pinned(c: &mut Checks, disks: Disks) {
         while place.state() != DeviceState::Free && clock::ticks() < late {
             reaper::run();
             let now = (pinned_pages(place), place.state());
+            let mid = assert_recount(PrivateBacking::default());
+            assert_eq!(
+                mid.committed.pinned,
+                crate::memory::to_usize(now.0) * crate::memory::frame::FRAME_BYTES
+            );
             if left.last() != Some(&now) {
                 left.push(now);
             }
@@ -915,6 +933,128 @@ fn pinned(c: &mut Checks, disks: Disks) {
         drop(survivor);
         assert_recount(PrivateBacking::default());
     }
+}
+
+/// Pinning the same pages twice charges pinned bytes for each pin without
+/// duplicating the memory object's frame charge.
+fn quota_pin_duplicate_charge(c: &mut Checks, disks: Disks) {
+    const FRAME: usize = crate::memory::frame::FRAME_BYTES;
+
+    let place = disks.modern;
+    let root = Root::new();
+    let outer = assert_recount(PrivateBacking::default());
+    let (mut p, list) = root.program();
+    let device = drive(&mut p, list, place);
+    let before = assert_recount(PrivateBacking::default());
+
+    let memory = create(&mut p, 4);
+    let after_mem = assert_recount(PrivateBacking::default());
+    pin(&mut p, device, (memory, 0, 4)).expect("first pin");
+    let pin1 = assert_recount(PrivateBacking::default());
+    pin(&mut p, device, (memory, 0, 4)).expect("duplicate pin");
+    let pin2 = assert_recount(PrivateBacking::default());
+    pin(&mut p, device, (memory, 1, 2)).expect("overlapping pin");
+    let pin3 = assert_recount(PrivateBacking::default());
+    p.close(memory).expect("close memory");
+    let after_close = assert_recount(PrivateBacking::default());
+    c.check("duplicate pins charge pinned bytes each time without duplicating memory")
+        .equals(
+            (
+                after_mem.committed.pinned,
+                pin1.committed.pinned,
+                pin2.committed.pinned,
+                pin3.committed.pinned,
+                pin1.committed.memory == after_mem.committed.memory,
+                pin2.committed.memory == after_mem.committed.memory,
+                pin3.committed.memory == after_mem.committed.memory,
+                after_close,
+            ),
+            (0, 4 * FRAME, 8 * FRAME, 10 * FRAME, true, true, true, pin3),
+        );
+
+    let one_by_one = Hooked::on(&SMALL_GROUPS);
+    let begun = starts();
+    stop(&mut p, device).expect("device_stop");
+    let held = hold_after_start(begun);
+    assert_eq!(assert_recount(PrivateBacking::default()), pin3);
+    drop(held);
+
+    let mut observed = alloc::vec![(pin3.committed.pinned, pin3.committed.memory)];
+    let late = clock::ticks() + PATIENCE_TICKS;
+    while place.state() != DeviceState::Free && clock::ticks() < late {
+        reaper::run();
+        let now = assert_recount(PrivateBacking::default());
+        let pair = (now.committed.pinned, now.committed.memory);
+        if observed.last() != Some(&pair) {
+            observed.push(pair);
+        }
+    }
+    drop(one_by_one);
+    drop(p);
+    c.check("releasing duplicate pins refunds pinned bytes one by one and memory on the last")
+        .equals(
+            (observed, assert_recount(PrivateBacking::default())),
+            (
+                alloc::vec![
+                    (10 * FRAME, after_mem.committed.memory),
+                    (6 * FRAME, after_mem.committed.memory),
+                    (2 * FRAME, after_mem.committed.memory),
+                    (0, before.committed.memory),
+                ],
+                outer,
+            ),
+        );
+}
+
+/// A device that fails to confirm its reset stays charged for its pins and
+/// keeps the pinned memory object alive even after the driver and all handles go.
+fn quota_pin_stuck_keeps_object(c: &mut Checks, disks: Disks) {
+    const FRAME: usize = crate::memory::frame::FRAME_BYTES;
+
+    let place = disks.modern;
+    let root = Root::new();
+    let outer = assert_recount(PrivateBacking::default());
+    let (mut p, list) = root.program();
+    let device = drive(&mut p, list, place);
+    let memory = create(&mut p, 3);
+    let mut frames = pin(&mut p, device, (memory, 0, 1)).expect("first pin");
+    frames.extend(pin(&mut p, device, (memory, 1, 2)).expect("second pin"));
+    p.close(memory).expect("close memory");
+    let pinned = assert_recount(PrivateBacking::default());
+    assert_eq!(pinned.committed.pinned, 3 * FRAME);
+
+    let hidden = Hooked::on(&HIDE_CONFIRMATION);
+    drop(p);
+    assert!(place.settles_as(DeviceState::Stuck), "device becomes stuck");
+    let stuck = assert_recount(PrivateBacking::default());
+    let mem_bytes = 3 * FRAME + 3 * size_of::<crate::memory::Frame>();
+    c.check("a stuck pin stays charged and keeps its memory object after driver exit")
+        .equals(
+            (
+                stuck.committed.pinned,
+                stuck.committed.memory - outer.committed.memory,
+                NewOwner::of(&frames).taken(),
+            ),
+            (3 * FRAME, mem_bytes, 0),
+        );
+    drop(hidden);
+
+    let (mut other, list) = root.program();
+    let recovered = drive(&mut other, list, place);
+    let after_recover = assert_recount(PrivateBacking::default());
+    let taken = NewOwner::of(&frames).taken();
+    stop(&mut other, recovered).expect("stop recovered");
+    assert!(place.settles_as(DeviceState::Free), "recovered settles");
+    drop(other);
+    c.check("a later confirmed reset refunds the stuck pins and frees the memory object")
+        .equals(
+            (
+                after_recover.committed.pinned,
+                taken,
+                assert_recount(PrivateBacking::default()),
+            ),
+            (0, frames.len(), outer),
+        );
 }
 
 /// An ordinary program that uses all of the calls and then ends as the driver of

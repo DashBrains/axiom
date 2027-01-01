@@ -160,6 +160,11 @@ impl Set {
         usize::from(capacity.min(MAX_CAPACITY)) * (size_of::<Slot>() + size_of::<Place>())
     }
 
+    /// Bytes held by the slot and timer arrays.
+    pub fn backing_bytes(&self) -> usize {
+        self.slots.capacity() * size_of::<Slot>() + self.timers.capacity() * size_of::<Place>()
+    }
+
     /// A set of the process `owner` with the memory for `capacity` entries, which is
     /// at most [`MAX_CAPACITY`].
     ///

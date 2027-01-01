@@ -622,3 +622,46 @@ fn run(mut state: u64) {
     }
     assert!((0..OBJECTS).all(|number| world.watchers(object(number)).is_empty()));
 }
+
+#[test]
+fn backing_bytes_matches_prepaid_capacity_through_close() {
+    for capacity in [1, 16, MAX_CAPACITY] {
+        let mut world = World::with_set(capacity);
+        let expected = Set::allocation_bytes(capacity);
+        assert_eq!(world.set(SET).backing_bytes(), expected);
+
+        let watch = Watch {
+            handle: Handle::from_raw(1),
+            object: ObjectId::from_raw(20),
+            key: 1,
+            conditions: Some(Conditions::READABLE),
+            is_once: false,
+            is_polled: false,
+        };
+        let entry = world.add(SET, watch).unwrap();
+        assert_eq!(world.set(SET).backing_bytes(), expected);
+
+        if capacity > 1 {
+            let timer = add_timer(
+                &mut world,
+                SET,
+                Timer {
+                    key: 2,
+                    due: 100,
+                    period: 0,
+                },
+            )
+            .unwrap();
+            assert_eq!(world.set(SET).backing_bytes(), expected);
+            assert!(remove(&mut world, (SET, timer)));
+        }
+
+        world.set(SET).close();
+        assert_eq!(world.set(SET).backing_bytes(), expected);
+        while !take_apart(&mut world, SET, 1) {
+            assert_eq!(world.set(SET).backing_bytes(), expected);
+        }
+        assert_eq!(world.set(SET).backing_bytes(), expected);
+        assert_eq!(world.set(SET).source(entry), None);
+    }
+}
