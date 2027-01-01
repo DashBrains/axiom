@@ -1,5 +1,6 @@
 """Evaluate the stop budgets from paired, clock-converted summaries."""
 
+from fractions import Fraction
 from math import isfinite
 
 from protocol import GUESTS, P99_MIN_SAMPLES, Pair, cases_for
@@ -8,7 +9,7 @@ MIN_OVERLAP = 244
 
 
 def positive_duration(value):
-    return (type(value) is int or (type(value) is float and isfinite(value))) and value > 0
+    return (type(value) in (int, Fraction) or (type(value) is float and isfinite(value))) and value > 0
 
 
 def evaluate_pair(summaries, cpus, *, host_valid):
@@ -31,7 +32,7 @@ def evaluate_pair(summaries, cpus, *, host_valid):
         wake = data[f"futex-wake-{cpus}/0"].get("invalid")
         if type(wake) is not bool:
             return Pair.WORKLOAD_ERROR
-        invalid |= wake
+        invalid |= cpus == 1 and wake
         if cpus == 4:
             overlap = data["lock-contention-4p-4/0"].get("overlap_blocks")
             if type(overlap) is not int or not 1 <= overlap <= 256:

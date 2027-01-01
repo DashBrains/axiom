@@ -122,12 +122,16 @@ pub(super) struct CaseResult<'a> {
 }
 
 /// Formats each serial frame into a single write, outside the timed intervals.
-pub(super) struct Serial<F>(pub(super) F);
+pub(super) struct Serial<'a, F>(pub(super) F, pub(super) &'a mut dyn FnMut() -> u8);
 
-impl<F: FnMut(&[u8]) -> fmt::Result> Serial<F> {
-    pub(super) fn calibrate(&mut self, phase: &str, mut read: impl FnMut() -> u8) -> fmt::Result {
+impl<F: FnMut(&[u8]) -> fmt::Result> Serial<'_, F> {
+    pub(super) fn command(&mut self) -> (u8, u8) {
+        ((self.1)(), (self.1)())
+    }
+
+    pub(super) fn calibrate(&mut self, phase: &str) -> fmt::Result {
         if phase == "before" {
-            let (invariant, rdtscp, lfence) = Clock::features();
+            let (invariant, rdtscp, lfence, _) = Clock::features();
             writeln!(
                 self,
                 "AXIOM_PERF clock {} {} {}",
@@ -140,7 +144,7 @@ impl<F: FnMut(&[u8]) -> fmt::Result> Serial<F> {
         }
         let clock = Clock::on_cpu(0);
         for index in 0..2 {
-            assert_eq!((read(), read()), (b'0' + index, b'\n'), "stamp command");
+            assert_eq!(self.command(), (b'0' + index, b'\n'), "stamp command");
             let stamp = if clock.serializing_lfence {
                 clock.stamp::<true>()
             } else {
@@ -177,7 +181,9 @@ impl<F: FnMut(&[u8]) -> fmt::Result> Serial<F> {
     }
 
     pub(super) fn case_start(&mut self, name: &str) -> fmt::Result {
-        writeln!(self, "AXIOM_PERF case {name}")
+        writeln!(self, "AXIOM_PERF case {name}")?;
+        assert_eq!(self.command(), (b'g', b'\n'), "case start command");
+        Ok(())
     }
 
     pub(super) fn case_end(&mut self, cpus: u32, result: CaseResult<'_>) -> fmt::Result {
@@ -218,7 +224,7 @@ impl<F: FnMut(&[u8]) -> fmt::Result> Serial<F> {
     }
 }
 
-impl<F: FnMut(&[u8]) -> fmt::Result> Write for Serial<F> {
+impl<F: FnMut(&[u8]) -> fmt::Result> Write for Serial<'_, F> {
     fn write_str(&mut self, line: &str) -> fmt::Result {
         (self.0)(line.as_bytes())
     }

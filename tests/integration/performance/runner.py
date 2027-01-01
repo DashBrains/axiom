@@ -1,5 +1,6 @@
 """Build the smoke inputs and capture a matched pair of guest boots."""
 
+from contextlib import suppress
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -27,6 +28,7 @@ MACHINE = "pc-q35-8.2"
 KVM_VERSION = "8.2.2"
 BOOT_SECONDS = 120
 CASE_SECONDS = 60
+STAMP_INTERVAL_NS = 4_000_000_000
 
 
 class QemuExit(ProtocolError):
@@ -159,30 +161,38 @@ class Serial:
         self.data = bytearray()
         self.cursor = 0
 
-    def read(self, deadline):
+    def read(self, deadline, observed=None):
         remaining = max(0, deadline - monotonic())
         if remaining == 0 or not select.select([self.child.stdout], [], [], remaining)[0]:
             raise TimeoutError("serial deadline expired")
         block = os.read(self.child.stdout.fileno(), 8192)
+        if block and observed:
+            observed(len(self.data) + len(block))
         if len(self.data) + len(block) > MAX_SERIAL:
             raise ProtocolError("serial output exceeded its limit")
         self.log.write(block)
         self.data.extend(block)
         return block
 
-    def frame(self, row, deadline, *, fields=False):
+    def frame(self, row, deadline, *, fields=False, clock=None):
         # Include the line ending so a longer case name cannot match a prefix.
         marker = b"\n" + PREFIX + b" " + row.encode("ascii")
         payload = rb" ([^\r\n]+)" if fields else b""
         pattern = re.compile(re.escape(marker) + payload + rb"\r?\n")
         offset = self.cursor
+        arrivals = []
+        observe = (lambda end: arrivals.append((end, clock()))) if clock else None
         while True:
             match = pattern.search(self.data, offset)
             if match is not None:
                 self.cursor = match.end() - 1
+                if clock:
+                    # Match the complete reply, then date its first byte. Echoes
+                    # and console chatter cannot supply the timestamp.
+                    return next((stamp for end, stamp in arrivals if end > match.start() + 1), None)
                 return match[1] if fields else None
             offset = max(self.cursor, len(self.data) - len(marker) - 96)
-            if not self.read(deadline):
+            if not self.read(deadline, observe):
                 self.check_exit(deadline)
                 raise ProtocolError(f"QEMU exited before {marker!r}")
 
@@ -206,11 +216,18 @@ def bracket(serial, phase, clock):
     bounds = []
     for index in range(2):
         sent = clock()
+        if index == 1:
+            remaining = STAMP_INTERVAL_NS - (sent - bounds[0][1])
+            while remaining > 0:
+                sleep(remaining / 1_000_000_000)
+                sent = clock()
+                remaining = STAMP_INTERVAL_NS - (sent - bounds[0][1])
         serial.send(str(index).encode("ascii"))
-        serial.frame(f"stamp {phase} {index}", monotonic() + CASE_SECONDS, fields=True)
-        bounds.append([sent, clock()])
-        if index == 0:
-            sleep(1)
+        received = serial.frame(f"stamp {phase} {index}", monotonic() + CASE_SECONDS,
+                                fields=True, clock=clock)
+        if received is None:
+            raise ProtocolError("stamp reply arrived before its command")
+        bounds.append([sent, received])
     return bounds
 
 
@@ -220,9 +237,11 @@ def clock_cases(guest, cpus):
 
 
 def boot(args, work, log, guest, cpus, boot_seconds=BOOT_SECONDS, *, clock=None, setup=None, sample=None, evidence=None):
+    from host import Unavailable
+
     check_guest(guest, cpus)
     with log.open("wb") as output, TemporaryFile(dir=work) as stderr, process_group(
-        args, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+        args, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, bufsize=0,
     ) as child:
         serial = Serial(child, output)
         phase = "boot"
@@ -235,7 +254,7 @@ def boot(args, work, log, guest, cpus, boot_seconds=BOOT_SECONDS, *, clock=None,
             if clock:
                 flags = serial.frame("clock", monotonic() + CASE_SECONDS, fields=True)
                 if re.fullmatch(rb"[01] 0 [01]", flags):
-                    raise unavailable(f"{guest} guest does not expose RDTSCP.")
+                    raise Unavailable(f"{guest} guest does not expose RDTSCP.")
                 evidence["before"] = bracket(serial, "before", clock)
             for case in cases_for(guest, cpus):
                 phase = f"case {case.name}"
@@ -253,8 +272,15 @@ def boot(args, work, log, guest, cpus, boot_seconds=BOOT_SECONDS, *, clock=None,
             serial.finish(monotonic() + CASE_SECONDS)
             phase = "serial validation"
             return serial.data if clock else smoke_summary(serial.data, guest, cpus)
-        except (ProtocolError, TimeoutError, subprocess.TimeoutExpired) as cause:
+        except (ProtocolError, Unavailable, OSError, subprocess.TimeoutExpired) as cause:
+            if isinstance(cause, BrokenPipeError):
+                with suppress(subprocess.TimeoutExpired):
+                    child.wait(timeout=0.2)
             status = child.poll()
+            if status is not None or isinstance(cause, BrokenPipeError):
+                with suppress(OSError, ProtocolError):
+                    while select.select([child.stdout], [], [], 0)[0] and serial.read(monotonic() + 0.01):
+                        pass
             outcome = f"QEMU status {status}" if status is not None else "QEMU still running"
             detail = f"{guest}/{cpus} {phase} ({outcome}): {cause}"
             end = stderr.seek(0, os.SEEK_END)
@@ -266,18 +292,19 @@ def boot(args, work, log, guest, cpus, boot_seconds=BOOT_SECONDS, *, clock=None,
 
             if clock and phase == "boot" and isinstance(cause, QemuExit) \
                     and re.search(rb"(?m)^qemu[^:\n]*: (?!warning)", complaints):
-                raise unavailable("QEMU could not launch KVM. Inspect the saved serial log.") from cause
-            error_type = TimeoutError if isinstance(cause, (TimeoutError, subprocess.TimeoutExpired)) else ProtocolError
+                error_type = Unavailable
+                detail = f"QEMU could not launch KVM. {detail}"
+            elif isinstance(cause, Unavailable):
+                error_type = Unavailable
+            elif isinstance(cause, (TimeoutError, subprocess.TimeoutExpired)):
+                error_type = TimeoutError
+            else:
+                error_type = ProtocolError
             failure = error_type(detail)
             failure.diagnostics = diagnostic_tail(serial.data)
             if diagnostics:
                 failure.diagnostics += ["QEMU stderr:", *diagnostics]
             raise failure from cause
-
-
-def unavailable(reason):
-    from host import Unavailable
-    return Unavailable(reason)
 
 
 def serial_name(guest, cpus):
@@ -325,7 +352,8 @@ def smoke_summary(serial, guest, cpus, *, result=None, convert=lambda ticks: tic
             raise ProtocolError(f"switch: missing turns on CPU {cpu}")
         if switch["request-zero-wakes", cpu] > 15 * rounds or switch["reply-zero-wakes", cpu] > rounds:
             raise ProtocolError(f"switch: inconsistent wake counts on CPU {cpu}")
-    summaries = {f"{name}/{cpu}": summarize(map(convert, ticks))
+    summaries = {f"{name}/{cpu}": {key: value if key == "count" else convert(value)
+                                    for key, value in summarize(ticks).items()}
                  for case in result.cases.values() for (name, cpu), ticks in case.ticks.items()}
     if cpus == 4:
         size = result.cases["shared-memory"].counters["bytes-per-sample", 1]
@@ -355,12 +383,12 @@ def smoke_summary(serial, guest, cpus, *, result=None, convert=lambda ticks: tic
     key = (f"futex-wake-{cpus}", 0)
     groups = ([], [])
     for ticks, ran in zip(wake.ticks[key], wake.waiter_ran[key], strict=True):
-        groups[ran].append(convert(ticks))
+        groups[ran].append(ticks)
     if len(groups[1]) != wake.counters["waiter-ran", 0]:
         raise ProtocolError("futex-wake: waiter-ran count differs from sample tags")
     wake_summary = summaries[f"{key[0]}/0"]
     for name, samples in zip(("waiter-did-not-run", "waiter-ran"), groups, strict=True):
-        wake_summary[name] = {"count": len(samples), "p50": summarize(samples)["p50"] if samples else None}
+        wake_summary[name] = {"count": len(samples), "p50": convert(summarize(samples)["p50"]) if samples else None}
     wake_summary.update(attempts=attempts, zero_wakes=zeros, invalid=100 * zeros > attempts)
     return summaries
 

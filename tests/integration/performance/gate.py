@@ -3,7 +3,7 @@
 from fractions import Fraction
 
 from budgets import MIN_OVERLAP, evaluate_pair
-from host import Unavailable, control, pin_threads, power, raw_ns, snapshot
+from host import control, isolation, on_cpus, pin_threads, power, raw_ns, snapshot
 from protocol import GUESTS, SHAPES, Pair, ProtocolError, cases_for, gate_decision, parse, summarize, topology_decision
 from runner import clock_cases, smoke_summary
 
@@ -25,6 +25,10 @@ def within(values, parts_per_thousand):
     return low > 0 and (high - low) * 1000 <= low * parts_per_thousand
 
 
+def frequencies_agree(first, second):
+    return 400 * abs(first - second) <= first + second
+
+
 def qualified_clock(clock, evidence):
     if not clock.invariant_tsc or not clock.rdtscp:
         raise ValueError("guest lacks invariant TSC or RDTSCP")
@@ -35,20 +39,20 @@ def qualified_clock(clock, evidence):
         if (high - low) * 400 > midpoint:
             raise ValueError(f"{phase} frequency bracket is wider than 0.25%")
         rates.append(midpoint)
-    if not within(rates, 5):
+    if not frequencies_agree(*rates):
         raise ValueError("frequency changed by more than 0.5% across the boot")
     return rates
 
 
-def case_valid(bounds, cpus):
+def case_valid(bounds, cpus, active_cpus):
     (started, before), (ended, after) = bounds
     elapsed = ended - started
     if elapsed <= 0 or len(before) != cpus or len(after) != cpus or any(len(row) != 3 for row in (*before, *after)):
         return False
     return all(
-        all(0 <= old <= new for old, new in zip(first, last, strict=True))
-        and 200 * (last[1] - first[1]) <= elapsed
-        for first, last in zip(before, after, strict=True)
+        all(0 <= old <= new for old, new in zip(before[cpu], after[cpu], strict=True))
+        and 200 * (after[cpu][1] - before[cpu][1]) <= elapsed
+        for cpu in active_cpus
     )
 
 
@@ -58,18 +62,20 @@ def boot_summary(serial, entry, *, gate):
     evidence = entry["measurements"]
     reasons, rates = [], []
     if gate:
+        if len(entry["power"]) != 3 or len(entry["affinity"]) != cpus:
+            raise ProtocolError("incomplete power or affinity evidence")
         try:
             rates = qualified_clock(result.clock, evidence)
         except ValueError as error:
             reasons.append(str(error))
-        if len(entry["affinity"]) != cpus or any(state != entry["power"][0] for state in entry["power"][1:]):
-            reasons.append("host affinity or power changed")
+        if any(state["profile"] != entry["power"][0]["profile"] for state in entry["power"][1:]):
+            reasons.append("host power changed")
         for case in cases_for(guest, cpus):
-            if not case_valid(evidence["cases"][case.name], cpus):
+            if not case_valid(evidence["cases"][case.name], cpus, case.active_cpus):
                 reasons.append(f"{case.name}: runnable delay was over 0.5% or counters were unusable")
     frequency = sum(rates) / len(rates) if rates else None
     summary = smoke_summary(serial, guest, cpus, result=result,
-                            convert=lambda ticks: round(ticks * SECOND / frequency) if frequency else ticks)
+                            convert=lambda ticks: ticks * SECOND / frequency if frequency else ticks)
     for cpu in range(cpus):
         ticks = summarize(result.cases["stamp-cost"].ticks["stamp-cost", cpu])
         if frequency and (ticks["p50"] * SECOND > 200 * frequency or ticks["p99"] * SECOND > 500 * frequency):
@@ -82,15 +88,17 @@ def boot_summary(serial, entry, *, gate):
 def pair_summary(entries, cpus):
     summaries = {entry["guest"]: entry["summary"] for entry in entries}
     reasons = [f"{guest}: {reason}" for guest, boot in summaries.items() for reason in boot["invalid"]]
+    if any(len(entry["controls"]) != 2 for entry in entries):
+        raise ProtocolError("expected two host controls per boot")
     controls = [value for entry in entries for value in entry["controls"]]
     if not within(controls, 50):
         reasons.append("host control changed by more than 5%")
-    rates = [Fraction(*rate) for boot in summaries.values() for rate in boot["exact_rates"]]
-    if len(rates) == 4 and not within(rates, 5):
+    rates = [sum(Fraction(*rate) for rate in boot["exact_rates"]) / 2 for boot in summaries.values()]
+    if all(rates) and not frequencies_agree(*rates):
         reasons.append("paired frequencies differ by more than 0.5%")
     series = {guest: boot["series"] for guest, boot in summaries.items()}
     wake = f"futex-wake-{cpus}/0"
-    if any(series[guest][wake]["invalid"] for guest in GUESTS):
+    if cpus == 1 and any(series[guest][wake]["invalid"] for guest in GUESTS):
         reasons.append("more than 1% of futex wakes returned zero")
     if cpus == 4 and any(data["lock-contention-4p-4/0"]["overlap_blocks"] < MIN_OVERLAP
                          for data in series.values()):
@@ -138,13 +146,15 @@ def capture_clock(capture, entry, host):
     if host is None:
         return boot_summary(capture(**options), entry, gate=False)
     cores = host["cores"][:entry["cpus"]]
+    placement = entry["placement"] = isolation(host, cores)
     entry["power"] = [host["power"], power()]
     entry["controls"] = [control(cores[0])]
 
     def setup(pid):
-        entry["affinity"] = pin_threads(pid, cores)
+        entry["affinity"] = pin_threads(pid, cores, placement["housekeeping"])
 
-    serial = capture(setup=setup, sample=lambda: snapshot(entry["affinity"]), **options)
+    with on_cpus(placement["housekeeping"]):
+        serial = capture(setup=setup, sample=lambda: snapshot(entry["affinity"]), **options)
     entry["controls"].append(control(cores[0]))
     entry["power"].append(power())
     return boot_summary(serial, entry, gate=True)

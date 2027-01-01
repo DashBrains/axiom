@@ -59,7 +59,7 @@ fn run(start: &Start) -> u64 {
                 return 1;
             };
             if client(
-                &mut Serial(|bytes: &[u8]| case_output(console, bytes)),
+                &mut serial(console, &mut || read_byte(console)),
                 &clock,
                 (end, u32::from(cpus)),
             )
@@ -79,23 +79,19 @@ fn run_clock(start: &Start, phase: u8) -> u64 {
     let Some(console) = start.console() else {
         return 1;
     };
-    let mut output = Serial(|bytes: &[u8]| write_all(console, bytes).map_err(|_| fmt::Error));
-    let read = || {
-        let mut byte = 0;
-        assert_eq!(read(console, core::slice::from_mut(&mut byte)), Ok(1));
-        byte
-    };
+    let mut read = || read_byte(console);
+    let mut output = serial(console, &mut read);
     if phase == b'b' {
-        let command = (read(), read());
+        let command = output.command();
         if command == (b's', b'\n') {
             return 0;
         }
         assert_eq!(command, (b'c', b'\n'), "clock mode");
-        assert!(output.calibrate("before", read).is_ok());
+        assert!(output.calibrate("before").is_ok());
         return 42;
     }
     if phase == b'a' {
-        assert!(output.calibrate("after", read).is_ok());
+        assert!(output.calibrate("after").is_ok());
         return 0;
     }
     assert!(matches!(phase, b'0'..=b'3'));
@@ -106,16 +102,20 @@ fn run_clock(start: &Start, phase: u8) -> u64 {
     0
 }
 
-fn case_output(console: user_runtime::abi::Handle, bytes: &[u8]) -> fmt::Result {
-    write_all(console, bytes).map_err(|_| fmt::Error)?;
-    if bytes.starts_with(b"AXIOM_PERF case ") {
-        for expected in b"g\n" {
-            let mut byte = 0;
-            assert_eq!(read(console, core::slice::from_mut(&mut byte)), Ok(1));
-            assert_eq!(byte, *expected, "case start command");
-        }
-    }
-    Ok(())
+fn serial(
+    console: user_runtime::abi::Handle,
+    read: &mut dyn FnMut() -> u8,
+) -> Serial<'_, impl FnMut(&[u8]) -> fmt::Result> {
+    Serial(
+        move |bytes: &[u8]| write_all(console, bytes).map_err(|_| fmt::Error),
+        read,
+    )
+}
+
+fn read_byte(console: user_runtime::abi::Handle) -> u8 {
+    let mut byte = 0;
+    assert_eq!(read(console, core::slice::from_mut(&mut byte)), Ok(1));
+    byte
 }
 
 fn check_closed(handle: u64) {
@@ -128,7 +128,7 @@ fn check_closed(handle: u64) {
 }
 
 fn client(
-    output: &mut Serial<impl FnMut(&[u8]) -> fmt::Result>,
+    output: &mut Serial<'_, impl FnMut(&[u8]) -> fmt::Result>,
     clock: &Clock,
     (end, cpus): (u64, u32),
 ) -> fmt::Result {

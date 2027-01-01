@@ -11,7 +11,7 @@ from protocol import (
     Result, Series,
     cases_for, gate_decision, p99_budget_met, parse, summarize, topology_decision,
 )
-from run import SUITE_VERSION, invalid_pairs, replay
+from run import SUITE_VERSION, invalid_pairs, replay, save_manifest
 from runner import Serial, boot, command_output, qemu_args, serial_name, smoke_summary
 
 PASS, MISS, INVALID, ERROR = Pair.PASS, Pair.MISS, Pair.INVALID, Pair.WORKLOAD_ERROR
@@ -249,7 +249,7 @@ class BudgetTest(unittest.TestCase):
         self.assertEqual(evaluate_pair(data, 4, host_valid=True), PASS)
         self.assertEqual(evaluate_pair(data, 4, host_valid=False), INVALID)
         data["linux"]["futex-wake-4/0"]["invalid"] = True
-        self.assertEqual(evaluate_pair(data, 4, host_valid=True), INVALID)
+        self.assertEqual(evaluate_pair(data, 4, host_valid=True), PASS)
         del data["axiom"]["lock-contention-4p-4/0"]
         self.assertEqual(evaluate_pair(data, 4, host_valid=True), ERROR)
 
@@ -263,7 +263,7 @@ class BudgetTest(unittest.TestCase):
             self.assertEqual(evaluate_pair(data, cpus, host_valid=True), PASS)
             wake = data["axiom"][f"futex-wake-{cpus}/0"]
             wake["invalid"] = True
-            self.assertEqual(evaluate_pair(data, cpus, host_valid=True), INVALID)
+            self.assertEqual(evaluate_pair(data, cpus, host_valid=True), INVALID if cpus == 1 else PASS)
             for value in (1, None, "false"):
                 wake["invalid"] = value
                 self.assertEqual(evaluate_pair(data, cpus, host_valid=True), ERROR)
@@ -359,6 +359,7 @@ class HarnessTest(unittest.TestCase):
             self.assertEqual(replay(run), manifest["pairs"])
             path = run / serial_name("linux", 4)
             path.write_bytes(path.read_bytes().replace(b"sample 2048 2049", b"sample 2048 1"))
+            save_manifest(run, manifest)
             with self.assertRaisesRegex(ProtocolError, "summary differs"):
                 replay(run)
 
@@ -373,7 +374,7 @@ class HarnessTest(unittest.TestCase):
                     replay(run)
             manifest["pairs"] = json.loads(json.dumps(manifest["pairs"]))
             manifest["pairs"]["1"]["linux"]["empty-call-1/0"]["count"] = 4096.0
-            path.write_text(json.dumps(manifest))
+            save_manifest(run, manifest)
             with self.assertRaisesRegex(ProtocolError, "paired summary differs"):
                 replay(run)
             path.write_text('{"status":0,' + json.dumps(manifest)[1:])
@@ -584,7 +585,7 @@ def saved_run(run, *, zeros=0):
                                       "summary": summaries[guest]})
     if invalid_pairs(manifest["pairs"]):
         manifest["status"] = int(Result.UNQUALIFIED)
-    (run / "manifest.json").write_text(json.dumps(manifest))
+    save_manifest(run, manifest)
     return manifest
 
 

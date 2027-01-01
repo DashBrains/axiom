@@ -45,7 +45,10 @@ transparent huge pages in Linux. Keep Linux's default mitigations.
 Plug in the laptop and keep its power profile fixed. Pin the vCPU threads to
 distinct physical cores on the same package and keep the same CPU 0 in both
 profiles. Identify them by QEMU 8.2.2's `CPU N/KVM` thread names and refuse
-missing or duplicate IDs. Pin guest roles with the Axiom test placement
+missing or duplicate IDs. Prefer four cores sharing an L3 cache. Start QEMU
+and run its helper threads and the runner on CPUs outside the selected cores
+and their SMT siblings. If no spare CPU is available, share the last selected
+CPU with housekeeping and record that placement. Pin guest roles with the Axiom test placement
 fixture and Linux `sched_setaffinity`. In each boot, read host vCPU
 `schedstat` before and after each case. Require the host's scheduler
 statistics to be enabled. If needed, enable `kernel.sched_schedstats=1` when
@@ -67,10 +70,13 @@ sequence in both guests. Take both stamps on one vCPU and verify the CPU
 tag via AUX, with test-only AUX setup on Axiom. Before and after the work,
 bracket a vCPU 0 TSC interval of at least one second with two serial
 commands timed by host `CLOCK_MONOTONIC_RAW`. For each stamp, the host send
-and reply times bound its time. Convert with the midpoint of the resulting
+and reply times bound its time. The launcher waits at least four seconds on
+the raw clock and dates the first byte of each matched reply. Convert with the midpoint of the resulting
 rate bounds. Require a frequency bracket width at most 0.25% of the midpoint
 and agreement within 0.5% before and after each boot and between the paired
-boots. On every active vCPU measure 4,096 adjacent stamp pairs. Require p50
+boot rates. Compare each pair of rates relative to their mean. Use the mean
+of the initial and final rate midpoints as the boot rate and evaluate the
+budgets with exact durations. On every active vCPU measure 4,096 adjacent stamp pairs. Require p50
 at most 200 ns and p99 at most 500 ns. Publish the stamp cost without
 subtracting it. TSC measures elapsed time, including descheduling. KVM can
 offset, scale or intercept reads. The checks bound clock uncertainty and
@@ -143,8 +149,8 @@ marker counts as not run. The untagged samples are the cost of a wake
 alone. The host reports a count and median for each tag,
 and uses the combined median for the budget. Attempt and acknowledgement
 counts include warm-up and the untimed final generation. Both guests
-finish and report their data when the zero-wake rate exceeds 1%. The
-host then marks the pair invalid.
+finish and report their data when the zero-wake rate exceeds 1%. The host
+then marks a one-vCPU pair invalid. The four-vCPU wake series is diagnostic.
 
 Both cases end with one untimed exchange, and all switch pairs finish
 sampling before any pair tears down. Setup, output and sample stores

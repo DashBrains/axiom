@@ -228,7 +228,7 @@ fn barrier(arrived: &AtomicU32) {
 }
 
 fn switch_end(
-    output: &mut Serial<impl FnMut(&[u8]) -> fmt::Result>,
+    output: &mut Serial<'_, impl FnMut(&[u8]) -> fmt::Result>,
     cpus: u32,
     nudges: Option<u64>,
 ) -> fmt::Result {
@@ -343,7 +343,7 @@ fn wake_one<P: Words, T>(mut attempt: impl FnMut() -> (T, u32)) -> (T, u64) {
 }
 
 fn wake_end(
-    output: &mut Serial<impl FnMut(&[u8]) -> fmt::Result>,
+    output: &mut Serial<'_, impl FnMut(&[u8]) -> fmt::Result>,
     (cpus, samples, flags): (u32, &[u64], &[bool]),
     (zeros, nudges): (u64, Option<u64>),
 ) -> fmt::Result {
@@ -409,7 +409,7 @@ pub(crate) fn worker<P: Words>(role: usize) {
 }
 
 pub(crate) fn run<P: Words>(
-    output: &mut Serial<impl FnMut(&[u8]) -> fmt::Result>,
+    output: &mut Serial<'_, impl FnMut(&[u8]) -> fmt::Result>,
     cpus: u32,
     samples: &mut [u64],
 ) -> fmt::Result {

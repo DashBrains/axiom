@@ -73,17 +73,8 @@ extern "C" fn main(stack: *const usize) -> ! {
     let Some(samples) = TICKS.take() else {
         panic!("sample storage already in use");
     };
-    let mut output = Serial(|bytes: &[u8]| {
-        write(bytes)?;
-        if bytes.starts_with(b"AXIOM_PERF case ") {
-            assert_eq!(
-                (read_byte(), read_byte()),
-                (b'g', b'\n'),
-                "case start command"
-            );
-        }
-        Ok(())
-    });
+    let mut reader = read_byte;
+    let mut output = Serial(write, &mut reader);
     if cpus == b'u' {
         assert!(forwarded_uid(&mut output, &Clock::on_cpu(0), samples).is_ok());
         exit(37);
@@ -92,10 +83,10 @@ extern "C" fn main(stack: *const usize) -> ! {
     pin(0);
     let online = u32::from(cpus - b'0');
     assert!(writeln!(output, "AXIOM_PERF 2 boot linux {}", char::from(cpus)).is_ok());
-    let mode = (read_byte(), read_byte());
+    let mode = output.command();
     assert!(matches!(mode, (b'c' | b's', b'\n')), "clock mode");
     if mode.0 == b'c' {
-        assert!(output.calibrate("before", read_byte).is_ok());
+        assert!(output.calibrate("before").is_ok());
         for cpu in 0..online {
             pin(cpu as usize);
             assert!(output.stamp_cost(cpu, samples).is_ok());
@@ -190,7 +181,7 @@ extern "C" fn main(stack: *const usize) -> ! {
         }
     }
     if mode.0 == b'c' {
-        assert!(output.calibrate("after", read_byte).is_ok());
+        assert!(output.calibrate("after").is_ok());
     }
     assert!(writeln!(output, "AXIOM_PERF end").is_ok());
     exit(0)
@@ -198,7 +189,7 @@ extern "C" fn main(stack: *const usize) -> ! {
 
 #[inline(never)]
 fn forwarded_uid(
-    output: &mut Serial<impl FnMut(&[u8]) -> fmt::Result>,
+    output: &mut Serial<'_, impl FnMut(&[u8]) -> fmt::Result>,
     clock: &Clock,
     samples: &mut [u64],
 ) -> fmt::Result {

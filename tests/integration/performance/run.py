@@ -9,6 +9,7 @@ if __name__ == "__main__" and sys.version_info < (3, 10):
 import argparse
 from functools import partial
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -30,11 +31,11 @@ try:
     from protocol import GUESTS, MAX_SERIAL, SHAPES, VERSION, ProtocolError, Result
     from runner import (
         BOOT_SECONDS, CASE_SECONDS, KERNEL, MACHINE, ROOT,
-        capture_guest, command_output, extract_boot, fetch, host_info, qemu_settings,
+        capture_guest, command_output, digest, extract_boot, fetch, host_info, qemu_settings,
         serial_name, smoke_summary,
     )
     from fixture import open_fixture, read_bounded
-    from processes import STOP_SIGNALS, scratch_tree, stop_on_signal
+    from processes import STOP_SIGNALS, defer_stop, scratch_tree, stop_on_signal
     from gate import boot_summary, capture_clock, pair_summary, run_pairs
     from host import Unavailable, qualify
 except (Exception, SystemExit) as error:
@@ -43,7 +44,7 @@ except (Exception, SystemExit) as error:
     sys.exit(failure(error))
 
 
-SUITE_VERSION = 9
+SUITE_VERSION = 10
 
 
 def qemu_version(executable):
@@ -54,8 +55,8 @@ def qemu_version(executable):
     return version[1]
 
 
-def invalid_pairs(pairs):
-    return [cpus for cpus in SHAPES if any(
+def invalid_pairs(pairs, shapes=(1,)):
+    return [cpus for cpus in shapes if any(
         pairs[str(cpus)][guest][f"futex-wake-{cpus}/0"]["invalid"] for guest in GUESTS
     )]
 
@@ -81,8 +82,12 @@ def execute(mode):
             qualified = qualify(manifest["qemu_version"]) if gate else None
         except (OSError, ValueError, SubprocessError) as error:
             if gate:
-                hint = ' Run sudo usermod -aG kvm "$USER" and sign in again.' if "permission" in str(error) else ""
-                raise Unavailable(f"Host qualification failed. {error}{hint}") from error
+                diagnostics = getattr(error, "diagnostics", ())
+                detail = " ".join((str(error), *diagnostics))
+                access_issue = any(text in detail.lower() for text in ("permission", "could not open /dev/kvm"))
+                hint = (' Run sudo usermod -aG kvm "$USER" and sign in again.'
+                        if "/dev/kvm" in detail and access_issue else "")
+                raise Unavailable(f"Host qualification failed. {detail}{hint}") from error
             raise
         if qualified:
             manifest["qualification"] = qualified
@@ -138,18 +143,23 @@ def execute(mode):
                 invalid = mode == "smoke" and invalid_pairs(manifest["pairs"])
                 manifest["status"] = int(Result.UNQUALIFIED if invalid else Result.PASS)
     except Unavailable as error:
-        manifest["status"] = int(Result.UNQUALIFIED if gate else Result.FAILURE)
-        manifest["failure"] = {"stage": stage, "detail": str(error), "status": manifest["status"]}
+        record_failure(manifest, stage, error, Result.UNQUALIFIED if gate else Result.FAILURE)
         print(str(error), file=sys.stderr)
+        for line in getattr(error, "diagnostics", ()):
+            print(f"  {line}", file=sys.stderr)
     except Exception as error:
-        manifest["failure"] = {"stage": stage, "detail": str(error), "status": int(Result.FAILURE)}
+        record_failure(manifest, stage, error, Result.FAILURE)
         failure(error, f" during {stage}")
     except SystemExit as error:
-        manifest["status"] = error.code
-        manifest["failure"] = {"stage": stage, "detail": "interrupted", "status": error.code}
+        record_failure(manifest, stage, "interrupted", error.code)
         raise
     finally:
-        (run / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        try:
+            save_manifest(run, manifest)
+        except SystemExit as error:
+            record_failure(manifest, "saving evidence", "interrupted", error.code)
+            save_manifest(run, manifest)
+            raise
         print(f"Results in {run.relative_to(ROOT)}.")
     if gate:
         print(f"Performance gate exit status {manifest['status']}.")
@@ -160,6 +170,30 @@ def execute(mode):
     elif manifest["status"] == Result.UNQUALIFIED:
         print("Performance smoke has invalid pairs. More than 1% of wake attempts returned zero.")
     return manifest["status"]
+
+
+def record_failure(manifest, stage, error, status):
+    manifest["status"] = int(status)
+    manifest["failure"] = {"stage": stage, "detail": str(error), "status": int(status)}
+    if diagnostics := getattr(error, "diagnostics", ()):
+        manifest["failure"]["diagnostics"] = list(diagnostics)
+
+
+def manifest_checksum(manifest):
+    evidence = {key: value for key, value in manifest.items() if key != "manifest_sha256"}
+    return sha256(json.dumps(evidence, sort_keys=True, default=float).encode()).hexdigest()
+
+
+def save_manifest(run, manifest):
+    with defer_stop():
+        manifest["serial_sha256"] = {path.name: digest(path) for path in run.glob("*.serial")}
+        manifest["manifest_sha256"] = manifest_checksum(manifest)
+        draft = run / "manifest.json.tmp"
+        try:
+            draft.write_text(json.dumps(manifest, indent=2, default=float) + "\n")
+            draft.replace(run / "manifest.json")
+        finally:
+            draft.unlink(missing_ok=True)
 
 
 def unique_object(fields):
@@ -190,32 +224,52 @@ def replay(run, *, with_status=False):
                               parse_constant=invalid_constant)
     require_fields(manifest, protocol_version=VERSION)
     mode = manifest.get("mode")
-    if not (mode == "smoke" and type(manifest.get("suite_version")) is int and manifest["suite_version"] == 8):
-        require_fields(manifest, suite_version=SUITE_VERSION)
+    version = manifest.get("suite_version")
+    if type(version) is not int or (version != SUITE_VERSION and (mode, version) not in (
+        ("smoke", 8), ("smoke", 9), ("kvm-smoke", 9),
+    )):
+        raise ProtocolError("invalid manifest field suite_version")
+    if version == SUITE_VERSION:
+        require_fields(manifest, manifest_sha256=manifest_checksum(manifest))
+        serials = manifest["serial_sha256"]
+        if set(serials) != {path.name for path in run.glob("*.serial")}:
+            raise ProtocolError("saved serial files differ from the manifest")
+        for name, checksum in serials.items():
+            with open_fixture(run / name, os.getuid()) as source:
+                if sha256(read_bounded(source, MAX_SERIAL)).hexdigest() != checksum:
+                    raise ProtocolError(f"saved serial file changed: {name}")
     if mode == "gate":
         pairs, status = replay_gate(run, manifest)
         return (pairs, status) if with_status else pairs
-    require_fields(manifest, mode="smoke")
+    if mode not in ("smoke", "kvm-smoke"):
+        raise ProtocolError("invalid manifest field mode")
     boots = manifest.get("boots")
-    if not isinstance(boots, list) or len(boots) != len(SHAPES) * len(GUESTS):
+    event = manifest.get("failure") or {}
+    cancelled = event.get("status") in (130, 143)
+    shapes = [(cpus, guest) for cpus in SHAPES for guest in GUESTS]
+    if not isinstance(boots, list) or len(boots) > len(shapes) or (not cancelled and len(boots) != len(shapes)):
         raise ProtocolError("expected four saved boots")
 
     pairs = {}
-    for shape, cpus in enumerate(SHAPES):
-        summaries = {}
-        for leg, guest in enumerate(GUESTS):
-            name = serial_name(guest, cpus)
-            entry = boots[shape * len(GUESTS) + leg]
-            require_fields(entry, guest=guest, cpus=cpus, serial=name)
-            with open_fixture(run / name, os.getuid()) as source:
-                summary = smoke_summary(read_bounded(source, MAX_SERIAL), guest, cpus)
-            if json.dumps(entry.get("summary"), sort_keys=True) != json.dumps(summary, sort_keys=True):
-                raise ProtocolError(f"saved summary differs from {name}")
-            summaries[guest] = summary
-        pairs[str(cpus)] = summaries
+    for index, (entry, (cpus, guest)) in enumerate(zip(boots, shapes)):
+        name = serial_name(guest, cpus)
+        require_fields(entry, guest=guest, cpus=cpus, serial=name)
+        if cancelled and index == len(boots) - 1 and "summary" not in entry:
+            break
+        with open_fixture(run / name, os.getuid()) as source:
+            data = read_bounded(source, MAX_SERIAL)
+        summary = smoke_summary(data, guest, cpus) if mode == "smoke" else boot_summary(data, entry, gate=False)
+        if json.dumps(entry.get("summary"), sort_keys=True) != json.dumps(summary, sort_keys=True):
+            raise ProtocolError(f"saved summary differs from {name}")
+        pairs.setdefault(str(cpus), {})[guest] = summary
+    if cancelled:
+        require_fields(manifest, status=event["status"])
+        pairs["failure"] = event
+        return (pairs, event["status"]) if with_status else pairs
     if json.dumps(pairs, sort_keys=True) != json.dumps(manifest.get("pairs"), sort_keys=True):
         raise ProtocolError("saved paired summary differs from serial data")
-    status = int(Result.UNQUALIFIED if invalid_pairs(pairs) else Result.PASS)
+    wake_shapes = SHAPES if version < SUITE_VERSION else (1,)
+    status = int(Result.UNQUALIFIED if mode == "smoke" and invalid_pairs(pairs, wake_shapes) else Result.PASS)
     require_fields(manifest, status=status)
     return (pairs, status) if with_status else pairs
 
@@ -234,10 +288,13 @@ def replay_gate(run, manifest):
             require_fields(entry, guest=guest, cpus=cpus, serial=name)
             if "summary" not in entry:
                 raise EOFError("incomplete recorded boot")
+            if not entry.get("power") or entry["power"][0] != manifest["qualification"]["power"]:
+                raise ProtocolError("boot power evidence differs from host qualification")
             with open_fixture(run / name, os.getuid()) as source:
                 summary = boot_summary(read_bounded(source, MAX_SERIAL), entry, gate=True)
-            if json.dumps(entry["summary"], sort_keys=True) != json.dumps(summary, sort_keys=True):
+            if json.dumps(entry["summary"], sort_keys=True) != json.dumps(summary, sort_keys=True, default=float):
                 raise ProtocolError(f"saved summary differs from {name}")
+            entry = {**entry, "summary": summary}
             entries.append(entry)
         if manifest.get("failure") and len(pairs) == len(saved):
             raise EOFError("interrupted after recording both boots")
@@ -255,7 +312,7 @@ def replay_gate(run, manifest):
         status = event.get("status") if isinstance(event, dict) else None
         if type(status) is not int or status not in (3, 4, 130, 143):
             raise ProtocolError("gate evidence stopped before a decision")
-    if boots or pairs != saved:
+    if boots or json.dumps(pairs, sort_keys=True, default=float) != json.dumps(saved, sort_keys=True):
         raise ProtocolError("saved gate order or paired decisions differ from the evidence")
     require_fields(manifest, status=status)
     return {"pairs": pairs, "failure": manifest.get("failure"), "status": status}, status
@@ -278,7 +335,7 @@ def main():
         parser.error("--kvm requires --smoke")
     if args.replay:
         pairs, status = replay(args.replay, with_status=True)
-        print(json.dumps(pairs, indent=2))
+        print(json.dumps(pairs, indent=2, default=float))
         return status
     return execute("gate" if args.gate else "kvm-smoke" if args.kvm else "smoke")
 

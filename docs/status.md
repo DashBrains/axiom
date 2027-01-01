@@ -2,16 +2,18 @@
 
 ## M44 step 7a. KVM performance gate
 
-Complete. The performance guest probes and kernel fixture serve serial clock
-commands and collect per-CPU stamp costs. The host runner checks interference,
-evaluates paired budgets and replays saved evidence. The KVM workflow adds
-manual functional smoke. The guide and gate decision record the setup and rules.
+Complete. The performance guest probes share the case acknowledgement and
+clock routines. The host runner uses four-second raw-clock brackets, exact
+budget arithmetic, L3-aware CPU selection and active-vCPU interference checks.
+It records power, placement and checksums for replay. The KVM workflow rejects
+conflicting smoke inputs. The guide and gate decision record the setup and rules.
 
-`python3 -B -m unittest discover -s tests/integration/performance` passed 44.
-`cargo clippy --release -p kernel --features test-performance -- -D warnings`
-and `/bin/bash tools/ci.sh checks` passed. With port 50331, Bash 3.2 smoke and
-replay passed on QEMU 11.1.2 TCG. Gate refusal on macOS returned 3. Hosted KVM
-smoke and laptop qualification are unstarted. The change adds no dependency.
+`python3 -B -m unittest discover -s tests/integration/performance` passed 56.
+`cargo clippy --release -p kernel -p user-performance --features kernel/test-performance -- -D warnings`
+and `/bin/bash tools/ci.sh checks` passed. With port 50371, Bash 3.2 smoke and
+replay passed on QEMU 11.1.2 TCG. Gate refusal on macOS returned 3. Both earlier
+hosted KVM smoke folders replayed. The revised hosted smoke and laptop gate
+are pending. The change adds no dependency.
 
 ## M44 step 6. Mixed load and CI
 

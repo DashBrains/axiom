@@ -191,7 +191,9 @@ run two repeats of the five cases automatically.
 
 ### Performance gate on Ubuntu 24.04
 
-Enable virtualization in firmware, boot Ubuntu 24.04 and install `rustup`.
+Enable virtualization in firmware and boot Ubuntu 24.04. Allow at least 5 GB
+free for the packages, toolchain, build and run records. The first run needs
+network access for Rust crates and the pinned Alpine and BusyBox fixtures.
 
 ```sh
 sudo apt update
@@ -199,10 +201,21 @@ sudo apt install build-essential git curl python3 qemu-system-x86 ovmf libarchiv
 sudo usermod -aG kvm "$USER"
 ```
 
-Sign out and back in. Plug in the laptop, close other workloads and use
+Sign out and back in, then install Rust and enter the repository.
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+. "$HOME/.cargo/env"
+git clone https://github.com/DashBrains/axiom.git
+cd axiom
+```
+
+Plug in the laptop, close other workloads and use
 `powerprofilesctl list` to choose a profile to keep for the run. Run
 `qemu-system-x86_64 --version` and check for 8.2.2. Allow four physical cores
-on one package in the process affinity.
+on one package in the process affinity. The runner prefers a shared L3 and
+keeps its work and QEMU helpers off the selected cores and SMT siblings when
+spare cores are available. The run record identifies any shared core.
 
 ```sh
 powerprofilesctl set balanced
