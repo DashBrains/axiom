@@ -81,11 +81,14 @@ mod deadlines;
 pub(crate) mod delegate_end;
 #[cfg(feature = "test-delegate-negative")]
 mod delegate_negative;
+#[cfg(feature = "test-delegate-smp")]
+pub(crate) mod delegate_smp;
 #[cfg(feature = "test-delegate-spawn")]
 pub(crate) mod delegate_spawn;
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-delegate-negative",
+    feature = "test-delegate-smp",
     feature = "test-exceptions",
     feature = "test-tickets",
     feature = "test-tickets-stop",
@@ -159,13 +162,16 @@ mod job_program;
 mod last_close;
 #[cfg(feature = "test-limits")]
 mod limits;
+#[cfg(feature = "linux-cost-hooks")]
+pub(crate) mod linux_cost;
 #[cfg(any(
     feature = "test-linux-probe",
     feature = "test-linux-applets",
     feature = "test-linux-startup",
-    feature = "test-linux-io"
+    feature = "test-linux-io",
+    feature = "linux-cost-hooks"
 ))]
-mod linux_probe;
+pub(crate) mod linux_probe;
 #[cfg(any(
     feature = "test-mem-objects",
     feature = "test-mem-negative",
@@ -203,6 +209,7 @@ mod memory;
     feature = "test-msg-negative",
     feature = "test-msg-call",
     feature = "test-delegate-spawn",
+    feature = "test-delegate-smp",
     feature = "test-shm-negative",
     feature = "test-smp-files",
     feature = "test-smp-holds",
@@ -539,10 +546,13 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-delegate-end") as usize
     + cfg!(feature = "test-delegate-negative") as usize
     + cfg!(feature = "test-delegate-spawn") as usize
+    + cfg!(feature = "test-delegate-smp") as usize
     + cfg!(feature = "test-linux-probe") as usize
     + cfg!(feature = "test-linux-applets") as usize
     + cfg!(feature = "test-linux-startup") as usize
     + cfg!(feature = "test-linux-io") as usize
+    + cfg!(feature = "test-linux-stop") as usize
+    + cfg!(feature = "test-linux-batch") as usize
     + cfg!(feature = "test-limits") as usize
     + cfg!(feature = "test-fault-wait") as usize
     + cfg!(feature = "test-msg-call") as usize
@@ -580,7 +590,8 @@ const _: () = match SELECTED_CASES {
     feature = "test-tickets",
     feature = "test-tickets-negative",
     feature = "test-smp-lock",
-    feature = "test-smp-unmap"
+    feature = "test-smp-unmap",
+    feature = "test-linux-batch"
 ))]
 fn read_step(case: &str) -> u8 {
     crate::console::println!("test {case}: which step?");
@@ -740,6 +751,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     delegate_negative::run();
     #[cfg(feature = "test-delegate-spawn")]
     delegate_spawn::run();
+    #[cfg(feature = "test-delegate-smp")]
+    delegate_smp::run();
     #[cfg(feature = "test-limits")]
     limits::run();
     #[cfg(feature = "test-fault-wait")]
@@ -783,6 +796,10 @@ fn run_selected_case(acpi_root: Option<u64>) {
         "linux-io",
         &["io-files", "io-partial", "io-memory", "io-fault"],
     );
+    #[cfg(feature = "test-linux-stop")]
+    linux_probe::run_stop();
+    #[cfg(feature = "test-linux-batch")]
+    linux_probe::run_batch(read_step("linux-batch"));
     #[cfg(feature = "test-tickets")]
     tickets::run();
     #[cfg(feature = "test-tickets-stop")]

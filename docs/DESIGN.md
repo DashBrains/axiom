@@ -1467,6 +1467,11 @@ builds foreign processes on x86-64 with `int 0x80` and `syscall` forwarding,
 start reports, and action 3. ABI 1.25 lets the service copy bytes through the ticket
 with `fault_memory_read` and `fault_memory_write`. ABI 1.26 adds
 `fault_stop` so a service can stop a foreign thread that keeps running in user mode.
+For one guest thread, the service leader issues native stops and handles
+deadlines, process end and replies to each stop caller. The worker holds
+the marked report until callers release or cancel. A shared lifecycle lock
+orders those decisions. The worker forwards ordinary calls without messaging
+the leader.
 [ADR 0064](adr/0064-forwarding-linux-system-calls.md)
 proposes how the first static programs run and how their results are compared
 with real Linux.
@@ -1908,6 +1913,9 @@ An early proof matters more than the rest. IPC, scheduling, and memory
 management must perform acceptably together. If the basic communication model
 creates substantial overhead, adding thousands of lines of higher-level
 services will not resolve the underlying architectural problem.
+The [performance gate plan](adr/0065-performance-gate.md) specifies paired
+measurements of Axiom and Linux. The TCG smoke boots verify the harness and
+stream with fixed input values.
 
 The same rule applies to the kernel ABI. Nothing is frozen that has not run
 first.

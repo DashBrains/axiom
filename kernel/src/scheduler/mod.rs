@@ -652,6 +652,9 @@ pub(crate) fn wake(threads: ThreadSet) {
         return;
     }
 
+    #[cfg(feature = "linux-cost-hooks")]
+    crate::tests::linux_cost::wakes(threads);
+
     let mut scheduler = SCHEDULER.lock();
     for (index, slot) in scheduler.slots.iter_mut().enumerate() {
         if threads.contains(index) {
@@ -835,6 +838,10 @@ pub(crate) fn begin_first_turn() {
 pub(crate) fn stop_if_marked() {
     synchronization::assert_no_lock("the return to user mode");
     if !is_marked() {
+        return;
+    }
+    #[cfg(feature = "test-delegate-smp")]
+    if crate::tests::delegate_smp::hold_stop(current_slot()) {
         return;
     }
 

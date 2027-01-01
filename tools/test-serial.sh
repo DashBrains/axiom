@@ -111,6 +111,7 @@ readonly x86_session_table=(
     'delegate-end|self|batch|-|fat|-|process teardown, ended address spaces, and changes and waits in another process'
     'delegate-spawn|self|batch|-|fat|-|a ring-3 loader, start records, and cleanup after interrupted creation'
     'delegate-negative|self|batch|-|fat|-|delegated process refusals, resource limits, and creation through the runtime'
+    'delegate-smp|self|batch|-|-|-|four-CPU delegated teardown and remote unmap/protect confirmation'
     'limits|self|batch|-|fat|-|programs use 256 handles each and all 1,024 objects, and the heap has no room for a process'
     'fault-wait|self|batch|-|fat|-|a program that touches an unfinished change waits, or faults at once'
     'threads|self|batch|-|fat|-|several threads in one program start, end, wait, and work beside each other'
@@ -205,6 +206,11 @@ readonly x86_session_table=(
     'linux-applets|self|batch|-|linux-applets|-|four pinned BusyBox applet cases'
     'linux-startup|self|batch|-|linux-startup|-|owned Linux entry, auxiliary vector, TLS and raw exit probe'
     'linux-io|self|batch|-|linux-io|-|owned Linux file, partial I/O, memory and terminal fault probes'
+    'linux-stop|self|batch|-|linux-stop|-|Linux service stops and empty getuid counts'
+    'linux-batch|self|step|-|linux-stop|-|timing and counting runs with one and four simultaneous Linux guests'
+    'linux-batch-2|self|step|-|linux-stop|-|time four guests'
+    'linux-batch-3|self|step|-|linux-stop|-|count one guest'
+    'linux-batch-4|self|step|-|linux-stop|-|count four guests'
     'tickets-negative|self|batch|-|-|-|foreign process permissions, no-handle refusals, space limits, register bounds, and trap matrix'
     'tickets-stop|self|batch|-|-|-|foreign stop requests, report ordering, and CPU confirmation'
     'tickets-stop-smp|tickets-stop|batch|-|-|-|the foreign stop race cases on four CPUs'
@@ -775,7 +781,7 @@ run_qemu() {
             cpu-start-2 | cpu-start-5 | cpu-start-7 | cpu-start-8 | cpu-start-9 | cpu-start-1[0-3] | cpu-start-no-frame | udev-negative | serial-input) cpus=2 ;;
             cpu-start-6 | serial-input-2) cpus=3 ;;
             smp-lock-15) cpus=3 ;;
-            tickets-stop-smp | futex-2 | timers-2 | udev-set-2) cpus=4 ;;
+            tickets-stop-smp | delegate-smp | futex-2 | timers-2 | udev-set-2) cpus=4 ;;
             cpu-start-late-3) cpus=6 ;;
             cpu-start-3) cpus=8 ;;
             smp-unmap-8) cpus=8 ;;
@@ -2044,6 +2050,22 @@ check_case() {
                 fail_case "Linux ${case#linux-} frames differ from the reference"
             fi
             ;;
+        linux-stop)
+            expect_status "$status_success"
+            expect_lines '^linux-stop: .* ok$' 16
+            expect_lines '^test linux-stop: 16 checks passed$' 1
+            expect_lines 'KERNEL PANIC' 0
+            ;;
+        linux-batch)
+            local guests=1 counting=0
+            if [[ "$session" == linux-batch-2 || "$session" == linux-batch-4 ]]; then guests=4; fi
+            if [[ "$session" == linux-batch-3 || "$session" == linux-batch-4 ]]; then counting=1; fi
+            expect_status "$status_success"
+            expect_lines '^test linux-batch: 1 checks passed$' 1
+            expect_lines '^linux-batch-timing batches=20 size=256 .*unit=virtual-tsc-tick$' "$guests"
+            expect_lines "^linux-batch-count guests=$guests getuid=$((guests * 5120)) .*messages=0 " "$counting"
+            expect_lines 'KERNEL PANIC' 0
+            ;;
         tickets-stop | tickets-stop-smp)
             local count=3
             if ((qemu_cpus >= 4)); then
@@ -2116,7 +2138,7 @@ check_case() {
             expect_lines "^test $session: $message_checks checks passed$" 1
             expect_lines 'KERNEL PANIC' 0
             ;;
-        stop | last-close | delegate-end | delegate-negative | delegate-spawn | limits | fault-wait | threads | threads-negative | thread-program | tls | futex | waitset | timers)
+        stop | last-close | delegate-end | delegate-negative | delegate-spawn | delegate-smp | limits | fault-wait | threads | threads-negative | thread-program | tls | futex | waitset | timers)
             local stop_checks=0
             case "$session" in
                 stop) stop_checks=137 ;;
@@ -2124,6 +2146,7 @@ check_case() {
                 delegate-end) stop_checks=193 ;;
                 delegate-negative) stop_checks=160 ;;
                 delegate-spawn) stop_checks=16 ;;
+                delegate-smp) stop_checks=7 ;;
                 limits) stop_checks=42 ;;
                 fault-wait) stop_checks=31 ;;
                 threads) stop_checks=159 ;;
@@ -2595,10 +2618,9 @@ set_image_args() {
 
 # Builds, boots, and checks the session `$session` of `$case`.
 run_session() {
-    local image reuse_image=0
-    if [[ "$session" == smp-stress ]]; then
-        local timeout_secs="${AXIOM_TEST_TIMEOUT:-30}"
-    fi
+    local image reuse_image=0 timeout_secs=$timeout_secs
+    if [[ "$case" == linux-batch ]] && ((timeout_secs > 60)); then timeout_secs=60; fi
+    if [[ "$session" == smp-stress ]]; then timeout_secs="${AXIOM_TEST_TIMEOUT:-30}"; fi
     load_session "$session"
     set_image_args
     log="target/test-serial-${log_arch}$session.log"

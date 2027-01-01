@@ -289,7 +289,9 @@ pub(crate) fn serial_loopback(byte: u8) {
 pub(crate) use super::serial::testing as serial_test;
 
 #[cfg(any(
+    feature = "test-delegate-smp",
     feature = "test-futex",
+    feature = "test-linux-stop",
     feature = "test-tickets-stop",
     feature = "test-timers",
     feature = "test-udev-set"

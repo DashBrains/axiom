@@ -56,6 +56,9 @@ run_checks() {
     require "brew install shellcheck, or apt-get install shellcheck" shellcheck
     shellcheck tools/*.sh tools/mkext4/fixtures/*.sh tests/compatibility/linux/*.sh
 
+    step "Performance harness host tests"
+    python3 -B -m unittest discover -s tests/integration/performance
+
     step "cargo metadata"
     cargo metadata --format-version 1 --no-deps >/dev/null
 

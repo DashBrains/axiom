@@ -100,10 +100,14 @@ impl Confirmation {
         let request = ROOTS.ask(RootOn { cpu, root }, |peer| {
             #[cfg(feature = "test-smp-unmap")]
             crate::tests::smp_unmap::confirmation::requested(peer);
+            #[cfg(feature = "test-delegate-smp")]
+            crate::tests::delegate_smp::requested(peer);
             nudge(peer);
         });
         #[cfg(feature = "test-smp-unmap")]
         crate::tests::smp_unmap::confirmation::asked(cpu, root);
+        #[cfg(feature = "test-delegate-smp")]
+        crate::tests::delegate_smp::asked(cpu, root);
         #[cfg(feature = "test-udev-negative")]
         crate::tests::devices::peer::asked(root);
         Self {
@@ -150,6 +154,8 @@ impl Confirmation {
         }
         #[cfg(feature = "test-smp-unmap")]
         crate::tests::smp_unmap::confirmation::polled(self.cpu, now);
+        #[cfg(feature = "test-delegate-smp")]
+        crate::tests::delegate_smp::polled(self.cpu);
         false
     }
 
@@ -209,6 +215,10 @@ pub(crate) fn answer() {
     if crate::tests::devices::peer::answer_held(cpu) {
         return;
     }
+    #[cfg(feature = "test-delegate-smp")]
+    if crate::tests::delegate_smp::answer_held(cpu) {
+        return;
+    }
     answer_on(cpu);
 }
 
@@ -220,6 +230,8 @@ fn answer_on(cpu: CpuIndex) {
         crate::tests::smp_unmap::confirmation::answered(cpu);
         #[cfg(feature = "test-udev-negative")]
         crate::tests::devices::peer::answered(cpu);
+        #[cfg(feature = "test-delegate-smp")]
+        crate::tests::delegate_smp::answered(cpu);
     });
 }
 
@@ -259,6 +271,8 @@ pub(crate) unsafe fn switch_root(cpu: CpuIndex, root: u64) {
         // The CPU has published it already.
         return;
     }
+    #[cfg(feature = "linux-cost-hooks")]
+    crate::tests::linux_cost::root(root);
 
     let target = RootOn { cpu, root };
     #[cfg(feature = "test-smp-unmap")]

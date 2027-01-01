@@ -535,6 +535,7 @@ impl NativeFixture {
                 LifecycleEvent::HandoffCompleted { .. }
                 | LifecycleEvent::NoGuestToSettle
                 | LifecycleEvent::StopRequested(_)
+                | LifecycleEvent::CancelAllStops
                 | LifecycleEvent::Disposition { .. }
                 | LifecycleEvent::AnswerResult { .. } => {}
             }
@@ -1022,10 +1023,7 @@ fn deadline_ends_in_flight_work_and_preserves_an_exit_that_already_committed() {
 }
 
 #[test]
-fn synchronous_driver_handles_waiting_settlement_and_report_and_refuses_interleaving() {
-    // Part A: Exit(42) commits in kernel and settlement is IMMEDIATELY ready.
-    // Verify feeding ProcessSettled before AnswerResult is refused (AnswerInFlight),
-    // and feeding AnswerResult then settlement confirms Exited(42).
+fn settlement_can_confirm_staged_exit_before_the_worker_reports_its_answer() {
     let mut machine = GuestLifecycle::new();
     let _ = machine
         .step(LifecycleEvent::HandoffCompleted {
@@ -1045,15 +1043,19 @@ fn synchronous_driver_handles_waiting_settlement_and_report_and_refuses_interlea
         .step(LifecycleEvent::ReportReceived(report))
         .expect("syscall");
 
-    // While InHandler, external events are refused with HandlerInFlight.
+    let mut outside_end = machine;
+    let _ = outside_end
+        .step(LifecycleEvent::ProcessSettled(KernelEnd::EndedByHandle))
+        .expect("the leader sees settlement while the worker runs a handler");
     assert_eq!(
-        machine.step(LifecycleEvent::ProcessSettled(KernelEnd::EndedByHandle)),
-        Err(LifecycleError::HandlerInFlight)
+        outside_end.outcome(),
+        Some(GuestOutcome::Ended(EndCause::External))
     );
-    assert_eq!(
-        machine.step(LifecycleEvent::StopRequested(req(1))),
-        Err(LifecycleError::HandlerInFlight)
-    );
+    assert_eq!(outside_end.ticket_work(), None);
+    let stop = machine
+        .step(LifecycleEvent::StopRequested(req(1)))
+        .expect("a stop during a delivered report opens the next hold");
+    assert!(stop.iter().eq([LifecycleEffect::RequestStop]));
 
     let ans: Vec<_> = machine
         .step(LifecycleEvent::Disposition {
@@ -1065,36 +1067,53 @@ fn synchronous_driver_handles_waiting_settlement_and_report_and_refuses_interlea
         .collect();
     assert_eq!(
         ans,
-        [LifecycleEffect::Answer {
-            ticket: ticket(1),
-            action: AnswerAction::EndThread,
-        }]
+        [
+            LifecycleEffect::StopReply {
+                id: req(1),
+                outcome: StopOutcome::Failed(StopFailure::GuestEnding),
+            },
+            LifecycleEffect::Answer {
+                ticket: ticket(1),
+                action: AnswerAction::EndThread,
+            },
+        ]
     );
 
-    // While Answering, settlement must wait for the answer result.
-    assert_eq!(
-        machine.step(LifecycleEvent::ProcessSettled(KernelEnd::Exited(0))),
-        Err(LifecycleError::AnswerInFlight)
-    );
+    let late_stop = machine
+        .step(LifecycleEvent::StopRequested(req(2)))
+        .expect("exit is staged");
+    assert!(late_stop.iter().eq([LifecycleEffect::StopReply {
+        id: req(2),
+        outcome: StopOutcome::Failed(StopFailure::GuestEnding),
+    }]));
 
-    // Feed AnswerResult first, then already-waiting settlement -> Exited(42) confirmed!
-    let _ = machine
-        .step(LifecycleEvent::AnswerResult {
-            ticket: ticket(1),
-            outcome: AnswerOutcome::Committed,
-        })
-        .expect("answer committed");
-    let _ = machine
-        .step(LifecycleEvent::ProcessSettled(KernelEnd::Exited(0)))
-        .expect("settlement");
-    assert_eq!(
-        machine.outcome(),
-        Some(GuestOutcome::Exited(ExitStatus::new(42)))
-    );
+    // An earlier fault_stop can return NotFound just as the native exit commits.
+    for failed_request in [false, true] {
+        let mut machine = machine;
+        if failed_request {
+            let _ = machine
+                .step(LifecycleEvent::StopRequestFailed)
+                .expect("stop lost to exit");
+        }
+        let _ = machine
+            .step(LifecycleEvent::ProcessSettled(KernelEnd::Exited(0)))
+            .expect("settlement");
+        let late = machine
+            .step(LifecycleEvent::AnswerResult {
+                ticket: ticket(1),
+                outcome: AnswerOutcome::Committed,
+            })
+            .expect("late answer");
+        assert!(late.is_empty());
+        assert_eq!(
+            machine.outcome(),
+            Some(GuestOutcome::Exited(ExitStatus::new(42)))
+        );
+    }
+}
 
-    // Part B: Resume with a next_hold produces a ready marked report immediately.
-    // Verify feeding the ready report before AnswerResult returns AnswerInFlight,
-    // and feeding AnswerResult then the waiting report holds it for the next_hold caller!
+#[test]
+fn the_worker_records_its_answer_before_classifying_the_next_report() {
     let mut fixture = NativeFixture::started();
     let c1 = fixture.request_stop();
     let marked = fixture.receive_queued_report().expect("stopped report");
@@ -1216,6 +1235,168 @@ fn pending_hold_joining_cancellation_and_empty_drain() {
         }]
     );
     assert!(!has_pending_stop_request(&machine));
+}
+
+#[test]
+fn control_drains_held_notices_before_releasing_a_report() {
+    let mut state = NativeFixture::started().lifecycle;
+    let first = req(1);
+    let second = req(2);
+    for id in [first, second] {
+        let _ = state.step(LifecycleEvent::StopRequested(id)).expect("stop");
+    }
+    let report = make_report(8, ReportKind::Stopped, StopMark::SatisfiesRequest);
+    let held = state
+        .step(LifecycleEvent::ReportReceived(report))
+        .expect("marked report");
+    let mut notices: VecDeque<_> = held.iter().collect();
+
+    let release = LifecycleEvent::ReleaseStop(second);
+    let lost = LifecycleEvent::CancelStop(first);
+    assert_eq!(state.step_control(release, &notices), Ok(None));
+    assert_eq!(
+        notices.pop_front(),
+        Some(LifecycleEffect::StopReply {
+            id: first,
+            outcome: StopOutcome::Held(report.ticket),
+        })
+    );
+    assert_eq!(state.step_control(lost, &notices), Ok(None));
+    assert!(state.has_held_report());
+    assert_eq!(state.ticket_work(), None);
+
+    assert_eq!(
+        notices.pop_front(),
+        Some(LifecycleEffect::StopReply {
+            id: second,
+            outcome: StopOutcome::Held(report.ticket),
+        })
+    );
+    let cancelled = state
+        .step_control(lost, &notices)
+        .expect("lost caller")
+        .expect("notices sent");
+    assert!(cancelled.is_empty());
+    assert!(state.has_held_report());
+    let released = state
+        .step_control(release, &notices)
+        .expect("release")
+        .expect("notices sent");
+    assert!(released.iter().eq([LifecycleEffect::Answer {
+        ticket: report.ticket,
+        action: AnswerAction::Resume,
+    }]));
+}
+
+#[test]
+fn disconnect_cancels_pending_callers_and_releases_a_held_event() {
+    for kind in [
+        ReportKind::Start,
+        ReportKind::Fault(sample_fault(Some(0x1000))),
+    ] {
+        let mut state = NativeFixture::started().lifecycle;
+        let _ = state
+            .step(LifecycleEvent::StopRequested(req(1)))
+            .expect("first stop");
+        let _ = state
+            .step(LifecycleEvent::StopRequested(req(2)))
+            .expect("joining stop");
+        let report = make_report(8, kind, StopMark::SatisfiesRequest);
+
+        let mut pending = state;
+        let cancelled = pending
+            .step(LifecycleEvent::CancelAllStops)
+            .expect("peer lost before report");
+        assert!(
+            cancelled
+                .iter()
+                .eq([req(1), req(2)].map(|id| LifecycleEffect::StopReply {
+                    id,
+                    outcome: StopOutcome::Cancelled,
+                }))
+        );
+        assert_eq!(pending.pending_stop_thread(), Some(thread(20)));
+        assert_eq!(pending_caller_count(&pending), 0);
+
+        let direct = pending
+            .step(LifecycleEvent::ReportReceived(report))
+            .expect("empty marked report");
+        let _ = state
+            .step(LifecycleEvent::ReportReceived(report))
+            .expect("held marked report");
+        let _ = state
+            .step(LifecycleEvent::StopRequested(req(3)))
+            .expect("next stop");
+        let released = state
+            .step(LifecycleEvent::CancelAllStops)
+            .expect("peer lost while held");
+        assert!(
+            released
+                .iter()
+                .eq(core::iter::once(LifecycleEffect::StopReply {
+                    id: req(3),
+                    outcome: StopOutcome::Cancelled,
+                })
+                .chain(direct.iter()))
+        );
+        assert!(!state.has_held_report());
+    }
+}
+
+#[test]
+fn resume_answer_can_arm_and_cancel_the_next_hold() {
+    let mut state = NativeFixture::started().lifecycle;
+    let _ = state
+        .step(LifecycleEvent::ReportReceived(make_report(
+            1,
+            ReportKind::Start,
+            StopMark::Unmarked,
+        )))
+        .expect("older start report");
+    let _ = state
+        .step(LifecycleEvent::Disposition {
+            ticket: ticket(1),
+            disposition: Disposition::Resume,
+        })
+        .expect("answering resume");
+
+    let requested = state
+        .step(LifecycleEvent::StopRequested(req(1)))
+        .expect("stop during answer");
+    assert!(requested.iter().eq([LifecycleEffect::RequestStop]));
+    assert_eq!(
+        state.step(LifecycleEvent::ReleaseStop(req(1))),
+        Err(LifecycleError::NotYetHeld(req(1)))
+    );
+    let cancelled = state
+        .step(LifecycleEvent::CancelStop(req(1)))
+        .expect("cancel during answer");
+    assert!(cancelled.iter().eq([LifecycleEffect::StopReply {
+        id: req(1),
+        outcome: StopOutcome::Cancelled
+    }]));
+    assert!(
+        state
+            .step(LifecycleEvent::StopRequested(req(2)))
+            .expect("join while answering")
+            .is_empty()
+    );
+
+    let failed = state
+        .step(LifecycleEvent::StopRequestFailed)
+        .expect("target ended during answer");
+    assert!(failed.iter().eq([LifecycleEffect::StopReply {
+        id: req(2),
+        outcome: StopOutcome::Failed(StopFailure::GuestEnding)
+    }]));
+    let ending = state
+        .step(LifecycleEvent::StopRequested(req(3)))
+        .expect("late stop while ending");
+    assert!(ending.iter().eq([LifecycleEffect::StopReply {
+        id: req(3),
+        outcome: StopOutcome::Failed(StopFailure::GuestEnding)
+    }]));
+    assert_eq!(state.ticket_work(), None);
 }
 
 #[test]

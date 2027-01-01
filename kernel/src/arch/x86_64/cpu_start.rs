@@ -641,7 +641,9 @@ pub(super) fn boot_apic_id() -> u8 {
 }
 
 #[cfg(any(
+    feature = "test-delegate-smp",
     feature = "test-futex",
+    feature = "test-linux-stop",
     feature = "test-serial-input",
     feature = "test-tickets-stop",
     feature = "test-timers",

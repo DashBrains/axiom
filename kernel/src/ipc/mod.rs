@@ -513,6 +513,10 @@ pub(crate) fn withdraw_rights(arena: &mut ObjectArena, id: ObjectId, rights: Rig
     if rights.contains(Rights::READ) {
         end.reader = false;
     }
+    #[cfg(feature = "test-delegate-smp")]
+    if rights.contains(Rights::READ) || rights.contains(Rights::WRITE) {
+        crate::tests::delegate_smp::endpoint_rights_lost(id);
+    }
 }
 
 /// Does what the loss of the `rights` of one handle to the new channel end `id`

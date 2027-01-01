@@ -18,6 +18,59 @@ impl Capture {
         Self(Arc::new(Mutex::new(sinks)))
     }
 
+    /// Prints latency samples from the source-built batching probe.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed captures or a failed console write.
+    pub fn emit_batch(&self, console: Handle) -> Result<(), AxiomError> {
+        let output = self.0.lock();
+        let (header, samples) = output
+            .stdout
+            .bytes()
+            .split_first_chunk::<8>()
+            .ok_or(AxiomError::InvalidArgument)?;
+        let calls = u64::from_le_bytes(*header);
+        let (samples, trailing) = samples.as_chunks::<16>();
+        if calls != 256
+            || samples.len() != 20
+            || !trailing.is_empty()
+            || !output.stderr.bytes().is_empty()
+        {
+            return Err(AxiomError::InvalidArgument);
+        }
+        let mut baseline = [0; 20];
+        let mut timings = [0; 20];
+        for ((sample, empty), elapsed) in samples.iter().zip(&mut baseline).zip(&mut timings) {
+            let (empty_bytes, elapsed_bytes) = sample
+                .split_first_chunk::<8>()
+                .ok_or(AxiomError::InvalidArgument)?;
+            *empty = u64::from_le_bytes(*empty_bytes);
+            *elapsed = u64::from_le_bytes(
+                elapsed_bytes
+                    .try_into()
+                    .map_err(|_| AxiomError::InvalidArgument)?,
+            );
+        }
+        drop(output);
+        baseline.sort_unstable();
+        timings.sort_unstable();
+        let [.., empty_p95, _] = baseline;
+        let [.., p95, _] = timings;
+        let empty_p50 = baseline
+            .get(9)
+            .copied()
+            .ok_or(AxiomError::InvalidArgument)?;
+        let p50 = timings.get(9).copied().ok_or(AxiomError::InvalidArgument)?;
+        let total = timings
+            .iter()
+            .try_fold(0_u64, |total, ticks| total.checked_add(*ticks))
+            .ok_or(AxiomError::InvalidArgument)?;
+        write_all(console, format!(
+            "linux-batch-timing batches=20 size={calls} total={total} p50={p50} p95={p95} empty_p50={empty_p50} empty_p95={empty_p95} unit=virtual-tsc-tick\n"
+        ).as_bytes())
+    }
+
     /// Writes the fixture's canonical frames after the service has settled.
     ///
     /// # Errors

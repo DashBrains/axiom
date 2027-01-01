@@ -81,6 +81,8 @@ succeed:
   of its boot archive for a comparison with other machines, checks that its kernel uses
   no vector register, runs `tools/check-programs.sh` on its programs, and
   generates third-party notices against `about.toml`.
+  It also runs the Python 3.10+ performance harness host tests. Use
+  `tools/bench-performance.sh --smoke` to run the four TCG boots locally.
 - `tools/ci.sh ext4` runs in the checks job with a five-minute limit. It
   compares generated ext4 images at 1, 2, and 4 KiB block sizes with
   `e2fsck`, `dumpe2fs`, and `debugfs`. It also checks that `e2fsck`
@@ -91,7 +93,7 @@ succeed:
   e2fsprogs 1.47.0 or later. On macOS the check uses Docker and a pinned
   Ubuntu 24.04 image. `tools/ci.sh checks` runs the ext4 Rust tests,
   which read the committed volumes, without these tools.
-- `tools/ci.sh linux-reference` builds two freestanding Rust probes and
+- `tools/ci.sh linux-reference` builds three freestanding Rust probes and
   compares their results and the four pinned BusyBox cases against expected
   frame streams. Ubuntu 24.04 x86-64 uses native chroots. macOS uses the
   pinned Alpine x86-64 kernel in QEMU. The independent CI job has a
@@ -191,6 +193,27 @@ unmapped write. The runner compares the frames against Linux. The
 kernel checks resources after each guest. These cases use one CPU by
 default.
 
+Run `tools/test-serial.sh linux-stop` with `AXIOM_CPUS=1` or `4` to
+exercise stop holds through the Linux service. The case checks separate
+replies to two callers, cancellation and release, a stop while an older
+report is delivered, and a syscall marked before dispatch. It also stops
+a guest that runs without calls and checks exit, outside end, worker
+loss, a deadline with active holds and invalid callers. The four-CPU
+run checks a stop against a guest on a peer CPU.
+Resource counts must return to baseline after each order. The case prints
+call entries, scheduler switches, root loads and wake requests for two
+empty `getuid` calls. The one-CPU case asserts four entries per call and
+zero messages between the worker and the leader.
+
+Run `tools/test-serial.sh --release linux-batch` with `AXIOM_CPUS=1` or
+`4` to measure one and four simultaneous guests under QEMU TCG. Each guest
+runs 20 batches of 256 checked `getuid` calls and measures an empty loop
+with the same iteration count. The runner boots separately for timing
+and counting. Counts include the first answer, final write and exit, and
+teardown. Each boot has a 60-second limit and checks resource and wait
+registration counts after the guests settle. Timings are virtual TSC
+ticks for the test image and emulator.
+
 The applet case checks the pinned BusyBox executable in a private cache.
 The cache and the applet disk live under `RUNNER_TEMP` in CI and under
 `target` for local runs. A cache miss requires access to
@@ -204,7 +227,9 @@ fixture checks enabled.
 ### Delegated process cases
 
 Run `tools/test-serial.sh delegate-end delegate-negative` to check process teardown
-and direct creation through ring 3. The tests park waiters and step the reaper
+and direct creation through ring 3. Run `tools/test-serial.sh delegate-smp` on four CPUs
+to check teardown channel withdrawal while a remote thread still runs and confirmation
+of remote unmap and protect requests, including target end while an answer is held back. The tests park waiters and step the reaper
 explicitly. They verify the per-process and system limits, check that validation
 precedes publication, and build a child from a shared memory object through the
 runtime. They install a channel reader with a queued byte before starting the child,

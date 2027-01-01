@@ -162,9 +162,13 @@ test-linux-probe = ["thread-hooks"]
 test-linux-applets = ["thread-hooks"]
 test-linux-startup = ["thread-hooks"]
 test-linux-io = ["thread-hooks"]
+linux-cost-hooks = ["thread-hooks"]
+test-linux-stop = ["linux-cost-hooks", "smp-user-hooks"]
+test-linux-batch = ["linux-cost-hooks"]
 test-tickets-negative = ["thread-hooks", "proxy-siblings"]
 test-tickets-stop = ["thread-hooks", "proxy-siblings", "smp-user-hooks"]
 test-delegate-spawn = ["thread-hooks"]
+test-delegate-smp = ["thread-hooks", "proxy-siblings", "smp-user-hooks"]
 # Lint only, never booted: with every test-* feature, all cases build into
 # one image, so dead code is checked across the test code (tools/ci.sh).
 lint-all-cases = ["qemu-test"]

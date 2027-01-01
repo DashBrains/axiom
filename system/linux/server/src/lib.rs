@@ -12,8 +12,10 @@ extern crate alloc;
 mod control;
 mod handoff;
 mod native;
+mod stops;
 mod worker;
 
-pub use control::{GuestAccess, Handler, RunOptions, serve};
+pub use control::{GuestAccess, Handler, RunOptions, serve, serve_controlled};
 pub use handoff::{ACCEPTED, Handoff, PORT_OFFER, REJECTED, receive};
 pub use native::{NativeVm, TicketMemory};
+pub use stops::{StopClient, StopControl, StopNotice, StopReply, stop_control};

@@ -612,12 +612,16 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   `system/linux/server` applies the models through native process and
   address-space handles. The control thread owns the guest process handle,
   handoff, end and settlement. Its worker owns the address-space handle and
-  uses the fault port, guest-memory copies and VM effects. The control thread
-  retains the receiver until the worker joins. `tests/kernel/linux-launcher`
+  uses the fault port, guest-memory copies and VM effects. Both threads apply
+  decisions under one lifecycle lock and execute native operations outside it.
+  The control thread retains the receiver until the worker joins, issues stops
+  and sends each caller its reply. Ordinary calls stay in the worker.
+  `tests/kernel/linux-launcher`
   applies the start plan using the fixture executable and recipe.
   `tests/kernel/linux-server` owns the shared fixture code and test server
   entry points. The launcher and service binaries are packed only in the
-  `linux-probe`, `linux-applets`, `linux-startup` and `linux-io` test images.
+  `linux-probe`, `linux-applets`, `linux-startup`, `linux-io`, `linux-stop` and `linux-batch`
+  test images.
   `system/device-manager/pci` owns PCI enumeration, the measurement of BARs,
   the validation and programming of message capabilities, the steps of a
   confirmed reset, and the checks before a function, its registers, or its
@@ -635,6 +639,9 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
 - `tests/compatibility/linux/` owns the Linux reference runner, fixture recipes,
   BusyBox pins, frame comparator, and original probes. The recipes and
   frames provide the Linux reference for the Axiom applet and probe cases.
+  `alpine.py` provisions the pinned kernel used by the reference and
+  performance runners. `tests/integration/performance/` owns the paired
+  performance runner, serial parser, statistics, and saved-run replay.
 - `kernel/acpi-tables/` validates copies of ACPI tables and resolves table
   selection and ISA overrides. Its host tests use captured firmware bytes.
   The x86-64 boot path uses it to read the interrupt and timer tables.

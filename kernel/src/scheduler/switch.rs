@@ -160,6 +160,9 @@ pub(super) fn perform(switch: Switch) {
         root,
     } = switch;
 
+    #[cfg(feature = "linux-cost-hooks")]
+    crate::tests::linux_cost::switched(from, to);
+
     if comes_back && let Some(area) = SAVE_AREAS.get(from) {
         // SAFETY: interrupts are disabled. The area belongs to the thread
         // that is switched out, which no CPU runs before the last step.
@@ -247,6 +250,8 @@ pub(super) fn finish() {
         if scheduler.claims.release(left, index).is_err() {
             panic!("this CPU left slot {left} without a claim on it (S4)");
         }
+        #[cfg(feature = "test-delegate-smp")]
+        crate::tests::delegate_smp::claim_released(left);
         match scheduler.slots.get(left) {
             Some(slot) if matches!(slot.state, ThreadState::Stopped(_)) => Left::HasStopped,
             Some(slot) if left != KERNEL_THREAD && slot.can_run() => Left::CanRun,
