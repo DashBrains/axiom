@@ -2209,6 +2209,8 @@ check_case() {
             if [[ "$session" == limits ]]; then
                 expect_lines '^limits: heap_partial_growth_rollback and heap_growth_keeps_emergency_reserve passed$' 1
                 expect_lines '^limits: heap cap, saturated process exit, and reuse passed$' 1
+                expect_lines '^limits: user range preparation grew the heap$' 1
+                expect_lines '^limits: RAMFS mutations grew the heap$' 1
                 if ((qemu_cpus >= 4)); then
                     expect_lines '^limits: four CPUs grew the heap together$' 1
                 fi

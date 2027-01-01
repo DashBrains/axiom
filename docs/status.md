@@ -97,6 +97,43 @@ Verification used `AXIOM_NET_PORT=50451 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DE
   took frames from the reserve, and a failed growth that left a leaf
   mapped. Whole-extent reclamation and its early-return check are deferred.
 
+### Review follow-up
+
+Heap provisioning now bounds retries by the request size and CPU count,
+checks the cap before committing pages, and reuses capacity published by
+a peer. RAMFS calls the kernel's allocation policy when it needs more
+buffer space for a write, create, mkdir, or rename. Range-table growth
+uses the existing memory hold and preserves the pending page-table frame
+budget. Boot prepares one leaf table at a time and the recount checks
+the unused tail of the last table.
+
+The pressure cases check a four-CPU shortage that installs one extent,
+cross-CPU access, range-table growth, and RAMFS mutations. They also
+exercise teardown of a process with a mapped object, handles spanning
+multiple slabs, and a live channel after ordinary frame allocation has
+stopped with 260 frames remaining. DMA still acquires a frame.
+
+Until job quotas are enforced, one process can hold nearly 16 MiB of live
+frame lists on an 8 GiB machine. It can fragment the shared heap and leave
+other processes short of contiguous space. The kernel retains mapped
+extents up to the heap cap.
+
+With the same environment, the follow-up passed these checks.
+
+- `/bin/bash tools/test-serial.sh limits memory mem-negative mem-objects smp-unmap jobs-root fat-write linux-applets`
+  passed 8 debug cases in 17 boots.
+- `/bin/bash tools/test-serial.sh --release limits memory mem-negative mem-objects smp-unmap jobs-root`
+  passed 6 release cases in 14 boots.
+- `/bin/bash tools/ci.sh checks` passed. `cargo test -p mapping-table -p vfs`
+  passed 31 mapping-table and 29 VFS tests.
+
+In an instrumented release `limits` guest on QEMU 11.1.2, the longest
+`OBJECTS` hold during a growing map was 15,657 guest TSC ticks with one
+instruction-counted vCPU. The longest hold across the measured fixture
+was 550,464 ticks. On four vCPUs with multi-threaded TCG, the observed
+maxima were 43,000 and 1,674,000 guest TSC ticks, respectively.
+The full QEMU suite was left to hosted CI for the follow-up.
+
 ## M45 step 5a. Growing object arena
 
 Complete. The arena uses fixed-size boxes for 256-slot slabs. Boot

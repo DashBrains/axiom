@@ -60,6 +60,8 @@ const ABSENT: PageTableFlags = PageTableFlags::BIT_9;
 
 /// Base page geometry used by the frame allocator and user ABI.
 pub(crate) const PAGE_SIZE: u64 = Size4KiB::SIZE;
+/// Virtual bytes covered by one leaf table of base pages.
+pub(crate) const LEAF_TABLE_BYTES: usize = ENTRIES * FRAME_BYTES;
 /// Start of the managed kernel mapping window, at level-4 entry 510.
 pub(crate) const KERNEL_MANAGED_START: u64 = 0xffff_ff00_0000_0000;
 
@@ -612,10 +614,9 @@ impl KernelPageTable {
     /// Counts present leaves in a prepared window aligned to a leaf table.
     #[cfg(feature = "job-recount")]
     pub(crate) fn count_kernel_pages(&self, start: u64, bytes: usize) -> usize {
-        const TABLE_BYTES: usize = ENTRIES * FRAME_BYTES;
-        assert!(start.is_multiple_of(TABLE_BYTES as u64));
+        assert!(start.is_multiple_of(LEAF_TABLE_BYTES as u64));
         (0..bytes)
-            .step_by(TABLE_BYTES)
+            .step_by(LEAF_TABLE_BYTES)
             .map(|offset| {
                 let virt = start + offset as u64;
                 let name = EntryName {
@@ -628,10 +629,15 @@ impl KernelPageTable {
                 let table = self
                     .table_of(name)
                     .unwrap_or_else(|| panic!("prepared heap table is missing"));
-                table
-                    .slots()
+                let valid = ((bytes - offset) / FRAME_BYTES).min(ENTRIES);
+                let (window, tail) = table.slots().split_at(valid);
+                assert!(
+                    tail.iter()
+                        .all(|slot| !slot.load().flags().contains(PageTableFlags::PRESENT)),
+                    "a heap page exceeds the window"
+                );
+                window
                     .iter()
-                    .take((bytes - offset) / FRAME_BYTES)
                     .filter(|slot| slot.load().flags().contains(PageTableFlags::PRESENT))
                     .count()
             })
