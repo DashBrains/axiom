@@ -8,12 +8,12 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use handle_table::Access;
 use object_arena::ObjectId;
 
-use crate::arch::paging::UserAddress;
 use crate::ipc::{Payload, calls};
+use crate::memory::FixtureSpace;
 use crate::objects::wait::CallError;
 use crate::scheduler::{self, Block, ThreadSet};
 use crate::synchronization::{Lock, LockGuard, LockName};
-use crate::{memory, objects, process};
+use crate::{objects, process};
 
 const MESSAGE_BYTES: u32 = 32;
 const BYTES: usize = MESSAGE_BYTES as usize;
@@ -37,7 +37,7 @@ struct End {
 #[derive(Clone, Copy)]
 struct Identity {
     caller: ObjectId,
-    root: u64,
+    space: FixtureSpace,
     handle: Handle,
     label: u64,
 }
@@ -115,7 +115,7 @@ pub(super) fn publish(index: usize, owners: [Handle; 2]) {
                 space,
                 Identity {
                     caller: id,
-                    root,
+                    space: FixtureSpace::new(root).expect("fixture page tables"),
                     handle,
                     label,
                 },
@@ -302,7 +302,7 @@ impl Owner {
             let _process = self.end.process.lock();
             let _space = self.end.space.lock();
             let mut raw = [0; CallRequest::SIZE];
-            read(identity.root, pointer, &mut raw);
+            read(identity.space, pointer, &mut raw);
             CallRequest::decode(&raw)
         };
         assert_eq!(
@@ -325,24 +325,14 @@ impl Owner {
             if pair.closed[1] {
                 return Err(AxiomError::PeerClosed.into());
             }
+            check(identity.space, (shape.reply_bytes, BYTES), Direction::Write);
             check(
-                UserAddress {
-                    root: identity.root,
-                    virt: shape.reply_bytes,
-                },
-                BYTES,
-                Direction::Write,
-            );
-            check(
-                UserAddress {
-                    root: identity.root,
-                    virt: shape.info,
-                },
-                MessageInfo::SIZE,
+                identity.space,
+                (shape.info, MessageInfo::SIZE),
                 Direction::Write,
             );
             let mut request = Payload::allocate(BYTES)?;
-            read(identity.root, shape.request_bytes, request.as_mut_slice());
+            read(identity.space, shape.request_bytes, request.as_mut_slice());
             let (prefix, _) = request
                 .as_mut_slice()
                 .split_first_chunk_mut::<2>()
@@ -376,8 +366,8 @@ impl Owner {
             let label = pair.reply.take()?;
             let active = pair.call.take().expect("prototype call");
             let [call] = active.as_ref();
-            write(identity.root, shape.reply_bytes, call.payload.as_slice());
-            write_info(identity.root, shape.info, label);
+            write(identity.space, shape.reply_bytes, call.payload.as_slice());
+            write_info(identity.space, shape.info, label);
             let [ids] = pair.ids.as_deref_mut().expect("call table");
             ids.remove(call.id);
             Some(Ok(active))
@@ -394,7 +384,7 @@ impl Owner {
         let mut pair = self.pair.state.lock();
         assert!(!scheduler::is_marked(), "prototype process stopped");
         let mut bytes = [0; BYTES];
-        read(identity.root, pointer, &mut bytes);
+        read(identity.space, pointer, &mut bytes);
         let (prefix, _) = bytes.split_first_chunk_mut::<2>().expect("32-byte reply");
         let tag = u16::from_le_bytes(*prefix);
         assert!(
@@ -417,8 +407,8 @@ impl Owner {
         assert_eq!((self.side, size, handles), (1, u64::from(MESSAGE_BYTES), 0));
         let request = self.wait(WaitMode::Copy, |pair| {
             let (request, label) = pair.request.take()?;
-            write(identity.root, pointer, request.as_slice());
-            write_info(identity.root, info, label);
+            write(identity.space, pointer, request.as_slice());
+            write_info(identity.space, info, label);
             Some(Ok(request))
         })?;
         drop(request);
@@ -426,10 +416,12 @@ impl Owner {
     }
 }
 
-fn check(UserAddress { root, mut virt }: UserAddress, length: usize, direction: Direction) {
+fn check(space: FixtureSpace, (mut virt, length): (u64, usize), direction: Direction) {
     let end = virt.checked_add(length as u64).expect("prototype range");
     while virt < end {
-        let leaf = memory::user_leaf(UserAddress { root, virt }).expect("prototype page");
+        // SAFETY: the calling round holds this space's lock. The fixture runs
+        // one thread per process and keeps the address space until it exits.
+        let leaf = unsafe { space.leaf(virt) }.expect("prototype page");
         assert!(
             leaf.is_present
                 && !leaf.has_registers
@@ -439,21 +431,23 @@ fn check(UserAddress { root, mut virt }: UserAddress, length: usize, direction: 
     }
 }
 
-fn read(root: u64, virt: u64, bytes: &mut [u8]) {
-    check(UserAddress { root, virt }, bytes.len(), Direction::Read);
-    memory::read_user(UserAddress { root, virt }, bytes).expect("prototype read");
+fn read(space: FixtureSpace, virt: u64, bytes: &mut [u8]) {
+    check(space, (virt, bytes.len()), Direction::Read);
+    // SAFETY: the space lock stays held from validation through the copy.
+    unsafe { space.read(virt, bytes) }.expect("prototype read");
 }
 
-fn write(root: u64, virt: u64, bytes: &[u8]) {
-    check(UserAddress { root, virt }, bytes.len(), Direction::Write);
-    memory::write_user(UserAddress { root, virt }, bytes).expect("prototype write");
+fn write(space: FixtureSpace, virt: u64, bytes: &[u8]) {
+    check(space, (virt, bytes.len()), Direction::Write);
+    // SAFETY: the space lock stays held from validation through the copy.
+    unsafe { space.write(virt, bytes) }.expect("prototype write");
 }
 
-fn write_info(root: u64, virt: u64, label: u64) {
+fn write_info(space: FixtureSpace, virt: u64, label: u64) {
     let info = MessageInfo {
         byte_count: MESSAGE_BYTES,
         sender_label: label,
         ..MessageInfo::default()
     };
-    write(root, virt, &info.encode());
+    write(space, virt, &info.encode());
 }

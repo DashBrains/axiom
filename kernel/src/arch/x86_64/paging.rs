@@ -345,7 +345,36 @@ pub(crate) struct KernelPageTable {
     kernel_tables: u64,
 }
 
+/// Boot-time physical alias with no ownership of any page table.
+#[cfg(feature = "test-performance")]
+#[derive(Clone, Copy)]
+pub(crate) struct FixtureAlias(PhysicalMemory);
+
+#[cfg(feature = "test-performance")]
+impl FixtureAlias {
+    /// The temporary view uses no allocator or page-table accounting.
+    ///
+    /// # Safety
+    ///
+    /// The caller keeps the user hierarchy and its mappings live while using
+    /// the view. The view is only for walking those mappings and their bytes.
+    pub(crate) unsafe fn walk(self, root: u64) -> KernelPageTable {
+        KernelPageTable {
+            memory: self.0,
+            kernel_root: root,
+            kernel_half_frozen: true,
+            #[cfg(feature = "job-recount")]
+            kernel_tables: 0,
+        }
+    }
+}
+
 impl KernelPageTable {
+    #[cfg(feature = "test-performance")]
+    pub(crate) const fn fixture_alias(&self) -> FixtureAlias {
+        FixtureAlias(self.memory)
+    }
+
     /// An identity mapping of only the startup page, with the same kernel half.
     pub(crate) fn prepare_cpu_start(
         &mut self,

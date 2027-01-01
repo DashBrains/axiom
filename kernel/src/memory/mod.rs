@@ -778,15 +778,22 @@ pub(crate) fn user_access(root: u64, virt: u64) -> Option<UserAccess> {
 /// Copies the user memory at `from`, in a live address space, into
 /// `destination`, through the physical alias (U7). `None` if a page of the
 /// range is unmapped or absent, or shows registers.
-pub(crate) fn read_user(mut from: UserAddress, mut destination: &mut [u8]) -> Option<()> {
+pub(crate) fn read_user(from: UserAddress, destination: &mut [u8]) -> Option<()> {
     let memory = MEMORY.lock();
     let memory = memory.as_ref()?;
     memory.is_space(from.root).then_some(())?;
+    read_user_pages(&memory.page_table, from, destination)
+}
 
+fn read_user_pages(
+    tables: &KernelPageTable,
+    mut from: UserAddress,
+    mut destination: &mut [u8],
+) -> Option<()> {
     while !destination.is_empty() {
         let count = left_in_page(from.virt).min(destination.len());
         let (now, rest) = core::mem::take(&mut destination).split_at_mut_checked(count)?;
-        memory.page_table.read_user_page(from, now)?;
+        tables.read_user_page(from, now)?;
         from.virt = from.virt.checked_add(u64::try_from(count).ok()?)?;
         destination = rest;
     }
@@ -807,19 +814,90 @@ pub(crate) fn load_user_word(from: UserAddress) -> Option<u32> {
 /// Copies `source` to the user memory at `to`, in a live address space,
 /// through the physical alias, and marks each page as modified (U7). `None` if
 /// a page of the range is unmapped, absent, or read-only, or shows registers.
-pub(crate) fn write_user(mut to: UserAddress, mut source: &[u8]) -> Option<()> {
+pub(crate) fn write_user(to: UserAddress, source: &[u8]) -> Option<()> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut()?;
     memory.is_space(to.root).then_some(())?;
+    write_user_pages(&mut memory.page_table, to, source)
+}
 
+fn write_user_pages(
+    tables: &mut KernelPageTable,
+    mut to: UserAddress,
+    mut source: &[u8],
+) -> Option<()> {
     while !source.is_empty() {
         let count = left_in_page(to.virt).min(source.len());
         let (now, rest) = source.split_at_checked(count)?;
-        memory.page_table.write_user_page(to, now)?;
+        tables.write_user_page(to, now)?;
         to.virt = to.virt.checked_add(u64::try_from(count).ok()?)?;
         source = rest;
     }
     Some(())
+}
+
+/// Physical access to one published fixture address space.
+#[cfg(feature = "test-performance")]
+#[derive(Clone, Copy)]
+pub(crate) struct FixtureSpace {
+    root: u64,
+    alias: arch::paging::FixtureAlias,
+}
+
+#[cfg(feature = "test-performance")]
+impl FixtureSpace {
+    pub(crate) fn new(root: u64) -> Option<Self> {
+        let memory = MEMORY.lock();
+        let memory = memory.as_ref()?;
+        memory.is_space(root).then_some(Self {
+            root,
+            alias: memory.page_table.fixture_alias(),
+        })
+    }
+
+    /// # Safety
+    ///
+    /// The fixture's space lock keeps the published hierarchy and mapping live.
+    pub(crate) unsafe fn leaf(self, virt: u64) -> Option<UserLeaf> {
+        // SAFETY: the caller holds this live address space's lock.
+        let tables = unsafe { self.alias.walk(self.root) };
+        tables.user_leaf(UserAddress {
+            root: self.root,
+            virt,
+        })
+    }
+
+    /// # Safety
+    ///
+    /// The fixture's space lock keeps the published hierarchy and mappings live.
+    pub(crate) unsafe fn read(self, virt: u64, bytes: &mut [u8]) -> Option<()> {
+        // SAFETY: the caller holds this live address space's lock.
+        let tables = unsafe { self.alias.walk(self.root) };
+        read_user_pages(
+            &tables,
+            UserAddress {
+                root: self.root,
+                virt,
+            },
+            bytes,
+        )
+    }
+
+    /// # Safety
+    ///
+    /// The fixture's space lock keeps the published hierarchy and mappings live.
+    pub(crate) unsafe fn write(self, virt: u64, bytes: &[u8]) -> Option<()> {
+        // SAFETY: the caller holds this live address space's lock.
+        let mut tables = unsafe { self.alias.walk(self.root) };
+        write_user_pages(
+            &mut tables,
+            UserAddress {
+                root: self.root,
+                virt,
+            },
+            bytes,
+        )
+    }
 }
 
 /// Bytes from `virt` to the end of its page.
