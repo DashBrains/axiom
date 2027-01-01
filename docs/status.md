@@ -38,6 +38,78 @@ Verification
 
 The workload probes, timing budgets and KVM qualification remain unstarted.
 
+## M41 step 6. Four-CPU delegated teardown and remote mapping tests
+
+Complete. Added the `delegate-smp` four-CPU QEMU case completing the delegated
+process control test suite with no production kernel behavior change and no new
+dependencies.
+
+Changed files
+
+- `kernel/src/tests/delegate_smp.rs` adds seven four-CPU checks covering both
+  test rows. Three checks run a delegated child with three ring-3 threads on
+  CPUs 1, 2, and 3 writing a shared counter across `exit`, an unhandled
+  `InvalidInstruction` fault, and `process_end` while a test hook keeps the
+  third thread from stopping; the peer on CPU 0 verifies its channel stays open
+  until the held thread stops, then sees closure, clears the counter, and
+  confirms it stays 0 through settlement. Event sequence stamps also verify that
+  CPU 3 drops its scheduler claim on the last worker thread before the child's
+  channel endpoint loses its rights. Four checks run a ring-3 loader on CPU 2
+  unmapping and protecting (`RW` to `R` and `RW` to `RX`) pages of a child
+  running on CPU 1 while test hooks record the confirmation root, requester-side
+  ticket polls, page permissions at request time, and transition sequence order
+  across CPU 1's confirmation answer, frame release, execute grant, and syscall
+  return. For the read-only protect check, the child writes the page in ring 3
+  before protection, the test checks that write permission is cleared at request
+  time and after confirmation, and a post-confirmation ring-3 store faults on
+  that page with a protection write fault. Ending the child from CPU 3 during a
+  held unmap or protect lets teardown settle while CPU 2 keeps polling its
+  ticket until CPU 1 confirms, after which the loader returns `NotFound`.
+- `kernel/Cargo.toml`, `kernel/src/tests/mod.rs`, `kernel/src/tests/proxy.rs`,
+  `kernel/src/tests/hooks.rs`, `kernel/src/scheduler/mod.rs`,
+  `kernel/src/scheduler/switch.rs`, `kernel/src/ipc/mod.rs`,
+  `kernel/src/objects/address_space.rs`, `kernel/src/syscall/mod.rs`,
+  `kernel/src/arch/x86_64/paging/roots.rs`,
+  `kernel/src/arch/x86_64/testing/programs.rs`,
+  `kernel/src/arch/x86_64/testing.rs`, and
+  `kernel/src/arch/x86_64/cpu_start.rs` wire `test-delegate-smp`, its embedded
+  ring-3 fixtures (`DelegateCounter`, `DelegateTouch`), and its test-only hooks.
+- `tools/test-serial.sh` registers `delegate-smp` in `x86_session_table` with a
+  fixed four-CPU topology and checks all seven passed lines and exit status 33.
+- `README.md`, `docs/DEVELOPMENT.md`, and
+  `docs/adr/0063-delegated-process-control.md` document the case and mark step
+  6 built.
+
+Limitations
+
+- ARM64 user-mode delegated process control remains unstarted.
+- Real-hardware x86-64 verification of `delegate-smp` has not run.
+
+Verification
+
+- `AXIOM_NET_PORT=50281 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh delegate-smp`
+  passed on QEMU 11.1.2 (4 CPUs, 7 checks, exit status 33, 8 s).
+- `AXIOM_NET_PORT=50281 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh --release delegate-smp`
+  passed on QEMU 11.1.2 (4 CPUs, 7 checks, exit status 33, 11 s).
+- Twenty consecutive debug runs of `delegate-smp` on QEMU 11.1.2 with 4 CPUs
+  all passed (20/20, exit status 33, 5 to 6 s each).
+- Debug `delegate-smp` on QEMU 8.2.2 in the `axiom-qemu822` container passed
+  (4 CPUs, 7 checks, exit status 33, 18 s).
+- `AXIOM_NET_PORT=50281 AXIOM_CPUS=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh delegate-spawn delegate-negative delegate-end mem-objects fault-wait`
+  passed all five 1-CPU neighbour cases on QEMU 11.1.2 (exit status 33 each).
+- Six wrong-kernel mutations each failed `delegate-smp` with exit status 35 at
+  their targeted assertions and were reverted: withdrawing channel rights when
+  threads are marked, confirming the caller's root instead of the target's,
+  skipping confirmation on `protect`, releasing an unmapped object's frame
+  before confirmation, publishing a confirmation ticket before flushing
+  translations, and withdrawing channel rights on the last thread's stop before
+  CPU 3 drops its scheduler claim. The last two passed the earlier snapshot-only
+  test and fail the sequence-ordered checks.
+- `tools/ci.sh checks` passed (layout, formatting, shellcheck, metadata,
+  cargo-deny, workspace and all kernel test feature Clippy builds including
+  `lint-all-cases`, user program Clippy, ARM64 Clippy, all host tests, release
+  image build, vector-use check, program checks, and third-party notices).
+
 ## M43 step 13. Linux canary gap report
 
 Complete. Published the gap report for the first static Linux canary,

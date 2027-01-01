@@ -97,7 +97,7 @@ pub(super) struct Caller {
 }
 
 impl Caller {
-    #[cfg(feature = "test-delegate-end")]
+    #[cfg(any(feature = "test-delegate-end", feature = "test-delegate-smp"))]
     pub(super) const fn in_space(root: u64, mailbox: u64) -> Self {
         Self {
             root,
@@ -256,6 +256,7 @@ pub(super) struct Proxy {
 
 impl Proxy {
     #[cfg(any(
+        feature = "test-delegate-smp",
         feature = "test-smp-ipc",
         feature = "test-smp-unmap",
         feature = "test-udev-negative",
@@ -373,6 +374,7 @@ impl Proxy {
     }
 
     #[cfg(any(
+        feature = "test-delegate-smp",
         feature = "test-smp-files",
         feature = "test-smp-ipc",
         feature = "test-tickets-stop",
