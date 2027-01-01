@@ -23,6 +23,13 @@ pub(super) struct Shared {
 
 impl Shared {
     pub(super) fn lock(&self) -> LockGuard<'_, Pair> {
+        #[cfg(feature = "test-smp-ipc")]
+        {
+            let mut pair = self.value.lock();
+            pair.ticket += 1;
+            pair
+        }
+        #[cfg(not(feature = "test-smp-ipc"))]
         self.value.lock()
     }
 
@@ -65,18 +72,46 @@ impl Side {
     }
 }
 
-pub(super) struct End {
-    pub(super) reader: bool,
-    pub(super) writers: u32,
-    pub(super) closed: bool,
-    pub(super) queue: NativeQueue,
-    pub(super) carries: u32,
-    pub(super) calls: Option<IpcRecord<Entries>>,
+pub(crate) struct End {
+    pub(crate) reader: bool,
+    pub(crate) writers: u32,
+    pub(crate) closed: bool,
+    pub(crate) queue: NativeQueue,
+    pub(crate) carries: u32,
+    pub(crate) calls: Option<IpcRecord<Entries>>,
 }
 
 impl End {
-    pub(super) const fn is_open(&self) -> bool {
+    pub(crate) const fn is_open(&self) -> bool {
         self.reader && self.writers != 0
+    }
+
+    pub(crate) fn queued_in(&self) -> u32 {
+        self.carries >> super::HOLD_BITS
+    }
+
+    pub(crate) fn enter_queue(&mut self) {
+        self.carries += super::ONE_QUEUED;
+    }
+
+    pub(super) fn leave_queue(&mut self) {
+        if self.carries >= super::ONE_QUEUED {
+            self.carries -= super::ONE_QUEUED;
+        }
+    }
+
+    pub(crate) fn push(&mut self, message: super::NativeMessage) {
+        self.add_holds(message.endpoints());
+        self.queue.push_back(message);
+    }
+
+    pub(crate) fn add_holds(&mut self, count: u16) {
+        let count = u32::from(count);
+        assert!(
+            (self.carries & super::HOLD_MASK) + count <= super::HOLD_MASK,
+            "endpoint grants fit their counter"
+        );
+        self.carries += count;
     }
 
     pub(super) fn withdraw(&mut self, readers: u32, writers: u32) {
@@ -88,6 +123,8 @@ impl End {
 }
 
 pub(super) struct Pair {
+    #[cfg(feature = "test-smp-ipc")]
+    pub(super) ticket: u64,
     first: End,
     second: End,
     charge: Option<Charge>,
@@ -112,6 +149,8 @@ impl Pair {
                     value: Lock::new(
                         LockName::Pair,
                         Self {
+                            #[cfg(feature = "test-smp-ipc")]
+                            ticket: 0,
                             first,
                             second,
                             charge: None,
@@ -150,6 +189,7 @@ impl Pair {
             first,
             second,
             charge,
+            ..
         } = shared.value.into_inner();
         let Some(charge) = charge else {
             panic!("the pair lost its charge");

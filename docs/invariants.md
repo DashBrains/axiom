@@ -2046,12 +2046,17 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     ability to start it or let its last handle end it.
   - Endpoints reach another process through a grant, a message, or an install,
     with the rights sent and never more (H4, R3, X5).
+  - Global native send, receive, and call hold Process, Space, and Pair
+    through the final checks, the copy, and queue or reply commit. They
+    drop Space and Pair before waking waiters. The global path still
+    serializes changes to the graph of carried endpoints with `OBJECTS`.
 - **X2 — Queued handles are owned, bounded, and released.**
   - A queued message owns one arena reference per handle. Receive moves
     those references into the receiver's table. Destroying a legacy end or
     losing a new end's reader releases its queued handles.
   - The queue of a new end belongs to its one handle with `READ` (ADR 0046). Only the
-    release of that handle detaches it, in `ipc::finish_loss`. That the end has no
+    release of that handle detaches it under Pair. During teardown,
+    `ipc::finish_loss` detaches it after withdrawal. That the end has no
     reader is not enough: between the two steps of a teardown (O7), other handles to
     it can close or move. The processes in the queue would then have no link to the
     process that ends, and its `close` would return too early. Checked by

@@ -937,7 +937,7 @@ impl Registration<'_> {
 
     fn retain_grant(&mut self, (object, rights): (ObjectId, Rights)) -> Result<(), AxiomError> {
         self.arena.retain(object).map_err(arena_error)?;
-        ipc::add_copy(self.arena, object, rights);
+        ipc::add_copy(self.arena, (object, rights), ipc::ReferencePlace::Table);
         self.undo.push(HandleRef::new(object, rights));
         Ok(())
     }
@@ -1394,6 +1394,8 @@ pub(crate) fn exit_thread(code: u64) {
 /// `exit`: ends the running process with `code`. Its threads, the caller too,
 /// stop on their way back to user mode.
 pub(crate) fn exit(id: ObjectId, code: u64) {
+    #[cfg(feature = "test-smp-ipc")]
+    crate::tests::smp_ipc::peer_before_objects();
     objects::with_objects(|arena, _| {
         scheduler::mark_place(scheduler::current_place(), ThreadEnd::Exited(code));
         end(arena, id, ProcessState::Finished(UserReturn::Exited(code)));
@@ -2055,12 +2057,13 @@ pub(crate) fn grant_in(
         let (_, _, object) = kernel.resolve(source)?;
         objects::check_copy(arena, object, access.rights)?;
         arena.retain(object).map_err(arena_error)?;
-        let inserted = process_ref(arena, pid)
-            .and_then(|process| process.lock_handles().handles.insert(access, object));
+        let control = Arc::clone(&process_ref(arena, pid)?.control);
+        let mut state = control.lock();
+        let inserted = state.handles.insert(access, object);
         if inserted.is_err() {
             unretain(arena, object);
         } else {
-            ipc::add_copy(arena, object, access.rights);
+            ipc::add_copy(arena, (object, access.rights), ipc::ReferencePlace::Table);
         }
         inserted
     })

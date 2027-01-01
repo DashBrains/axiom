@@ -217,16 +217,14 @@ fn enqueue(
         .push(bytes, transfers)
         .map_err(|_| AxiomError::Busy)?;
     destination.add_holds(carried);
-    changed(arena, peer, Conditions::READABLE);
-
     for transfer in transfers {
-        ipc::add_copy(arena, transfer.id, transfer.rights);
+        ipc::add_copy(
+            arena,
+            (transfer.id, transfer.rights),
+            ipc::ReferencePlace::Queue,
+        );
     }
-    for transfer in endpoints(transfers) {
-        if let Some(sent) = ipc::endpoint_mut(arena, transfer.id) {
-            sent.enter_queue();
-        }
-    }
+    changed(arena, peer, Conditions::READABLE);
     Ok(0)
 }
 
@@ -323,16 +321,20 @@ fn front(arena: &ObjectArena, id: ObjectId) -> Result<Option<Message>, AxiomErro
 /// the endpoints among its handles as no longer queued.
 fn take_front(arena: &mut ObjectArena, id: ObjectId, message: &Message) -> Result<(), AxiomError> {
     let carried = ipc::count_endpoints(message.handles());
-    if let Some(endpoint) = ipc::endpoint_mut(arena, id) {
+    let sender = if let Some(endpoint) = ipc::endpoint_mut(arena, id) {
         endpoint.queue_mut()?.pop();
         endpoint.remove_holds(carried);
-        let sender = endpoint.peer();
-        changed(arena, sender, Conditions::WRITABLE);
-    }
+        Some(endpoint.peer())
+    } else {
+        None
+    };
     for transfer in endpoints(message.handles()) {
         if let Some(moved) = ipc::endpoint_mut(arena, transfer.id) {
             moved.leave_queue();
         }
+    }
+    if let Some(sender) = sender {
+        changed(arena, sender, Conditions::WRITABLE);
     }
     Ok(())
 }

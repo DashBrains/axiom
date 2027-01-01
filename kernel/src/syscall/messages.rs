@@ -17,7 +17,7 @@ use crate::ipc::{self, DetachedQueue, Limits, NativeMessage, Payload, Transfer, 
 use crate::objects::jobs::IpcPayer;
 use crate::objects::wait::{CallError, NEVER};
 use crate::objects::{
-    self, HandleRef, Object, ObjectArena, ProcessHandles, ProcessLocal, arena_error,
+    self, HandleRef, Object, ObjectArena, ProcessHandles, ProcessLocal, TakeHandle, arena_error,
     conditions::changed, drop_reference,
 };
 use crate::process;
@@ -138,17 +138,21 @@ pub(super) fn send(
         handles.native(arena, (handle, SEND)).map(|_| ())
     })?;
 
-    let mut effects = SendEffects::new();
+    let mut effects = SendEffects::EMPTY;
+    let mut discarded = [None; MESSAGE_HANDLES];
     let outgoing = SendInput {
         handle,
         payload,
         requests,
     };
     complete(caller, |round| {
-        send_round(round, caller, (&outgoing, &mut effects))
+        send_round(round, caller, (&outgoing, &mut effects, &mut discarded))
     })?;
 
     effects.release();
+    for reference in discarded.into_iter().flatten() {
+        objects::release_handle(reference);
+    }
     Ok(0)
 }
 
@@ -188,10 +192,15 @@ struct SendInput<'a> {
 fn send_round(
     round: &mut Round<'_>,
     caller: ObjectId,
-    (outgoing, effects): (&SendInput<'_>, &mut SendEffects),
+    (outgoing, effects, discarded): (
+        &SendInput<'_>,
+        &mut SendEffects,
+        &mut [Option<HandleRef>; MESSAGE_HANDLES],
+    ),
 ) -> Result<(), super::user_memory::Stop> {
     let (id, end) = round.handles.native(round.arena, (outgoing.handle, SEND))?;
-    let payload = round.memory.check(round.arena, &outgoing.payload)?;
+    let space = round.memory.lock_space(round.arena)?;
+    let payload = space.check(&outgoing.payload)?;
     let route = Route {
         sender: id,
         peer: end.peer,
@@ -200,24 +209,32 @@ fn send_round(
     let mut transfers = Transfers::empty();
     resolve_transfers(round, route, (requests, &mut transfers))?;
     let carried = transfers.carried(requests.len());
-    let peer = ipc::endpoint(round.arena, route.peer).ok_or(AxiomError::PeerClosed)?;
+    ipc::endpoint(round.arena, route.peer).ok_or(AxiomError::PeerClosed)?;
+    let owner = end.pin(round.arena, id);
+    let mut pair = owner.lock();
+    #[cfg(feature = "test-smp-ipc")]
+    let ticket = pair.ticket();
 
     // Once IDs are enabled, the prefix decides whether queue room matters.
     // Copy it just once, including for ordinary messages in that state.
-    let may_reply = end.send_may_reply(payload.len())?;
+    let may_reply = pair.send_may_reply(payload.len())?;
     let prefix = may_reply
-        .then(|| round.memory.read_prefix(round.arena, &outgoing.payload))
+        .then(|| space.read_prefix(&outgoing.payload))
         .transpose()?;
     let reply_id = prefix
         .map(u16::from_le_bytes)
         .filter(|&id| id >= calls::FIRST_ID);
     let mut reply = reply_id.map(|id| {
-        let thread = peer.with_calls(|entries| entries.and_then(|entries| entries.thread(id)));
+        let thread = pair
+            .peer()
+            .calls
+            .as_deref()
+            .and_then(|[entries]| entries.thread(id));
         match thread {
             Some(thread) => {
-                let call = calls::get(round.arena, thread);
+                let call = calls::reply_mut_in(round.arena, thread, &pair);
                 if call.expired_at(calls::arrival_ticks())
-                    || !call.peer_open()
+                    || !pair.here().is_open()
                     || call.revoked
                     || payload.len() > call.payload.as_slice().len()
                     || carried.len() > call.capacity
@@ -234,13 +251,13 @@ fn send_round(
         }
     });
 
-    if may_reply && reply.is_none() {
-        check_room(peer)?;
+    if may_reply && reply.is_none() && pair.peer().queue.len() == QUEUE_MESSAGES {
+        return Err(AxiomError::Busy.into());
     }
     if !matches!(reply, Some(ReplyRoute::Discard { .. })) {
-        check_cycles(round.arena, peer, carried)?;
+        check_cycles(round.arena, pair.peer().queued_in(), carried)?;
     }
-    let present = round.memory.ready()?;
+    let copy = space.copy_space(&round.memory.ready()?);
     let label = round.identity.label;
     let mut ordinary = if reply.is_none() {
         let payer = IpcPayer::of(round.arena, route.peer);
@@ -256,14 +273,13 @@ fn send_round(
                 panic!("classified message lacks its prefix");
             };
             *first = prefix;
-            payload.read_part(&present, (2, rest));
+            payload.read_part_in(&copy, (2, rest));
         } else {
-            payload.read_part(&present, (0, allocated.as_mut_slice()));
+            payload.read_part_in(&copy, (0, allocated.as_mut_slice()));
         }
     }
     if let Some(ReplyRoute::Deliver { id, thread }) = reply {
-        let space = round.memory.copy_space(&present);
-        let mut call = calls::get_mut(round.arena, thread);
+        let call = calls::reply_mut_in(round.arena, thread, &pair);
         let original = call.original;
         let Some(output) = call.payload.as_mut_slice().get_mut(..payload.len()) else {
             panic!("classified reply exceeds its reservation");
@@ -272,7 +288,7 @@ fn send_round(
             panic!("classified reply lacks its prefix");
         };
         *first = original;
-        payload.read_part_in(&space, (2, rest));
+        payload.read_part_in(&copy, (2, rest));
         // Copying the payload can span a tick. Check again before commit.
         if call.expired() {
             reply = Some(ReplyRoute::Discard {
@@ -282,132 +298,112 @@ fn send_round(
         }
     }
     let length = payload.len();
+    #[cfg(feature = "test-smp-ipc")]
+    crate::tests::smp_ipc::pair_commit();
 
     move_or_copy(
         (round.arena, round.handles, (caller, round.local)),
         requests,
-        (&transfers, effects),
+        (
+            &transfers,
+            effects,
+            !matches!(reply, Some(ReplyRoute::Discard { .. })),
+        ),
     );
-    wake_moves(round, caller, requests);
-    match (reply, ordinary) {
-        (None, Some(payload)) => enqueue(
-            round.arena,
-            route.peer,
-            NativeMessage {
+    let recipient = match (reply, ordinary) {
+        (None, Some(payload)) => {
+            pair.peer_mut().push(NativeMessage {
                 payload,
                 transfers: transfers.entries,
                 count: requests.len(),
                 sender_label: label,
-            },
-        ),
+            });
+            None
+        }
         (Some(ReplyRoute::Deliver { id, thread }), None) => {
-            mark_carried(round.arena, route.peer, carried);
+            pair.peer_mut().add_holds(ipc::count_endpoints(carried));
             let phase = calls::Phase::Arrived(calls::Reply {
                 len: length,
                 count: requests.len(),
                 label,
                 transfers: transfers.entries,
             });
-            calls::get_mut(round.arena, thread).receive(id, phase);
-            #[cfg(feature = "test-smp-holds")]
-            crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Reply);
-            calls::wake(round.arena, thread);
+            calls::receive(round.arena, &mut pair, (id, Some((thread, phase))));
+            Some(thread)
         }
         (Some(ReplyRoute::Discard { id, thread }), None) => {
-            effects.discard(carried);
-            if let Some(thread) = thread {
-                calls::get_mut(round.arena, thread).receive(id, calls::Phase::Failed);
-                calls::wake(round.arena, thread);
-            } else {
-                drop_entry(round.arena, route.peer, id);
+            for (slot, transfer) in discarded.iter_mut().zip(carried) {
+                *slot = Some(transfer.reference());
             }
+            calls::receive(
+                round.arena,
+                &mut pair,
+                (id, thread.map(|thread| (thread, calls::Phase::Failed))),
+            );
+            thread
         }
         _ => panic!("send route and payload reservation disagree"),
+    };
+    #[cfg(feature = "test-smp-ipc")]
+    pair.check_commit(ticket);
+    drop(pair);
+    drop(space);
+    wake_moves(round, caller, (requests, &transfers, effects));
+    #[cfg(feature = "test-smp-holds")]
+    if matches!(reply, Some(ReplyRoute::Deliver { .. })) {
+        crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Reply);
+    }
+    if let Some(thread) = recipient {
+        calls::wake(round.arena, thread);
+    } else if reply.is_none() {
+        changed(round.arena, route.peer, Conditions::READABLE);
     }
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 enum ReplyRoute {
     Deliver { id: u16, thread: ObjectId },
     Discard { id: u16, thread: Option<ObjectId> },
 }
 
-fn drop_entry(arena: &ObjectArena, end: ObjectId, id: u16) {
-    let Some(end) = ipc::endpoint(arena, end) else {
-        panic!("classified reply lost its call table");
-    };
-    end.with_calls(|entries| {
-        let Some(entries) = entries else {
-            panic!("classified reply lost its call table");
-        };
-        entries.remove(id);
-    });
-}
-
 /// Lets the other threads of `caller` look again after a commit that took
 /// handles out of its table.
-pub(super) fn wake_moves(round: &mut Round<'_>, caller: ObjectId, requests: &[Request]) {
-    if requests.iter().any(|request| !request.operation.is_copy()) {
-        process::handles_changed(round.arena, caller, (round.handles, round.local));
-    }
-}
-
-pub(super) fn enqueue(arena: &mut ObjectArena, peer: ObjectId, message: NativeMessage) {
-    mark_carried(arena, peer, message.handles());
-    let Some(destination) = ipc::endpoint_mut(arena, peer) else {
-        panic!("validated message destination disappeared");
-    };
-    if destination
-        .with_queue_mut(|queue| queue.push_back(message))
-        .is_err()
-    {
-        panic!("validated message destination changed kind");
-    }
-    changed(arena, peer, Conditions::READABLE);
-}
-
-fn mark_carried(arena: &mut ObjectArena, destination: ObjectId, carried: &[Transfer]) {
-    let mut count = 0;
-    for transfer in endpoints(carried) {
-        if let Some(end) = ipc::endpoint_mut(arena, transfer.id) {
-            end.enter_queue();
-            count += 1;
+pub(super) fn wake_moves(
+    round: &mut Round<'_>,
+    caller: ObjectId,
+    (requests, transfers, effects): (&[Request], &Transfers, &SendEffects),
+) {
+    let mut moved = false;
+    for ((request, transfer), lost) in requests.iter().zip(&transfers.entries).zip(effects.lost) {
+        if !request.operation.is_copy() {
+            moved = true;
+            if lost != Rights::NONE {
+                ipc::tell_loss(round.arena, transfer.id, lost);
+            }
         }
     }
-    if count != 0
-        && let Some(end) = ipc::endpoint_mut(arena, destination)
-    {
-        end.add_holds(count);
+    if moved {
+        process::handles_changed(round.arena, caller, (round.handles, round.local));
     }
 }
 
 #[must_use = "the send effects must release any detached queues and references"]
 pub(super) struct SendEffects {
     queues: [Option<DetachedQueue>; MESSAGE_HANDLES],
-    discarded: [Option<HandleRef>; MESSAGE_HANDLES],
+    lost: [Rights; MESSAGE_HANDLES],
 }
 
 impl SendEffects {
-    pub(super) fn new() -> Self {
-        Self {
-            queues: [const { None }; MESSAGE_HANDLES],
-            discarded: [None; MESSAGE_HANDLES],
-        }
-    }
-
-    fn discard(&mut self, transfers: &[Transfer]) {
-        for (slot, transfer) in self.discarded.iter_mut().zip(transfers) {
-            *slot = Some(transfer.reference());
-        }
-    }
+    pub(super) const EMPTY: Self = Self {
+        queues: [const { None }; MESSAGE_HANDLES],
+        lost: [Rights::NONE; MESSAGE_HANDLES],
+    };
 
     #[inline(never)]
     pub(super) fn release(&mut self) {
         for queue in self.queues.iter_mut().filter_map(Option::take) {
             objects::release_queue(queue);
-        }
-        for reference in self.discarded.iter_mut().filter_map(Option::take) {
-            objects::release_handle(reference);
         }
     }
 }
@@ -537,20 +533,13 @@ pub(super) fn resolve_transfer_sources(
     Ok(())
 }
 
-fn check_room(end: &ipc::Endpoint) -> Result<(), AxiomError> {
-    if end.with_queue(ipc::NativeQueue::len)? == QUEUE_MESSAGES {
-        return Err(AxiomError::Busy);
-    }
-    Ok(())
-}
-
 pub(super) fn check_cycles(
     arena: &ObjectArena,
-    end: &ipc::Endpoint,
+    queued_in: u32,
     transfers: &[Transfer],
 ) -> Result<(), AxiomError> {
     let mut carried = endpoints(transfers).peekable();
-    if (carried.peek().is_some() && end.queued_in() != 0)
+    if (carried.peek().is_some() && queued_in != 0)
         || carried
             .any(|transfer| ipc::endpoint(arena, transfer.id).is_some_and(|end| end.holds() != 0))
     {
@@ -595,24 +584,40 @@ pub(super) fn move_or_copy(
         (ObjectId, &ProcessLocal),
     ),
     requests: &[Request],
-    (transfers, effects): (&Transfers, &mut SendEffects),
+    (transfers, effects, queued): (&Transfers, &mut SendEffects, bool),
 ) {
     let entries = requests
         .iter()
         .zip(&transfers.entries)
         .zip(&transfers.sources);
-    for (((request, transfer), source), dropped) in entries.zip(&mut effects.queues) {
+    let handoffs = effects.queues.iter_mut().zip(&mut effects.lost);
+    for (((request, transfer), source), (dropped, lost)) in entries.zip(handoffs) {
         if request.operation.is_copy() {
-            ipc::add_copy(arena, transfer.id, transfer.rights);
+            let place = if queued {
+                ipc::ReferencePlace::Queue
+            } else {
+                ipc::ReferencePlace::Table
+            };
+            ipc::add_copy(arena, (transfer.id, transfer.rights), place);
         } else {
             let Some(handle) = source.handle else {
                 panic!("unresolved move source")
             };
-            if objects::take_handle(arena, handles, (handle, Some(owner))).is_err() {
-                panic!("validated move source disappeared");
-            }
-            let lost = source.held.difference(transfer.rights);
-            *dropped = ipc::remove_rights(arena, (transfer.id, lost), None);
+            let (_, queue, withdrawn) = objects::take_handle(
+                arena,
+                handles,
+                (
+                    handle,
+                    Some(owner),
+                    TakeHandle::Transfer {
+                        rights: transfer.rights,
+                        queued,
+                    },
+                ),
+            )
+            .unwrap_or_else(|_| panic!("validated move source disappeared"));
+            *dropped = queue;
+            *lost = withdrawn;
         }
     }
 }
@@ -646,11 +651,17 @@ pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, CallError
     }
 
     complete(caller, |round| {
-        let (_, end) = round.handles.native(round.arena, (handle, RECEIVE))?;
-        let bytes = round.memory.check(round.arena, &bytes)?;
-        let handles = round.memory.check(round.arena, &handles)?;
-        let info = round.memory.check(round.arena, &info)?;
-        let (length, needed, sender_label) = end.front_dimensions()?;
+        let (id, end) = round.handles.native(round.arena, (handle, RECEIVE))?;
+        let space = round.memory.lock_space(round.arena)?;
+        let bytes = space.check(&bytes)?;
+        let handles = space.check(&handles)?;
+        let info = space.check(&info)?;
+        let sender = end.peer;
+        let owner = end.pin(round.arena, id);
+        let mut pair = owner.lock();
+        #[cfg(feature = "test-smp-ipc")]
+        let ticket = pair.ticket();
+        let (length, needed, sender_label) = pair.front_dimensions()?;
         if length > bytes.len() || needed > count as usize {
             return Err(AxiomError::BufferTooSmall.into());
         }
@@ -659,7 +670,7 @@ pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, CallError
         if needs_growth {
             round.handles.check_room(needed)?;
         }
-        let present = round.memory.ready()?;
+        let copy = space.copy_space(&round.memory.ready()?);
 
         let header = MessageInfo {
             byte_count: u32::try_from(length).map_err(|_| AxiomError::InvalidArgument)?,
@@ -673,18 +684,10 @@ pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, CallError
             .get_mut(..needed * ReceivedHandle::SIZE)
             .ok_or(AxiomError::InvalidArgument)?;
 
-        let sender = end.peer;
-        let message = if needs_growth {
+        if needs_growth {
             round.handles.ensure(round.arena, needed)?;
-            round
-                .handles
-                .native(round.arena, (handle, RECEIVE))?
-                .1
-                .pop_message()
-        } else {
-            end.pop_message()
-        };
-        let Some(message) = message else {
+        }
+        let Some(message) = pair.pop_message() else {
             panic!("validated message disappeared");
         };
         let payload = message.payload.as_slice();
@@ -701,16 +704,19 @@ pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, CallError
             }
             .encode();
         }
-        bytes.write_validated(&present, payload);
-        handles.write_validated(&present, encoded);
-        info.write_validated(&present, &header);
-
-        changed(round.arena, sender, Conditions::WRITABLE);
-        for transfer in endpoints(message.handles()) {
+        bytes.write_part_in(&copy, (0, payload));
+        handles.write_part_in(&copy, (0, encoded));
+        info.write_part_in(&copy, (0, &header));
+        for transfer in endpoints(transfers) {
             if let Some(end) = ipc::endpoint_mut(round.arena, transfer.id) {
                 end.leave_queue();
             }
         }
+        #[cfg(feature = "test-smp-ipc")]
+        pair.check_commit(ticket);
+        drop(pair);
+        drop(space);
+        changed(round.arena, sender, Conditions::WRITABLE);
         Ok(0)
     })
 }
