@@ -1141,6 +1141,138 @@ fn a_closed_port_takes_no_foreign_process() {
     kernel.foreign(port);
 }
 
+fn ticket_tree<const N: usize>(keys: [u64; N]) -> (Kernel, PortId, [ThreadId; N]) {
+    let mut kernel = Kernel::new();
+    let port = kernel.port();
+    let owner = kernel.foreign(port);
+    let threads = keys.map(|ticket| {
+        let thread = kernel.running(owner);
+        kernel.stop(thread);
+        kernel.tickets = Tickets::starting_at(ticket);
+        assert_eq!(kernel.deliver(port, thread), ticket);
+        thread
+    });
+    kernel.world.assert_ticket_trees();
+    (kernel, port, threads)
+}
+
+fn resume_ticket(kernel: &mut Kernel, port: PortId, ticket: u64) {
+    assert_eq!(
+        kernel.answer((port, ticket), Action::Resume),
+        Answered::Runs
+    );
+    assert_eq!(look(&kernel.world, port, ticket), Look::Void);
+    kernel.world.assert_ticket_trees();
+}
+
+#[test]
+fn resuming_the_only_delivery_clears_the_root() {
+    let (mut kernel, port, _) = ticket_tree([1]);
+    resume_ticket(&mut kernel, port, 1);
+    assert_eq!(kernel.world.ports[&port].ticket_root, None);
+}
+
+#[test]
+fn unlink_removes_a_nonroot_leaf() {
+    let (mut kernel, port, [root, _, one]) = ticket_tree([1, 2, 3]);
+    resume_ticket(&mut kernel, port, 2);
+    assert_eq!(kernel.world.ports[&port].ticket_root, Some(root));
+    assert_eq!(
+        kernel.world.threads[&root].ticket_children.branches(),
+        [None, Some(one)]
+    );
+}
+
+#[test]
+fn unlink_promotes_the_only_child_of_the_root() {
+    let (mut kernel, port, [_, child]) = ticket_tree([1, 2]);
+    resume_ticket(&mut kernel, port, 1);
+    assert_eq!(kernel.world.ports[&port].ticket_root, Some(child));
+    assert_eq!(
+        kernel.world.threads[&child].ticket_children.branches(),
+        [None, None]
+    );
+}
+
+#[test]
+fn unlink_promotes_the_only_child_of_an_inner_node() {
+    let (mut kernel, port, [root, _, one, child]) = ticket_tree([1, 2, 3, 4]);
+    resume_ticket(&mut kernel, port, 2);
+    assert_eq!(
+        kernel.world.threads[&root].ticket_children.branches(),
+        [Some(child), Some(one)]
+    );
+    assert_eq!(
+        kernel.world.threads[&child].ticket_children.branches(),
+        [None, None]
+    );
+}
+
+#[test]
+fn unlink_preserves_a_sibling_when_promoting_a_direct_leaf() {
+    let (mut kernel, port, [root, _, other_branch, leaf, sibling]) = ticket_tree([1, 2, 3, 4, 6]);
+    resume_ticket(&mut kernel, port, 2);
+    assert_eq!(
+        kernel.world.threads[&root].ticket_children.branches(),
+        [Some(leaf), Some(other_branch)]
+    );
+    assert_eq!(
+        kernel.world.threads[&leaf].ticket_children.branches(),
+        [None, Some(sibling)]
+    );
+}
+
+#[test]
+fn unlink_promotes_a_deeper_leaf_and_keeps_both_subtrees() {
+    let (mut kernel, port, [_, zero, one, leaf, remaining]) = ticket_tree([1, 2, 3, 4, 5]);
+    resume_ticket(&mut kernel, port, 1);
+    assert_eq!(kernel.world.ports[&port].ticket_root, Some(leaf));
+    assert_eq!(
+        kernel.world.threads[&leaf].ticket_children.branches(),
+        [Some(zero), Some(one)]
+    );
+    assert_eq!(
+        kernel.world.threads[&zero].ticket_children.branches(),
+        [None, None]
+    );
+    assert_eq!(
+        kernel.world.threads[&one].ticket_children.branches(),
+        [Some(remaining), None]
+    );
+}
+
+#[test]
+fn lookup_and_unlink_reach_depth_54() {
+    // Set sparse keys in a synthetic insertion order to reach the depth
+    // bound. Normal delivery always issues increasing tickets.
+    let keys: [u64; 55] = core::array::from_fn(|depth| match depth {
+        0 => 2,
+        54 => 1,
+        _ => 1 | (1 << depth),
+    });
+    let (mut kernel, port, threads) = ticket_tree(keys);
+    let leaf = *threads.last().unwrap();
+    let root = kernel.world.ports[&port].ticket_root;
+
+    kernel.world.lookups.set(0);
+    assert_eq!(
+        tickets::find(&kernel.world, root, 1).map(|(id, _)| id),
+        Some(leaf)
+    );
+    assert_eq!(kernel.world.lookups.get(), 55);
+    kernel.world.lookups.set(0);
+    assert!(tickets::find(&kernel.world, root, (1 << 54) | 1).is_none());
+    assert_eq!(kernel.world.lookups.get(), 55);
+
+    resume_ticket(&mut kernel, port, 2);
+    assert_eq!(kernel.world.ports[&port].ticket_root, Some(leaf));
+    let parent = threads[53];
+    assert_eq!(
+        kernel.world.threads[&parent].ticket_children.branches(),
+        [None, None]
+    );
+}
+
 #[test]
 fn lookup_uses_a_short_path_with_thousands_of_live_tickets() {
     let mut kernel = Kernel::new();

@@ -29,9 +29,22 @@ Forwarding cost
   trips (-0.21%) and 22,680 to 23,703 for the forwarded write (+4.51%, 75
   samples per build). The measured boots exited 33. The probes were removed.
 - A paired build with the slot-based ports and original ticket code measured
-  1,514,412 and 23,674 under the same settings. The port change accounts for
-  994 of the 1,023 additional instructions in the Linux write. The source of
-  those instructions within the port change remains unresolved.
+  1,514,412 and 23,674 under the same settings. In that default build the
+  port-only source variant accounts for 994 of the 1,023 additional write
+  instructions.
+- Replaying the 12-byte write at the original revisions reproduced
+  22,680 to 23,703 instructions (+4.51%). Setting
+  `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1` changed the comparison to 19,694
+  to 19,813 (+0.60%). With the updated main and the review fixes, the
+  default build measured 22,736 to 21,640 (-4.82%) and the one-unit build
+  measured 18,875 to 19,021 (+0.77%). Each replay used 25 writes per build.
+  Tracing the original builds showed three scheduler switches in each
+  measured write. With default units, the branch made 60 out-of-line lock
+  calls. In `clear_wake`, the baseline inlined the same lock acquisition.
+  With one unit, ticket lookup and withdrawal accounted for 114 of the
+  119 additional instructions. These are guest instruction counts under TCG.
+  With the review fixes and one unit, the trace attributed 100 additional
+  instructions to ticket search and 35 to the reaper, out of 146 total.
 
 Changed files
 
@@ -43,7 +56,13 @@ Changed files
   lock and the 32 user slots. There are no new dependencies.
 - The ticket, stop, and device tests and `tools/test-serial.sh` cover place
   reuse, stale hints and CPU confirmation. ADRs 0050, 0060 and 0062 record
-  the decisions.
+  the decisions. ADRs 0050 and 0064 give the 264-byte limit for the saved
+  fault record. ADR 0050 records the inter-delivery counts exposed by the
+  global ticket sequence.
+- The review fixes restore the driver-lifetime assertion in
+  `kernel/src/objects/ports.rs` and check that the grant count fits below
+  the CPU bitmap count. The fault-port tests check each live-ticket tree
+  after every model step and exercise all unlink shapes and depth 54.
 
 Verification
 
@@ -57,6 +76,13 @@ Verification
   21 boots, and every case ended with guest exit 33.
 - `/bin/bash tools/ci.sh checks` passed. Builds used
   `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`.
+- After the review fixes, `cargo test -p fault-port` passed all 62 tests.
+  `AXIOM_NET_PORT=50381 AXIOM_CPUS=1 /bin/bash tools/test-serial.sh tickets tickets-negative tickets-stop tickets-stop-smp udev-negative udev-stop linux-probe`
+  passed seven debug cases across eight boots.
+  `AXIOM_NET_PORT=50381 AXIOM_CPUS=1 /bin/bash tools/test-serial.sh --release linux-probe`
+  passed one release boot. Every boot exited 33. The harness kept its
+  two- and four-CPU device cases and four-CPU ticket stop case.
+  `/bin/bash tools/ci.sh checks` passed again.
 
 Verification covers macOS host checks and x86-64 QEMU. Arena growth is unstarted.
 

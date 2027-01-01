@@ -68,7 +68,7 @@ impl Port {
 }
 
 /// What caused a thread to stop at a fault port. Shares storage with `UserFault`
-/// so [`Saved`] stays within its 256-byte budget.
+/// so [`Saved`] stays within its 264-byte budget.
 #[derive(Clone, Copy)]
 enum StopEvent {
     None,
