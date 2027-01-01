@@ -210,26 +210,20 @@ fn send_round(
 
     // Once IDs are enabled, the prefix decides whether queue room matters.
     // Copy it just once, including for ordinary messages in that state.
-    let may_reply = peer.calls().is_some() && payload.len() >= 2;
-    let prefix = if may_reply {
-        if !peer.has_reader() {
-            return Err(AxiomError::PeerClosed.into());
-        }
-        Some(round.memory.read_prefix(round.arena, &outgoing.payload)?)
-    } else {
-        peer.check_send_peer()?;
-        None
-    };
+    let may_reply = peer.send_may_reply(payload.len())?;
+    let prefix = may_reply
+        .then(|| round.memory.read_prefix(round.arena, &outgoing.payload))
+        .transpose()?;
     let reply_id = prefix
         .map(u16::from_le_bytes)
         .filter(|&id| id >= calls::FIRST_ID);
     let mut reply = reply_id.map(|id| {
-        let thread = peer.calls().and_then(|entries| entries.thread(id));
+        let thread = peer.with_calls(|entries| entries.and_then(|entries| entries.thread(id)));
         match thread {
             Some(thread) => {
                 let call = calls::get(round.arena, thread);
                 if call.expired_at(calls::arrival_ticks())
-                    || !call.peer_open(round.arena)
+                    || !call.peer_open()
                     || call.revoked
                     || payload.len() > call.payload.as_slice().len()
                     || carried.len() > call.capacity
@@ -273,20 +267,20 @@ fn send_round(
             payload.read_part(&present, (0, allocated.as_mut_slice()));
         }
     }
-    if let Some(ReplyRoute::Deliver { thread, .. }) = reply {
-        let call = calls::get_mut(round.arena, thread);
+    if let Some(ReplyRoute::Deliver { id, thread }) = reply {
+        let space = round.memory.copy_space();
+        let mut call = calls::get_mut(round.arena, thread);
+        let original = call.original;
         let Some(output) = call.payload.as_mut_slice().get_mut(..payload.len()) else {
             panic!("classified reply exceeds its reservation");
         };
         let Some((first, rest)) = output.split_first_chunk_mut::<2>() else {
             panic!("classified reply lacks its prefix");
         };
-        *first = call.original;
-        payload.read_part(&present, (2, rest));
-    }
-    if let Some(ReplyRoute::Deliver { id, thread }) = reply {
+        *first = original;
+        payload.read_part_in(Some(&space), (2, rest));
         // Copying the payload can span a tick. Check again before commit.
-        if calls::get(round.arena, thread).expired() {
+        if call.expired() {
             reply = Some(ReplyRoute::Discard {
                 id,
                 thread: Some(thread),
@@ -313,24 +307,25 @@ fn send_round(
             },
         ),
         (Some(ReplyRoute::Deliver { id, thread }), None) => {
-            drop_entry(round.arena, route.peer, id);
             mark_carried(round.arena, route.peer, carried);
-            calls::get_mut(round.arena, thread).phase = calls::Phase::Arrived(calls::Reply {
+            let phase = calls::Phase::Arrived(calls::Reply {
                 len: length,
                 count: requests.len(),
                 label,
                 transfers: transfers.entries,
             });
+            calls::get_mut(round.arena, thread).receive(id, phase);
             #[cfg(feature = "test-smp-holds")]
             crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Reply);
             calls::wake(round.arena, thread);
         }
         (Some(ReplyRoute::Discard { id, thread }), None) => {
-            drop_entry(round.arena, route.peer, id);
             effects.discard(carried);
             if let Some(thread) = thread {
-                calls::get_mut(round.arena, thread).phase = calls::Phase::Failed;
+                calls::get_mut(round.arena, thread).receive(id, calls::Phase::Failed);
                 calls::wake(round.arena, thread);
+            } else {
+                drop_entry(round.arena, route.peer, id);
             }
         }
         _ => panic!("send route and payload reservation disagree"),
@@ -343,11 +338,16 @@ enum ReplyRoute {
     Discard { id: u16, thread: Option<ObjectId> },
 }
 
-fn drop_entry(arena: &mut ObjectArena, end: ObjectId, id: u16) {
-    let Some(entries) = ipc::endpoint_mut(arena, end).and_then(ipc::Endpoint::calls_mut) else {
+fn drop_entry(arena: &ObjectArena, end: ObjectId, id: u16) {
+    let Some(end) = ipc::endpoint(arena, end) else {
         panic!("classified reply lost its call table");
     };
-    entries.remove(id);
+    end.with_calls(|entries| {
+        let Some(entries) = entries else {
+            panic!("classified reply lost its call table");
+        };
+        entries.remove(id);
+    });
 }
 
 /// Lets the other threads of `caller` look again after a commit that took

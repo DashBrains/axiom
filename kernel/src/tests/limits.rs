@@ -550,6 +550,13 @@ fn later_slab_withdrawal(c: &mut Checks) {
     let (mut owner, _) = current(&[]);
     let (mut peer, _) = current(&[]);
     let _lower = LaterSlab::fill();
+    let (left, right) = create_pair(&mut owner, 1, 0).expect("both ends in one table");
+    owner.duplicate(left, WRITE).expect("copy just the writer");
+    let set = handle(
+        owner
+            .call(syscall::WAIT_SET_CREATE, [1, 0, 0, 0, 0])
+            .expect("set between pairs"),
+    );
     let (end, other_end) = connect(&mut owner, &mut peer);
     owner.duplicate(end, WRITE).expect("first writer copy");
     let port = handle(
@@ -558,6 +565,8 @@ fn later_slab_withdrawal(c: &mut Checks) {
             .expect("port"),
     );
     let (end_id, port_id) = (behind(&owner, end), behind(&owner, port));
+    let local = [left, right].map(|end| behind(&owner, end));
+    let set = behind(&owner, set);
     assert!(
         [end_id, port_id]
             .into_iter()
@@ -580,23 +589,45 @@ fn later_slab_withdrawal(c: &mut Checks) {
     for _ in 0..8 {
         reaper::run_one_step();
         withdrawn = objects::with_objects(|arena, _| {
-            let end = arena
-                .get(end_id)
-                .expect("endpoint still has handles")
-                .as_channel()
-                .expect("channel");
+            let channel = |id| {
+                arena
+                    .get(id)
+                    .expect("endpoint still has handles")
+                    .as_channel()
+                    .expect("channel")
+            };
+            if channel(end_id).has_writer() {
+                return None;
+            }
+            let local_closed = local.into_iter().all(|id| {
+                let end = channel(id);
+                !end.has_writer() && !end.has_reader()
+            });
             let objects::Object::FaultPort(port) = arena.get(port_id).expect("retained port")
             else {
                 panic!("fault port");
             };
-            (!end.has_writer()).then(|| (arena.references(end_id), port.receiver_withdrawn()))
+            let port_closed = port.receiver_withdrawn();
+            let set_closed = arena
+                .get_mut(set)
+                .expect("set")
+                .as_wait_set_mut()
+                .expect("wait set")
+                .entries
+                .is_closed();
+            Some((
+                arena.references(end_id),
+                port_closed,
+                local_closed,
+                set_closed,
+            ))
         });
         if withdrawn.is_some() {
             break;
         }
     }
     c.check("later slab rights go together before individual handles")
-        .equals(withdrawn, Some((Ok(3), true)));
+        .equals(withdrawn, Some((Ok(3), true, true, true)));
     assert_eq!(owner.end(), UserReturn::Exited(0));
     c.check("the peer sees the withdrawn channel").equals(
         poll(&mut peer, other_end, Conditions::CLOSED),

@@ -19,6 +19,9 @@ impl Place {
     pub(super) const fn hold(&self) -> Held<'_> {
         Held(PhantomData)
     }
+
+    #[inline(always)]
+    pub(super) const fn release(&self) {}
 }
 
 pub(super) struct Held<'a>(PhantomData<&'a Place>);

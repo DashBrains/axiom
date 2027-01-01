@@ -353,7 +353,7 @@ fn edit_call(p: &Proxy, edit: impl FnOnce(&mut calls::Call)) {
     let process = process_id(p);
     objects::with_objects(|arena, _| {
         let thread = only_thread(arena, process);
-        edit(calls::get_mut(arena, thread));
+        edit(&mut calls::get_mut(arena, thread));
     });
 }
 
@@ -914,8 +914,7 @@ fn entry_count(p: &Proxy, handle: Handle) -> usize {
             .expect("channel");
         ipc::endpoint(arena, end)
             .expect("endpoint")
-            .calls()
-            .map_or(0, calls::Entries::count)
+            .with_calls(|ids| ids.map_or(0, |ids| ids.count()))
     })
 }
 
@@ -948,9 +947,7 @@ fn set_next(p: &Proxy, handle: Handle, next: u16) {
             .expect("channel");
         ipc::endpoint_mut(arena, end)
             .expect("endpoint")
-            .calls_mut()
-            .expect("call IDs")
-            .set_next(next);
+            .with_calls(|ids| ids.expect("call IDs").set_next(next));
     });
 }
 
@@ -1163,8 +1160,8 @@ fn deadlines(c: &mut Checks) {
                     let thread = only_thread(arena, process);
                     let thread = process::thread_mut(arena, thread).expect("a proxy thread");
                     // The caller may have finished on another CPU.
-                    if let Some([call]) = thread.reply.as_deref_mut() {
-                        call.deadline = clock::ticks();
+                    if let Some(call) = &mut thread.reply {
+                        call.lock_mut().deadline = clock::ticks();
                     }
                 });
             });

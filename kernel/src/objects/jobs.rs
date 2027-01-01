@@ -455,9 +455,9 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
                 Object::Thread(thread) => {
                     let [record] = thread.as_ref();
                     if let Some(call) = &record.reply {
-                        let [state] = call.as_ref();
-                        ipc.records += size_of_val(call.as_ref());
-                        ipc.payload += state.payload.capacity();
+                        let (records, payload) = call.usage();
+                        ipc.records += records;
+                        ipc.payload += payload;
                     }
                     let holds_stack = !matches!(record.state, ThreadLife::Stopped(_));
                     assert_eq!(

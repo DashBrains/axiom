@@ -97,6 +97,10 @@ and the closed marks. Call routing and waiter and watcher publication
 still use `OBJECTS`. The release driver drains a detached ring without the
 pair guard and restores the empty backing if an end survives. Keeping one
 end keeps both rings and the pair control charged to their original job.
+The pair owns a lazy ID table per end and protects the charged active
+call record. The thread keeps the allocation for cleanup and retains
+the caller's end. Retiring an end detaches its ID table under the pair
+and returns the table's charge after freeing it.
 
 An address-space arena entry owns a charged control. Each user-memory
 helper may borrow or retain it during one round under `OBJECTS`. The
@@ -189,7 +193,8 @@ index can name both ends of one pair, and one end or set more than once. A
 mark in the pair or set, owned by `OBJECTS`, says that this hold has its
 lock already. The first record that meets it takes the lock, the third walk
 clears the mark and releases it once. No record of the locks is kept
-elsewhere. All owners change before any of them is visible to a local round,
+elsewhere. While wait sets still use `OBJECTS`, the second walk closes
+their entries under that owner, with all affected pair tickets still held. All owners change before any of them is visible to a local round,
 so the rights disappear at one moment. Waiting for a pair or set is bounded
 by one local hold, and no local holder waits for `OBJECTS` or a second pair.
 

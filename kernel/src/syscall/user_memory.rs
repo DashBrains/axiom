@@ -421,6 +421,13 @@ impl UserMemory {
         control.lock()
     }
 
+    pub(super) fn copy_space(&self) -> CopySpace<'_> {
+        CopySpace {
+            memory: self,
+            state: self.state(),
+        }
+    }
+
     pub(super) fn load_word(
         &self,
         arena: &ObjectArena,
@@ -452,6 +459,22 @@ pub(super) struct PagesPresent<'a> {
     _round: &'a UserMemory,
 }
 
+/// Holds a round's space before the caller takes a second owner.
+pub(super) struct CopySpace<'a> {
+    memory: &'a UserMemory,
+    state: LockGuard<'a, SpaceState>,
+}
+
+impl CopySpace<'_> {
+    fn for_memory(&self, memory: &UserMemory) -> &SpaceState {
+        assert!(
+            core::ptr::eq(self.memory, memory),
+            "copy uses the wrong round's space"
+        );
+        &self.state
+    }
+}
+
 /// A buffer that passed the checks of this round.
 pub(super) struct CheckedBuffer<'a, D: Direction> {
     memory: &'a UserMemory,
@@ -464,13 +487,24 @@ impl<D: Direction> CheckedBuffer<'_, D> {
     pub(super) const fn len(&self) -> usize {
         self.length
     }
+
+    fn in_space<R>(&self, scope: Option<&CopySpace<'_>>, work: impl FnOnce(&SpaceState) -> R) -> R {
+        match scope {
+            Some(scope) => work(scope.for_memory(self.memory)),
+            None => work(&self.memory.state()),
+        }
+    }
 }
 
 impl CheckedBuffer<'_, Read> {
     /// Reads one part of the checked buffer.
-    pub(super) fn read_part(
+    pub(super) fn read_part(&self, _present: &PagesPresent<'_>, part: (usize, &mut [u8])) {
+        self.read_part_in(None, part);
+    }
+
+    pub(super) fn read_part_in(
         &self,
-        _present: &PagesPresent<'_>,
+        space: Option<&CopySpace<'_>>,
         (offset, output): (usize, &mut [u8]),
     ) {
         assert!(
@@ -478,12 +512,11 @@ impl CheckedBuffer<'_, Read> {
             "validated syscall input part is out of range"
         );
         if !output.is_empty()
-            && memory::read_user_walk(
-                &self.memory.state().user_walk(),
-                self.pointer + offset as u64,
-                output,
-            )
-            .is_none()
+            && self
+                .in_space(space, |space| {
+                    memory::read_user_walk(&space.user_walk(), self.pointer + offset as u64, output)
+                })
+                .is_none()
         {
             page_left();
         }
@@ -524,17 +557,28 @@ impl CheckedBuffer<'_, Write> {
 
     /// Writes one part of the checked buffer.
     pub(super) fn write_part(&self, _present: &PagesPresent<'_>, (offset, source): (usize, &[u8])) {
+        self.write_part_in(None, (offset, source));
+    }
+
+    pub(super) fn write_part_in(
+        &self,
+        space: Option<&CopySpace<'_>>,
+        (offset, source): (usize, &[u8]),
+    ) {
         assert!(
             offset <= self.length && source.len() <= self.length - offset,
             "validated syscall output part is out of range"
         );
         if !source.is_empty()
-            && memory::write_user_walk(
-                &self.memory.state().user_walk(),
-                self.pointer + offset as u64,
-                source,
-            )
-            .is_none()
+            && self
+                .in_space(space, |space| {
+                    memory::write_user_walk(
+                        &space.user_walk(),
+                        self.pointer + offset as u64,
+                        source,
+                    )
+                })
+                .is_none()
         {
             page_left();
         }

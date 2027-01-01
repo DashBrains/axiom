@@ -1142,8 +1142,12 @@ and `handles` QEMU cases check these rules.
   - When the reaper takes ownership of an ended process it marks that process's
     fault ports and queues them for reaping. Then the devices that the process
     drives are stopped, one in each step (D11). Then one hold withdraws the rights of all new channel ends,
-    closes the wait sets of the process, and wakes nobody. The initial passes
-    visit at most 256 slots or 1,024 records for distinct objects in the table. The later scans
+    closes the wait sets of the process, and wakes nobody. The first walk
+    takes each native pair once and subtracts each end's counts. The second
+    closes the wait sets under `OBJECTS`. The third releases the pairs in
+    index order. A mark in the stable pair control records its held ticket,
+    and the frozen table keeps every pair alive. Each walk visits at most 256
+    slots or 1,024 records for distinct objects. The later scans
     visit at most 256 slots each. Then the sets give up their
     entries, at most 64 in each step. Then each step tells those who watch one end and
     closes its handle. If the handle had `READ`, the same step empties the queue, and no
@@ -2144,11 +2148,14 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   matching entry at reply arrival, restores the caller's ID for delivery,
   and discards late, second, and unknown replies. The `msg-call` case
   exercises these rules.
-  - A call records the exact handle used to commit its request. The hold
-    that removes that handle marks its calls before unlocking. A duplicate
-    or a new generation in the same slot has its own identity. Replies
-    check the call's mark. A reply that already arrived stays deliverable.
-    When a caller ends, call cleanup precedes teardown of the table.
+  - The pair lock protects each end's ID table and the active records
+    reached through it. A call records the exact handle used to commit
+    its request. The hold that removes that handle marks its calls under
+    the pair lock. A duplicate or a new generation in the same slot has
+    its own identity. Replies check the call's mark. A reply that already
+    arrived stays deliverable. A copy involving an active reply takes
+    the space lock before the pair lock. A caller that ends cleans up
+    its call before teardown of the handle table.
 
 ## Programs and user spawn
 

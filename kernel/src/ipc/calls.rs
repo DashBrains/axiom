@@ -3,14 +3,18 @@
 use abi::channel::{FOREVER, MESSAGE_HANDLES};
 use abi::{AxiomError, Handle, Rights};
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::{Deref, DerefMut};
 use object_arena::ObjectId;
 
-use super::{Transfer, count_endpoints, endpoint, endpoint_mut};
+use super::pair::{Control, Pair, Side};
+use super::{Endpoint, Messages, Transfer, count_endpoints, endpoint_mut};
 use crate::objects::jobs::{IpcCharge, IpcRecord};
 use crate::objects::{HandleRef, HandleState, ObjectArena, ProcessLocal};
 use crate::process;
 use crate::scheduler::{self, ThreadSet, clock};
+use crate::synchronization::LockGuard;
 
 /// Allocates one value and keeps a thin pointer to it.
 pub(crate) fn allocate_one<T>(value: T) -> Result<Box<[T; 1]>, AxiomError> {
@@ -133,7 +137,7 @@ impl Reply {
 /// reference keeps the cycle counts valid if its handle is closed or moved.
 pub(crate) struct Call {
     pub handle: Handle,
-    /// Set under OBJECTS when the exact handle leaves the caller's table.
+    /// Set under the pair when the exact handle leaves the caller's table.
     pub revoked: bool,
     pub end: ObjectId,
     pub peer: ObjectId,
@@ -154,10 +158,6 @@ impl Call {
         self.deadline != FOREVER && now >= self.deadline
     }
 
-    pub(crate) fn peer_open(&self, arena: &ObjectArena) -> bool {
-        endpoint(arena, self.peer).is_some_and(super::Endpoint::is_open)
-    }
-
     pub(crate) fn references(&self) -> impl Iterator<Item = HandleRef> {
         let handles = match &self.phase {
             Phase::Arrived(reply) => reply.handles(),
@@ -168,43 +168,167 @@ impl Call {
     }
 }
 
+/// A thread keeps the allocation for cleanup. The pair protects its live state.
+#[repr(transparent)]
+pub(crate) struct Active(IpcRecord<Backing>);
+
+pub(crate) struct Backing {
+    control: Control,
+    side: Side,
+    pub call: Call,
+}
+
+impl Backing {
+    pub(crate) fn allocate(
+        endpoint: &Endpoint,
+        call: Call,
+        charge: IpcCharge,
+    ) -> Result<IpcRecord<Self>, AxiomError> {
+        let Endpoint {
+            messages: Messages::Native(end),
+            ..
+        } = endpoint
+        else {
+            panic!("validated call endpoint disappeared");
+        };
+        IpcRecord::allocate(
+            Self {
+                control: Arc::clone(&end.control),
+                side: end.side,
+                call,
+            },
+            charge,
+        )
+    }
+}
+
+pub(crate) struct Guard<'a, Record> {
+    pair: LockGuard<'a, Pair>,
+    side: Side,
+    record: Record,
+}
+
+impl<Record: Deref<Target = Call>> Guard<'_, Record> {
+    pub(crate) fn peer_open(&self) -> bool {
+        self.pair.end(self.side.other()).is_open()
+    }
+}
+
+impl<Record: Deref<Target = Call>> Deref for Guard<'_, Record> {
+    type Target = Call;
+
+    fn deref(&self) -> &Call {
+        &self.record
+    }
+}
+
+impl<Record: DerefMut<Target = Call>> DerefMut for Guard<'_, Record> {
+    fn deref_mut(&mut self) -> &mut Call {
+        &mut self.record
+    }
+}
+
+impl Guard<'_, &mut Call> {
+    pub(crate) fn receive(&mut self, id: u16, phase: Phase) {
+        let Some([ids]) = self.pair.end_mut(self.side).calls.as_deref_mut() else {
+            panic!("classified reply lost its call table");
+        };
+        ids.remove(id);
+        self.record.phase = phase;
+    }
+}
+
+impl Active {
+    fn lock(&self) -> Guard<'_, &Call> {
+        let [record] = self.0.as_ref();
+        Guard {
+            pair: record.control.lock(),
+            side: record.side,
+            record: &record.call,
+        }
+    }
+
+    pub(crate) fn lock_mut(&mut self) -> Guard<'_, &mut Call> {
+        let [record] = self.0.as_mut();
+        Guard {
+            pair: record.control.lock(),
+            side: record.side,
+            record: &mut record.call,
+        }
+    }
+
+    #[cfg(feature = "job-recount")]
+    pub(crate) fn usage(&self) -> (usize, usize) {
+        let call = self.lock();
+        (size_of::<Backing>(), call.payload.capacity())
+    }
+}
+
+pub(crate) fn publish(
+    arena: &mut ObjectArena,
+    thread: ObjectId,
+    (mut record, entries): (IpcRecord<Backing>, Option<IpcRecord<Entries>>),
+) -> u16 {
+    let id = {
+        let [stored] = record.as_mut();
+        let mut pair = stored.control.lock();
+        let ids = &mut pair.end_mut(stored.side).calls;
+        if let Some(entries) = entries {
+            assert!(ids.is_none(), "endpoint already has call IDs");
+            *ids = Some(entries);
+        }
+        let Some(ids) = ids else {
+            panic!("validated call IDs disappeared");
+        };
+        let [ids] = ids.as_mut();
+        stored.call.id = ids.register(thread);
+        stored.call.id
+    };
+    let Ok(thread) = process::thread_mut(arena, thread) else {
+        panic!("committing call lost its thread");
+    };
+    assert!(thread.reply.is_none(), "thread already owns a reply");
+    thread.reply = Some(Active(record));
+    id
+}
+
 /// Revokes the binding of every call on the removed handle while OBJECTS
 /// still protects the caller's table and the calls of its threads.
 pub(crate) fn revoke(arena: &mut ObjectArena, local: &ProcessLocal, handle: Handle) {
     for &thread in local.threads.iter().flatten() {
         if let Ok(thread) = process::thread_mut(arena, thread)
-            && let Some([call]) = thread.reply.as_deref_mut()
-            && call.handle == handle
+            && let Some(active) = &mut thread.reply
         {
-            call.revoked = true;
+            let mut call = active.lock_mut();
+            if call.handle == handle {
+                call.revoked = true;
+            }
         }
     }
 }
 
-pub(crate) fn get(arena: &ObjectArena, thread: ObjectId) -> &Call {
+pub(crate) fn get(arena: &ObjectArena, thread: ObjectId) -> Guard<'_, &Call> {
     let Some(call) = arena
         .get(thread)
         .ok()
         .and_then(|object| object.as_thread().ok())
-        .and_then(|thread| thread.reply.as_deref())
-        .map(|[call]| call)
+        .and_then(|thread| thread.reply.as_ref())
     else {
         panic!("thread lost its committed call");
     };
-    call
+    call.lock()
 }
 
-pub(crate) fn get_mut(arena: &mut ObjectArena, thread: ObjectId) -> &mut Call {
+pub(crate) fn get_mut(arena: &mut ObjectArena, thread: ObjectId) -> Guard<'_, &mut Call> {
     let Some(call) = arena
         .get_mut(thread)
         .ok()
         .and_then(|object| object.as_thread_mut().ok())
-        .and_then(|thread| thread.reply.as_deref_mut())
-        .map(|[call]| call)
+        .and_then(|thread| thread.reply.as_mut())
     else {
         panic!("thread lost its committed call");
     };
-    call
+    call.lock_mut()
 }
 
 /// Takes the call from its thread, whether it has a reply or not. A reply that
@@ -215,17 +339,17 @@ pub(crate) fn take(
     arena: &mut ObjectArena,
     thread_id: ObjectId,
     state: &mut HandleState,
-) -> Option<IpcRecord<Call>> {
+) -> Option<IpcRecord<Backing>> {
     let slots = state.local.reply_slots(thread_id).take()?;
     let thread = arena.get_mut(thread_id).ok()?.as_thread_mut().ok()?;
-    let mut owner = thread.reply.take()?;
-    let [call] = owner.as_mut();
+    let Active(record) = thread.reply.take()?;
+    let [stored] = record.as_ref();
+    let call = &stored.call;
 
     match &call.phase {
         Phase::Waiting => {
-            if let Some(entries) =
-                endpoint_mut(arena, call.end).and_then(super::Endpoint::calls_mut)
-            {
+            if let Some(entries) = &mut stored.control.lock().end_mut(stored.side).calls {
+                let [entries] = entries.as_mut();
                 entries.abandon(call.id, thread_id);
             }
         }
@@ -235,7 +359,7 @@ pub(crate) fn take(
     for token in slots.into_iter().flatten() {
         state.handles.cancel_reserved(token);
     }
-    Some(owner)
+    Some(record)
 }
 
 /// The endpoints in a reply that is delivered are in the table of the caller now.
@@ -250,8 +374,11 @@ pub(crate) fn leave_reply(arena: &mut ObjectArena, end: ObjectId, reply: &Reply)
 
 /// The endpoint `end` of the call does not hold the endpoints in the reply any more.
 fn leave_end(arena: &mut ObjectArena, end: ObjectId, reply: &Reply) {
-    if let Some(end) = endpoint_mut(arena, end) {
-        end.remove_holds(count_endpoints(reply.handles()));
+    let count = count_endpoints(reply.handles());
+    if count != 0
+        && let Some(end) = endpoint_mut(arena, end)
+    {
+        end.remove_holds(count);
     }
 }
 
