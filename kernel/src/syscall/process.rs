@@ -25,7 +25,7 @@ use super::messages::{
     resolve_transfer_sources, retain_copies, wake_moves,
 };
 use super::user_memory::{Read, Record, Round, Stop, UserBuffer, Write, complete, copy_in};
-use super::{check_granted_rights, user_handle, with_own_handles};
+use super::{check_granted_rights, user_handle, with_handle_effect, with_own_handles};
 use crate::objects::wait::{self, CallError, Event, NEVER};
 use crate::objects::{ObjectArena, ProcessHandles, ProcessState, arena_error};
 use crate::process::loader::{self, LoadError};
@@ -125,23 +125,20 @@ pub(super) fn spawn(
             source: GrantSource::Process(caller),
             grants,
         },
-        |arena, _| {
-            let handles = &process::process_ref(arena, caller)?.handles;
+        |_, handles| {
             handles.get(file, program)?;
             handles.check_room(1)
         },
-        |arena, _| {
-            process::with_handles_taken(arena, caller, |arena, handles| {
-                slot = Some(handles.reserve_one(arena)?);
-                Ok(())
-            })
+        |arena, handles| {
+            slot = Some(handles.reserve_one(arena)?);
+            Ok(())
         },
     );
     drop(image);
 
     let cancel = |slot| {
         crate::objects::with_objects(|arena, _| {
-            process::with_handles_taken::<_, AxiomError>(arena, caller, |_, handles| {
+            process::with_handles::<_, AxiomError>(arena, caller, |_, handles| {
                 handles.cancel_reserved(slot);
                 Ok(())
             })
@@ -271,11 +268,14 @@ pub(super) fn create_empty(caller: ObjectId, request: u64, result: u64) -> Resul
 
 pub(super) fn end(caller: ObjectId, target: u64) -> Result<u64, CallError> {
     let handle = user_handle(target)?;
-    let id = with_own_handles(caller, |arena, handles| {
-        let id = handles.get(handle, Access::new(ObjectKind::Process, Rights::ADMIN))?;
-        process::end(arena, id, ProcessState::Killed);
-        Ok(id)
-    })?;
+    let id = with_handle_effect(
+        caller,
+        |_, handles| handles.get(handle, Access::new(ObjectKind::Process, Rights::ADMIN)),
+        |arena, id| {
+            process::end(arena, id, ProcessState::Killed);
+            Ok(id)
+        },
+    )?;
     if id == caller {
         return Err(CallError::Ended);
     }
@@ -336,16 +336,19 @@ fn install_round(
                 return Err(AxiomError::NotFound.into());
             }
         }
-        // A created target cannot be the caller, whose table is in the round.
+        if target == caller {
+            return Err(AxiomError::Busy.into());
+        }
+        let control = alloc::sync::Arc::clone(&child.control);
+        let mut child = control.lock();
+        child.admit()?;
         let needs_growth = child.handles.free_slots() < requests.len();
         if needs_growth {
             child.handles.check_room(requests.len())?;
         }
         let present = round.memory.ready()?;
         if needs_growth {
-            process::with_handles_taken(round.arena, target, |arena, handles| {
-                handles.ensure(arena, requests.len())
-            })?;
+            child.handles.ensure(round.arena, requests.len())?;
         }
         let carried = transfers.carried(requests.len());
         retain_copies(round.arena, requests, carried)?;
@@ -355,14 +358,6 @@ fn install_round(
             requests,
             (&transfers, effects),
         );
-        let Ok(child) = round
-            .arena
-            .get_mut(target)
-            .map_err(arena_error)
-            .and_then(|object| object.as_process_mut())
-        else {
-            panic!("the install target disappeared during its object hold");
-        };
         let Ok(installed) = insert_received::<MESSAGE_HANDLES>(&mut child.handles, carried) else {
             panic!("the install target lost its checked handle slots");
         };

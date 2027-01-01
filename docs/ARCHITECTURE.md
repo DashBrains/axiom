@@ -147,8 +147,9 @@ gets no thread. [Invariants I4, I7, S4, and U9](invariants.md) have the present 
 
 The threads of a process share its address space and handle table. The
 table grows on the kernel heap in slabs of 256, up to a temporary cap of
-1,024 slots per process and per kernel table. The table's job owns the
-backing until teardown. All programs together have
+1,024 slots per process and per kernel table. Each process lock owns its table
+and admission mark. The root job pays for the stable control and the slabs.
+Every table round still enters under `OBJECTS`. All programs together have
 2,048 objects. A program
 creates a thread, starts it with an entry address, a stack, a thread pointer, and two
 arguments, and waits for its end. The program supplies the stack, and its runtime does that
@@ -345,19 +346,22 @@ and `handle_info`. The creator chooses limits up to 8,192 bytes and eight
 handles. Each end has four queue slots and one handle with the right to
 receive. A transfer can move the reader. Copies can grant a subset of the
 source rights without granting the receiving right.
-The kernel allocates payload memory on send and records the direct sender's
-process label. The new receive returns immediately if its queue is empty.
+The kernel allocates nonempty payloads on send, charges the destination
+channel's job, and records the direct sender's process label. The new
+receive returns immediately if its queue is empty.
 Reader loss detaches that end's unread messages with their queue backing.
-The detached queue retains its charge while the closer releases its handles,
-including any child queue. An empty queue stays with the endpoint until
-its last reference goes.
+The closer frees the payload buffers and then releases the queued
+handles, including any child queue. Each queue keeps its backing charge
+until that backing is freed. An empty queue stays with the endpoint
+until its last reference goes.
 The other end can still
 receive while a writer remains. `handle_info` reports kind, rights, and, for a
 channel, limits and reader loss.
 
 ABI 1.6 adds `channel_call`. The caller's endpoint tracks up to 16
-outstanding or abandoned request IDs. The calling thread owns its reserved
-reply buffer and handle slots. A fitting reply goes directly to that
+outstanding or abandoned request IDs. The endpoint's job pays for its
+table. The calling thread owns and pays for its reserved reply buffer and
+handle slots. A fitting reply goes directly to that
 reservation and can arrive while the ordinary queue is full. A failure
 after the request is queued returns `OutcomeUnknown`.
 
@@ -602,7 +606,7 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   crate imports under `kernel/src/arch/` behind narrow interfaces.
   [Development rule 8](DEVELOPMENT.md#non-negotiable-rules) covers this boundary.
   The check permits the crate-root target conditions that select the
-  common modules and their test lint, and the emergency panic
+  common modules, their allocator feature and test lint, and the emergency panic
   writer for each target. The ARM64 memory work removes the module gates.
 - Keep reusable components in their owning areas even when the kernel links
   them. `system/filesystem/` owns `vfs`, `fat32`, and `ext4`. The ext4

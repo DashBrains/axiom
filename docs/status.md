@@ -82,6 +82,177 @@ Known limitations:
 
 Page-table preflight and bounded release remain unstarted.
 
+## M44 object locks, step 2b. Process tables and admission
+
+Complete. The process lock guards the stable handle table and admission
+mark under `OBJECTS`. The root charge includes the shared control and its
+reference counts. Close, end and fault unbind release the caller's
+guard before a possible re-entry. This change adds no dependency.
+
+With `AXIOM_NET_PORT=50331 CARGO_INCREMENTAL=0`, `/bin/bash tools/test-serial.sh`
+passed `msg msg-negative msg-call ipc smp smp-ipc smp-holds smp-lock stop
+threads delegate-end delegate-spawn tickets-stop waitset limits jobs-root
+linux-stop linux-applets exceptions delegate-negative` with default debug
+info. The same cases passed with `--release`. Each profile ran 48 boots.
+`/bin/bash tools/ci.sh checks` passed. Two deliberate faults failed at
+the expected lock-order and admission checks.
+
+In a matched one-vCPU QEMU TCG trace, the 32-byte echo rose from 19,979
+to 20,054 guest instructions (0.38%). Each build held `OBJECTS` 13 times.
+The move of live membership and call cleanup is unstarted.
+
+After the join with the accounting of messages, devices and wait sets, the
+reaper frees a table slab under one process guard, and a new check compares
+the charge of a process control with the heap. `jobs-root`, `delegate-end`
+and `stop` passed in debug with debug info.
+
+## M45 step 7. Wait-set and device pin accounting
+
+Complete. Wait sets now charge their full prepaid entry and timer array
+capacity alongside their boxed record at creation, and refund both only
+after deallocation returns the backing to the heap. Device pins charge
+their pinned bytes to the root ledger's pinned counter when retained,
+keep that charge through detached resets and stuck devices, and refund
+it when `release_pin` removes the pin after a confirmed reset and fence.
+Admission limits, fixed caps, error order, and public interfaces are
+unchanged. No new dependencies were added.
+
+- `kernel/wait-set/` exposes the sizes of its two arrays. `kernel/src/objects/wait_set.rs`
+  stages and commits the record and each array, as the heap rounds it,
+  before handle installation, keeps the charge across every step of a
+  closed set, and validates the closed queue during recounts.
+- `kernel/job-accounting/` adds `Usage::pinned`. `kernel/src/objects/device.rs`,
+  `kernel/src/devices/pins.rs`, and `kernel/src/devices/registry.rs` store
+  a pinned-byte charge token on each `Pin` record inside the boot-allocated
+  PCI registry entry, refund it in the object hold that removes the pin
+  after a confirmed reset and fence, and walk pins and detached stopping
+  or withdrawal work during recounts.
+- `kernel/src/objects/jobs.rs` adds pinned reservations and extends the
+  debug recount to live and closed wait sets, device pins, and detached
+  device work. `kernel/src/tests/jobs_root.rs`, `kernel/src/tests/devices/stop.rs`,
+  `kernel/src/tests/devices/reset.rs`, `kernel/src/tests/waitset/mod.rs`,
+  and `tools/test-serial.sh` cover prepaid wait sets, duplicate and
+  overlapping pins, stuck pins retaining memory objects, and recount
+  checks across wait-set and device cases.
+- `docs/adr/0067-root-job-accounting.md` and `docs/invariants.md` (J1 to
+  J4, W2, D14) record the updated accounting rules.
+
+With `AXIOM_NET_PORT=50471 CARGO_INCREMENTAL=0` and default debug info:
+
+- `cargo test -p job-accounting -p wait-set` passed 8 and 23 host tests.
+- `/bin/bash tools/ci.sh checks` passed.
+- `/bin/bash tools/test-serial.sh --shard 1/3`, `--shard 2/3`, and
+  `--shard 3/3` passed all 105 debug cases across 169 boots with default
+  CPU and timeout settings. The screen-only framebuffer boot printed the
+  missing serial-log warning and passed its screen checks.
+- `/bin/bash tools/test-serial.sh --release waitset udev-blk udev-reset udev-set udev-stop udev-negative jobs-root limits smp-holds stop`
+  passed 10 cases across 12 boots.
+- After the charge of small timer arrays was corrected, `jobs-root` and
+  `waitset` passed again in debug.
+- Deliberate mutations for a lost pin charge (`udev-stop`), a doubled
+  wait-set charge (`jobs-root`), and an early wait-set refund before
+  heap drop (`jobs-root`) all failed their guest checks.
+
+On one QEMU 11.1.2 TCG vCPU with `-icount shift=0,sleep=off` in release:
+
+- Wait set with 16 entries (create and close, 64 samples): syscall
+  median changed from 12,931 (create 5,906, close 7,025) to 12,938
+  (create 5,904, close 7,034) virtual ticks; direct kernel median
+  changed from 3,505 (create 1,386, close 2,119) to 3,512 (create 1,384,
+  close 2,128) virtual ticks.
+- Device pin and unpin of 16 pages (16 samples): `device_pin` median
+  changed from 7,366 to 7,417 virtual ticks and `release_pin` median
+  changed from 309 to 334 virtual ticks (sum 7,675 to 7,751 virtual
+  ticks).
+
+Known limitations: all charges still target the single root job with no
+quota enforcement; fixed wait-set entry caps (2,048 per process, 8,192
+total) and device pin caps (32 pins, 4,096 pages per device) remain
+active until enforcement and cap removal. Next steps in the job quota
+sequence remain unstarted on this branch.
+
+## M44 object locks, step 2a. Lock instances and call revocation
+
+Complete. The debug checker identifies each held lock by its instance
+and counts owners by class. Under `OBJECTS`, it permits same-class
+owners, rejects recursion and rank inversions, and supports release out
+of order. No production lock uses the new classes yet.
+
+Native calls carry a revocation bit set when their exact handle is
+removed under `OBJECTS`. Reply admission uses that bit. The test uses
+both reply orders and reuses a moved reader's handle slot before reply.
+The change adds no dependency.
+
+With port 50331, the command
+`/bin/bash tools/test-serial.sh msg msg-negative msg-call ipc smp smp-ipc smp-holds smp-lock stop delegate-end tickets-stop waitset limits jobs-root linux-stop`
+passed all 15 cases and 34 boots with debug info enabled. The same
+cases passed with `--release`.
+`/bin/bash tools/test-serial.sh delegate-spawn linux-applets exceptions`
+passed 12 additional debug boots. `/bin/bash tools/ci.sh checks` exited 0.
+The matched one-vCPU echo dropped from 20,822 to 20,723 guest
+instructions, with 17 `OBJECTS` acquisitions in each build. Both
+deliberate faults failed their intended checks.
+
+A follow-up adds refused orders between the new classes, two locks of
+each class, an owner lock that outlives `OBJECTS`, and two threads with a
+call on one moved handle. The full debug and
+release suites of CI run them.
+
+- `kernel/src/synchronization/` has the checker and the lock classes.
+- `kernel/src/ipc/calls.rs`, `kernel/src/objects/` and `kernel/src/syscall/`
+  set and read the mark of a revoked call.
+- `kernel/src/tests/{smp_lock,msg_call}.rs` and `tools/test-serial.sh` have
+  the tests. `docs/invariants.md` has the rules (A6, X).
+
+The process table step is unstarted.
+
+## M45 step 6. Native IPC accounting
+
+Complete. The destination channel pays for a queued native payload.
+The caller's endpoint pays for its call ID table. The calling thread
+pays for the reply buffer and call record. The root job supplies all
+three charges today. One atomic update admits the call's IPC backing before
+publication. Each allocation returns its charge after it is freed.
+The existing 1 MiB payload limit remains in force.
+
+- `kernel/src/ipc/` and `kernel/src/syscall/{messages,message_call}.rs`
+  keep the charge with the queue payload, call table, or reply.
+  `kernel/src/objects/` accounts for native IPC and recounts its actual
+  backing at controlled checkpoints, including before detached payloads
+  are freed.
+- `kernel/Cargo.toml`, `kernel/src/tests/` and `tools/test-serial.sh`
+  exercise call refusal, receive refusal, late replies and prepaid
+  messages. ADR 0072 and the architecture, design and invariant docs
+  record the accounting arrangement. There are no new dependencies.
+
+On QEMU 11.1.2 with one TCG vCPU, `-icount shift=0,sleep=off` and
+4,096 timed 32-byte calls, the median rose from 20,336 to 20,402 virtual
+ticks, an increase of 0.32%. A prepaid inline prototype measured 20,156
+ticks and a 4 KiB queue credit prototype measured 20,418 ticks. The atomic
+implementation keeps the existing heap allocation and cap checks.
+
+With `AXIOM_NET_PORT=50461 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`:
+
+- `/bin/bash tools/ci.sh checks` passed.
+- `/bin/bash tools/test-serial.sh` passed 105 cases across 169
+  boots with default QEMU settings.
+- `/bin/bash tools/test-serial.sh --release msg msg-negative msg-call jobs-root smp-ipc smp-holds limits stop delegate-end waitset`
+  passed 10 cases across 11 boots.
+- The early-refund, double-charge and missed-refund mutations each
+  failed the independent IPC recount.
+
+With `CARGO_PROFILE_DEV_DEBUG` unset,
+`/bin/bash tools/test-serial.sh msg msg-negative msg-call jobs-root smp-ipc smp-holds limits stop delegate-end waitset delegate-spawn linux-applets exceptions`
+passed 13 cases across 23 boots. `git diff --check` passed.
+
+A finished call now frees its reply buffer before it releases other objects.
+With that change `jobs-root`, `msg-call` and `msg` passed again in debug with
+debug info.
+
+The recount uses controlled checkpoints for detached work. Job hierarchy
+and quota enforcement remain unstarted in native IPC. Device and wait-set
+accounting is unstarted in this worktree.
+
 ## Fix: a slow disk flush no longer ends the volume
 
 Complete. The kernel's disk driver gave each request 1 second. After a

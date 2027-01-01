@@ -68,6 +68,10 @@ pub(super) fn run() {
         ),
         ("open bindings can be cleared at either level", unbind),
         (
+            "passing or unbinding one's own report ends the caller",
+            unbind_or_pass_self,
+        ),
+        (
             "handle rights and the legacy version are checked",
             authority,
         ),
@@ -866,6 +870,35 @@ fn unbind() {
     assert_eq!(bind(&mut p, 0, raw(first)), Ok(0));
     assert_eq!(bind(&mut p, 0, 0), Ok(0));
     assert_eq!(bind(&mut p, 0, raw(second)), Ok(0));
+}
+
+fn unbind_or_pass_self() {
+    for pass in [false, true] {
+        let (mut p, _) = current(&[]);
+        let receiver = port(&mut p);
+        assert_eq!(bind(&mut p, 0, raw(receiver)), Ok(0));
+        let thread = p.create_thread().expect("faulting thread");
+        let args = p.start_args(thread, &start_of(Program::Load, [FREE, 0]));
+        p.call(syscall::THREAD_START, args)
+            .expect("start faulting thread");
+        stopped(p.slot_behind(thread));
+        if pass {
+            let (report, _) = receive(&mut p, receiver).expect("own report");
+            p.write(
+                PATH_A,
+                &FaultAnswer {
+                    ticket: report.ticket,
+                    action: PASS,
+                    ..FaultAnswer::default()
+                }
+                .encode(),
+            );
+            p.post(syscall::FAULT_ANSWER, [raw(receiver), PATH_A, 0, 0, 0]);
+        } else {
+            p.post(syscall::FAULT_BIND, [0; 5]);
+        }
+        assert!(matches!(p.end(), UserReturn::Fault(_)));
+    }
 }
 
 fn authority() {

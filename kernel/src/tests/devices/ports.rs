@@ -175,7 +175,7 @@ fn range_limit(c: &mut Checks, place: Place, other: Place) {
     open(&mut p, device, u64::from(BAR)).expect("open the first I/O BAR");
     let driver = crate::process::object_id(p.process()).expect("the driver");
     let assigned = crate::objects::with_objects(|arena, _| {
-        crate::process::with_handles_taken(arena, driver, |_, handles| {
+        crate::process::with_handles(arena, driver, |_, handles| {
             handles.get(
                 device,
                 handle_table::Access::new(abi::ObjectKind::Device, Rights::WRITE),

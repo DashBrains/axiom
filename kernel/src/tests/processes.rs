@@ -118,7 +118,7 @@ pub(super) fn link(first: Handle, second: Handle) -> Link {
             kernel.close(end).expect("its handle");
             let (_, _, process) = kernel.resolve(process).expect("a process");
             // The reference and the rights go with the handle.
-            let given = process::with_handles_taken(arena, process, |_, handles| {
+            let given = process::with_handles(arena, process, |_, handles| {
                 handles.insert(Access::new(kind, rights), object)
             });
             (given.expect("a free slot"), object)
@@ -138,7 +138,7 @@ pub(super) fn copy_writer(link: &Link, holder: Handle) -> Handle {
         let (_, _, process) = kernel.resolve(holder).expect("a process");
         arena.retain(link.end).expect("a reference");
         ipc::add_copy(arena, link.end, access.rights);
-        process::with_handles_taken(arena, process, |_, handles| {
+        process::with_handles(arena, process, |_, handles| {
             handles.insert(access, link.end)
         })
         .expect("a free slot")

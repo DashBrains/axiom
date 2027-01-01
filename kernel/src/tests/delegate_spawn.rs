@@ -98,9 +98,13 @@ pub(crate) fn after_call(number: u64, args: [u64; 6]) {
         let target = Handle::from_raw(u32::try_from(target).expect("child handle"));
         objects::with_objects(|arena, _| {
             let parent = process::process_ref(arena, caller).expect("creator");
-            let (_, _, target) = parent.handles.resolve(target).expect("child");
+            let (_, _, target) = parent
+                .lock_handles()
+                .handles
+                .resolve(target)
+                .expect("child");
             let child = process::process_mut(arena, target).expect("child record");
-            child.handles.refuse_growth(true);
+            child.lock_handles().handles.refuse_growth(true);
         });
     }
     match (number, observe) {
@@ -134,7 +138,8 @@ fn check_creator(caller: ObjectId, mapped_bytes: u64, expected: CallerHandles) {
             .expect("creator")
             .as_process()
             .expect("process");
-        let handles = creator.handles.iter().map(|(access, _)| access.kind);
+        let owner = creator.control.lock();
+        let handles = owner.handles.iter().map(|(access, _)| access.kind);
         match expected {
             CallerHandles::Started => {
                 let mut processes = 0;
@@ -171,7 +176,11 @@ fn check_stack_first(caller: ObjectId, args: [u64; 6]) {
             .expect("creator")
             .as_process()
             .expect("process");
-        let (_, _, space) = creator.handles.resolve(handle).expect("space handle");
+        let (_, _, space) = creator
+            .lock_handles()
+            .handles
+            .resolve(handle)
+            .expect("space handle");
         if Some(space) == creator.address_space {
             return None;
         }
@@ -220,10 +229,18 @@ fn check_space_closed(caller: ObjectId, args: [u64; 6]) {
             .expect("creator")
             .as_process()
             .expect("process");
-        let (_, _, target) = creator.handles.resolve(handle).expect("child handle");
+        let (_, _, target) = creator
+            .lock_handles()
+            .handles
+            .resolve(handle)
+            .expect("child handle");
         let space = process::address_space_id(arena, target).expect("child space id");
         assert!(
-            creator.handles.iter().all(|(_, object)| object != space),
+            creator
+                .lock_handles()
+                .handles
+                .iter()
+                .all(|(_, object)| object != space),
             "child space handle at thread creation"
         );
     });
@@ -560,7 +577,7 @@ impl Probe {
 fn take_reader(peer: &Proxy, reader: Handle) -> Handle {
     let peer = process::object_id(peer.process()).expect("peer id");
     objects::with_objects(|arena, kernel| {
-        process::with_handles_taken(arena, peer, |_, handles| {
+        process::with_handles(arena, peer, |_, handles| {
             let (kind, rights, id) = handles.resolve(reader)?;
             handles.close(reader)?;
             kernel.insert(Access::new(kind, rights), id)
@@ -621,6 +638,7 @@ fn inspect_child(creator: ObjectId, args: [u64; 6], expected_handles: usize) {
             .as_process()
             .expect("process");
         let thread = caller
+            .lock_handles()
             .handles
             .get(thread, Access::new(ObjectKind::Thread, Rights::ADMIN))
             .expect("thread id");
@@ -701,7 +719,7 @@ fn inspect_record(child: ObjectId, address: UserAddress, count: usize) -> usize 
             .expect("child")
             .as_process()
             .expect("process");
-        assert_eq!(process.handles.iter().count(), count);
+        assert_eq!(process.lock_handles().handles.iter().count(), count);
         assert_eq!(record.handles().len(), count);
         for (index, handle) in (0..).zip(record.handles()) {
             let (role, argument, kind, rights) = match index {
@@ -717,6 +735,7 @@ fn inspect_record(child: ObjectId, address: UserAddress, count: usize) -> usize 
             };
             assert_eq!((handle.role, handle.argument), (role, argument));
             let (actual_kind, actual_rights, _) = process
+                .lock_handles()
                 .handles
                 .resolve(handle.as_handle().expect("child handle"))
                 .expect("in the child table");

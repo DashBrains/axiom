@@ -1,8 +1,12 @@
 //! Charges follow the backing of a process or kernel handle table.
 
+use alloc::alloc::{AllocError, Allocator, AllocatorClone, Global, Layout};
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Deref;
+use core::ptr::NonNull;
+use core::sync::atomic::AtomicUsize;
 
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use handle_table::{Access, HandleTable, SLAB_SLOTS};
@@ -14,6 +18,65 @@ use super::{
     with_objects,
 };
 use crate::ipc::calls::allocate_one;
+use crate::memory::heap;
+use crate::synchronization::{Lock, LockName};
+
+pub(crate) type HandleControl = Arc<Lock<HandleState>, ControlAllocator>;
+
+pub(crate) struct HandleState {
+    pub(crate) handles: ProcessHandles,
+    pub(crate) ended: bool,
+}
+
+// The pinned Arc layout. The allocator verifies that the reservation covers the whole request.
+#[repr(C)]
+struct ControlBacking {
+    counts: [AtomicUsize; 2],
+    value: Lock<HandleState>,
+}
+
+pub(super) const CONTROL_BYTES: usize = size_of::<ControlBacking>();
+
+#[derive(Clone, Copy)]
+pub(crate) struct ControlAllocator;
+
+// SAFETY: clones use the same global heap and the same layout check.
+unsafe impl AllocatorClone for ControlAllocator {}
+
+// SAFETY: allocation and deallocation use the same Global allocator and layout.
+unsafe impl Allocator for ControlAllocator {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        assert_eq!(
+            layout,
+            Layout::new::<ControlBacking>(),
+            "process control charge"
+        );
+        heap::provision(layout.size(), || Global.allocate(layout))
+    }
+
+    unsafe fn deallocate(&self, pointer: NonNull<u8>, layout: Layout) {
+        // SAFETY: the caller returns a block obtained from Global with this layout.
+        unsafe { Global.deallocate(pointer, layout) };
+    }
+}
+
+impl HandleState {
+    pub(crate) fn allocate() -> Result<HandleControl, AxiomError> {
+        let state = Self {
+            handles: ProcessHandles::empty(),
+            ended: false,
+        };
+        Arc::try_new_in(Lock::new(LockName::Process, state), ControlAllocator)
+            .map_err(|_| AxiomError::OutOfMemory)
+    }
+
+    pub(crate) fn admit(&self) -> Result<(), AxiomError> {
+        if self.ended || crate::scheduler::is_marked() {
+            return Err(AxiomError::NotFound);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Withdrawal {
@@ -66,7 +129,7 @@ impl Backing {
 
     fn allocate() -> Result<Box<[Self; 1]>, AxiomError> {
         let mut table = HandleTable::empty();
-        crate::memory::heap::provision(table.growth_bytes()?.0, || table.grow())?;
+        heap::provision(table.growth_bytes()?.0, || table.grow())?;
         allocate_one(Self {
             table,
             charge: None,
@@ -196,7 +259,7 @@ impl ProcessHandles {
         let staged = arena.stage(bytes + size, || {
             let mut withdrawals = Vec::new();
             if index {
-                crate::memory::heap::provision(size, || withdrawals.try_reserve_exact(TABLE_LIMIT))
+                heap::provision(size, || withdrawals.try_reserve_exact(TABLE_LIMIT))
                     .map_err(|_| AxiomError::OutOfMemory)?;
                 for (access, object) in backing.table.iter() {
                     if tracked(access) {
@@ -212,7 +275,7 @@ impl ProcessHandles {
                     true
                 });
             }
-            crate::memory::heap::provision(bytes, || backing.table.grow())?;
+            heap::provision(bytes, || backing.table.grow())?;
             Ok::<_, AxiomError>(withdrawals)
         })?;
         let charged = staged.commit(arena);

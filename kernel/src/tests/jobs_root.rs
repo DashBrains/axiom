@@ -18,7 +18,9 @@ use crate::arch::testing::programs::Program;
 use crate::ipc::{self, DetachedQueue, Limits, NativeMessage, Payload, Transfer};
 use crate::memory;
 use crate::objects::address_space::{self, NewMapping, Target, Unpublished};
-use crate::objects::jobs::{PrivateBacking, assert_recount};
+use crate::objects::jobs::{
+    Charged, IpcCharge, IpcPayer, IpcUsage, PrivateBacking, assert_recount,
+};
 use crate::objects::{Object, close_kernel_handle, drop_reference, with_objects};
 use crate::process::{self, usermode::UserContext};
 
@@ -27,13 +29,39 @@ static WATCH_QUEUES: AtomicBool = AtomicBool::new(false);
 static MAX_QUEUE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static WATCH_NATIVE_CHAIN: AtomicUsize = AtomicUsize::new(0);
 static OLDER_REFERENCE: AtomicU32 = AtomicU32::new(0);
+static WATCH_WAIT_SET: AtomicBool = AtomicBool::new(false);
+static DETACHED_WAIT_SET_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Checks that a detached wait set stays charged until `set.free()` drops it.
+pub(crate) fn before_wait_set_free(
+    set: &crate::objects::jobs::Record<crate::objects::wait_set::WaitSet>,
+) {
+    if WATCH_WAIT_SET.load(Ordering::Relaxed) {
+        let [record] = set.as_ref();
+        let detached_wait_set_bytes = record.backing_bytes();
+        assert_recount(PrivateBacking {
+            detached_wait_set_bytes,
+            ..PrivateBacking::default()
+        });
+        DETACHED_WAIT_SET_BYTES.store(detached_wait_set_bytes, Ordering::Relaxed);
+    }
+}
 
 /// Counts the actual queue allocations at the fixture's release checkpoints.
+pub(crate) fn before_queue_link(queue: &DetachedQueue, pending: Option<&DetachedQueue>) {
+    if WATCH_QUEUES.load(Ordering::Relaxed) {
+        assert_recount(PrivateBacking {
+            detached_queues: [Some(queue), pending],
+            ..PrivateBacking::default()
+        });
+    }
+}
+
 pub(crate) fn before_queue_release(queue: &DetachedQueue) {
     if WATCH_QUEUES.load(Ordering::Relaxed) {
-        let detached_queue_bytes = queue.chain_backing_bytes();
+        let (detached_queue_bytes, _) = queue.chain_backing();
         assert_recount(PrivateBacking {
-            detached_queue_bytes,
+            detached_queues: [Some(queue), None],
             ..PrivateBacking::default()
         });
         MAX_QUEUE_BYTES.fetch_max(detached_queue_bytes, Ordering::Relaxed);
@@ -75,6 +103,8 @@ pub(super) fn run() {
     let mut checks = Checks::new("jobs-root");
 
     detached_queues(&mut checks, baseline);
+    charge_outlives_backing(&mut checks);
+    process_control(&mut checks);
     detached_native_queues(&mut checks, baseline);
     let mut process = UserContext::new().expect("process with a thread");
     let thread = process::thread_handle(process.handle()).expect("thread handle");
@@ -121,7 +151,7 @@ pub(super) fn run() {
     })
     .expect("unpublished process");
     let draft_bytes =
-        size_of::<crate::objects::Process>() + address_space::ROOT_BYTES + draft.handle_backing();
+        crate::objects::PROCESS_BYTES + address_space::ROOT_BYTES + draft.handle_backing();
     let reserved = assert_recount(PrivateBacking {
         processes: 1,
         handle_backing: draft.handle_backing(),
@@ -170,6 +200,7 @@ pub(super) fn run() {
     failed_growth_leaves_nothing_behind(&mut checks, baseline);
     unmap_whole_at_quota(&mut checks, baseline);
     root_and_range_cross_old_limit(&mut checks, baseline);
+    quota_waitset_prepaid(&mut checks, baseline);
     checks.finish();
 }
 
@@ -236,18 +267,39 @@ fn detached_queues(checks: &mut Checks, baseline: Totals) {
         );
 }
 
-fn message(payload: usize, transfer: Option<Transfer>) -> NativeMessage {
+fn message(payload: Payload, transfer: Option<Transfer>) -> NativeMessage {
     let mut transfers = [Transfer::default(); MESSAGE_HANDLES];
     if let Some(transfer) = transfer {
         let [first, ..] = &mut transfers;
         *first = transfer;
     }
     NativeMessage {
-        payload: Payload::allocate(payload).expect("message payload"),
+        payload,
         transfers,
         count: usize::from(transfer.is_some()),
         sender_label: 0,
     }
+}
+
+/// The owner of a message buffer relies on this order.
+fn charge_outlives_backing(checks: &mut Checks) {
+    struct Backing<'a>(&'a AtomicUsize);
+
+    impl Drop for Backing<'_> {
+        fn drop(&mut self) {
+            self.0.store(ipc::payload_bytes(), Ordering::Relaxed);
+        }
+    }
+
+    let seen = AtomicUsize::new(0);
+    let [charge] = IpcCharge::reserve([(IpcPayer, IpcUsage::payload(64))]).expect("a charge");
+    drop(Charged {
+        value: Backing(&seen),
+        charge,
+    });
+    checks
+        .check("a message is charged until its memory is freed")
+        .equals((seen.into_inner(), ipc::payload_bytes()), (64, 0));
 }
 
 fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
@@ -263,6 +315,9 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
                 ipc::open_pair(arena, handles, limits).expect("child channel");
             let (_, _, parent) = handles.resolve(reader).expect("parent identity");
             let (_, rights, child_id) = handles.resolve(child).expect("child identity");
+            let payer = IpcPayer::of(arena, parent);
+            let [payload, nested_payload] =
+                [(); 2].map(|()| Payload::allocate(payer, 32).expect("message payload"));
             arena
                 .retain(parent)
                 .expect("a writer reference keeps the parent alive");
@@ -289,7 +344,7 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
             child
                 .native_queue_mut()
                 .expect("child queue")
-                .push_back(message(0, Some(marker(nested))));
+                .push_back(message(nested_payload, Some(marker(nested))));
             let child_transfer = Transfer {
                 id: child_id,
                 kind: ObjectKind::Channel,
@@ -299,12 +354,12 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
             parent_end.add_holds(1);
             let queue = parent_end.native_queue_mut().expect("parent queue");
             for _ in 1..QUEUE_MESSAGES {
-                queue.push_back(message(0, None));
+                queue.push_back(message(Payload::EMPTY, None));
                 assert!(queue.pop_front().is_some());
             }
-            queue.push_back(message(0, Some(marker(older))));
-            queue.push_back(message(0, Some(child_transfer)));
-            queue.push_back(message(32, None));
+            queue.push_back(message(Payload::EMPTY, Some(marker(older))));
+            queue.push_back(message(Payload::EMPTY, Some(child_transfer)));
+            queue.push_back(message(payload, None));
             let bytes = parent_end.backing_bytes();
             assert_eq!(
                 ipc::endpoint(arena, child_id)
@@ -324,7 +379,7 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
         installed.committed,
         baseline
             .committed
-            .checked_add(Usage::memory(4 * queue_bytes))
+            .checked_add(Usage::memory(4 * queue_bytes + 2 * 32))
             .expect("queue charges"),
     );
     assert_ne!(
@@ -437,7 +492,7 @@ fn shared_pages(checks: &mut Checks, baseline: Totals) {
 
     with_objects(|arena, kernel| {
         kernel.close(handle).expect("move the original handle");
-        process::with_handles_taken(arena, creator_id, |_, handles| {
+        process::with_handles(arena, creator_id, |_, handles| {
             handles.insert(Access::new(ObjectKind::MemoryRegion, rights), object)
         })
         .expect("install the original handle in the creator");
@@ -470,6 +525,23 @@ fn shared_pages(checks: &mut Checks, baseline: Totals) {
         .equals(assert_recount(PrivateBacking::default()), baseline);
 }
 
+/// A process pays for its control next to its record.
+fn process_control(checks: &mut Checks) {
+    use crate::objects::{HandleState, PROCESS_BYTES, Process};
+
+    let heap = || memory::stats().expect("memory stats").heap_used;
+    let before = heap();
+    let control = HandleState::allocate().expect("a process control");
+    let held = heap() - before;
+    drop(control);
+    checks
+        .check("a process is charged what the heap gives its control")
+        .equals(
+            (size_of::<Process>() + held, heap()),
+            (PROCESS_BYTES, before),
+        );
+}
+
 fn canceled_creation(checks: &mut Checks, baseline: Totals) {
     let mut draft = memory::Pages::promise(65).expect("promise two clearing groups");
     assert!(!draft.supply().expect("first clearing group"));
@@ -484,6 +556,187 @@ fn canceled_creation(checks: &mut Checks, baseline: Totals) {
     checks
         .check("canceling a partially supplied object returns its frames and reservation")
         .equals(assert_recount(PrivateBacking::default()), baseline);
+}
+
+fn quota_waitset_prepaid(checks: &mut Checks, baseline: Totals) {
+    use crate::objects::{close_process_handle, wait_set};
+    use abi::conditions::Conditions;
+
+    const CAPACITY: u16 = 132;
+    let process = UserContext::new().expect("wait-set owner");
+    let owner = process::object_id(process.handle()).expect("owner id");
+    let (near, far) = with_objects(|arena, _| {
+        process::with_handles(arena, owner, |arena, handles| {
+            ipc::open_pair(arena, handles, None)
+        })
+    })
+    .expect("watched channel pair");
+    let watched_id = with_objects(|arena, _| {
+        process::with_handles(arena, owner, |_, handles| {
+            let (_, _, id) = handles.resolve(near)?;
+            Ok::<_, abi::AxiomError>(id)
+        })
+    })
+    .expect("channel object id");
+
+    // The first set may grow the handle table. The second one allocates only itself.
+    for is_measured in [false, true] {
+        let usage = || {
+            let heap = memory::stats().expect("memory stats").heap_used;
+            let charged = assert_recount(PrivateBacking::default()).committed.memory;
+            (heap, charged)
+        };
+        let (heap, charged) = usage();
+        let set = with_objects(|arena, _| {
+            process::with_handles(arena, owner, |arena, handles| {
+                wait_set::create(arena, handles, (owner, 1))
+            })
+        })
+        .expect("create a wait set with one entry");
+        let (heap_now, charged_now) = usage();
+        if is_measured {
+            assert_eq!(
+                charged_now - charged,
+                heap_now - heap,
+                "a wait set with one entry charges what the heap gives it"
+            );
+        }
+
+        let released = with_objects(|arena, _| close_process_handle(arena, owner, set))
+            .expect("close the small set");
+        let Some(crate::objects::Ending::WaitSet(id)) = released.finish() else {
+            panic!("the last handle of a wait set closes it");
+        };
+        wait_set::finish_closed(id).expect("finish closing the small set");
+        if is_measured {
+            assert_eq!(usage(), (heap, charged), "the small set returns its memory");
+        }
+    }
+
+    let before = assert_recount(PrivateBacking::default());
+    let heap_before = memory::stats().expect("memory stats").heap_used;
+    let set_handle = with_objects(|arena, _| {
+        process::with_handles(arena, owner, |arena, handles| {
+            wait_set::create(arena, handles, (owner, CAPACITY))
+        })
+    })
+    .expect("create wait set");
+    let set_id = with_objects(|arena, _| {
+        process::with_handles(arena, owner, |_, handles| {
+            let (_, _, id) = handles.resolve(set_handle)?;
+            Ok::<_, abi::AxiomError>(id)
+        })
+    })
+    .expect("wait-set object id");
+
+    let heap_created = memory::stats().expect("memory stats").heap_used;
+    let expected_bytes = heap_created - heap_before;
+    let created = assert_recount(PrivateBacking::default());
+    assert_eq!(
+        created.committed.memory - before.committed.memory,
+        expected_bytes,
+        "wait set charges its record and full prepaid entry and timer capacity"
+    );
+    assert_eq!(created.committed.pinned, before.committed.pinned);
+    assert_eq!(created.reserved, before.reserved);
+
+    // Fill all 132 slots (4 object watches + 128 timers) and edit one: zero extra charge.
+    with_objects(|arena, _| {
+        let watch = ::wait_set::Watch {
+            handle: near,
+            object: watched_id,
+            key: 1,
+            conditions: Some(Conditions::READABLE),
+            is_once: false,
+            is_polled: false,
+        };
+        for _ in 0..4 {
+            wait_set::add(arena, set_id, (watch, false)).expect("add watch");
+        }
+        let mut last_timer = 0;
+        for key in 0..128u64 {
+            last_timer = ::wait_set::add_timer(
+                &mut wait_set::Sets(arena),
+                set_id,
+                ::wait_set::Timer {
+                    key,
+                    due: u64::MAX,
+                    period: 0,
+                },
+            )
+            .expect("add timer");
+        }
+        assert!(wait_set::remove(arena, (set_id, last_timer)));
+        ::wait_set::add_timer(
+            &mut wait_set::Sets(arena),
+            set_id,
+            ::wait_set::Timer {
+                key: 999,
+                due: u64::MAX,
+                period: 0,
+            },
+        )
+        .expect("re-add timer");
+    });
+    assert_eq!(
+        assert_recount(PrivateBacking::default()),
+        created,
+        "adding and removing wait-set entries adds no charge"
+    );
+
+    // Close the last handle: the set stays charged on CLOSED across all take-apart steps.
+    let released = with_objects(|arena, _| close_process_handle(arena, owner, set_handle))
+        .expect("close wait set");
+    assert!(matches!(
+        released.finish(),
+        Some(crate::objects::Ending::WaitSet(id)) if id == set_id
+    ));
+    assert_eq!(
+        assert_recount(PrivateBacking::default()),
+        created,
+        "closed wait set stays charged after its handle is gone"
+    );
+
+    for _ in 0..2 {
+        let stepped = with_objects(|arena, _| wait_set::step(arena));
+        assert!(
+            matches!(stepped, Some(None)),
+            "132 entries need three 64-entry steps"
+        );
+        assert_eq!(
+            assert_recount(PrivateBacking::default()),
+            created,
+            "partially emptied closed set keeps its full charge"
+        );
+    }
+
+    DETACHED_WAIT_SET_BYTES.store(0, Ordering::Relaxed);
+    WATCH_WAIT_SET.store(true, Ordering::Relaxed);
+    wait_set::finish_closed(set_id).expect("finish closing set");
+    WATCH_WAIT_SET.store(false, Ordering::Relaxed);
+    let after_free = assert_recount(PrivateBacking::default());
+    let heap_after = memory::stats().expect("memory stats").heap_used;
+
+    let close_pair = |handle| {
+        with_objects(|arena, _| close_process_handle(arena, owner, handle))
+            .expect("close channel end")
+            .finish();
+    };
+    close_pair(near);
+    close_pair(far);
+    drop(process);
+
+    checks
+        .check("wait-set capacity is prepaid and refunded only after heap deallocation")
+        .equals(
+            (
+                DETACHED_WAIT_SET_BYTES.load(Ordering::Relaxed),
+                after_free,
+                heap_after,
+                assert_recount(PrivateBacking::default()),
+            ),
+            (expected_bytes, before, heap_before, baseline),
+        );
 }
 
 fn shared_ancestor(checks: &mut Checks) {

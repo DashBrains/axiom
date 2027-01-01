@@ -76,6 +76,10 @@ pub(super) fn run() {
         ("nor does a process that never ran", never_ran),
         ("nor does a reader of the console", console_reader),
         ("nor do the closes", closes),
+        (
+            "nor does a process that closes its last handle to itself",
+            closes_itself,
+        ),
         ("nor does a process that keeps itself", keeps_itself),
         ("nor do two that keep each other", keep_each_other),
         (
@@ -565,6 +569,17 @@ fn keeps_itself(c: &mut Checks) {
     c.check("a process with the only handle to itself goes when it ends")
         .equals(all_go(&[own]), true);
     finish_reaper();
+}
+
+fn closes_itself(c: &mut Checks) {
+    let (mut p, _) = current(&[]);
+    let id = id(&p);
+    let own = hold(&p, &p);
+    drop_kernel_handle(p.process());
+    p.post(syscall::CLOSE, [raw(own), 0, 0, 0, 0]);
+    core::mem::forget(p);
+    c.check("closing the last handle to the caller ends it")
+        .equals(all_go(&[id]), true);
 }
 
 fn keep_each_other(c: &mut Checks) {
@@ -1101,7 +1116,7 @@ const LAST_PAGE: u64 = FREE + LARGE - PAGE;
 fn give_space(caller: &Proxy, target: Space) -> Handle {
     let caller = id(caller);
     with_objects(|arena, _| {
-        process::with_handles_taken(arena, caller, |arena, handles| -> Result<_, AxiomError> {
+        process::with_handles(arena, caller, |arena, handles| -> Result<_, AxiomError> {
             let handle = handles.insert(
                 Access::new(ObjectKind::AddressSpace, SPACE_RIGHTS),
                 target.id,
@@ -1665,6 +1680,7 @@ fn explicit_ends(c: &mut Checks) {
     }
 
     let (mut p, _) = current(&[]);
+    let owner = id(&p);
     let slot = p.slot();
     let own = process::grant_in(
         p.process(),
@@ -1674,6 +1690,11 @@ fn explicit_ends(c: &mut Checks) {
     .expect("a handle to itself");
     p.post(syscall::PROCESS_END, [raw(own), 0, 0, 0, 0]);
     assert!(turns_until(|| has_stopped(slot)), "the thread stops");
+    let admitted = with_objects(|arena, _| {
+        process::with_admitted_handles(arena, owner, |_, handles| Ok(handles.free_slots()))
+    });
+    c.check("the ended process refuses table effects from an unmarked thread")
+        .equals(admitted, Err(AxiomError::NotFound));
     c.check("a process that ends itself executes no next instruction")
         .equals((p.is_done(), p.end()), (false, UserReturn::Ended));
 }
@@ -1848,7 +1869,7 @@ fn wide_process(c: &mut Checks) {
         process::EmptyProcess::with_limits(REQUEST, USER_LIMITS).expect("wide process");
     let parent_id = id(&parent);
     let created = with_objects(|arena, _| {
-        process::with_handles_taken(arena, parent_id, |arena, handles| {
+        process::with_handles(arena, parent_id, |arena, handles| {
             process::EmptyProcess::ensure_room(arena, handles)?;
             Ok::<_, AxiomError>(process.publish((arena, handles), None))
         })
@@ -1860,7 +1881,7 @@ fn wide_process(c: &mut Checks) {
     let console = objects::boot_handles().expect("boot handles").console;
     let console = with_objects(|arena, kernel| {
         let console = kernel.resolve(console)?.2;
-        process::with_handles_taken(arena, child, |arena, handles| {
+        process::with_handles(arena, child, |arena, handles| {
             let handle =
                 handles.insert(Access::new(ObjectKind::Console, Rights::WRITE), console)?;
             arena.retain(console).expect("console reference");

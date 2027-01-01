@@ -14,6 +14,7 @@ use super::ipc::{endpoints, insert_received};
 use super::user_memory::{Read, Round, UserBuffer, Write, complete, complete_before};
 use super::{user_handle, with_own_handles};
 use crate::ipc::{self, DetachedQueue, Limits, NativeMessage, Payload, Transfer, calls};
+use crate::objects::jobs::IpcPayer;
 use crate::objects::wait::{CallError, NEVER};
 use crate::objects::{
     self, HandleRef, Object, ObjectArena, ProcessHandles, arena_error, conditions::changed,
@@ -224,7 +225,7 @@ fn send_round(
                 let call = calls::get(round.arena, thread);
                 if call.expired_at(calls::arrival_ticks())
                     || !call.peer_open(round.arena)
-                    || !call_handle_live(round, call, caller)
+                    || call.revoked
                     || payload.len() > call.payload.as_slice().len()
                     || carried.len() > call.capacity
                 {
@@ -250,7 +251,8 @@ fn send_round(
     let present = round.memory.ready()?;
     let label = round.identity.label;
     let mut ordinary = if reply.is_none() {
-        Some(Payload::allocate(payload.len())?)
+        let payer = IpcPayer::of(round.arena, route.peer);
+        Some(Payload::allocate(payer, payload.len())?)
     } else {
         None
     };
@@ -335,23 +337,6 @@ fn send_round(
 enum ReplyRoute {
     Deliver { id: u16, thread: ObjectId },
     Discard { id: u16, thread: Option<ObjectId> },
-}
-
-fn call_handle_live(round: &Round<'_>, call: &calls::Call, sender: ObjectId) -> bool {
-    let handles = if call.caller == sender {
-        &*round.handles
-    } else {
-        let Ok(process) = round
-            .arena
-            .get(call.caller)
-            .map_err(arena_error)
-            .and_then(Object::as_process)
-        else {
-            return false;
-        };
-        &process.handles
-    };
-    call.handle_live(handles)
 }
 
 fn drop_entry(arena: &mut ObjectArena, end: ObjectId, id: u16) {

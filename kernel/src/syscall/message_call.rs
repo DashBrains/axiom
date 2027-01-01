@@ -5,7 +5,6 @@ use abi::channel::{
 };
 use abi::clock::tick_of_deadline;
 use abi::{AxiomError, Handle, ObjectKind, Rights};
-use alloc::boxed::Box;
 use handle_table::Access;
 use object_arena::ObjectId;
 
@@ -20,9 +19,10 @@ use crate::ipc::{
     self, Interest, NativeMessage, Payload,
     calls::{self, Call, Entries, Phase},
 };
+use crate::objects::jobs::{IpcCharge, IpcPayer, IpcRecord, IpcUsage};
 use crate::objects::wait::{CallError, Event};
 use crate::objects::{self, arena_error, drop_reference};
-use crate::process::with_handles_taken;
+use crate::process::with_handles;
 use crate::scheduler::Block;
 
 const ACCESS: Access = Access::new(ObjectKind::Channel, Rights::READ.union(Rights::WRITE));
@@ -61,13 +61,14 @@ fn start(
 
     let input = Input {
         handle,
+        caller,
         deadline,
         request,
         requests,
         reply: &reply,
     };
     let thread = complete_before(caller, deadline, |round| {
-        request_round(round, caller, (&input, effects))
+        request_round(round, (&input, effects))
     })?;
     Ok((thread, reply))
 }
@@ -193,6 +194,7 @@ fn buffers(shape: CallRequest, limits: ipc::Limits) -> Result<(Inputs, Outputs),
 
 struct Input<'a> {
     handle: Handle,
+    caller: ObjectId,
     deadline: u64,
     request: UserBuffer<Read>,
     requests: &'a [Request],
@@ -202,9 +204,9 @@ struct Input<'a> {
 #[inline(never)]
 fn request_round(
     round: &mut Round<'_>,
-    caller: ObjectId,
     (input, effects): (&Input<'_>, &mut SendEffects),
 ) -> Result<ObjectId, Stop> {
+    let caller = input.caller;
     let (end, _) = native_end(round.arena, round.handles, (input.handle, ACCESS))?;
     let request = round.memory.check(round.arena, &input.request)?;
     let reply = input.reply;
@@ -237,22 +239,39 @@ fn request_round(
     // `OutOfMemory` comes before `TimedOut`. A passed deadline ends the call below,
     // after the allocations.
     let present = round.memory.ready_past_deadline()?;
-    if needs_growth {
-        round.handles.ensure(round.arena, reply.capacity)?;
-    }
+    let thread = round.identity.thread;
+    let channel = IpcPayer::of(round.arena, end);
+    let destination = IpcPayer::of(round.arena, route.peer);
+    let caller_job = IpcPayer::of(round.arena, thread);
+    let table = if needs_entries {
+        IpcUsage::record::<Entries>()
+    } else {
+        IpcUsage::default()
+    };
+    let mut reply_usage = Payload::usage(reply.bytes.len())?;
+    reply_usage.records = size_of::<Call>();
+    let [entry_charge, request_charge, reply_charge] = IpcCharge::reserve([
+        (channel, table),
+        (destination, Payload::usage(request.len())?),
+        (caller_job, reply_usage),
+    ])?;
 
     let new_entries = if needs_entries {
-        Some(Entries::allocate()?)
+        Some(Entries::allocate(entry_charge)?)
     } else {
         None
     };
     let label = round.identity.label;
-    let mut payload = Payload::allocate(request.len())?;
+    let mut payload = Payload::allocate_reserved(request.len(), request_charge)?;
     request.read_part(&present, (0, payload.as_mut_slice()));
     let Some((prefix, _)) = payload.as_mut_slice().split_first_chunk_mut::<2>() else {
         panic!("validated call request lacks its ID");
     };
-    let mut owner = reserve_reply(caller, input, (route, *prefix))?;
+    let mut owner = allocate_reply(input, (route, *prefix), reply_charge)?;
+    if needs_growth {
+        round.handles.ensure(round.arena, reply.capacity)?;
+    }
+
     let [call] = owner.as_mut();
     round.arena.retain(end).map_err(arena_error)?;
     if let Err(error) = retain_copies(round.arena, input.requests, carried) {
@@ -284,7 +303,6 @@ fn request_round(
     let Some(entries) = here.calls_mut() else {
         panic!("validated call table disappeared");
     };
-    let thread = round.identity.thread;
     call.id = entries.register(thread);
     *prefix = call.id.to_le_bytes();
 
@@ -321,24 +339,28 @@ fn request_round(
 }
 
 #[inline(never)]
-fn reserve_reply(
-    caller: ObjectId,
+fn allocate_reply(
     input: &Input<'_>,
     (route, original): (Route, [u8; 2]),
-) -> Result<Box<[Call; 1]>, AxiomError> {
-    calls::allocate_one(Call {
-        caller,
-        handle: input.handle,
-        end: route.sender,
-        peer: route.peer,
-        deadline: input.deadline,
-        id: 0,
-        original,
-        payload: Payload::allocate(input.reply.bytes.len())?,
-        slots: [None; MESSAGE_HANDLES],
-        capacity: input.reply.capacity,
-        phase: Phase::Waiting,
-    })
+    charge: IpcCharge,
+) -> Result<IpcRecord<Call>, AxiomError> {
+    let payload = Payload::allocate_buffer(input.reply.bytes.len(), &charge)?;
+    IpcRecord::allocate(
+        Call {
+            handle: input.handle,
+            revoked: false,
+            end: route.sender,
+            peer: route.peer,
+            deadline: input.deadline,
+            id: 0,
+            original,
+            payload,
+            slots: [None; MESSAGE_HANDLES],
+            capacity: input.reply.capacity,
+            phase: Phase::Waiting,
+        },
+        charge,
+    )
 }
 
 /// Waits for the reply and delivers it, in one hold if its pages are there. From
@@ -352,7 +374,7 @@ fn reply_round(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Res
         Phase::Waiting => {}
         Phase::Delivered => panic!("delivered call waited for a reply"),
     }
-    if !call.handle_live(round.handles) || !call.peer_open(round.arena) || call.expired() {
+    if call.revoked || !call.peer_open(round.arena) || call.expired() {
         return Err(AxiomError::OutcomeUnknown.into());
     }
 
@@ -424,7 +446,7 @@ fn deliver(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Result<
 #[inline(never)]
 fn finish(caller: ObjectId, thread: ObjectId) {
     let taken = objects::with_objects(|arena, _| {
-        with_handles_taken(arena, caller, |arena, handles| {
+        with_handles(arena, caller, |arena, handles| {
             Ok::<_, AxiomError>(calls::take(arena, thread, handles))
         })
     });
@@ -433,8 +455,17 @@ fn finish(caller: ObjectId, thread: ObjectId) {
     };
     #[cfg(feature = "test-smp-holds")]
     crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Release);
-    let [call] = owner.as_ref();
-    for reference in call.references() {
+    let mut references = [None; 1 + MESSAGE_HANDLES];
+    {
+        let [call] = owner.as_ref();
+        for (place, reference) in references.iter_mut().zip(call.references()) {
+            *place = Some(reference);
+        }
+    }
+    // A release can take long. The reply buffer and its charge do not wait for it.
+    drop(owner);
+
+    for reference in references.into_iter().flatten() {
         objects::release_handle(reference);
     }
 }

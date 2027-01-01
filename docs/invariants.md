@@ -227,14 +227,18 @@ cited below.
   call does (U8). So does the end of a process whose return the CPU has refused.
   Both record and print the fault with interrupts enabled, and mask them before
   stopping or returning. The fault diagnostic goes to the console ring.
-- **A6 — Lock order.** A CPU takes a lock only if its rank is higher than the ranks of
-  all locks that it holds, so it holds at most one of each rank
-  ([ADR 0062](adr/0062-several-cpus.md#lock-order)).
+- **A6 — Lock order.** A CPU takes locks in increasing rank order.
+  Under `OBJECTS` it may take distinct process, space, pair or set locks
+  of the same class in any order. It may also release those instances in
+  any order. It releases all but one instance of each class before it
+  releases `OBJECTS` ([ADR 0062](adr/0062-several-cpus.md#lock-order)).
 
   | Rank | Lock |
   | --- | --- |
   | 1 | `RUNNING` of the boot services, because `services::reap` polls the service under it |
   | 2 | `OBJECTS`, the kernel lock: the object arena, the kernel handle table, and the root job ledger |
+  | 2.1 | Process. The locked table and admission mark have separate, charged backing. |
+  | 2.2–2.4 | Reserved for space, pair and set, in that order. |
   | 3 | `PCI`: the device registry and configuration space |
   | 4 | `NET`: the network driver |
   | 5 | `MEMORY` |
@@ -248,10 +252,11 @@ cited below.
     without a rank does not compile. `clippy.toml` refuses the lock types of `spin` in the
     rest of the kernel, and CI denies the warning. If the kernel turns on another lock type
     of `spin`, add it there.
-  - In a debug build a checker keeps the locks that this CPU holds. A lock out of order is
-    a panic that names both. A CPU that asks again for a lock that it holds gets this panic
-    too, and not an endless wait. A release build holds none of it. The panic path takes no
-    lock (A5), so it never reaches the checker. Checked by the `smp-lock` case.
+  - The debug checker records each instance's holder and counts the held
+    locks of each class on that CPU. An inverted acquisition or an attempt
+    to take an instance twice panics and names both locks. The panic path
+    takes no lock (A5). The `smp-lock` case holds 1,024 instances and checks
+    release out of order, recursion, and rank violations.
   - A round of a system call (U7) holds `OBJECTS` and takes `MEMORY`, the input lock, or `NET`
     for one step at a time. It prints nothing (C7). A change of a mapping holds `OBJECTS` for
     its record and takes `MEMORY` for its page tables (G4). Wakes and marks are set under
@@ -690,11 +695,13 @@ cited below.
   `OutOfMemory`. Installed slots keep their addresses and generations.
   Insertions into installed backing and closing handles allocate nothing.
   The reaper returns slabs before the process settles. See [ADR 0068](adr/0068-growing-handle-tables.md).
-- **H6 — Task context only.** The table has no lock of its own and is part of
-  `OBJECTS`, which is taken only in thread context: by system calls, by exceptions of
-  programs (U8), and by the kernel thread. Interrupt handlers, exceptions in the
-  kernel, and panic paths never take it. `objects` copies the
-  statistics out before printing.
+- **H6 — Task context only.** The kernel table belongs to `OBJECTS`. A process
+  table belongs to its process lock, acquired below `OBJECTS`. An end sets the
+  admission mark while holding both. A caller checks the process and scheduler
+  marks under the table guard. Close drops the guard before final release.
+  Live membership, input claims, handle-change wakes and call cleanup with
+  reply reservations use `OBJECTS`. Interrupt handlers, kernel exceptions and
+  panic paths take neither lock. `objects` copies statistics before printing.
 - **H7 — Liveness, but no revocation.** Objects are reference-counted (the
   O-series): closing a handle drops one reference, and the last one destroys
   the object. Closing or narrowing away the only reader of a new endpoint
@@ -1225,8 +1232,9 @@ and `handles` QEMU cases check these rules.
 
 - **J1. The root ledger observes ownership.** Every live arena slot and each
   boxed process, thread, and wait-set record contributes its layout size
-  once. The kernel pays for free and retired arena slots and for the installed
-  heap backing of the root registry. The ledger also
+  once. A process also contributes the control with its lock, table header
+  and reference counts. The kernel pays for free and retired arena slots and
+  for the installed heap backing of the root registry. The ledger also
   counts the
   kernel stack, scheduler slot, saved context, and fault record of each
   thread while it owns them. Each memory object contributes its supplied
@@ -1236,8 +1244,12 @@ and `handles` QEMU cases check these rules.
   registers and virtual reservations contribute no data frames. The ledger
   counts handle slabs, their directory and the withdrawal index. It counts
   each channel's fixed queue backing through detachment and deallocation.
-  Queued payloads and reply buffers use the allowance in X2. Wait-set entries
-  and pin backing are outside the root ledger.
+  The root IPC counter adds the rounded capacity of each native payload
+  and reply buffer and the layouts of lazy ID tables and call records.
+  Each wait set contributes its record and full prepaid slot and timer
+  backing. Each device pin contributes its pinned bytes to the pinned
+  counter. Its table sits in the boot-allocated registry and adds no heap
+  charge.
 - **J2. The charge follows the resource.** Draft processes, staged roots
   with their initial table frames, kernel stacks, and
   memory objects with their frame promises stay reserved under `OBJECTS`
@@ -1253,18 +1265,25 @@ and `handles` QEMU cases check these rules.
   unclaimed. A handle that retains a terminal object retains the charge for
   its slot and boxed record. Handle backing belongs to the table's job
   and its charge ends when each allocation is returned to the heap.
+  A wait set reserves its record and full prepaid slot and timer capacity at
+  creation and keeps that charge while closed and draining in steps, until
+  deallocation returns the backing to the heap. A device pin reserves and
+  commits its pinned bytes at pin time, keeps that charge across stop, handle
+  close, driver exit, and failed resets, and returns it when the pin is
+  removed after a confirmed reset and its fence.
   `Backing` under `MEMORY` counts installed heap extents once as physical
   backing of the root, outside the object arena's logical job totals.
   `recount_frames` walks their mappings and checks the allocator's extent.
   The same lock serializes preparation, rollback and publication.
 - **J3. Counting leaves admission unchanged.** The existing capacity and
   error checks still decide each call. The `jobs-root`, `limits`, `stop`,
-  `mem-objects`, `mem-negative`, `delegate-spawn`, and `udev-stop` tests
-  compare the ledger against live records and arena reservations at
-  controlled points.
+  `mem-objects`, `mem-negative`, `delegate-spawn`, `waitset`, `udev-reset`,
+  and `udev-stop` tests compare the ledger against live records, closed wait
+  sets, device pins, and arena reservations at controlled points.
 - **J4. Memory charges stay with the backing.** Handles, mappings and pins
   retain the creation job's memory object. They never duplicate its payload
-  charge. A mapping change reserves the cost of each new table frame and
+  charge. Each pin charges its pinned bytes separately to the pinned counter,
+  including when the same pages are pinned more than once. A mapping change reserves the cost of each new table frame and
   the full replacement range-record allocation before acquiring that backing,
   refunding any replaced range buffer only after the heap can reuse it. The target
   keeps them across every hold and after unmap until the allocator can reuse
@@ -1593,7 +1612,8 @@ rules.
     memory. A process has at most 4 entries for one object, and timers count only for the
     set. An entry number is never given out twice by one set.
   - A closed set reports nothing and takes no signal. Its room counts until its last entry
-    is out, and `close` returns after that. The closed sets are taken apart in the order in
+    is out, and `close` returns after that. Its prepaid root charge stays until the set
+    and its entry and timer arrays are returned to the heap. The closed sets are taken apart in the order in
     which they were closed, and a `close` does not wait for a set that was closed later.
 - **W3. A change that can make a condition true reaches the entries in the same hold.**
   - Such a change calls `objects::conditions::changed` with the object whose handle has the
@@ -1981,8 +2001,11 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     because its queue went with its reader.
   - Queued payloads on new channels and reply buffers reserved by calls
     share a 1 MiB allowance. Send and call reserve the allocator's rounded
-    size before allocating. Empty buffers have no charge. Receipt, queue
-    discard, and the end of a call return the charge once.
+    size before allocating. Queue payloads belong to the channel's job.
+    A call table belongs to its endpoint's job and the reply belongs to
+    the calling thread's job. Empty native buffers and legacy messages
+    use their existing prepaid backing. Receipt, queue discard, and the
+    end of a call return each charge once, after the allocation is freed.
   - A committed call reserves slots in its calling process's table.
     Other operations cannot use them. Delivery fills the slots it needs.
     The thread returns the other slots when the call ends, also if the thread has
@@ -2011,8 +2034,9 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     (U7).
   - Creation allocates queue slots. A new send allocates the payload before
     changing any handles or queue. It copies straight into that allocation.
-  - A call allocates its request and reply buffers and reserves its reply
-    slots before it queues the request. Once queued, all failures return
+  - A call admits the request payload, call table and reply backing
+    together before it allocates them. It reserves its reply slots before
+    it queues the request. Once queued, all failures return
     `OutcomeUnknown`. Delivery uses the saved reply and output buffers
     and can wait for absent output pages until the original deadline.
 - **X5 — Endpoint transfer cannot form a cycle (M18, ADR 0021).** An
@@ -2085,6 +2109,11 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   matching entry at reply arrival, restores the caller's ID for delivery,
   and discards late, second, and unknown replies. The `msg-call` case
   exercises these rules.
+  - A call records the exact handle used to commit its request. The hold
+    that removes that handle marks its calls before unlocking. A duplicate
+    or a new generation in the same slot has its own identity. Replies
+    check the call's mark. A reply that already arrived stays deliverable.
+    When a caller ends, call cleanup precedes teardown of the table.
 
 ## Programs and user spawn
 
@@ -2448,7 +2477,9 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     with or without a handle. Another `device_assign` leaves them there, and its reset releases them
     if it is confirmed. The older object then reads 0 pinned bytes.
   - A device has at most 32 pins, with 512 pages in each and 4,096 pages together. A page counts once
-    for each pin that has it. The places are in the entry, so a pin needs no heap memory.
+    for each pin that has it. The places are in the entry, so a pin needs no heap memory. Each pin
+    charges its pinned bytes to the root ledger until `registry::take_pin` removes it after the
+    confirmed reset and fence; a stuck pin stays charged.
   - A driver can still give its device an address that is not from `device_pin`. Without an IOMMU
     nothing stops that (D11).
   - Checked by the `udev-negative`, `udev-stop`, `udev-reset`, `udev-blk`, and `udev-driver` cases.

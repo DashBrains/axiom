@@ -14,6 +14,7 @@ use object_arena::ObjectId;
 
 use crate::arch::paging::PageChange;
 use crate::ipc::{self, calls};
+use crate::objects::jobs::{IpcPayer, PrivateBacking, assert_recount, ipc_usage};
 use crate::objects::wait::CallError;
 use crate::objects::{self, ObjectArena};
 use crate::process;
@@ -42,6 +43,7 @@ const PATIENCE: u64 = 2_000;
 pub(super) fn run() {
     let mut c = Checks::new("msg-call");
     let baseline = (resources(), ipc::payload_bytes());
+    quota_three_payer_call_atomic(&mut c);
     validations(&mut c);
     request_precedence(&mut c);
     late_request_page(&mut c);
@@ -98,6 +100,79 @@ fn fixture() -> (Proxy, Handle, Proxy, Handle) {
     let (mut b, _) = current(&[]);
     let (left, right) = connect(&mut a, &mut b);
     (a, left, b, right)
+}
+
+fn quota_three_payer_call_atomic(c: &mut Checks) {
+    let (mut a, left, mut b, right) = fixture();
+    let console = objects::boot_handles().expect("boot").console;
+    let source = process::delegate_into(a.process(), console, READ | COPY).expect("grant console");
+    // The reply needs a larger handle table, which a refused call must not leave behind.
+    while free_slots(&a) != 0 {
+        a.duplicate(source, READ).expect("fill the handle table");
+    }
+    let before = free_slots(&a);
+    let request = CallRequest {
+        request_count: 1,
+        reply_count: 1,
+        ..shape()
+    };
+    a.write(DATA, b"xy");
+    a.write(TRANSFERS, &moving(source, READ).encode());
+
+    let held = ipc::Payload::allocate(IpcPayer, ipc::PAYLOAD_LIMIT - 16)
+        .expect("leave room for the request but not the reply");
+    let private = || PrivateBacking {
+        detached_payload: Some(&held),
+        ..PrivateBacking::default()
+    };
+    let funded = assert_recount(private());
+    let input = args(&mut a, left, (request, FOREVER));
+    c.check("quota_three_payer_call_atomic").equals(
+        (
+            a.call(syscall::CHANNEL_CALL, input),
+            assert_recount(private()),
+            free_slots(&a),
+            query(&mut a, source).is_ok(),
+            receive(&mut b, right, 32, 0),
+        ),
+        (
+            Err(AxiomError::OutOfMemory),
+            funded,
+            before,
+            true,
+            Err(BUSY),
+        ),
+    );
+    drop(held);
+
+    a.post(syscall::CHANNEL_CALL, input);
+    park(&a, Block::Message { deadline: FOREVER });
+    assert_recount(PrivateBacking::default());
+    let (wire, _, _) = receive(&mut b, right, 32, 1).expect("request and moved handle");
+    assert_eq!(&wire[..2], &calls::FIRST_ID.to_le_bytes());
+    let waiting = ipc_usage();
+    assert_eq!(waiting.payload, REPLY as usize);
+    assert_recount(PrivateBacking::default());
+
+    expire(&a);
+    assert_eq!(complete(&mut a), Err(UNKNOWN));
+    let abandoned = ipc_usage();
+    assert_eq!(abandoned.payload, 0);
+    assert!(abandoned.records < waiting.records);
+    assert_eq!(entry_count(&a, left), 1);
+    assert_recount(PrivateBacking::default());
+    send(&mut b, right, &wire, &[]).expect("discard late reply");
+    c.check("quota_late_reply_refunds").equals(
+        (
+            entry_count(&a, left),
+            ipc_usage(),
+            receive(&mut a, left, 32, 0),
+        ),
+        (0, abandoned, Err(BUSY)),
+    );
+    a.close(left).expect("return call table backing");
+    assert_eq!(ipc_usage().records, 0);
+    assert_recount(PrivateBacking::default());
 }
 
 fn process_and_space(c: &mut Checks) {
@@ -178,6 +253,7 @@ fn process_and_space(c: &mut Checks) {
             .expect("caller")
             .as_process()
             .expect("process")
+            .lock_handles()
             .handles;
         let originals = [running, space].map(|source| table.resolve(source).expect("original").2);
         let delivered = reply.map(|item| table.resolve(handle(item.handle)).expect("reply").2);
@@ -242,12 +318,16 @@ fn park(p: &Proxy, blocked: Block) {
     }
 }
 
-fn complete(p: &mut Proxy) -> Result<u64, AxiomError> {
+fn until(what: &str, mut done: impl FnMut() -> bool) {
     let latest = clock::ticks() + PATIENCE;
-    while !p.is_done() {
-        assert!(clock::ticks() < latest, "call did not wake");
+    while !done() {
+        assert!(clock::ticks() < latest, "{what}");
         scheduler::kernel_yield();
     }
+}
+
+fn complete(p: &mut Proxy) -> Result<u64, AxiomError> {
+    until("the call wakes", || p.is_done());
     p.finish()
 }
 
@@ -500,7 +580,7 @@ fn late_request_page(c: &mut Checks) {
             (Err(TIMED_OUT), Err(BUSY)),
         );
     let held = objects::with_objects(|_, _| {
-        ipc::Payload::allocate(ipc::PAYLOAD_LIMIT - 16).expect("fill shared allowance")
+        ipc::Payload::allocate(IpcPayer, ipc::PAYLOAD_LIMIT - 16).expect("fill shared allowance")
     });
     c.check("a failed allocation takes precedence over that deadline")
         .equals(call(&mut a), Err(AxiomError::OutOfMemory));
@@ -826,7 +906,11 @@ fn entry_count(p: &Proxy, handle: Handle) -> usize {
             .expect("process")
             .as_process()
             .expect("proxy");
-        let (_, _, end) = process.handles.resolve(handle).expect("channel");
+        let (_, _, end) = process
+            .lock_handles()
+            .handles
+            .resolve(handle)
+            .expect("channel");
         ipc::endpoint(arena, end)
             .expect("endpoint")
             .calls()
@@ -842,6 +926,7 @@ fn free_slots(p: &Proxy) -> usize {
             .expect("process")
             .as_process()
             .expect("proxy")
+            .lock_handles()
             .handles
             .free_slots()
     })
@@ -855,7 +940,11 @@ fn set_next(p: &Proxy, handle: Handle, next: u16) {
             .expect("process")
             .as_process()
             .expect("proxy");
-        let (_, _, end) = process.handles.resolve(handle).expect("channel");
+        let (_, _, end) = process
+            .lock_handles()
+            .handles
+            .resolve(handle)
+            .expect("channel");
         ipc::endpoint_mut(arena, end)
             .expect("endpoint")
             .calls_mut()
@@ -1223,6 +1312,19 @@ fn send_reply_before_caller(b: &mut Proxy, right: Handle, wire: &[u8]) -> Result
 
 fn arrival_after_loss(c: &mut Checks) {
     let (mut a, left, mut b, right) = fixture();
+    let duplicate = a
+        .duplicate(left, WRITE)
+        .expect("another handle to the caller end");
+    post(&mut a, left, FOREVER);
+    park(&a, Block::Message { deadline: FOREVER });
+    let wire = request(&mut b, right);
+    crate::syscall::close_handle(process_id(&a), raw(duplicate)).expect("close only the duplicate");
+    let sent = send_reply_before_caller(&mut b, right, &wire);
+    c.check("closing a duplicate leaves the call's reply right")
+        .equals((sent, complete(&mut a)), (Ok(0), Ok(0)));
+    drop((a, b));
+
+    let (mut a, left, mut b, right) = fixture();
     let writer = b
         .duplicate(right, WRITE)
         .expect("leave service writer alive");
@@ -1254,9 +1356,42 @@ fn arrival_after_loss(c: &mut Checks) {
     park(&a, Block::Message { deadline: FOREVER });
     let wire = request(&mut b, right);
     move_from_waiter(&mut a, (left, transit));
+    let root = objects::boot_handles().expect("boot handles").root;
+    let reused = (0..=left.index())
+        .map(|_| process::delegate_into(a.process(), root, READ).expect("fill a free slot"))
+        .find(|handle| handle.index() == left.index())
+        .expect("reuse the moved reader's slot");
+    c.check("the moved reader's slot now holds a new handle")
+        .equals(reused == left, false);
     let sent = send_reply_before_caller(&mut b, right, &wire);
-    c.check("a reply after moving the caller handle cannot arrive")
+    c.check("keeping the reader in transit and reusing its old slot cannot admit a reply")
         .equals((sent, complete(&mut a)), (Ok(0), Err(UNKNOWN)));
+    drop((a, b));
+
+    let (mut a, left, mut b, right) = fixture();
+    let (transit, _inbox) = pair(&mut a, 1, 1);
+    let mut sibling = a.sibling();
+    post(&mut a, left, FOREVER);
+    park(&a, Block::Message { deadline: FOREVER });
+    let input = args(&mut a, left, (shape(), FOREVER));
+    sibling.post(syscall::CHANNEL_CALL, input);
+    until("the sibling waits for its reply", || {
+        matches!(
+            scheduler::state(sibling.slot),
+            ThreadState::Blocked(Block::Message { .. })
+        )
+    });
+    let wires = [request(&mut b, right), request(&mut b, right)];
+    move_from_waiter(&mut a, (left, transit));
+    let sent = wires.map(|wire| send_reply_before_caller(&mut b, right, &wire));
+    until("the move wakes both calls", || {
+        a.is_done() && sibling.is_done()
+    });
+    c.check("moving the handle revokes the calls of both threads on it")
+        .equals(
+            (sent, a.finish(), sibling.finish()),
+            ([Ok(0), Ok(0)], Err(UNKNOWN), Err(UNKNOWN)),
+        );
 }
 
 fn caller_still_reads(c: &mut Checks) {
@@ -1273,8 +1408,13 @@ fn caller_still_reads(c: &mut Checks) {
             .expect("caller")
             .as_process_mut()
             .expect("process");
-        let end = p.handles.close(left).expect("take the caller's handle");
+        let end = p
+            .lock_handles()
+            .handles
+            .close(left)
+            .expect("take the caller's handle");
         let source = p
+            .lock_handles()
             .handles
             .insert(
                 handle_table::Access::new(abi::ObjectKind::Channel, READ),
@@ -1379,7 +1519,7 @@ fn graph(p: &Proxy, handle: Handle) -> (u32, u32) {
     let process = process_id(p);
     objects::with_objects(|arena, _| {
         let process = arena.get(process).expect("process");
-        let handles = &process.as_process().expect("proxy").handles;
+        let handles = &process.as_process().expect("proxy").lock_handles().handles;
         let (_, _, end) = handles.resolve(handle).expect("channel");
         let end = ipc::endpoint(arena, end).expect("endpoint");
         (end.queued_in(), end.holds())
@@ -1478,12 +1618,15 @@ fn caller_end(c: &mut Checks) {
     let (mut a, left, mut b, right) = fixture();
     post(&mut a, left, FOREVER);
     park(&a, Block::Message { deadline: FOREVER });
-    request(&mut b, right);
+    let wire = request(&mut b, right);
     c.check("pending call charges its reply reservation")
         .equals(ipc::payload_bytes(), REPLY as usize);
     drop(a);
-    c.check("ending a caller before arrival frees its reservation")
-        .equals(ipc::payload_bytes(), 0);
+    c.check("ending a caller first frees its reservation and closes its reader")
+        .equals(
+            (ipc::payload_bytes(), send(&mut b, right, &wire, &[])),
+            (0, Err(AxiomError::PeerClosed)),
+        );
 
     let (mut a, left, mut b, right) = fixture();
     let space = a.space();
@@ -1549,6 +1692,7 @@ fn fitting_reply_and_moved_service(c: &mut Checks) {
     park(&a, Block::Page);
     c.check("reply arrival removes its entry before delivery")
         .equals(entry_count(&a, left), 0);
+    assert_recount(PrivateBacking::default());
 
     let (_, nested) = pair(&mut service, 1, 1);
     c.check("a reply's endpoint counts as queued until delivery")
@@ -1622,7 +1766,7 @@ fn reservations(c: &mut Checks) {
         );
 
     let held = objects::with_objects(|_, _| {
-        ipc::Payload::allocate(ipc::PAYLOAD_LIMIT - 16).expect("fill shared allowance")
+        ipc::Payload::allocate(IpcPayer, ipc::PAYLOAD_LIMIT - 16).expect("fill shared allowance")
     });
     let input = args(&mut a, left, (shape(), FOREVER));
     c.check("a reply reservation is charged before committing its request")

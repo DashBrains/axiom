@@ -588,7 +588,7 @@ fn begin_map(
 ) -> Result<(), AxiomError> {
     let caller = process::object_id(p.proxy.process()).expect("its process");
     let begun = with_objects(|arena, _| {
-        let object = process::with_handles_taken(arena, caller, |_, handles| {
+        let object = process::with_handles(arena, caller, |_, handles| {
             handles.get(
                 object,
                 handle_table::Access::new(abi::ObjectKind::MemoryRegion, Rights::READ),

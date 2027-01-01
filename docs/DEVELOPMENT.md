@@ -1103,7 +1103,7 @@ These notes cover the implementation through 0.8.0. The
   if this CPU frees the pages of a memory object while it holds the object lock. Only a debug
   build has this check, because only the lock checker knows who holds a lock. `hooks::arm` drops
   the old hook after it releases its own lock, because that frees heap memory.
-- `smp-lock` boots fifteen times and sends steps 1 through 9, then a through f. The first step
+- `smp-lock` boots 22 times and sends steps 1 through 9, then a through m. The first step
   does what is allowed, and enters every interrupt handler that returns, except those that only the start of the
   APIC uses. Steps 2 through b, d, and e ask the debug kernel to report a lock
   error with its name. The same mistakes do
@@ -1112,6 +1112,8 @@ These notes cover the implementation through 0.8.0. The
   In step f two secondary CPUs queue for the same lock. The boot CPU
   reacquires it immediately after releasing it. Each of 1,000 rounds checks
   that the waiting CPUs take it in arrival order before the boot CPU.
+  Steps g through m take process, space, pair and set locks in refused orders,
+  with and without `OBJECTS`.
 - `cpu-data` boots four times, also with the number of a step. Before the kernel sets up the CPU,
   a hook clears write protection, turns machine checks off, changes the memory types, turns global pages on, and loads the task
   register of another CPU. So the case shows what the kernel sets itself and not what the loader left.

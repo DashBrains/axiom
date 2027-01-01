@@ -7,8 +7,8 @@
 implementation observes the storage of the existing kernel objects and
 execution records while admission still uses the existing checks.
 
-A single root ledger lives in the x86-64 object arena under `OBJECTS`. Every
-process and object uses that payer. Charge tokens follow reservations, slots,
+A single root job pays for every process and object. The x86-64 object
+arena holds its main ledger under `OBJECTS`. Charge tokens follow reservations, slots,
 live records, and detached backing. The ledger prices live uses of pools
 and boxes from their Rust layouts and the mapped kernel stack size.
 The arithmetic library includes checked deltas for batches with shared
@@ -71,6 +71,26 @@ charge until its backing goes back to the heap.
 queue backing, including its release record. Detaching it leaves the
 same root charge with the allocation. The controlled queue fixture
 recounts the actual backing before and between reference releases.
+[ADR 0072](0072-ipc-root-accounting.md) adds a root counter for native
+payloads and call records. Their charge tokens can refund the counter
+without taking `OBJECTS`.
+
+Each wait set reserves and commits its boxed record together with the full
+exact capacity of its slot and timer arrays at creation. Adding, changing,
+or removing entries adds no charge. Closing the last handle leaves the set
+on the closed queue with its full charge intact across every take-apart
+step. The charge returns only after deallocation returns the box and arrays
+to the heap.
+
+Each device pin reserves and commits its pinned bytes to the root ledger's
+pinned counter when `device_pin` retains the memory object. Duplicate or
+overlapping pins charge their pinned bytes each time without duplicating
+the memory object's frame charge. The pin table sits inline in the
+boot-allocated PCI registry entry, so pinning adds no heap allocation.
+Detached device work keeps its pinned charge and memory reference across
+stop, last-handle close, driver exit, and unconfirmed resets. A stuck pin
+stays charged until a later confirmed reset and fence let `release_pin`
+remove the pin and refund its pinned bytes in the same object hold.
 
 The memory owner reserves bytes for its promised frames and frame list
 before promising frames in the allocator. It commits the reservation at
@@ -123,7 +143,12 @@ Taking a heap-wide measurement would cover shared allocator space but would
 lose the identity and lifetime of an individual object. Scanning on each
 allocation would also lengthen the object lock holds. Keep the production
 ledger incremental. At controlled points, rebuild its total independently
-from live records and arena reservations and check it against the ledger.
+from live records, closed wait sets, device pins, detached device work,
+and arena reservations and check both memory and pinned totals against the
+ledger. Under `OBJECTS` and then `PCI`, the recount checks every live and
+closed wait set's array capacity, verifies the closed wait-set queue, walks
+each PCI entry's pins and detached stopping or withdrawal state, and checks
+every pin's live memory object and charge token.
 The recount compares page-object frames and draft promises with the frame
 allocator and walks registered page trees to check their cached table counts. The
 physical sum closes with five named kernel uses: heap pages, kernel and

@@ -32,7 +32,6 @@ use crate::objects::{
     self, File, Object, ObjectArena, ProcessHandles, arena_error, drop_reference,
 };
 use crate::process as task;
-use crate::scheduler;
 
 /// A retained reference to the file or directory whose node a call uses.
 pub(super) struct Held {
@@ -405,8 +404,8 @@ impl OpenSlots {
     }
 
     fn cancel(self, process: ObjectId) {
-        self.in_table(process, |slots, arena, handles| {
-            slots.cancel_in(arena, handles);
+        self.in_table(process, |slots, arena, state| {
+            slots.cancel_in(arena, &mut state.handles);
         });
     }
 
@@ -414,24 +413,24 @@ impl OpenSlots {
         #[cfg(feature = "test-smp-holds")]
         crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Hold);
 
-        self.in_table(process, |slots, arena, handles| {
-            if scheduler::is_marked() {
-                slots.cancel_in(arena, handles);
-                return Err(AxiomError::NotFound);
+        self.in_table(process, |slots, arena, state| {
+            if let Err(error) = state.admit() {
+                slots.cancel_in(arena, &mut state.handles);
+                return Err(error);
             }
-            Ok(slots.fill((arena, handles), entry))
+            Ok(slots.fill((arena, &mut state.handles), entry))
         })
     }
 
     fn in_table<R>(
         self,
         process: ObjectId,
-        f: impl FnOnce(Self, &mut ObjectArena, &mut ProcessHandles) -> R,
+        f: impl FnOnce(Self, &mut ObjectArena, &mut objects::HandleState) -> R,
     ) -> R {
         objects::with_objects(|arena, _| {
             let result =
-                task::with_handles_taken::<_, AxiomError>(arena, process, |arena, handles| {
-                    Ok(f(self, arena, handles))
+                task::with_handle_state::<_, AxiomError>(arena, process, |arena, state| {
+                    Ok(f(self, arena, state))
                 });
             let Ok(result) = result else {
                 panic!("an open reservation outlived its running process");

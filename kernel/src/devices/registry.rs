@@ -852,14 +852,15 @@ pub(crate) fn check_pin(
 /// If the device is not running for this object. Nobody would release the pin then.
 pub(crate) fn pin((address, object): (pci::Address, ObjectId), pin: Pin) {
     let is_kept = with_assigned((address, object), |entry, _| {
-        let is_running = entry.state_of(object) == DeviceState::Running;
-        if is_running {
-            entry.pins.add(pin);
-        }
-        is_running
+        assert_eq!(
+            entry.state_of(object),
+            DeviceState::Running,
+            "a device that is not running gets a pin (D14)"
+        );
+        entry.pins.add(pin);
     });
     assert!(
-        is_kept == Some(true),
+        is_kept.is_some(),
         "a device that is not running gets a pin (D14)"
     );
 }
@@ -883,6 +884,95 @@ pub(crate) fn take_pin(address: pci::Address) -> Option<Pin> {
         hooks::note(hooks::Event::Unpinned);
     }
     Some(pin)
+}
+
+/// Walks every PCI entry's pins and detached device work under `OBJECTS` -> `PCI`,
+/// returning total pinned bytes derived from the pin records.
+#[cfg(feature = "job-recount")]
+pub(crate) fn recount_devices(arena: &crate::objects::ObjectArena) -> usize {
+    use job_accounting::Usage;
+
+    let registry = PCI.lock();
+    let Some(registry) = registry.as_ref() else {
+        return 0;
+    };
+
+    let mut pinned_bytes = 0usize;
+    for entry in &registry.entries {
+        for pin in entry.pins.iter() {
+            let memory = arena
+                .get(pin.memory)
+                .ok()
+                .and_then(|object| object.as_memory().ok())
+                .unwrap_or_else(|| panic!("a pin lost its memory object (D14)"));
+            assert!(
+                memory.pages().is_some(),
+                "a pin names non-anonymous memory (D14)"
+            );
+            let bytes = memory::to_usize(pin.pages) * memory::frame::FRAME_BYTES;
+            assert_eq!(
+                pin.charge.usage(),
+                Usage::pinned(bytes),
+                "a pin's charge differs from its pinned pages"
+            );
+            pinned_bytes = pinned_bytes
+                .checked_add(bytes)
+                .unwrap_or_else(|| panic!("pinned bytes fit"));
+        }
+
+        if let Owner::Device(assignment) = &entry.owner {
+            match assignment.stage {
+                Stage::Stopping {
+                    has_reference: true,
+                } => {
+                    assert!(
+                        arena
+                            .get(assignment.object)
+                            .ok()
+                            .and_then(|object| object.as_device().ok())
+                            .is_some(),
+                        "a stopping device lost its detached object"
+                    );
+                    assert_eq!(
+                        arena.references(assignment.object),
+                        Ok(1),
+                        "a detached stopping device must keep one reference"
+                    );
+                }
+                Stage::Preparing
+                | Stage::Ready
+                | Stage::Running { .. }
+                | Stage::Stopping {
+                    has_reference: false,
+                } => {
+                    assert!(
+                        arena
+                            .get(assignment.object)
+                            .ok()
+                            .and_then(|object| object.as_device().ok())
+                            .is_some(),
+                        "an active device assignment lost its object"
+                    );
+                }
+                Stage::Stuck => {}
+            }
+        }
+
+        if let Some(withdrawal) = entry.withdrawal {
+            assert!(
+                matches!(
+                    &entry.owner,
+                    Owner::Device(Assignment {
+                        object,
+                        stage: Stage::Stopping { .. },
+                        ..
+                    }) if *object == withdrawal.object
+                ),
+                "a device withdrawal outlived its stopping assignment"
+            );
+        }
+    }
+    pinned_bytes
 }
 
 /// The source of an entry that has a vector, and whether the entry is masked in the table,

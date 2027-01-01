@@ -177,7 +177,11 @@ fn keep(id: ObjectId, handle: Handle) -> ObjectId {
 fn resolve(id: ObjectId, handle: Handle) -> Option<ObjectId> {
     with_objects(|arena, _| {
         let process = arena.get(id).expect("a live process");
-        let handles = &process.as_process().expect("a process").handles;
+        let handles = &process
+            .as_process()
+            .expect("a process")
+            .lock_handles()
+            .handles;
         let (_, _, object) = handles.resolve(handle).ok()?;
         Some(object)
     })
@@ -189,6 +193,7 @@ fn free_slots(id: ObjectId) -> usize {
         process
             .as_process()
             .expect("a process")
+            .lock_handles()
             .handles
             .free_slots()
     })

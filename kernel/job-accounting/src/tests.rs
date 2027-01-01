@@ -150,6 +150,22 @@ fn partial_refunds_and_merges_keep_the_remaining_charge_at_each_ancestor() {
     assert_eq!(tree.totals, [Totals::EMPTY; 2]);
 }
 
+#[test]
+fn pinned_usage_reserves_commits_and_returns() {
+    let mut tree = Tree::new([None, Some(0)]);
+    let pin = Usage::pinned(4096 * 16);
+    let reserved = Request::new(1, pin).reserve(&mut tree).unwrap();
+    assert_eq!(tree.totals.map(|job| job.reserved), [pin; 2]);
+
+    let [charge] = reserved.commit(&mut tree);
+    assert_eq!(tree.totals.map(|job| job.reserved), [Usage::ZERO; 2]);
+    assert_eq!(tree.totals.map(|job| job.committed), [pin; 2]);
+    assert_eq!(charge.usage(), pin);
+
+    charge.give_back(&mut tree);
+    assert_eq!(tree.totals, [Totals::EMPTY; 2]);
+}
+
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "dropped a reservation with outstanding usage")]

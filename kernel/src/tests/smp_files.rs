@@ -508,7 +508,7 @@ fn process_id(p: &Proxy) -> ObjectId {
 
 fn fill_handles(id: ObjectId, leave: usize) {
     with_objects(|arena, _| {
-        process::with_handles_taken::<_, AxiomError>(arena, id, |arena, handles| {
+        process::with_handles::<_, AxiomError>(arena, id, |arena, handles| {
             let (_, access, object) = handles.next_from(0).expect("one root handle");
             for _ in leave..handles.free_slots() {
                 arena.retain(object).expect("retain root");
@@ -530,7 +530,10 @@ fn vacant(p: &Proxy) -> (bool, usize) {
             .expect("live proxy")
             .as_process()
             .expect("process");
-        (arena.has_free_slot(), process.handles.free_slots())
+        (
+            arena.has_free_slot(),
+            process.lock_handles().handles.free_slots(),
+        )
     })
 }
 
@@ -778,7 +781,7 @@ fn restarted_growth(c: &mut Checks) {
     assert_eq!(grower.truncate(file, u64::MAX), Err(AxiomError::NoSpace));
     let id = process_id(&grower);
     with_objects(|arena, _| {
-        process::with_handles_taken::<_, AxiomError>(arena, id, |arena, handles| {
+        process::with_handles::<_, AxiomError>(arena, id, |arena, handles| {
             let object = handles.get(file, Access::new(ObjectKind::File, Rights::WRITE))?;
             assert!(!arena.get(object).expect("file object").as_file()?.written());
             Ok(())

@@ -133,6 +133,7 @@ pub(super) fn handle_count(process: Handle) -> usize {
             .expect("process")
             .as_process()
             .expect("process")
+            .lock_handles()
             .handles
             .stats()
             .in_use
@@ -221,6 +222,7 @@ pub(crate) mod stop {
             .expect("service process");
         assert!(
             service
+                .lock_handles()
                 .handles
                 .iter()
                 .any(|(access, id)| id == call.peer && access.rights.contains(Rights::READ)),
@@ -308,7 +310,11 @@ pub(super) fn queued(proxy: &Proxy, handle: Handle) -> Queued {
             .expect("client")
             .as_process()
             .expect("process");
-        let (_, _, end) = process.handles.resolve(handle).expect("client handle");
+        let (_, _, end) = process
+            .lock_handles()
+            .handles
+            .resolve(handle)
+            .expect("client handle");
         let length = |end| {
             let end = crate::ipc::endpoint(arena, end).expect("an endpoint");
             end.native_queue().expect("native queue").len()
