@@ -69,9 +69,27 @@ The instruction results cover emulated dispatch in QEMU TCG with
 
 ## M39 several CPUs, step 7
 
-In progress. The SMP cases run under KVM on GitHub's hosted runners. The
-first two runs found one fault in the kernel, in the timer calibration, and
-one in a test. Both are fixed. The run with 100 repeats is not done.
+Complete, and with it the milestone. The five SMP cases passed 100 times each
+under KVM on GitHub's hosted runners. The first two runs had found one fault in
+the kernel, in the timer calibration, and one in a test. Both are fixed.
+
+Run with 100 repeats (revision `e3f895e`,
+<https://github.com/DashBrains/axiom/actions/runs/53075191655>)
+
+- Command in each job: `tools/ci.sh kvm REPEATS CASE`, started with
+  `gh workflow run kvm.yml -f repeats=100`. QEMU 8.2.2
+  (`1:8.2.2+ds-0ubuntu1.20`) on Ubuntu 24.04, `-accel kvm`, `qemu64,+rdrand`.
+
+| Case | Repeats | Boots | Host CPU | Host kernel |
+| --- | --- | --- | --- | --- |
+| `smp` | 100 | 100 | Intel Xeon 6973P-C | 7.0.0-1020-azure |
+| `smp-ipc` | 100 | 200 | AMD EPYC 7763 | 7.0.0-1020-azure |
+| `smp-files` | 100 | 200 | AMD EPYC 7763 | 7.0.0-1020-azure |
+| `smp-lock` | 100 | 1,500 | Intel Xeon 6975P-C | 7.0.0-1018-aws |
+| `smp-unmap` | 50 | 450 | Intel Xeon 6975P-C | 7.0.0-1018-aws |
+| `smp-unmap` | 50 | 450 | AMD EPYC 7763 | 7.0.0-1020-azure |
+
+- All 2,900 boots passed. No run was repeated.
 
 First hosted KVM run (PR 109, revision `4e5473f`)
 
@@ -153,7 +171,13 @@ Checks (macOS ARM64 host, bash 3.2.57, QEMU 11.1.2, ShellCheck 0.11.0)
 
 Known limitations
 
-- The run with 100 repeats under KVM is pending.
+- KVM runs the guest's CPUs on real ones, but its devices, firmware and
+  interrupt controllers are QEMU's and KVM's. Axiom has not run on a machine
+  without a hypervisor.
+- The other cases have not run under KVM.
+- The run used the hosts that GitHub assigned. `smp-ipc` and `smp-files` had
+  100 repeats only on AMD, `smp` and `smp-lock` only on Intel. Each of them
+  passed twice on the other vendor in the earlier runs.
 - `actionlint` is not installed locally.
 
 ## M44 step 2. Empty call and message round trip
