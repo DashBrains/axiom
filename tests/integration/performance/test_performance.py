@@ -6,11 +6,12 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from protocol import (
-    AXIOM_FIRST, DEMO, LINUX_FIRST, VERSION, Pair, ProtocolError, Result, Series,
+    AXIOM_FIRST, DEMO, GUESTS, LINUX_FIRST, SHAPES, VERSION, Case, Clock, Pair, ProtocolError,
+    Result, Series,
     demonstration, gate_decision, p99_budget_met, parse, summarize, topology_decision,
 )
 from run import SUITE_VERSION, replay
-from runner import GUESTS, SHAPES, boot, qemu_args, serial_name, smoke_summary
+from runner import boot, qemu_args, serial_name, smoke_summary
 
 PASS, MISS, INVALID, ERROR = Pair.PASS, Pair.MISS, Pair.INVALID, Pair.WORKLOAD_ERROR
 
@@ -23,11 +24,13 @@ class StreamTest(unittest.TestCase):
 
     def test_complete_serial_with_boot_chatter_and_carriage_returns(self):
         serial = b"UEFI\r\n" + self.good.replace(b"\n", b"\r\n") + b"rebooting\n"
-        self.assertEqual(self.parse(serial), {("demo", 0): [7, 11, 9, 8]})
+        self.assertEqual(self.parse(serial).cases["demo"].ticks, {("demo", 0): [7, 11, 9, 8]})
 
     def test_multiple_cases_and_cpu_series(self):
         series = (Series("switch", 0, 2), Series("switch", 1, 1), Series("map-512", 0, 1))
         serial = b"""AXIOM_PERF 1 boot axiom 4
+AXIOM_PERF case switch-map
+AXIOM_PERF case-end switch-map
 AXIOM_PERF series switch 0 2
 AXIOM_PERF sample 0 18446744073709551615
 AXIOM_PERF sample 1 0
@@ -37,7 +40,7 @@ AXIOM_PERF series map-512 0 1
 AXIOM_PERF sample 0 2
 AXIOM_PERF end
 """
-        self.assertEqual(parse(serial, "axiom", 4, series),
+        self.assertEqual(parse(serial, "axiom", 4, (Case("switch-map", series),)).cases["switch-map"].ticks,
                          {("switch", 0): [2**64 - 1, 0], ("switch", 1): [1], ("map-512", 0): [2]})
 
     def test_wrong_fields(self):
@@ -47,7 +50,8 @@ AXIOM_PERF end
             (b"demo 0 4", b"demo 1 4"), (b"demo 0 4", b"demo 0 3"),
             (b"sample 1", b"sample 0"), (b"sample 1", b"sample 2"),
             (b"1 11", b"1 -11"), (b"1 11", b"1 011"), (b"1 11", b"1 18446744073709551616"),
-            (b"sample 0", b"unknown 0"), (b"end", b"end trailing"),
+            (b"sample 0", b"unknown 0"), (b"case-end demo", b"case-end other"),
+            (b"AXIOM_PERF end", b"AXIOM_PERF end trailing"),
         ):
             with self.subTest(wrong=wrong), self.assertRaises(ProtocolError):
                 self.parse(self.good.replace(old, wrong))
@@ -66,6 +70,96 @@ AXIOM_PERF end
             self.parse(b" " * (8 * 1024 * 1024) + self.good)
 
 
+    def test_bad_case_specifications_and_bare_cr(self):
+        for cases in ((), (Case("empty", ()),), DEMO * 2,
+                      (Case("duplicate-series", (Series("dup", 0, 1),) * 2),),
+                      (Case("duplicate-counter", (Series("s", 0, 1),), (("dup", 0),) * 2),),
+                      (Case("zero-count", (Series("s", 0, 0),)),)):
+            with self.subTest(cases=cases), self.assertRaises(ValueError):
+                parse(self.good, "axiom", 4, cases)
+        for serial in (b"noise\r" + self.good, self.good.replace(b"case demo\n", b"case demo\r")):
+            with self.assertRaises(ProtocolError):
+                self.parse(serial)
+        with self.assertRaisesRegex(ValueError, "clock availability"):
+            parse(self.good, "axiom", 4, DEMO, clock=1)
+
+    def test_fatal_lines_before_and_after_the_terminal(self):
+        for diagnostic in (b"KERNEL PANIC at", b"Kernel panic - not syncing", b"Oops:", b"BUG:"):
+            for serial in (diagnostic + b"\n" + self.good, self.good + diagnostic + b"\n"):
+                with self.subTest(diagnostic=diagnostic), self.assertRaisesRegex(ProtocolError, "guest reported"):
+                    self.parse(serial)
+
+
+def gate_frames(cpus):
+    """Exercise the wire shape and sample counts from the workload table."""
+    stamp_cost = tuple(Series("stamp-cost", cpu, 4096) for cpu in range(cpus))
+    switch = tuple(Series("switch", cpu, 4096) for cpu in range(cpus))
+    switch_counts = tuple((name, cpu) for cpu in range(cpus) for name in ("switch-ins-a", "switch-ins-b"))
+    if cpus == 1:
+        cases = (
+            Case("stamp-cost", stamp_cost),
+            Case("message", (Series("message", 0, 4096),)),
+            Case("switch", switch, switch_counts),
+            Case("map-unmap", tuple(Series(f"{action}-{pages}", 0, 4096)
+                                   for pages in (1, 512) for action in ("map", "unmap"))),
+            Case("page-fault", (Series("fault", 0, 4096),), (("faults", 0),)),
+            Case("futex-wake", (Series("wake", 0, 4096),), (("zero-wakes", 0), ("wake-attempts", 0))),
+            Case("forwarded-syscall", (Series("getuid", 0, 4096),)),
+            Case("empty-native", (Series("empty", 0, 4096),)),
+        )
+    else:
+        cases = (
+            Case("stamp-cost", stamp_cost),
+            Case("shared-memory", (Series("shared-memory", 1, 512),)),
+            Case("switch", switch, switch_counts),
+            Case("lock-contention", (Series("one-pair", 0, 256), Series("four-pairs", 0, 256)),
+                 tuple((f"{count}-{pairs}", 0) for pairs in (1, 4)
+                       for count in ("rpcs", "handles", "pages"))),
+        )
+    rows = [f"{VERSION} boot axiom {cpus}", "clock 1 1 0", "stamp before 0 100 0", "stamp before 1 200 0"]
+    for case in cases:
+        rows.extend((f"case {case.name}", f"case-end {case.name}"))
+        for series in case.series:
+            rows.append(f"series {series.name} {series.cpu} {series.count}")
+            rows.extend(f"sample {i} 9" for i in range(series.count))
+        rows.extend(f"count {name} {cpu} 10" for name, cpu in case.counters)
+    rows.extend(("stamp after 0 300 0", "stamp after 1 400 0", "end"))
+    return cases, "".join(f"AXIOM_PERF {row}\n" for row in rows).encode()
+
+
+class WorkloadFormatTest(unittest.TestCase):
+    def test_each_workload_and_clock_records_fit(self):
+        for cpus in SHAPES:
+            with self.subTest(cpus=cpus):
+                cases, serial = gate_frames(cpus)
+                result = parse(serial, "axiom", cpus, cases, clock=True)
+                self.assertEqual(result.clock, Clock(True, True, False, ((100, 0), (200, 0)),
+                                                    ((300, 0), (400, 0))))
+                for case in cases:
+                    data = result.cases[case.name]
+                    self.assertEqual(data.ticks, {(s.name, s.cpu): [9] * s.count for s in case.series})
+                    self.assertEqual(data.counters, dict.fromkeys(case.counters, 10))
+
+    def test_bad_clock_records_counters_and_boundaries(self):
+        cases = (Case("wake", (Series("wake", 0, 1),), (("zero", 0),)),)
+        rows = ("1 boot linux 1", "clock 1 1 0", "stamp before 0 10 0", "stamp before 1 20 0",
+                "case wake", "case-end wake", "series wake 0 1", "sample 0 12", "count zero 0 0",
+                "stamp after 0 30 0", "stamp after 1 40 0", "end")
+        valid = "".join(f"AXIOM_PERF {row}\n" for row in rows).encode()
+        for old, wrong in (
+            (b"clock 1 1 0", b"clock 1 2 0"),
+            (b"stamp before 1 20 0", b"stamp before 0 20 0"),
+            (b"stamp before 1 20 0", b"stamp before 1 20 4294967296"),
+            (b"stamp after 1 40 0", b"stamp before 1 40 0"),
+            (b"case wake", b"case other"),
+            (b"case-end wake", b"case-end other"),
+            (b"count zero 0 0", b"count zero 0 -1"),
+            (b"count zero 0 0", b"count zero 0 0\nAXIOM_PERF count zero 0 0"),
+        ):
+            with self.subTest(wrong=wrong), self.assertRaises(ProtocolError):
+                parse(valid.replace(old, wrong), "linux", 1, cases, clock=True)
+
+
 class StatisticsTest(unittest.TestCase):
     def test_nearest_rank_and_iqr(self):
         self.assertEqual(summarize(range(100, 0, -1)),
@@ -73,6 +167,8 @@ class StatisticsTest(unittest.TestCase):
         self.assertEqual(summarize([9])["iqr"], 0)
         with self.assertRaises(ValueError):
             summarize([])
+        with self.assertRaises(ValueError):
+            p99_budget_met([], 1)
 
     def test_short_p99_cannot_stop_gate(self):
         self.assertTrue(p99_budget_met([11] * 4095, 10))
@@ -81,6 +177,12 @@ class StatisticsTest(unittest.TestCase):
 
 
 class DecisionTest(unittest.TestCase):
+    def test_unknown_decision_input(self):
+        with self.assertRaisesRegex(ValueError, "unknown pair outcome"):
+            topology_decision(["pass"])
+        with self.assertRaisesRegex(ValueError, "host availability"):
+            gate_decision([], [], host_available=0)
+
     def test_initial_round(self):
         self.assertEqual(topology_decision([]).next_order, LINUX_FIRST)
         self.assertEqual(topology_decision([PASS]).next_order, AXIOM_FIRST)
@@ -132,24 +234,56 @@ class HarnessTest(unittest.TestCase):
                     self.assertEqual(accel, {"smoke": "tcg,thread=multi",
                                              "gate": "kvm,kernel-irqchip=on"}[mode])
 
+    def test_qemu_rejects_unknown_guest_mode_and_topology(self):
+        for guest, cpus, mode in (("other", 1, "smoke"), ("linux", 2, "gate"),
+                                  ("axiom", 1, "kvm"), ("linux", True, "smoke")):
+            with self.subTest(guest=guest, cpus=cpus, mode=mode), self.assertRaises(ValueError):
+                qemu_args("qemu", guest, cpus, mode)
+
     def test_replay_checks_all_four_saved_streams(self):
         with TemporaryDirectory() as directory:
             run = Path(directory)
-            pairs = {}
-            for cpus in SHAPES:
-                pairs[str(cpus)] = {}
-                for guest in GUESTS:
-                    data = demonstration(guest, cpus)
-                    (run / serial_name(guest, cpus)).write_bytes(data)
-                    pairs[str(cpus)][guest] = smoke_summary(data, guest, cpus)
-            manifest = {"protocol_version": VERSION, "suite_version": SUITE_VERSION,
-                        "mode": "smoke", "status": 0, "pairs": pairs}
-            (run / "manifest.json").write_text(json.dumps(manifest))
-            self.assertEqual(replay(run), pairs)
+            manifest = saved_run(run)
+            self.assertEqual(replay(run), manifest["pairs"])
             path = run / serial_name("linux", 4)
             path.write_bytes(path.read_bytes().replace(b"sample 0 7", b"sample 0 1"))
             with self.assertRaisesRegex(ProtocolError, "summary differs"):
                 replay(run)
+
+    def test_replay_rejects_noninteger_metadata_and_duplicate_keys(self):
+        with TemporaryDirectory() as directory:
+            run = Path(directory)
+            path = run / "manifest.json"
+            manifest = saved_run(run)
+            for key, invalid in (("suite_version", True), ("protocol_version", float(VERSION)), ("protocol_version", VERSION + 1), ("status", False)):
+                with self.subTest(key=key), self.assertRaises(ProtocolError):
+                    path.write_text(json.dumps({**manifest, key: invalid}))
+                    replay(run)
+            manifest["pairs"] = json.loads(json.dumps(manifest["pairs"]))
+            manifest["pairs"]["1"]["linux"]["demo/0"]["count"] = 4.0
+            path.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ProtocolError, "paired summary differs"):
+                replay(run)
+            path.write_text('{"status":0,' + json.dumps(manifest)[1:])
+            with self.assertRaisesRegex(ProtocolError, "duplicate manifest field"):
+                replay(run)
+            path.write_text('{"extra":NaN,' + json.dumps(manifest)[1:])
+            with self.assertRaisesRegex(ProtocolError, "invalid JSON constant"):
+                replay(run)
+
+    def test_replay_requires_clean_tail_and_requested_cpu_count(self):
+        with TemporaryDirectory() as directory:
+            run = Path(directory)
+            saved_run(run)
+            for guest in GUESTS:
+                path = run / serial_name(guest, 4)
+                good = path.read_bytes()
+                for serial in (good + b"unexpected\n", good + b"BUG: after shutdown\n",
+                               good.replace(b"CPUs", b"wrong CPU marker")):
+                    with self.subTest(guest=guest, serial=serial), self.assertRaises(ProtocolError):
+                        path.write_bytes(serial)
+                        replay(run)
+                path.write_bytes(good)
 
     def test_timeout_kills_child_and_retains_serial(self):
         with TemporaryDirectory() as directory:
@@ -170,13 +304,42 @@ class HarnessTest(unittest.TestCase):
             with self.assertRaisesRegex(ProtocolError, "QEMU exited 9"):
                 boot(args, work, work / "boot.serial", "linux", 1)
 
-    def test_linux_must_power_down_after_terminal_marker(self):
+    def test_live_requires_clean_shutdown_and_rejects_late_output(self):
         with TemporaryDirectory() as directory:
             work = Path(directory)
-            frames = demonstration("linux", 1)
-            args = [sys.executable, "-c", f"import sys; sys.stdout.buffer.write({frames!r})"]
-            with self.assertRaisesRegex(ProtocolError, "Linux did not power down"):
-                boot(args, work, work / "boot.serial", "linux", 1)
+            good = transcript("linux", 1)
+            for serial in (demonstration("linux", 1), good + b"unexpected\n", good + b"Oops:\n",
+                           good.replace(b"reboot: Power down", b"reboot: Restarting system")):
+                with self.subTest(serial=serial), self.assertRaises(ProtocolError):
+                    args = [sys.executable, "-c",
+                            f"import sys; sys.stdout.buffer.write({serial!r})"]
+                    boot(args, work, work / "boot.serial", "linux", 1)
+
+
+def transcript(guest, cpus):
+    data = demonstration(guest, cpus)
+    if guest == "linux":
+        online = "0" if cpus == 1 else "0-3"
+        prefix = f"Linux: CPUs online: {online}\n".encode()
+        return prefix + data + b"[    1.250000] reboot: Power down\n"
+    prefix = f"Axiom: CPUs: {cpus} entries, {cpus} up, 0 skipped\n".encode()
+    return prefix + data + b"axiom$ exit\n\nusermode: exited with 0\naxiom> reboot\nrebooting\n"
+
+
+def saved_run(run):
+    manifest = {"protocol_version": VERSION, "suite_version": SUITE_VERSION,
+                "mode": "smoke", "status": 0, "boots": [], "pairs": {}}
+    for cpus in SHAPES:
+        summaries = manifest["pairs"][str(cpus)] = {}
+        for guest in GUESTS:
+            name = serial_name(guest, cpus)
+            data = transcript(guest, cpus)
+            (run / name).write_bytes(data)
+            summaries[guest] = smoke_summary(data, guest, cpus)
+            manifest["boots"].append({"guest": guest, "cpus": cpus, "serial": name,
+                                      "summary": summaries[guest]})
+    (run / "manifest.json").write_text(json.dumps(manifest))
+    return manifest
 
 
 if __name__ == "__main__":

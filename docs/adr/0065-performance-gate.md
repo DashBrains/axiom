@@ -184,13 +184,30 @@ BusyBox fixture. Axiom emits the demonstration through its user shell. Both
 check the number of CPUs they brought online. The four demonstration values
 are fixed inputs for checking the stream and statistics.
 
-Each version 1 serial frame starts on a fresh line with `AXIOM_PERF`.
-The first frame is `AXIOM_PERF 1 boot GUEST CPUS`. Each expected series
-starts with `AXIOM_PERF series NAME CPU COUNT` and supplies `COUNT` frames
-of the form `AXIOM_PERF sample INDEX TICKS`. Indices start at zero. Ticks
-are unsigned 64-bit integers. A series name can recur on a different CPU.
-`AXIOM_PERF end` closes the boot. The reader checks the order, count and
-completion of the expected series and rejects extra frames.
+Each serial frame starts on a fresh line with `AXIOM_PERF`. Version 1
+opens with `AXIOM_PERF 1 boot GUEST CPUS`. A case emits `AXIOM_PERF case
+NAME` and `AXIOM_PERF case-end NAME` at the start and end of its work.
+The host can observe those markers to bound the case and read vCPU
+scheduling counters. The guest sends the case's data after `case-end`.
+Each series starts with `AXIOM_PERF series NAME CPU COUNT`, followed by
+`COUNT` frames of the form `AXIOM_PERF sample INDEX TICKS`. Indices start
+at zero in each series. `AXIOM_PERF count NAME CPU VALUE` reports a scalar
+counter, such as zero returns or attempts for futex wake. A name can
+recur on a different CPU. Ticks and counters are unsigned 64-bit values.
+
+A boot with clock checks reports `AXIOM_PERF clock INVARIANT RDTSCP LFENCE`
+before the cases. These flags are `0` or `1`. `LFENCE` indicates a
+serializing LFENCE. The vCPU 0 calibration replies have the form
+`AXIOM_PERF stamp PHASE INDEX TSC AUX`. `PHASE` is `before` or `after`
+the cases, `INDEX` is `0` or `1`, and `AUX` is an unsigned 32-bit tag.
+Host send and receive times bound these guest replies. Stamp costs use an
+ordinary series on each CPU.
+
+`AXIOM_PERF end` closes the boot. The parser checks the expected cases,
+series, counters and clock records in order. The smoke runner and replay
+require the expected CPU count and a clean shutdown transcript. Axiom's
+shell exits with zero and the recovery shell acknowledges reboot. Linux
+reports power down. The live runner also requires QEMU to exit with zero.
 
 Run `tools/bench-performance.sh --smoke` with Python 3.10 or newer, QEMU,
 OVMF and `bsdtar`. Use `tools/bench-performance.sh --replay RUN` to recompute

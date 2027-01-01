@@ -4,13 +4,17 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import platform
+import re
 import select
 import shutil
 import subprocess
 import sys
 from time import monotonic
 
-from protocol import DEMO, MAX_SERIAL, ProtocolError, demonstration, parse, summarize
+from protocol import (
+    DEMO, GUESTS, MAX_SERIAL, SHAPES, ProtocolError, check_guest, demonstration, parse,
+    summarize,
+)
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.append(str(ROOT / "tests/compatibility/linux"))
@@ -22,16 +26,32 @@ MACHINE = "pc-q35-8.2"
 KVM_VERSION = "8.2.2"
 BOOT_SECONDS = 120
 CASE_SECONDS = 60
-SHAPES = (1, 4)
-GUESTS = ("linux", "axiom")
 
 
 def command_output(args, *, seconds=10):
-    with process_group(args, cwd=ROOT, stdout=subprocess.PIPE) as child:
-        stdout, _ = child.communicate(timeout=seconds)
+    with process_group(args, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        stdout, stderr = child.communicate(timeout=seconds)
         if child.returncode:
+            complaint = stderr.decode(errors="replace").strip().splitlines()
+            if complaint:
+                raise ProtocolError(complaint[-1])
             raise subprocess.CalledProcessError(child.returncode, args)
     return stdout.decode().strip()
+
+
+def qemu_settings():
+    settings = command_output(("/bin/bash", "-c", r'''
+        set -euo pipefail
+        repo_root=$PWD
+        source tools/qemu-env.sh
+        resolve_qemu_env x86_64
+        printf '%s\0' "$qemu" "$ovmf_code" "$ovmf_vars"
+    '''))
+    qemu, code, variables, _ = settings.split("\0")
+    executable = shutil.which(qemu)
+    if executable is None:
+        raise ProtocolError("QEMU executable is unavailable")
+    return str(Path(executable).absolute()), ROOT / code, ROOT / variables
 
 
 def digest(path):
@@ -61,9 +81,13 @@ def host_info():
 
 
 def qemu_args(qemu, guest, cpus, mode):
-    accel, cpu = ("tcg,thread=multi", "qemu64,+rdrand")
-    if mode == "gate":
-        accel, cpu = ("kvm,kernel-irqchip=on", "host,+invtsc")
+    check_guest(guest, cpus)
+    if mode == "smoke":
+        accel, cpu = "tcg,thread=multi", "qemu64,+rdrand"
+    elif mode == "gate":
+        accel, cpu = "kvm,kernel-irqchip=on", "host,+invtsc"
+    else:
+        raise ValueError("unknown QEMU mode")
     args = [
         qemu, "-machine", MACHINE, "-accel", accel, "-cpu", cpu, "-m", "256M", "-mem-prealloc",
         "-smp", f"cpus={cpus},sockets=1,cores={cpus},threads=1",
@@ -75,17 +99,19 @@ def qemu_args(qemu, guest, cpus, mode):
     ]
     if guest == "linux":
         args.extend(("-kernel", KERNEL, "-initrd", "initramfs.cpio", "-append",
-                     "console=ttyS0,115200 quiet transparent_hugepage=never panic=-1"))
+                     "console=ttyS0,115200 quiet transparent_hugepage=never oops=panic panic=-1"))
     return args
 
 
 def initramfs(path, busybox, cpus):
+    check_guest("linux", cpus)
     online = "0" if cpus == 1 else "0-3"
     init = f"""#!/busybox sh
 set -e
 /busybox mount -t sysfs sysfs /sys
-[ "$(/busybox cat /sys/devices/system/cpu/online)" = {online} ]
-printf '\\n'
+online=$(/busybox cat /sys/devices/system/cpu/online)
+[ "$online" = {online} ]
+printf '\\nLinux: CPUs online: %s\\n' "$online"
 /busybox cat /demo
 exec /busybox poweroff -f
 """.encode("ascii")
@@ -149,6 +175,7 @@ class Serial:
 
 
 def boot(args, work, log, guest, cpus, boot_seconds=BOOT_SECONDS):
+    check_guest(guest, cpus)
     with log.open("wb") as output, process_group(
         args, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     ) as child:
@@ -156,9 +183,6 @@ def boot(args, work, log, guest, cpus, boot_seconds=BOOT_SECONDS):
         deadline = monotonic() + boot_seconds
         if guest == "axiom":
             serial.expect(b"axiom> ", deadline)
-            cpu_report = f"Axiom: CPUs: {cpus} entries, {cpus} up, 0 skipped".encode("ascii")
-            if cpu_report not in serial.data:
-                raise ProtocolError("Axiom CPU bring-up did not match the requested topology")
             deadline = monotonic() + CASE_SECONDS
             serial.send(b"usermode sh")
             serial.expect(b"axiom$ ", deadline)
@@ -170,10 +194,7 @@ def boot(args, work, log, guest, cpus, boot_seconds=BOOT_SECONDS):
             serial.expect(b"axiom> ", deadline)
             serial.send(b"reboot")
             serial.expect(b"\r\nrebooting\r\n", deadline)
-        transcript = serial.finish(deadline)
-        if guest == "linux" and b"reboot: Power down" not in transcript:
-            raise ProtocolError("Linux did not power down after the demonstration")
-        return transcript
+        return smoke_summary(serial.finish(deadline), guest, cpus)
 
 
 def serial_name(guest, cpus):
@@ -181,8 +202,23 @@ def serial_name(guest, cpus):
 
 
 def smoke_summary(serial, guest, cpus):
+    result = parse(serial, guest, cpus, DEMO)
+    tail = result.tail.replace(b"\r\n", b"\n")
+    lines = serial.replace(b"\r\n", b"\n").split(b"\n")
+    if guest == "axiom":
+        cpu_report = f"Axiom: CPUs: {cpus} entries, {cpus} up, 0 skipped".encode("ascii")
+        if lines.count(cpu_report) != 1:
+            raise ProtocolError("Axiom CPU bring-up did not match the requested topology")
+        if tail != b"axiom$ exit\n\nusermode: exited with 0\naxiom> reboot\nrebooting\n":
+            raise ProtocolError("unexpected Axiom shutdown transcript")
+    else:
+        online = b"0" if cpus == 1 else b"0-3"
+        if lines.count(b"Linux: CPUs online: " + online) != 1:
+            raise ProtocolError("Linux CPU bring-up did not match the requested topology")
+        if not re.fullmatch(rb"\[ +[0-9]+\.[0-9]+\] reboot: Power down\n", tail):
+            raise ProtocolError("unexpected Linux shutdown transcript")
     return {f"{name}/{cpu}": summarize(ticks)
-            for (name, cpu), ticks in parse(serial, guest, cpus, DEMO).items()}
+            for (name, cpu), ticks in result.cases["demo"].ticks.items()}
 
 
 def capture_pair(*, qemu, variables, image, busybox, work, run, cpus, boots):
@@ -206,6 +242,5 @@ def capture_pair(*, qemu, variables, image, busybox, work, run, cpus, boots):
         if guest == "linux":
             entry["images"].update(kernel=digest(work / KERNEL), initramfs=digest(work / "initramfs.cpio"))
         boots.append(entry)
-        serial = boot(args, work, run / entry["serial"], guest, cpus)
-        entry["summary"] = summaries[guest] = smoke_summary(serial, guest, cpus)
+        entry["summary"] = summaries[guest] = boot(args, work, run / entry["serial"], guest, cpus)
     return summaries
