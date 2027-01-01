@@ -27,12 +27,12 @@ use abi::channel::{ENDPOINT_RIGHTS, MAX_BYTES, MAX_HANDLES, MESSAGE_HANDLES, QUE
 use abi::conditions::Conditions;
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use alloc::{boxed::Box, vec::Vec};
-use core::sync::atomic::{AtomicUsize, Ordering};
 use handle_table::Access;
 use message_queue::Queue;
 use object_arena::ObjectId;
 use wait_set::Watchers;
 
+use crate::objects::jobs::{IpcCharge, IpcPayer, IpcRecord, IpcUsage};
 use crate::objects::{
     self, HandleRef, OBJECT_LIMIT, Object, ObjectArena, conditions::changed, drop_reference,
     undo_insert,
@@ -99,45 +99,53 @@ pub(crate) struct Limits {
 }
 
 pub(crate) const PAYLOAD_LIMIT: usize = 1024 * 1024;
-static PAYLOAD_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// Owns the allocation and its charge, including when a queue is detached.
-/// The send reserves the charge under OBJECTS before the allocator runs.
 pub(crate) struct Payload {
     bytes: Vec<u8>,
-    charge: usize,
+    // Field order returns the buffer to the heap before refunding it.
+    _charge: IpcCharge,
 }
 
 impl Payload {
-    const EMPTY: Self = Self {
+    pub(crate) const EMPTY: Self = Self {
         bytes: Vec::new(),
-        charge: 0,
+        _charge: IpcCharge::EMPTY,
     };
 
-    pub(crate) fn allocate(length: usize) -> Result<Self, AxiomError> {
-        let mut payload = Self::EMPTY;
-        if length == 0 {
-            return Ok(payload);
-        }
+    pub(crate) fn usage(length: usize) -> Result<IpcUsage, AxiomError> {
+        let capacity = if length == 0 {
+            0
+        } else {
+            crate::memory::heap::byte_allocation_size(length).ok_or(AxiomError::OutOfMemory)?
+        };
+        Ok(IpcUsage::payload(capacity))
+    }
 
-        let charge =
-            crate::memory::heap::byte_allocation_size(length).ok_or(AxiomError::OutOfMemory)?;
-        PAYLOAD_BYTES
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(charge)
-                    .filter(|&next| next <= PAYLOAD_LIMIT)
-            })
-            .map_err(|_| AxiomError::OutOfMemory)?;
-        payload.charge = charge;
+    pub(crate) fn allocate(payer: IpcPayer, length: usize) -> Result<Self, AxiomError> {
+        let [charge] = IpcCharge::reserve([(payer, Self::usage(length)?)])?;
+        Self::allocate_reserved(length, charge)
+    }
 
-        payload.bytes = crate::memory::heap::allocate_bytes(charge)?;
-        assert_eq!(
-            payload.bytes.capacity(),
-            charge,
-            "payload allocation exceeds its charge"
+    pub(crate) fn allocate_reserved(length: usize, charge: IpcCharge) -> Result<Self, AxiomError> {
+        let bytes = Self::allocate_buffer(length, &charge)?;
+        Ok(Self {
+            bytes,
+            _charge: charge,
+        })
+    }
+
+    pub(crate) fn allocate_buffer(
+        length: usize,
+        charge: &IpcCharge,
+    ) -> Result<Vec<u8>, AxiomError> {
+        let mut bytes = crate::memory::heap::allocate_bytes(charge.payload_bytes())?;
+        assert!(
+            length <= bytes.capacity(),
+            "IPC buffer has insufficient funding"
         );
-        payload.bytes.resize(length, 0);
-        Ok(payload)
+        bytes.resize(length, 0);
+        Ok(bytes)
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {
@@ -147,14 +155,10 @@ impl Payload {
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
         &mut self.bytes
     }
-}
 
-impl Drop for Payload {
-    fn drop(&mut self) {
-        drop(core::mem::take(&mut self.bytes));
-        if self.charge != 0 {
-            PAYLOAD_BYTES.fetch_sub(self.charge, Ordering::Relaxed);
-        }
+    #[cfg(feature = "job-recount")]
+    pub(crate) fn backing_bytes(&self) -> usize {
+        self.bytes.capacity()
     }
 }
 
@@ -168,7 +172,7 @@ impl Drop for Payload {
     feature = "test-stop"
 ))]
 pub(crate) fn payload_bytes() -> usize {
-    PAYLOAD_BYTES.load(Ordering::Relaxed)
+    objects::jobs::ipc_usage().payload
 }
 
 pub(crate) struct NativeMessage {
@@ -207,7 +211,7 @@ struct NativeEnd {
     reader: bool,
     writers: u32,
     queue: NativeQueue,
-    calls: Option<Box<[calls::Entries; 1]>>,
+    calls: Option<IpcRecord<calls::Entries>>,
 }
 
 enum Messages {
@@ -324,6 +328,24 @@ impl Endpoint {
         self.messages.backing_bytes()
     }
 
+    #[cfg(feature = "job-recount")]
+    pub(crate) fn ipc_usage(&self) -> IpcUsage {
+        let Messages::Native(end) = &self.messages else {
+            return IpcUsage::default();
+        };
+        IpcUsage {
+            payload: end
+                .queue
+                .iter()
+                .map(|message| message.payload.backing_bytes())
+                .sum(),
+            records: end
+                .calls
+                .as_ref()
+                .map_or(0, |entries| size_of_val(entries.as_ref())),
+        }
+    }
+
     /// Whether destroying the queue can release a handle.
     pub(crate) fn has_queued_handles(&self) -> bool {
         match &self.messages {
@@ -370,7 +392,7 @@ impl Endpoint {
         }
     }
 
-    pub(crate) fn install_calls(&mut self, entries: Box<[calls::Entries; 1]>) {
+    pub(crate) fn install_calls(&mut self, entries: IpcRecord<calls::Entries>) {
         let Messages::Native(end) = &mut self.messages else {
             panic!("call entries need a new endpoint");
         };

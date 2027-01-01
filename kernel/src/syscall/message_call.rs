@@ -5,7 +5,6 @@ use abi::channel::{
 };
 use abi::clock::tick_of_deadline;
 use abi::{AxiomError, Handle, ObjectKind, Rights};
-use alloc::boxed::Box;
 use handle_table::Access;
 use object_arena::ObjectId;
 
@@ -20,6 +19,7 @@ use crate::ipc::{
     self, Interest, NativeMessage, Payload,
     calls::{self, Call, Entries, Phase},
 };
+use crate::objects::jobs::{IpcCharge, IpcPayer, IpcRecord, IpcUsage};
 use crate::objects::wait::{CallError, Event};
 use crate::objects::{self, arena_error, drop_reference};
 use crate::process::with_handles_taken;
@@ -237,22 +237,39 @@ fn request_round(
     // `OutOfMemory` comes before `TimedOut`. A passed deadline ends the call below,
     // after the allocations.
     let present = round.memory.ready_past_deadline()?;
-    if needs_growth {
-        round.handles.ensure(round.arena, reply.capacity)?;
-    }
+    let thread = scheduler::current_thread();
+    let channel = IpcPayer::of(round.arena, end);
+    let destination = IpcPayer::of(round.arena, route.peer);
+    let caller_job = IpcPayer::of(round.arena, thread);
+    let table = if needs_entries {
+        IpcUsage::record::<Entries>()
+    } else {
+        IpcUsage::default()
+    };
+    let mut reply_usage = Payload::usage(reply.bytes.len())?;
+    reply_usage.records = size_of::<Call>();
+    let [entry_charge, request_charge, reply_charge] = IpcCharge::reserve([
+        (channel, table),
+        (destination, Payload::usage(request.len())?),
+        (caller_job, reply_usage),
+    ])?;
 
     let new_entries = if needs_entries {
-        Some(Entries::allocate()?)
+        Some(Entries::allocate(entry_charge)?)
     } else {
         None
     };
     let label = sender_label(round.arena, caller)?;
-    let mut payload = Payload::allocate(request.len())?;
+    let mut payload = Payload::allocate_reserved(request.len(), request_charge)?;
     request.read_part(&present, (0, payload.as_mut_slice()));
     let Some((prefix, _)) = payload.as_mut_slice().split_first_chunk_mut::<2>() else {
         panic!("validated call request lacks its ID");
     };
-    let mut owner = reserve_reply(caller, input, (route, *prefix))?;
+    let mut owner = allocate_reply(caller, input, (route, *prefix), reply_charge)?;
+    if needs_growth {
+        round.handles.ensure(round.arena, reply.capacity)?;
+    }
+
     let [call] = owner.as_mut();
     round.arena.retain(end).map_err(arena_error)?;
     if let Err(error) = retain_copies(round.arena, input.requests, carried) {
@@ -284,7 +301,6 @@ fn request_round(
     let Some(entries) = here.calls_mut() else {
         panic!("validated call table disappeared");
     };
-    let thread = scheduler::current_thread();
     call.id = entries.register(thread);
     *prefix = call.id.to_le_bytes();
 
@@ -321,24 +337,29 @@ fn request_round(
 }
 
 #[inline(never)]
-fn reserve_reply(
+fn allocate_reply(
     caller: ObjectId,
     input: &Input<'_>,
     (route, original): (Route, [u8; 2]),
-) -> Result<Box<[Call; 1]>, AxiomError> {
-    calls::allocate_one(Call {
-        caller,
-        handle: input.handle,
-        end: route.sender,
-        peer: route.peer,
-        deadline: input.deadline,
-        id: 0,
-        original,
-        payload: Payload::allocate(input.reply.bytes.len())?,
-        slots: [None; MESSAGE_HANDLES],
-        capacity: input.reply.capacity,
-        phase: Phase::Waiting,
-    })
+    charge: IpcCharge,
+) -> Result<IpcRecord<Call>, AxiomError> {
+    let payload = Payload::allocate_buffer(input.reply.bytes.len(), &charge)?;
+    IpcRecord::allocate(
+        Call {
+            caller,
+            handle: input.handle,
+            end: route.sender,
+            peer: route.peer,
+            deadline: input.deadline,
+            id: 0,
+            original,
+            payload,
+            slots: [None; MESSAGE_HANDLES],
+            capacity: input.reply.capacity,
+            phase: Phase::Waiting,
+        },
+        charge,
+    )
 }
 
 /// Waits for the reply and delivers it, in one hold if its pages are there. From

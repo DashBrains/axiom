@@ -345,8 +345,9 @@ and `handle_info`. The creator chooses limits up to 8,192 bytes and eight
 handles. Each end has four queue slots and one handle with the right to
 receive. A transfer can move the reader. Copies can grant a subset of the
 source rights without granting the receiving right.
-The kernel allocates payload memory on send and records the direct sender's
-process label. The new receive returns immediately if its queue is empty.
+The kernel allocates nonempty payloads on send, charges the destination
+channel's job, and records the direct sender's process label. The new
+receive returns immediately if its queue is empty.
 Reader loss detaches that end's unread messages with their queue backing.
 The detached queue retains its charge while the closer releases its handles,
 including any child queue. An empty queue stays with the endpoint until
@@ -356,8 +357,9 @@ receive while a writer remains. `handle_info` reports kind, rights, and, for a
 channel, limits and reader loss.
 
 ABI 1.6 adds `channel_call`. The caller's endpoint tracks up to 16
-outstanding or abandoned request IDs. The calling thread owns its reserved
-reply buffer and handle slots. A fitting reply goes directly to that
+outstanding or abandoned request IDs. The endpoint's job pays for its
+table. The calling thread owns and pays for its reserved reply buffer and
+handle slots. A fitting reply goes directly to that
 reservation and can arrive while the ordinary queue is full. A failure
 after the request is queued returns `OutcomeUnknown`.
 

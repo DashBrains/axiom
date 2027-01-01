@@ -1,10 +1,132 @@
-//! Observe the root job's allocations under OBJECTS.
+//! Observe the root job's allocations.
 
 use abi::AxiomError;
 use alloc::boxed::Box;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use job_accounting::{Committed, JobStore, Request, Reserved, Totals, Usage};
+use object_arena::ObjectId;
 
 use super::{ObjectArena, with_objects};
+use crate::ipc::PAYLOAD_LIMIT;
+
+// Use the existing payload allowance's cache line for the whole IPC batch.
+// Payloads occupy the low word. Call records are bounded by the kernel heap.
+const PAYLOAD_MASK: usize = u32::MAX as usize;
+const _: () = assert!(PAYLOAD_LIMIT <= PAYLOAD_MASK / 2);
+static IPC_USAGE: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Copy)]
+pub(crate) struct IpcPayer;
+
+impl IpcPayer {
+    /// Resolves the job of the endpoint or calling thread that owns the backing.
+    pub(crate) const fn of(_arena: &ObjectArena, _owner: ObjectId) -> Self {
+        Self
+    }
+
+    const fn counter(self) -> &'static AtomicUsize {
+        &IPC_USAGE
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct IpcUsage {
+    pub(crate) payload: usize,
+    pub(crate) records: usize,
+}
+
+impl IpcUsage {
+    pub(crate) const fn payload(bytes: usize) -> Self {
+        Self {
+            payload: bytes,
+            records: 0,
+        }
+    }
+
+    pub(crate) const fn record<T>() -> Self {
+        Self {
+            payload: 0,
+            records: size_of::<T>(),
+        }
+    }
+
+    const fn encode(self) -> usize {
+        (self.records << u32::BITS) | self.payload
+    }
+}
+
+/// Owns one part of a committed IPC reservation.
+pub(crate) struct IpcCharge {
+    payer: IpcPayer,
+    amount: usize,
+}
+
+impl IpcCharge {
+    pub(crate) const EMPTY: Self = Self {
+        payer: IpcPayer,
+        amount: 0,
+    };
+
+    /// Admits the entire batch in one update, then gives each owner its charge.
+    #[inline]
+    pub(crate) fn reserve<const N: usize>(
+        requests: [(IpcPayer, IpcUsage); N],
+    ) -> Result<[Self; N], AxiomError> {
+        let total = requests
+            .iter()
+            .fold(IpcUsage::default(), |total, (_, usage)| IpcUsage {
+                payload: total.payload + usage.payload,
+                records: total.records + usage.records,
+            });
+        if total.payload > PAYLOAD_LIMIT {
+            return Err(AxiomError::OutOfMemory);
+        }
+        let amount = total.encode();
+        if amount != 0 {
+            IPC_USAGE
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    used.checked_add(amount)
+                        .filter(|&next| next & PAYLOAD_MASK <= PAYLOAD_LIMIT)
+                })
+                .map_err(|_| AxiomError::OutOfMemory)?;
+        }
+
+        Ok(requests.map(|(payer, usage)| Self {
+            payer,
+            amount: usage.encode(),
+        }))
+    }
+
+    pub(crate) const fn payload_bytes(&self) -> usize {
+        self.amount & PAYLOAD_MASK
+    }
+}
+
+impl Drop for IpcCharge {
+    fn drop(&mut self) {
+        if self.amount != 0 {
+            self.payer
+                .counter()
+                .fetch_sub(self.amount, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "job-recount",
+    feature = "test-msg",
+    feature = "test-msg-negative",
+    feature = "test-msg-call",
+    feature = "test-smp-ipc",
+    feature = "test-smp-stress"
+))]
+pub(crate) fn ipc_usage() -> IpcUsage {
+    let amount = IPC_USAGE.load(Ordering::Relaxed);
+    IpcUsage {
+        payload: amount & PAYLOAD_MASK,
+        records: amount >> u32::BITS,
+    }
+}
 
 /// The sole job is installed with the boot arena. Its payer has one value.
 pub(super) struct Root(Totals);
@@ -103,9 +225,10 @@ impl Reservation {
     }
 }
 
-pub(crate) struct Charged<T> {
+// The value drops first, including for lock-free IPC charges.
+pub(crate) struct Charged<T, C = Charge> {
     pub(crate) value: T,
-    pub(crate) charge: Charge,
+    pub(crate) charge: C,
 }
 
 pub(crate) struct Staged<T> {
@@ -165,8 +288,9 @@ pub(crate) fn finish_charge(charge: Charge, refused_bytes: usize) {
 }
 
 pub(crate) type Record<T> = Charged<Box<[T; 1]>>;
+pub(crate) type IpcRecord<T> = Charged<Box<[T; 1]>, IpcCharge>;
 
-impl<T> Record<T> {
+impl<T, C> Charged<Box<[T; 1]>, C> {
     pub(crate) fn as_ref(&self) -> &[T; 1] {
         self.value.as_ref()
     }
@@ -174,7 +298,20 @@ impl<T> Record<T> {
     pub(crate) fn as_mut(&mut self) -> &mut [T; 1] {
         self.value.as_mut()
     }
+}
 
+impl<T> IpcRecord<T> {
+    pub(crate) fn allocate(value: T, charge: IpcCharge) -> Result<Self, AxiomError> {
+        let staged = Charged { value, charge };
+        let backing = crate::memory::heap::allocate_uninit()?;
+        Ok(Self {
+            value: Box::write(backing, [staged.value]),
+            charge: staged.charge,
+        })
+    }
+}
+
+impl<T> Record<T> {
     pub(crate) fn deallocate(self) -> Charge {
         let Self { value, charge } = self;
         drop(value);
@@ -192,7 +329,7 @@ impl<T> Record<T> {
     }
 }
 
-impl<T> core::ops::Deref for Record<T> {
+impl<T, C> core::ops::Deref for Charged<Box<[T; 1]>, C> {
     type Target = [T; 1];
 
     fn deref(&self) -> &Self::Target {
@@ -200,7 +337,7 @@ impl<T> core::ops::Deref for Record<T> {
     }
 }
 
-impl<T> core::ops::DerefMut for Record<T> {
+impl<T, C> core::ops::DerefMut for Charged<Box<[T; 1]>, C> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.as_mut()
     }
@@ -258,7 +395,8 @@ pub(crate) struct PrivateBacking<'a> {
     pub(crate) staged_roots: usize,
     pub(crate) detached_roots: usize,
     pub(crate) detached_ranges: usize,
-    pub(crate) detached_queue_bytes: usize,
+    pub(crate) detached_queues: [Option<&'a crate::ipc::DetachedQueue>; 2],
+    pub(crate) detached_payload: Option<&'a crate::ipc::Payload>,
     pub(crate) source_bytes: usize,
     pub(crate) draft: Option<&'a crate::memory::Pages>,
 }
@@ -283,6 +421,12 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
             "the kernel bucket differs from installed, unowned slots",
         );
         let mut committed = Usage::memory(kernel.backing_bytes() + vacant);
+        let mut ipc = IpcUsage {
+            payload: private
+                .detached_payload
+                .map_or(0, crate::ipc::Payload::backing_bytes),
+            records: 0,
+        };
         let mut resident_roots = 0;
         let mut page_frames = 0;
         let mut stacks = 0;
@@ -294,6 +438,11 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
                 }
                 Object::Thread(thread) => {
                     let [record] = thread.as_ref();
+                    if let Some(call) = &record.call {
+                        let [state] = call.as_ref();
+                        ipc.records += size_of_val(call.as_ref());
+                        ipc.payload += state.payload.capacity();
+                    }
                     let holds_stack = !matches!(record.state, ThreadLife::Stopped(_));
                     assert_eq!(
                         record.fault.is_some(),
@@ -320,7 +469,12 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
                     page_frames += frames;
                     list + memory::to_usize(frames) * memory::frame::FRAME_BYTES
                 }),
-                Object::Channel(endpoint) => endpoint.backing_bytes(),
+                Object::Channel(endpoint) => {
+                    let usage = endpoint.ipc_usage();
+                    ipc.payload += usage.payload;
+                    ipc.records += usage.records;
+                    endpoint.backing_bytes()
+                }
                 Object::Console
                 | Object::KernelTask
                 | Object::Heap
@@ -377,12 +531,16 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
 
         let root_bytes = (registered - private.staged_roots) * memory::SPACE_RECORD_BYTES
             + (memory::to_usize(tables) - private.staged_roots) * memory::frame::FRAME_BYTES;
+        let mut detached_queue_bytes = 0;
+        for queue in private.detached_queues.into_iter().flatten() {
+            let (fixed, payload) = queue.chain_backing();
+            detached_queue_bytes += fixed;
+            ipc.payload += payload;
+        }
+        assert_eq!(ipc_usage(), ipc, "IPC charge differs from live backing");
         let committed = committed
             .checked_add(Usage::memory(
-                root_bytes
-                    + private.detached_ranges
-                    + private.detached_queue_bytes
-                    + private.source_bytes,
+                root_bytes + private.detached_ranges + detached_queue_bytes + private.source_bytes,
             ))
             .unwrap_or_else(|| panic!("address space sizes fit"));
         let reserved = Usage::memory(
@@ -400,6 +558,11 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
             arena.job.0, expected,
             "root charge differs from the live recount"
         );
-        expected
+        Totals {
+            reserved,
+            committed: committed
+                .checked_add(Usage::memory(ipc.payload + ipc.records))
+                .unwrap_or_else(|| panic!("combined root usage fits")),
+        }
     })
 }

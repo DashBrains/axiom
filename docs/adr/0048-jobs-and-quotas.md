@@ -90,6 +90,7 @@ exists.** Who holds the handles does not matter.
 | A process with its address space, page tables, ranges, handle table, and threads | The job of that process, also when a loader fills it |
 | A handle slot | The job of the process whose table it is in |
 | Queued bytes and queued handles | The job of the channel |
+| Lazy table of call IDs | The job of the caller's channel endpoint |
 | Reply memory and reserved slots of `channel_call` | The job of the calling thread |
 | The entries of a wait set | The job of the wait set |
 | The state of a stopped thread, and the binding of a fault port | Part of the thread, and of the object that the port is bound to |
@@ -97,7 +98,9 @@ exists.** Who holds the handles does not matter.
 
 One call can charge two jobs. `memory_create_in` charges the object to the named job and
 the slot to the caller. The kernel makes both charges in one hold of the lock, or
-neither.
+neither. A channel call admits its request payload, call table and reply
+backing together. [ADR 0071](0071-ipc-root-accounting.md) describes the
+single-root implementation.
 
 **Rules for services.** A client that creates its own channel pays for what waits in it,
 and one that never reads fills only its own channel. The other direction hurts:

@@ -45,6 +45,7 @@ use net_protocol::{Hello, OpenReply, Reply, Request, RequestHeader, Status, Stat
 
 use crate::ipc::{PAYLOAD_LIMIT, Payload};
 use crate::objects;
+use crate::objects::jobs::IpcPayer;
 use crate::process::services::{self, Service};
 use crate::scheduler::clock;
 use crate::tests::checks::Checks;
@@ -646,7 +647,7 @@ fn take_message_memory() -> Vec<Payload> {
     let mut taken = Vec::new();
     let mut size = PAYLOAD_LIMIT / 4;
     while size > 0 {
-        match Payload::allocate(size) {
+        match Payload::allocate(IpcPayer, size) {
             Ok(payload) => taken.push(payload),
             Err(_) => size /= 2,
         }

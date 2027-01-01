@@ -7,8 +7,8 @@
 implementation observes the storage of the existing kernel objects and
 execution records while admission still uses the existing checks.
 
-A single root ledger lives in the x86-64 object arena under `OBJECTS`. Every
-process and object uses that payer. Charge tokens follow reservations, slots,
+A single root job pays for every process and object. The x86-64 object
+arena holds its main ledger under `OBJECTS`. Charge tokens follow reservations, slots,
 live records, and detached backing. The ledger prices live uses of pools
 and boxes from their Rust layouts and the mapped kernel stack size.
 The arithmetic library includes checked deltas for batches with shared
@@ -71,6 +71,9 @@ charge until its backing goes back to the heap.
 queue backing, including its release record. Detaching it leaves the
 same root charge with the allocation. The controlled queue fixture
 recounts the actual backing before and between reference releases.
+[ADR 0071](0071-ipc-root-accounting.md) adds a root counter for native
+payloads and call records. Their charge tokens can refund the counter
+without taking `OBJECTS`.
 
 The memory owner reserves bytes for its promised frames and frame list
 before promising frames in the allocator. It commits the reservation at
