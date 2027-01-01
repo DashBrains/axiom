@@ -395,12 +395,7 @@ impl ObjectArena {
                 thread.free_in(self);
             }
             Object::WaitSet(set) => set.free_in(self),
-            Object::AddressSpace(space) => {
-                assert!(
-                    space.resident_root().is_none(),
-                    "dropping a live root in OBJECTS"
-                );
-            }
+            Object::AddressSpace(space) => space.discard_unshared(self),
             Object::Memory(memory) => {
                 assert!(memory.pages().is_none(), "dropping owned pages in OBJECTS");
             }
@@ -615,27 +610,16 @@ impl Object {
     /// # Errors
     ///
     /// `WrongKind` for any other object and `NotFound` after the process ends.
-    pub(crate) fn as_address_space(&self) -> Result<&AddressSpace, AxiomError> {
+    pub(crate) fn as_address_space(
+        &self,
+    ) -> Result<crate::synchronization::LockGuard<'_, address_space::SpaceState>, AxiomError> {
         let Self::AddressSpace(space) = self else {
             return Err(AxiomError::WrongKind);
         };
 
-        space.check_live()?;
-        Ok(space)
-    }
-
-    /// The live address space, to change it.
-    ///
-    /// # Errors
-    ///
-    /// `WrongKind` for any other object and `NotFound` after the process ends.
-    pub(crate) fn as_address_space_mut(&mut self) -> Result<&mut AddressSpace, AxiomError> {
-        let Self::AddressSpace(space) = self else {
-            return Err(AxiomError::WrongKind);
-        };
-
-        space.check_live()?;
-        Ok(space)
+        let state = space.lock();
+        state.check_live()?;
+        Ok(state)
     }
 
     /// The memory object.
@@ -1292,6 +1276,7 @@ pub(crate) struct Released {
     object: Option<Object>,
     queue: Option<DetachedQueue>,
     ending: Option<Ending>,
+    space: Option<address_space::SpaceState>,
 }
 
 impl Released {
@@ -1299,6 +1284,7 @@ impl Released {
         object: None,
         queue: None,
         ending: None,
+        space: None,
     };
 
     /// Destroys the object and the messages, and what only they kept alive.
@@ -1317,6 +1303,9 @@ impl Released {
     }
 
     fn destroy(self, ending: Option<ObjectId>) {
+        if let Some(space) = self.space {
+            space.destroy();
+        }
         if self.object.is_some() || self.queue.is_some() {
             release_all((self.object, self.queue), ending);
         }
@@ -1405,7 +1394,7 @@ fn release_object(arena: &mut ObjectArena, id: ObjectId, queue: Option<DetachedQ
     Released {
         object,
         queue,
-        ending: None,
+        ..Released::NOTHING
     }
 }
 

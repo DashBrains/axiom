@@ -183,8 +183,7 @@ impl Wait {
             panic!("a wait names more objects than a call can");
         };
 
-        if let Some(waiters) = waiters(arena, object, event) {
-            waiters.insert(self.slot);
+        if with_waiters(arena, (object, event), |waiters| waiters.insert(self.slot)).is_some() {
             *free = Some((object, event));
         }
     }
@@ -194,9 +193,7 @@ impl Wait {
         let mut has_word = false;
         for (object, event) in self.registrations.iter_mut().filter_map(Option::take) {
             has_word |= matches!(event, Event::Word);
-            if let Some(waiters) = waiters(arena, object, event) {
-                waiters.remove(self.slot);
-            }
+            with_waiters(arena, (object, event), |waiters| waiters.remove(self.slot));
         }
 
         has_word.then(|| word::take(arena)).flatten()
@@ -227,7 +224,7 @@ impl Wait {
             if let Some(word) = word
                 && word.end == Some(WordEnd::Chosen)
             {
-                word::wake(arena, word.key, 1);
+                word::wake(arena, (word.key, 1), None);
             }
             return Err(CallError::Ended);
         }
@@ -263,45 +260,50 @@ impl Wait {
 
 /// The set of threads that wait for `event` at `object`. `None` if the object
 /// is gone.
-pub(super) fn waiters(
+pub(super) fn with_waiters<R>(
     arena: &mut ObjectArena,
-    object: ObjectId,
-    event: Event,
-) -> Option<&mut ThreadSet> {
-    match (arena.get_mut(object).ok()?, event) {
-        (Object::Channel(endpoint), Event::Channel(interest)) => Some(endpoint.waiters(interest)),
-        (Object::AddressSpace(space), Event::Page) => Some(space.waiters()),
-        (Object::AddressSpace(space), Event::Word) => Some(space.word_waiters_mut()),
-        (Object::Memory(memory), Event::Word) => Some(&mut memory.word_waiters),
+    (object, event): (ObjectId, Event),
+    use_waiters: impl FnOnce(&mut ThreadSet) -> R,
+) -> Option<R> {
+    let waiters = match (arena.get_mut(object).ok()?, event) {
+        (Object::Channel(endpoint), Event::Channel(interest)) => endpoint.waiters(interest),
+        (Object::AddressSpace(space), Event::Page) => {
+            return Some(use_waiters(space.lock().waiters()));
+        }
+        (Object::AddressSpace(space), Event::Word) => {
+            return Some(use_waiters(space.lock().word_waiters_mut()));
+        }
+        (Object::Memory(memory), Event::Word) => &mut memory.word_waiters,
         (Object::Process(process), Event::Process) => {
             let [process] = process.as_mut();
-            Some(&mut process.waiters)
+            &mut process.waiters
         }
         (Object::Thread(thread), Event::Thread) => {
             let [thread] = thread.as_mut();
-            Some(&mut thread.waiters)
+            &mut thread.waiters
         }
         (Object::Thread(thread), Event::FaultResume) => {
             let [thread] = thread.as_mut();
-            Some(&mut thread.fault_waiters)
+            &mut thread.fault_waiters
         }
-        (Object::FaultPort(port), Event::FaultReadable) => Some(&mut port.readable),
-        (Object::FaultPort(port), Event::FaultClosed) => Some(&mut port.closed),
-        (Object::Device(device), Event::Device) => Some(&mut device.waiters),
-        (Object::Interrupt(interrupt), Event::Interrupt) => Some(&mut interrupt.waiters),
+        (Object::FaultPort(port), Event::FaultReadable) => &mut port.readable,
+        (Object::FaultPort(port), Event::FaultClosed) => &mut port.closed,
+        (Object::Device(device), Event::Device) => &mut device.waiters,
+        (Object::Interrupt(interrupt), Event::Interrupt) => &mut interrupt.waiters,
         (Object::WaitSet(set), Event::Set) => {
             let [set] = set.as_mut();
-            Some(&mut set.waiters)
+            &mut set.waiters
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(use_waiters(waiters))
 }
 
 /// Wakes the threads that wait for `event` at `object`. Each registers again if it
 /// has to go on.
 pub(super) fn wake(arena: &mut ObjectArena, (object, event): (ObjectId, Event)) {
-    if let Some(waiters) = waiters(arena, object, event) {
-        scheduler::wake(core::mem::take(waiters));
+    if let Some(waiters) = with_waiters(arena, (object, event), core::mem::take) {
+        scheduler::wake(waiters);
     }
 }
 

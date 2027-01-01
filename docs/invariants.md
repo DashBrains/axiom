@@ -238,7 +238,7 @@ cited below.
   | 1 | `RUNNING` of the boot services, because `services::reap` polls the service under it |
   | 2 | `OBJECTS`, the kernel lock: the object arena, the kernel handle table, and the root job ledger |
   | 2.1 | Process. The control holds the table, admission mark, member IDs, live slots, console input claim, and call cleanup with reply reservations in separate, charged backing. |
-  | 2.2 | Reserved for the address space. |
+  | 2.2 | Address space. Stable backing holds the root and its charge, range table, end mark, and page and word waiters. |
   | 2.3 | Native channel pair. Both ends use one lock. |
   | 2.4 | Reserved for the wait set. |
   | 3 | `PCI`: the device registry and configuration space |
@@ -259,15 +259,19 @@ cited below.
     to take an instance twice panics and names both locks. The panic path
     takes no lock (A5). The `smp-lock` case holds 1,024 instances and checks
     release out of order, recursion, and rank violations.
-  - A round of a system call (U7) holds `OBJECTS` and takes `MEMORY`, the input lock, or `NET`
-    for one step at a time. It prints nothing (C7). A change of a mapping holds `OBJECTS` for
-    its record and takes `MEMORY` for its page tables (G4). Wakes and marks are set under
-    `OBJECTS`. Scheduler waits and the choice of the next thread take no object lock (X3, S6).
-    The object hold can update the scheduler's copy of a driver's port ranges.
-    The switch takes no object lock. Address-space teardown can take `MEMORY`
-    under `OBJECTS` to remove the root registration and return its charge.
-    Page-table and mapping reclamation run outside `OBJECTS` (O3). The list of references to release is a local
-    value and has no lock (X2).
+  - A system-call round (U7) holds `OBJECTS` and takes the space lock for each
+    user-memory check or copy. The round may also take `MEMORY`, the input lock,
+    or `NET` for an individual step. It prints nothing (C7). A mapping change
+    holds `OBJECTS` and its space lock for the range, and takes `MEMORY` to
+    change the page tables (G4). It drops the space lock before a pause, remote
+    confirmation, or a release that can drop the last reference. Wakes and
+    marks are set under `OBJECTS`. Scheduler waits and the choice of the next
+    thread take no object lock (X3, S6). The object hold can update the scheduler's
+    copy of a driver's port ranges. The switch takes no object lock.
+    Teardown detaches a space's root and ranges under both locks. Reclamation
+    frees the detached tables and returns each group's charge after freeing
+    the frames (O3). The list of references to release is a local value and has
+    no lock (X2).
   - Nothing is taken under the locks of rank 7, although the console has a higher rank: a
     program on another CPU would wait for the serial port with them. The global allocator
     takes only the heap lock. The checker does not know these two rules.
@@ -835,8 +839,10 @@ the `abi`/`handle-table` host tests check these rules.
   (`syscall::user_memory`).
   - A round takes `OBJECTS`, checks everything again, and never gives up the
     CPU. If every page of its buffers is present, it copies and changes kernel
-    state before it releases the lock. Removing a page or a permission needs
-    the lock, so no page can leave in between.
+    state before it releases the lock. Each buffer helper also holds the
+    owning space while it checks or walks the pages through the physical alias.
+    Removing a page or a permission needs both locks, so a range stays valid
+    between a successful check and the copy.
   - If a page is absent, or lies in a range that is changing (G4), the round has
     no effect. It registers the wait in the same hold, releases the lock, and
     sleeps (S6). The next round starts with
@@ -848,7 +854,9 @@ the `abi`/`handle-table` host tests check these rules.
     arguments again, as every other round does.
   - A ticketed copy checks every page in both spaces before the first store.
     It reads its source into a kernel buffer owned by `OBJECTS`, then writes its
-    destination through the physical mapping. A failure stores no bytes.
+    destination through the physical mapping. Each step holds just the space
+    containing the pages it touches, including when the ticket names the
+    caller's own space. A failure stores no bytes.
     Running threads can still access shared memory during a successful copy.
   - `atomic_wait` reads its word in one atomic load of four bytes, through the same
     physical mapping. It settles a wait for the page differently: a page that has
@@ -1245,9 +1253,9 @@ and `handles` QEMU cases check these rules.
   kernel stack, scheduler slot, and fault record of each
   thread while it owns them. Each memory object contributes its supplied
   frames and frame-list capacity once, including private program backing.
-  Each address space contributes its private page tables and allocated
-  range records. An ELF file read contributes its temporary buffer. Device
-  registers and virtual reservations contribute no data frames. The ledger
+  Each address space contributes its stable control, private page tables
+  and allocated range records. An ELF file read contributes its temporary
+  buffer. Device registers and virtual reservations contribute no data frames. The ledger
   counts handle slabs, their directory and the withdrawal index. It counts
   each channel's fixed queue backing through detachment and deallocation.
   A native pair retains its control and both fixed rings until both ends
@@ -1343,10 +1351,10 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   pass the transferable address-space handle from `process_create` to the
   program that owns the space.
 - **G4 — A mapping changes in steps, and a refused change has no effect.**
-  - In one hold of `OBJECTS` the kernel checks the whole range, takes the
-    records, references, and page tables it needs, and marks the range. The mark
-    has a number and the permissions after the change, which are none for an
-    unmap.
+  - The kernel checks and marks the range while holding `OBJECTS` and the
+    target space. The mark has a number and the permissions after the change,
+    which are none for an unmap. A walk over a memory object's mappings
+    takes one space at a time.
   - Map and protect count exact missing tables against available grantable
     frames before taking range records, counting missing subtrees in constant
     time and pausing after at most 1,024 inspected parent slots so no hold
@@ -1382,7 +1390,9 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
     it (W1).
   - Until then, every other call that touches the range waits (U7), and so does a
     page fault whose access is allowed after the change (U8).
-  - The change holds the address space object. The table holds its reserves and
+  - The change retains the address space object, which keeps the control
+    charged across pauses. It reacquires the space lock for each group.
+    The table holds its reserves and
     mapping references, except for a reference an unmap already took out. The
     changer releases that reference itself. Every hold checks the target state. If
     the target ends, the changer confirms any entries it already removed and
@@ -1391,12 +1401,12 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   - Checked by the `stop`, `fault-wait`, `delegate-end`, and `smp-unmap` cases.
 - **G5. Page tables stay until the address space is torn down.** Unmap and
   protect keep empty tables charged until teardown, bounded by grantable
-  frames and job charge (at most 515 for a native 1 GiB window). The
-  charge excludes the shared kernel tables. Teardown frees private tables
+  frames and job charge. The charge excludes the shared kernel tables. Teardown frees private tables
   from the leaves to the root in bounded groups of at most 32 tables and
   2,048 inspected parent slots, returning each group's charge after its
   frames are free, and checks the count of tables it detached against the
-  charge. An empty address-space object can outlive its page tables.
+  charge. An empty address-space object can outlive its page tables and
+  pays for the control until its last reference is released.
 - **G6 — The cache mode belongs to the object.** An object of RAM has the normal mode,
   and one of registers is uncached (D12).
   `memory_create` refuses any flag, which covers the reserved modes too.

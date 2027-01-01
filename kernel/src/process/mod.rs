@@ -39,7 +39,7 @@ use crate::arch::user::{UserEntry, UserFault};
 use crate::ipc;
 use crate::ipc::calls::allocate_one;
 use crate::memory::heap;
-use crate::objects::address_space::{self, AddressSpace};
+use crate::objects::address_space::{self, SpaceState};
 use crate::objects::jobs::{Charged, Record, Staged};
 use crate::objects::page_fault::{self, Fault};
 use crate::objects::reaper::{self, Teardown};
@@ -733,6 +733,7 @@ fn publish_created(
             virt: stack_pointer,
         };
         let registers = start.write(stack, granted)?;
+        drop(address_space);
         #[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
         let started_with = StartedWith::new(handles, granted)?;
 
@@ -993,7 +994,7 @@ pub(crate) fn thread_mut(arena: &mut ObjectArena, id: ObjectId) -> Result<&mut T
 pub(crate) fn address_space(
     arena: &ObjectArena,
     id: ObjectId,
-) -> Result<&AddressSpace, AxiomError> {
+) -> Result<crate::synchronization::LockGuard<'_, SpaceState>, AxiomError> {
     arena
         .get(address_space_id(arena, id)?)
         .map_err(arena_error)?
@@ -1250,7 +1251,7 @@ pub(crate) fn handles_changed(
     local.update_input_claim(handles);
     let for_words =
         match address_space_id(arena, id).and_then(|space| arena.get(space).map_err(arena_error)) {
-            Ok(Object::AddressSpace(space)) => space.word_waiters(),
+            Ok(Object::AddressSpace(space)) => space.lock().word_waiters(),
             _ => ThreadSet::EMPTY,
         };
     scheduler::wake(local.live.without(for_words));
@@ -1295,7 +1296,7 @@ pub(crate) fn end(arena: &mut ObjectArena, id: ObjectId, reason: ProcessState) {
         let Ok(Object::AddressSpace(space)) = arena.get_mut(space) else {
             panic!("a process lost the object of its address space");
         };
-        space.end();
+        space.lock().end();
         fault_port::end_process(arena, objects::fault_port::process_id(id));
     }
 

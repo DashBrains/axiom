@@ -33,7 +33,6 @@ lock_order! {
     /// One process's local state.
     Process: 21,
     /// One address space's local state.
-    #[cfg(debug_assertions)]
     Space: 22,
     /// Both ends of a native channel.
     Pair: 23,

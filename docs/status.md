@@ -104,6 +104,37 @@ were reverted. `cargo test -p cpu-state`, `cargo fmt --all --check`,
 `tools/check-layout.sh`, kernel Clippy with all test features, and
 `smp smp-ipc jobs-root` in debug (default debug info) and `--release` passed.
 
+## M44 object locks, step 3. Address-space controls
+
+Complete. The stable control owns a space's root, range table, end mark,
+and page and word waiters. The control has a fixed root-job charge.
+A copy holds the space lock for its own check or physical-alias walk.
+Table builds keep their existing count, promise and bounded groups. End
+detaches the root and ranges for teardown. A retained entry pays for the
+control until its last reference leaves. This change adds no dependency.
+
+The changes are in the kernel's address-space, memory, process, waiter
+and syscall paths, and in the mapping table's unmap preflight. Focused
+fixtures check copies across a protection change and an unmap, two
+processes using handles to the same space, word waits on aliases, and
+end between table groups. They recount the backing before and after the
+changes. The deliberate faults caught an access before lock acquisition
+and a control refund while a change still retained the control.
+
+With `AXIOM_NET_PORT=50331 CARGO_INCREMENTAL=0`, `/bin/bash tools/test-serial.sh`
+passed `memory mem-objects mem-negative mem-program shm smp-unmap smp-holds
+smp-ipc smp-lock delegate-spawn delegate-end delegate-negative tickets-negative
+tickets-stop jobs-root limits stop futex thread-program linux-applets linux-stop
+msg msg-call exceptions` in 64 boots with default debug info and in
+64 boots with `--release`. `/bin/bash tools/ci.sh checks` passed.
+
+A matched one-vCPU QEMU TCG release trace with counters off counted
+20,833 to 20,979 guest instructions per 32-byte echo (+0.70%), 8,534 to
+8,438 per private futex switch (−1.12%), 4,379 to 4,473 per one-page map
+(+2.15%), and 4,408 to 3,554 per one-page unmap (−19.37%). Each activity
+kept its prior number of `OBJECTS` holds. Local syscall rounds and the
+move of call state under the pair lock are unstarted.
+
 ## M44 object locks, step 4. Native channel pair controls
 
 Complete. Both ends share one charged pair control under `OBJECTS`.

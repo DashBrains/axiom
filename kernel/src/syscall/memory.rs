@@ -185,13 +185,16 @@ pub(super) fn space_info(caller: ObjectId, space: u64, pointer: u64) -> Result<u
         let id = round.handles.get(handle, space_with(Rights::READ))?;
         let destination = round.memory.check(round.arena, &destination)?;
         let space = round.arena.get(id).map_err(arena_error)?;
-        let mappings = space.as_address_space()?.mappings();
-        let info = AddressSpaceInfo {
-            lowest: mappings.limits().start(),
-            end: mappings.limits().end(),
-            mapped: mappings.mapped_bytes(),
-            page_size: PAGE_SIZE,
-            reserved: 0,
+        let info = {
+            let space = space.as_address_space()?;
+            let mappings = space.mappings();
+            AddressSpaceInfo {
+                lowest: mappings.limits().start(),
+                end: mappings.limits().end(),
+                mapped: mappings.mapped_bytes(),
+                page_size: PAGE_SIZE,
+                reserved: 0,
+            }
         };
         let present = round.memory.ready()?;
 

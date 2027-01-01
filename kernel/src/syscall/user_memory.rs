@@ -17,19 +17,21 @@
 //! The kernel copies through its own mapping of physical memory and never
 //! uses a user address (P1).
 
-use core::cell::Cell;
+use core::cell::{Cell, OnceCell};
 use core::marker::PhantomData;
 
 use abi::{AxiomError, syscall, user};
-use mapping_table::{MappingTable, Span};
+use mapping_table::Span;
 use object_arena::ObjectId;
 
 use crate::arch::paging::UserAccess;
-use crate::memory::{self, RegisteredRoot, SpaceAddress};
+use crate::memory;
+use crate::objects::address_space::{Control, SpaceState};
 use crate::objects::wait::{self, CallError, Event, NEVER, Pause, Wait};
-use crate::objects::{ObjectArena, ProcessHandles, ProcessLocal, arena_error};
+use crate::objects::{Object, ObjectArena, ProcessHandles, ProcessLocal, arena_error};
 use crate::process;
 use crate::scheduler::{Block, CallerIdentity, clock};
+use crate::synchronization::LockGuard;
 
 use super::caller_identity;
 
@@ -179,7 +181,7 @@ pub(super) struct Round<'a> {
 /// One address space during a round.
 pub(super) struct UserMemory {
     space: ObjectId,
-    root: RegisteredRoot,
+    control: OnceCell<Control>,
     /// The tick count at which the call stops waiting for a page.
     deadline: u64,
     /// How the call's last wait for a page ended, if that ends the call.
@@ -197,13 +199,10 @@ enum Presence {
 }
 
 impl UserMemory {
-    fn new(
-        space: ObjectId,
-        (root, deadline, outcome): (RegisteredRoot, u64, Option<AxiomError>),
-    ) -> Self {
+    fn new(space: ObjectId, (deadline, outcome): (u64, Option<AxiomError>)) -> Self {
         Self {
             space,
-            root,
+            control: OnceCell::new(),
             deadline,
             outcome,
             page_absent: Cell::new(false),
@@ -218,12 +217,9 @@ impl UserMemory {
         process: ObjectId,
     ) -> Result<Self, AxiomError> {
         let space = process::address_space_id(arena, process)?;
-        let root = arena
-            .get(space)
-            .map_err(arena_error)?
-            .as_address_space()?
-            .registered_root();
-        Ok(Self::new(space, (root, self.deadline, self.outcome)))
+        let remote = Self::new(space, (self.deadline, self.outcome));
+        remote.state_in(arena)?.check_live()?;
+        Ok(remote)
     }
 
     /// Checks that `buffer` lies in the user window and that each of its
@@ -242,7 +238,10 @@ impl UserMemory {
         arena: &ObjectArena,
         buffer: &UserBuffer<D>,
     ) -> Result<CheckedBuffer<'_, D>, AxiomError> {
-        self.check_pages(arena, (buffer, Presence::Required))?;
+        if !buffer.ignored {
+            let state = self.state_in(arena)?;
+            self.check_pages(&state, (buffer, Presence::Required))?;
+        }
 
         Ok(CheckedBuffer {
             memory: self,
@@ -254,18 +253,13 @@ impl UserMemory {
 
     fn check_pages<D: Direction>(
         &self,
-        arena: &ObjectArena,
+        space: &SpaceState,
         (buffer, presence): (&UserBuffer<D>, Presence),
     ) -> Result<(), AxiomError> {
-        if buffer.ignored {
-            return Ok(());
-        }
-        let space = arena
-            .get(self.space)
-            .map_err(arena_error)?
-            .as_address_space()?;
+        space.check_live()?;
         let end = space.byte_range_end(buffer.pointer, buffer.length)?;
         let mappings = space.mappings();
+        let walk = space.user_walk();
 
         let mut virt = buffer.pointer & !(user::PAGE_SIZE - 1);
         while virt < end && !buffer.is_empty() {
@@ -276,7 +270,8 @@ impl UserMemory {
                 continue;
             }
 
-            let leaf = memory::user_leaf_in(self.address(virt))
+            let leaf = walk
+                .leaf(virt)
                 .filter(|leaf| D::permits(leaf.access) && !leaf.has_registers)
                 .ok_or(AxiomError::InvalidArgument)?;
             if !leaf.is_present && matches!(presence, Presence::Required) {
@@ -316,7 +311,11 @@ impl UserMemory {
         arena: &ObjectArena,
         buffer: &UserBuffer<Write>,
     ) -> Result<(), AxiomError> {
-        self.check_pages(arena, (buffer, Presence::Deferred))
+        if !buffer.ignored {
+            let state = self.state_in(arena)?;
+            self.check_pages(&state, (buffer, Presence::Deferred))?;
+        }
+        Ok(())
     }
 
     /// Permission to copy, if every page of the buffers checked so far is
@@ -403,25 +402,48 @@ impl UserMemory {
         self.space
     }
 
-    /// The ranges of the caller's address space.
-    ///
-    /// # Errors
-    ///
-    /// `InvalidHandle` if the address space is gone.
-    pub(super) fn mappings<'a>(
+    pub(super) fn state_in(
         &self,
-        arena: &'a ObjectArena,
-    ) -> Result<&'a MappingTable<ObjectId>, AxiomError> {
-        let space = arena.get(self.space).map_err(arena_error)?;
-        Ok(space.as_address_space()?.mappings())
+        arena: &ObjectArena,
+    ) -> Result<LockGuard<'_, SpaceState>, AxiomError> {
+        if let Some(control) = self.control.get() {
+            return Ok(control.lock());
+        }
+        let control = control(arena, self.space)?;
+        Ok(self.control.get_or_init(|| control).lock())
     }
 
-    const fn address(&self, virt: u64) -> SpaceAddress {
-        SpaceAddress {
-            root: self.root,
-            virt,
-        }
+    fn state(&self) -> LockGuard<'_, SpaceState> {
+        let control = self
+            .control
+            .get()
+            .unwrap_or_else(|| panic!("a checked buffer lost its space"));
+        control.lock()
     }
+
+    pub(super) fn load_word(
+        &self,
+        arena: &ObjectArena,
+        buffer: &UserBuffer<Read>,
+    ) -> Result<u32, Stop> {
+        let space = arena
+            .get(self.space)
+            .map_err(arena_error)?
+            .as_address_space()?;
+        self.check_pages(&space, (buffer, Presence::Required))?;
+        self.ready_past_deadline()?;
+        Ok(space
+            .user_walk()
+            .load_user_word(buffer.pointer)
+            .unwrap_or_else(|| page_left()))
+    }
+}
+
+fn control(arena: &ObjectArena, id: ObjectId) -> Result<Control, AxiomError> {
+    let Object::AddressSpace(space) = arena.get(id).map_err(arena_error)? else {
+        return Err(AxiomError::WrongKind);
+    };
+    Ok(space.control())
 }
 
 /// Proof that the pages of the round's buffers are present. It cannot leave
@@ -455,15 +477,16 @@ impl CheckedBuffer<'_, Read> {
             offset <= self.length && output.len() <= self.length - offset,
             "validated syscall input part is out of range"
         );
-        if memory::read_user_in(self.memory.address(self.pointer + offset as u64), output).is_none()
+        if !output.is_empty()
+            && memory::read_user_walk(
+                &self.memory.state().user_walk(),
+                self.pointer + offset as u64,
+                output,
+            )
+            .is_none()
         {
             page_left();
         }
-    }
-
-    /// The word at the start of the buffer, which is aligned, in one atomic load.
-    pub(super) fn load_word(&self, _present: &PagesPresent<'_>) -> u32 {
-        memory::load_user_word_in(self.memory.address(self.pointer)).unwrap_or_else(|| page_left())
     }
 
     /// Fills the front of `destination` with the whole buffer and returns the
@@ -481,7 +504,10 @@ impl CheckedBuffer<'_, Read> {
             .get_mut(..self.length)
             .ok_or(AxiomError::InvalidArgument)?;
 
-        if memory::read_user_in(self.memory.address(self.pointer), filled).is_none() {
+        if !filled.is_empty()
+            && memory::read_user_walk(&self.memory.state().user_walk(), self.pointer, filled)
+                .is_none()
+        {
             page_left();
         }
         Ok(filled)
@@ -502,7 +528,12 @@ impl CheckedBuffer<'_, Write> {
             offset <= self.length && source.len() <= self.length - offset,
             "validated syscall output part is out of range"
         );
-        if memory::write_user_in(self.memory.address(self.pointer + offset as u64), source)
+        if !source.is_empty()
+            && memory::write_user_walk(
+                &self.memory.state().user_walk(),
+                self.pointer + offset as u64,
+                source,
+            )
             .is_none()
         {
             page_left();
@@ -523,7 +554,10 @@ impl CheckedBuffer<'_, Write> {
             return Err(AxiomError::InvalidArgument);
         }
 
-        if memory::write_user_in(self.memory.address(self.pointer), source).is_none() {
+        if !source.is_empty()
+            && memory::write_user_walk(&self.memory.state().user_walk(), self.pointer, source)
+                .is_none()
+        {
             page_left();
         }
         Ok(())
@@ -607,9 +641,9 @@ fn run<R>(
     ),
 ) -> Result<R, Pause> {
     let identity = caller_identity(arena, caller)?;
-    let CallerIdentity { space, root, .. } = identity;
+    let space = identity.space;
     #[cfg(feature = "test-user-copy")]
-    let _hidden = crate::tests::user_copy::HiddenUserHalf::new(root.root());
+    let _hidden = crate::tests::user_copy::HiddenUserHalf::new(identity.root.root());
 
     let outcome = wait.page_outcome();
     let stop = process::with_handle_state(arena, caller, |arena, state| {
@@ -619,7 +653,7 @@ fn run<R>(
             handles: &mut state.handles,
             local: &mut state.local,
             wait,
-            memory: UserMemory::new(space, (root, deadline, outcome)),
+            memory: UserMemory::new(space, (deadline, outcome)),
             identity,
         }))
     })?;

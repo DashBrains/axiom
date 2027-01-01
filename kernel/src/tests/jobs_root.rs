@@ -1170,13 +1170,12 @@ fn space_root(space: ObjectId) -> memory::RegisteredRoot {
 
 fn space_ranges(space: ObjectId) -> (usize, usize) {
     with_objects(|arena, _| {
-        let mappings = arena
+        let state = arena
             .get(space)
             .expect("space")
             .as_address_space()
-            .expect("as")
-            .mappings();
-        (mappings.ranges(), mappings.backing_bytes())
+            .expect("as");
+        (state.mappings().ranges(), state.mappings().backing_bytes())
     })
 }
 
