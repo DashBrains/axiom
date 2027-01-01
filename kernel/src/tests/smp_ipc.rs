@@ -30,6 +30,14 @@ use crate::{console, objects, process};
 mod multi;
 
 static MULTI: AtomicBool = AtomicBool::new(false);
+static FORBID_LOCKS: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn before_lock() {
+    assert!(
+        !FORBID_LOCKS.load(Ordering::Relaxed),
+        "an idle reaper attempted to take a kernel lock"
+    );
+}
 
 /// Where a hook is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,6 +212,8 @@ pub(super) fn run() {
     warm_up();
     let baseline = resources();
 
+    idle_reaper(&mut c);
+    closed_set_hint(&mut c);
     halts_beside_wakes(&mut c);
     for (name, group) in [
         ("the switches leave nothing", switches as fn(&mut Checks)),
@@ -220,6 +230,55 @@ pub(super) fn run() {
     c.check("each switch had its last step, and only the kernel thread is claimed")
         .equals((count(&SWITCHES), claims), (count(&LAST_STEPS), 1));
     c.finish();
+}
+
+fn idle_reaper(c: &mut Checks) {
+    use objects::reaper;
+
+    assert!(!reaper::has_work(), "the fixture needs empty reaper queues");
+    let restore_interrupts = arch::interrupts_enabled();
+    arch::disable_interrupts();
+    FORBID_LOCKS.store(true, Ordering::Relaxed);
+    reaper::run();
+    reaper::run_while_waiting();
+    FORBID_LOCKS.store(false, Ordering::Relaxed);
+    if restore_interrupts {
+        arch::enable_interrupts();
+    }
+    c.pass("an idle reaper attempts no kernel lock");
+}
+
+fn closed_set_hint(c: &mut Checks) {
+    use objects::reaper;
+
+    let (mut proxy, _) = Proxy::for_version(version::CURRENT, &[]);
+    let process = proxy.process();
+    let id = process::object_id(process).expect("process identity");
+    let sets = [(); 2].map(|()| {
+        let set = proxy
+            .call(syscall::WAIT_SET_CREATE, [1, 0, 0, 0, 0])
+            .expect("create wait set");
+        Handle::from_raw(u32::try_from(set).expect("wait-set handle"))
+    });
+    let ids = objects::with_objects(|arena, _| {
+        let process = process::process_ref(arena, id).expect("set owner");
+        sets.map(|handle| process.handles.resolve(handle).expect("set identity").2)
+    });
+
+    assert!(!reaper::has_work(), "the fixture needs empty reaper queues");
+    for handle in sets {
+        process::close_in(process, handle).expect("queue the closed set");
+    }
+
+    reaper::run_one_step();
+    assert_eq!(ids.map(process::is_live), [false, true]);
+    assert!(reaper::has_work(), "the second set still needs work");
+    reaper::run_one_step();
+    c.check("one closed wait set keeps the hint set after the first is reaped")
+        .equals(
+            (ids.map(process::is_live), reaper::has_work()),
+            ([false; 2], false),
+        );
 }
 
 /// One program whose first thread waits for a message that never comes, so that nothing

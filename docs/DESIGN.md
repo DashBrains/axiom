@@ -664,7 +664,9 @@ the channel carries only the length, handle, and reply.
 ABI 1.5 adds channels with one reader per end, move and copy transfers,
 and limits of up to 8,192 bytes and eight handles. A move requires
 `TRANSFER`. Only a move can pass on the receiving right. Losing that right
-discards queued messages destined for the end. The kernel records the
+discards queued messages destined for the end. Detached queues keep their
+payer and any teardown completion dependency while their references drain.
+The kernel records the
 sender's process label in each message and reports the kind and rights of
 the received handles.
 

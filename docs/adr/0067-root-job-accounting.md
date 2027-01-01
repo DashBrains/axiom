@@ -67,6 +67,11 @@ registrations. The last-close dependency walk follows process links.
 withdrawal index backing to the ledger. The destination table keeps the
 charge until its backing goes back to the heap.
 
+[ADR 0070](0070-detached-channel-queues.md) charges the channel's fixed
+queue backing, including its release record. Detaching it leaves the
+same root charge with the allocation. The controlled queue fixture
+recounts the actual backing before and between reference releases.
+
 The memory owner reserves bytes for its promised frames and frame list
 before promising frames in the allocator. It commits the reservation at
 object insertion.

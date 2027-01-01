@@ -258,6 +258,7 @@ pub(crate) struct PrivateBacking<'a> {
     pub(crate) staged_roots: usize,
     pub(crate) detached_roots: usize,
     pub(crate) detached_ranges: usize,
+    pub(crate) detached_queue_bytes: usize,
     pub(crate) source_bytes: usize,
     pub(crate) draft: Option<&'a crate::memory::Pages>,
 }
@@ -319,12 +320,12 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
                     page_frames += frames;
                     list + memory::to_usize(frames) * memory::frame::FRAME_BYTES
                 }),
+                Object::Channel(endpoint) => endpoint.backing_bytes(),
                 Object::Console
                 | Object::KernelTask
                 | Object::Heap
                 | Object::File(_)
                 | Object::Directory(_)
-                | Object::Channel(_)
                 | Object::NetDevice(_)
                 | Object::DevicesRoot
                 | Object::MediatedPorts
@@ -378,7 +379,10 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
             + (memory::to_usize(tables) - private.staged_roots) * memory::frame::FRAME_BYTES;
         let committed = committed
             .checked_add(Usage::memory(
-                root_bytes + private.detached_ranges + private.source_bytes,
+                root_bytes
+                    + private.detached_ranges
+                    + private.detached_queue_bytes
+                    + private.source_bytes,
             ))
             .unwrap_or_else(|| panic!("address space sizes fit"));
         let reserved = Usage::memory(

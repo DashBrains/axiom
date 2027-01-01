@@ -26,7 +26,7 @@
 use abi::channel::{ENDPOINT_RIGHTS, MAX_BYTES, MAX_HANDLES, MESSAGE_HANDLES, QUEUE_MESSAGES};
 use abi::conditions::Conditions;
 use abi::{AxiomError, Handle, ObjectKind, Rights};
-use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use handle_table::Access;
 use message_queue::Queue;
@@ -34,12 +34,16 @@ use object_arena::ObjectId;
 use wait_set::Watchers;
 
 use crate::objects::{
-    self, HandleRef, OBJECT_LIMIT, Object, ObjectArena, RELEASE_REFERENCES, conditions::changed,
-    drop_reference, undo_insert,
+    self, HandleRef, OBJECT_LIMIT, Object, ObjectArena, conditions::changed, drop_reference,
+    undo_insert,
 };
 use crate::scheduler::{self, ThreadSet};
 
 pub(crate) mod calls;
+mod queue;
+
+use queue::Record as QueueRecord;
+pub(crate) use queue::{DetachedQueue, NativeQueue};
 
 /// A handle carried in a message: the object, and the kind and rights the
 /// receiver's handle will have.
@@ -66,10 +70,13 @@ pub(crate) type Message = message_queue::Message<Transfer, MAX_BYTES, MAX_HANDLE
 /// A full queue can hold 4 × 8 = 32 handle references.
 pub(crate) const QUEUE_REFERENCES: usize = QUEUE_MESSAGES * MESSAGE_HANDLES;
 
-/// References in messages that one thread gives back at once: a send can take the reader
-/// away from as many endpoints as a message has handles, and each has a full queue. The
-/// release of one of them has a list, which starts with that queue.
-const RELEASED_REFERENCES: usize = MESSAGE_HANDLES * QUEUE_REFERENCES + RELEASE_REFERENCES;
+/// The next edge can add a full queue while 31 siblings remain. An endpoint
+/// carried by that queue holds no further endpoints (X5).
+pub(crate) const RELEASE_CHAIN_REFERENCES: usize = 2 * QUEUE_REFERENCES - 1;
+
+/// A send can detach one queue per transfer in addition to the chain it drains.
+const MAX_DETACHED_REFERENCES: usize =
+    MESSAGE_HANDLES * QUEUE_REFERENCES + RELEASE_CHAIN_REFERENCES;
 
 // An end holds endpoints in its queue and in pending replies. Its own references
 // can also sit in every queue, pending reply, and detached release list.
@@ -81,7 +88,7 @@ const _: () =
 const _: () = assert!(
     OBJECT_LIMIT * QUEUE_REFERENCES
         + scheduler::USER_THREADS * MESSAGE_HANDLES
-        + (scheduler::USER_THREADS + 1) * RELEASED_REFERENCES
+        + (scheduler::USER_THREADS + 1) * MAX_DETACHED_REFERENCES
         <= (u32::MAX >> HOLD_BITS) as usize
 );
 
@@ -102,11 +109,13 @@ pub(crate) struct Payload {
 }
 
 impl Payload {
+    const EMPTY: Self = Self {
+        bytes: Vec::new(),
+        charge: 0,
+    };
+
     pub(crate) fn allocate(length: usize) -> Result<Self, AxiomError> {
-        let mut payload = Self {
-            bytes: Vec::new(),
-            charge: 0,
-        };
+        let mut payload = Self::EMPTY;
         if length == 0 {
             return Ok(payload);
         }
@@ -150,6 +159,7 @@ impl Drop for Payload {
 }
 
 #[cfg(any(
+    feature = "test-jobs-root",
     feature = "test-msg",
     feature = "test-msg-negative",
     feature = "test-msg-call",
@@ -192,8 +202,6 @@ impl Transfer {
     }
 }
 
-pub(crate) type NativeQueue = VecDeque<NativeMessage>;
-
 struct NativeEnd {
     limits: Limits,
     reader: bool,
@@ -203,32 +211,45 @@ struct NativeEnd {
 }
 
 enum Messages {
-    Legacy(MessageQueue),
+    Legacy(Box<QueueRecord<MessageQueue>>),
     Native(NativeEnd),
 }
 
 impl Messages {
-    fn new(limits: Option<Limits>, rights: Rights) -> Result<Self, AxiomError> {
+    fn new(
+        arena: &mut ObjectArena,
+        limits: Option<Limits>,
+        rights: Rights,
+    ) -> Result<Self, AxiomError> {
         let Some(limits) = limits else {
-            return crate::memory::heap::provision(QUEUE_MESSAGES * size_of::<Message>(), || {
-                MessageQueue::new(QUEUE_MESSAGES)
-            })
-            .map(Self::Legacy)
-            .map_err(|_| AxiomError::OutOfMemory);
+            return QueueRecord::legacy(arena).map(Self::Legacy);
         };
 
-        let mut queue = VecDeque::new();
-        crate::memory::heap::provision(QUEUE_MESSAGES * size_of::<NativeMessage>(), || {
-            queue.try_reserve_exact(QUEUE_MESSAGES)
-        })
-        .map_err(|_| AxiomError::OutOfMemory)?;
         Ok(Self::Native(NativeEnd {
             limits,
             reader: rights.contains(Rights::READ),
             writers: u32::from(rights.contains(Rights::WRITE)),
-            queue,
+            queue: NativeQueue::allocate(arena)?,
             calls: None,
         }))
+    }
+
+    fn discard(self, arena: &mut ObjectArena) {
+        match self {
+            Self::Legacy(record) => {
+                assert!(record.queue.is_empty(), "unshared channel queue is empty");
+                record.free_in(arena);
+            }
+            Self::Native(end) => end.queue.discard(arena),
+        }
+    }
+
+    #[cfg(feature = "job-recount")]
+    fn backing_bytes(&self) -> usize {
+        match self {
+            Self::Legacy(record) => record.backing_bytes(),
+            Self::Native(end) => end.queue.backing_bytes(),
+        }
     }
 }
 
@@ -282,22 +303,31 @@ impl Endpoint {
 
     pub(crate) fn queue(&self) -> Result<&MessageQueue, AxiomError> {
         match &self.messages {
-            Messages::Legacy(queue) => Ok(queue),
+            Messages::Legacy(record) => Ok(&record.queue),
             Messages::Native(_) => Err(AxiomError::Unsupported),
         }
     }
 
     pub(crate) fn queue_mut(&mut self) -> Result<&mut MessageQueue, AxiomError> {
         match &mut self.messages {
-            Messages::Legacy(queue) => Ok(queue),
+            Messages::Legacy(record) => Ok(&mut record.queue),
             Messages::Native(_) => Err(AxiomError::Unsupported),
         }
+    }
+
+    pub(crate) fn discard_unshared(self, arena: &mut ObjectArena) {
+        self.messages.discard(arena);
+    }
+
+    #[cfg(feature = "job-recount")]
+    pub(crate) fn backing_bytes(&self) -> usize {
+        self.messages.backing_bytes()
     }
 
     /// Whether destroying the queue can release a handle.
     pub(crate) fn has_queued_handles(&self) -> bool {
         match &self.messages {
-            Messages::Legacy(queue) => !queue.is_empty(),
+            Messages::Legacy(record) => !record.queue.is_empty(),
             Messages::Native(end) => end
                 .queue
                 .iter()
@@ -364,7 +394,7 @@ impl Endpoint {
 
     pub(crate) fn has_room(&self) -> bool {
         match &self.messages {
-            Messages::Legacy(queue) => !queue.is_full(),
+            Messages::Legacy(record) => !record.queue.is_full(),
             Messages::Native(end) => !end.reader || end.queue.len() < QUEUE_MESSAGES,
         }
     }
@@ -387,8 +417,8 @@ impl Endpoint {
     /// the peer is gone (which the caller checks).
     pub(crate) fn has_message(&self) -> bool {
         match &self.messages {
-            Messages::Legacy(queue) => !queue.is_empty(),
-            Messages::Native(end) => !end.queue.is_empty(),
+            Messages::Legacy(record) => !record.queue.is_empty(),
+            Messages::Native(end) => end.queue.len() != 0,
         }
     }
 
@@ -496,11 +526,11 @@ pub(crate) fn add_copy(arena: &mut ObjectArena, id: ObjectId, rights: Rights) {
 /// up to 32 references for release outside this hold.
 pub(crate) fn remove_rights(
     arena: &mut ObjectArena,
-    id: ObjectId,
-    rights: Rights,
-) -> Option<NativeQueue> {
+    (id, rights): (ObjectId, Rights),
+    completion: Option<ObjectId>,
+) -> Option<DetachedQueue> {
     withdraw_rights(arena, id, rights);
-    finish_loss(arena, id, rights)
+    finish_loss(arena, (id, rights), completion)
 }
 
 /// Withdraws the `rights` of one handle to the new channel end `id`. Whoever looks
@@ -550,15 +580,15 @@ pub(crate) fn withdraw_counts(
 #[must_use = "the messages still have to be released"]
 pub(crate) fn finish_loss(
     arena: &mut ObjectArena,
-    id: ObjectId,
-    rights: Rights,
-) -> Option<NativeQueue> {
+    (id, rights): (ObjectId, Rights),
+    completion: Option<ObjectId>,
+) -> Option<DetachedQueue> {
     tell_loss(arena, id, rights);
     if !rights.contains(Rights::READ) {
         return None;
     }
 
-    take_unread(arena, id)
+    take_unread(arena, id, completion)
 }
 
 /// Tells those who watch for a change that the loss of `rights` at the new channel
@@ -595,20 +625,24 @@ pub(crate) fn count_endpoints(transfers: &[Transfer]) -> u16 {
 
 /// Detaches the queue of a new channel end, for [`finish_loss`]. The endpoints in it
 /// count as queued until their references are released.
-fn take_unread(arena: &mut ObjectArena, id: ObjectId) -> Option<NativeQueue> {
+fn take_unread(
+    arena: &mut ObjectArena,
+    id: ObjectId,
+    completion: Option<ObjectId>,
+) -> Option<DetachedQueue> {
     let endpoint = endpoint_mut(arena, id)?;
     let Messages::Native(end) = &mut endpoint.messages else {
         return None;
     };
-    if end.queue.is_empty() {
+    if end.queue.len() == 0 {
         return None;
     }
 
-    let queue = core::mem::take(&mut end.queue);
     // Replies that wait for their delivery still count as held here.
-    let carried = queue.iter().map(NativeMessage::endpoints).sum();
+    let carried = end.queue.iter().map(NativeMessage::endpoints).sum();
+    let detached = end.queue.take(completion);
     endpoint.remove_holds(carried);
-    Some(queue)
+    detached
 }
 
 /// Creates a connected pair and inserts both endpoints into `handles` with
@@ -632,9 +666,20 @@ fn open_with_rights(
     handles.check_room(2)?;
     let (first_queue, second_queue) = arena.ensure_slots(2, |arena| {
         let [left, right] = rights;
-        let queues = (Messages::new(limits, left)?, Messages::new(limits, right)?);
-        handles.ensure(arena, 2)?;
-        Ok(queues)
+        let first = Messages::new(arena, limits, left)?;
+        let second = match Messages::new(arena, limits, right) {
+            Ok(queue) => queue,
+            Err(error) => {
+                first.discard(arena);
+                return Err(error);
+            }
+        };
+        if let Err(error) = handles.ensure(arena, 2) {
+            first.discard(arena);
+            second.discard(arena);
+            return Err(error);
+        }
+        Ok((first, second))
     })?;
     let [first_slot, second_slot] = arena.reserve_pair();
     let first = arena.fill_reserved(
@@ -671,16 +716,11 @@ fn open_with_rights(
     }
 }
 
-/// Destroys an endpoint that lost its last reference (outside the
-/// `OBJECTS` lock): hands its queued handles to `release`. Wakes the threads that
-/// wait at the endpoint itself, and tells those who watch the peer, which can still
-/// drain its queue.
-pub(crate) fn finalize(mut endpoint: Endpoint, mut release: impl FnMut(HandleRef)) {
-    // A native queue has been detached with its reader.
-    if let Messages::Legacy(queue) = &mut endpoint.messages {
-        queue.drain(|transfer| release(transfer.queued_reference()));
-    }
-
+/// Wakes waiters on the removed endpoint and its peer, then returns its queue.
+pub(crate) fn finalize(
+    mut endpoint: Endpoint,
+    completion: Option<ObjectId>,
+) -> Option<DetachedQueue> {
     objects::with_objects(|arena, _| {
         for interest in [
             Interest::Message,
@@ -694,6 +734,10 @@ pub(crate) fn finalize(mut endpoint: Endpoint, mut release: impl FnMut(HandleRef
         let all = Conditions::READABLE | Conditions::WRITABLE | Conditions::CLOSED;
         changed(arena, endpoint.peer, all);
     });
+    match endpoint.messages {
+        Messages::Legacy(queue) => Some(DetachedQueue::legacy(queue, completion)),
+        Messages::Native(mut end) => end.queue.take(completion),
+    }
 }
 
 /// The kernel keeps a write-only connect handle. The other end has
