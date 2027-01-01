@@ -1246,6 +1246,8 @@ impl<'a> UserWalk<'a> {
     /// physical alias. Reads nothing and returns `None` if the bytes cross a
     /// page boundary, or if the page is unmapped or absent.
     pub(crate) fn read_user_page(&self, virt: u64, destination: &mut [u8]) -> Option<()> {
+        #[cfg(feature = "test-smp-unmap")]
+        crate::tests::smp_unmap::observe_read_user_page(self.root, virt);
         let leaf = self.leaf(virt)?;
         self.present_bytes(&leaf, destination.len())?
             .copy_to(destination)
