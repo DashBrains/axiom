@@ -342,7 +342,9 @@ receive. A transfer can move the reader. Copies can grant a subset of the
 source rights without granting the receiving right.
 The kernel allocates payload memory on send and records the direct sender's
 process label. The new receive returns immediately if its queue is empty.
-Reader loss discards that end's queued messages. The other end can still
+Reader loss detaches that end's queue. The queue retains its backing and
+charge while the closer releases its handles, including any child queue.
+The other end can still
 receive while a writer remains. `handle_info` reports kind, rights, and, for a
 channel, limits and reader loss.
 

@@ -23,6 +23,7 @@ use object_arena::ObjectId;
 use wait_set::{Set, Source, Store, Watch, Watchers};
 
 use super::jobs::Record;
+use super::reaper::Hint;
 use super::wait::{self, CallError, Event};
 use super::{Object, ObjectArena, ProcessHandles, arena_error, drop_reference, interrupt_entries};
 use crate::arch::SourceSet;
@@ -206,6 +207,8 @@ pub(super) fn drop_last_handle(arena: &mut ObjectArena, id: ObjectId) -> bool {
     true
 }
 
+static PENDING: Hint = Hint::new();
+
 /// Puts a set at the end of the list of closed ones.
 fn enqueue(arena: &mut ObjectArena, id: ObjectId) {
     let owner = set_at(arena, id).entries.owner();
@@ -221,6 +224,7 @@ fn enqueue(arena: &mut ObjectArena, id: ObjectId) {
         let mut closed = CLOSED.lock();
         if closed.first.is_none() {
             closed.first = Some(id);
+            PENDING.set();
         }
         closed.last.replace(id)
     };
@@ -236,6 +240,7 @@ fn dequeue(next: Option<ObjectId>) {
     closed.first = next;
     if next.is_none() {
         closed.last = None;
+        PENDING.clear();
     }
 }
 
@@ -252,7 +257,7 @@ pub(super) fn take_apart(arena: &mut ObjectArena, id: ObjectId) -> bool {
 
 /// Whether a closed set has a step to do.
 pub(super) fn has_work() -> bool {
-    CLOSED.lock().first.is_some()
+    PENDING.pending()
 }
 
 /// What a step has left over. Its memory is freed after the hold (O3).

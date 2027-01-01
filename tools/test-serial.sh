@@ -1689,8 +1689,8 @@ check_case() {
         smp-ipc-2)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^smp-ipc: .* ok$' 7
-            expect_lines '^test smp-ipc: 7 checks passed$' 1
+            expect_lines '^smp-ipc: .* ok$' 8
+            expect_lines '^test smp-ipc: 8 checks passed$' 1
             ;;
         smp-stress)
             expect_status "$status_success"
@@ -2175,8 +2175,8 @@ check_case() {
             ;;
         jobs-root)
             expect_status "$status_success"
-            expect_lines '^jobs-root: .* ok$' 6
-            expect_lines '^test jobs-root: 6 checks passed$' 1
+            expect_lines '^jobs-root: .* ok$' 7
+            expect_lines '^test jobs-root: 7 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         stop | last-close | delegate-end | delegate-negative | delegate-spawn | delegate-smp | limits | fault-wait | threads | threads-negative | thread-program | tls | futex | waitset | timers)

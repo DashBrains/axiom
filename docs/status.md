@@ -1,5 +1,44 @@
 # Axiom status
 
+## M45 step 5b. Detached channel queues and idle reaper readiness
+
+Complete for the detached queue representation and idle reaper readiness.
+Queue backing retains its root charge after the arena releases the slot.
+The record carries the current driver and any process teardown dependency.
+The release driver closes one carried reference per objects hold in
+depth-first order. Native payload buffers are returned before their
+carried references close. The change adds no dependency.
+
+- `kernel/src/ipc/`, `kernel/message-queue/` and
+  `kernel/src/syscall/messages.rs` own the recorded queues and transfer
+  effects. `kernel/src/objects/` drives release and counts its backing.
+- `kernel/src/objects/` and `kernel/src/scheduler/` publish the ready
+  lists and stopped-slot bitmap. ADR 0070 records the lock and wake rules.
+- `kernel/src/tests/` and `tools/test-serial.sh` check reverse release,
+  a maximum chain of 63 pending references, the ledger during release,
+  and an additional remote stop already queued when reaping starts.
+
+With `AXIOM_NET_PORT=50441 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`:
+
+- `/bin/bash tools/ci.sh checks` passed.
+- `/bin/bash tools/test-serial.sh` passed 105 cases across
+  169 boots with default CPU and timeout settings. The
+  screen-only framebuffer boot printed the missing serial-log warning
+  and passed its screen checks.
+- `/bin/bash tools/test-serial.sh --release limits jobs-root last-close delegate-end stop msg msg-call tickets-stop waitset udev-stop smp-holds smp-files smp-lock` passed 13 cases across 28 boots.
+- The lost-reference, duplicate-charge and late-clear mutations failed
+  their guest checks. `git diff --check` passed.
+
+On one QEMU 11.1.2 TCG vCPU with `-icount shift=0,sleep=off` and one
+release codegen unit, the 32-byte round-trip median changed from 21,177
+to 20,551 virtual ticks. The longest sampled carried-reference hold in
+the full-queue fixture changed from 1,456 to 1,515 ticks. The
+`release_all` frame changed from 856 to 712 bytes, including saved registers.
+
+The driver still drains detached chains synchronously. Handoff from a
+marked thread, independent progress while a release waits for disk,
+and a recount of every published in-flight record are unstarted.
+
 ## M45 step 5a. Growing object arena
 
 Complete. The arena uses fixed-size boxes for 256-slot slabs. Boot

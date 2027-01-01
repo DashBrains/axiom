@@ -44,8 +44,8 @@ use object_arena::ObjectId;
 
 use super::{
     HandleRef, Object, ObjectArena, Process, ProcessState, Released, arena_error, assert_unwatched,
-    conditions, device, drop_reference, fault_port, release_in, release_object, update_input_claim,
-    wait_set, with_objects,
+    conditions, device, drop_reference, fault_port, release_for, release_object,
+    update_input_claim, wait_set, with_objects,
 };
 use crate::ipc::{self, Endpoint};
 use crate::process::{self, UserReturn};
@@ -127,14 +127,41 @@ static WORK: Lock<Work> = Lock::new(
     },
 );
 
+// Each queue publishes its own bit under its writer lock. The last removal
+// clears it before releasing that lock, so it cannot erase a later enqueue.
+// Producers then use the idle-mask fence and nudge in work_for_kernel_thread.
+pub(super) struct Hint(AtomicBool);
+
+impl Hint {
+    pub(super) const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    pub(super) fn set(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub(super) fn clear(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+static PENDING: Hint = Hint::new();
+
 /// Whether the reaper or a device has a step to do.
 pub(crate) fn has_work() -> bool {
-    let has_teardown = WORK.lock().first.is_some();
-    has_teardown
+    has_reap_work() || device::has_work()
+}
+
+fn has_reap_work() -> bool {
+    PENDING.pending()
         || fault_port::has_work()
         || wait_set::has_work()
         || scheduler::has_stopped_thread()
-        || device::has_work()
 }
 
 // Only the boot kernel thread runs these loops. A step can wait for the disk
@@ -167,7 +194,9 @@ enum Disk {
 
 /// Runs steps through the current tick, then gives devices a round.
 pub(crate) fn run() {
-    if let Some(_active) = Running::start(&REAPING) {
+    if has_reap_work()
+        && let Some(_active) = Running::start(&REAPING)
+    {
         let start = clock::ticks();
         while step(Disk::Allowed) && clock::ticks() == start {}
     }
@@ -179,6 +208,7 @@ pub(crate) fn run() {
 /// withdrawals and resets without waiting for them.
 pub(crate) fn run_while_waiting() {
     if !DEVICES.load(Ordering::Relaxed)
+        && has_reap_work()
         && let Some(_active) = Running::start(&REAPING)
     {
         step(Disk::Forbidden);
@@ -198,6 +228,7 @@ fn run_devices() {
     feature = "test-delegate-negative",
     feature = "test-exceptions",
     feature = "test-limits",
+    feature = "test-smp-ipc",
     feature = "test-stop",
     feature = "test-tickets",
     feature = "test-tickets-negative",
@@ -569,7 +600,7 @@ fn release_channel(arena: &mut ObjectArena, id: ObjectId, next: usize) -> (Relea
         Walk::End => return (Released::NOTHING, Stage::Handles { next: 0 }),
     };
 
-    let queue = ipc::finish_loss(arena, end, access.rights);
+    let queue = ipc::finish_loss(arena, (end, access.rights), Some(id));
     close_entry(arena, id, (handle, end));
     let part = release_object(arena, end, queue);
     let next = usize::from(handle.index()) + 1;
@@ -591,7 +622,7 @@ fn release_handle(arena: &mut ObjectArena, id: ObjectId, next: usize) -> (Releas
         update_input_claim(&mut process.input_claim, &process.handles);
     }
     let reference = HandleRef::new(object, access.rights);
-    let part = release_in(arena, reference, Some(id));
+    let part = release_for(arena, reference, id);
     let next = usize::from(handle.index()) + 1;
     (part, Stage::Handles { next })
 }
@@ -744,6 +775,7 @@ fn enqueue(arena: &mut ObjectArena, id: ObjectId) {
         let mut work = WORK.lock();
         if work.first.is_none() {
             work.first = Some(id);
+            PENDING.set();
         }
         work.last.replace(id)
     };
@@ -760,6 +792,7 @@ fn dequeue(arena: &mut ObjectArena) -> Option<ObjectId> {
     work.first = process(arena, first).teardown.next.take();
     if work.first.is_none() {
         work.last = None;
+        PENDING.clear();
     }
     Some(first)
 }

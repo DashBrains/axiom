@@ -514,8 +514,11 @@ interrupts on. Only the reaper can settle a process or drop its last reference, 
 itself, so nothing is missed. The kernel thread reads the disk-turn owner from an atomic without
 taking the kernel lock.
 
-The other locks of a look are those of the scheduler, the reaper's list, and the closed wait sets,
-which are held for a few steps. Reset deadline and device state reads use the registry's publication.
+The scheduler takes its lock for the thread choice. The reaper's readiness check reads the
+objects-list hints and stopped-slot bitmap without a lock. The list owners publish and clear
+their own hints, and the scheduler publishes an unclaimed stopped slot before the nudge.
+See [ADR 0070](0070-detached-channel-queues.md#reaper-readiness).
+Reset deadline and device state reads use the registry's publication.
 `device_start` still reads every entry of the message table in one `PCI` hold. A device appears
 or leaves Running under `OBJECTS`, which also serializes a wait or register mapping with that change.
 
@@ -783,8 +786,10 @@ serves the queues of a closed endpoint of either kind, unread messages, and a re
 The reference carries a flag that says whether a queue has held it. A reply that a send discards has never been in
 a queue, so its endpoints were never counted.
 
-The count of the other side, how many endpoints a queue holds, falls when the queue is detached. That is right,
-because nothing can be added to that queue any more.
+The count of the other side, how many endpoints a queue holds, falls when the queue is detached,
+because nothing can be added to that queue any more. The detached queue carries its own
+work link, payer and teardown completion. The driver takes references in depth-first order
+from the original backing. See [ADR 0070](0070-detached-channel-queues.md).
 
 ## File calls
 

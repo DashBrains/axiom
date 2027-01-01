@@ -2,10 +2,10 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use abi::memory::Permissions;
-use abi::{ObjectKind, Rights, user};
+use abi::{Handle, ObjectKind, Rights, user};
 use handle_table::Access;
 use mapping_table::{Afterward, Mapping, Placement, Span};
 
@@ -13,6 +13,7 @@ use job_accounting::{JobStore, Request, Totals, Usage, reserve};
 
 use super::checks::Checks;
 use crate::arch::testing::programs::Program;
+use crate::ipc::{self, DetachedQueue, Transfer};
 use crate::memory;
 use crate::objects::address_space::{self, NewMapping, Target, Unpublished};
 use crate::objects::jobs::{PrivateBacking, assert_recount};
@@ -20,6 +21,20 @@ use crate::objects::{Object, close_kernel_handle, drop_reference, with_objects};
 use crate::process::{self, usermode::UserContext};
 
 static WATCH_ROOT: AtomicU64 = AtomicU64::new(0);
+static WATCH_QUEUES: AtomicBool = AtomicBool::new(false);
+static MAX_QUEUE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts the actual queue allocations at the fixture's release checkpoints.
+pub(crate) fn before_queue_release(queue: &DetachedQueue) {
+    if WATCH_QUEUES.load(Ordering::Relaxed) {
+        let detached_queue_bytes = queue.chain_backing_bytes();
+        assert_recount(PrivateBacking {
+            detached_queue_bytes,
+            ..PrivateBacking::default()
+        });
+        MAX_QUEUE_BYTES.fetch_max(detached_queue_bytes, Ordering::Relaxed);
+    }
+}
 
 /// Observe the actual detached root in the interval before memory teardown.
 pub(crate) fn before_root_free(
@@ -46,10 +61,7 @@ pub(super) fn run() {
     let heap = memory::stats().expect("memory stats").heap_used;
     let mut checks = Checks::new("jobs-root");
 
-    let (left, right) = crate::ipc::kernel_pair().expect("channel pair");
-    assert_eq!(assert_recount(PrivateBacking::default()), baseline);
-    close_kernel_handle(left).expect("close left end");
-    close_kernel_handle(right).expect("close right end");
+    detached_queues(&mut checks, baseline);
     let mut process = UserContext::new().expect("process with a thread");
     let thread = process::thread_handle(process.handle()).expect("thread handle");
     let created = assert_recount(PrivateBacking::default());
@@ -142,6 +154,69 @@ pub(super) fn run() {
     shared_pages(&mut checks, baseline);
     canceled_creation(&mut checks, baseline);
     checks.finish();
+}
+
+fn detached_queues(checks: &mut Checks, baseline: Totals) {
+    let (outer, outer_peer) = ipc::kernel_pair().expect("parent channel pair");
+    let (inner, inner_peer) = ipc::kernel_pair().expect("child channel pair");
+    let queue_bytes = with_objects(|arena, handles| {
+        let relay = |handle| {
+            let (_, _, id) = handles.resolve(handle).expect("channel handle");
+            id
+        };
+        let child = relay(inner);
+        arena.retain(child).expect("the message owns its endpoint");
+        ipc::endpoint_mut(arena, child)
+            .expect("child endpoint")
+            .enter_queue();
+        let parent = ipc::endpoint_mut(arena, relay(outer)).expect("parent endpoint");
+        parent
+            .queue_mut()
+            .expect("legacy queue")
+            .push(
+                b"",
+                &[Transfer {
+                    id: child,
+                    kind: ObjectKind::Channel,
+                    rights: Rights::NONE,
+                }],
+            )
+            .expect("a free message slot");
+        parent.add_holds(1);
+
+        [outer, outer_peer, inner, inner_peer].map(|handle: Handle| {
+            ipc::endpoint(arena, relay(handle))
+                .expect("channel endpoint")
+                .backing_bytes()
+        })
+    });
+    let installed = assert_recount(PrivateBacking::default());
+    close_kernel_handle(inner).expect("only the queued reference to the child remains");
+    WATCH_QUEUES.store(true, Ordering::Relaxed);
+    close_kernel_handle(outer).expect("closing the parent releases both queues");
+    WATCH_QUEUES.store(false, Ordering::Relaxed);
+    close_kernel_handle(outer_peer).expect("close parent peer");
+    close_kernel_handle(inner_peer).expect("close child peer");
+
+    let [parent, _, child, _] = queue_bytes;
+    let expected = (
+        baseline
+            .committed
+            .checked_add(Usage::memory(queue_bytes.iter().sum()))
+            .expect("four queue allocations fit"),
+        parent + child,
+        baseline,
+    );
+    checks
+        .check("queue backing is charged once through each step of a detached chain")
+        .equals(
+            (
+                installed.committed,
+                MAX_QUEUE_BYTES.load(Ordering::Relaxed),
+                assert_recount(PrivateBacking::default()),
+            ),
+            expected,
+        );
 }
 
 fn shared_pages(checks: &mut Checks, baseline: Totals) {
