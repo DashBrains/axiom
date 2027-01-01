@@ -9,9 +9,8 @@ use handle_table::Access;
 use object_arena::ObjectId;
 
 use super::messages::{
-    Request, Route, SendEffects, Transfers, check_cycles, check_room, copied_ids, enqueue,
-    move_or_copy, native_end, peer_reader, read_requests, resolve_transfers, retain_copies,
-    wake_moves,
+    Request, Route, SendEffects, Transfers, check_cycles, copied_ids, enqueue, move_or_copy,
+    native_end, read_requests, resolve_transfers, retain_copies, wake_moves,
 };
 use super::user_memory::{Read, Round, Stop, UserBuffer, Write, complete_before};
 use super::{user_handle, with_own_handles};
@@ -220,11 +219,8 @@ fn request_round(
     let mut transfers = Transfers::empty();
     resolve_transfers(round, route, (input.requests, &mut transfers))?;
     let carried = transfers.carried(input.requests.len());
-    let peer = peer_reader(round.arena, route.peer)?;
-    if !peer.has_writer() {
-        return Err(AxiomError::PeerClosed.into());
-    }
-    check_room(peer)?;
+    let peer = ipc::endpoint(round.arena, route.peer).ok_or(AxiomError::PeerClosed)?;
+    peer.check_call_peer()?;
     check_cycles(round.arena, peer, carried)?;
     let here = round.arena.get(end).map_err(arena_error)?.as_channel()?;
     if here.calls().is_some_and(Entries::is_full) {

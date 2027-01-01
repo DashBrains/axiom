@@ -861,6 +861,49 @@ mod tests {
     }
 
     #[test]
+    fn release_with_runs_only_on_the_last_reference_before_retire() {
+        use core::cell::Cell;
+
+        let mut arena = Arena::<Cell<u32>, 1, 4>::empty();
+        arena.install(Slab::allocate().unwrap());
+        let id = arena.insert(Cell::new(7)).unwrap();
+        arena.retain(id).unwrap();
+
+        let mut calls = 0u32;
+        assert!(
+            arena
+                .release_with(id, |_| {
+                    calls += 1;
+                })
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(calls, 0);
+        assert_eq!(arena.get(id).unwrap().get(), 7);
+
+        let stale = ObjectId::new(id.index(), id.generation().wrapping_add(1));
+        assert!(matches!(
+            arena.release_with(stale, |_| {
+                calls += 1;
+            }),
+            Err(ArenaError::Stale)
+        ));
+        assert_eq!(calls, 0);
+
+        let released = arena
+            .release_with(id, |value| {
+                calls += 1;
+                assert_eq!(value.replace(9), 7);
+            })
+            .unwrap()
+            .expect("the last reference retires the slot");
+        assert_eq!(calls, 1);
+        assert_eq!(released.get(), 9);
+        assert!(matches!(arena.get(id), Err(ArenaError::Stale)));
+        assert_eq!(arena.live(), 0);
+    }
+
+    #[test]
     fn every_error_has_a_distinct_message() {
         let messages = [
             ArenaError::Stale.to_string(),
