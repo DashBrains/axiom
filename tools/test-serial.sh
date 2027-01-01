@@ -357,7 +357,7 @@ load_session() {
 
 # Whether $1 names a case, as opposed to a later boot (`CASE-N`) or nothing.
 is_case() {
-    has_session "$1" && [[ "$1" != *-[2-9] && "$1" != *-1[0-9] ]]
+    has_session "$1" && [[ "$1" != *-[2-9] && "$1" != *-[12][0-9] ]]
 }
 
 # How many boots case $1 takes.
