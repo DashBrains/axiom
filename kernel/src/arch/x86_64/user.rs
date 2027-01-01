@@ -371,6 +371,8 @@ const fn user_fault(kind: FaultKind, site: FaultSite) -> UserFault {
 /// lock. It can wait on the thread stack, with interrupts enabled.
 pub(super) fn contain_fault(frame: &mut Frame, kind: FaultKind, site: FaultSite) {
     crate::arch::enable_interrupts();
+    #[cfg(feature = "test-smp-unmap")]
+    crate::tests::smp_unmap::before_containment();
     finish_fault(frame, Some(user_fault(kind, site)));
 }
 

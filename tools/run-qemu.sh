@@ -17,7 +17,7 @@
 # Quit QEMU with Ctrl-A then X.
 #
 # Environment: QEMU, OVMF_CODE, OVMF_VARS, AXIOM_CPUS (default 4),
-# and AXIOM_NET_PORT for x86-64.
+# AXIOM_ACCEL (tcg or kvm), and AXIOM_NET_PORT for x86-64.
 # QEMU_AARCH64, AAVMF_CODE, and AAVMF_VARS for ARM64. See tools/qemu-env.sh.
 set -euo pipefail
 
