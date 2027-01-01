@@ -22,7 +22,8 @@ use abi::memory::{
 use abi::{AxiomError, Handle, Rights, process as layout, syscall, user};
 use alloc::vec::Vec;
 use core::sync::atomic::{
-    AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Relaxed, Ordering::Release,
+    AtomicBool, AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed,
+    Ordering::Release,
 };
 use handle_table::Access;
 use mapping_table::Span;
@@ -1227,7 +1228,8 @@ static CHANGE_BYTES: AtomicU64 = AtomicU64::new(0);
 static PLAN_PAUSES: AtomicU64 = AtomicU64::new(0);
 static TABLE_PAUSES: AtomicU64 = AtomicU64::new(0);
 static END_ON_PLAN: AtomicU32 = AtomicU32::new(0);
-static END_ON_TABLE: AtomicU32 = AtomicU32::new(0);
+static PAUSE_ON_TABLE: AtomicBool = AtomicBool::new(false);
+static TABLE_PAUSED_REMAINING: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn record_change_hold(bytes: u64) {
     CHANGE_HOLDS.fetch_add(1, Relaxed);
@@ -1244,19 +1246,11 @@ pub(crate) fn between_plan_groups() {
 
 pub(crate) fn between_table_groups(remaining: u64) {
     TABLE_PAUSES.fetch_add(1, Relaxed);
-    let raw = END_ON_TABLE.swap(0, AcqRel);
-    if raw != 0 {
-        let private = || PrivateBacking {
-            pending_tables: remaining,
-            ..PrivateBacking::default()
-        };
-        let before = assert_recount(private());
-        end_test_space(ObjectId::from_raw(raw));
-        assert_eq!(
-            assert_recount(private()),
-            before,
-            "a parked change keeps its backing"
-        );
+    if PAUSE_ON_TABLE.swap(false, AcqRel) {
+        TABLE_PAUSED_REMAINING.store(remaining, Release);
+        while TABLE_PAUSED_REMAINING.load(Acquire) != 0 {
+            crate::scheduler::yield_now();
+        }
     }
 }
 
@@ -1309,6 +1303,43 @@ fn open_wide_space(p: &mut Client) -> (Handle, ObjectId, u64) {
             .root()
     });
     (handle, space, root)
+}
+
+fn open_wide_process(p: &mut Client) -> (abi::process::ProcessCreated, ObjectId, ObjectId, u64) {
+    let request = abi::process::ProcessRequest {
+        job: 0,
+        fault_port: 0,
+        version: abi::version::CURRENT,
+        flags: 0,
+        name: abi::process::Name::EMPTY,
+    };
+    let mut draft = process::EmptyProcess::with_limits(request, crate::arch::paging::USER_LIMITS)
+        .expect("wide process");
+    let caller = process::object_id(p.proxy.process()).expect("caller");
+    objects::with_objects(|arena, _| {
+        let created = process::with_handles(arena, caller, |arena, handles| {
+            process::EmptyProcess::ensure_room(arena, handles)?;
+            Ok::<_, AxiomError>(draft.publish((arena, handles), None))
+        })?;
+        let (child, space) = process::with_handles(arena, caller, |_, handles| {
+            Ok::<_, AxiomError>((
+                handles.resolve(created.process)?.2,
+                handles.resolve(created.address_space)?.2,
+            ))
+        })?;
+        let root = arena.get(space).expect("space").as_address_space()?.root();
+        Ok::<_, AxiomError>((created, child, space, root))
+    })
+    .expect("publish wide process")
+}
+
+fn close_in_caller(caller: ObjectId, handle: Handle) {
+    let released =
+        objects::with_objects(|arena, _| objects::close_process_handle(arena, caller, handle))
+            .expect("close handle in caller");
+    if let Some(objects::Ending::Process(id)) = released.finish() {
+        objects::reaper::drive_until_gone(id);
+    }
 }
 
 fn wide_tables_exact_plan(c: &mut Checks, p: &mut Client, object: Handle) {
@@ -1566,22 +1597,75 @@ fn wide_preflight_interleaved_end(c: &mut Checks, p: &mut Client, object: Handle
             (Err(AxiomError::NotFound), true, true, true),
         );
 
-    // 2. Target ends between two table-building groups (> 32 needed tables).
-    let (handle, space, _root) = open_wide_space(p);
-    p.space = handle;
+    // 2. Real wide process ends, detaches, and loses its handle between table groups.
+    let control_bytes = address_space::ROOT_BYTES - frame::FRAME_BYTES;
+    let caller = process::object_id(p.proxy.process()).expect("caller");
+    let (created, child, space, root) = open_wide_process(p);
+    p.space = created.address_space;
     let start = 70 * TOP_LEVEL_COVERAGE;
     let length = map_no_access_chunks(p, object, (start, 25));
     TABLE_PAUSES.store(0, Relaxed);
-    END_ON_TABLE.store(space.to_raw(), Release);
-    let build_result = p.protect((start, length), Permissions::READ);
-    let build_pauses = TABLE_PAUSES.load(Relaxed);
-    p.proxy.close(handle).expect("close ended build space");
+    TABLE_PAUSED_REMAINING.store(0, Relaxed);
+    PAUSE_ON_TABLE.store(true, Release);
+    let (number, args) = p.protect_args((start, length), Permissions::READ);
+    p.proxy.post(number, args);
+    while TABLE_PAUSED_REMAINING.load(Acquire) == 0 {
+        crate::scheduler::kernel_yield();
+    }
+    let pending = || PrivateBacking {
+        pending_tables: TABLE_PAUSED_REMAINING.load(Acquire),
+        ..PrivateBacking::default()
+    };
+    let before_detach = assert_recount(pending());
+    assert!(memory::user_table_count(root).is_some());
+    close_in_caller(caller, created.process);
+    close_in_caller(caller, created.address_space);
+    let (gone, refs) =
+        objects::with_objects(|arena, _| (arena.get(child).is_err(), arena.references(space).ok()));
+    assert_eq!(
+        (gone, memory::user_table_count(root), refs),
+        (true, None, Some(1))
+    );
+    let after_detach = assert_recount(pending());
+    assert!(after_detach.committed.memory < before_detach.committed.memory);
+
+    TABLE_PAUSED_REMAINING.store(0, Release);
+    let build_result = p.proxy.finish();
     p.space = saved;
-    assert_eq!(assert_recount(PrivateBacking::default()), ledger);
+    let after_return = assert_recount(PrivateBacking::default());
+    assert_eq!(after_return, ledger);
     c.check("wide_preflight_interleaved_end: target end between building groups leaves nothing")
         .equals(
-            (build_result, build_pauses >= 1, counts() == baseline),
-            (Err(AxiomError::NotFound), true, true),
+            (
+                build_result,
+                TABLE_PAUSES.load(Relaxed) >= 1,
+                after_detach.committed.memory - after_return.committed.memory,
+                counts() == baseline,
+            ),
+            (Err(AxiomError::NotFound), true, control_bytes, true),
+        );
+
+    // 3. A retained handle to a detached space keeps only the control charged.
+    let (created, child, space, root) = open_wide_process(p);
+    close_in_caller(caller, created.process);
+    let (gone, refs) =
+        objects::with_objects(|arena, _| (arena.get(child).is_err(), arena.references(space).ok()));
+    let retained = assert_recount(PrivateBacking::default());
+    p.proxy
+        .close(created.address_space)
+        .expect("close retained detached space handle");
+    let after_close = assert_recount(PrivateBacking::default());
+    c.check("a retained handle to a detached space keeps exactly the control charged")
+        .equals(
+            (
+                gone,
+                memory::user_table_count(root).is_none(),
+                refs,
+                retained.committed.memory - after_close.committed.memory,
+                retained.reserved,
+                after_close == ledger,
+            ),
+            (true, true, Some(1), control_bytes, ledger.reserved, true),
         );
 }
 

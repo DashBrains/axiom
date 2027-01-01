@@ -200,6 +200,24 @@ A matched one-vCPU QEMU TCG release trace with counters off counted
 kept its prior number of `OBJECTS` holds. Local syscall rounds and the
 move of call state under the pair lock are unstarted.
 
+Follow-up checks tightened address-space test coverage: `jobs-root` checks
+the heap delta of a space control, a refused space control on a drained heap,
+and a refused root-registry growth on a drained heap; `mem-negative` ends a
+real wide process, detaches its root, and closes its handle while a wide
+change is paused between table groups, plus checks that a retained handle to
+a detached space keeps only the control charged; `smp-unmap` races user
+copies on CPU 1 with protect and unmap through a shared handle without a
+prior mark and verifies the space lock on each read; `word::wake` asserts a
+private key when private waiters are passed; `mapping-table` tests
+`begin_unmap_with` directly; and `delegate-spawn` drops the child space lock
+before locking the creator's space. All four targeted mutations failed their
+tests and were reverted. `cargo test -p mapping-table` (36 passed), kernel
+Clippy with default and all test features (`lint-all-cases` plus every
+`test-*` feature), `cargo fmt --all --check`, `tools/check-layout.sh`, and
+`AXIOM_NET_PORT=50491 CARGO_INCREMENTAL=0 /bin/bash tools/test-serial.sh`
+passed `jobs-root mem-negative smp-unmap delegate-spawn futex` in 14 boots
+with default debug info and in 14 boots with `--release`.
+
 ## M44 object locks, step 4. Native channel pair controls
 
 Complete. Both ends share one charged pair control under `OBJECTS`.
