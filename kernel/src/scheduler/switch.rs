@@ -21,7 +21,7 @@ use super::cpu::{self, IDLE};
 use super::idle::{Wake, work_for_kernel_thread};
 use super::{
     Block, CONTEXTS, KERNEL_THREAD, SAVE_AREAS, SCHEDULER, STOPPED, Scheduler, ThreadSet,
-    ThreadState, has_ports,
+    ThreadState, has_ports, identity,
 };
 use crate::arch::{self, user};
 use crate::objects::ports;
@@ -50,8 +50,7 @@ pub(super) struct Switch {
     /// Whether the old thread comes back and needs its registers.
     comes_back: bool,
     to: usize,
-    /// The process and the address space of the next thread.
-    process: u32,
+    /// The address-space root of the next thread.
     root: u64,
 }
 
@@ -71,6 +70,7 @@ pub(super) fn choose(leave: Leave) -> Option<Switch> {
     let Scheduler {
         slots,
         claims,
+        kernel_root,
         #[cfg(feature = "smp-user-hooks")]
         placement,
         ..
@@ -127,25 +127,20 @@ pub(super) fn choose(leave: Leave) -> Option<Switch> {
     {
         slot.state = ThreadState::Runnable;
     }
-    let (process, root) = if to == IDLE {
-        let Some(kernel) = slots.get(KERNEL_THREAD) else {
-            panic!("the kernel thread has no slot (S3)");
-        };
-        (0, kernel.root)
-    } else {
+    if to != IDLE {
         let Some(next) = slots.get_mut(to) else {
             panic!("slot {to} is claimed and does not exist");
         };
         next.state = ThreadState::Running;
-        (next.process, next.root)
-    };
+    }
+    // SAFETY: the scheduler lock keeps this slot from being changed.
+    let root = unsafe { identity::at(to) }.map_or(*kernel_root, |caller| caller.root);
     cpu.leave(from);
     Some(Switch {
         cpu: index,
         from,
         comes_back: leave != Leave::Stops,
         to,
-        process,
         root,
     })
 }
@@ -159,7 +154,6 @@ pub(super) fn perform(switch: Switch) {
         from,
         comes_back,
         to,
-        process,
         root,
     } = switch;
 
@@ -194,15 +188,21 @@ pub(super) fn perform(switch: Switch) {
     // its confirmation scan. IRQs are still masked, and no user instruction
     // can run before we close the previous process's bitmap.
     let running = cpu::of(cpu);
-    if ports::active() && process != running.process_raw() {
-        if arch::ports_enabled(cpu) {
-            arch::invalidate_ports(cpu);
-        }
-        if has_ports(to, process) {
-            arch::mark_ports_dirty(cpu);
+    if ports::active() {
+        // SAFETY: this CPU has not yet released the slot it is leaving.
+        let previous = unsafe { identity::at(from) }.map_or(0, |caller| caller.process.to_raw());
+        // SAFETY: this CPU claimed the next slot in choose().
+        let process = unsafe { identity::at(to) }.map_or(0, |caller| caller.process.to_raw());
+        if process != previous {
+            if arch::ports_enabled(cpu) {
+                arch::invalidate_ports(cpu);
+            }
+            if has_ports(to, process) {
+                arch::mark_ports_dirty(cpu);
+            }
         }
     }
-    running.set_running(to, process);
+    running.set_running(to);
     #[cfg(feature = "qemu-test")]
     if let Some(cell) = SWITCH_INS.get(to) {
         cell.fetch_add(1, Ordering::Relaxed);

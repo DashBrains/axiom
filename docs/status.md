@@ -1,5 +1,34 @@
 # Axiom status
 
+## M44 object locks, step 1. Caller identity
+
+Complete. The scheduler publishes one caller record before a user slot
+can run. Its CPU claim prevents the reaper from clearing or reusing the
+slot until the thread has switched out. Syscall ABI admission, sender
+labels, and caller address-space identity use that record. Handle and
+object effects still use the existing objects lock. The change adds no
+dependency.
+
+With `AXIOM_NET_PORT=50331`, `/bin/bash tools/test-serial.sh` passed all
+105 debug cases and 169 boots. The release command
+`/bin/bash tools/test-serial.sh --release abi-version smp smp-ipc msg msg-call stop threads futex delegate-end exceptions linux-probe`
+passed all 11 cases and 22 boots. `/bin/bash tools/ci.sh checks` exited 0.
+The screen-only framebuffer boot reported its known missing serial log
+and passed. The four-CPU scheduler case checked ABI isolation, slot reuse,
+and process end during entry.
+
+Both deliberate publication faults failed their intended assertions.
+The first full debug run reused the deliberate stale-slot image for
+`smp`. The full pass above used an isolated scratch target and freshly
+rebuilt debug kernels.
+
+In a matched one-vCPU QEMU TCG trace, echo instructions fell from 21,210
+to 20,822 and `OBJECTS` holds from 21 to 17. Private futex switch
+instructions fell from 9,334 to 9,081 and holds from 14 to 10. The empty
+call fell from 222 to 214 instructions with zero holds in both builds.
+
+The process-lock step is unstarted.
+
 ## M45 step 5b. Detached channel queues and idle reaper readiness
 
 Complete for the detached queue representation and idle reaper readiness.

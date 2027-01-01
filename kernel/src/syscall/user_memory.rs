@@ -29,7 +29,9 @@ use crate::memory;
 use crate::objects::wait::{self, CallError, Event, NEVER, Pause, Wait};
 use crate::objects::{ObjectArena, ProcessHandles, arena_error};
 use crate::process;
-use crate::scheduler::{Block, clock};
+use crate::scheduler::{Block, CallerIdentity, clock};
+
+use super::caller_identity;
 
 /// The longest buffer [`UserBuffer::new`] accepts, as a kernel buffer size.
 #[expect(
@@ -170,6 +172,7 @@ pub(super) struct Round<'a> {
     /// Where the round registers before it returns [`Stop::Event`].
     pub(super) wait: &'a mut Wait,
     pub(super) memory: UserMemory,
+    pub(super) identity: CallerIdentity,
 }
 
 /// One address space during a round.
@@ -584,8 +587,8 @@ fn run<R>(
         &mut impl FnMut(&mut Round<'_>) -> Result<R, Stop>,
     ),
 ) -> Result<R, Pause> {
-    let space = process::address_space_id(arena, caller)?;
-    let root = process::address_space(arena, caller)?.root();
+    let identity = caller_identity(arena, caller)?;
+    let CallerIdentity { space, root, .. } = identity;
     #[cfg(feature = "test-user-copy")]
     let _hidden = crate::tests::user_copy::HiddenUserHalf::new(root);
 
@@ -596,6 +599,7 @@ fn run<R>(
             handles,
             wait,
             memory: UserMemory::new(space, (root, deadline, outcome)),
+            identity,
         }))
     })?;
     match stop {

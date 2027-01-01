@@ -266,6 +266,7 @@ pub(super) fn wait(caller: ObjectId, args: [u64; 4]) -> Result<u64, CallError> {
             handles,
             wait,
             memory,
+            ..
         } = round;
         let set = handles.get(set, WAIT)?;
         let events = memory.check(arena, &buffer)?;

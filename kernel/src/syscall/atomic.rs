@@ -15,7 +15,6 @@ use super::user_memory::{Read, Stop, UserBuffer, UserMemory, complete, complete_
 use crate::objects::wait::{CallError, NEVER};
 use crate::objects::word::{self, Key, WordEnd};
 use crate::objects::{ObjectArena, arena_error, with_objects};
-use crate::process;
 use crate::scheduler::{Block, clock};
 
 /// Who can meet at a word.
@@ -162,8 +161,12 @@ pub(super) fn wake(
 
     if matches!(word.scope, Scope::Private) {
         let woken = with_objects(|arena, _| {
-            process::address_space(arena, caller)?.byte_range_end(address, WORD_BYTES)?;
-            let space = process::address_space_id(arena, caller)?;
+            let space = super::caller_identity(arena, caller)?.space;
+            arena
+                .get(space)
+                .map_err(arena_error)?
+                .as_address_space()?
+                .byte_range_end(address, WORD_BYTES)?;
             Ok::<_, AxiomError>(word::wake(arena, Key::Private { space, address }, count))
         })?;
         return Ok(woken.into());
