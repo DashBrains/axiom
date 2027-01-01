@@ -42,8 +42,9 @@ use crate::tests::checks::Checks;
 use crate::tests::delegated::{self, REQUEST};
 use crate::tests::hooks::{
     MappingPause, PATIENCE_TICKS, Space, arm, drop_kernel_handle, exit_beside, has_stopped,
-    hold_changes, hold_mapping_at, is_waiting, mapping_is_held, registrations, release_changes,
-    resources, settles, skip_turns, turn, turns_until, waits_in, warm_up,
+    hold_changes, hold_mapping_at, hold_read, is_waiting, mapping_is_held, read_is_held,
+    registrations, release_changes, resources, settles, skip_turns, turn, turns_until, waits_in,
+    warm_up,
 };
 use crate::tests::mem_client::{ALL, ANY, Client, FREE, PAGE, RW, read_write};
 use crate::tests::msg::{COPY, READ, WRITE, current, holds, moving, pair, poll, send, wait_args};
@@ -418,6 +419,23 @@ fn console_reader(c: &mut Checks) {
             (console::input_available(), console::is_input_claimed()),
             (false, false),
         );
+
+    let (mut reader, grants) = current(&[(boot.console, READ)]);
+    let input = raw(*grants.first().expect("one handle"));
+    let reader_id = id(&reader);
+    let slot = reader.slot();
+    hold_read(Some(slot));
+    reader.post(syscall::READ, [input, DATA, 8, 0, 0]);
+    assert!(turns_until(read_is_held), "the reader enters read");
+    skip_turns(Some(reader_id));
+    exit_beside(reader_id, ENDED);
+    hold_read(None);
+    assert!(turns_until(|| has_stopped(slot)), "the reader stops");
+    let claimed = console::is_input_claimed();
+    let settled = is_settled(reader_id);
+    skip_turns(None);
+    c.check("a process that ends before a read takes no input claim")
+        .equals((claimed, settled), (false, false));
 }
 
 /// `close` of the last handle to a process that has settled, or never ran.
@@ -1043,6 +1061,8 @@ fn thread_slot(id: ObjectId) -> usize {
             .as_process()
             .expect("a process");
         let thread = process
+            .lock_handles()
+            .local
             .threads
             .iter()
             .flatten()

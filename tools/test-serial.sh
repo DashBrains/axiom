@@ -1697,8 +1697,8 @@ check_case() {
         smp-ipc)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^smp-ipc: .* ok$' 24
-            expect_lines '^test smp-ipc: 24 checks passed$' 1
+            expect_lines '^smp-ipc: .* ok$' 27
+            expect_lines '^test smp-ipc: 27 checks passed$' 1
             ;;
         smp-ipc-2)
             expect_status "$status_success"
@@ -2202,9 +2202,9 @@ check_case() {
         stop | last-close | delegate-end | delegate-negative | delegate-spawn | delegate-smp | limits | fault-wait | threads | threads-negative | thread-program | tls | futex | waitset | timers)
             local stop_checks=0
             case "$session" in
-                stop) stop_checks=137 ;;
+                stop) stop_checks=138 ;;
                 last-close) stop_checks=22 ;;
-                delegate-end) stop_checks=196 ;;
+                delegate-end) stop_checks=197 ;;
                 delegate-negative) stop_checks=160 ;;
                 delegate-spawn) stop_checks=16 ;;
                 delegate-smp) stop_checks=7 ;;

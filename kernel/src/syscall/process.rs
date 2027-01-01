@@ -270,7 +270,11 @@ pub(super) fn end(caller: ObjectId, target: u64) -> Result<u64, CallError> {
     let handle = user_handle(target)?;
     let id = with_handle_effect(
         caller,
-        |_, handles| handles.get(handle, Access::new(ObjectKind::Process, Rights::ADMIN)),
+        |_, state| {
+            state
+                .handles
+                .get(handle, Access::new(ObjectKind::Process, Rights::ADMIN))
+        },
         |arena, id| {
             process::end(arena, id, ProcessState::Killed);
             Ok(id)
@@ -354,7 +358,7 @@ fn install_round(
         retain_copies(round.arena, requests, carried)?;
 
         move_or_copy(
-            (round.arena, round.handles, caller),
+            (round.arena, round.handles, (caller, round.local)),
             requests,
             (&transfers, effects),
         );

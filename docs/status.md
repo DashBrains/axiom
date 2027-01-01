@@ -1,5 +1,37 @@
 # Axiom status
 
+## M44 object locks, step 2c. Process membership and call cleanup
+
+Complete. The process control now owns member IDs, live slots eligible
+for handle-change wakes, the console input claim, and call cleanup with
+reply reservations. Every path still enters through `OBJECTS`, which
+owns process state, the address space link and reply routing. The root
+ledger charges the process control and the reply-slot array, and the
+recount reads both allocations. This change adds no dependency.
+
+With `AXIOM_NET_PORT=50331 CARGO_INCREMENTAL=0`, `/bin/bash tools/test-serial.sh`
+passed `msg msg-negative msg-call ipc smp smp-ipc smp-holds smp-lock stop
+threads delegate-end delegate-spawn tickets-stop waitset limits jobs-root
+linux-stop linux-applets exceptions delegate-negative` with default debug
+info. The same cases passed with `--release`. Each profile ran 51 boots.
+`/bin/bash tools/ci.sh checks` passed. Deliberately omitting a handle wake
+stranded the waiter. Deliberately keeping a reservation at process end
+triggered the handle table's reclamation check.
+
+Against the joined base `fee30d22`, the matched one-vCPU QEMU TCG trace
+with counters off measured 20,260 to 20,384 guest instructions per 32-byte
+echo (0.61%). Both builds held `OBJECTS` 13 times per echo. The step 3
+move of stable address-space backing is unstarted.
+
+After the join with the growing registry of address spaces, `jobs-root`,
+`smp-ipc`, `limits` and `msg-call` passed in debug with debug info.
+
+Follow-up tests cover an end between console `read` entry and its round
+(`delegate-end`) and releasing the console input claim when `PROCESS_INSTALL`
+moves the last readable handle (`stop`); both failed under their matching
+mutations, and `AXIOM_NET_PORT=50481 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh delegate-end limits stop`
+plus `--release` passed.
+
 ## M45 step 9b. Wide page tables, checked first, built and released in bounded steps
 
 Complete. The fixed 515-table limit per address space is removed; grantable

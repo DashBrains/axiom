@@ -1214,9 +1214,8 @@ fn no_record(c: &mut Checks) {
         refusals += 1;
         heap.crumbs.pop().expect("a block");
     }
-    // The process also gained the standing-thread list and its binding. One
-    // crumb covers those fields and the growth of the thread object. Its control
-    // is a record of its own.
+    // One crumb covers the standing-thread list, its binding and the growth of
+    // the thread object. The control and its reply slots are records of their own.
     let control_crumbs = (PROCESS_BYTES - size_of::<Process>()).div_ceil(CRUMB);
     let extra = fault_crumbs + 1 + control_crumbs;
     c.check("a process needs room for its records too, and no refusal leaves anything")

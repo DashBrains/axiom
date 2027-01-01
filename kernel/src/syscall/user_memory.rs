@@ -27,7 +27,7 @@ use object_arena::ObjectId;
 use crate::arch::paging::UserAccess;
 use crate::memory::{self, RegisteredRoot, SpaceAddress};
 use crate::objects::wait::{self, CallError, Event, NEVER, Pause, Wait};
-use crate::objects::{ObjectArena, ProcessHandles, arena_error};
+use crate::objects::{ObjectArena, ProcessHandles, ProcessLocal, arena_error};
 use crate::process;
 use crate::scheduler::{Block, CallerIdentity, clock};
 
@@ -169,6 +169,7 @@ pub(super) struct Round<'a> {
     pub(super) arena: &'a mut ObjectArena,
     /// The caller's own handle table.
     pub(super) handles: &'a mut ProcessHandles,
+    pub(super) local: &'a mut ProcessLocal,
     /// Where the round registers before it returns [`Stop::Event`].
     pub(super) wait: &'a mut Wait,
     pub(super) memory: UserMemory,
@@ -611,10 +612,12 @@ fn run<R>(
     let _hidden = crate::tests::user_copy::HiddenUserHalf::new(root.root());
 
     let outcome = wait.page_outcome();
-    let stop = process::with_admitted_handles(arena, caller, |arena, handles| {
+    let stop = process::with_handle_state(arena, caller, |arena, state| {
+        state.admit()?;
         Ok::<_, AxiomError>(round(&mut Round {
             arena,
-            handles,
+            handles: &mut state.handles,
+            local: &mut state.local,
             wait,
             memory: UserMemory::new(space, (root, deadline, outcome)),
             identity,

@@ -1317,7 +1317,7 @@ fn process_messages(c: &mut Checks) {
         ("the scheduler refuses an invalid first stack", INVALID),
         |_| {
             objects::with_objects(|arena, _| {
-                process::start_thread(arena, (caller, first), &invalid)
+                process::start_thread(arena, (caller, first), (Some(&invalid), None))
             })
         },
     );

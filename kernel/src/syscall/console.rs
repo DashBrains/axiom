@@ -9,7 +9,6 @@ use super::{fs, user_handle, with_own_handles};
 use crate::console;
 use crate::objects::arena_error;
 use crate::objects::wait::CallError;
-use crate::process;
 use crate::scheduler::Block;
 
 /// Most bytes one `read` takes from the console input.
@@ -104,6 +103,9 @@ pub(super) fn read(
     })?;
     let destination = UserBuffer::<Write>::new(pointer, length)?;
 
+    #[cfg(feature = "test-delegate-end")]
+    crate::tests::hooks::pause_read();
+
     complete(caller, |round| {
         check_console(round, handle, Rights::READ)?;
         let output = round.memory.check(round.arena, &destination)?;
@@ -133,7 +135,7 @@ pub(super) fn read(
             return Err(round.memory.wait());
         }
         round.memory.settled()?;
-        process::claim_console_input(round.arena, caller)?;
+        round.local.claim_input();
         Err(Stop::Event(Block::Input))
     })
 }

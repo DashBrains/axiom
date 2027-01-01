@@ -561,12 +561,19 @@ pub(crate) fn end_thread(arena: &mut ObjectArena, id: ThreadId) {
     let has_other_live = process::process_ref(arena, owner)
         .ok()
         .is_some_and(|process| {
-            process.threads.iter().flatten().any(|&other| {
-                other != thread_obj
-                    && process::thread_ref(arena, other).is_ok_and(|thread| {
-                        thread.state == ThreadLife::Live && !scheduler::is_slot_marked(thread.slot)
-                    })
-            })
+            process
+                .lock_handles()
+                .local
+                .threads
+                .iter()
+                .flatten()
+                .any(|&other| {
+                    other != thread_obj
+                        && process::thread_ref(arena, other).is_ok_and(|thread| {
+                            thread.state == ThreadLife::Live
+                                && !scheduler::is_slot_marked(thread.slot)
+                        })
+                })
         });
     if !has_other_live {
         process::end(arena, owner, ProcessState::Finished(UserReturn::Exited(0)));

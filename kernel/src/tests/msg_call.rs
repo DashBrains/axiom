@@ -359,7 +359,8 @@ fn edit_call(p: &Proxy, edit: impl FnOnce(&mut calls::Call)) {
 
 fn only_thread(arena: &ObjectArena, process: ObjectId) -> ObjectId {
     let process = arena.get(process).expect("process");
-    let mut threads = process.as_process().expect("proxy").threads.iter();
+    let owner = process.as_process().expect("proxy").lock_handles();
+    let mut threads = owner.local.threads.iter();
     threads.find_map(|&thread| thread).expect("a live thread")
 }
 
@@ -1162,7 +1163,7 @@ fn deadlines(c: &mut Checks) {
                     let thread = only_thread(arena, process);
                     let thread = process::thread_mut(arena, thread).expect("a proxy thread");
                     // The caller may have finished on another CPU.
-                    if let Some([call]) = thread.call.as_deref_mut() {
+                    if let Some([call]) = thread.reply.as_deref_mut() {
                         call.deadline = clock::ticks();
                     }
                 });

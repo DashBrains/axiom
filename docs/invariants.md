@@ -237,7 +237,7 @@ cited below.
   | --- | --- |
   | 1 | `RUNNING` of the boot services, because `services::reap` polls the service under it |
   | 2 | `OBJECTS`, the kernel lock: the object arena, the kernel handle table, and the root job ledger |
-  | 2.1 | Process. The locked table and admission mark have separate, charged backing. |
+  | 2.1 | Process. The control holds the table, admission mark, member IDs, live slots, console input claim, and call cleanup with reply reservations in separate, charged backing. |
   | 2.2–2.4 | Reserved for space, pair and set, in that order. |
   | 3 | `PCI`: the device registry and configuration space |
   | 4 | `NET`: the network driver |
@@ -699,9 +699,13 @@ cited below.
   table belongs to its process lock, acquired below `OBJECTS`. An end sets the
   admission mark while holding both. A caller checks the process and scheduler
   marks under the table guard. Close drops the guard before final release.
-  Live membership, input claims, handle-change wakes and call cleanup with
-  reply reservations use `OBJECTS`. Interrupt handlers, kernel exceptions and
-  panic paths take neither lock. `objects` copies statistics before printing.
+  The same process guard protects member IDs, live slots, the console claim,
+  and call cleanup with reply reservations. Start adds a live slot and
+  teardown removes it before stack reuse. Handle changes wake live slots
+  except word waiters under this guard and the scheduler lock. The waiter
+  checks the table after clearing its wake flag (S6). Interrupt handlers,
+  kernel exceptions and panic paths take neither lock. `objects` copies
+  statistics before printing.
 - **H7 — Liveness, but no revocation.** Objects are reference-counted (the
   O-series): closing a handle drops one reference, and the last one destroys
   the object. Closing or narrowing away the only reader of a new endpoint
@@ -1232,10 +1236,10 @@ and `handles` QEMU cases check these rules.
 
 - **J1. The root ledger observes ownership.** Every live arena slot and each
   boxed process, thread, and wait-set record contributes its layout size
-  once. A process also contributes the control with its lock, table header
-  and reference counts. The kernel pays for free and retired arena slots and
-  for the installed heap backing of the root registry. The ledger also
-  counts the
+  once. A process also contributes the control with its lock, table header,
+  membership and reference counts, and its array of reply reservations.
+  The kernel pays for free and retired arena slots and for the installed
+  heap backing of the root registry. The ledger also counts the
   kernel stack, scheduler slot, saved context, and fault record of each
   thread while it owns them. Each memory object contributes its supplied
   frames and frame-list capacity once, including private program backing.

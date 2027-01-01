@@ -63,7 +63,8 @@ fn target(handles: &ProcessHandles, caller: ObjectId, value: u64) -> Result<Targ
 }
 
 pub(super) fn bind(caller: ObjectId, target_value: u64, port: u64) -> Result<u64, AxiomError> {
-    let resolve = |_: &mut objects::ObjectArena, handles: &mut ProcessHandles| {
+    let resolve = |_: &mut objects::ObjectArena, state: &mut objects::HandleState| {
+        let handles = &state.handles;
         let target = target(handles, caller, target_value)?;
         let port = if port == 0 {
             None

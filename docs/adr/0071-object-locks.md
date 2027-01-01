@@ -75,9 +75,11 @@ or detached destruction. Interrupt handlers keep their bounded atomic path.
 | `PAYLOAD_BYTES`, `NEXT_LABEL` | Their atomic counters |
 | Driver and interrupt-source state and IRQ signals | The existing driver and source locks and atomics |
 
-The process table and admission mark use the process lock. Live membership,
-input claims, handle-change wakes, call cleanup links and reserved reply
-slots stay under `OBJECTS` until their delivery step below.
+The process control holds the member IDs, the live slots eligible for a
+handle-change wake, the input claim, and call cleanup registrations with
+their reply slots. Start publishes a live slot and the reaper removes it
+before reusing its backing. A handle change wakes those live slots except
+word waiters. The reply route and payload still use `OBJECTS`.
 
 ## Lifetime and admission
 
@@ -118,10 +120,12 @@ A local round that needs a global owner drops its guards and retries
 before an effect. Keep one kernel copy of any descriptor used to route.
 A watched close or move removes entries under their source and set owners
 in the hold that removes the exact handle. Close drops the caller's guard
-before a release that may take that owner again. So do the end of a
-process, the unbinding of a fault port and the answer to a fault, whose
-target can be the caller itself. The wake after handles have moved uses
-the guard that its caller still holds.
+before a release that may take that owner again. Process end, fault unbind
+and fault answer drop the caller's guard before an effect that can end the
+caller. A move uses its existing guard to wake handle waiters.
+The waiter clears its scheduler wake flag before checking the table.
+A change before the check is visible to the waiter. A change after
+the check sets the scheduler wake flag before or after the park.
 
 Finish user reads before releasing the caller's space for a target
 process mutation in thread create, thread start and fault answer. Acquire

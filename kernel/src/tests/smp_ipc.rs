@@ -766,6 +766,8 @@ fn ends(c: &mut Checks) {
     bench.silence();
     bench.park(&mut ending);
 
+    closed_around_park(c, &bench, (&mut waiting, ending.thread));
+
     let ended = testing::with_timer_stopped(|| {
         let args = [raw(ending.thread), abi::channel::FOREVER, DATA, 0, 0];
         waiting.post(syscall::THREAD_WAIT, args);
@@ -779,6 +781,72 @@ fn ends(c: &mut Checks) {
     testing::with_timer_stopped(|| tells_the_kernel_thread(c, waiting));
     drop(bench);
     starts(c);
+}
+
+fn closed_around_park(c: &mut Checks, bench: &Bench, (waiter, thread): (&mut Sibling, Handle)) {
+    #[derive(PartialEq, Eq)]
+    enum CloseAt {
+        BeforeCheck,
+        BeforePark,
+        Parked,
+    }
+
+    let process = process::object_id(bench.proxy.process()).expect("the waiter owns a table");
+    let slot = waiter.slot;
+    for (at, name) in [
+        (
+            CloseAt::BeforeCheck,
+            "a handle closed before the wait is refused",
+        ),
+        (
+            CloseAt::BeforePark,
+            "a handle closed between the check and park wakes the waiter",
+        ),
+        (
+            CloseAt::Parked,
+            "a handle closed after the park wakes the waiter",
+        ),
+    ] {
+        let handle = waiter
+            .call(
+                syscall::DUPLICATE,
+                [raw(thread), u64::from(Rights::READ.bits()), 0, 0, 0],
+            )
+            .expect("copy the wait handle");
+        let close = move || crate::syscall::close_handle(process, handle).expect("close the copy");
+        let outcome = testing::with_timer_stopped(|| {
+            match at {
+                CloseAt::BeforeCheck => close(),
+                CloseAt::BeforePark => plan(
+                    Point::Park,
+                    move || scheduler::current_slot() == slot,
+                    close,
+                ),
+                CloseAt::Parked => {}
+            }
+            waiter.post(
+                syscall::THREAD_WAIT,
+                [handle, abi::channel::FOREVER, DATA, 0, 0],
+            );
+            if at == CloseAt::Parked {
+                until(|| {
+                    matches!(
+                        scheduler::state(slot),
+                        ThreadState::Blocked(Block::Thread { .. })
+                    )
+                });
+                close();
+            }
+            for _ in 0..8 {
+                if waiter.is_done() || !scheduler::run_ready() {
+                    break;
+                }
+            }
+            waiter.is_done().then(|| waiter.finish())
+        });
+        c.check(name)
+            .equals(outcome, Some(Err(AxiomError::InvalidHandle)));
+    }
 }
 
 /// On another CPU each of these would nudge the boot CPU.
