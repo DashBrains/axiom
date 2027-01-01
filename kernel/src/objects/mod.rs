@@ -45,6 +45,8 @@ pub(crate) mod conditions;
 pub(crate) mod device;
 pub(crate) mod fault_port;
 mod handles;
+#[cfg(feature = "test-msg-call")]
+pub(crate) use handles::cache_counts;
 pub(crate) mod interrupt_entries;
 pub(crate) mod jobs;
 pub(crate) mod memory_object;

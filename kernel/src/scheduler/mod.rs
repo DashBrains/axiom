@@ -30,7 +30,7 @@ pub(crate) mod cpu;
 #[cfg(feature = "test-cpu-start")]
 pub(crate) use cpu::is_secondary_idle;
 mod identity;
-pub(crate) use identity::{CallerIdentity, running as running_caller};
+pub(crate) use identity::{Anchors, CallerIdentity, RunningClaim, running as running_caller};
 mod idle;
 mod switch;
 pub(crate) mod task;
@@ -1019,6 +1019,7 @@ pub(crate) struct NewThread<'a> {
     /// Top of the thread's mapped kernel stack.
     pub stack_top: u64,
     pub identity: CallerIdentity,
+    pub anchors: Anchors,
     pub limits: mapping_table::Span,
     pub entry: Option<&'a UserEntry>,
     pub ports: PortRanges,
@@ -1030,6 +1031,7 @@ pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
         place,
         stack_top,
         identity,
+        anchors,
         limits,
         entry,
         ports,
@@ -1073,7 +1075,7 @@ pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
         Ordering::Release,
     );
     // SAFETY: `SCHEDULER` is held and this slot is unclaimed.
-    unsafe { slot.caller.set(Some(identity)) };
+    unsafe { slot.caller.set(Some((identity, anchors))) };
 
     let Some(target) = scheduler.inner_mut(index) else {
         return Err(AxiomError::InvalidArgument);

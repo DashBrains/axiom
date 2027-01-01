@@ -87,6 +87,10 @@ impl AddressSpace {
         self.control.value.lock()
     }
 
+    pub(crate) fn anchor(&self) -> &Lock<SpaceState> {
+        &self.control.value
+    }
+
     pub(crate) fn control(&self) -> Control {
         Arc::clone(&self.control.value)
     }

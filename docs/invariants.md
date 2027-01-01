@@ -669,6 +669,8 @@ cited below.
   so the raw value 0 is never valid. Close bumps the slot's generation. A slot
   whose generation would wrap past 65535 is retired permanently rather than
   reused. Checked by the stale-reuse and wraparound host tests.
+  The native binding cache also matches the full handle and object ID. It checks
+  rights and kind against the live table before borrowing the pair under Process.
 - **H4 — Rights never increase.** Duplicate within a table (the kernel API and
   the `duplicate` syscall), delegation into another table
   (`HandleTable::attenuate`, then `insert` into the destination), and every
@@ -1526,6 +1528,8 @@ rules.
   address space. The kernel looks at the published roots of every CPU before it frees the page
   tables (P7). Checked by the `sched` case (kills of a runnable spinner and
   of a blocked sleeper return every count to baseline) and by the `stop` case.
+  The thread claim supplies a borrow of both controls for one kernel round.
+  The live thread retains the process, and the process retains the space.
 - **S6 — A wait registers in a hold and parks outside it.**
   A thread waits in the loop of `objects::wait` or in the file-turn queue (V5).
   - A round runs in one hold of `OBJECTS`. It removes the thread's earlier

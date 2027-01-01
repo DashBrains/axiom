@@ -50,7 +50,7 @@ impl Shared {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Side {
     First,
     Second,

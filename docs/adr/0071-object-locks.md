@@ -83,8 +83,13 @@ word waiters. The pair guards the reply route and payload.
 
 ## Lifetime and admission
 
-A running claim supplies the live process, space and thread. Under the
-process lock, a live table entry supplies its object. A call uses its
+A running claim supplies the thread identity and borrowed Process and Space
+controls. The thread retains its process, and the process retains its space.
+Publish the controls before the thread runs and clear them after its last claim.
+Under Process, a live table entry supplies its object. The native binding cache
+stores the full handle and object ID with the Pair address and side. Each hit
+still checks kind and rights in the table. A removed slot advances its generation
+or retires, so stale entries can remain until overwritten. A call uses its
 existing logical endpoint reference across its wait. Allocate stable,
 charged controls before local access. Each end's arena reference owns the
 shared pair until both ends lose their last reference. Mark the peer side
@@ -256,7 +261,11 @@ competing effects and keep helpers outside the owners they coordinate.
 | 4 | Install pair controls under the global path. Check each end's independent retirement, carries and sustained backing. |
 | 3 | Move stable space backing and the guarded alias walk. Copy helpers scope the space guard to each check or copy. Check copy faults, protect, unmap and remote confirmation. |
 | 5 | Put call state in the pair under the global path. Add the withdrawal in three walks and measure it at the cap, with both ends of a pair, repeated handles and sets between pairs. Check routing, ordered rights loss and settlement. |
-| 6 | Enable zero-transfer local channels and calls. Check sibling close, deadlines, carried-reply fallback and independent pairs. |
+| 6a | Publish borrowed claimant controls and cache native bindings under the global path. Check handle and thread-slot reuse and measure the warmed echo. |
+| 6b | Move native waiters and watcher presence under Pair after the generational waiter lists land. Check add versus publication and wake versus park. |
+| 6c | Audit global channel effects and take the owning locks through validation and commit. Check cross-owner teardown and rights withdrawal. |
+| 6d | Enable zero-transfer local send and receive. Check sibling close and independent pairs. |
+| 6e | Enable local call rounds. Check deadlines, revocation, carried-reply fallback and cleanup. |
 | 7 | Move wait-set ownership, then enable pair-only reports and publication. Check W2–W4, hybrid retry, absent pages, and the plain and set mixed workloads. |
 
 Measure matched echo, mixed IPC and switch at one and four vCPUs.
