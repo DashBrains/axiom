@@ -2,6 +2,7 @@
 
 use abi::channel::{FOREVER, MESSAGE_HANDLES};
 use abi::{AxiomError, Handle, ObjectKind, Rights};
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use handle_table::Access;
 use object_arena::ObjectId;
@@ -10,6 +11,11 @@ use super::{Transfer, count_endpoints, endpoint, endpoint_mut};
 use crate::objects::jobs::{IpcCharge, IpcRecord};
 use crate::objects::{HandleRef, ObjectArena, ProcessHandles};
 use crate::scheduler::{self, ThreadSet, clock};
+
+/// Allocates one value and keeps a thin pointer to it.
+pub(crate) fn allocate_one<T>(value: T) -> Result<Box<[T; 1]>, AxiomError> {
+    Ok(Box::write(crate::memory::heap::allocate_uninit()?, [value]))
+}
 
 pub(crate) const MAX_CALLS: usize = 16;
 pub(crate) const FIRST_ID: u16 = 0x8000;

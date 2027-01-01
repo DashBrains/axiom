@@ -302,12 +302,8 @@ impl<T, C> Charged<Box<[T; 1]>, C> {
 
 impl<T> IpcRecord<T> {
     pub(crate) fn allocate(value: T, charge: IpcCharge) -> Result<Self, AxiomError> {
-        let staged = Charged { value, charge };
-        let backing = crate::memory::heap::allocate_uninit()?;
-        Ok(Self {
-            value: Box::write(backing, [staged.value]),
-            charge: staged.charge,
-        })
+        let value = crate::ipc::calls::allocate_one(value)?;
+        Ok(Self { value, charge })
     }
 }
 

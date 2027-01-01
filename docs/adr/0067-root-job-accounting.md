@@ -71,7 +71,7 @@ charge until its backing goes back to the heap.
 queue backing, including its release record. Detaching it leaves the
 same root charge with the allocation. The controlled queue fixture
 recounts the actual backing before and between reference releases.
-[ADR 0071](0071-ipc-root-accounting.md) adds a root counter for native
+[ADR 0072](0072-ipc-root-accounting.md) adds a root counter for native
 payloads and call records. Their charge tokens can refund the counter
 without taking `OBJECTS`.
 

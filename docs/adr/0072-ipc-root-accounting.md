@@ -1,4 +1,4 @@
-# ADR 0071. Native IPC backing charges
+# ADR 0072. Native IPC backing charges
 
 - Status: accepted
 - Date: 2027-01-01

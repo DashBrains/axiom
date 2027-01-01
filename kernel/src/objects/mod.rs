@@ -17,7 +17,6 @@
 //!   thread was in user mode and so held no lock.
 
 use abi::{AxiomError, Handle, ObjectKind, Rights};
-use alloc::boxed::Box;
 use handle_table::{Access, TableStats};
 use object_arena::{Arena, ArenaError, ObjectId, Slab};
 use spin::Once;

@@ -18,7 +18,8 @@ ends every process in it.
 | Charges for copied pages and pages from a pager | Copy-on-write and file-backed paging, Service boundary stage | This work |
 | Warning before memory runs out, swap | Memory pressure and swap, Linux and Server stage | The paging work |
 
-All of this is planned. Until it is built, the fixed limits of the present kernel stay.
+The job tree, policies and quota enforcement are planned. The fixed
+limits of the present kernel stay until quota enforcement is in place.
 [ADR 0044](0044-kernel-abi-version-and-entry-library.md) defines `Handle`, "no effect",
 records, and error ranges. [ADR 0045](0045-memory-objects-and-user-copy.md) defines the
 stages of a call and the order of errors. [ADR 0049](0049-revocation-domains.md) defines
@@ -99,7 +100,7 @@ exists.** Who holds the handles does not matter.
 One call can charge two jobs. `memory_create_in` charges the object to the named job and
 the slot to the caller. The kernel makes both charges in one hold of the lock, or
 neither. A channel call admits its request payload, call table and reply
-backing together. [ADR 0071](0071-ipc-root-accounting.md) describes the
+backing together. [ADR 0072](0072-ipc-root-accounting.md) describes the
 single-root implementation.
 
 **Rules for services.** A client that creates its own channel pays for what waits in it,
@@ -141,7 +142,9 @@ An object that lost its last reference is linked into a kernel list through a fi
 its own, so freeing needs no memory. If the thread that freed it is ended, a kernel
 worker finishes the list.
 
-**Locks.** The charges of all jobs are under the kernel lock of ADR 0045. The kernel
+**Locks.** The quota design protects job charges under the kernel lock of
+ADR 0045. The current root-only IPC counter uses one atomic update
+[under ADR 0072](0072-ipc-root-accounting.md). The kernel
 heap grows only in step 2, before the allocator is called, and never from inside the
 allocator. CPU time and scheduling values are not under that lock, because the timer
 interrupt uses them.

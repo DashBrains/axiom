@@ -349,9 +349,10 @@ The kernel allocates nonempty payloads on send, charges the destination
 channel's job, and records the direct sender's process label. The new
 receive returns immediately if its queue is empty.
 Reader loss detaches that end's unread messages with their queue backing.
-The detached queue retains its charge while the closer releases its handles,
-including any child queue. An empty queue stays with the endpoint until
-its last reference goes.
+The closer frees the payload buffers and then releases the queued
+handles, including any child queue. Each queue keeps its backing charge
+until that backing is freed. An empty queue stays with the endpoint
+until its last reference goes.
 The other end can still
 receive while a writer remains. `handle_info` reports kind, rights, and, for a
 channel, limits and reader loss.

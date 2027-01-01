@@ -140,10 +140,12 @@ impl Payload {
         charge: &IpcCharge,
     ) -> Result<Vec<u8>, AxiomError> {
         let mut bytes = crate::memory::heap::allocate_bytes(charge.payload_bytes())?;
-        assert!(
-            length <= bytes.capacity(),
-            "IPC buffer has insufficient funding"
+        assert_eq!(
+            bytes.capacity(),
+            charge.payload_bytes(),
+            "payload allocation differs from its charge"
         );
+        assert!(length <= bytes.capacity(), "payload exceeds its charge");
         bytes.resize(length, 0);
         Ok(bytes)
     }

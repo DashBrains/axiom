@@ -61,13 +61,14 @@ fn start(
 
     let input = Input {
         handle,
+        caller,
         deadline,
         request,
         requests,
         reply: &reply,
     };
     let thread = complete_before(caller, deadline, |round| {
-        request_round(round, caller, (&input, effects))
+        request_round(round, (&input, effects))
     })?;
     Ok((thread, reply))
 }
@@ -193,6 +194,7 @@ fn buffers(shape: CallRequest, limits: ipc::Limits) -> Result<(Inputs, Outputs),
 
 struct Input<'a> {
     handle: Handle,
+    caller: ObjectId,
     deadline: u64,
     request: UserBuffer<Read>,
     requests: &'a [Request],
@@ -202,9 +204,9 @@ struct Input<'a> {
 #[inline(never)]
 fn request_round(
     round: &mut Round<'_>,
-    caller: ObjectId,
     (input, effects): (&Input<'_>, &mut SendEffects),
 ) -> Result<ObjectId, Stop> {
+    let caller = input.caller;
     let (end, _) = native_end(round.arena, round.handles, (input.handle, ACCESS))?;
     let request = round.memory.check(round.arena, &input.request)?;
     let reply = input.reply;
@@ -265,7 +267,7 @@ fn request_round(
     let Some((prefix, _)) = payload.as_mut_slice().split_first_chunk_mut::<2>() else {
         panic!("validated call request lacks its ID");
     };
-    let mut owner = allocate_reply(caller, input, (route, *prefix), reply_charge)?;
+    let mut owner = allocate_reply(input, (route, *prefix), reply_charge)?;
     if needs_growth {
         round.handles.ensure(round.arena, reply.capacity)?;
     }
@@ -338,7 +340,6 @@ fn request_round(
 
 #[inline(never)]
 fn allocate_reply(
-    caller: ObjectId,
     input: &Input<'_>,
     (route, original): (Route, [u8; 2]),
     charge: IpcCharge,
@@ -346,7 +347,7 @@ fn allocate_reply(
     let payload = Payload::allocate_buffer(input.reply.bytes.len(), &charge)?;
     IpcRecord::allocate(
         Call {
-            caller,
+            caller: input.caller,
             handle: input.handle,
             end: route.sender,
             peer: route.peer,

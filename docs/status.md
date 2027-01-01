@@ -1,5 +1,48 @@
 # Axiom status
 
+## M45 step 6. Native IPC accounting
+
+Complete. The destination channel pays for a queued native payload.
+The caller's endpoint pays for its call ID table. The calling thread
+pays for the reply buffer and call record. The root job supplies all
+three charges today. One atomic update admits the call's IPC backing before
+publication. Each allocation returns its charge after it is freed.
+The existing 1 MiB payload limit remains in force.
+
+- `kernel/src/ipc/` and `kernel/src/syscall/{messages,message_call}.rs`
+  keep the charge with the queue payload, call table, or reply.
+  `kernel/src/objects/` accounts for native IPC and recounts its actual
+  backing at controlled checkpoints, including before detached payloads
+  are freed.
+- `kernel/Cargo.toml`, `kernel/src/tests/` and `tools/test-serial.sh`
+  exercise call refusal, receive refusal, late replies and prepaid
+  messages. ADR 0072 and the architecture, design and invariant docs
+  record the accounting arrangement. There are no new dependencies.
+
+On QEMU 11.1.2 with one TCG vCPU, `-icount shift=0,sleep=off` and
+4,096 timed 32-byte calls, the median rose from 20,336 to 20,402 virtual
+ticks, an increase of 0.32%. A prepaid inline prototype measured 20,156
+ticks and a 4 KiB queue credit prototype measured 20,418 ticks. The atomic
+implementation keeps the existing heap allocation and cap checks.
+
+With `AXIOM_NET_PORT=50461 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`:
+
+- `/bin/bash tools/ci.sh checks` passed.
+- `/bin/bash tools/test-serial.sh` passed 105 cases across 169
+  boots with default QEMU settings.
+- `/bin/bash tools/test-serial.sh --release msg msg-negative msg-call jobs-root smp-ipc smp-holds limits stop delegate-end waitset`
+  passed 10 cases across 11 boots.
+- The early-refund, double-charge and missed-refund mutations each
+  failed the independent IPC recount.
+
+With `CARGO_PROFILE_DEV_DEBUG` unset,
+`/bin/bash tools/test-serial.sh msg msg-negative msg-call jobs-root smp-ipc smp-holds limits stop delegate-end waitset delegate-spawn linux-applets exceptions`
+passed 13 cases across 23 boots. `git diff --check` passed.
+
+The recount uses controlled checkpoints for detached work. Job hierarchy
+and quota enforcement remain unstarted in native IPC. Device and wait-set
+accounting is unstarted in this worktree.
+
 ## M45 step 5b. Detached channel queues and idle reaper readiness
 
 Complete for the detached queue representation and idle reaper readiness.
