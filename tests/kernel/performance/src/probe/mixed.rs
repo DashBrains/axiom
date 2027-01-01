@@ -51,6 +51,7 @@ pub(crate) struct Client<'a> {
 }
 
 pub(crate) struct Report<'a> {
+    pub(crate) name: &'static str,
     pub(crate) pairs: usize,
     pub(crate) samples: &'a [u64],
     pub(crate) overlap: u64,
@@ -173,6 +174,7 @@ impl Control {
         &self,
         output: &mut super::Serial<'_, impl FnMut(&[u8]) -> core::fmt::Result>,
         Report {
+            name,
             pairs,
             samples,
             overlap,
@@ -218,7 +220,7 @@ impl Control {
         output.case_end(
             4,
             CaseResult {
-                name: name(pairs),
+                name,
                 series: &[Series::new(0, samples)],
                 counts: &counters[..len],
             },

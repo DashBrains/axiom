@@ -39,11 +39,22 @@ fn run(start: &Start) -> u64 {
         return 1;
     };
     let end = u64::from(handle.to_raw());
-    if let [b'm', pairs @ (b'1' | b'4'), cpu @ b'0'..=b'3', role] = start.arg_bytes() {
+    if let [
+        mode @ (b'm' | b'g' | b'w'),
+        pairs @ (b'1' | b'4'),
+        cpu @ b'0'..=b'3',
+        role,
+    ] = start.arg_bytes()
+    {
         mixed::run(
             start,
             end,
-            (usize::from(*pairs - b'0'), u32::from(*cpu - b'0'), *role),
+            (
+                usize::from(*pairs - b'0'),
+                u32::from(*cpu - b'0'),
+                *role,
+                *mode,
+            ),
         );
         return 0;
     }
@@ -53,7 +64,13 @@ fn run(start: &Start) -> u64 {
     let cpus = cpus.saturating_sub(b'0');
     let clock = Clock::on_cpu(pair_cpu(cpus));
     match role {
-        b"server" => serve(end, &clock, EXCHANGES),
+        b"server" => serve(
+            end,
+            &clock,
+            (EXCHANGES, || {
+                wait(end, Conditions::READABLE | Conditions::CLOSED)
+            }),
+        ),
         b"client" => {
             let Some(console) = start.console() else {
                 return 1;
@@ -223,7 +240,7 @@ fn client(
     Ok(())
 }
 
-fn serve(end: u64, clock: &Clock, exchanges: usize) {
+fn serve(end: u64, clock: &Clock, (exchanges, mut on_ready): (usize, impl FnMut() -> (u64, u64))) {
     let mut message = [0u8; BYTES];
     let mut info = MessageInfo::default();
     let address = message.as_mut_ptr().expose_provenance() as u64;
@@ -237,10 +254,7 @@ fn serve(end: u64, clock: &Clock, exchanges: usize) {
         core::ptr::from_mut(&mut info).expose_provenance() as u64,
     ];
     for _ in 0..exchanges {
-        assert_eq!(
-            wait(end, Conditions::READABLE | Conditions::CLOSED),
-            (0, Conditions::READABLE.bits().into())
-        );
+        assert_eq!(on_ready(), (0, Conditions::READABLE.bits().into()));
         assert_eq!(native(syscall::CHANNEL_RECEIVE, receive), OK);
         assert_message(&info);
         // Echo the reply tag unchanged. The kernel restores the original

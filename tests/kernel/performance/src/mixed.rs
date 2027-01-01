@@ -7,6 +7,7 @@ use super::probe::mixed::{
 use super::*;
 use user_runtime::abi::Rights;
 use user_runtime::abi::memory::{MapRequest, Permissions};
+use user_runtime::abi::wait_set::{SetEntry, SetEvent};
 use user_runtime::memory::{self, AddressSpace, Afterward};
 
 const RIGHTS: Rights = Rights::READ.union(Rights::WRITE).union(Rights::DUPLICATE);
@@ -32,10 +33,64 @@ fn unmap(space: &AddressSpace, address: usize) {
     assert_eq!(result, Ok(()));
 }
 
-pub(super) fn run(start: &Start, end: u64, (pairs, cpu, role): (usize, u32, u8)) {
+fn case_name(pairs: usize, mode: u8) -> &'static str {
+    match (pairs, mode) {
+        (_, b'm') => mixed::name(pairs),
+        (1, b'g') => "wait-set-global-1p",
+        (4, b'g') => "wait-set-global-4p",
+        (1, b'w') => "wait-set-local-1p",
+        (4, b'w') => "wait-set-local-4p",
+        _ => panic!("invalid mixed wait mode"),
+    }
+}
+
+fn serve_through_set(end: u64, clock: &Clock) {
+    let watched = Conditions::READABLE | Conditions::CLOSED;
+    let (status, set) = native(syscall::WAIT_SET_CREATE, [1, 0, 0, 0, 0, 0]);
+    assert_eq!(status, 0);
+    let request = SetEntry {
+        handle: end,
+        key: 1,
+        conditions: watched.bits(),
+        ..SetEntry::default()
+    };
+    let pointer = core::ptr::from_ref(&request).expose_provenance() as u64;
+    let (status, entry) = native(syscall::WAIT_SET_ADD, [set, pointer, 0, 0, 0, 0]);
+    assert_eq!(status, 0);
+
+    let mut event = SetEvent::default();
+    let pointer = core::ptr::from_mut(&mut event).expose_provenance() as u64;
+    serve(
+        end,
+        clock,
+        (TOTAL_RPCS, || {
+            let result = native(syscall::WAIT_SET_WAIT, [set, pointer, 1, FOREVER, 0, 0]);
+            assert_eq!(result, (0, 1));
+            let event = black_box(&event);
+            assert_eq!(
+                (event.key, event.entry, event.flags, event.value),
+                (1, entry, 0, 0)
+            );
+            (0, u64::from(event.conditions))
+        }),
+    );
+    assert_eq!(native(syscall::CLOSE, [set, 0, 0, 0, 0, 0]), OK);
+}
+
+pub(super) fn run(start: &Start, end: u64, (pairs, cpu, role, mode): (usize, u32, u8, u8)) {
     let clock = Clock::on_cpu(cpu);
     if role == b's' {
-        serve(end, &clock, TOTAL_RPCS);
+        if mode == b'm' {
+            serve(
+                end,
+                &clock,
+                (TOTAL_RPCS, || {
+                    wait(end, Conditions::READABLE | Conditions::CLOSED)
+                }),
+            );
+        } else {
+            serve_through_set(end, &clock);
+        }
         assert_eq!(
             wait(end, Conditions::CLOSED),
             (0, Conditions::CLOSED.bits().into())
@@ -65,10 +120,9 @@ pub(super) fn run(start: &Start, end: u64, (pairs, cpu, role): (usize, u32, u8))
     let console = start.console().expect("benchmark console");
     let mut read = || read_byte(console);
     let mut output = serial(console, &mut read);
+    let name = case_name(pairs, mode);
     if cpu == 0 {
-        output
-            .case_start(mixed::name(pairs))
-            .expect("mixed case marker");
+        output.case_start(name).expect("mixed case marker");
     }
 
     let mut reply = [0; BYTES];
@@ -92,7 +146,12 @@ pub(super) fn run(start: &Start, end: u64, (pairs, cpu, role): (usize, u32, u8))
         0,
     ];
     #[cfg(feature = "lock-study-counters")]
-    let profile = if pairs == 1 { 3 } else { 4 };
+    let profile = match mode {
+        b'm' => 2,
+        b'g' => 4,
+        b'w' => 6,
+        _ => panic!("invalid profiling mode"),
+    } + if pairs == 1 { 1 } else { 2 };
     #[cfg(feature = "lock-study-counters")]
     if cpu == 0 {
         words::fixture(8, profile, 0);
@@ -146,6 +205,7 @@ pub(super) fn run(start: &Start, end: u64, (pairs, cpu, role): (usize, u32, u8))
             .report(
                 &mut output,
                 Report {
+                    name,
                     pairs,
                     samples: &samples,
                     overlap,

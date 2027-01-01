@@ -8,7 +8,7 @@ use crate::arch::{self, testing::performance_stamp as stamp};
 use crate::console::println;
 use crate::synchronization::LockName;
 
-const TRACE_LIMIT: usize = 32;
+const TRACE_LIMIT: usize = 30;
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 macro_rules! profiles {
@@ -20,7 +20,16 @@ macro_rules! profiles {
     };
 }
 
-profiles!("message-round-trip", "switch", "mixed-1", "mixed-4");
+profiles!(
+    "message-round-trip",
+    "switch",
+    "mixed-1",
+    "mixed-4",
+    "wait-set-global-1",
+    "wait-set-global-4",
+    "wait-set-local-1",
+    "wait-set-local-4",
+);
 
 struct Profile {
     name: &'static str,

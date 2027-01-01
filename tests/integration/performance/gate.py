@@ -4,7 +4,10 @@ from fractions import Fraction
 
 from budgets import MIN_OVERLAP, evaluate_pair
 from host import control, isolation, on_cpus, pin_threads, power, raw_ns, snapshot
-from protocol import GUESTS, SHAPES, Pair, ProtocolError, cases_for, gate_decision, parse, summarize, topology_decision
+from protocol import (
+    GUESTS, SHAPES, Pair, ProtocolError, cases_for, gate_decision, has_wait_sets, parse, summarize,
+    topology_decision,
+)
 from runner import clock_cases, smoke_summary
 
 SECOND = 1_000_000_000
@@ -58,7 +61,9 @@ def case_valid(bounds, cpus, active_cpus):
 
 def boot_summary(serial, entry, *, gate):
     guest, cpus = entry["guest"], entry["cpus"]
-    result = parse(serial, guest, cpus, clock_cases(guest, cpus), clock=True, ready=True)
+    wait_sets = has_wait_sets(serial)
+    result = parse(serial, guest, cpus, clock_cases(guest, cpus, wait_sets=wait_sets),
+                   clock=True, ready=True)
     evidence = entry["measurements"]
     reasons, rates = [], []
     if gate:
@@ -70,7 +75,7 @@ def boot_summary(serial, entry, *, gate):
             reasons.append(str(error))
         if any(state["profile"] != entry["power"][0]["profile"] for state in entry["power"][1:]):
             reasons.append("host power changed")
-        for case in cases_for(guest, cpus):
+        for case in cases_for(guest, cpus, wait_sets=wait_sets):
             if not case_valid(evidence["cases"][case.name], cpus, case.active_cpus):
                 reasons.append(f"{case.name}: runnable delay was over 0.5% or counters were unusable")
     frequency = sum(rates) / len(rates) if rates else None
@@ -110,6 +115,8 @@ def pair_summary(entries, cpus):
     if all(boot["unit"] == "ns" for boot in summaries.values()):
         axiom, linux = (series[guest] for guest in ("axiom", "linux"))
         for name, row in axiom.items():
+            if name not in linux:
+                continue
             median, baseline = row["p50"], linux[name]["p50"]
             if not median or not baseline:
                 continue

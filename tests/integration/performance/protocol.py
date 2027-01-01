@@ -56,7 +56,7 @@ class Boot:
     tail: bytes
 
 
-def cases_for(guest, cpus):
+def cases_for(guest, cpus, *, wait_sets=True):
     check_guest(guest, cpus)
     counters = (("untimed-exchanges", 0),)
     if guest == "axiom" and cpus == 4:
@@ -81,11 +81,11 @@ def cases_for(guest, cpus):
         Case("forwarded-getuid", (Series("forwarded-getuid-1", 0, 4096),), uid_counters),
     ) if cpus == 1 else ()
     mixed = tuple(
-        Case(f"lock-contention-{pairs}p", (Series(f"lock-contention-{pairs}p-4", 0, 256),),
+        Case(f"{prefix}-{pairs}p", (Series(f"{prefix}-{pairs}p-4", 0, 256),),
              (("overlap-blocks", 0),) + tuple(
                  (counter, cpu) for cpu in range(pairs) for counter in ("rpcs", "memory-cycles")
              ) + inactive, tuple(range(pairs)))
-        for pairs in (1, 4)
+        for prefix in mixed_prefixes(guest, wait_sets=wait_sets) for pairs in (1, 4)
     ) if cpus == 4 else ()
     return (
         Case("empty-call", (Series(f"empty-call-{cpus}", 0, 4096),)),
@@ -97,6 +97,16 @@ def cases_for(guest, cpus):
         *faults,
         *mixed,
     )
+
+
+def mixed_prefixes(guest, *, wait_sets):
+    if guest == "axiom" and wait_sets:
+        return ("lock-contention", "wait-set-global", "wait-set-local")
+    return ("lock-contention",)
+
+
+def has_wait_sets(serial):
+    return b"\nAXIOM_PERF case wait-set-global-1p" in serial
 
 
 def check_guest(guest, cpus):

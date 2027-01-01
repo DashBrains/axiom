@@ -15,7 +15,7 @@ from time import monotonic, sleep
 
 from protocol import (
     MAX_SERIAL, PREFIX, VERSION, Case, ProtocolError, Series, cases_for, check_guest, parse,
-    summarize,
+    has_wait_sets, mixed_prefixes, summarize,
 )
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -231,9 +231,9 @@ def bracket(serial, phase, clock):
     return bounds
 
 
-def clock_cases(guest, cpus):
+def clock_cases(guest, cpus, *, wait_sets=True):
     cost = Case("stamp-cost", tuple(Series("stamp-cost", cpu, 4096) for cpu in range(cpus)))
-    return (cost, *cases_for(guest, cpus))
+    return (cost, *cases_for(guest, cpus, wait_sets=wait_sets))
 
 
 def boot(args, work, log, guest, cpus, boot_seconds=BOOT_SECONDS, *, clock=None, setup=None, sample=None, evidence=None):
@@ -312,8 +312,9 @@ def serial_name(guest, cpus):
 
 
 def smoke_summary(serial, guest, cpus, *, result=None, convert=lambda ticks: ticks):
+    wait_sets = has_wait_sets(serial)
     if result is None:
-        result = parse(serial, guest, cpus, cases_for(guest, cpus))
+        result = parse(serial, guest, cpus, cases_for(guest, cpus, wait_sets=wait_sets))
     tail = result.tail.replace(b"\r\n", b"\n")
     lines = serial.replace(b"\r\n", b"\n").split(b"\n")
     if guest == "axiom":
@@ -360,21 +361,22 @@ def smoke_summary(serial, guest, cpus, *, result=None, convert=lambda ticks: tic
         if size != 4 * 1024 * 1024:
             raise ProtocolError("shared-memory: expected 4 MiB per sample")
         summaries["shared-memory-4/1"]["bytes_per_sample"] = size
-        for pairs in (1, 4):
-            name = f"lock-contention-{pairs}p"
-            counters = result.cases[name].counters
-            overlap = counters["overlap-blocks", 0]
-            if not 1 <= overlap <= 256 or (pairs == 1 and overlap != 256):
-                raise ProtocolError(f"{name}: missing overlap evidence")
-            if counters.get(("inactive-nudges", 0), 0):
-                raise ProtocolError(f"{name}: Axiom nudged an inactive CPU")
-            totals = []
-            for cpu in range(pairs):
-                rpcs, cycles = (counters[key, cpu] for key in ("rpcs", "memory-cycles"))
-                if (rpcs, cycles) != ((16 + 256) * 64, (16 + 256) * 4):
-                    raise ProtocolError(f"{name}: wrong operation totals on CPU {cpu}")
-                totals.append({"cpu": cpu, "rpcs": rpcs, "memory_cycles": cycles})
-            summaries[f"{name}-4/0"].update(overlap_blocks=overlap, operations=totals)
+        for prefix in mixed_prefixes(guest, wait_sets=wait_sets):
+            for pairs in (1, 4):
+                name = f"{prefix}-{pairs}p"
+                counters = result.cases[name].counters
+                overlap = counters["overlap-blocks", 0]
+                if not 1 <= overlap <= 256 or (pairs == 1 and overlap != 256):
+                    raise ProtocolError(f"{name}: missing overlap evidence")
+                if counters.get(("inactive-nudges", 0), 0):
+                    raise ProtocolError(f"{name}: Axiom nudged an inactive CPU")
+                totals = []
+                for cpu in range(pairs):
+                    rpcs, cycles = (counters[key, cpu] for key in ("rpcs", "memory-cycles"))
+                    if (rpcs, cycles) != ((16 + 256) * 64, (16 + 256) * 4):
+                        raise ProtocolError(f"{name}: wrong operation totals on CPU {cpu}")
+                    totals.append({"cpu": cpu, "rpcs": rpcs, "memory_cycles": cycles})
+                summaries[f"{name}-4/0"].update(overlap_blocks=overlap, operations=totals)
     wake = result.cases["futex-wake"]
     attempts, zeros, acks = (wake.counters[name, 0] for name in ("attempts", "zero-wakes", "waiter-acks"))
     if acks != rounds or attempts != acks + zeros or zeros > 15 * acks:

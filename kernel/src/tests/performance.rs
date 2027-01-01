@@ -122,7 +122,7 @@ pub(crate) fn fixture(
         #[cfg(feature = "lock-study-counters")]
         8 | 9 => {
             let id = usize::try_from(first).map_err(|_| AxiomError::InvalidArgument)?;
-            if !(1..=4).contains(&id) {
+            if !(1..=8).contains(&id) {
                 return Err(AxiomError::InvalidArgument);
             }
             if operation == 8 {
@@ -190,7 +190,7 @@ pub(super) fn run() {
         }
         ACTIVE_CPUS.store(1, Ordering::Release);
     }
-    prototype::publish(0, [client, server]);
+    prototype::publish(0, [client, server], b'm');
     process::start(server).expect("start echo server");
     process::start(client).expect("start performance client");
     // The host ends the boot after 120 seconds.
@@ -222,14 +222,16 @@ pub(super) fn run() {
         crate::console::println!("AXIOM_PERF count service-answers 0 {answers}");
     }
     if cpus == 4 {
-        for pairs in [1, 4] {
-            run_mixed(program, boot.console, pairs);
-            assert_eq!(resources(), baseline, "mixed workload resource settlement");
-            assert_eq!(
-                INACTIVE_NUDGES.load(Ordering::Relaxed),
-                0,
-                "mixed workload placement"
-            );
+        for mode in *b"mgw" {
+            for pairs in [1, 4] {
+                run_mixed(program, boot.console, (pairs, mode));
+                assert_eq!(resources(), baseline, "mixed workload resource settlement");
+                assert_eq!(
+                    INACTIVE_NUDGES.load(Ordering::Relaxed),
+                    0,
+                    "mixed workload placement"
+                );
+            }
         }
     }
     if clock_mode {
@@ -293,7 +295,7 @@ fn channel_pair() -> (Handle, Handle) {
     .expect("performance channel pair")
 }
 
-fn run_mixed(program: &[u8], console: Handle, pairs: usize) {
+fn run_mixed(program: &[u8], console: Handle, (pairs, mode): (usize, u8)) {
     ACTIVE_CPUS.store((1 << pairs) - 1, Ordering::Release);
     let mut pages = Some(memory::Pages::new(1).expect("mixed control page"));
     let control = objects::with_objects(|arena, kernel| {
@@ -321,7 +323,7 @@ fn run_mixed(program: &[u8], console: Handle, pairs: usize) {
                 (control, Rights::READ | Rights::WRITE),
             ];
             let cpu_arg = b'0' + u8::try_from(cpu).expect("mixed CPU");
-            let args = [b'm', pair_arg, cpu_arg, role];
+            let args = [mode, pair_arg, cpu_arg, role];
             let grants = grants
                 .get(..if role == b'c' { 3 } else { 2 })
                 .expect("mixed grants");
@@ -342,7 +344,9 @@ fn run_mixed(program: &[u8], console: Handle, pairs: usize) {
         };
         let server = spawn(server, b's');
         let client = spawn(client, b'c');
-        prototype::publish(cpu, [client.0, server.0]);
+        if mode != b'g' {
+            prototype::publish(cpu, [client.0, server.0], mode);
+        }
         Some([server, client])
     });
     objects::close_kernel_handle(control).expect("close kernel control grant");
@@ -363,8 +367,10 @@ fn run_mixed(program: &[u8], console: Handle, pairs: usize) {
             settled.then_some(())
         })
     });
-    for cpu in 0..pairs {
-        prototype::withdraw(cpu);
+    if mode != b'g' {
+        for cpu in 0..pairs {
+            prototype::withdraw(cpu);
+        }
     }
     for (process, placement) in jobs.into_iter().flatten().flatten() {
         drop(placement);

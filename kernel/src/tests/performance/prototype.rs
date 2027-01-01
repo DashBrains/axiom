@@ -2,6 +2,7 @@
 
 use abi::channel::{CallRequest, FOREVER, MESSAGE_HANDLES, MessageInfo};
 use abi::conditions::Conditions;
+use abi::wait_set::SetEvent;
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, user};
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -24,6 +25,7 @@ static PAIRS: [Pair; 4] = [const { Pair::new() }; 4];
 struct Pair {
     ends: [End; 2],
     state: Lock<State>,
+    set: Lock<Option<Registration>>,
     pins: AtomicU32,
 }
 
@@ -49,6 +51,14 @@ struct State {
     request: Option<(Payload, u64)>,
     call: Option<Box<[calls::Call; 1]>>,
     reply: Option<u64>,
+    watches: bool,
+}
+
+struct Registration {
+    handle: u64,
+    entry: u64,
+    ready: u64,
+    waiters: ThreadSet,
 }
 
 impl Pair {
@@ -63,7 +73,21 @@ impl Pair {
                 }
             }; 2],
             state: Lock::new(LockName::PrototypePair, State::new()),
+            set: Lock::new(LockName::PrototypeSet, None),
             pins: AtomicU32::new(0),
+        }
+    }
+
+    // Called while holding the pair lock by the publisher. The handler has
+    // no backing pointer to withdraw because the fixture owns these records.
+    fn publish_ready(&self, state: &State) {
+        if state.watches
+            && let Some(set) = self.set.lock().as_mut()
+        {
+            set.ready = state.server_ready();
+            if set.ready != 0 {
+                scheduler::wake(set.waiters);
+            }
         }
     }
 }
@@ -77,7 +101,12 @@ impl State {
             request: None,
             call: None,
             reply: None,
+            watches: false,
         }
+    }
+
+    fn server_ready(&self) -> u64 {
+        (u64::from(self.request.is_some()) * READABLE) | (u64::from(self.closed[0]) * CLOSED)
     }
 }
 
@@ -86,8 +115,9 @@ fn pair(index: usize) -> &'static Pair {
 }
 
 /// The fixture publishes both identities before starting either process.
-pub(super) fn publish(index: usize, owners: [Handle; 2]) {
+pub(super) fn publish(index: usize, owners: [Handle; 2], mode: u8) {
     let pair = pair(index);
+    pair.state.lock().watches = mode == b'w';
     for (end, owner) in pair.ends.iter().zip(owners) {
         let (id, space, identity) = objects::with_objects(|arena, kernel| {
             let access = Access::new(ObjectKind::Process, Rights::READ);
@@ -135,6 +165,7 @@ pub(super) fn withdraw(index: usize) {
         *end.process.lock() = None;
     }
     assert_eq!(pair.pins.load(Ordering::Acquire), 0);
+    *pair.set.lock() = None;
     let previous = core::mem::replace(&mut *pair.state.lock(), State::new());
     assert!(previous.call.is_none() && previous.request.is_none());
 }
@@ -175,14 +206,32 @@ pub(crate) fn handle_change(
 ) -> Option<HandleTurn> {
     let owner = owner(caller)?;
     let process = owner.end.process.lock();
-    let pair = (matches!(change, HandleChange::Close)
-        && process.is_some_and(|identity| identity.handle == handle))
-    .then(|| {
-        let mut pair = owner.pair.state.lock();
-        *pair.closed.get_mut(owner.side).expect("prototype side") = true;
-        scheduler::wake(*pair.waiters.get(1 - owner.side).expect("prototype peer"));
-        pair
-    });
+    let pair = if matches!(change, HandleChange::Close) {
+        let closing_endpoint = process.is_some_and(|identity| identity.handle == handle);
+        if closing_endpoint {
+            let mut pair = owner.pair.state.lock();
+            *pair.closed.get_mut(owner.side).expect("prototype side") = true;
+            owner.pair.publish_ready(&pair);
+            scheduler::wake(*pair.waiters.get(1 - owner.side).expect("prototype peer"));
+            Some(pair)
+        } else if owner.side == 1 {
+            let mut pair = owner.pair.state.lock();
+            let mut set = owner.pair.set.lock();
+            if set
+                .as_ref()
+                .is_some_and(|set| set.handle == u64::from(handle.to_raw()))
+            {
+                *set = None;
+                pair.watches = false;
+            }
+            drop(set);
+            Some(pair)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     Some(HandleTurn {
         _pair: pair,
         _process: process,
@@ -217,6 +266,25 @@ pub(crate) fn space_change(id: ObjectId) -> Option<LockGuard<'static, ()>> {
         .map(|end| end.space.lock())
 }
 
+/// The ordinary setup adds a real set entry before the local path mirrors it.
+pub(crate) fn attach_set(caller: ObjectId, handle: u64, entry: u64) {
+    let Some(owner) = owner(caller) else {
+        return;
+    };
+    let _process = owner.end.process.lock();
+    let state = owner.pair.state.lock();
+    if state.watches {
+        assert_eq!(owner.side, 1, "the mixed server owns the wait set");
+        let old = owner.pair.set.lock().replace(Registration {
+            handle,
+            entry,
+            ready: state.server_ready(),
+            waiters: ThreadSet::EMPTY,
+        });
+        assert!(old.is_none(), "the fixture registers one entry");
+    }
+}
+
 struct Pin(&'static AtomicU32);
 
 impl Drop for Pin {
@@ -233,7 +301,10 @@ pub(crate) fn dispatch(
     let [handle, first, ..] = args;
     if !matches!(
         number,
-        syscall::CHANNEL_CALL | syscall::CHANNEL_SEND | syscall::CHANNEL_RECEIVE
+        syscall::CHANNEL_CALL
+            | syscall::CHANNEL_SEND
+            | syscall::CHANNEL_RECEIVE
+            | syscall::WAIT_SET_WAIT
     ) && !(number == syscall::OBJECT_WAIT && first == (READABLE | CLOSED))
     {
         return None;
@@ -241,7 +312,17 @@ pub(crate) fn dispatch(
 
     let owner = owner(caller)?;
     let identity = (*owner.end.process.lock())?;
-    if handle != u64::from(identity.handle.to_raw()) {
+    if number == syscall::WAIT_SET_WAIT {
+        if !owner
+            .pair
+            .set
+            .lock()
+            .as_ref()
+            .is_some_and(|set| set.handle == handle)
+        {
+            return None;
+        }
+    } else if handle != u64::from(identity.handle.to_raw()) {
         return None;
     }
 
@@ -251,6 +332,7 @@ pub(crate) fn dispatch(
         syscall::CHANNEL_CALL => owner.call(identity, args),
         syscall::CHANNEL_SEND => owner.send(identity, args),
         syscall::CHANNEL_RECEIVE => owner.receive(identity, args),
+        syscall::WAIT_SET_WAIT => owner.wait_set(identity, args),
         syscall::OBJECT_WAIT => owner.wait(WaitMode::Event, |pair| {
             let peer_closed = *pair.closed.get(1 - owner.side).expect("prototype peer");
             let ready =
@@ -272,6 +354,40 @@ enum Direction {
 }
 
 impl Owner {
+    fn wait_set(&self, identity: Identity, args: [u64; 6]) -> Result<u64, CallError> {
+        let [handle, pointer, count, deadline, ..] = args;
+        assert_eq!((self.side, count, deadline), (1, 1, FOREVER));
+
+        loop {
+            {
+                let _process = self.end.process.lock();
+                let _space = self.end.space.lock();
+                let pair = self.pair.state.lock();
+                let mut set = self.pair.set.lock();
+                let set = set.as_mut().expect("prototype wait set");
+                assert_eq!(set.handle, handle);
+                assert!(!scheduler::is_marked(), "prototype process stopped");
+
+                scheduler::clear_wake();
+                set.waiters = ThreadSet::EMPTY;
+                if set.ready != 0 {
+                    let ready = pair.server_ready();
+                    assert_eq!(ready, set.ready, "wait set publication and recheck");
+                    let event = SetEvent {
+                        key: 1,
+                        entry: set.entry,
+                        conditions: u32::try_from(ready).expect("conditions"),
+                        ..SetEvent::default()
+                    };
+                    write(identity.space, pointer, &event.encode());
+                    return Ok(1);
+                }
+                set.waiters = ThreadSet::only(scheduler::current_slot());
+            }
+            scheduler::park(Block::Message { deadline: FOREVER });
+        }
+    }
+
     fn wait<T>(
         &self,
         mode: WaitMode,
@@ -359,6 +475,7 @@ impl Owner {
             *prefix = call.id.to_le_bytes();
             assert!(pair.call.replace(active).is_none());
             assert!(pair.request.replace((request, identity.label)).is_none());
+            self.pair.publish_ready(&pair);
             scheduler::wake(pair.waiters[1]);
         }
 
@@ -407,6 +524,7 @@ impl Owner {
         assert_eq!((self.side, size, handles), (1, u64::from(MESSAGE_BYTES), 0));
         let request = self.wait(WaitMode::Copy, |pair| {
             let (request, label) = pair.request.take()?;
+            self.pair.publish_ready(pair);
             write(identity.space, pointer, request.as_slice());
             write_info(identity.space, info, label);
             Some(Ok(request))

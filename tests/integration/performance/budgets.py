@@ -21,7 +21,7 @@ def evaluate_pair(summaries, cpus, *, host_valid):
         data = summaries.get(guest)
         if not isinstance(data, dict):
             return Pair.WORKLOAD_ERROR
-        for case in cases_for(guest, cpus):
+        for case in cases_for(guest, cpus, wait_sets=False):
             for series in case.series:
                 row = data.get(f"{series.name}/{series.cpu}")
                 if not isinstance(row, dict) or type(row.get("count")) is not int or row["count"] != series.count:

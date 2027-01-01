@@ -195,7 +195,12 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, Ca
         syscall::ATOMIC_WAKE => atomic::wake(process, arg0, arg1, arg2),
         syscall::OBJECT_WAIT => object_wait::wait(process, [arg0, arg1, arg2]),
         syscall::WAIT_SET_CREATE => Ok(wait_set::create(process, arg0, arg1)?),
-        syscall::WAIT_SET_ADD => wait_set::add(process, arg0, arg1),
+        syscall::WAIT_SET_ADD => {
+            let entry = wait_set::add(process, arg0, arg1)?;
+            #[cfg(feature = "test-performance")]
+            crate::tests::performance::prototype::attach_set(process, arg0, entry);
+            Ok(entry)
+        }
         syscall::WAIT_SET_CHANGE => wait_set::change(process, (arg0, arg1), arg2),
         syscall::WAIT_SET_REMOVE => Ok(wait_set::remove(process, arg0, arg1)?),
         syscall::WAIT_SET_WAIT => wait_set::wait(process, [arg0, arg1, arg2, arg3]),

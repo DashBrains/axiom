@@ -86,6 +86,7 @@ pub(super) fn run(output: &mut Serial<'_, impl FnMut(&[u8]) -> fmt::Result>, pai
         .report(
             output,
             Report {
+                name: mixed::name(pairs),
                 pairs,
                 samples: &samples,
                 overlap,

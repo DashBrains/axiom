@@ -48,6 +48,9 @@ lock_order! {
     /// Per-pair lock in the performance prototype.
     #[cfg(feature = "test-performance")]
     PrototypePair: 23,
+    /// Per-set lock in the performance prototype.
+    #[cfg(feature = "test-performance")]
+    PrototypeSet: 24,
     /// `devices::registry::PCI`
     Pci: 30,
     /// `devices::net::NET`
