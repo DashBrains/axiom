@@ -288,6 +288,7 @@ pub(crate) fn spawn_named(
 
 /// `spawn`, moving one kernel-owned native channel reader into the named process.
 #[cfg(any(
+    feature = "test-performance",
     feature = "test-tickets",
     feature = "test-linux-probe",
     feature = "test-linux-applets",

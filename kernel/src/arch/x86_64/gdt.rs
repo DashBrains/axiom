@@ -298,6 +298,8 @@ pub(super) fn load(cpu: CpuIndex) {
     };
     gdt.load();
     load_segments(selectors, cpu);
+    #[cfg(feature = "test-performance")]
+    super::testing::tag_performance_cpu(cpu);
 }
 
 /// The CPU that runs this code, from its task register. Before [`init`] that is the

@@ -1,5 +1,54 @@
 # Axiom status
 
+## M44 step 2. Empty call and message round trip
+
+Complete. Both probes build with the pinned compiler at optimization
+level 3, with integer overflow checks and the SSE and SSE2 baseline of
+`x86_64-axiom-user`. Axiom measures native call zero and a 32-byte
+`channel_call`. Linux measures syscall minus one and a 32-byte
+`AF_UNIX SOCK_SEQPACKET` send and receive.
+
+Both guests put the client and server on CPU 0. The probe checks the
+client's CPU tag at every stamp and the server's tag before and after
+its loop. Each case warms up 512 times and records 4,096 samples in
+static memory. One untimed exchange lets the server wait again after
+the last sample. The probes check call results, all echo bytes, peer
+closure and cleanup. Linux prints the assertion message on panic.
+
+- The shared probe records into caller-supplied buffers and writes each
+  case's series and counters after measurement. The runner selects cases
+  and counters for each topology. Suite version 3 uses serial format
+  version 1. The Linux workspace package uses the existing target and
+  adds zero external dependencies.
+- The scheduler's test hook directs a readiness wake to the assigned CPU
+  when it is idle. The four-CPU smoke boot recorded zero secondary nudges.
+- Both stamps and the measured calls share an assembly block on each
+  guest. Disassembly showed register moves, fences and the expected
+  traps in those intervals.
+
+Verification
+
+- `/bin/bash tools/ci.sh checks`, `cargo clippy --workspace --all-targets
+  --features kernel/test-performance -- -D warnings` and `/bin/bash
+  tests/compatibility/linux/build-probe.sh lint performance` passed.
+- `/bin/bash tools/test-serial.sh smp smp-ipc delegate-smp tickets-stop-smp`
+  and the same command with `--release` passed all four cases each.
+- With `AXIOM_NET_PORT=50331`, `/bin/bash tools/bench-performance.sh --smoke`
+  passed all four QEMU 11.1.2 TCG boots. `/bin/bash tools/bench-performance.sh
+  --replay target/performance/20270101T012028Z-3a5b3f95` reproduced the summaries.
+- Python 3.10 and 3.15 passed 28 performance and 21 Linux harness tests
+  each. `/bin/bash tools/check-programs.sh
+  target/x86_64-axiom-user/release/user-performance
+  target/linux-probes/performance-build` and `git diff --check` passed.
+- A deliberate unplaced wake failed the four-CPU nudge check. An incorrect
+  Linux empty call printed the failing assertion. Smoke exited 4 for both.
+  The release archive excluded the probes and the release kernel had no
+  performance stream markers.
+
+The TCG runs verify workload and stream behavior. KVM clock and host
+qualification remain unverified. The switch and wake workloads remain
+unstarted.
+
 ## M45 step 1. Root job accounting
 
 Complete. The root ledger observes live and reserved arena slots, boxed

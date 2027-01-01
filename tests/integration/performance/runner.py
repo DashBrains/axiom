@@ -12,7 +12,7 @@ import sys
 from time import monotonic
 
 from protocol import (
-    DEMO, GUESTS, MAX_SERIAL, SHAPES, ProtocolError, check_guest, demonstration, parse,
+    GUESTS, MAX_SERIAL, PREFIX, VERSION, ProtocolError, cases_for, check_guest, parse,
     summarize,
 )
 
@@ -83,7 +83,7 @@ def host_info():
 def qemu_args(qemu, guest, cpus, mode):
     check_guest(guest, cpus)
     if mode == "smoke":
-        accel, cpu = "tcg,thread=multi", "qemu64,+rdrand"
+        accel, cpu = "tcg,thread=multi", "qemu64,+rdrand,+rdtscp"
     elif mode == "gate":
         accel, cpu = "kvm,kernel-irqchip=on", "host,+invtsc"
     else:
@@ -97,13 +97,15 @@ def qemu_args(qemu, guest, cpus, mode):
         "-device", "ide-hd,drive=boot,bus=ide.0",
         "-display", "none", "-monitor", "none", "-serial", "stdio", "-nic", "none", "-no-reboot",
     ]
+    if mode == "smoke":
+        args.extend(("-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"))
     if guest == "linux":
         args.extend(("-kernel", KERNEL, "-initrd", "initramfs.cpio", "-append",
                      "console=ttyS0,115200 quiet transparent_hugepage=never oops=panic panic=-1"))
     return args
 
 
-def initramfs(path, busybox, cpus):
+def initramfs(path, busybox, probe, cpus):
     check_guest("linux", cpus)
     online = "0" if cpus == 1 else "0-3"
     init = f"""#!/busybox sh
@@ -112,12 +114,12 @@ set -e
 online=$(/busybox cat /sys/devices/system/cpu/online)
 [ "$online" = {online} ]
 printf '\\nLinux: CPUs online: %s\\n' "$online"
-/busybox cat /demo
+/performance {cpus}
 exec /busybox poweroff -f
 """.encode("ascii")
     entries = (
         ("sys", 0o040755, b""), ("busybox", 0o100755, busybox),
-        ("init", 0o100755, init), ("demo", 0o100644, demonstration("linux", cpus)),
+        ("init", 0o100755, init), ("performance", 0o100755, probe),
         ("TRAILER!!!", 0, b""),
     )
     # Linux accepts uncompressed newc with four-byte alignment and zero mtime.
@@ -159,42 +161,35 @@ class Serial:
                 return
             offset = max(self.cursor, len(self.data) - len(marker) + 1)
             if not self.read(deadline):
+                self.check_exit(deadline)
                 raise ProtocolError(f"QEMU exited before {marker!r}")
 
-    def send(self, command):
-        self.child.stdin.write(command + b"\r")
-        self.child.stdin.flush()
+    def frame(self, row, deadline):
+        self.expect(b"\n" + PREFIX + b" " + row.encode("ascii"), deadline)
+
+    def check_exit(self, deadline):
+        status = self.child.wait(timeout=max(0, deadline - monotonic()))
+        if status:
+            raise ProtocolError(f"QEMU exited {status}")
 
     def finish(self, deadline):
         while self.read(deadline):
             pass
-        status = self.child.wait(timeout=max(0, deadline - monotonic()))
-        if status:
-            raise ProtocolError(f"QEMU exited {status}")
+        self.check_exit(deadline)
         return self.data
 
 
 def boot(args, work, log, guest, cpus, boot_seconds=BOOT_SECONDS):
     check_guest(guest, cpus)
     with log.open("wb") as output, process_group(
-        args, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        args, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     ) as child:
         serial = Serial(child, output)
-        deadline = monotonic() + boot_seconds
-        if guest == "axiom":
-            serial.expect(b"axiom> ", deadline)
-            deadline = monotonic() + CASE_SECONDS
-            serial.send(b"usermode sh")
-            serial.expect(b"axiom$ ", deadline)
-            for frame in demonstration(guest, cpus).splitlines():
-                serial.send(b"echo " + frame)
-                serial.expect(b"axiom$ ", deadline)
-            serial.send(b"exit")
-            serial.expect(b"usermode: exited with 0", deadline)
-            serial.expect(b"axiom> ", deadline)
-            serial.send(b"reboot")
-            serial.expect(b"\r\nrebooting\r\n", deadline)
-        return smoke_summary(serial.finish(deadline), guest, cpus)
+        serial.frame(f"{VERSION} boot {guest} {cpus}", monotonic() + boot_seconds)
+        for case in cases_for(guest, cpus):
+            serial.frame(f"case {case.name}", monotonic() + CASE_SECONDS)
+            serial.frame(f"case-end {case.name}", monotonic() + CASE_SECONDS)
+        return smoke_summary(serial.finish(monotonic() + CASE_SECONDS), guest, cpus)
 
 
 def serial_name(guest, cpus):
@@ -202,14 +197,16 @@ def serial_name(guest, cpus):
 
 
 def smoke_summary(serial, guest, cpus):
-    result = parse(serial, guest, cpus, DEMO)
+    result = parse(serial, guest, cpus, cases_for(guest, cpus))
     tail = result.tail.replace(b"\r\n", b"\n")
     lines = serial.replace(b"\r\n", b"\n").split(b"\n")
     if guest == "axiom":
         cpu_report = f"Axiom: CPUs: {cpus} entries, {cpus} up, 0 skipped".encode("ascii")
         if lines.count(cpu_report) != 1:
             raise ProtocolError("Axiom CPU bring-up did not match the requested topology")
-        if tail != b"axiom$ exit\n\nusermode: exited with 0\naxiom> reboot\nrebooting\n":
+        if re.search(rb"objects: (release of|giving back a reference to) [^\n]* failed: ", serial):
+            raise ProtocolError("Axiom reported a failed object release")
+        if tail != b"rebooting\n":
             raise ProtocolError("unexpected Axiom shutdown transcript")
     else:
         online = b"0" if cpus == 1 else b"0-3"
@@ -217,11 +214,16 @@ def smoke_summary(serial, guest, cpus):
             raise ProtocolError("Linux CPU bring-up did not match the requested topology")
         if not re.fullmatch(rb"\[ +[0-9]+\.[0-9]+\] reboot: Power down\n", tail):
             raise ProtocolError("unexpected Linux shutdown transcript")
+    counters = result.cases["message-round-trip"].counters
+    if counters[("untimed-exchanges", 0)] != 1:
+        raise ProtocolError("expected one untimed exchange")
+    if counters.get(("secondary-nudges", 0), 0) != 0:
+        raise ProtocolError("Axiom nudged a secondary CPU for the placed pair")
     return {f"{name}/{cpu}": summarize(ticks)
-            for (name, cpu), ticks in result.cases["demo"].ticks.items()}
+            for case in result.cases.values() for (name, cpu), ticks in case.ticks.items()}
 
 
-def capture_pair(*, qemu, variables, image, busybox, work, run, cpus, boots):
+def capture_pair(*, qemu, variables, image, busybox, probe, work, run, cpus, boots):
     summaries = {}
     for guest in GUESTS:
         # Both guests see the same disk controller and firmware. Linux's disk is empty.
@@ -231,7 +233,7 @@ def capture_pair(*, qemu, variables, image, busybox, work, run, cpus, boots):
         else:
             with disk.open("wb") as output:
                 output.truncate(image.stat().st_size)
-            initramfs(work / "initramfs.cpio", busybox, cpus)
+            initramfs(work / "initramfs.cpio", busybox, probe, cpus)
         shutil.copyfile(variables, work / "vars.fd")
         (work / "vars.fd").chmod(0o600)
         args = qemu_args(qemu, guest, cpus, "smoke")

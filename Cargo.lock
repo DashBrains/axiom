@@ -671,6 +671,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "linux-performance"
+version = "0.8.0"
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1413,6 +1417,13 @@ version = "0.8.0"
 dependencies = [
  "net-protocol",
  "net-stack",
+ "user-runtime",
+]
+
+[[package]]
+name = "user-performance"
+version = "0.8.0"
+dependencies = [
  "user-runtime",
 ]
 

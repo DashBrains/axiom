@@ -644,6 +644,7 @@ pub(super) fn boot_apic_id() -> u8 {
     feature = "test-delegate-smp",
     feature = "test-futex",
     feature = "test-linux-stop",
+    feature = "test-performance",
     feature = "test-serial-input",
     feature = "test-tickets-stop",
     feature = "test-timers",
@@ -660,6 +661,8 @@ pub(crate) fn nudge(cpu: CpuIndex) {
         && cpu != gdt::cpu_index()
         && let Some(local) = super::interrupts::mapped_local()
     {
+        #[cfg(feature = "test-performance")]
+        crate::tests::performance::note_nudge(cpu);
         interrupts::without_interrupts(|| {
             local.send(
                 target.id.load(Ordering::Relaxed),

@@ -414,8 +414,9 @@ pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
         root,
         ..FREE
     };
+    let wake = idle::Wake::for_threads(&scheduler, ThreadSet::only(slot));
     drop(scheduler);
-    idle::wake_cpus(1);
+    wake.send();
     Ok(())
 }
 
@@ -679,9 +680,10 @@ pub(crate) fn wake(threads: ThreadSet) {
             slot.is_woken = true;
         }
     }
+    let wake = idle::Wake::for_threads(&scheduler, threads);
     drop(scheduler);
 
-    idle::wake_cpus(threads.len() as usize);
+    wake.send();
 }
 
 /// A thread of a [`ThreadSet`].
@@ -736,9 +738,10 @@ pub(crate) fn refuse_page(space: ObjectId, threads: ThreadSet) {
             slot.is_woken = true;
         }
     }
+    let wake = idle::Wake::for_threads(&scheduler, threads);
     drop(scheduler);
 
-    idle::wake_cpus(threads.len() as usize);
+    wake.send();
 }
 
 /// Whether the page the running thread waited for was refused.
@@ -749,7 +752,7 @@ pub(crate) fn is_page_refused() -> bool {
 /// Tells the live thread in `slot` to stop. The first reason stays. A thread
 /// that is parked goes on, so that it can unwind.
 pub(crate) fn mark(slot: usize, end: ThreadEnd) {
-    let holder = {
+    let (holder, wake) = {
         let mut scheduler = SCHEDULER.lock();
         let (Some(entry), Some(copy)) = (scheduler.slots.get_mut(slot), MARKS.get(slot)) else {
             return;
@@ -762,13 +765,14 @@ pub(crate) fn mark(slot: usize, end: ThreadEnd) {
         ) {
             return;
         }
-        scheduler.claims.holder(slot)
+        let wake = idle::Wake::for_threads(&scheduler, ThreadSet::only(slot));
+        (scheduler.claims.holder(slot), wake)
     };
 
     match holder {
         // It can be in user mode, where only an interrupt makes it look.
         Some(cpu) => idle::nudge(cpu),
-        None => idle::wake_cpus(1),
+        None => wake.send(),
     }
 }
 
@@ -796,10 +800,11 @@ pub(crate) fn request_report(slot: usize, target: ReportTarget) -> Option<cpu_st
         ThreadState::Blocked(Block::Page | Block::PageUntil(_))
     );
     let holder = scheduler.claims.holder(slot);
+    let wake = idle::Wake::for_threads(&scheduler, ThreadSet::only(slot));
     drop(scheduler);
 
     if blocked && holder.is_none() {
-        idle::wake_cpus(1);
+        wake.send();
     }
     holder
 }
