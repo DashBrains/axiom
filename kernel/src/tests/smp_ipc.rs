@@ -33,6 +33,15 @@ pub(crate) use multi::{pair_commit, peer_before_objects};
 
 static MULTI: AtomicBool = AtomicBool::new(false);
 static FORBID_LOCKS: AtomicBool = AtomicBool::new(false);
+static INJECT_ON_POLLED_WALK: AtomicBool = AtomicBool::new(false);
+
+/// Lock-free hook fired at the end of a `polled` walk, before `polled_seen_epoch`
+/// is updated. Takes only rank-9 `Com1Receiver` inside `inject_input`.
+pub(crate) fn on_polled_walk() {
+    if INJECT_ON_POLLED_WALK.swap(false, Ordering::AcqRel) {
+        console::inject_input(b"z");
+    }
+}
 
 pub(crate) fn before_lock() {
     assert!(
@@ -373,6 +382,8 @@ fn switches(c: &mut Checks) {
 
     testing::with_timer_stopped(|| {
         yielding_beside_polled_waiter(c, &bench, (&mut thread, &mut marked));
+        polled_epoch_and_park_signal(c, &bench, &mut thread);
+        consumed_polled_returns_with_deadline(c, &bench, (&mut thread, &mut marked));
         bench.park(&mut marked);
         byte_in_the_window(c, &bench, &mut thread);
         yields(c, thread.slot);
@@ -507,6 +518,172 @@ fn yielding_beside_polled_waiter(
             ),
             (true, true, true, Some(Ok(1))),
         );
+}
+
+/// Quiet switches skip `polled`, a signal during the walk is not lost, and a
+/// signal arriving between the last look and parking ends the wait at once.
+fn polled_epoch_and_park_signal(c: &mut Checks, bench: &Bench, reader: &mut Sibling) {
+    reader.post(syscall::READ, [raw(bench.console), DATA, 1, 0, 0]);
+    until(|| scheduler::state(reader.slot) == ThreadState::Blocked(Block::Input));
+    turn();
+    let walks = scheduler::polled_walks();
+    for _ in 0..3 {
+        turn();
+    }
+    let quiet_walks = scheduler::polled_walks() - walks;
+
+    // Trigger a polled walk and inject a byte after scanning `polled` but before
+    // `polled_seen_epoch` is stored. Reading the counter after the walk would lose it.
+    INJECT_ON_POLLED_WALK.store(true, Ordering::Release);
+    scheduler::signal_polled_source();
+    turn();
+    let during_walk = (reader.is_done(), reader.is_done().then(|| reader.finish()));
+    c.check("quiet switches skip polled and a signal during the walk is not lost")
+        .equals((quiet_walks, during_walk), (0, (true, Some(Ok(1)))));
+
+    // Signal arriving right before `switch::choose` parks stops the park.
+    static LEFT_BLOCKED: AtomicBool = AtomicBool::new(false);
+    LEFT_BLOCKED.store(false, Ordering::Relaxed);
+    let reader_slot = reader.slot;
+    reset();
+    plan(
+        Point::Park,
+        move || scheduler::current_slot() == reader_slot,
+        move || {
+            console::inject_input(b"p");
+            plan(
+                Point::Saved,
+                move || scheduler::current_slot() == reader_slot,
+                move || {
+                    if scheduler::state(reader_slot) == ThreadState::Blocked(Block::Input) {
+                        LEFT_BLOCKED.store(true, Ordering::Relaxed);
+                    }
+                },
+            );
+        },
+    );
+    reader.post(syscall::READ, [raw(bench.console), DATA, 1, 0, 0]);
+    until(|| reader.is_done());
+    reset();
+    c.check("a signal between the last look and the park prevents parking")
+        .equals(
+            (LEFT_BLOCKED.load(Ordering::Relaxed), reader.finish()),
+            (false, Ok(1)),
+        );
+}
+
+/// A polled waiter whose signal another thread consumed returns to `polled`
+/// with its deadline intact, leaves `runnable` empty, and wakes on time without
+/// any new signal.
+fn consumed_polled_returns_with_deadline(
+    c: &mut Checks,
+    bench: &Bench,
+    (consumer, waiter): (&mut Sibling, &mut Sibling),
+) {
+    let vector = arch::message_interrupt().expect("a free vector");
+    let source = vector.source();
+    let set_raw = consumer
+        .call(syscall::WAIT_SET_CREATE, [1, 0, 0, 0, 0])
+        .expect("a wait set");
+    let set = Handle::from_raw(u32::try_from(set_raw).expect("a handle"));
+    let process = process::object_id(bench.proxy.process()).expect("its process");
+    objects::with_objects(|arena, _| {
+        let id = process::with_handles(arena, process, |_, handles| {
+            handles.resolve(set).map(|(_, _, id)| id)
+        })
+        .expect("resolve set");
+        let set_obj = arena
+            .get_mut(id)
+            .expect("set")
+            .as_wait_set_mut()
+            .expect("set");
+        assert!(set_obj.sources.insert(source));
+    });
+
+    consumer.post(
+        syscall::WAIT_SET_WAIT,
+        [set_raw, DATA, 1, abi::channel::FOREVER, 0],
+    );
+    let deadline_ns = scheduler::clock::nanos().saturating_add(50_000_000);
+    waiter.post(syscall::WAIT_SET_WAIT, [set_raw, DATA, 1, deadline_ns, 0]);
+    until(|| {
+        waits_on_set(scheduler::state(consumer.slot)) && waits_on_set(scheduler::state(waiter.slot))
+    });
+    let ThreadState::Blocked(Block::Set { deadline, .. }) = scheduler::state(waiter.slot) else {
+        panic!("waiter must be blocked on set");
+    };
+    assert_ne!(deadline, u64::MAX);
+
+    // One signal promotes both; `consumer` clears the bit and re-parks, so
+    // `waiter` returns to `polled` with its deadline intact and `runnable` empty.
+    testing::count_message(source);
+    turn();
+    let after_consume = (
+        scheduler::runnable_empty(),
+        scheduler::is_on_polled(waiter.slot),
+        !waiter.is_done(),
+    );
+
+    // Advancing the clock to `deadline` wakes `waiter` on time without raising `POLLED_EPOCH`.
+    let epoch = scheduler::polled_epoch();
+    scheduler::clock::advance_to(deadline);
+    turn();
+    let timed_out = (
+        scheduler::polled_epoch() == epoch,
+        waiter.is_done(),
+        waiter.is_done().then(|| waiter.finish()),
+    );
+
+    // An expired polled waiter whose CPU still holds its leaving claim causes no
+    // walk on a second scheduling look at the same tick and epoch; `switch::finish`
+    // promotes it once the claim drops.
+    static FIRST_WALKS: AtomicUsize = AtomicUsize::new(0);
+    static SECOND_WALKS: AtomicUsize = AtomicUsize::new(0);
+    FIRST_WALKS.store(0, Ordering::Relaxed);
+    SECOND_WALKS.store(0, Ordering::Relaxed);
+    let waiter_slot = waiter.slot;
+    let deadline_ns = scheduler::clock::nanos().saturating_add(500_000_000);
+    reset();
+    plan(
+        Point::Saved,
+        move || {
+            scheduler::current_slot() == waiter_slot && waits_on_set(scheduler::state(waiter_slot))
+        },
+        move || {
+            let ThreadState::Blocked(Block::Set { deadline, .. }) = scheduler::state(waiter_slot)
+            else {
+                panic!("waiter must leave blocked on set");
+            };
+            let w0 = scheduler::polled_walks();
+            scheduler::clock::advance_to(deadline);
+            scheduler::promote_for_test();
+            let w1 = scheduler::polled_walks();
+            scheduler::promote_for_test();
+            let w2 = scheduler::polled_walks();
+            FIRST_WALKS.store(w1 - w0, Ordering::Relaxed);
+            SECOND_WALKS.store(w2 - w1, Ordering::Relaxed);
+        },
+    );
+    waiter.post(syscall::WAIT_SET_WAIT, [set_raw, DATA, 1, deadline_ns, 0]);
+    until(|| waiter.is_done());
+    reset();
+    let claimed_expired = (count(&FIRST_WALKS), count(&SECOND_WALKS), waiter.finish());
+
+    assert_eq!(waiter.call(syscall::CLOSE, [set_raw, 0, 0, 0, 0]), Ok(0));
+    until(|| consumer.is_done());
+    assert!(consumer.finish().is_err());
+    vector.undo();
+
+    c.check("a consumed polled waiter returns to polled with its deadline intact")
+        .equals(
+            (after_consume, timed_out),
+            (
+                (true, true, true),
+                (true, true, Some(Err(AxiomError::TimedOut))),
+            ),
+        );
+    c.check("an expired claimed polled waiter causes no second walk at the same tick")
+        .equals(claimed_expired, (1, 0, Err(AxiomError::TimedOut)));
 }
 
 /// The wake itself takes one CPU for each thread, and does not leave the rest to those

@@ -441,6 +441,14 @@ has elapsed since it left, a stopped thread awaits reaping, or the boot CPU has 
 as there are live slots. A thread changes its CPU only if there are more ready threads than CPUs, if
 it slept, or once to leave the boot CPU to the kernel thread.
 
+**Walks only after a signal or a deadline.** `choose` walks `polled` only if the signal count changed
+or a future deadline in it arrived. Console input and interrupts store their state first and then raise
+the count, and the walk reads the count first, so a signal during a walk causes the next one. A waiter
+that a CPU is still leaving is not promoted by the walk. `switch::finish` looks at its condition and
+promotes it, so a deadline of such a waiter that has passed asks for no further walk. A promoted waiter
+whose signal another thread took goes back to its queue with its deadline. A change of a driver's port
+grants reaches only the live threads of that driver, because no other slot carries them.
+
 | Topic | Rule |
 | --- | --- |
 | Kernel thread | It runs only on the boot CPU, in its round, and is that CPU's idle context. S3 stays. |

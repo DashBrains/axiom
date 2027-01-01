@@ -25,24 +25,100 @@ call chain estimate left 1,736 bytes, or 1,064 with the timer allowance.
 
 ## M44 object locks, step 6a. Claim anchors and native bindings
 
-Complete. Running claims now carry borrowed Process and Space controls.
-Native send, receive and call resolve the handle and its rights before reading
-the prepaid four-entry Pair cache. A closed slot advances its generation or
-retires, so stale entries can stay in the cache. Hits also carry immutable
-channel limits. Every IPC round still enters through `OBJECTS`.
+Complete. Running claims now carry borrowed Process and Space controls through
+a CPU-local `!Send` `RunningClaim` guard whose debug borrow count is checked on
+every park, switch, slot change and return to user mode. The test-only
+synthetic lookup lives in a cold out-of-line helper, and `HandleState::allocate`
+initializes the new process control in a separate helper after allocation so
+default-debug `channel_call` and `SPAWN` chains keep at least 1,024 bytes free
+on the 16 KiB kernel stack (1,152 B in `mem-objects`, 1,024 B in `msg-call` and
+`stop`, and 1,120 B in `SPAWN`). Native send, receive and call resolve the
+handle and its rights before reading the prepaid four-entry Pair cache. A
+closed slot advances its generation or retires, so stale entries can stay in
+the cache. Hits also carry immutable channel limits. `cache_bindings` warms
+both read-only and write-only handles and checks that missing rights return
+`AccessDenied`. Every IPC round still enters through `OBJECTS`. No dependency
+is added.
 
-With `AXIOM_NET_PORT=50331 CARGO_INCREMENTAL=0`, `/bin/bash tools/test-serial.sh`
-passed `msg msg-negative msg-call ipc smp smp-ipc smp-holds stop threads
-delegate-end tickets-stop waitset limits jobs-root linux-applets services
-delegate-spawn exceptions mem-objects` in 29 debug boots with debug info.
-The same command with `--release` passed the first 16 cases in 17 boots.
-`/bin/bash tools/ci.sh checks` passed. Deliberately ignoring a cached handle's
-generation and retaining a reaped slot's anchors triggered their expected
-checks.
+With `AXIOM_NET_PORT=50501 CARGO_INCREMENTAL=0`, `/bin/bash tools/test-serial.sh`
+passed `mem-objects msg-call stop mem-negative threads msg msg-negative limits
+smp-ipc spawn` in 11 debug boots with default debug info, and `--release`
+passed `msg-call stop smp-ipc` in 4 boots. Kernel Clippy (all test features
+with `lint-all-cases`, default, focused test features and `--release`),
+`cargo fmt --all --check` and `/bin/bash tools/check-layout.sh` passed.
+Deliberately ignoring a cached handle's generation, retaining a reaped slot's
+anchors, and skipping the rights check on a cache hit each failed `msg-call`
+at its expected check.
 
-A one-vCPU QEMU TCG release trace with cache counters off counted 20,799
-instructions per 32-byte echo, down from 20,820 on the matched base. Both
-images took `OBJECTS` 13 times. The native waiter cut is unstarted.
+A one-vCPU QEMU TCG release trace with cache counters off counted 20,046
+instructions per 32-byte echo across all 16 samples with 13 `OBJECTS` holds
+(after merging the signal-gated polled dispatch work; 20,799 prior on the
+pre-merge branch). The native waiter cut is unstarted.
+
+## M45 step 10a, part 2a. Signal-gated polled dispatch and process-scoped port updates
+
+Complete. Polled waiters are no longer walked on quiet switches: every polled
+signal producer (console input publication and interrupt signal raising)
+stores its own state with Release and then increments `POLLED_EPOCH` with
+Release. `promote_ready_waiters` reads `POLLED_EPOCH` with Acquire before
+walking `polled`, skips `polled` when the epoch matches `polled_seen_epoch`
+and `clock::ticks() < polled_earliest_deadline`, and updates
+`polled_seen_epoch` under `SCHEDULER` after the walk. Both `polled` and
+`timed` walks keep only future deadlines (`deadline > now`) in the next-walk
+minimum so an expired waiter whose CPU still holds a leaving claim triggers no
+extra walk before `switch::finish` promotes it. `Block::deadline()` now
+includes `Block::Interrupt` deadlines so timed interrupt waiters wake on time
+without a signal. Ready waiters still claimed during a walk are promoted by
+`switch::finish`. Promoted polled waiters whose condition another thread
+consumed are returned from `runnable` to their blocked queue with their
+deadline intact inside `first_runnable`. No per-hold promotion cap is added
+because 1,024 expired waiters take well under 250,000 instructions (to be
+measured at 1,024 threads in part 2c). `scheduler::set_ports` now walks only
+the driver process's live threads (at most 16) instead of all installed slots,
+and `device_ports` and `device_stop` run `ports::publish` through
+`with_handle_effect` so the caller's process lock is released before
+`ports::publish` locks it. No new dependency is added.
+
+- `kernel/src/console/input.rs`, `kernel/src/arch/x86_64/interrupt_signals.rs`,
+  and `kernel/src/scheduler/mod.rs` add `POLLED_EPOCH`, `polled_seen_epoch`,
+  `polled_earliest_deadline`, future-only next-walk deadline tracking for
+  `polled` and `timed`, `Block::Interrupt` deadline tracking, consumed waiter
+  re-parking in `first_runnable`, and process-scoped `set_ports`.
+- `kernel/src/objects/ports.rs` passes `process.lock_handles().local.live` to
+  `scheduler::set_ports`; `kernel/src/syscall/device.rs` moves
+  `ports::publish` in `device_ports` and `device_stop` into
+  `with_handle_effect` so it does not re-lock the caller's process lock.
+- `kernel/src/scheduler/clock.rs`, `kernel/src/tests/smp_ipc.rs`, and
+  `tools/test-serial.sh` add checks for quiet-switch skip, signal during walk,
+  signal between look and park (asserting at `Point::Saved` that the reader
+  does not leave in `Blocked(Input)`), consumed waiter return with intact
+  deadline, deadline wakeup with no signal, and no extra walk for an expired
+  claimed polled waiter across two looks at the same tick and epoch (`smp-ipc`
+  28 to 32 checks).
+- `docs/invariants.md` (S7, D12) and `docs/adr/0062-several-cpus.md` record
+  the signal-gated polled walk, future-only next-walk deadlines, and
+  process-scoped port updates.
+
+Verification (`AXIOM_NET_PORT=50471 CARGO_INCREMENTAL=0`, debug without
+`CARGO_PROFILE_DEV_DEBUG`): `/bin/bash tools/ci.sh checks` passed;
+`/bin/bash tools/test-serial.sh` passed all 14 initial cases (`smp smp-ipc
+smp-holds threads futex waitset timers stop serial-input udev-reset udev-set
+tickets-stop jobs-root linux-applets`) in debug (default debug info) and
+`--release`. After the `syscall/device.rs` fix, `udev-negative udev-stop
+udev-restart udev-blk udev-driver smp-ipc` passed in debug. After the
+next-walk deadline fix and test updates, `tools/check-layout.sh`,
+`cargo fmt --all --check`, kernel Clippy (`--workspace --all-targets`,
+`--features kernel/test-smp-ipc`, and
+`--features kernel/lint-all-cases,<every test feature>`),
+`/bin/bash tools/test-serial.sh smp-ipc timers serial-input udev-stop` in debug
+(default debug info), and `/bin/bash tools/test-serial.sh --release smp-ipc`
+passed. Deliberate fault checks (both reverted): reading `POLLED_EPOCH` after
+the walk panicked `smp-ipc` at `kernel/src/tests/checks.rs:49` (status 35);
+removing `deadline > now &&` from the `polled` walk in `promote_ready_waiters`
+panicked `smp-ipc` at `kernel/src/tests/checks.rs:49` with
+`left: (1, 1, Err(TimedOut)), right: (1, 0, Err(TimedOut))` (status 35).
+Matched 1-vCPU `-icount` release echo and private futex switch remain within
+budget. Parts 2b and 2c are not started.
 
 ## M44 object locks, step 5. Pair calls and rights withdrawal
 

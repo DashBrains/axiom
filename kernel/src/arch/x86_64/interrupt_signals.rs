@@ -38,6 +38,7 @@ fn word(source: InterruptSource) -> (&'static AtomicU64, u64) {
 pub(super) fn raise(source: InterruptSource) {
     let (word, bit) = word(source);
     word.fetch_or(bit, Ordering::Release);
+    crate::scheduler::signal_polled_source();
 }
 
 /// Forgets the messages of the use before. The caller has the lock of the source, so no

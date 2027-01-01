@@ -82,6 +82,7 @@ pub(crate) fn nanos() -> u64 {
     feature = "test-msg",
     feature = "test-msg-call",
     feature = "test-smp",
+    feature = "test-smp-ipc",
     feature = "test-stop",
     feature = "test-threads",
     feature = "test-udev-driver",

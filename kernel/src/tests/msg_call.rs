@@ -154,6 +154,36 @@ fn cache_bindings() {
     }
     print_cache_rate("five pairs", before);
 
+    let [attenuated, _] = pair_for_cache(&mut a);
+    send(&mut a, transit, b"", &[moving(attenuated, READ)]).expect("move read-only endpoint");
+    let (_, received, _) = receive(&mut a, inbox, 0, 1).expect("receive read-only endpoint");
+    let read_only = handle(received[0].handle);
+    assert_eq!(receive(&mut a, read_only, 0, 0), Err(BUSY));
+    assert_eq!(
+        send(&mut a, read_only, b"x", &[]),
+        Err(AxiomError::AccessDenied)
+    );
+    let call_args = args(&mut a, read_only, (shape(), FOREVER));
+    assert_eq!(
+        a.call(syscall::CHANNEL_CALL, call_args),
+        Err(AxiomError::AccessDenied)
+    );
+
+    let write_only = a
+        .duplicate(replacement, WRITE)
+        .expect("write-only duplicate");
+    assert_eq!(send(&mut a, write_only, b"y", &[]), Ok(0));
+    assert_eq!(
+        receive(&mut a, write_only, 0, 0),
+        Err(AxiomError::AccessDenied)
+    );
+    let call_args = args(&mut a, write_only, (shape(), FOREVER));
+    assert_eq!(
+        a.call(syscall::CHANNEL_CALL, call_args),
+        Err(AxiomError::AccessDenied)
+    );
+    assert_eq!(receive(&mut a, other, 1, 0).expect("drain write").0, b"y");
+
     let slot = a.slot();
     drop(a);
     let (mut fresh, _) = current(&[]);

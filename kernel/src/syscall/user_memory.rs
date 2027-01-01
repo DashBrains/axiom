@@ -704,6 +704,22 @@ pub(super) fn attempt<R>(
     )
 }
 
+#[cfg(any(
+    feature = "test-futex",
+    feature = "test-msg-call",
+    feature = "test-stop"
+))]
+#[cold]
+#[inline(never)]
+fn synthetic_controls(
+    arena: &ObjectArena,
+    caller: ObjectId,
+) -> Result<(CallerIdentity, crate::objects::HandleControl), AxiomError> {
+    let identity = process::caller_identity(arena, (caller, ObjectId::from_raw(0)))?;
+    let control = alloc::sync::Arc::clone(&process::process_ref(arena, caller)?.control);
+    Ok((identity, control))
+}
+
 /// One round of the call of `caller`, on its own handle table and address
 /// space.
 fn run<R>(
@@ -716,16 +732,15 @@ fn run<R>(
     ),
 ) -> Result<R, Pause> {
     let outcome = wait.page_outcome();
-    // Keep the round's result here so a mapping result stays on this frame.
-    let mut stop = Err(Stop::Failed(AxiomError::Busy));
-    scheduler::with_running(caller, |running| {
+    let stop = {
+        let claim = scheduler::RunningClaim::current();
         #[cfg(any(
             feature = "test-futex",
             feature = "test-msg-call",
             feature = "test-stop"
         ))]
-        let (synthetic, fallback);
-        let (identity, process, space) = if let Some(running) = running {
+        let fallback;
+        let (identity, process, space) = if let Some(running) = claim.matching(caller) {
             (running.identity, running.process, Some(running.space))
         } else {
             #[cfg(any(
@@ -734,32 +749,30 @@ fn run<R>(
                 feature = "test-stop"
             ))]
             {
-                synthetic = process::caller_identity(arena, (caller, ObjectId::from_raw(0)))?;
-                fallback = alloc::sync::Arc::clone(&process::process_ref(arena, caller)?.control);
-                (&synthetic, &*fallback, None)
+                fallback = synthetic_controls(arena, caller)?;
+                (&fallback.0, &*fallback.1, None)
             }
             #[cfg(not(any(
                 feature = "test-futex",
                 feature = "test-msg-call",
                 feature = "test-stop"
             )))]
-            return Err(AxiomError::Busy);
+            return Err(AxiomError::Busy.into());
         };
         #[cfg(feature = "test-user-copy")]
         let _hidden = crate::tests::user_copy::HiddenUserHalf::new(identity.root.root());
 
         let state = &mut *process.lock();
         state.admit()?;
-        stop = round(&mut Round {
+        round(&mut Round {
             arena,
             handles: &mut state.handles,
             local: &mut state.local,
             wait,
             memory: UserMemory::new(identity.space, space, (deadline, outcome)),
             identity,
-        });
-        Ok::<_, AxiomError>(())
-    })?;
+        })
+    };
     match stop {
         Ok(result) => Ok(result),
         Err(Stop::Failed(error)) => Err(error.into()),

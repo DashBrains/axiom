@@ -5,6 +5,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
+use core::mem::MaybeUninit;
 use core::ops::Deref;
 use core::ptr::NonNull;
 use core::sync::atomic::AtomicUsize;
@@ -129,6 +130,14 @@ impl HandleState {
             Arc::try_new_uninit_in(ControlAllocator).map_err(|_| AxiomError::OutOfMemory)?;
         let slot = Arc::get_mut(&mut control)
             .unwrap_or_else(|| panic!("fresh process control has one owner"));
+        // SAFETY: every entry was initialized to None above.
+        Self::init_control(slot, unsafe { replies.assume_init() });
+        // SAFETY: the unique control allocation was initialized above.
+        Ok(unsafe { control.assume_init() })
+    }
+
+    #[inline(never)]
+    fn init_control(slot: &mut MaybeUninit<Lock<Self>>, replies: Box<[Option<ReplySlots>]>) {
         slot.write(Lock::new(
             LockName::Process,
             Self {
@@ -138,13 +147,10 @@ impl HandleState {
                     threads: [None; PROCESS_THREADS],
                     live: ThreadSet::EMPTY,
                     input_claim: None,
-                    // SAFETY: every entry was initialized to None above.
-                    replies: unsafe { replies.assume_init() },
+                    replies,
                 },
             },
         ));
-        // SAFETY: the unique control allocation was initialized above.
-        Ok(unsafe { control.assume_init() })
     }
 
     pub(crate) fn admit(&self) -> Result<(), AxiomError> {
