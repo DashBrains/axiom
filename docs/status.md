@@ -1,5 +1,94 @@
 # Axiom status
 
+## M45 step 10a, part 1. Growing scheduler slabs, generational claims, and intrusive queues
+
+Complete. Scheduler user slots now live in nonmoving 16-slot heap slabs
+indexed through a static atomic directory, starting with one boot slab of 16
+slots and growing to two slabs for the current 32-thread cap. Each slot holds
+a `ThreadPlace` (`u64` packing a 16-bit index and a 48-bit generation starting
+at 1). Slots never retire; at 10,000 thread starts per second on one slot, the
+48-bit generation takes 892 years to exhaust. Per-CPU `Claims` in `cpu-state`
+store active and leaving `ThreadPlace` values in fixed per-CPU storage and
+require an exact generation match on lookup and release. Four mutually
+exclusive intrusive queues (`runnable`, `timed`, `polled`, `stopped`) replace
+full-table scans on switches and wakes. Newly ready and yielding threads
+append to `runnable`, `choose` promotes ready polled and expired timed waiters
+before popping the head, and the boot CPU gives the kernel thread a turn when
+`runnable` is empty, a tick elapsed since it left, a stopped thread awaits
+reaping, or boot user turns reach the live slot count. Scheduler slabs are
+reserved under `OBJECTS`, initialized in place on the heap outside `SCHEDULER`,
+published under `SCHEDULER`, and charged to a vacant scheduler bucket in the
+root ledger; thread creation moves one slot's charge to the thread, and thread
+reclamation or cancellation returns it. `ThreadSet` stays a `u32` mask and the
+machine cap stays 32 in this part; `KERNEL_STACK_SLOTS = 32` stays until
+dynamic guarded stacks arrive. No new dependency is added.
+
+- `kernel/cpu-state/src/{lib,claims}.rs` and
+  `kernel/cpu-state/src/tests/{claims,switches}.rs` add `ThreadPlace(u64)`,
+  fixed per-CPU `Claims` with exact generation matching, and updated host
+  model tests including migration and reuse.
+- `kernel/src/scheduler/{mod,switch,cpu,identity,idle,thread_set}.rs` add
+  nonmoving 16-slot slabs with in-place heap initialization, cached
+  `current_slot` pointers per CPU, per-slot `Published` caller identities,
+  four intrusive queues, generational `wake_place`/`mark_place`/
+  `is_place_marked`/`claimed_on_place`/`request_report`/`report_published`,
+  and recount helpers.
+- `kernel/src/objects/{mod,jobs,fault_port}.rs` add `scheduler_vacant` slab
+  accounting (`install_boot_scheduler_slab`, `reserve_scheduler_slot`,
+  `cancel_scheduler_slot`, `return_scheduler_slot_charge`), thread `place`,
+  `stack_slot`, and `slot_charge`, generational fault-port calls, and full
+  recount verification of installed slabs, allocated slots, vacant bytes, and
+  live user slots.
+- `kernel/src/process/{mod,usermode}.rs` wire scheduler slot reservation,
+  `stack_top` handoff into `NewThread`, cancellation/reclamation, and smaller
+  debug stack frames in `process::create` so `spawn` stays inside the 16 KiB
+  kernel stack with debug info enabled.
+- `kernel/src/tests/{smp,smp_ipc,jobs_root,hooks}.rs` and
+  `tools/test-serial.sh` add `claim_generation_survives_migration`,
+  `yielding_beside_polled_waiter`, and `scheduler_slab_growth_and_refusal`,
+  and exclude retained scheduler slab backing from `resources()` and
+  `resources_and_job()` comparisons while keeping exact `assert_recount`
+  checks.
+- `docs/invariants.md` (J1, J2, S7), `docs/adr/0062-several-cpus.md`,
+  `docs/adr/0067-root-job-accounting.md`, and `docs/ARCHITECTURE.md` record
+  the slabs, generation exhaustion bound, queues, and root accounting.
+
+Verification (on base `d12efe68`, `AXIOM_NET_PORT=50471 CARGO_INCREMENTAL=0`,
+debug runs without `CARGO_PROFILE_DEV_DEBUG`):
+
+- `cargo test -p cpu-state` passed (37 passed, 0 failed).
+- `/bin/bash tools/ci.sh checks` passed (layout, rustfmt, shellcheck, 56
+  performance harness host tests, cargo-metadata, cargo-deny, all Clippy
+  targets and features including `lint-all-cases` and ARM64, all workspace
+  host tests, release image boot archive SHA-256
+  `bc4e01c98cdbb4166f1733bc70ddee9eec40823d867bda660f909386816a7fad`,
+  vector-use check, program checks, and third-party notices).
+- `/bin/bash tools/test-serial.sh smp smp-ipc smp-holds smp-stress threads threads-negative thread-program futex waitset timers stop tickets-stop delegate-end jobs-root limits msg msg-call exceptions linux-applets`
+  passed all 19 cases (31 boots) with default debug info.
+- `/bin/bash tools/test-serial.sh --release smp smp-ipc smp-holds smp-stress threads threads-negative thread-program futex waitset timers stop tickets-stop delegate-end jobs-root limits msg msg-call exceptions linux-applets`
+  passed all 19 cases (31 boots).
+- Deliberate fault checks (both reverted after verification): ignoring
+  generation in `Claims::holder` and `Claims::release` failed host test
+  `claim_generation_survives_migration_and_reuse` at
+  `kernel/cpu-state/src/tests/claims.rs:135` and panicked QEMU `smp` at
+  `kernel/src/tests/smp.rs:408` (status 35); returning a new slab's charge via
+  `give_back` instead of `add_scheduler_vacant` panicked QEMU `jobs-root` at
+  `kernel/job-accounting/src/lib.rs:349` (status 35).
+
+Measurements on one QEMU TCG vCPU with `-icount shift=0,sleep=off` (release
+build, 4,096 samples each, median guest instructions):
+
+- `empty-call-1`: 188 to 181 (-3.72%).
+- `message-round-trip-1` (32-byte echo): 20,199 to 20,019 (-0.89%).
+- `switch-1` (private futex switch): 8,520 to 8,242 (-3.26%).
+- `futex-wake-1`: 1,262 to 1,242 (-1.58%).
+
+Known limitations: `ThreadSet` remains a `u32` mask, the machine cap remains
+32 user threads, and `KERNEL_STACK_SLOTS = 32` remains fixed until dynamic
+guarded stacks are introduced. Part 2 (`WaitList`, `word::wake`,
+`filesystem/turn.rs`, `fault_port::request`, and raising the scheduler cap to
+1,024 with 40- and 270-thread four-CPU tests) is not started.
+
 ## M44 object locks, step 2c. Process membership and call cleanup
 
 Complete. The process control now owns member IDs, live slots eligible

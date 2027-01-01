@@ -3,7 +3,7 @@
 //! [`Claims`], and the bits those of a real [`IdleMask`].
 
 use super::{cpu, reaches};
-use crate::{Claims, IdleMask, Left, Next, Old, Turn};
+use crate::{Claims, IdleMask, Left, Next, Old, ThreadPlace, Turn};
 
 /// How one kernel differs from the record.
 #[derive(Clone, Copy, PartialEq)]
@@ -24,8 +24,8 @@ enum Kernel {
     LastStepTellsNoReaper,
 }
 
-/// Slot 0 is the kernel thread, and slot 1 the thread that leaves.
-const THREAD: usize = 1;
+const KERNEL: ThreadPlace = ThreadPlace::KERNEL;
+const THREAD: ThreadPlace = ThreadPlace::new(1, 1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Leaving {
@@ -66,7 +66,7 @@ enum Other {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct State {
-    claims: Claims<2>,
+    claims: Claims,
     is_idle: bool,
     is_nudged: bool,
     is_woken: bool,
@@ -84,17 +84,13 @@ struct State {
 
 /// A thread that stops is beside the reaper, and one that parks beside a wake.
 fn start(other: Other) -> State {
-    let mut claims = Claims::new(0);
-    assert_eq!(claims.release(0, cpu(0)), Ok(()));
+    let mut claims = Claims::new(KERNEL);
+    assert_eq!(claims.release(KERNEL, cpu(0)), Ok(()));
     let turn = Turn {
         cpu: cpu(0),
-        last: 0,
-        old: Old::Leaves,
+        old: Old::IsLeft,
     };
-    assert_eq!(
-        claims.choose(turn, |slot| slot == THREAD),
-        Next::Thread(THREAD)
-    );
+    assert_eq!(claims.choose(turn, [THREAD]), Next::Thread(THREAD));
     State {
         claims,
         is_idle: false,
@@ -141,7 +137,6 @@ fn leave(kernel: Kernel, state: &State) -> Option<State> {
             next.is_blocked = true;
             let turn = Turn {
                 cpu: cpu(0),
-                last: THREAD,
                 old: Old::Leaves,
             };
             // In two holds a wake between them makes the thread choose itself, with a
@@ -149,7 +144,7 @@ fn leave(kernel: Kernel, state: &State) -> Option<State> {
             if state.leaving == Leaving::IsBlocked && state.is_woken {
                 next.is_broken = true;
             }
-            assert_eq!(next.claims.choose(turn, |slot| slot == 0), Next::Thread(0));
+            assert_eq!(next.claims.choose(turn, [KERNEL]), Next::Thread(KERNEL));
             if kernel == Kernel::DropsClaimEarly {
                 drop_claim(&mut next);
             }
@@ -193,12 +188,11 @@ fn idle(state: &State) -> Option<State> {
         Idle::Look | Idle::LookAgain => {
             let turn = Turn {
                 cpu: cpu(1),
-                last: 0,
                 old: Old::IsLeft,
             };
-            let can_run =
-                |slot| slot == THREAD && state.is_blocked && state.is_woken && !state.has_stopped;
-            match next.claims.choose(turn, can_run) {
+            let candidates =
+                (state.is_blocked && state.is_woken && !state.has_stopped).then_some(THREAD);
+            match next.claims.choose(turn, candidates) {
                 Next::Thread(_) => {
                     next.is_idle = false;
                     next.is_broken |= !state.is_saved;

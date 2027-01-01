@@ -28,6 +28,17 @@ The box charge follows the value through deferred destruction. The fault
 record and the thread's use of a stack, scheduler slot, and saved context
 end after the scheduler drops the last CPU claim.
 
+Scheduler slots live in nonmoving 16-slot heap slabs (one slab installed at
+boot, growing up to the current 32-slot cap). The kernel reserves a slab's
+full layout in the root job under `OBJECTS`, initializes it in place on the
+heap outside `SCHEDULER`, publishes it under `SCHEDULER`, and commits the
+charge to a vacant scheduler bucket. Creating a thread moves one slot's
+charge from the vacant bucket to the thread; cancelling or forgetting the
+thread returns that charge to the vacant bucket. A failed or racing slab
+growth frees the unused slab outside `SCHEDULER` and cancels its
+reservation. The recount checks installed slabs, allocated slots, vacant
+scheduler bytes, and live user slots.
+
 The arena starts with 1,024 slots and can install eight slabs of 256
 slots, up to 2,048. Lookups select a slab and offset using the existing
 16-bit place. Each slab is a fixed-size box filled while staged. An

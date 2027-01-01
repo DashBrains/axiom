@@ -373,6 +373,7 @@ fn switches(c: &mut Checks) {
 
     testing::with_timer_stopped(|| {
         byte_in_the_window(c, &bench, &mut thread);
+        yielding_beside_polled_waiter(c, &bench, (&mut thread, &mut marked));
         yields(c, thread.slot);
         woken_before_the_hold(c, &bench, &mut thread);
         three_threads_at_once(c, [thread.slot, marked.slot, last.slot]);
@@ -470,6 +471,24 @@ fn byte_in_the_window(c: &mut Checks, bench: &Bench, thread: &mut Sibling) {
     turn();
     c.check("a thread whose byte arrives before the last step stays claimed, and then runs")
         .equals((window, thread.finish()), ((None, Some(slot), 1), Ok(1)));
+}
+
+/// A thread yielding in a tight loop on the same CPU never starves a polled waiter
+/// once its byte arrives, even with the timer stopped.
+fn yielding_beside_polled_waiter(
+    c: &mut Checks,
+    bench: &Bench,
+    (reader, yielder): (&mut Sibling, &mut Sibling),
+) {
+    reader.post(syscall::READ, [raw(bench.console), DATA, 1, 0, 0]);
+    until(|| scheduler::state(reader.slot) == ThreadState::Blocked(Block::Input));
+    // `yielder` is a Proxy with no posted request, so it loops calling `YIELD`.
+    wake(yielder.slot);
+    console::inject_input(b"y");
+    until(|| reader.is_done());
+    bench.park(yielder);
+    c.check("a yielding loop does not starve a polled waiter")
+        .equals(reader.finish(), Ok(1));
 }
 
 /// The wake itself takes one CPU for each thread, and does not leave the rest to those

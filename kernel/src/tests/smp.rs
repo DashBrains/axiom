@@ -23,7 +23,7 @@ use crate::objects::{self, ProcessState};
 use crate::process::usermode::{CODE_BASE, UserContext};
 use crate::process::{self, UserReturn};
 use crate::scheduler::task::{Executor, Task, TaskContext};
-use crate::scheduler::{self, Block, ThreadState, clock};
+use crate::scheduler::{self, Block, ThreadEnd, ThreadState, clock};
 
 const PAGE: u64 = user::WINDOW_START + 0x60_0000;
 const END: u64 = 0;
@@ -373,6 +373,51 @@ fn caller_identity(checks: &mut Checks) {
     checks.pass("a reused slot publishes the next caller's ABI on either CPU");
 }
 
+fn claim_generation_survives_migration(checks: &mut Checks) {
+    let first = Held::start(Some(cpu(1)), 16, Run::Sleep);
+    let place1 = first.context.place().expect("first thread place");
+    let placement = first.placement.as_ref().expect("placed first");
+    let deadline = parked(&first, 0);
+
+    // Migrate from CPU 1 to CPU 2 and confirm the same place generation stays claimed there.
+    placement.set(cpu(2));
+    clock::advance_to(deadline);
+    scheduler::wake_place(place1);
+    crate::arch::nudge(cpu(2));
+    let next_deadline = parked(&first, deadline);
+    assert_eq!(first.word(ROUNDS), 2);
+    assert_eq!(first.context.place(), Ok(place1));
+
+    // Release and finish so the slot is reaped and immediately reused.
+    first.release();
+    clock::advance_to(next_deadline);
+    scheduler::wake_place(place1);
+    crate::arch::nudge(cpu(2));
+    assert_eq!(first.context.wait(), Ok(UserReturn::Exited(0)));
+    drop(first);
+
+    let reused = Held::start(Some(cpu(2)), 17, Run::Spin);
+    let place2 = reused.context.place().expect("reused place");
+    assert_eq!(place2.index(), place1.index(), "lowest free slot is reused");
+    assert_eq!(
+        place2.generation(),
+        place1.generation() + 1,
+        "reused slot advances its generation"
+    );
+    spin_until(|| scheduler::claimed_on_place(place2) == Some(cpu(2)));
+    assert_eq!(scheduler::claimed_on_place(place1), None);
+
+    // Stale generation actions must not touch the new occupant.
+    scheduler::wake_place(place1);
+    scheduler::mark_place(place1, ThreadEnd::WithProcess);
+    assert!(!scheduler::is_place_marked(place2));
+    let before = reused.word(ROUNDS);
+    assert!(turns_until(|| reused.word(ROUNDS) > before));
+    assert_eq!(scheduler::claimed_on_place(place2), Some(cpu(2)));
+    reused.finish();
+    checks.pass("claim_generation_survives_migration");
+}
+
 pub(super) fn run() {
     warm_up();
     let baseline = resources();
@@ -381,7 +426,10 @@ pub(super) fn run() {
     lone_thread(&mut checks);
     unplaced_deadlines(&mut checks);
     executor_wakes(&mut checks);
-    clock::with_ticks_paused(|| migrate(&mut checks));
+    clock::with_ticks_paused(|| {
+        migrate(&mut checks);
+        claim_generation_survives_migration(&mut checks);
+    });
     remote_end(&mut checks);
     caller_identity(&mut checks);
     checks

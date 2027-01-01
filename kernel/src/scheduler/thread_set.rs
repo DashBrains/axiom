@@ -51,7 +51,6 @@ impl ThreadSet {
         self.0.count_ones()
     }
 
-    #[cfg(feature = "smp-user-hooks")]
     pub(super) fn slots(self) -> impl Iterator<Item = usize> {
         let mut remaining = self.0;
         core::iter::from_fn(move || {

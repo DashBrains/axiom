@@ -200,8 +200,9 @@ pub(super) fn run() {
     quota_waitset_prepaid(&mut checks, baseline);
     failed_growth_leaves_nothing_behind(&mut checks, baseline);
     unmap_whole_at_quota(&mut checks, baseline);
-    // Last, because the registry of roots keeps its larger size.
-    root_and_range_cross_old_limit(&mut checks, baseline);
+    // Last, because growing registries keep their installed backing.
+    let after_roots = root_and_range_cross_old_limit(&mut checks, baseline);
+    scheduler_slab_growth_and_refusal(&mut checks, after_roots);
     checks.finish();
 }
 
@@ -993,7 +994,7 @@ fn unmap_whole_at_quota(checks: &mut Checks, baseline: Totals) {
         .equals(assert_recount(PrivateBacking::default()), baseline);
 }
 
-fn root_and_range_cross_old_limit(checks: &mut Checks, baseline: Totals) {
+fn root_and_range_cross_old_limit(checks: &mut Checks, baseline: Totals) -> Totals {
     const BASE: u64 = user::WINDOW_START + 0x1000_0000;
     const PAGE: u64 = user::PAGE_SIZE;
 
@@ -1089,7 +1090,70 @@ fn root_and_range_cross_old_limit(checks: &mut Checks, baseline: Totals) {
             .checked_add(Usage::memory(retained))
             .expect("retained registry backing fits"),
     };
+    let after = assert_recount(PrivateBacking::default());
     checks
         .check("roots and ranges cross their old limits with exact accounting")
+        .equals(after, expected);
+    after
+}
+
+fn scheduler_slab_growth_and_refusal(checks: &mut Checks, baseline: Totals) {
+    use crate::scheduler;
+
+    assert_eq!(scheduler::installed_slabs(), 1);
+    let holder = UserContext::new().expect("first process");
+    let holder_id = process::object_id(holder.handle()).expect("process id");
+    let mut created = alloc::vec::Vec::new();
+    while scheduler::allocated_slots() < scheduler::SLAB_THREADS {
+        let thread = with_objects(|arena, _| {
+            process::create_thread(
+                (arena, None),
+                (holder_id, holder_id),
+                abi::process::Name::EMPTY,
+            )
+        })
+        .expect("fill first scheduler slab");
+        created.push(thread);
+    }
+    let full_slab = assert_recount(PrivateBacking::default());
+
+    scheduler::refuse_growth(true);
+    let refused = UserContext::new();
+    scheduler::refuse_growth(false);
+    assert!(refused.is_err());
+    assert_eq!(scheduler::installed_slabs(), 1);
+    assert_eq!(assert_recount(PrivateBacking::default()), full_slab);
+
+    let fixed = memory::FixedHeap::new();
+    let pressure = drain_fixed_heap();
+    let oom = UserContext::new();
+    drop(pressure);
+    drop(fixed);
+    assert!(oom.is_err());
+    assert_eq!(scheduler::installed_slabs(), 1);
+    assert_eq!(assert_recount(PrivateBacking::default()), full_slab);
+
+    // Crossing the 16-slot slab installs the second slab and accounts for every byte.
+    let extra = UserContext::new().expect("second slab process");
+    assert_eq!(scheduler::installed_slabs(), 2);
+    assert_recount(PrivateBacking::default());
+
+    drop(extra);
+    with_objects(|arena, _| {
+        for thread in created {
+            process::stop_created(arena, holder_id, thread);
+        }
+    });
+    drop(holder);
+
+    let expected = Totals {
+        reserved: baseline.reserved,
+        committed: baseline
+            .committed
+            .checked_add(Usage::memory(scheduler::Slab::BYTES))
+            .expect("retained scheduler slab fits"),
+    };
+    checks
+        .check("scheduler slab growth and failed-growth rollback keep exact charges")
         .equals(assert_recount(PrivateBacking::default()), expected);
 }

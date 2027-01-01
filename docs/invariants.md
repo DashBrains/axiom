@@ -1238,9 +1238,9 @@ and `handles` QEMU cases check these rules.
   boxed process, thread, and wait-set record contributes its layout size
   once. A process also contributes the control with its lock, table header,
   membership and reference counts, and its array of reply reservations.
-  The kernel pays for free and retired arena slots and for the installed
-  heap backing of the root registry. The ledger also counts the
-  kernel stack, scheduler slot, saved context, and fault record of each
+  The kernel pays for free and retired arena slots, vacant scheduler slab slots,
+  and the installed heap backing of the root registry. The ledger also counts the
+  kernel stack, scheduler slot, and fault record of each
   thread while it owns them. Each memory object contributes its supplied
   frames and frame-list capacity once, including private program backing.
   Each address space contributes its private page tables and allocated
@@ -1263,7 +1263,12 @@ and `handles` QEMU cases check these rules.
   the replaced table's charge returns only after its memory is back in the
   heap; a racing or failed growth cancels its reservation after freeing any
   unused allocation. An occupied or reserved slot moves its charge to
-  its owner, then returns it to the kernel on release or cancellation. A detached box returns its charge after
+  its owner, then returns it to the kernel on release or cancellation.
+  Scheduler slabs follow the same rule: the kernel reserves a slab under
+  `OBJECTS`, initializes it in place on the heap outside `SCHEDULER`, commits
+  it to the vacant scheduler bucket on publication, moves one slot's charge to
+  a thread at creation, and returns it to the vacant bucket when the thread is
+  forgotten. A detached box returns its charge after
   deallocation. A thread that has
   stopped can return its stack and saved state after the scheduler finds it
   unclaimed. A handle that retains a terminal object retains the charge for
@@ -1575,12 +1580,22 @@ rules.
     just before the park of `interrupt_wait`, and ends that wait by a stop, a close, and the end
     of the driver. `msg-call`, `msg`, `threads`, `udev-reset`, and `futex` give their call every
     kind of deadline.
-- **S7 — Bounded structures.** 32 user threads (one per ring-0 stack, each with
-  a save area of 528 bytes) plus the
-  kernel thread, and the data of 8 CPUs, in fixed arrays; no scheduler path allocates.
-  Each secondary has an idle stack and a current slot distinct from all threads and
-  from the disk turn's no-owner value. It saves the idle stack pointer in the
-  CPU block and resumes its scan after the last user slot it ran.
+- **S7 — Bounded structures.** User thread slots live in nonmoving heap slabs
+  of 16 slots indexed through a fixed directory (one boot slab of 16 slots,
+  growing to two slabs for the current 32 user threads, one per ring-0 stack,
+  each with a 528-byte save area). Each slot carries a `ThreadPlace` (`u64`
+  packing a 16-bit index and a 48-bit generation starting at 1). Slots never
+  retire; at 10,000 thread starts per second on one slot, the 48-bit generation
+  takes 892 years to exhaust. The kernel thread has a dedicated static slot,
+  and the data and claims of 8 CPUs live in fixed arrays. No wake, stop,
+  interrupt, or switch allocates. Four intrusive queues (`runnable`, `timed`,
+  `polled`, `stopped`) replace full-table scans: newly ready and yielding
+  threads append to `runnable`, `choose` promotes ready polled and expired
+  timed waiters before popping the head, and the boot CPU returns to the kernel
+  thread after at most one turn per live slot, on any tick change, when
+  `runnable` is empty, or when a stopped thread awaits reaping. Each secondary
+  has an idle stack and a current place distinct from all threads and from the
+  disk turn's no-owner value, saving its idle stack pointer in its CPU block.
   `ThreadSet`, one
   `u32`, holds each set of slots. So the end of a mapping looks
   at 32 records of waits at most, and a wake for a word at 32 for each thread that it wakes.
