@@ -10,6 +10,7 @@ use cpu_state::CpuIndex;
 
 use super::checks::Checks;
 use super::hooks::{resources, turns_until, warm_up};
+use super::proxy::Proxy;
 use super::smp_fixture::{Placement, cpu, mask_timer, spin_until, wake_executor_from_peer};
 use crate::arch::FaultClass;
 use crate::arch::paging::UserAddress;
@@ -23,7 +24,7 @@ use crate::objects::{self, ProcessState};
 use crate::process::usermode::{CODE_BASE, UserContext};
 use crate::process::{self, UserReturn};
 use crate::scheduler::task::{Executor, Task, TaskContext};
-use crate::scheduler::{self, Block, ThreadState, clock};
+use crate::scheduler::{self, Block, ThreadEnd, ThreadState, clock};
 
 const PAGE: u64 = user::WINDOW_START + 0x60_0000;
 const END: u64 = 0;
@@ -373,6 +374,78 @@ fn caller_identity(checks: &mut Checks) {
     checks.pass("a reused slot publishes the next caller's ABI on either CPU");
 }
 
+fn claim_generation_survives_migration(checks: &mut Checks) {
+    let first = Held::start(Some(cpu(1)), 16, Run::Sleep);
+    let place1 = first.context.place().expect("first thread place");
+    let placement = first.placement.as_ref().expect("placed first");
+    let deadline = parked(&first, 0);
+
+    // Migrate from CPU 1 to CPU 2 and confirm the same place generation stays claimed there.
+    placement.set(cpu(2));
+    clock::advance_to(deadline);
+    scheduler::wake_place(place1);
+    crate::arch::nudge(cpu(2));
+    let next_deadline = parked(&first, deadline);
+    assert_eq!(first.word(ROUNDS), 2);
+    assert_eq!(first.context.place(), Ok(place1));
+
+    // Release and finish so the slot is reaped and immediately reused.
+    first.release();
+    clock::advance_to(next_deadline);
+    scheduler::wake_place(place1);
+    crate::arch::nudge(cpu(2));
+    assert_eq!(first.context.wait(), Ok(UserReturn::Exited(0)));
+    drop(first);
+
+    let (mut reused, _) = Proxy::new(&[]);
+    let place2 = process::thread_place(reused.process()).expect("reused place");
+    let slot2 = reused.slot();
+    assert_eq!(place2.index(), place1.index(), "lowest free slot is reused");
+    assert_eq!(
+        place2.generation(),
+        place1.generation() + 1,
+        "reused slot advances its generation"
+    );
+    let (quiet, _peer) = reused.channel().expect("quiet channel");
+    spin_until(|| scheduler::claimed_on_place(place2).is_some());
+    assert_eq!(scheduler::claimed_on_place(place1), None);
+
+    // Park the replacement thread in an endless wait, then pin it to CPU 2.
+    reused.post(syscall::RECEIVE, Proxy::receive_args(quiet, 1, 0));
+    spin_until(|| {
+        matches!(
+            scheduler::state(slot2),
+            ThreadState::Blocked(Block::Message { deadline: u64::MAX })
+        ) && scheduler::claimed_on_place(place2).is_none()
+    });
+    let reused_placement = Placement::new(slot2, cpu(2));
+    let before = scheduler::switch_ins(slot2);
+
+    // Stale generation actions must leave the replacement parked with its wake flag clear.
+    scheduler::wake_place(place1);
+    scheduler::mark_place(place1, ThreadEnd::WithProcess);
+    crate::arch::nudge(cpu(2));
+    for _ in 0..64 {
+        core::hint::spin_loop();
+    }
+    assert!(!scheduler::is_woken(place2));
+    assert!(!objects::with_objects(|_, _| scheduler::is_place_marked(
+        place2
+    )));
+    assert!(matches!(
+        scheduler::state(slot2),
+        ThreadState::Blocked(Block::Message { deadline: u64::MAX })
+    ));
+    assert_eq!(scheduler::switch_ins(slot2), before);
+
+    // Waking the current place resumes the replacement thread on CPU 2.
+    scheduler::wake_place(place2);
+    spin_until(|| scheduler::switch_ins(slot2) > before);
+    drop(reused_placement);
+    drop(reused);
+    checks.pass("claim_generation_survives_migration");
+}
+
 pub(super) fn run() {
     warm_up();
     let baseline = resources();
@@ -381,7 +454,10 @@ pub(super) fn run() {
     lone_thread(&mut checks);
     unplaced_deadlines(&mut checks);
     executor_wakes(&mut checks);
-    clock::with_ticks_paused(|| migrate(&mut checks));
+    clock::with_ticks_paused(|| {
+        migrate(&mut checks);
+        claim_generation_survives_migration(&mut checks);
+    });
     remote_end(&mut checks);
     caller_identity(&mut checks);
     checks

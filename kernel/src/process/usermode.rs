@@ -282,6 +282,12 @@ impl UserContext {
         process::thread_slot(self.process)
     }
 
+    /// The thread's generational scheduler place.
+    #[cfg(feature = "test-smp")]
+    pub(crate) fn place(&self) -> Result<crate::scheduler::ThreadPlace, AxiomError> {
+        process::thread_place(self.process)
+    }
+
     /// Effective user access to `virt` in this process's address space.
     pub(crate) fn user_access(&self, virt: u64) -> Option<UserAccess> {
         let root = process::address_space_root(self.process).ok()?;

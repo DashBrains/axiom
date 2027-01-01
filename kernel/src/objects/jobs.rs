@@ -436,7 +436,16 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
             Usage::memory(vacant),
             "the kernel bucket differs from installed, unowned slots",
         );
-        let mut committed = Usage::memory(kernel.backing_bytes() + vacant);
+        let scheduler_vacant = scheduler::vacant_slots() * scheduler::THREAD_SLOT_BYTES;
+        assert_eq!(
+            arena
+                .scheduler_vacant
+                .as_ref()
+                .map_or(Usage::memory(0), Charge::usage),
+            Usage::memory(scheduler_vacant),
+            "the scheduler bucket differs from installed, unowned slots",
+        );
+        let mut committed = Usage::memory(kernel.backing_bytes() + vacant + scheduler_vacant);
         let mut ipc = IpcUsage {
             payload: private
                 .detached_payload
@@ -549,6 +558,16 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
             usermode::kernel_stacks_in_use(),
             stacks,
             "recount missed a claimed stack"
+        );
+        assert_eq!(
+            scheduler::allocated_slots(),
+            stacks as usize,
+            "allocated scheduler slots differ from live and created threads"
+        );
+        assert_eq!(
+            scheduler::allocated_slots() + scheduler::vacant_slots(),
+            scheduler::installed_slabs() * scheduler::SLAB_THREADS,
+            "scheduler slab slot sum differs from installed capacity"
         );
 
         super::wait_set::recount_closed(arena);

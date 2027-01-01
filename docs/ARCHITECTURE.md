@@ -129,9 +129,9 @@ A switch and the return to user mode require all locks to be released.
 
 On x86-64 the boot CPU starts up to seven more CPUs from the MADT. Each secondary CPU
 uses its own guarded idle stack, TSS, emergency stacks and local timer. The task register identifies
-the CPU after it loads its TSS. All started CPUs take user threads from one
-round-robin table. The scheduler claims a thread until it has saved its state
-and switched off its stack. Each secondary CPU runs on its own idle stack
+the CPU after it loads its TSS. All started CPUs take user threads from nonmoving 16-slot scheduler slabs
+through a shared FIFO runnable queue. Each CPU claims a thread by its
+generational place until it has saved its state and switched off its stack. Each secondary CPU runs on its own idle stack
 when it has no user thread to take. The boot CPU also runs the kernel executor,
 takes device interrupts, and advances the clock. The kernel uses
 vector 242 for nudges and NMIs to halt its peers for a panic or reboot. Reboot retries

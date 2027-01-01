@@ -79,7 +79,7 @@ The process control holds the member IDs, the live slots eligible for a
 handle-change wake, the input claim, and call cleanup registrations with
 their reply slots. Start publishes a live slot and the reaper removes it
 before reusing its backing. A handle change wakes those live slots except
-word waiters. The reply route and payload still use `OBJECTS`.
+word waiters. The pair guards the reply route and payload.
 
 ## Lifetime and admission
 
@@ -93,8 +93,7 @@ uses the protected control and the pair's peer state. Bare ID resolution
 and a possible final release use `OBJECTS` and the applicable owners.
 The global path now acquires the pair lock below any process guard. It
 protects both queues, their carry counts, the reader and writer counts,
-and the closed marks. Call routing and waiter and watcher publication
-still use `OBJECTS`. The release driver drains a detached ring without the
+and the closed marks. Waiter and watcher publication still use `OBJECTS`. The release driver drains a detached ring without the
 pair guard and restores the empty backing if an end survives. Keeping one
 end keeps both rings and the pair control charged to their original job.
 The pair owns a lazy ID table per end and protects the charged active
@@ -194,8 +193,9 @@ mark in the pair or set, owned by `OBJECTS`, says that this hold has its
 lock already. The first record that meets it takes the lock, the third walk
 clears the mark and releases it once. No record of the locks is kept
 elsewhere. While wait sets still use `OBJECTS`, the second walk closes
-their entries under that owner, with all affected pair tickets still held. All owners change before any of them is visible to a local round,
-so the rights disappear at one moment. Waiting for a pair or set is bounded
+their entries under that owner, with all affected pair tickets still held. All owners
+change before any of them is visible to a local round, so the rights
+disappear at one moment. Waiting for a pair or set is bounded
 by one local hold, and no local holder waits for `OBJECTS` or a second pair.
 
 At the current cap, a one-vCPU QEMU TCG release trace counted 74,090 guest
