@@ -110,7 +110,7 @@ impl Held {
             thread_pointer: 0,
         };
         objects::with_objects(|arena, _| {
-            let thread = process::create_thread(arena, (id, id), abi::process::Name::EMPTY)
+            let thread = process::create_thread((arena, None), (id, id), abi::process::Name::EMPTY)
                 .expect("create sibling");
             let slot = process::thread_ref(arena, thread).expect("sibling").slot;
             let placement = Placement::new(slot, CpuIndex::BOOT);

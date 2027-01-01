@@ -265,9 +265,9 @@ pub(super) fn open(
         Rights::READ
     };
     let version = with_own_handles(process, |arena, handles| {
-        check_rights(arena, process, rights)?;
+        let version = check_rights(arena, process, rights)?;
         handles.get(base_handle, directory(needed | rights))?;
-        task::version(arena, process)
+        Ok(version)
     })?;
     let source = path_buffer(pointer, length)?;
 
@@ -278,11 +278,11 @@ pub(super) fn open(
         let (_, held, _) = round.handles.resolve(base_handle)?;
         let new_rights = task::copied_rights(version, held, rights);
         let source = round.memory.check(round.arena, &source)?;
-        if changes_volume
-            && round.memory.must_wait()
-            && !(round.arena.has_free_slot() && round.handles.has_free_slot())
-        {
-            return Err(AxiomError::OutOfMemory.into());
+        if changes_volume && round.memory.must_wait() {
+            if !round.arena.has_free_slot() {
+                return Err(AxiomError::OutOfMemory.into());
+            }
+            round.handles.check_room(1)?;
         }
         let present = round.memory.ready()?;
 
@@ -337,6 +337,10 @@ pub(super) fn open(
         Some(slots) => slots.finish(process, (access, object)),
         None => with_own_handles(process, |arena, handles| {
             handles.get(base_handle, directory(needed | rights))?;
+            if !arena.has_free_slot() {
+                return Err(AxiomError::OutOfMemory);
+            }
+            handles.ensure(arena, 1)?;
             let id = arena.insert(object).map_err(arena_error)?;
             handles
                 .insert(access, id)
@@ -373,11 +377,10 @@ struct OpenSlots {
 
 impl OpenSlots {
     fn reserve(arena: &mut ObjectArena, handles: &mut ProcessHandles) -> Result<Self, AxiomError> {
-        let mut reserved = [None];
-        handles.reserve(&mut reserved)?;
-        let [Some(handle)] = reserved else {
-            panic!("an open needs one reserved handle");
-        };
+        if !arena.has_free_slot() {
+            return Err(AxiomError::OutOfMemory);
+        }
+        let handle = handles.reserve_one(arena)?;
         let object = arena.reserve().map_err(arena_error).inspect_err(|_| {
             handles.cancel_reserved(handle);
         })?;

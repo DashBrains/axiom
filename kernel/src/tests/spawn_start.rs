@@ -544,6 +544,7 @@ fn refused_starts(c: &mut Checks, parent: &mut Parent<'_>) {
     c.check("and the kernel stack").equals(start(p), false);
     drop(stacks);
 
+    process::refuse_handle_growth(p.process(), true);
     let mut copies = Vec::new();
     let full = loop {
         match p.duplicate(root, READ) {
@@ -557,6 +558,7 @@ fn refused_starts(c: &mut Checks, parent: &mut Parent<'_>) {
     for copy in copies {
         p.close(copy).expect("close");
     }
+    process::refuse_handle_growth(p.process(), false);
     c.check("then hello starts again").equals(start(p), true);
 
     // A grant that a refused start kept would keep the file.

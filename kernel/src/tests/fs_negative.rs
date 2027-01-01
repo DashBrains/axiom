@@ -413,6 +413,7 @@ fn capacity(c: &mut Checks, p: &mut Proxy, rw: Handle) {
     filesystem::check().expect("consistent at the data limit");
 
     // The process's handle table fills; a refused open pins nothing.
+    crate::process::refuse_handle_growth(p.process(), true);
     let mut opened = Vec::new();
     let error = loop {
         match p.open(rw, "big", READ) {
@@ -465,6 +466,7 @@ fn capacity(c: &mut Checks, p: &mut Proxy, rw: Handle) {
     for handle in opened.into_iter().chain([big, third]).chain(filler_handles) {
         p.close(handle).expect("close");
     }
+    crate::process::refuse_handle_growth(p.process(), false);
     for name in ["big", "big3"]
         .into_iter()
         .chain(filler_names.iter().map(String::as_str))

@@ -37,13 +37,75 @@ Verification
   initramfs matched the clean smoke image.
 - `/bin/bash tools/test-serial.sh linux-probe tickets exceptions`
   passed all three debug cases. `cargo test -p fault-port` passed
-  62 tests. The Python performance and Linux fixture host suites passed
+  63 tests. The Python performance and Linux fixture host suites passed
   34 and 21 tests.
 - `cargo clippy --release -p kernel --features test-performance -- -D warnings`
   and `/bin/bash tools/ci.sh checks` passed.
 
 The TCG runs verify the workload and cleanup. KVM timing and host
 qualification remain open. Mixed load is unstarted.
+
+## M45 step 2. Growing handle tables
+
+Complete. Process and kernel handle tables acquire slabs of 256 slots,
+with a temporary cap of 1,024 slots per table. The encoding can name
+65,536 slots. Insertion chooses the lowest installed free index using
+two bitmaps. The root job pays for slots, the directory and the
+withdrawal index before allocation. Retired slots keep their backing
+until teardown. Batch admission secures space after user buffers are
+ready and before effects. Draft handle backing stays reserved until
+publication.
+
+- `kernel/handle-table/src/lib.rs` owns stable slots, the free index,
+  reservations and retirement. `kernel/src/objects/handles.rs` owns the
+  backing charge and the per-object withdrawal counts. The reaper
+  preserves the single rights withdrawal hold, bounds each later scan
+  to 256 slots, and releases slabs before settlement.
+- Process creation, IPC, device, wait-set and syscall admission use that
+  owner. A spawn prepares the first slab before other heap allocations,
+  and reserves the result slot before taking the grant references or
+  publishing the child. The ABI keeps its existing widths and errors.
+  [ADR 0068](adr/0068-growing-handle-tables.md) records the design. The
+  change adds no dependency.
+
+Verification
+
+- `cargo test -p handle-table` passed 31 tests. They include address
+  stability, the installed free-count model and retirement at index 65,535.
+- `/bin/bash tools/ci.sh checks` passed on macOS with the pinned toolchain.
+- With `AXIOM_NET_PORT=50431 AXIOM_CPUS=1 AXIOM_TEST_TIMEOUT=120
+  CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`,
+  `/bin/bash tools/test-serial.sh limits jobs-root handles msg msg-negative msg-call delegate-spawn delegate-negative delegate-end fat-write waitset last-close stop smp-holds smp-ipc abi-version spawn ipc smp-files`
+  passed 19 cases and 22 boots in each profile. The matrix includes the
+  three archived 1.0 programs. The SMP IPC and file cases include
+  four-CPU boots.
+- With `AXIOM_NET_PORT=50431` and default CPU and timeout settings,
+  `/bin/bash tools/test-serial.sh` passed 105 debug cases and 169 boots.
+  `/bin/bash tools/test-serial.sh --release shell mem-program thread-program futex msg-call ping mem-negative limits waitset userland service jobs-root msg msg-negative delegate-spawn delegate-negative delegate-end ipc fs-negative linux-stop`
+  passed 20 cases and 21 boots. `AXIOM_CPUS=4 /bin/bash tools/test-serial.sh limits smp-holds smp-ipc`
+  passed three cases and four boots, including the fixed one-CPU SMP
+  IPC boot. `limits` exercised the actual 1,024-slot cap, its refusal
+  and slot reuse after close.
+- With `AXIOM_CPUS=1` and the default timeout, the debug runner measured
+  41, 16 and 24 wall seconds for `msg-call limits waitset`. The same
+  cases took 41, 18 and 26 seconds on `3d5fa8c` before the change.
+- Three scratch mutations failed as expected. Moving a slab failed the
+  address-stability test with host exit 101. Losing a backing charge
+  failed the root recount in `limits`. Moving a source before growth
+  failed `delegate-negative`. Both guest failures exited 35.
+- Paired release boots on QEMU 11.1.2 used one vCPU, single-threaded TCG and
+  `-icount shift=0,sleep=off`. The median warm duplicate rose from 418 to
+  492 virtual TSC ticks with three slots occupied and fell from 784 to 500
+  with 64 occupied. A close at either occupancy fell from 5,377 to
+  5,307, and a receive with one handle rose from 3,387 to 3,667. The
+  first growth used 21,606 ticks. Teardown of 1,000 handles used 970,294
+  ticks across 1,014 process holds, with 37,291 in the longest measured
+  hold.
+
+The bitmap and extra directory lookup add work for the shortest warm
+table. The fixed heap can refuse growth before a table reaches 1,024
+slots. The atomic withdrawal index uses the current 1,024-place arena.
+The measurements cover emulation. Arena growth is unstarted.
 
 ## M44 step 4. Shared memory and maps
 

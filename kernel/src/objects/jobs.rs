@@ -95,7 +95,11 @@ impl Reservation {
     }
 
     pub(crate) fn cancel(self) {
-        with_objects(|arena, _| arena.job.cancel(self));
+        with_objects(|arena, _| self.cancel_in(arena));
+    }
+
+    pub(crate) fn cancel_in(self, arena: &mut ObjectArena) {
+        arena.job.cancel(self);
     }
 }
 
@@ -110,6 +114,10 @@ pub(crate) struct Staged<T> {
 }
 
 impl<T> Staged<T> {
+    pub(crate) fn into_parts(self) -> (T, Reservation) {
+        (self.value, self.reserved)
+    }
+
     pub(crate) fn commit(self, arena: &mut ObjectArena) -> Charged<T> {
         Charged {
             value: self.value,
@@ -120,6 +128,11 @@ impl<T> Staged<T> {
     pub(crate) fn cancel(self, free: impl FnOnce(T)) {
         free(self.value);
         self.reserved.cancel();
+    }
+
+    pub(crate) fn discard_in(self, arena: &mut ObjectArena) {
+        drop(self.value);
+        arena.job.cancel(self.reserved);
     }
 }
 
@@ -241,6 +254,7 @@ impl ObjectArena {
 #[derive(Default)]
 pub(crate) struct PrivateBacking<'a> {
     pub(crate) processes: usize,
+    pub(crate) handle_backing: usize,
     pub(crate) staged_roots: usize,
     pub(crate) detached_roots: usize,
     pub(crate) detached_ranges: usize,
@@ -256,14 +270,17 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
     use super::{Object, Process, ThreadLife, fault_port};
     use crate::{memory, process::usermode, scheduler};
 
-    with_objects(|arena, _| {
-        let mut committed = Usage::memory(0);
+    with_objects(|arena, kernel| {
+        let mut committed = Usage::memory(kernel.backing_bytes());
         let mut resident_roots = 0;
         let mut page_frames = 0;
         let mut stacks = 0;
         for (_, object) in arena.iter() {
             let backing = match object {
-                Object::Process(process) => size_of_val(process.as_ref()),
+                Object::Process(process) => {
+                    let [record] = process.as_ref();
+                    size_of_val(process.as_ref()) + record.handles.backing_bytes()
+                }
                 Object::Thread(thread) => {
                     let [record] = thread.as_ref();
                     let holds_stack = !matches!(record.state, ThreadLife::Stopped(_));
@@ -356,6 +373,7 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
             .unwrap_or_else(|| panic!("address space sizes fit"));
         let reserved = Usage::memory(
             private.processes * size_of::<Process>()
+                + private.handle_backing
                 + private.staged_roots * super::address_space::ROOT_BYTES
                 + draft_bytes
                 + arena.objects.reserved_slots() * ObjectArena::SLOT_BYTES,

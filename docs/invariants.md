@@ -664,13 +664,15 @@ cited below.
   table. Checked by the `handle-table` host tests and the `user-negative`,
   `process`, `handles`, `mem-negative`, `shm-negative`, `msg-negative`,
   `delegate-negative`, and the tenth boot of `exceptions`.
-- **H5. Bounded, and allocated once.** The kernel table has 64 slots and the
-  table of a process 256. Each is one allocation on the kernel heap, made when the
-  table is made, and never grows. So insert, duplicate, and close allocate
-  nothing. A full table returns `OutOfMemory`. If the heap has no room for the table
-  of a new process, the creation returns `OutOfMemory` and leaves nothing. Only the
-  24 bytes that name the allocation move over a kernel stack, and no kernel stack has
-  an array with one entry for each handle. Checked by the `limits` case.
+- **H5. Stable, charged backing.** Each table can currently install up to
+  1,024 slots in slabs of 256. The free-slot index chooses the lowest installed
+  free slot. A syscall that needs more room pays for the backing before
+  acquiring it and waits for its user buffers to be ready. It makes room
+  for its whole batch before any move, dequeue, publication or output.
+  A table at its current slot limit or a failed allocation returns
+  `OutOfMemory`. Installed slots keep their addresses and generations.
+  Insertions into installed backing and closing handles allocate nothing.
+  The reaper returns slabs before the process settles. See [ADR 0068](adr/0068-growing-handle-tables.md).
 - **H6 — Task context only.** The table has no lock of its own and is part of
   `OBJECTS`, which is taken only in thread context: by system calls, by exceptions of
   programs (U8), and by the kernel thread. Interrupt handlers, exceptions in the
@@ -1011,9 +1013,9 @@ and `handles` QEMU cases check these rules.
 
   A process is not destroyed this way. The reaper takes it apart in steps, and
   each step ends with at most one release outside the lock (O7). Its process
-  record and its handle table of 3 KiB (empty for foreign processes) lie on the kernel heap. Whoever drops the last
-  reference frees them under the lock (A6). That is the reaper after its last step, or
-  the last handle if it closes later. The thread object owns a heap record as well.
+  record and handle slabs lie on the kernel heap. The reaper returns the
+  slabs before settlement. Whoever drops the last reference frees the
+  process record under the lock (A6). The thread object owns a heap record as well.
   A separate fault record of at most 264 bytes includes the live-ticket links.
   It goes back with the kernel stack slot, even when a handle keeps the thread
   object alive.
@@ -1063,14 +1065,14 @@ and `handles` QEMU cases check these rules.
 - **O5 — Spawn is all or nothing.** Every resource `spawn` creates (the ring-0
   stack slot, address space, objects, and delegated references) is owned by
   the new process on success, or released on failure. The user `spawn` syscall
-  inserts the parent's handle before it starts the child. If there is no room
-  for the handle, the child never runs, and the call returns after the child is
-  gone. `process_create` prepares a private handle table, process record, and
+  reserves the parent's handle before it publishes the child. It fills the
+  slot in the hold that starts the child. It cancels the reservation and
+  releases the child on failure. `process_create` prepares a private handle table, process record, and
   address space outside the hold that publishes both handles. A refused call
   releases those resources without publishing either handle.
   `process_install` checks source handles, target state, and room for the whole
   batch before changing either table. It publishes all entries and the output
-  in the same hold as these checks. A refused install leaves both tables and
+  in the same hold as these checks. A refused install leaves the entries in both tables and
   the output intact.
 - **O6 — A process ends once.** `process::end` is the only way. It stores the
   first result, marks the live threads and the address space, and wakes its page
@@ -1096,12 +1098,15 @@ and `handles` QEMU cases check these rules.
   - When the reaper takes ownership of an ended process it marks that process's
     fault ports and queues them for reaping. Then the devices that the process
     drives are stopped, one in each step (D11). Then one hold withdraws the rights of all new channel ends,
-    closes the wait sets of the process, and wakes nobody. Then the sets give up their
+    closes the wait sets of the process, and wakes nobody. The initial passes
+    visit at most 256 slots or 1,024 arena-indexed records. The later scans
+    visit at most 256 slots each. Then the sets give up their
     entries, at most 64 in each step. Then each step tells those who watch one end and
     closes its handle. If the handle had `READ`, the same step empties the queue, and no
     other handle to that end can take it before (X2). Then the other handles close, one in each step,
     and the claim to the console goes with the last one that can read it. Then the
-    reaper detaches the mappings and page tables and releases the process's reference
+    reaper returns the handle backing one slab per hold, detaches the mappings
+    and page tables, and releases the process's reference
     to the address space. It frees the memory outside `OBJECTS`. The address space
     stays empty with its limits if a handle or a change holds it. If the process served
     foreign children, it waits off the reaper queue until its last foreign child settles
@@ -1199,8 +1204,9 @@ and `handles` QEMU cases check these rules.
   frames and frame-list capacity once, including private program backing.
   Each address space contributes its private page tables and allocated
   range records. An ELF file read contributes its temporary buffer. Device
-  registers and virtual reservations contribute no data frames. Backing for
-  handles, queues, wait-set entries and pin records is outside this ledger.
+  registers and virtual reservations contribute no data frames. The ledger
+  counts handle slabs, their directory and the withdrawal index. Queue,
+  wait-set entry and pin backing is outside this ledger.
 - **J2. The charge follows the resource.** Draft processes, root
   registrations with their initial table frames, kernel stacks, and
   memory objects with their frame promises stay reserved under `OBJECTS`
@@ -1211,7 +1217,8 @@ and `handles` QEMU cases check these rules.
   entry is cleared. A thread that has
   stopped can return its stack and saved state after the scheduler finds it
   unclaimed. A handle that retains a terminal object retains the charge for
-  its slot and boxed record.
+  its slot and boxed record. Handle backing belongs to the table's job
+  and its charge ends when each allocation is returned to the heap.
 - **J3. Counting leaves admission unchanged.** The existing capacity and
   error checks still decide each call. The `jobs-root`, `limits`, `stop`,
   `mem-objects`, `mem-negative`, `delegate-spawn`, and `udev-stop` tests

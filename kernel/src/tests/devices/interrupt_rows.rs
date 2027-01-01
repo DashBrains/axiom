@@ -223,6 +223,7 @@ pub(super) fn limits(c: &mut Checks, disks: Disks) {
     let no_object = requests.map(|index| try_create(&mut p, device, index));
     drop(fillers);
     let before = objects::stats().live_objects;
+    crate::process::refuse_handle_growth(p.process(), true);
     let copies: Vec<_> = core::iter::from_fn(|| p.duplicate(list, Rights::READ).ok()).collect();
     let no_handle = requests.map(|index| try_create(&mut p, device, index));
     c.check("without room for the object or its handle, after every other row")

@@ -438,6 +438,7 @@ fn limits(c: &mut Checks, disks: Disks) {
     c.check("device_assign without a free object")
         .equals(refused, expected);
 
+    crate::process::refuse_handle_growth(p.process(), true);
     let copies: Vec<_> = core::iter::from_fn(|| p.duplicate(list, READ).ok()).collect();
     let before = objects::stats().live_objects;
     let refused = numbers.map(|number| assign(&mut p, list, number));

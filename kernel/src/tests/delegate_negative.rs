@@ -137,6 +137,7 @@ fn without_page(p: &mut Proxy, number: u64, args: [u64; 5]) -> Result<u64, Axiom
 
 /// Fills the caller table without using its mailbox, which can be in a call.
 fn fill_handles(p: &Proxy, source: Handle, free: usize) -> Vec<Handle> {
+    process::refuse_handle_growth(p.process(), true);
     let id = process::object_id(p.process()).expect("the caller");
     objects::with_objects(|arena, _| {
         process::with_handles_taken(arena, id, |arena, handles| {
@@ -156,6 +157,7 @@ fn fill_handles(p: &Proxy, source: Handle, free: usize) -> Vec<Handle> {
 }
 
 fn close_fillers(p: &Proxy, fillers: Vec<Handle>) {
+    process::refuse_handle_growth(p.process(), false);
     for handle in fillers {
         process::close_in(p.process(), handle).expect("close filler");
     }
@@ -1122,6 +1124,12 @@ fn install_capacity(c: &mut Checks) {
         })
         .expect("fill the target");
     });
+    objects::with_objects(|arena, _| {
+        process::process_mut(arena, target)
+            .expect("target")
+            .handles
+            .refuse_growth(true);
+    });
     let sources: [Handle; MESSAGE_HANDLES] = core::array::from_fn(|_| pair(&mut p, 1, 0).0);
     let transfers = sources.map(|handle| moving(handle, READ));
     let marker = [0xa5; MESSAGE_HANDLES * size_of::<u64>()];
@@ -1139,6 +1147,14 @@ fn install_capacity(c: &mut Checks) {
         ("full target wins over absent output", FULL),
         |p| without_page(p, syscall::PROCESS_INSTALL, absent_output),
     );
+    objects::with_objects(|arena, _| {
+        process::process_mut(arena, target)
+            .expect("target")
+            .handles
+            .refuse_growth(false);
+    });
+
+    let page_refusal = without_page(&mut p, syscall::PROCESS_INSTALL, absent_output);
     let mut output = [0; MESSAGE_HANDLES * size_of::<u64>()];
     p.read(PATH_B, &mut output);
     let free = objects::with_objects(|arena, _| {
@@ -1150,26 +1166,17 @@ fn install_capacity(c: &mut Checks) {
             .handles
             .free_slots()
     });
-    c.check("a refused batch changes neither table nor its output")
-        .equals(
-            (
-                output,
-                free,
-                sources
-                    .into_iter()
-                    .all(|handle| query(&mut p, handle).is_ok()),
-            ),
-            (marker, 7, true),
-        );
-    let removed = objects::with_objects(|arena, _| {
-        process::with_handles_taken(arena, target, |arena, handles| {
-            let (handle, _, _) = handles.next_from(248).expect("last filler");
-            objects::close_handle(arena, handles, handle, Some(target))
-        })
-    })
-    .expect("make room for the eighth handle");
-    removed.finish();
-
+    c.check("handle_growth_batch_atomic").equals(
+        (
+            page_refusal,
+            output,
+            free,
+            sources
+                .into_iter()
+                .all(|handle| query(&mut p, handle).is_ok()),
+        ),
+        (Err(ABSENT), marker, 7, true),
+    );
     let objects = sources.map(|source| behind(&p, source));
     let result = p.call(syscall::PROCESS_INSTALL, args);
     let mut output = [[0; size_of::<u64>()]; MESSAGE_HANDLES];

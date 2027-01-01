@@ -118,8 +118,10 @@ fn start_pair(server: &str, mode: &[u8], observer: Option<abi::Handle>) -> Pair 
         super::performance::arm_uid_answers(process::object_id(service).expect("service identity"));
     }
     #[cfg(feature = "test-linux-stop")]
-    if mode == b"stop-cost" {
-        crate::tests::linux_cost::arm(service_id(service));
+    match mode {
+        b"stop-cost" => crate::tests::linux_cost::arm(service_id(service)),
+        b"stop-setup-error" => process::refuse_handle_growth(service, true),
+        _ => {}
     }
     process::start(service).expect("start Linux service");
     process::start(launcher).expect("start Linux launcher");

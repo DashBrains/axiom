@@ -133,6 +133,10 @@ A CPU that waits for the kernel lock also waits for whatever its holder waits fo
 | `device_start`, under `PCI` and `OBJECTS` | One read of the device for each entry of its MSI-X table, up to 2,048. The program does not choose the number, but whoever assigns the device chooses the device. | 1,300 for 12 entries, 35,900 for 2,048. A read of a device takes longer than its instruction, so the time counts here, [see below](#device_start-before-a-second-cpu). | Not counted |
 | `device_pin`: the checks, one reference, and the copy of the addresses to the program | 512 pages, so 4 KiB of addresses | 17,000 | 377,000 |
 
+[ADR 0068](0068-growing-handle-tables.md) replaces the fixed handle-table
+bound with one backing growth per admission hold, arena-indexed rights
+withdrawal, and handle cursor scans of up to 256 slots each.
+
 The rows on wait sets and on the end of a process are from
 [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#together-with-several-cpus), which also lists
 the shorter ones. These came later:
