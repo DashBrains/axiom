@@ -39,7 +39,6 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use abi::conditions::Conditions;
 use abi::{ObjectKind, Rights};
-use alloc::boxed::Box;
 use handle_table::Access;
 use object_arena::ObjectId;
 
@@ -49,7 +48,6 @@ use super::{
     wait_set, with_objects,
 };
 use crate::ipc::{self, Endpoint};
-use crate::process::usermode;
 use crate::process::{self, UserReturn};
 use crate::scheduler::{self, StoppedThread, clock};
 use crate::synchronization::{Lock, LockName};
@@ -285,7 +283,9 @@ fn closed_set() -> bool {
     let Some(remains) = with_objects(|arena, _| wait_set::step(arena)) else {
         return false;
     };
-    drop(remains);
+    if let Some(set) = remains {
+        set.free();
+    }
     true
 }
 
@@ -317,7 +317,6 @@ fn ended_process(disk: Disk) -> bool {
 /// live thread.
 fn reap_thread(arena: &mut ObjectArena) -> bool {
     let Some(StoppedThread {
-        slot,
         thread,
         process: id,
         end,
@@ -325,7 +324,6 @@ fn reap_thread(arena: &mut ObjectArena) -> bool {
     else {
         return false;
     };
-    usermode::free_kernel_stack(slot);
     process::forget_thread(arena, id, (thread, end));
 
     if process::live_threads(arena, id).is_empty() {
@@ -623,22 +621,23 @@ fn leave(arena: &mut ObjectArena, id: ObjectId) {
 /// last one, this frees the object, settles its link, and wakes the `close` that
 /// waits for it.
 fn release_settled(arena: &mut ObjectArena, id: ObjectId) {
-    let gone: Box<[Process; 1]> = match arena.release(id) {
+    let gone = match arena.release(id) {
         Ok(Some(Object::Process(gone))) => gone,
         Ok(None) => return,
         Ok(Some(_)) | Err(_) => panic!("a settled process is not in its place (O7)"),
     };
-    let [gone] = gone.as_ref();
-    assert_unwatched(&gone.watchers);
-    scheduler::wake(gone.waiters);
+    let [record] = gone.as_ref();
+    assert_unwatched(&record.watchers);
+    scheduler::wake(record.waiters);
 
-    if let Some(dropper) = gone.teardown.dropped_by {
+    if let Some(dropper) = record.teardown.dropped_by {
         let waiting = &mut process(arena, dropper).teardown;
         waiting.drops -= 1;
         if waiting.drops == 0 && waiting.stage == Stage::Settled {
             enqueue(arena, dropper);
         }
     }
+    gone.free_in(arena);
 }
 
 /// Drops a reference of a handle to the process `id`, in the hold that closes

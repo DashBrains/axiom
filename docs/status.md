@@ -49,6 +49,52 @@ The TCG runs verify workload and stream behavior. KVM clock and host
 qualification remain unverified. The switch and wake workloads remain
 unstarted.
 
+## M45 step 1. Root job accounting
+
+Complete. The root ledger observes live and reserved arena slots, boxed
+records, address-space registrations, and thread stacks, saved state and
+fault reports. Each charge follows its backing through publication and
+teardown. Existing capacity checks govern admission.
+[ADR 0067](adr/0067-root-job-accounting.md) records the implementation.
+
+- `kernel/job-accounting/` provides checked arithmetic over a caller-owned
+  job store. A batch combines charges at shared ancestors and commits one
+  fixed-size charge per owner. Returning a charge walks at most eight
+  levels. The root-only path needs no batch workspace.
+- `kernel/src/objects/` and `kernel/src/process/` attach charges to
+  existing lifetimes. The kernel reserves the draft process box and root
+  registration under `OBJECTS`, then acquires them outside that lock.
+  Free or retired arena slots have no live charge.
+- `kernel/src/tests/` recounts live records alongside the root registry,
+  scheduler slots and stack pool. Thread state determines fault storage.
+  `jobs-root` checks reserved-slot cancellation and the heap baseline.
+  No external dependency was added.
+
+Verification
+
+- `tools/ci.sh checks` passed on macOS with Bash 3.2 and the pinned Rust
+  toolchain. The gate included workspace host tests, Clippy across case
+  features and both architectures, release image checks, and notices.
+  `cargo test -p job-accounting` passed all four tests.
+  `tools/check-layout.sh`, `cargo fmt --all --check`, and
+  `git diff --check` passed.
+- With `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 AXIOM_NET_PORT=50321`,
+  `AXIOM_CPUS=1 /bin/bash tools/test-serial.sh jobs-root limits stop threads delegate-end delegate-spawn linux-stop`
+  passed in debug and with `--release` on QEMU 11.1.2.
+  `AXIOM_CPUS=4 /bin/bash tools/test-serial.sh jobs-root` passed in both
+  profiles. All 16 boots exited 33.
+- Five isolated `jobs-root` boots caught a missing refund, duplicate
+  charge, premature refund, leaked root registration, and fault box
+  retained after thread stop. Each deliberate fault exited 35.
+
+Paired one-CPU release runs under QEMU TCG used
+`-icount shift=0,sleep=off` and 25 measured samples per variant.
+Median syscall dispatch instructions rose from 2,095 to 2,455 (+360)
+for thread creation, 2,954 to 3,083 (+129) for a channel pair,
+and 10,425 to 10,598 (+173) for an empty native process.
+
+Handle-table accounting is unstarted.
+
 ## M39 several CPUs, step 6d
 
 Complete. The x86-64 serial suite defaults to four CPUs. Fixtures that

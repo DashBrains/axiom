@@ -1,0 +1,239 @@
+//! Byte accounting for a batch of allocations and their ancestor jobs.
+
+#![no_std]
+
+/// The two byte counters of a job.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Usage {
+    pub memory: usize,
+    pub pinned: usize,
+}
+
+impl Usage {
+    const ZERO: Self = Self {
+        memory: 0,
+        pinned: 0,
+    };
+
+    pub const fn memory(bytes: usize) -> Self {
+        Self {
+            memory: bytes,
+            pinned: 0,
+        }
+    }
+
+    pub const fn checked_add(self, other: Self) -> Option<Self> {
+        let (Some(memory), Some(pinned)) = (
+            self.memory.checked_add(other.memory),
+            self.pinned.checked_add(other.pinned),
+        ) else {
+            return None;
+        };
+        Some(Self { memory, pinned })
+    }
+
+    const fn checked_sub(self, other: Self) -> Option<Self> {
+        let (Some(memory), Some(pinned)) = (
+            self.memory.checked_sub(other.memory),
+            self.pinned.checked_sub(other.pinned),
+        ) else {
+            return None;
+        };
+        Some(Self { memory, pinned })
+    }
+}
+
+/// The byte totals of a job.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Totals {
+    pub reserved: Usage,
+    pub committed: Usage,
+}
+
+impl Totals {
+    pub const EMPTY: Self = Self {
+        reserved: Usage::ZERO,
+        committed: Usage::ZERO,
+    };
+
+    fn with_reservation(self, amount: Usage) -> Option<Self> {
+        let reserved = self.reserved.checked_add(amount)?;
+        self.committed.checked_add(reserved)?;
+        Some(Self {
+            reserved,
+            committed: self.committed,
+        })
+    }
+}
+
+/// The caller owns the jobs. Parent links and identities stay valid until all
+/// reservations and committed charges that reach a job have been returned.
+pub trait JobStore {
+    type Id: Copy + Eq;
+
+    /// Returns the parent of an existing job, or an inner `None` at the root.
+    fn parent(&self, job: Self::Id) -> Option<Option<Self::Id>>;
+
+    /// The ledger fields of an existing job.
+    fn totals(&mut self, job: Self::Id) -> Option<&mut Totals>;
+}
+
+const MAX_LEVELS: usize = 8;
+
+/// One owner's requested charge within a batch.
+#[derive(Clone, Copy)]
+pub struct Request<I> {
+    payer: I,
+    usage: Usage,
+}
+
+impl<I> Request<I> {
+    pub const fn new(payer: I, usage: Usage) -> Self {
+        Self { payer, usage }
+    }
+}
+
+/// The requests of one operation, in owner order. Settle them in the issuing store.
+#[must_use = "commit or cancel the reservation"]
+pub struct Reserved<I, const N: usize>([Request<I>; N]);
+
+/// An individual owner's charge, independent of the job count and batch size.
+#[must_use = "return the charge when its backing can be used again"]
+pub struct Committed<I>(Request<I>);
+
+/// Reserves every request in one transaction. Scratch space depends only on
+/// the number of owners and the maximum path depth. A shared ancestor receives
+/// one update with the sum of the requests that reach it.
+///
+/// Returns `None` on overflow, a missing job or a path longer than eight
+/// levels. On failure, the store stays unchanged.
+///
+/// # Panics
+///
+/// If the store removes a job between preflight and applying the updates.
+pub fn reserve<S: JobStore, const N: usize>(
+    store: &mut S,
+    requests: [Request<S::Id>; N],
+) -> Option<Reserved<S::Id, N>> {
+    let mut updates = [[None; MAX_LEVELS]; N];
+    for request in requests {
+        walk(store, request.payer, |store, id| {
+            let entry = updates
+                .iter_mut()
+                .flatten()
+                .find(|entry| entry.as_ref().is_none_or(|(job, _)| *job == id))?;
+            let (_, projected) = match *entry {
+                Some(update) => update,
+                None => (id, *store.totals(id)?),
+            };
+            *entry = Some((id, projected.with_reservation(request.usage)?));
+            Some(())
+        })?;
+    }
+
+    for (id, totals) in updates.into_iter().flatten().flatten() {
+        *store
+            .totals(id)
+            .unwrap_or_else(|| panic!("a preflighted job disappeared")) = totals;
+    }
+    Some(Reserved(requests))
+}
+
+impl<I: Copy + Eq, const N: usize> Reserved<I, N> {
+    /// Moves the requests into committed usage and gives each owner its charge.
+    ///
+    /// # Panics
+    ///
+    /// If the issuing store no longer contains the reservation.
+    pub fn commit(self, store: &mut impl JobStore<Id = I>) -> [Committed<I>; N] {
+        self.0.map(|request| {
+            request.update(store, |totals, usage| {
+                let reserved = totals.reserved.checked_sub(usage)?;
+                let committed = totals.committed.checked_add(usage)?;
+                Some(Totals {
+                    reserved,
+                    committed,
+                })
+            });
+            Committed(request)
+        })
+    }
+
+    /// Cancels the reservation after the backing was freed or acquisition failed.
+    ///
+    /// # Panics
+    ///
+    /// If the issuing store no longer contains the reservation.
+    pub fn cancel(self, store: &mut impl JobStore<Id = I>) {
+        for request in self.0 {
+            request.update(store, |mut totals, usage| {
+                totals.reserved = totals.reserved.checked_sub(usage)?;
+                Some(totals)
+            });
+        }
+    }
+}
+
+impl<I: Copy + Eq> Committed<I> {
+    /// Returns this owner's charge after its backing is reusable.
+    ///
+    /// # Panics
+    ///
+    /// If the issuing store no longer contains the charge.
+    pub fn give_back(self, store: &mut impl JobStore<Id = I>) {
+        self.0.update(store, |mut totals, usage| {
+            totals.committed = totals.committed.checked_sub(usage)?;
+            Some(totals)
+        });
+    }
+}
+
+impl<I: Copy + Eq> Request<I> {
+    /// Reserves one owner's charge. A root payer needs no ancestor workspace.
+    ///
+    /// Returns `None` on overflow, a missing job or a path beyond eight levels.
+    pub fn reserve<S: JobStore<Id = I>>(self, store: &mut S) -> Option<Reserved<I, 1>> {
+        if store.parent(self.payer)?.is_some() {
+            return reserve(store, [self]);
+        }
+
+        let totals = store.totals(self.payer)?;
+        *totals = totals.with_reservation(self.usage)?;
+        Some(Reserved([self]))
+    }
+
+    fn update<S: JobStore<Id = I>>(
+        self,
+        store: &mut S,
+        update: impl Fn(Totals, Usage) -> Option<Totals>,
+    ) {
+        let settled = walk(store, self.payer, |store, id| {
+            let totals = store.totals(id)?;
+            *totals = update(*totals, self.usage)?;
+            Some(())
+        });
+        assert!(
+            settled.is_some(),
+            "the issuing store must contain the charge"
+        );
+    }
+}
+
+fn walk<S: JobStore>(
+    store: &mut S,
+    mut id: S::Id,
+    mut visit: impl FnMut(&mut S, S::Id) -> Option<()>,
+) -> Option<()> {
+    for _ in 0..MAX_LEVELS {
+        let parent = store.parent(id)?;
+        visit(store, id)?;
+        let Some(parent) = parent else {
+            return Some(());
+        };
+        id = parent;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests;

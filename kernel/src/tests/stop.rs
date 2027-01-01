@@ -49,8 +49,8 @@ use crate::process::{self, UserReturn};
 use crate::scheduler::{self, Block, ThreadEnd, ThreadSet, ThreadState, clock};
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{
-    Fillers, PATIENCE_TICKS, arm, exit_beside, has_stopped, registrations, resources, turn,
-    turns_until, warm_up,
+    Fillers, PATIENCE_TICKS, arm, exit_beside, has_stopped, registrations,
+    resources_and_job as resources, turn, turns_until, warm_up,
 };
 use crate::tests::mem_client::{ALL, ANY, Client, FREE, PAGE, RW, read_write};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};

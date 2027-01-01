@@ -12,6 +12,7 @@ members = [
     "kernel/cpu-state",
     "kernel/fault-port",
     "kernel/handle-table",
+    "kernel/job-accounting",
     "kernel/loader",
     "kernel/loader/core",
     "kernel/mapping-table",

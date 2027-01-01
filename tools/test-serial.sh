@@ -111,6 +111,7 @@ readonly x86_session_table=(
     'delegate-end|self|batch|-|fat|-|process teardown, ended address spaces, and changes and waits in another process'
     'delegate-spawn|self|batch|-|fat|-|a ring-3 loader, start records, and cleanup after interrupted creation'
     'delegate-negative|self|batch|-|fat|-|delegated process refusals, resource limits, and creation through the runtime'
+    'jobs-root|self|batch|-|fat|-|root job charges, reservation and backing release'
     'delegate-smp|self|batch|-|-|-|four-CPU delegated teardown and remote unmap/protect confirmation'
     'limits|self|batch|-|fat|-|programs use 256 handles each and all 1,024 objects, and the heap has no room for a process'
     'fault-wait|self|batch|-|fat|-|a program that touches an unfinished change waits, or faults at once'
@@ -2136,6 +2137,12 @@ check_case() {
             expect_status "$status_success"
             expect_lines "^$session: .* ok$" "$message_checks"
             expect_lines "^test $session: $message_checks checks passed$" 1
+            expect_lines 'KERNEL PANIC' 0
+            ;;
+        jobs-root)
+            expect_status "$status_success"
+            expect_lines '^jobs-root: .* ok$' 4
+            expect_lines '^test jobs-root: 4 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         stop | last-close | delegate-end | delegate-negative | delegate-spawn | delegate-smp | limits | fault-wait | threads | threads-negative | thread-program | tls | futex | waitset | timers)
