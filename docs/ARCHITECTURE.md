@@ -282,7 +282,7 @@ mutex, and callers check their predicate again after every return.
 
 | Property | Value |
 | --- | --- |
-| Memory | One reservation for each thread, which takes two of the 256 ranges: a guard page without memory, a stack of 64 KiB, the block of its thread-local variables, and 64 bytes at its thread pointer. One memory object backs all of it but the guard page. |
+| Memory | One reservation for each thread, which takes two of the 1,024 ranges: a guard page without memory, a stack of 64 KiB, the block of its thread-local variables, and 64 bytes at its thread pointer. One memory object backs all of it but the guard page. |
 | Return | After the thread stops, `join` takes its result and unmaps its range if its closure returned and the worker released its reference to the result. |
 | Without a join | A dropped handle detaches the thread. The thread keeps its handle slot until a later spawn, join, or handle drop finds it stopped. The last reference owner destroys its unused result in place. A stack stays mapped if cleanup never runs or the worker exits before releasing its result. |
 | Failure | A start fails with `OutOfMemory` without a free thread, handle slot, object, range, or address. The closure is dropped, and nothing of the thread stays. If only the heap has no memory for the closure or its value, the program ends as for every other allocation. |

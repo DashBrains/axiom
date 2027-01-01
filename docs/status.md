@@ -96,9 +96,6 @@ Known limitations:
 
 - Temporary caps of 128 live roots, 1,024 ranges per address space, and 32
   unsettled processes remain until later job-quota work replaces them.
-- Preexisting `limits` crumb-range bound in the joined base
-  (`kernel/src/tests/limits.rs:1219`) needs updating for `ProcessControl`
-  backing.
 - Full CI suite (`tools/ci.sh all`), `ext4`, `miri`, Ubuntu 24.04 container
   check, and interactive smoke tests were left for CI and milestone integration.
 
