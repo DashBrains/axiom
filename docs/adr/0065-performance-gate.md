@@ -193,7 +193,7 @@ queues a report, wakes the pager and parks. The pager returns from its
 wait, receives the 72-byte report and checks its thread, address and
 absent-write cause. It maps the retained page in the reservation and
 answers with a 32-byte record that leaves the registers unchanged.
-It can wait again before the original thread resumes the store.
+It ordinarily waits again before the original thread resumes the store.
 The two user threads share a root. The boot CPU can run the kernel
 thread in between.
 Warm-up installs the private page tables. The samples install one PTE
@@ -217,11 +217,14 @@ from its wait set, receives the report with the saved registers and answers by
 copying back the registers with UID 0. The test kernel checks the
 answering process, syscall, round and UID after validating the live
 ticket. Answering removes the ticket and wakes the guest. The worker
-records the result and can park in its next wait before the original
+records the result and ordinarily parks in its next wait before the original
 thread is scheduled and restores its frame. The two address spaces
 differ, and CPU 0 can give the kernel thread a turn. These are the
 register and report copies of the forwarding transport. No guest
-memory payload is copied. Linux returns UID 0 from the kernel without a
+memory payload is copied. So `getuid` measures only the least cost of a
+forwarded call. A call with a buffer or a path adds at least one
+`fault_memory_read` or `fault_memory_write`, the copy, and its file or
+memory work, and this budget does not cover them. Linux returns UID 0 from the kernel without a
 user service turn. A read-only data disk supplies the ELF to Axiom's
 launcher. The matched Linux boot attaches the same disk and leaves it
 unused. The foreign process sends its samples to the service only
@@ -343,6 +346,11 @@ opens with `AXIOM_PERF 2 boot GUEST CPUS`. A case emits `AXIOM_PERF case
 NAME` and `AXIOM_PERF case-end NAME` at the start and end of its work.
 The host can observe those markers to bound the case and read vCPU
 scheduling counters. The guest sends the case's data after `case-end`.
+For `forwarded-getuid` on Axiom, the pair also encloses the start of the
+launcher, the reads of the program, the forwarded writes of its output and the
+end of the guest, because the service holds the output until then. The
+ticks of the samples do not include that work. The limit of a case and the
+scheduling counters do.
 Each series starts with `AXIOM_PERF series NAME CPU COUNT`, followed by
 `COUNT` frames of the form `AXIOM_PERF sample INDEX TICKS`. The smoke series name contains the case name and boot CPU count. Indices
 start at zero in each series. Futex wake appends a `0` or `1` tag to

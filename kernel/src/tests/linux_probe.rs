@@ -203,9 +203,13 @@ pub(super) fn run_batch(step: u8) {
 #[cfg(feature = "test-performance")]
 pub(super) fn run_performance() {
     let pair = start_pair("linux-server", b"performance-uid", None);
-    for (handle, role) in [(pair.launcher, "launcher"), (pair.service, "service")] {
+    // The service ends its guest after 45 seconds and says so itself.
+    for (handle, role, seconds) in [
+        (pair.launcher, "launcher", 45),
+        (pair.service, "service", 50),
+    ] {
         assert_eq!(
-            super::performance::wait(handle),
+            super::performance::wait(handle, seconds),
             UserReturn::Exited(0),
             "performance Linux {role}"
         );

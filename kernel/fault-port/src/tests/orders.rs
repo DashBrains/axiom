@@ -552,6 +552,38 @@ fn after_the_last_ticket_the_report_stays() {
 }
 
 #[test]
+fn a_port_has_a_delivery_while_a_ticket_lives() {
+    let Served {
+        mut kernel,
+        port,
+        thread,
+    } = served();
+    let process = kernel.world.threads[&thread].process();
+    let sibling = kernel.running(process);
+    let has_delivered = |kernel: &Kernel| kernel.world.ports[&port].has_delivered();
+    kernel.stop(thread);
+    kernel.stop(sibling);
+    assert!(!has_delivered(&kernel), "reports that wait have no ticket");
+
+    let first = kernel.deliver(port, thread);
+    assert!(has_delivered(&kernel));
+    let second = kernel.deliver(port, sibling);
+    kernel.answer((port, first), Action::Resume);
+    assert!(has_delivered(&kernel), "one of two tickets is left");
+    kernel.answer((port, second), Action::End);
+    assert!(!has_delivered(&kernel));
+
+    // The reaper takes the last ticket of a closed port.
+    let mut two = two_levels();
+    two.kernel.stop(two.thread);
+    two.kernel.deliver(two.inner, two.thread);
+    two.kernel.close(two.inner);
+    assert!(two.kernel.world.ports[&two.inner].has_delivered());
+    two.kernel.reap(two.inner);
+    assert!(!two.kernel.world.ports[&two.inner].has_delivered());
+}
+
+#[test]
 fn one_port_at_two_levels_gets_a_report_once_for_each() {
     let mut two = two_levels();
     let port = two.inner;

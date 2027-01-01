@@ -149,12 +149,9 @@ pub(super) fn run() {
     crate::console::println!("\nAXIOM_PERF 2 boot axiom {cpus}");
     process::start(server).expect("start echo server");
     process::start(client).expect("start performance client");
-    for (process, role) in [(client, "client"), (server, "server")] {
-        assert_eq!(
-            process::wait(process).expect("wait for probe"),
-            UserReturn::Exited(0),
-            "{role}"
-        );
+    // The host ends the boot after 120 seconds.
+    for (process, role, seconds) in [(client, "client", 100), (server, "server", 10)] {
+        assert_eq!(wait(process, seconds), UserReturn::Exited(0), "{role}");
     }
     assert_eq!(
         INACTIVE_NUDGES.load(Ordering::Relaxed),
@@ -182,17 +179,19 @@ pub(super) fn run() {
     arch::reboot();
 }
 
-pub(super) fn wait(handle: Handle) -> UserReturn {
-    let deadline = scheduler::clock::nanos() + 45_000_000_000;
+/// Waits for the end of a process, for at most `seconds`. It counts ticks, because the
+/// kernel thread passes here between the samples and a tick is the cheapest clock.
+pub(super) fn wait(handle: Handle, seconds: u64) -> UserReturn {
+    let deadline = scheduler::clock::ticks() + seconds * (1_000_000_000 / abi::clock::TICK_NANOS);
     loop {
         if let Some(result) = process::try_wait(handle).expect("wait for performance process") {
             return result;
         }
         assert!(
-            scheduler::clock::nanos() < deadline,
+            scheduler::clock::ticks() < deadline,
             "performance process did not settle"
         );
-        scheduler::kernel_wait(|| scheduler::clock::nanos() >= deadline);
+        scheduler::kernel_wait(|| scheduler::clock::ticks() >= deadline);
     }
 }
 
