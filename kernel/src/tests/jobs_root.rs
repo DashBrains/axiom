@@ -151,8 +151,9 @@ fn shared_pages(checks: &mut Checks, baseline: Totals) {
     let mut pages = memory::Pages::new(1).expect("shared page");
     pages.write(0, b"share").expect("initialize page");
     let rights = Rights::READ | Rights::DUPLICATE;
+    let mut pages = Some(pages);
     let (object, handle) = with_objects(|arena, handles| {
-        let object = crate::objects::insert_memory(arena, &mut Some(pages)).expect("object");
+        let object = crate::objects::insert_memory(arena, &mut pages).expect("object");
         let handle = handles
             .insert(Access::new(ObjectKind::MemoryRegion, rights), object)
             .expect("initial handle");

@@ -3,10 +3,10 @@
 
 use alloc::vec::Vec;
 
-use crate::objects::jobs::{Charge, Reservation};
+use crate::objects::jobs::{Charge, Reservation, finish_charge};
 use crate::objects::{ObjectArena, with_objects};
 
-use super::frame::{FRAME_BYTES, FRAME_SIZE};
+use super::frame::{FRAME_BYTES, FRAME_SIZE, MAX_OBJECT_FRAMES};
 use super::{Frame, MEMORY, MemoryError, to_usize};
 
 /// Pages cleared in one hold of the memory lock.
@@ -38,20 +38,39 @@ impl Pages {
     /// [`MemoryError::OutOfFrames`] if that many cannot be promised, and
     /// [`MemoryError::OutOfHeap`] if there is no room for their list.
     pub(crate) fn promise(count: u64) -> Result<Self, MemoryError> {
-        {
+        if count > MAX_OBJECT_FRAMES {
+            return Err(MemoryError::OutOfFrames);
+        }
+        let bytes = to_usize(count)
+            .checked_mul(FRAME_BYTES + size_of::<Frame>())
+            .ok_or(MemoryError::OutOfFrames)?;
+        let reservation =
+            (bytes != 0).then(|| with_objects(|arena, _| arena.reserve_charge(bytes)));
+
+        let promised = {
             let mut memory = MEMORY.lock();
-            let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
-            if !memory.frames.promise(count) {
-                return Err(MemoryError::OutOfFrames);
+            memory
+                .as_mut()
+                .ok_or(MemoryError::NotInitialized)
+                .and_then(|memory| {
+                    if memory.frames.promise(count) {
+                        Ok(())
+                    } else {
+                        Err(MemoryError::OutOfFrames)
+                    }
+                })
+        };
+        if let Err(error) = promised {
+            if let Some(reservation) = reservation {
+                reservation.cancel();
             }
+            return Err(error);
         }
 
-        let bytes = to_usize(count) * (FRAME_BYTES + size_of::<Frame>());
-        let reservation = with_objects(|arena, _| arena.reserve_charge(bytes));
         let mut pages = Self {
             frames: Vec::new(),
             count,
-            charge: Some(PageCharge::Draft(reservation)),
+            charge: reservation.map(PageCharge::Draft),
         };
         pages
             .frames
@@ -94,6 +113,9 @@ impl Pages {
 
     /// The object takes ownership of all the supplied frames and their list.
     pub(crate) fn commit(&mut self, arena: &mut ObjectArena) {
+        if self.count == 0 {
+            return;
+        }
         assert_eq!(
             self.missing(),
             0,
@@ -167,7 +189,7 @@ impl Pages {
             .get(to_usize(offset / FRAME_SIZE)..to_usize(end / FRAME_SIZE))
     }
 
-    fn missing(&self) -> u64 {
+    pub(crate) fn missing(&self) -> u64 {
         self.count - self.frames.len() as u64
     }
 
@@ -204,6 +226,9 @@ impl Drop for Pages {
         #[cfg(feature = "user-page-hooks")]
         crate::tests::hooks::pages_dropped();
 
+        if self.count == 0 {
+            return;
+        }
         let missing = self.missing();
         let Some(mut charge) = self.charge.take() else {
             panic!("pages lost their charge");
@@ -213,26 +238,25 @@ impl Drop for Pages {
             let group = self.frames.len().min(RELEASE_GROUP);
             let (done, freed) = self.release_group(missing);
             refused += group - freed;
-            if done && refused == 0 {
-                match charge {
-                    PageCharge::Draft(reservation) => reservation.cancel(),
-                    PageCharge::Live(charge) => with_objects(|arena, _| arena.give_back(charge)),
-                }
-                break;
-            }
-
             let mut bytes = freed * FRAME_BYTES;
             if done {
                 bytes +=
                     to_usize(self.count) * size_of::<Frame>() + to_usize(missing) * FRAME_BYTES;
             }
-            match &mut charge {
-                PageCharge::Draft(reservation) => reservation.cancel_part(bytes),
-                PageCharge::Live(charge) => {
-                    with_objects(|arena, _| arena.refund_part(charge, bytes))
+            if bytes != 0 {
+                match &mut charge {
+                    PageCharge::Draft(reservation) => reservation.cancel_part(bytes),
+                    PageCharge::Live(charge) => {
+                        with_objects(|arena, _| arena.refund_part(charge, bytes))
+                    }
                 }
             }
             if done {
+                let refused_bytes = refused * FRAME_BYTES;
+                match charge {
+                    PageCharge::Draft(reservation) => reservation.finish(refused_bytes),
+                    PageCharge::Live(charge) => finish_charge(charge, refused_bytes),
+                }
                 break;
             }
             #[cfg(feature = "test-smp-unmap")]

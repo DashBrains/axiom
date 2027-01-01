@@ -304,7 +304,8 @@ impl Victim {
 
         let mut pages = Pages::new(1).expect("a page");
         pages.write(0, programs::image()).expect("one page");
-        let object = with_objects(|arena, _| objects::insert_memory(arena, &mut Some(pages)))
+        let mut pages = Some(pages);
+        let object = with_objects(|arena, _| objects::insert_memory(arena, &mut pages))
             .expect("a memory object");
         Self {
             context,
@@ -643,7 +644,8 @@ fn changing_memory(c: &mut Checks) {
 
     let victim = Victim::new(Program::Load);
     let pages = Pages::new(2).expect("pages");
-    let object = with_objects(|arena, _| objects::insert_memory(arena, &mut Some(pages)))
+    let mut pages = Some(pages);
+    let object = with_objects(|arena, _| objects::insert_memory(arena, &mut pages))
         .expect("a memory object");
     map_pages(victim.space, object, (2 * PAGE, RW));
     let end = WINDOW / 2;

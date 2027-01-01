@@ -42,11 +42,30 @@ Verification
   page-table growth, range growth, or ELF source buffer, or charged a
   page table again on reuse.
 
-The first release map added 10 dispatch instructions at both one page
-and 512 pages. With the page tables already present, the map medians fell
-by 170 instructions at both sizes. Protect fell by 163 and 674 instructions,
-and unmap fell by 150 and 661. These paired one-CPU QEMU TCG runs used
-`-icount shift=0,sleep=off` and cover emulated dispatch.
+The review round added debug checks for outstanding reservation and charge
+tokens, made table reservation precede range edits, and included frame
+promises in the recount. Draft roots and published roots now return
+registration and table charges in the same groups.
+
+- The same 12 debug and release cases passed again, with 20 boots per
+  profile. `/bin/bash tools/test-serial.sh fault-wait` passed its debug boot.
+  `/bin/bash tools/ci.sh checks` passed on the reviewed code.
+- `cargo test -p job-accounting -p mapping-table` passed 37 host tests.
+  `cargo test --release -p job-accounting` passed six tests and confirmed
+  both release token types have no destructor.
+- Three scratch mutations exited 35 when they dropped a committed charge,
+  left a reservation after refused range growth, or leaked a frame promise.
+
+The initial one-CPU TCG comparison measured 10 extra dispatch instructions
+for the first map at both one page and 512 pages. The warmed runs measured
+150 to 674 fewer instructions. The accounting change provides no known
+cause for those decreases. Compiler code layout or inlining is the likely
+explanation.
+
+The ledger observes a single root payer. The existing capacity checks govern
+admission. The recount runs at quiescent or explicitly staged checkpoints.
+The instruction results cover emulated dispatch in QEMU TCG with
+`-icount shift=0,sleep=off`. Hosted CI has not run this revision.
 
 ## M44 step 2. Empty call and message round trip
 

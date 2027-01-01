@@ -1200,17 +1200,21 @@ and `handles` QEMU cases check these rules.
   range records. An ELF file read contributes its temporary buffer. Device
   registers and virtual reservations contribute no data frames. Backing for
   handles, queues, wait-set entries and pin records is outside this ledger.
-- **J2. The charge follows the resource.** A prepared process, root
-  registration, or stack still waiting for publication stays reserved under
-  `OBJECTS`. A slot returns its charge when the arena removes its object.
-  A detached box returns its charge after deallocation. A root registration
-  returns its charge when its registry entry is cleared. A thread that has
+- **J2. The charge follows the resource.** Draft processes, root
+  registrations with their initial table frames, kernel stacks, and
+  memory objects with their frame promises stay reserved under `OBJECTS`
+  until publication. A loader reserves its file buffer before reading and
+  commits it when the read succeeds. A slot returns its charge when the
+  arena removes its object. A detached box returns its charge after
+  deallocation. A root registration returns its charge when its registry
+  entry is cleared. A thread that has
   stopped can return its stack and saved state after the scheduler finds it
   unclaimed. A handle that retains a terminal object retains the charge for
   its slot and boxed record.
 - **J3. Counting leaves admission unchanged.** The existing capacity and
-  error checks still decide each call. The `jobs-root`, `limits`, and `stop`
-  tests compare the ledger against live records and arena reservations at
+  error checks still decide each call. The `jobs-root`, `limits`, `stop`,
+  `mem-objects`, `mem-negative`, `delegate-spawn`, and `udev-stop` tests
+  compare the ledger against live records and arena reservations at
   controlled points.
 - **J4. Memory charges stay with the backing.** Handles, mappings and pins
   retain the creation job's memory object. They never duplicate its payload

@@ -913,6 +913,7 @@ fn pinned(c: &mut Checks, disks: Disks) {
                 (trace(&TEARDOWN_WITH_PINS), PINS),
             );
         drop(survivor);
+        assert_recount(PrivateBacking::default());
     }
 }
 

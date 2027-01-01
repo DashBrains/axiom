@@ -232,7 +232,10 @@ pub struct Growth<'a, T> {
     capacity: usize,
 }
 
-impl<T> Growth<'_, T> {
+/// Proof that backing for this range-table growth was allocated.
+pub struct Grown<'a>(core::marker::PhantomData<&'a mut &'a ()>);
+
+impl<'a, T> Growth<'a, T> {
     pub fn bytes(&self) -> usize {
         (self.capacity - self.entries.capacity()) * size_of::<Entry<T>>()
     }
@@ -240,10 +243,20 @@ impl<T> Growth<'_, T> {
     /// # Errors
     ///
     /// Returns `OutOfMemory` if the allocation fails.
-    pub fn allocate(self) -> Result<(), Refusal> {
+    ///
+    /// # Panics
+    ///
+    /// If the backing capacity differs from the reserved capacity.
+    pub fn allocate(self) -> Result<Grown<'a>, Refusal> {
         self.entries
             .try_reserve_exact(self.capacity - self.entries.len())
-            .map_err(|_| Refusal::OutOfMemory)
+            .map_err(|_| Refusal::OutOfMemory)?;
+        assert_eq!(
+            self.entries.capacity(),
+            self.capacity,
+            "range backing must match its price"
+        );
+        Ok(Grown(core::marker::PhantomData))
     }
 }
 
@@ -370,7 +383,7 @@ impl<T: Copy> MappingTable<T> {
     pub fn reserve_with(
         &mut self,
         span: Span,
-        grow: impl FnOnce(Growth<'_, T>) -> Result<(), Refusal>,
+        grow: impl for<'a> FnOnce(Growth<'a, T>) -> Result<Grown<'a>, Refusal>,
     ) -> Result<(), Refusal> {
         let added = self.map_records_needed(span, Placement::InFree)?;
         self.make_room(added, grow)?;
@@ -453,7 +466,7 @@ impl<T: Copy> MappingTable<T> {
     pub fn begin_map_with(
         &mut self,
         (region, placement): (Region<T>, Placement),
-        grow: impl FnOnce(Growth<'_, T>) -> Result<(), Refusal>,
+        grow: impl for<'a> FnOnce(Growth<'a, T>) -> Result<Grown<'a>, Refusal>,
     ) -> Result<(), Refusal> {
         let Region { span, usage } = region;
         let Usage::Mapped(mapping) = usage else {
@@ -502,7 +515,7 @@ impl<T: Copy> MappingTable<T> {
     pub fn check_unmap_with(
         &mut self,
         span: Span,
-        grow: impl FnOnce(Growth<'_, T>) -> Result<(), Refusal>,
+        grow: impl for<'a> FnOnce(Growth<'a, T>) -> Result<Grown<'a>, Refusal>,
     ) -> Result<[Option<T>; 2], Refusal> {
         if self.is_changing(span) {
             return Err(Refusal::Changing);
@@ -626,7 +639,7 @@ impl<T: Copy> MappingTable<T> {
     pub fn begin_protect_with(
         &mut self,
         (span, permissions): (Span, Permissions),
-        grow: impl FnOnce(Growth<'_, T>) -> Result<(), Refusal>,
+        grow: impl for<'a> FnOnce(Growth<'a, T>) -> Result<Grown<'a>, Refusal>,
     ) -> Result<(), Refusal> {
         let (_, added) = self.protect_ends(span, permissions)?;
         self.make_room(added, grow)?;
@@ -707,7 +720,7 @@ impl<T: Copy> MappingTable<T> {
     fn make_room(
         &mut self,
         added: usize,
-        grow: impl FnOnce(Growth<'_, T>) -> Result<(), Refusal>,
+        grow: impl for<'a> FnOnce(Growth<'a, T>) -> Result<Grown<'a>, Refusal>,
     ) -> Result<(), Refusal> {
         let needed = self.entries.len() + added;
         let capacity = self.entries.capacity();
@@ -719,6 +732,7 @@ impl<T: Copy> MappingTable<T> {
             entries: &mut self.entries,
             capacity: needed.max(capacity * 2).max(4),
         })
+        .map(|_| ())
     }
 
     /// Checks room for the parts of the ranges that `span` cuts, and returns

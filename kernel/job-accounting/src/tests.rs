@@ -149,3 +149,33 @@ fn partial_refunds_and_merges_keep_the_remaining_charge_at_each_ancestor() {
     charge.give_back(&mut tree);
     assert_eq!(tree.totals, [Totals::EMPTY; 2]);
 }
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "dropped a reservation with outstanding usage")]
+fn a_leaked_reservation_panics() {
+    let mut tree = Tree::new([None]);
+    let reservation = Request::new(0, Usage::memory(1))
+        .reserve(&mut tree)
+        .unwrap();
+    drop(reservation);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "dropped a committed charge with outstanding usage")]
+fn a_leaked_charge_panics() {
+    let mut tree = Tree::new([None]);
+    let reservation = Request::new(0, Usage::memory(1))
+        .reserve(&mut tree)
+        .unwrap();
+    let [charge] = reservation.commit(&mut tree);
+    drop(charge);
+}
+
+#[cfg(not(debug_assertions))]
+#[test]
+fn release_tokens_have_no_drop_glue() {
+    assert!(!core::mem::needs_drop::<Reserved<(), 1>>());
+    assert!(!core::mem::needs_drop::<Committed<()>>());
+}

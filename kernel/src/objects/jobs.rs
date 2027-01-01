@@ -74,7 +74,24 @@ impl Reservation {
     }
 
     pub(crate) fn cancel_part(&mut self, bytes: usize) {
-        with_objects(|arena, _| self.0.cancel_part(Usage::memory(bytes), &mut arena.job));
+        with_objects(|arena, _| self.cancel_part_in(arena, bytes));
+    }
+
+    pub(crate) fn cancel_part_in(&mut self, arena: &mut ObjectArena, bytes: usize) {
+        self.0.cancel_part(Usage::memory(bytes), &mut arena.job);
+    }
+
+    pub(crate) fn finish(self, refused_bytes: usize) {
+        if refused_bytes == 0 {
+            self.0.finish();
+        } else {
+            assert_eq!(self.0.usage(), Usage::memory(refused_bytes));
+            self.abandon();
+        }
+    }
+
+    pub(crate) fn abandon(self) {
+        self.0.abandon();
     }
 
     pub(crate) fn cancel(self) {
@@ -107,13 +124,30 @@ impl<T> Staged<T> {
 }
 
 impl<T: Copy> Staged<T> {
-    pub(crate) fn cancel_part(&mut self, bytes: usize) {
-        self.reserved.cancel_part(bytes);
+    pub(crate) fn cancel_part_in(&mut self, arena: &mut ObjectArena, bytes: usize) {
+        self.reserved.cancel_part_in(arena, bytes);
+    }
+
+    pub(crate) fn finish(self, refused_bytes: usize) {
+        self.reserved.finish(refused_bytes);
+    }
+
+    pub(crate) fn abandon(self) {
+        self.reserved.abandon();
     }
 
     /// Cancels after the caller frees the backing named by this copyable value.
     pub(crate) fn cancel_in(self, arena: &mut ObjectArena) {
         arena.job.cancel(self.reserved);
+    }
+}
+
+pub(crate) fn finish_charge(charge: Charge, refused_bytes: usize) {
+    if refused_bytes == 0 {
+        charge.finish();
+    } else {
+        assert_eq!(charge.usage(), Usage::memory(refused_bytes));
+        charge.abandon();
     }
 }
 
@@ -276,11 +310,17 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
                 .unwrap_or_else(|| panic!("live resource sizes fit"));
         }
 
-        let (draft_frames, draft_bytes) = private.draft.map_or((0, 0), |pages| {
-            let (frames, list) = pages.backing();
-            (frames, memory::to_usize(pages.size()) + list)
-        });
-        let (registered, tables) = memory::recount_frames(page_frames, draft_frames);
+        let (draft_frames, draft_promised, draft_bytes) =
+            private.draft.map_or((0, 0, 0), |pages| {
+                let (frames, list) = pages.backing();
+                (
+                    frames,
+                    pages.missing(),
+                    memory::to_usize(pages.size()) + list,
+                )
+            });
+        let (registered, tables) =
+            memory::recount_frames(page_frames, (draft_frames, draft_promised));
         assert_eq!(
             registered,
             resident_roots + private.staged_roots + private.detached_roots,

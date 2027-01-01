@@ -209,8 +209,7 @@ pub(crate) fn read_program(node: NodeId) -> Result<ProgramBytes, AxiomError> {
         }
 
         let size = to_usize(stat.size);
-        let reservation = objects::with_objects(|arena, _| arena.reserve_charge(size));
-        let image = reservation.prepare(|| {
+        let read = || {
             let mut image = Vec::new();
             image
                 .try_reserve_exact(size)
@@ -220,8 +219,16 @@ pub(crate) fn read_program(node: NodeId) -> Result<ProgramBytes, AxiomError> {
                 return Err(AxiomError::InvalidImage);
             }
             Ok(image)
-        })?;
+        };
+        if size == 0 {
+            return Ok(ProgramBytes {
+                bytes: read()?,
+                charge: None,
+            });
+        }
 
+        let reservation = objects::with_objects(|arena, _| arena.reserve_charge(size));
+        let image = reservation.prepare(read)?;
         Ok(objects::with_objects(|arena, _| {
             let objects::jobs::Charged {
                 value: bytes,

@@ -546,7 +546,10 @@ fn free_page_tables(teardown: &mut Teardown) -> Result<bool, MemoryError> {
 
 /// Reconciles allocator ownership with each registered tree and named kernel use.
 #[cfg(feature = "job-recount")]
-pub(crate) fn recount_frames(page_frames: u64, draft_frames: u64) -> (usize, u64) {
+pub(crate) fn recount_frames(
+    page_frames: u64,
+    (draft_frames, draft_promised): (u64, u64),
+) -> (usize, u64) {
     use crate::process::usermode::{KERNEL_STACK_BYTES, KERNEL_STACK_SLOTS};
     use cpu_state::MAX_CPUS;
 
@@ -566,7 +569,12 @@ pub(crate) fn recount_frames(page_frames: u64, draft_frames: u64) -> (usize, u64
         tables += walked;
     }
 
-    let allocated_to_pages = memory.frames.object_frames() - memory.frames.promised_frames();
+    let promised = memory.frames.promised_frames();
+    assert_eq!(
+        promised, draft_promised,
+        "promised frames differ from drafts"
+    );
+    let allocated_to_pages = memory.frames.object_frames() - promised;
     assert_eq!(
         page_frames + draft_frames,
         allocated_to_pages,
@@ -668,10 +676,10 @@ fn with_user_range<R>(
 
 /// Checks the table and frame budget before `mark` can change the range
 /// table. If `mark` succeeds, installs every table under the same memory lock.
-pub(crate) fn prepare_user_range<R, E: From<MemoryError>>(
+pub(crate) fn prepare_user_range<E: From<MemoryError>>(
     range: UserRange,
-    mark: impl FnOnce(u64) -> Result<R, E>,
-) -> Result<R, E> {
+    mark: impl FnOnce(u64) -> Result<(), E>,
+) -> Result<(), E> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
     let space = memory
@@ -686,7 +694,7 @@ pub(crate) fn prepare_user_range<R, E: From<MemoryError>>(
         .page_table
         .needed_user_tables(range, spare)
         .map_err(MemoryError::from)?;
-    let prepared = mark(needed)?;
+    mark(needed)?;
 
     let added = memory
         .page_table
@@ -696,7 +704,7 @@ pub(crate) fn prepare_user_range<R, E: From<MemoryError>>(
         "the prepared page tables must match the budget (G4)"
     );
     space.tables += added;
-    Ok(prepared)
+    Ok(())
 }
 
 /// Maps pages that [`prepare_user_range`] prepared. A memory object owns the

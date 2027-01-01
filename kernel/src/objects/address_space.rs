@@ -30,24 +30,24 @@ use abi::memory::Permissions;
 use abi::{AxiomError, user};
 use cpu_state::RootOn;
 use mapping_table::{
-    Afterward, Growth, Mapping, MappingTable, Placement, Refusal, Region, Span, Usage,
+    Afterward, Grown, Growth, Mapping, MappingTable, Placement, Refusal, Region, Span, Usage,
 };
 use object_arena::ObjectId;
 
-use super::jobs::{Charge, Charged, Reservation, Root, Staged};
+use super::jobs::{Charge, Charged, Reservation, Root, Staged, finish_charge};
 use super::word;
 use super::{
     Object, ObjectArena, arena_error, drop_reference, insert_memory, release, release_mapped,
     with_objects,
 };
-use crate::arch::paging::{UserMapping, UserPage, UserRange, UserSource};
+use crate::arch::paging::{Reclaimed, UserMapping, UserPage, UserRange, UserSource};
 use crate::console;
 use crate::memory::frame::FRAME_BYTES;
 use crate::memory::{self, MemoryError, Pages, to_usize};
+use crate::scheduler::{self, ThreadSet};
 
 /// Registration and the initial page table, before the space has any mappings.
 pub(crate) const ROOT_BYTES: usize = memory::SPACE_RECORD_BYTES + FRAME_BYTES;
-use crate::scheduler::{self, ThreadSet};
 
 /// Page-table entries that a change writes in one hold of the lock.
 pub(crate) const CHANGE_GROUP: u64 = 512;
@@ -181,29 +181,39 @@ impl AddressSpace {
         #[cfg(feature = "test-jobs-root")]
         crate::tests::jobs_root::before_root_free(root, &self.mappings);
 
-        let detached = with_objects(|arena, _| {
-            let teardown = memory::forget_address_space(root)?;
-            arena.refund_part(&mut charge, memory::SPACE_RECORD_BYTES);
-            Ok(teardown)
-        });
-        let reclaimed = detached.and_then(|teardown| {
-            memory::reclaim_address_space(teardown, |freed| {
-                with_objects(|arena, _| {
-                    arena.refund_part(&mut charge, to_usize(freed) * FRAME_BYTES)
-                });
-            })
-        });
-        if let Err(error) = reclaimed {
-            log_teardown_error(error);
-            return;
-        }
+        let reclaimed =
+            match reclaim_root(root, |arena, bytes| arena.refund_part(&mut charge, bytes)) {
+                Ok(reclaimed) => reclaimed,
+                Err(error) => {
+                    charge.abandon();
+                    log_teardown_error(error);
+                    return;
+                }
+            };
 
         let bytes = self.mappings.backing_bytes();
         for object in self.mappings.into_objects() {
             release_mapped(object);
         }
-        with_objects(|arena, _| arena.refund_part(&mut charge, bytes));
+        if bytes != 0 {
+            with_objects(|arena, _| arena.refund_part(&mut charge, bytes));
+        }
+        finish_charge(charge, to_usize(reclaimed.refused) * FRAME_BYTES);
     }
+}
+
+fn reclaim_root(
+    root: u64,
+    mut refund: impl FnMut(&mut ObjectArena, usize),
+) -> Result<Reclaimed, MemoryError> {
+    let detached = with_objects(|arena, _| {
+        let teardown = memory::forget_address_space(root)?;
+        refund(arena, memory::SPACE_RECORD_BYTES);
+        Ok::<_, MemoryError>(teardown)
+    })?;
+    memory::reclaim_address_space(detached, |freed| {
+        with_objects(|arena, _| refund(arena, to_usize(freed) * FRAME_BYTES));
+    })
 }
 
 fn log_teardown_error(error: MemoryError) {
@@ -324,12 +334,12 @@ impl Unpublished {
 impl Drop for Unpublished {
     fn drop(&mut self) {
         if let Some(mut root) = self.root.take() {
-            let reclaimed = memory::forget_address_space(root.value)
-                .and_then(|teardown| memory::reclaim_address_space(teardown, |_| {}));
-            match reclaimed {
-                Ok(freed) if freed.tables == 1 => with_objects(|arena, _| root.cancel_in(arena)),
-                Ok(_) => root.cancel_part(memory::SPACE_RECORD_BYTES),
-                Err(error) => log_teardown_error(error),
+            match reclaim_root(root.value, |arena, bytes| root.cancel_part_in(arena, bytes)) {
+                Ok(reclaimed) => root.finish(to_usize(reclaimed.refused) * FRAME_BYTES),
+                Err(error) => {
+                    root.abandon();
+                    log_teardown_error(error);
+                }
             }
         }
     }
@@ -374,16 +384,16 @@ fn space_and_job(
     Ok((space, &mut arena.job))
 }
 
-fn grow_ranges(
+fn grow_ranges<'a>(
     job: &mut Root,
     charge: &mut Charge,
-    growth: Growth<'_, ObjectId>,
-) -> Result<(), Refusal> {
+    growth: Growth<'a, ObjectId>,
+) -> Result<Grown<'a>, Refusal> {
     let reservation = job.reserve(growth.bytes());
     match growth.allocate() {
-        Ok(()) => {
+        Ok(grown) => {
             charge.merge(job.commit(reservation));
-            Ok(())
+            Ok(grown)
         }
         Err(error) => {
             job.cancel(reservation);
@@ -409,14 +419,21 @@ impl AddressSpace {
             root: root.value,
             span,
         };
-        let reserved = memory::prepare_user_range(range, |needed| {
-            mark(&mut self.mappings, job, &mut root.charge).map_err(Refused::from)?;
-            Ok::<_, Refused>((needed != 0).then(|| job.reserve(to_usize(needed) * FRAME_BYTES)))
-        })?;
-        if let Some(reserved) = reserved {
-            root.charge.merge(job.commit(reserved));
+        let mut reservation = None;
+        let result = memory::prepare_user_range(range, |needed| {
+            if needed != 0 {
+                reservation = Some(job.reserve(to_usize(needed) * FRAME_BYTES));
+            }
+            mark(&mut self.mappings, job, &mut root.charge).map_err(Refused::from)
+        });
+        if let Some(reserved) = reservation {
+            if result.is_ok() {
+                root.charge.merge(job.commit(reserved));
+            } else {
+                job.cancel(reserved);
+            }
         }
-        Ok(())
+        result
     }
 
     fn grow<R>(

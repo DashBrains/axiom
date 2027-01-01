@@ -1192,9 +1192,11 @@ fn wide_heap_refusal(c: &mut Checks, p: &mut Client, target: WideTarget) {
         }
     }
     let before = wide_resources(p, target);
+    let ledger = assert_recount(PrivateBacking::default());
     let mapped = p.map(read_write(target.object, PAGE));
     let after = wide_resources(p, target);
     drop(blocks);
+    assert_eq!(assert_recount(PrivateBacking::default()), ledger);
     c.check("heap exhaustion after table preflight leaves the root and its resources unchanged")
         .equals(
             (mapped, after, p.query(WIDE_LOW).map(|r| r.state)),

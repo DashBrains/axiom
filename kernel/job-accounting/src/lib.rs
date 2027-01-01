@@ -103,6 +103,26 @@ pub struct Reserved<I, const N: usize>([Request<I>; N]);
 #[derive(Debug)]
 pub struct Committed<I>(Request<I>);
 
+#[cfg(debug_assertions)]
+impl<I, const N: usize> Drop for Reserved<I, N> {
+    fn drop(&mut self) {
+        assert!(
+            self.0.iter().all(|request| request.usage == Usage::ZERO),
+            "dropped a reservation with outstanding usage"
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+impl<I> Drop for Committed<I> {
+    fn drop(&mut self) {
+        assert!(
+            self.0.usage == Usage::ZERO,
+            "dropped a committed charge with outstanding usage"
+        );
+    }
+}
+
 /// Reserves every request in one transaction. Scratch space depends only on
 /// the number of owners and the maximum path depth. A shared ancestor receives
 /// one update with the sum of the requests that reach it.
@@ -148,7 +168,7 @@ impl<I: Copy + Eq, const N: usize> Reserved<I, N> {
     ///
     /// If the issuing store no longer contains the reservation.
     pub fn commit(self, store: &mut impl JobStore<Id = I>) -> [Committed<I>; N] {
-        self.0.map(|request| {
+        self.into_requests().map(|request| {
             request.update(store, |totals, usage| {
                 let reserved = totals.reserved.checked_sub(usage)?;
                 let committed = totals.committed.checked_add(usage)?;
@@ -167,17 +187,54 @@ impl<I: Copy + Eq, const N: usize> Reserved<I, N> {
     ///
     /// If the issuing store no longer contains the reservation.
     pub fn cancel(self, store: &mut impl JobStore<Id = I>) {
-        for request in self.0 {
+        for request in self.into_requests() {
             request.update(store, |mut totals, usage| {
                 totals.reserved = totals.reserved.checked_sub(usage)?;
                 Some(totals)
             });
         }
     }
+
+    /// Consumes a fully refunded reservation.
+    ///
+    /// # Panics
+    ///
+    /// If the reservation still contains usage.
+    pub fn finish(self) {
+        assert!(
+            self.into_requests()
+                .iter()
+                .all(|request| request.usage == Usage::ZERO),
+            "finishing a reservation requires all its usage to be returned"
+        );
+    }
+
+    /// Leaves its remaining usage in the store when backing cannot be reclaimed.
+    pub fn abandon(self) {
+        #[cfg(debug_assertions)]
+        core::mem::forget(self);
+    }
+
+    fn into_requests(self) -> [Request<I>; N] {
+        let requests = self.0;
+        #[cfg(debug_assertions)]
+        core::mem::forget(self);
+        requests
+    }
 }
 
 impl<I: Copy + Eq> Reserved<I, 1> {
+    /// Usage still held by this reservation.
+    pub fn usage(&self) -> Usage {
+        let [request] = &self.0;
+        request.usage
+    }
+
     /// Cancels the part of a reservation whose backing has been released.
+    ///
+    /// # Panics
+    ///
+    /// If the amount exceeds the reservation or the store no longer contains it.
     pub fn cancel_part(&mut self, usage: Usage, store: &mut impl JobStore<Id = I>) {
         let [request] = &mut self.0;
         Reserved([request.split(usage)]).cancel(store);
@@ -191,28 +248,65 @@ impl<I: Copy + Eq> Committed<I> {
     ///
     /// If the charges name different payers or their sum overflows.
     pub fn merge(&mut self, other: Self) {
-        assert!(self.0.payer == other.0.payer, "charge owners must match");
+        let other = other.into_request();
+        assert!(self.0.payer == other.payer, "charge owners must match");
         self.0.usage = self
             .0
             .usage
-            .checked_add(other.0.usage)
+            .checked_add(other.usage)
             .unwrap_or_else(|| panic!("committed charges fit in the ledger"));
     }
 
     /// Returns only the backing that has become reusable.
+    ///
+    /// # Panics
+    ///
+    /// If the amount exceeds the charge or the store no longer contains it.
     pub fn give_back_part(&mut self, usage: Usage, store: &mut impl JobStore<Id = I>) {
         Self(self.0.split(usage)).give_back(store);
     }
+
     /// Returns this owner's charge after its backing is reusable.
     ///
     /// # Panics
     ///
     /// If the issuing store no longer contains the charge.
     pub fn give_back(self, store: &mut impl JobStore<Id = I>) {
-        self.0.update(store, |mut totals, usage| {
+        self.into_request().update(store, |mut totals, usage| {
             totals.committed = totals.committed.checked_sub(usage)?;
             Some(totals)
         });
+    }
+
+    /// Usage still held by this charge.
+    pub fn usage(&self) -> Usage {
+        self.0.usage
+    }
+
+    /// Consumes a fully refunded charge.
+    ///
+    /// # Panics
+    ///
+    /// If the charge still contains usage.
+    pub fn finish(self) {
+        assert_eq!(
+            self.into_request().usage,
+            Usage::ZERO,
+            "finishing a charge requires all its usage to be returned"
+        );
+    }
+
+    /// Leaves its remaining usage in the store when backing cannot be reclaimed.
+    pub fn abandon(self) {
+        #[cfg(debug_assertions)]
+        core::mem::forget(self);
+    }
+
+    fn into_request(self) -> Request<I> {
+        let request = self.0;
+        #[cfg(debug_assertions)]
+        core::mem::forget(self);
+        request
     }
 }
 
