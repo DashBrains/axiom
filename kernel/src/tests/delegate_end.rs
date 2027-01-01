@@ -389,8 +389,8 @@ fn console_reader(c: &mut Checks) {
     let boot = objects::boot_handles().expect("boot handles");
     let (mut p, grants) = current(&[(boot.console, READ | WRITE | COPY)]);
     let input = raw(*grants.first().expect("one handle"));
-    p.post(syscall::READ, [input, DATA, 8, 0, 0]);
     arm(1, || console::inject_input(b"k"));
+    p.post(syscall::READ, [input, DATA, 8, 0, 0]);
     p.finish().expect("read");
 
     let mut shell = ShellTask::new();
@@ -946,7 +946,7 @@ impl Family {
         Self { p, file, near, far }
     }
 
-    /// Starts the program, and looks for the result before each turn of the reaper.
+    /// Starts the program without giving the reaper a turn.
     fn start(&mut self, args: &[u8]) -> Handle {
         let grants = [self.file, self.far].map(|handle| abi::process::Grant {
             handle,
@@ -962,7 +962,8 @@ impl Family {
             syscall::SPAWN,
             [raw(self.file), PATH_B, 2, PATH_A, args.len() as u64],
         );
-        let program = self.p.returned().expect("spawn");
+        assert!(turns_until(|| self.p.is_done()), "spawn returns");
+        let program = self.p.finish().expect("spawn");
         Handle::from_raw(u32::try_from(program).expect("a handle"))
     }
 
@@ -1019,6 +1020,29 @@ fn has_exited(id: ObjectId) -> bool {
     })
 }
 
+fn thread_slot(id: ObjectId) -> usize {
+    with_objects(|arena, _| {
+        let process = arena
+            .get(id)
+            .expect("a process")
+            .as_process()
+            .expect("a process");
+        let thread = process
+            .threads
+            .iter()
+            .flatten()
+            .next()
+            .copied()
+            .expect("a thread");
+        arena
+            .get(thread)
+            .expect("a thread")
+            .as_thread()
+            .expect("a thread")
+            .slot
+    })
+}
+
 /// The program ends while its child runs, and its parent keeps the handle.
 fn old_program_leaves(c: &mut Checks) {
     let mut family = Family::new();
@@ -1026,16 +1050,25 @@ fn old_program_leaves(c: &mut Checks) {
     family.p.post(syscall::CLOSE, [raw(family.far), 0, 0, 0, 0]);
     let has_left = turns_until(|| {
         family.p.is_done()
-            && matches!(younger(&family.p).as_slice(), &[parent, _] if has_exited(parent))
+            && matches!(
+                younger(&family.p).as_slice(),
+                &[parent, _] if has_exited(parent) && has_stopped(thread_slot(parent))
+            )
     });
     family.p.finish().expect("close");
     let &[parent, child] = younger(&family.p).as_slice() else {
         panic!("the program and its child");
     };
+    let child_slot = thread_slot(child);
     let before = (has_left, has_exited(child), family.is_closed());
 
     let mut steps = 0;
+    let mut child_reapable = false;
     while !family.is_closed() && steps < MANY_STEPS {
+        if !child_reapable && has_exited(child) {
+            assert!(turns_until(|| has_stopped(child_slot)), "the child stops");
+            child_reapable = true;
+        }
         reaper::run_one_step();
         steps += 1;
     }

@@ -1925,7 +1925,8 @@ creates substantial overhead, adding thousands of lines of higher-level
 services will not resolve the underlying architectural problem.
 The [performance gate plan](adr/0065-performance-gate.md) specifies paired
 measurements of Axiom and Linux. The TCG smoke boots verify the empty call,
-message round trip and serial stream on both guests.
+message round trip, same-CPU thread handovers, private-word wakes,
+shared memory, maps and unmaps, and the serial stream on both guests.
 
 The same rule applies to the kernel ABI. Nothing is frozen that has not run
 first.

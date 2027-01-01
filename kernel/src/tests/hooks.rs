@@ -122,7 +122,7 @@ pub(super) fn arm(rounds: usize, action: impl FnOnce() + Send + 'static) {
 }
 
 /// Runs `action` after `rounds` rounds of system calls on the chosen thread.
-#[cfg(feature = "test-waitset")]
+#[cfg(any(feature = "test-msg", feature = "test-waitset"))]
 pub(super) fn arm_for(slot: usize, rounds: usize, action: impl FnOnce() + Send + 'static) {
     arm_hook(Some(slot), rounds, action);
 }
@@ -247,6 +247,43 @@ pub(crate) fn between_groups() {
     super::smp_unmap::confirmation::park_between_groups();
     while ARE_CHANGES_HELD.load(Ordering::Relaxed) {
         scheduler::yield_now();
+    }
+}
+
+#[cfg(feature = "test-threads")]
+static ARE_CREATES_HELD: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "test-threads")]
+static CREATES_WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// Holds `memory_create` calls after their first group of pages.
+#[cfg(feature = "test-threads")]
+pub(super) fn hold_creates() {
+    CREATES_WAITING.store(0, Ordering::Relaxed);
+    ARE_CREATES_HELD.store(true, Ordering::Release);
+}
+
+/// Lets held `memory_create` calls finish.
+#[cfg(feature = "test-threads")]
+pub(super) fn release_creates() {
+    ARE_CREATES_HELD.store(false, Ordering::Release);
+}
+
+/// How many threads are paused inside `memory_create`.
+#[cfg(feature = "test-threads")]
+pub(super) fn creates_waiting() -> usize {
+    CREATES_WAITING.load(Ordering::Acquire)
+}
+
+/// Called by `memory_create` between groups of pages, with no lock held.
+#[cfg(feature = "test-threads")]
+pub(crate) fn between_creates() {
+    if ARE_CREATES_HELD.load(Ordering::Acquire) {
+        CREATES_WAITING.fetch_add(1, Ordering::Release);
+        while ARE_CREATES_HELD.load(Ordering::Acquire) {
+            scheduler::yield_now();
+        }
+        CREATES_WAITING.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -667,10 +704,10 @@ pub(super) fn drop_kernel_handle(handle: abi::Handle) {
     released.expect("a live handle").finish();
 }
 
-/// Whether the thread in `slot` has stopped, and the reaper has not seen it.
+/// Whether the thread in `slot` has stopped and can be taken by the reaper.
 #[cfg(feature = "thread-hooks")]
 pub(super) fn has_stopped(slot: usize) -> bool {
-    matches!(scheduler::state(slot), ThreadState::Stopped(_))
+    scheduler::is_reapable(slot)
 }
 
 /// How many registrations there are at all objects.

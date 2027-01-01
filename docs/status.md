@@ -62,6 +62,166 @@ table. The fixed heap can refuse growth before a table reaches 1,024
 slots. The atomic withdrawal index uses the current 1,024-place arena.
 The measurements cover emulation. Arena growth is unstarted.
 
+## M44 step 4. Shared memory and maps
+
+Complete. The four-vCPU probes share a 4 MiB buffer between CPUs 1 and 2.
+Both use 4 KiB pages, check every checksum and count the buffer once.
+The one-vCPU probes time map and unmap at one and 512 pages. They
+verify frame identity, writability and removal outside the samples.
+[ADR 0065](adr/0065-performance-gate.md#workloads-and-budgets) records
+the two mapping paths and their page-table costs.
+
+- `tests/kernel/performance/src/{main.rs,memory.rs,probe.rs,probe/memory.rs,probe/words.rs,words.rs}`
+  share the workloads and use the native mapping and thread calls.
+- `tests/compatibility/linux/probes/{performance.rs,performance_memory.rs,performance_words.rs}`
+  use memfds and raw Linux mapping and thread calls.
+- `kernel/src/tests/performance.rs` checks native page-table coverage
+  and memory and object counts after the guest probes exit.
+- `tests/integration/performance/{protocol.py,run.py,runner.py,test_performance.py}`
+  check the new sample series and the byte count in suite version 6.
+  `docs/{ARCHITECTURE.md,DESIGN.md,adr/0065-performance-gate.md}`
+  describe the cases. The change adds no dependency.
+
+Verification
+
+- With port 50331, `/bin/bash tools/bench-performance.sh --smoke`
+  passed all four QEMU 11.1.2 TCG boots. `/bin/bash tools/bench-performance.sh
+  --replay target/performance/20270101T035047Z-9cf77aa1` reproduced them.
+- `/bin/bash tools/ci.sh checks` passed, including all workspace host tests
+  and Clippy for `kernel/test-performance`. The performance and Linux
+  fixture host suites passed 33 and 21 tests respectively.
+- Both guests rejected a changed buffer word, one missing page, and one
+  leaked mapping. Inspection of the release ELFs found byte-identical
+  store and checksum functions.
+
+The TCG runs verify function and cleanup. They establish no speed budget.
+Fault and forwarding are unstarted. KVM qualification remains open.
+
+## Test order with several CPUs
+
+Complete. Corrected multi-CPU ordering assumptions across eleven kernel test
+cases and one shared stop helper. Every corrected case was proven to fail or
+hang under a targeted delay at the race point, then verified to pass with the
+same delay in place before the delay was removed. No kernel fault was found.
+No new dependencies or ABI changes were added.
+
+Changed files
+
+- `kernel/src/scheduler/mod.rs` and `kernel/src/tests/hooks.rs`: widen
+  `scheduler::is_reapable` to `thread-hooks` and make `hooks::has_stopped`
+  check `is_reapable` so callers waiting before stepping the reaper wait until
+  the stopped thread's CPU releases its claim. Expose `hooks::arm_for` for
+  `test-msg`, and add `test-threads` create-hold hooks (`hold_creates`,
+  `release_creates`, `creates_waiting`, `between_creates`) so parallel
+  `memory_create` checks can pause without deadlocking `hold_changes`.
+- `kernel/src/syscall/memory.rs`: call `hooks::between_creates` under
+  `test-threads` between page-supply groups in `memory::create`.
+- `kernel/src/tests/smp_ipc.rs`: keep `stops_in_the_window` checking raw
+  `ThreadState::Stopped(_)` during switch windows before claim release.
+- `kernel/src/tests/delegate_end.rs`: arm `console_reader` before posting
+  `READ`, make `Family::start` wait with `turns_until` instead of running the
+  reaper in `returned`, and wait for `parent` and `child` threads to become
+  reapable in `old_program_leaves`.
+- `kernel/src/tests/spawn.rs`: verify typed-ahead foreground shell input via a
+  filesystem effect (`mkdir /ahead` followed by `hello` and `exit`) and wait
+  for `sh` to start and be reaped instead of racing `console::input_available`.
+- `kernel/src/tests/msg.rs`: target `b`'s slot with `arm_for` and wait for
+  `b.is_done()` with `scheduler::yield_now()` before `b.finish()` in
+  `waking_call_keeps_its_stack` so fault teardown on CPU 0 cannot race `b`'s
+  resumed hook.
+- `kernel/src/tests/last_close.rs`: hold mapping changes around `slow(4)` and
+  the `middle` close wait in `chain`.
+- `kernel/src/tests/threads_beside.rs`: hold mapping changes in
+  `repeated_changes`, hold `memory_create` in `new_objects` until both threads
+  pause mid-creation, and wait for `long` to park in `Block::Until` before
+  reading its deadline in `shared`.
+- `kernel/src/tests/fault_negative.rs`: wait for `has_stopped` (reapable)
+  before stepping the reaper in `reaper_turns`.
+- `kernel/src/tests/devices/driver.rs`: wait with `waits_in` for `client` to
+  park in `Block::Message` inside `Manager::in_flight`.
+- `kernel/src/tests/linux_probe.rs`: wait with `turns_until` for
+  `scheduler::claimed_on(guest) == Some(peer)` after placing service threads
+  in `place_spinner`.
+- `kernel/Cargo.toml` and `kernel/src/tests/sched.rs`: enable `smp-user-hooks`
+  for `test-sched`, place the spinner on `CpuIndex::BOOT` in
+  `spinner_does_not_freeze_the_kernel`, and create and place both spinners on
+  `CpuIndex::BOOT` before starting them in `two_spinners`.
+- `docs/DEVELOPMENT.md`: document what tests may not assume when running with
+  several CPUs.
+
+Verification (macOS ARM64 host, bash 3.2.57, QEMU 11.1.2, ShellCheck 0.11.0, `AXIOM_NET_PORT=50421`)
+
+- `tools/ci.sh checks`: passed layout, `cargo fmt --all --check`, ShellCheck,
+  performance harness host tests (28 tests), `cargo metadata`, `cargo deny check`,
+  workspace and per-feature Clippy including `lint-all-cases`, ARM64 and user
+  program Clippy, host tests, release image build (boot archive SHA-256
+  `18d97d9ec65244dc6892923ac60afac6e0c1dba109ee5d19554acd83e68ac99a`),
+  `check-vector-use`, `check-programs`, and `notices.sh`.
+- `tools/test-serial.sh --repeat 3 delegate-end spawn msg last-close threads exceptions limits udev-driver linux-stop sched udev-stop smp-ipc`:
+  passed all 12 cases, 3 repeats each (36/36 debug runs).
+- `tools/test-serial.sh --release delegate-end spawn msg last-close threads exceptions limits udev-driver linux-stop sched udev-stop smp-ipc`:
+  passed all 12 cases in release (12/12 release runs).
+- `AXIOM_CPUS=1 tools/test-serial.sh sched threads`: passed both cases on one CPU.
+
+Known limitations
+
+- Two speculative timing-margin items in `shm` and `netd` had no multi-CPU
+  ordering bug and were left unchanged so limits were not raised without cause.
+
+## M44 step 3. Switch and wake
+
+Complete. Both guests run a private-word switch pair on each vCPU
+and a standalone futex wake on CPU 0. Each series has 512 warm-up
+operations, 4,096 samples and one untimed final exchange. The switch
+probe checks both turns, CPU placement and per-thread switch counts.
+Axiom reads switch-ins. Linux reads voluntary and involuntary
+switches out.
+
+- The switch pairs isolate their hot words on 128-byte boundaries.
+  The responder uses RDPID for its in-sample CPU check when available.
+  The test kernel dispatches the placement and counter fixture from
+  the unassigned provisional-call path.
+- Each wake sample records whether the waiter reached its user marker
+  before the end stamp. The smoke runner reports counts and medians
+  for both groups and keeps the combined median. A zero-wake rate
+  above 1% marks the pair invalid after both guests finish. The smoke
+  runner also checks wake accounting and nudges to inactive Axiom CPUs.
+  Suite version 5 uses serial format 2 and includes the boot CPU count
+  in each series name.
+
+Changed files
+
+- `tests/kernel/performance/src/{main.rs,words.rs,probe.rs,probe/clock.rs,probe/words.rs}`
+  share the workloads, sampling, CPU checks and frame output.
+- `tests/compatibility/linux/probes/{performance.rs,performance_words.rs}`
+  supply the Linux thread and futex calls.
+- `kernel/src/{process/mod.rs,syscall/mod.rs,tests/performance.rs}`
+  supply the test placement, switch counters and nudge checks.
+- `tests/integration/performance/{protocol.py,runner.py,run.py,test_performance.py}`
+  validate and summarize the paired runs and replay.
+- `docs/{ARCHITECTURE.md,DESIGN.md,adr/0065-performance-gate.md,status.md}`
+  describe the workload and evidence. No dependency was added.
+
+Verification
+
+- With `AXIOM_NET_PORT=50331`, `/bin/bash tools/bench-performance.sh --smoke`
+  passed all four QEMU 11.1.2 TCG boots. `/bin/bash tools/bench-performance.sh
+  --replay target/performance/20270101T025039Z-5cad147b` reproduced the summaries.
+- `python3.11 -B -m unittest discover -s tests/integration/performance`
+  and the same command on Python 3.15 passed 32 tests each.
+  `python3 -B -m unittest discover -s tests/compatibility/linux` passed
+  21 tests. `/bin/bash tools/ci.sh checks` passed, including the full
+  workspace host tests and all kernel case Clippy checks. Release
+  Clippy also passed for `test-performance`, `test-smp`, `test-smp-ipc`
+  and `test-futex`.
+- Deliberate bad waiter counts, a wrong CPU-count suffix and an
+  overshot waiter announcement were rejected. With 47 injected
+  zero wakes in 4,656 attempts, all four guests finished and both
+  smoke and replay returned 3.
+
+The TCG runs verify the workload and stream. KVM clock and host
+qualification remain unverified. Shared memory and maps are unstarted.
+
 ## M45 step 4. Live tickets and direct ports
 
 Complete. The fault-port library issues opaque 64-bit tickets from 1 through

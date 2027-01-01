@@ -16,6 +16,7 @@
 )]
 
 use abi::{AxiomError, Rights, syscall, user};
+use cpu_state::CpuIndex;
 
 use crate::arch::FaultClass;
 use crate::arch::testing;
@@ -28,6 +29,7 @@ use crate::scheduler::clock;
 use crate::scheduler::task::{Executor, Task, TaskContext};
 use crate::scheduler::{self, Block, ThreadState};
 use crate::tests::counts;
+use crate::tests::smp_fixture::Placement;
 
 /// Iterations that no test waits for.
 const FOREVER: u64 = u64::MAX;
@@ -97,6 +99,12 @@ fn spinner(iterations: u64) -> UserContext {
     context
 }
 
+fn placed_spinner(cpu: CpuIndex) -> (UserContext, Placement) {
+    let context = UserContext::new().expect("context");
+    let placement = Placement::new(context.slot().expect("slot"), cpu);
+    (context, placement)
+}
+
 /// Runs a kernel executor with a counting task for `ticks` ticks; returns
 /// its poll count. The executor's idle step runs user threads.
 fn run_kernel_tasks(ticks: u64) -> u64 {
@@ -118,7 +126,9 @@ fn wait_until(mut done: impl FnMut() -> bool) {
 }
 
 fn spinner_does_not_freeze_the_kernel() {
-    let spin = spinner(FOREVER);
+    let (mut spin, _placement) = placed_spinner(CpuIndex::BOOT);
+    spin.start(Program::Spin, [FOREVER, 0, 0, 0])
+        .expect("start spinner");
     let slot = spin.slot().expect("slot");
     let polls = run_kernel_tasks(10);
     let charged = scheduler::ticks_charged(slot);
@@ -154,8 +164,14 @@ fn calibrate() -> u64 {
 
 fn two_spinners() -> (u64, u64) {
     let iterations = calibrate();
-    let first = spinner(iterations);
-    let second = spinner(iterations);
+    let (mut first, _first_placement) = placed_spinner(CpuIndex::BOOT);
+    let (mut second, _second_placement) = placed_spinner(CpuIndex::BOOT);
+    first
+        .start(Program::Spin, [iterations, 0, 0, 0])
+        .expect("start first spinner");
+    second
+        .start(Program::Spin, [iterations, 0, 0, 0])
+        .expect("start second spinner");
     let slots = [first.slot().expect("slot"), second.slot().expect("slot")];
     let mut results = [None, None];
 

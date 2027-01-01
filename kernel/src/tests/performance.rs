@@ -1,23 +1,79 @@
-//! Load the ring-3 probe and pin its two processes to the boot CPU.
+//! Load the ring-3 probes and check placement and resource settlement.
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
-use abi::Rights;
 use abi::channel::ENDPOINT_RIGHTS;
 use abi::process::Name;
-use core::sync::atomic::{AtomicU64, Ordering};
+use abi::{AxiomError, Handle, Rights};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use super::smp_fixture::Placement;
+use crate::arch::paging::UserAddress;
 use crate::ipc::{self, Limits};
+use crate::memory;
 use crate::process::{self, ProgramImage, UserReturn, loader};
-use crate::{arch, objects};
+use crate::{arch, objects, scheduler};
 use cpu_state::CpuIndex;
 
-static SECONDARY_NUDGES: AtomicU64 = AtomicU64::new(0);
+pub(crate) const FIXTURE_CALL: u64 = u64::MAX;
+static CLIENT: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_CPUS: AtomicU64 = AtomicU64::new(1);
+static INACTIVE_NUDGES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn note_nudge(cpu: CpuIndex) {
-    if cpu != CpuIndex::BOOT {
-        SECONDARY_NUDGES.fetch_add(1, Ordering::Relaxed);
+    if ACTIVE_CPUS.load(Ordering::Acquire) & (1 << cpu.get()) == 0 {
+        INACTIVE_NUDGES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn fixture([operation, first, second, ..]: [u64; 6]) -> Result<u64, AxiomError> {
+    if operation == 0 {
+        return Ok(scheduler::switch_ins(scheduler::current_slot()));
+    }
+
+    let client = Handle::from_raw(CLIENT.load(Ordering::Acquire));
+    if process::thread_slot(client)? != scheduler::current_slot() {
+        return Err(AxiomError::AccessDenied);
+    }
+    let online = arch::testing::performance_cpus() as u64;
+    match operation {
+        1 | 2 => {
+            let thread =
+                Handle::from_raw(u32::try_from(first).map_err(|_| AxiomError::InvalidHandle)?);
+            let slot = process::slot_behind(client, thread)?;
+            let cpu = if operation == 1 {
+                Some(
+                    CpuIndex::new(
+                        usize::try_from(second).map_err(|_| AxiomError::InvalidArgument)?,
+                    )
+                    .filter(|_| second < online)
+                    .ok_or(AxiomError::InvalidArgument)?,
+                )
+            } else {
+                None
+            };
+            scheduler::place_test_thread(slot, cpu);
+            Ok(0)
+        }
+        3 if (1..=online).contains(&first) => {
+            ACTIVE_CPUS.store((1 << first) - 1, Ordering::Release);
+            Ok(0)
+        }
+        4 => Ok(INACTIVE_NUDGES.load(Ordering::Relaxed)),
+        5 => {
+            let root = process::address_space_root(client)?;
+            let leaf = |virt| memory::user_leaf(UserAddress { root, virt });
+            let page = leaf(first);
+            let matches = if second == 0 {
+                page.is_none()
+            } else {
+                page.is_some_and(|page| page.is_present && page.access.writable)
+                    && leaf(second).is_some_and(|alias| alias.is_present)
+                    && memory::user_frame(root, first) == memory::user_frame(root, second)
+            };
+            Ok(u64::from(matches))
+        }
+        _ => Err(AxiomError::InvalidArgument),
     }
 }
 
@@ -53,6 +109,7 @@ pub(super) fn run() {
     };
     let server = spawn(right, server_args);
     let client = spawn(left, client_args);
+    CLIENT.store(client.to_raw(), Ordering::Release);
     let placements = [client, server].map(|process| {
         Placement::new(
             process::thread_slot(process).expect("probe thread"),
@@ -60,8 +117,7 @@ pub(super) fn run() {
         )
     });
 
-    crate::console::println!("\nAXIOM_PERF 1 boot axiom {cpus}");
-    let before = SECONDARY_NUDGES.load(Ordering::Relaxed);
+    crate::console::println!("\nAXIOM_PERF 2 boot axiom {cpus}");
     process::start(server).expect("start echo server");
     process::start(client).expect("start performance client");
     for (process, role) in [(client, "client"), (server, "server")] {
@@ -71,8 +127,11 @@ pub(super) fn run() {
             "{role}"
         );
     }
-    let nudges = SECONDARY_NUDGES.load(Ordering::Relaxed) - before;
-    assert_eq!(nudges, 0, "nudges to idle secondary CPUs");
+    assert_eq!(
+        INACTIVE_NUDGES.load(Ordering::Relaxed),
+        0,
+        "nudges to inactive CPUs"
+    );
     drop(placements);
     for process in [client, server] {
         objects::close_kernel_handle(process).expect("close probe process handle");
@@ -80,16 +139,23 @@ pub(super) fn run() {
     assert_eq!(
         resources(),
         baseline,
-        "performance objects and kernel handles"
+        "performance memory, objects and kernel handles"
     );
-    if cpus == 4 {
-        crate::console::println!("AXIOM_PERF count secondary-nudges 0 {nudges}");
-    }
     crate::console::println!("AXIOM_PERF end\nrebooting");
     arch::reboot();
 }
 
-fn resources() -> (usize, usize) {
+fn resources() -> (usize, usize, u64, u64, u64, u64, usize, usize) {
     let stats = objects::stats();
-    (stats.live_objects, stats.handles.in_use)
+    let memory = memory::stats().expect("performance memory counters");
+    (
+        stats.live_objects,
+        stats.handles.in_use,
+        memory.frames_in_use,
+        memory.promised_frames,
+        memory.object_frames,
+        memory.user_pages,
+        memory.address_spaces,
+        memory.heap_used,
+    )
 }

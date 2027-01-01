@@ -24,7 +24,8 @@ use crate::scheduler::{self, Block, ThreadState};
 use crate::tests::checks::Checks;
 use crate::tests::delegated::{REQUEST, behind, create, install_args};
 use crate::tests::hooks::{
-    drop_handle, exit_beside, registrations, resources, turn, turns_until, waits_in, warm_up,
+    drop_handle, exit_beside, has_stopped, registrations, resources, turn, turns_until, waits_in,
+    warm_up,
 };
 use crate::tests::msg::{self, current, handle, holds, poll, wait_args};
 use crate::tests::proxy::{DATA, PATH_A, Proxy, raw, start_of};
@@ -1211,10 +1212,7 @@ fn reaper_turns() {
     let ended_id = behind(&p, ended.process);
     let thread_process = process::object_id(stopped_thread.process()).expect("thread process");
     exit_beside(thread_process, 123);
-    assert!(turns_until(|| matches!(
-        scheduler::state(stopped_thread.slot()),
-        ThreadState::Stopped(_)
-    )));
+    assert!(turns_until(|| has_stopped(stopped_thread.slot())));
     assert_eq!(
         call_without_reaper(
             &mut p,
@@ -1289,10 +1287,7 @@ fn reaper_turns() {
     );
     let owned_set_id = behind(&settling, owned_set);
     settling.post(syscall::EXIT, [0; 5]);
-    assert!(turns_until(|| matches!(
-        scheduler::state(settling.slot()),
-        ThreadState::Stopped(_)
-    )));
+    assert!(turns_until(|| has_stopped(settling.slot())));
 
     let mut saw_waiting = false;
     for _ in 0..64 {

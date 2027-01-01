@@ -356,7 +356,10 @@ fn place_spinner(pair: &Pair, placements: &mut alloc::vec::Vec<usize>) {
         }
     });
     placements.push(guest);
-    assert_eq!(scheduler::claimed_on(guest), Some(peer));
+    assert!(
+        turns_until(|| scheduler::claimed_on(guest) == Some(peer)),
+        "guest is not claimed on peer CPU"
+    );
 }
 
 #[cfg(feature = "test-linux-stop")]
