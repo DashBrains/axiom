@@ -2,13 +2,19 @@
 
 ## M39 several CPUs, step 7
 
-Prepared; the KVM run on x86-64 Linux has not been executed yet.
+In progress; the first hosted KVM run completed on GitHub and surfaced a
+timer calibration failure on slower nested Intel hosts, which is now fixed
+and ready for re-verification under KVM.
 
-Added an accelerator switch for the QEMU scripts, a `tools/ci.sh kvm`
-target, and an on-demand GitHub Actions workflow so the five SMP cases
-(`smp`, `smp-ipc`, `smp-unmap`, `smp-files`, `smp-lock`) can run 100
-repeats each under KVM on hosted x86-64 Ubuntu 24.04 runners. No new
-dependencies were added.
+First hosted KVM run (PR 109, revision `4e5473f`)
+
+- `smp-unmap` passed twice on an AMD EPYC 7763 hosted runner.
+- On Intel Xeon 6973P-C and 6975P-C hosted runners, some boots panicked
+  with `interrupt setup failed: NoClockReference` while others passed.
+- Likely cause: `kernel/src/arch/x86_64/calibration/measure.rs` required
+  each sample point's two reference reads to stay within a fixed 20 µs
+  gap (72 PM timer counts or 24 PIT counts), which nested VM exits on
+  those hosts can exceed.
 
 Changed files
 
@@ -31,42 +37,47 @@ Changed files
   workflow or `tools/qemu-env.sh` (two repeats). Configures `/dev/kvm`
   with udev and splits the five cases across parallel jobs (splitting
   `smp-unmap` and `smp-lock` into two halves above 50 repeats).
-- `docs/DEVELOPMENT.md` and `docs/adr/0062-several-cpus.md`: document
-  the accelerator switch, KVM target, workflow, and QEMU 8.2 differences.
+- `kernel/src/arch/x86_64/calibration/measure.rs`,
+  `kernel/src/arch/x86_64/calibration.rs`, and
+  `kernel/src/arch/x86_64/interrupts.rs`: grows the calibration window
+  distance to `max(frequency / 50, 2000 * first_gap)` (capped at 0.5 s
+  for the PM timer and 45 ms for the PIT), accepts point gaps up to
+  `max(today's limit, elapsed / 1000)` to preserve 0.1% relative accuracy
+  without changing fast hosts, logs one allocation-free diagnostic line
+  explaining both sources before `NoClockReference`, and adds host tests
+  for 50 µs and 200 µs reads, above-cap gaps, slower last points, the
+  PIT cap, and failure reasons. No new dependencies were added.
+- `docs/DEVELOPMENT.md`, `docs/adr/0055-x86-64-interrupts-and-acpi.md`,
+  and `docs/adr/0062-several-cpus.md`: document the accelerator switch,
+  KVM target, workflow, QEMU 8.2 differences, and adaptive calibration
+  bounds and worst-case boot cost (up to about 6.7 s if both sources
+  exhaust all twelve capped windows).
 
 Checks (macOS ARM64 host, bash 3.2.57, QEMU 11.1.2, ShellCheck 0.11.0)
 
-- `/bin/bash tools/check-layout.sh` passed (`layout: ok`).
-- `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh tests/compatibility/linux/*.sh`
-  passed with no warnings.
-- `/bin/bash -n tools/qemu-env.sh tools/test-serial.sh tools/ci.sh tools/run-qemu.sh`
-  passed.
-- `python3 -B -m unittest discover -s tests/integration/performance`
-  passed (27 tests).
-- Switch and argument error checks under `/bin/bash` passed: invalid
-  `AXIOM_ACCEL`, `AXIOM_ACCEL=kvm` on ARM64, `AXIOM_ACCEL=kvm` on macOS
-  (for `test-serial.sh`, `run-qemu.sh`, and `ci.sh kvm`), invalid repeat
-  counts, and conflicting `--list-cases` options all exited with the
-  expected status and error text.
-- Dry-run argument comparison confirmed identical QEMU arguments between
-  `tcg` and `kvm` except `-accel tcg,thread=multi` versus `-accel kvm`.
-- Workflow YAML parse, pinned-action comparison with `.github/workflows/ci.yml`,
-  and validation of the embedded planner script passed for pull request,
-  default dispatch, custom dispatch, and seven invalid input cases.
-  `actionlint` is not installed locally.
-- `AXIOM_NET_PORT=50391 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh boot smp`
-  passed (`boot` in 40 s, `smp` in 8 s, both with `accel=tcg cpus=4 cpu_thread=multi`).
-- `AXIOM_NET_PORT=50391 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh --repeat 2 boot`
-  passed and reused the built image on repeat 2.
-- `AXIOM_NET_PORT=50391 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh --arch aarch64 boot`
-  passed (`accel=tcg`).
+- `rustc --edition 2024 --test -D warnings kernel/src/arch/x86_64/calibration/measure.rs -o target/apic-calibration-tests && target/apic-calibration-tests`
+  passed (21 tests).
+- `tools/ci.sh checks` passed formatting, layout, ShellCheck, performance
+  harness host tests (27 tests), metadata, `cargo deny check`, workspace
+  and per-feature Clippy, `lint-all-cases`, program and ARM64 Clippy,
+  host tests, release image build, `check-vector-use`, `check-programs`,
+  and `notices.sh`.
+- `AXIOM_NET_PORT=50391 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh apic apic-pit apic-no-reference clock cpu-start`
+  passed all 5 debug cases (`apic` 10 s, `apic-pit` 9 s, `apic-no-reference` 6 s
+  logging `Axiom: timer calibration failed: PM disabled, PIT disabled`,
+  `clock` 25 s, `cpu-start` 73 s).
+- `AXIOM_NET_PORT=50391 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh --release apic apic-pit apic-no-reference clock cpu-start`
+  passed all 5 release cases (`apic` 10 s, `apic-pit` 8 s,
+  `apic-no-reference` 8 s, `clock` 22 s, `cpu-start` 66 s).
+- Prior harness checks on the switch, dry-run QEMU arguments, workflow
+  YAML and planner validation, `boot`, `smp`, `--repeat 2 boot`, and
+  `--arch aarch64 boot` all passed.
 
 Known limitations
 
-- KVM execution itself could not be verified on this macOS host and
-  awaits the GitHub Actions run on Ubuntu 24.04 x86-64.
-- `actionlint` is not installed locally; workflow syntax was checked
-  with Ruby's YAML parser and direct execution of the planner step.
+- The adaptive calibration fix and the full 100-repeat KVM run still
+  await re-execution on GitHub's hosted Ubuntu 24.04 x86-64 runners.
+- `actionlint` is not installed locally.
 
 ## M39 several CPUs, step 6d
 
