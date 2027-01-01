@@ -78,6 +78,9 @@ without `CARGO_PROFILE_DEV_DEBUG`):
   cancelled promised frame on target end between building groups panicked
   `mem-negative` at `kernel/src/memory/mod.rs:1003` (`promised table frames
   differ from live changes`, left 1, right 0).
+- After the `limits` bound was corrected in the base, `limits mem-negative
+  thread-program delegate-negative jobs-root tickets-negative memory
+  linux-applets` passed in debug with debug info.
 
 Measurements on one QEMU TCG vCPU with `-icount shift=0,sleep=off` (release
 build, 32 samples after warmup):
