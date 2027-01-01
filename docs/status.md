@@ -1,5 +1,87 @@
 # Axiom status
 
+## M45 step 9a. Growing root registry and range records
+
+Complete. The root registry now starts with 32 heap-allocated slots and grows
+by doubling up to a temporary cap of 128 slots. Larger storage is reserved in
+the root ledger, allocated outside `MEMORY`, copied to preserve each live
+root's slot index and active CPU claims, and published in one step under
+`MEMORY`. Replaced tables return to the heap before their charge is refunded.
+A racing or failed growth frees any unused table and cancels its reservation.
+System calls, switches, page faults, and mapping operations resolve a root
+directly through its packed `RegisteredRoot` slot index without scanning the
+registry. Address-space range records now grow in doubling steps up to a
+temporary cap of 1,024 ranges per space, reserving the replacement buffer
+before reallocation and refunding the replaced buffer afterward. Whole-range
+and whole-window unmaps need no heap memory even at a full table. There are no
+new dependencies and no ABI changes.
+
+- `kernel/src/memory/mod.rs` replaces the fixed 32-slot array in `MEMORY` with
+  `SpaceRegistry`, `RegisteredRoot`, `SpaceAddress`, `SpaceRange`, and
+  `create_address_space_with`.
+- `kernel/src/objects/{address_space,mod,jobs,page_fault}.rs`,
+  `kernel/src/scheduler/{identity,switch}.rs`,
+  `kernel/src/process/{mod,start}.rs`, and `kernel/src/syscall/user_memory.rs`
+  carry `RegisteredRoot` on all runtime paths and track exact root-registry
+  and range-record backing charges in the root ledger.
+- `kernel/mapping-table/src/{lib,tests}.rs` raises `MAX_RANGES` to 1,024,
+  exposes `Growth::allocation_bytes` and `Growth::replaced_bytes`, clamps
+  growth to `MAX_RANGES`, and checks cut ends in constant time.
+- `kernel/src/tests/{jobs_root,smp_unmap,mem_negative,mem_program}.rs` and
+  `tools/test-serial.sh` test crossing both old limits with exact recount,
+  whole-window unmap at full table with exhausted heap, failed root and range
+  growth rollback, and concurrent reads from another CPU across root-registry
+  growth.
+- `docs/adr/0063-delegated-process-control.md`,
+  `docs/adr/0067-root-job-accounting.md`, and `docs/invariants.md` (P7, J1,
+  J2, J4, G3) record the new caps, direct lookup, and accounting rules.
+
+Verification (with `AXIOM_NET_PORT=50471 CARGO_INCREMENTAL=0`, debug runs
+without `CARGO_PROFILE_DEV_DEBUG`):
+
+- `/bin/bash tools/ci.sh checks` passed (layout, rustfmt, shellcheck, 56
+  performance harness host tests, cargo-metadata, cargo-deny, all Clippy
+  configurations including `lint-all-cases`, all host tests including 34
+  `mapping-table` tests, release image, vector-use check, program checks, and
+  third-party notices).
+- `/bin/bash tools/test-serial.sh mem-objects mem-negative mem-program shm smp-unmap smp-holds delegate-spawn delegate-end jobs-root limits stop linux-applets msg msg-call exceptions`
+  passed all 15 debug cases across 32 boots (after updating `OBJECTS_LEFT` in
+  `mem-program` to 128 to fit `Fillers::leaving` and `memtest`'s preallocated
+  vector).
+- `/bin/bash tools/test-serial.sh --release mem-objects mem-negative mem-program shm smp-unmap smp-holds delegate-spawn delegate-end jobs-root limits stop linux-applets msg msg-call exceptions`
+  passed 14 cases on the first pass; `msg-call` hit a preexisting four-CPU
+  hook race (`thread lost its committed call` at `kernel/src/ipc/calls.rs:192`)
+  and passed on rerun (`RESULT case=msg-call result=pass boots=1 status=33`).
+- Deliberate fault checks: dropping the root-registry growth charge panicked
+  `jobs-root` at `kernel/src/objects/jobs.rs:379` (`the root registry charge
+  differs from its backing`); dropping slot 0 during `SpaceRegistry::publish`
+  panicked `jobs-root` at `kernel/src/memory/mod.rs:964` (`root registry free
+  bitmap differs from its slots`).
+
+Measurements on one QEMU TCG vCPU with `-icount shift=0,sleep=off` (release
+build, 201 samples after 16 warmup rounds):
+
+- Map and unmap of one page in a space with 8 ranges: before 2,583 map + 3,725
+  unmap = 6,308 median guest instructions; after 2,590 map + 3,708 unmap =
+  6,298 median guest instructions (-10 instructions, -0.16%).
+- Longest `OBJECTS` hold across N ranges (256 vs 1,024 guest instructions):
+  `find_free` 3,381 vs 13,365; front `reserve` shift 3,339 vs 10,405; front
+  `unmap` splice 4,230 vs 11,296; `mapped_bytes` 2,608 vs 10,288;
+  `take_object` last entry 2,269 vs 8,451; `begin_unmap` all ranges 9,005 vs
+  30,817; `begin_protect` all mappings 30,618 vs 113,377 (all below 250,000).
+
+Known limitations:
+
+- Temporary caps of 128 live roots, 1,024 ranges per address space, 32
+  unsettled processes, and 515 private page tables per address space remain
+  until later job-quota and page-table preparation work removes them.
+- Installed root-registry backing stays allocated up to the 128-slot cap
+  (5,120 bytes) and stays charged to the root job.
+- Full CI suite (`tools/ci.sh all`), `ext4`, `miri`, Ubuntu 24.04 container
+  check, and interactive smoke tests were left for CI and milestone integration.
+
+Page-table preflight and bounded release remain unstarted.
+
 ## Fix: a slow disk flush no longer ends the volume
 
 Complete. The kernel's disk driver gave each request 1 second. After a

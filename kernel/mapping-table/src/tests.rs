@@ -420,9 +420,9 @@ fn a_protect_in_progress_shows_what_each_part_was() {
 
 #[test]
 fn an_unfinished_protect_keeps_its_room() {
-    let limits = Span::new(BASE, 1024 * PAGE_SIZE).expect("a valid span");
-    let mut table = MappingTable::new(limits);
     let most = u64::try_from(MAX_RANGES).expect("a small number");
+    let limits = Span::new(BASE, (2 * most + 8) * PAGE_SIZE).expect("a valid span");
+    let mut table = MappingTable::new(limits);
     map(&mut table, span(0, 3), 0).expect("map");
     for index in 1..most - 2 {
         table.reserve(span(2 + 2 * index, 1)).expect("reserve");
@@ -446,9 +446,9 @@ fn an_unfinished_protect_keeps_its_room() {
 
 #[test]
 fn a_full_table_refuses_a_protect_that_splits() {
-    let limits = Span::new(BASE, 1024 * PAGE_SIZE).expect("a valid span");
-    let mut table = MappingTable::new(limits);
     let most = u64::try_from(MAX_RANGES).expect("a small number");
+    let limits = Span::new(BASE, (2 * most + 8) * PAGE_SIZE).expect("a valid span");
+    let mut table = MappingTable::new(limits);
     map(&mut table, span(0, 3), 0).expect("map");
     for index in 1..most - 1 {
         table.reserve(span(2 + 2 * index, 1)).expect("reserve");
@@ -533,9 +533,9 @@ fn a_range_in_change_answers_changing() {
 
 #[test]
 fn a_full_table_refuses_and_stays_as_it_was() {
-    let limits = Span::new(BASE, 1024 * PAGE_SIZE).expect("a valid span");
-    let mut table = MappingTable::new(limits);
     let most = u64::try_from(MAX_RANGES).expect("a small number");
+    let limits = Span::new(BASE, (2 * most + 8) * PAGE_SIZE).expect("a valid span");
+    let mut table = MappingTable::new(limits);
     // One range of 3 pages, then ranges of one page with gaps.
     map(&mut table, span(0, 3), 0).expect("map");
     for index in 1..most {
@@ -749,9 +749,9 @@ fn an_object_is_taken_only_from_a_changing_range() {
 
 #[test]
 fn a_split_inside_one_reservation_needs_room_for_two_ranges() {
-    let limits = Span::new(BASE, 1024 * PAGE_SIZE).expect("a valid span");
-    let mut table = MappingTable::new(limits);
     let most = u64::try_from(MAX_RANGES).expect("a small number");
+    let limits = Span::new(BASE, (2 * most + 8) * PAGE_SIZE).expect("a valid span");
+    let mut table = MappingTable::new(limits);
     table.reserve(span(0, 3)).expect("reserve");
     for index in 1..most - 1 {
         table.reserve(span(2 + 2 * index, 1)).expect("reserve");
@@ -761,7 +761,7 @@ fn a_split_inside_one_reservation_needs_room_for_two_ranges() {
     assert_eq!(
         table.check_map(span(1, 1), Placement::InReserved),
         Err(Refusal::OutOfMemory),
-        "it would leave 257 ranges"
+        "it would exceed MAX_RANGES"
     );
     assert_eq!(table.check_unmap(span(1, 1)), Err(Refusal::OutOfMemory));
     assert_eq!(table.ranges(), MAX_RANGES - 1);
@@ -799,6 +799,101 @@ fn a_change_that_adds_no_range_needs_no_memory() {
     table.finish_map(span(4, 2));
     unmap(&mut table, span(0, 8), Afterward::Free).expect("everything");
     assert_eq!(table.entries.capacity(), full);
+}
+
+#[test]
+fn table_crosses_old_limit_and_caps_at_new_limit() {
+    const OLD_LIMIT: usize = 256;
+    let most = u64::try_from(MAX_RANGES).expect("a small number");
+    let limits = Span::new(BASE, (2 * most + 8) * PAGE_SIZE).expect("a valid span");
+    let mut table = MappingTable::<u32>::new(limits);
+    let mut steps = Vec::new();
+
+    for index in 0..most {
+        let before = table.backing_bytes();
+        table
+            .reserve_with(span(2 * index, 1), |growth| {
+                let alloc = growth.allocation_bytes();
+                let replaced = growth.replaced_bytes();
+                assert_eq!(replaced, before);
+                assert_eq!(alloc - replaced, growth.bytes());
+                steps.push(alloc / size_of::<Entry<u32>>());
+                growth.allocate()
+            })
+            .expect("reserve within MAX_RANGES");
+        assert_eq!(table.ranges(), usize::try_from(index + 1).expect("index"));
+    }
+
+    assert_eq!(steps, [4, 8, 16, 32, 64, 128, 256, 512, 1024]);
+    assert!(table.ranges() > OLD_LIMIT);
+    assert_eq!(table.ranges(), MAX_RANGES);
+    assert_eq!(table.backing_bytes(), MAX_RANGES * size_of::<Entry<u32>>());
+    assert_eq!(table.reserve(span(2 * most, 1)), Err(Refusal::OutOfMemory));
+    assert_eq!(table.ranges(), MAX_RANGES);
+}
+
+#[test]
+fn whole_window_unmap_at_full_table_needs_no_memory() {
+    let most = u64::try_from(MAX_RANGES).expect("a small number");
+    let limits = Span::new(BASE, (2 * most + 16) * PAGE_SIZE).expect("a valid span");
+    let mut table = MappingTable::new(limits);
+
+    // Map 3 pages and split into 3 adjacent ranges, then fill to MAX_RANGES.
+    map(&mut table, span(0, 3), 1).expect("map window");
+    protect(&mut table, span(1, 1), Permissions::READ).expect("split window into 3");
+    assert_eq!(table.ranges(), 3);
+    for index in 3..most {
+        let at = span(4 + 2 * index, 1);
+        table.reserve(at).expect("fill table");
+    }
+    assert_eq!(table.ranges(), MAX_RANGES);
+    let full_bytes = table.backing_bytes();
+
+    // A split unmap at full table is refused without allocating or changing state.
+    assert_eq!(
+        table.check_unmap_with(span(0, 2), |_| panic!("split at full cap cannot grow")),
+        Ok([None, None]),
+        "unmapping two whole adjacent ranges inside the window needs no split"
+    );
+    map(&mut table, span(6, 3), 2).expect_err("table is full");
+    fn refuse(_: Growth<'_, u32>) -> Result<Grown<'_>, Refusal> {
+        panic!("whole-range unmap must not allocate")
+    }
+    table
+        .check_unmap_with(span(0, 3), refuse)
+        .expect("whole 3-range window needs no memory");
+    table.begin_unmap(span(0, 3)).expect("begin whole window");
+    assert_eq!(table.take_object(span(0, 3)), Some(1));
+    assert_eq!(table.take_object(span(0, 3)), Some(1));
+    assert_eq!(table.take_object(span(0, 3)), Some(1));
+    assert_eq!(table.take_object(span(0, 3)), None);
+    table.finish_unmap(span(0, 3), Afterward::Free);
+    assert_eq!(table.ranges(), MAX_RANGES - 3);
+    assert_eq!(table.backing_bytes(), full_bytes);
+}
+
+#[test]
+fn failed_growth_across_old_limit_leaves_table_unchanged() {
+    let limits = Span::new(BASE, 2048 * PAGE_SIZE).expect("a valid span");
+    let mut table = MappingTable::<u32>::new(limits);
+    for index in 0..256_u64 {
+        table.reserve(span(2 * index, 1)).expect("fill old limit");
+    }
+    let before_bytes = table.backing_bytes();
+    assert_eq!(table.ranges(), 256);
+
+    assert_eq!(
+        table.reserve_with(span(512, 1), |growth| {
+            assert_eq!(growth.replaced_bytes(), before_bytes);
+            assert_eq!(growth.allocation_bytes(), 512 * size_of::<Entry<u32>>());
+            Err(Refusal::OutOfMemory)
+        }),
+        Err(Refusal::OutOfMemory)
+    );
+    assert_eq!(table.ranges(), 256);
+    assert_eq!(table.backing_bytes(), before_bytes);
+    assert_eq!(region(&table, 512).usage, Usage::Free);
+    assert_eq!(region(&table, 510).usage, Usage::Reserved);
 }
 
 /// Leaves room for exactly `spare` more ranges.

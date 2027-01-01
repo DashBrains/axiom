@@ -26,8 +26,8 @@ use object_arena::ObjectId;
 use super::address_space::AddressSpace;
 use super::arena_error;
 use super::wait::{self, CallError, Event, Pause};
-use crate::arch::paging::{self, UserAddress, UserPage};
-use crate::memory;
+use crate::arch::paging::{self, UserPage};
+use crate::memory::{self, SpaceAddress};
 use crate::scheduler::Block;
 
 /// What a page fault of a program means.
@@ -109,11 +109,12 @@ pub(crate) fn decide(id: ObjectId, (address, access): (u64, Permissions)) -> Fau
 fn compare(space: &AddressSpace, (address, access): (u64, Permissions)) -> Fault {
     let permissions = recorded(space, address);
     let recorded = permissions.and_then(UserPage::new);
-    let root = space.root();
-    let entry = memory::user_leaf(UserAddress {
+    let root = space.registered_root();
+    let entry = memory::user_leaf_in(SpaceAddress {
         root,
         virt: address,
     });
+    let root = root.root();
     let present = entry.as_ref().filter(|leaf| leaf.is_present);
 
     if let Some(recorded) = recorded

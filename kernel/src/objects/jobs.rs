@@ -375,7 +375,16 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
             "recount missed a claimed stack"
         );
 
-        let root_bytes = (registered - private.staged_roots) * memory::SPACE_RECORD_BYTES
+        let root_backing = memory::root_registry_bytes();
+        assert_eq!(
+            arena
+                .root_backing
+                .as_ref()
+                .map_or(Usage::memory(0), Charge::usage),
+            Usage::memory(root_backing),
+            "the root registry charge differs from its backing",
+        );
+        let root_bytes = root_backing
             + (memory::to_usize(tables) - private.staged_roots) * memory::frame::FRAME_BYTES;
         let committed = committed
             .checked_add(Usage::memory(

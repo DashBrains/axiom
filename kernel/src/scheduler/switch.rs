@@ -134,7 +134,7 @@ pub(super) fn choose(leave: Leave) -> Option<Switch> {
         next.state = ThreadState::Running;
     }
     // SAFETY: the scheduler lock keeps this slot from being changed.
-    let root = unsafe { identity::at(to) }.map_or(*kernel_root, |caller| caller.root);
+    let root = unsafe { identity::at(to) }.map_or(*kernel_root, |caller| caller.root.root());
     cpu.leave(from);
     Some(Switch {
         cpu: index,

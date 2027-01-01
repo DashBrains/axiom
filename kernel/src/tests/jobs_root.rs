@@ -167,6 +167,9 @@ pub(super) fn run() {
         );
     shared_pages(&mut checks, baseline);
     canceled_creation(&mut checks, baseline);
+    failed_growth_leaves_nothing_behind(&mut checks, baseline);
+    unmap_whole_at_quota(&mut checks, baseline);
+    root_and_range_cross_old_limit(&mut checks, baseline);
     checks.finish();
 }
 
@@ -522,4 +525,317 @@ fn shared_ancestor(checks: &mut Checks) {
             (observed, remaining, *tree.totals(0).expect("root")),
             (1024, 720, Totals::EMPTY),
         );
+}
+
+fn drain_fixed_heap() -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
+    let mut blocks = alloc::vec::Vec::new();
+    for size in [65_536, 4_096, 512, 64] {
+        loop {
+            let mut block = alloc::vec::Vec::new();
+            if block.try_reserve_exact(size).is_err() || blocks.try_reserve(1).is_err() {
+                break;
+            }
+            block.resize(size, 0);
+            blocks.push(block);
+        }
+    }
+    blocks
+}
+
+fn reserve_page_at(space: ObjectId, addr: u64) -> Result<Span, address_space::Refused> {
+    with_objects(|arena, _| {
+        address_space::reserve(
+            arena,
+            space,
+            (Target::At(addr, Placement::InFree), user::PAGE_SIZE),
+        )
+    })
+}
+
+fn map_object_at(
+    (space, object): (ObjectId, ObjectId),
+    (addr, length): (u64, u64),
+    (placement, permissions): (Placement, Permissions),
+) {
+    with_objects(|arena, _| {
+        address_space::begin_map(
+            arena,
+            space,
+            NewMapping {
+                target: Target::At(addr, placement),
+                length,
+                mapping: Mapping {
+                    object,
+                    offset: 0,
+                    permissions,
+                    maximum: permissions,
+                },
+            },
+        )
+    })
+    .ok()
+    .expect("begin map")
+    .complete(|| ())
+    .expect("complete map");
+}
+
+fn space_root(space: ObjectId) -> memory::RegisteredRoot {
+    with_objects(|arena, _| {
+        arena
+            .get(space)
+            .expect("space")
+            .as_address_space()
+            .expect("as")
+            .registered_root()
+    })
+}
+
+fn space_ranges(space: ObjectId) -> (usize, usize) {
+    with_objects(|arena, _| {
+        let mappings = arena
+            .get(space)
+            .expect("space")
+            .as_address_space()
+            .expect("as")
+            .mappings();
+        (mappings.ranges(), mappings.backing_bytes())
+    })
+}
+
+fn failed_growth_leaves_nothing_behind(checks: &mut Checks, baseline: Totals) {
+    const BASE: u64 = user::WINDOW_START + 0x1000_0000;
+    const PAGE: u64 = user::PAGE_SIZE;
+
+    let space = address_space::create().expect("range growth space");
+    for index in 0..256_u64 {
+        reserve_page_at(space, BASE + 2 * index * PAGE)
+            .ok()
+            .expect("fill 256 ranges");
+    }
+    let before_range = (
+        assert_recount(PrivateBacking::default()),
+        space_ranges(space),
+    );
+    let fixed = memory::FixedHeap::new();
+    let pressure = drain_fixed_heap();
+    let range_err = reserve_page_at(space, BASE + 512 * PAGE);
+    drop(pressure);
+    drop(fixed);
+    assert!(matches!(
+        range_err,
+        Err(address_space::Refused::Failed(abi::AxiomError::OutOfMemory))
+    ));
+    assert_eq!(
+        (
+            assert_recount(PrivateBacking::default()),
+            space_ranges(space)
+        ),
+        before_range
+    );
+    crate::objects::release(&[space]);
+    assert_eq!(assert_recount(PrivateBacking::default()), baseline);
+
+    assert_eq!(memory::root_registry_capacity(), 32);
+    let mut spaces = alloc::vec::Vec::new();
+    while memory::stats().expect("stats").address_spaces < 32 {
+        spaces.push(address_space::create().expect("fill initial 32 roots"));
+    }
+    let before_root = assert_recount(PrivateBacking::default());
+    memory::refuse_root_growth(true);
+    assert_eq!(address_space::create(), Err(abi::AxiomError::OutOfMemory));
+    memory::refuse_root_growth(false);
+    let fixed = memory::FixedHeap::new();
+    let pressure = drain_fixed_heap();
+    let root_err = address_space::create();
+    drop(pressure);
+    drop(fixed);
+    assert_eq!(root_err, Err(abi::AxiomError::OutOfMemory));
+    assert_eq!(memory::root_registry_capacity(), 32);
+    assert_eq!(assert_recount(PrivateBacking::default()), before_root);
+
+    for id in spaces {
+        crate::objects::release(&[id]);
+    }
+    checks
+        .check("failed root and range growth leave no charge or table change behind")
+        .equals(assert_recount(PrivateBacking::default()), baseline);
+}
+
+fn unmap_whole_at_quota(checks: &mut Checks, baseline: Totals) {
+    const BASE: u64 = user::WINDOW_START + 0x1000_0000;
+    const PAGE: u64 = user::PAGE_SIZE;
+
+    let space = address_space::create().expect("full range space");
+    let mut pages = Some(memory::Pages::new(3).expect("three pages"));
+    let object =
+        with_objects(|arena, _| crate::objects::insert_memory(arena, &mut pages)).expect("object");
+    let window = Span::new(BASE, 3 * PAGE).expect("three-page window");
+
+    map_object_at(
+        (space, object),
+        (BASE, 3 * PAGE),
+        (Placement::InFree, Permissions::READ_WRITE),
+    );
+    with_objects(|arena, _| {
+        address_space::begin_protect(
+            arena,
+            space,
+            (
+                Span::new(BASE + PAGE, PAGE).expect("middle"),
+                Permissions::READ,
+            ),
+        )
+    })
+    .ok()
+    .expect("split middle")
+    .complete(|| ())
+    .expect("complete split");
+
+    let split_target = BASE + 4 * PAGE;
+    map_object_at(
+        (space, object),
+        (split_target, 3 * PAGE),
+        (Placement::InFree, Permissions::READ_WRITE),
+    );
+    for index in 4..mapping_table::MAX_RANGES as u64 {
+        reserve_page_at(space, BASE + 2 * index * PAGE)
+            .ok()
+            .expect("fill to MAX_RANGES");
+    }
+    let full = assert_recount(PrivateBacking::default());
+    assert_eq!(space_ranges(space).0, mapping_table::MAX_RANGES);
+
+    let fixed = memory::FixedHeap::new();
+    let pressure = drain_fixed_heap();
+    let split_err = with_objects(|arena, _| {
+        address_space::begin_unmap(
+            arena,
+            space,
+            (
+                Span::new(split_target + PAGE, PAGE).expect("middle split"),
+                Afterward::Free,
+            ),
+        )
+    });
+    assert!(matches!(
+        split_err,
+        Err(address_space::Refused::Failed(abi::AxiomError::OutOfMemory))
+    ));
+    let unmap_whole = with_objects(|arena, _| {
+        address_space::begin_unmap(arena, space, (window, Afterward::Free))
+    })
+    .ok()
+    .expect("whole multi-range window unmap needs no heap")
+    .complete(|| ());
+    drop(pressure);
+    drop(fixed);
+    assert_eq!(unmap_whole, Ok(()));
+    assert_eq!(assert_recount(PrivateBacking::default()), full);
+    assert_eq!(space_ranges(space).0, mapping_table::MAX_RANGES - 3);
+
+    crate::objects::release(&[object, space]);
+    checks
+        .check("unmapping a whole multi-range window at full table needs no memory")
+        .equals(assert_recount(PrivateBacking::default()), baseline);
+}
+
+fn root_and_range_cross_old_limit(checks: &mut Checks, baseline: Totals) {
+    const BASE: u64 = user::WINDOW_START + 0x1000_0000;
+    const PAGE: u64 = user::PAGE_SIZE;
+
+    let mut pages = Some(memory::Pages::new(1).expect("marker page"));
+    pages
+        .as_mut()
+        .expect("pages")
+        .write(0, b"root-0")
+        .expect("write marker");
+    let object =
+        with_objects(|arena, _| crate::objects::insert_memory(arena, &mut pages)).expect("object");
+
+    let mut spaces = alloc::vec::Vec::new();
+    let mut first_root = None;
+    let needed = memory::MAX_ADDRESS_SPACES - memory::stats().expect("stats").address_spaces;
+    for index in 0..needed {
+        let id = address_space::create().expect("create space up to MAX_ADDRESS_SPACES");
+        if index == 0 {
+            map_object_at(
+                (id, object),
+                (BASE, PAGE),
+                (Placement::InFree, Permissions::READ),
+            );
+            first_root = Some(space_root(id));
+        }
+        spaces.push(id);
+        let live = memory::stats().expect("stats").address_spaces;
+        if matches!(live, 32 | 33 | 64 | 65 | 128) {
+            assert_recount(PrivateBacking::default());
+            let first = first_root.expect("first root");
+            let current = space_root(*spaces.first().expect("first"));
+            assert_eq!((current, current.place()), (first, first.place()));
+            let mut buf = [0; 6];
+            memory::read_user_in(
+                memory::SpaceAddress {
+                    root: first,
+                    virt: BASE,
+                },
+                &mut buf,
+            )
+            .expect("first root stayed readable across growth");
+            assert_eq!(&buf, b"root-0");
+        }
+    }
+
+    assert_eq!(memory::root_registry_capacity(), memory::MAX_ADDRESS_SPACES);
+    let at_cap = assert_recount(PrivateBacking::default());
+    assert_eq!(address_space::create(), Err(abi::AxiomError::OutOfMemory));
+    assert_eq!(assert_recount(PrivateBacking::default()), at_cap);
+
+    let target = *spaces.last().expect("last space");
+    for index in 0..mapping_table::MAX_RANGES as u64 {
+        reserve_page_at(target, BASE + 2 * index * PAGE)
+            .ok()
+            .expect("reserve up to MAX_RANGES");
+        if matches!(index + 1, 256 | 257 | 512 | 513 | 1024) {
+            assert_recount(PrivateBacking::default());
+        }
+    }
+    let at_max = assert_recount(PrivateBacking::default());
+    let overflow = reserve_page_at(target, BASE + 2 * mapping_table::MAX_RANGES as u64 * PAGE);
+    assert!(matches!(
+        overflow,
+        Err(address_space::Refused::Failed(abi::AxiomError::OutOfMemory))
+    ));
+    assert_eq!(assert_recount(PrivateBacking::default()), at_max);
+
+    map_object_at(
+        (target, object),
+        (BASE, PAGE),
+        (Placement::InReserved, Permissions::READ),
+    );
+    let mut buf = [0; 6];
+    memory::read_user_in(
+        memory::SpaceAddress {
+            root: space_root(target),
+            virt: BASE,
+        },
+        &mut buf,
+    )
+    .expect("last root is readable");
+    assert_eq!(&buf, b"root-0");
+
+    crate::objects::release(&[object]);
+    for id in spaces {
+        crate::objects::release(&[id]);
+    }
+    let retained = (memory::MAX_ADDRESS_SPACES - 32) * memory::SPACE_RECORD_BYTES;
+    let expected = Totals {
+        reserved: baseline.reserved,
+        committed: baseline
+            .committed
+            .checked_add(Usage::memory(retained))
+            .expect("retained registry backing fits"),
+    };
+    checks
+        .check("roots and ranges cross their old limits with exact accounting")
+        .equals(assert_recount(PrivateBacking::default()), expected);
 }

@@ -5,6 +5,8 @@ use core::cell::UnsafeCell;
 use abi::version::Version;
 use object_arena::ObjectId;
 
+use crate::memory::RegisteredRoot;
+
 use super::{USER_THREADS, cpu};
 
 /// The native caller's links and image metadata. Its live thread keeps the
@@ -14,7 +16,7 @@ pub(crate) struct CallerIdentity {
     pub(crate) process: ObjectId,
     pub(crate) thread: ObjectId,
     pub(crate) space: ObjectId,
-    pub(crate) root: u64,
+    pub(crate) root: RegisteredRoot,
     pub(crate) label: u64,
     pub(crate) version: Version,
 }
