@@ -93,7 +93,7 @@ succeed:
   e2fsprogs 1.47.0 or later. On macOS the check uses Docker and a pinned
   Ubuntu 24.04 image. `tools/ci.sh checks` runs the ext4 Rust tests,
   which read the committed volumes, without these tools.
-- `tools/ci.sh linux-reference` builds two freestanding Rust probes and
+- `tools/ci.sh linux-reference` builds three freestanding Rust probes and
   compares their results and the four pinned BusyBox cases against expected
   frame streams. Ubuntu 24.04 x86-64 uses native chroots. macOS uses the
   pinned Alpine x86-64 kernel in QEMU. The independent CI job has a

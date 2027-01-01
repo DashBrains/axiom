@@ -64,9 +64,9 @@ records the choice. Tests and the status log record implementation evidence.
 | [0061](0061-atomic-waits-wait-sets-timers-and-clocks.md) | Atomic waits, wait sets, timers, and clocks |
 | [0062](0062-several-cpus.md) | Several CPUs behind one kernel lock |
 | [0063](0063-delegated-process-control.md) | Delegated process control |
-| [0064](0064-forwarding-linux-system-calls.md) | Forwarding Linux system calls (proposed) |
-| [0066](0066-linux-service-stop-controls.md) | Linux service stop controls |
+| [0064](0064-forwarding-linux-system-calls.md) | Forwarding Linux system calls |
 | [0065](0065-performance-gate.md) | Performance gate (proposed) |
+| [0066](0066-linux-service-stop-controls.md) | Linux service stop controls |
 
 [Archived records 0001–0031](../archive/adr/README.md) retain their
 numbers and original decisions. The archive index traces them to the

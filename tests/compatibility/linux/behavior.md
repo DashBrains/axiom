@@ -68,24 +68,24 @@ describe properties of the observed values.
 
 | Linux call | Fixture and arguments | Linux result | Axiom |
 | --- | --- | --- | --- |
-| `read` (0) | Cat, fd 3 for null, count 4,096 | 0, EOF. | |
-| `write` (1) | Echo fd 1, missing file fd 2 | 6 and 63 bytes respectively. | |
-| `open` (2) | Cat and ls, `O_RDONLY\|O_LARGEFILE`, with `O_CLOEXEC\|O_DIRECTORY` for ls | Fd 3 on success, `ENOENT` for the missing path. | |
-| `close` (3) | Cat and ls close fd 3 | 0. | |
-| `stat` (4) | Ls, `/fixtures` | 0, directory mode 0755, uid/gid 0. | |
-| `lstat` (6) | Ls, `/fixtures/hello.txt` | 0, regular mode 0644, size 23, uid/gid 0. | |
-| `mmap` (9) | Echo and ls, fixed anonymous none heap guard and private RW anonymous buffers of 4,096 or 8,192 bytes | Guard at the requested address. The kernel selects an address for each RW buffer. | |
-| `munmap` (11) | Echo and ls, one RW buffer | 0. | |
-| `brk` (12) | Echo and ls, query then raise by 8,192 bytes | Previous break on query, requested break on successful growth. | |
-| `ioctl` (16) | Ls, `TIOCGWINSZ` on fd 0 and 1 | `ENOTTY`. | |
-| `writev` (20) | Ls, fd 1, lengths 9 and 1 | 10 bytes. | |
-| `sendfile` (40) | Cat, fd 1 from fd 3, null offset, count 16,777,216 | Regular file gives 23 and then 0. Null input gives `EINVAL` and cat falls back to `read`. | |
-| `fcntl` (72) | Ls, fd 3, `F_SETFD` with `FD_CLOEXEC` | 0. | |
-| `getuid` (102) | All applets | 0. | |
-| `arch_prctl` (158) | All applets, `ARCH_SET_FS` with the musl thread pointer | 0. | |
-| `getdents64` (217) | Ls, fd 3, buffer 2,048 | 80 bytes for `.`, `..`, and `hello.txt`, then 0. | |
-| `set_tid_address` (218) | All applets, clear-child-tid pointer | Positive TID. | |
-| `exit_group` (231) | All applets, status 0 or 1 | Process exits with the given status. | |
+| `read` (0) | Cat, fd 3 for null, count 4,096 | 0, EOF. | `linux-applets` matched output and exit; `linux-io` checked null EOF, regular reads, short reads, and `EFAULT`/`EBADF` returns. |
+| `write` (1) | Echo fd 1, missing file fd 2 | 6 and 63 bytes respectively. | `linux-applets` matched exact stdout, stderr, and exit; `linux-io` checked scalar writes, short writes, and `EFAULT`/`EBADF`. |
+| `open` (2) | Cat and ls, `O_RDONLY\|O_LARGEFILE`, with `O_CLOEXEC\|O_DIRECTORY` for ls | Fd 3 on success, `ENOENT` for the missing path. | `linux-applets` matched output and exit; `linux-io` checked open flags, `O_CLOEXEC`, lowest-fd reuse, and `ENOENT`/`ENOTDIR`/`EISDIR`/`EFAULT`. |
+| `close` (3) | Cat and ls close fd 3 | 0. | `linux-applets` matched output and exit; `linux-io` checked live and closed `close` return values. |
+| `stat` (4) | Ls, `/fixtures` | 0, directory mode 0755, uid/gid 0. | `linux-applets` matched output and exit; `linux-io` checked all 144 bytes were written and compared selected fields and padding. |
+| `lstat` (6) | Ls, `/fixtures/hello.txt` | 0, regular mode 0644, size 23, uid/gid 0. | `linux-applets` matched output and exit; `linux-io` checked all 144 bytes were written and compared selected fields and padding. |
+| `mmap` (9) | Echo and ls, fixed anonymous none heap guard and private RW anonymous buffers of 4,096 or 8,192 bytes | Guard at the requested address. The kernel selects an address for each RW buffer. | `linux-applets` matched output and exit; `linux-io` checked anonymous maps, fixed none guard reservation/replacement, and error returns. |
+| `munmap` (11) | Echo and ls, one RW buffer | 0. | `linux-applets` matched output and exit; `linux-io` checked middle-page unmap, mixed guard/mapping unmap, and hole handling. |
+| `brk` (12) | Echo and ls, query then raise by 8,192 bytes | Previous break on query, requested break on successful growth. | `linux-applets` matched output and exit; `linux-io` checked aligned query, growth, shrink retention, and discarded pages. |
+| `ioctl` (16) | Ls, `TIOCGWINSZ` on fd 0 and 1 | `ENOTTY`. | `linux-applets` matched output and exit; `linux-io` checked `ENOTTY` on null and `EBADF` on a bad fd. |
+| `writev` (20) | Ls, fd 1, lengths 9 and 1 | 10 bytes. | `linux-applets` matched stdout and exit; `linux-io` checked vector validation, partial writes, and limits (one aggregate-overflow difference in `io.axiom.tsv`). |
+| `sendfile` (40) | Cat, fd 1 from fd 3, null offset, count 16,777,216 | Regular file gives 23 and then 0. Null input gives `EINVAL` and cat falls back to `read`. | `linux-applets` matched stdout and exit; `linux-io` checked stdout/stderr transfers, EOF, and `EINVAL` fallback on null and directory sources. |
+| `fcntl` (72) | Ls, fd 3, `F_SETFD` with `FD_CLOEXEC` | 0. | `linux-applets` matched output and exit; `linux-io` checked `F_GETFD`, `F_SETFD`, flag masking, and `EINVAL`/`EBADF`. |
+| `getuid` (102) | All applets | 0. | `linux-applets` matched output and exit; `linux-io`, `linux-stop`, and `linux-batch` checked return value `0` and ignored arguments. |
+| `arch_prctl` (158) | All applets, `ARCH_SET_FS` with the musl thread pointer | 0. | `linux-applets` matched output and exit; `linux-startup` and `linux-io` checked `ARCH_SET_FS`, `ARCH_GET_FS`, live FS loads, and error returns. |
+| `getdents64` (217) | Ls, fd 3, buffer 2,048 | 80 bytes for `.`, `..`, and `hello.txt`, then 0. | `linux-applets` matched stdout and exit; `linux-io` checked single-record reads, partial-fault cursor resume, EOF, and error returns on its own directory fixture. |
+| `set_tid_address` (218) | All applets, clear-child-tid pointer | Positive TID. | `linux-applets` matched output and exit; `linux-io` checked positive repeated TID without dereferencing the pointer. |
+| `exit_group` (231) | All applets, status 0 or 1 | Process exits with the given status. | `linux-applets`, `linux-probe`, and `linux-io` matched exact exit status frames. |
 | `clock_gettime` (228), `gettimeofday` (96) | Ls time lookup | The vDSO lookup makes no kernel call in the Linux trace. | Both raw calls return `ENOSYS`. The measured output and status still match. |
 | `write` (1), `exit_group` (231) | Owned `write-exit` probe | Reference frames contain stdout `axiom probe\n` and exit 37. | `linux-probe` returns `EFAULT` for an unmapped buffer, then matches the reference frames in debug and release. |
 
@@ -111,10 +111,12 @@ The manual edge checks ran on 2026-12-31 using Alpine Linux
 | `arch_prctl` (158) | `ARCH_SET_FS` at or above guest limit, `ARCH_GET_FS`, and GS codes (`ARCH_SET_GS`, `ARCH_GET_GS`) | Linux checks the canonical user ceiling (`EPERM` at or above it), writes the base on `ARCH_GET_FS` (`EFAULT` on bad destination), and supports GS codes. | Permits `0` or addresses below the guest upper bound (`2^46 - 4096`), else `EPERM`; supports `ARCH_GET_FS` (`EFAULT` on bad destination); returns `EINVAL` for GS and unknown codes. | Keep GS codes unsupported unless a guest runtime requires them. |
 | `getdents64` (217) | Signed 32-bit count (`UINT32_MAX`), partial fault, and alignment padding | With `UINT32_MAX`, returns `EBADF` on bad fd, `ENOTDIR` on non-directory, `0` at EOF, and `EINVAL` when entries remain. On a partial fault Linux may touch bytes past the last returned record and leave alignment padding untouched. | Interprets count as signed 32-bit (`EBADF`, `ENOTDIR`, `0` at EOF, `EINVAL` when entries remain), copies whole records only, zeros alignment padding, and advances the directory cursor after each copied record. | Keep whole-record copy and zeroed padding for clean guest visibility. |
 | `clone` (56), `fork` (57), `execve` (59), `futex` (202) | Known x86-64 numbers outside the first profile | Guest calls unmeasured. | Returns `ENOSYS`. | Compare threaded and guest exec behavior when supported. |
-| Unknown x86-64 `syscall` number | No name for an unassigned number; high 32 bits set on a known number | Linux normalizes the selector to the low 32 bits of `rax` and returns `ENOSYS` for unassigned numbers. | Normalizes the selector to the low 32 bits of `rax` before x32 classification and dispatch; unassigned numbers return `ENOSYS`. | Add an owned raw syscall probe. |
+| Unknown x86-64 `syscall` number | No name for an unassigned number; high 32 bits set on a known number | Linux normalizes the selector to the low 32 bits of `rax` and returns `ENOSYS` for unassigned numbers. | Normalizes the selector to the low 32 bits of `rax` before x32 classification and dispatch; unassigned numbers return `ENOSYS`. Verified by `linux-io` (`io-files`) and `linux-core` host tests. | Keep coverage in `linux-io`. |
 | x32 `syscall` ABI | x32 number bit set (bit 30) | Kernel configuration and assigned number determine support. | Refuses x32 bit 30 as an unsupported instruction ABI with `ENOSYS`. | Check instruction ABI refusal with an owned probe. |
 | IA32 `int 0x80` ABI | Instruction selects the 32-bit syscall table | Kernel configuration and assigned number determine support. | Refuses `int 0x80` as an unsupported instruction ABI with `ENOSYS`. | Check instruction ABI refusal with an owned probe. |
 
 See the [planned mapping policies](../../../docs/adr/0064-forwarding-linux-system-calls.md#guest-memory-and-mappings)
-for the initial profile. See [syscall(2)](https://man7.org/linux/man-pages/man2/syscall.2.html)
+for the initial profile and the [Linux canary gap report](../../../docs/reports/linux-canary.md)
+for the complete list of closed, open, and foreseen gaps. See
+[syscall(2)](https://man7.org/linux/man-pages/man2/syscall.2.html)
 for the instruction ABIs and the behavior of an unimplemented call.
