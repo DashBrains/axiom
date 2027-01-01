@@ -958,7 +958,9 @@ impl Run {
             assert_eq!(now, expected.now, "{thread:?}");
         }
 
-        // The last tickets, which are those that can still be good, at each port.
+        kernel.world.assert_ticket_trees();
+
+        // Check recent tickets through the public lookup, including withdrawn ones.
         for &(_, ticket) in self.history.iter().rev().take(6) {
             for &port in model.ports.keys() {
                 let held = match look(&kernel.world, port, ticket) {

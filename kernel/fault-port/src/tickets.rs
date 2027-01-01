@@ -102,6 +102,11 @@ impl Children {
         one: None,
     };
 
+    #[cfg(test)]
+    pub(crate) const fn branches(self) -> [Option<ThreadId>; 2] {
+        [self.zero, self.one]
+    }
+
     fn get(self, bit: Bit) -> Option<ThreadId> {
         match bit {
             Bit::Zero => self.zero,

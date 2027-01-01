@@ -52,6 +52,10 @@ The decisions stay. These points were wrong or open, and the text below has the 
 | Serving process | The process that holds the receiver of a foreign process's port, such as the Linux service |
 | Request | The mark on a thread that `fault_stop` asked for a report |
 
+Programs must treat ticket bits as opaque. The global sequence lets a service
+infer how many reports the kernel delivered between two of its own. Revisit
+this exposure when jobs separate environments.
+
 ## Fault ports
 
 `fault_port_create` returns the **receiver**, the one handle with `READ`. It has all four rights.
@@ -317,17 +321,18 @@ call that waited for a page checks everything again in this order. None has an e
 | 15 | A page of the own buffer, of an output, or of the stopped process cannot be supplied. | `PageUnavailable` |
 | 16 | `fault_bind` of a port that has to be recorded, and there is no room for the record, later | `AuditUnavailable` |
 
-So a copy looks at the ticket before it waits for a page, and a guessed ticket tells nothing. One case
-is out of this order. `fault_receive` finds that no ticket number is left only when it delivers, so a
-page that cannot be supplied (row 15) comes first.
+So a copy looks at the ticket before it waits for a page. A ticket grants
+no access through another port. One case is out of this order.
+`fault_receive` finds that no ticket number is left only when it delivers,
+so a page that cannot be supplied (row 15) comes first.
 
 ## The life of a stop
 
 **A stop never fails for lack of memory.** The report, the registers, the port, the level, the links,
 and the request of a thread are part of its record. The ticket and the two labels of the report are not
-stored twice, so the record occupies 248 bytes on x86-64. The kernel allocates
-it on the kernel heap with the thread and frees it when the thread gives back
-its kernel stack slot. A stop allocates nothing.
+stored twice. The x86-64 record takes at most 264 bytes, including the
+ticket-tree links. The kernel allocates it on the kernel heap with the
+thread and frees it when the thread gives back its kernel stack slot. A stop allocates nothing.
 
 A thread stops only at a trap from user mode or at the return to it. There it holds no lock, no turn,
 and no unfinished change. It sleeps on its own kernel stack in the wait that all calls use, without a

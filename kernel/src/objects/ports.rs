@@ -10,6 +10,7 @@ use object_arena::ObjectId;
 use super::with_objects;
 use super::{ObjectArena, arena_error};
 use crate::arch::{PortRange, PortRanges};
+use crate::devices::registry::MAX_FUNCTIONS;
 use crate::scheduler;
 
 pub(crate) type Ranges = [Option<Grant>; 8];
@@ -26,6 +27,10 @@ pub(crate) struct Grant {
 /// changes. Each CPU counts its enabled bitmap until it closes the offset.
 static ACTIVITY: AtomicUsize = AtomicUsize::new(0);
 const BITMAP: usize = 1 << 16;
+// Each PCI function has at most one running assignment. Its driver cannot
+// hold more than one process's worth of ranges for that assignment.
+const _: () = assert!(MAX_FUNCTIONS * EMPTY.len() < BITMAP);
+const _: () = assert!(cpu_state::MAX_CPUS <= usize::MAX / BITMAP);
 
 pub(crate) fn ranges(grants: Ranges) -> PortRanges {
     grants.map(|grant| grant.map(|grant| grant.range))
@@ -72,13 +77,14 @@ pub(super) fn open(
 
 /// Removes a device's grants and publishes the remaining ranges. Returns
 /// whether the caller must confirm the change after releasing OBJECTS.
+/// The reaper stops running devices before releasing the driver process.
 pub(super) fn close(arena: &mut ObjectArena, (driver, device): (ObjectId, ObjectId)) -> bool {
     let Ok(process) = arena
         .get_mut(driver)
         .map_err(arena_error)
         .and_then(super::Object::as_process_mut)
     else {
-        return false;
+        panic!("the driver of a running device must have a process");
     };
 
     let mut closed = 0;
