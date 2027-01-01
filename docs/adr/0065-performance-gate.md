@@ -88,7 +88,7 @@ kernel paths active.
 | Case | Timed interval and Linux comparison | Warm-up / samples per boot | Proposed budget |
 | --- | --- | --- | --- |
 | Message round trip | Two processes echo 32 bytes with a sequence, with one request outstanding and no transferred handles. On Axiom time client `channel_call` from trap to return. The server waits for readability, receives and sends back the bytes with the received reply tag. On Linux time from before the send to after the reply receive over `AF_UNIX SOCK_SEQPACKET`. Both take four guest calls per steady-state exchange. Axiom adds capability and reply checks and can run the boot CPU's kernel thread. Linux has socket bookkeeping. | 512 / 4,096 | **Stop:** p50 ≤10 µs, p99 ≤40 µs, p50 ≤2× Linux. |
-| Shared memory | On guest CPUs 1 and 2 of a four-vCPU VM, time from before writing all 64-bit words in a resident 4 MiB buffer to receipt of an acknowledgement of the consumer's full checksum. Use separate acquire/release sequence and acknowledgement words. Count 4 MiB once. Linux uses a prefaulted shared memfd and the same loops. Map and grant costs sit outside the interval on both. Cache placement affects both. | 32 / 512 | **Stop:** median ≥1 GiB/s and ≥80% of Linux. Publish p99 time. |
+| Shared memory | On guest CPUs 1 and 2 of a four-vCPU VM, time from before writing all 64-bit words in a resident 4 MiB buffer to receipt of an acknowledgement of the consumer's full checksum. Use separate acquire/release sequence and acknowledgement words. Count 4 MiB once. Linux uses a prefaulted shared memfd and the same loops. The cost of the mappings sits outside the interval on both. Cache placement affects both. | 32 / 512 | **Stop:** median ≥1 GiB/s and ≥80% of Linux. Publish p99 time. |
 | Context-switch round trip | Use two private 32-bit words and two threads in one process. Time from before A publishes and wakes B to A observing the return turn while waiting on its word. Both guests run the same exchange with their native wait and wake calls. Verify the user turns with the generation checks and per-thread switch counts. Repeat with four concurrent pairs, one per vCPU. | 512 / 4,096 per pair | **Stop:** one vCPU p50/p99 ≤10/40 µs. For four vCPUs use the worst secondary pair, capped at 20/80 µs. Publish CPU 0 separately in the four-CPU run. |
 | Map and unmap | Time each call separately at 1 and 512 pages. Axiom maps a retained object writable at a fixed free address and unmaps it to free. Linux maps a retained, prepopulated memfd with `MAP_SHARED\|MAP_FIXED_NOREPLACE`, then calls `MADV_POPULATE_WRITE` before the map end stamp, and separately times `munmap`. Linux's extra prefault syscall and possible PTE-table release and reallocation favor Axiom. Use aligned ranges with free neighbors. | 256 / 4,096 per size and operation | **Stop:** p50/p99 ≤8/30 µs for either one-page operation, ≤80/250 µs for the 512-page map, ≤60/200 µs for the 512-page unmap. |
 | Recoverable page fault | Time an initial store to an absent reserved 4 KiB page through the end of the resumed store. A same-process handler checks the write fault, maps an already zeroed retained page in the reservation and answers the fault. Verify one fault and the stored value. Reset outside the interval. Linux times the first write to a fresh private anonymous page. In-kernel resolution favors Linux. Allocating and zeroing in the interval favors Axiom. | 256 / 4,096 | **Stop:** p50 ≤15 µs, p99 ≤60 µs. |
@@ -151,6 +151,38 @@ sit outside the stamps. Each pair's word state occupies its own
 128-byte-aligned storage away from the shared barriers. The Axiom test
 fixture pins threads before start, clears placement after join and
 checks nudges against the CPUs in the current case.
+
+The four-vCPU shared-memory case uses two pinned threads in one process.
+CPU 1 stores four 64-bit words per loop iteration into one alias, then
+publishes the generation with a release store. CPU 2 observes it with an
+acquire load, adds every word through the other alias, checks its CPU tag,
+and publishes the sum before releasing the acknowledgement. CPU 1 ends
+the sample as soon as it observes the acknowledgement, then checks the
+sum and its two stamp tags. The words are the generation plus the word index.
+The checksum covers all 4 MiB and changes each time. Both guests use the
+same loops and bounded polling on two separate cache lines. Code, aliases,
+and sample storage are warm before sampling. One untimed transfer follows
+the last sample so neither thread tears down during it. Axiom uses 4 KiB
+user mappings. Linux uses ordinary memfds and also disables transparent
+huge pages for the process. Both guests therefore incur 4 KiB translation
+costs for this case.
+
+Map and unmap run on CPU 0 in the one-vCPU boot. Each size maps offset zero
+of the same retained 512-page backing at a 2 MiB-aligned address with free
+neighbors. A writable alias keeps the backing resident on both guests.
+An untimed map and unmap at each size checks every page's presence,
+frame identity against its alias, writability, and absence after removal.
+The timed rounds issue one map and one unmap with separate stamp pairs and
+touch no data at the target address. Axiom's first checked cycle installs
+one level-1 table for both sizes. The root and upper tables already exist, and
+unmap retains the level-1 table until address-space teardown. No Axiom
+page-table pages are made or freed in the timed rounds. Linux stamps
+`mmap` and, on success, `madvise(MADV_POPULATE_WRITE)` together so that
+the map result includes resident page-table entries on both guests.
+The Linux unmap interval contains only `munmap`. It can return the empty
+target page table, so the next populate can allocate a table. The Linux
+calls can allocate or free mapping metadata. Backing data frames are
+already resident and retained on both guests.
 
 The contention mix exercises service calls and occasional handle and mapping
 work. A loop of only duplicate and close would spend most of its time on
@@ -266,6 +298,8 @@ Each series starts with `AXIOM_PERF series NAME CPU COUNT`, followed by
 start at zero in each series. Futex wake appends a `0` or `1` tag to
 each sample frame to mark whether the waiter ran. `AXIOM_PERF count NAME
 CPU VALUE` reports a scalar counter. Names can recur on different CPUs.
+The shared-memory counter reports 4,194,304 bytes per sample. The
+map-unmap case reports four series named for the operation and page count.
 Ticks and counters are unsigned 64-bit values.
 
 A boot with clock checks reports `AXIOM_PERF clock INVARIANT RDTSCP LFENCE`

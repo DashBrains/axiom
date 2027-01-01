@@ -111,6 +111,7 @@ def initramfs(path, busybox, probe, cpus):
     init = f"""#!/busybox sh
 set -e
 /busybox mount -t sysfs sysfs /sys
+/busybox mount -t proc proc /proc
 online=$(/busybox cat /sys/devices/system/cpu/online)
 [ "$online" = {online} ]
 printf '\\nLinux: CPUs online: %s\\n' "$online"
@@ -118,7 +119,7 @@ printf '\\nLinux: CPUs online: %s\\n' "$online"
 exec /busybox poweroff -f
 """.encode("ascii")
     entries = (
-        ("sys", 0o040755, b""), ("busybox", 0o100755, busybox),
+        ("sys", 0o040755, b""), ("proc", 0o040755, b""), ("busybox", 0o100755, busybox),
         ("init", 0o100755, init), ("performance", 0o100755, probe),
         ("TRAILER!!!", 0, b""),
     )
@@ -229,6 +230,11 @@ def smoke_summary(serial, guest, cpus):
             raise ProtocolError(f"switch: inconsistent wake counts on CPU {cpu}")
     summaries = {f"{name}/{cpu}": summarize(ticks)
                  for case in result.cases.values() for (name, cpu), ticks in case.ticks.items()}
+    if cpus == 4:
+        size = result.cases["shared-memory"].counters["bytes-per-sample", 1]
+        if size != 4 * 1024 * 1024:
+            raise ProtocolError("shared-memory: expected 4 MiB per sample")
+        summaries["shared-memory-4/1"]["bytes_per_sample"] = size
     wake = result.cases["futex-wake"]
     attempts, zeros, acks = (wake.counters[name, 0] for name in ("attempts", "zero-wakes", "waiter-acks"))
     if acks != rounds or attempts != acks + zeros or zeros > 15 * acks:

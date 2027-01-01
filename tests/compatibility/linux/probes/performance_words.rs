@@ -134,7 +134,8 @@ fn join(tid: &AtomicU32) {
             return;
         }
         // Linux clears child_tid at exit with a non-private futex wake.
-        let result = linux(FUTEX, [ptr(tid), 0, expected as usize, 0, 0, 0]);
+        let timeout = [45_i64, 0];
+        let result = linux(FUTEX, [ptr(tid), 0, expected as usize, ptr(&timeout), 0, 0]);
         assert!(
             matches!(result, 0 | EAGAIN),
             "thread join returned {result}"

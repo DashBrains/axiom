@@ -368,6 +368,15 @@ class HarnessTest(unittest.TestCase):
                 wake = smoke_summary(retry, "axiom", 4)["futex-wake-4/0"]
                 self.assertEqual(wake["invalid"], invalid)
 
+    def test_smoke_requires_memory_series_and_single_buffer_count(self):
+        for cpus, old, new, error in (
+            (4, b"shared-memory-4 1 512", b"shared-memory-4 2 512", "expected series shared-memory-4 1"),
+            (4, b"bytes-per-sample 1 4194304", b"bytes-per-sample 1 8388608", "expected 4 MiB"),
+            (1, b"map-512-1 0 4096", b"map-512-1 0 4095", "expected series map-512-1 0 4096"),
+        ):
+            with self.subTest(frame=old), self.assertRaisesRegex(ProtocolError, error):
+                smoke_summary(transcript("linux", cpus).replace(old, new, 1), "linux", cpus)
+
     def test_replay_preserves_invalid_pair_and_both_guest_summaries(self):
         with TemporaryDirectory() as directory:
             run = Path(directory)
@@ -395,7 +404,7 @@ def transcript(guest, cpus, *, zeros=0):
                 rows.extend(f"sample {index} {index + 1}" for index in range(series.count))
         values = {"untimed-exchanges": 1, "initiator-switches": 4609,
                   "responder-switches": 4609, "attempts": 4609 + zeros, "waiter-acks": 4609,
-                  "zero-wakes": zeros, "waiter-ran": 2048}
+                  "zero-wakes": zeros, "waiter-ran": 2048, "bytes-per-sample": 4 * 1024 * 1024}
         rows.extend(f"count {name} {cpu} {values.get(name, 0)}" for name, cpu in case.counters)
     data = "".join(f"AXIOM_PERF {row}\n" for row in (*rows, "end")).encode()
     if guest == "linux":

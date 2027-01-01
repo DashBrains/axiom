@@ -1,5 +1,40 @@
 # Axiom status
 
+## M44 step 4. Shared memory and maps
+
+Complete. The four-vCPU probes share a 4 MiB buffer between CPUs 1 and 2.
+Both use 4 KiB pages, check every checksum and count the buffer once.
+The one-vCPU probes time map and unmap at one and 512 pages. They
+verify frame identity, writability and removal outside the samples.
+[ADR 0065](adr/0065-performance-gate.md#workloads-and-budgets) records
+the two mapping paths and their page-table costs.
+
+- `tests/kernel/performance/src/{main.rs,memory.rs,probe.rs,probe/memory.rs,probe/words.rs,words.rs}`
+  share the workloads and use the native mapping and thread calls.
+- `tests/compatibility/linux/probes/{performance.rs,performance_memory.rs,performance_words.rs}`
+  use memfds and raw Linux mapping and thread calls.
+- `kernel/src/tests/performance.rs` checks native page-table coverage
+  and memory and object counts after the guest probes exit.
+- `tests/integration/performance/{protocol.py,run.py,runner.py,test_performance.py}`
+  check the new sample series and the byte count in suite version 6.
+  `docs/{ARCHITECTURE.md,DESIGN.md,adr/0065-performance-gate.md}`
+  describe the cases. The change adds no dependency.
+
+Verification
+
+- With port 50331, `/bin/bash tools/bench-performance.sh --smoke`
+  passed all four QEMU 11.1.2 TCG boots. `/bin/bash tools/bench-performance.sh
+  --replay target/performance/20270101T035047Z-9cf77aa1` reproduced them.
+- `/bin/bash tools/ci.sh checks` passed, including all workspace host tests
+  and Clippy for `kernel/test-performance`. The performance and Linux
+  fixture host suites passed 33 and 21 tests respectively.
+- Both guests rejected a changed buffer word, one missing page, and one
+  leaked mapping. Inspection of the release ELFs found byte-identical
+  store and checksum functions.
+
+The TCG runs verify function and cleanup. They establish no speed budget.
+Fault and forwarding are unstarted. KVM qualification remains open.
+
 ## Test order with several CPUs
 
 Complete. Corrected multi-CPU ordering assumptions across eleven kernel test

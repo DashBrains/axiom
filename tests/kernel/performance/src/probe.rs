@@ -3,6 +3,8 @@
 #[path = "probe/clock.rs"]
 mod clock;
 pub(super) use clock::{Clock, Stamp, stamped};
+#[path = "probe/memory.rs"]
+pub(crate) mod memory;
 #[path = "probe/words.rs"]
 pub(crate) mod words;
 
@@ -78,6 +80,7 @@ pub(super) fn record(warm_up: usize, samples: &mut [u64], mut operation: impl Fn
 
 #[derive(Clone, Copy)]
 pub(super) struct Series<'a> {
+    pub(super) name: Option<&'static str>,
     pub(super) cpu: u32,
     pub(super) ticks: &'a [u64],
     pub(super) waiter_ran: Option<&'a [bool]>,
@@ -86,9 +89,17 @@ pub(super) struct Series<'a> {
 impl<'a> Series<'a> {
     pub(super) const fn new(cpu: u32, ticks: &'a [u64]) -> Self {
         Self {
+            name: None,
             cpu,
             ticks,
             waiter_ran: None,
+        }
+    }
+
+    pub(super) const fn named(name: &'static str, ticks: &'a [u64]) -> Self {
+        Self {
+            name: Some(name),
+            ..Self::new(0, ticks)
         }
     }
 }
@@ -122,14 +133,16 @@ impl<F: FnMut(&[u8]) -> fmt::Result> Serial<F> {
         } = result;
         writeln!(self, "AXIOM_PERF case-end {name}")?;
         for Series {
+            name: series_name,
             cpu,
             ticks,
             waiter_ran,
         } in series
         {
+            let series_name = series_name.unwrap_or(name);
             writeln!(
                 self,
-                "AXIOM_PERF series {name}-{cpus} {cpu} {}",
+                "AXIOM_PERF series {series_name}-{cpus} {cpu} {}",
                 ticks.len()
             )?;
             if let Some(flags) = waiter_ran {

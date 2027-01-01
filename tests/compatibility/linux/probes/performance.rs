@@ -8,6 +8,8 @@
     reason = "the probe defines its entry, stamps, and invokes Linux syscalls"
 )]
 
+#[path = "performance_memory.rs"]
+mod memory;
 #[path = "../../../kernel/performance/src/probe.rs"]
 mod probe;
 #[path = "performance_words.rs"]
@@ -165,6 +167,7 @@ extern "C" fn main(stack: *const usize) -> ! {
     );
     close(client);
     assert!(probe::words::run::<words::Linux>(&mut output, online, samples).is_ok());
+    assert!(probe::memory::run::<words::Linux, memory::Linux>(&mut output, online).is_ok());
     assert!(writeln!(output, "AXIOM_PERF end").is_ok());
     exit(0)
 }
