@@ -65,6 +65,25 @@ pub(crate) struct WaitSet {
     next: Option<ObjectId>,
 }
 
+#[cfg(feature = "job-recount")]
+impl WaitSet {
+    /// Heap bytes of the record and its arrays.
+    pub(crate) fn backing_bytes(&self) -> usize {
+        size_of_val(self) + entry_backing(self.entries.backing_sizes())
+    }
+}
+
+/// Heap bytes of the slot and the timer array. The heap rounds each of them.
+fn entry_backing(arrays: [usize; 2]) -> usize {
+    arrays
+        .into_iter()
+        .map(|bytes| {
+            crate::memory::heap::byte_allocation_size(bytes)
+                .unwrap_or_else(|| panic!("the arrays of a wait set have a bounded size"))
+        })
+        .sum()
+}
+
 /// The sets and the watched objects in the arena.
 pub(crate) struct Sets<'a>(pub &'a mut ObjectArena);
 
@@ -123,23 +142,25 @@ pub(crate) fn create(
     }
 
     handles.check_room(1)?;
+    let entry_bytes = entry_backing(Set::allocation_sizes(capacity));
+    let total_bytes = size_of::<WaitSet>() + entry_bytes;
     let set = arena.ensure_slots(1, |arena| {
-        let set = arena.allocate_record(|| {
+        let staged = arena.stage(total_bytes, || {
+            let entries = crate::memory::heap::provision(entry_bytes, || Set::new(owner, capacity))
+                .map_err(|_| AxiomError::OutOfMemory)?;
+            debug_assert_eq!(entry_backing(entries.backing_sizes()), entry_bytes);
             allocate_one(WaitSet {
-                entries: crate::memory::heap::provision(Set::allocation_bytes(capacity), || {
-                    Set::new(owner, capacity)
-                })
-                .map_err(|_| AxiomError::OutOfMemory)?,
+                entries,
                 sources: SourceSet::EMPTY,
                 waiters: ThreadSet::EMPTY,
                 next: None,
             })
         })?;
         if let Err(error) = handles.ensure(arena, 1) {
-            set.free_in(arena);
+            staged.discard_in(arena);
             return Err(error);
         }
-        Ok(set)
+        Ok(staged.commit(arena))
     })?;
     let id = arena.insert(Object::WaitSet(set))?;
     let handle = handles
@@ -267,7 +288,7 @@ pub(super) fn has_work() -> bool {
 pub(super) type Remains = Option<Record<WaitSet>>;
 
 /// Does one step for the first closed set. `None` if there is none.
-pub(super) fn step(arena: &mut ObjectArena) -> Option<Remains> {
+pub(crate) fn step(arena: &mut ObjectArena) -> Option<Remains> {
     let id = CLOSED.lock().first?;
     if !take_apart(arena, id) {
         return Some(None);
@@ -292,6 +313,47 @@ pub(super) fn step(arena: &mut ObjectArena) -> Option<Remains> {
     }
 }
 
+/// Frees a closed set's backing and refunds its charge outside `OBJECTS`.
+pub(super) fn free_remains(remains: Remains) {
+    if let Some(set) = remains {
+        #[cfg(feature = "test-jobs-root")]
+        crate::tests::jobs_root::before_wait_set_free(&set);
+        set.free();
+    }
+}
+
+/// Checks that the closed wait-set queue names only live closed sets in the arena.
+#[cfg(feature = "job-recount")]
+pub(super) fn recount_closed(arena: &ObjectArena) {
+    let closed = CLOSED.lock();
+    let mut current = closed.first;
+    let mut last = None;
+    let mut seen = 0usize;
+    while let Some(id) = current {
+        let Ok(Object::WaitSet(set)) = arena.get(id) else {
+            panic!("closed wait-set queue names no live wait set");
+        };
+        let [record] = set.as_ref();
+        assert!(
+            record.entries.is_closed(),
+            "open wait set sits on the closed queue"
+        );
+        assert_eq!(
+            arena.references(id),
+            Ok(1),
+            "closed wait set on queue must hold its closing reference"
+        );
+        last = Some(id);
+        current = record.next;
+        seen += 1;
+        assert!(
+            seen <= super::OBJECT_LIMIT,
+            "cycle in closed wait-set queue"
+        );
+    }
+    assert_eq!(last, closed.last, "closed wait-set queue tail disagrees");
+}
+
 /// Takes the closed sets apart, from the first one to the set `id` of the caller. So sets
 /// that are closed later do not hold it up.
 ///
@@ -307,9 +369,7 @@ pub(crate) fn finish_closed(id: ObjectId) -> Result<(), CallError> {
     };
 
     while let Some(remains) = wait::until(|arena, _| Ok(round(arena)))? {
-        if let Some(set) = remains {
-            set.free();
-        }
+        free_remains(remains);
     }
     Ok(())
 }

@@ -1,5 +1,70 @@
 # Axiom status
 
+## M45 step 7. Wait-set and device pin accounting
+
+Complete. Wait sets now charge their full prepaid entry and timer array
+capacity alongside their boxed record at creation, and refund both only
+after deallocation returns the backing to the heap. Device pins charge
+their pinned bytes to the root ledger's pinned counter when retained,
+keep that charge through detached resets and stuck devices, and refund
+it when `release_pin` removes the pin after a confirmed reset and fence.
+Admission limits, fixed caps, error order, and public interfaces are
+unchanged. No new dependencies were added.
+
+- `kernel/wait-set/` exposes the sizes of its two arrays. `kernel/src/objects/wait_set.rs`
+  stages and commits the record and each array, as the heap rounds it,
+  before handle installation, keeps the charge across every step of a
+  closed set, and validates the closed queue during recounts.
+- `kernel/job-accounting/` adds `Usage::pinned`. `kernel/src/objects/device.rs`,
+  `kernel/src/devices/pins.rs`, and `kernel/src/devices/registry.rs` store
+  a pinned-byte charge token on each `Pin` record inside the boot-allocated
+  PCI registry entry, refund it in the object hold that removes the pin
+  after a confirmed reset and fence, and walk pins and detached stopping
+  or withdrawal work during recounts.
+- `kernel/src/objects/jobs.rs` adds pinned reservations and extends the
+  debug recount to live and closed wait sets, device pins, and detached
+  device work. `kernel/src/tests/jobs_root.rs`, `kernel/src/tests/devices/stop.rs`,
+  `kernel/src/tests/devices/reset.rs`, `kernel/src/tests/waitset/mod.rs`,
+  and `tools/test-serial.sh` cover prepaid wait sets, duplicate and
+  overlapping pins, stuck pins retaining memory objects, and recount
+  checks across wait-set and device cases.
+- `docs/adr/0067-root-job-accounting.md` and `docs/invariants.md` (J1 to
+  J4, W2, D14) record the updated accounting rules.
+
+With `AXIOM_NET_PORT=50471 CARGO_INCREMENTAL=0` and default debug info:
+
+- `cargo test -p job-accounting -p wait-set` passed 8 and 23 host tests.
+- `/bin/bash tools/ci.sh checks` passed.
+- `/bin/bash tools/test-serial.sh --shard 1/3`, `--shard 2/3`, and
+  `--shard 3/3` passed all 105 debug cases across 169 boots with default
+  CPU and timeout settings. The screen-only framebuffer boot printed the
+  missing serial-log warning and passed its screen checks.
+- `/bin/bash tools/test-serial.sh --release waitset udev-blk udev-reset udev-set udev-stop udev-negative jobs-root limits smp-holds stop`
+  passed 10 cases across 12 boots.
+- After the charge of small timer arrays was corrected, `jobs-root` and
+  `waitset` passed again in debug.
+- Deliberate mutations for a lost pin charge (`udev-stop`), a doubled
+  wait-set charge (`jobs-root`), and an early wait-set refund before
+  heap drop (`jobs-root`) all failed their guest checks.
+
+On one QEMU 11.1.2 TCG vCPU with `-icount shift=0,sleep=off` in release:
+
+- Wait set with 16 entries (create and close, 64 samples): syscall
+  median changed from 12,931 (create 5,906, close 7,025) to 12,938
+  (create 5,904, close 7,034) virtual ticks; direct kernel median
+  changed from 3,505 (create 1,386, close 2,119) to 3,512 (create 1,384,
+  close 2,128) virtual ticks.
+- Device pin and unpin of 16 pages (16 samples): `device_pin` median
+  changed from 7,366 to 7,417 virtual ticks and `release_pin` median
+  changed from 309 to 334 virtual ticks (sum 7,675 to 7,751 virtual
+  ticks).
+
+Known limitations: all charges still target the single root job with no
+quota enforcement; fixed wait-set entry caps (2,048 per process, 8,192
+total) and device pin caps (32 pins, 4,096 pages per device) remain
+active until enforcement and cap removal. Next steps in the job quota
+sequence remain unstarted on this branch.
+
 ## M44 object locks, step 2a. Lock instances and call revocation
 
 Complete. The debug checker identifies each held lock by its instance

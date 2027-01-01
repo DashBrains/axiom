@@ -155,9 +155,19 @@ pub struct Set {
 }
 
 impl Set {
-    /// Bytes requested for the slot and timer arrays during construction.
-    pub fn allocation_bytes(capacity: u16) -> usize {
-        usize::from(capacity.min(MAX_CAPACITY)) * (size_of::<Slot>() + size_of::<Place>())
+    /// Bytes that the slot array and the timer array ask the heap for. Each is
+    /// an allocation of its own.
+    pub fn allocation_sizes(capacity: u16) -> [usize; 2] {
+        let capacity = usize::from(capacity.min(MAX_CAPACITY));
+        [capacity * size_of::<Slot>(), capacity * size_of::<Place>()]
+    }
+
+    /// Bytes of the slot array and the timer array of this set.
+    pub fn backing_sizes(&self) -> [usize; 2] {
+        [
+            self.slots.capacity() * size_of::<Slot>(),
+            self.timers.capacity() * size_of::<Place>(),
+        ]
     }
 
     /// A set of the process `owner` with the memory for `capacity` entries, which is

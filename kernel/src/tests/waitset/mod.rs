@@ -36,6 +36,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use object_arena::ObjectId;
 
+use crate::objects::jobs::{PrivateBacking, assert_recount};
 use crate::objects::wait_set::Sets;
 use crate::objects::with_objects;
 use crate::process::UserReturn;
@@ -101,6 +102,7 @@ pub(super) fn run() {
         ("nor do limits", limits::each),
     ] {
         group(&mut c);
+        assert_recount(PrivateBacking::default());
         c.check(name)
             .equals((resources(), registrations()), (baseline.clone(), 0));
     }

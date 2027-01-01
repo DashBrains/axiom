@@ -2195,8 +2195,8 @@ check_case() {
             ;;
         jobs-root)
             expect_status "$status_success"
-            expect_lines '^jobs-root: .* ok$' 9
-            expect_lines '^test jobs-root: 9 checks passed$' 1
+            expect_lines '^jobs-root: .* ok$' 10
+            expect_lines '^test jobs-root: 10 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         stop | last-close | delegate-end | delegate-negative | delegate-spawn | delegate-smp | limits | fault-wait | threads | threads-negative | thread-program | tls | futex | waitset | timers)
@@ -2578,11 +2578,11 @@ check_case() {
             ;;
         udev-stop)
             expect_status "$status_success"
-            expect_lines '^udev-stop: .* ok$' 92
-            expect_lines '^test udev-stop: 92 checks passed$' 1
+            expect_lines '^udev-stop: .* ok$' 98
+            expect_lines '^test udev-stop: 98 checks passed$' 1
             expect_lines '^devicetest: ' 0
-            expect_lines '^devices: PCI 01:00\.0 is assigned and trusted$' 37
-            expect_lines '^devices: PCI 01:00\.0 is stuck and stays out of use: device kept its state through the reset$' 3
+            expect_lines '^devices: PCI 01:00\.0 is assigned and trusted$' 40
+            expect_lines '^devices: PCI 01:00\.0 is stuck and stays out of use: device kept its state through the reset$' 4
             ;;
         udev-blk)
             expect_status "$status_success"
