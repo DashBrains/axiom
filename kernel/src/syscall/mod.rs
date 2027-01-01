@@ -208,7 +208,7 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, Ca
         _ => {
             #[cfg(feature = "test-performance")]
             if number == crate::tests::performance::FIXTURE_CALL {
-                return Ok(crate::tests::performance::fixture(args)?);
+                return Ok(crate::tests::performance::fixture(process, args)?);
             }
             Err(AxiomError::InvalidArgument.into())
         }

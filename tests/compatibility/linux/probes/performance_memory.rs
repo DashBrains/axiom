@@ -6,18 +6,18 @@ use super::probe::memory::{Memory, PAGE, Range};
 use super::{Clock, close, linux, mut_ptr, stamped};
 
 const OPEN: usize = 2;
-const MMAP: usize = 9;
-const MUNMAP: usize = 11;
+pub(super) const MMAP: usize = 9;
+pub(super) const MUNMAP: usize = 11;
 const PREAD64: usize = 17;
-const MINCORE: usize = 27;
-const MADVISE: usize = 28;
+pub(super) const MINCORE: usize = 27;
+pub(super) const MADVISE: usize = 28;
 const FTRUNCATE: usize = 77;
 const PRCTL: usize = 157;
 const MEMFD_CREATE: usize = 319;
 const PR_SET_THP_DISABLE: usize = 41;
-const MAP_FLAGS: usize = 1 | 0x10_0000; // MAP_SHARED | MAP_FIXED_NOREPLACE
-const READ_WRITE: usize = 3;
-const POPULATE_WRITE: usize = 23;
+pub(super) const MAP_FLAGS: usize = 1 | 0x10_0000; // MAP_SHARED | MAP_FIXED_NOREPLACE
+pub(super) const READ_WRITE: usize = 3;
+pub(super) const POPULATE_WRITE: usize = 23;
 
 pub(super) struct Linux {
     fd: usize,
@@ -40,6 +40,16 @@ impl Linux {
     }
 }
 
+pub(super) fn memfd(bytes: usize) -> usize {
+    let fd = linux(
+        MEMFD_CREATE,
+        [c"performance".as_ptr().addr(), 0, 0, 0, 0, 0],
+    );
+    let fd = usize::try_from(fd).expect("create benchmark memfd");
+    assert_eq!(linux(FTRUNCATE, [fd, bytes, 0, 0, 0, 0]), 0, "size memfd");
+    fd
+}
+
 impl Memory for Linux {
     fn create(bytes: usize) -> Self {
         assert_eq!(
@@ -47,12 +57,7 @@ impl Memory for Linux {
             0,
             "disable THP"
         );
-        let fd = linux(
-            MEMFD_CREATE,
-            [c"performance".as_ptr().addr(), 0, 0, 0, 0, 0],
-        );
-        let fd = usize::try_from(fd).expect("create benchmark memfd");
-        assert_eq!(linux(FTRUNCATE, [fd, bytes, 0, 0, 0, 0]), 0, "size memfd");
+        let fd = memfd(bytes);
 
         let pagemap = linux(OPEN, [c"/proc/self/pagemap".as_ptr().addr(), 0, 0, 0, 0, 0]);
         let pagemap = usize::try_from(pagemap).expect("open own pagemap");

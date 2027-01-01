@@ -70,6 +70,29 @@ jobs:
           echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
       - run: tools/ci.sh linux-reference
 
+  performance-smoke:
+    name: Performance smoke (emulation)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install QEMU, UEFI firmware and bsdtar
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf libarchive-tools
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - run: time tools/bench-performance.sh --smoke
+      - name: Upload performance diagnostics
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: performance-smoke-diagnostics
+          path: |
+            target/performance/*/*.serial
+            target/performance/*/manifest.json
+          if-no-files-found: ignore
+
   miri:
     name: Miri (VirtIO drivers)
     runs-on: ubuntu-24.04

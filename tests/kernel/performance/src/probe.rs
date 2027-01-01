@@ -7,6 +7,8 @@ pub(super) use clock::{Clock, Stamp, stamped};
 pub(crate) mod fault;
 #[path = "probe/memory.rs"]
 pub(crate) mod memory;
+#[path = "probe/mixed.rs"]
+pub(crate) mod mixed;
 #[path = "probe/words.rs"]
 pub(crate) mod words;
 
