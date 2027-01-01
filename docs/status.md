@@ -12,8 +12,11 @@ conflicting smoke inputs. The guide and gate decision record the setup and rules
 `cargo clippy --release -p kernel -p user-performance --features kernel/test-performance -- -D warnings`
 and `/bin/bash tools/ci.sh checks` passed. With port 50371, Bash 3.2 smoke and
 replay passed on QEMU 11.1.2 TCG. Gate refusal on macOS returned 3. Both earlier
-hosted KVM smoke folders replayed. The revised hosted smoke and laptop gate
-are pending. The change adds no dependency.
+hosted KVM smoke folders replayed. The revised smoke passed under KVM on a
+GitHub machine (nested Xeon 6975P-C) with clock brackets 0.02% to 0.06% wide.
+That run has no verdict. In it four pairs made 0.68 times the calls of one
+pair, so the contention budget is expected to fail until the kernel's objects
+lock changes. The laptop gate has not run. The change adds no dependency.
 
 ## M44 step 6. Mixed load and CI
 
