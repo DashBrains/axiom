@@ -12,7 +12,7 @@ from protocol import (
     cases_for, gate_decision, p99_budget_met, parse, summarize, topology_decision,
 )
 from run import SUITE_VERSION, invalid_pairs, replay
-from runner import Serial, boot, qemu_args, serial_name, smoke_summary
+from runner import Serial, boot, command_output, qemu_args, serial_name, smoke_summary
 
 PASS, MISS, INVALID, ERROR = Pair.PASS, Pair.MISS, Pair.INVALID, Pair.WORKLOAD_ERROR
 DEMO = (Case("demo", (Series("demo", 0, 4),)),)
@@ -343,6 +343,8 @@ class HarnessTest(unittest.TestCase):
                     accel = axiom[axiom.index("-accel") + 1]
                     self.assertEqual(accel, {"smoke": "tcg,thread=multi",
                                              "gate": "kvm,kernel-irqchip=on"}[mode])
+                    if mode == "smoke":
+                        self.assertIn("-rdpid", axiom[axiom.index("-cpu") + 1].split(","))
 
     def test_qemu_rejects_unknown_guest_mode_and_topology(self):
         for guest, cpus, mode in (("other", 1, "smoke"), ("linux", 2, "gate"),
@@ -414,6 +416,30 @@ class HarnessTest(unittest.TestCase):
             args = [sys.executable, "-c", "raise SystemExit(9)"]
             with self.assertRaisesRegex(ProtocolError, "QEMU exited 9"):
                 boot(args, work, work / "boot.serial", "linux", 1)
+
+    def test_boot_failure_preserves_guest_case_status_and_diagnostics(self):
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            log = work / "boot.serial"
+            code = (
+                "import sys; print('\\nAXIOM_PERF 2 boot linux 1'); "
+                "print('AXIOM_PERF case empty-call'); print('AXIOM_PERF sample 0 1'); "
+                "print('Illegal instruction'); print('\\n'.join(str(i) for i in range(24))); "
+                "print('guest ended prematurely'); print('QEMU device error', file=sys.stderr); sys.exit(9)"
+            )
+            with self.assertRaisesRegex(ProtocolError, r"linux/1 case empty-call .*status 9") as error:
+                boot((sys.executable, "-c", code), work, log, "linux", 1)
+            self.assertIn("Illegal instruction", error.exception.diagnostics)
+            self.assertIn("guest ended prematurely", error.exception.diagnostics)
+            self.assertIn("QEMU device error", error.exception.diagnostics)
+            self.assertNotIn("AXIOM_PERF sample 0 1", error.exception.diagnostics)
+            self.assertIn(b"QEMU device error", log.read_bytes())
+
+    def test_failed_command_preserves_multiple_stderr_lines(self):
+        code = "import sys; sys.stderr.write('compiler diagnostic\\nerror: build failed\\n'); sys.exit(9)"
+        with self.assertRaisesRegex(ProtocolError, "exited 9") as error:
+            command_output((sys.executable, "-c", code))
+        self.assertEqual(error.exception.diagnostics, ["compiler diagnostic", "error: build failed"])
 
     def test_live_requires_clean_shutdown_and_rejects_late_output(self):
         with TemporaryDirectory() as directory:

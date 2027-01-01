@@ -268,6 +268,12 @@ independent pairs. Linux uses independent socket and descriptor-table
 locks, with scheduler work on the pairs' assigned CPUs. Both guests
 defer teardown until CPU 0 takes the last end stamp.
 
+Axiom's kernel thread can run on CPU 0 during measured blocks. Its
+`reaper::run()` takes the objects lock four times on a turn, even
+when its queues are empty. The test polls process exits once per tick.
+Both guests yield while waiting for setup and result publication.
+Linux checks for a child exit if the leader spins for a prolonged wait.
+
 Published numbers set the scale for the caps. The p99 caps are engineering
 allowances for tail latency on this VM, with no claim that the published
 tests measured the same tail.
@@ -399,7 +405,10 @@ series, counters and clock records in order. The smoke runner and replay
 require the expected CPU count and a clean shutdown transcript. Axiom emits
 the end frame after checking the process exits and releasing their handles,
 then reboots. Linux reports power down after the probe completes.
-The live runner also requires QEMU to exit with zero.
+The live runner also requires QEMU to exit with zero. Smoke disables
+RDPID because QEMU 8.2.2 TCG tests the wrong CPUID word when decoding
+it. CPU tag checks use the existing RDTSCP fallback.
+[QEMU 8.2.2 TCG decoder](https://github.com/qemu/qemu/blob/v8.2.2/target/i386/tcg/translate.c#L3692).
 
 Run `tools/bench-performance.sh --smoke` with Python 3.10 or newer, QEMU,
 OVMF and `bsdtar`. Use `tools/bench-performance.sh --replay RUN` to recompute
@@ -416,10 +425,10 @@ uses it. The public standard Ubuntu runners have four vCPUs and the private
 standard ones have two. GitHub offers no nested VM stability or performance
 guarantee. Until repeatability is shown, use hosted jobs for functional
 smoke and parser tests only, with neither gate decisions nor timing
-regression alerts. Add no required workflow. Release QEMU part 2 runs
-the TCG smoke with the
-repository's hash-checked Alpine and BusyBox inputs. The inputs stay
-on the runner.
+regression alerts. The independent, non-required Performance smoke
+(emulation) job runs the TCG smoke within a 15-minute job limit. It
+uses the hash-checked Alpine and BusyBox inputs and uploads only the
+serial logs and manifest on failure.
 [GitHub KVM announcement](https://github.blog/changelog/2024-04-02-github-actions-hardware-accelerated-android-virtualization-now-available/),
 [Runner sizes](https://docs.github.com/en/actions/reference/runners/github-hosted-runners),
 [GitHub nested VM support](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners#runner-images).

@@ -9,6 +9,7 @@ const MEASURED: u32 = 256;
 const ROUNDS: u32 = WARM + MEASURED;
 pub(crate) const BLOCKS: usize = MEASURED as usize;
 const RPCS: usize = 64;
+const YIELDS_BEFORE_CHECK: u32 = 1 << 12;
 pub(crate) const TOTAL_RPCS: usize = ROUNDS as usize * RPCS;
 pub(crate) const CONTROL: usize = 0x80_1800_0000;
 pub(crate) const ALIAS: usize = CONTROL + 0x20_0000;
@@ -98,7 +99,10 @@ impl Control {
         let mut counts = Counts::default();
         let mut overlap = 0;
         if leader {
-            until(|| self.ready.load(Acquire) == mask);
+            wait_for_clients(
+                || self.ready.load(Acquire) == mask,
+                (crate::mixed::yield_cpu, YIELDS_BEFORE_CHECK),
+            );
         }
 
         for round in 1..=ROUNDS {
@@ -108,7 +112,7 @@ impl Control {
                 self.release.store(round, Release);
                 Some(before)
             } else {
-                until(|| self.release.load(Acquire) == round);
+                spin_until(|| self.release.load(Acquire) == round);
                 None
             };
 
@@ -133,10 +137,13 @@ impl Control {
                 let mut all = true;
                 for pair in slots {
                     let mut done = 0;
-                    until(|| {
-                        done = pair.done.load(Acquire);
-                        done / 2 == round
-                    });
+                    wait_for_clients(
+                        || {
+                            done = pair.done.load(Acquire);
+                            done / 2 == round
+                        },
+                        (spin_loop, 1 << 20),
+                    );
                     all &= done % 2 == 1;
                 }
                 let elapsed = before.elapsed(clock.stamp::<LFENCE>(), 0);
@@ -150,7 +157,7 @@ impl Control {
         if leader {
             self.release.store(ROUNDS + 1, Release);
         } else {
-            until(|| self.release.load(Acquire) == ROUNDS + 1);
+            spin_until(|| self.release.load(Acquire) == ROUNDS + 1);
         }
         clock.check_cpu();
         (counts, overlap)
@@ -179,10 +186,13 @@ impl Control {
         }; 10];
         for (cpu, slot) in (0u32..).zip(&self.pairs[..pairs]) {
             let mut rpcs = 0;
-            until(|| {
-                rpcs = slot.rpcs.load(Acquire);
-                rpcs != 0
-            });
+            wait_for_clients(
+                || {
+                    rpcs = slot.rpcs.load(Acquire);
+                    rpcs != 0
+                },
+                (crate::mixed::yield_cpu, YIELDS_BEFORE_CHECK),
+            );
             let cycles = slot.cycles.load(Relaxed);
             let offset = 1 + 2 * cpu as usize;
             counters[offset] = Counter {
@@ -216,9 +226,23 @@ impl Control {
     }
 }
 
-fn until(mut ready: impl FnMut() -> bool) {
+fn spin_until(mut ready: impl FnMut() -> bool) {
     // The host bounds the case and shuts down the VM if a process fails.
     while !ready() {
         spin_loop();
+    }
+}
+
+fn wait_for_clients(mut ready: impl FnMut() -> bool, (pause, attempts): (impl Fn(), u32)) {
+    loop {
+        for _ in 0..attempts {
+            if ready() {
+                return;
+            }
+            pause();
+        }
+        // Normal blocks finish in the spin loop. Check for a dead child only
+        // after a prolonged stall. Axiom checks process exits on kernel ticks.
+        crate::mixed::check_clients();
     }
 }

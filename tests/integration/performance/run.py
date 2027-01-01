@@ -21,6 +21,8 @@ from uuid import uuid4
 def failure(error, stage=""):
     detail = " ".join(str(error).split()) or type(error).__name__
     print(f"Performance harness failed{stage}. {detail}", file=sys.stderr)
+    for line in getattr(error, "diagnostics", ()):
+        print(f"  {line}", file=sys.stderr)
     return 4
 
 

@@ -25,21 +25,60 @@ through the slowest pair. Both guests verify resource release after the case.
 - `tests/integration/performance/` checks suite version 8 counts and cases and
   tests the stop budgets. `docs/{ARCHITECTURE.md,DESIGN.md,adr/0065-performance-gate.md}`
   describe the comparison. No Rust or Python dependency was added.
-- `.github/workflows/ci.yml` runs smoke in release QEMU part 2, which installs
-  `libarchive-tools` for the existing `bsdtar` input extractor.
+- `.github/workflows/ci.yml` runs the independent Performance smoke
+  (emulation) job with a 15-minute limit. Failures upload serial logs and
+  the manifest. The job installs `libarchive-tools` for `bsdtar`.
 
-With port 50331, `/bin/bash tools/bench-performance.sh --smoke` passed all
-four boots in 74.726 s on QEMU 11.1.2 TCG. Both guests verified all 256
-four-pair blocks overlapped and counted 17,408 RPCs and 1,088 memory cycles
-per client. `/bin/bash tools/bench-performance.sh --replay target/performance/20270101T051453Z-b6765ccd`
-reproduced the four summaries. A stopped pair, a missing RPC and leaks on
-both guests failed their mutation boots.
-`python3 -B -m unittest discover -s tests/integration/performance` passed 38.
+With port 50351, `/bin/bash tools/bench-performance.sh --smoke` passed
+all four boots in 115.616 s on Ubuntu's QEMU 8.2.2 TCG and OVMF. Smoke
+disables RDPID to avoid a decoder fault in that emulator and verifies CPU
+tags with RDTSCP. Both guests verified overlap in all 256 four-pair
+blocks and counted 17,408 RPCs and 1,088 memory cycles per client.
+`/bin/bash tools/bench-performance.sh --replay target/performance/20270101T061906Z-30809edf`
+reproduced the four summaries.
+
+Axiom checks process exits on a changed tick. Linux checks for a dead
+child after a prolonged wait. An injected exit on CPU 3 failed Axiom
+0.940 s and Linux 0.668 s after the four-pair case marker. The rebuilt
+kernel, initramfs and Linux probe hashes matched the clean builds.
+`python3 -B -m unittest discover -s tests/integration/performance` passed 40.
 The same command with `-s tests/compatibility/linux` passed 21.
 `cargo clippy --release -p kernel --features test-performance -- -D warnings`
-and `/bin/bash tools/ci.sh checks` passed, including shellcheck and workspace tests.
+and `/bin/bash tools/ci.sh checks` passed, including ShellCheck and workspace tests.
 
-Hosted timing for the changed job is pending. KVM qualification is unstarted.
+Hosted timing for the independent job is pending. KVM qualification is unstarted.
+
+## One codegen unit for release builds
+
+Complete. `[profile.release]` in `Cargo.toml` now compiles each crate as one
+codegen unit, so that the compiler can inline over module borders.
+
+Instructions of one operation, measured on `1d3ff43` in emulation with one CPU
+and an instruction clock (median of 3 boots, 12,288 samples). They are not times.
+
+| Operation | 16 units | 1 unit |
+| --- | ---: | ---: |
+| Empty call | 207 | 191 |
+| Message round trip, 32 bytes | 22,991 | 20,256 |
+| Futex wake | 1,332 | 1,269 |
+| Thread switch and back | 10,479 | 9,187 |
+| Map 1 page / 512 pages | 5,466 / 61,165 | 4,592 / 54,670 |
+| Unmap 1 page / 512 pages | 4,820 / 57,447 | 4,337 / 51,343 |
+| Forwarded Linux write, 12 bytes | 21,403 | 19,082 |
+
+- One new release build of the kernel takes 13.1 s instead of 5.2 s with four
+  CPUs on the development host. Each release part on GitHub builds about 35
+  kernels, so there are now five release parts instead of three
+  (`.github/workflows/ci.yml`). The required check keeps its name.
+- `tools/test-serial.sh --shard` balances any number of parts by time, and a
+  part without a case passes. The three debug parts have the same cases as before.
+- Link-time optimization gave less: 0 to 2% for `thin`, 0 to 10% for `fat`, and
+  `fat` made the empty call slower.
+- Two builds gave the same kernel and boot archive, bit for bit.
+
+Verification with one unit on `1d3ff43`: `tools/ci.sh checks` and the release cases
+`boot sched msg msg-call threads smp smp-lock smp-ipc double-fault`. GitHub runs the
+whole release suite. The effect on real hardware is not measured.
 
 ## M44 step 5. Page fault and forwarded getuid
 

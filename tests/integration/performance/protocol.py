@@ -153,6 +153,8 @@ def parse(serial, guest, cpus, expected, *, clock=False, ready=False):
 
     frames = iter(re.finditer(rb"^AXIOM_PERF[^\n]*(?:\n|$)", serial, re.MULTILINE))
 
+    context = ""
+
     def expect(row, *limits):
         frame = next(frames, None)
         line = frame[0] if frame else b""
@@ -165,8 +167,8 @@ def parse(serial, guest, cpus, expected, *, clock=False, ready=False):
             try:
                 return integers(line[len(prefix) + 1:-1].split(b" "), limits)
             except ProtocolError as error:
-                raise ProtocolError(f"{row}: {error}") from error
-        raise ProtocolError(f"expected {row}")
+                raise ProtocolError(f"{context}{row}: {error}") from error
+        raise ProtocolError(f"{context}expected {row}")
 
     def stamps(phase):
         return tuple(tuple(expect(f"stamp {phase} {index}", 2**64, 2**32)) for index in range(2))
@@ -177,6 +179,7 @@ def parse(serial, guest, cpus, expected, *, clock=False, ready=False):
         before = stamps("before")
     cases = {}
     for case in expected:
+        context = f"{case.name}: "
         if not (ready and case.name == "stamp-cost"):
             expect(f"case {case.name}")
             expect(f"case-end {case.name}")
@@ -193,6 +196,7 @@ def parse(serial, guest, cpus, expected, *, clock=False, ready=False):
         counters = {(name, cpu): expect(f"count {name} {cpu}", 2**64)[0]
                     for name, cpu in case.counters}
         cases[case.name] = CaseData(ticks, counters, waiter_ran)
+    context = ""
     if ready:
         expect("ready after")
     calibration = Clock(*map(bool, flags), before, stamps("after")) if clock else None

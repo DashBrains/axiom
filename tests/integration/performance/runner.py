@@ -9,6 +9,7 @@ import select
 import shutil
 import subprocess
 import sys
+from tempfile import TemporaryFile
 from time import monotonic, sleep
 
 from protocol import (
@@ -36,11 +37,18 @@ def command_output(args, *, seconds=10):
     with process_group(args, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
         stdout, stderr = child.communicate(timeout=seconds)
         if child.returncode:
-            complaint = stderr.decode(errors="replace").strip().splitlines()
-            if complaint:
-                raise ProtocolError(complaint[-1])
-            raise subprocess.CalledProcessError(child.returncode, args)
+            error = ProtocolError(f"{Path(args[0]).name} exited {child.returncode}")
+            error.diagnostics = diagnostic_tail(stderr or stdout)
+            raise error
     return stdout.decode().strip()
+
+
+def diagnostic_tail(data):
+    lines = [line.decode(errors="replace")[:400] for line in data.splitlines()
+             if line.strip() and not line.startswith(b"AXIOM_PERF sample ")]
+    failures = ("panic", "probe failed", "illegal instruction")
+    earlier = [line for line in lines[:-16] if any(word in line.lower() for word in failures)]
+    return earlier[-4:] + lines[-16:]
 
 
 def qemu_settings(accelerator="tcg"):
@@ -88,7 +96,8 @@ def host_info():
 def qemu_args(qemu, guest, cpus, mode):
     check_guest(guest, cpus)
     if mode == "smoke":
-        accel, cpu = "tcg,thread=multi", "qemu64,+rdrand,+rdtscp,+rdpid"
+        # QEMU 8.2.2 tests the wrong CPUID word when translating RDPID.
+        accel, cpu = "tcg,thread=multi", "qemu64,+rdrand,+rdtscp,-rdpid"
     elif mode == "gate":
         accel, cpu = "kvm,kernel-irqchip=on", "host,+invtsc"
     else:
@@ -212,38 +221,63 @@ def clock_cases(guest, cpus):
 
 def boot(args, work, log, guest, cpus, boot_seconds=BOOT_SECONDS, *, clock=None, setup=None, sample=None, evidence=None):
     check_guest(guest, cpus)
-    with log.open("wb") as output, process_group(
-        args, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    with log.open("wb") as output, TemporaryFile(dir=work) as stderr, process_group(
+        args, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
     ) as child:
         serial = Serial(child, output)
+        phase = "boot"
         try:
             serial.frame(f"{VERSION} boot {guest} {cpus}", monotonic() + boot_seconds)
-        except QemuExit as error:
-            if clock and re.search(rb"(?m)^qemu[^:\n]*: (?!warning)", serial.data):
-                from host import Unavailable
-                raise Unavailable("QEMU could not launch KVM. Inspect the saved serial log.") from error
-            raise
-        if setup:
-            setup(child.pid)
-        serial.send(b"c" if clock else b"s")
-        if clock:
-            flags = serial.frame("clock", monotonic() + CASE_SECONDS, fields=True)
-            if re.fullmatch(rb"[01] 0 [01]", flags):
-                from host import Unavailable
-                raise Unavailable(f"{guest} guest does not expose RDTSCP.")
-            evidence["before"] = bracket(serial, "before", clock)
-        for case in cases_for(guest, cpus):
-            serial.frame(f"case {case.name}", monotonic() + CASE_SECONDS)
-            before = sample() if sample else None
-            serial.send(b"g")
-            serial.frame(f"case-end {case.name}", monotonic() + CASE_SECONDS)
-            if sample:
-                evidence.setdefault("cases", {})[case.name] = [before, sample()]
-        if clock:
-            serial.frame("ready after", monotonic() + CASE_SECONDS)
-            evidence["after"] = bracket(serial, "after", clock)
-        data = serial.finish(monotonic() + CASE_SECONDS)
-        return data if clock else smoke_summary(data, guest, cpus)
+            if setup:
+                setup(child.pid)
+            phase = "clock setup"
+            serial.send(b"c" if clock else b"s")
+            if clock:
+                flags = serial.frame("clock", monotonic() + CASE_SECONDS, fields=True)
+                if re.fullmatch(rb"[01] 0 [01]", flags):
+                    raise unavailable(f"{guest} guest does not expose RDTSCP.")
+                evidence["before"] = bracket(serial, "before", clock)
+            for case in cases_for(guest, cpus):
+                phase = f"case {case.name}"
+                serial.frame(phase, monotonic() + CASE_SECONDS)
+                before = sample() if sample else None
+                serial.send(b"g")
+                serial.frame(f"case-end {case.name}", monotonic() + CASE_SECONDS)
+                if sample:
+                    evidence.setdefault("cases", {})[case.name] = [before, sample()]
+            if clock:
+                phase = "clock check"
+                serial.frame("ready after", monotonic() + CASE_SECONDS)
+                evidence["after"] = bracket(serial, "after", clock)
+            phase = "shutdown"
+            serial.finish(monotonic() + CASE_SECONDS)
+            phase = "serial validation"
+            return serial.data if clock else smoke_summary(serial.data, guest, cpus)
+        except (ProtocolError, TimeoutError, subprocess.TimeoutExpired) as cause:
+            status = child.poll()
+            outcome = f"QEMU status {status}" if status is not None else "QEMU still running"
+            detail = f"{guest}/{cpus} {phase} ({outcome}): {cause}"
+            end = stderr.seek(0, os.SEEK_END)
+            stderr.seek(max(0, end - 16384))
+            complaints = stderr.read()
+            diagnostics = diagnostic_tail(complaints)
+            if diagnostics:
+                output.write(("\nQEMU stderr:\n" + "\n".join(diagnostics) + "\n").encode())
+
+            if clock and phase == "boot" and isinstance(cause, QemuExit) \
+                    and re.search(rb"(?m)^qemu[^:\n]*: (?!warning)", complaints):
+                raise unavailable("QEMU could not launch KVM. Inspect the saved serial log.") from cause
+            error_type = TimeoutError if isinstance(cause, (TimeoutError, subprocess.TimeoutExpired)) else ProtocolError
+            failure = error_type(detail)
+            failure.diagnostics = diagnostic_tail(serial.data)
+            if diagnostics:
+                failure.diagnostics += ["QEMU stderr:", *diagnostics]
+            raise failure from cause
+
+
+def unavailable(reason):
+    from host import Unavailable
+    return Unavailable(reason)
 
 
 def serial_name(guest, cpus):
@@ -271,7 +305,7 @@ def smoke_summary(serial, guest, cpus, *, result=None, convert=lambda ticks: tic
             raise ProtocolError("unexpected Linux shutdown transcript")
     counters = result.cases["message-round-trip"].counters
     if counters[("untimed-exchanges", 0)] != 1:
-        raise ProtocolError("expected one untimed exchange")
+        raise ProtocolError("message-round-trip: expected one untimed exchange")
     for case in ("message-round-trip", "switch", "futex-wake"):
         if result.cases[case].counters.get(("inactive-nudges", 0), 0) != 0:
             raise ProtocolError(f"{case}: Axiom nudged an inactive CPU")
