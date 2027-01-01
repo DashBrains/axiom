@@ -87,6 +87,10 @@ impl Record<MessageQueue> {
 pub(crate) struct NativeQueue(Option<Box<Record<NativeMessages>>>);
 
 impl NativeQueue {
+    pub(super) const fn empty() -> Self {
+        Self(None)
+    }
+
     pub(super) fn allocate(arena: &mut ObjectArena) -> Result<Self, AxiomError> {
         Record::allocate(arena, 0, |backing| Ok(Self::initialize(backing)))
             .map(|record| Self(Some(record)))
@@ -105,6 +109,8 @@ impl NativeQueue {
         let head = unsafe { &raw mut (*record).queue.head };
         // SAFETY: as above.
         let len = unsafe { &raw mut (*record).queue.len };
+        // SAFETY: as above.
+        let home = unsafe { &raw mut (*record).queue.home };
         // SAFETY: the field is aligned, in the box, and not initialized yet.
         unsafe { charge.write(None) };
         // SAFETY: as above.
@@ -113,6 +119,8 @@ impl NativeQueue {
         unsafe { head.write(0) };
         // SAFETY: as above.
         unsafe { len.write(0) };
+        // SAFETY: as above.
+        unsafe { home.write(None) };
 
         // SAFETY: the array is part of the allocation and this points at its first slot.
         let slots = unsafe { (&raw mut (*record).queue.slots).cast::<Option<NativeMessage>>() };
@@ -164,10 +172,14 @@ impl NativeQueue {
             .flat_map(|record| record.queue.slots.iter().flatten())
     }
 
-    pub(super) fn take(&mut self, completion: Option<ObjectId>) -> Option<DetachedQueue> {
-        self.0
-            .take()
-            .map(|record| DetachedQueue::new(Backing::Native(record), completion))
+    pub(super) fn take(
+        &mut self,
+        completion: Option<ObjectId>,
+        home: Option<(ObjectId, ObjectId)>,
+    ) -> Option<DetachedQueue> {
+        let mut record = self.0.take()?;
+        record.queue.home = home;
+        Some(DetachedQueue::new(Backing::Native(record), completion))
     }
 
     pub(super) fn discard(self, arena: &mut ObjectArena) {
@@ -178,7 +190,7 @@ impl NativeQueue {
     }
 
     #[cfg(feature = "job-recount")]
-    pub(super) fn backing_bytes(&self) -> usize {
+    pub(crate) fn backing_bytes(&self) -> usize {
         usize::from(self.0.is_some()) * size_of::<Record<NativeMessages>>()
     }
 }
@@ -187,6 +199,7 @@ struct NativeMessages {
     slots: [Option<NativeMessage>; QUEUE_MESSAGES],
     head: usize,
     len: usize,
+    home: Option<(ObjectId, ObjectId)>,
 }
 
 impl NativeMessages {
@@ -279,7 +292,16 @@ impl DetachedQueue {
         assert!(empty, "a freed queue still contains messages");
         let next = self.work().take().and_then(|work| work.next);
         let charge = match self.0 {
-            Backing::Native(record) => record.deallocate(),
+            Backing::Native(mut record) => {
+                if let Some(home) = record.queue.home.take() {
+                    let returned = objects::with_objects(|arena, _| restore(arena, home, record));
+                    let Some(spare) = returned else {
+                        return next;
+                    };
+                    record = spare;
+                }
+                record.deallocate()
+            }
             Backing::Legacy(record) => record.deallocate(),
         };
         objects::with_objects(|arena, _| arena.give_back(charge));
@@ -324,4 +346,28 @@ impl DetachedQueue {
             Backing::Legacy(record) => record.queue.queued_handles(),
         }
     }
+}
+
+/// A surviving end keeps both fixed rings, even after one side stops receiving.
+fn restore(
+    arena: &ObjectArena,
+    (id, peer): (ObjectId, ObjectId),
+    record: Box<Record<NativeMessages>>,
+) -> Option<Box<Record<NativeMessages>>> {
+    let Some(end) = super::endpoint(arena, id).or_else(|| super::endpoint(arena, peer)) else {
+        return Some(record);
+    };
+    let super::Messages::Native(owner) = &end.messages else {
+        panic!("the saved generation names a native pair");
+    };
+    let side = if end.peer == id {
+        owner.side.other()
+    } else {
+        owner.side
+    };
+    let mut pair = owner.control.lock();
+    let queue = &mut pair.end_mut(side).queue.0;
+    assert!(queue.is_none(), "a detached ring was already returned");
+    *queue = Some(record);
+    None
 }

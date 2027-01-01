@@ -4,7 +4,8 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use abi::channel::{MESSAGE_HANDLES, QUEUE_MESSAGES};
+use abi::channel::{MESSAGE_HANDLES, PEER_HAS_NO_READER, QUEUE_MESSAGES};
+use abi::conditions::Conditions;
 use abi::memory::Permissions;
 use abi::{Handle, ObjectKind, Rights, user};
 use handle_table::Access;
@@ -14,6 +15,7 @@ use object_arena::ObjectId;
 use job_accounting::{JobStore, Request, Totals, Usage, reserve};
 
 use super::checks::Checks;
+use super::msg;
 use crate::arch::testing::programs::Program;
 use crate::ipc::{self, DetachedQueue, Limits, NativeMessage, Payload, Transfer};
 use crate::memory;
@@ -106,6 +108,8 @@ pub(super) fn run() {
     charge_outlives_backing(&mut checks);
     process_control(&mut checks);
     detached_native_queues(&mut checks, baseline);
+    pair_lifetime(&mut checks, baseline);
+    pair_syscalls(&mut checks, baseline);
     let mut process = UserContext::new().expect("process with a thread");
     let thread = process::thread_handle(process.handle()).expect("thread handle");
     let created = assert_recount(PrivateBacking::default());
@@ -304,7 +308,7 @@ fn charge_outlives_backing(checks: &mut Checks) {
 }
 
 fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
-    let ((reader, writer, peers), (parent, older, nested), queue_bytes) =
+    let ((reader, writer, peers), (parent, older, nested), (pair_bytes, queue_bytes)) =
         with_objects(|arena, handles| {
             let limits = Some(Limits {
                 bytes: 64,
@@ -343,9 +347,10 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
             let child = ipc::endpoint_mut(arena, child_id).expect("child endpoint");
             child.enter_queue();
             child
-                .native_queue_mut()
-                .expect("child queue")
-                .push_back(message(nested_payload, Some(marker(nested))));
+                .with_queue_mut(|queue| {
+                    queue.push_back(message(nested_payload, Some(marker(nested))));
+                })
+                .expect("child queue");
             let child_transfer = Transfer {
                 id: child_id,
                 kind: ObjectKind::Channel,
@@ -353,14 +358,18 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
             };
             let parent_end = ipc::endpoint_mut(arena, parent).expect("parent endpoint");
             parent_end.add_holds(1);
-            let queue = parent_end.native_queue_mut().expect("parent queue");
-            for _ in 1..QUEUE_MESSAGES {
-                queue.push_back(message(Payload::EMPTY, None));
-                assert!(queue.pop_front().is_some());
-            }
-            queue.push_back(message(Payload::EMPTY, Some(marker(older))));
-            queue.push_back(message(Payload::EMPTY, Some(child_transfer)));
-            queue.push_back(message(payload, None));
+            let queue_bytes = parent_end
+                .with_queue_mut(|queue| {
+                    for _ in 1..QUEUE_MESSAGES {
+                        queue.push_back(message(Payload::EMPTY, None));
+                        assert!(queue.pop_front().is_some());
+                    }
+                    queue.push_back(message(Payload::EMPTY, Some(marker(older))));
+                    queue.push_back(message(Payload::EMPTY, Some(child_transfer)));
+                    queue.push_back(message(payload, None));
+                    queue.backing_bytes()
+                })
+                .expect("parent queue");
             let bytes = parent_end.backing_bytes();
             assert_eq!(
                 ipc::endpoint(arena, child_id)
@@ -371,7 +380,7 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
             (
                 (reader, writer, [parent_peer, child_peer]),
                 (parent, older, nested),
-                bytes,
+                (bytes, queue_bytes),
             )
         });
 
@@ -380,7 +389,7 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
         installed.committed,
         baseline
             .committed
-            .checked_add(Usage::memory(4 * queue_bytes + 2 * 32))
+            .checked_add(Usage::memory(2 * pair_bytes + 2 * 32))
             .expect("queue charges"),
     );
     assert_ne!(
@@ -401,15 +410,15 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
         detached.committed,
         baseline
             .committed
-            .checked_add(Usage::memory(2 * queue_bytes))
-            .expect("remaining peer queues"),
+            .checked_add(Usage::memory(2 * pair_bytes))
+            .expect("both pairs stay charged"),
     );
     with_objects(|arena, _| {
         let endpoint = ipc::endpoint(arena, parent).expect("the writer keeps the endpoint");
         assert_eq!(
             endpoint.backing_bytes(),
-            0,
-            "reader loss detached the parent backing"
+            pair_bytes,
+            "draining returned the prepaid ring"
         );
     });
     assert!(!process::is_live(older) && !process::is_live(nested));
@@ -426,6 +435,320 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
             ),
             (2 * queue_bytes, 0, baseline),
         );
+}
+
+fn pair_lifetime(checks: &mut Checks, baseline: Totals) {
+    for reverse in [false, true] {
+        for leave_unread in [false, true] {
+            let (dead, live, live_id, (dead_carried, live_carried), (pair_bytes, queue_bytes)) =
+                with_objects(|arena, handles| {
+                    let limits = Some(Limits {
+                        bytes: 64,
+                        handles: 1,
+                    });
+                    let (first, second) =
+                        ipc::open_pair(arena, handles, limits).expect("native pair");
+                    let (dead, live) = if reverse {
+                        (second, first)
+                    } else {
+                        (first, second)
+                    };
+                    let (_, _, dead_id) = handles.resolve(dead).expect("the first end to retire");
+                    let (_, _, live_id) = handles.resolve(live).expect("the surviving end");
+                    let payer = IpcPayer::of(arena, dead_id);
+                    let dead_carried =
+                        leave_unread.then(|| arena.insert(Object::KernelTask).expect("dead carry"));
+                    let live_carried =
+                        leave_unread.then(|| arena.insert(Object::KernelTask).expect("live carry"));
+                    let dead_payload = leave_unread
+                        .then(|| Payload::allocate(payer, 32).expect("dead unread payload"));
+                    let live_payloads = [(); QUEUE_MESSAGES]
+                        .map(|()| Payload::allocate(payer, 32).expect("payload"));
+                    let retired = ipc::endpoint(arena, dead_id).expect("owned endpoint");
+                    let survivor = ipc::endpoint(arena, live_id).expect("owned peer");
+                    let queue_bytes = retired
+                        .with_queue_mut(|queue| {
+                            if let (Some(id), Some(payload)) = (dead_carried, dead_payload) {
+                                queue.push_back(message(
+                                    payload,
+                                    Some(Transfer {
+                                        id,
+                                        kind: ObjectKind::Task,
+                                        rights: Rights::NONE,
+                                    }),
+                                ));
+                            }
+                            queue.backing_bytes()
+                        })
+                        .expect("native queue");
+                    survivor
+                        .with_queue_mut(|queue| {
+                            for (index, payload) in live_payloads.into_iter().enumerate() {
+                                let transfer =
+                                    (index == 0).then_some(live_carried).flatten().map(|id| {
+                                        Transfer {
+                                            id,
+                                            kind: ObjectKind::Task,
+                                            rights: Rights::NONE,
+                                        }
+                                    });
+                                queue.push_back(message(payload, transfer));
+                            }
+                        })
+                        .expect("native queue");
+                    (
+                        dead,
+                        live,
+                        live_id,
+                        (dead_carried, live_carried),
+                        (
+                            retired.backing_bytes() + survivor.backing_bytes(),
+                            queue_bytes,
+                        ),
+                    )
+                });
+            let paid = assert_recount(PrivateBacking::default());
+            let live_payload_bytes = QUEUE_MESSAGES * 32;
+            let dead_payload_bytes = usize::from(leave_unread) * 32;
+            assert_eq!(
+                paid.committed,
+                baseline
+                    .committed
+                    .checked_add(Usage::memory(
+                        pair_bytes + live_payload_bytes + dead_payload_bytes
+                    ))
+                    .expect("pair and payload charges"),
+            );
+
+            MAX_QUEUE_BYTES.store(0, Ordering::Relaxed);
+            WATCH_QUEUES.store(leave_unread, Ordering::Relaxed);
+            close_kernel_handle(dead).expect("retire one end");
+            WATCH_QUEUES.store(false, Ordering::Relaxed);
+            assert!(dead_carried.is_none_or(|id| !process::is_live(id)));
+            if leave_unread {
+                assert_eq!(MAX_QUEUE_BYTES.load(Ordering::Relaxed), queue_bytes);
+            }
+            let after_first = assert_recount(PrivateBacking::default());
+            assert_eq!(
+                after_first.committed,
+                baseline
+                    .committed
+                    .checked_add(Usage::memory(pair_bytes + live_payload_bytes))
+                    .expect("survivor keeps pair and unread payloads charged"),
+            );
+            with_objects(|arena, _| {
+                let end = ipc::endpoint(arena, live_id).expect("the other end survives");
+                assert!(!ipc::peer_has_reader(arena, end) && !ipc::peer_has_writer(arena, end));
+                assert_eq!(end.backing_bytes(), pair_bytes);
+                if !leave_unread {
+                    for _ in 0..QUEUE_MESSAGES {
+                        assert!(end.pop_message().is_some());
+                    }
+                    assert!(end.pop_message().is_none());
+                }
+            });
+            if !leave_unread {
+                assert_eq!(ipc::payload_bytes(), 0);
+                assert_eq!(
+                    assert_recount(PrivateBacking::default()).committed,
+                    baseline
+                        .committed
+                        .checked_add(Usage::memory(pair_bytes))
+                        .expect("drained survivor keeps pair charged"),
+                );
+            }
+
+            MAX_QUEUE_BYTES.store(0, Ordering::Relaxed);
+            WATCH_QUEUES.store(leave_unread, Ordering::Relaxed);
+            close_kernel_handle(live).expect("retire the survivor");
+            WATCH_QUEUES.store(false, Ordering::Relaxed);
+            assert!(live_carried.is_none_or(|id| !process::is_live(id)));
+            if leave_unread {
+                assert_eq!(MAX_QUEUE_BYTES.load(Ordering::Relaxed), queue_bytes);
+            }
+            assert_eq!(ipc::payload_bytes(), 0);
+            assert_eq!(assert_recount(PrivateBacking::default()), baseline);
+        }
+
+        // Retiring an end by bare reference must still clear peer rights in mark_closed.
+        let (dead_id, live, live_id, pair_bytes) = with_objects(|arena, handles| {
+            let limits = Some(Limits {
+                bytes: 64,
+                handles: 1,
+            });
+            let (first, second) = ipc::open_pair(arena, handles, limits).expect("native pair");
+            let (dead, live) = if reverse {
+                (second, first)
+            } else {
+                (first, second)
+            };
+            let (_, _, dead_id) = handles.resolve(dead).expect("bare-retired end");
+            let (_, _, live_id) = handles.resolve(live).expect("surviving end");
+            let pair_bytes = ipc::endpoint(arena, dead_id)
+                .expect("dead end")
+                .backing_bytes()
+                + ipc::endpoint(arena, live_id)
+                    .expect("live end")
+                    .backing_bytes();
+            handles
+                .close(dead)
+                .expect("drop table slot without withdrawing rights");
+            (dead_id, live, live_id, pair_bytes)
+        });
+        let paid = assert_recount(PrivateBacking::default());
+        crate::objects::release(&[dead_id]);
+        assert_eq!(assert_recount(PrivateBacking::default()), paid);
+        with_objects(|arena, _| {
+            let survivor = ipc::endpoint(arena, live_id).expect("peer survives bare retirement");
+            assert!(!ipc::peer_has_reader(arena, survivor));
+            assert!(!ipc::peer_has_writer(arena, survivor));
+            assert!(ipc::readable(arena, survivor));
+            assert!(ipc::writable(arena, survivor));
+            assert_eq!(survivor.backing_bytes(), pair_bytes);
+        });
+        close_kernel_handle(live).expect("retire surviving end");
+        assert_eq!(assert_recount(PrivateBacking::default()), baseline);
+    }
+    checks
+        .check("either surviving end keeps both rings charged")
+        .equals(assert_recount(PrivateBacking::default()), baseline);
+}
+
+fn pair_syscalls(checks: &mut Checks, baseline: Totals) {
+    use abi::AxiomError;
+
+    let (mut proxy, _) = msg::current(&[]);
+    let all = Conditions::READABLE | Conditions::WRITABLE | Conditions::CLOSED;
+
+    for reverse in [false, true] {
+        let before_pair = assert_recount(PrivateBacking::default());
+        let (first, second) = msg::pair(&mut proxy, 64, 1);
+        let pair_open = assert_recount(PrivateBacking::default());
+        assert!(pair_open.committed.memory > before_pair.committed.memory);
+        let (dead, live) = if reverse {
+            (second, first)
+        } else {
+            (first, second)
+        };
+
+        assert_eq!(msg::receive(&mut proxy, live, 64, 1), Err(AxiomError::Busy));
+        assert_eq!(
+            msg::poll(&mut proxy, dead, Conditions::WRITABLE),
+            msg::holds(Conditions::WRITABLE)
+        );
+        assert_eq!(msg::query(&mut proxy, live).expect("live info").flags, 0);
+        assert_eq!(assert_recount(PrivateBacking::default()), pair_open);
+
+        for index in 0..QUEUE_MESSAGES {
+            let body = [u8::try_from(index + 1).expect("small index"); 32];
+            assert_eq!(msg::send(&mut proxy, dead, &body, &[]), Ok(0));
+            let expected = pair_open
+                .committed
+                .checked_add(Usage::memory((index + 1) * 32))
+                .expect("payload charges");
+            assert_eq!(
+                assert_recount(PrivateBacking::default()).committed,
+                expected
+            );
+            assert_eq!(ipc::payload_bytes(), (index + 1) * 32);
+        }
+
+        let extra = [0xAA; 32];
+        assert_eq!(
+            msg::send(&mut proxy, dead, &extra, &[]),
+            Err(AxiomError::Busy)
+        );
+        assert_eq!(
+            msg::poll(&mut proxy, dead, Conditions::WRITABLE),
+            Err(AxiomError::TimedOut)
+        );
+        assert_eq!(
+            msg::poll(&mut proxy, live, Conditions::READABLE),
+            msg::holds(Conditions::READABLE)
+        );
+        let full = assert_recount(PrivateBacking::default());
+
+        let (popped, handles, _) = msg::receive(&mut proxy, live, 64, 1).expect("pop one");
+        assert_eq!(popped, [1u8; 32]);
+        assert!(handles.is_empty());
+        assert_eq!(
+            msg::poll(&mut proxy, dead, Conditions::WRITABLE),
+            msg::holds(Conditions::WRITABLE)
+        );
+        assert_eq!(
+            assert_recount(PrivateBacking::default()).committed,
+            pair_open
+                .committed
+                .checked_add(Usage::memory((QUEUE_MESSAGES - 1) * 32))
+                .expect("remaining payloads"),
+        );
+        assert_eq!(msg::send(&mut proxy, dead, &extra, &[]), Ok(0));
+        assert_eq!(
+            msg::poll(&mut proxy, dead, Conditions::WRITABLE),
+            Err(AxiomError::TimedOut)
+        );
+        assert_eq!(assert_recount(PrivateBacking::default()), full);
+
+        let unread = [0x55; 32];
+        assert_eq!(msg::send(&mut proxy, live, &unread, &[]), Ok(0));
+        let both = assert_recount(PrivateBacking::default());
+        assert_eq!(both.committed.memory - full.committed.memory, 32);
+
+        proxy.close(dead).expect("close peer");
+        assert_eq!(assert_recount(PrivateBacking::default()), full);
+        assert_eq!(
+            msg::query(&mut proxy, live).expect("survivor info").flags,
+            PEER_HAS_NO_READER
+        );
+        assert_eq!(msg::poll(&mut proxy, live, all), msg::holds(all));
+        assert_eq!(
+            msg::send(&mut proxy, live, b"after", &[]),
+            Err(AxiomError::PeerClosed)
+        );
+        assert_eq!(assert_recount(PrivateBacking::default()), full);
+
+        let expected_bodies = [[2u8; 32], [3u8; 32], [4u8; 32], extra];
+        for (step, expected_body) in expected_bodies.into_iter().enumerate() {
+            let (body, handles, _) = msg::receive(&mut proxy, live, 64, 1).expect("drain survivor");
+            assert_eq!(body, expected_body);
+            assert!(handles.is_empty());
+            let left = (QUEUE_MESSAGES - 1 - step) * 32;
+            assert_eq!(ipc::payload_bytes(), left);
+            assert_eq!(
+                assert_recount(PrivateBacking::default()).committed,
+                pair_open
+                    .committed
+                    .checked_add(Usage::memory(left))
+                    .expect("remaining survivor payloads"),
+            );
+        }
+
+        assert_eq!(assert_recount(PrivateBacking::default()), pair_open);
+        assert_eq!(
+            msg::receive(&mut proxy, live, 64, 1),
+            Err(AxiomError::PeerClosed)
+        );
+        assert_eq!(
+            msg::send(&mut proxy, live, b"after", &[]),
+            Err(AxiomError::PeerClosed)
+        );
+        assert_eq!(msg::poll(&mut proxy, live, all), msg::holds(all));
+        assert_eq!(
+            msg::query(&mut proxy, live)
+                .expect("drained survivor info")
+                .flags,
+            PEER_HAS_NO_READER
+        );
+        assert_eq!(assert_recount(PrivateBacking::default()), pair_open);
+
+        proxy.close(live).expect("close survivor");
+        assert_eq!(assert_recount(PrivateBacking::default()), before_pair);
+    }
+
+    drop(proxy);
+    checks
+        .check("native pair syscalls preserve full-queue, post-close behavior and charges")
+        .equals(assert_recount(PrivateBacking::default()), baseline);
 }
 
 fn shared_pages(checks: &mut Checks, baseline: Totals) {

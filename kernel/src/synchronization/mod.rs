@@ -102,6 +102,11 @@ impl<T> Lock<T> {
         })
     }
 
+    /// Consumes the lock and returns the protected value.
+    pub(crate) fn into_inner(self) -> T {
+        self.ticket.into_inner()
+    }
+
     /// Whether this CPU holds this instance. Only a debug build knows.
     #[cfg(all(
         debug_assertions,
