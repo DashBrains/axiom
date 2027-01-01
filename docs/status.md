@@ -13,8 +13,8 @@ line to the log.
   `kernel/src/tests/block.rs` the name of the check.
 - A dead disk now takes 10 seconds to be reported. On one CPU no other thread
   runs in that time, as before.
-- Checks: `tools/test-serial.sh block fat-write` and
-  `tools/test-serial.sh --release block fat-write`.
+- Checks: the cases `block` and `fat-write` run in the full debug and release
+  QEMU suites of CI. They were not run on the development machine.
 
 ## M45 step 5b. Detached channel queues and idle reaper readiness
 
