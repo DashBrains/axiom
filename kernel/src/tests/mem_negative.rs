@@ -1189,6 +1189,7 @@ fn wide_refusals(c: &mut Checks, p: &mut Client, target: WideTarget) {
 
 /// Leaves the private root and data frames ready, with no heap for the first range.
 fn wide_heap_refusal(c: &mut Checks, p: &mut Client, target: WideTarget) {
+    let _fixed = memory::FixedHeap::new();
     let mut blocks = Vec::with_capacity(2048);
     for bytes in [4096, 128, 1] {
         loop {

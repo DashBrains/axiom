@@ -141,7 +141,8 @@ impl ObjectArena {
 
     fn stage_slab(&mut self) -> Result<jobs::Staged<ObjectSlab>, AxiomError> {
         let slab = self.stage(ObjectSlab::BYTES, || {
-            ObjectSlab::allocate().map_err(|_| AxiomError::OutOfMemory)
+            crate::memory::heap::provision(ObjectSlab::BYTES, ObjectSlab::allocate)
+                .map_err(|_| AxiomError::OutOfMemory)
         })?;
         #[cfg(feature = "test-limits")]
         {

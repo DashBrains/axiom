@@ -1,5 +1,87 @@
 # Axiom status
 
+## M45 step 8. Kernel heap growth and reserve
+
+Complete. The x86-64 heap starts
+at 4 MiB and grows in 256 KiB extents on allocation shortage. The cap is
+one eighth of usable RAM, with a 4 MiB floor and a 32 MiB ceiling. Boot
+prepares the parent tables. Each extent is staged before publication and
+is charged once as root-owned physical backing. The recount checks the
+charge against the mapped leaves. There are no new dependencies.
+
+- `kernel/src/memory/` and `kernel/src/arch/x86_64/paging.rs` own the backing,
+  staging, frame reserve, and page-table changes. An ordinary frame
+  allocation cannot take the last 260 unpromised frames. Heap growth and
+  object promises leave 1,024. The frame-return bitmap, guarded stacks,
+  and device state are prepaid. The aggregate 128K object-frame cap is gone.
+- `kernel/src/{ipc,objects}/`, `kernel/src/process/loader.rs` and
+  `kernel/mapping-table/` provision at allocation sites before publication.
+  The allocator retains its first-fit behavior and takes only the heap lock.
+  IPC allocates single records directly as boxes and reserves exact byte buffers.
+- `kernel/src/tests/` and `tools/test-serial.sh` exercise rollback, the reserve,
+  concurrent growth, growth during a pending unmap confirmation, refusal
+  at the cap, and process exit at exhaustion. ADR 0069 records the trade-off
+  behind retaining up to 32 MiB of mapped backing. Freed blocks remain
+  reusable within that backing.
+
+The matched QEMU 11.1.2 release runs used one TCG vCPU and
+`-icount shift=0,sleep=off`. Over 4,096 native 32-byte round trips, the
+median fell from 24,478 to 24,278 virtual ticks. One extent grew in 12,071
+ticks, including a 12,001-tick memory hold and a 199-tick heap hold. The
+longest hold in the native performance phase was 72,216 ticks for memory
+in both runs. The longest heap hold fell from 308 to 213 ticks.
+
+Verification used `AXIOM_NET_PORT=50451 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`.
+
+- `/bin/bash tools/test-serial.sh limits` passed 49 checks and the heap
+  fixtures on four CPUs. `/bin/bash tools/test-serial.sh` passed all 105
+  debug cases and 169 boots with default CPU and timeout settings.
+- `/bin/bash tools/test-serial.sh --release limits jobs-root handles msg msg-call mem-objects mem-negative smp-unmap smp-holds last-close stop delegate-end fat-write linux-applets`
+  passed 14 cases and 23 boots. `mem-negative` also passed all 203 checks
+  in a 768 MiB release guest, where a memory object exceeded the old frame cap.
+- `/bin/bash tools/ci.sh checks` passed. `cargo test -p mapping-table` passed
+  all 30 host tests.
+- Isolated release guests rejected a lost extent charge, a growth that
+  took frames from the reserve, and a failed growth that left a leaf
+  mapped. Whole-extent reclamation and its early-return check are deferred.
+
+### Review follow-up
+
+Heap provisioning now bounds retries by the request size and CPU count,
+checks the cap before committing pages, and reuses capacity published by
+a peer. RAMFS calls the kernel's allocation policy when it needs more
+buffer space for a write, create, mkdir, or rename. Range-table growth
+uses the existing memory hold and preserves the pending page-table frame
+budget. Boot prepares one leaf table at a time and the recount checks
+the unused tail of the last table.
+
+The pressure cases check a four-CPU shortage that installs one extent,
+cross-CPU access, range-table growth, and RAMFS mutations. They also
+exercise teardown of a process with a mapped object, handles spanning
+multiple slabs, and a live channel after ordinary frame allocation has
+stopped with 260 frames remaining. DMA still acquires a frame.
+
+Until job quotas are enforced, one process can hold nearly 16 MiB of live
+frame lists on an 8 GiB machine. It can fragment the shared heap and leave
+other processes short of contiguous space. The kernel retains mapped
+extents up to the heap cap.
+
+With the same environment, the follow-up passed these checks.
+
+- `/bin/bash tools/test-serial.sh limits memory mem-negative mem-objects smp-unmap jobs-root fat-write linux-applets`
+  passed 8 debug cases in 17 boots.
+- `/bin/bash tools/test-serial.sh --release limits memory mem-negative mem-objects smp-unmap jobs-root`
+  passed 6 release cases in 14 boots.
+- `/bin/bash tools/ci.sh checks` passed. `cargo test -p mapping-table -p vfs`
+  passed 31 mapping-table and 29 VFS tests.
+
+In an instrumented release `limits` guest on QEMU 11.1.2, the longest
+`OBJECTS` hold during a growing map was 15,657 guest TSC ticks with one
+instruction-counted vCPU. The longest hold across the measured fixture
+was 550,464 ticks. On four vCPUs with multi-threaded TCG, the observed
+maxima were 43,000 and 1,674,000 guest TSC ticks, respectively.
+The full QEMU suite was left to hosted CI for the follow-up.
+
 ## M45 step 5a. Growing object arena
 
 Complete. The arena uses fixed-size boxes for 256-slot slabs. Boot

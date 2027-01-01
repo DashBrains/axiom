@@ -1,0 +1,223 @@
+# ADR 0071. Object locks
+
+**Status:** Proposed. **Date:** 2027-01-01.
+
+## Decision
+
+Give each process, address space, native channel pair and wait set its own
+lock. A local round holds the caller's process lock through the round. It
+locks the space for its user-memory work and takes one pair or set as needed.
+A round that uses the arena directory, global state or several owners of one
+class starts under `OBJECTS`. Keep the ABI, error order and teardown rules.
+
+Keep the nonmoving arena slabs and root job accounting. The directory admits
+and removes objects. Follow [ADR 0062](0062-several-cpus.md) for scheduling
+and interrupts, [ADR 0067](0067-root-job-accounting.md) for charges, and
+[ADR 0068](0068-growing-handle-tables.md) for the table limit.
+
+## Evidence and stop conditions
+
+The release smoke tests used QEMU 8.2.2 with nested KVM on GitHub hosts.
+The 32-byte echo is the one-vCPU median. Each mixed block runs 64 RPCs and
+four duplicate, close, map and unmap cycles per pair. The mixed ratio is
+four times the one-pair median divided by the four-pair median in one boot.
+
+| Host CPU | Configuration | Echo p50 (µs) | Mixed ratio |
+| --- | --- | ---: | ---: |
+| AMD EPYC 9V74 | Global kernel, `fc0c542` | 3.92 | 0.92× |
+| AMD EPYC 9V45 | Global kernel, `fc0c542` | 3.51–3.77 | 1.04–1.10× |
+| AMD EPYC 9V74 / 7763 | Local channels, global walks | 2.73 / 3.54 | 1.66× / 1.75× |
+| Intel Xeon 6975P-C | Local channels, global walks | 3.19 | 1.16× |
+| AMD EPYC 9V74 | Local walks, with and without set code | 2.69–2.72 | 1.93–2.00× |
+| AMD EPYC 9V45 | Local walks, with and without set code | 2.58–2.67 | 2.18–2.27× |
+
+The local wait-set route reached 1.93–1.99× on EPYC 9V74 and 2.20× on
+EPYC 9V45. Its global route in those boots reached 0.84–0.85× and 1.00×.
+The prototype cached endpoint bindings and used one outstanding call and
+one watcher per pair. These are smoke results. [ADR 0065](0065-performance-gate.md)
+defines qualification and the other budgets.
+
+In a matched one-vCPU guest instruction trace, caller identity reduced echo
+from 21,210 to 20,822 instructions and object holds from 21 to 17. In each
+preparatory step the one-vCPU echo may rise by at most 3% against the prior
+step. Before the first local path the total may rise by at most 6% against
+the pre-series base. Starting with the first local path, each step must fit
+the pre-series one-vCPU instruction count. Check with release counters off.
+Pause rollout if the qualified four-to-one mixed ratio falls below **1.40×**
+after channels and wait sets run locally, including the wait-set diagnostic.
+The ADR 0065 gate also applies.
+
+## Owners and order
+
+Within rank 2, acquire `OBJECTS`, process, space, pair, then set. A CPU
+may hold distinct instances of one class in any order only while holding
+`OBJECTS`. Resolve aliases to one acquisition, including two handles to a
+set or space and both ends of a pair. The checker records lock instance
+identity, permits that same-class rule, and rejects a repeated instance,
+an inverted class, or a new rank-2 owner after a higher rank. Global callers
+take `OBJECTS` first. Drop every guard before a park, hardware confirmation
+or detached destruction. Interrupt handlers keep their bounded atomic path.
+
+| State | Owner |
+| --- | --- |
+| Directory, generations, job ledger, non-channel reference counts, teardown and dependencies, thread lifecycle, foreign bindings, reports and tickets | `OBJECTS` |
+| Legacy channels, shared words and their space index, file turns and file objects, driver port admission, wall clock, interrupt-source directory | `OBJECTS` |
+| Handle table, admission mark, live membership, input claim, handle-change waiters, call cleanup link and reserved reply slots | Process |
+| ABI, label, process, space, root, thread and slot | Published under the scheduler claim |
+| Runnable state, marks, claims, page and wake outcomes, saved context | Scheduler |
+| Mapping intervals and marks, private user page tables and page waiters | Space. The hardware still accesses entries atomically. |
+| Root registry, shared tables, frame and backing allocation | `MEMORY` |
+| Both native ends, logical counts, queues, carries, waiters, watcher heads, call IDs and phases | Pair |
+| Arming, source membership and global-source count, watcher nodes, timers, ready order, close bit and waiters | Set. Also hold the source owner for linked watcher changes. |
+| `USED_ENTRIES`, `Process.set_entries`, `Process.closing_sets`, closed-list link `WaitSet::next`, `UNSETTLED`, shared word starts | `OBJECTS`. The closed-list lock still guards its head and tail. |
+| `PAYLOAD_BYTES`, `NEXT_LABEL` | Their atomic counters |
+| Driver and interrupt-source state and IRQ signals | The existing driver and source locks and atomics |
+
+## Lifetime and admission
+
+A running claim supplies the live process, space and thread. Under the
+process lock, a live table entry supplies its object. A call uses its
+existing logical endpoint reference across its wait. Allocate stable,
+charged controls before local access. Each end's arena reference owns the
+shared pair until both ends lose their last reference. Mark the peer side
+closed in that pair before retiring its directory slot. A local reader
+uses the protected control and the pair's peer state. Bare ID resolution
+and a possible final release use `OBJECTS` and the applicable owners.
+
+Move locally used space, process and set backing out of any arena borrow
+that would alias a local access. Distinct field guards must permit global
+directory activity without giving out overlapping mutable references.
+Keep the controls funded until synchronous destruction and dependent
+release finish. Keep the existing close and reaper paths. The live claim,
+handle or call reference supplies the lifetime during each bounded round.
+
+Check the process and scheduler marks after taking the effect owners.
+Process end marks under the process lock and marks threads under the
+scheduler lock. A future job kill adds the Acquire checks on the retained
+ancestor chain. Unmapping keeps CR3 publication and remote confirmation
+before table reuse. Validate and copy own user pages under the space lock
+through their physical alias. Keep allocation and shared mapping global.
+
+Workers of one Linux service serialize their local kernel rounds on the
+service process lock. They can park independently and other processes
+can enter their own pairs. Measure this case with several workers in one
+service. A later step can shorten the process hold after it establishes
+a lifetime for the specific admitted binding through commit.
+
+## Global paths and calls
+
+Transfers and carries, close, duplicate, process install, map and unmap,
+two processes, two spaces and possible final releases stay global.
+A local round that needs a global owner drops its guards and retries
+before an effect. Keep one kernel copy of any descriptor used to route.
+A watched close or move removes entries under their source and set owners
+in the hold that removes the exact handle. Close restores the handle table
+and ends its borrow before dropping the caller's guard for a release that
+may take that owner again.
+
+Finish user reads before releasing the caller's space for a target
+process mutation in thread create, thread start and fault answer. Acquire
+target process guards before space guards if both are needed together.
+Fault copy and space query resolve distinct space owners under `OBJECTS`
+and keep their existing error order. Receive resolves the endpoint before
+length and overlap. Object wait resolves its handle before condition
+bits and checks supported conditions before access.
+
+Before any local sends, put call state and routing under the pair. The
+process keeps the call cleanup link and the reserved receive slots.
+Closing or moving the call handle revokes use of that exact binding.
+Revocable handles stay global until their authority can be checked at
+commit. Choose the send path under the pair before reading a reply
+prefix. Delivery takes space before pair. If the reply carries handles,
+retry globally before writing output, filling slots or changing phase.
+Keep deadline, cancellation and marked-thread cleanup rules.
+
+A wait rechecks authority and readiness under the same owners that
+register it. Losing the exact handle invalidates its registrations and
+wakes the waiter. Resume through a live supplier or consume the detached
+registration result. Cleanup that needs a bare ID starts under `OBJECTS`.
+
+## Rights withdrawal
+
+Keep O7's one-hold rights withdrawal at the 1,024-slot cap. Apply the
+real reader and writer subtraction and set close in that hold. Keep
+`Stage::Sets` ahead of signals and handle release, including the wait
+for explicit closed sets. Publication changes counts and close bits.
+Later steps still notify peers, detach unread queues and release their
+contents. Keep the frozen table for the reaper's ordered walk.
+
+The hold walks the withdrawal index three times. The first walk takes the
+lock of every native pair and applies the counts. The second takes the lock
+of every wait set and sets its close bit. The third releases them all. An
+index can name both ends of one pair, and one end or set more than once. A
+mark in the pair or set, owned by `OBJECTS`, says that this hold has its
+lock already. The first record that meets it takes the lock, the third walk
+clears the mark and releases it once. No record of the locks is kept
+elsewhere. All owners change before any of them is visible to a local round,
+so the rights disappear at one moment. Waiting for a pair or set is bounded
+by one local hold, and no local holder waits for `OBJECTS` or a second pair.
+
+At the current cap, a one-vCPU QEMU TCG release trace counted 74,090 guest
+instructions in the existing hold for 512 native pairs and 74,058 for 510
+pairs and four empty sets. Measure the three walks before any local channel
+path is enabled. They may take at most 250,000.
+
+A staged withdrawal is required before the handle-table cap rises.
+That change must preserve one rights-visibility cut and bound the holds
+independently of the larger cap.
+
+## Wait sets
+
+Keep the ready list, timers, arming, close state and nodes in one set
+lock. Pair publication holds the pair and visits one set at a time. It
+uses the live source and set records to wake the registered threads.
+Global sources use `OBJECTS` and each set. Add, change, remove and
+teardown that edit source lists stay global. Source-list edits hold the
+source owner and the set of each edited node, including neighboring
+nodes in other sets. Unlink before freeing a slot. Closed sets receive
+no signals. Keep the existing entry limits and accounting.
+
+Hold the caller's process and space for a reporting round. Check the
+set's global-source count before an effect and retry mixed or global
+sets under `OBJECTS`. Track the count with source edits so classification
+needs no scan of cold entries. The global
+route still follows pair-before-set for a native source. Snapshot the
+ready tail and promote due timers under the set, using one clock read
+and the existing 128-look budget. Peek the next native entry under the
+set, drop it, then hold the pair and retake the set. Verify the entry,
+arming and front before checking the condition. Keep both guards
+through copying the event and dequeue, rotation or pause. A change
+cannot coalesce into a node that this look will subsequently drop.
+`ONCE` clears the watch mask used by the publisher in the same node.
+
+Check changing ranges before touching ready state. If an output page
+is absent, keep a ready event queued and register the page wait under
+the space. A spurious node can leave under its source and set guards.
+Timers report under the set, and rotation stops at the original tail.
+Register an empty-set waiter under the set in the final empty check.
+Preserve interrupt signal order, timer deadlines and periodic network
+polling on the global route. W1 word waits keep their existing owner.
+
+## Delivery
+
+Keep each change within 800 changed lines. Split an over-limit row
+before implementation. Preparatory rows use the existing global entry points, including the
+alias walker before local IPC. Use synthetic checks for owner order before there are local
+syscall races. From the first local path, use deterministic hooks for
+competing effects and keep helpers outside the owners they coordinate.
+
+| Order | Change and check |
+| --- | --- |
+| 1 | Publish caller identity. Check trap entry, ABI compatibility and process end. |
+| 2 | Move process admission and tables. Fix release and target-owner order. Check rights, growth and end. |
+| 3 | Move stable space backing and the guarded alias walk. Check copy faults, protect, unmap and remote confirmation. |
+| 4 | Install pair controls under the global path. Check each end's independent retirement, carries and sustained backing. |
+| 5 | Put call state in the pair under the global path. Add the withdrawal in three walks and measure it at the cap, with both ends of a pair, repeated handles and sets between pairs. Check routing, ordered rights loss and settlement. |
+| 6 | Enable zero-transfer local channels and calls. Check sibling close, deadlines, carried-reply fallback and independent pairs. |
+| 7 | Move wait-set ownership, then enable pair-only reports and publication. Check W2–W4, hybrid retry, absent pages, and the plain and set mixed workloads. |
+
+Measure matched echo, mixed IPC and switch at one and four vCPUs.
+Record longest holds and verify the existing ABI and invariants at each
+step. Measure private word waits after this series. Keep the compare,
+registration, wake selection and unmap withdrawal together when moving
+private words. Shared words remain a separate change.

@@ -92,7 +92,6 @@ pub(crate) struct Limits {
 }
 
 pub(crate) const PAYLOAD_LIMIT: usize = 1024 * 1024;
-const _: () = assert!(PAYLOAD_LIMIT == crate::memory::heap::HEAP_SIZE / 4);
 static PAYLOAD_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// Owns the allocation and its charge, including when a queue is detached.
@@ -122,10 +121,7 @@ impl Payload {
             .map_err(|_| AxiomError::OutOfMemory)?;
         payload.charge = charge;
 
-        payload
-            .bytes
-            .try_reserve_exact(charge)
-            .map_err(|_| AxiomError::OutOfMemory)?;
+        payload.bytes = crate::memory::heap::allocate_bytes(charge)?;
         assert_eq!(
             payload.bytes.capacity(),
             charge,
@@ -214,15 +210,18 @@ enum Messages {
 impl Messages {
     fn new(limits: Option<Limits>, rights: Rights) -> Result<Self, AxiomError> {
         let Some(limits) = limits else {
-            return MessageQueue::new(QUEUE_MESSAGES)
-                .map(Self::Legacy)
-                .map_err(|_| AxiomError::OutOfMemory);
+            return crate::memory::heap::provision(QUEUE_MESSAGES * size_of::<Message>(), || {
+                MessageQueue::new(QUEUE_MESSAGES)
+            })
+            .map(Self::Legacy)
+            .map_err(|_| AxiomError::OutOfMemory);
         };
 
         let mut queue = VecDeque::new();
-        queue
-            .try_reserve_exact(QUEUE_MESSAGES)
-            .map_err(|_| AxiomError::OutOfMemory)?;
+        crate::memory::heap::provision(QUEUE_MESSAGES * size_of::<NativeMessage>(), || {
+            queue.try_reserve_exact(QUEUE_MESSAGES)
+        })
+        .map_err(|_| AxiomError::OutOfMemory)?;
         Ok(Self::Native(NativeEnd {
             limits,
             reader: rights.contains(Rights::READ),

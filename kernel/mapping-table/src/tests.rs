@@ -83,6 +83,30 @@ fn growth_prices_the_installed_capacity() {
 }
 
 #[test]
+fn growth_owner_can_refuse_and_retry_the_same_reservation() {
+    let mut table = table();
+    let attempted = table.reserve_with(span(0, 1), |growth| {
+        growth.allocate_with(|bytes, _| {
+            assert_eq!(bytes, 4 * size_of::<Entry<u32>>());
+            false
+        })
+    });
+    assert_eq!(attempted, Err(Refusal::OutOfMemory));
+    assert_eq!(table.ranges(), 0);
+    assert_eq!(table.backing_bytes(), 0);
+
+    table
+        .reserve_with(span(0, 1), |growth| {
+            growth.allocate_with(|bytes, allocate| {
+                assert_eq!(bytes, 4 * size_of::<Entry<u32>>());
+                allocate()
+            })
+        })
+        .expect("retry the same reservation");
+    assert_eq!(table.ranges(), 1);
+}
+
+#[test]
 fn refused_growth_leaves_all_ranges_and_capacity_unchanged() {
     fn refuse(growth: Growth<'_, u32>) -> Result<Grown<'_>, Refusal> {
         assert!(growth.bytes() > 0);
