@@ -237,7 +237,7 @@ cited below.
   | --- | --- |
   | 1 | `RUNNING` of the boot services, because `services::reap` polls the service under it |
   | 2 | `OBJECTS`, the kernel lock: the object arena, the kernel handle table, and the root job ledger |
-  | 2.1 | Process. The locked table and admission mark have separate, charged backing. |
+  | 2.1 | Process. The control holds the table, admission mark, member IDs, live slots, console input claim, and call cleanup with reply reservations in separate, charged backing. |
   | 2.2–2.4 | Reserved for space, pair and set, in that order. |
   | 3 | `PCI`: the device registry and configuration space |
   | 4 | `NET`: the network driver |

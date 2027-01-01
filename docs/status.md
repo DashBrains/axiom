@@ -26,6 +26,12 @@ move of stable address-space backing is unstarted.
 After the join with the growing registry of address spaces, `jobs-root`,
 `smp-ipc`, `limits` and `msg-call` passed in debug with debug info.
 
+Follow-up tests cover an end between console `read` entry and its round
+(`delegate-end`) and releasing the console input claim when `PROCESS_INSTALL`
+moves the last readable handle (`stop`); both failed under their matching
+mutations, and `AXIOM_NET_PORT=50481 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 /bin/bash tools/test-serial.sh delegate-end limits stop`
+plus `--release` passed.
+
 ## M45 step 9a. Growing root registry and range records
 
 Complete. The root registry now starts with 32 heap-allocated slots and grows

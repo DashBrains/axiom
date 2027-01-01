@@ -2202,7 +2202,7 @@ check_case() {
         stop | last-close | delegate-end | delegate-negative | delegate-spawn | delegate-smp | limits | fault-wait | threads | threads-negative | thread-program | tls | futex | waitset | timers)
             local stop_checks=0
             case "$session" in
-                stop) stop_checks=137 ;;
+                stop) stop_checks=138 ;;
                 last-close) stop_checks=22 ;;
                 delegate-end) stop_checks=197 ;;
                 delegate-negative) stop_checks=160 ;;

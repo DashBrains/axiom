@@ -363,6 +363,39 @@ pub(crate) fn pause_mapping(point: MappingPause) {
 #[cfg(feature = "thread-hooks")]
 static SKIPPED: Lock<Option<ObjectId>> = Lock::new(LockName::Test, None);
 
+#[cfg(feature = "test-delegate-end")]
+static HELD_READ_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+#[cfg(feature = "test-delegate-end")]
+static AT_READ_PAUSE: AtomicBool = AtomicBool::new(false);
+
+/// Holds the thread in `slot` after console `read` enters and before its round,
+/// or releases it with `None`.
+#[cfg(feature = "test-delegate-end")]
+pub(super) fn hold_read(slot: Option<usize>) {
+    AT_READ_PAUSE.store(false, Ordering::Release);
+    HELD_READ_SLOT.store(slot.unwrap_or(usize::MAX), Ordering::Release);
+}
+
+/// Whether the chosen thread is paused after entering console `read`.
+#[cfg(feature = "test-delegate-end")]
+pub(super) fn read_is_held() -> bool {
+    AT_READ_PAUSE.load(Ordering::Acquire)
+}
+
+/// Called by console `read` after entry validation and before its round, with no
+/// lock held.
+#[cfg(feature = "test-delegate-end")]
+pub(crate) fn pause_read() {
+    let slot = scheduler::current_slot();
+    if HELD_READ_SLOT.load(Ordering::Acquire) == slot {
+        AT_READ_PAUSE.store(true, Ordering::Release);
+        while HELD_READ_SLOT.load(Ordering::Acquire) == slot {
+            scheduler::yield_now();
+        }
+    }
+}
+
 /// Makes the reaper skip the turns of the process `id`, or of none.
 #[cfg(any(
     feature = "test-delegate-end",
