@@ -54,7 +54,8 @@ may hold distinct instances of one class in any order only while holding
 `OBJECTS`. Resolve aliases to one acquisition, including two handles to a
 set or space and both ends of a pair. The checker records lock instance
 identity, permits that same-class rule, and rejects a repeated instance,
-an inverted class, or a new rank-2 owner after a higher rank. Global callers
+an inverted class, or a new rank-2 owner after a higher rank. It works
+without allocation for 1,024 locks that are released in any order. Global callers
 take `OBJECTS` first. Drop every guard before a park, hardware confirmation
 or detached destruction. Interrupt handlers keep their bounded atomic path.
 
@@ -62,7 +63,8 @@ or detached destruction. Interrupt handlers keep their bounded atomic path.
 | --- | --- |
 | Directory, generations, job ledger, non-channel reference counts, teardown and dependencies, thread lifecycle, foreign bindings, reports and tickets | `OBJECTS` |
 | Legacy channels, shared words and their space index, file turns and file objects, driver port admission, wall clock, interrupt-source directory | `OBJECTS` |
-| Handle table, admission mark, live membership, input claim, handle-change waiters, call cleanup link and reserved reply slots | Process |
+| `Process.state`, `Process.started` and `Process.address_space` | `OBJECTS` |
+| Handle table, admission mark that the end sets under `OBJECTS`, live membership, input claim, handle-change waiters, call cleanup link and reserved reply slots | Process |
 | ABI, label, process, space, root, thread and slot | Published under the scheduler claim |
 | Runnable state, marks, claims, page and wake outcomes, saved context | Scheduler |
 | Mapping intervals and marks, private user page tables and page waiters | Space. The hardware still accesses entries atomically. |
@@ -112,8 +114,9 @@ A local round that needs a global owner drops its guards and retries
 before an effect. Keep one kernel copy of any descriptor used to route.
 A watched close or move removes entries under their source and set owners
 in the hold that removes the exact handle. Close restores the handle table
-and ends its borrow before dropping the caller's guard for a release that
-may take that owner again.
+and ends its borrow before dropping the caller's guard for a release that may take that owner again. So do the end of a
+process, the unbinding of a fault port, and the wake after handles have
+moved, when the target is the caller itself.
 
 Finish user reads before releasing the caller's space for a target
 process mutation in thread create, thread start and fault answer. Acquire
@@ -125,7 +128,9 @@ bits and checks supported conditions before access.
 
 Before any local sends, put call state and routing under the pair. The
 process keeps the call cleanup link and the reserved receive slots.
-Closing or moving the call handle revokes use of that exact binding.
+Closing or moving the call handle revokes use of that exact binding. The
+hold that takes the handle out marks the call. A reply reads that mark and
+never the caller's table, so it needs no process lock after a space lock.
 Revocable handles stay global until their authority can be checked at
 commit. Choose the send path under the pair before reading a reply
 prefix. Delivery takes space before pair. If the reply carries handles,
@@ -209,8 +214,9 @@ competing effects and keep helpers outside the owners they coordinate.
 | Order | Change and check |
 | --- | --- |
 | 1 | Publish caller identity. Check trap entry, ABI compatibility and process end. |
-| 2 | Move process admission and tables. Fix release and target-owner order. Check rights, growth and end. |
-| 3 | Move stable space backing and the guarded alias walk. Check copy faults, protect, unmap and remote confirmation. |
+| 2a | Teach the lock checker about instances. Mark a call when its handle leaves the table, and let replies read the mark. Check both orders of reply and close. |
+| 2b | Move process admission and tables. Fix release and target-owner order. Check rights, growth and end. |
+| 3 | Move stable space backing and the guarded alias walk. The copy helpers lock the space for their own work, not for the whole round. Check copy faults, protect, unmap and remote confirmation. |
 | 4 | Install pair controls under the global path. Check each end's independent retirement, carries and sustained backing. |
 | 5 | Put call state in the pair under the global path. Add the withdrawal in three walks and measure it at the cap, with both ends of a pair, repeated handles and sets between pairs. Check routing, ordered rights loss and settlement. |
 | 6 | Enable zero-transfer local channels and calls. Check sibling close, deadlines, carried-reply fallback and independent pairs. |
