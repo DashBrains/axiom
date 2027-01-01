@@ -404,11 +404,24 @@ impl<T, const SLABS: usize, const SLOTS: usize> Arena<T, SLABS, SLOTS> {
     ///
     /// [`ArenaError::Stale`] if `id` names no live object.
     pub fn release(&mut self, id: ObjectId) -> Result<Option<T>, ArenaError> {
+        self.release_with(id, |_| {})
+    }
+
+    /// Like [`Self::release`], with a callback before the last reference retires the slot.
+    ///
+    /// # Errors
+    ///
+    /// [`ArenaError::Stale`] if `id` names no live object.
+    pub fn release_with(
+        &mut self,
+        id: ObjectId,
+        before_retire: impl FnOnce(&T),
+    ) -> Result<Option<T>, ArenaError> {
         let slot = self.slot_mut(id.index()).ok_or(ArenaError::Stale)?;
         let Slot::Live {
             generation,
             references,
-            ..
+            value,
         } = slot
         else {
             return Err(ArenaError::Stale);
@@ -422,6 +435,7 @@ impl<T, const SLABS: usize, const SLOTS: usize> Arena<T, SLABS, SLOTS> {
             return Ok(None);
         }
 
+        before_retire(value);
         let vacant = Slot::after_release(id.generation());
         let free = matches!(vacant, Slot::Free { .. });
         let released = core::mem::replace(slot, vacant);
@@ -844,6 +858,49 @@ mod tests {
         assert_eq!(id.to_raw(), 0x1234_ABCD);
         assert_eq!(ObjectId::from_raw(id.to_raw()), id);
         assert_eq!((id.index(), id.generation()), (0xABCD, 0x1234));
+    }
+
+    #[test]
+    fn release_with_runs_only_on_the_last_reference_before_retire() {
+        use core::cell::Cell;
+
+        let mut arena = Arena::<Cell<u32>, 1, 4>::empty();
+        arena.install(Slab::allocate().unwrap());
+        let id = arena.insert(Cell::new(7)).unwrap();
+        arena.retain(id).unwrap();
+
+        let mut calls = 0u32;
+        assert!(
+            arena
+                .release_with(id, |_| {
+                    calls += 1;
+                })
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(calls, 0);
+        assert_eq!(arena.get(id).unwrap().get(), 7);
+
+        let stale = ObjectId::new(id.index(), id.generation().wrapping_add(1));
+        assert!(matches!(
+            arena.release_with(stale, |_| {
+                calls += 1;
+            }),
+            Err(ArenaError::Stale)
+        ));
+        assert_eq!(calls, 0);
+
+        let released = arena
+            .release_with(id, |value| {
+                calls += 1;
+                assert_eq!(value.replace(9), 7);
+            })
+            .unwrap()
+            .expect("the last reference retires the slot");
+        assert_eq!(calls, 1);
+        assert_eq!(released.get(), 9);
+        assert!(matches!(arena.get(id), Err(ArenaError::Stale)));
+        assert_eq!(arena.live(), 0);
     }
 
     #[test]

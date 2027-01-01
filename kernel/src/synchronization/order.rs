@@ -36,7 +36,6 @@ lock_order! {
     #[cfg(debug_assertions)]
     Space: 22,
     /// Both ends of a native channel.
-    #[cfg(debug_assertions)]
     Pair: 23,
     /// A wait set and its ready entries.
     #[cfg(debug_assertions)]

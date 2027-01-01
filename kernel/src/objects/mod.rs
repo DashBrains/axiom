@@ -360,7 +360,12 @@ impl ObjectArena {
     }
 
     pub(crate) fn release(&mut self, id: ObjectId) -> Result<Option<Object>, ArenaError> {
-        let Some(Charged { value, charge }) = self.objects.release(id)? else {
+        let Some(Charged { value, charge }) = self.objects.release_with(id, |record| {
+            if let Object::Channel(end) = &record.value {
+                end.mark_closed();
+            }
+        })?
+        else {
             return Ok(None);
         };
         self.add_vacant_backing(charge);

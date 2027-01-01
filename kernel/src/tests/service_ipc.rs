@@ -206,13 +206,17 @@ pub(crate) mod stop {
 
         let call = calls::get(arena, thread);
         let peer = ipc::endpoint(arena, call.peer).expect("live service endpoint");
-        let queue = peer.native_queue().expect("native service queue");
-        let request = queue.front().expect("committed service request");
-        assert!(
-            request
-                .payload
-                .as_slice()
-                .starts_with(&call.id.to_le_bytes()),
+        let queued = peer.with_queue(|queue| {
+            queue.front().is_some_and(|request| {
+                request
+                    .payload
+                    .as_slice()
+                    .starts_with(&call.id.to_le_bytes())
+            })
+        });
+        assert_eq!(
+            queued,
+            Ok(true),
             "the service has not read the call's request"
         );
         let service = arena
@@ -317,7 +321,8 @@ pub(super) fn queued(proxy: &Proxy, handle: Handle) -> Queued {
             .expect("client handle");
         let length = |end| {
             let end = crate::ipc::endpoint(arena, end).expect("an endpoint");
-            end.native_queue().expect("native queue").len()
+            end.with_queue(crate::ipc::NativeQueue::len)
+                .expect("native queue")
         };
         Queued {
             here: length(end),

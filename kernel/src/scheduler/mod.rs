@@ -1159,7 +1159,7 @@ pub(crate) fn take_stopped() -> Option<StoppedThread> {
         "a reapable slot still has a CPU claim"
     );
     let slot = slot_ref(index)?;
-    let (end, next_gen) = {
+    let end = {
         let entry = scheduler.inner_mut(index)?;
         let ThreadState::Stopped(end) = entry.state else {
             panic!("a reapable slot has not stopped");
@@ -1172,9 +1172,8 @@ pub(crate) fn take_stopped() -> Option<StoppedThread> {
         {
             entry.placement = placement;
         }
-        (end, next_gen)
+        end
     };
-    let _ = next_gen;
     // SAFETY: `SCHEDULER` is held and this slot is unclaimed.
     let Some(CallerIdentity {
         thread, process, ..
