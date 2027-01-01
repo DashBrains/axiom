@@ -5,6 +5,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
+from budgets import evaluate_pair
 from protocol import (
     AXIOM_FIRST, GUESTS, LINUX_FIRST, SHAPES, VERSION, Case, Clock, Pair, ProtocolError,
     Result, Series,
@@ -185,6 +186,71 @@ class StatisticsTest(unittest.TestCase):
         self.assertTrue(p99_budget_met([11] * 4095, 10))
         self.assertFalse(p99_budget_met([11] * 4096, 10))
         self.assertTrue(p99_budget_met([10] * 4096, 10))
+
+
+class BudgetTest(unittest.TestCase):
+    def summary(self, cpus):
+        return {guest: {
+            f"{series.name}/{series.cpu}": {
+                "count": series.count, "p50": 1_000, "p99": 1_000, "invalid": False,
+            }
+            for case in cases_for(guest, cpus) for series in case.series
+        } for guest in GUESTS}
+
+    def test_latency_boundaries(self):
+        caps = {
+            1: {
+                "message-round-trip-1/0": (10_000, 40_000), "switch-1/0": (10_000, 40_000),
+                "map-1-1/0": (8_000, 30_000), "unmap-1-1/0": (8_000, 30_000),
+                "map-512-1/0": (80_000, 250_000), "unmap-512-1/0": (60_000, 200_000),
+                "page-fault-1/0": (15_000, 60_000), "futex-wake-1/0": (2_000, 8_000),
+                "forwarded-getuid-1/0": (15_000, 60_000),
+            },
+            4: {f"switch-4/{cpu}": (20_000, 80_000) for cpu in (1, 2, 3)},
+        }
+        for cpus, series in caps.items():
+            for name, (median, tail) in series.items():
+                for field, value in (("p50", median), ("p99", tail)):
+                    with self.subTest(name=name, field=field):
+                        data = self.summary(cpus)
+                        data["linux"].get("message-round-trip-1/0", {}).update(p50=6_000, p99=6_000)
+                        row = data["axiom"][name]
+                        row.update(p99=tail)
+                        row[field] = value
+                        self.assertEqual(evaluate_pair(data, cpus, host_valid=True), PASS)
+                        row[field] += 1
+                        self.assertEqual(evaluate_pair(data, cpus, host_valid=True), MISS)
+
+    def test_rate_and_ratio_boundaries(self):
+        shared, one, four = ("shared-memory-4/1", "lock-contention-1p-4/0", "lock-contention-4p-4/0")
+        for cpus, key, value, other, other_guest, baseline, delta in (
+            (1, "message-round-trip-1/0", 9_000, "message-round-trip-1/0", "linux", 4_500, 1),
+            (4, shared, 3_906_250, shared, "linux", 4_000_000, 1),
+            (4, shared, 2_500_000, shared, "linux", 2_000_000, 1),
+            (4, one, 2_560_000, four, "axiom", 1_000_000, 1),
+            (4, four, 2_560_000, one, "axiom", 1_000_000, 1),
+            (4, one, 625_000, four, "axiom", 2_000_000, -1),
+        ):
+            with self.subTest(key=key, value=value):
+                data = self.summary(cpus)
+                data[other_guest][other].update(p50=baseline, p99=baseline)
+                row = data["axiom"][key]
+                row.update(p50=value, p99=value + 10)
+                self.assertEqual(evaluate_pair(data, cpus, host_valid=True), PASS)
+                row["p50"] += delta
+                self.assertEqual(evaluate_pair(data, cpus, host_valid=True), MISS)
+
+    def test_missing_series_invalid_pair_and_published_targets(self):
+        data = self.summary(4)
+        data["axiom"]["switch-4/0"].update(p50=100_000, p99=100_000)
+        data["axiom"]["empty-call-4/0"].update(p50=100_000, p99=100_000)
+        data["axiom"]["lock-contention-4p-4/0"].update(p99=10**9)
+        self.assertEqual(evaluate_pair(data, 4, host_valid=True), PASS)
+        self.assertEqual(evaluate_pair(data, 4, host_valid=False), INVALID)
+        data["linux"]["futex-wake-4/0"]["invalid"] = True
+        self.assertEqual(evaluate_pair(data, 4, host_valid=True), INVALID)
+        del data["axiom"]["lock-contention-4p-4/0"]
+        self.assertEqual(evaluate_pair(data, 4, host_valid=True), ERROR)
 
 
 class DecisionTest(unittest.TestCase):
@@ -408,6 +474,18 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(serial.cursor, len(serial.data) - 1)
 
 
+class MixedTranscriptTest(unittest.TestCase):
+    def test_incomplete_work_or_no_overlap_is_a_failure(self):
+        good = transcript("linux", 4)
+        for old, wrong, message in (
+            (b"count overlap-blocks 0 256", b"count overlap-blocks 0 0", "overlap evidence"),
+            (b"count rpcs 3 17408", b"count rpcs 3 17407", "operation totals on CPU 3"),
+            (b"count memory-cycles 2 1088", b"count memory-cycles 2 1087", "operation totals on CPU 2"),
+        ):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ProtocolError, message):
+                smoke_summary(good.replace(old, wrong), "linux", 4)
+
+
 def transcript(guest, cpus, *, zeros=0):
     rows = [f"{VERSION} boot {guest} {cpus}"]
     for case in cases_for(guest, cpus):
@@ -421,7 +499,8 @@ def transcript(guest, cpus, *, zeros=0):
         values = {"untimed-exchanges": 1, "initiator-switches": 4609,
                   "responder-switches": 4609, "attempts": 4609 + zeros, "waiter-acks": 4609,
                   "zero-wakes": zeros, "waiter-ran": 2048, "bytes-per-sample": 4 * 1024 * 1024,
-                  "verified-faults": 4353, "uid-returns": 4609, "service-answers": 4609}
+                  "verified-faults": 4353, "uid-returns": 4609, "service-answers": 4609,
+                  "rpcs": 17408, "memory-cycles": 1088, "overlap-blocks": 256}
         rows.extend(f"count {name} {cpu} {values.get(name, 0)}" for name, cpu in case.counters)
     data = "".join(f"AXIOM_PERF {row}\n" for row in (*rows, "end")).encode()
     if guest == "linux":

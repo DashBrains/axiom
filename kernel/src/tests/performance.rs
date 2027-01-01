@@ -4,8 +4,10 @@
 
 use abi::channel::ENDPOINT_RIGHTS;
 use abi::process::Name;
-use abi::{AxiomError, Handle, Rights};
+use abi::{AxiomError, Handle, ObjectKind, Rights};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use handle_table::Access;
+use object_arena::ObjectId;
 
 use super::smp_fixture::Placement;
 use crate::arch::paging::UserAddress;
@@ -22,11 +24,11 @@ static INACTIVE_NUDGES: AtomicU64 = AtomicU64::new(0);
 static UID_SERVICE: AtomicU32 = AtomicU32::new(0);
 static UID_ANSWERS: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn arm_uid_answers(service: object_arena::ObjectId) {
+pub(super) fn arm_uid_answers(service: ObjectId) {
     UID_SERVICE.store(service.to_raw(), Ordering::Release);
 }
 
-pub(crate) fn is_uid_service(caller: object_arena::ObjectId) -> bool {
+pub(crate) fn is_uid_service(caller: ObjectId) -> bool {
     UID_SERVICE.load(Ordering::Acquire) == caller.to_raw()
 }
 
@@ -46,9 +48,18 @@ pub(crate) fn note_nudge(cpu: CpuIndex) {
     }
 }
 
-pub(crate) fn fixture([operation, first, second, ..]: [u64; 6]) -> Result<u64, AxiomError> {
+pub(crate) fn fixture(
+    caller: ObjectId,
+    [operation, first, second, ..]: [u64; 6],
+) -> Result<u64, AxiomError> {
     if operation == 0 {
         return Ok(scheduler::switch_ins(scheduler::current_slot()));
+    }
+
+    if operation == 7 {
+        return objects::with_objects(|arena, _| {
+            process::with_handles_taken(arena, caller, |_, table| Ok(table.stats().in_use as u64))
+        });
     }
 
     let client = Handle::from_raw(CLIENT.load(Ordering::Acquire));
@@ -110,17 +121,7 @@ pub(super) fn run() {
     let program = loader::boot_program("performance").expect("performance probe");
     let boot = objects::boot_handles().expect("boot handles");
     let baseline = resources();
-    let (left, right) = objects::with_objects(|arena, kernel| {
-        ipc::open_pair(
-            arena,
-            kernel,
-            Some(Limits {
-                bytes: 32,
-                handles: 0,
-            }),
-        )
-    })
-    .expect("performance channel pair");
+    let (left, right) = channel_pair();
     let spawn = |end, role| {
         let grants = [(boot.console, Rights::WRITE), (end, ENDPOINT_RIGHTS)];
         process::spawn_named_moving(
@@ -178,8 +179,105 @@ pub(super) fn run() {
         assert_eq!(resources(), baseline, "Linux service resource settlement");
         crate::console::println!("AXIOM_PERF count service-answers 0 {answers}");
     }
+    if cpus == 4 {
+        for pairs in [1, 4] {
+            run_mixed(program, boot.console, pairs);
+            assert_eq!(resources(), baseline, "mixed workload resource settlement");
+            assert_eq!(
+                INACTIVE_NUDGES.load(Ordering::Relaxed),
+                0,
+                "mixed workload placement"
+            );
+        }
+    }
     crate::console::println!("AXIOM_PERF end\nrebooting");
     arch::reboot();
+}
+
+fn channel_pair() -> (Handle, Handle) {
+    objects::with_objects(|arena, kernel| {
+        ipc::open_pair(
+            arena,
+            kernel,
+            Some(Limits {
+                bytes: 32,
+                handles: 0,
+            }),
+        )
+    })
+    .expect("performance channel pair")
+}
+
+fn run_mixed(program: &[u8], console: Handle, pairs: usize) {
+    ACTIVE_CPUS.store((1 << pairs) - 1, Ordering::Release);
+    let mut pages = Some(memory::Pages::new(1).expect("mixed control page"));
+    let control = objects::with_objects(|arena, kernel| {
+        let id = objects::insert_memory(arena, &mut pages).expect("mixed control object");
+        let rights = Rights::READ | Rights::WRITE | Rights::DUPLICATE;
+        kernel.insert(Access::new(ObjectKind::MemoryRegion, rights), id)
+    })
+    .expect("mixed control handle");
+
+    let pair_arg = b'0' + u8::try_from(pairs).expect("mixed pair count");
+    let jobs: [_; 4] = core::array::from_fn(|cpu| {
+        if cpu >= pairs {
+            return None;
+        }
+        let (client, server) = channel_pair();
+        let spawn = |end, role| {
+            let grants = [
+                (console, Rights::WRITE),
+                (end, ENDPOINT_RIGHTS),
+                (control, Rights::READ | Rights::WRITE),
+            ];
+            let cpu_arg = b'0' + u8::try_from(cpu).expect("mixed CPU");
+            let args = [b'm', pair_arg, cpu_arg, role];
+            let grants = grants
+                .get(..if role == b'c' { 3 } else { 2 })
+                .expect("mixed grants");
+            let process = process::spawn_named_moving(
+                ProgramImage::Elf(program),
+                Name::new("performance").expect("probe name"),
+                (end, grants, &args),
+            )
+            .expect("mixed process");
+            if cpu == 0 && role == b'c' {
+                CLIENT.store(process.to_raw(), Ordering::Release);
+            }
+            let placement = Placement::new(
+                process::thread_slot(process).expect("mixed thread"),
+                super::smp_fixture::cpu(cpu),
+            );
+            (process, placement)
+        };
+        Some([spawn(server, b's'), spawn(client, b'c')])
+    });
+    objects::close_kernel_handle(control).expect("close kernel control grant");
+    for (process, _) in jobs.iter().flatten().flatten() {
+        process::start(*process).expect("start mixed process");
+    }
+    let deadline = scheduler::clock::nanos() + 45_000_000_000;
+    loop {
+        let mut pending = false;
+        for (process, _) in jobs.iter().flatten().flatten() {
+            match process::try_wait(*process).expect("mixed process status") {
+                Some(result) => assert_eq!(result, UserReturn::Exited(0), "mixed process exit"),
+                None => pending = true,
+            }
+        }
+        if !pending {
+            break;
+        }
+        assert!(
+            scheduler::clock::nanos() < deadline,
+            "mixed processes did not settle"
+        );
+        scheduler::kernel_wait(|| scheduler::clock::nanos() >= deadline);
+    }
+    for (process, placement) in jobs.into_iter().flatten().flatten() {
+        drop(placement);
+        objects::close_kernel_handle(process).expect("close mixed process handle");
+    }
 }
 
 pub(super) fn wait(handle: Handle) -> UserReturn {

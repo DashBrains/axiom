@@ -79,6 +79,13 @@ def cases_for(guest, cpus):
         Case("page-fault", (Series("page-fault-1", 0, 4096),), (("verified-faults", 0),)),
         Case("forwarded-getuid", (Series("forwarded-getuid-1", 0, 4096),), uid_counters),
     ) if cpus == 1 else ()
+    mixed = tuple(
+        Case(f"lock-contention-{pairs}p", (Series(f"lock-contention-{pairs}p-4", 0, 256),),
+             (("overlap-blocks", 0),) + tuple(
+                 (counter, cpu) for cpu in range(pairs) for counter in ("rpcs", "memory-cycles")
+             ) + inactive)
+        for pairs in (1, 4)
+    ) if cpus == 4 else ()
     return (
         Case("empty-call", (Series(f"empty-call-{cpus}", 0, 4096),)),
         Case("message-round-trip", (Series(f"message-round-trip-{cpus}", 0, 4096),), counters),
@@ -86,6 +93,7 @@ def cases_for(guest, cpus):
         Case("futex-wake", (Series(f"futex-wake-{cpus}", 0, 4096, tagged=True),), wake_counters),
         memory,
         *faults,
+        *mixed,
     )
 
 

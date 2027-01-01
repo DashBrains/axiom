@@ -1,5 +1,33 @@
 # Axiom status
 
+## M44 step 6. Mixed load and CI
+
+Complete. Separate client and server processes share a CPU within each pair.
+Each block checks 64 RPCs and four duplicate, close, map and unmap cycles.
+A shared client page coordinates start, overlap and completion. CPU 0 times
+through the slowest pair. Both guests verify resource release after the case.
+
+- `tests/kernel/performance/`, `tests/compatibility/linux/probes/performance*.rs`
+  and `kernel/src/{syscall/mod.rs,tests/performance.rs}` run the mixed load.
+- `tests/integration/performance/` checks suite version 8 counts and cases and
+  tests the stop budgets. `docs/{ARCHITECTURE.md,DESIGN.md,adr/0065-performance-gate.md}`
+  describe the comparison. No Rust or Python dependency was added.
+- `.github/workflows/ci.yml` runs smoke in release QEMU part 2, which installs
+  `libarchive-tools` for the existing `bsdtar` input extractor.
+
+With port 50331, `/bin/bash tools/bench-performance.sh --smoke` passed all
+four boots in 74.726 s on QEMU 11.1.2 TCG. Both guests verified all 256
+four-pair blocks overlapped and counted 17,408 RPCs and 1,088 memory cycles
+per client. `/bin/bash tools/bench-performance.sh --replay target/performance/20270101T051453Z-b6765ccd`
+reproduced the four summaries. A stopped pair, a missing RPC and leaks on
+both guests failed their mutation boots.
+`python3 -B -m unittest discover -s tests/integration/performance` passed 38.
+The same command with `-s tests/compatibility/linux` passed 21.
+`cargo clippy --release -p kernel --features test-performance -- -D warnings`
+and `/bin/bash tools/ci.sh checks` passed, including shellcheck and workspace tests.
+
+Hosted timing for the changed job is pending. KVM qualification is unstarted.
+
 ## M44 step 5. Page fault and forwarded getuid
 
 Complete. The one-vCPU probes check one recoverable write fault at the

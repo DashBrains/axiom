@@ -12,6 +12,8 @@
 mod fault;
 #[path = "performance_memory.rs"]
 mod memory;
+#[path = "performance_mixed.rs"]
+mod mixed;
 #[path = "../../../kernel/performance/src/probe.rs"]
 mod probe;
 #[path = "performance_words.rs"]
@@ -96,23 +98,12 @@ extern "C" fn main(stack: *const usize) -> ! {
             .is_ok()
     );
 
-    let mut sockets = [-1i32; 2];
-    assert_eq!(
-        linux(
-            SOCKETPAIR,
-            [AF_UNIX, SOCK_SEQPACKET, 0, mut_ptr(&mut sockets), 0, 0]
-        ),
-        0
-    );
-    let [client, server] = sockets.map(|fd| match usize::try_from(fd) {
-        Ok(fd) => fd,
-        Err(_) => panic!("invalid socket fd: {fd}"),
-    });
+    let (client, server) = socket_pair();
     let child = linux(FORK, [0; 6]);
     if child == 0 {
         close(client);
         clock.check_cpu();
-        serve(server, &clock);
+        serve(server, &clock, EXCHANGES);
         close(server);
         exit(0);
     }
@@ -151,15 +142,7 @@ extern "C" fn main(stack: *const usize) -> ! {
             )
             .is_ok()
     );
-    let mut status = -1i32;
-    assert_eq!(
-        linux(
-            WAIT4,
-            [child.cast_unsigned(), mut_ptr(&mut status), 0, 0, 0, 0]
-        ),
-        child
-    );
-    assert_eq!(status, 0, "server exit status");
+    reap(child);
     assert_eq!(
         linux(SENDTO, [client, ptr(&reply), BYTES, MSG_NOSIGNAL, 0, 0]),
         EPIPE,
@@ -180,6 +163,10 @@ extern "C" fn main(stack: *const usize) -> ! {
         assert!(output.case_start(UID_CASE).is_ok());
         drain();
         assert!(forwarded_uid(&mut output, &clock, samples).is_ok());
+    } else {
+        for pairs in [1, 4] {
+            mixed::run(&mut output, pairs);
+        }
     }
     assert!(writeln!(output, "AXIOM_PERF end").is_ok());
     exit(0)
@@ -221,9 +208,37 @@ fn forwarded_uid(
     )
 }
 
-fn serve(end: usize, clock: &Clock) {
+fn socket_pair() -> (usize, usize) {
+    let mut sockets = [-1i32; 2];
+    assert_eq!(
+        linux(
+            SOCKETPAIR,
+            [AF_UNIX, SOCK_SEQPACKET, 0, mut_ptr(&mut sockets), 0, 0]
+        ),
+        0
+    );
+    let [client, server] = sockets.map(|fd| match usize::try_from(fd) {
+        Ok(fd) => fd,
+        Err(_) => panic!("invalid socket fd: {fd}"),
+    });
+    (client, server)
+}
+
+fn reap(child: isize) {
+    let mut status = -1i32;
+    assert_eq!(
+        linux(
+            WAIT4,
+            [child.cast_unsigned(), mut_ptr(&mut status), 0, 0, 0, 0]
+        ),
+        child
+    );
+    assert_eq!(status, 0, "server exit status");
+}
+
+fn serve(end: usize, clock: &Clock, exchanges: usize) {
     let mut message = [0u8; BYTES];
-    for _ in 0..EXCHANGES {
+    for _ in 0..exchanges {
         let received = linux(
             RECVFROM,
             [end, mut_ptr(&mut message), BYTES, MSG_TRUNC, 0, 0],
