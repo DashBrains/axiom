@@ -1351,13 +1351,13 @@ pub(crate) fn handles_changed(
     }
 }
 
-/// Immutable identity for the scheduler's runnable slot.
+/// Immutable identity for the scheduler's runnable slot. `member_index` is the
+/// place of `thread` in the member table of `process`.
 pub(crate) fn caller_identity(
     arena: &ObjectArena,
-    (process, thread): (ObjectId, ObjectId),
+    (process, member_index, thread): (ObjectId, MemberIndex, ObjectId),
 ) -> Result<scheduler::CallerIdentity, AxiomError> {
     let owner = process_ref(arena, process)?;
-    let member_index = thread_ref(arena, thread)?.member_index;
     let space = owner.address_space.ok_or(AxiomError::InvalidHandle)?;
     let root = arena
         .get(space)
@@ -1730,7 +1730,7 @@ pub(crate) fn start_thread(
         ThreadLife::Stopped(_) => return Err(AxiomError::NotFound),
     }
     check_thread_target(arena, (caller, process))?;
-    let identity = caller_identity(arena, (process, id))?;
+    let identity = caller_identity(arena, (process, member_index, id))?;
     let owner = process_ref(arena, process)?;
     let Object::AddressSpace(space) = arena.get(identity.space).map_err(arena_error)? else {
         return Err(AxiomError::WrongKind);

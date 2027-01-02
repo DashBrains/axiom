@@ -1691,8 +1691,9 @@ rules.
   `KERNEL_STACK_SLOTS = 1,024`, and settled processes kept alive by handles by
   the 2,048-object arena (`OBJECT_LIMIT = 2,048`). The `delegate-negative` case
   checks both `process_create` and `spawn` against the 128-root limit.
-- **W1. A wait for a word compares and registers in one hold of `OBJECTS`, and a wake
-  chooses from the waiters present at its first hold in bounded parts.** (`objects::word`, `syscall::atomic`)
+- **W1. A word wait compares and registers under Space for private words and
+  under `OBJECTS` for shared words. A wake chooses from the registrations
+  present in its first hold, in bounded parts.** (`objects::word`, `syscall::atomic`)
   - The hold that finds the expected value in the word registers the thread. So a
     program that stores and then calls `atomic_wake` finds the thread, or the thread
     finds the store. A wake that finds nobody leaves nothing behind.
@@ -1701,14 +1702,14 @@ rules.
     with its own key. A private wake looks at no mapping. Any other wake needs write
     access. Neither needs the page. A register of a device is no word: every wait and
     every wake through the object refuses one. A private wake finds nobody there.
-  - The thread object has the record of the wait. The address space has a set of all
-    threads that wait for a word in it, and a memory object one of those that wait
-    through it. A private wait is only in the first one. Any other is in both or in none,
-    except that an unmap gives the object back before its last step ends the wait.
+  - A private record lives in the claimed slot and its link belongs to Space.
+    A shared record lives in the thread object and has links at both its Space
+    and memory object. An unmap can release the memory object before ending
+    the registration. Process admission precedes the Space hold.
   - The hold that ends a wait takes the thread out of the sets and notes the reason in the
     record. The next round returns that reason before it looks at anything else. So a
     thread takes one wake at most, and the number that `atomic_wake` returns is exact.
-  - Each registration takes a monotonic order under `OBJECTS`. A wake or mapping
+  - The list owner assigns each registration a monotonic order. A wake or mapping
     end fixes that order on hold 1 and walks at most 64 nodes per hold, parking
     a marker before the next node between holds. Foreign walks, counts, and
     `is_empty` skip markers; drains unlink markers with waiters so resumed walks
@@ -1718,6 +1719,7 @@ rules.
     passes the wake on in bounded parts after withdrawing its registration.
   - An unmap, withdrawal, or protect that removes `READ` ends waits in the range
     in bounded parts while the range stays `Changing`, finishing in the last hold.
+    Process end marks its private waiters, and each withdraws before stopping.
   - The deadline ends the wait too, if no wake has chosen the thread before. No other event
     wakes these threads: not a page that arrives, a change of another
     range, or a handle that goes (S6).

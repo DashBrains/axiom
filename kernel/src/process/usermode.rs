@@ -429,6 +429,7 @@ pub(crate) fn kernel_stacks_in_use() -> u32 {
 #[cfg(any(
     feature = "test-spawn",
     feature = "test-services",
+    feature = "test-thread-program",
     feature = "thread-hooks"
 ))]
 pub(crate) struct TakenStacks(usize);
@@ -436,6 +437,7 @@ pub(crate) struct TakenStacks(usize);
 #[cfg(any(
     feature = "test-spawn",
     feature = "test-services",
+    feature = "test-thread-program",
     feature = "thread-hooks"
 ))]
 impl TakenStacks {
@@ -457,6 +459,7 @@ impl TakenStacks {
 #[cfg(any(
     feature = "test-spawn",
     feature = "test-services",
+    feature = "test-thread-program",
     feature = "thread-hooks"
 ))]
 impl Drop for TakenStacks {

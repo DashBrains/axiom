@@ -206,7 +206,7 @@ impl<'a> UserMemory<'a> {
         Self::new(space, Some(anchor), (NEVER, None))
     }
 
-    fn new(
+    pub(super) fn new(
         space: ObjectId,
         anchor: Option<&'a Lock<SpaceState>>,
         (deadline, outcome): (u64, Option<AxiomError>),
@@ -431,7 +431,16 @@ impl<'a> UserMemory<'a> {
         buffer: &UserBuffer<Read>,
     ) -> Result<u32, Stop> {
         let space = self.state_in(arena)?;
-        self.check_pages(&space, (buffer, Presence::Required))?;
+        self.load_locked_word(&space, buffer)
+    }
+
+    #[inline(always)]
+    pub(super) fn load_locked_word(
+        &self,
+        space: &SpaceState,
+        buffer: &UserBuffer<Read>,
+    ) -> Result<u32, Stop> {
+        self.check_pages(space, (buffer, Presence::Required))?;
         self.ready_past_deadline()?;
         Ok(space
             .user_walk()
@@ -737,7 +746,14 @@ fn synthetic_controls(
     arena: &ObjectArena,
     caller: ObjectId,
 ) -> Result<(CallerIdentity, crate::objects::HandleControl), AxiomError> {
-    let identity = process::caller_identity(arena, (caller, ObjectId::from_raw(0)))?;
+    let identity = process::caller_identity(
+        arena,
+        (
+            caller,
+            crate::objects::MemberIndex::FIRST,
+            ObjectId::from_raw(0),
+        ),
+    )?;
     let control = alloc::sync::Arc::clone(&process::process_ref(arena, caller)?.control);
     Ok((identity, control))
 }

@@ -173,9 +173,11 @@ hold `expected`. `atomic_wake(address, count, flags)` returns the number of thre
 
 ### No wake is lost
 
-`atomic_wait` runs in the rounds of [ADR
-0059](0059-threads-thread-local-storage-and-vector-state.md#one-form-for-every-wait). After the look
-at the mark, one hold does this, in this order:
+`atomic_wait` runs in rounds. A shared round uses `OBJECTS` as in [ADR
+0059](0059-threads-thread-local-storage-and-vector-state.md#one-form-for-every-wait).
+A private round checks Process admission and compares and links under Space.
+It uses the ordinary page wait if the page is absent or the range is changing.
+After the look at the mark, one hold does this, in this order:
 
 1. If a wake has chosen this thread, return 1. If its mapping has ended, return `InvalidArgument`.
 2. Check the mapping, and wait if the range is changing or the page is absent.
@@ -202,7 +204,7 @@ returns 1 also if its deadline passes or its page goes away before it runs. The 
 thread that has waited longest, but does not promise this order.
 
 **A thread that has to stop takes no wake from others.** A wake skips a thread that has a mark. A
-chosen thread that finds a mark in its next round passes the wake on in that same hold, to the next
+chosen thread that finds a mark in its next round passes the wake on, to the next
 waiter under the same key. So the number that `atomic_wake` returns stays right. One case is left:
 the call has returned 1, and the thread is ended before its program acts on it. The kernel cannot
 see that.
@@ -227,13 +229,11 @@ a late wake meant for the old one. The program looks at the word again.
 | Its process ends or is killed | Never returns |
 | Another process that shares the word ends | Goes on. If that process held a lock, nobody releases it. A deadline or the closed channel of the peer has to end the wait. |
 
-**The hold that finishes the change of a mapping ends the waits.** An address space has one set with
-all threads that wait on a word in it, for both forms of the key. A memory object has a second one
-with those that wait without the flag. The record of a thread has the address of its word beside the
-key. The last hold of an unmap, a protect, or a withdrawal looks through the set of the address
-space, compares each address with the range, takes the threads that it finds out of both sets, and
-notes that their mapping has ended. So none of them can take a wake that is meant for the next user
-of the address.
+An unmap, a protect that removes reading, or a withdrawal drains the matching
+registrations before publishing the mapping change. Space has separate private
+and shared lists. The shared walk also removes each selected link from the
+memory object's list. Each walk checks the virtual address recorded by the
+waiter and publishes the unmap result before waking it.
 
 A thread that still waits for its page does not wait on the word yet. It checks the mapping that it
 finds, and no wake meets it. If the page comes together with the deadline, steps 4 and 5 decide: 0
@@ -241,12 +241,10 @@ for another value, and `TimedOut` for the same one.
 
 ### Who pays
 
-There is no table of futexes and no allocation, so a wait never fails for lack of memory. A thread
-has at most one such wait. Its key, its address, its place in the order, and "chosen" or "ended" are
-fields of the thread object, which the thread's job pays for. There are 32 threads today, so a set
-is one machine word and a wake looks at 32 records at most. When jobs remove that limit, an index by
-object and offset, and one by address space and address, take the place of the sets. Otherwise a
-program that can only read a page could make every wake on it slow. No call changes.
+A wait allocates nothing. The thread's job pays for its slot and thread object.
+The slot holds the private record and prepaid links. The thread object holds
+the shared record. Each walk examines at most 64 entries per hold, including
+entries for other words.
 
 **No requeue.** Linux and Zircon can move waiters from a condition variable to its mutex. A process
 has at most 16 threads, and Rust's condition variable does without it. A later call can add it.

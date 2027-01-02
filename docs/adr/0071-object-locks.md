@@ -316,13 +316,14 @@ competing effects and keep helpers outside the owners they coordinate.
 | 6e | Enable local call rounds. Check deadlines, revocation, carried-reply fallback and cleanup. |
 | 6g | Commit a warm byte-only call locally and link its first wait under Pair. Check rollback, peer loss, and the server wake. |
 | 6h | Clear the claimant's sticky wake under the readiness owner. Check early wakes and slot reuse. |
+| 6i | Compare, link and select private word waits under Space. Check mapping withdrawal, FIFO and passing a chosen wake after stop. |
 | 7 | Move wait-set ownership, then enable pair-only reports and publication. Check W2–W4, hybrid retry, absent pages, and the plain and set mixed workloads. |
 
 Measure matched echo, mixed IPC and switch at one and four vCPUs.
 Record longest holds and verify the existing ABI and invariants at each
-step. Measure private word waits after this series. Keep the compare,
-registration, wake selection and unmap withdrawal together when moving
-private words. Shared words remain a separate change.
+step. Space owns private compare, registration, wake selection and mapping
+withdrawal. A cursor links to the next part even if a waiter is removed.
+Shared compare and wake still use `OBJECTS`.
 
 The claimant clears its atomic wake bit while holding the owner across its
 readiness check and registration. The owner orders publication against
