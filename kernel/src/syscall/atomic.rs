@@ -15,7 +15,7 @@ use super::user_memory::{Read, Stop, UserBuffer, UserMemory, complete, complete_
 use crate::objects::address_space::SpaceState;
 use crate::objects::wait::{CallError, NEVER};
 use crate::objects::word::{self, Key, WakeWalk, WordEnd};
-use crate::objects::{ObjectArena, arena_error};
+use crate::objects::{ObjectArena, arena_error, with_objects};
 use crate::scheduler::{self, Block, RunningClaim, clock};
 
 /// Who can meet at a word.
@@ -242,7 +242,7 @@ fn private_wake(
     #[cfg(feature = "test-futex")]
     let synthetic = if scheduler::running_caller().is_none_or(|identity| identity.process != caller)
     {
-        Some(crate::objects::with_objects(|arena, _| {
+        Some(with_objects(|arena, _| {
             let id = super::caller_identity(arena, caller)?.space;
             let crate::objects::Object::AddressSpace(space) = arena.get(id).map_err(arena_error)?
             else {
@@ -278,11 +278,21 @@ fn private_wake(
             }
             if let Err(error) = space.check_live() {
                 space.private_words().cancel_wake(wake);
-                return if first && kind == WakeKind::Call {
+                let result = if first && kind == WakeKind::Call {
                     Err(error.into())
                 } else {
                     Ok(wake.woken.into())
                 };
+                drop(space);
+                drop(claim);
+
+                // The end of a process closes the space before it marks the
+                // threads. It does both in one OBJECTS hold.
+                with_objects(|_, _| {});
+                if kind == WakeKind::Call && scheduler::is_marked() {
+                    return Err(CallError::Ended);
+                }
+                return result;
             }
             if first && kind == WakeKind::Call {
                 space.byte_range_end(address, WORD_BYTES)?;
