@@ -21,10 +21,12 @@ use alloc::vec::Vec;
 use crate::arch::paging::PageChange;
 use crate::arch::testing::programs::Program;
 use crate::arch::user::{THREAD_SET_POINTER, ThreadStart};
+use crate::memory;
 use crate::objects::{self, PROCESS_THREADS};
 use crate::process::usermode::{
     CODE_BASE, KERNEL_STACK_SLOTS, TakenStacks, TestStackPool, kernel_stacks_in_use,
 };
+use crate::tests::Counts;
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{Fillers, is_waiting, registrations, resources, turns_until, warm_up};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, raw, start_of};
@@ -49,9 +51,7 @@ const READ_ONLY: u64 = CODE_BASE;
 pub(super) fn run() {
     let mut c = Checks::new("threads-negative");
     warm_up();
-    // The heap keeps the frames that it grows by, so it grows before the count.
-    drop(TestStackPool::new(PROCESS_THREADS));
-    let baseline = resources();
+    let baseline = without_heap_frames();
 
     for (name, group) in [
         ("version 1.0 leaves nothing", versions as fn(&mut Checks)),
@@ -62,10 +62,21 @@ pub(super) fn run() {
         ("nor do handles that cannot be sent", authority),
     ] {
         group(&mut c);
-        c.check(name)
-            .equals((resources(), registrations()), (baseline.clone(), 0));
+        c.check(name).equals(
+            (without_heap_frames(), registrations()),
+            (baseline.clone(), 0),
+        );
     }
     c.finish();
+}
+
+/// The resources without the frames of the heap, which keeps what it grew by.
+/// The bytes in use in the heap still count.
+fn without_heap_frames() -> (Counts, usize) {
+    let (mut counts, heap) = resources();
+    let stats = memory::stats().expect("memory stats");
+    counts.frames_in_use -= stats.heap_size as u64 / user::PAGE_SIZE;
+    (counts, heap)
 }
 
 fn current() -> Proxy {
