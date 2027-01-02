@@ -38,7 +38,7 @@ use crate::objects::{
     self, HandleRef, OBJECT_LIMIT, Object, ObjectArena, conditions::changed, drop_reference,
     undo_insert,
 };
-use crate::scheduler::{self, WaitList};
+use crate::scheduler::WaitList;
 
 pub(crate) mod calls;
 mod pair;
@@ -85,16 +85,19 @@ const MAX_DETACHED_REFERENCES: usize =
     MESSAGE_HANDLES * QUEUE_REFERENCES + RELEASE_CHAIN_REFERENCES;
 
 // An end holds endpoints in its queue and in pending replies. Its own references
-// can also sit in every queue, pending reply, and detached release list.
+// can also sit in every queue, pending reply, and detached release list. Ring-3
+// callers remain bounded by `KERNEL_STACK_SLOTS` until dynamic kernel stacks land.
 const HOLD_BITS: u32 = 9;
 const ONE_QUEUED: u32 = 1 << HOLD_BITS;
 const HOLD_MASK: u32 = ONE_QUEUED - 1;
-const _: () =
-    assert!(QUEUE_REFERENCES + scheduler::USER_THREADS * MESSAGE_HANDLES <= HOLD_MASK as usize);
+const _: () = assert!(
+    QUEUE_REFERENCES + crate::process::usermode::KERNEL_STACK_SLOTS * MESSAGE_HANDLES
+        <= HOLD_MASK as usize
+);
 const _: () = assert!(
     OBJECT_LIMIT * QUEUE_REFERENCES
-        + scheduler::USER_THREADS * MESSAGE_HANDLES
-        + (scheduler::USER_THREADS + 1) * MAX_DETACHED_REFERENCES
+        + crate::process::usermode::KERNEL_STACK_SLOTS * MESSAGE_HANDLES
+        + (crate::process::usermode::KERNEL_STACK_SLOTS + 1) * MAX_DETACHED_REFERENCES
         <= (u32::MAX >> HOLD_BITS) as usize
 );
 
@@ -805,12 +808,12 @@ impl Endpoint {
             side.reader = false;
             side.writers = 0;
             let ids = side.calls.take();
-            side.wake_all();
-            pair.end_mut(end.side.other()).wake(Interest::Message);
+            pair.wake_closed(end.side);
             drop(pair);
             drop(ids);
         } else {
-            self.legacy_waiters.iter_mut().for_each(WaitList::wake_all);
+            let [a, b, c, d] = &mut self.legacy_waiters;
+            WaitList::wake_all_many(&mut [a, b, c, d]);
         }
     }
 
@@ -1187,10 +1190,8 @@ pub(crate) fn finalize(
         if let Messages::Native(end) = &endpoint.messages {
             end.control.lock().end_mut(end.side).wake_all();
         } else {
-            endpoint
-                .legacy_waiters
-                .iter_mut()
-                .for_each(WaitList::wake_all);
+            let [a, b, c, d] = &mut endpoint.legacy_waiters;
+            WaitList::wake_all_many(&mut [a, b, c, d]);
         }
         let all = Conditions::READABLE | Conditions::WRITABLE | Conditions::CLOSED;
         changed(arena, endpoint.peer, all);

@@ -220,21 +220,24 @@ impl SpaceState {
         self.waiters.wake_all();
     }
 
+    /// Wakes every thread waiting on this address space's page or word lists.
+    pub(crate) fn wake_all_waiters(&mut self) {
+        WaitList::wake_all_many(&mut [&mut self.waiters, &mut self.word_waiters]);
+    }
+
     /// Marks the address space and wakes its waiters. The caller marks every
     /// live thread of the process in the same hold, so a page fault round
     /// refuses the thread before it looks up the ended address space (O6).
     pub(crate) fn end(&mut self) {
         self.ended = true;
-        self.wake();
-        self.word_waiters.wake_all();
+        self.wake_all_waiters();
     }
 
     /// Leaves an empty object with the same limits. The reaper frees the
     /// detached page tables and mappings outside this hold.
     pub(super) fn detach(&mut self) -> Self {
         assert!(self.ended, "the reaper took a live address space");
-        self.waiters.wake_all();
-        self.word_waiters.wake_all();
+        self.wake_all_waiters();
         let limits = self.limits();
         Self {
             alias: self.alias,

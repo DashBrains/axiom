@@ -57,10 +57,19 @@ impl Waiters {
 
     fn hand_over(&mut self, arena: &mut ObjectArena, target: Target) {
         let mut next = ThreadPlace::NONE;
+        let mut marked = [ThreadPlace::NONE; 16];
+        let mut count = 0;
         while let Some((place, tag)) = self.queue(arena, target).pop_front() {
             let cleanup = tag.to_raw() != 0;
             if !cleanup && scheduler::is_place_marked(place) {
-                scheduler::wake_place(place);
+                if let Some(dst) = marked.get_mut(count) {
+                    *dst = place;
+                    count += 1;
+                }
+                if count == marked.len() {
+                    scheduler::wake_places(&marked);
+                    count = 0;
+                }
                 continue;
             }
             next = place;
@@ -69,9 +78,20 @@ impl Waiters {
 
         set_owner(arena, target, next);
         if next == ThreadPlace::KERNEL {
+            if let Some(slice) = marked.get(..count).filter(|slice| !slice.is_empty()) {
+                scheduler::wake_places(slice);
+            }
             scheduler::work_for_kernel_thread();
-        } else if next.is_user() {
-            scheduler::wake_place(next);
+            return;
+        }
+        if next.is_user()
+            && let Some(dst) = marked.get_mut(count)
+        {
+            *dst = next;
+            count += 1;
+        }
+        if let Some(slice) = marked.get(..count).filter(|slice| !slice.is_empty()) {
+            scheduler::wake_places(slice);
         }
     }
 }

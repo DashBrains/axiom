@@ -575,72 +575,170 @@ fn watcher_races(checks: &mut Checks) {
     drop((peer, sender, sender_place, peer_place));
 }
 
-fn thirty_waiters_on_four_cpus(checks: &mut Checks) {
-    let ((mut target, _), target_place) = Proxy::on_cpu(cpu(1), &[]);
-    let (mut a, _) = Proxy::for_version(version::CURRENT, &[]);
-    let (mut b, _) = Proxy::for_version(version::CURRENT, &[]);
-    let target_id = process::object_id(target.process()).expect("target id");
-    let grant = |proxy: &Proxy| {
-        let owner = process::object_id(proxy.process()).expect("waiter process id");
-        objects::with_objects(|arena, _| {
-            arena.retain(target_id).expect("retain target");
-            process::with_handles(arena, owner, |arena, handles| {
-                handles.ensure(arena, 1)?;
-                handles.insert(
-                    handle_table::Access::new(ObjectKind::Process, Rights::READ),
-                    target_id,
-                )
-            })
-            .expect("insert target handle")
+fn grant_read(proxy: &Proxy, target_id: object_arena::ObjectId) -> Handle {
+    let owner = process::object_id(proxy.process()).expect("waiter process id");
+    objects::with_objects(|arena, _| {
+        arena.retain(target_id).expect("retain target");
+        process::with_handles(arena, owner, |arena, handles| {
+            handles.ensure(arena, 1)?;
+            handles.insert(
+                handle_table::Access::new(ObjectKind::Process, Rights::READ),
+                target_id,
+            )
         })
-    };
-    let handle_a = grant(&a);
-    let handle_b = grant(&b);
-    let mut sa: Vec<_> = (0..14).map(|_| a.sibling()).collect();
-    let mut sb: Vec<_> = (0..14).map(|_| b.sibling()).collect();
-    let mut placements = Vec::with_capacity(30);
-    for (i, slot) in [a.slot(), b.slot()]
+        .expect("insert target handle")
+    })
+}
+
+fn forty_waiters_on_four_cpus(checks: &mut Checks) {
+    let _stacks = process::usermode::TestStackPool::new(16);
+    let ((mut target, _), target_place) = Proxy::on_cpu(cpu(1), &[]);
+    let target_id = process::object_id(target.process()).expect("target id");
+    let mut waiters: Vec<(Proxy, Vec<_>, [u64; 5])> = [13_usize, 13, 11]
         .into_iter()
-        .chain(sa.iter().map(|s| s.slot))
-        .chain(sb.iter().map(|s| s.slot))
-        .enumerate()
-    {
-        placements.push(Placement::new(slot, cpu(i % 4)));
+        .map(|siblings| {
+            let (mut proxy, _) = Proxy::for_version(version::CURRENT, &[]);
+            let handle = grant_read(&proxy, target_id);
+            let args = wait_args(handle, Conditions::SETTLED, FOREVER);
+            let subs: Vec<_> = (0..siblings).map(|_| proxy.sibling()).collect();
+            (proxy, subs, args)
+        })
+        .collect();
+    let mut placements = Vec::with_capacity(40);
+    let mut slot_index = 0_usize;
+    for (proxy, subs, _) in &waiters {
+        for slot in core::iter::once(proxy.slot()).chain(subs.iter().map(|s| s.slot)) {
+            placements.push(Placement::new(slot, cpu(slot_index % 4)));
+            slot_index += 1;
+        }
     }
-    let args_a = wait_args(handle_a, Conditions::SETTLED, FOREVER);
-    let args_b = wait_args(handle_b, Conditions::SETTLED, FOREVER);
-    a.post(syscall::OBJECT_WAIT, args_a);
-    b.post(syscall::OBJECT_WAIT, args_b);
-    for s in &mut sa {
-        s.post(syscall::OBJECT_WAIT, args_a);
+    for (proxy, subs, args) in &mut waiters {
+        proxy.post(syscall::OBJECT_WAIT, *args);
+        for sub in subs {
+            sub.post(syscall::OBJECT_WAIT, *args);
+        }
     }
-    for s in &mut sb {
-        s.post(syscall::OBJECT_WAIT, args_b);
-    }
-    while registrations() < 30 {
+    while registrations() < 40 {
         scheduler::run_ready();
     }
     target.post(syscall::EXIT, [0, 0, 0, 0, 0]);
     assert_eq!(target.end(), UserReturn::Exited(0));
-    while !(a.is_done()
-        && b.is_done()
-        && sa.iter().all(|s| s.is_done())
-        && sb.iter().all(|s| s.is_done()))
+    while !waiters
+        .iter()
+        .all(|(p, subs, _)| p.is_done() && subs.iter().all(|s| s.is_done()))
     {
         scheduler::run_ready();
     }
     let expected = Ok(Conditions::SETTLED.bits().into());
-    assert_eq!(a.finish(), expected);
-    assert_eq!(b.finish(), expected);
-    for s in &mut sa {
-        assert_eq!(s.finish(), expected);
+    for (proxy, subs, _) in &mut waiters {
+        assert_eq!(proxy.finish(), expected);
+        for sub in subs {
+            assert_eq!(sub.finish(), expected);
+        }
     }
-    for s in &mut sb {
-        assert_eq!(s.finish(), expected);
+    drop((waiters, target, placements, target_place));
+    while scheduler::allocated_slots() != 0 {
+        scheduler::run_ready();
     }
-    drop((sa, sb, a, b, target, placements, target_place));
     assert_eq!(registrations(), 0);
-    checks.pass("30 waiters on one WaitList from four CPUs all wake cleanly");
+    checks.pass("40 waiters on one WaitList from four CPUs all wake cleanly");
+}
+
+fn two_hundred_seventy_threads(checks: &mut Checks) {
+    let _stacks = process::usermode::TestStackPool::new(256);
+    let (mut target, _) = Proxy::for_version(version::CURRENT, &[]);
+    let target_id = process::object_id(target.process()).expect("target id");
+    // 17 processes x 16 threads = 272 threads across >= 18 slabs (> 16 slabs).
+    let mut groups: Vec<(Proxy, Vec<_>, Handle)> = Vec::with_capacity(17);
+    for _ in 0..17 {
+        let (mut proxy, _) = Proxy::for_version(version::CURRENT, &[]);
+        let handle = grant_read(&proxy, target_id);
+        let args = wait_args(handle, Conditions::SETTLED, FOREVER);
+        let mut subs = Vec::with_capacity(15);
+        for _ in 0..15 {
+            let mut sub = proxy.sibling();
+            sub.post(syscall::OBJECT_WAIT, args);
+            subs.push(sub);
+        }
+        proxy.post(syscall::OBJECT_WAIT, args);
+        groups.push((proxy, subs, handle));
+    }
+    while registrations() < 272 {
+        scheduler::run_ready();
+    }
+    assert!(scheduler::installed_slabs() > 16);
+    assert!(scheduler::allocated_slots() >= 273);
+    target.post(syscall::EXIT, [0, 0, 0, 0, 0]);
+    assert_eq!(target.end(), UserReturn::Exited(0));
+    while !groups
+        .iter()
+        .all(|(p, subs, _)| p.is_done() && subs.iter().all(|s| s.is_done()))
+    {
+        scheduler::run_ready();
+    }
+    let expected = Ok(Conditions::SETTLED.bits().into());
+    for (proxy, subs, _) in &mut groups {
+        assert_eq!(proxy.finish(), expected);
+        for sub in subs {
+            assert_eq!(sub.finish(), expected);
+        }
+    }
+    checks.pass("272 real ring-3 threads span more than 16 slabs and wake cleanly");
+
+    // 80 expired timed waiters (> PROMOTE_LIMIT = 64) all promote across switches.
+    let (mut target2, _) = Proxy::for_version(version::CURRENT, &[]);
+    let target2_id = process::object_id(target2.process()).expect("target2 id");
+    let deadline = abi::clock::tick_start(clock::ticks().saturating_add(4));
+    for (proxy, subs, _) in groups.iter_mut().take(5) {
+        let handle = grant_read(proxy, target2_id);
+        let args = wait_args(handle, Conditions::SETTLED, deadline);
+        for sub in subs {
+            sub.post(syscall::OBJECT_WAIT, args);
+        }
+        proxy.post(syscall::OBJECT_WAIT, args);
+    }
+    while !groups
+        .iter()
+        .take(5)
+        .all(|(p, subs, _)| p.is_done() && subs.iter().all(|s| s.is_done()))
+    {
+        scheduler::run_ready();
+    }
+    for (proxy, subs, _) in groups.iter_mut().take(5) {
+        assert_eq!(proxy.finish(), Err(AxiomError::TimedOut));
+        for sub in subs {
+            assert_eq!(sub.finish(), Err(AxiomError::TimedOut));
+        }
+    }
+    checks.pass("80 expired timed waiters (> 64) all promote across switches");
+
+    target2.post(syscall::EXIT, [0, 0, 0, 0, 0]);
+    assert_eq!(target2.end(), UserReturn::Exited(0));
+    drop((groups, target, target2));
+    while scheduler::allocated_slots() != 0 {
+        scheduler::run_ready();
+    }
+    assert_eq!(registrations(), 0);
+}
+
+fn thousand_twenty_fifth_refused(checks: &mut Checks) {
+    let mut held = Vec::with_capacity(scheduler::USER_THREADS);
+    for _ in 0..scheduler::USER_THREADS {
+        let reserved = objects::with_objects(|arena, _| arena.reserve_scheduler_slot())
+            .expect("reserve within 1,024 slots");
+        held.push(reserved);
+    }
+    assert_eq!(scheduler::installed_slabs(), 64);
+    assert_eq!(scheduler::allocated_slots(), scheduler::USER_THREADS);
+    assert_eq!(scheduler::vacant_slots(), 0);
+    let refused = objects::with_objects(|arena, _| arena.reserve_scheduler_slot());
+    assert!(matches!(refused, Err(AxiomError::OutOfMemory)));
+    for (place, reserved) in held {
+        objects::with_objects(|arena, _| arena.cancel_scheduler_slot(place, reserved));
+    }
+    assert_eq!(scheduler::allocated_slots(), 0);
+    assert_eq!(scheduler::vacant_slots(), scheduler::USER_THREADS);
+    checks.pass("the 1,025th thread slot is refused and all 1,024 return cleanly");
 }
 
 fn foreign_ticket(server: &mut Proxy, port: Handle, child: Handle) -> u64 {
@@ -789,6 +887,7 @@ fn multi_object_wake_and_stop(checks: &mut Checks) {
 pub(super) fn run() {
     warm_up();
     let baseline = (resources(), registrations(), ipc::payload_bytes());
+    let base_heap_frames = crate::memory::stats().expect("stats").heap_size as u64 / PAGE_SIZE;
     for index in 1..=3 {
         mask_timer(cpu(index));
     }
@@ -852,12 +951,22 @@ pub(super) fn run() {
     channel_wait_races(&mut checks);
     watcher_races(&mut checks);
     super::local::run(&mut checks);
-    thirty_waiters_on_four_cpus(&mut checks);
+    forty_waiters_on_four_cpus(&mut checks);
     multi_object_wake_and_stop(&mut checks);
+    two_hundred_seventy_threads(&mut checks);
+    thousand_twenty_fifth_refused(&mut checks);
+    let (mut after_counts, after_heap) = resources();
+    let heap_growth =
+        crate::memory::stats().expect("stats").heap_size as u64 / PAGE_SIZE - base_heap_frames;
+    after_counts.frames_in_use -= heap_growth;
     checks
         .check("closing peers releases messages, registrations, and stacks")
         .equals(
-            (resources(), registrations(), ipc::payload_bytes()),
+            (
+                (after_counts, after_heap),
+                registrations(),
+                ipc::payload_bytes(),
+            ),
             baseline,
         );
     checks.finish();

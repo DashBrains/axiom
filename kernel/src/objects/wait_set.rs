@@ -100,10 +100,7 @@ impl Store for Sets<'_> {
     }
 
     fn watchers(&mut self, id: ObjectId) -> &mut Watchers {
-        match self.0.get_mut(id).ok().and_then(Object::watchers) {
-            Some(watchers) => watchers,
-            None => panic!("an entry of a wait set names no object (W2)"),
-        }
+        watchers_at(self.0, id)
     }
 
     fn last_unlinked(&mut self, id: ObjectId) {
@@ -117,6 +114,13 @@ impl Store for Sets<'_> {
 
     fn wake(&mut self, id: ObjectId) {
         wait::wake(self.0, (id, Event::Set));
+    }
+}
+
+fn watchers_at(arena: &mut ObjectArena, id: ObjectId) -> &mut Watchers {
+    match arena.get_mut(id).ok().and_then(Object::watchers) {
+        Some(watchers) => watchers,
+        None => panic!("an entry of a wait set names no object (W2)"),
     }
 }
 
@@ -185,6 +189,30 @@ pub(crate) fn create(
     Ok(handle)
 }
 
+struct DeferredWake<'a> {
+    arena: &'a mut ObjectArena,
+    wake: Option<ObjectId>,
+}
+
+impl Store for DeferredWake<'_> {
+    fn set(&mut self, id: ObjectId) -> &mut Set {
+        &mut set_at(self.arena, id).entries
+    }
+
+    fn watchers(&mut self, id: ObjectId) -> &mut Watchers {
+        watchers_at(self.arena, id)
+    }
+
+    fn last_unlinked(&mut self, id: ObjectId) {
+        Sets(self.arena).last_unlinked(id);
+    }
+
+    fn wake(&mut self, id: ObjectId) {
+        debug_assert!(self.wake.is_none() || self.wake == Some(id));
+        self.wake = Some(id);
+    }
+}
+
 /// Adds an entry for an object to the set `id` and returns its number. The second part of
 /// `armed` says whether one of its conditions holds now. `None` if the set is full.
 pub(crate) fn add(arena: &mut ObjectArena, id: ObjectId, armed: (Watch, bool)) -> Option<u64> {
@@ -216,14 +244,19 @@ pub(crate) fn add(arena: &mut ObjectArena, id: ObjectId, armed: (Watch, bool)) -
                 .any(|condition| pair.condition_holds(condition) == Some(true))
         });
     }
-    let number = wait_set::add(&mut Sets(arena), id, (watch, holds))
+    let mut store = DeferredWake { arena, wake: None };
+    let number = wait_set::add(&mut store, id, (watch, holds))
         .unwrap_or_else(|| panic!("the set lost its checked slot"));
+    let wake = store.wake;
     if let Some(pair) = &pair
         && let Some(end) = crate::ipc::endpoint(arena, object)
     {
         end.check_watched(pair);
     }
     drop(pair);
+    if let Some(set) = wake {
+        wait::wake(arena, (set, Event::Set));
+    }
     interrupt_entries::watch(arena, object);
     Some(number)
 }

@@ -112,7 +112,8 @@ impl End {
     }
 
     pub(super) fn wake_all(&mut self) {
-        self.waiters.iter_mut().for_each(WaitList::wake_all);
+        let [a, b, c, d] = &mut self.waiters;
+        WaitList::wake_all_many(&mut [a, b, c, d]);
     }
 
     pub(crate) const fn is_open(&self) -> bool {
@@ -165,6 +166,17 @@ pub(super) struct Pair {
 }
 
 impl Pair {
+    /// Wakes every waiter on `side` and the peer's `Message` list in one deduplicated pass.
+    pub(super) fn wake_closed(&mut self, side: Side) {
+        let (closed, peer) = match side {
+            Side::First => (&mut self.first, &mut self.second),
+            Side::Second => (&mut self.second, &mut self.first),
+        };
+        let [a, b, c, d] = &mut closed.waiters;
+        let peer_msg = waiter_list(&mut peer.waiters, Interest::Message);
+        WaitList::wake_all_many(&mut [a, b, c, d, peer_msg]);
+    }
+
     pub(super) fn allocate(
         arena: &mut ObjectArena,
         rights: [Rights; 2],

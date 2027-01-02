@@ -267,35 +267,54 @@ impl WaitList {
 
     /// Pops and unlinks the front waiter, returning its `(place, tag)`.
     pub(crate) fn pop_front(&mut self) -> Option<(ThreadPlace, ObjectId)> {
-        while let Some(id) = self.head_link() {
-            let (place, thread, _) = self.entry(id);
-            let _ = self.unlink_id(id);
-            if place != ThreadPlace::NONE {
-                return Some((place, thread));
+        while self.head != NONE_LINK {
+            let id = self.head;
+            let cell = link_cell(id);
+            // SAFETY: caller holds this list's owning lock and `id` is `self.head`.
+            let node = unsafe { *cell.get() };
+            debug_assert!(node.linked && node.prev == NONE_LINK);
+            self.head = node.next;
+            if node.next == NONE_LINK {
+                self.tail = NONE_LINK;
+            } else {
+                // SAFETY: `node.next` belongs to this `WaitList` under the same lock.
+                unsafe { (*link_cell(node.next).get()).prev = NONE_LINK };
+            }
+            // SAFETY: `cell` is unlinked under this list's owning lock.
+            unsafe { *cell.get() = WaitLink::EMPTY };
+            if node.place != ThreadPlace::NONE {
+                debug_assert!(self.len > 0);
+                self.len -= 1;
+                return Some((node.place, node.thread));
             }
         }
         None
     }
 
-    /// Pops and unlinks up to `out.len()` waiters from the head, dropping any markers.
-    pub(crate) fn pop_batch(&mut self, out: &mut [ThreadPlace]) -> usize {
-        let mut count = 0;
-        for dst in out.iter_mut() {
-            let Some((place, _)) = self.pop_front() else {
-                break;
-            };
-            *dst = place;
-            count += 1;
-        }
-        count
-    }
-
     /// Drains all waiters and markers in fixed-size batches under the list's owning lock.
     #[inline(never)]
     pub(crate) fn drain_batches(&mut self, mut deliver: impl FnMut(&[ThreadPlace])) {
+        let mut cursor = core::mem::replace(&mut self.head, NONE_LINK);
+        self.tail = NONE_LINK;
+        self.len = 0;
         let mut batch = [ThreadPlace::NONE; 16];
-        while self.head != NONE_LINK {
-            let count = self.pop_batch(&mut batch);
+        while cursor != NONE_LINK {
+            let mut count = 0;
+            while cursor != NONE_LINK
+                && let Some(dst) = batch.get_mut(count)
+            {
+                let cell = link_cell(cursor);
+                // SAFETY: caller holds this list's owning lock and detached the list above.
+                let node = unsafe { *cell.get() };
+                debug_assert!(node.linked);
+                // SAFETY: node is unlinked under the list's owning lock before any wake runs.
+                unsafe { *cell.get() = WaitLink::EMPTY };
+                cursor = node.next;
+                if node.place != ThreadPlace::NONE {
+                    *dst = node.place;
+                    count += 1;
+                }
+            }
             if let Some(slice) = batch.get(..count).filter(|slice| !slice.is_empty()) {
                 deliver(slice);
             }
@@ -306,6 +325,54 @@ impl WaitList {
     #[inline(never)]
     pub(crate) fn wake_all(&mut self) {
         self.drain_batches(super::wake_places);
+    }
+
+    /// Unlinks and wakes every unique waiter across `lists`, waking each user slot at
+    /// most once under the lock that owns all of `lists`.
+    #[inline(never)]
+    pub(crate) fn wake_all_many(lists: &mut [&mut Self]) {
+        const WORDS: usize = super::USER_THREADS / u64::BITS as usize;
+        let mut seen = [0_u64; WORDS];
+        let mut batch = [ThreadPlace::NONE; 16];
+        let mut count = 0;
+
+        for list in lists {
+            let mut cursor = core::mem::replace(&mut list.head, NONE_LINK);
+            list.tail = NONE_LINK;
+            list.len = 0;
+            while cursor != NONE_LINK {
+                let cell = link_cell(cursor);
+                // SAFETY: caller holds the owning lock of every list in `lists`.
+                let node = unsafe { *cell.get() };
+                debug_assert!(node.linked);
+                // SAFETY: node is unlinked under its owning lock before any wake runs.
+                unsafe { *cell.get() = WaitLink::EMPTY };
+                cursor = node.next;
+                if !node.place.is_user() {
+                    continue;
+                }
+                let index = node.place.index();
+                let bit = 1_u64 << (index & 63);
+                if let Some(word) = seen.get_mut(index >> 6) {
+                    if *word & bit != 0 {
+                        continue;
+                    }
+                    *word |= bit;
+                }
+                if let Some(dst) = batch.get_mut(count) {
+                    *dst = node.place;
+                    count += 1;
+                }
+                if count == batch.len() {
+                    super::wake_places(&batch);
+                    count = 0;
+                }
+            }
+        }
+
+        if let Some(slice) = batch.get(..count).filter(|slice| !slice.is_empty()) {
+            super::wake_places(slice);
+        }
     }
 }
 

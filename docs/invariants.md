@@ -1606,8 +1606,10 @@ rules.
     kind of deadline.
 - **S7 — Bounded structures.** User thread slots live in nonmoving heap slabs
   of 16 slots indexed through a fixed directory (one boot slab of 16 slots,
-  growing to two slabs for the current 32 user threads, one per ring-0 stack,
-  each with a 528-byte save area). Each slot carries a `ThreadPlace` (`u64`
+  growing up to 64 slabs for 1,024 user slots, each with a 528-byte save area).
+  Programs remain capped at 32 live threads by the fixed ring-0 kernel stack pool
+  (`StackMask` in `process/usermode.rs` and `process/stack_room.rs`) until dynamic
+  kernel stacks land. Each slot carries a `ThreadPlace` (`u64`
   packing a 16-bit index and a 48-bit generation starting at 1). Slots never
   retire; at 10,000 thread starts per second on one slot, the 48-bit generation
   takes 892 years to exhaust. The kernel thread has a dedicated static slot,
@@ -1617,7 +1619,10 @@ rules.
   threads append to `runnable`, `choose` walks `polled` only when `POLLED_EPOCH`
   (raised with Release after every console input or interrupt source state store
   and loaded with Acquire before the walk) changed or a polled deadline expired,
-  and walks `timed` only when its earliest deadline expired. An expired deadline
+  and walks `timed` only when its earliest deadline expired. Each hold of
+  `promote_ready_waiters` promotes at most 64 waiters; when capped, it leaves
+  the seen epoch and earliest deadline unadvanced so the next switch resumes
+  without a new signal or tick. An expired deadline
   of a waiter that a CPU still leaves asks for no further walk. A ready waiter
   still claimed during a walk is promoted by `switch::finish`; a promoted waiter
   whose condition another consumer cleared returns to its blocked queue with its
@@ -1633,7 +1638,10 @@ rules.
   list's owning lock (never `SCHEDULER`); a thread withdraws every link under
   its owner's lock before reusing it or stopping, destroyed objects drain their
   lists under their own locks before freeing storage, and wakes drain in fixed
-  16-place batches and compare exact `ThreadPlace` generations. Word wakes and
+  16-place batches and compare exact `ThreadPlace` generations (`wake_all_many`
+  deduplicates wakes across multi-list drains with a 128-byte slot bitmap, and
+  disk turn handover batches marked waiters in 16-place groups). `wait_set::add`
+  releases `Pair` before waking `WaitSet::waiters` while holding `OBJECTS`. Word wakes and
   mapping ends walk the FIFO `WaitList` in bounded parts (at most 64 nodes per
   hold) with no slot array on the stack, parking a prepaid marker node
   (`wait_links[0]` for user threads, `KernelSlot::walk_cursor` for the kernel
