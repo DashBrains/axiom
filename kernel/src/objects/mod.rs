@@ -26,7 +26,6 @@ use ::wait_set::Watchers;
 use crate::arch::user::UserEntry;
 use crate::console;
 use crate::filesystem;
-use crate::ipc::calls::CallLink;
 use crate::ipc::{self, DetachedQueue, Endpoint};
 use crate::memory::Pages;
 use crate::process::{self, UserReturn};
@@ -873,8 +872,6 @@ pub(crate) struct Thread {
     /// Threads that wait for its end.
     pub waiters: WaitList,
     pub watchers: Watchers,
-    /// Non-owning global lookup link to the process's call registration.
-    pub reply: Option<CallLink>,
     /// Its wait for a word, from the registration until the thread has seen how
     /// the wait ended. A stopped thread has none.
     pub word: Option<WordWait>,

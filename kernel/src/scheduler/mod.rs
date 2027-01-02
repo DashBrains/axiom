@@ -1265,7 +1265,7 @@ pub(crate) fn slab_alloc_refusals() -> usize {
     SLAB_ALLOC_REFUSALS.load(Ordering::Relaxed)
 }
 
-#[cfg(feature = "test-smp")]
+#[cfg(any(feature = "test-smp", feature = "test-msg-call"))]
 pub(crate) fn is_woken(place: ThreadPlace) -> bool {
     if !place.is_user() {
         return false;
@@ -1489,6 +1489,11 @@ pub(crate) fn is_kernel_thread() -> bool {
 fn with_current<R>(f: impl FnOnce(&mut SlotInner) -> R) -> Option<R> {
     let slot = cpu::this().current_slot()?;
     Some(f(SCHEDULER.lock().slot_inner_mut(slot)))
+}
+
+/// Clears only the sticky wake for a Pair registration.
+pub(crate) fn clear_wake_only() {
+    with_current(|slot| slot.is_woken = false);
 }
 
 pub(crate) fn clear_wake() {

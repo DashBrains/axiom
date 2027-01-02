@@ -2209,9 +2209,9 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   exercises these rules.
   - The pair lock protects each end's ID table and active call state.
     The process owns each member's charged allocation and records the
-    exact handle used to commit the request. `OBJECTS` protects the
-    thread's borrow of the allocation. Cleanup clears both lookup paths
-    before freeing the record and refunding its charge. The hold that
+    exact handle used to commit the request. Pair protects the live ID
+    route and its generational wake target. Cleanup unlinks that route
+    and the peer waiter before freeing the record and refunding its charge. The hold that
     removes the handle marks its calls under the pair lock. A duplicate
     or a new generation in the same slot has
     its own identity. Replies check the call's mark. A reply that already

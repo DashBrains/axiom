@@ -113,12 +113,12 @@ paused entries too.
 The release driver drains a detached ring outside Pair and restores the
 empty backing under Pair if an end survives. Keeping one
 end keeps both rings and the pair control charged to their original job.
-The pair owns a lazy ID table per end and guards access to the active
-call record. The process owns the stable, charged allocation alongside
-the member's reserved reply slots. The thread's global lookup link
-borrows the same record under `OBJECTS`. The call retains the caller's
-end. Cleanup unlinks the ID route and thread link before taking the
-allocation from the process and freeing it outside those locks.
+Pair owns a lazy ID table per end and guards the active call state.
+The process owns the stable, charged allocation and the member's
+reserved reply slots. A live ID lends the record and its generational
+caller place under Pair. The call retains the caller's end. Cleanup
+withdraws the use of the ID under Pair, detaches the owner under
+Process, and frees the record before releasing the logical reference.
 Retiring an end detaches its ID table under Pair and returns the table's
 charge after freeing it.
 
@@ -192,9 +192,14 @@ hold that takes the handle out marks the call. A reply reads that mark and
 never the caller's table, so it needs no process lock after a space lock.
 Revocable handles stay global until their authority can be checked at
 commit. Choose the send path under the pair before reading a reply
-prefix. Delivery takes space before pair. If the reply carries handles,
-retry globally before writing output, filling slots or changing phase.
-Keep deadline, cancellation and marked-thread cleanup rules.
+prefix. A reply with no transfers to a waiting call with no reserved
+slots can publish under Pair and wake the exact caller in that hold.
+Delivery takes Space before Pair and accepts an arrived byte-only
+reply. A local wait unlinks and registers under Pair and drops all
+guards before parking. Clearing its sticky wake preserves PageWait.
+Keep the call start global. A refusal or a page wait continues the
+committed call globally through delivery. Keep deadline, cancellation
+and marked-thread cleanup rules.
 
 A wait rechecks authority and readiness under the same owners that
 register it. Losing the exact handle invalidates its registrations and

@@ -61,7 +61,7 @@ pub(crate) fn before_queue_link(queue: &DetachedQueue, pending: Option<&Detached
 
 pub(crate) fn before_queue_release(queue: &DetachedQueue) {
     if WATCH_QUEUES.load(Ordering::Relaxed) {
-        let (detached_queue_bytes, _) = queue.chain_backing();
+        let (detached_queue_bytes, _, _) = queue.chain_backing();
         assert_recount(PrivateBacking {
             detached_queues: [Some(queue), None],
             ..PrivateBacking::default()

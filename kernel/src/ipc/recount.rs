@@ -53,3 +53,35 @@ fn update_open(change: impl Fn(usize) -> usize) {
         core::hint::spin_loop();
     }
 }
+
+// Transitions already holding OBJECTS must never wait on closed admission.
+static DETACHED: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) struct Detached;
+
+impl Detached {
+    pub(crate) fn new() -> Self {
+        DETACHED.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for Detached {
+    fn drop(&mut self) {
+        DETACHED.fetch_sub(1, Ordering::Release);
+    }
+}
+
+pub(crate) fn with_quiet<R>(
+    visible: usize,
+    mut work: impl FnMut(&mut crate::objects::ObjectArena, &mut crate::objects::ProcessHandles) -> R,
+) -> R {
+    loop {
+        let _admission = Recount::close();
+        if let Some(result) = crate::objects::with_objects(|arena, kernel| {
+            (DETACHED.load(Ordering::Acquire) == visible).then(|| work(arena, kernel))
+        }) {
+            return result;
+        }
+    }
+}

@@ -1,4 +1,4 @@
-//! Endpoint reply IDs and the resources owned by a calling thread.
+//! Endpoint reply IDs and the charged records of active calls.
 
 use abi::channel::{FOREVER, MESSAGE_HANDLES};
 use abi::{AxiomError, Handle, Rights};
@@ -15,8 +15,7 @@ use super::pair::{Control, Pair, Side};
 use super::{LockedEnd, PairOwner, Transfer, count_endpoints, endpoint_mut};
 use crate::objects::jobs::{IpcCharge, IpcRecord};
 use crate::objects::{HandleRef, HandleState, ObjectArena, ProcessLocal};
-use crate::process;
-use crate::scheduler::{self, WaitList, clock};
+use crate::scheduler::{ThreadPlace, WaitList, clock};
 use crate::synchronization::LockGuard;
 
 /// Allocates one value and keeps a thin pointer to it.
@@ -27,10 +26,9 @@ pub(crate) fn allocate_one<T>(value: T) -> Result<Box<[T; 1]>, AxiomError> {
 pub(crate) const MAX_CALLS: usize = 16;
 pub(crate) const FIRST_ID: u16 = 0x8000;
 
-#[derive(Clone, Copy)]
 struct Entry {
     id: u16,
-    thread: Option<ObjectId>,
+    call: Option<CallLink>,
 }
 
 pub(crate) struct Entries {
@@ -43,7 +41,7 @@ impl Entries {
         IpcRecord::allocate(
             Self {
                 next: FIRST_ID,
-                occupied: [None; MAX_CALLS],
+                occupied: [const { None }; MAX_CALLS],
             },
             charge,
         )
@@ -53,7 +51,7 @@ impl Entries {
         self.occupied.iter().all(Option::is_some)
     }
 
-    pub(crate) fn register(&mut self, thread: ObjectId) -> u16 {
+    fn register(&mut self, link: CallLink) -> u16 {
         // A free entry means at most 15 IDs can be skipped.
         let id = loop {
             let id = self.next;
@@ -67,43 +65,49 @@ impl Entries {
         };
         *slot = Some(Entry {
             id,
-            thread: Some(thread),
+            call: Some(link),
         });
         id
     }
 
-    pub(crate) fn thread(&self, id: u16) -> Option<ObjectId> {
+    fn link(&self, id: u16) -> Option<&CallLink> {
         self.occupied
             .iter()
             .flatten()
             .find(|entry| entry.id == id)?
-            .thread
+            .call
+            .as_ref()
     }
 
-    pub(crate) fn remove(&mut self, id: u16) {
+    fn remove(&mut self, id: u16) {
         if let Some(slot) = self
             .occupied
             .iter_mut()
-            .find(|slot| slot.is_some_and(|entry| entry.id == id))
+            .find(|slot| slot.as_ref().is_some_and(|entry| entry.id == id))
         {
             *slot = None;
         }
     }
 
-    fn abandon(&mut self, id: u16, thread: ObjectId) {
+    fn abandon(&mut self, id: u16, link: &CallLink) {
         if let Some(entry) = self
             .occupied
             .iter_mut()
             .flatten()
-            .find(|entry| entry.id == id && entry.thread == Some(thread))
+            .find(|entry| entry.id == id && entry.call.as_ref() == Some(link))
         {
-            entry.thread = None;
+            entry.call = None;
         }
     }
 
     #[cfg(any(feature = "test-msg-call", feature = "test-stop"))]
     pub(crate) fn count(&self) -> usize {
         self.occupied.iter().flatten().count()
+    }
+
+    #[cfg(feature = "test-stop")]
+    pub(crate) fn has_route(&self, id: u16) -> bool {
+        self.link(id).is_some()
     }
 
     #[cfg(feature = "test-msg-call")]
@@ -178,12 +182,12 @@ fn deadline_passed(deadline: u64, now: u64) -> bool {
     deadline != FOREVER && now >= deadline
 }
 
-/// The thread's global lookup link. The process registration owns the record.
+/// A reply ID borrows this address from the process registration.
 #[derive(PartialEq, Eq)]
-pub(crate) struct CallLink(NonNull<Backing>);
+struct CallLink(NonNull<Backing>);
 
 // SAFETY: moving the address grants no access. A live record is borrowed
-// through its owner or through the thread link protected by OBJECTS.
+// through its owner or through the live link protected by Pair.
 unsafe impl Send for CallLink {}
 
 /// Owns the stable allocation and returns its charge after the storage is freed.
@@ -197,14 +201,14 @@ pub(crate) struct Active {
 /// # Safety invariant
 ///
 /// The draft owns the allocation until commit moves its owner into the
-/// caller's Process registration. OBJECTS protects the thread link and Pair
-/// protects the ID route. A bare link grants no access. Only a guard for this
-/// record's Pair opens the cell, and mutable access borrows that guard mutably.
-/// Cleanup clears the route and thread link before taking the owner. The owner
-/// drops after the borrowing guards end and before the retained end is released.
+/// caller's Process registration. Pair protects the live ID route and is the
+/// only guard that opens the cell. A mutable view borrows the guard exclusively.
+/// The owner withdraws the route under Pair before taking the registration.
+/// No borrow remains when cleanup frees the backing and refunds its charge.
 struct Backing {
     control: Control,
     side: Side,
+    place: ThreadPlace,
     call: UnsafeCell<Call>,
 }
 
@@ -213,7 +217,7 @@ impl Active {
 
     pub(crate) fn allocate(
         end: &PairOwner,
-        (handle, call): (Handle, Call),
+        (handle, place, call): (Handle, ThreadPlace, Call),
         charge: IpcCharge,
     ) -> Result<Self, AxiomError> {
         let record = crate::memory::heap::allocate_layout(Layout::new::<Backing>())?.cast();
@@ -222,6 +226,7 @@ impl Active {
             record.write(Backing {
                 control: Arc::clone(&end.control),
                 side: end.side,
+                place,
                 call: UnsafeCell::new(call),
             });
         }
@@ -236,6 +241,10 @@ impl Active {
     fn backing(&self) -> &Backing {
         // SAFETY: borrowing the owner keeps the initialized allocation alive.
         unsafe { self.link.0.as_ref() }
+    }
+
+    pub(crate) fn lock(&self) -> Guard<'_> {
+        self.backing().lock()
     }
 
     #[cfg(feature = "job-recount")]
@@ -288,6 +297,10 @@ pub(crate) struct Guard<'a> {
 }
 
 impl Guard<'_> {
+    pub(crate) fn watched(&self) -> bool {
+        self.pair.end(self.record.side).watched || self.pair.end(self.record.side.other()).watched
+    }
+
     pub(crate) fn peer_open(&self) -> bool {
         self.pair.end(self.record.side.other()).is_open()
     }
@@ -343,70 +356,54 @@ impl Guard<'_> {
 }
 
 pub(crate) fn publish(
-    arena: &mut ObjectArena,
-    (thread, pair): (ObjectId, &mut LockedEnd<'_>),
+    pair: &mut LockedEnd<'_>,
     (active, entries): (&mut Active, Option<IpcRecord<Entries>>),
 ) -> u16 {
     assert!(!active.linked, "call already published");
-    let ids = &mut pair.here_mut().calls;
+    let table = &mut pair.here_mut().calls;
     if let Some(entries) = entries {
-        assert!(ids.is_none(), "endpoint already has call IDs");
-        *ids = Some(entries);
+        assert!(table.is_none(), "endpoint already has call IDs");
+        *table = Some(entries);
     }
-    let Some(ids) = ids else {
-        panic!("validated call IDs disappeared");
-    };
-    let [ids] = ids.as_mut();
-    let id = ids.register(thread);
+    let [ids] = table
+        .as_deref_mut()
+        .unwrap_or_else(|| panic!("call IDs not staged"));
+    let id = ids.register(CallLink(active.link.0));
     active.backing().write_in(pair.side, pair).id = id;
-
-    let Ok(thread) = process::thread_mut(arena, thread) else {
-        panic!("committing call lost its thread");
-    };
-    assert!(thread.reply.is_none(), "thread already owns a reply");
     active.linked = true;
-    thread.reply = Some(CallLink(active.link.0));
     id
 }
 
-fn linked(arena: &ObjectArena, thread: ObjectId) -> Option<&Backing> {
-    let link = process::thread_ref(arena, thread).ok()?.reply.as_ref()?;
-    // SAFETY: the arena hold keeps the published link and its owner alive.
-    Some(unsafe { link.0.as_ref() })
+fn reply_link(pair: &LockedEnd<'_>, id: u16) -> Option<NonNull<Backing>> {
+    let [entries] = pair.peer().calls.as_deref()?;
+    Some(entries.link(id)?.0)
 }
 
-pub(crate) fn reply_in<'a>(
-    arena: &'a ObjectArena,
-    thread: ObjectId,
-    pair: &'a LockedEnd<'_>,
-) -> &'a Call {
-    linked(arena, thread)
-        .unwrap_or_else(|| panic!("reply route lost its call"))
-        .read_in(pair, pair.side.other())
+pub(crate) fn reply_in<'a>(pair: &'a LockedEnd<'_>, id: u16) -> Option<&'a Call> {
+    let link = reply_link(pair, id)?;
+    // SAFETY: the matching Pair keeps the ID route and its backing live.
+    Some(unsafe { link.as_ref() }.read_in(pair, pair.side.other()))
 }
 
-pub(crate) fn reply_mut_in<'a>(
-    arena: &'a ObjectArena,
-    thread: ObjectId,
-    pair: &'a mut LockedEnd<'_>,
-) -> &'a mut Call {
-    linked(arena, thread)
-        .unwrap_or_else(|| panic!("reply route lost its call"))
-        .write_in(pair.side.other(), pair)
+pub(crate) fn reply_mut_in<'a>(pair: &'a mut LockedEnd<'_>, id: u16) -> &'a mut Call {
+    let link = reply_link(pair, id).unwrap_or_else(|| panic!("reply route disappeared"));
+    // SAFETY: the matching Pair keeps the ID route and its backing live.
+    unsafe { link.as_ref() }.write_in(pair.side.other(), pair)
 }
 
-pub(crate) fn receive(
-    arena: &ObjectArena,
-    pair: &mut LockedEnd<'_>,
-    (id, recipient): (u16, Option<(ObjectId, Phase)>),
-) {
-    if let Some((thread, phase)) = recipient {
-        reply_mut_in(arena, thread, pair).phase = phase;
+/// Publishes an arrival or failure before removing the route.
+pub(crate) fn receive(pair: &mut LockedEnd<'_>, id: u16, phase: Phase) -> Option<ThreadPlace> {
+    let place = reply_link(pair, id).map(|link| {
+        // SAFETY: the route and its backing are live under Pair until this removal.
+        unsafe { link.as_ref() }.place
+    });
+    if place.is_some() {
+        reply_mut_in(pair, id).phase = phase;
     }
-    let Some([entries]) = pair.peer_mut().calls.as_deref_mut() else {
-        panic!("classified reply lost its call table");
-    };
-    entries.remove(id);
+    if let Some([entries]) = pair.peer_mut().calls.as_deref_mut() {
+        entries.remove(id);
+    }
+    place
 }
 
 /// Revokes the binding of every call on the removed handle while OBJECTS
@@ -419,68 +416,53 @@ pub(crate) fn revoke(pair: &mut LockedEnd<'_>, (local, handle): (&ProcessLocal, 
     }
 }
 
-pub(crate) fn get(arena: &ObjectArena, thread: ObjectId) -> Guard<'_> {
-    get_if_active(arena, thread).unwrap_or_else(|| panic!("thread lost its committed call"))
+pub(crate) struct DetachedCall {
+    _owner: Active,
+    #[cfg(feature = "job-recount")]
+    _activity: super::recount::Detached,
 }
 
-pub(crate) fn get_if_active(arena: &ObjectArena, thread: ObjectId) -> Option<Guard<'_>> {
-    Some(linked(arena, thread)?.lock())
-}
-
-/// Takes the call from its thread, whether it has a reply or not. A reply that
-/// comes later finds an abandoned entry. The returned owner frees the payload,
-/// and gives the references to release, after the hold of `OBJECTS`. The endpoints in a
-/// reply count as queued until then.
+/// Detaches the owner under Process and Pair, leaving an ID with no live
+/// route when a reply is still due. The caller frees the detached backing.
 pub(crate) fn take(
-    arena: &mut ObjectArena,
     state: &mut HandleState,
-    (thread_id, references): (ObjectId, &mut [Option<HandleRef>; 1 + MESSAGE_HANDLES]),
-) -> Option<Active> {
-    let slot = state.local.reply_cleanup(thread_id);
+    (thread, references): (ObjectId, &mut [Option<HandleRef>; 1 + MESSAGE_HANDLES]),
+) -> Option<DetachedCall> {
+    let slot = state.local.reply_cleanup(thread);
     let active = &slot.as_ref()?.call;
-    let thread = process::thread_mut(arena, thread_id)
-        .unwrap_or_else(|_| panic!("call cleanup lost its thread"));
     {
-        let mut call = active.backing().lock();
+        let mut call = active.lock();
         let side = call.record.side;
         match &call.phase {
             Phase::Waiting => {
                 let id = call.id;
-                if let Some(entries) = &mut call.pair.end_mut(side).calls {
-                    let [entries] = entries.as_mut();
-                    entries.abandon(id, thread_id);
-                    debug_assert_ne!(
-                        entries.thread(id),
-                        Some(thread_id),
-                        "call route still linked"
-                    );
+                if let Some([entries]) = call.pair.end_mut(side).calls.as_deref_mut() {
+                    entries.abandon(id, &active.link);
+                    debug_assert!(entries.link(id).is_none(), "call route still linked");
                 }
             }
             Phase::Arrived(reply) => {
                 let count = count_endpoints(reply.handles());
-                if count != 0 {
-                    super::remove_holds(&mut call.pair.end_mut(side).carries, count);
-                }
+                super::remove_holds(&mut call.pair.end_mut(side).carries, count);
             }
             Phase::Failed | Phase::Delivered => {}
         }
         for (place, reference) in references.iter_mut().zip(call.references()) {
             *place = Some(reference);
         }
-        assert!(
-            thread.reply.take().is_some_and(|link| link == active.link),
-            "lost the call link"
-        );
     }
     let mut cleanup = slot
         .take()
         .unwrap_or_else(|| panic!("call cleanup disappeared"));
     cleanup.call.linked = false;
-
     for token in cleanup.slots.into_iter().flatten() {
         state.handles.cancel_reserved(token);
     }
-    Some(cleanup.call)
+    Some(DetachedCall {
+        _owner: cleanup.call,
+        #[cfg(feature = "job-recount")]
+        _activity: super::recount::Detached::new(),
+    })
 }
 
 /// The endpoints in a reply that is delivered are in the table of the caller now.
@@ -506,23 +488,24 @@ pub(crate) fn replace_test_handle(
     cleanup.call.handle = handle;
 }
 
-pub(crate) fn wake(arena: &ObjectArena, thread: ObjectId) {
-    let Some(thread) = arena
-        .get(thread)
-        .ok()
-        .and_then(|object| object.as_thread().ok())
-    else {
-        panic!("committed reply lost its thread");
-    };
-    scheduler::wake_place(thread.place);
-}
-
 #[cfg(feature = "test-msg-call")]
 static ARRIVAL_TICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(FOREVER);
 
 #[cfg(feature = "test-msg-call")]
 pub(crate) fn next_arrival_at(tick: u64) {
     ARRIVAL_TICK.store(tick, core::sync::atomic::Ordering::Relaxed);
+}
+
+// A local refusal can replay the same test timestamp globally.
+pub(crate) fn peek_arrival_ticks() -> u64 {
+    #[cfg(feature = "test-msg-call")]
+    {
+        let tick = ARRIVAL_TICK.load(core::sync::atomic::Ordering::Relaxed);
+        if tick != FOREVER {
+            return tick;
+        }
+    }
+    clock::ticks()
 }
 
 pub(crate) fn arrival_ticks() -> u64 {

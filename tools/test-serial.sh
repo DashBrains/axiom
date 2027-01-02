@@ -1703,8 +1703,8 @@ check_case() {
         smp-ipc-2)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^smp-ipc: .* ok$' 27
-            expect_lines '^test smp-ipc: 27 checks passed$' 1
+            expect_lines '^smp-ipc: .* ok$' 29
+            expect_lines '^test smp-ipc: 29 checks passed$' 1
             ;;
         smp-stress)
             expect_status "$status_success"
@@ -2174,8 +2174,8 @@ check_case() {
             ;;
         msg-call)
             expect_status "$status_success"
-            expect_lines '^msg-call: .* ok$' 157
-            expect_lines '^test msg-call: 157 checks passed$' 1
+            expect_lines '^msg-call: .* ok$' 161
+            expect_lines '^test msg-call: 161 checks passed$' 1
             expect_lines '^msg-call: quota_three_payer_call_atomic ok$' 1
             expect_lines '^msg-call: quota_late_reply_refunds ok$' 1
             expect_lines 'KERNEL PANIC' 0
