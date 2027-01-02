@@ -43,6 +43,48 @@ attribution, depth-3 lifecycle, and sibling calls. No new dependency is added.
   refund take 161 instructions with the root alone and 2,607 at depth 8.
 - Next: M45 step 11b not started.
 
+## M45 step 11a-1. Kernel job store, ABI records, and per-job IPC counters
+
+Complete. Added `ObjectKind::Job = 20`, `JobLimits` (32 B), and `JobInfo` (72 B)
+with layout tests (`version::CURRENT` stays 1.26). Added `Object::Job` and a
+depth-8 job tree in `objects/jobs.rs` with an inline root fast path, per-job
+`own_bytes`, self-reference lifetime, iterative upward cascade, non-root root-bucket
+transfers, and lock-free `Arc<IpcNode>` per-job IPC chains with iterative drop.
+Extended `job-recount` to verify every job's `own_bytes`, subtree totals,
+`child_jobs`, and IPC usage; added depth-8, depth-3 charge/IPC, outliving-handle,
+and 7-ancestor cascade checks to `jobs-root`. No new dependency is added.
+
+- Changed: `protocols/kernel-abi/src/{lib,job}.rs`, `kernel/job-accounting/src/lib.rs`,
+  `kernel/src/objects/{jobs,mod,handles}.rs`, `kernel/src/process/mod.rs`,
+  `kernel/src/ipc/mod.rs`, `kernel/src/syscall/{ipc,messages,message_call,object_wait,wait_set}.rs`,
+  `kernel/src/tests/{hooks,jobs_root,msg_call,tcp}.rs`, `tools/test-serial.sh`,
+  `docs/adr/{0048-jobs-and-quotas,0067-root-job-accounting}.md`, `docs/{invariants,status}.md`.
+- Verification: with step 11a-2, in one change.
+- Next: M45 step 11a-2 not started.
+
+## M45 step 5c. Queue handoff and reaper disk turns
+
+Complete. A marked driver gives its detached queues to the reaper through
+its thread object. The process waits for that work before teardown.
+The reaper serves deferred closes in FIFO order through one prepaid disk
+waiter. Recount includes detached backing and payload in every state.
+
+Changed `kernel/Cargo.toml`, `kernel/src/arch/x86_64/cpu_start.rs`,
+`kernel/src/objects/{device,fault_port,jobs,mod,reaper}.rs`,
+`kernel/src/ipc/{mod,queue,recount}.rs`, `kernel/src/process/mod.rs`,
+`kernel/src/filesystem/{mod,turn}.rs`, `kernel/src/scheduler/{idle,mod,wait_list}.rs`,
+`kernel/src/tests/{hooks,jobs_root,msg,smp_files,smp_fixture,smp_holds,smp_ipc,smp_ipc/multi}.rs`,
+`tools/test-serial.sh`, `docs/{ARCHITECTURE,invariants,status}.md` and ADRs 0062 and 0070.
+No dependency was added. Per-job payer retirement is outside this step.
+
+Kernel Clippy passed with production and all test features. Debug
+`tools/test-serial.sh stop jobs-root smp-holds smp-ipc smp-files last-close
+delegate-end limits` passed 10 boots on port 50331. The three deliberate
+failures were caught. The deepest stack kept 1,096 bytes free.
+`mem-negative tickets tickets-stop exceptions udev-reset` passed too. With a
+fragmented kernel heap one release step holds `OBJECTS` for at most 68,047
+instructions and the handoff for 68,689, both below the limit of 250,000.
+
 ## M44 object locks, step 6i. Private word waits under Space
 
 Complete. Space owns private compare, registration and wake selection.
@@ -65,25 +107,6 @@ On one release TCG vCPU, the private two-handoff turnaround fell from
 7,039 to 5,255 guest instructions and from 30 to 18 tickets across
 OBJECTS, Process, Space and Scheduler. The shared turnaround measured
 9,233 then 9,227 instructions and 38 tickets in both builds.
-
-## M45 step 11a-1. Kernel job store, ABI records, and per-job IPC counters
-
-Complete. Added `ObjectKind::Job = 20`, `JobLimits` (32 B), and `JobInfo` (72 B)
-with layout tests (`version::CURRENT` stays 1.26). Added `Object::Job` and a
-depth-8 job tree in `objects/jobs.rs` with an inline root fast path, per-job
-`own_bytes`, self-reference lifetime, iterative upward cascade, non-root root-bucket
-transfers, and lock-free `Arc<IpcNode>` per-job IPC chains with iterative drop.
-Extended `job-recount` to verify every job's `own_bytes`, subtree totals,
-`child_jobs`, and IPC usage; added depth-8, depth-3 charge/IPC, outliving-handle,
-and 7-ancestor cascade checks to `jobs-root`. No new dependency is added.
-
-- Changed: `protocols/kernel-abi/src/{lib,job}.rs`, `kernel/job-accounting/src/lib.rs`,
-  `kernel/src/objects/{jobs,mod,handles}.rs`, `kernel/src/process/mod.rs`,
-  `kernel/src/ipc/mod.rs`, `kernel/src/syscall/{ipc,messages,message_call,object_wait,wait_set}.rs`,
-  `kernel/src/tests/{hooks,jobs_root,msg_call,tcp}.rs`, `tools/test-serial.sh`,
-  `docs/adr/{0048-jobs-and-quotas,0067-root-job-accounting}.md`, `docs/{invariants,status}.md`.
-- Verification: with step 11a-2, in one change.
-- Next: M45 step 11a-2 not started.
 
 ## M45 step 10b, piece 4. 1,024 user threads, O(1) call cleanup, and IPC counters
 
