@@ -2,7 +2,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use crate::scheduler::{self, ThreadSet};
+use crate::scheduler;
 
 const GETUID: u64 = 102;
 const EXIT_GROUP: u64 = 231;
@@ -110,10 +110,6 @@ pub(crate) fn switched(from: usize, to: usize) {
 
 pub(crate) fn root(root: u64) {
     note(Kind::Root, scheduler::current_slot(), root);
-}
-
-pub(crate) fn wakes(threads: ThreadSet) {
-    wakes_count(threads.len() as usize);
 }
 
 pub(crate) fn wakes_count(count: usize) {

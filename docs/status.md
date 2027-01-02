@@ -18,9 +18,9 @@ generational `LiveThreads` (`<= 16` places) from `ProcessLocal::threads`,
 `scheduler::set_ports` and `process::handles_changed` act on `ThreadPlace`
 slices, `idle::Wake::for_threads` becomes `Wake::for_place`, single-thread
 test wakes use `scheduler::wake_slot`, and `KERNEL_STACKS_USED` / `TakenStacks`
-use a private 32-bit `StackMask` in `process/usermode.rs`. `ThreadSet` and
-`scheduler::wake(ThreadSet)` now serve channel waiters alone. No new dependency
-is added.
+use a private 32-bit `StackMask` in `process/usermode.rs`. Channel waiters
+already use `WaitList` (object locks, step 6b), so `ThreadSet` and
+`scheduler::wake(ThreadSet)` are gone. No new dependency is added.
 
 - `kernel/src/filesystem/turn.rs`, `kernel/src/objects/mod.rs`,
   `kernel/src/syscall/fs.rs`, and `kernel/src/devices/block.rs` migrate file
@@ -29,8 +29,7 @@ is added.
   kernel-thread link and `const ALLOW_KERNEL` helpers (`push_back_once`,
   `remove_single`, `pop_front`) keeping user `WaitList` paths branch-free,
   switch `set_ports` and `CleanupTurn` to `ThreadPlace`, replace
-  `Wake::for_threads` with `Wake::for_place`, and trim unused `ThreadSet`
-  methods.
+  `Wake::for_threads` with `Wake::for_place`, and remove `thread_set.rs`.
 - `kernel/src/objects/{handles,ports}.rs` and
   `kernel/src/process/{mod,usermode}.rs` remove `ProcessLocal::live`, add
   `LiveThreads` and `StackMask`, and move `handles_changed` (`#[inline(never)]`)
@@ -41,7 +40,7 @@ is added.
   handover skipping an already-marked waiter (`smp-files` 30 to 32 checks,
   `smp-files-2` 3 to 5 checks).
 - `docs/invariants.md` (A6, S7, V5) records the intrusive turn queues,
-  `LiveThreads`, `StackMask`, and channel-only `ThreadSet`.
+  `LiveThreads`, and `StackMask`.
 
 Verification (`AXIOM_NET_PORT=50471 CARGO_INCREMENTAL=0`, debug without
 `CARGO_PROFILE_DEV_DEBUG`): `tools/ci.sh checks` passed (boot archive SHA-256
@@ -62,8 +61,7 @@ skip in `Waiters::hand_over` failed `smp-files` deterministically at
 
 Known limitations: the scheduler slot cap stays at 32 and word wakes and
 mapping ends still run in a single hold (bounded-part word wakes and `end_in`
-follow in part 2c-1b; raising the slot cap to 1,024 follows in part 2c-2 after
-channel waiters leave `ThreadSet`).
+follow in part 2c-1b; raising the slot cap to 1,024 follows in part 2c-2).
 
 Next milestone: M45 step 10a, part 2c-1b (bounded-part word wakes and mapping
 ends), not started.

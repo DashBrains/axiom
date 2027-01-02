@@ -34,7 +34,6 @@ pub(crate) use identity::{Anchors, CallerIdentity, RunningClaim, running as runn
 mod idle;
 mod switch;
 pub(crate) mod task;
-mod thread_set;
 mod wait_list;
 
 use self::identity::Published;
@@ -52,7 +51,6 @@ pub(crate) use idle::run_ready;
 pub(crate) use idle::secondary_wait;
 pub(crate) use idle::{kernel_wait, wake_one_cpu, work_for_kernel_thread};
 pub(crate) use idle::{kernel_wait_for_disk, work_while_waiting};
-pub(crate) use thread_set::ThreadSet;
 pub(crate) use wait_list::{WaitLink, WaitList};
 
 pub(crate) const SLAB_THREADS: usize = 16;
@@ -717,22 +715,18 @@ impl Scheduler {
             || HAS_STOPPED.load(Ordering::Relaxed)
     }
 
-    fn wake_index(&mut self, index: usize, expected_gen: Option<u64>) -> bool {
-        let Some(inner) = self.inner_mut(index) else {
+    /// Whether `place` still named the thread in its slot.
+    fn wake_exact(&mut self, place: ThreadPlace) -> bool {
+        let index = place.index();
+        let Some(inner) = self.inner_for_place_mut(place) else {
             return false;
         };
-        if let Some(generation) = expected_gen
-            && inner.generation != generation
-        {
-            return false;
-        }
         inner.is_woken = true;
         let promote = matches!(inner.state, ThreadState::Blocked(_))
             && inner.can_run()
             && self.claims.holder_at_index(index).is_none();
         if promote {
-            let node = u16::try_from(index).unwrap_or_else(|_| panic!("user slot fits u16"));
-            self.push_back(QueueKind::Runnable, node);
+            self.push_back(QueueKind::Runnable, Self::node_of(place));
         }
         true
     }
@@ -1508,38 +1502,6 @@ pub(crate) fn expect_page(space: ObjectId, deadline: u64) {
     with_current(|slot| slot.page_wait = PageWait::Until { space, deadline });
 }
 
-/// Wakes `threads`: something changed that they wait for.
-pub(crate) fn wake(threads: ThreadSet) {
-    if threads.is_empty() {
-        return;
-    }
-
-    #[cfg(feature = "linux-cost-hooks")]
-    crate::tests::linux_cost::wakes(threads);
-
-    let mut scheduler = SCHEDULER.lock();
-    let mut any = 0usize;
-    #[cfg(feature = "smp-user-hooks")]
-    let mut placed = 0u64;
-    for index in threads.slots() {
-        scheduler.wake_index(index, None);
-        #[cfg(feature = "smp-user-hooks")]
-        if let Some(cpu) = scheduler.inner(index).and_then(|inner| inner.placement) {
-            placed |= 1 << cpu.get();
-            continue;
-        }
-        any += 1;
-    }
-    let wake = idle::Wake::from_counts(
-        any,
-        #[cfg(feature = "smp-user-hooks")]
-        placed,
-    );
-    drop(scheduler);
-
-    wake.send();
-}
-
 fn wake_places_with(places: &[ThreadPlace], mut before_wake: impl FnMut(&mut SlotInner)) -> usize {
     if places.is_empty() {
         return 0;
@@ -1556,7 +1518,7 @@ fn wake_places_with(places: &[ThreadPlace], mut before_wake: impl FnMut(&mut Slo
         if let Some(entry) = scheduler.inner_for_place_mut(place) {
             before_wake(entry);
         }
-        if scheduler.wake_index(place.index(), Some(place.generation())) {
+        if scheduler.wake_exact(place) {
             woken += 1;
             #[cfg(feature = "smp-user-hooks")]
             if let Some(cpu) = scheduler

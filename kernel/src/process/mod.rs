@@ -1061,8 +1061,9 @@ fn allocate_thread(
             fault: None,
             stack_charge: None,
             slot_charge: None,
-            first_entry: None,
+            #[cfg(feature = "qemu-test")]
             slot: place.index(),
+            first_entry: None,
             place,
             stack_slot,
             state: ThreadLife::Created,

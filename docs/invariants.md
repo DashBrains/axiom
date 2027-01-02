@@ -1625,7 +1625,7 @@ rules.
   has an idle stack and a current place distinct from all threads and from the
   disk turn's no-owner value, saving its idle stack pointer in its CPU block.
   `WaitList` holds the waiters of address-space pages and words, memory-object
-  words, processes, threads, fault ports, devices, interrupts, wait sets, open
+  words, processes, threads, fault ports, devices, interrupts, channels, wait sets, open
   files, and the shared disk turn through prepaid per-slot `WaitLink` nodes
   (plus one kernel-thread link for the disk turn) guarded strictly by each
   list's owning lock (never `SCHEDULER`); a thread withdraws every link under
@@ -1634,10 +1634,8 @@ rules.
   16-place batches and compare exact `ThreadPlace` generations. Word wakes and
   mapping ends walk the FIFO `WaitList` once with no slot array on the stack.
   Live threads of a process are derived as generational `ThreadPlace` values
-  from `ProcessLocal::threads` (at most 16 members), kernel stack allocation
-  uses its own 32-bit `StackMask` in `process/usermode.rs`, and `ThreadSet`
-  (`u32`) plus `scheduler::wake(ThreadSet)` serve channel waiters alone until
-  their migration lands.
+  from `ProcessLocal::threads` (at most 16 members), and kernel stack
+  allocation uses its own 32-bit `StackMask` in `process/usermode.rs`.
   Up to 32 processes can be created, running, or ending. `process_create` and
   `spawn` charge the same count in the hold that publishes a process. Settlement
   returns the place even if a handle keeps the exit record. Freeing a root before

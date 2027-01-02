@@ -450,7 +450,7 @@ whose signal another thread took goes back to its queue with its deadline. A cha
 grants reaches only the live threads of that driver, because no other slot carries them.
 
 **Intrusive waiter lists.** Address-space page and word waits, memory-object word waits, processes,
-threads, fault ports, devices, interrupts, and wait sets hold their waiters in a FIFO `WaitList`
+threads, fault ports, devices, interrupts, channels, and wait sets hold their waiters in a FIFO `WaitList`
 backed by `MAX_WAIT` prepaid `WaitLink` nodes inside each `ThreadSlot`. Each link is guarded
 strictly by the lock owning the list it is in (never `SCHEDULER`). A thread assigns each
 registration a distinct link slot and withdraws it under the owner's lock before reusing the slot or
@@ -458,7 +458,6 @@ stopping; destroyed objects drain their lists under their own lock before freein
 and word wakes unlink and wake in fixed 16-place batches (128 bytes on the stack in uninlined frames)
 and compare exact `ThreadPlace` generations. Shared word wakes walk the memory object's FIFO list
 under `OBJECTS`, taking each matched waiter's `Space` lock one at a time to unlink its space link.
-Channel waiters remain on `ThreadSet` until their slice lands.
 
 | Topic | Rule |
 | --- | --- |

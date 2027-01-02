@@ -856,7 +856,8 @@ pub(crate) struct Thread {
     /// Where the first thread of a process enters its program. `None` for every
     /// other one, which gets its entry from `thread_start`.
     pub first_entry: Option<UserEntry>,
-    /// Its index in the scheduler (matches `place.index()` while live).
+    /// The index of its place. Tests read it after the thread has stopped.
+    #[cfg(feature = "qemu-test")]
     pub slot: usize,
     /// Its generational place in the scheduler, until it stops.
     pub place: ThreadPlace,
