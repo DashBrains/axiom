@@ -142,6 +142,7 @@ pub(crate) struct SpaceState {
     /// Threads that wait for a word, whoever can wake them. They are apart from
     /// the others, so a change elsewhere does not wake them.
     word_waiters: WaitList,
+    private_words: word::PrivateWords,
 }
 
 impl SpaceState {
@@ -204,10 +205,14 @@ impl SpaceState {
         &mut self.word_waiters
     }
 
+    pub(crate) const fn private_words(&mut self) -> &mut word::PrivateWords {
+        &mut self.private_words
+    }
+
     /// How many threads are registered here.
     #[cfg(any(feature = "test-user-copy", feature = "thread-hooks"))]
     pub(crate) const fn waiting(&self) -> u32 {
-        self.waiters.len() + self.word_waiters.len()
+        self.waiters.len() + self.word_waiters.len() + self.private_words.len()
     }
 
     /// Wakes every thread that waits for a page or a change in this address
@@ -216,7 +221,8 @@ impl SpaceState {
         self.waiters.wake_all();
     }
 
-    /// Wakes every thread waiting on this address space's page or word lists.
+    /// Wakes page and shared word waiters. Private waiters remove their
+    /// registration when process end marks their thread.
     pub(crate) fn wake_all_waiters(&mut self) {
         WaitList::wake_all_many(&mut [&mut self.waiters, &mut self.word_waiters]);
     }
@@ -242,6 +248,7 @@ impl SpaceState {
             ended: true,
             waiters: WaitList::EMPTY,
             word_waiters: WaitList::EMPTY,
+            private_words: word::PrivateWords::EMPTY,
         }
     }
 
@@ -393,6 +400,7 @@ impl Unpublished {
                         ended: false,
                         waiters: WaitList::EMPTY,
                         word_waiters: WaitList::EMPTY,
+                        private_words: word::PrivateWords::EMPTY,
                     },
                 ),
                 control::ControlAllocator,
@@ -1099,6 +1107,7 @@ impl Change {
         ))]
         crate::tests::hooks::pause_mapping(crate::tests::hooks::MappingPause::BeforeFinish);
         let mut end_walk = self.takes_reading().then_some(word::Walk::EMPTY);
+        let mut private_end = end_walk;
         loop {
             let done = with_objects(|arena, _| {
                 let Object::AddressSpace(owner) = arena.get(self.space).map_err(arena_error)?
@@ -1107,7 +1116,21 @@ impl Change {
                 };
                 let control = owner.control();
                 let mut space = control.lock();
-                space.check_live()?;
+                if let Err(error) = space.check_live() {
+                    if let Some(walk) = &private_end {
+                        space.private_words.cancel(walk, self.space);
+                    }
+                    return Err(error);
+                }
+                if let Some(walk) = &mut private_end {
+                    let worked = space.private_words.has_links();
+                    if !worked || !space.private_words.end_step(walk, (self.space, self.span)) {
+                        private_end = None;
+                    }
+                    if worked {
+                        return Ok(false);
+                    }
+                }
                 if let Some(walk) = &mut end_walk
                     && !word::end_in_step(
                         arena,
