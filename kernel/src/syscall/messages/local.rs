@@ -74,7 +74,7 @@ pub(super) fn send((caller, handle): (ObjectId, Handle), bytes: (u64, u64), coun
     };
     #[cfg(feature = "test-smp-ipc")]
     counts::record(&counts::SENDS, result);
-    result.is_ok()
+    finish(result)
 }
 
 pub(super) fn receive(caller: ObjectId, handle: Handle, args: [u64; 5]) -> bool {
@@ -83,6 +83,16 @@ pub(super) fn receive(caller: ObjectId, handle: Handle, args: [u64; 5]) -> bool 
     });
     #[cfg(feature = "test-smp-ipc")]
     counts::record(&counts::RECEIVES, result);
+    finish(result)
+}
+
+/// Whether the round committed. Every guard is gone here, so the test hooks can
+/// count it like a global round.
+fn finish(result: Result<(), Fallback>) -> bool {
+    #[cfg(feature = "user-page-hooks")]
+    if result.is_ok() {
+        crate::tests::hooks::after_round();
+    }
     result.is_ok()
 }
 
