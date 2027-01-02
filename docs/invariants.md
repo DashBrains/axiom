@@ -116,10 +116,10 @@ cited below.
   gives the cap and reserve. Entry 510 also holds the ring-0 stack region: seven
   permanent 4-page secondary idle stacks with guard pages, followed by 1,024
   virtual user-thread stack slots (capped at 32 live user threads for now).
-  User-thread stacks are mapped on demand (4 pages plus guard), kept warm in an
-  8-stack cache, and reclaimed in batches of 8 with `confirm_all` (with lock-free
-  drain on low memory). `usermode::init` maps the idle stacks, prepares the
-  initial leaf table, and warms one cached stack before the kernel half freezes.
+  User-thread stacks are mapped on demand (4 pages plus guard). Up to 15
+  free stacks stay mapped. The 16th starts a batch that gives 8 back with one
+  `confirm_all`. Low memory gives all of them back, with no lock held. `usermode::init` maps the idle stacks, prepares the
+  initial leaf table, and maps one spare stack before the kernel half freezes.
   Since M13, entry
   510 also holds the MMIO window (2 GiB in, 64 MiB; D1) and the DMA window
   (3 GiB in, 1 MiB; D2). Both only grow, and are never unmapped.

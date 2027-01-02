@@ -318,7 +318,7 @@ fn checks() {
 fn copy_during_range_changes(c: &mut Checks) {
     arch::testing::enable_test_scheduling();
     // Spare stacks count for the kernel and would differ with the threads before.
-    process::usermode::drain_stack_cache();
+    process::usermode::drain_spare_stacks();
     let baseline = assert_recount(PrivateBacking::default());
 
     for (unmap, name) in [
@@ -359,7 +359,7 @@ fn copy_during_range_changes(c: &mut Checks) {
         assert_recount(PrivateBacking::default());
         drop(observer);
         drop(sender);
-        process::usermode::drain_stack_cache();
+        process::usermode::drain_spare_stacks();
         assert_eq!(assert_recount(PrivateBacking::default()), baseline);
         c.check(name)
             .equals(result, Err(AxiomError::InvalidArgument));
@@ -509,7 +509,7 @@ fn concurrent_copy_and_change(c: &mut Checks, baseline: job_accounting::Totals) 
         assert_recount(PrivateBacking::default());
         drop(observer);
         drop(sender);
-        process::usermode::drain_stack_cache();
+        process::usermode::drain_spare_stacks();
         assert_eq!(assert_recount(PrivateBacking::default()), baseline);
         let ok = (
             before_ok >= BEFORE,

@@ -94,7 +94,7 @@ pub(super) fn create(caller: ObjectId, [target, flags, name]: [u64; 3]) -> Resul
             Err(CallError::Failed(AxiomError::OutOfMemory))
                 if !drained
                     && process::usermode::has_reclaimable_stacks()
-                    && process::usermode::drain_stack_cache() != 0 =>
+                    && process::usermode::drain_spare_stacks() != 0 =>
             {
                 drained = true;
             }

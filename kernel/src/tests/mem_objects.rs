@@ -41,7 +41,7 @@ const MANY: u64 = 1100;
 pub(super) fn run() {
     let baseline = counts();
     // Spare stacks count for the kernel and would differ with the threads before.
-    process::usermode::drain_stack_cache();
+    process::usermode::drain_spare_stacks();
     let ledger = assert_recount(PrivateBacking::default());
     let mut c = Checks::new("mem-objects");
     let (mut p, _) = Client::new(&[]);
@@ -70,7 +70,7 @@ pub(super) fn run() {
 
     stale_translations(&mut c);
     ended_in_a_call(&mut c);
-    process::usermode::drain_stack_cache();
+    process::usermode::drain_spare_stacks();
     assert_eq!(assert_recount(PrivateBacking::default()), ledger);
     c.check("every count is back at its baseline")
         .equals(&counts(), &baseline);

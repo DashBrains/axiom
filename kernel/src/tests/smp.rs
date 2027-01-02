@@ -509,7 +509,7 @@ fn thread_stack_reclaim_after_claim(checks: &mut Checks) {
     }
     assert_eq!(STACK_CONFIRMS.load(Ordering::Acquire), 0);
 
-    let burst: alloc::vec::Vec<Held> = (0..12)
+    let burst: alloc::vec::Vec<Held> = (0..20)
         .map(|i| Held::start((i < 3).then(|| cpu(1 + i)), i as u64, Run::Spin))
         .collect();
     for item in burst.iter().take(3) {
@@ -526,14 +526,15 @@ fn thread_stack_reclaim_after_claim(checks: &mut Checks) {
         assert_eq!(item.context.wait(), Ok(UserReturn::Exited(0)));
     }
     drop(burst);
-    while usermode::has_pending_reclaim() {
+    while usermode::reclaim_ready() {
         objects::reaper::run();
     }
     assert!(STACK_CONFIRMS.load(Ordering::Acquire) >= 1);
     assert_eq!(STACK_HOLD_REMAINING.load(Ordering::Acquire), 0);
-    assert_eq!(usermode::cached_stack_count(), usermode::CACHE_LIMIT);
-    assert_eq!(usermode::drain_stack_cache(), usermode::CACHE_LIMIT);
-    assert_eq!(usermode::cached_stack_count(), 0);
+    let spare = usermode::spare_stack_count();
+    assert!(spare >= usermode::SPARE_STACKS);
+    assert_eq!(usermode::drain_spare_stacks(), spare);
+    assert_eq!(usermode::spare_stack_count(), 0);
     WATCH_STACK_CONFIRM.store(false, Ordering::Release);
     checks.pass("thread_stack_reclaim_after_claim");
 }

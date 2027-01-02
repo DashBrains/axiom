@@ -91,7 +91,7 @@ static COMMANDS: [Command<Kernel>; 10] = [
 fn mem(inv: &mut Invocation<'_, Kernel>) {
     match memory::stats() {
         Ok(stats) => {
-            let spare = process::usermode::cached_stack_count() as u64
+            let spare = process::usermode::spare_stack_count() as u64
                 * process::usermode::KERNEL_STACK_PAGES;
             inv.print(format_args!(
                 "memory: {stats}, {spare} spare stack frames\n"

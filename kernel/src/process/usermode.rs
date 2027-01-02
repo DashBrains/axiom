@@ -63,9 +63,10 @@ const SLOT_WORDS: usize = USER_STACK_SLOTS / u64::BITS as usize;
 const _: () = assert!(USER_STACK_SLOTS.is_multiple_of(u64::BITS as usize));
 /// Program-visible user thread stack cap until piece 4 widens IPC counters.
 pub(crate) const KERNEL_STACK_SLOTS: usize = 32;
-/// Mapped user stacks kept warm for fast create/exit reuse without shootdowns.
-pub(crate) const CACHE_LIMIT: usize = 8;
-/// Reclaimed stacks unmapped together per all-CPU TLB confirmation.
+/// Spare stacks that stay mapped for the next threads after a reclaim.
+pub(crate) const SPARE_STACKS: usize = 8;
+/// Stacks unmapped together for one confirmation of all CPUs. The reaper starts
+/// when this many lie above `SPARE_STACKS`, so single exits never interrupt a CPU.
 pub(crate) const RECLAIM_BATCH: usize = 8;
 
 /// Policy for low-memory cache drain during stack allocation.
@@ -77,8 +78,8 @@ pub(crate) enum AllocateMode {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReclaimMode {
-    PendingBatch,
-    DrainCache,
+    Batch,
+    Drain,
 }
 
 /// Outcome of acquiring a user kernel stack slot.
@@ -92,10 +93,8 @@ struct StackPool {
     in_use: usize,
     taken: usize,
     slot_busy: [u64; SLOT_WORDS],
-    cached: [u16; CACHE_LIMIT],
-    cached_len: usize,
-    pending: [u16; USER_STACK_SLOTS],
-    pending_len: usize,
+    spare: [u16; USER_STACK_SLOTS],
+    spare_len: usize,
 }
 
 impl StackPool {
@@ -103,10 +102,8 @@ impl StackPool {
         in_use: 0,
         taken: 0,
         slot_busy: [0; SLOT_WORDS],
-        cached: [0; CACHE_LIMIT],
-        cached_len: 0,
-        pending: [0; USER_STACK_SLOTS],
-        pending_len: 0,
+        spare: [0; USER_STACK_SLOTS],
+        spare_len: 0,
     };
 
     fn reserve_virtual_slot(&mut self) -> Option<usize> {
@@ -129,37 +126,32 @@ impl StackPool {
         }
     }
 
-    fn pop_cached(&mut self) -> Option<usize> {
-        let len = self.cached_len.checked_sub(1)?;
-        self.cached_len = len;
-        CACHED_COUNT.store(len, Ordering::Release);
-        self.cached.get(len).copied().map(usize::from)
+    fn pop_spare(&mut self) -> Option<usize> {
+        let len = self.spare_len.checked_sub(1)?;
+        self.spare_len = len;
+        SPARE_COUNT.store(len, Ordering::Release);
+        self.spare.get(len).copied().map(usize::from)
     }
 
     fn pop_reclaim(&mut self, out: &mut [usize; RECLAIM_BATCH], mode: ReclaimMode) -> usize {
-        let mut count = 0;
-        for dst in out.iter_mut() {
-            let popped = if let Some(len) = self.pending_len.checked_sub(1) {
-                self.pending_len = len;
-                self.pending.get(len).copied().map(usize::from)
-            } else if mode == ReclaimMode::DrainCache {
-                self.pop_cached()
-            } else {
-                None
-            };
-            let Some(slot) = popped else { break };
+        let keep = match mode {
+            ReclaimMode::Batch => SPARE_STACKS,
+            ReclaimMode::Drain => 0,
+        };
+        let count = self.spare_len.saturating_sub(keep).min(RECLAIM_BATCH);
+        for (dst, slot) in out
+            .iter_mut()
+            .zip(core::iter::from_fn(|| self.pop_spare()).take(count))
+        {
             *dst = slot;
-            count += 1;
         }
-        PENDING_RECLAIM.store(self.pending_len, Ordering::Release);
         count
     }
 }
 
-/// Kernel stack slot allocator, mapped cache, and pending-reclaim list.
+/// Kernel stack slot allocator and the list of spare mapped stacks.
 static KERNEL_STACKS: Lock<StackPool> = Lock::new(LockName::KernelStacks, StackPool::EMPTY);
-static CACHED_COUNT: AtomicUsize = AtomicUsize::new(0);
-static PENDING_RECLAIM: AtomicUsize = AtomicUsize::new(0);
+static SPARE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Prepares user execution: checks the user window (U1), maps permanent idle
 /// stacks, prepares the initial stack leaf table, and warms one cached stack.
@@ -185,9 +177,9 @@ pub(crate) fn init() -> Result<(), AxiomError> {
     memory::map_kernel_stack(kernel_stack_region_base(slot), KERNEL_STACK_PAGES)?;
     objects::with_objects(|arena, _| arena.install_boot_stack_cache());
     let mut pool = KERNEL_STACKS.lock();
-    pool.cached[0] = u16::try_from(slot).unwrap_or_else(|_| panic!("stack slot fits u16"));
-    pool.cached_len = 1;
-    CACHED_COUNT.store(1, Ordering::Release);
+    pool.spare[0] = u16::try_from(slot).unwrap_or_else(|_| panic!("stack slot fits u16"));
+    pool.spare_len = 1;
+    SPARE_COUNT.store(1, Ordering::Release);
     Ok(())
 }
 
@@ -225,7 +217,7 @@ pub(crate) fn idle_stack_top(cpu: CpuIndex) -> u64 {
         + (KERNEL_STACK_PAGES + 1) * user::PAGE_SIZE
 }
 
-/// Acquires a user kernel stack slot, reusing the mapped cache or mapping four
+/// Acquires a user kernel stack slot, reusing a spare one or mapping four
 /// frames on demand. `DrainOnOom` requires no locks held and interrupts on.
 pub(crate) fn allocate_kernel_stack(mode: AllocateMode) -> Result<AllocatedStack, AxiomError> {
     let slot = {
@@ -242,7 +234,7 @@ pub(crate) fn allocate_kernel_stack(mode: AllocateMode) -> Result<AllocatedStack
             #[cfg(not(feature = "test-smp-ipc"))]
             return Err(AxiomError::OutOfMemory);
         }
-        if let Some(slot) = pool.pop_cached() {
+        if let Some(slot) = pool.pop_spare() {
             pool.in_use += 1;
             return Ok(AllocatedStack {
                 slot,
@@ -260,7 +252,7 @@ pub(crate) fn allocate_kernel_stack(mode: AllocateMode) -> Result<AllocatedStack
     let mapped = match memory::map_kernel_stack(base, KERNEL_STACK_PAGES) {
         Ok(_) => Ok(()),
         Err(memory::MemoryError::OutOfFrames)
-            if mode == AllocateMode::DrainOnOom && drain_stack_cache() != 0 =>
+            if mode == AllocateMode::DrainOnOom && drain_spare_stacks() != 0 =>
         {
             memory::map_kernel_stack(base, KERNEL_STACK_PAGES).map(|_| ())
         }
@@ -278,7 +270,7 @@ pub(crate) fn allocate_kernel_stack(mode: AllocateMode) -> Result<AllocatedStack
     })
 }
 
-/// Returns a user kernel stack slot to the cache or pending-reclaim queue.
+/// Returns a user kernel stack slot to the spare stacks.
 /// Caller must already have transferred the stack charge into `stack_cache`.
 pub(crate) fn release_kernel_stack(slot: usize) {
     #[cfg(feature = "test-smp-ipc")]
@@ -294,48 +286,37 @@ pub(crate) fn release_kernel_stack(slot: usize) {
         let pool = &mut *guard;
         pool.in_use -= 1;
         let encoded = u16::try_from(slot).unwrap_or_else(|_| panic!("stack slot fits u16"));
-        if let Some(dst) = pool.cached.get_mut(pool.cached_len) {
-            *dst = encoded;
-            pool.cached_len += 1;
-            CACHED_COUNT.store(pool.cached_len, Ordering::Release);
-            false
-        } else {
-            let dst = pool
-                .pending
-                .get_mut(pool.pending_len)
-                .unwrap_or_else(|| panic!("pending stack list full"));
-            *dst = encoded;
-            pool.pending_len += 1;
-            PENDING_RECLAIM.store(pool.pending_len, Ordering::Release);
-            true
-        }
+        let dst = pool
+            .spare
+            .get_mut(pool.spare_len)
+            .unwrap_or_else(|| panic!("spare stack list full"));
+        *dst = encoded;
+        pool.spare_len += 1;
+        SPARE_COUNT.store(pool.spare_len, Ordering::Release);
+        reclaim_ready()
     };
     if wake_reaper {
         crate::scheduler::work_for_kernel_thread();
     }
 }
 
-pub(crate) fn has_pending_reclaim() -> bool {
-    PENDING_RECLAIM.load(Ordering::Acquire) != 0
-}
-
-pub(crate) fn pending_reclaim_ready() -> bool {
-    PENDING_RECLAIM.load(Ordering::Acquire) >= RECLAIM_BATCH
+pub(crate) fn reclaim_ready() -> bool {
+    spare_stack_count() >= SPARE_STACKS + RECLAIM_BATCH
 }
 
 pub(crate) fn has_reclaimable_stacks() -> bool {
     let pool = KERNEL_STACKS.lock();
-    pool.in_use + pool.taken < KERNEL_STACK_SLOTS && (pool.cached_len != 0 || pool.pending_len != 0)
+    pool.in_use + pool.taken < KERNEL_STACK_SLOTS && pool.spare_len != 0
 }
 
-/// Reclaims one batch of pending kernel stacks (`<= RECLAIM_BATCH`).
-pub(crate) fn reclaim_pending_stacks() -> usize {
-    reclaim_stacks(ReclaimMode::PendingBatch)
+/// Gives back one batch of the spare stacks above `SPARE_STACKS`.
+pub(crate) fn reclaim_stack_batch() -> usize {
+    reclaim_stacks(ReclaimMode::Batch)
 }
 
-/// Drains all pending and cached kernel stacks back to the frame allocator.
-pub(crate) fn drain_stack_cache() -> usize {
-    reclaim_stacks(ReclaimMode::DrainCache)
+/// Gives all spare stacks back to the frame allocator.
+pub(crate) fn drain_spare_stacks() -> usize {
+    reclaim_stacks(ReclaimMode::Drain)
 }
 
 fn reclaim_stacks(mode: ReclaimMode) -> usize {
@@ -378,7 +359,7 @@ fn reclaim_stacks(mode: ReclaimMode) -> usize {
             arena.give_back_stack_cache(count * KERNEL_STACK_BYTES);
         });
         total += count;
-        if mode == ReclaimMode::PendingBatch {
+        if mode == ReclaimMode::Batch {
             break;
         }
     }
@@ -386,14 +367,8 @@ fn reclaim_stacks(mode: ReclaimMode) -> usize {
 }
 
 /// Free stacks that stay mapped for the next thread.
-pub(crate) fn cached_stack_count() -> usize {
-    CACHED_COUNT.load(Ordering::Acquire)
-}
-
-#[cfg(any(feature = "qemu-test", feature = "job-recount"))]
-pub(crate) fn retained_stack_count() -> usize {
-    let pool = KERNEL_STACKS.lock();
-    pool.cached_len + pool.pending_len
+pub(crate) fn spare_stack_count() -> usize {
+    SPARE_COUNT.load(Ordering::Acquire)
 }
 
 /// User kernel stack slots in use (including test-reserved slots).

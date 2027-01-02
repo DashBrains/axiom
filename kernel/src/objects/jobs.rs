@@ -449,7 +449,7 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
             Usage::memory(scheduler_vacant),
             "the scheduler bucket differs from installed, unowned slots",
         );
-        let retained_stacks = usermode::retained_stack_count();
+        let retained_stacks = usermode::spare_stack_count();
         let stack_cache = retained_stacks * usermode::KERNEL_STACK_BYTES;
         assert_eq!(
             arena

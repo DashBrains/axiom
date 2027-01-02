@@ -1472,7 +1472,7 @@ fn root_and_range_cross_old_limit(checks: &mut Checks, baseline: Totals) -> Tota
 fn scheduler_slab_growth_and_refusal(checks: &mut Checks, baseline: Totals) {
     use crate::scheduler;
 
-    let before_cached = process::usermode::retained_stack_count();
+    let before_cached = process::usermode::spare_stack_count();
     assert_eq!(scheduler::installed_slabs(), 1);
     let holder = UserContext::new().expect("first process");
     let holder_id = process::object_id(holder.handle()).expect("process id");
@@ -1521,7 +1521,7 @@ fn scheduler_slab_growth_and_refusal(checks: &mut Checks, baseline: Totals) {
     });
     drop(holder);
 
-    let retained_delta = (process::usermode::retained_stack_count() - before_cached)
+    let retained_delta = (process::usermode::spare_stack_count() - before_cached)
         * process::usermode::KERNEL_STACK_BYTES;
     let cached_expected = Totals {
         reserved: baseline.reserved,
@@ -1531,8 +1531,8 @@ fn scheduler_slab_growth_and_refusal(checks: &mut Checks, baseline: Totals) {
             .expect("retained slab and stack cache fit"),
     };
     assert_eq!(assert_recount(PrivateBacking::default()), cached_expected);
-    assert!(process::usermode::drain_stack_cache() >= process::usermode::CACHE_LIMIT);
-    assert_eq!(process::usermode::retained_stack_count(), 0);
+    assert!(process::usermode::drain_spare_stacks() >= process::usermode::SPARE_STACKS);
+    assert_eq!(process::usermode::spare_stack_count(), 0);
     let drained_expected = Totals {
         reserved: baseline.reserved,
         committed: Usage::memory(

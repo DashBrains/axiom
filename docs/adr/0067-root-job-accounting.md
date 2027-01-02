@@ -112,8 +112,8 @@ Private program segments, stacks and start records follow this path. Kernel stac
 user threads are mapped on demand (4 pages each, with an unmapped guard page) and charged
 to the creating job. When a thread ends after its leaving CPU claim drops, its stack
 charge moves at once to the kernel's `stack_cache` bucket so the ended job gets its bytes
-back immediately while up to 8 stacks remain mapped for reuse and excess stacks wait for
-batched reclaim. Reclaiming or draining stacks refunds `stack_cache` after `confirm_all`
+back immediately. Up to 15 free stacks remain mapped for reuse, and the 16th starts a
+batch that gives 8 back. Giving stacks back refunds `stack_cache` after `confirm_all`
 and frame free. The
 file buffer used to read an ELF image belongs to the loader's job from its
 allocation through its last use. Boot programs read from files use the root

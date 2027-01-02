@@ -111,7 +111,7 @@ pub(super) fn create(
     let mut pages = match Pages::promise(count) {
         Ok(pages) => pages,
         Err(memory::MemoryError::OutOfFrames)
-            if crate::process::usermode::drain_stack_cache() != 0 =>
+            if crate::process::usermode::drain_spare_stacks() != 0 =>
         {
             Pages::promise(count).map_err(AxiomError::from)?
         }

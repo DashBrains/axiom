@@ -4,14 +4,14 @@
 
 Complete. User-thread kernel stacks are mapped on demand (four pages plus guard)
 from 1,024 virtual slots above the seven permanent idle stacks, while the
-program-visible live cap stays 32 until later pieces widen IPC counters. Up to
-eight freed stacks stay mapped in a warm cache; excess stacks wait in a static
-pending queue and are reclaimed by the reaper in batches of up to eight using
-`confirm_all` (`Confirmations::ask_all`) across all online CPUs before frames
-return to the allocator. Stack charges move into the kernel's `stack_cache`
+program-visible live cap stays 32 until later pieces widen IPC counters. Free
+stacks stay mapped for the next threads. Once 16 are free, the reaper gives
+eight back with one `confirm_all` (`Confirmations::ask_all`) across all online
+CPUs, so the kernel keeps at most 15 free stacks (240 KiB) and single exits
+interrupt no CPU. Stack charges move into the kernel's `stack_cache`
 bucket at reap time after checking no leaving CPU claim holds, and low-memory
 paths (`Partial::reserve_resources`, `syscall::memory::create`,
-`syscall::threads::create`) drain the cache with no locks held and interrupts
+`syscall::threads::create`) give the free stacks back with no locks held and interrupts
 on. `process::stack_room` widens its armed user bitmap to 1,024 slots. No new
 dependency is added.
 
@@ -25,8 +25,8 @@ dependency is added.
   (+0.35% vs 53,787), 55,246 cold (+2.71%); echo 14,870 (+0.02% vs 14,867);
   futex switch 7,016 (+0.04% vs 7,013); 8-stack batch `MEMORY` holds 3,296
   (unmap) and 4,729 (free).
-- Verification: `threads`, `smp` and `jobs-root` passed in default debug on a
-  Mac. All three deliberate mistakes failed and were reverted. The full suite
+- Verification: `threads`, `smp`, `jobs-root`, `memory`, `mem-negative`,
+  `userland`, `delegate-spawn` and `limits` passed in default debug on a Mac. All three deliberate mistakes failed and were reverted. The full suite
   in debug and release and `tools/ci.sh checks` run on the pull request.
 - Next: M45 step 10b, piece 2 (watcher cap) not started.
 

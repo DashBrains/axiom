@@ -279,7 +279,7 @@ pub(super) fn run() {
     let mut c = Checks::new(GUEST);
     let baseline = resources();
     // Spare stacks count for the kernel and would differ with the threads before.
-    process::usermode::drain_stack_cache();
+    process::usermode::drain_spare_stacks();
     let ledger = assert_recount(PrivateBacking::default());
 
     let image = archive_object(GUEST, 1);
@@ -406,7 +406,7 @@ pub(super) fn run() {
     );
     c.check("all resources are back at baseline")
         .equals(resources(), baseline);
-    process::usermode::drain_stack_cache();
+    process::usermode::drain_spare_stacks();
     assert_eq!(assert_recount(PrivateBacking::default()), ledger);
     c.finish();
 }
